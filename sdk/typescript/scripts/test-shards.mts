@@ -9,11 +9,22 @@ export function partitionTests(
   timings: TestTimings,
   platform: NodeJS.Platform,
 ): string[][] {
-  const ordered = [...files].sort();
-  const known = ordered.flatMap((file) => {
-    const seconds = timings[file]?.[platform];
-    return seconds === undefined ? [] : [seconds];
-  });
+  return partitionSlowestFirst(
+    files,
+    count,
+    (file) => timings[file]?.[platform],
+  ).map((shard) => shard.sort());
+}
+
+export function partitionSlowestFirst(
+  files: readonly string[],
+  count: number,
+  duration: (file: string) => number | undefined,
+): string[][] {
+  const samples = [...files]
+    .sort()
+    .map((file) => ({ file, seconds: duration(file) }));
+  const known = samples.flatMap(({ seconds }) => seconds ?? []);
   // Snapshots use tenths of a second. Scale by the sample count so the
   // average for an unmeasured file also has an exact integer weight.
   const totalTenths = known.reduce((sum, seconds) => sum + seconds * 10, 0);
@@ -23,24 +34,21 @@ export function partitionTests(
   const fallback = exact
     ? totalTenths
     : known.reduce((sum, seconds) => sum + seconds, 0) / known.length;
-  const weight = (file: string) => {
-    const seconds = timings[file]?.[platform];
-    if (seconds === undefined) return fallback;
-    return exact ? seconds * 10 * known.length : seconds;
-  };
+  const weighted = samples.map(({ file, seconds }) => {
+    if (seconds === undefined) return { file, weight: fallback };
+    return { file, weight: exact ? seconds * 10 * known.length : seconds };
+  });
   const shards = Array.from({ length: count }, () => ({
     files: [] as string[],
     weight: 0,
   }));
-  ordered.sort((left, right) => weight(right) - weight(left));
-  for (const file of ordered) {
-    const shard = shards.reduce((least, candidate) => {
-      if (candidate.weight !== least.weight)
-        return candidate.weight < least.weight ? candidate : least;
-      return candidate.files.length < least.files.length ? candidate : least;
-    });
+  weighted.sort((left, right) => right.weight - left.weight);
+  for (const { file, weight } of weighted) {
+    const shard = shards.reduce((a, b) =>
+      (a.weight - b.weight || a.files.length - b.files.length) <= 0 ? a : b,
+    );
     shard.files.push(file);
-    shard.weight += weight(file);
+    shard.weight += weight;
   }
-  return shards.map((shard) => shard.files.sort());
+  return shards.map((shard) => shard.files);
 }

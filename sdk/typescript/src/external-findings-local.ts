@@ -100,6 +100,7 @@ import { veracodeReportRepositories } from "./veracode-findings.js";
 import { inspectorReportRepository } from "./inspector-findings.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 import { armorCodeRepositoryUrls } from "./armorcode-findings.js";
+import { hasNativeApiiroData } from "./apiiro-findings.js";
 import { sonarRepositoryUrls } from "./sonar-findings.js";
 import { isRecord } from "./record.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
@@ -421,9 +422,10 @@ function remoteRepository(
           scpStyle ? name.replace(/%2520/gu, "%20") : name,
         )
       : undefined;
+  // Keep the separator inside the path during normalization. A .git before
+  // a literal ? or # is still part of the name Git sends to upload-pack.
   const repository = suffix
-    ? key(origin + name + "?") +
-      "\0" +
+    ? key(origin + name + "\0") +
       suffix[0].replace(/\/$/u, "").replace(/\.git$/u, "")
     : key(azure ?? origin + name);
   return {
@@ -886,6 +888,15 @@ export async function prepareNormalizedLocalImport(
   requireIdentity(settings.sourceKey, "Source key");
   const current = snapshotNormalizedFindings(input, checkStoredNumber);
   validateSourceEnvelope(current);
+  return prepareCustomLocalImport(current, settings, dependencies, references);
+}
+
+async function prepareCustomLocalImport(
+  current: ExternalFindings,
+  settings: NormalizedLocalImportOptions,
+  dependencies: LocalExternalImportDependencies,
+  references: readonly ExternalSourceRepository[],
+) {
   validateLocalFindings(current);
   validateSourceRecords(current, "custom");
 
@@ -1045,7 +1056,7 @@ export async function prepareCrowdStrikeCloudReport(
     input,
     declared,
     references,
-    context.repository,
+    context,
     dependencies.signal,
     prefix,
   );
@@ -1113,7 +1124,17 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
-  if (parsedInput === undefined) validateSourceEnvelope(current);
+  if (parsedInput === undefined) {
+    validateSourceEnvelope(current);
+    // Custom parsers used this name before the native reader existed.
+    if (provider === "apiiro" && !hasNativeApiiroData(current))
+      return prepareCustomLocalImport(
+        current,
+        options,
+        dependencies,
+        readerSources,
+      );
+  }
   validateLocalFindings(current, options.provider);
   checkTrivyReportProvider(options.provider, current.report);
   let dependabotSource: string | undefined;
@@ -1149,7 +1170,7 @@ export async function prepareLocalImport(
       current,
       options.sourceRepositoryUrl,
       references,
-      context.repository,
+      { repository: context.repository, sourceKey: options.sourceKey },
       dependencies.signal,
     );
     const bound = source
@@ -1392,13 +1413,15 @@ export async function prepareLocalImport(
   }
   // Match references for native Platform rows using their hosted Git identity.
   const hosted = Array.from(hostedSources.values());
-  const hostedReferences = new Set(
-    references.filter((ref) =>
-      hosted.some((source) => semgrepReferenceMatches(source, ref.url)),
-    ),
-  );
-  const sharedReferences = new Set<ExternalSourceRepository>();
-  const ordinaryReferences = new Set<ExternalSourceRepository>();
+  // An ordinary row may share a hosted alias or require that particular
+  // spelling to prove its checkout identity.
+  const hostedReferences = new Map<
+    ExternalSourceRepository,
+    "hosted-only" | "shared" | "required"
+  >();
+  for (const ref of references)
+    if (hosted.some((source) => semgrepReferenceMatches(source, ref.url)))
+      hostedReferences.set(ref, "hosted-only");
   if (hostedReferences.size) {
     const { identify: ordinaryIdentity } = localRepositoryResolver(
       provider,
@@ -1437,12 +1460,10 @@ export async function prepareLocalImport(
       );
       for (const alias of hosted) {
         if (!shared(alias.fetch)) continue;
-        sharedReferences.add(alias.ref);
-        if (
+        const needed =
           required.get(undefined)?.(alias.fetch) ||
-          required.get(alias.ordinary)?.(alias.fetch)
-        )
-          ordinaryReferences.add(alias.ref);
+          required.get(alias.ordinary)?.(alias.fetch);
+        hostedReferences.set(alias.ref, needed ? "required" : "shared");
       }
     }
   }
@@ -1452,7 +1473,7 @@ export async function prepareLocalImport(
     const byKey = Map.groupBy(rows, (remote) => remote.key);
     const represented = new Set(rows.map((remote) => JSON.stringify(remote)));
     const aliases = readerSources
-      .filter((ref) => !hostedReferences.has(ref) || sharedReferences.has(ref))
+      .filter((ref) => hostedReferences.get(ref) !== "hosted-only")
       .map(({ url }) => identify(url))
       .filter((remote) => !represented.has(JSON.stringify(remote)));
     for (const [key, group] of Map.groupBy(aliases, (remote) => remote.key)) {
@@ -1473,7 +1494,8 @@ export async function prepareLocalImport(
         keys.has(identify(source.url).key)
       ) {
         strictSources.set(source.url, platformFor(source));
-        if (sharedReferences.has(source)) ordinaryReferences.add(source);
+        if (hostedReferences.get(source) === "shared")
+          hostedReferences.set(source, "required");
       }
   }
   if (inspector) {
@@ -1505,10 +1527,11 @@ export async function prepareLocalImport(
       "The reader's source repository does not match the selected Semgrep project.",
     );
   for (const source of [...(inspector ? [inspector] : []), ...references]) {
+    const role = hostedReferences.get(source);
     if (
       !ordinaryRowNeedsReferences &&
-      hostedReferences.has(source) &&
-      !ordinaryReferences.has(source)
+      role !== undefined &&
+      role !== "required"
     )
       continue;
     // A reader's platform must not loosen an operator-supplied Inspector map.
@@ -1633,7 +1656,7 @@ export async function prepareLocalImport(
   // A reader can identify the VCS for both a hosted project and an ordinary row.
   const { platformFor: loosePlatformFor } = localRepositoryResolver(
     provider,
-    [...ordinarySources, ...hostedReferences],
+    [...ordinarySources, ...hostedReferences.keys()],
     false,
   );
   const selected = manualSource ? new URL(manualSource) : undefined;

@@ -1,11 +1,12 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { type BigIntStats, constants, createReadStream } from "node:fs";
 import {
   cp,
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
   readlink,
@@ -121,6 +122,39 @@ export function localGit(
 
 type Git = ReturnType<typeof localGit>;
 
+async function readShallowFile(path: string, signal: AbortSignal) {
+  const lookup = () => lstat(path, { bigint: true });
+  const entry = await lookup().catch(nullIfMissingFile);
+  if (!entry) return null;
+  const verify = (stat: BigIntStats, handle = false) => {
+    if (
+      !stat.isFile() ||
+      stat.nlink !== 1n ||
+      stat.ino === 0n ||
+      stat.ino !== entry.ino ||
+      stat.size !== entry.size ||
+      stat.mtimeNs !== entry.mtimeNs ||
+      // Windows can report different device IDs for paths and handles.
+      (stat.dev !== entry.dev && !(handle && process.platform === "win32"))
+    )
+      throw new CodexSecurityError(
+        "Expected a stable regular, single-link Git shallow file with a known identity.",
+      );
+  };
+  verify(entry);
+  const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = constants;
+  const file = await open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    verify(await file.stat({ bigint: true }), true);
+    verify(await lookup());
+    const bytes = await readFile(file, { signal });
+    verify(await lookup());
+    return bytes;
+  } finally {
+    await file.close();
+  }
+}
+
 async function gitHistory(source: WorkspaceSource) {
   const origin = localGit(source, source.repository);
   // Linked worktrees share both the object store and the shallow boundary.
@@ -137,7 +171,7 @@ async function gitHistory(source: WorkspaceSource) {
     );
   return {
     alternates: alternates.join("\n") + "\n",
-    shallow: await readFile(join(common, "shallow")).catch(nullIfMissingFile),
+    shallow: await readShallowFile(join(common, "shallow"), source.signal),
   };
 }
 

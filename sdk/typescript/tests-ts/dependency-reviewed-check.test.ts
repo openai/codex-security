@@ -9,10 +9,7 @@ import { expect, test } from "bun:test";
 import { git as runGit, initGitFixture } from "./git-fixture.js";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import {
-  reviewedBatch,
-  terminalSummary,
-} from "./support/dependency-report-fixtures";
+import { reviewedBatch } from "./support/dependency-report-fixtures";
 import { defaultDependencyCallerScope } from "../src/validation/caller-scope";
 import { scopedTemporaryDirectory } from "./support/temporary-directories";
 import {
@@ -31,7 +28,10 @@ import {
 } from "../src/validation/investigation-session";
 import { renderDependencyReport } from "../src/validation/report/renderer";
 import { prepareDependencyReport } from "../src/validation/report/model";
-import { renderDependencyReportMarkdown } from "../src/validation/report/text";
+import {
+  renderDependencyReportMarkdown,
+  renderDependencyReportSummary,
+} from "../src/validation/report/text";
 import {
   runPreparedAnalyzers,
   type AnalyzerBatch,
@@ -655,6 +655,14 @@ test.each(["incomplete", "complete"] as const)(
               },
             ],
           });
+          // A reader cannot remove the recorded references from later coverage.
+          const snapshot = (await query({
+            rosterId: "imports",
+            page: { view: "pages", limit: 1 },
+          })) as {
+            source_work: { page: { items: { sourceRefs: string[] }[] } };
+          };
+          snapshot.source_work.page.items[0]!.sourceRefs.length = 0;
           const view = {
             rosterId: "imports",
             page: { view: "unassigned", limit: 2 },
@@ -3323,7 +3331,7 @@ test.each([true, false])("summarizes MCP lookups (success %p)", async (ok) => {
     },
   );
   const check = firstIssue(result);
-  const summary = terminalSummary(published(result));
+  const summary = renderDependencyReportSummary(published(result));
   expect(
     summary.split("\n").filter((line) => line.startsWith("  Evidence source")),
   ).toEqual([

@@ -245,6 +245,7 @@ test("native paths and encoded direct URIs keep the same distinct CE identities 
     "src/example:variant.ts",
     "src\\example.ts",
     "src/example.ts",
+    "./src/./example.ts",
   ];
   const { json, sarif } = semgrepPercentPathReports(paths);
   const identify = (report: unknown) => {

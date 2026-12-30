@@ -2,7 +2,7 @@ import { approvedReview } from "./support/dependency-review-fixture.js";
 import { expect, mock, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { main, runCodexSkillCommand } from "../src/cli.js";
 import { parse as parseToml } from "smol-toml";
@@ -293,7 +293,7 @@ test("the stack process gets a private Codex home and can write only its workspa
           ":root": "read",
           [work]: { ".": "write" },
           [home]: { ".": "deny" },
-          [observed.home]: { ".": "deny" },
+          [dirname(observed.home)]: { ".": "deny" },
         },
       },
     },

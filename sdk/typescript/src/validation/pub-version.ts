@@ -4,13 +4,19 @@ const release =
 
 // Dart's pub_semver keeps labels outside the signed 64-bit range as text.
 const maxInteger = 2n ** 63n - 1n;
+const maxDigits = maxInteger.toString().length;
+
+function integer(digits: string) {
+  const significant = digits.replace(/^0+/u, "") || "0";
+  if (significant.length > maxDigits) return digits;
+  const value = BigInt(significant);
+  return value <= maxInteger ? value : digits;
+}
 
 function labels(text: string | undefined) {
-  return (text?.split(".") ?? []).map((label) => {
-    if (!/^\d+$/u.test(label)) return label;
-    const value = BigInt(label);
-    return value <= maxInteger ? value : label;
-  });
+  return (text?.split(".") ?? []).map((label) =>
+    /^\d+$/u.test(label) ? integer(label) : label,
+  );
 }
 
 type Labels = ReturnType<typeof labels>;
@@ -18,8 +24,8 @@ type Labels = ReturnType<typeof labels>;
 function parse(version: string) {
   const parts = release.exec(version);
   if (!parts) return;
-  const core = parts.slice(1, 4).map(BigInt);
-  if (core.some((part) => part > maxInteger)) return;
+  const core = parts.slice(1, 4).map(integer);
+  if (core.some((part) => typeof part !== "bigint")) return;
   return { core, prerelease: labels(parts[4]), build: labels(parts[5]) };
 }
 

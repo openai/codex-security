@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import sampleCoverage from '../../plugins/codex-security/examples/legacy-completed-scan/coverage.json' with { type: 'json' };
 import sampleFindings from '../../plugins/codex-security/examples/legacy-completed-scan/findings.json' with { type: 'json' };
 import sampleManifest from '../../plugins/codex-security/examples/legacy-completed-scan/scan-manifest.json' with { type: 'json' };
-import type { CoverageDocument, Finding, ScanManifest } from '../../sdk/typescript/src/models.ts';
+import type { CoverageDocument, Finding, ScanManifest } from '../../plugins/codex-security/mcp-app/src/models.ts';
 import { gitEnvironment } from '../src/targets.ts';
 
 export async function testDirectory(t: TestContext) {

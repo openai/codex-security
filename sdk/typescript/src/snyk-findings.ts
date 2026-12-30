@@ -24,8 +24,8 @@ import {
   text,
 } from "./scanner-import.js";
 
-function advisoryIds(id: string, aliases: unknown) {
-  return [...new Set([id, ...strings(aliases)])];
+function advisoryIds(id: string, cves: unknown, ghsas?: unknown) {
+  return [...new Set([id, ...strings(cves), ...strings(ghsas)])];
 }
 
 function snykIdentity(value: unknown, project: string | null): string {
@@ -417,6 +417,7 @@ export function normalizeSnykJson(
         advisory_ids: advisoryIds(
           requiredText(vulnerability["id"], "Snyk advisory ID"),
           identifiers["CVE"],
+          identifiers["GHSA"],
         ),
         packages: [
           {

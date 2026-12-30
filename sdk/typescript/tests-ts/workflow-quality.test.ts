@@ -18,7 +18,7 @@ const classifier = ci.jobs["classify-changes"]!;
 const gate = ci.jobs["ci"]!;
 const confirmation = gate.steps!.at(-1)!;
 const checks = Object.entries(ci.jobs).filter(
-  ([name]) => name !== "classify-changes" && name !== "ci",
+  ([name]) => !["classify-changes", "ci", "sdk-reports"].includes(name),
 );
 
 function eventContext(action: string, changes: Record<string, unknown> = {}) {
@@ -122,6 +122,21 @@ test("all source jobs depend on classification and titles cannot block source ch
   expect(classifier.if).toBeUndefined();
 });
 
+test("SDK reports only follow successful PR shards and cannot block the gate", () => {
+  const reports = ci.jobs["sdk-reports"]!;
+  expect(reports.needs).toContain("test");
+  expect(reports["continue-on-error"]).toBe(true);
+  expect(gate.needs).not.toContain("sdk-reports");
+  const runs = (event: string, result: string) =>
+    expression(reports.if!, {
+      github: { event_name: event },
+      needs: { test: { result } },
+    });
+  expect(runs("pull_request", "success")).toBe(true);
+  expect(runs("pull_request", "skipped")).toBe(false);
+  expect(runs("push", "success")).toBe(false);
+});
+
 test("requires every selected source validation in the centralized gate", async () => {
   const checkout = classifier.steps!.find(({ uses }) =>
     uses?.startsWith("actions/checkout@"),
@@ -209,6 +224,22 @@ test("title corrections validate independently on every target branch", () => {
   const { pull_request } = workflow("validate-pr-title").on;
   expect(pull_request).not.toHaveProperty("branches");
   expect(pull_request!.types).toEqual(ci.on.pull_request!.types);
+});
+
+test("a verified edit skips selection and passes its source and attempt to the required gate", () => {
+  const scope = classifier.steps!.find(({ id }) => id === "scope")!;
+  for (const source of ["", "123"]) {
+    const proof = { outputs: { "source-run": source, "edit-attempt": "2" } };
+    const steps = { proof, scope: { outputs: {} } };
+    expect(expression(scope.if!, { steps })).toBe(!source);
+    const outputs = bindValues(classifier.outputs, { steps });
+    expect(outputs["required"]).toBe("{}");
+    const needs = { "classify-changes": { outputs } };
+    expect(bindValues(confirmation.env, { github: {}, needs })).toMatchObject({
+      VERIFIED_SOURCE_RUN: source,
+      CLASSIFIER_ATTEMPT: "2",
+    });
+  }
 });
 
 test("classification uses both sides of a merge rename and all checks for retargets", async () => {

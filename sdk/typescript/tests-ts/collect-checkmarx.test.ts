@@ -379,6 +379,15 @@ test("requires an explicitly selected product and scope before invocation", () =
   reject(["cxsast", "0", ...sast.slice(2)], "positive", 2);
 });
 
+test("preserves exact CxSAST IDs while normalizing their decimal spelling", () => {
+  const { sast, reject, ok } = fixture();
+  sast[1] = "1__2";
+  reject(sast, "positive", 2);
+  sast[1] = " +009_007199254740993 ";
+  const id = "9007199254740993";
+  expect(ok(sast, xml.replace("1234", id)).args).toContain("--scanId=" + id);
+});
+
 test("requires CxFlow release metadata for selected-scan support", () => {
   const { sast, jar, reject } = fixture(collector);
   for (const [version, start] of [

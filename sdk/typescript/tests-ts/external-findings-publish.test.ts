@@ -77,7 +77,7 @@ import {
   readGitHubFindings,
 } from "../src/github-findings.js";
 import { privateReport } from "../src/private-finding-import.js";
-import { normalizeWizJson, readVendorFindings } from "../src/wiz-findings.js";
+import { normalizeWizJson, readWizSelection } from "../src/wiz-findings.js";
 import { normalizeOpenGrepFindings } from "../src/opengrep-findings.js";
 import {
   validateExternalEvidence,
@@ -248,6 +248,7 @@ test("incompatible map options fail before reading the file or authenticating", 
 });
 
 test("Wiz's gzip JSON report retains finding identity, evidence and repository locations", async () => {
+  const url = "https://github.com:443/example/project";
   const report = {
     id: "vendor-report-1",
     row: veracodePolicyRow(),
@@ -264,7 +265,7 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
       id: "vendor-repository-branch-1",
       nativeType: "github#repositoryBranch",
       name: "example/project/main",
-      cloudProviderURL: "https://github.com/example/project/tree/main",
+      cloudProviderURL: url + "/tree/main",
     },
   };
   const f = await fixture();
@@ -282,7 +283,9 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
     f.file,
     gzipSync(rows.map((r) => JSON.stringify(r)).join("\n")),
   );
-  const parsed = await readVendorFindings(f.file);
+  const selection = await readWizSelection(f.file, "cloud");
+  expect(selection.sourceRepositories).toEqual([{ url, platform: "github" }]);
+  const parsed = selection.findings;
   expect(parsed.read).toBe(3);
   expect(parsed.excluded).toHaveLength(1);
   expect(parsed.excluded[0]?.source_finding_id).toBe("network");
@@ -302,7 +305,7 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
   await expect(f.prepareFile()).rejects.toThrow(cloudMismatch);
   await expect(f.prepareNormalized(parsed)).rejects.toThrow(cloudMismatch);
   expect(f.posts).toHaveLength(0);
-  f.state.repositoryUrl = exampleRepository;
+  f.state.repositoryUrl = url;
   const result = await (await f.prepareFile()).publish();
   expect(result.counts.created).toBe(2);
   expect(result.verified).toBe(2);
@@ -3246,7 +3249,7 @@ test("Wiz can import, resume and update its own occurrences with Inspector and T
     remote: foreignArtifactUrl,
   });
   const prepared = await prepareNormalizedLocalImport(
-    await readVendorFindings(f.file),
+    (await readWizSelection(f.file, "cloud")).findings,
     { ...options, repository: local.repository },
     { environment: local.environment },
   );
@@ -3261,7 +3264,8 @@ test("Wiz can import, resume and update its own occurrences with Inspector and T
   records[0]!.vendorSeverity = "LOW";
   records[1]!.vendorSeverity = "MEDIUM";
   await writeCompactJson(f.file, records);
-  const updated = await f.prepareNormalized(await readVendorFindings(f.file));
+  const { findings: changed } = await readWizSelection(f.file, "cloud");
+  const updated = await f.prepareNormalized(changed);
   expect((await updated.publish()).counts.updated).toBe(2);
   expect(received()).toEqual(records);
 });
@@ -4455,9 +4459,8 @@ test("invalid UTF-8 bytes cannot change a source identity", async () => {
     f.file,
     `\uFEFF${JSON.stringify(normalized("vendor-\uFFFD"))}`,
   );
-  expect(
-    (await readVendorFindings(f.file)).findings[0]!.source_finding_id,
-  ).toBe("vendor-\uFFFD");
+  const { findings: parsed } = await readWizSelection(f.file, "cloud");
+  expect(parsed.findings[0]!.source_finding_id).toBe("vendor-\uFFFD");
 });
 
 test("unsafe evidence integers are rejected while exact strings and safe integers survive", async () => {
@@ -4471,7 +4474,7 @@ test("unsafe evidence integers are rejected while exact strings and safe integer
     {"source_finding_id":"exact","evidence":{"title":"Example","severity":"high","source_data":{"counter":"9007199254740993","safe":9007199254740991,"fraction":0.125}}}
   ]`,
   );
-  const parsed = await readVendorFindings(f.file);
+  const { findings: parsed } = await readWizSelection(f.file, "cloud");
   expect(parsed.excluded.map((item) => item.source_finding_id)).toEqual([
     "unsafe-a",
     "unsafe-b",
@@ -5778,7 +5781,7 @@ test("Wiz SAST can carry upstream Trivy evidence while binding its own repositor
     },
     foreignArtifactUrl,
   );
-  const rows = await readVendorFindings(cloud.file);
+  const { findings: rows } = await readWizSelection(cloud.file, "cloud");
   expect(rows.findings[0]).toMatchObject({
     source_finding_id: `sast:${record.id}`,
     evidence: {

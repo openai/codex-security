@@ -66,8 +66,8 @@ function docxBody(
   return zipSync({ "word/document.xml": bytes });
 }
 
-function pdfContent(stream: string, form: string): Uint8Array {
-  const font = "/Font << /F1 4 0 R >>";
+function pdfContent(stream: string, form: string, extraFont = ""): Uint8Array {
+  const font = `/Font << /F1 4 0 R ${extraFont} >>`;
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
     "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -316,6 +316,25 @@ test("preserves PDF line breaks and separates words in a form", async () => {
   ]);
 });
 
+test.each([
+  ["90ms-RKSJ-H", "Japan1", "8ac7979d8ed2", "管理者"],
+  ["UniJIS-UTF16-H", "Japan1", "7ba174068005", "管理者"],
+  ["GBK-EUC-H", "GB1", "b9dcc0edd4b1", "管理员"],
+  ["ETen-B5-H", "CNS1", "badeb27aadfb", "管理員"],
+  ["KSCms-UHC-H", "Korea1", "b0fcb8aec0da", "관리자"],
+])(
+  "reads PDF text in the predefined %s encoding",
+  async (encoding, ordering, code, expected) => {
+    const font = `/F2 << /Type /Font /Subtype /Type0 /BaseFont /Sample /Encoding /${encoding}
+      /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Sample
+        /CIDSystemInfo << /Registry (Adobe) /Ordering (${ordering}) /Supplement 2 >>
+        /FontDescriptor << /Type /FontDescriptor /FontName /Sample /Flags 4 >> >>] >>`;
+    const stream = `BT /F1 12 Tf 72 720 Td (Refund approval:) Tj /F2 12 Tf 0 -20 Td <${code}> Tj ET`;
+    const path = await document("guide.pdf", pdfContent(stream, "", font));
+    expect(await documents(path)).toEqual([`Refund approval:\n${expected}`]);
+  },
+);
+
 test.each(["LE", "BE"] as const)(
   "reads UTF-16%s DOCX document XML with and without a byte order mark",
   async (order) => {
@@ -394,6 +413,14 @@ test.each([
       "</w:txbxContent></v:textbox></v:rect></w:pict></w:r>" +
       '<w:r><w:fldChar w:fldCharType="end"/><w:instrText>Main-after</w:instrText></w:r></w:p>',
     "Main-before Text-box guidance.\nMain-after\n",
+  ],
+  [
+    "stray text-box field markers and a repeated outer separator",
+    '<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:t>Hidden</w:t>' +
+      '<w:txbxContent><w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/></w:txbxContent>' +
+      '<w:t>Also hidden</w:t><w:fldChar w:fldCharType="separate"/><w:t>Keep </w:t>' +
+      '<w:fldChar w:fldCharType="separate"/><w:t>both</w:t><w:fldChar w:fldCharType="end"/></w:r></w:p>',
+    "Keep both\n",
   ],
   [
     "independent fields in sibling text boxes",

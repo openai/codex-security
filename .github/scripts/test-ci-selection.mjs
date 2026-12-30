@@ -111,7 +111,6 @@ test("only edits to existing native contract tests skip independent jobs", (t) =
   );
   commit([...modules, "fixture.ts"]);
   const reduced = {
-    ...fullQualification,
     "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
     required: required(...build, ...pluginJobs, "workflow-quality"),
   };
@@ -126,19 +125,14 @@ test("only edits to existing native contract tests skip independent jobs", (t) =
     execFileSync(process.execPath, [script], { cwd, env });
     const lines = fs.readFileSync(output, "utf8").trim().split("\n");
     assert.deepEqual(Object.fromEntries(lines.map((line) => line.split("="))), {
-      ...Object.fromEntries(
-        Object.entries(expected).map(([key, value]) => [
-          key,
-          JSON.stringify(value),
-        ]),
-      ),
+      required: JSON.stringify(expected.required),
+      "compatibility-matrix": JSON.stringify(expected["compatibility-matrix"]),
       "audit-lockfiles": "",
     });
   }
 });
 
 const packaged = {
-  ...docs,
   required: required(...build),
   "compatibility-matrix": ubuntuNode24Install,
 };
@@ -179,7 +173,7 @@ test("Action inputs require integration against the built package", () => {
   assert.deepEqual(select(paths), expected);
   for (const shared of [
     ["sdk/typescript/src/git-remote.ts"],
-    ["sdk/typescript/src/models.ts"],
+    ["plugins/codex-security/mcp-app/src/models.ts"],
     ["sdk/typescript/src/cost.ts", "github-action/README.md"],
   ])
     assert.deepEqual(select(shared), {
@@ -232,7 +226,6 @@ test("SDK test-only PRs skip independent suites and retain any changed eval inpu
     "sdk/typescript/tests-ts/support/cli-logs-large.mts",
   ];
   const sdk = {
-    ...regularSource,
     required: required(...sdkJobs, "eval-contracts"),
     "compatibility-matrix": ubuntuNode24Install,
   };

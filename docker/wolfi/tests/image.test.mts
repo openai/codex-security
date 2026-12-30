@@ -15,8 +15,8 @@ import { test } from "node:test";
 import { convert } from "../to-oci.mts";
 
 test("publish only verified OCI blobs and reject duplicate or tampered members", async () => {
-  using tmp = mkdtempDisposableSync(join(tmpdir(), "oci-"));
-  const root = tmp.path;
+  using temp = mkdtempDisposableSync(join(tmpdir(), "oci-"));
+  const root = temp.path;
   const src = join(root, "image");
   mkdirSync(src);
   const output = join(root, "layout");
@@ -63,19 +63,22 @@ test("publish only verified OCI blobs and reject duplicate or tampered members",
       ...extra,
     ]);
   const publish = () => convert(archive, report, output);
-  async function rejects(error: RegExp) {
+  async function rejectsWithoutPublishing(error: RegExp) {
     await assert.rejects(publish(), error);
     assert(!existsSync(output));
   }
   tags("codex-security:wolfi-amd64", "unrelated:latest");
   pack();
-  await rejects(/single Docker tag/);
+  await rejectsWithoutPublishing(/single Docker tag/);
   tags("codex-security:wolfi-amd64");
+  mkdirSync(join(src, "directory"));
+  pack("directory");
+  await rejectsWithoutPublishing(/duplicate/);
   pack("layer");
-  await rejects(/duplicate/);
+  await rejectsWithoutPublishing(/duplicate/);
   writeFileSync(join(src, "layer"), "tampered layer");
   pack();
-  await rejects(/descriptor/);
+  await rejectsWithoutPublishing(/descriptor/);
   writeFileSync(join(src, "layer"), "verified layer");
   pack();
   for (const [mismatch, error] of [
@@ -84,7 +87,7 @@ test("publish only verified OCI blobs and reject duplicate or tampered members",
     [{ config_digest: manifest.digest }, /configuration/],
   ] as const) {
     writeFileSync(report, JSON.stringify({ ...expected, ...mismatch }));
-    await rejects(error);
+    await rejectsWithoutPublishing(error);
   }
   writeFileSync(report, JSON.stringify(expected));
   assert.equal(await publish(), manifest.digest);
