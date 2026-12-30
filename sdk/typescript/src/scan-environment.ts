@@ -44,8 +44,10 @@ export type ScanAuthentication = { verified: false } & (
     }
 );
 
-// A header-only provider authenticates natively. Even an explicit key
-// requirement must not turn a header input into a workspace API key.
+/**
+ * @internal A header-only provider authenticates natively. Even an explicit key
+ * requirement must not turn a header input into a workspace API key.
+ */
 export function usesHostAuth(
   provider: ReturnType<typeof scanProviderAuth>,
   auth: ScanAuthMode = DEFAULT_SCAN_AUTH,
