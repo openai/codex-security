@@ -39,6 +39,7 @@ import {
   abortError,
   errorMessage,
   deepScanErrorMessage,
+  shouldPause,
   DeepScanNonRetryableError,
 } from "./errors.js";
 import type {
@@ -426,7 +427,7 @@ export class DeepScanCoordinator {
         const failed = await this.options.store.fail(
           this.state.scanId,
           persistedMessage,
-          "failed",
+          shouldPause(this.state, error) ? "interrupted" : "failed",
         );
         if (this.canceled || this.externallyFailed) return;
         this.state = failed;
@@ -448,7 +449,12 @@ export class DeepScanCoordinator {
         };
         this.logFailure("coordinator_failure_persistence_error", persistError);
       }
-      this.logFailure("coordinator_failed", error);
+      this.logFailure(
+        this.state.resumeAvailable
+          ? "coordinator_paused"
+          : "coordinator_failed",
+        error,
+      );
     } finally {
       // A worker can finish an atomic draft write while cancellation is being
       // persisted. Publish saved output only after every local writer settles.
@@ -470,7 +476,11 @@ export class DeepScanCoordinator {
             this.logFailure("coordinator_terminal_state_read_failed", error);
           }
         } while (persistence !== this.cancellationPersistence?.promise);
-        if (current?.status === "failed" || current?.status === "canceled") {
+        if (
+          current?.status === "failed" ||
+          current?.status === "canceled" ||
+          current?.resumeAvailable
+        ) {
           this.state = current;
           this.failurePersisted = current.status === "failed";
         }
@@ -901,6 +911,8 @@ export class DeepScanCoordinator {
         });
       },
     );
+    // Leave accepted workers buffered so resume retries the comparison.
+    if (shouldPause(this.state, stop)) throw stop;
     return { counts, stop };
   }
 

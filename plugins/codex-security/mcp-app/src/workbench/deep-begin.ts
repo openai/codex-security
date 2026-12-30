@@ -16,6 +16,7 @@ export const begin = z.strictObject({
   scanId: upsert.shape.scanId,
   threadId: z.string(),
   modelThreadId: text,
+  resumeGeneration: z.int().positive().optional(),
   workflowVersion: z.enum(["deep-security-scan/v1", "deep-scan-mcp/v1"]),
   claimToken: text,
   model: text,
@@ -124,7 +125,10 @@ export function beginRegistered(
   if (request.joinOnly && stored.existing === null && stored.config === null)
     return { newScanTarget: path };
   const model = optionalText(request.model, 200);
-  if (model || request.reasoningEffort !== undefined)
+  if (
+    (stored.existing === null || stored.existing === "running") &&
+    (model || request.reasoningEffort !== undefined)
+  )
     db.prepare(
       "UPDATE scans SET model=COALESCE(?,model),reasoning_effort=COALESCE(?,reasoning_effort) WHERE id=?",
     ).run(model, request.reasoningEffort ?? null, scanId);

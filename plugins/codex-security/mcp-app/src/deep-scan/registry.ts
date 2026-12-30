@@ -153,6 +153,9 @@ export async function startOrJoinDeepScanCoordinator(
   }
   const claim = await input.options.store.claimCoordinator({
     scanId: input.run.scanId,
+    resumeGeneration: input.run.resumeAvailable
+      ? input.run.coordinatorGeneration
+      : undefined,
     threadId,
     handoffClaimToken: input.options.handoffClaimToken,
   });

@@ -78,6 +78,7 @@ const runSchema = z.looseObject({ config: z.looseObject({}) }).pipe(
     excludePaths: z.array(z.string()).optional(),
     filePaths: z.array(z.string()).optional(),
     scanId: requiredString,
+    resumeAvailable: z.boolean().optional(),
     sdkOwnsCompletion: z.boolean().optional(),
     serviceTier: optionalString,
     coordinatorGeneration: optionalValue(positiveInteger),

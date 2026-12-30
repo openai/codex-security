@@ -18,6 +18,7 @@ import {
   classifyCodexWorkerError as asError,
   DeepScanNonRetryableError,
   ConfirmedWriterUnavailableError,
+  shouldPause,
   confirmedOwnershipChange,
 } from "./errors.js";
 import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";
@@ -235,7 +236,12 @@ export class DeepScanWorkerRunner {
           error instanceof ConfirmedWriterUnavailableError
             ? this.options.scanSignal
             : signal;
-        if (stop.aborted || terminalFailure) return;
+        if (terminalFailure || (stop.aborted && !shouldPause(run, stop.reason)))
+          return;
+        if (shouldPause(run, error)) {
+          this.options.onNonRetryableError(error);
+          return;
+        }
         terminalFailure = this.options.store
           .updateWorker({
             ...baseMutation,
@@ -498,6 +504,7 @@ export class DeepScanWorkerRunner {
     const reason: unknown = this.options.signal.reason;
     // The plugin host and the direct CLI engine both stop coordinators this way.
     const coordinatorShutdown =
+      shouldPause(this.options.run, reason) ||
       reason === "mcp_transport_closed" ||
       reason === "cli_interrupted" ||
       reason === "cli_engine_closed";

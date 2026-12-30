@@ -1,3 +1,4 @@
+import { codexWorkerTurnError, SubscriptionLimit } from "../deep-scan/errors";
 import { isRecord } from "../record";
 import type { DeepState } from "./deep-state";
 import { readdirSync } from "node:fs";
@@ -26,6 +27,7 @@ export const claim = z.strictObject({
   ...identity,
   threadId: z.string(),
   claimToken: z.string().optional(),
+  resumeGeneration: z.int().positive().optional(),
 });
 export const publicationFailure = z.strictObject({
   ...identity,
@@ -205,7 +207,14 @@ export function claimCoordinator(
   const now = timestamp();
   let disposition = "claimed";
   let restore: ReturnType<typeof ledgerRecovery>;
-  if (requested !== undefined) requireGeneration(generation, requested);
+  if (request.resumeGeneration !== undefined) {
+    requireGeneration(generation, request.resumeGeneration);
+    db.prepare(
+      "UPDATE deep_scan_runs SET status='running', error_message=NULL WHERE scan_id=?",
+    ).run(scanId);
+    restore = recover(db, scanId, dir, false, now);
+    disposition = "adopted";
+  } else if (requested !== undefined) requireGeneration(generation, requested);
   else {
     const legacy = generation === 1;
     if (coordinatorLeaseLive(db, dir, scanId, state, now)) return "observing";
@@ -217,7 +226,11 @@ export function claimCoordinator(
   db.prepare(
     `UPDATE deep_scan_runs SET coordinator_generation=coordinator_generation+?,updated_at=?
     WHERE scan_id=? AND status='running'`,
-  ).run(Number(requested === undefined), now, scanId);
+  ).run(
+    Number(requested === undefined || request.resumeGeneration !== undefined),
+    now,
+    scanId,
+  );
   if (restore) {
     requireScanDirectory(dir);
     const root = openScanReadRoot(dir, true);
@@ -315,7 +328,7 @@ export function failDeepScan(
   requireGeneration(state.coordinatorGeneration, request.coordinatorGeneration);
   const scan = db
     .prepare(
-      `SELECT s.status, s.canceled_at, s.seal_manifest_digest, json_quote(s.failure_message) AS failure,
+      `SELECT s.status, s.canceled_at, s.recipe_json IS NULL AS plugin, s.seal_manifest_digest, json_quote(s.failure_message) AS failure,
     json_quote(r.error_message) AS original FROM scans s JOIN deep_scan_runs r ON r.scan_id=s.id WHERE s.id=?`,
     )
     .get(scanId)!;
@@ -375,6 +388,30 @@ export function failDeepScan(
     throw new Error("Deep Scan coordinator manifest path is immutable.");
   // Cleanup must not overwrite a terminal cause saved by a worker.
   const cause = state.status === "running" ? (original ?? message) : message;
+  if (
+    request.deepStatus === "interrupted" &&
+    scan.plugin &&
+    codexWorkerTurnError(message) instanceof SubscriptionLimit &&
+    state.status === "running" &&
+    !state.cancelRequested &&
+    !scan.canceled_at &&
+    !scan.seal_manifest_digest &&
+    !manifestPath
+  ) {
+    // A concurrent permanent worker failure takes precedence.
+    if (!original) {
+      db.prepare(
+        "UPDATE deep_scan_runs SET status='interrupted',error_message=?,updated_at=? WHERE scan_id=?",
+      ).run(message, now, scanId);
+      cancelActiveWorkers(db, scanId, now, "coordinator_shutdown");
+      db.prepare(
+        `UPDATE scans SET updated_at=?, source_scopes_json=json_insert(
+        coalesce(source_scopes_json,'{}'), '$.quotaPausedAt', ?) WHERE id=?`,
+      ).run(now, now, scanId);
+      return;
+    }
+    request.deepStatus = "failed";
+  }
   let publication;
   try {
     requireEmptyDrafts(db, scanId, dir, workers());

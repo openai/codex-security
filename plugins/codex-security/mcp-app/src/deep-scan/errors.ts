@@ -16,6 +16,12 @@ export class DeepScanNonRetryableError extends Error {
 /** Writer absence confirmed while discovery was active, before optional diagnostics. */
 export class ConfirmedWriterUnavailableError extends DeepScanNonRetryableError {}
 
+export class SubscriptionLimit extends DeepScanNonRetryableError {}
+
+export function shouldPause(run: DeepScanRunState, error: unknown) {
+  return !run.sdkOwnsCompletion && error instanceof SubscriptionLimit;
+}
+
 const USAGE_LIMIT_MESSAGES = new Set([
   "Quota exceeded. Check your plan and billing details.",
   "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
@@ -31,12 +37,15 @@ export function codexWorkerTurnError(message: string): Error {
   if (
     isPolicyRefusal(message) ||
     isAccessDenied(reason) ||
-    USAGE_LIMIT_MESSAGES.has(reason) ||
-    reason.startsWith("You’ve hit your usage limit.") ||
-    reason.startsWith("You’ve hit your usage limit for ")
+    USAGE_LIMIT_MESSAGES.has(reason)
   ) {
     return new DeepScanNonRetryableError(message);
   }
+  if (
+    reason.startsWith("You’ve hit your usage limit.") ||
+    reason.startsWith("You’ve hit your usage limit for ")
+  )
+    return new SubscriptionLimit(message);
   return new Error(message);
 }
 

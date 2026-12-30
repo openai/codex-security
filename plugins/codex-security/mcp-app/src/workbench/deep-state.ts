@@ -39,6 +39,8 @@ import {
   upsertWorker,
   type Worker,
 } from "./deep-workers";
+import { completionScan } from "./completion-binding";
+import { targetWarning } from "./completion-target";
 import { collectTerminalUsage } from "./scan-usage";
 import { optionalText } from "./scan-text";
 import { transaction } from "./transaction";
@@ -139,6 +141,11 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     state: {
       ...state,
       config: { ...state.config, maxTimeHours: row.max_time_hours as number },
+      ...(state.status === "interrupted" &&
+      !state.completedAt &&
+      !row.cancel_requested
+        ? { resumeAvailable: true }
+        : {}),
       cancelRequested: Boolean(row.cancel_requested),
       error: errors.length
         ? errors.join("\nOriginal Deep Scan failure:\n")
@@ -247,6 +254,15 @@ export async function deepScanCommand(
       const run = runState(db, scanId, decode);
       let { state } = run;
       if (state.schemaVersion !== 1) throw new DeepStateUnavailable();
+      if (
+        "resumeGeneration" in request &&
+        request.resumeGeneration !== undefined &&
+        (!state.resumeAvailable ||
+          state.coordinatorGeneration !== request.resumeGeneration)
+      )
+        throw new Error(
+          "This pause is no longer current. Rejoin by scanId to check its status.",
+        );
       state.manifestPath = archivedPath(scan.scanDir, state.manifestPath);
       const recipe =
         row.recipe === null
@@ -289,7 +305,10 @@ export async function deepScanCommand(
         const token =
           row.token === null ? null : decode.decode(row.token as Uint8Array);
         requireClaim({ row, token }, lease.claimToken, deepClaimError);
-        requireRunning();
+        if (lease.resumeGeneration !== undefined) {
+          if (!row.running || row.canceled_at !== null || row.recipe !== null)
+            throw new Error("This plugin scan is not paused.");
+        } else requireRunning();
         extra.coordinatorDisposition = claimCoordinator(
           db,
           scan.scanDir,
@@ -430,6 +449,17 @@ export async function deepScanCommand(
       );
     const { scanId } = request;
     const apply = async () => {
+      if (
+        command === "claim-deep-scan-coordinator" &&
+        "resumeGeneration" in request &&
+        request.resumeGeneration !== undefined
+      ) {
+        const scan = completionScan(db, scanId);
+        if (!scan.target_snapshot_digest || (await targetWarning(db, scan)))
+          throw new Error(
+            "Cannot verify the saved checkout. Restore the original snapshot or cancel the paused scan.",
+          );
+      }
       try {
         const result = transaction(
           db,

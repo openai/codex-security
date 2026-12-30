@@ -429,6 +429,17 @@ test("a classified terminal failure stops after the first attempt", async () => 
   assert.deepEqual(statesAtFinish, ["failed"]);
 });
 
+test("a classified terminal failure remains terminal for SDK-owned subscription stops", async () => {
+  const { fixture, store } = await coordinatorFixture();
+  fixture.run.sdkOwnsCompletion = true;
+  const terminal = await runCoordinator(fixture, store, {
+    async run() {
+      throw codexWorkerTurnError("You’ve hit your usage limit.");
+    },
+  });
+  assert.equal(terminal.status, "failed");
+});
+
 test("a thrown worker denial survives adoption if the coordinator cannot mark the run failed", async () => {
   const { fixture, store } = await coordinatorFixture(twoRunConfig());
   const message =
@@ -1609,7 +1620,7 @@ async function testRestartRestoresDispatchOrderAfterMixedResults(
 
 async function testComparisonStopCondition(
   t: TestContext,
-  mode: "quota" | "deadline",
+  mode: "quota" | "subscription" | "deadline",
 ) {
   const { fixture, store } = await coordinatorFixture({
     workers: 2,
@@ -1638,6 +1649,8 @@ async function testComparisonStopCondition(
       },
       async compareFindings(_prompt, _cwd, signal) {
         comparisons++;
+        if (mode === "subscription")
+          throw codexWorkerTurnError("You’ve hit your usage limit.");
         if (mode === "quota")
           throw codexWorkerTurnError(
             "Quota exceeded. Check your plan and billing details.",
@@ -1663,6 +1676,11 @@ async function testComparisonStopCondition(
   );
   assert.equal(comparisons, 1);
   assert.equal(worker.discoveryCalls, 2);
+  if (mode === "subscription") {
+    assert.equal(terminal.status, "interrupted");
+    assert.equal(store.iterations.length, 0);
+    return;
+  }
   assert.equal(store.iterations.length, 1);
   assert.equal(store.iterations[0].workerIds.length, 2);
   assert.equal(
@@ -1908,6 +1926,8 @@ after(() => temporaryDirectories.cleanup());
 test("Deep Scan lifecycle", testDeepScanLifecycle);
 test(testWorkerUsageWithoutHostDirectory);
 test(testSharedReceiptSurvivesWorkerRetry);
+test("a classified terminal failure at the subscription limit leaves comparisons pending", (t) =>
+  testComparisonStopCondition(t, "subscription"));
 for (const mode of ["quota", "deadline"] as const)
   test(`${mode} during comparison preserves the committed checkpoint`, (t) =>
     testComparisonStopCondition(t, mode));

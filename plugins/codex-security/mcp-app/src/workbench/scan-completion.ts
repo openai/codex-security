@@ -67,6 +67,7 @@ import { collectScanUsage } from "./scan-usage";
 import {
   resolveScanId,
   saveScanSessions,
+  scanThreads,
   type SessionLinks,
 } from "./scan-thread";
 import { unlinkedFollowUp, verifiedReviewUpdate } from "./scan-manifest";
@@ -182,7 +183,9 @@ async function measuredCost(
     ? isRecord(value.usage) && isRecord(value.usage.completion)
       ? value.usage.completion
       : undefined
-    : req.threadId !== undefined && req.turnId !== undefined
+    : req.threadId !== undefined &&
+        req.turnId !== undefined &&
+        !(scan.mode === "deep" && scanThreads(db, req.scanId).quotaPausedAt)
       ? { threadId: req.threadId, turnId: req.turnId, finalized: false }
       : undefined;
   const threadId = completed

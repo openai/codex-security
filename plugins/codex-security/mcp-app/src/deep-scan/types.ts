@@ -20,6 +20,7 @@ export interface DeepScanCoordinatorClaim {
 }
 
 export interface DeepScanCoordinatorLeaseInput {
+  resumeGeneration?: number;
   scanId: string;
   threadId: string;
   handoffClaimToken?: string;

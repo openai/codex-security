@@ -86,7 +86,8 @@ type ToolMessage = [
   args: Record<string, unknown>,
   metadata?: Record<string, unknown>,
 ];
-type WorkerMode = "complete" | "complete-first" | "wait" | "checkpoint-on-exit";
+type WorkerMode =
+  "quota" | "complete" | "complete-first" | "wait" | "checkpoint-on-exit";
 
 function lifecycle(name: string, body: (fixture: Fixture) => Promise<void>) {
   test(
@@ -212,6 +213,136 @@ lifecycle(
     assert.equal(state.status, "failed");
     assert.equal(state.error, refusal);
     assert.equal((await fixture.starts()).length, 1);
+  },
+);
+
+async function handoff(
+  fixture: Fixture,
+  first: Awaited<ReturnType<Fixture["connect"]>>,
+) {
+  const setup = { targetPath: fixture.targetPath, scope: ".", mode: "deep" };
+  const { workspace } = await first.success(
+    "open_codex_security_workspace",
+    setup,
+  );
+  const sessionId = workspace.id;
+  await first.success("submit_codex_security_setup", { sessionId, ...setup });
+  const started = await first.success("start_codex_security_scan", {
+    sessionId,
+    reasoningEffort: "future_reasoning_effort_exampleAB",
+  });
+  const { scanId, scanDir } = started.workspace.results;
+  assert.ok(scanDir.startsWith(fixture.scanRoot + path.sep));
+  await chmod(scanDir, 0o755);
+  const handoffClaimToken = randomUUID();
+  const claim = { scanId, claimToken: handoffClaimToken };
+  await first.success("claim_codex_security_scan_handoff_delivery", claim);
+  await first.success("attach_codex_security_scan_continuation_thread", {
+    ...claim,
+    threadId,
+  });
+  const resume = { scanId, handoffClaimToken };
+  return { scanId, scanDir, handoffClaimToken, resume };
+}
+
+for (const expired of [false, true]) {
+  lifecycle(
+    `subscription pause resumes ${expired ? "after" : "before"} the original deadline`,
+    async (fixture) => {
+      await fixture.workerMode("quota");
+      const first = await fixture.connect();
+      const claimed = expired
+        ? undefined
+        : (await handoff(fixture, first)).resume;
+      const paused = await first.success(
+        startTool,
+        claimed ?? { targetPath: fixture.targetPath },
+      );
+      const { scanId, resumeGeneration } = paused;
+      assert.equal(paused.status, "interrupted");
+      assert.equal(paused.completedAudits, 1);
+      assert.equal((await fixture.scan(scanId)).reportAvailable, false);
+      await first.rpc.stop();
+
+      await fixture.workerMode("complete");
+      const next = await fixture.connect();
+      const identity = claimed ?? { scanId };
+      assert.equal(
+        (await next.success(startTool, identity)).resumeGeneration,
+        resumeGeneration,
+      );
+      const snapshot = await next.checkDiscoveryContext(identity, "running");
+      assert.match(snapshot.content[0].text, /paused/);
+      const resume = { ...identity, resumeGeneration };
+      if (expired) {
+        fixture.query(
+          "UPDATE deep_scan_runs SET created_at='2000-01-01T00:00:00Z' WHERE scan_id=?",
+          scanId,
+        );
+      } else {
+        toolError(await next.call(startTool, { scanId, resumeGeneration }));
+        toolError(
+          await next.call(startTool, resume, { "openai/threadId": "other" }),
+        );
+        assert.match(
+          toolError(
+            await next.call(startTool, {
+              ...resume,
+              resumeGeneration: resumeGeneration - 1,
+            }),
+          ),
+          /no longer current/,
+        );
+        const extra = path.join(fixture.targetPath, "changed.py");
+        await writeFile(extra, "# changed");
+        assert.match(
+          toolError(await next.call(startTool, resume)),
+          /checkout/i,
+        );
+        await rm(extra);
+      }
+      assert.equal((await fixture.starts()).length, 2);
+      await writeFile(
+        path.join(fixture.codexHome, threadId + ".jsonl"),
+        jsonLines([{ type: "turn_context", payload: { turn_id: "resumed" } }]),
+      );
+      const finished = await next.success(startTool, resume, {
+        [turnMetadata]: {
+          thread_id: threadId,
+          thread_source: "security_scan",
+          turn_id: "resumed",
+        },
+      });
+      assert.equal(finished.scanId, scanId);
+      if (expired) assert.match(finished.instructions, /deadline expired/);
+      assert.equal(finished.completedAudits, expired ? 1 : 2);
+      assert.equal((await fixture.starts()).length, expired ? 2 : 3);
+      const sealed = await fixture.scan(scanId);
+      assert.equal(sealed.reportAvailable, true);
+      assert.ok(
+        sealed.findings.some(
+          (entry: { title: string }) => entry.title === earlyFinding.title,
+        ),
+      );
+      assert.ok(sealed.quotaPausedAt);
+      assert.equal(sealed.usage.completion, undefined);
+      assert.ok(sealed.usage.warnings.includes("shared_thread_usage_excluded"));
+    },
+  );
+}
+
+lifecycle(
+  "a subscription pause can be canceled without restarting discovery",
+  async (fixture) => {
+    await fixture.workerMode("quota");
+    const server = await fixture.connect();
+    const { scanId, resumeGeneration } = await server.success(startTool, {
+      targetPath: fixture.targetPath,
+    });
+    await server.success(cancelTool, { scanId });
+    assert.equal((await fixture.deep(scanId)).status, "canceled");
+    toolError(await server.call(startTool, { scanId, resumeGeneration }));
+    assert.equal((await fixture.starts()).length, 2);
   },
 );
 
@@ -549,28 +680,10 @@ lifecycle(
         recursive: true,
       });
     const first = await fixture.connect();
-    const setup = { targetPath: fixture.targetPath, scope: ".", mode: "deep" };
-    const { workspace } = await first.success(
-      "open_codex_security_workspace",
-      setup,
+    const { scanId, scanDir, handoffClaimToken, resume } = await handoff(
+      fixture,
+      first,
     );
-    const sessionId = workspace.id;
-    await first.success("submit_codex_security_setup", { sessionId, ...setup });
-    const started = await first.success("start_codex_security_scan", {
-      sessionId,
-      reasoningEffort: "future_reasoning_effort_exampleAB",
-    });
-    const { scanId, scanDir } = started.workspace.results;
-    assert.ok(scanDir.startsWith(fixture.scanRoot + path.sep));
-    await chmod(scanDir, 0o755);
-    const handoffClaimToken = randomUUID();
-    const claim = { scanId, claimToken: handoffClaimToken };
-    await first.success("claim_codex_security_scan_handoff_delivery", claim);
-    await first.success("attach_codex_security_scan_continuation_thread", {
-      ...claim,
-      threadId,
-    });
-    const resume = { scanId, handoffClaimToken };
     const before = { model: "gpt-5.6-sol", reasoning_effort: "high" };
     const after = {
       model: "gpt-6.1-sol",
@@ -1470,7 +1583,13 @@ log(process.env.FAKE_CODEX_START_LOG, {
   draftTool: stdin.includes('record_codex_security_scan_draft'),
   readReference: readFileSync(path.join(context.pluginRoot, 'references/core-scan.md')).length > 0,
 });
-if (mode === 'complete' || (mode === 'complete-first' && context.workerLabel === 'discovery-0001')) {
+if (mode === 'quota' && context.workerLabel !== 'discovery-0001') {
+  checkpoint(${JSON.stringify(signalFinding)});
+  event({type:'turn.failed',error:{message:'You’ve hit your usage limit. Try again later.'}});
+  process.exit(1);
+}
+if (mode === 'complete' || mode === 'quota' || (mode === 'complete-first' && context.workerLabel === 'discovery-0001')) {
+  if (mode === 'quota') review.findings.push(${JSON.stringify(earlyFinding)});
   writeFileSync(path.join(root, 'result.json'), JSON.stringify(review));
   event({ type: 'item.completed', item: { id: 'message-1', type: 'agent_message', text: 'fixture completed' } });
   event({ type: 'turn.completed', usage: { input_tokens: 7, cached_input_tokens: 3, output_tokens: 2 } });
