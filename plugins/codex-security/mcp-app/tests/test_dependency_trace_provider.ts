@@ -628,6 +628,7 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
     ".gitignore": "vendor/\n",
     "vendor/.ci.Dockerfile": "before",
     "vendor/.requirements.txt": "before",
+    "vendor/Requirements.txt": "before",
     "vendor/lib.py": "before",
     "vendor/package.json": "before",
     "vendor/requirements/base.txt": "before",
@@ -637,6 +638,7 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
   await writeSources(root, {
     "vendor/.ci.Dockerfile": "image_lib",
     "vendor/.requirements.txt": "image_lib",
+    "vendor/Requirements.txt": "image_lib",
     "vendor/lib.py": "image_lib",
     "vendor/package.json": "image_lib",
     "vendor/requirements/base.txt": "image_lib",
@@ -663,6 +665,9 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
     const manifests = [
       "vendor/.ci.Dockerfile",
       "vendor/.requirements.txt",
+      ...(["darwin", "win32"].includes(process.platform)
+        ? ["vendor/Requirements.txt"]
+        : []),
       "vendor/package.json",
       "vendor/requirements/base.txt",
     ];
@@ -716,6 +721,48 @@ test("discovery preserves valid matches when Git lists a non-UTF-8 path", async 
   ]);
   assert.equal(result.complete, false);
   assert.match(result.reason ?? "", /UTF-8/u);
+});
+
+test("a requirements read error preserves matches in the same and later batches", async (t) => {
+  if (process.platform === "win32") return t.skip("POSIX descriptor fixture");
+  const dirs = testDirectories(t);
+  const root = await dirs.create("trace-requirements-");
+  const bin = await dirs.create("trace-rg-");
+  const files = Array.from({ length: 17 }, (_, i) => `requirements/${i}.txt`);
+  await writeSources(
+    root,
+    Object.fromEntries(files.map((name, i) => [name, i ? "image_lib" : "bad"])),
+  );
+  // Emit a deterministic listing so the read error occurs in the first batch.
+  await writeFile(
+    join(bin, "rg"),
+    `#!${process.execPath}
+const fs = process.getBuiltinModule("node:fs");
+const args = process.argv.slice(2);
+if (args.includes("--files")) {
+  for (const file of ${JSON.stringify(files)})
+    process.stdout.write(args.at(-1) + "/" + file + "\\0");
+}
+for (const path of args.filter(arg => arg.startsWith("/dev/fd/"))) {
+  if (fs.readFileSync(path, "utf8") === "bad") {
+    process.stderr.write("rg: " + path + ": Input/output error (os error 5)\\n");
+    process.exitCode = 2;
+  } else process.stdout.write(path + "\\0");
+}
+`,
+    { mode: 0o700 },
+  );
+  t.after(replaceEnvironment({ PATH: bin }));
+  const result = await localProvider(root).run(
+    { kind: "manifests", package: "image_lib", path: "." },
+    signal,
+  );
+  assert.equal(result.complete, false);
+  assert.match(result.reason ?? "", /Input\/output error/);
+  assert.deepEqual(
+    result.textMatches?.map(({ source }) => source).sort(),
+    files.slice(1).sort(),
+  );
 });
 
 test("scoped traces return a nearby declared Backstage component and system", async (t) => {

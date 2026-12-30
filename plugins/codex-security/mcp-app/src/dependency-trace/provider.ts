@@ -71,15 +71,18 @@ const manifestPatterns = [
   "pubspec.yaml,pubspec.lock,Package.swift,Package.resolved",
 ].flatMap((group) => group.split(","));
 const MANIFEST_GLOB = `{${manifestPatterns.join(",")}}`;
-// Git lists tracked, ignored files without applying ripgrep's types. These
-// basename patterns contain only literals and '*' (which also matches dots).
-const manifestBasename = new RegExp(
+// Git lists tracked, ignored files without applying ripgrep's types.
+// Keep Node's matchesGlob case rules for wildcards, including on Windows,
+// while allowing '*' to match a leading dot as rg --hidden does.
+const manifestNames = new Set(manifestPatterns.filter((p) => !p.includes("*")));
+const manifestWildcard = new RegExp(
   "^(?:" +
     manifestPatterns
+      .filter((p) => p.includes("*"))
       .map((pattern) => pattern.split("*").map(escapeRegExp).join(".*"))
       .join("|") +
     ")$",
-  "su",
+  process.platform === "win32" || process.platform === "darwin" ? "isu" : "su",
 );
 const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const languages: Record<string, string> = {
@@ -260,9 +263,8 @@ async function invoke(
       throw new OpenGrepOutputLimitError(
         "OpenGrep response exceeded the byte limit.",
       );
-    // With a directory search, rg can emit valid matches alongside a read
-    // error. Keep them and mark coverage incomplete. Descriptor errors still
-    // throw so the caller can retry launchers that close inherited handles.
+    // rg can emit valid matches alongside a read error. Let discovery
+    // retain them and report the gap, including for descriptor batches.
     if (mode === "discovery" && code === 2)
       return {
         stdout: Buffer.concat(output),
@@ -780,51 +782,62 @@ export function localProvider(
         // Reuse the opened source: a launcher can consume its descriptor first.
         async function searchStdin(fromStart: boolean) {
           for (const { path, handle } of inputs) {
-            const match = await grep(
-              ["--count-matches", "--max-count", "1", ...searchArgs, "--", "-"],
-              signal,
-              "grep",
-              fromStart ? handle : handle.descriptor,
-            );
-            if (match.truncated) reason ??= "File search did not finish.";
-            if (Number(match.stdout.toString()) > 0) files.add(path);
+            try {
+              const match = await grep(
+                [
+                  "--count-matches",
+                  "--max-count",
+                  "1",
+                  ...searchArgs,
+                  "--",
+                  "-",
+                ],
+                signal,
+                "grep",
+                fromStart ? handle : handle.descriptor,
+              );
+              if (match.truncated) reason ??= "File search did not finish.";
+              if (Number(match.stdout.toString()) > 0) files.add(path);
+            } catch (error) {
+              signal.throwIfAborted();
+              reason ??= `Could not search ${toRelative(path)}: ${errorMessage(error).slice(0, 500)}`;
+            }
           }
         }
         if (process.platform === "win32" || !inheritedDescriptors) {
           await searchStdin(process.platform !== "win32");
-        } else {
-          const names = inputs.map((_, index) => "/dev/fd/" + (index + 3));
-          try {
-            const match = await grep(
-              ["--files-with-matches", "--null", ...searchArgs, "--", ...names],
-              signal,
-              "files",
-              inputs.map(({ handle }) => handle.descriptor),
-            );
-            if (match.truncated) reason ??= "File search did not finish.";
-            const { paths: found, reason: gap } = decodePaths(match.stdout);
-            reason ??= gap;
-            for (const [index, { path }] of inputs.entries())
-              if (found.has(names[index])) files.add(path);
-          } catch (error) {
-            signal.throwIfAborted();
-            if (
-              !(error instanceof Error) ||
-              !error.message
-                .split("\n")
-                .some(
-                  (line) =>
-                    (line.includes("Bad file descriptor (os error 9)") ||
-                      line.includes(
-                        "No such file or directory (os error 2)",
-                      )) &&
-                    names.some((name) => line.includes(name + ":")),
-                )
+          continue;
+        }
+        const names = inputs.map((_, index) => "/dev/fd/" + (index + 3));
+        const match = await grep(
+          ["--files-with-matches", "--null", ...searchArgs, "--", ...names],
+          signal,
+          "discovery",
+          inputs.map(({ handle }) => handle.descriptor),
+        );
+        if (match.truncated) reason ??= "File search did not finish.";
+        const { paths: found, reason: gap } = decodePaths(match.stdout);
+        reason ??= gap;
+        for (const [index, { path }] of inputs.entries())
+          if (found.has(names[index])) files.add(path);
+        if (match.stderr) {
+          const errors = match.stderr
+            .split("\n")
+            .filter((line) => names.some((name) => line.includes(name + ":")));
+          if (
+            errors.some(
+              (line) =>
+                line.includes("Bad file descriptor (os error 9)") ||
+                line.includes("No such file or directory (os error 2)"),
             )
-              throw error;
+          ) {
             // Some trusted launchers close additional inherited descriptors.
             inheritedDescriptors = false;
             await searchStdin(true);
+          } else {
+            reason ??= match.stderr.slice(0, 500);
+            // A tool failure unrelated to any input will affect every batch.
+            if (!errors.length && !found.size) break;
           }
         }
       } finally {
@@ -1309,14 +1322,16 @@ export function localProvider(
           const matches = direct?.paths ?? new Set<string>();
           const ignored =
             tracked &&
-            decodePaths(
-              tracked.stdout,
-              (name) =>
-                (searchSources && isTraceSourceFile(name)) ||
-                (!symbolSearch &&
-                  (manifestBasename.test(basename(name)) ||
-                    inRequirementsDirectory(name))),
-            );
+            decodePaths(tracked.stdout, (name) => {
+              if (searchSources && isTraceSourceFile(name)) return true;
+              if (symbolSearch) return false;
+              const file = basename(name);
+              return (
+                manifestNames.has(file) ||
+                manifestWildcard.test(file) ||
+                inRequirementsDirectory(name)
+              );
+            });
           const candidates = [];
           for (const path of requirements?.paths ?? [])
             candidates.push({ path, fromIndex: false });
