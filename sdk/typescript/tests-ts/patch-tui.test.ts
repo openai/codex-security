@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -6,15 +7,18 @@ import { PassThrough } from "node:stream";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { cleanup, render } from "ink-testing-library";
 import { act, createElement } from "react";
-import type { Finding, SeverityLevel } from "../src/index.js";
 import {
   PatchTui,
   runPatchTui,
   type PatchSelection,
 } from "../src/patch-tui.js";
-import { isReportableFinding } from "../src/scan-settings.js";
+import {
+  isReportableFinding,
+  type FailureSeverity,
+  type ReportableFinding,
+} from "../src/scan-settings.js";
 import { graphemes } from "../src/terminal-columns.js";
-import { fakeResult } from "./cli-fixtures.js";
+import { resultWithFindings } from "./cli-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 import {
@@ -23,17 +27,14 @@ import {
 } from "./support/test-subprocess.js";
 afterEach(cleanup);
 
-function findings(severities: readonly SeverityLevel[]): Finding[] {
-  return fakeResult(severities).findings.findings.map((finding, index) => ({
-    ...finding,
-    occurrenceId: "occ_" + (index + 1),
-    title: "Finding " + (index + 1),
-    summary: "Issue " + (index + 1),
-  }));
+function findings(severities: readonly FailureSeverity[]) {
+  const rows = resultWithFindings(severities).findings.findings;
+  assert(rows.every(isReportableFinding));
+  return rows;
 }
 
 function renderSelection(
-  inputFindings: Finding[],
+  inputFindings: ReportableFinding[],
   repository = "/work/example",
   options: { color?: boolean; createPullRequest?: boolean } = { color: false },
 ) {
@@ -41,7 +42,7 @@ function renderSelection(
   const app = render(
     createElement(PatchTui, {
       repository,
-      findings: inputFindings.filter(isReportableFinding),
+      findings: inputFindings,
       ...options,
       onComplete: (value) => selected.push(value),
     }),
@@ -84,16 +85,6 @@ async function readDetails(app: App) {
   return frames.join("\n");
 }
 
-test("informational findings are excluded from the patch selection", async () => {
-  const { app, selected } = renderSelection(
-    findings(["high", "informational", "low"]),
-  );
-  await press(app, enter);
-  expect(selected).toEqual([
-    { severity: "low", occurrenceIds: ["occ_1", "occ_3"] },
-  ]);
-});
-
 test("orders findings by severity while keeping navigation and selection aligned", async () => {
   const inputFindings = findings(["low", "high", "medium", "critical", "high"]);
   const originalOrder = inputFindings.map(({ occurrenceId }) => occurrenceId);
@@ -111,10 +102,10 @@ test("orders findings by severity while keeping navigation and selection aligned
     "MEDIUM Finding 3",
     "LOW Finding 1",
   ]);
-  expect(app.lastFrame()).toContain("Issue 4");
+  expect(app.lastFrame()).toContain("Summary 4");
 
   await press(app, "n", " ", "j");
-  expect(app.lastFrame()).toContain("Issue 2");
+  expect(app.lastFrame()).toContain("Summary 2");
   await press(app, " ", enter);
 
   expect(selected).toEqual([
@@ -303,18 +294,19 @@ test("buffered editing and PR toggles cannot submit stale instructions or consen
 });
 
 test("modified keys cannot submit a patch or enable publication", async () => {
+  const { app, selected } = renderSelection(findings(["high"]));
   // Ctrl, Alt, and Kitty protocol Shift with P, R, or Enter.
   for (const keys of [
     ["\u0010", "\u0012"],
     ["\u001bp", "\u001br"],
     ["\u001b[112;2u", "\u001b[114;2u", "\u001b[13;2u"],
   ]) {
-    const { app, selected } = renderSelection(findings(["high"]));
     await press(app, ...keys);
     expect(selected).toEqual([]);
-    await press(app, enter);
-    expect(selected).toEqual([{ severity: "high", occurrenceIds: ["occ_1"] }]);
+    expect(app.lastFrame()).toContain("[ ] Create draft pull request");
   }
+  await press(app, enter);
+  expect(selected).toEqual([{ severity: "high", occurrenceIds: ["occ_1"] }]);
 });
 
 test("bracketed paste is text only and cannot authorize a patch", async () => {
@@ -426,7 +418,7 @@ test("shows the final source line of a large excerpt under Node", async () => {
     "x\n".repeat(lineCount - 1) + "last source line\n",
   );
   const finding = {
-    ...fakeResult(["high"]).findings.findings[0]!,
+    ...findings(["high"])[0]!,
     title: "Large excerpt",
     occurrenceId: "occ_large",
     locations: [{ path, startLine: 1, endLine: lineCount }],
@@ -476,19 +468,18 @@ test("uses the current finding and viewport for every buffered scroll key", asyn
   await press(app, pageDown);
   await press(app, pageUp);
   expect(app.lastFrame()).toBe(previousPage);
+
+  // Return to a finding that fits in the resized pane.
+  await press(app, "\tk\t" + pageDown);
+  expect(app.lastFrame()).toContain("Summary 1");
 });
 
-test("allows selecting none and canceling without patching", async () => {
-  for (const input of ["q", "\r"]) {
-    const { app, selected } = renderSelection(findings(["high"]));
-    if (input === "\r") {
-      await press(app, "n");
-      expect(app.lastFrame()).toContain("0/1 selected");
-    }
-    await press(app, input);
-    expect(selected).toEqual([null]);
-    app.unmount();
-  }
+test("submitting an empty selection skips patching", async () => {
+  const { app, selected } = renderSelection(findings(["high"]));
+  await press(app, "n");
+  expect(app.lastFrame()).toContain("0/1 selected");
+  await press(app, enter);
+  expect(selected).toEqual([null]);
 });
 
 test("strips terminal escapes and preserves credential-shaped finding details", () => {
@@ -534,7 +525,10 @@ test.each(["q", "\x03", "i\x03"])(
   async (keys) => {
     const input = Object.assign(new PassThrough(), {
       isTTY: true,
-      setRawMode() {},
+      isRaw: false,
+      setRawMode(raw: boolean) {
+        this.isRaw = raw;
+      },
       ref() {},
       unref() {},
     });
@@ -543,19 +537,19 @@ test.each(["q", "\x03", "i\x03"])(
       columns: 80,
       rows: 24,
     });
-    const selection = runPatchTui(
-      "/work/project",
-      findings(["high"]).filter(isReportableFinding),
-      {
-        stdin: input as unknown as NodeJS.ReadStream,
-        stdout: output as unknown as NodeJS.WriteStream,
-      },
-    );
+    let written = "";
+    output.on("data", (chunk) => (written += chunk));
+    const selection = runPatchTui("/work/project", findings(["high"]), {
+      stdin: input as unknown as NodeJS.ReadStream,
+      stdout: output as unknown as NodeJS.WriteStream,
+    });
     input.write(keys);
     if (keys === "q") await expect(selection).resolves.toBeNull();
     else
       await expect(selection).rejects.toMatchObject({
         name: "ExitPromptError",
       });
+    expect(input.isRaw).toBe(false);
+    expect(written).toMatch(/\x1b\[\?1049h.*\x1b\[\?1049l/su);
   },
 );

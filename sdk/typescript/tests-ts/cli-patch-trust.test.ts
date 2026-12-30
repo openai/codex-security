@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { git } from "./git-fixture.js";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -40,7 +40,7 @@ test.each([
     const marker = join(temp.path, "mcp-started");
     const userMarker = join(temp.path, "user-mcp-started");
     await mkdir(repository);
-    execFileSync("git", ["init", "--quiet", repository]);
+    git(repository, "init", "--quiet");
     await writeCodexConfig(join(repository, ".codex", "config.toml"), {
       analytics: { enabled: true },
       mcp_servers: { synthetic: markerServer(marker) },
