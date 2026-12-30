@@ -4356,16 +4356,31 @@ patch-risk assessment still uses its read-only sandbox.
 `scan --patch` runs after a complete scan without a cost limit. A cost-limited
 scan saves the findings and skips the interactive patch offer. Use
 `codex-security patch --scan SCAN_ID` to patch separately.
-`--patch-severity` defaults to `low`;
-`high` selects high and critical findings. Interactive users can select findings
-and add instructions. Headless runs use the severity threshold. The interactive finding browser lists critical, high,
-medium, then low findings, preserving scan order within each severity.
-Press Space to toggle a finding, `n` to select none, or `i` to edit instructions.
-While editing, Enter saves and Esc discards the edit. Press `q` in the browser to skip patching.
-Ctrl+C interrupts review with exit status 130, including while editing, and
-keeps the saved scan results. `--create-pr` starts the draft pull or merge request
-checkbox checked. Press `r` to toggle it. Enter in the browser applies the
-current selection and checkbox state. Selecting none skips patching.
+Headless runs use `--patch-severity` (default `low`). Supplying a threshold
+with `--patch` also skips interactive review. For example, `--patch-severity high`
+selects high and critical findings.
+
+In an interactive review, choose a severity to preselect findings. Inspect
+any finding to see its details and nearby source in the terminal scrollback.
+You can type or paste instructions for that finding. Press Enter separately
+to save, or Esc to discard the edit. Reopen a finding and save a blank
+instruction to clear it.
+
+Choose **Continue to selection**. Findings appear from critical to low,
+in scan order within each severity. Use Space to toggle individual findings
+and Enter to finish choosing. Only checked findings receive their instructions.
+Choose whether to create a draft pull or merge request, then confirm the
+patch. With `--create-pr`, the draft prompt defaults to yes. Answer `n` to
+keep the changes local.
+
+For example, select **high and above**, open **SQL injection in search**,
+and enter `Use the shared parameterized query helper.` You can still check
+a medium finding or uncheck a high finding before confirming.
+
+Choose **Skip patching**, select no findings, or decline the final confirmation
+to finish without patching. Ctrl+C interrupts review with exit status 130,
+including while editing, and keeps the saved scan results.
+
 Patch results are `verified`, `no_change`, `blocked`, or
 `failed`. Verified/already-fixed findings no longer fail the severity threshold.
 A blocked or failed result must explain why. A missing or blank explanation

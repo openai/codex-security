@@ -65,6 +65,7 @@ export interface BulkScanPrompt {
     question: string,
     defaultValue?: string,
     signal?: AbortSignal,
+    prefill?: "editable",
   ): Promise<string>;
   select<Value extends string>(
     question: string,
@@ -74,7 +75,7 @@ export interface BulkScanPrompt {
   ): Promise<Value>;
   checkbox<Value extends string>(
     question: string,
-    options: readonly PromptOption<Value>[],
+    options: readonly (PromptOption<Value> & { checked?: boolean })[],
     presentation?: { header?: string; required?: boolean },
     signal?: AbortSignal,
   ): Promise<Value[]>;
@@ -365,7 +366,10 @@ export function pickerSource<Value>(options: readonly SearchOption<Value>[]) {
   };
 }
 
-export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
+export function createTerminalPrompt(
+  output: PromptOutput,
+  input: NodeJS.ReadableStream & { isTTY?: boolean } = stdin,
+): BulkScanPrompt {
   const context = (signal?: AbortSignal) => {
     const stream = new Writable({
       write(chunk: Buffer, _encoding, callback) {
@@ -377,11 +381,11 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
       configurable: true,
       get: () => output.columns,
     });
-    return { input: stdin, output: stream, signal };
+    return { input, output: stream, signal };
   };
 
   return {
-    isInteractive: () => stdin.isTTY === true && output.isTTY === true,
+    isInteractive: () => input.isTTY === true && output.isTTY === true,
     write: (value) => {
       output.write(value);
     },
@@ -389,9 +393,12 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
       const { default: confirm } = await import("@inquirer/confirm");
       return confirm({ message, default: defaultValue }, context(signal));
     },
-    async input(message, defaultValue, signal) {
+    async input(message, defaultValue, signal, prefill) {
       const { default: input } = await import("@inquirer/input");
-      return input({ message, default: defaultValue }, context(signal));
+      return input(
+        { message, default: defaultValue, prefill },
+        context(signal),
+      );
     },
     async checkbox(message, options, presentation, signal) {
       const { default: checkbox, Separator } =
@@ -403,7 +410,10 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
             ...(presentation?.header === undefined
               ? []
               : [new Separator(presentation.header)]),
-            ...options.map(promptChoice),
+            ...options.map(({ label, ...choice }) => ({
+              name: label,
+              ...choice,
+            })),
           ],
           required: presentation?.required,
         },
