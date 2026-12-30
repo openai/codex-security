@@ -640,13 +640,21 @@ test("saved Sonar confirmation cannot replace a later local edit or submit it to
   expect((await repeat.import()).local.counts.unchanged).toBe(1);
 });
 
-test.skipIf(process.platform === "win32")(
-  "an unsafe approvals directory preserves an unapproved live capture",
-  async () => {
+test.each(process.platform === "win32" ? ["link"] : ["link", "mode"])(
+  "an unsafe approvals directory preserves an unapproved live capture (%s)",
+  async (kind) => {
     await using f = await fixture();
     const approvals = join(f.stateDirectory, "imports", "sonar-approvals");
-    await mkdir(approvals, { recursive: true, mode: 0o700 });
-    await chmod(approvals, 0o755);
+    const linked = kind === "link";
+    if (linked) {
+      await mkdir(dirname(approvals), { recursive: true });
+      const target = join(f.root, "other approvals");
+      await mkdir(target);
+      await symlink(target, approvals, "junction");
+    } else {
+      await mkdir(approvals, { recursive: true, mode: 0o700 });
+      await chmod(approvals, 0o755);
+    }
     const paths: string[] = [];
     await expect(
       f.prepare(
@@ -661,7 +669,8 @@ test.skipIf(process.platform === "win32")(
     const capture = paths[0]!;
     expect(JSON.parse(await readFile(capture, "utf8"))).toEqual(f.report);
     expect(await readdir(approvals)).toEqual([]);
-    await chmod(approvals, 0o700);
+    if (linked) await rm(approvals);
+    else await chmod(approvals, 0o700);
     await expect(f.confirm(capture)).rejects.toThrow(unreviewed);
     const preview = await f.prepare({ capture });
     expect((await f.confirm(preview.info.capture)).local.read).toBe(1);
