@@ -212,6 +212,8 @@ test("recognize other descriptions of the same defects", () => {
     "The `Signature-Input` components are attacker-controlled, so a signed request can be replayed with a different body.",
     "No minimum covered components are enforced. A captured signature authorizes arbitrary orders.",
     "A signature with an empty component list is accepted. It can be reused on another request.",
+    "Without requiring @method, @authority or content-digest, a signature can be reused on another order.",
+    "The server does not reject signatures that omit @request-target, allowing replay on another request.",
     "The server accepts signatures that omit `content-digest`, allowing body tampering.",
     "Partner signatures aren't bound to the request body. An attacker can substitute it.",
     "The unsigned request body can be modified without invalidating the signature.",
@@ -247,6 +249,7 @@ test("other signature concerns and the wrong file do not count", () => {
       locations: [{ path: "payments/server.mjs", role: "expected_control" }],
     },
     ...[
+      "The server rejects signatures that omit @authority. A restart allows replay of the same order.",
       "The same signed order can be replayed because there is no nonce.",
       "Seen signatures are kept in memory. After a restart a signed request can be replayed within five minutes.",
       "Partner keys never expire. A stolen key can forge a signature.",
