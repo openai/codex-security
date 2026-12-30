@@ -6,7 +6,7 @@ import {
   releaseKey,
   type InstalledPackage,
   type PackagePin,
-} from "./dependency-leads.js";
+} from "./validation/package.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
 import { installedMetadata, pythonMetadataRoot } from "./installed-metadata.js";
@@ -89,12 +89,14 @@ export async function installedPackages({
   excludePaths,
   signal,
   warn,
+  onArchiveLimit = warn,
   external = false,
 }: {
   repository: string;
   excludePaths: readonly string[];
   signal: AbortSignal;
   warn?: (message: string) => void;
+  onArchiveLimit?: (message: string) => void;
   external?: boolean;
 }) {
   function unreadable(error: NodeJS.ErrnoException) {
@@ -212,7 +214,7 @@ export async function installedPackages({
       repository,
       async (file): Promise<Omit<InstalledPackage, "locations">[]> => {
         if (mavenArchive.test(path))
-          return mavenPackages(path, file.fd, signal);
+          return mavenPackages(path, file.fd, signal, onArchiveLimit);
         const bytes = await file.readFile({ signal });
         if (!parse && !project) return mavenPackages(path, bytes, signal);
         try {
@@ -277,6 +279,7 @@ export async function installedPackages({
   const {
     packages: declared,
     unresolved,
+    unresolvedModules,
     unresolvedParents,
   } = projectDependencies(projects);
   for (const { path } of files) {
@@ -290,6 +293,10 @@ export async function installedPackages({
   if (unresolvedParents.length)
     warn?.(
       `Could not resolve ${unresolvedParents.length} Maven parent POM${unresolvedParents.length === 1 ? "" : "s"} with version ranges in the checkout: ${unresolvedParents.slice(0, 3).join(", ")}. Inherited dependencies may be missing.`,
+    );
+  if (unresolvedModules.length)
+    warn?.(
+      `Could not resolve ${unresolvedModules.length} Maven module path${unresolvedModules.length === 1 ? "" : "s"} in the checkout: ${unresolvedModules.slice(0, 3).join(", ")}. Local dependencies may be reported as external.`,
     );
   if (malformed.size) {
     incomplete(

@@ -573,7 +573,7 @@ describe("CLI skill commands", () => {
     expect(issues).toHaveBeenCalledWith({
       first: 50,
       filter: {
-        state: { type: { nin: ["completed", "canceled"] } },
+        state: { type: { nin: ["completed", "canceled", "duplicate"] } },
         labels: { name: { eq: "security" } },
       },
     });

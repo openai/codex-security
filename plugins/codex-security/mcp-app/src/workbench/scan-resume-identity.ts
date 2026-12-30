@@ -119,8 +119,9 @@ function matches(saved: unknown, actual: bigint[]) {
     Array.isArray(ids) &&
     ids.length === actual.length &&
     ids.every(
-      (id, index) =>
-        (typeof id === "bigint" || Number.isSafeInteger(id)) &&
+      (id: unknown, index) =>
+        (typeof id === "bigint" ||
+          (typeof id === "number" && Number.isSafeInteger(id))) &&
         BigInt(id) === actual[index],
     )
   );
