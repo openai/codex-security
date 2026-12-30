@@ -528,11 +528,11 @@ test("scan hints accept the author email Git shows through the committed mailmap
     repo.write(".mailmap", `Alex Example <${email}> <${alex.email}>\n`);
   mailmap("alex@current.example.test");
   repo.commitAll("Map authors", blair);
-  // Use the email that Git's default output gives the scan.
-  const shown = /^Author: .*<(.+)>$/mu.exec(
-    repo.git("show", "-s", commit),
-  )![1]!;
+  const shown = repo.git("show", "-s", "--format=%aE", commit);
   expect(shown).toBe("alex@current.example.test");
+  // Configured mappings can override the committed file, even in a bare Git command.
+  repo.git("config", "mailmap.file", join(repo.path, ".mailmap"));
+  repo.git("config", "mailmap.blob", "HEAD:.mailmap");
   mailmap("uncommitted@example.test");
   const report = await suggestOwnersFromScan(
     repo.path,

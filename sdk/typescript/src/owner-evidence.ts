@@ -98,7 +98,8 @@ export async function ownerRepository(
     );
   }
   await requireBoundMetadata(metadataDirectories, objectDirectories, signal);
-  // Blame otherwise reads an uncommitted .mailmap from the working directory.
+  // Keep raw authors in blame and history. Configured mailmaps can point to
+  // uncommitted files or other revisions even when running Git bare.
   const gitOutput = (encoding: BufferEncoding, ...args: string[]) =>
     run(
       gitDirectory,
@@ -107,6 +108,10 @@ export async function ownerRepository(
         "--literal-pathspecs",
         "-c",
         "core.bare=true",
+        "-c",
+        "mailmap.file=",
+        "-c",
+        "mailmap.blob=",
         "-c",
         "i18n.logOutputEncoding=UTF-8",
         ...args,
