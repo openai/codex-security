@@ -1224,7 +1224,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
         {
           cwd: dir.path,
           env: {
-            ...process.env,
+            SystemRoot: process.env["SystemRoot"],
             COMPLETE: "0",
             CODEX_HOME: dir.path,
             CODEX_SECURITY_PROJECT_CONFIG: config,
@@ -1276,6 +1276,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
       const metadata = responses.get(3).result.structuredContent;
       for (const id of [5, 6])
         expect(responses.get(id).result.structuredContent).toEqual(metadata);
+      expect(metadata.configuration.path).toBe(config);
       expect(metadata).toMatchObject({
         sdkVersion: VERSION,
         bundledPluginVersion: BUNDLED_PLUGIN_VERSION,
@@ -1284,7 +1285,6 @@ CodexSecurity.prototype.run = async (repository, options) => {
         codexVersion: CODEX_EXECUTABLE_VERSION,
         codexSdkVersion: CODEX_SDK_VERSION,
         model: configured ? "gpt-5.6-terra" : "gpt-5.6-sol",
-        ...(configured && { configuration: { path: config } }),
         reasoningEffort: "xhigh",
         nextStep: configured
           ? "codex-security scan . -c server.json --dry-run"

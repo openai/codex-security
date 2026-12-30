@@ -615,14 +615,14 @@ test.each(["--config", "-c"])(
   "local info %s overrides CODEX_SECURITY_PROJECT_CONFIG",
   async (flag) => {
     const input = await fixture({});
+    const environment = {
+      CODEX_HOME: input.root,
+      CODEX_SECURITY_PROJECT_CONFIG: join(input.root, "missing.yaml"),
+    };
     const { stdout } = await expectCliExit(
       0,
       ["info", flag, input.config, "--json"],
-      input.dependencies({
-        environment: {
-          CODEX_SECURITY_PROJECT_CONFIG: join(input.root, "missing.yaml"),
-        },
-      }),
+      input.dependencies({ environment }),
     );
     expect(JSON.parse(stdout).configuration.path).toBe(input.config);
   },
