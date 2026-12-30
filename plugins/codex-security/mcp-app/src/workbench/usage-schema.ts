@@ -129,6 +129,8 @@ export function parseScanCost(value?: string): {
   if (isRecord(parsed) && "usage" in parsed) {
     if ("costObservedAt" in parsed)
       throw new Error("Scan cost includes invalid measured token usage.");
+    // read-scan-usage adds this breakdown for live pricing. It is not saved.
+    if (isRecord(parsed.usage)) delete parsed.usage.byModel;
     if (!incoming.safeParse(parsed).success) throw new UsageError();
     return parsed;
   }

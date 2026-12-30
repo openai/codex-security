@@ -32,8 +32,10 @@ export function addScanCosts(
   current: Readonly<ScanCost>,
 ): ScanCost {
   if (previous === null) return { ...current };
+  // The breakdown describes one stage, not their sum.
+  const { byModel: _, ...stage } = current;
   return {
-    ...current,
+    ...stage,
     inputTokens: previous.inputTokens + current.inputTokens,
     cachedInputTokens: previous.cachedInputTokens + current.cachedInputTokens,
     cacheWriteInputTokens:

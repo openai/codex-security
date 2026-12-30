@@ -35,7 +35,16 @@ export interface ScanCost {
     usdPerMillionTokens: TokenPrices;
     longContextUsdPerMillionTokens?: TokenPrices;
   };
+  /**
+   * Present when several models used the tokens. A null amount means the model
+   * has no known price. Its tokens are left out of estimatedUsd and the range
+   * has no maximum.
+   */
+  byModel?: { model: string; estimatedUsd: number | null }[];
 }
+
+/** Measured tokens by the model that produced them. */
+export type ModelTokenUsage = Map<string, ScanTokenUsage | null>;
 
 type TokenPrices = ReturnType<typeof usdPerMillionTokens>;
 
@@ -220,6 +229,44 @@ export function estimateScanCost(
   };
 }
 
+/**
+ * Prices each model's measured tokens at that model's own rate. Tokens without
+ * a recorded model use the scan model's rate.
+ */
+export function estimateScanCostByModel(
+  model: string,
+  usage: ScanTokenUsage | null,
+  models: ModelTokenUsage | undefined,
+  context?: ScanPricingContext | null,
+): ScanCost | null {
+  const total = estimateScanCost(model, usage, context);
+  if (total === null || usage === null) return total;
+  let rest: ScanTokenUsage | null = usage;
+  const others: { model: string; cost: ScanCost | null }[] = [];
+  for (const [name, tokens] of models ?? []) {
+    if (name === model || tokens?.total_tokens === 0) continue;
+    rest = rest && tokens && subtractTokenUsage(rest, tokens);
+    others.push({ model: name, cost: estimateScanCost(name, tokens, context) });
+  }
+  // Counters that disagree with the total cannot be split reliably.
+  if (!others.length || rest === null) return total;
+  const own = estimateScanCost(model, rest, context);
+  if (own === null) return total;
+  const priced = others.flatMap(({ cost }) => cost ?? []);
+  const range = sumScanCostRanges([own, ...priced]);
+  const { pricing: _, ...tokens } = total;
+  return {
+    ...tokens,
+    estimatedUsd: range.min,
+    estimatedUsdRange:
+      priced.length === others.length ? range : { ...range, max: null },
+    byModel: [{ model, cost: own }, ...others].map(({ model, cost }) => ({
+      model,
+      estimatedUsd: cost?.estimatedUsd ?? null,
+    })),
+  };
+}
+
 export function formatTokenUsage(
   value: unknown,
   totalLabel: "total" | "subtotal" = "total",
@@ -306,6 +353,14 @@ export function formatUsd(value: number): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 9,
   }).format(value);
+}
+
+export function addModelTokenUsage(
+  models: ModelTokenUsage,
+  model: string,
+  usage: ScanTokenUsage | null,
+): void {
+  models.set(model, usage && addTokenUsage(models.get(model), usage));
 }
 
 /** Start from undefined. Null means the total passed the safe integer range. */

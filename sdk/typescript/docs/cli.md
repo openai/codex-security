@@ -2236,6 +2236,12 @@ unavailable. `cost.estimatedUsd` is the short-context baseline
 used for spending limits; use the range for reporting. Missing cache-write usage
 is recorded by `cacheWriteInputTokensReported: false`.
 
+When workers use another model, each model's tokens are priced at its own rate.
+`cost.byModel` then replaces `cost.pricing` and lists the amount per model.
+A null amount means that model has no known price. Its tokens stay in the token
+counts but not in the estimate, so the cost is shown as a minimum and
+`--max-cost` can stop later than the actual spending.
+
 `--max-cost USD` stops the scan and workers after estimated cost exceeds the
 limit; in-flight requests can finish above it. Bulk limits apply per repository
 attempt. No cost limit is set unless selected by flag or configuration.

@@ -15,6 +15,7 @@ import {
 } from "./usage-graph";
 import { compareTokenQuality } from "./usage-merge";
 import {
+  addModelTokens,
   addTokens,
   emptyTokens,
   isoformat,
@@ -41,7 +42,10 @@ function unavailable(
 export async function collectScanUsage(
   db: DatabaseSync,
   state: string,
-  request: UsageRequest & { sessionLinks?: SessionLinks },
+  request: UsageRequest & {
+    sessionLinks?: SessionLinks;
+    models?: Map<string, Tokens>;
+  },
   env: NodeJS.ProcessEnv,
   observed: bigint,
   completedAt?: string,
@@ -156,6 +160,9 @@ export async function collectScanUsage(
     }
     if (!usage.warnings.size) complete.add(id);
     measure(id, usage.tokens, usage.tokensUpdatedAt);
+    if (request.models)
+      for (const [model, tokens] of usage.models)
+        addModelTokens(request.models, model, tokens);
   }
 
   // Directory matches may precede their parents. Follow verified spawn edges
@@ -296,14 +303,27 @@ export async function readScanUsage(
     throw new Error(
       "read-scan-usage requires a scanId, threadId and optional validationThreadId.",
     );
+  const models = new Map<string, Tokens>();
   const usage = await collectScanUsage(
     db,
     state,
-    request.data,
+    { ...request.data, models },
     process.env,
     BigInt(Date.now()) * 1000n,
   );
   if ("cacheWriteInputTokens" in usage)
     usage.cacheWriteInputTokensReported ??= true;
-  return usage;
+  // Prices differ by model, so a budget check needs more than the total.
+  // Saved history keeps its existing format.
+  return models.size
+    ? {
+        ...usage,
+        byModel: Array.from(models, ([model, tokens]) => ({
+          model,
+          ...tokens,
+          cacheWriteInputTokensReported:
+            tokens.cacheWriteInputTokensReported ?? true,
+        })),
+      }
+    : usage;
 }

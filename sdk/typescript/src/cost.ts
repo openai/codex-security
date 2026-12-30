@@ -19,9 +19,11 @@ import type { ActivityObservations } from "./observed-activities.js";
 import { writeAtomicJson } from "./publication-state.js";
 import { sessionLines } from "./session-lines.js";
 import {
+  addModelTokenUsage,
   addTokenUsage,
-  estimateScanCost,
+  estimateScanCostByModel,
   tokenUsage,
+  type ModelTokenUsage,
   type ScanCost,
   type ScanPricingContext,
   type ScanTokenUsage,
@@ -74,6 +76,28 @@ export {
   type ScanCost,
 } from "./cost-model.js";
 
+// Older workbenches report only the total.
+function budgetModelUsage(value: unknown): ModelTokenUsage {
+  const models: ModelTokenUsage = new Map();
+  if (!Array.isArray(value)) return models;
+  for (const entry of value) {
+    const counts = asRecord(entry);
+    const model = counts?.["model"];
+    const usage = tokenUsage({
+      input_tokens: counts?.["inputTokens"],
+      cached_input_tokens: counts?.["cachedInputTokens"],
+      cache_write_input_tokens: counts?.["cacheWriteInputTokens"],
+      cache_write_input_tokens_reported:
+        counts?.["cacheWriteInputTokensReported"] === true,
+      output_tokens: counts?.["outputTokens"],
+      reasoning_output_tokens: counts?.["reasoningOutputTokens"],
+    });
+    if (typeof model === "string" && usage)
+      addModelTokenUsage(models, model, usage);
+  }
+  return models;
+}
+
 export async function readScanBudgetUsage(
   workbench: (args: readonly string[]) => Promise<JsonObject>,
   scanId: string,
@@ -111,6 +135,7 @@ export async function readScanBudgetUsage(
       : {}),
     ...(isStringArray(coverageScope) ? { coverageScope } : {}),
   };
+  const models = budgetModelUsage(result["byModel"]);
   if (
     (coverage !== "complete" && coverage !== "partial") ||
     usage === null ||
@@ -126,6 +151,7 @@ export async function readScanBudgetUsage(
   return {
     ...ownership,
     usage,
+    ...(models.size ? { models } : {}),
     complete: coverage === "complete" && !missingWorkers,
     ...(missingWorkers
       ? { missingThreadCount: Math.max(1, ownership.missingThreadCount ?? 0) }
@@ -179,7 +205,9 @@ interface SessionReceipt {
   usage: ScanTokenUsage | null;
 }
 
-type MeasuredUsage = Awaited<ReturnType<typeof readScanBudgetUsage>>;
+type MeasuredUsage = Awaited<ReturnType<typeof readScanBudgetUsage>> & {
+  models?: ModelTokenUsage;
+};
 
 export interface ScanCostTrackerOptions {
   /** Validated resume session. Null identifies an undated log. */
@@ -1966,7 +1994,7 @@ export class ScanCostTracker {
     // Reading the indexed graph is more expensive than tailing session activity.
     // Always get fresh usage when stopping, even after a recent live poll.
     if (polling && performance.now() - this.#lastBudgetPoll < 1_000) return;
-    const measured = await readBudgetUsage(
+    const measured: MeasuredUsage = await readBudgetUsage(
       root,
       [...this.#receipts.keys()].filter((id) => id !== root),
     );
@@ -1996,6 +2024,7 @@ export class ScanCostTracker {
       const useIndex = subtotal === null || indexedUsd > receiptUsd;
       this.#updateCost({
         usage: useIndex ? measured.usage : subtotal,
+        ...(useIndex && measured.models ? { models: measured.models } : {}),
         complete: false,
         threadCount: useIndex ? measured.threadCount : threadCount,
         missingThreadCount: measured.missingThreadCount,
@@ -2162,6 +2191,8 @@ export class ScanCostTracker {
     // Native rollouts also establish descendant coverage.
     const overflowed = new Set<string>();
     let interrupted = false;
+    // Copies of one rollout repeat its receipts. Use the most complete copy.
+    const receipts = new Map<string, SessionUsage>();
     for (const [path, tracked] of this.#sessions) {
       const threadId = tracked.threadId;
       if (threadId === null || !usages.has(threadId)) continue;
@@ -2213,6 +2244,11 @@ export class ScanCostTracker {
       interrupted ||= session.interrupted;
       // A shorter copy or fallback receipt cannot cover an overflowed thread.
       if (session.responseUsage === null) overflowed.add(threadId);
+      if (
+        (session.responseUsage?.total_tokens ?? 0) >
+        (receipts.get(threadId)?.responseUsage?.total_tokens ?? 0)
+      )
+        receipts.set(threadId, session);
       if (
         session.usage !== null &&
         session.usage.total_tokens >=
@@ -2369,6 +2405,10 @@ export class ScanCostTracker {
         missingThreadCount += 1;
       usage = addTokenUsage(usage, value);
     }
+    const models: ModelTokenUsage = new Map();
+    for (const session of receipts.values())
+      for (const [model, value] of session.models)
+        addModelTokenUsage(models, model, value);
     if (collectionErrors.length > 0)
       missingThreadCount = Math.max(1, missingThreadCount);
     const complete = missingThreadCount === 0 && usage != null && !interrupted;
@@ -2377,6 +2417,7 @@ export class ScanCostTracker {
       this.#updateCost(
         {
           usage: usage ?? null,
+          models,
           complete,
           threadCount,
           missingThreadCount,
@@ -2406,17 +2447,21 @@ export class ScanCostTracker {
       );
   }
 
-  #estimateCost(usage: ScanTokenUsage | null): ScanCost | null {
-    return estimateScanCost(
+  #estimateCost(
+    usage: ScanTokenUsage | null,
+    models?: ModelTokenUsage,
+  ): ScanCost | null {
+    return estimateScanCostByModel(
       this.#options.model,
       usage,
+      models,
       this.#options.pricingContext,
     );
   }
 
   #updateCost(measured: MeasuredUsage, reportCost = true): void {
-    const { usage, complete } = measured;
-    const cost = this.#estimateCost(usage);
+    const { usage, models, complete } = measured;
+    const cost = this.#estimateCost(usage, models);
     this.#setSnapshot(measured, cost);
     if (complete && usage !== null) {
       const signature = JSON.stringify(usage);

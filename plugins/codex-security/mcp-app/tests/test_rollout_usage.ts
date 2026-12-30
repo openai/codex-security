@@ -729,3 +729,34 @@ test("usage counters retain their JSON spelling across Unicode encodings", () =>
   );
   assert.throws(() => parseUsageJson(utf32.subarray(0, -1)), SyntaxError);
 });
+
+test("response receipts are grouped by model without counting replays or earlier usage", async () => {
+  async function* lines() {
+    for (const line of [
+      meta,
+      task(owner),
+      receipt(owner, { response_id: "old", model: "first" }, before),
+      receipt(owner, { response_id: "a", model: "first" }),
+      receipt(owner, { response_id: "a", model: "first" }),
+      receipt(owner, { response_id: "b", model: "second" }),
+      receipt(owner, { response_id: "c", model: "first" }),
+      receipt(owner, { response_id: "d" }),
+      task(owner, "task_complete"),
+    ])
+      yield Buffer.from(line);
+  }
+  const { tokens, models } = await readRolloutUsage(lines(), {
+    threadId: owner,
+    startedAt: timestamp(start)!,
+    isScanOwner: true,
+    resumeOwner: false,
+  });
+  assert.equal(tokens.totalTokens, 48);
+  assert.deepEqual(
+    Array.from(models, ([model, { totalTokens }]) => [model, totalTokens]),
+    [
+      ["first", 24],
+      ["second", 12],
+    ],
+  );
+});

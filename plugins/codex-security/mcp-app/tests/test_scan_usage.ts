@@ -604,7 +604,8 @@ function indexedSessions(
       parent,
       cwd,
       at = defaultTime,
-    }: { parent?: string; cwd?: string; at?: string } = {},
+      model,
+    }: { parent?: string; cwd?: string; at?: string; model?: string } = {},
   ) {
     const path = join(state, thread + ".jsonl");
     const event = (type: string, payload: object) =>
@@ -620,6 +621,15 @@ function indexedSessions(
         timestamp: at,
       }) +
       event("event_msg", { type: "task_started", turn_id: "turn" }) +
+      (model
+        ? event("token_usage_record", {
+            thread_id: thread,
+            turn_id: "turn",
+            response_id: thread,
+            model,
+            usage: counts(total),
+          })
+        : "") +
       event("event_msg", {
         type: "token_count",
         info: { total_token_usage: counts(total) },
@@ -951,12 +961,12 @@ for (const [name, leadSources, phase, validationThreadId, total, count] of [
       new Date().toISOString(),
     );
     const review = join(state, "lead-review-" + scanId);
-    await rollout("scan-parent", 10);
+    await rollout("scan-parent", 10, { model: "parent-model" });
     await rollout("first", 20, { cwd: review });
     await rollout("current", 30);
     await rollout("validation", 40, { cwd: join(scanDir, "artifacts") });
     await rollout("other-scan", 100, { cwd: join(state, "lead-review-other") });
-    await rollout("child", 5, { parent: "first" });
+    await rollout("child", 5, { parent: "first", model: "worker-model" });
     // An explicit thread can be known before its working directory is indexed.
     if (validationThreadId) {
       const partial = await command("read-scan-usage", {
@@ -974,6 +984,18 @@ for (const [name, leadSources, phase, validationThreadId, total, count] of [
       ...owner,
       validationThreadId,
     });
+    assert.deepEqual(
+      new Map(
+        live.byModel.map((entry: { model: string; totalTokens: number }) => [
+          entry.model,
+          entry.totalTokens,
+        ]),
+      ),
+      new Map([
+        ["parent-model", 10],
+        ...(count > 2 ? [["worker-model", 5] as const] : []),
+      ]),
+    );
     await writeJson(join(scanDir, "findings.json"), { findings: [] });
     await writeJson(join(scanDir, "scan-manifest.json"), {
       scan: {
@@ -992,6 +1014,7 @@ for (const [name, leadSources, phase, validationThreadId, total, count] of [
       assert.equal(usage.totalTokens, total);
       assert.equal(usage.threadCount, count);
     }
+    assert.equal(scan.usage.byModel, undefined);
   });
 }
 
