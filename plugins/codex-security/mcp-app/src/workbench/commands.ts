@@ -264,10 +264,16 @@ export async function dispatchWorkbench(
       );
     }
     case "store-dedupe-groups": {
-      const { groups, cacheKeys } =
+      const { groups, cacheKeys, scope } =
         payload as FindingStoreCommands[typeof command]["input"];
       return run((db) =>
-        storeDedupeGroups(db, groups, new Date().toISOString(), cacheKeys),
+        storeDedupeGroups(
+          db,
+          groups,
+          new Date().toISOString(),
+          cacheKeys,
+          scope,
+        ),
       );
     }
     case "list-dedupe-groups":

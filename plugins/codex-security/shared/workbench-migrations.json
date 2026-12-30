@@ -693,5 +693,12 @@
     "statements": [
       "CREATE TABLE scan_session_links (\n    scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,\n    thread_id TEXT NOT NULL,\n    parent_thread_id TEXT,\n    PRIMARY KEY (scan_id, thread_id)\n);"
     ]
+  },
+  {
+    "version": 96,
+    "name": "guard deduplication workflow writes",
+    "statements": [
+      "CREATE TRIGGER require_dedupe_writer\nBEFORE UPDATE OF results_json ON finding_workflows\nWHEN json_extract(OLD.results_json, '$.dedupeWriterVersion') = 1\n    AND json_extract(NEW.results_json, '$.dedupeWriterVersion') IS NOT 1\nBEGIN\n    SELECT RAISE(ABORT, 'Update Codex Security to resume this deduplication workflow.');\nEND;"
+    ]
   }
 ]

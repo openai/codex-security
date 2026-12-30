@@ -470,3 +470,44 @@ test(
     }
   },
 );
+
+test("a prepared review survives competing cancellation and mismatched completion", async (t) => {
+  const db = open(t);
+  const action = async (options: object) =>
+    findingWorkflow(db, { id: "contested", stage: "dedupe", ...options });
+  const result = { duplicateGroups: [["a", "b"]] };
+  const pendingWrite = { groups: result.duplicateGroups };
+  await action({ action: "begin" });
+  const saved = await action({
+    action: "prepare-dedupe",
+    pendingWrite,
+    result,
+  });
+  await action({
+    action: "fail",
+    error: "Aborted before prepare",
+    expectedDedupe: null,
+  });
+  assert.deepEqual(await action({ action: "get" }), saved);
+  await assert.rejects(
+    action({ action: "complete", result: { duplicateGroups: [] } }),
+    /another review/i,
+  );
+  assert.deepEqual(await action({ action: "get" }), saved);
+  const complete = { action: "complete", result };
+  const committed = await action(complete);
+  await action({
+    action: "fail",
+    error: "Lost completion reply",
+    expectedDedupe: { result, pendingWrite },
+  });
+  await assert.rejects(
+    action({
+      action: "prepare-dedupe",
+      result: { duplicateGroups: [] },
+      pendingWrite: { groups: [] },
+    }),
+    /another review/i,
+  );
+  assert.deepEqual(await action({ action: "begin" }), committed);
+});
