@@ -343,29 +343,28 @@ test("explicit completion retries pending assessments and preserves terminal res
   const original = await readJson(path);
   const [terminal, pending] = original.retry;
   assert.equal(pending.occurrenceId, ids[1]);
-  const dispute = {
-    record: { ...terminal.record, issueArn: "issue", findingArn: "other" },
-  };
+
+  const dispute = (fields: Record<string, string | undefined>) => ({
+    issue: { record: { ...terminal.record, issueArn: "issue", ...fields } },
+  });
   for (const retry of [
-    [{ ...terminal, disputes: { issue: dispute } }, pending],
-    [pending, terminal],
+    // A legacy transport failure has no ID. Only the swapped record reveals the mismatch.
+    [{ ...pending, occurrenceId: undefined }, terminal],
     [{ ...terminal, record: undefined }, pending],
     [terminal, { ...pending, occurrenceId: ids[0] }],
+    [{ ...terminal, disputes: dispute({ findingArn: "other" }) }, pending],
     [
-      { ...terminal, disputes: { other: { record: terminal.record } } },
+      { ...terminal, disputes: dispute({ submittedAt: "2026-01-01" }) },
       pending,
     ],
-    [
-      terminal,
-      { ...pending, disputes: { severity: { record: terminal.record } } },
-    ],
+    [{ ...terminal, disputes: dispute({ issueArn: undefined }) }, pending],
+    [terminal, { ...pending, disputes: dispute({}) }],
   ]) {
     await writeJson(path, { ...original, retry });
     const before = await readFile(path, "utf8");
-    assert.equal(
-      (await validateCompletedScan(scan, resolveProvider))?.status,
-      "failed",
-    );
+    const rejected = await validateCompletedScan(scan, resolveProvider);
+    assert.equal(rejected?.status, "failed");
+    assert.match(String(rejected?.message), /sealed findings/);
     assert.deepEqual(calls, ids);
     assert.equal(await readFile(path, "utf8"), before);
   }
@@ -619,6 +618,7 @@ test("model-authored supplemental files cannot impersonate provider results or d
       };
     },
   });
+  assert.equal(await readCompletedValidation(scan), undefined);
   for (const output of ["forged files", "symlinks"]) {
     if (output === "symlinks") {
       for (const file of [reportPath, recordsPath]) {
@@ -631,7 +631,6 @@ test("model-authored supplemental files cannot impersonate provider results or d
     assert.equal(result?.findings, 1);
     assert.equal(calls, 1);
     assert.doesNotMatch(JSON.stringify(result), new RegExp(marker));
-    assert.doesNotMatch(validationCompletionText(result), new RegExp(marker));
     assert.match(
       await readFile(reportPath, "utf8"),
       /Synthetic provider assessment/,

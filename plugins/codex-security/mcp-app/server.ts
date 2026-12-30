@@ -14,7 +14,10 @@ import { prepareDependencyReview } from "#dependency-runtime";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import {
+  McpError,
+  type CallToolResult,
+} from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
 import {
   remediationAction,
@@ -2122,7 +2125,7 @@ async function elicitUserInput(
     return { status: "accepted", answers };
   } catch (error) {
     if (signal?.aborted) throw error;
-    await logUserInputFailure(server, error);
+    await logUserInputFailure(server, error, questions);
     return { status: "unavailable" };
   }
 }
@@ -2145,8 +2148,41 @@ function userInputToolResult(
 async function logUserInputFailure(
   server: McpServer,
   error: unknown,
+  questions: z.infer<typeof userInputQuestionsSchema>,
 ): Promise<void> {
-  const errorData = boundedErrorData(error);
+  let message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "Unknown user-input elicitation failure.";
+  if (error instanceof McpError) {
+    // Preserve the diagnostic, excluding verbatim form text echoed by
+    // the host (including JSON string contents) before truncation.
+    const fields = questions.flatMap(({ question, options }) => [
+      question,
+      ...options.map(({ label }) => label),
+    ]);
+    const literals = fields
+      .flatMap((text) => [text, JSON.stringify(text).slice(1, -1)])
+      .sort((a, b) => b.length - a.length)
+      .map((text) => text.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&"));
+    const echo = new RegExp(
+      "(?<![\\p{L}\\p{N}_])(?:" + literals.join("|") + ")(?![\\p{L}\\p{N}_])",
+      "gu",
+    );
+    message = message.replace(echo, "<form field>");
+  }
+  const errorData = {
+    name:
+      error instanceof Error && error.name.trim()
+        ? error.name.slice(0, 128)
+        : "UnknownError",
+    message: message.slice(0, 1000),
+    ...(error instanceof McpError && Number.isSafeInteger(error.code)
+      ? { code: error.code }
+      : {}),
+  };
   try {
     await server.sendLoggingMessage({
       level: "warning",
@@ -2162,20 +2198,6 @@ async function logUserInputFailure(
       JSON.stringify(errorData),
     );
   }
-}
-
-function boundedErrorData(error: unknown): { message: string; name: string } {
-  const name =
-    error instanceof Error && error.name.trim() ? error.name : "UnknownError";
-  return {
-    name: name.slice(0, 128),
-    message: (error instanceof Error
-      ? error.message
-      : typeof error === "string"
-        ? error
-        : "Unknown user-input elicitation failure."
-    ).slice(0, 1000),
-  };
 }
 
 function deepScanTerminalResult(
