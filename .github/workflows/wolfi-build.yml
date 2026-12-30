@@ -34,6 +34,7 @@ on:
       - docker/git-credential.sh
       - docker/codex-security.apparmor
       - docker/codex-security-seccomp.json
+      - github-action/runtime/package-lock.json
       - github-action/scripts/setup-ubuntu-sandbox.sh
       - sdk/typescript/scripts/is-main.mjs
       - sdk/typescript/scripts/package-provenance.mjs
@@ -75,8 +76,7 @@ jobs:
           jq -e '.image_revision | numbers | . >= 0 and . == floor' docker/wolfi/build-inputs.json > /dev/null
           fixture=$RUNNER_TEMP/known-scanner
           mkdir "$fixture"
-          cp docker/wolfi/payload/package-lock.json "$fixture/"
-          lock=$fixture/package-lock.json
+          lock=github-action/runtime/package-lock.json
           version=$(jq -er '.packages["node_modules/@openai/codex-security"].version' "$lock")
           git fetch --no-tags https://github.com/openai/codex-security.git "+refs/tags/npm-v$version:refs/tags/npm-v$version"
           sha=$(git rev-parse --verify "refs/tags/npm-v$version^{commit}")
