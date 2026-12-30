@@ -2333,6 +2333,7 @@ export class CodexSecurity {
     ]);
     let cyberAccessProgram = options.cyberAccessProgram;
     let maxCostUsd = options.maxCostUsd;
+    let supportsBudgetStopLimit = false;
     let latestCost: Readonly<ScanCost> | null = null;
     let latestCostComplete = false;
     let latestMeasurement: Readonly<ScanUsageMeasurement> | null = null;
@@ -3164,6 +3165,8 @@ export class CodexSecurity {
         options.resumeScanId === undefined
           ? undefined
           : registration["threadId"];
+      supportsBudgetStopLimit =
+        registration["supportsBudgetStopLimit"] === true;
       const pendingBudgetStop =
         resumeRegistration?.["pendingBudgetStop"] === true;
       if (options.resumeScanId !== undefined) {
@@ -3462,13 +3465,16 @@ export class CodexSecurity {
         const stopped = asRecord(completion["scan"]);
         notifyScanLifecycle(options, stopped);
         notifyCompletionWarnings(options, completion, undefined);
-        const limit = asRecord(resumeRegistration["recipe"])?.["maxCostUsd"];
+        const limit =
+          resumeRegistration["budgetStopLimitUsd"] ??
+          asRecord(resumeRegistration["recipe"])?.["maxCostUsd"];
         const cost = recoveredScanCost.safeParse(stopped?.["cost"]).data;
         if (
           typeof limit !== "number" ||
           !Number.isFinite(limit) ||
           limit < 0 ||
-          !cost
+          !cost ||
+          cost.estimatedUsd <= limit
         )
           throw new IncompleteScanError(
             "The workbench did not return the recorded scan cost and limit.",
@@ -4609,6 +4615,9 @@ export class CodexSecurity {
               activeScan.id,
               "--cost-json",
               JSON.stringify(measuredScanCost(snapshot.measurement)),
+              ...(supportsBudgetStopLimit
+                ? ["--max-cost-usd", String(failure.maxCostUsd)]
+                : []),
               `--message=${failure.message}`,
             ],
           );
@@ -4631,7 +4640,10 @@ export class CodexSecurity {
             failure.message,
           );
           await finishBudgetRecovery(completion["scan"], snapshot.usage);
-        } catch {}
+        } catch (error) {
+          if (options.resumeScanId !== undefined && activeScan !== null)
+            warnFailure("confirm publication after the cost stop", error);
+        }
       }
       if (activeScan !== null && scanTurnStatus !== null) {
         try {

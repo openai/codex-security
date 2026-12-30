@@ -1470,6 +1470,81 @@ test("Deep resume finishes a recorded cost stop without another turn even when u
   });
 });
 
+test("an interrupted bulk stop retains this invocation's lower limit and publishes discovery on resume", async () => {
+  const budget = { maxCostUsd: 0.01, ownerSuggestions: false };
+  const f = await interruptedScan({
+    bulk: true,
+    batchOptions: { ...budget, skipFindingMatching: true },
+    settings: { ...budget, scanRequestMaxCostUsd: 0.01 },
+  });
+  const manifest = join(f.root, "manifest.json");
+  await writeJson(manifest, {
+    ...(await readJson<JsonObject>(manifest)),
+    maxCostUsd: budget.maxCostUsd,
+  });
+  await f.scanCommand("set-scan-cost-limit", "--max-cost-usd", "0.4");
+  await finishDiscovery(f, true);
+  const saved = await f.scanCommand("get-scan-recipe");
+  await expect(
+    f.scanCommand(
+      "complete-budget-exhausted-scan",
+      "--max-cost-usd",
+      "0.41",
+      "--cost-json",
+      JSON.stringify(
+        estimateScanCost("gpt-5.6-sol", basicUsage(100000, 20000)),
+      ),
+    ),
+  ).rejects.toThrow("cannot increase");
+  using db = new Database(
+    join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+  );
+  db.exec(`CREATE TRIGGER reject_terminal_write BEFORE UPDATE OF status ON scans
+    WHEN NEW.status = 'failed'
+    BEGIN SELECT RAISE(ABORT, 'synthetic terminal write failure'); END`);
+  const turn = mock(() => fail("Unexpected turn"));
+  const deps = resumeDependencies(
+    f,
+    () => resumingCodex(f.threadId, turn),
+    {},
+    {
+      runWorkbench: async (options, args, input) =>
+        args[0] === "read-scan-usage"
+          ? measuredScanUsage(10000, 0, 2000)
+          : runWorkbench(options, args, input),
+    },
+  );
+  const { code, error } = await f.resume(
+    deps,
+    "--max-cost",
+    "0.01",
+    "--max-attempts",
+    "2",
+  );
+  expect(code, error).toBe(2);
+  expect(error).toContain("synthetic terminal write failure");
+  expect(turn).not.toHaveBeenCalled();
+  db.exec("DROP TRIGGER reject_terminal_write");
+  // The second invocation knows only the saved approval. It must finish
+  // publication under the limit that stopped the first invocation.
+  const cli = createCliTest(main);
+  expect(
+    await cli.runCli(
+      ["scans", "resume", f.scanId, "--json", "--full-output"],
+      noLaunch(f),
+    ),
+  ).toBe(2);
+  expect(JSON.parse(cli.stdout.text()).error.message).toContain("$0.01 limit");
+  expect(await readdir(dirname(f.scanDir))).toEqual(["attempt-1"]);
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "failed" },
+    failureMessage: expect.stringContaining("$0.01 limit"),
+    cost: { estimatedUsd: 0.11 },
+    findingCount: 1,
+  });
+  expect(await f.scanCommand("get-scan-recipe")).toEqual(saved);
+});
+
 test("bulk recovery registers a completed scan after exhausting the budget", async () => {
   const f = await interruptedScan({ bulk: true, overrun: true });
   await mkdir(join(f.root, "artifacts", "overrun", "attempt-1"), {
@@ -2034,10 +2109,8 @@ test.each([false, true])(
     const f = await interruptedScan({
       bulk: true,
       batchOptions: { ...budget, skipFindingMatching: true },
-      settings: {
-        ...budget,
-        ...(increaseLimit && { scanRequestMaxCostUsd: 6 }),
-      },
+      // Older registrations saved the digest but only one copy of the limit.
+      settings: budget,
     });
     {
       using sessions = new Database(join(f.codexHome, "state_5.sqlite"));
@@ -2112,5 +2185,37 @@ test.each([false, true])(
       failed: 0,
     });
     expect(await readJsonLines(result.resultsPath)).toEqual(receipts);
+  },
+);
+test.each([false, true])(
+  "bulk recovery with original per-attempt cap (pool=%p)",
+  async (pool) => {
+    const original = { maxCostUsd: 6, ownerSuggestions: false };
+    const f = await interruptedScan({
+      bulk: true,
+      batchOptions: { ...original, skipFindingMatching: true },
+      settings: { ...original, scanRequestMaxCostUsd: 6 },
+    });
+    const manifestPath = join(f.root, "manifest.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    // Recreate the manifest originally written by --max-cost 6 --max-total-cost 6.
+    await writeJson(manifestPath, { ...manifest, maxCostUsd: 6 });
+    await f.scanCommand("set-scan-cost-limit", "--max-cost-usd", "18");
+    const seen: ScanOptions[] = [];
+    const { error } = await f.resume(
+      {
+        ...dependencies({
+          environment: f.environment,
+          currentDirectory: f.root,
+          onTurn: (_repo, o) => seen.push(o),
+        }),
+        runWorkbench: f.command,
+      },
+      "--max-cost",
+      "6",
+      ...(pool ? ["--max-total-cost", "10"] : []),
+    );
+    expect(seen[0]?.resumeScanId, error).toBe(f.scanId);
+    expect(seen[0]?.maxCostUsd).toBe(6);
   },
 );

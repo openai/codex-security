@@ -37,6 +37,7 @@ export function budgetStopRecord(
   findings: FindingsDocument,
   cost: string,
   warning: string,
+  maxCostUsd?: number,
 ) {
   const { findings: _, ...envelope } = findings;
   return {
@@ -48,6 +49,7 @@ export function budgetStopRecord(
     envelope,
     cost,
     warning,
+    maxCostUsd,
   };
 }
 

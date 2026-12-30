@@ -788,13 +788,19 @@ async function runCampaign(
         try {
           // Looking up a sealed attempt needs no model budget.
           const startAttempt = (saved?: ScanSettings) => {
-            const limits = saved
-              ? batchScanBudget(pool && budget.maxCostUsd, saved)
-              : budget;
-            reservation = pool?.tryReserve(limits.maxCostUsd);
+            const limits = saved ? batchScanBudget(pool?.share, saved) : budget;
+            // A saved increase does not override this invocation's per-scan limit.
+            const ceiling =
+              budget.maxCostUsd === undefined
+                ? limits.maxCostUsd
+                : Math.min(
+                    budget.maxCostUsd,
+                    limits.maxCostUsd ?? budget.maxCostUsd,
+                  );
+            reservation = pool?.tryReserve(ceiling);
             if (pool && !reservation) throw new AttemptDeferred();
             if (!saved) attempt = nextAttempt();
-            const maxCostUsd = reservation?.maxCostUsd ?? limits.maxCostUsd;
+            const maxCostUsd = reservation?.maxCostUsd ?? ceiling;
             progress(task.id, attempt, "started", { maxCostUsd });
             return { ...limits, maxCostUsd };
           };

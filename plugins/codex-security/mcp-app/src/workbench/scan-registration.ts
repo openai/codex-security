@@ -364,6 +364,7 @@ function register(
       const scan = query.get(scanId)!;
       return {
         ...(archivedScanDir ? { archivedScanDir } : {}),
+        ...(mode === "deep" && { supportsBudgetStopLimit: true }),
         contract: scanContract(scan),
         lifecycle: JSON.parse(String(scan.lifecycle)),
         ...(mode === "standard" ? { phase: scan.phase } : {}),
