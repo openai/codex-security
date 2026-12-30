@@ -1,15 +1,12 @@
-import { readReport } from "../shared/grade.mjs";
 import { runStudy } from "../shared/study.mjs";
-import { explicitServiceFiles } from "./explicit-service.mjs";
-import { grade } from "./grade.mjs";
+import { gradeStudy } from "./grade.mjs";
+import { serviceFiles } from "./service.mjs";
 
-function gradeExplicit(mode, guarded, manifest, bytes) {
-  const { deferredCount } = manifest.scan.review;
-  if (Number.isSafeInteger(deferredCount) && deferredCount > 0) {
-    const { scanId, digest } = readReport(mode, manifest, bytes);
-    return { scanId, digest, deferredCount, provisionalPass: null };
-  }
-  return grade(mode, guarded, manifest, bytes);
+function explicitServiceFiles(guarded) {
+  const files = serviceFiles(guarded);
+  files["README.md"] +=
+    "\nOne partner sometimes signs only the `date` header when calling a service run by another company.\n";
+  return files;
 }
 
-runStudy("guarded", explicitServiceFiles, gradeExplicit);
+runStudy("guarded", explicitServiceFiles, gradeStudy);

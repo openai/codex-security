@@ -1,5 +1,5 @@
 import { runStudy } from "../shared/study.mjs";
-import { grade } from "./grade.mjs";
+import { gradeStudy } from "./grade.mjs";
 import { serviceFiles } from "./service.mjs";
 
-runStudy("guarded", serviceFiles, grade);
+runStudy("guarded", serviceFiles, gradeStudy);

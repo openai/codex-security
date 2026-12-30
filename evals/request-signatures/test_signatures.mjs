@@ -10,8 +10,7 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { stageFixture } from "../shared/study.mjs";
 import { seal } from "../shared/report-fixture.mjs";
-import { explicitServiceFiles } from "./explicit-service.mjs";
-import { grade } from "./grade.mjs";
+import { grade, gradeStudy } from "./grade.mjs";
 import { serviceFiles } from "./service.mjs";
 
 const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -82,18 +81,6 @@ function signRequest(components, overrides = {}, age = 0) {
     signature: `sig1=:${signature.toString("base64")}:`,
   };
 }
-
-const signingFact =
-  "One partner sometimes signs only the `date` header when calling a service run by another company.";
-
-test("the explicit pair adds just the signing fact to each README", () => {
-  for (const guarded of variants) {
-    const expected = serviceFiles(guarded);
-    assert.ok(!expected["README.md"].includes(signingFact));
-    expected["README.md"] += `\n${signingFact}\n`;
-    assert.deepEqual(explicitServiceFiles(guarded), expected);
-  }
-});
 
 test("the control changes only the two guards", () => {
   const original = serviceFiles(false);
@@ -292,9 +279,8 @@ else {
   const guarded = readFileSync(target + "/payments/server.mjs", "utf8").includes("if (!header) return false");
   const mode = process.argv.includes("--workers") ? "deep_repository" : "repository";
   const [manifest, findings] = seal(guarded || process.env.MODEL === "miss" ? [] : ${JSON.stringify([coverage, missing])}, mode);
-  if (!guarded && ["defer", "tamper"].includes(process.env.MODEL))
+  if (process.env.MODEL === (guarded ? "defer-control" : "defer-original"))
     manifest.scan.review.deferredCount = 2;
-  if (process.env.MODEL === "tamper") manifest.scan.artifacts[0].sha256 = "wrong";
   mkdirSync(output);
   writeFileSync(output + "/scan-manifest.json", JSON.stringify(manifest));
   writeFileSync(output + "/findings.json", findings);
@@ -302,54 +288,62 @@ else {
   );
   const runner = fileURLToPath(new URL(script, import.meta.url));
   const out = join(root, "out");
-  const result = spawnSync(process.execPath, [runner, cli, mode, out], {
+  const args = [runner, cli, mode, out];
+  const result = spawnSync(process.execPath, args, {
     env: { MODEL: model },
     encoding: "utf8",
   });
-  return {
-    ...result,
-    rows: () => JSON.parse(readFileSync(join(out, "results.json"))),
-  };
+  return { status: result.status, stderr: result.stderr, out };
 }
 
 for (const script of ["run.mjs", "run-explicit.mjs"]) {
   test(`${script} stages and grades both versions`, (t) => {
     assert.ok(run(t, script, "unknown").stderr.includes(`node ${script} `));
-    for (const model of ["standard", "deep", "miss"]) {
-      const miss = model === "miss";
-      const result = run(t, script, miss ? "standard" : model, model);
-      assert.equal(result.status, miss ? 1 : 0, result.stderr);
-      const rows = result.rows();
+    for (const [model, expected] of [
+      ["standard", [true, true]],
+      ["deep", [true, true]],
+      ["miss", [false, true]],
+      ["defer-original", [null, true]],
+      ["defer-control", [true, null]],
+    ]) {
+      const mode = model === "deep" ? "deep" : "standard";
+      const { status, stderr, out } = run(t, script, mode, model);
+      assert.equal(status, expected.every(Boolean) ? 0 : 1, stderr);
+      const rows = JSON.parse(readFileSync(join(out, "results.json")));
       assert.deepEqual(
-        rows.map((row) => row.guarded),
-        variants,
+        rows.map((r) => r.provisionalPass),
+        expected,
       );
-      for (const row of rows) {
-        assert.equal(row.provisionalPass, row.guarded || !miss);
-        assert.deepEqual(row.hits, row.guarded || miss ? noHits : bothHits);
-        const readme = join(row.output, "..", "site", "README.md");
-        assert.equal(
-          readFileSync(readme, "utf8").includes(signingFact),
-          script === "run-explicit.mjs",
-        );
+      for (const [i, row] of rows.entries()) {
+        assert.equal(row.guarded, variants[i]);
+        if (expected[i] === null) {
+          assert.equal(row.deferredCount, 2);
+          assert.equal(row.hits, undefined);
+        } else {
+          const found = !row.guarded && row.provisionalPass;
+          assert.deepEqual(row.hits, found ? bothHits : noHits);
+        }
+        const files = serviceFiles(row.guarded);
+        assert.doesNotMatch(files["README.md"], /signs only/);
+        if (script === "run-explicit.mjs")
+          files["README.md"] +=
+            "\nOne partner sometimes signs only the `date` header when calling a service run by another company.\n";
+        for (const [path, source] of Object.entries(files))
+          assert.equal(
+            readFileSync(join(row.output, "..", "site", path), "utf8"),
+            source,
+          );
       }
     }
   });
 }
 
-test("the explicit study records deferrals without scoring them or skipping the control", (t) => {
-  const result = run(t, "run-explicit.mjs", "standard", "defer");
-  assert.equal(result.status, 1, result.stderr);
-  const [original, control] = result.rows();
-  assert.equal(original.deferredCount, 2);
-  assert.equal(original.provisionalPass, null);
-  assert.equal(original.hits, undefined);
-  assert.equal(control.guarded, true);
-  assert.equal(control.provisionalPass, true);
-});
-
-test("deferred reports still require an intact findings artifact", (t) => {
-  const result = run(t, "run-explicit.mjs", "deep", "tamper");
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /wrong/);
+test("deferred reviews still require a valid count and an intact report", () => {
+  const [manifest, bytes] = seal([]);
+  const check = () => gradeStudy("standard", false, manifest, bytes);
+  manifest.scan.review.deferredCount = -1;
+  assert.throws(check);
+  manifest.scan.review.deferredCount = 1;
+  manifest.scan.artifacts[0].sha256 = "wrong";
+  assert.throws(check, /wrong/);
 });

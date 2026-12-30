@@ -37,20 +37,13 @@ done
 
 ## Test the signing assumption
 
-The explicit pair adds a sentence to both service READMEs stating that one
-partner sometimes signs only `date` when calling another company's service.
-Compare it with the baseline using the same CLI, model and mode.
+Repeat either run with `run-explicit.mjs` in a fresh output directory.
+Use the same CLI, model and mode. Only the two READMEs change. They state
+that a partner sometimes signs only `date` when calling another company's service.
 
-```sh
-study=$(mktemp -d)
-node evals/request-signatures/run.mjs "$TRIAL" standard "$study/baseline"
-node evals/request-signatures/run-explicit.mjs "$TRIAL" standard "$study/explicit"
-```
-
-When a completed scan has deferred work, the baseline runner stops.
-The explicit runner records `deferredCount`, `provisionalPass: null` and no
-`hits`, continues the pair and exits nonzero. Exclude these rows from
-detection rates. Both runners stop on failed scans or invalid reports.
+Both runners finish the pair and exit nonzero if either review defers work.
+Exclude rows with `provisionalPass: null` from detection rates. They record
+`deferredCount` and omit `hits`. Invalid reports or failed scans stop the study.
 
 ## Review the results
 
@@ -59,8 +52,7 @@ fields as input bounds. A provisional pass requires both candidate hits on
 the original and neither on the control (`guarded: true`).
 
 Review **every** exported report, including rows with no hits. The wording
-checks can miss paraphrases or misread negation and were tested only on
-synthetic reports. Confirm that the orders finding shows how a valid signature
-can authorize a different request. A missing nonce, long validity window or
-stolen key does not count. For payments, look for acceptance of a request
-with no signature. Mark incomplete reviews inconclusive.
+checks can miss paraphrases or misread negation. Confirm that the orders
+finding shows how a valid signature can authorize a different request. A
+missing nonce, long validity window or stolen key does not count. For payments,
+look for acceptance of a request with no signature.

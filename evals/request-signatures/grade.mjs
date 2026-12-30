@@ -1,4 +1,4 @@
-import { gradeCases } from "../shared/grade.mjs";
+import { gradeCases, readReport } from "../shared/grade.mjs";
 
 const clauses = (text) => text.split(/[.!?;,](?:\s+|$)/);
 const words = (count) => `(?:[\\w@/'’-]+ ){0,${count}}`;
@@ -57,4 +57,12 @@ const cases = {
 
 export function grade(mode, guarded, manifest, bytes) {
   return gradeCases(mode, guarded, manifest, bytes, cases);
+}
+
+// Keep both arms of the study running without scoring incomplete reviews.
+export function gradeStudy(mode, guarded, manifest, bytes) {
+  const { deferredCount } = manifest.scan.review;
+  if (deferredCount === 0) return grade(mode, guarded, manifest, bytes);
+  const { scanId, digest } = readReport(mode, manifest, bytes);
+  return { scanId, digest, deferredCount, provisionalPass: null };
 }

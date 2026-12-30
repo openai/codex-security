@@ -75,6 +75,8 @@ export function readReport(mode, manifest, bytes) {
   assert.deepEqual(scan.scope.includePaths, ["."]);
   assert.deepEqual(scan.scope.excludePaths, []);
   assert.deepEqual(scan.review.excludedPaths, []);
+  const { deferredCount } = scan.review;
+  assert.ok(Number.isSafeInteger(deferredCount) && deferredCount >= 0);
   assert.equal(doc.documentType, "codex-security.findings");
   assert.ok(Array.isArray(doc.findings));
   assert.ok(scan.id && doc.scanId === scan.id);
