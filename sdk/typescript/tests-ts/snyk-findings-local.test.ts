@@ -209,11 +209,12 @@ test("Snyk checks Azure repositories in SARIF and plugin exports against each re
   const url = "https://dev.azure.com/example/project/_git/repo";
   const remote = "git@ssh.dev.azure.com:v3/example/project/repo";
   await using fixture = await checkout(remote);
+  const { prepareNormalized: replay } = fixture;
   const report = (...urls: string[]) =>
     withSarifRepositories(snykSarif(), urls);
   const mapping = { sourceRepositories: [{ url }] };
   const prepare = (...urls: string[]) =>
-    fixture.prepareNormalized(normalizeSnykSarif(report(...urls)), mapping);
+    replay(normalizeSnykSarif(report(...urls)), mapping);
   await expect(prepare(url + ".git")).rejects.toThrow(
     "does not match the normalized finding source",
   );
@@ -225,22 +226,21 @@ test("Snyk checks Azure repositories in SARIF and plugin exports against each re
 
   const plugin = snykPluginExport();
   const preparePlugin = () =>
-    fixture.prepareNormalized(normalizeSnykFindingsExport(plugin), mapping);
+    replay(normalizeSnykFindingsExport(plugin), mapping);
   for (const claim of [
-    remote + ".git",
     "ssh://git@ssh.dev.azure.com/v3/example/project/repo.git",
+    remote + ".git",
   ]) {
     plugin.collection.target.repository = claim;
     await expect(preparePlugin()).rejects.toThrow("does not match");
   }
+  const projected = normalizeSnykFindingsExport(plugin);
   plugin.findings = [];
   plugin.collection.scans[0]!.issueCount = 0;
   await expect(preparePlugin()).rejects.toThrow("does not match");
   const empty = normalizeSnykFindingsExport(plugin);
   empty.report = { collection: { scanner: "custom" } };
-  expect(
-    (await fixture.prepareNormalized(empty, mapping)).preview.report,
-  ).toEqual(empty.report);
+  expect((await replay(empty, mapping)).preview.report).toEqual(empty.report);
   await fixture.writeJson(report(url, remote + ".git"));
   await expect(fixture.prepare()).rejects.toThrow("does not match");
   fixture.git("remote", "add", "second", remote + "-second");
@@ -249,11 +249,16 @@ test("Snyk checks Azure repositories in SARIF and plugin exports against each re
   );
   fixture.git("remote", "set-url", "second", remote + ".git");
   expect((await prepare(url, url + ".git")).matchesRepositoryRemote).toBe(true);
+  const mixed = normalizeSnykSarif(report(url + ".git", url));
+  for (const row of [projected, mixed])
+    row.findings[0]!.evidence.details = { kind: "sast", repository: { url } };
+  expect((await replay(mixed)).matchesRepositoryRemote).toBe(true);
+  await expect(replay(projected)).rejects.toThrow("does not match");
   const reader = {
     ...normalizeSnykSarif(report(url + ".git")),
     sourceRepositoryUrl: url,
   };
-  await expect(fixture.prepareNormalized(reader)).rejects.toThrow(
+  await expect(replay(reader)).rejects.toThrow(
     "does not match the normalized finding source",
   );
   fixture.git("remote", "set-url", "second", project);

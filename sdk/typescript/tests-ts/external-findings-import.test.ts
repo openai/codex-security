@@ -327,7 +327,19 @@ test.each(["endor", "wiz"] as const)(
     await write(url, ssh + ".git");
     await expect(f.prepare()).rejects.toThrow("does not match");
 
+    f.git("remote", "add", "sibling", remote + ".git");
+    await write(url + ".git");
+    const { findings } = await readExternalFindings(f.file, source, "local");
+    findings.findings[0]!.evidence.details = {
+      kind: "sast",
+      repository: { url },
+    };
+    await expect(f.prepareNormalized(findings)).rejects.toThrow(
+      "does not match",
+    );
     if (provider === "wiz") {
+      await f.writeJson(findings.findings);
+      await expect(f.prepare()).rejects.toThrow("does not match");
       await write(url, enterprise);
       const github = "git@git.example.test:example/";
       f.git("remote", "add", "github", github + "project.git");

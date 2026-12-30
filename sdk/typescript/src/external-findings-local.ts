@@ -688,6 +688,8 @@ function azureSourcePath(url = "") {
   return /^https:\/\/dev\.azure\.com(?::443)?(\/.+?)\/?$/iu.exec(url)?.[1];
 }
 
+type AzureClaim = [urls: string[], declared?: string];
+
 const sourceMismatch =
   "The declared repository does not match the normalized finding source.";
 
@@ -707,7 +709,7 @@ export async function requireMatchingRepository(
     possibleSshHost?: string;
     fetchRemotes?: readonly ConfiguredFetchRemote[];
     isCheckmarxSource?: (url: string) => boolean;
-    azureClaims?: readonly [url: string, declared?: string][];
+    azureClaims?: readonly AzureClaim[];
   },
 ): Promise<boolean> {
   const { sources, snyk, isCheckmarxSource, platformFor } = options;
@@ -790,13 +792,15 @@ export async function requireMatchingRepository(
       continue;
     if (targets.length || configured.length) throw mismatch(source.url);
   }
-  // A declared repository must match its own evidence. Independent
-  // claims can each match a different fetch remote.
+  // A finding can name one repository from a multi-repository SARIF run.
+  // The checkout must still account for every independent source.
   if (aliasKeys?.size) {
-    for (const [url, declared] of options.azureClaims ?? []) {
-      const key = checkoutKey(url);
-      if (!key || (declared ? key !== declared : !aliasKeys.has(key)))
-        throw new CodexSecurityError(sourceMismatch);
+    for (const [urls, declared] of options.azureClaims ?? []) {
+      const matches = urls.some((url) => {
+        const key = checkoutKey(url);
+        return key && (declared ? key === declared : aliasKeys.has(key));
+      });
+      if (!matches) throw new CodexSecurityError(sourceMismatch);
     }
   }
   return allSourcesMatched;
@@ -1247,11 +1251,10 @@ export async function prepareLocalImport(
     mixed ||
     normalizedSource ||
     snykSource ||
-    (!parsedInput &&
-      (readerSources.some(({ url }) => azureSourcePath(url)) ||
-        current.findings.some(({ evidence }) =>
-          azureSourcePath(evidence.details?.repository?.url),
-        )));
+    (!parsedInput && readerSources.some(({ url }) => azureSourcePath(url))) ||
+    current.findings.some(({ evidence }) =>
+      azureSourcePath(evidence.details?.repository?.url),
+    );
   const nativeSources = new Map(
     (collectNative ? current.findings : projected)
       .filter(
@@ -1346,7 +1349,7 @@ export async function prepareLocalImport(
   if (semgrepPlatformRepositoryUrl)
     addSemgrepSource(semgrepPlatformRepositoryUrl);
   const known = new Set<string>(parsedSources.map(({ url }) => url));
-  const azureClaims: [string, string?][] = [];
+  const azureClaims: AzureClaim[] = [];
   const hasPlatformEvidence =
     provider === "semgrep" &&
     (semgrepReportScope !== undefined ||
@@ -1358,6 +1361,9 @@ export async function prepareLocalImport(
       bound.get(finding.source_finding_id) ?? checkmarxRepository(finding);
     const native = nativeSources.get(finding) ?? [];
     const url = finding.evidence.details?.repository?.url;
+    const projectedPath = azureSourcePath(url);
+    if (projectedPath && native.length)
+      azureClaims.push([native.map(({ url }) => url), projectedPath]);
     const sarif =
       hasPlatformEvidence || (provider === "semgrep" && !parsedInput)
         ? semgrepSarifRepositories(finding)
@@ -1365,7 +1371,7 @@ export async function prepareLocalImport(
     for (const source of sarif) {
       if (normalizedSource) known.add(source.url);
       else if (source.url !== url)
-        azureClaims.push([source.url, azureSourcePath(url)]);
+        azureClaims.push([[source.url], projectedPath]);
     }
     const semgrep = semgrepPlatformFindingBinding(
       finding,
@@ -1694,8 +1700,10 @@ export async function prepareLocalImport(
       sources.set(normalizedSource, { url: normalizedSource });
   }
   const ordinarySources = [...sources.values()];
-  if (ordinarySources.some(({ url }) => azureSourcePath(url))) {
-    const declared = azureSourcePath(sourceRepositoryUrl ?? snykSource);
+  const azure = ordinarySources.find(({ url }) => azureSourcePath(url));
+  if (azure) {
+    const singleSource = provider === "armorcode" ? azure.url : snykSource;
+    const declared = azureSourcePath(sourceRepositoryUrl ?? singleSource);
     if (provider === "snyk" && !parsedInput && !current.findings.length) {
       const collection = asRecord(current.report?.["collection"]);
       const url = snykTargetRepository(asRecord(collection?.["target"]));
@@ -1708,7 +1716,7 @@ export async function prepareLocalImport(
       if (!known.has(url))
         known.add(url.replace(projectedSsh, "ssh://git@ssh.dev.azure.com/"));
     for (const url of known)
-      if (url !== sourceRepositoryUrl) azureClaims.push([url, declared]);
+      if (url !== sourceRepositoryUrl) azureClaims.push([[url], declared]);
   }
   // A reader can identify the VCS for both a hosted project and an ordinary row.
   const { platformFor: loosePlatformFor } = localRepositoryResolver(

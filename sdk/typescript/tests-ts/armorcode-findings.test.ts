@@ -110,6 +110,14 @@ test("ArmorCode checks every repository field against the checkout", async () =>
     preview.findings[0]!.evidence.source_data = row;
     await expect(fixture.prepareNormalized(preview)).rejects.toThrow(mismatch);
   }
+  const remote = "git@ssh.dev.azure.com:v3/example/project/repo";
+  const url = "https://dev.azure.com/example/project/_git/repo";
+  fixture.git("remote", "set-url", "origin", remote);
+  fixture.git("remote", "add", "second", remote + ".git");
+  await fixture.writeJson([
+    { ...sast, sourceRepositoryUrl: url, repositoryUrl: url + ".git" },
+  ]);
+  await expect(fixture.prepare()).rejects.toThrow("does not match");
 });
 
 const cloud = createPublicationFixture();
