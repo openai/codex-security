@@ -359,8 +359,12 @@ export function reviewAuthOverrides(resolved: JsonObject, home: string) {
   const id = resolved["model_provider"];
   const auth = providerEntry(resolved, id)?.["auth"];
   if (typeof id !== "string" || !isObject(auth)) return [];
+  const cwd = resolveCommandDirectory(auth, home)["cwd"];
+  if (typeof cwd !== "string" || cwd === auth["cwd"]) return [];
+  // Codex reads the command and its arguments from the same home. Keep
+  // those settings out of the app-server process arguments.
   return modelProviderConfigOverride({
-    model_providers: { [id]: { auth: resolveCommandDirectory(auth, home) } },
+    model_providers: { [id]: { auth: { cwd } } },
   });
 }
 

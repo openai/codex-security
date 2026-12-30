@@ -811,8 +811,8 @@ test("resolves command auth against the relative home and ignores ambient keys",
   expect(env["OPENAI_API_KEY"]).toBeUndefined();
   expect(login(messages())).toBeUndefined();
   expect(args).not.toContain('cli_auth_credentials_store="ephemeral"');
-  expect(configArg(args, "model_providers")).toMatchObject({
-    "synthetic.provider": { auth: { ...auth, cwd: server.home } },
+  expect(configArg(args, "model_providers")).toEqual({
+    "synthetic.provider": { auth: { cwd: server.home } },
   });
   expect(configArg(args, "windows")).toEqual({
     sandbox: "unelevated",
