@@ -771,6 +771,9 @@ test("uses Maven's qualifier order to decide which releases include a fix", () =
   expect(affected("1.0-rc.9007199254740992", "1.0-rc.9007199254740993")).toBe(
     true,
   );
+  expect(affected("1.0.Q3.9007199254740992", "1.Q3.9007199254740993")).toBe(
+    true,
+  );
   expect(affected("1.0-RC.2", "1.0-rc.2")).toBe(false);
   expect(affected("1.0-rc.1", "1.0")).toBe(true);
   expect(affected("1.0", "1.0-rc.1")).toBe(false);
@@ -931,6 +934,8 @@ test.each([
   ["Packagist", "dev-main", "1.0", undefined],
   ["Packagist", "1.0", "1.0-beta" + "1".repeat(26) + "x", undefined],
   ["Packagist", "1.0-beta12.3", "1.0-beta12.10", true],
+  ["Packagist", "1.0-beta", "1.0-beta0", true],
+  ["Packagist", "1.9007199254740992", "1.9007199254740993", true],
 ] as const)(
   "%s release %s with a fix in %s: affected is %p",
   (ecosystem, version, fixed, affected) => {
@@ -941,6 +946,7 @@ test.each([
 
 test.each([
   ["NuGet", "4.7.0.0", "4.7"],
+  ["NuGet", "1.0002147483647", "1.2147483647"],
   ["RubyGems", "1.16.2-x86_64-linux", "1.16.2"],
   ["RubyGems", "1.2.4-m68k-linux-gnu", "1.2.4"],
   ["RubyGems", "1.2.4-mipsisa32r6el-linux-gnu", "1.2.4"],
@@ -1053,15 +1059,21 @@ test.each([
   "x86-java1.6",
   "x86_64-java-1.8",
 ])(
-  "a RubyGems %s platform suffix preserves advisory boundaries and prereleases",
+  "GitHub and OSV agree on RubyGems %s releases and prereleases at both range boundaries",
   (platform) => {
-    const entry = ecosystemRange([{ introduced: "1.2.3" }, { fixed: "1.2.4" }]);
-    const affected = (v: string) =>
-      affectedByOsvEntry("RubyGems", v + "-" + platform, entry);
-    expect(affected("1.2.3-rc1")).toBe(false);
-    expect(affected("1.2.3")).toBe(true);
-    expect(affected("1.2.4-rc1")).toBe(true);
-    expect(affected("1.2.4")).toBe(false);
+    const pkg = { ecosystem: "RubyGems", name: "example" };
+    const osv = ecosystemRange([{ introduced: "1.2.3" }, { fixed: "1.2.4" }]);
+    const github = githubRange("rubygems", ">= 1.2.3, < 1.2.4");
+    for (const [release, affected] of [
+      ["1.2.3-rc1", false],
+      ["1.2.3", true],
+      ["1.2.4-rc1", true],
+      ["1.2.4", false],
+    ] as const) {
+      const gem = `${release}-${platform}`;
+      expect(affectedByOsvEntry(pkg.ecosystem, gem, osv), gem).toBe(affected);
+      expect(affectedByFrozenVersion(pkg, gem, [github]), gem).toBe(affected);
+    }
   },
 );
 
@@ -1313,6 +1325,9 @@ test("Python sink ranges respect release boundaries and local build labels", () 
   expect(affected("1.0+K", "==1.0+k")).toBeUndefined();
   expect(affected("1.0.post1.dev1", "<1.0.post1")).toBe(false);
   expect(affected("1.0.dev1", ">=1.0.dev0,<=1.0")).toBe(true);
+  expect(affected("01!1.post0.dev02", ">=1!1.post.dev,<=1!1.post0.dev10")).toBe(
+    true,
+  );
   expect(affected("1.5", ">=1.0, <2, ")).toBe(true);
   expect(affected("2.0", ">=1.0, <2,")).toBe(false);
   for (const invalid of [",", ",>=1", ">=1,,", ">=1, ,<2,"])

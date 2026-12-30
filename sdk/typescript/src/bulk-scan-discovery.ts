@@ -1,13 +1,23 @@
-import { nodeErrorCode } from "./record.js";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, writeFile } from "node:fs/promises";
+import { constants, type BigIntStats } from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import { join } from "node:path";
 import { stdin } from "node:process";
 import { Writable } from "node:stream";
 import type { Octokit } from "@octokit/core";
 import Papa from "papaparse";
+import {
+  createInventory,
+  INVENTORY_FILENAME,
+} from "./bulk-inventory-writer.js";
 import { createAuthenticatedGitHub } from "./github.js";
-import { resolveInputPath, resolveScanOutputPath } from "./runtime.js";
+import {
+  requireTrustedOutputAncestor,
+  requireOutputDirectoryOwnership,
+  resolveInputPath,
+  validateOutputDir,
+} from "./runtime.js";
+import { nullIfMissingFile, pathAncestors } from "./targets.js";
 import { CLI_NAME } from "./version.js";
 
 const GITHUB_REPOSITORIES_QUERY = `
@@ -91,6 +101,7 @@ export interface BulkScanDiscoveryDependencies {
 
 export interface BulkScanWizardResult {
   inputPath: string;
+  inventory: string;
   outputDir: string;
   githubHost: string;
 }
@@ -157,41 +168,86 @@ export async function runBulkScanWizard(
     signal,
   );
 
-  const outputDir = await resolveScanOutputPath(
-    resolveInputPath(
-      await prompt.input(
-        "Where should scan results be saved?",
-        defaultOutputDir,
-        signal,
-      ),
-      dependencies.currentDirectory(),
+  const requested = resolveInputPath(
+    await prompt.input(
+      "Where should scan results be saved?",
+      defaultOutputDir,
+      signal,
     ),
+    dependencies.currentDirectory(),
   );
-  const inputPath = join(outputDir, "repositories.csv");
-  await validateWizardOutput(outputDir);
-  prompt.write(
-    `\nReady to scan ${formatRepositoryCount(repositories.length)}?\n` +
-      `Results: ${outputDir}\nRepository list: ${inputPath}\n`,
-  );
-  if (!(await prompt.confirm("Start scanning?", false, signal))) {
-    prompt.write("\nScan canceled.\n");
-    return null;
+  const outputDir = (await validateOutputDir(requested, true))!;
+  const inputPath = join(outputDir, INVENTORY_FILENAME);
+  const reviewed = [];
+  for (const path of [...pathAncestors(outputDir)].reverse()) {
+    const entry = await lstat(path, { bigint: true }).catch(nullIfMissingFile);
+    if (!entry) break;
+    if (!entry.isDirectory())
+      throw new Error(`Expected a real directory: ${path}`);
+    reviewed.push({ path, entry });
   }
-  signal?.throwIfAborted();
+  const anchor = reviewed.at(-1)!;
+  // Hold the directory through confirmation so its identity cannot be reused.
+  // Linux O_PATH and Darwin O_SEARCH need no permission to list its contents.
+  let flags = constants.O_RDONLY;
+  if (process.platform !== "win32") {
+    flags |= constants.O_DIRECTORY | constants.O_NOFOLLOW;
+    if (process.platform === "linux") flags |= 0x200000; // O_PATH
+    if (process.platform === "darwin") flags |= 0x40000000; // O_EXEC
+  }
+  const held = await open(anchor.path, flags);
+  try {
+    const info = await held.stat({ bigint: true });
+    if (
+      !info.isDirectory() ||
+      info.ino !== anchor.entry.ino ||
+      (process.platform !== "win32" && info.dev !== anchor.entry.dev)
+    ) {
+      throw new Error(`Scan output directory changed: ${anchor.path}`);
+    }
+    if (anchor.path === outputDir) await validateWizardOutput(outputDir, info);
+    prompt.write(
+      `\nReady to scan ${formatRepositoryCount(repositories.length)}?\n` +
+        `Results: ${outputDir}\nRepository list: ${inputPath}\n`,
+    );
+    if (!(await prompt.confirm("Start scanning?", false, signal))) {
+      prompt.write("\nScan canceled.\n");
+      return null;
+    }
+    signal?.throwIfAborted();
 
-  await mkdir(outputDir, { recursive: true, mode: 0o700 });
-  await writeFile(
-    inputPath,
-    `${Papa.unparse(
+    // Recheck the reviewed path and its permissions before creating anything.
+    for (const { path, entry } of reviewed) {
+      const current = await lstat(path, { bigint: true });
+      if (
+        !current.isDirectory() ||
+        current.dev !== entry.dev ||
+        current.ino !== entry.ino
+      ) {
+        throw new Error(
+          `Scan output directory changed during confirmation: ${path}`,
+        );
+      }
+      if (path === outputDir) await validateWizardOutput(path, current);
+      else if (process.platform !== "win32") {
+        requireTrustedOutputAncestor(
+          { uid: Number(current.uid), mode: Number(current.mode) },
+          path,
+        );
+      }
+    }
+    const inventory = `${Papa.unparse(
       repositories.map(({ fullName, revision }) => ({
         id: repositoryId(fullName),
         repository: `https://${githubHost}/${fullName}.git`,
         revision,
       })),
-    )}\n`,
-    { flag: "wx", mode: 0o600, ...(signal === undefined ? {} : { signal }) },
-  );
-  return { inputPath, outputDir, githubHost };
+    )}\n`;
+    await createInventory(anchor, outputDir, inventory, signal);
+    return { inputPath, inventory, outputDir, githubHost };
+  } finally {
+    await held.close();
+  }
 }
 
 async function selectGitHubOwner(
@@ -313,25 +369,15 @@ function repositoryId(fullName: string): string {
   return `${id.slice(0, 111)}-${createHash("sha256").update(fullName).digest("hex").slice(0, 16)}`;
 }
 
-async function validateWizardOutput(outputDir: string): Promise<void> {
-  let metadata;
-  try {
-    metadata = await lstat(outputDir);
-  } catch (error) {
-    if (nodeErrorCode(error) === "ENOENT") return;
-    throw error;
-  }
-  if (!metadata.isDirectory()) {
-    throw new Error("The scan output must be a real directory.");
+async function validateWizardOutput(outputDir: string, metadata: BigIntStats) {
+  requireOutputDirectoryOwnership({ uid: Number(metadata.uid) }, outputDir);
+  if (process.platform !== "win32" && (metadata.mode & 0o022n) !== 0n) {
+    throw new Error("Scan output must not be group- or world-writable.");
   }
 
-  for (const name of ["repositories.csv", "manifest.json", "results.jsonl"]) {
-    try {
-      await lstat(join(outputDir, name));
-    } catch (error) {
-      if (nodeErrorCode(error) === "ENOENT") continue;
-      throw error;
-    }
+  for (const name of [INVENTORY_FILENAME, "manifest.json", "results.jsonl"]) {
+    if (!(await lstat(join(outputDir, name)).catch(nullIfMissingFile)))
+      continue;
     throw new Error(
       "The selected output directory already contains a repository list or scan. Choose a new directory or resume the existing scan.",
     );

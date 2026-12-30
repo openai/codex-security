@@ -26,6 +26,7 @@ function findings(severities: readonly FailureSeverity[]) {
 }
 
 const down = "\x1b[B";
+const up = "\x1b[A";
 const enter = "\r";
 const backspace = "\x7f";
 const paste = (text: string) => "\x1b[200~" + text + "\x1b[201~";
@@ -108,17 +109,19 @@ test("lists reportable findings in stable severity order and keeps the original 
 });
 
 test.each([
-  [0, "low", 4],
-  [1, "medium", 3],
-  [2, "high", 2],
-  [3, "critical", 1],
+  ["low", down + up, 4],
+  ["medium", down, 3],
+  ["high", down.repeat(2), 2],
+  ["critical", down.repeat(3), 1],
 ] as const)(
-  "preselects the severity threshold (%i)",
-  async (steps, level, count) => {
+  "shows and applies the last buffered severity choice (%s)",
+  async (level, keys, count) => {
     const { answer, result } = terminal(
       findings(["critical", "high", "medium", "low"]),
     );
-    await answer(severity, down.repeat(steps) + enter);
+    expect(await answer(severity, keys + enter)).toContain(
+      `${level} and above (${count})`,
+    );
     await answer(review, enter);
     await answer(choose, enter);
     await answer(publish, enter);

@@ -303,17 +303,6 @@ describe("saved scan logs", () => {
     ]);
   });
 
-  test("a longer divergent rollout cannot change worker ownership", async () => {
-    const first = await temporaryHome();
-    const second = await temporaryHome();
-    await writeSession(first, "parent");
-    await writeSession(first, "worker", [], { parent: "unrelated" });
-    await writeSession(second, "worker", [legacyMessage("private")], {
-      parent: "parent",
-    });
-    expect(ids(await readParentLogs([first, second]))).toEqual(["parent"]);
-  });
-
   test("collects Desktop and worker logs across homes, traversing only execution threads", async () => {
     const old = await temporaryHome();
     const cli = await temporaryHome();
@@ -842,11 +831,13 @@ describe("saved scan logs", () => {
     await expect(read()).rejects.toThrow(truncated);
   });
 
-  test("does not parse unrelated saved session bodies even when selecting between copies", async () => {
+  test("skips unrelated bodies even when a longer copy claims a worker belongs to this scan", async () => {
     const home = await temporaryHome();
     const copy = await temporaryHome();
     const privateEvent = legacyMessage("UNRELATED_PRIVATE_EVENT_BODY");
     await writeSession(home, "parent");
+    await writeSession(home, "worker", [], { parent: "unrelated" });
+    await writeSession(copy, "worker", [privateEvent], { parent: "parent" });
     await writeSession(home, "other", [privateEvent]);
     await writeSession(copy, "other", [privateEvent, privateEvent]);
     using parse = spyOn(JSON, "parse");
