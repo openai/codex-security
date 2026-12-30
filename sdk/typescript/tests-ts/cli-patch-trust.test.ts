@@ -1,14 +1,44 @@
-import { execFileSync } from "node:child_process";
+import { git } from "./git-fixture.js";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { writeCodexConfig } from "../src/config.js";
+import { privateLaunchRoot } from "../src/launch-profile-files.js";
 import {
   nativeSkillEnvironment,
   runNativeSkill,
 } from "./support/native-skill.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+
+test.each(["patch", "verify-fix", "assess-patch-risk"] as const)(
+  "%s denies private launch profiles in the active shell permissions",
+  async (command) => {
+    await using temp = await scopedTemporaryDirectory("skill-permissions-");
+    const repository = join(temp.path, "repository");
+    const environment = nativeSkillEnvironment(temp.path);
+    await mkdir(repository);
+    await mkdir(environment.CODEX_HOME, { mode: 0o700 });
+    const { turnPermissions, thread, turnSandbox } = await runNativeSkill(
+      command,
+      repository,
+      { ...environment, OPENAI_API_KEY: "SYNTHETIC_KEY" },
+    );
+    expect(turnSandbox).toBeUndefined();
+    expect(turnPermissions).toBeString();
+    const { filesystem } = thread.config.permissions[turnPermissions];
+    expect(filesystem).toMatchObject({
+      ":root": "read",
+      [await realpath(privateLaunchRoot())]: { ".": "deny" },
+    });
+    const access = Object.values<string | Record<string, string>>(
+      filesystem,
+    ).flatMap((rule) =>
+      typeof rule === "string" ? rule : Object.values(rule),
+    );
+    expect(access.includes("write")).toBe(command === "patch");
+  },
+);
 
 function markerServer(marker: string) {
   return {
@@ -40,7 +70,7 @@ test.each([
     const marker = join(temp.path, "mcp-started");
     const userMarker = join(temp.path, "user-mcp-started");
     await mkdir(repository);
-    execFileSync("git", ["init", "--quiet", repository]);
+    git(repository, "init", "--quiet");
     await writeCodexConfig(join(repository, ".codex", "config.toml"), {
       analytics: { enabled: true },
       mcp_servers: { synthetic: markerServer(marker) },

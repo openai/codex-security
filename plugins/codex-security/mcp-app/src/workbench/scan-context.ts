@@ -8,12 +8,17 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { isRecord } from "../record";
 import { readHistory } from "./database";
-import { scanFindingLimit, scanFindings } from "./finding-page";
+import { findingPreviewLimit } from "./collection-filters";
+import { scanFindings } from "./finding-page";
 import { scanContract, scanRecipe, storedDiffTarget } from "./scan-contract";
 import { scanReader } from "./completion-binding";
 import { scanFiles } from "./scan-files";
 import { scanProgressResult } from "./scan-progress";
-import { latestActivity, storedCost } from "./scan-summary";
+import {
+  latestActivity,
+  storedCost,
+  storedCompletionWarnings,
+} from "./scan-summary";
 import {
   requireScanHistory,
   resolveScanId,
@@ -58,7 +63,7 @@ function updatedAt(database: DatabaseSync, scanId: string, ...times: string[]) {
   );
   let latest = times.reduce(latestActivity, "");
   for (const row of management)
-    latest = latestActivity(latest, JSON.parse(String(row.time)));
+    latest = latestActivity(latest, JSON.parse(String(row.time)) as string);
   return latest;
 }
 
@@ -170,7 +175,7 @@ export function scanResult(
     targetSummary: scan.target_summary,
     updatedAt: latest,
     userContext: scan.user_context,
-    warnings: parseJson(String(scan.completion_warnings_json)),
+    warnings: storedCompletionWarnings(scan.completion_warnings_json),
   };
   const loadFiles = scanFiles(database, scan, includeCoverageDetails);
   const load = async () => {
@@ -270,10 +275,10 @@ export function scanContext(
         ...workspace,
         userContext: results.userContext,
         results:
-          results.findings.length > scanFindingLimit
+          results.findings.length > findingPreviewLimit
             ? {
                 ...results,
-                findings: results.findings.slice(0, scanFindingLimit),
+                findings: results.findings.slice(0, findingPreviewLimit),
                 findingsTruncated: true,
               }
             : results,

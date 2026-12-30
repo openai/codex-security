@@ -9,6 +9,7 @@ import {
   readlinkSync,
 } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
+import { z } from "zod";
 import { decodePosixBytes, encodePosixPath } from "../helpers/posix-path.js";
 import { fsPath, resolvedPathText } from "../helpers/helper-files.js";
 
@@ -17,13 +18,13 @@ import { withReadOnlyDatabase } from "../workbench/database.js";
 import { setupTools } from "../workbench/repository-scope.js";
 import { inventoryFor, type Inventory } from "./target-inventory.js";
 
-interface Selection {
-  targetPath: string;
-  includePaths: string[];
-  filePaths: string[];
-  excludePaths?: string[];
-  workbenchDatabasePath?: string;
-}
+export const selectionSchema = z.object({
+  targetPath: z.string(),
+  includePaths: z.array(z.string()),
+  filePaths: z.array(z.string()),
+  excludePaths: z.array(z.string()).optional(),
+  workbenchDatabasePath: z.string().optional(),
+});
 
 // Linux O_PATH requires no read permission on selected files and never
 // opens a FIFO or device for I/O. Inspect links without following them.
@@ -161,7 +162,7 @@ export function checkSelectedTargets({
   filePaths,
   excludePaths = [],
   workbenchDatabasePath,
-}: Selection): "ok" {
+}: z.infer<typeof selectionSchema>): "ok" {
   const files = new Set(filePaths);
   const excluded = new Set(excludePaths.map((path) => join(path)));
   const root = openRoot(targetPath);

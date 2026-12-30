@@ -1,3 +1,4 @@
+import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -60,7 +61,7 @@ async function checkout(t: TestContext) {
           "user.email=test@example.invalid",
           ...args,
         ],
-        { cwd: root, encoding: "utf8" },
+        { cwd: root, encoding: "utf8", env: gitFixtureEnv() },
       );
     git("init", "-q");
     writeFileSync(join(root, "README.md"), "original\n");
@@ -552,6 +553,25 @@ test(
         restore();
       }
     }
+  },
+);
+
+test(
+  "a deleted checkout behind a moved parent does not hide another checkout's scans",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { dir, root, init } = await checkout(t);
+    const { record, list } = registration(t);
+    const parent = join(dir, "projects");
+    const peer = init("projects/peer").root;
+    record(root, "first");
+    record(peer, "second");
+
+    rmSync(peer, { recursive: true });
+    renameSync(parent, parent + "-moved");
+    symlinkSync(parent + "-moved", parent);
+    delete process.env.CODEX_SECURITY_GIT;
+    assert.deepEqual(list(root), ["first"]);
   },
 );
 

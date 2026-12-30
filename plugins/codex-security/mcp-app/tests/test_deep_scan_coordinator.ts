@@ -26,6 +26,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { testDeepScanLifecycle } from "./deep_scan_lifecycle_cases.ts";
 import {
   DeepScanCoordinatorRegistry,
@@ -148,76 +149,59 @@ test("a transient execution failure resumes the same logical worker with its con
   );
 });
 
-async function testDiscoveryAllocatesUniqueLabelsAfterRecovery() {
-  const { fixture, store } = await coordinatorFixture({
-    maxDiscoveryRuns: 12,
-    stopAfterNoNew: 1,
+test("a replacement reserves fresh discovery and checkpoint paths for the last review", async () => {
+  const fixture = await fixtureRun({
+    workers: 4,
+    stopAfterNoNew: 6,
+    maxDiscoveryRuns: 3,
   });
-  const root = path.join(deepRoot(fixture), "workers");
-  store.run.dispatchedCount = 2;
-  store.run.workers = [
-    { ...rejectedWorker(path.join(root, "discovery-0009")), status: "failed" },
-    rejectedWorker(path.join(root, "discovery-0010")),
+  // Workers 9 and 10 exist only in saved paths under a misleading ancestor.
+  fixture.run.scanDir = path.join(fixture.run.scanDir, "service-discovery-2");
+  fixture.run.dispatchedCount = 2;
+  const workers = path.join(deepRoot(fixture), "workers");
+  fixture.run.workers = [
+    {
+      ...rejectedWorker(path.join(workers, "discovery-0009")),
+      status: "failed",
+    },
+    rejectedWorker(path.join(workers, "discovery-0010")),
   ];
-  // A stale coordinator writes its final prompt after the new coordinator's listing.
-  const occupied = path.join(root, "discovery-0011", "prompt.md");
-  const startDiscovery = store.startDiscovery.bind(store);
+  const store = new FakeStore(fixture.run);
+  const prompt = path.join(workers, "discovery-0011", "prompt.md");
+  const checkpoint = (label: string) =>
+    path.join(deepRoot(fixture), "dedup", label, "output", "result.json");
+  const existing = checkpoint("dedup-0001");
+  // The stale coordinator writes a prompt after the directory listings,
+  // then commits a checkpoint while the replacement is scanning.
+  const start = store.startDiscovery.bind(store);
   store.startDiscovery = async (...args) => {
-    await mkdir(path.dirname(occupied), { recursive: true });
-    await writeFile(occupied, "old coordinator");
-    await startDiscovery(...args);
+    await mkdir(path.dirname(prompt), { recursive: true });
+    await writeFile(prompt, "old prompt", { flag: "wx" });
+    await start(...args);
   };
   const executor = new FakeExecutor();
-  const terminal = await runCoordinator(fixture, store, executor, {
-    run: store.run,
+  const terminal = await runCoordinator(fixture, store, {
+    async run(request) {
+      await mkdir(path.dirname(existing), { recursive: true });
+      await writeFile(existing, "old checkpoint", { flag: "wx" });
+      return executor.run(request);
+    },
   });
   assert.equal(terminal?.status, "succeeded", terminal?.error);
+  assert.equal(terminal.terminalReason, "capped");
+  assert.equal(terminal.dispatchedCount, 3);
   assert.deepEqual(
     executor.attempts.map((a) => a.label),
     ["discovery-0012"],
   );
-  assert.equal(await readFile(occupied, "utf8"), "old coordinator");
-}
-
-async function testConcurrentCheckpointKeepsExistingIteration() {
-  const { fixture, store } = await coordinatorFixture({
-    workers: 4,
-    stopAfterNoNew: 6,
-    maxDiscoveryRuns: 1,
-  });
-  const gate = Promise.withResolvers<void>();
-  const executor = new FakeExecutor({
-    discoveryGates: { "discovery-0001": gate.promise },
-  });
-  const coordinator = createCoordinator(fixture, store, executor);
-  coordinator.start();
-  await executor.discoveryStarted.promise;
-  const root = path.join(deepRoot(fixture), "dedup");
-  const existing = path.join(root, "dedup-0001", "output", "result.json");
-  try {
-    // Another coordinator commits its checkpoint while this one is scanning.
-    await mkdir(path.dirname(existing), { recursive: true });
-    await writeFile(existing, "checkpoint owned by another coordinator");
-  } finally {
-    gate.resolve();
-  }
-  const terminal = await coordinator.wait(undefined, 5_000);
-  assert.equal(terminal?.status, "succeeded", terminal?.error);
-  assert.equal(terminal.terminalReason, "capped");
-  assert.equal(executor.discoveryCalls, 1);
   assert.deepEqual(
     store.iterations.map((c) => c.workerIds.length),
     [1],
   );
-  assert.equal(
-    await readFile(existing, "utf8"),
-    "checkpoint owned by another coordinator",
-  );
-  assert.equal(
-    store.iterations[0].resultPath,
-    path.join(root, "dedup-0002", "output", "result.json"),
-  );
-}
+  assert.equal(store.iterations[0].resultPath, checkpoint("dedup-0002"));
+  assert.equal(await readFile(prompt, "utf8"), "old prompt");
+  assert.equal(await readFile(existing, "utf8"), "old checkpoint");
+});
 
 async function testDiscoveryWorkersKeepOneContextAfterPersistedUpdate() {
   const fixture = await fixtureRun({
@@ -408,11 +392,24 @@ test("a classified terminal failure stops after the first attempt", async () => 
   const { fixture, store } = await coordinatorFixture();
   const message = "Request blocked by cyberPolicy.";
   const executor = new FakeExecutor({ nonRetryableDiscoveryMessage: message });
-  const terminal = await runCoordinator(fixture, store, executor);
+  // Without receipt I/O, cleanup could finish before the failure write.
+  delete fixture.run.workerUsageDirectory;
+  const updateWorker = store.updateWorker.bind(store);
+  store.updateWorker = async (update) => {
+    if (update.terminalFailure) await setImmediate();
+    return updateWorker(update);
+  };
+  const statesAtFinish: string[] = [];
+  const terminal = await runCoordinator(fixture, store, executor, {
+    log: (event) => {
+      if (event.event === "worker_finished")
+        statesAtFinish.push(discoveries(store)[0].status);
+    },
+  });
   assert.equal(terminal.status, "failed");
   assert.equal(terminal.error, message);
   assert.equal(executor.discoveryCalls, 1);
-  assert.equal(discoveries(store)[0].status, "failed");
+  assert.deepEqual(statesAtFinish, ["failed"]);
 });
 
 test("a thrown worker denial survives adoption if the coordinator cannot mark the run failed", async () => {
@@ -826,12 +823,16 @@ async function testCancellationDropsUnvalidatedDiscoveryResult() {
   assert.deepEqual(await readJson(checkpointDir, checkpoint), saved);
 }
 
-async function testDiscoveryAcceptanceFailureFinishesWorkerAsFailed() {
+async function testFailedAcceptance(
+  fault: "write failure" | "missing sequence",
+) {
   const { fixture, store } = await coordinatorFixture();
   const updateWorker = store.updateWorker.bind(store);
   store.updateWorker = async (update) => {
     if (update.kind === "discovery" && update.status === "succeeded") {
-      throw new Error("Synthetic acceptance write failed");
+      if (fault === "write failure")
+        throw new Error("Synthetic acceptance write failed");
+      return { ...(await updateWorker(update)), completionSequence: undefined };
     }
     return updateWorker(update);
   };
@@ -840,6 +841,12 @@ async function testDiscoveryAcceptanceFailureFinishesWorkerAsFailed() {
     log: (event) => events.push(event),
   });
   assert.equal(terminal?.status, "failed");
+  assert.match(
+    terminal.error ?? "",
+    fault === "write failure"
+      ? /acceptance write failed/
+      : /did not receive a completion sequence/,
+  );
   const finished = events.filter((event) => event.event === "worker_finished");
   assert.equal(finished.length, 1);
   assert.equal(finished[0].outcome, "failed");
@@ -1071,6 +1078,40 @@ async function testCoordinatorHeartbeatsStopAfterOwnershipChanges() {
     "a stale coordinator must never fail the new owner",
   );
 }
+
+test("heartbeat retries a failed parent check and honors a subsequent refusal", async () => {
+  const fixture = await fixtureRun(twoRunConfig());
+  fixture.run.coordinatorGeneration = 2;
+  const store = new FakeStore(fixture.run);
+  const refusal = "Parent stopped the scan";
+  let failures = 0;
+  let reads = 0;
+  class RefusingExecutor extends FakeExecutor {
+    async readParentRefusal() {
+      if (++reads === 1) throw new Error("parent check failed");
+      return refusal;
+    }
+  }
+  const executor = new RefusingExecutor({ blockDiscoveryAfterCalls: 0 });
+  const coordinator = startCoordinator(fixture, store, executor, {
+    threadId: "thread-fixture",
+    heartbeatIntervalMs: 5,
+    log: (event) => {
+      if (event.event === "coordinator_heartbeat_failed") failures++;
+    },
+  });
+  try {
+    const terminal = await coordinator.wait(undefined, 5_000);
+    assert.equal(terminal?.status, "failed");
+    assert.equal(terminal.error, refusal);
+    assert.equal(store.finishCalls.length, 0);
+    assert.equal(failures, 1);
+    assert.equal(reads, 2);
+  } finally {
+    coordinator.cancel("heartbeat test completed");
+    await coordinator.settled();
+  }
+});
 
 async function testCoordinatorHeartbeatsContinueDuringBlockedOwnershipRead() {
   const fixture = await fixtureRun(twoRunConfig());
@@ -1720,6 +1761,40 @@ test("a sub-millisecond limit can expire before the first dispatch", async () =>
   assert.equal(store.workers.size, 0);
 });
 
+test("worker_finished follows the terminal failure write even if executor cleanup finishes first", async () => {
+  for (const cleanupThrows of [false, true]) {
+    const { fixture, store } = await coordinatorFixture({ workers: 1 });
+    // Without usage-file I/O, a finish event can overtake the store write.
+    delete fixture.run.workerUsageDirectory;
+    const update = store.updateWorker.bind(store);
+    store.updateWorker = async (input) => {
+      if (input.terminalFailure) await setImmediate();
+      return update(input);
+    };
+    const message = "Request blocked by cyberPolicy.";
+    const savedAtFinish: (string | undefined)[] = [];
+    const terminal = await runCoordinator(
+      fixture,
+      store,
+      {
+        async run(request) {
+          request.onNonRetryableError?.(codexWorkerTurnError(message));
+          if (cleanupThrows) throw new Error("later cleanup failure");
+          return {};
+        },
+      },
+      {
+        log(event) {
+          if (event.event === "worker_finished")
+            savedAtFinish.push(store.run.error);
+        },
+      },
+    );
+    assert.equal(terminal?.error, message);
+    assert.deepEqual(savedAtFinish, [message]);
+  }
+});
+
 async function testTerminalFailureStopsDispatchBeforeWorkerShutdown() {
   const { fixture, store } = await coordinatorFixture({
     workers: 2,
@@ -1822,8 +1897,6 @@ for (const mode of ["quota", "deadline"] as const)
 for (const limit of [1, 2])
   test(`restart replays mixed outcomes in dispatch order with error limit ${limit}`, () =>
     testRestartRestoresDispatchOrderAfterMixedResults(limit));
-test(testDiscoveryAllocatesUniqueLabelsAfterRecovery);
-test(testConcurrentCheckpointKeepsExistingIteration);
 test(testDiscoveryWorkersKeepOneContextAfterPersistedUpdate);
 test(testWorkerScopedCandidateSourceAggregation);
 test(testDiscoveryPhasePersistenceFailureStopsDispatch);
@@ -1832,7 +1905,9 @@ test(testCancellationAfterCommittedAggregateRemainsCanceled);
 test(testRejectedFinishDoesNotOverwriteReplacementManifest);
 test(testWaiterDetachAndCancellation);
 test(testCancellationDropsUnvalidatedDiscoveryResult);
-test(testDiscoveryAcceptanceFailureFinishesWorkerAsFailed);
+for (const fault of ["write failure", "missing sequence"] as const)
+  test(`discovery acceptance ${fault} finishes the worker as failed`, () =>
+    testFailedAcceptance(fault));
 test(testCancellationDuringDiscoveryAcceptanceRejectsLateSuccess);
 test(testTerminalReadFailureIsNotRecordedAsPublicationFailure);
 test(testCoordinatorHeartbeatsStopAfterOwnershipChanges);

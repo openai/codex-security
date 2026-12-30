@@ -1,5 +1,5 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { dirname, join, parse, sep } from "node:path";
 import { test, type TestContext } from "node:test";
 import { repositoryTools } from "../src/workbench/git-generation.ts";
@@ -16,7 +16,7 @@ const temporary = testDirectories(test);
 
 test("history repair requires a recorded checkout and can find Git from the filesystem root", async (t) => {
   const repo = await temporary.create("unscanned-workspace-");
-  execFileSync("git", ["init", "-q", repo]);
+  fixtureGit(repo, ["init", "-q"]);
   t.after(replaceEnvironment({ CODEX_SECURITY_GIT: undefined }));
   const database = open(t, ":memory:", migrationsThrough(66));
   database
