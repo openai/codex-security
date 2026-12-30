@@ -11,6 +11,7 @@ import {
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { readJson, writeJson } from "./support/json.ts";
+import { importSource } from "./import-module.ts";
 import { reviewSurface } from "./scan-draft-fixture.ts";
 import {
   draftApi,
@@ -112,6 +113,25 @@ async function revisions(t: TestContext, layout: "parent" | "worker") {
   }
   return { writer, interrupted, write, finish };
 }
+
+test("moving a finding preserves its anchor but not a location-only identity", async () => {
+  const { scanFindingIdentity } = await importSource(
+    "src/artifact-scan-draft.ts",
+  );
+  const original = finding("First", { locations: [location(10)] });
+  const moved = { ...original, locations: [location(20)] };
+  assert.notEqual(scanFindingIdentity(original), scanFindingIdentity(moved));
+  const identity = { anchor: "shared", instance: "first" };
+  const key = scanFindingIdentity({ ...original, identity });
+  assert.equal(scanFindingIdentity({ ...moved, identity }), key);
+  assert.notEqual(
+    scanFindingIdentity({
+      ...moved,
+      identity: { ...identity, instance: "second" },
+    }),
+    key,
+  );
+});
 
 test("the first checkpoint seals with the same readable anchors and sibling instances as publication", async (t) => {
   const pair = await revisions(t, "parent");
