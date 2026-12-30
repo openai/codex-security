@@ -147,7 +147,7 @@ const propertyLimit = 256;
 
 // Expand properties with the values the child project sees. A property that
 // is unknown or refers to itself leaves the whole value undefined.
-function interpolator(chain: readonly Project[]) {
+function interpolator(chain: readonly Project[], nestedLimit = propertyLimit) {
   const [project] = chain;
   const values = new Map<string, string>();
   for (const { properties } of chain)
@@ -183,15 +183,12 @@ function interpolator(chain: readonly Project[]) {
     offset: 0,
     result: "",
   });
-  return function expand(
-    value: string | undefined,
-    resultLimit = propertyLimit,
-  ) {
+  return function expand(value: string | undefined, resultLimit = nestedLimit) {
     if (!value?.includes("${")) return value || undefined;
     const pending = [frame("", value)];
     while (pending.length) {
       const current = pending.at(-1)!;
-      const limit = current.name ? propertyLimit : resultLimit;
+      const limit = current.name ? nestedLimit : resultLimit;
       reference.lastIndex = current.offset;
       const match = reference.exec(current.value);
       const end = match?.index ?? current.value.length;
@@ -227,30 +224,39 @@ function extension(type: string | undefined) {
 
 function localArtifacts(
   projects: ReadonlyMap<string, Project>,
-  contexts: ReadonlyMap<Project, { expand: ReturnType<typeof interpolator> }>,
+  contexts: ReadonlyMap<
+    Project,
+    { chain: readonly Project[]; expand: ReturnType<typeof interpolator> }
+  >,
 ) {
-  // A module property can expand to a path up to the checkout root and
-  // then down to any inventoried POM.
+  // Module paths may exceed coordinate length. Bound their growth by the
+  // longest inventoried POM path, while allowing the original relative prefix.
   let longestPath = 0;
   for (const path of projects.keys())
     longestPath = Math.max(longestPath, path.length);
   const children = new Map<Project, Project[]>();
   const nested = new Set<Project>();
-  for (const [project, { expand }] of contexts) {
-    if (expand(project.packaging) !== "pom") continue;
+  const unresolvedModules = new Set<string>();
+  for (const [project, { chain, expand }] of contexts) {
+    if (!project.modules.length || expand(project.packaging) !== "pom")
+      continue;
+    // A property can hold the whole path, with an explicit "./" and one
+    // "../" per directory back to the root. Cache it apart from coordinates.
     const depth = project.path.split("/").length - 1;
-    const relativeLimit = "../".length * depth + longestPath;
+    const prefixLength = "./".length + depth * "../".length;
+    const pathLimit = Math.max(propertyLimit, longestPath + prefixLength);
+    const expandPath = interpolator(chain, pathLimit);
     const members: Project[] = [];
     for (const path of project.modules) {
       const member = relativeProject(
         projects,
         project.path,
-        expand(path, Math.max(propertyLimit, path.length + relativeLimit)),
+        expandPath(path, Math.max(pathLimit, path.length + longestPath)),
       );
       if (member) {
         members.push(member);
         nested.add(member);
-      }
+      } else unresolvedModules.add(`${project.path}: ${path}`);
     }
     children.set(project, members);
   }
@@ -281,7 +287,7 @@ function localArtifacts(
         local.get(member)?.intersection(artifacts) ?? artifacts,
       );
   }
-  return local;
+  return { local, unresolvedModules: [...unresolvedModules].sort() };
 }
 
 /**
@@ -297,7 +303,7 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
       return [project, { chain, expand: interpolator(chain) }] as const;
     }),
   );
-  const local = localArtifacts(projects, contexts);
+  const { local, unresolvedModules } = localArtifacts(projects, contexts);
   const name = (element: Element, expand: ReturnType<typeof interpolator>) => {
     const group = expand(field(element, "groupId"));
     const artifact = expand(field(element, "artifactId"));
@@ -362,6 +368,7 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
   }
   return {
     packages,
+    unresolvedModules,
     unresolved: [...unresolved].sort(),
     unresolvedParents: [...unresolvedParents].sort(),
   };
