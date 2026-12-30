@@ -857,7 +857,7 @@ describe("publish scan", () => {
               scanId: firstId,
               scanDir: first,
               targetPath: join(root, "project"),
-              targetSummary: "Uncommitted changes",
+              targetSummary: "Commit\n\u001b[2J27409f8",
               findingCount: 1,
               completedAt: "20260815T030500+0200",
               progress: complete,
@@ -890,6 +890,10 @@ describe("publish scan", () => {
         expect(labels).toEqual([
           "project 1 finding 1 hour ago ...abc123",
           "payments-api service 3 findings 2 minutes ago ...def456",
+        ]);
+        expect(choices.map((choice) => choice.searchText)).toEqual([
+          "project Commit 27409f8",
+          "payments-api service",
         ]);
         expect(choices[1]!.label).not.toMatch(
           /\u001b\[(?:2J|31m)|[\u0007\u0008]/u,

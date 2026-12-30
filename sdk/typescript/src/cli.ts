@@ -948,6 +948,12 @@ function publicationDestination(
   };
 }
 
+function publicationPickerText(value: string): string {
+  return stripVTControlCharacters(value)
+    .replaceAll(/[\u0000-\u001F\u007F-\u009F]/gu, " ")
+    .replace(/\s+/gu, " ");
+}
+
 function publicationScanAge(timestamp: string, now: number): string {
   const elapsed = savedScanElapsedMs(timestamp, now);
   if (!Number.isFinite(elapsed)) return "unknown";
@@ -5186,17 +5192,14 @@ export async function main(
               }
               const targetSummary = scan["targetSummary"];
               const targetPath = scan["targetPath"];
-              // The summary can describe the selected changes instead.
-              const repository = stripVTControlCharacters(
-                typeof targetPath === "string" && targetPath.trim()
-                  ? basename(targetPath)
-                  : typeof targetSummary === "string" && targetSummary.trim()
-                    ? targetSummary.trim()
-                    : "unknown repository",
-              )
-                .replaceAll(/[\u0000-\u001F\u007F-\u009F]/gu, " ")
-                .replace(/\s+/gu, " ")
-                .trim();
+              // Diff summaries can identify a commit. Keep them searchable.
+              const summary = isNonEmptyString(targetSummary)
+                ? publicationPickerText(targetSummary).trim()
+                : "";
+              const folder = isNonEmptyString(targetPath)
+                ? publicationPickerText(basename(targetPath)).trim()
+                : "";
+              const repository = folder || summary || "unknown repository";
               const completedAt = scan["completedAt"];
               const startedAt = scan["startedAt"];
               const updatedAt = scan["updatedAt"];
@@ -5213,10 +5216,7 @@ export async function main(
                 typeof findingCount === "number"
                   ? formatItemCount(findingCount, "finding")
                   : "unknown findings";
-              const shortScanId = `...${stripVTControlCharacters(scanId)
-                .replaceAll(/[\u0000-\u001F\u007F-\u009F]/gu, " ")
-                .replace(/\s+/gu, " ")
-                .slice(-6)}`;
+              const shortScanId = `...${publicationPickerText(scanId).slice(-6)}`;
               repositories.set(
                 resolveCliPath(currentDirectory, directory),
                 repository,
@@ -5228,6 +5228,10 @@ export async function main(
               return [
                 {
                   repository,
+                  searchText:
+                    summary && summary !== repository
+                      ? `${repository} ${summary}`
+                      : repository,
                   findings,
                   age: publicationScanAge(timestamp, now),
                   scanId: shortScanId,
@@ -5281,7 +5285,7 @@ export async function main(
                 : fitted;
 
               return {
-                searchText: row.repository,
+                searchText: row.searchText,
                 label: stacked
                   ? fitCell(repository, repositoryWidth) +
                     "  " +
