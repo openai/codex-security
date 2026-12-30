@@ -505,7 +505,9 @@ test("bounds Maven substitutions without losing sibling dependencies", () => {
   ]);
 });
 
-test("long literal and interpolated module paths keep reactor dependencies local", () => {
+test.each([0, 16])("long Maven paths stay local at depth %i", (depth) => {
+  const rootPath = "sub/".repeat(depth) + "pom.xml";
+  const up = "../".repeat(depth);
   const segment = "nested/".repeat(24);
   const prefix = segment + segment;
   const lib = parseProject(
@@ -513,23 +515,23 @@ test("long literal and interpolated module paths keep reactor dependencies local
     "<project><groupId>org.example</groupId><artifactId>lib</artifactId><version>1.0</version></project>",
   );
   for (const path of [
-    prefix + "lib",
-    prefix + "${module}",
-    "${segment}${segment}${module}",
+    up + prefix + "lib",
+    up + prefix + "${module}",
+    "${first}${segment}${module}",
   ]) {
     const root = pom(
       "root",
       modules(path) +
-        `<properties><segment>${segment}</segment><module>lib</module></properties>` +
+        `<properties><first>${up}${segment}</first><segment>${segment}</segment><module>lib</module></properties>` +
         dependencies(dependency("lib", "1.0")),
     );
     const { packages, unresolved } = projectDependencies(
       new Map([
-        ["pom.xml", parseProject("pom.xml", root)],
+        [rootPath, parseProject(rootPath, root)],
         [lib.path, lib],
       ]),
     );
     expect(unresolved).toEqual([]);
-    expect(packages.get("pom.xml")).toEqual([]);
+    expect(packages.get(rootPath)).toEqual([]);
   }
 });

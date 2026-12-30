@@ -229,8 +229,8 @@ function localArtifacts(
   projects: ReadonlyMap<string, Project>,
   contexts: ReadonlyMap<Project, { expand: ReturnType<typeof interpolator> }>,
 ) {
-  // Module paths may exceed coordinate length. Bound their growth by the
-  // longest inventoried POM path, while allowing the original relative prefix.
+  // A module property can expand to a path up to the checkout root and
+  // then down to any inventoried POM.
   let longestPath = 0;
   for (const path of projects.keys())
     longestPath = Math.max(longestPath, path.length);
@@ -238,12 +238,14 @@ function localArtifacts(
   const nested = new Set<Project>();
   for (const [project, { expand }] of contexts) {
     if (expand(project.packaging) !== "pom") continue;
+    const depth = project.path.split("/").length - 1;
+    const relativeLimit = "../".length * depth + longestPath;
     const members: Project[] = [];
     for (const path of project.modules) {
       const member = relativeProject(
         projects,
         project.path,
-        expand(path, Math.max(propertyLimit, path.length + longestPath)),
+        expand(path, Math.max(propertyLimit, path.length + relativeLimit)),
       );
       if (member) {
         members.push(member);
