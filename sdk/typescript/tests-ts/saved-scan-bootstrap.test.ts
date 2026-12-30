@@ -1356,3 +1356,24 @@ test("scan lookups preserve prefixes and UUID spellings but resolved IDs are exa
       "different scan",
     );
 });
+
+test("latest can select a healthy clone when the caller's older scan has invalid cost", async () => {
+  const f = await workspace(true);
+  const clone = join(f.root, "clone");
+  cloneWithMatchingOrigin(f.repository, clone);
+  const [local, winner] = await f.complete([f.repository, clone]);
+  using db = f.open();
+  db.query("UPDATE scans SET updated_at=? WHERE id=?").run(
+    "2099-01-01T00:00:00Z",
+    winner!.scanId,
+  );
+  const corruptOnly = db.query(
+    `UPDATE scans SET cost_json=CASE id WHEN ? THEN '{"estimatedUsd":1e400}' END`,
+  );
+  corruptOnly.run(local!.scanId);
+  await expect(f.select(local!.scanId)).rejects.toThrow(/non-finite numbers/u);
+  expect(await f.select("latest")).toBe(winner!.scanId);
+  corruptOnly.run(winner!.scanId);
+  expect(await f.select(local!.scanId)).toBe(local!.scanId);
+  await expect(f.select("latest")).rejects.toThrow(/non-finite numbers/u);
+});
