@@ -3110,6 +3110,23 @@ describe("live scan cost tracking", () => {
     ]);
   });
 
+  test("rejects a delayed live message after its saved response and native copies", async () => {
+    const { parent, tracker, poll, updates } = await parentReplay();
+    const earlier = scanProgress("validation", 8, 8);
+    const later = scanProgress("reporting", 8, 8);
+    const text = progressText(earlier);
+    await poll(
+      parent,
+      responseMessage(text),
+      customToolOutput(progressText(later)),
+      nativeMessage(text),
+    );
+    expect(updates).toEqual([earlier, later]);
+    expect(
+      tracker.recordParentProgress(earlier, completedMessage("late", text)),
+    ).toBe(false);
+  });
+
   test("a repeated multipart response advances before its matching native copy", async () => {
     const { parent, tracker, updates, poll } = await parentReplay();
     tracker.beginParentTurn(true);
