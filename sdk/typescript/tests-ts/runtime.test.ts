@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import { collidingInodes } from "./support/colliding-inodes.js";
 import { nativeRequest } from "./support/native-request.js";
 
@@ -223,6 +224,11 @@ describe("plugin runtime preparation", () => {
     expect(bundledPluginCandidates(join(root, "mcp", "server.mjs"))).toEqual([
       root,
     ]);
+    expect(
+      bundledPluginCandidates(
+        pathToFileURL(join(root, "mcp", "helpers.mjs")).href,
+      ),
+    ).toEqual([root]);
     expect(bundledPluginCandidates(join(root, "other", "server.mjs"))).toEqual(
       [],
     );

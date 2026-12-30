@@ -740,7 +740,12 @@ esac
 `,
       );
       await chmod(aws, 0o755);
-      process.env.PATH = bin + delimiter + oldPath;
+      // A second AWS installation can be an alias. Inspecting it must
+      // still find the helper bundled with the plugin adapter.
+      const aliases = join(root, "aliases");
+      await mkdir(aliases);
+      await symlink(aws, join(aliases, "aws"));
+      process.env.PATH = [bin, aliases, oldPath].join(delimiter);
       const { runWorkbench } = await importSource("src/workbench-client.ts");
       const { createScanArtifactContext } = await importSource(
         "src/artifact-context.ts",
