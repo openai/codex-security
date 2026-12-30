@@ -9,6 +9,7 @@ import zlib from "node:zlib";
 import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import {
   readScanBudgetUsage,
+  sessionFiles,
   ScanCostTracker,
   type ScanSessionEvent,
   type ScanUsageObservation,
@@ -57,6 +58,19 @@ import {
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const codexHome = useTestDirectory(afterEach, "codex-security-cost-");
+
+test("session discovery includes nested compressed logs and skips partial writes", async () => {
+  const home = await codexHome();
+  const dated = join(home, "2026", "01", "02");
+  await filesystem.mkdir(dated, { recursive: true });
+  const plain = join(home, "rollout.jsonl");
+  const compressed = join(dated, "rollout.jsonl.zst");
+  for (const file of [plain, compressed, plain + ".tmp", compressed + ".tmp"])
+    await writeFile(file, "");
+  const found = [];
+  for await (const file of sessionFiles(home)) found.push(file);
+  expect(found.sort()).toEqual([plain, compressed].sort());
+});
 
 test("warning-only budget measurements keep the reason for partial coverage in terminal receipts", async () => {
   const tracker = new ScanCostTracker({
