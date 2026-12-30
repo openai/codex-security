@@ -3,8 +3,10 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { withCredentialHomeLock } from "./runtime.js";
+import { logonQuietPeriods, waitForWindowsSetup } from "./windows-sandbox.js";
 
 interface Message {
+  error?: { code?: number; message?: string; data?: { kind?: string } };
   id?: number | string;
   method?: string;
   params?: { sandbox?: unknown; processId?: string };
@@ -22,6 +24,39 @@ function launchesRunner({ method, params }: Message) {
   );
 }
 
+// Only the native runner's pre-spawn rejection proves the user command
+// never started. Never infer this from output, exit status or a partial error.
+function rejectedLogon(request: Message, response: Message) {
+  const { error } = response;
+  if (
+    error?.code !== -32603 ||
+    "result" in response ||
+    !request.params?.sandbox
+  )
+    return false;
+  if (request.method === "process/start")
+    return (
+      request.params.processId !== undefined &&
+      error.data?.kind === "spawnFailed" &&
+      error.message === "CreateProcessWithLogonW failed: 1326"
+    );
+  // Only read-only helpers are safe to repeat. In particular fs/open can
+  // replace a file and discovery batches can have partial results.
+  return (
+    [
+      "fs/readFile",
+      "fs/getMetadata",
+      "fs/getMetadataBatch",
+      "fs/canonicalize",
+      "fs/readDirectory",
+      "fs/walk",
+    ].includes(request.method ?? "") &&
+    error.data === undefined &&
+    error.message ===
+      "fs sandbox helper failed with status exit code: 1: windows sandbox failed: CreateProcessWithLogonW failed: 1326"
+  );
+}
+
 // Both sides can initiate RPCs. Forward the original lines unchanged, including
 // callbacks and process I/O while the server is starting a sandbox.
 export async function relayWindowsExecutor(
@@ -32,7 +67,13 @@ export async function relayWindowsExecutor(
   const cancel = new AbortController();
   const { signal } = cancel;
   const stopped = Promise.withResolvers<void>();
-  let active: { id: number | string; done: () => void } | undefined;
+  let active:
+    | {
+        request: Message;
+        cancelRetry: AbortController;
+        done: (failure?: string) => void;
+      }
+    | undefined;
   let queue = Promise.resolve();
   const pending = new Map<string, string[]>();
 
@@ -41,9 +82,54 @@ export async function relayWindowsExecutor(
     if (!stream.write(line + "\n")) await once(stream, "drain", { signal });
   }
 
+  // Once a control request or event identifies this process, a retry
+  // could lose a cancellation or duplicate a command that already ran.
+  function observeProcess(message: Message) {
+    if (
+      active &&
+      message.params?.processId !== undefined &&
+      message.params.processId === active.request.params?.processId &&
+      message.method?.startsWith("process/")
+    )
+      active.cancelRetry.abort();
+  }
+
+  async function launch(request: Message, line: string) {
+    const processId = request.params?.processId;
+    const cancelRetry = new AbortController();
+    const recovery = AbortSignal.any([signal, cancelRetry.signal]);
+    for (let attempt = 0; ; attempt++) {
+      const reply = Promise.withResolvers<string | undefined>();
+      active = { request, cancelRetry, done: reply.resolve };
+      await send(server.output, line);
+      if (processId !== undefined) {
+        const waiting = pending.get(processId);
+        if (waiting?.length) {
+          cancelRetry.abort();
+          for (const control of waiting) await send(server.output, control);
+        }
+        pending.delete(processId);
+      }
+      const failed = await reply.promise;
+      if (failed === undefined || signal.aborted) break;
+      const quietMs = logonQuietPeriods[attempt];
+      if (
+        quietMs === undefined ||
+        recovery.aborted ||
+        !(await waitForWindowsSetup(quietMs, recovery)) ||
+        recovery.aborted
+      ) {
+        if (!signal.aborted) await send(client.output, failed);
+        break;
+      }
+    }
+    active = undefined;
+  }
+
   async function requests() {
     for await (const line of createInterface({ input: client.input })) {
       const request: Message = JSON.parse(line);
+      observeProcess(request);
       const { id, method } = request;
       const processId = request.params?.processId;
       // Do not let terminate, signal or stdin overtake a queued start.
@@ -63,25 +149,7 @@ export async function relayWindowsExecutor(
       if (method === "process/start" && processId !== undefined)
         pending.set(processId, []);
       queue = queue.then(() =>
-        withCredentialHomeLock(
-          home,
-          async () => {
-            signal.throwIfAborted();
-            const reply = Promise.withResolvers<void>();
-            active = { id, done: reply.resolve };
-            await send(server.output, line);
-            if (processId !== undefined) {
-              const waiting = pending.get(processId);
-              if (waiting)
-                for (const control of waiting)
-                  await send(server.output, control);
-              pending.delete(processId);
-            }
-            await reply.promise;
-            active = undefined;
-          },
-          signal,
-        ),
+        withCredentialHomeLock(home, () => launch(request, line), signal),
       );
       queue.catch(stopped.reject);
     }
@@ -90,13 +158,19 @@ export async function relayWindowsExecutor(
   async function responses() {
     for await (const line of createInterface({ input: server.input })) {
       const response: Message = JSON.parse(line);
+      observeProcess(response);
       if (
         active &&
-        response.id === active.id &&
+        response.id === active.request.id &&
         !("method" in response) &&
         ("result" in response || "error" in response)
-      )
+      ) {
+        if (rejectedLogon(active.request, response)) {
+          active.done(line);
+          continue;
+        }
         active.done();
+      }
       await send(client.output, line);
     }
   }

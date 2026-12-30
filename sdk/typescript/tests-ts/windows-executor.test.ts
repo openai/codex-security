@@ -1,6 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
+import * as sandbox from "../src/windows-sandbox.js";
 import { relayWindowsExecutor } from "../src/windows-executor.js";
 import { withCredentialHomeLock } from "../src/runtime.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -99,4 +100,128 @@ test("Windows logon lock is released if the executor disconnects during a blocke
   client.input.end();
   input.end();
   await withCredentialHomeLock(home.path, async () => {});
+});
+
+const start =
+  '{"id":7,"method":"process/start","params":{"processId":"p","sandbox":{"permissions":"original"},"argv":["synthetic"],"seq":9223372036854775807}}';
+const rejected =
+  '{"id":7,"error":{"code":-32603,"message":"CreateProcessWithLogonW failed: 1326","data":{"kind":"spawnFailed"}}}';
+const fsRead =
+  '{"id":7,"method":"fs/readFile","params":{"sandbox":{},"path":"AGENTS.md"}}';
+const fsFailed =
+  '{"id":7,"error":{"code":-32603,"message":"fs sandbox helper failed with status exit code: 1: windows sandbox failed: CreateProcessWithLogonW failed: 1326"}}';
+
+async function withRelay(
+  check: (
+    client: ReturnType<typeof peer>,
+    server: ReturnType<typeof peer>,
+  ) => Promise<void>,
+) {
+  await using home = await scopedTemporaryDirectory("windows-recovery-");
+  const client = peer();
+  const server = peer();
+  const running = relayWindowsExecutor(home.path, client, server);
+  try {
+    await check(client, server);
+  } finally {
+    client.input.end();
+    await running;
+    server.input.end();
+  }
+}
+
+test("repeated rotations retry only rejected native logons, retaining the original permissions and one response", async () => {
+  using wait = spyOn(sandbox, "waitForWindowsSetup").mockResolvedValue(true);
+  await withRelay(async (client, server) => {
+    for (const [request, error] of [
+      [start, rejected],
+      [fsRead, fsFailed],
+    ] as const) {
+      client.send(request);
+      expect(await server.read()).toBe(request);
+      for (let i = 0; i < 2; i++) {
+        server.send(error);
+        // A failed launch must stay internal until recovery finishes.
+        const next = await server.read();
+        expect(next).toBe(request);
+      }
+      const ok = '{"id":7,"result":{"ok":true}}';
+      server.send(ok);
+      expect(await client.read()).toBe(ok);
+    }
+  });
+  expect(wait).toHaveBeenCalledTimes(4);
+});
+
+test("logon recovery stops at the retry limit, on lockout, and for ambiguous or mutating operations", async () => {
+  using wait = spyOn(sandbox, "waitForWindowsSetup").mockResolvedValue(true);
+  await withRelay(async (client, server) => {
+    client.send(start);
+    for (let i = 0; i < 3; i++) {
+      expect(await server.read()).toBe(start);
+      server.send(rejected);
+    }
+    expect(await client.read()).toBe(rejected);
+    expect(wait).toHaveBeenCalledTimes(2);
+    for (const [request, error] of [
+      [start, rejected.replace("1326", "1909")],
+      [start, rejected.replace("spawnFailed", "sandboxPreparation")],
+      [start, rejected.replace("-32603", "-32602")],
+      [
+        start,
+        rejected.replace("CreateProcess", "child reported CreateProcess"),
+      ],
+      [
+        start,
+        '{"id":7,"result":{"message":"CreateProcessWithLogonW failed: 1326"}}',
+      ],
+      [fsRead.replace("readFile", "writeFile"), fsFailed],
+      [fsRead.replace("readFile", "open"), fsFailed],
+    ] as const) {
+      client.send(request);
+      expect(await server.read()).toBe(request);
+      server.send(error);
+      expect(await client.read()).toBe(error);
+    }
+    expect(wait).toHaveBeenCalledTimes(2);
+    wait.mockResolvedValueOnce(false);
+    client.send(start);
+    expect(await server.read()).toBe(start);
+    server.send(rejected);
+    expect(await client.read()).toBe(rejected);
+    expect(wait).toHaveBeenCalledTimes(3);
+  });
+});
+
+test("termination during recovery and process activity prevent redispatch", async () => {
+  const waiting = Promise.withResolvers<void>();
+  using wait = spyOn(sandbox, "waitForWindowsSetup").mockImplementation(
+    async (_, signal) => {
+      waiting.resolve();
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      return false;
+    },
+  );
+  await withRelay(async (client, server) => {
+    client.send(start);
+    expect(await server.read()).toBe(start);
+    server.send(rejected);
+    await waiting.promise;
+    const stop =
+      '{"id":8,"method":"process/terminate","params":{"processId":"p"}}';
+    client.send(stop);
+    expect(await server.read()).toBe(stop);
+    expect(await client.read()).toBe(rejected);
+    client.send(start);
+    expect(await server.read()).toBe(start);
+    const output =
+      '{"method":"process/output","params":{"processId":"p","seq":1}}';
+    server.send(output);
+    expect(await client.read()).toBe(output);
+    server.send(rejected);
+    expect(await client.read()).toBe(rejected);
+    expect(wait).toHaveBeenCalledTimes(1);
+  });
 });

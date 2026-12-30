@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   link,
@@ -12,6 +13,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, extname, join } from "node:path";
+import { promisify } from "node:util";
 import { stringify } from "smol-toml";
 import { isBundledExecutable } from "./codex-sdk-environment.js";
 import { SandboxUnavailableError } from "./errors.js";
@@ -167,6 +169,59 @@ export async function windowsSandbox(
   );
 }
 
+// Each failed native launch has already tried two logons. Bound the number
+// of further attempts to limit lockout risk, even if provisioning never stops.
+// Allow another installation to finish both provisioning and its own retry.
+export const logonQuietPeriods = [6_000, 8_000] as const;
+
+// The pinned Windows helper holds this mutex while changing the machine
+// accounts. Observe its lifetime without acquiring it (native repair needs it).
+// Normal users cannot open the admin-only mutex while it exists.
+export async function waitForWindowsSetup(
+  quietMs: (typeof logonQuietPeriods)[number],
+  signal: AbortSignal,
+) {
+  const root = process.env["SystemRoot"];
+  if (!root || signal.aborted) return false;
+  const shell = join(root, "System32", "WindowsPowerShell", "v1.0");
+  const script = String.raw`
+    $ErrorActionPreference = 'Stop'
+    $quiet = [Diagnostics.Stopwatch]::StartNew()
+    do {
+      [Threading.Thread]::Sleep(100)
+      $handle = $null
+      try {
+        if ([Threading.Mutex]::TryOpenExisting('Global\CodexSandboxSetup', [ref]$handle)) {
+          $handle.Dispose()
+          $quiet.Restart()
+        }
+      } catch [UnauthorizedAccessException] {
+        $quiet.Restart()
+      }
+    } while ($quiet.ElapsedMilliseconds -lt [int]$env:QUIET_MS)
+  `;
+  try {
+    await promisify(execFile)(
+      join(shell, "powershell.exe"),
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+      {
+        env: {
+          SystemRoot: root,
+          PSModulePath: join(shell, "Modules"),
+          QUIET_MS: String(quietMs),
+        },
+        windowsHide: true,
+        signal,
+        timeout: 15_000,
+      },
+    );
+    return !signal.aborted;
+  } catch {
+    // If setup never settles or cannot be observed, keep the native error.
+    return false;
+  }
+}
+
 async function checkLogon(
   command: CodexCommand,
   executor: string,
@@ -178,6 +233,7 @@ async function checkLogon(
       "SystemRoot is required to run the Windows sandbox.",
     );
   const timeout = AbortSignal.timeout(60_000);
+  const deadline = signal ? AbortSignal.any([timeout, signal]) : timeout;
   const probe = () =>
     runCodexCommand(
       command,
@@ -201,17 +257,21 @@ async function checkLogon(
         USERPROFILE: process.env["USERPROFILE"],
       },
       undefined,
-      signal ? AbortSignal.any([timeout, signal]) : timeout,
+      deadline,
       { cwd: executor },
     );
   let result = await probe();
-  // A different application can still rotate these machine accounts during
-  // setup. Retry only the no-op logon, before starting any model or tool work.
-  if (
-    !result.success &&
-    /CreateProcessWithLogonW failed: 1326\b/u.test(result.stderr)
-  )
+  for (const quietMs of logonQuietPeriods) {
+    if (
+      result.success ||
+      !/CreateProcessWithLogonW failed: 1326\s*$/u.test(result.stderr)
+    )
+      break;
+    const ready = await waitForWindowsSetup(quietMs, deadline);
+    deadline.throwIfAborted();
+    if (!ready) break;
     result = await probe();
+  }
   if (!result.success)
     throw new SandboxUnavailableError(
       "Windows sandbox setup failed: " + result.stderr.trim(),

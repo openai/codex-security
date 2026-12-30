@@ -245,11 +245,18 @@ the login before its peers try to start. This coordinates shell startup and
 sandboxed filesystem requests. The shells can run concurrently, and the SDK
 does not replay commands or provider requests.
 
-An independent installation can reset the password again during native
-recovery. If Windows reports `CreateProcessWithLogonW failed: 1326` after
-recovery, let other setup processes finish before retrying. Error 1909 means
-the sandbox account is locked. Wait for the Windows lockout period to expire
-before retrying.
+If another installation resets the password again during recovery, Windows
+can reject the new login with `CreateProcessWithLogonW failed: 1326`. The SDK
+can retry the initial login check, a shell launch rejected before the command
+started, or a read-only filesystem request up to twice. It uses noninteractive
+Windows PowerShell to check for sandbox setup activity. It waits for six
+seconds without activity before the first retry and eight before the second.
+Each wait times out after 15 seconds.
+
+If setup keeps running or PowerShell cannot check it, the SDK returns the
+login error. Let other setup processes finish before retrying. Error 1909
+means the sandbox account is locked. Wait for the Windows lockout period to
+expire before retrying.
 
 Temporary files are removed when validation exits or the SDK client closes.
 An abrupt exit can leave files behind. Saved private replay settings persist

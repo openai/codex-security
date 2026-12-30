@@ -64,9 +64,9 @@ test.skipIf(process.platform !== "win32")(
       stdout: "",
       stderr: "windows sandbox failed: CreateProcessWithLogonW failed: 1326",
     };
-    probe.mockResolvedValueOnce(failure);
+    probe.mockResolvedValueOnce(failure).mockResolvedValueOnce(failure);
     const next = await start();
-    expect(probe).toHaveBeenCalledTimes(3);
+    expect(probe).toHaveBeenCalledTimes(4);
     await Bun.write(path, generated + "# another install");
     await expect(start()).rejects.toThrow(
       "different Codex Security installation",
@@ -77,13 +77,17 @@ test.skipIf(process.platform !== "win32")(
     await next![Symbol.asyncDispose]();
     expect(await Bun.file(path).text()).toBe(settings);
     await unlink(path);
-    probe.mockResolvedValueOnce(failure).mockResolvedValueOnce(failure);
+    probe
+      .mockResolvedValueOnce(failure)
+      .mockResolvedValueOnce(failure)
+      .mockResolvedValueOnce(failure);
     await expect(start()).rejects.toThrow("1326");
-    expect(probe).toHaveBeenCalledTimes(5);
+    expect(probe).toHaveBeenCalledTimes(7);
     probe.mockResolvedValueOnce({ ...failure, stderr: "access denied" });
     await expect(start()).rejects.toThrow("access denied");
-    expect(probe).toHaveBeenCalledTimes(6);
+    expect(probe).toHaveBeenCalledTimes(8);
     expect(await readdir(active)).toEqual([]);
     expect(await readdir(home)).toEqual([]);
   },
+  60_000,
 );
