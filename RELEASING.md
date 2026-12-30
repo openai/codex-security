@@ -125,12 +125,11 @@ boundary commit. Confirm the squash commit subject matches the current PR title,
 
 The proposal updates the SDK version and the Action version in
 `github-action/package.json` and `github-action/package-lock.json` together.
-The Action's runtime dependency and lockfile keep an already published CLI
-baseline until npm publishes the proposed version. This development baseline
-does not necessarily track the latest CLI release. Release packaging then
-updates that pin and lockfile to the verified publication. This lets release
-PRs run CI while the next npm version is still unavailable; `node-ci` also
-tests the Action against the packed CLI candidate before publication.
+The Action pins a published CLI with Node-only helpers. Its development
+lockfile also pins the [Wolfi build fixture](docker/wolfi/README.md).
+This lets release PRs run CI before the proposed version is available on npm.
+`node-ci` also tests the Action against the packed CLI candidate. Release
+packaging updates the Action pin and lockfile after verifying the publication.
 
 The GitHub Actions and Azure Pipelines examples pin `CODEX_SECURITY_VERSION`
 and `codexSecurityVersion` to the proposed release. The updater changes only
@@ -303,8 +302,13 @@ for that exact commit:
 1. `node-release-cut` verifies that the version increased, checks the reviewed
    summary, and creates the exact `npm-vX.Y.Z` tag.
 2. For a new npm version, `node-release` packs the SDK and plugin from the tagged source.
-   An arm64 macOS runner extracts the packed npm archive and prepares a
-   diff inventory with a released desktop Node that enforces library validation.
+   It inspects each archive, records its SHA-256 checksum and uploads it before
+   a separate job runs smoke tests on downloaded copies. The publisher downloads
+   the same artifact IDs, checks the original checksums and reinspects each
+   archive before publishing either package.
+   An arm64 macOS runner checks the SDK archive checksum before extraction and
+   after preparing a diff inventory with a released desktop Node that enforces
+   library validation.
    Three TypeScript test shards and the MCP tests also run before publication.
    After every shard and package check passes, approve the **npm** deployment
    for **Publish npm and container images**. This authorizes the npm archive
