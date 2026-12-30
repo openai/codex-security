@@ -758,6 +758,22 @@ test("uses Maven's qualifier order to decide which releases include a fix", () =
   expect(affected("1.0.1-vendor-2", "1.2")).toBe(true);
 });
 
+test("Maven orders the dotted numbers that follow a qualifier", () => {
+  // Liferay DXP quarterly releases, with the range from GHSA-xq4r-4xfh-vch8.
+  const entry = ecosystemRange([
+    { introduced: "2023.Q3" },
+    { fixed: "2023.Q3.5" },
+  ]);
+  const affected = (version: string) =>
+    affectedByOsvEntry("Maven", version, entry);
+  for (const version of ["2023.Q3", "2023.Q3.0", "2023.q3.4", "2023.Q3.4.9"])
+    expect(affected(version)).toBe(true);
+  for (const version of ["2023.Q2.9", "2023.Q3.5", "2023.Q3.10", "2023.Q4.0"])
+    expect(affected(version)).toBe(false);
+  for (const suffix of [".Final3.1", ".Q-3.1", ".Q.3.1", "-rc-3.1", "-rc.3.1"])
+    expect(affected("2023" + suffix)).toBeUndefined();
+});
+
 test("Maven's leading numbers order releases with unsupported qualifiers", () => {
   type Event = { introduced: string } | { fixed: string };
   function affected(version: string, ...events: Event[]) {
@@ -1069,6 +1085,7 @@ function githubRange(ecosystem: string, range: string, fix?: string) {
 test.each([
   ["maven", "Maven", ">= 2.13.0, < 2.15.0", "2.14.1", "2.15.0"],
   ["maven", "Maven", ">= 2.0-beta9, < 2.3.1", "2.0-rc1", "2.0-beta8"],
+  ["maven", "Maven", "= 2023.Q3.5", "2023.Q3.5.0", "2023.Q3.4"],
   ["nuget", "NuGet", "< 13.0.1", "12.0.3", "13.0.1"],
   ["nuget", "NuGet", "> 2.0, <= 3.0", "3.0", "2.0"],
   ["rubygems", "RubyGems", ">= 7.0.0.0, <= 7.0.2.1", "7.0.2.1", "7.0.2.2"],
