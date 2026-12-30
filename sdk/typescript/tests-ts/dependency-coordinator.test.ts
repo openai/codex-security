@@ -97,6 +97,7 @@ test("the coordinator collects commands and linked evidence only from its own th
           },
         });
       } else if (req.method === "turn/start") {
+        expect(req.params.cyberAccessProgram).toBe("daybreakBlue");
         write({ id: req.id, result: { turn: { id: "turn" } } });
         notify("thread/started", {
           thread: { id: "child", parentThreadId: "root" },
@@ -157,7 +158,7 @@ test("the coordinator collects commands and linked evidence only from its own th
     directory: "/fixture",
     prompt: "Investigate",
     threadSource: "security_validation",
-    cyberAccessProgram: "standard",
+    cyberAccessProgram: "daybreak_blue",
     async onCoordinatorAnswer() {
       usageAtAnswer = usage.length;
       return undefined;

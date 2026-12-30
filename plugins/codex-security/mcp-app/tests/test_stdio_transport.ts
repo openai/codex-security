@@ -205,3 +205,26 @@ test("stdio leaves outgoing requests and notifications unchanged", async () => {
   for (const message of messages) await transport.send(message);
   assert.deepEqual(lines, messages.map(serializeMessage));
 });
+
+test(
+  "disconnect rejects queued responses, requests and notifications",
+  { timeout: 5000 },
+  async () => {
+    const stdout = new Writable({ highWaterMark: 1, write() {} });
+    const transport = new CodexSecurityStdioTransport(
+      new PassThrough(),
+      stdout,
+    );
+    const writes = [
+      transport.send({ jsonrpc: "2.0", id: 1, result: {} }),
+      transport.send({ jsonrpc: "2.0", id: 2, method: "ping" }),
+      transport.send({ jsonrpc: "2.0", method: "notifications/message" }),
+      transport.send({ jsonrpc: "2.0", id: 3, result: {} }),
+    ];
+    const closed = Promise.all(
+      writes.map((send) => assert.rejects(send, /close/i)),
+    );
+    stdout.destroy();
+    await closed;
+  },
+);

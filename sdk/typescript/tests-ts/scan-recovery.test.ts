@@ -1,4 +1,5 @@
 import {
+  appendFile,
   mkdir,
   readdir,
   readFile,
@@ -134,13 +135,15 @@ test("--archive-existing reuses an output directory after its results were delet
   ]);
 });
 
-test("failed scan, rerun and resume expose sealed results through the requested output format", async () => {
+test("failed scan, rerun and resume attach only registered, intact sealed results", async () => {
   const f = await startDraftScan();
   const message = "Synthetic scanner failure";
   const error = { code: "SCAN_FAILED", message };
+  const fullOutput = ["--json", "--full-output"];
   const run = async (
     command: "scan" | "rerun" | "resume",
-    ...flags: string[]
+    flags = fullOutput,
+    scanId: string | null = f.scanId,
   ) => {
     const recipe = {
       repository: f.repository,
@@ -154,7 +157,8 @@ test("failed scan, rerun and resume expose sealed results through the requested 
     });
     deps.createSecurity = () =>
       fakeSecurity(async (_repository, options) => {
-        options?.onScanRegistered?.(f);
+        options?.onOutputDirReady?.(f.scanDir);
+        if (scanId !== null) options?.onScanRegistered?.({ ...f, scanId });
         if (command === "resume")
           throw new ScanInterruptedError(message, f.scanDir);
         throw new Error(message);
@@ -165,8 +169,14 @@ test("failed scan, rerun and resume expose sealed results through the requested 
     expect(cli.stderr.text()).toContain(message);
     return JSON.parse(cli.stdout.text());
   };
+  const expectNoData = async (scanId: string | null = f.scanId) => {
+    const envelope = await run("scan", fullOutput, scanId);
+    expect(envelope).toMatchObject({ ok: false, error });
+    expect(envelope).not.toHaveProperty("data");
+  };
+  await expectNoData(); // The registered draft is still unsealed.
   await f.run("fail-scan", "--message", message);
-  const full = await run("scan", "--json", "--full-output");
+  const full = await run("scan");
   expect(full).toMatchObject({
     ok: false,
     error,
@@ -179,47 +189,24 @@ test("failed scan, rerun and resume expose sealed results through the requested 
   });
   expect(full.data).not.toHaveProperty("turn");
   expect(full.data.findings.findings).toHaveLength(1);
-  const resume = await run("resume", "--format", "jsonl", "--full-output");
+  const resume = await run("resume", ["--format", "jsonl", "--full-output"]);
   expect(resume.data).toEqual(full.data);
-  const filtered = await run(
-    "rerun",
-    "--json",
-    "--full-output",
+  const filtered = await run("rerun", [
+    ...fullOutput,
     "--filter-output",
     "findings.findings",
-  );
+  ]);
   expect(filtered.data).toEqual({
     findings: { findings: full.data.findings.findings },
   });
-  expect(await run("scan", "--json")).toEqual({ status: "failed", ...error });
-});
-
-test("failed scans never attach unsealed, unregistered, mismatched or tampered output", async () => {
-  const f = await startDraftScan();
-  const message = "Synthetic scanner failure";
-  const check = async (scanId?: string) => {
-    const deps = dependencies({ currentDirectory: f.repository });
-    deps.createSecurity = () =>
-      fakeSecurity(async (_repository, options) => {
-        options?.onOutputDirReady?.(f.scanDir);
-        if (scanId) options?.onScanRegistered?.({ ...f, scanId });
-        throw new Error(message);
-      });
-    const cli = createCliTest(main);
-    expect(await cli.runCli(["scan", "--json", "--full-output"], deps)).toBe(2);
-    const envelope = JSON.parse(cli.stdout.text());
-    expect(envelope).toMatchObject({
-      ok: false,
-      error: { code: "SCAN_FAILED", message },
-    });
-    expect(envelope).not.toHaveProperty("data");
-  };
-  await check(f.scanId);
-  await f.run("fail-scan", "--message", message);
-  await check();
-  await check("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
-  await writeFile(join(f.scanDir, "findings.json"), "invalid");
-  await check(f.scanId);
+  expect(await run("scan", ["--json"])).toEqual({ status: "failed", ...error });
+  await expectNoData(null);
+  await expectNoData("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+  const findings = join(f.scanDir, "findings.json");
+  await appendFile(findings, "\n"); // Still valid JSON, but the bytes no longer match the seal.
+  await expectNoData();
+  await writeFile(findings, "invalid");
+  await expectNoData();
 });
 
 test("rejoins a headless scan after its stdin context is cleared", async () => {
