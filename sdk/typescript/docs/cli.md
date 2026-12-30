@@ -4423,8 +4423,13 @@ have their own model settings.
 
 `--create-pr` commits generated patch files and opens a draft GitHub PR with `gh`
 or a GitLab merge request with `glab`. Authenticate the appropriate CLI first.
-The branch is named after the scan or issue. If the checkout already knows that
-branch, the CLI adds a number, so you can publish findings of one scan separately.
+The CLI creates a branch from the current commit and leaves it checked out.
+If the scan or issue branch already exists locally or as an `origin` tracking
+branch, the CLI adds a suffix such as `-2` or `-3`.
+To publish independent fixes from one scan, switch back to the original base
+branch before each new `patch --create-pr` run. Otherwise the next branch
+includes the previous fix.
+
 Use a single push URL for `origin`. GitHub lookup and draft creation both
 use its host and repository. The GitHub API host, including any custom HTTPS
 port, must match the fetch URL or be explicitly selected with `GH_HOST` or a
