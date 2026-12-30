@@ -390,6 +390,29 @@ for (const part of [".", ".git"]) {
   });
 }
 
+test("restoring a gitfile restores its history without sharing it with a different pointer", async (t) => {
+  const db = open(t);
+  const repository = await temporary.create("external-gitfile-");
+  const marker = join(repository, ".git");
+  const saved = join(repository, "saved");
+  const original = "gitdir: ../worktrees/original\n";
+  writeFileSync(marker, original);
+  const input = { ...batch(), repository };
+  storeExternalFindings(db, input, created);
+  const read = () => listExternalFindings(db, { repository }).findings;
+  const history = read();
+  assert.equal(history.length, 2);
+
+  renameSync(marker, saved);
+  renameSync(saved, marker);
+  assert.deepEqual(read(), history);
+  writeFileSync(marker, "gitdir: ../worktrees/other\n");
+  assert.deepEqual(read(), []);
+  writeFileSync(marker, original);
+  assert.deepEqual(read(), history);
+  assert.equal(storeExternalFindings(db, input, updated).counts.unchanged, 2);
+});
+
 test("offline history cannot authorize a pinned selection or receipt write during a checkout swap", async (t) => {
   const db = open(t);
   const { repository } = await checkoutPair(".", true);

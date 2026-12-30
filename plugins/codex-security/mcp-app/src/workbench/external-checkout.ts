@@ -1,5 +1,11 @@
 import { hash, randomUUID } from "node:crypto";
-import { lstatSync, statSync, type BigIntStats } from "node:fs";
+import {
+  constants,
+  lstatSync,
+  readFileSync,
+  statSync,
+  type BigIntStats,
+} from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -7,10 +13,10 @@ import { requireSqlite } from "../sqlite";
 import { enclosingCheckouts } from "./git-generation";
 import { transaction, type SyncValue } from "./transaction";
 
-function stamp(info?: BigIntStats) {
+function stamp(info?: BigIntStats, detail: string | bigint = "") {
   if (!info) return;
   const { dev, ino, birthtimeNs } = info;
-  return [dev, ino, birthtimeNs, info.isFile() ? info.ctimeNs : ""].join(":");
+  return [dev, ino, birthtimeNs, detail].join(":");
 }
 
 function checkout(path: string) {
@@ -19,6 +25,20 @@ function checkout(path: string) {
   const root = enclosingCheckouts(path).next().value;
   const marker = root && join(root, ".git");
   const git = marker ? lstatSync(marker, { bigint: true }) : undefined;
+  // Restoring the same gitfile changes ctime. Bind history to its contents
+  // and use ctime only to catch changes during confirmation.
+  const pointer =
+    marker && git?.isFile()
+      ? hash(
+          "sha256",
+          readFileSync(marker, {
+            flag:
+              constants.O_RDONLY |
+              (constants.O_NOFOLLOW ?? 0) |
+              (constants.O_NONBLOCK ?? 0),
+          }),
+        )
+      : undefined;
   // Configuration edits during confirmation invalidate approval. Ordinary
   // later edits (e.g. adding a mirror) must not orphan a checkout's history.
   const config =
@@ -31,9 +51,10 @@ function checkout(path: string) {
   return {
     identity: hash(
       "sha256",
-      JSON.stringify([path, stamp(directory), stamp(git)]),
+      JSON.stringify([path, stamp(directory), stamp(git, pointer)]),
     ),
-    config: stamp(config),
+    gitfileCtime: git?.isFile() ? git.ctimeNs : undefined,
+    config: stamp(config, config?.ctimeNs),
     // A rename changes ctime even when restoring the original file.
     configKey: config
       ? [
