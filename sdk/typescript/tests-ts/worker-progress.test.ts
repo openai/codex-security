@@ -223,6 +223,7 @@ test("requires a single valid live dispatch marker", () => {
     `${dispatch(1)}\n${dispatch(1)}`,
     `${dispatch(1)}\n${dispatch(3)}`,
     `${dispatch(1)}\nCODEX_SECURITY_WORKER_STATUS malformed`,
+    `CODEX_SECURITY_WORKER_STATUS \n${dispatch(1)}\n${dispatch(2)}`,
   ]) {
     expect(scanProgressFromEvent(message(text)).workerStatus).toBeNull();
   }

@@ -1,8 +1,16 @@
+import { shouldScheduleNativeSandboxTests } from "./support/native-sandbox.js";
 import type { CodexOptions, ThreadOptions } from "@openai/codex-sdk";
 import { preparedRuntime } from "./support/api-events.js";
 import { policyGit, policyPlugin } from "./support/security-policy.js";
 import { nodeCommand } from "./support/shell.js";
-import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rmdir,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { parse } from "smol-toml";
@@ -170,21 +178,6 @@ function macOsSandboxUnavailable(): boolean {
     result.exitCode !== 0 &&
     new TextDecoder().decode(result.stderr).trim() ===
       "sandbox-exec: sandbox_apply: Operation not permitted"
-  );
-}
-
-function shouldScheduleNativeSandboxTests(
-  platform: NodeJS.Platform,
-  environment: NodeJS.ProcessEnv,
-): boolean {
-  if (platform !== "win32") return true;
-  const setting =
-    environment["CODEX_SECURITY_TEST_WINDOWS_SANDBOX"]?.toLowerCase();
-  if (setting === "1" || setting === "true") return true;
-  if (setting === "0" || setting === "false") return false;
-  return (
-    environment["GITHUB_ACTIONS"] === "true" &&
-    environment["RUNNER_ENVIRONMENT"] === "github-hosted"
   );
 }
 
@@ -942,6 +935,21 @@ ca-certificate = "~/certificates/ca.pem"
           "sandbox",
           "--config",
           "permissions.codex_security_scan.network.enabled=true",
+          // Mirror the SDK launch. Windows needs named read roots for a
+          // private checkout and the plugin containing the helper.
+          ...(process.platform === "win32"
+            ? [
+                "--config",
+                "permissions.codex_security_scan.filesystem=" +
+                  inlineToml({
+                    ":root": "read",
+                    ":workspace_roots": "write",
+                    [codexHome]: { ".": "deny" },
+                    [repository]: { ".": "read" },
+                    [PLUGIN_ROOT]: { ".": "read" },
+                  }),
+              ]
+            : []),
           "--permission-profile",
           "codex_security_scan",
           "--cd",
@@ -1274,6 +1282,17 @@ ca-certificate = "~/certificates/ca.pem"
       );
     },
   );
+
+  test("discards private settings after a failed replacement and permits retry", async () => {
+    const home = await temporaryDirectory();
+    const path = join(home, "config.toml");
+    await mkdir(path);
+    await expect(writeCodexConfig(path, { model: "first" })).rejects.toThrow();
+    expect(await readdir(home)).toEqual(["config.toml"]);
+    await rmdir(path);
+    await writeCodexConfig(path, { model: "second" });
+    expect(parse(await readFile(path, "utf8"))).toEqual({ model: "second" });
+  });
 
   test("writes nested hook tables and numeric overrides as private TOML", async () => {
     const path = join(await temporaryDirectory(), "home", "config.toml");

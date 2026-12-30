@@ -20,6 +20,7 @@ import {
   link,
   mkdir,
   readFile,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -77,13 +78,13 @@ function patchRiskAssessment(text: string, suffix: string) {
 
 function withAssessment(
   patch: OnCodex,
-  assess: (identity: Record<string, unknown>) => string,
+  assess: (identity: Record<string, unknown>, diff: string) => string,
 ): OnCodex {
   return async (...args) => {
     const output = args[1];
     if (output?.telemetryCommand !== "assess-patch-risk") return patch(...args);
-    const { identity } = await readRiskArtifact(output.appServer!.prompt);
-    output.stdout.write(assess(identity));
+    const artifact = await readRiskArtifact(output.appServer!.prompt);
+    output.stdout.write(assess(artifact.identity, artifact.patch));
     return 0;
   };
 }
@@ -1003,6 +1004,70 @@ describe("scan and patch workflow", () => {
 
     expect(outcome.exitCode, outcome.stderr).toBe(0);
     expect(outcome.stderr).toContain("Patch risk assessment:");
+  });
+
+  const assessIssue = [
+    "patch",
+    "Synthetic issue",
+    "--assess-patch-risk",
+    "--json",
+  ];
+  test.each([false, true])(
+    "lists and assesses only the subdirectory rename (publish=%p)",
+    async (publish) => {
+      const { currentDirectory: root, git } = await publicationFixtures({
+        "app/old.ts": "original\n",
+      });
+      git("config", "diff.renames", "true");
+      const app = join(root, "app");
+      const outcome = await runWorkflow(
+        publish ? [...assessIssue, "--create-pr"] : assessIssue,
+        {
+          currentDirectory: app,
+          onRepositoryCommand: localPublication,
+          onCodex: withAssessment(
+            async () => {
+              await rename(join(app, "old.ts"), join(app, "new.ts"));
+              await writeFile(join(root, "notes.md"), "concurrent edit\n");
+              return 0;
+            },
+            (identity, diff) => {
+              expect(identity["changedFiles"]).toEqual(["app/new.ts"]);
+              expect(diff).toContain("app/old.ts");
+              expect(diff).toContain("app/new.ts");
+              expect(diff).not.toContain("notes.md");
+              return patchRiskAssessment(summary, receipt(identity));
+            },
+          ),
+        },
+      );
+      expect(outcome.exitCode, outcome.stderr).toBe(0);
+      expect(outcome.stderr).toContain(summary);
+      expect(JSON.parse(outcome.stdout)).toMatchObject({
+        files: ["app/new.ts"],
+        filesChanged: 1,
+      });
+    },
+  );
+
+  test("an edit outside the assessed directory is not a patch", async () => {
+    const { currentDirectory: root } =
+      await publicationFixtures(initialPatchFiles);
+    const outcome = await runWorkflow(assessIssue, {
+      currentDirectory: join(root, "src"),
+      onRepositoryCommand: runGitRepositoryCommand,
+      onCodex: async () => {
+        await writeFile(join(root, "unrelated.ts"), "concurrent edit\n");
+        return 0;
+      },
+    });
+    expect(outcome.exitCode).toBe(2);
+    expect(JSON.parse(outcome.stdout)).toMatchObject({
+      applied: false,
+      filesChanged: 0,
+      files: [],
+      error: { code: "NO_PATCH_APPLIED" },
+    });
   });
 
   test.each([
@@ -2161,6 +2226,9 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
         const project = "review.example.test/example/subgroup/repository.git";
         const url = "https://review.example.test/review/16";
         const remote = repositoryGit(checkout.remote);
+        const ref = `refs/heads/${branch}`;
+        git("config", "push.followTags", "true");
+        git("tag", "--no-sign", "-a", "local-tag", "-m", "Local tag");
         if (gitlab)
           git(
             "remote",
@@ -2178,7 +2246,7 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
           ),
         );
         let firstAttempt = true;
-        let existing = "";
+        let created = false;
         let pushes = 0;
         const descriptions: string[] = [];
         const fixtures: Parameters<typeof dependencies>[0] = {
@@ -2209,25 +2277,18 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
                 "ssh://git@" + project,
               );
             if (args[1] === "list") {
-              const head = git("rev-parse", "HEAD");
-              return JSON.stringify(
-                existing
-                  ? [
-                      gitlab
-                        ? {
-                            web_url: existing,
-                            sha: head,
-                            source_project_id: 1,
-                            target_project_id: 1,
-                          }
-                        : {
-                            url: existing,
-                            headRefOid: head,
-                            isCrossRepository: false,
-                          },
-                    ]
-                  : [],
-              );
+              if (!created) return "[]";
+              const head = remote("rev-parse", ref);
+              return JSON.stringify([
+                gitlab
+                  ? {
+                      web_url: url,
+                      sha: head,
+                      source_project_id: 1,
+                      target_project_id: 1,
+                    }
+                  : { url, headRefOid: head, isCrossRepository: false },
+              ]);
             }
             expect(args[1]).toBe("create");
             descriptions.push(
@@ -2235,7 +2296,7 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
             );
             if (firstAttempt && failure === "create")
               throw new Error("Synthetic PR service failure");
-            existing = url;
+            created = true;
             return url;
           },
         };
@@ -2253,7 +2314,7 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
         expect(body).toEndWith(markdown);
         let resumedBody = body;
         if (failure === "create") {
-          expect(remote("rev-parse", branch)).toBe(commit);
+          expect(remote("rev-parse", ref)).toBe(commit);
           expect(descriptions).toEqual([">>>>>>\n" + body]);
           // Older Git versions preserve embedded CR when quoting a heading in the config.
           const oldBody = "## Saved report\r\n\r\n>\r>>\r\n/label ~saved";
@@ -2279,7 +2340,12 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
         expect(JSON.parse(retry.stdout)).toEqual({
           pullRequest: { branch, url },
         });
-        expect(remote("rev-parse", branch)).toBe(commit);
+        expect(remote("rev-parse", ref)).toBe(commit);
+        expect(git("config", `branch.${branch}.remote`)).toBe("origin");
+        expect(git("config", `branch.${branch}.merge`)).toBe(ref);
+        expect(remote("tag")).toBe("");
+        expect(git("config", "push.followTags")).toBe("true");
+        expect(git("cat-file", "-t", "refs/tags/local-tag")).toBe("tag");
         expect(git("diff", "--name-only")).toBe("unrelated.ts");
         expect(descriptions.at(-1)).toBe(resumedBody);
 

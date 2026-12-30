@@ -1,3 +1,4 @@
+import { windowsCredentialDenials } from "./support/windows-acl.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
@@ -228,6 +229,10 @@ describe("CodexSecurity policy API", () => {
     const sharedConfigPath = join(f.runtime.codexHome, "config.toml");
     await writeCodexConfig(sharedConfigPath, scanRuntimeCodexConfig({}));
     const sharedConfig = await readFile(sharedConfigPath, "utf8");
+    const sharedConfigDeny =
+      process.platform === "win32"
+        ? { [await realpath(sharedConfigPath)]: { ".": "deny" } }
+        : {};
 
     await f.generate();
 
@@ -241,6 +246,9 @@ describe("CodexSecurity policy API", () => {
           ":root": "read",
           ":workspace_roots": "write",
           [await realpath(f.runtime.codexHome)]: { ".": "deny" },
+          [await runtime.preparePrivateLaunchRoot([])]: { ".": "deny" },
+          ...windowsCredentialDenials(),
+          ...sharedConfigDeny,
           [f.runtime.deepScanConfigPath!]: { ".": "deny" },
         },
       },
@@ -258,6 +266,9 @@ describe("CodexSecurity policy API", () => {
             : {}),
           [executable]: { ".": "read" },
           [await realpath(f.runtime.codexHome)]: { ".": "deny" },
+          [await runtime.preparePrivateLaunchRoot([])]: { ".": "deny" },
+          ...windowsCredentialDenials(),
+          ...sharedConfigDeny,
           ...(process.platform === "win32"
             ? { [f.ambientCredentialsGlob]: "deny" }
             : {}),
@@ -289,7 +300,10 @@ describe("CodexSecurity policy API", () => {
           "# Synthetic private provider configuration\n",
         );
         // Older runtimes can keep the worker snapshot outside the credential home.
-        f.runtime.deepScanConfigPath = join(f.root, "private-worker.toml");
+        const worker = join(f.root, "worker");
+        await mkdir(worker);
+        f.runtime.deepScanConfigDirectory = worker;
+        f.runtime.deepScanConfigPath = join(worker, "private-worker.toml");
         await writeFile(f.runtime.deepScanConfigPath, "synthetic = true\n");
         f.runtime.configPath = join(f.root, "config-preflight.toml");
         return { f, sandbox };
@@ -311,8 +325,12 @@ describe("CodexSecurity policy API", () => {
           expect(filesystem[path]).toEqual({ ".": "deny" });
         }
         for (const name of ["auth.json", "config.toml"]) {
-          expect(filesystem[join(f.ambientHome, name)]).toEqual(
-            process.platform === "win32" ? { ".": "deny" } : undefined,
+          // Windows also needs direct denials for files inside the home.
+          expect(filesystem[await realpath(join(f.ambientHome, name))]).toEqual(
+            process.platform !== "win32" &&
+              f.runtime.codexHome === f.ambientHome
+              ? undefined
+              : { ".": "deny" },
           );
         }
         expect(filesystem[f.ambientCredentialsGlob]).toBe(

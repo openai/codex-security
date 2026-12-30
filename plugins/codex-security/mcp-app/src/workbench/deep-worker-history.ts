@@ -167,7 +167,9 @@ export function readWorkerDraft(
       if (Array.isArray(row.surfaceIds))
         links.set(
           row,
-          row.surfaceIds.map((id) => latest.get(id)),
+          row.surfaceIds.map((id: unknown) =>
+            typeof id === "string" ? latest.get(id) : undefined,
+          ),
         );
       const closed = resolvedDeferred.findIndex((item) => sameTask(item, row));
       if (unselected && closed >= 0) continue;

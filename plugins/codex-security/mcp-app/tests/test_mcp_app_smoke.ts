@@ -372,8 +372,10 @@ test("the managed launcher exposes the intended stdio catalog without a system r
   for (const name of [
     "inspect_codex_security_setup",
     "list_codex_security_finding_updates",
-  ])
+  ]) {
     assert.deepEqual(tool(name)._meta.ui.visibility, ["app", "model"], name);
+    assert.equal(tool(name).annotations.readOnlyHint, true, name);
+  }
   const retiredTools = [
     "await_codex_security_scan_start",
     "get_codex_security_setup_preference",
@@ -482,6 +484,7 @@ test("the managed launcher exposes the intended stdio catalog without a system r
     listScans,
     listGlobalFindings,
     listRepositories,
+    requestInput,
     daybreak,
   ])
     assert.equal(tool(name).annotations.readOnlyHint, true, name);
@@ -489,7 +492,7 @@ test("the managed launcher exposes the intended stdio catalog without a system r
     assert.equal(tool(name).annotations.readOnlyHint, false, name);
   for (const name of [recover, startDeep, cancelScan])
     assert.equal(tool(name).annotations.idempotentHint, true, name);
-  for (const name of [openWorkspace, startScan, setRemediation])
+  for (const name of [openWorkspace, startScan, setRemediation, requestInput])
     assert.equal(tool(name).annotations.idempotentHint, false, name);
   for (const name of [recover, cancelScan, failScan])
     assert.equal(tool(name).annotations.destructiveHint, true, name);
@@ -634,6 +637,10 @@ test("Daybreak access is derived only from the current host request", async (t) 
     assert.equal(structuredContent.status, "unknown");
     assert.deepEqual(structuredContent.programs, []);
   }
+
+  const inconsistent = await access({ status: "not_granted" });
+  assert.equal(inconsistent.structuredContent.status, "unknown");
+  assert.doesNotMatch(inconsistent.content[0].text, /may not be displayable/);
 
   const stale = await access({ stale: true });
   assert.deepEqual(stale.structuredContent, {

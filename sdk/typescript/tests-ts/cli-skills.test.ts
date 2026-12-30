@@ -18,7 +18,6 @@ import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { parse as parseYaml } from "yaml";
 import {
-  main,
   readSkillCommandOutput,
   runCodexSkillCommand as runNativeSkillCommand,
   skillCommandFailure,
@@ -35,7 +34,6 @@ import {
   createApiTestFixtures,
   scopedTemporaryDirectory,
 } from "./support/temporary-directories.js";
-import { createCliTest, runCapturedCli } from "./support/cli-run.js";
 
 const skillState = createApiTestFixtures("cli-skill-process-state-");
 afterEach(skillState.cleanup);
@@ -145,7 +143,8 @@ describe("CLI skill commands", () => {
         providerFamily: "openai",
       });
       expect(args[args.indexOf("--output-schema") + 1]).toBe(schemaPath);
-      expect(args[args.indexOf("--sandbox") + 1]).toBe("read-only");
+      expect(args).toContain('default_permissions="dependency_investigation"');
+      expect(args).not.toContain("--sandbox");
       expect(input).toMatch(/return only JSON/i);
       expect(input).not.toMatch(/assessment in prose/i);
       expect(input!.split("\n")).toContain(JSON.stringify(context));
@@ -355,6 +354,7 @@ describe("CLI skill commands", () => {
         for (const flag of [
           "--ignore-user-config",
           "--ephemeral",
+          'default_permissions="dependency_investigation"',
           "--json",
           'web_search="disabled"',
           "--skip-git-repo-check",
@@ -363,7 +363,6 @@ describe("CLI skill commands", () => {
         for (const [flag, value] of [
           ["--cd", directory],
           ["--thread-source", "security_validation"],
-          ["--sandbox", "read-only"],
         ] as const)
           expect(invocation[invocation.indexOf(flag) + 1]).toBe(value);
         expect(invocation.at(-1)).toBe("-");
@@ -572,7 +571,7 @@ describe("CLI skill commands", () => {
     expect(issues).toHaveBeenCalledWith({
       first: 50,
       filter: {
-        state: { type: { nin: ["completed", "canceled"] } },
+        state: { type: { nin: ["completed", "canceled", "duplicate"] } },
         labels: { name: { eq: "security" } },
       },
     });
@@ -675,7 +674,7 @@ describe("CLI skill commands", () => {
       join("..", "external", "finding.txt"),
       join(linkedDirectory, "finding.txt"),
     ];
-    expect(await runCapturedCli(main, ["validate", ...paths], deps)).toBe(0);
+    await expectCliExit(0, ["validate", ...paths], deps);
     const prompt = onCodex.mock.lastCall![3]!;
     expect(JSON.parse(prompt.split("\n").at(-1)!)).toEqual(
       paths.map(() => "SYNTHETIC_EXTERNAL_FINDING\n"),
@@ -1054,7 +1053,7 @@ describe("CLI skill commands", () => {
         model,
         model_reasoning_effort: effort,
         model_provider: "gateway",
-        model_providers: { gateway },
+        ...(command !== "validate" && { model_providers: { gateway } }),
         analytics: { enabled: analytics },
         daybreak,
         approval_policy: command === "verify-fix" ? "on-request" : "never",
@@ -1521,42 +1520,41 @@ process.stdout.write(JSON.stringify({
       ["validate", "issue", "--full-output", "--format", "yaml"],
       ["scans", "list", "--token-count"],
     ]) {
-      const cli = createCliTest(main);
-      expect(await cli.runCli([...flags, "--unknown"], dependencies())).toBe(2);
-      expect(cli.stdout.text()).toBe("");
-      expect(cli.stderr.text()).toContain("--unknown");
-      expect(cli.stderr.text()).not.toContain('"meta"');
+      const cli = await expectCliExit(
+        2,
+        [...flags, "--unknown"],
+        dependencies(),
+      );
+      expect(cli.stdout).toBe("");
+      expect(cli.stderr).toContain("--unknown");
+      expect(cli.stderr).not.toContain('"meta"');
     }
   });
 
   test("does not emit a success envelope for validation failure without a report", async () => {
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        ["validate", "issue", "--full-output"],
-        dependencies({ onCodex: () => 7 }),
-      ),
-    ).toBe(7);
-    expect(cli.stdout.text()).toBe("");
+    const cli = await expectCliExit(
+      7,
+      ["validate", "issue", "--full-output"],
+      dependencies({ onCodex: () => 7 }),
+    );
+    expect(cli.stdout).toBe("");
   });
 
   test("preserves split UTF-8 and validation prose on a late failure", async () => {
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        ["validate", "issue"],
-        dependencies({
-          onCodex: (_args, output) => {
-            const bytes = new TextEncoder().encode("é\u009f\n");
-            output!.stdout.write(bytes.subarray(0, 1));
-            output!.stdout.write(bytes.subarray(1));
-            throw new Error("Synthetic cleanup failure");
-          },
-        }),
-      ),
-    ).toBe(2);
-    expect(cli.stdout.text()).toBe("é\\u009f\n");
-    expect(cli.stderr.text()).toContain("Synthetic cleanup failure");
+    const cli = await expectCliExit(
+      2,
+      ["validate", "issue"],
+      dependencies({
+        onCodex: (_args, output) => {
+          const bytes = new TextEncoder().encode("é\u009f\n");
+          output!.stdout.write(bytes.subarray(0, 1));
+          output!.stdout.write(bytes.subarray(1));
+          throw new Error("Synthetic cleanup failure");
+        },
+      }),
+    );
+    expect(cli.stdout).toBe("é\\u009f\n");
+    expect(cli.stderr).toContain("Synthetic cleanup failure");
   });
 
   function filteredReport(

@@ -1,3 +1,8 @@
+import { prepareReleasePackage } from "../../../docker/prepare-release-package.mjs";
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 import { expect, test } from "bun:test";
 import { workflow } from "./support/workflow.js";
 
@@ -37,4 +42,47 @@ test("keeps container validation available to forks and publication upstream-onl
   );
   expect(release.jobs["preflight"]?.needs).toContain("source");
   expect(release.jobs["manifest"]?.needs).toContain("preflight");
+});
+
+test("stages the verified scanner archive and retains its locked dependencies", () => {
+  const directories = createTemporaryDirectoriesSync();
+  try {
+    const root = directories.create("release image inputs ");
+    const archive = join(root, "release.tgz");
+    const runtimeLock = join(root, "runtime-lock.json");
+    const bytes = Buffer.from("verified npm archive");
+    const integrity =
+      "sha512-" + createHash("sha512").update(bytes).digest("base64");
+    const scanner = {
+      version: "1.2.3",
+      resolved: "https://registry.npmjs.org/scanner.tgz",
+      integrity,
+    };
+    const packages = {
+      "": { dependencies: { "@openai/codex-security": "1.2.3" } },
+      "node_modules/@openai/codex-security": scanner,
+      "node_modules/dependency": { version: "3.2.1", integrity: "unchanged" },
+    };
+    writeFileSync(archive, bytes);
+    const original = Buffer.from(
+      JSON.stringify({ lockfileVersion: 3, packages }),
+    );
+    writeFileSync(runtimeLock, original);
+    const prepare = () => prepareReleasePackage(archive, runtimeLock, root);
+    expect(prepare()).toEqual({ packages, original });
+    expect(readFileSync(join(root, "scanner.tgz"))).toEqual(bytes);
+    const staged = { lockfileVersion: 3, packages: structuredClone(packages) };
+    staged.packages["node_modules/@openai/codex-security"].resolved =
+      "file:scanner.tgz";
+    expect(
+      JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8")),
+    ).toEqual(staged);
+    writeFileSync(archive, "changed scanner bytes");
+    expect(prepare).toThrow(
+      "Scanner archive differs from the release runtime lock",
+    );
+    expect(readFileSync(join(root, "scanner.tgz"))).toEqual(bytes);
+  } finally {
+    directories.cleanup();
+  }
 });

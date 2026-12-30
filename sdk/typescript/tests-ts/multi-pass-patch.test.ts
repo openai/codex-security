@@ -927,11 +927,11 @@ test("a saved batch publishes the reviewed patch and reports unconfirmed and con
   const f = await fixture();
   const root = f.repository;
   f.remote();
-  await writeFile(join(root, "unrelated.ts"), "staged separately\n");
+  const marker = "synthetic-staged-value";
+  await writeFile(join(root, "unrelated.ts"), `${marker}\n`);
   git(root, "add", "unrelated.ts");
   f.script.scores = [6];
-  f.script.feedback =
-    "The main path is fixed.\n\nThe fallback still accepts invalid input.";
+  f.script.feedback = `The main path is fixed.\n\nThe fallback still accepts ${marker}.`;
   const url = "https://example.test/review/1";
   const drafts: (readonly string[])[] = [];
   const publish: TestDependencies["runRepositoryCommand"] = async (
@@ -1023,22 +1023,22 @@ test("a saved batch publishes the reviewed patch and reports unconfirmed and con
   });
   expect(git(root, "show", "HEAD:value")).toBe("fix 1");
   expect(git(root, "diff", "--cached", "--name-only")).toBe("unrelated.ts");
+  expect(git(root, "show", ":unrelated.ts")).toBe(marker);
   expect(git(root, "show", "--format=", "--name-only", "HEAD")).toBe("value");
-  const request = drafts[0]!.join(" ");
-  expect(request).toContain("Checked final occ_0");
-  expect(request).not.toContain("Checked final occ_2");
-  expect(request).not.toContain(fixedReport.summary);
   expect(stderr).toContain(f.script.feedback);
-  expect(request).toContain(
-    `6/10 in its final review.\n\n${f.script.feedback}`,
-  );
-  expect(request).not.toContain("verified");
   const retry = () =>
     f.cli(["--resume-pr", result.pullRequest.branch], {
       runRepositoryCommand: publish,
     });
   expect((await retry()).result.pullRequest).toEqual(result.pullRequest);
   expect(drafts[1]).toEqual(drafts[0]);
+  const request = drafts[0]!.join(" ");
+  expect(request).toContain("Checked final occ_0");
+  expect(request).not.toContain("Checked final occ_2");
+  expect(request).not.toContain(fixedReport.summary);
+  expect(request).not.toContain(marker);
+  expect(request).not.toContain("6/10");
+  expect(request).not.toContain("verified");
   git(root, "commit", "--allow-empty", "--only", "-m", "Later change");
   expect((await retry()).exitCode).toBe(2);
   expect(drafts).toHaveLength(2);
@@ -1856,7 +1856,7 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
           ? "fix 2\n"
           : "base\n";
     f.script.apply = async (directory) => {
-      count++;
+      f.script.feedback = `Review of tree ${++count}`;
       await writeFile(
         join(directory, "value"),
         count === 1 ? "fix 1\n" : finalValue,
@@ -1924,6 +1924,8 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
       expect(result.patches[0].finalVerification.status).toBe(status);
     if (status === "fixed") {
       expect(draft).toContain("Checked final finding-1");
+      expect(draft).not.toContain(result.patches[0].feedback);
+      expect(draft).toContain(result.patches[1].feedback);
       expect(draft.split("Change the value.")).toHaveLength(2);
       expect(
         git(

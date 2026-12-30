@@ -702,6 +702,10 @@ describe("CLI help", () => {
         ["cs scan --mode", "standard\vdeep", 3],
         ["cs scan --mode =", "standard\vdeep", 3],
         ["cs --filter-output = login scan --mode = d", "deep"],
+        [
+          "cs --json --filter-output findings scans show --show-l",
+          "--show-linked-findings",
+        ],
         ["cs scan im", "import"],
         ["cs scan import --input-f", "--input-format"],
         ["cs scan --format=m", ""],

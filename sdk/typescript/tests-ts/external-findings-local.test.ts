@@ -9,7 +9,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { appendFile, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { delimiter, dirname, join, sep } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { describe, expect, mock, onTestFinished, spyOn, test } from "bun:test";
 import type {
   ExternalFindings,
   ExternalSourceRepository,
@@ -34,12 +34,11 @@ import {
   localFindingsFixture,
 } from "./external-findings-local-helpers.js";
 
-const fixtures: Awaited<ReturnType<typeof localFindingsFixture>>[] = [];
 async function fixture(
   options: Parameters<typeof localFindingsFixture>[0] = {},
 ) {
   const result = await localFindingsFixture(options);
-  fixtures.push(result);
+  onTestFinished(result.dispose);
   const { repository, environment } = result;
   return {
     ...result,
@@ -61,9 +60,6 @@ async function fixture(
     match: (...urls: string[]) => prepareAt(repository, environment, urls),
   };
 }
-afterEach(async () => {
-  await Promise.all(fixtures.splice(0).map((item) => item.dispose()));
-});
 
 function input(): ExternalFindings {
   return {
