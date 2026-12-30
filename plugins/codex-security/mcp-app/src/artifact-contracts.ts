@@ -285,11 +285,7 @@ const scope = z.looseObject({
   limitations: textList.optional(),
 });
 
-// Authored Markdown follows the scan manifest's \S rule, including for drafts.
-const { schema: threatModel } = threatModelSchemas(
-  textList,
-  z.string().regex(/\S/u),
-);
+const { schema: threatModel } = threatModelSchemas(textList);
 
 export const surfaceDispositionSchema = z.enum([
   "reported",
