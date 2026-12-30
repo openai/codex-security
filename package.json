@@ -7,8 +7,8 @@
     "lint:action": "oxlint --type-aware github-action/src"
   },
   "devDependencies": {
-    "knip": "6.56.2",
-    "oxlint": "1.98.0",
+    "knip": "6.57.0",
+    "oxlint": "1.99.0",
     "oxlint-tsgolint": "7.1.2000"
   }
 }
