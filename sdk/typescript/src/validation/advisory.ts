@@ -81,7 +81,10 @@ const osvAffected = affected
         typeof upper === "string" && /^<\s*([^=\s*]+)$/u.exec(upper)?.[1];
       if (limit)
         for (const { type, events } of entry.ranges ?? [])
-          if (type === "ECOSYSTEM" && events.every((e) => "introduced" in e))
+          if (
+            type === "ECOSYSTEM" &&
+            events.every((e) => Object.hasOwn(e, "introduced"))
+          )
             events.push({ limit });
     }
     const schema =
