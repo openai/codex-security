@@ -683,30 +683,8 @@ function inRange(
   version: string,
   range: Range,
   ecosystem: string,
-  upper?: string | null,
 ): boolean | undefined {
   if (range.type !== "SEMVER" && range.type !== "ECOSYSTEM") return;
-  if (ecosystem === "GitHub Actions" && range.type === "ECOSYSTEM") {
-    // GitHub can report an upper bound before the first fix.
-    if (upper === undefined) return;
-    if (upper !== null) {
-      const start = range.events.find((event) => "introduced" in event);
-      const fix = range.events.find((event) => "fixed" in event);
-      if (
-        !start ||
-        range.events.length !== (fix ? 2 : 1) ||
-        !upper.trimStart().startsWith("<")
-      )
-        return;
-      return githubRange(
-        ecosystem,
-        version,
-        `>= ${start.introduced}, ${upper}`,
-        fix?.fixed,
-      );
-    }
-    if (range.events.every((event) => "introduced" in event)) return;
-  }
   const semver = range.type === "SEMVER" || semverEcosystems.has(ecosystem);
   const compare = releaseComparator(ecosystem, semver);
   if (!compare || compare(version, version) === undefined) return;
@@ -844,36 +822,59 @@ function movingTag(version: string) {
   return /^v?(\d+(?:\.\d+)?)$/u.exec(version)?.[1];
 }
 
+function affectedActionVersion(version: string, entry: Affected) {
+  const { versions = [], ranges = [] } = entry;
+  const moving = movingTag(version);
+  if (!moving && !semverValid(version)) return;
+  const alias = version.startsWith("v") ? version.slice(1) : `v${version}`;
+  if (versions.includes(alias)) return true;
+  if (moving) return;
+  if (!ranges.length) return versions.length ? false : undefined;
+
+  // OSV enumerates the tags covered by a Git range alongside the releases.
+  const releases = ranges.filter((r) => r.type !== "GIT" || !versions.length);
+  if (!releases.length) return;
+  const upper = entry.last_known_affected_version_range;
+  const hasGitTags = releases.length < ranges.length;
+  function match(range: Range) {
+    if (range.type !== "ECOSYSTEM")
+      return inRange(version, range, "GitHub Actions");
+    if (upper === undefined) return;
+    const { events } = range;
+    if (upper === null) {
+      if (events.every((e) => "introduced" in e)) return;
+      const hit = inRange(version, range, "GitHub Actions");
+      // An unlisted tag may fall between a single affected tag and its fix.
+      return hit && hasGitTags ? undefined : hit;
+    }
+    // GitHub may report an upper bound before the first fix.
+    const start = events.find((e) => "introduced" in e);
+    const fix = events.find((e) => "fixed" in e);
+    if (
+      !start ||
+      events.length !== (fix ? 2 : 1) ||
+      !upper.trimStart().startsWith("<")
+    )
+      return;
+    const bounds = `>= ${start.introduced}, ${upper}`;
+    return githubRange("GitHub Actions", version, bounds, fix?.fixed);
+  }
+  return anyAffected(releases.map(match));
+}
+
 export function affectedByOsvEntry(
   ecosystem: string,
   version: string,
-  entry: Pick<
-    Affected,
-    "ranges" | "versions" | "last_known_affected_version_range"
-  >,
+  entry: Affected,
   query: "release" | "source" = "source",
 ) {
-  const versions = entry.versions ?? [];
+  const { versions = [], ranges = [] } = entry;
   if (versions.includes(version)) return true;
-  const actions = ecosystem === "GitHub Actions";
-  const moving = actions && movingTag(version);
-  if (actions && !moving && !semverValid(version)) return;
-  if (actions || (ecosystem === "SwiftURL" && /^v?\d/u.test(version))) {
+  if (ecosystem === "GitHub Actions")
+    return affectedActionVersion(version, entry);
+  if (ecosystem === "SwiftURL" && /^v?\d/u.test(version)) {
     const tag = version.startsWith("v") ? version.slice(1) : `v${version}`;
     if (versions.includes(tag)) return true;
-    if (moving) return;
-  }
-  const ranges = entry.ranges ?? [];
-  const upper = entry.last_known_affected_version_range;
-  if (actions && versions.length && ranges.some((r) => r.type === "GIT")) {
-    // OSV enumerates Git tags alongside the release range. A missing tag
-    // inside that range can still fall between a single affected tag and its fix.
-    const releases = ranges.filter((r) => r.type !== "GIT");
-    if (!releases.length) return;
-    const match = anyAffected(
-      releases.map((r) => inRange(version, r, ecosystem, upper)),
-    );
-    return match && upper == null ? undefined : match;
   }
   const publicRange =
     ecosystem === "PyPI" &&
@@ -898,7 +899,7 @@ export function affectedByOsvEntry(
   const skipGit = query === "release" && publicRange && versions.length > 0;
   for (const range of ranges) {
     if (skipGit && range.type === "GIT") continue;
-    matches.push(inRange(version, range, ecosystem, upper));
+    matches.push(inRange(version, range, ecosystem));
   }
   return matches.length ? anyAffected(matches) : undefined;
 }
@@ -933,9 +934,10 @@ function githubRange(
   const lower = bounds.get(">") ?? bounds.get(">=");
   const upper = bounds.get("<") ?? bounds.get("<=");
   if (bounds.size > 1 && (bounds.size !== 2 || !lower || !upper)) return;
-  if (ecosystem === "GitHub Actions" && exact && !patched) {
-    const tag = movingTag(version);
-    if (tag && tag === movingTag(exact)) return true;
+  const tag = ecosystem === "GitHub Actions" && exact && movingTag(exact);
+  if (tag) {
+    if (!patched && tag === movingTag(version)) return true;
+    return semverValid(version) ? false : undefined;
   }
   const semver = semverEcosystems.has(ecosystem);
   const compare = releaseComparator(ecosystem, semver);
