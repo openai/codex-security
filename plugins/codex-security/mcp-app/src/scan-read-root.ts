@@ -28,11 +28,21 @@ import {
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { portableRelativePath } from "./contract-values.ts";
 import { fsPath } from "./helpers/helper-files.ts";
-import { ancestors } from "./helpers/inventory-paths.ts";
-import { windowsUnsafePathComponent } from "./windows-path.ts";
+import { ancestors, isSourceMetadata } from "./helpers/inventory-paths.ts";
+import {
+  isWindowsUnsafePathComponent,
+  windowsUnsafePathComponent,
+} from "./windows-path.ts";
 
 const linux = process.platform === "linux";
 const windows = process.platform === "win32";
+
+// Report locations can refer to metadata, Windows streams or devices.
+export function unsafeSourceLocation(path: string) {
+  if (isSourceMetadata(path.toLowerCase())) return true;
+  return windows && path.split("/").some(isWindowsUnsafePathComponent);
+}
+
 // Darwin's O_NOFOLLOW_ANY rejects links in every component of the lookup.
 const noFollow =
   process.platform === "darwin" ? 0x20000000 : (constants.O_NOFOLLOW ?? 0);
