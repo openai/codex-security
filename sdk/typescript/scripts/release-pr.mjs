@@ -64,10 +64,42 @@ function isReleasePull(pull) {
   );
 }
 
+function hasBreakingFooter(body) {
+  if (!body?.includes("BREAKING")) return false;
+  // A footer can be followed by a separate sign-off or co-author block.
+  // Ordinary paragraphs and fenced examples end the run of trailers.
+  const trailers = [];
+  let start = true;
+  let inTrailers = false;
+  let fence = "";
+  for (const line of body.trimEnd().split(/\r?\n/u)) {
+    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
+    if (fence) {
+      if (delimiter?.[1].startsWith(fence) && !delimiter[2].trim()) fence = "";
+      continue;
+    }
+    if (delimiter && (delimiter[1][0] === "~" || !delimiter[2].includes("`")))
+      fence = delimiter[1];
+    if (!line.trim()) {
+      start = true;
+      continue;
+    }
+    if (start || fence) {
+      inTrailers =
+        /^BREAKING[ -]CHANGE:(?:[ \t]|$)/u.test(line) ||
+        /^[\w-]+(?::[ \t]+| #)\S/u.test(line);
+      if (!inTrailers) trailers.length = 0;
+      start = false;
+    }
+    if (inTrailers) trailers.push(line);
+  }
+  return /^BREAKING[ -]CHANGE:\s+\S/mu.test(trailers.join("\n"));
+}
+
 export function isBreakingChange(change) {
   return (
     conventionalTitle.exec(change.title)?.[3] === "!" ||
-    /^(?:BREAKING CHANGE|BREAKING-CHANGE):\s+\S/mu.test(change.body ?? "") ||
+    hasBreakingFooter(change.body) ||
     (change.labels ?? []).includes("breaking-change")
   );
 }
@@ -386,14 +418,13 @@ export async function readReleaseHistory(repo, mainSha, github) {
     const change = {
       sha,
       number: pull?.number ?? null,
-      title: pull?.title ?? body.split("\n")[0],
+      title: pull?.title ?? body.split(/\r?\n/u, 1)[0],
       labels: (pull?.labels ?? []).map((label) => label.name),
       url: pull?.html_url ?? `${github.repositoryUrl}/commit/${sha}`,
     };
-    change.breaking = isBreakingChange({
-      ...change,
-      body: [pull?.body ?? "", body].join("\n"),
-    });
+    change.breaking =
+      isBreakingChange({ ...change, body: pull?.body }) ||
+      hasBreakingFooter(body);
     const key = pull ? `pr-${pull.number}` : sha;
     if (changes.has(key)) {
       changes.get(key).breaking ||= change.breaking;
