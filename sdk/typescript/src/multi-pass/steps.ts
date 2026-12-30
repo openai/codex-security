@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { lstat, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { canonicalDigest } from "../record.js";
 import { HostedRemediationInputSchema } from "../hosted-remediation.js";
 import { readRegularInputFile } from "../prompt-files.js";
 import { writeAtomicJson } from "../publication-state.js";
+import { asRecord, canonicalDigest, isRecord } from "../record.js";
 import {
   acquireSqliteExecutionLock,
   prepareOutputDir,
@@ -20,8 +21,8 @@ import {
   requireCleanSubmodules,
 } from "../targets.js";
 import { VERSION } from "../version.js";
-import type { Backend, RunState } from "./contracts.js";
-import { PendingPatchTurn, runController } from "./controller.js";
+import { patchId, type Backend, type RunState } from "./contracts.js";
+import { PendingPatchTurn, readState, runController } from "./controller.js";
 import {
   standaloneRemediationText,
   STANDALONE_REMEDIATION_EVIDENCE,
@@ -29,17 +30,13 @@ import {
 import { patchHost } from "./patch.js";
 import { flow, reviewerRole } from "./prompts.js";
 import {
+  savedCheckout,
   stepWorkspaces,
   type SavedCheckout,
   type StepSource,
 } from "./step-workspace.js";
-import type { PatchRole } from "./turn.js";
 import { createBackend } from "./workers.js";
-import {
-  localGit,
-  snapshotSubmodules,
-  type JudgeWorkspace,
-} from "./workspace.js";
+import { localGit, snapshotSubmodules } from "./workspace.js";
 
 const inputSchema = HostedRemediationInputSchema.omit({
   verificationMode: true,
@@ -55,8 +52,9 @@ const submission = z.strictObject({
   finalResponse: z.string().min(1),
 });
 
+const roles = z.enum(["solver", "judge", ...reviewerRole.options]);
 const requestFields = {
-  requestId: z.uuid(),
+  requestId: submission.shape.requestId,
   workspace: z.string(),
   directory: z.string(),
   prompt: z.string(),
@@ -71,24 +69,46 @@ const requestSchema = z.discriminatedUnion("sandbox", [
   z.object({
     ...requestFields,
     sandbox: z.literal("read-only"),
-    role: z.enum(["judge", ...reviewerRole.options]),
+    role: roles.exclude(["solver"]),
   }),
 ]);
-type Request = z.infer<typeof requestSchema>;
-interface Run {
-  controller?: RunState;
-  input: z.infer<typeof inputSchema>;
-  fingerprint: string;
-  pending: Record<string, { request: Request; correction?: object }>;
-  slots: Record<number, SavedCheckout>;
-  entries: Record<string, JudgeWorkspace>;
-  trees: Record<string, string>;
-  executions: {
-    requestId: string;
-    role: PatchRole["role"];
-    sessionId?: string;
-  }[];
+
+// z.record omits __proto__. Losing a pending request could reset a live checkout.
+function savedRecord<T extends z.ZodType>(key: z.ZodString, value: T) {
+  return z.preprocess(
+    (raw) =>
+      isRecord(raw) && Object.hasOwn(raw, "__proto__") ? undefined : raw,
+    z.record(key, value),
+  );
 }
+
+const savedRun = z.object({
+  controller: z.unknown().transform(readState).optional(),
+  input: inputSchema,
+  fingerprint: z.string(),
+  pending: savedRecord(
+    z.string(),
+    z.object({
+      request: requestSchema,
+      correction: z.custom<object>(isRecord).optional(),
+    }),
+  ),
+  slots: savedRecord(z.string().regex(/^[1-9]\d*$/u), savedCheckout),
+  entries: savedRecord(
+    patchId,
+    z.object({
+      path: z.string(),
+      patch_path: z.string(),
+      tree: savedCheckout.shape.tree,
+      inspection_command: z.string(),
+    }),
+  ),
+  trees: savedRecord(patchId, savedCheckout.shape.tree),
+  executions: z.array(
+    submission.omit({ finalResponse: true }).extend({ role: roles }),
+  ),
+});
+type Run = z.infer<typeof savedRun>;
 
 export type PatchStep =
   | { action: "init"; input: string }
@@ -96,7 +116,7 @@ export type PatchStep =
   | { action: "finalize" }
   | { action: "submit"; result: string };
 
-async function json(path: string) {
+async function json(path: string): Promise<unknown> {
   return JSON.parse(await readRegularInputFile(path, null));
 }
 
@@ -123,12 +143,18 @@ async function validateCheckout(
 
 // A resumed "next" returns pending requests without re-entering checkout().
 async function validatePending(run: Run, root: string) {
+  const ids = new Set(run.executions.map(({ requestId }) => requestId));
+  if (ids.size !== run.executions.length)
+    throw new Error("Invalid saved patch run. Duplicate completed request ID.");
+  if (!run.pending["judge"] && Object.keys(run.entries).length)
+    throw new Error(
+      "Invalid saved patch run. Judge entries without a pending judge.",
+    );
   const pending = Object.entries(run.pending);
   if (!pending.length) return;
   await directory(root);
-  const ids = new Set<string>();
   for (const [key, { request }] of pending) {
-    if (!requestSchema.validate(request) || ids.has(request.requestId))
+    if (ids.has(request.requestId))
       throw new Error("Invalid pending patch request.");
     ids.add(request.requestId);
     const { role } = request;
@@ -227,24 +253,9 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
   }
 
   const backend: Backend = {
-    async solve(
-      history,
-      previous,
-      signal,
-      round,
-      allowNoPatch,
-      onRetry,
-      slot = 1,
-    ) {
-      const solved = await task("solver-" + slot).solve(
-        history,
-        previous,
-        signal,
-        round,
-        allowNoPatch,
-        onRetry,
-        slot,
-      );
+    async solve(...args) {
+      const slot = args[6] ?? 1;
+      const solved = await task("solver-" + slot).solve(...args);
       await work.retainSolver(slot);
       return solved;
     },
@@ -256,15 +267,23 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
       // reassessing an earlier round. Unused cached slots may be gone.
       if (run.pending["judge"]) {
         const judge = work.judgeDirectory;
-        const [first] = Object.keys(run.entries);
+        const ids = Object.keys(run.entries);
+        if (ids.length !== attempts.length)
+          throw new Error("Invalid patch workspace.");
         for (const { slot, candidate } of attempts) {
           const id = candidate.patch_id;
-          const primary = id === first;
+          const primary = id === ids[0];
           const location = primary ? "judge" : "patch-" + id;
           const workspace = primary ? judge : join(judge, location);
-          if (run.entries[id]?.path !== join(workspace, "repo"))
+          const entry = run.entries[id];
+          const saved = run.slots[slot];
+          if (
+            entry?.path !== join(workspace, "repo") ||
+            entry.patch_path !== join(workspace, "candidate.patch") ||
+            entry.tree !== saved?.tree
+          )
             throw new Error("Invalid patch workspace.");
-          await validateCheckout(workspace, location, run.slots[slot]);
+          await validateCheckout(workspace, location, saved);
         }
       }
       const judgment = await task("judge").rank(attempts, ...args);
@@ -330,7 +349,7 @@ export async function runPatchStep(
   const input = inputSchema.parse(
     fresh
       ? await json(step.input)
-      : (await json(join(state, "run.json"))).input,
+      : asRecord(await json(join(state, "run.json")))?.["input"],
   );
   const repository = await normalizeRepository(input.repository, signal);
   if (
@@ -392,10 +411,19 @@ export async function runPatchStep(
     }
 
     // A submission may have committed between reading the input and locking.
-    const run: Run = await json(path);
-    if (run.fingerprint !== fingerprint)
+    const parsed = savedRun.safeParse(await json(path));
+    if (!parsed.success) {
+      const pending = parsed.error.issues.some(
+        (issue) => issue.path[0] === "pending",
+      );
+      throw new Error(
+        pending ? "Invalid pending patch request." : "Invalid saved patch run.",
+        { cause: parsed.error },
+      );
+    }
+    const run = parsed.data;
+    if (run.fingerprint !== fingerprint || !isDeepStrictEqual(run.input, input))
       throw new Error("The saved patch inputs or runtime changed.");
-    run.input = input;
     await validatePending(run, root);
     const completed = await advance(
       run,

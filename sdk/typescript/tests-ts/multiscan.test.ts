@@ -1998,3 +1998,31 @@ async function completedConfiguredPaths(
   await reseal(dir);
   return result;
 }
+
+test("optional cost metadata cannot grant or revoke receipt authority", async () => {
+  const { paths } = await repositoryFixture("optional-receipt-cost");
+  const { runs, campaign } = savedCampaign(paths);
+  const { resultsPath } = await expectScanned(campaign);
+  const [receipt] = await results(resultsPath);
+  const cost = {
+    model: "gpt-5.6-sol",
+    inputTokens: 20,
+    cachedInputTokens: 0,
+    outputTokens: 5,
+    estimatedUsd: 0.01,
+  };
+  for (const fields of [
+    { cost: undefined },
+    { cost },
+    { cost: { ...cost, cacheWriteInputTokens: 0 } },
+    { status: "unsupported", cost: { ...cost, cacheWriteInputTokens: 0 } },
+  ]) {
+    const bytes = JSON.stringify({ ...receipt, ...fields }) + "\n";
+    await writeFile(resultsPath, bytes);
+    if (fields.status)
+      await expect(runMultiscan(campaign)).rejects.toThrow("receipt status");
+    else await expectReused(campaign);
+    expect(await readFile(resultsPath, "utf8")).toBe(bytes);
+  }
+  expect(runs).toHaveBeenCalledTimes(1);
+});

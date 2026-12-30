@@ -120,6 +120,10 @@ test(
     );
     process.env.CODEX_SECURITY_MATCHING_PLAN_FORMAT = "compact";
     const compact = await plan({ afterScanId: second });
+    assert.deepEqual(
+      Object.keys(compact.findingsByScanId).sort(),
+      [first, second].sort(),
+    );
     assert.equal(compact.batches.length, 1);
     const [selected] = compact.batches;
     const [predecessor] = selected.beforeScans;
@@ -219,6 +223,7 @@ test(
       db.prepare("SELECT count(*) AS n FROM scan_comparison_matches").get()!.n,
       4,
     );
+    assert.equal(saved, fields.matchesJson);
     assert.deepEqual(result, await saveCli(fields));
     assert.equal(bytes(), saved);
     const overwrite = db.prepare(
@@ -309,6 +314,7 @@ test(
       ...reverse,
       includeMatchingInputs: "always",
     });
+    assert.ok(reversePlan.matchingInputs);
     const { expectedReverseHash } = reversePlan;
     assert.equal(expectedReverseHash, hash("sha256", historical));
     const empty = { matches: [], uncertain: [] };

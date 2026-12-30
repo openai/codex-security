@@ -632,7 +632,7 @@ jobs:
         run: >-
           node --experimental-strip-types --test
           --test-reporter=./.github/scripts/require_native_report.mts
-          --test-name-pattern="^(only registered paths|snapshots cover|broken .* checkout|rejects .* after an allowed profile|rejects extra grants|test(AllowedProfile|OpenAiApiKey|SelectedProfile|MalformedAndUnsupported|MissingWorkerDirectory|DirectScanSession|ParentTurnCyberAccess|UnsafeArtifacts)|artifact context binds|a replacement reserves|Deep Scan lifecycle$|enrichment matches|listing and both updates|.* binds its snapshot|only explicit recovery|recover later worker|a failed recovery replays|.* scan starts in the right phase)"
+          --test-name-pattern="^(only registered paths|snapshots cover|broken .* checkout|rejects .* after an allowed profile|rejects extra grants|test(AllowedProfile|OpenAiApiKey|SelectedProfile|MalformedAndUnsupported|MissingWorkerDirectory|DirectScanSession|ParentTurnCyberAccess|UnsafeArtifacts)|artifact context binds|a replacement reserves|Deep Scan lifecycle$|enrichment matches|listing and both updates|parent publication builds|candidate-derived task IDs|generated tasks reserve|anonymous and candidate|.* binds an unversioned directory|standard coverage reflects|.* binds its snapshot|only explicit recovery|recover later worker|a failed recovery replays|.* scan starts in the right phase)"
           plugins/codex-security/mcp-app/tests/test_artifact_foundation.ts
           plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
           plugins/codex-security/mcp-app/tests/test_deep_scan_empty_target.ts
@@ -693,14 +693,15 @@ jobs:
           plugins/codex-security/mcp-app/tests/test_workbench_scan_completion.ts
           plugins/codex-security/mcp-app/tests/test_workbench_scan_start.ts
           plugins/codex-security/mcp-app/tests/test_workbench_handoff.ts
-      - name: Test coordinator failure and heartbeat recovery on Windows
+      - name: Test coordinator recovery, cancellation and shutdown on Windows
         if: matrix.shard == 1
         env: *windows-shard-env
         run: >-
           node --experimental-strip-types --test
           --test-reporter=./.github/scripts/require_native_report.mts
-          --test-name-pattern="^(a classified terminal failure|heartbeat retries)"
+          --test-name-pattern="^(a classified terminal failure|heartbeat retries|testDiscoveryWorkers|testCancellation|testTerminalRead|testDiscoveryDeadline|shutdown preserves)"
           plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
+          plugins/codex-security/mcp-app/tests/test_deep_scan_host_shutdown.ts
       - name: Test Git inventory, diff selection and validation output on Windows
         if: matrix.shard == 1
         env: *windows-shard-env
