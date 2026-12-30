@@ -32,6 +32,7 @@ import {
   recordCodexSecurityCandidateValidations,
   candidateAttackPathsInputSchema,
   recordCodexSecurityCandidateAttackPaths,
+  type CandidateWriteRequest,
 } from "../artifact-candidate-ledger.js";
 import {
   postPeerNote,
@@ -95,6 +96,7 @@ export function registerCompactArtifactTools(
     operation: (
       context: ParentArtifactContext,
       input: NoInfer<Input>,
+      request: CandidateWriteRequest,
     ) => Promise<object>,
     requiredMode?: "diff",
   ): ToolCallback<ZodType<Input>> {
@@ -108,7 +110,10 @@ export function registerCompactArtifactTools(
       if (requiredMode && context.mode !== requiredMode) {
         throw new Error("This operation is only available for diff scans.");
       }
-      return operation(context, input);
+      return operation(context, input, {
+        runWorkbench: options.runWorkbench,
+        signal: extra.signal,
+      });
     });
   }
 
@@ -134,8 +139,8 @@ export function registerCompactArtifactTools(
     "Record Codex Security Discovery Candidates",
     "Normalize and replace the selected diff scan's candidates.",
     phaseHandler(
-      (context, input) =>
-        recordCodexSecurityDiscoveryCandidates(input, context),
+      (context, input, request) =>
+        recordCodexSecurityDiscoveryCandidates(input, context, request),
       "diff",
     ),
   );

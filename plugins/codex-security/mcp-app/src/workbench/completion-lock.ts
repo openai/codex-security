@@ -42,6 +42,7 @@ export async function withScanCompletionLock<T>(
   stateDirectory: string,
   scanId: string,
   action: () => T | Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
   const { path, lock } = await scanLockPaths(
     stateDirectory,
@@ -49,12 +50,19 @@ export async function withScanCompletionLock<T>(
     "completion",
   );
   // Linux must take both locks: legacy writers only coordinate through flock.
-  return withSqliteLock(lock, () =>
-    process.platform === "linux" ? withFlock(path, action) : action(),
+  return withSqliteLock(
+    lock,
+    () =>
+      process.platform === "linux" ? withFlock(path, action, signal) : action(),
+    signal,
   );
 }
 
-async function withFlock<T>(path: string, action: () => T | Promise<T>) {
+async function withFlock<T>(
+  path: string,
+  action: () => T | Promise<T>,
+  abortSignal?: AbortSignal,
+) {
   const file = await open(
     path,
     constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW,
@@ -64,6 +72,7 @@ async function withFlock<T>(path: string, action: () => T | Promise<T>) {
     // Linux flock belongs to the open file description. The child's fd 3
     // duplicates ours, so its successful exit leaves our descriptor locked.
     const child = spawn("/usr/bin/flock", ["-x", "3"], {
+      signal: abortSignal,
       cwd: "/",
       env: {},
       stdio: ["ignore", "ignore", "pipe", file.fd],
