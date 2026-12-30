@@ -43,36 +43,6 @@ const DOCUMENT_EXTENSIONS = new Set([
   ".docx",
 ]);
 
-// Symbol starts with a space at 0x20. Later spaces mark unmapped codes.
-const SYMBOL_FONT =
-  " !∀#∃%&∋()∗+,−./0123456789:;<=>?≅ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ[∴]⊥_ αβχδεφγηιϕκλμνοπθρστυϖωξψζ{|}∼" +
-  " ".repeat(33) +
-  "€ϒ′≤⁄∞ƒ♣♦♥♠↔←↑→↓°±″≥×∝∂•÷≠≡≈…  ↵ℵℑℜ℘⊗⊕∅∩∪⊃⊇⊄⊂⊆∈∉∠∇®©™∏√⋅¬∧∨⇔⇐⇑⇒⇓◊⟨®©™∑" +
-  " ".repeat(11) +
-  "⟩∫⌠ ⌡";
-
-// Word inserts these for typed text such as "-->" and in checklists.
-const WINGDINGS: Record<number, string> = {
-  0x4a: "☺",
-  0x4b: "😐",
-  0x4c: "☹",
-  0x6f: "☐",
-  0xa8: "☐",
-  0xdf: "←",
-  0xe0: "→",
-  0xe1: "↑",
-  0xe2: "↓",
-  0xe7: "←",
-  0xe8: "→",
-  0xef: "⇦",
-  0xf0: "⇨",
-  0xf3: "⬄",
-  0xfb: "✗",
-  0xfc: "✓",
-  0xfd: "☒",
-  0xfe: "☑",
-};
-
 export interface PreparedKnowledgeBase {
   path: string;
   sources: string[];
@@ -575,13 +545,11 @@ async function extractDocx(
       } else if (localName === "br" || localName === "cr") append("\n");
       else if (localName === "tab" || localName === "ptab") append("\t");
       else if (localName === "noBreakHyphen") append("-");
-      else if (wordName === "sym")
-        append(
-          docxSymbol(
-            wordAttribute(attributes, "font", true),
-            wordAttribute(attributes, "char", true),
-          ),
-        );
+      else if (wordName === "sym") {
+        const font = wordAttribute(attributes, "font", true);
+        const char = wordAttribute(attributes, "char", true);
+        append(docxSymbol(font, char));
+      }
     });
     parser.on("closetag", ({ name, attributes, isSelfClosing }) => {
       const element = elements.pop();
@@ -637,15 +605,46 @@ async function extractDocx(
   }
 }
 
+// Each range starts at the given font code. Leave unmapped codes empty.
+function symbolFont(...ranges: [number, string][]) {
+  const font: string[] = [];
+  for (let [code, glyphs] of ranges) {
+    for (const glyph of glyphs) font[code++] = glyph;
+  }
+  return font;
+}
+
+const SYMBOL = symbolFont(
+  [0x20, " !∀#∃%&∋()∗+,−./0123456789:;<=>?"],
+  [0x40, "≅ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ[∴]⊥_"],
+  [0x61, "αβχδεφγηιϕκλμνοπθρστυϖωξψζ{|}∼"],
+  [0xa0, "€ϒ′≤⁄∞ƒ♣♦♥♠↔←↑→↓°±″≥×∝∂•÷≠≡≈…"],
+  [0xbf, "↵ℵℑℜ℘⊗⊕∅∩∪⊃⊇⊄⊂⊆∈∉∠∇®©™∏√⋅¬∧∨⇔⇐⇑⇒⇓◊⟨®©™∑"],
+  [0xf1, "⟩∫⌠"],
+  [0xf5, "⌡"],
+);
+
+const WINGDINGS = symbolFont(
+  [0x20, " "],
+  [0x4a, "☺😐☹"],
+  [0x6f, "☐"],
+  [0xa8, "☐"],
+  [0xdf, "←→↑↓"],
+  [0xe7, "←→"],
+  [0xef, "⇦⇨"],
+  [0xf3, "⬄"],
+  [0xfb, "✗✓☒☑"],
+);
+
 function docxSymbol(font: string, char: string): string {
   if (!/^[\da-f]{4}$/iu.test(char)) return "";
   const code = Number.parseInt(char, 16);
   if (code >= 0x100 && code < 0xd800) return String.fromCharCode(code);
   // Word can move symbol font characters to the private range F000-F0FF.
   const index = code >= 0xf000 && code <= 0xf0ff ? code - 0xf000 : code;
-  if (font === "Symbol")
-    return index === 0x20 ? " " : (SYMBOL_FONT[index - 0x20]?.trim() ?? "");
-  return (font === "Wingdings" && WINGDINGS[index]) || "";
+  if (font === "Symbol") return SYMBOL[index] ?? "";
+  if (font === "Wingdings") return WINGDINGS[index] ?? "";
+  return "";
 }
 
 function decodeXml(value: string): string {
