@@ -201,6 +201,22 @@ test("title corrections validate independently on every target branch", () => {
   expect(pull_request!.types).toEqual(ci.on.pull_request!.types);
 });
 
+test("a verified edit skips selection and passes its source and attempt to the required gate", () => {
+  const scope = classifier.steps!.find(({ id }) => id === "scope")!;
+  for (const source of ["", "123"]) {
+    const proof = { outputs: { "source-run": source, "edit-attempt": "2" } };
+    const steps = { proof, scope: { outputs: {} } };
+    expect(expression(scope.if!, { steps })).toBe(!source);
+    const outputs = bindValues(classifier.outputs, { steps });
+    expect(outputs["required"]).toBe("{}");
+    const needs = { "classify-changes": { outputs } };
+    expect(bindValues(confirmation.env, { github: {}, needs })).toMatchObject({
+      VERIFIED_SOURCE_RUN: source,
+      CLASSIFIER_ATTEMPT: "2",
+    });
+  }
+});
+
 test("classification uses the merge diff for source changes and all checks for retargets", async () => {
   const scope = classifier.steps!.find(
     (step) => step.name === "Select required checks",
