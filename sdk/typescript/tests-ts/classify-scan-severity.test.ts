@@ -38,7 +38,6 @@ import {
   completeFixtureScans,
   registerFixtureScans,
   copyRegisteredDraft,
-  workbenchJsonInProcess,
 } from "./support/workbench-fixtures.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
@@ -484,8 +483,6 @@ test("migration leaves unindexed legacy assessments incomplete until reclassifie
 });
 
 test("changed rubric, context, or evidence invalidates matching checkpoints", async () => {
-  using db = spyOn(runtime, "runWorkbench");
-  db.mockImplementation(workbenchJsonInProcess);
   const {
     root,
     scanDirectory,
@@ -695,8 +692,6 @@ test("migrates existing databases without changing findings and reads older stat
 });
 
 test("default rubric replaces legacy inherited assessments and respects custom policy changes", async () => {
-  using db = spyOn(runtime, "runWorkbench");
-  db.mockImplementation(workbenchJsonInProcess);
   const { rubricPath, scanId, classify, readClassification, query } =
     await fixture();
   const { codex, calls } = recordingClassifier();
@@ -744,8 +739,6 @@ test("default rubric replaces legacy inherited assessments and respects custom p
 });
 
 test("saved assessments bind their run count and invalidate changed or unrecorded counts", async () => {
-  using db = spyOn(runtime, "runWorkbench");
-  db.mockImplementation(workbenchJsonInProcess);
   const { scanId, findings, classify, readClassification, query } =
     await fixture();
   const { codex, calls, control } = recordingClassifier();
