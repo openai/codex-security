@@ -1,4 +1,4 @@
-import { compareNumericParts } from "./numeric-version.js";
+import { compareDigits, compareParts, digits } from "./numeric-version.js";
 
 // One to four numbers, then SemVer prerelease labels and build metadata.
 const release =
@@ -15,18 +15,18 @@ function labelValue(label: string) {
 }
 
 function parse(version: string) {
-  const [, core, labels, build] = release.exec(version.trim()) ?? [];
-  if (!core) return;
+  const [, releaseCore, labels, build] = release.exec(version.trim()) ?? [];
+  if (!releaseCore) return;
   // NuGetVersion.TryParse uses System.Version components. Only numeric
   // prerelease labels reject leading zeros. Build metadata does not sort.
-  const numeric = core.split(".").map(Number);
+  const core = releaseCore.split(".").map(digits);
   if (
-    numeric.some((part) => part > 2147483647) ||
+    core.some((part) => compareDigits(part, "2147483647") > 0) ||
     labels?.split(".").some((part) => !part || /^0\d+$/u.test(part)) ||
     build?.split(".").includes("")
   )
     return;
-  return { numeric, prerelease: labels?.toLowerCase() };
+  return { core, prerelease: labels?.toLowerCase() };
 }
 
 // NuGet compares release labels as strings for equality, even when two
@@ -35,17 +35,14 @@ export function nugetVersionMatches(version: string, listed: string) {
   const a = parse(version);
   const b = parse(listed);
   if (!a || !b) return;
-  return (
-    a.prerelease === b.prerelease &&
-    compareNumericParts(a.numeric, b.numeric) === 0
-  );
+  return a.prerelease === b.prerelease && compareParts(a.core, b.core) === 0;
 }
 
 export function compareNugetVersions(left: string, right: string) {
   const a = parse(left);
   const b = parse(right);
   if (!a || !b) return;
-  const order = compareNumericParts(a.numeric, b.numeric);
+  const order = compareParts(a.core, b.core);
   if (order) return order;
   if (a.prerelease === b.prerelease) return 0;
   // A stable release sorts after every prerelease.

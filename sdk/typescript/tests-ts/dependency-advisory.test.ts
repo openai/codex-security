@@ -919,6 +919,7 @@ test.each([
 
 test.each([
   ["NuGet", "4.7.0.0", "4.7"],
+  ["NuGet", "1.0002147483647", "1.2147483647"],
   ["RubyGems", "1.16.2-x86_64-linux", "1.16.2"],
   ["RubyGems", "1.2.4-m68k-linux-gnu", "1.2.4"],
   ["RubyGems", "1.2.4-mipsisa32r6el-linux-gnu", "1.2.4"],
@@ -1291,6 +1292,9 @@ test("Python sink ranges respect release boundaries and local build labels", () 
   expect(affected("1.0+K", "==1.0+k")).toBeUndefined();
   expect(affected("1.0.post1.dev1", "<1.0.post1")).toBe(false);
   expect(affected("1.0.dev1", ">=1.0.dev0,<=1.0")).toBe(true);
+  expect(affected("01!1.post0.dev02", ">=1!1.post.dev,<=1!1.post0.dev10")).toBe(
+    true,
+  );
   expect(affected("1.5", ">=1.0, <2, ")).toBe(true);
   expect(affected("2.0", ">=1.0, <2,")).toBe(false);
   for (const invalid of [",", ",>=1", ">=1,,", ">=1, ,<2,"])
