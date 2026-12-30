@@ -267,9 +267,10 @@ test("long scan directories retain their owner and literal artifact names during
       archiveTransaction(db, options, "now", (move: () => string) => move());
     assert.throws(archive, /running scan/);
     db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(scanId);
-    const file = join(legacy, "report.md.");
+    const base = process.platform === "win32" ? legacy.toUpperCase() : legacy;
+    const file = join(base, "Report.md.");
     writeFileSync(file, "original");
-    writeFileSync(join(scanDir, "report.md"), "different");
+    writeFileSync(join(scanDir, "Report.md"), "different");
     db.prepare(
       "INSERT INTO scan_artifacts(scan_id,kind,path,created_at) VALUES (?,'markdownReport',?,'now')",
     ).run(scanId, file);
@@ -280,7 +281,7 @@ test("long scan directories retain their owner and literal artifact names during
       )
       .get(scanId)!;
     assert.equal(row.scan_dir, archived);
-    assert.equal(row.path, join(toNamespacedPath(archived), "report.md."));
+    assert.equal(row.path, join(toNamespacedPath(archived), "Report.md."));
     assert.equal(archivedPath(archived, file), row.path);
     assert.equal(readFileSync(String(row.path), "utf8"), "original");
   } finally {

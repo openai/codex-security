@@ -83,11 +83,13 @@ function owner(db: DatabaseSync, dir: string) {
 }
 
 export function rebaseArchivePath(dir: string, archive: string, path: string) {
+  const key = (p: string) => (windows ? p.toLowerCase() : p);
   const root = spellings(dir).find(
-    (base) => path === base || path.startsWith(base + sep),
+    (base) => key(path.slice(0, base.length)) === key(base),
   );
   if (!root) return;
   const suffix = path.slice(root.length);
+  if (suffix && !suffix.startsWith(sep)) return;
   // A verbatim filename ending in a dot or space can have an ordinary sibling.
   return root !== dir && windowsUnsafePathComponent(suffix)
     ? toNamespacedPath(archive) + suffix
