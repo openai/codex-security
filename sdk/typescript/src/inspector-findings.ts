@@ -7,6 +7,7 @@ import type {
 } from "./external-findings.js";
 import {
   cloudRepositoryUrlKey,
+  githubCaseKey,
   repositoryUrlKey,
   validateEnrichedExternalEvidence,
   type ExternalImportTarget,
@@ -182,7 +183,7 @@ function checkRepositoryMapping(
   const path = new URL(
     (github ? cloudRepositoryUrlKey : repositoryUrlKey)(source),
   ).pathname.slice(1);
-  const slug = github ? name?.toLowerCase() : name;
+  const slug = github && name ? githubCaseKey(name) : name;
   const matchesSlug =
     !slug ||
     absoluteUrl.test(slug) ||

@@ -17,6 +17,7 @@ import {
   array,
   readScannerJson,
   record,
+  repositoryEntryPath,
   repositoryFilePath,
   requiredText,
   scannerSeverity,
@@ -75,7 +76,7 @@ function gitScanDirectory(encoded: string) {
   let end = decoded.length;
   while (end && decoded[end - 1] === "/") end--;
   const path = decoded.slice(0, end);
-  return path === "" || path === "." ? "" : repositoryFilePath(path);
+  return path === "" || path === "." ? "" : repositoryEntryPath(path);
 }
 
 // FCS writes paths relative to its working directory. A git:: scan writes them

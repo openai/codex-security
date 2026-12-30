@@ -1,6 +1,7 @@
 import {
   DEFAULT_CLOUD_STRING_BYTES,
   canonicalNumber,
+  githubCaseKey,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import type {
@@ -21,7 +22,6 @@ import {
   normalizeScannerFindings,
   array,
   record,
-  relativePath,
   repositoryFilePath,
   scannerSeverity,
   strings,
@@ -392,7 +392,7 @@ function repositoryContext(
             source.platform === "gitlab",
             target,
           ),
-    name: (name: string) => (github ? name.toLowerCase() : name),
+    name: (name: string) => (github ? githubCaseKey(name) : name),
   };
 }
 
@@ -896,11 +896,7 @@ export function storedSemgrepCloudEvidence(
 }
 
 export function platformLocationPath(value: unknown) {
-  const path = text(value);
-  const relative = relativePath(path);
-  return relative && !relative.endsWith("/.") && repositoryFilePath(relative)
-    ? path
-    : null;
+  return repositoryFilePath(value) ? text(value) : null;
 }
 
 function platformLocation(

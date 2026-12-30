@@ -237,6 +237,10 @@ export async function importGitHubCodeScanningAlerts(
               "GitHub returned an invalid code scanning alert number.",
             );
           if (numbers.size && !numbers.has(alert.number)) continue;
+          if (selected.has(alert.number))
+            throw new CodexSecurityError(
+              "GitHub returned overlapping code scanning alerts. Retry the collection.",
+            );
           const instance = alert.most_recent_instance;
           if (ref && instance?.ref !== ref && instance?.ref !== fullRef)
             throw new CodexSecurityError(

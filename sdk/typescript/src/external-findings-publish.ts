@@ -123,6 +123,8 @@ import {
   validateSourceRecords,
   cloneImportPreview,
   importSummary,
+  identityProblem,
+  requireIdentity,
   snapshotNormalizedFindings,
   type ExternalFinding,
   type ExternalFindings,
@@ -937,10 +939,7 @@ function validatePublicationFindings(parsed: ExternalFindings) {
   const ids = new Set<string>();
   for (const finding of parsed.findings) {
     const id = finding.source_finding_id;
-    if (!id.trim() || id.includes("\0") || Buffer.byteLength(id) > 512)
-      throw new CodexSecurityError(
-        "Source finding id must contain 1–512 UTF-8 bytes and no NUL characters.",
-      );
+    requireIdentity(id, "Source finding id", "cloud");
     if (ids.has(id))
       throw new CodexSecurityError(
         `Duplicate source finding id ${JSON.stringify(id)}.`,
@@ -1146,15 +1145,11 @@ async function preparePublicationInput(
     if (total !== undefined) event.total = total;
     notify(() => dependencies.onProgress?.(event));
   }
-  if (
-    !sourceKey.trim() ||
-    sourceKey.includes("\0") ||
-    Buffer.byteLength(sourceKey) > 512
-  ) {
+  const problem = identityProblem(sourceKey, "cloud");
+  if (problem)
     throw new CodexSecurityError(
-      "The source key must contain 1–512 UTF-8 bytes and no NUL characters. Use a stable scanner organization/project/branch namespace across imports.",
+      `The source key ${problem} Use a stable scanner organization/project/branch namespace across imports.`,
     );
-  }
   const environment = dependencies.environment ?? process.env;
   dependencies.signal?.throwIfAborted();
   progress("reading");
