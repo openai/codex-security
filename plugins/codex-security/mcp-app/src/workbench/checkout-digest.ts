@@ -761,26 +761,30 @@ export function checkSubmodules(git: string, root: string, pathspec: string) {
         "Initialized Git submodules must be checked out at the revision recorded by the parent repository: " +
           name,
       );
-    using index = comparisonIndex(checkSubmodules(git, child, "."));
-    const status = checkoutGit(
-      git,
-      child,
-      [
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--ignore-submodules=dirty",
-      ],
-      prepareIndex(git, child, index)?.env,
-    );
-    if (status.status !== 0)
-      throw new Error("Could not inspect Git submodule contents: " + name);
-    if (status.stdout.length)
-      throw new Error(
-        "Dirty Git submodules are not supported for remediation integrity checks: " +
-          name,
+    const index = comparisonIndex(checkSubmodules(git, child, "."));
+    try {
+      const status = checkoutGit(
+        git,
+        child,
+        [
+          "status",
+          "--porcelain=v1",
+          "-z",
+          "--untracked-files=all",
+          "--ignore-submodules=dirty",
+        ],
+        prepareIndex(git, child, index)?.env,
       );
+      if (status.status !== 0)
+        throw new Error("Could not inspect Git submodule contents: " + name);
+      if (status.stdout.length)
+        throw new Error(
+          "Dirty Git submodules are not supported for remediation integrity checks: " +
+            name,
+        );
+    } finally {
+      index?.remove();
+    }
   }
   return records;
 }
@@ -821,7 +825,9 @@ export async function worktreeContentDigest(
     ":(top,glob,exclude)**/.svn",
     ":(top,glob,exclude)**/.svn/**",
   ];
+  let index: ReturnType<typeof prepareIndex>;
   function trackedDiff(stable: boolean, hash?: Hash) {
+    const env = index?.env ?? replay;
     const config = stable
       ? [
           "-c",
@@ -930,27 +936,32 @@ export async function worktreeContentDigest(
     throw new Error(
       "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
     );
-  using temporary = comparisonIndex(records);
-  const index = prepareIndex(git, root, temporary, replay);
-  const env = index?.env ?? replay;
-  // A component-ordered launch snapshot can differ only inside a nested Git inventory.
-  if (order) {
-    if (untrackedNames(git, root, paths, replay)?.some((p) => p.endsWith("/")))
-      return await calculate(true, order);
-    return;
+  const temporary = comparisonIndex(records);
+  try {
+    index = prepareIndex(git, root, temporary, replay);
+    // A component-ordered launch snapshot can differ only inside a nested Git inventory.
+    if (order) {
+      if (
+        untrackedNames(git, root, paths, replay)?.some((p) => p.endsWith("/"))
+      )
+        return await calculate(true, order);
+      return;
+    }
+    // Older snapshots included display settings and hunk labels.
+    const digest = await matchSnapshot(await calculate(true), expected, () =>
+      calculate(false),
+    );
+    if (fullCheckout && index) {
+      const refreshed = checkoutGit(git, root, refreshIndex, index.env);
+      if (refreshed.status === 1)
+        throw new Error(
+          "A tracked file marked assume-unchanged changed since the scan. Run a new scan before validating its findings.",
+        );
+      if (refreshed.status !== 0)
+        throw new Error("Could not refresh the scan target's Git index.");
+    }
+    return digest;
+  } finally {
+    temporary?.remove();
   }
-  // Older snapshots included display settings and hunk labels.
-  const digest = await matchSnapshot(await calculate(true), expected, () =>
-    calculate(false),
-  );
-  if (fullCheckout && index) {
-    const refreshed = checkoutGit(git, root, refreshIndex, env);
-    if (refreshed.status === 1)
-      throw new Error(
-        "A tracked file marked assume-unchanged changed since the scan. Run a new scan before validating its findings.",
-      );
-    if (refreshed.status !== 0)
-      throw new Error("Could not refresh the scan target's Git index.");
-  }
-  return digest;
 }

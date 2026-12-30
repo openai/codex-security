@@ -1500,7 +1500,7 @@ export function comparisonIndex(records: string[] | undefined) {
       copyFileSync(path, file);
       return () => sameVersion(before, version());
     },
-    [Symbol.dispose]: () => rmSync(directory, { recursive: true, force: true }),
+    remove: () => rmSync(directory, { recursive: true, force: true }),
   };
 }
 
@@ -1574,16 +1574,20 @@ export async function changedPaths(
   const staged = await changed(["--cached", base]);
   const args = [...trackedEntries, "--others", "--exclude-standard"];
   const listing = paths(requireSuccess(await run(repo, args)));
-  using index = comparisonIndex(listing);
-  const unchanged = index?.copy(requireSuccess(await run(repo, indexPath)));
-  if (index)
-    requireSuccess(await run(repo, replaceEntries, index.file, index.input));
   // A staged removal may have been undone. Keep removals from the worktree.
   const selected = new Map(staged.filter(([, status]) => status !== "D"));
-  for (const change of await changed([base], index?.file))
-    selected.set(...change);
-  if (unchanged && !unchanged())
-    throw new Error("The Git index changed while reading the diff.");
+  const index = comparisonIndex(listing);
+  try {
+    const unchanged = index?.copy(requireSuccess(await run(repo, indexPath)));
+    if (index)
+      requireSuccess(await run(repo, replaceEntries, index.file, index.input));
+    for (const change of await changed([base], index?.file))
+      selected.set(...change);
+    if (unchanged && !unchanged())
+      throw new Error("The Git index changed while reading the diff.");
+  } finally {
+    index?.remove();
+  }
   for (const [path, status] of selected) {
     const chosen = localStatus(path, status);
     if (chosen) selected.set(path, chosen);
