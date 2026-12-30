@@ -30,12 +30,6 @@ type Destination = z.infer<typeof sourceSchema>["destination"];
 type Source = Awaited<ReturnType<typeof loadSealedContract>>;
 
 function destinationKey(destination: Destination) {
-  const values = Object.values(destination);
-  if (!values.every(hasRequiredFindingText))
-    throw new Error(
-      "Finding issue destination fields must be nonempty strings.",
-    );
-  requireSqliteText(values);
   const { type } = destination;
   if (type === "linear")
     return JSON.stringify([
@@ -45,7 +39,35 @@ function destinationKey(destination: Destination) {
     ]);
   if (type === "jira")
     return JSON.stringify([type, destination.cloudId, destination.projectId]);
-  return JSON.stringify([type, destination.hostname, destination.repository]);
+  return JSON.stringify([
+    type,
+    destination.hostname.toLowerCase(),
+    destination.repository.toLowerCase(),
+  ]);
+}
+
+const byFinding = "finding_id IN (SELECT value FROM json_each(?))";
+
+// Older writers used the supplied GitHub spelling. Inspect only the selected
+// findings, but check all owners before writing to a case-sensitive key.
+function destinationKeys(
+  db: DatabaseSync,
+  destination: Destination,
+  findingIds?: string,
+) {
+  const key = destinationKey(destination);
+  const keys = new Set([key]);
+  if ("hostname" in destination) {
+    const rows = db.prepare(
+      "SELECT DISTINCT destination_key FROM finding_issue_receipts" +
+        (findingIds ? ` WHERE ${byFinding}` : ""),
+    );
+    for (const row of iterateRows(rows, findingIds ? [findingIds] : [])) {
+      const saved = String(row.destination_key);
+      if (saved.toLowerCase() === key) keys.add(saved);
+    }
+  }
+  return { key, selection: JSON.stringify([...keys]) };
 }
 
 function requireHistory(db: DatabaseSync, source: Source) {
@@ -132,23 +154,17 @@ function storedReceipt(row: Record<string, SQLOutputValue>) {
   };
 }
 
-function inspect(
-  db: DatabaseSync,
-  destination: Destination,
-  key: string,
-  ids: Set<string>,
-) {
-  const selection = JSON.stringify([...ids]);
-  const filter =
-    "AND finding_id IN (SELECT value FROM json_each(?)) ORDER BY id";
+function inspect(db: DatabaseSync, destination: Destination, ids: Set<string>) {
+  const findingIds = JSON.stringify([...ids]);
+  const filter = `AND ${byFinding} ORDER BY id`;
   const schema = tableColumns(db, "finding_issue_receipts");
   if (schema.size)
     return db
       .prepare(
         `SELECT ${projection(schema.has("handoff_only") ? "handoff" : "shared")}
-       FROM finding_issue_receipts WHERE destination_key=? ${filter}`,
+       FROM finding_issue_receipts WHERE destination_key IN (SELECT value FROM json_each(?)) ${filter}`,
       )
-      .all(key, selection)
+      .all(destinationKeys(db, destination, findingIds).selection, findingIds)
       .map(storedReceipt);
   if (
     destination.type === "linear" &&
@@ -159,7 +175,7 @@ function inspect(
         `SELECT ${projection("linear")} FROM finding_publications
        WHERE destination_type='linear' AND team_id=? AND project_id IS ? ${filter}`,
       )
-      .all(destination.teamId, destination.projectId ?? null, selection)
+      .all(destination.teamId, destination.projectId ?? null, findingIds)
       .map(storedReceipt);
   return [];
 }
@@ -167,12 +183,17 @@ function inspect(
 function record(
   db: DatabaseSync,
   scanId: string,
-  key: string,
+  destination: Destination,
   receipts: z.infer<typeof receipt>[],
 ) {
   const now = timestamp();
-  const conflict = db.prepare(`SELECT 1 FROM finding_issue_receipts
-    WHERE destination_key=? AND external_id=? AND finding_id!=? LIMIT 1`);
+  const { key, selection } = destinationKeys(db, destination);
+  const association = db.prepare(`
+    SELECT destination_key, finding_id!=? AS conflict,
+      occurrence_id=? AND operation=? AS retry
+    FROM finding_issue_receipts
+    WHERE destination_key IN (SELECT value FROM json_each(?)) AND external_id=?
+    ORDER BY conflict DESC, retry DESC, id LIMIT 1`);
   const save = db.prepare(`INSERT INTO finding_issue_receipts
     (scan_id, finding_id, occurrence_id, destination_key, external_id, external_url,
      operation, readback_json, handoff_only, created_at, updated_at)
@@ -184,7 +205,14 @@ function record(
       updated_at = excluded.updated_at
     RETURNING ${projection("handoff")}`);
   return receipts.map((r) => {
-    if (conflict.get(key, r.issueIdentifier, r.findingId))
+    const existing = association.get(
+      r.findingId,
+      r.occurrenceId,
+      r.operation,
+      selection,
+      r.issueIdentifier,
+    );
+    if (existing?.conflict)
       throw new Error(
         "The issue identifier is already associated with another finding in this destination.",
       );
@@ -193,7 +221,7 @@ function record(
         scanId,
         r.findingId,
         r.occurrenceId,
-        key,
+        existing?.retry ? existing.destination_key! : key,
         r.issueIdentifier,
         r.url ?? null,
         r.operation,
@@ -257,7 +285,12 @@ export async function findingIssues(path: string, payload: unknown) {
   }
   const data = parsed.data;
   const { action, destination } = data;
-  const key = destinationKey(destination);
+  const values = Object.values(destination);
+  if (!values.every(hasRequiredFindingText))
+    throw new Error(
+      "Finding issue destination fields must be nonempty strings.",
+    );
+  requireSqliteText(values);
   let source: Source;
   try {
     const directory = resolvedPathText(
@@ -333,7 +366,7 @@ export async function findingIssues(path: string, payload: unknown) {
         opened = true;
         return transaction(db, "BEGIN", () => {
           if (data.requireHistory) requireHistory(db, source);
-          return { ...result, receipts: inspect(db, destination, key, ids) };
+          return { ...result, receipts: inspect(db, destination, ids) };
         });
       });
     } catch (error) {
@@ -351,9 +384,9 @@ export async function findingIssues(path: string, payload: unknown) {
   return withWorkbenchDatabase(path, {}, (db) => {
     return transaction(db, "BEGIN IMMEDIATE", () => {
       if (data.requireHistory) requireHistory(db, source);
-      return action === "prepare"
-        ? result
-        : { ...result, receipts: record(db, scanId, key, data.receipts!) };
+      if (action === "prepare") return result;
+      const receipts = record(db, scanId, destination, data.receipts!);
+      return { ...result, receipts };
     });
   });
 }
