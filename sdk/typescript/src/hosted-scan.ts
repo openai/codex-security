@@ -21,8 +21,8 @@ import {
   ScanExecutionEventSchema,
 } from "./scan-executor.js";
 export type { ScanExecutor, ScanExecutionRequest } from "./scan-executor.js";
-import { realpath } from "node:fs/promises";
-import { isAbsolute, posix, resolve, sep } from "node:path";
+import { lstat, realpath } from "node:fs/promises";
+import { isAbsolute, join, posix, resolve } from "node:path";
 import { z } from "zod";
 import { CodexSecurity, type CodexSecuritySurface } from "./api.js";
 import { severityRubricSchema } from "./severity-rubric.js";
@@ -140,6 +140,13 @@ function missingScope(path: string) {
   );
 }
 
+function scopeAlias(path: string) {
+  return new HostedScanPreparationError(
+    "scope_alias",
+    `${path} contains a symbolic link or another alias. Use the canonical repository path and start a new scan.`,
+  );
+}
+
 // Leave room for Git, the checkout and quoting within Windows' 32K command line.
 function* scopeBatches(paths: readonly string[]) {
   // A tracked child proves its parents exist. Asking ls-tree for both
@@ -176,25 +183,28 @@ async function prepareHostedRepository(
       "Checkout does not match the frozen revision.",
     );
   for (const path of input.scope.paths) {
-    const selected = resolve(repository, path);
-    const target = await abortable(
-      () => realpath(selected).catch(nullIfMissingPath),
-      signal,
-    );
-    if (target === null) throw missingScope(path);
-    const local = relativeWithin(repository, target);
-    if (local === undefined)
+    const lookup = async <T>(read: () => Promise<T>) => {
+      const value = await abortable(
+        () => read().catch(nullIfMissingPath),
+        signal,
+      );
+      if (value === null) throw missingScope(path);
+      return value;
+    };
+    // Reject links before resolving them so the error is independent of the target.
+    let selected = repository;
+    for (const part of path.split("/")) {
+      selected = join(selected, part);
+      if ((await lookup(() => lstat(selected))).isSymbolicLink())
+        throw scopeAlias(path);
+    }
+    const target = await lookup(() => realpath(selected));
+    if (relativeWithin(repository, target) === undefined)
       throw new HostedScanPreparationError(
         "scope_outside_repository",
         `${path} resolves outside the repository.`,
       );
-    if (target !== selected) {
-      const canonical = local.split(sep).join("/") || ".";
-      throw new HostedScanPreparationError(
-        "scope_alias",
-        `${path} resolves to ${canonical}. Use the canonical repository path and start a new scan.`,
-      );
-    }
+    if (target !== selected) throw scopeAlias(path);
   }
   if (input.scope.paths[0] === ".") return repository;
   for (const paths of scopeBatches(input.scope.paths)) {

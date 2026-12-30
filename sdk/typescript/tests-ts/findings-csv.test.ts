@@ -188,11 +188,12 @@ test("AVIT maps each finding independently while preserving the application row"
   second.locations = [
     { role: "root_control", path: "src/queue.ts", startLine: 8 },
   ];
-  second.findingId += "-second";
+  second.findingId = "csf_" + "a".repeat(24);
   second.taxonomy.cwe = [];
   second.severity.level = "informational";
   second.summary = "x".repeat(1200);
-  second.attackPath = { steps: ["=Read the cell", "Inspect the result."] };
+  second.title = 'Input",=1+1\r\n=2+2';
+  second.attackPath = { steps: ["  =SUM(1,2)", "Inspect the result."] };
   const result = renderServiceNowAvit([first, second], template, "app.csv");
   const { data, meta, errors } = Papa.parse<Record<string, string>>(
     result.contents.toString(),
@@ -212,13 +213,13 @@ test("AVIT maps each finding independently while preserving the application row"
     "CWE CATEGORY": "",
     "VULNERABILITY ID": second.findingId,
     "RISK RATING": "None",
-    "STEPS TO REPRODUCE": "\u0027=Read the cell\nInspect the result.",
+    "STEPS TO REPRODUCE": "'  =SUM(1,2)\nInspect the result.",
   });
   expect(data[0]!["TECHNICAL DETAILS"]!.split("\n")[0]).toBe(
     first.findingId + " | src/report.ts:7-13",
   );
-  expect(data[1]!["TECHNICAL DETAILS"]!.split("\n")[0]).toBe(
-    second.findingId + " | src/queue.ts:8",
+  expect(data[1]!["TECHNICAL DETAILS"]).toStartWith(
+    `${second.findingId} | src/queue.ts:8\n${second.title}\n`,
   );
   expect(data[1]!["TECHNICAL DETAILS"]).toHaveLength(1000);
 });

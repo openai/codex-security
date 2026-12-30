@@ -33,7 +33,7 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
       "node_modules/@lib/decoder": {
         version: "3.1.0",
         resolved:
-          "https://registry.example.org/@lib/decoder/download/@lib/decoder-3.1.0.tgz",
+          "https://registry.example.org/%40lib/decoder/download/@lib/decoder-3.1.0.tgz",
       },
       "node_modules/fork": {
         version: "1.2.3",
@@ -62,16 +62,89 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
   ]);
 });
 
+test("npm and pnpm require the npmmirror CDN host and the locked release", () => {
+  const cdn = "https://cdn.npmmirror.com/packages";
+  const version = "1.0.0";
+  const tarball = "codec/1.0.0/codec-1.0.0.tgz";
+  for (const [name, resolved, matches] of [
+    ["codec", `${cdn}/${tarball}`, true],
+    ["@lib/codec", `${cdn}/@lib/${tarball}?cache=1`, true],
+    ["@lib/codec", `${cdn}/%40lib/${tarball}`, true],
+    ["fork", `${cdn}/${tarball}`, false],
+    ["codec", `${cdn}/codec/2.0.0/codec-2.0.0.tgz`, false],
+    ["codec", `https://example.org/packages/${tarball}`, false],
+    ["codec", `https://cdn.npmmirror.com:8443/packages/${tarball}`, false],
+    ["codec", `https://cdn.npmmirror.com\\fork/packages/${tarball}`, false],
+  ] as const) {
+    const expected: PackagePin[] = matches
+      ? [{ ecosystem: "npm", name, version }]
+      : [];
+    const npm = JSON.stringify({
+      packages: { [`node_modules/${name}`]: { version, resolved } },
+    });
+    const pnpm = `packages:\n  '${name}@${version}': {resolution: {tarball: ${resolved}}}`;
+    expect(lockfileParser("package-lock.json")!(npm)).toEqual(expected);
+    expect(pnpmPackages(pnpm)).toEqual(expected);
+    expect(pnpmVersions(name, pnpm)).toEqual(matches ? [version] : []);
+  }
+});
+
+test("pnpm direct CDN installs need a matching URL key, version and tarball", () => {
+  const name = "@lib/codec";
+  const url =
+    "https://cdn.npmmirror.com/packages/%40lib/codec/1.0.0/codec-1.0.0.tgz";
+  const entry = `  '${name}@${url}':
+    resolution: {tarball: ${url}}
+    version: 1.0.0`;
+  const refs = `lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      '${name}':
+        specifier: ${url}
+        version: ${url}(peer@2.0.0)
+snapshots:
+  '${name}@${url}(peer@2.0.0)': {}
+`;
+  const lock = refs + "packages:\n" + entry;
+  expect(pnpmPackages(lock)).toEqual([
+    { ecosystem: "npm", name, version: "1.0.0" },
+  ]);
+  expect(pnpmVersions(name, lock)).toEqual(["1.0.0"]);
+  expect(pnpmVersions(name, entry)).toEqual(["1.0.0"]);
+  expect(pnpmVersions(name, refs)).toEqual([]);
+  const wrongVersion = entry.replace("version: 1.0.0", "version: 2.0.0");
+  for (const invalid of [
+    wrongVersion,
+    entry.replace("version: 1.0.0", ""),
+    entry.replace("tarball:", "other:"),
+    entry.replace(url, url + "?different"),
+    entry.replaceAll("%40lib", "%40fork"),
+    entry + "\n    name: fork",
+    entry.replaceAll("cdn.npmmirror.com", "example.org"),
+    entry.replaceAll(url, "https://example.org/codec/-/codec-1.0.0.tgz"),
+    entry + "\n" + wrongVersion,
+    wrongVersion + "\n" + entry,
+  ]) {
+    const rejected = refs + "packages:\n" + invalid;
+    expect(pnpmPackages(rejected, false, () => {})).toEqual([]);
+    expect(pnpmVersions(name, rejected)).toEqual([]);
+  }
+});
+
 test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () => {
   const lock = JSON.stringify({
     lockfileVersion: 1,
     dependencies: {
       app: {
         version: "2.0.0",
+        resolved: "",
         requires: { other: "3.0.0" },
         dependencies: {
           alias: { version: "npm:@lib/codec@2.0.0" },
           packed: { version: "1.0.0", bundled: true },
+          nested: { version: "4.4.8", resolved: false },
+          fork: { version: "1.0.0", resolved: "git+https://example.org/fork" },
         },
       },
     },
@@ -80,6 +153,7 @@ test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () =>
     { ecosystem: "npm", name: "app", version: "2.0.0" },
     { ecosystem: "npm", name: "@lib/codec", version: "2.0.0" },
     { ecosystem: "npm", name: "packed", version: "1.0.0" },
+    { ecosystem: "npm", name: "nested", version: "4.4.8" },
   ]);
 });
 
@@ -160,13 +234,17 @@ packages:
 test.each(["codec", "@lib/codec"])(
   "pnpm accepts only matching registry-relative tarballs for %s",
   (name) => {
+    const encoded = name.replace("@", "%40");
     const lock = `packages:
   '${name}@1.0.0': {resolution: {tarball: '${name}/-/codec-1.0.0.tgz'}}
   '${name}@2.0.0': {resolution: {tarball: '${name}/-/codec-1.0.0.tgz'}}
   '${name}@3.0.0': {resolution: {tarball: '../${name}/-/codec-3.0.0.tgz'}}
-  '${name}@4.0.0+build': {resolution: {tarball: '${name}/-/${name}-4.0.0.tgz'}}
+  '${name}@4.0.0+build': {resolution: {tarball: '${name}/-/${name}-4.0.0.tgz?cache=0'}}
+  '${name}@5.0.0': {resolution: {tarball: '${name}/download/${name}-5.0.0.tgz'}}
+  '${name}@6.0.0': {resolution: {tarball: '${encoded}/download/${encoded}-6.0.0.tgz?cache=0'}}
+  '${name}@7.0.0': {resolution: {tarball: '${name}/download/${name}-6.0.0.tgz'}}
 `;
-    const expected = ["1.0.0", "4.0.0+build"];
+    const expected = ["1.0.0", "4.0.0+build", "5.0.0", "6.0.0"];
     expect(pnpmPackages(lock).map((pin) => pin.version)).toEqual(expected);
     expect(pnpmVersions(name, lock)).toEqual(expected);
   },
@@ -211,8 +289,8 @@ test("pnpm retains unambiguous releases when IDs repeat in a package map or shar
 test("pnpm compares registry origins while preserving distinct tarball paths", () => {
   const parse = lockfileParser("pnpm-lock.yaml", () => {})!;
   const text = `packages:
-  codec@1.0.0: {resolution: {registry: https://example.org, tarball: https://EXAMPLE.org:443/codec/-/codec.tgz}}
-  codec@1.0.0: {resolution: {registry: https://example.org/, tarball: https://example.org/codec/-/codec.tgz}}`;
+  codec@1.0.0: {resolution: {registry: https://example.org, tarball: https://EXAMPLE.org:443/codec/-/codec-1.0.0.tgz}}
+  codec@1.0.0: {resolution: {registry: https://example.org/, tarball: https://example.org/codec/-/codec-1.0.0.tgz}}`;
   expect(parse(text).map((pin) => pin.name)).toEqual(["codec"]);
   for (const different of [
     "mirror.example.org:443",
@@ -220,7 +298,7 @@ test("pnpm compares registry origins while preserving distinct tarball paths", (
     "example.org/mirror",
   ])
     expect(parse(text.replace("EXAMPLE.org:443", different))).toEqual([]);
-  expect(parse(text.replace("codec.tgz", "Codec.tgz"))).toEqual([]);
+  expect(parse(text.replace("codec-1.0.0.tgz", "Codec-1.0.0.tgz"))).toEqual([]);
 });
 
 test("pnpm refuses to mix records from multiple package maps", () => {
@@ -293,4 +371,42 @@ snapshots:
   const environment = "---\npackages:\n  config@1.0.0: {}\n---\n";
   expect(parse(environment)).toHaveLength(1);
   expect(() => parse(environment + extra)).toThrow();
+});
+
+test("absolute registry tarballs must name the locked release", () => {
+  for (const [name, path, matches] of [
+    ["codec", "codec/-/codec-1.0.0.tgz", true],
+    ["codec", "repository/npm-all/codec/-/codec-1.0.0.tgz", true],
+    ["@lib/codec", "mirror/@lib/codec/-/codec-1.0.0.tgz", true],
+    ["@lib/codec", "%40lib/codec/-/@lib/codec-1.0.0.tgz", true],
+    ["@lib/codec", "@lib/codec/-/codec-1.0.0.tgz", true],
+    ["codec", "repository//codec/-/codec-1.0.0.tgz", true],
+    ["codec", "@fork//codec/-/codec-1.0.0.tgz", false],
+    ["codec", "@fork/./codec/-/codec-1.0.0.tgz", false],
+    ["codec", "@fork/%2e/codec/-/codec-1.0.0.tgz", false],
+    ["codec", "@fork/m/../codec/-/codec-1.0.0.tgz", false],
+    ["codec", "%40fork/codec/-/codec-1.0.0.tgz", false],
+    ["codec", "@lib/codec/-/codec-1.0.0.tgz", false],
+    ["codec", "mirror/%40lib/codec/-/codec-1.0.0.tgz", false],
+    ["@lib/codec", "@fork/codec/-/codec-1.0.0.tgz", false],
+    ["codec", "fork/-/fork-2.0.0.tgz", false],
+    ["codec", "codec/-/codec-2.0.0.tgz", false],
+    ["codec", "codec/-/codec-1.0.0.tgz/extra", false],
+    ["codec", "x/-/anything", false],
+  ] as const) {
+    const resolved = `https://registry.example.org/${path}`;
+    const expected = matches
+      ? [{ ecosystem: "npm" as const, name, version: "1.0.0" }]
+      : [];
+    const lock = JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        [`node_modules/${name}`]: { version: "1.0.0", resolved },
+      },
+    });
+    expect(lockfileParser("package-lock.json")!(lock)).toEqual(expected);
+    const pnpm = `packages:\n  '${name}@1.0.0': {resolution: {tarball: '${resolved}'}}`;
+    expect(pnpmPackages(pnpm)).toEqual(expected);
+    expect(pnpmVersions(name, pnpm)).toEqual(matches ? ["1.0.0"] : []);
+  }
 });
