@@ -2925,6 +2925,10 @@ reorder the report, split it into files or mix new findings with pending
 ones. Reimporting in another checkout, switching accounts or switching
 between a file and a stored import cannot transfer the original approval.
 
+Older repository checkpoints may lack the destination URL. In that case,
+a different catalog ID cannot rule out a match across accounts. The check
+still blocks overlapping findings for the same source.
+
 New private inbox checkpoints store a digest for each finding. An older
 pending checkpoint with only a whole-file digest cannot rule out overlap.
 Resume the original upload or review the separate selection without `--yes`.

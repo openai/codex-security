@@ -1526,14 +1526,13 @@ async function preparePublicationInput(
         saved.source.source_key !== source.source_key
       )
         continue;
-      // Across accounts, one repository can have multiple catalog IDs. Old
-      // repository checkpoints can lack both a catalog URL and an API root.
+      // A repository can have different catalog IDs across accounts. An
+      // explicit ID cannot disambiguate an older checkpoint without a URL.
       const { repository: target, destinationUrl: url } = saved;
       if (
         target.id !== destination.id &&
-        (url
-          ? catalogKey(url) !== catalogKey(destination.url)
-          : repository === destination.id)
+        url &&
+        catalogKey(url) !== catalogKey(destination.url)
       )
         continue;
       // Exact replay uses the original key and pins. Reject the entire new

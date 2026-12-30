@@ -6955,8 +6955,8 @@ test("an older checkpoint protects only its upload and each account can resume i
 });
 
 test("--yes recognizes the same repository URL across accounts with different catalog IDs", async () => {
-  const first = await fixture();
-  await first.loseResponse(await first.prepareFile());
+  const first = await fixture([normalized("other"), normalized()]);
+  const pending = await first.loseResponse(await first.prepareFile());
   const second = await fixture(
     undefined,
     exampleRepository + ".git",
@@ -6980,10 +6980,17 @@ test("--yes recognizes the same repository URL across accounts with different ca
   expect((await publish(exampleRepository, 2)).error).toContain(
     "another Cloud account",
   );
+  const bytes = await readFile(pending, "utf8");
+  const { accountId, requests } = JSON.parse(bytes);
+  await writeFile(pending, JSON.stringify({ accountId, requests }));
+  expect((await publish(second.state.repositoryId, 2)).error).toContain(
+    "another Cloud account",
+  );
+  await writeFile(pending, bytes);
   expect(second.posts).toHaveLength(0);
   second.state.repositoryUrl = otherRepository;
   expect((await publish(otherRepository)).status).toBe("complete");
-  await first.verifyReplay(await first.prepareFile());
+  await first.verifyReplay(await first.prepareFile(), 2);
 });
 
 test("--yes rechecks account ownership when another submission starts during discovery", async () => {
