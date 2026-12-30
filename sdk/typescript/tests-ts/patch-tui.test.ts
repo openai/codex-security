@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
@@ -6,24 +7,22 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
-import type { Finding, SeverityLevel } from "../src/index.js";
 import { findingDetails, runPatchTui } from "../src/patch-tui.js";
-import { isReportableFinding } from "../src/scan-settings.js";
-import { fakeResult } from "./cli-fixtures.js";
+import {
+  isReportableFinding,
+  type FailureSeverity,
+} from "../src/scan-settings.js";
+import { resultWithFindings } from "./cli-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
   buildNodeModule,
   runTestInSubprocess,
 } from "./support/test-subprocess.js";
 
-function findings(severities: readonly SeverityLevel[]): Finding[] {
-  return fakeResult(severities).findings.findings.map((finding, index) => ({
-    ...finding,
-    occurrenceId: "occ_" + (index + 1),
-    title: "Finding " + (index + 1),
-    summary: "Issue " + (index + 1),
-    locations: [],
-  }));
+function findings(severities: readonly FailureSeverity[]) {
+  const rows = resultWithFindings(severities).findings.findings;
+  assert(rows.every(isReportableFinding));
+  return rows;
 }
 
 const down = "\x1b[B";
@@ -61,16 +60,12 @@ function terminal(
     transcript += chunk;
     history += chunk;
   });
-  const result = runPatchTui(
-    "/work/example",
-    items.filter(isReportableFinding),
-    {
-      stdin: input as unknown as NodeJS.ReadStream,
-      stdout: output as unknown as NodeJS.WriteStream,
-      createPullRequest,
-      color,
-    },
-  );
+  const result = runPatchTui("/work/example", items, {
+    stdin: input as unknown as NodeJS.ReadStream,
+    stdout: output as unknown as NodeJS.WriteStream,
+    createPullRequest,
+    color,
+  });
   async function answer(message: string, ...keys: string[]) {
     while (!stripVTControlCharacters(transcript).includes(message))
       await once(output, "data");
@@ -90,14 +85,7 @@ function terminal(
 }
 
 test("lists reportable findings in stable severity order and keeps the original order intact", async () => {
-  const items = findings([
-    "low",
-    "high",
-    "medium",
-    "critical",
-    "high",
-    "informational",
-  ]);
+  const items = findings(["low", "high", "medium", "critical", "high"]);
   const original = structuredClone(items);
   const { answer, result } = terminal(items);
   await answer(severity, enter);
@@ -109,7 +97,6 @@ test("lists reportable findings in stable severity order and keeps the original 
     "MEDIUM Finding 3",
     "LOW Finding 1",
   ]);
-  expect(menu).not.toContain("Finding 6");
   await answer(choose, enter);
   await answer(publish, enter);
   await answer(patch, yes);
@@ -195,10 +182,10 @@ test("keeps notes by occurrence, removes whole graphemes and drops deselected in
       backspace,
       enter,
     ),
-  ).toContain("Issue 2");
+  ).toContain("Summary 2");
   await answer(review, down + down + enter);
   expect(await answer(instructions, "Use middleware", enter)).toContain(
-    "Issue 1",
+    "Summary 1",
   );
   await answer(review, enter);
   await answer(choose, down + " " + enter);
@@ -311,6 +298,8 @@ test("bracketed paste and modified shortcuts cannot select, publish, or confirm"
     "\x12",
     "\x1bp",
     "\x1br",
+    "\x1b[112;2u",
+    "\x1b[114;2u",
     "\x1b[13;2u",
     enter,
   );
@@ -321,7 +310,7 @@ test("bracketed paste and modified shortcuts cannot select, publish, or confirm"
 test.each(["skip", "none", "decline"])(
   "allows deliberate cancellation without patching (%s)",
   async (action) => {
-    const { answer, input, result, transcript } = terminal();
+    const { answer, input, result, history } = terminal();
     await answer(severity, action === "skip" ? down.repeat(4) + enter : enter);
     if (action !== "skip") {
       await answer(review, enter);
@@ -334,14 +323,14 @@ test.each(["skip", "none", "decline"])(
     expect(await result).toBeNull();
     expect(input.isRaw).toBeFalse();
     expect(input.listenerCount("data")).toBe(0);
-    expect(transcript()).toEndWith("\x1b[?2004l");
+    expect(history()).toMatch(/\x1b\[\?2004h.*\x1b\[\?2004l$/su);
   },
 );
 
 test.each([severity, review, instructions, choose, publish, patch])(
   "Ctrl+C interrupts the %s prompt and restores the terminal",
   async (step) => {
-    const { answer, input, result, transcript } = terminal();
+    const { answer, input, result, history } = terminal();
     const interrupted = result.catch((error: unknown) => error);
     for (const message of [
       severity,
@@ -364,7 +353,7 @@ test.each([severity, review, instructions, choose, publish, patch])(
     expect(await interrupted).toMatchObject({ name: "ExitPromptError" });
     expect(input.isRaw).toBeFalse();
     expect(input.listenerCount("data")).toBe(0);
-    expect(transcript()).toEndWith("\x1b[?2004l");
+    expect(history()).toMatch(/\x1b\[\?2004h.*\x1b\[\?2004l$/su);
   },
 );
 
@@ -374,7 +363,7 @@ test("empty reviews skip prompts and nonterminals cannot select patches", async 
   expect(transcript()).toBe("");
   const pipe = new PassThrough();
   await expect(
-    runPatchTui(".", findings(["high"]).filter(isReportableFinding), {
+    runPatchTui(".", findings(["high"]), {
       stdin: pipe as unknown as NodeJS.ReadStream,
     }),
   ).rejects.toThrow("requires a terminal");
@@ -551,7 +540,7 @@ test("shows the final source line of a large excerpt under Node", async () => {
     "x\n".repeat(lineCount - 1) + "last source line\n",
   );
   const finding = {
-    ...fakeResult(["high"]).findings.findings[0]!,
+    ...findings(["high"])[0]!,
     title: "Large excerpt",
     summary: "Inspect all lines",
     occurrenceId: "occ_large",
