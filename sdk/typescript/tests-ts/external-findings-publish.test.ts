@@ -737,7 +737,7 @@ test.each([true, false])(
   },
 );
 
-test("readback can qualify a literal colon in the path and its manifest while the approved evidence remains intact", async () => {
+test("readback must preserve report identity and evidence, allowing ./ on literal colon paths", async () => {
   const path = "schema:prod.json";
   const other = "https://example.test/file.json";
   const evidence = {
@@ -759,6 +759,13 @@ test("readback can qualify a literal colon in the path and its manifest while th
         if (!new URL(url).pathname.includes("/source_reports/"))
           return response;
         const report = await response.json();
+        if (changed === "id")
+          return Response.json({ ...report, id: `aif_${"0".repeat(64)}` });
+        if (changed === "environment")
+          return Response.json({
+            ...report,
+            environment_id: "unexpected-environment",
+          });
         const { locations, packages, source_data } = report.evidence;
         locations[0].path =
           changed === "path" ? "./different:file.json" : "./" + path;
@@ -769,11 +776,14 @@ test("readback can qualify a literal colon in the path and its manifest while th
         return Response.json(report);
       },
     });
-  for (const field of ["path", "manifest", "raw", "URL"])
+  for (const field of ["id", "environment", "path", "manifest", "raw", "URL"])
     await expect((await reload(field)).publish(), field).rejects.toThrow(
       "Cloud readback did not match",
     );
-  expect((await (await reload()).publish()).verified).toBe(1);
+  expect(await (await reload()).publish()).toMatchObject({
+    verified: 1,
+    counts: { created: 1 },
+  });
   expect(f.posts).toEqual([f.posts[0]!, f.posts[0]!]);
   expect(JSON.parse(f.posts[0]!).items[0].evidence).toMatchObject(evidence);
 });
@@ -2876,14 +2886,15 @@ test("Continuum Cloud publication preserves issue identity and linked source ran
     sourceRepositoryUrl: continuumRepository,
   };
   const { issue } = report.issues[0]!;
-  const f = await fixture(report, continuumRepository);
+  const f = await fixture(report, otherRepository);
   const selected = {
     ...options,
     provider: "continuum" as const,
     sourceKey: "continuum/example/project",
   };
-  const other = await fixture(report, "https://github.com/example/other");
-  await expect(other.prepareFile(selected)).rejects.toThrow(cloudMismatch);
+  await expect(f.prepareFile(selected)).rejects.toThrow(cloudMismatch);
+  expect(f.posts).toHaveLength(0);
+  f.state.repositoryUrl = continuumRepository;
   const prepared = await f.prepareFile(selected);
   expect(prepared.preview.requests[0]?.items).toMatchObject([
     {
@@ -3129,7 +3140,7 @@ test.each(["rejected", "partial", "ambiguous", "wrong checkpoint"])(
             if (outcome === "partial" && job.source_checkpoint === "changed") {
               inbox.sourceCheckpoint = "newest";
               return Response.json(
-                { error: { code: "version_conflict" } },
+                { error: { code: "stale_source_snapshot" } },
                 { status: 409 },
               );
             }
@@ -3168,7 +3179,7 @@ test.each(["rejected", "partial", "ambiguous", "wrong checkpoint"])(
       cloudReviewDigest(retry.preview, f.root),
     );
     if (outcome === "partial") {
-      await expect(resumed.publish()).rejects.toThrow("version_conflict");
+      await expect(resumed.publish()).rejects.toThrow("stale_source_snapshot");
       const fresh = await prepare();
       expect(fresh.preview).toMatchObject({
         resumed: false,
@@ -3222,45 +3233,42 @@ test("Inspector publication checks its source and reuses the finding ARN", async
   expect(f.posts).toHaveLength(2);
 });
 
-test.each(["Inspector", "Trivy"] as const)(
-  "Wiz can import, resume and update its own occurrence with upstream %s evidence",
-  async (upstream) => {
-    const trivy = selectedTrivyRows().findings[0]!;
-    const record = {
-      id:
-        upstream === "Trivy" ? trivy.source_finding_id : "wiz-vulnerability-1",
-      name: "CVE-2099-1234",
-      detailedName: "example-package",
-      vendorSeverity: "HIGH",
-      vulnerableAsset: { id: "example-asset" },
-      ...(upstream === "Trivy"
-        ? trivy.evidence.source_data
-        : { finding: inspectorPackageFinding() }),
-    };
-    const f = await fixture([record]);
-    await using local = await localFindingsFixture({
-      remote: foreignArtifactUrl,
-    });
-    const prepared = await prepareNormalizedLocalImport(
-      (await readWizSelection(f.file, "cloud")).findings,
-      { ...options, repository: local.repository },
-      { environment: local.environment },
-    );
-    expect((await prepared.import()).counts.created).toBe(1);
+test("Wiz can import, resume and update its own occurrences with Inspector and Trivy evidence", async () => {
+  const trivy = selectedTrivyRows().findings[0]!;
+  const wiz = { ...wizPackage, name: "CVE-2099-1234" };
+  const records = [
+    { ...wiz, finding: inspectorPackageFinding() },
+    {
+      ...wiz,
+      id: trivy.source_finding_id,
+      ...trivy.evidence.source_data,
+    },
+  ];
+  const f = await fixture(records);
+  await using local = await localFindingsFixture({
+    remote: foreignArtifactUrl,
+  });
+  const prepared = await prepareNormalizedLocalImport(
+    (await readWizSelection(f.file, "cloud")).findings,
+    { ...options, repository: local.repository },
+    { environment: local.environment },
+  );
+  expect((await prepared.import()).counts.created).toBe(2);
 
-    await f.loseResponse(await f.prepareFile());
-    expect(f.reports.get(record.id)?.evidence.source_data).toEqual(record);
+  const received = () =>
+    records.map(({ id }) => f.reports.get(id)?.evidence.source_data);
+  await f.loseResponse(await f.prepareFile());
+  expect(received()).toEqual(records);
+  await f.verifyReplay(await f.prepareFile(), 2);
 
-    await f.verifyReplay(await f.prepareFile());
-
-    record.vendorSeverity = "MEDIUM";
-    await writeCompactJson(f.file, [record]);
-    const { findings: changed } = await readWizSelection(f.file, "cloud");
-    const updated = await f.prepareNormalized(changed);
-    expect((await updated.publish()).counts.updated).toBe(1);
-    expect(f.reports.get(record.id)?.evidence.source_data).toEqual(record);
-  },
-);
+  records[0]!.vendorSeverity = "LOW";
+  records[1]!.vendorSeverity = "MEDIUM";
+  await writeCompactJson(f.file, records);
+  const { findings: changed } = await readWizSelection(f.file, "cloud");
+  const updated = await f.prepareNormalized(changed);
+  expect((await updated.publish()).counts.updated).toBe(2);
+  expect(received()).toEqual(records);
+});
 
 test.each(["example/project", inspectorRepositoryUrl])(
   "pending Inspector requests for %s recheck their project mapping and destination host",
@@ -3821,35 +3829,36 @@ test("canceling before acquiring a new publication lock reports no saved work", 
   ).toEqual([]);
 });
 
-test("rejects malformed saved metadata before preview and again before upload", async () => {
+test("retrying a URL by repository ID checks the saved account and metadata before preview and upload", async () => {
   const f = await fixture();
-  const path = await f.loseResponse(await f.prepareFile());
+  const first = await f.prepareFile({
+    ...options,
+    repository: `${f.destination().url}.git`,
+  });
+  expect(first.preview.destination.id).toBe(options.repository);
+  const path = await f.loseResponse(first);
   const saved = JSON.parse(await readFile(path, "utf8"));
   const retry = await f.prepareFile();
-  for (const invalid of [
-    { approvedRepositoryPlatform: "github" },
-    { approvedRepositoryUrl: 17 },
-    { trivyRepositoryUrl: [] },
-    { inspectorProjectMapRequired: false },
-    { semgrepPartialScopeDigest: {} },
-    { receipts: null },
-    { receipts: {} },
-    { repositorySeverities: "not-high" },
-  ]) {
-    const message =
-      "repositorySeverities" in invalid
-        ? "Saved repository severities"
-        : "Saved publication metadata";
+  const metadata = "Saved publication metadata";
+  for (const [invalid, message] of [
+    [{ approvedRepositoryPlatform: "github" }, metadata],
+    [{ approvedRepositoryUrl: 17 }, metadata],
+    [{ trivyRepositoryUrl: [] }, metadata],
+    [{ inspectorProjectMapRequired: false }, metadata],
+    [{ semgrepPartialScopeDigest: {} }, metadata],
+    [{ receipts: null }, metadata],
+    [{ receipts: {} }, metadata],
+    [{ repositorySeverities: "not-high" }, "Saved repository severities"],
+    [{ accountId: "other-account" }, "Saved import account"],
+  ] as const) {
     const bytes = JSON.stringify({ ...saved, ...invalid });
     await writeFile(path, bytes);
     await expect(f.prepareFile()).rejects.toThrow(message);
     await expect(retry.publish()).rejects.toThrow(message);
     expect(await readFile(path, "utf8")).toBe(bytes);
   }
-  expect(f.posts).toHaveLength(1);
   await writeFile(path, JSON.stringify(saved));
-  expect((await retry.publish()).status).toBe("complete");
-  expect(f.posts[1]).toBe(f.posts[0]);
+  await f.verifyReplay(retry);
 });
 
 test("lock cancellation does not report a saved receipt for another request", async () => {
@@ -4234,52 +4243,42 @@ test("malformed JSON and JSONL keep Node parser diagnostics terminal-safe", asyn
   }
 });
 
-async function receiptFixture(
-  edit: (results: FindingImportReceipt["results"]) => void,
-) {
+test("receipt client IDs must match exactly once before checkpointing, in any order", async () => {
   const f = await fixture([
     normalized("vendor-first", "high"),
     normalized("vendor-second", "low"),
   ]);
   const send = f.deps.fetch;
+  let reply = "";
   f.deps.fetch = async (url, init) => {
     const response = await send(url, init);
     if (init.method !== "POST" || !response.ok) return response;
     const receipt = (await response.json()) as FindingImportReceipt;
-    edit(receipt.results);
+    const { results } = receipt;
+    if (reply === "duplicate") results[1]!.client_id = results[0]!.client_id;
+    if (reply === "missing") results.pop();
+    if (reply === "unexpected") results[0]!.client_id = "unexpected-client";
+    if (reply === "reordered") results.reverse();
     return Response.json(receipt);
   };
-  return f;
-}
+  for (reply of ["duplicate", "missing", "unexpected"]) {
+    await expect((await f.prepareFile()).publish(), reply).rejects.toThrow(
+      "Cloud returned a receipt for a different publication",
+    );
+    const saved = JSON.parse(await readFile(await f.pendingPath(), "utf8"));
+    expect(saved.receipts ?? []).toEqual([]);
+  }
 
-test("receipt client IDs correlate reordered results through a readback retry", async () => {
-  const f = await receiptFixture((results) => results.reverse());
+  reply = "reordered";
   await f.failReadback(await f.prepareFile());
-  const result = await f.verifyAcknowledged(await f.prepareFile(), 2);
+  const result = await f.verifyAcknowledged(await f.prepareFile(), 2, 4);
   expect(result.counts.created).toBe(2);
   expect(result.receipts[0]!.results.map((item) => item.client_id)).toEqual([
     "item-2",
     "item-1",
   ]);
+  expect(f.posts).toEqual(Array(4).fill(f.posts[0]));
 });
-
-test.each(["duplicate", "missing", "unexpected"])(
-  "receipt client IDs reject %s results before checkpointing",
-  async (invalid) => {
-    const f = await receiptFixture((results) => {
-      if (invalid === "duplicate")
-        results[1]!.client_id = results[0]!.client_id;
-      if (invalid === "missing") results.pop();
-      if (invalid === "unexpected") results[0]!.client_id = "unexpected-client";
-    });
-    await expect((await f.prepareFile()).publish()).rejects.toThrow(
-      "Cloud returned a receipt for a different publication",
-    );
-    const saved = JSON.parse(await readFile(await f.pendingPath(), "utf8"));
-    expect(saved.receipts ?? []).toEqual([]);
-    expect(f.posts).toHaveLength(1);
-  },
-);
 
 test.each(["replacement-environment", null])(
   "saved publication preserves its environment when discovery changes to %p",
@@ -4370,33 +4369,6 @@ test("existing source updates do not need a newly discovered default environment
     "Configure an authorized Cloud environment",
   );
   expect(f.posts).toHaveLength(posts);
-});
-
-test.each([
-  ["id", `aif_${"0".repeat(64)}`],
-  ["environment_id", "unexpected-environment"],
-])("source readback must preserve acknowledged %s", async (field, value) => {
-  const f = await fixture();
-  const prepared = await prepareExternalPublication(f.file, options, {
-    ...f.deps,
-    fetch: async (url, init) => {
-      const response = await f.deps.fetch(url, init);
-      if (new URL(url).pathname.includes("/source_reports/")) {
-        return Response.json({
-          ...(await response.json()),
-          [field]: value,
-        });
-      }
-      return response;
-    },
-  });
-  await expect(prepared.publish()).rejects.toThrow(
-    "Cloud readback did not match the saved finding identity",
-  );
-  expect(f.posts).toHaveLength(1);
-  const retry = await f.prepareFile();
-  expect((await retry.publish()).counts.created).toBe(1);
-  expect(f.posts).toHaveLength(1);
 });
 
 test("a cancelled upload can retry through the server's 45 second publication budget", async () => {
@@ -4700,17 +4672,6 @@ test.each([1, 2, "both"])("catalog match on page %p", async (page) => {
     "next-page",
   ]);
   expect(f.posts).toHaveLength(0);
-});
-
-test("repository URLs and IDs share the same resumable destination", async () => {
-  const f = await fixture();
-  const first = await f.prepareFile({
-    ...options,
-    repository: `${f.destination().url}.git`,
-  });
-  expect(first.preview.destination.id).toBe(options.repository);
-  await f.loseResponse(first);
-  await f.verifyReplay(await f.prepareFile());
 });
 
 test("Cloud deployment routing covers every request and isolates saved retries", async () => {
@@ -6240,80 +6201,62 @@ test("OpenGrep CLI Cloud preview forwards source provenance without uploading", 
   expect(f.posts).toHaveLength(0);
 });
 
-test("Semgrep native percent paths retain CE records through JSON-to-SARIF publication", async () => {
+test("Semgrep publication updates each percent path and the unlocated SARIF result under its original identity", async () => {
   const { paths, json, sarif } = semgrepPercentPathReports();
-  const f = await fixture(json);
-  const settings = {
-    ...options,
-    provider: "semgrep" as const,
-    sourceKey: "organization/project/main",
-    sourceRepositoryUrl: "https://github.com/example/project",
-  };
-  const first = await (await f.prepareFile(settings)).publish();
-  expect(first.counts.created).toBe(paths.length);
-  expect(first.verified).toBe(paths.length);
-  const originalIds = [...f.reports.values()]
-    .map((report) => [report.id, report.canonical_finding_id])
-    .sort();
-  await writeCompactJson(f.file, sarif);
-  const changed = await (await f.prepareFile(settings)).publish();
-  expect(changed.counts.created).toBe(0);
-  expect(changed.counts.updated).toBe(paths.length);
-  expect(changed.verified).toBe(paths.length);
-  expect(
-    [...f.reports.values()]
-      .map((report) => [report.id, report.canonical_finding_id])
-      .sort(),
-  ).toEqual(originalIds);
-  expect(
-    [...f.reports.values()]
-      .map((report) => report.evidence.locations?.[0]?.path)
-      .sort(),
-  ).toEqual(paths.toSorted());
-  expect(
-    (await (await f.prepareFile(settings)).publish()).counts.unchanged,
-  ).toBe(paths.length);
-});
-
-test("Semgrep publication retains unsupported SARIF bases without repository locations", async () => {
-  const input = semgrepSarif();
-  const run = Object.assign(input.runs[0], {
+  const external = semgrepSarif();
+  const run = Object.assign(external.runs[0], {
     originalUriBaseIds: { ROOT: { uri: "file:///outside/" } },
   });
   run.results[0].locations[0].physicalLocation.artifactLocation.uriBaseId =
     "ROOT";
-  const f = await fixture(input);
-  const settings = {
-    ...options,
-    provider: "semgrep" as const,
-    sourceKey: "organization/project/main",
-    sourceRepositoryUrl: "https://github.com/example/project",
-  };
-  const first = await (await f.prepareFile(settings)).publish();
-  expect(first.counts.created).toBe(1);
-  expect(first.verified).toBe(1);
-  const original = structuredClone([...f.reports.values()][0]!);
-  expect(original.evidence.locations).toEqual([]);
-  expect(original.evidence.source_data).toMatchObject({
-    result: run.results[0],
-    runContext: { originalUriBaseIds: run.originalUriBaseIds },
+  const cloud = await hostedFixture("semgrep");
+  async function upload(input: unknown) {
+    await writeCompactJson(cloud.file, input);
+    return (await cloud.prepareFile(exampleRepository)).publish();
+  }
+  expect(await upload(external)).toMatchObject({
+    counts: { created: 1 },
+    verified: 1,
   });
-  expect(JSON.parse(f.posts[0]!).items[0].evidence.locations).toEqual([]);
+  const [key, unlocated] = [...cloud.reports][0]!;
+  expect(unlocated.evidence).toMatchObject({
+    locations: [],
+    source_data: {
+      result: run.results[0],
+      runContext: { originalUriBaseIds: run.originalUriBaseIds },
+    },
+  });
+  expect(JSON.parse(cloud.posts[0]!).items[0].evidence.locations).toEqual([]);
+  expect(await upload(json)).toMatchObject({
+    counts: { created: paths.length },
+    verified: paths.length,
+  });
+  const identities = () =>
+    Array.from(cloud.reports, ([id, report]) => ({
+      id,
+      reportId: report.id,
+      findingId: report.canonical_finding_id,
+      locations: report.evidence.locations,
+    }));
+  const original = identities();
+  expect(
+    original
+      .flatMap(({ locations }) => locations?.map(({ path }) => path) ?? [])
+      .sort(),
+  ).toEqual(paths.toSorted());
 
   run.originalUriBaseIds.ROOT.uri = "subproject/";
-  await writeCompactJson(f.file, input);
-  const changed = await (await f.prepareFile(settings)).publish();
-  expect(changed.counts.updated).toBe(1);
-  const updated = [...f.reports.values()][0]!;
-  expect(updated.id).toBe(original.id);
-  expect(updated.canonical_finding_id).toBe(original.canonical_finding_id);
-  expect(updated.evidence.locations).toEqual([]);
-  expect(updated.evidence.source_data).toMatchObject({
+  const both = { ...sarif, runs: [...sarif.runs, run] };
+  const count = paths.length + 1;
+  expect(await upload(both)).toMatchObject({
+    counts: { created: 0, updated: count },
+    verified: count,
+  });
+  expect(identities()).toEqual(original);
+  expect(cloud.reports.get(key)?.evidence.source_data).toMatchObject({
     runContext: { originalUriBaseIds: run.originalUriBaseIds },
   });
-  expect(
-    (await (await f.prepareFile(settings)).publish()).counts.unchanged,
-  ).toBe(1);
+  expect((await upload(both)).counts.unchanged).toBe(count);
 });
 
 test("Semgrep refuses missing source identity and a conflicting Cloud destination without uploads", async () => {
@@ -6760,11 +6703,17 @@ test.each([
 ] as const)(
   "a private %s upload keeps its original format and bytes until the inbox changes",
   async (provider, format, raw) => {
-    const { inbox, jobs, uploads, prepareFile, fileId } =
+    const { inbox, jobs, uploads, prepareFile, fileId, settings, deps } =
       await privateUploadFixture(raw, provider);
     inbox.interruptUpload = false;
     inbox.formats = [format];
     const prepared = await prepareFile();
+    const edited = selectedRows(structuredClone(prepared.preview.findings[0]!));
+    edited.findings[0]!.evidence.title += " (reviewed)";
+    await expect(
+      prepareNormalizedExternalPublication(edited, settings, deps),
+    ).rejects.toThrow("represented exactly");
+    expect(uploads).toHaveLength(0);
     expect((await prepared.publish()).privateJob?.status).toBe("completed");
     const { id, bytes } = uploads[0]!;
     expect(JSON.parse(bytes)).toEqual(raw);
@@ -7363,67 +7312,69 @@ async function crowdstrikePublicationFixture() {
 const scopeChanged = /invalid import scope/;
 const providerChanged = /provider availability changed/;
 
-test.each([
-  ["personal", "crowdstrike", "workspace", "crowdstrike", scopeChanged],
-  ["workspace", "crowdstrike", "personal", "crowdstrike", scopeChanged],
-  ["workspace", "semgrep", "workspace", "crowdstrike", providerChanged],
-  ["workspace", "crowdstrike", "workspace", "semgrep", providerChanged],
-] as const)(
-  "CrowdStrike rejects a catalog change from %s/%s to %s/%s across pages",
-  async (firstScope, firstProvider, secondScope, secondProvider, error) => {
-    const { f, prepare, deps, uploads, jobs } =
-      await crowdstrikePublicationFixture();
-    f.state.mediaType = scannerMedia;
-    f.state.catalogHeaders[scopeHeader] = secondScope;
-    f.state.catalogHeaders[privateProvidersHeader] = secondProvider;
-    await expect(
-      prepare(async (input, init) => {
-        const url = new URL(input);
-        if (
-          !url.pathname.endsWith("/repositories") ||
-          url.searchParams.has("page")
-        )
-          return deps.fetch(input, init);
-        return Response.json(
-          { object: "page", data: [], has_more: true, next: "second" },
-          {
-            headers: {
-              "Content-Type": scannerMedia,
-              [scopeHeader]: firstScope,
-              [privateProvidersHeader]: firstProvider,
-            },
-          },
-        );
-      }),
-    ).rejects.toThrow(error);
-    expect(uploads).toHaveLength(0);
-    expect(jobs).toHaveLength(0);
-    expect(f.posts).toHaveLength(0);
-  },
-);
+test("CrowdStrike requires consistent scope and provider across catalog pages", async () => {
+  const { f, prepare, deps, uploads, jobs } =
+    await crowdstrikePublicationFixture();
+  f.state.mediaType = scannerMedia;
+  const workspace = {
+    [scopeHeader]: "workspace",
+    [privateProvidersHeader]: "crowdstrike",
+  };
+  const personal = { ...workspace, [scopeHeader]: "personal" };
+  const unavailable = { ...workspace, [privateProvidersHeader]: "semgrep" };
+  for (const [first, second, error] of [
+    [personal, workspace, scopeChanged],
+    [workspace, personal, scopeChanged],
+    [unavailable, workspace, providerChanged],
+    [workspace, unavailable, providerChanged],
+  ] as const) {
+    Object.assign(f.state.catalogHeaders, second);
+    const reads = f.state.catalogReads;
+    const discovery = prepare(async (input, init) => {
+      const url = new URL(input);
+      if (
+        !url.pathname.endsWith("/repositories") ||
+        url.searchParams.has("page")
+      )
+        return deps.fetch(input, init);
+      return Response.json(
+        { object: "page", data: [], has_more: true, next: "second" },
+        { headers: { "Content-Type": scannerMedia, ...first } },
+      );
+    });
+    await expect(discovery, JSON.stringify([first, second])).rejects.toThrow(
+      error,
+    );
+    expect(f.state.catalogReads).toBe(reads + 1);
+  }
+  expect(uploads).toHaveLength(0);
+  expect(jobs).toHaveLength(0);
+  expect(f.posts).toHaveLength(0);
+});
 
-test.each([
-  ["personal", "scope", scopeChanged],
-  ["workspace", "scope", scopeChanged],
-  ["personal", "environment", /repository changed/],
-  ["workspace", "provider", providerChanged],
-  ["workspace", "repository", /repository changed/],
-] as const)(
-  "CrowdStrike rechecks the %s destination after preview if the %s changes",
-  async (scope, change, error) => {
+test.each(["personal", "workspace"])(
+  "CrowdStrike rechecks the approved %s destination on every attempt",
+  async (scope) => {
     const { f, uploads, jobs, prepare } = await crowdstrikePublicationFixture();
+    const headers = f.state.catalogHeaders;
     f.state.mediaType = scannerMedia;
-    f.state.catalogHeaders[scopeHeader] = scope;
+    headers[scopeHeader] = scope;
     const prepared = await prepare();
-    if (change === "scope")
-      f.state.catalogHeaders[scopeHeader] =
-        scope === "personal" ? "workspace" : "personal";
-    if (change === "provider")
-      delete f.state.catalogHeaders[privateProvidersHeader];
-    if (change === "environment") f.state.environmentId = "different";
-    if (change === "repository")
-      f.state.repositoryUrl = "https://github.com/other/project";
-    await expect(prepared.publish()).rejects.toThrow(error);
+    headers[scopeHeader] = scope === "personal" ? "workspace" : "personal";
+    await expect(prepared.publish()).rejects.toThrow(scopeChanged);
+    headers[scopeHeader] = scope;
+    if (scope === "workspace") {
+      const authorized = await prepare();
+      delete headers[privateProvidersHeader];
+      await expect(authorized.publish()).rejects.toThrow(providerChanged);
+      headers[privateProvidersHeader] = "crowdstrike";
+    }
+    const fresh = await prepare();
+    if (scope === "personal") f.state.environmentId = "different";
+    else f.state.repositoryUrl = "https://github.com/other/project";
+    // A scope rejection must leave the original approval subject to the same checks.
+    for (const attempt of [fresh, prepared])
+      await expect(attempt.publish()).rejects.toThrow(/repository changed/);
     expect(uploads).toHaveLength(0);
     expect(jobs).toHaveLength(0);
     expect(f.posts).toHaveLength(0);

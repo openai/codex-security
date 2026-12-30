@@ -659,15 +659,16 @@ jobs:
           --test-reporter=./.github/scripts/require_native_report.mts
           --test-name-pattern="^(a classified terminal failure|heartbeat retries)"
           plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
-      - name: Test Git inventory paths and diff selection on Windows
+      - name: Test Git inventory, diff selection and validation output on Windows
         if: matrix.shard == 1
         env: *windows-shard-env
         run: >-
           node --experimental-strip-types --test
           --test-reporter=./.github/scripts/require_native_report.mts
-          --test-name-pattern="^(root and scoped inventories|deep gitlink scopes|scoped inventories include|inventory keeps a competing|Git returns only requested|diff selection and normalization)"
+          --test-name-pattern="^(root and scoped inventories|deep gitlink scopes|scoped inventories include|inventory keeps a competing|Git returns only requested|diff selection and normalization|explicit completion retries|model-authored supplemental)"
           plugins/codex-security/mcp-app/tests/test_inventory_paths.ts
           plugins/codex-security/mcp-app/tests/test_artifact_discovery.ts
+          plugins/codex-security/mcp-app/tests/test_validation_provider.ts
       - name: Test MCP helper paths on Windows
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app
