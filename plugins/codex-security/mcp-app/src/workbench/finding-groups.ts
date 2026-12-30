@@ -1,3 +1,4 @@
+import type { FindingIdentity } from "../models";
 import type { DatabaseSync } from "node:sqlite";
 import { deriveFindingIdentity } from "../contract-values";
 import { compareCodePoints } from "../helpers/json";
@@ -245,7 +246,7 @@ export function preservedLeadIds(
   for (const row of iterateRows(rows, values)) {
     const [scanId, targetId, ruleId, finding, original] = JSON.parse(
       String(row.item),
-    );
+    ) as [string, string, string, string, FindingIdentity | null];
     // A corroborated Standard finding keeps its ID without a separate lead.
     if (!original?.anchor) {
       originals.push({ scanId, finding });

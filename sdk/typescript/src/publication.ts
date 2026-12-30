@@ -66,7 +66,7 @@ export interface PreparedScanPublication {
   issues: PreparedPublicationIssue[];
 }
 
-export function linearPublicationArguments(
+function linearPublicationArguments(
   { teamId, projectId }: LinearPublicationDestination,
   { title, description, priority }: PreparedPublicationIssue,
 ) {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import {
+import fs, {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
@@ -20,14 +20,20 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { filesystemId } from "../src/workbench/git-generation.ts";
 import { macVolumes } from "../src/workbench/mac-volume.ts";
-import { importModule, importPluginSource } from "./import-module.ts";
+import {
+  importModule,
+  importPluginSource,
+  syncBuiltinMocks,
+} from "./import-module.ts";
 import { installedPlugin } from "./support/commands.ts";
+import { replaceEnvironment, setEnv } from "./support/environment.ts";
 import { open } from "./workbench-database-fixture.ts";
 
 const {
   setupTools,
   registerCliScan,
   scanFeedback,
+  listGlobalFindings,
   listRepositories,
   scanLocalRegularFile,
   listUnmatchedScanPairs,
@@ -42,7 +48,7 @@ const {
       export { setupTools } from "./repository-scope";
       export { registerCliScan } from "./scan-registration";
       export { scanFeedback } from "./scan-feedback";
-      export { listRepositories } from "./finding-index";
+      export { listGlobalFindings, listRepositories } from "./finding-index";
       export { scanLocalRegularFile } from "./finding-artifacts";
       export { compareScans, listUnmatchedScanPairs } from "./scan-comparison";
       export { listScans } from "./scan-list";
@@ -304,6 +310,65 @@ test("fresh and linked scans keep feedback bound to the same Git checkout genera
     db.close();
   }
 });
+
+for (const missing of ["Git", "the main repository"])
+  test(`scans saved without ${missing} stay available`, async (t) => {
+    const { repository, linked, path, start, git } = checkout(t);
+    t.after(replaceEnvironment({ PATH: dirname(path) }));
+    const moved = join(dirname(path), "moved");
+    function identify(available: boolean) {
+      if (missing === "Git")
+        setEnv("CODEX_SECURITY_GIT", available ? git : undefined);
+      else if (available) renameSync(moved, repository);
+      else renameSync(repository, moved);
+    }
+    identify(false);
+    const first = await start(linked, "first");
+    const db = new DatabaseSync(path);
+    try {
+      completeFirstScanWithFeedback(db);
+      const second = await start(linked, "second");
+      const count = async () =>
+        (await listScans(path, { repository: linked })).scans.length;
+      assert.equal(await count(), 2);
+      const { findings } = await listGlobalFindings(path, {
+        repository: linked,
+      });
+      assert.equal(findings.length, 1);
+      const { falsePositives } = await scanFeedback(path, second.scanId);
+      assert.equal(falsePositives[0]?.sourceScanId, first.scanId);
+
+      // A new directory can reuse the inode of a deleted checkout.
+      const unverified = /Could not verify the checkout/;
+      await t.test("missing birth time blocks checkout history", async (t) => {
+        const stat = fs.statSync;
+        t.mock.method(fs, "statSync", (...args: Parameters<typeof stat>) => {
+          const info = stat(...args);
+          if (args[0] === linked && info && "birthtimeNs" in info)
+            info.birthtimeNs = 0n;
+          return info;
+        });
+        syncBuiltinMocks(t);
+        const feedback = await scanFeedback(path, second.scanId);
+        assert.deepEqual(feedback.falsePositives, []);
+        await assert.rejects(count(), unverified);
+      });
+      db.exec("UPDATE scans SET started_at='2000-01-01T00:00:00Z'");
+      await assert.rejects(count(), unverified);
+      db.exec("UPDATE scans SET started_at='unknown'");
+      await assert.rejects(count(), unverified);
+      db.exec("UPDATE scans SET started_at=created_at");
+
+      // A recorded Git generation still needs Git to verify its checkout.
+      identify(true);
+      await start(linked, "identified");
+      assert.equal(await count(), 3);
+      identify(false);
+      await assert.rejects(count(), unverified);
+    } finally {
+      db.close();
+    }
+  });
 
 test("a fresh history can register a checkout without rebinding unverified legacy scans", async (t) => {
   const { repository, path, start, git } = checkout(t);
