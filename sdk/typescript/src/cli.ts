@@ -466,6 +466,9 @@ import {
   codexSecurityCredentialAllowsAmbientImport,
   codexSecurityCredentialHome,
   codexSecurityHasStoredFileCredentials,
+  refreshChangedLogin,
+  credentialDenials,
+  literalPathRules,
   codexSecurityStateDirectory,
   logoutCredentialHome,
   appServerRequests,
@@ -2168,6 +2171,7 @@ export async function hasStoredChatGPTSignIn(
   const command = resolveCodexCommand(storedEnvironment);
   if (existsSync(codexSecurityCredentialHome(environment))) {
     const home = await prepareCodexSecurityCredentialHome(environment);
+    await refreshChangedLogin(home, signal);
     const dedicated = await accountStatus(
       command,
       { ...storedEnvironment, CODEX_HOME: home },
@@ -9490,12 +9494,11 @@ export async function main(
             );
           const authentication = scanAuthentication(dependencies.environment);
           exitCode = await withLoginEnvironment(async (environment) => {
+            const ambientHome = configuredCodexHome(dependencies.environment);
             await prepareLoginConfig(
               environment.CODEX_HOME,
-              await readCodexAuthConfig(
-                configuredCodexHome(dependencies.environment),
-                true,
-              ),
+              await readCodexAuthConfig(ambientHome, true),
+              ambientHome,
             );
             const status = await dependencies.runCodex(
               ["login", ...modes],
@@ -9612,6 +9615,12 @@ export async function main(
                 undefined,
                 environment,
               ),
+            (shared) => {
+              if (shared)
+                errorOutput.write(
+                  "Signed out of Codex Security. Codex keeps its own sign-in.\n",
+                );
+            },
           ),
         );
       },
@@ -11709,20 +11718,13 @@ async function publishPatchBranch(
       body,
       publisher,
       pushBranch: async (branch) => {
-        await run("git", ["push", "origin", `${commit}:refs/heads/${branch}`]);
+        const ref = `refs/heads/${branch}`;
+        const refspec = `${commit}:${ref}`;
+        await run("git", ["push", "--no-follow-tags", "origin", refspec]);
         // A SHA refspec cannot set upstream implicitly.
-        await run("git", [
-          "config",
-          "--local",
-          `branch.${branch}.remote`,
-          "origin",
-        ]);
-        await run("git", [
-          "config",
-          "--local",
-          `branch.${branch}.merge`,
-          `refs/heads/${branch}`,
-        ]);
+        const key = `branch.${branch}`;
+        await run("git", ["config", "--local", `${key}.remote`, "origin"]);
+        await run("git", ["config", "--local", `${key}.merge`, ref]);
       },
     });
     stderr.write(`${publisher.label}: ${safePatchText(url)}\n`);
@@ -13145,7 +13147,7 @@ function dependencyAgentPermissions(
     filesystem: {
       ":root": "read",
       ...(writableDirectory && { [writableDirectory]: { ".": "write" } }),
-      ...Object.fromEntries(deniedHomes.map((path) => [path, { ".": "deny" }])),
+      ...literalPathRules(deniedHomes, "deny"),
     },
     network: { enabled: false },
   };
@@ -13326,13 +13328,12 @@ async function executeDependencyAgent(
       "Keep validation authentication, model provider and MCP server settings in an operator-controlled file outside Git worktrees.",
     );
   }
-  const deny = [
-    configuredCodexHome(dependencies.environment),
-    codexSecurityCredentialHome(dependencies.environment),
-  ];
   const permissions = dependencyAgentPermissions(
     request.readOnly ? undefined : request.directory,
-    deny,
+    await credentialDenials([
+      configuredCodexHome(dependencies.environment),
+      codexSecurityCredentialHome(dependencies.environment),
+    ]),
   );
   const validation = projectValidation(project?.input);
   const repository = !validation?.analyzers || validation.analyzers.repository;

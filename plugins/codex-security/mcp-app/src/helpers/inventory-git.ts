@@ -1312,7 +1312,9 @@ export function diffArgs(args: string[]) {
     "--ignore-submodules=all",
     "--raw",
     "-z",
-    "--diff-filter=ACMRDT",
+    // Rename detection reads base blobs, which a partial clone can omit.
+    "--no-renames",
+    "--diff-filter=AMDT",
     ...args,
     "--",
   ];
@@ -1323,10 +1325,7 @@ export function diffEntries(fields: string[]) {
   for (let index = 0; index < fields.length;) {
     const [before, after, , , operation] = fields[index++].split(" ");
     const status = operation[0];
-    // Keep the removed regular path even when Git detects a rename.
     const regular = before.startsWith(":100");
-    if (status === "R" && regular) entries.push([fields[index], "D"]);
-    if (status === "R" || status === "C") index++;
     const path = fields[index++];
     if (!path) throw new Error("Missing path in Git diff");
     if (after.startsWith("100")) entries.push([path, status]);
@@ -1370,8 +1369,7 @@ export async function changedPaths(
     if (status === "D") return status;
     const absolute = append(repo, path);
     try {
-      if ((status === "M" || status === "R") && linkedParent(repo, absolute))
-        return status === "M" ? "D" : undefined;
+      if (linkedParent(repo, absolute)) return status === "M" ? "D" : undefined;
       return regular(absolute) ? status : undefined;
     } catch (error) {
       if (!isMissingPathError(error)) throw error;
@@ -1413,10 +1411,10 @@ export async function changedPaths(
   return [...selected];
 }
 
-/** Return the requested text, or null for binary blobs. Missing blobs fail the batch. */
+/** Return the requested text, or null for binary blobs. */
 export async function blobPreviews(
   repo: string,
-  requests: { name: string; previewBytes: number }[],
+  requests: { name: string; previewBytes: number; allowMissing?: boolean }[],
 ): Promise<(string | null)[]> {
   if (!requests.length) return [];
   const names = requests.map(({ name }) => name);
@@ -1427,9 +1425,7 @@ export async function blobPreviews(
     "--batch",
     ...(nulInput ? ["-z"] : []),
   ])?.child as ChildProcessWithoutNullStreams | undefined;
-  const unreadable = (index = 0) =>
-    new Error(`Unable to read committed diff blob: ${names[index]}`);
-  if (!child) throw unreadable();
+  if (!child) throw new Error("Could not start Git cat-file");
   const completion = once(child, "close");
   // A spawn failure can precede EOF. Observe it now and propagate it below.
   const settled = completion.catch(() => {});
@@ -1448,18 +1444,30 @@ export async function blobPreviews(
         if (remaining === undefined) {
           const end = pending.indexOf(0x0a);
           if (end < 0) break;
-          const header = /^[0-9a-f]+ blob ([0-9]+)$/u.exec(
+          const request = requests[result.length];
+          if (!request) throw new Error("Invalid Git blob framing");
+          const header = /^[0-9a-f]+ blob (\d+)$/u.exec(
             pending.toString("utf8", 0, end),
           );
+          if (!header) {
+            // Even with -z, Git echoes missing names verbatim, including newlines.
+            const missing = encodeGitPath(`${request.name} missing\n`);
+            if (pending.length < missing.length) break;
+            if (!pending.subarray(0, missing.length).equals(missing))
+              throw new Error("Invalid Git cat-file response");
+            if (!request.allowMissing)
+              throw new Error(
+                `Unable to read committed diff blob: ${request.name}`,
+              );
+            pending = pending.subarray(missing.length);
+            result.push("");
+            continue;
+          }
           pending = pending.subarray(end + 1);
-          if (!header) throw unreadable(result.length);
           remaining = Number(header[1]);
-          if (
-            !Number.isSafeInteger(remaining) ||
-            result.length >= requests.length
-          )
+          if (!Number.isSafeInteger(remaining))
             throw new Error("Invalid Git blob framing");
-          previewBytes = requests[result.length]!.previewBytes;
+          previewBytes = request.previewBytes;
           sampler = createSourceSampler({ preview: previewBytes > 0 });
         }
         if (remaining > 0) {
@@ -1481,9 +1489,10 @@ export async function blobPreviews(
     if (
       (await completion)[0] !== 0 ||
       pending.length ||
+      remaining !== undefined ||
       result.length !== names.length
     )
-      throw unreadable();
+      throw new Error("Incomplete Git cat-file response");
     return result;
   } catch (error) {
     child.kill();

@@ -555,10 +555,11 @@ test("Git returns only requested preview text and checks the whole blob for bina
   assert.deepEqual(
     await blobPreviews(cwd, [
       { name: text, previewBytes: 0 },
+      { name: "missing\nfile blob", previewBytes: 0, allowMissing: true },
       { name: binary, previewBytes: 4 },
       { name: text, previewBytes: 3 },
     ]),
-    ["", null, "ré"],
+    ["", "", null, "ré"],
   );
   await assert.rejects(
     blobPreviews(

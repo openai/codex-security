@@ -489,11 +489,14 @@ export async function generateInventory(
     const requests = [];
     for (const [path, status] of changes) {
       if (included && !included(path)) continue;
-      if (mode === "revisions" || status === "D") {
+      const deleted = status === "D";
+      if (mode === "revisions" || deleted) {
         requests.push({
           path,
-          name: `${status === "D" ? base : head}:${path}`,
-          previewBytes: status === "D" ? 0 : previewBytes,
+          name: `${deleted ? base : head}:${path}`,
+          previewBytes: deleted ? 0 : previewBytes,
+          // A partial clone can omit a deleted file, which has no preview anyway.
+          allowMissing: deleted,
         });
         continue;
       }
