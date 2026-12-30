@@ -509,30 +509,15 @@ jobs:
       - name: Test deterministic triage eval contracts
         working-directory: evals/triage-finding
         run: node --run test:deterministic
-      - name: Test secret discovery eval contracts
-        run: node --experimental-strip-types --test evals/secret-discovery/test_*.mts
-      - name: Test finding chain fixture
-        run: node --test evals/finding-chains/test_fixture.mjs
-      - name: Test input bounds fixtures and grading
-        run: node --test evals/input-bounds/test_bounds.mjs
-      - name: Test request signature fixtures and grading
-        run: node --test evals/request-signatures/test_signatures.mjs
       - name: Build plugin for Standard eval integration
         run: pnpm --dir sdk/typescript run build:plugin
-      - name: Test dependency validation eval contracts
-        run: |
-          node --test evals/dependency-validation/test-eval.mjs
-          node --experimental-strip-types --test evals/package-application-mapping/test_grade.mts
-          node --experimental-strip-types --test evals/dependency-validation/upstream/fixtures/zip/test_catalog.mts
-          node evals/dependency-validation/run.mjs contracts --cli sdk/typescript/bin/codex-security.mjs
-      - name: Test Standard time-budget eval contracts
-        run: node --experimental-strip-types --test evals/standard-time-budget/test_*.mts
-      - name: Test encryption and PQC eval contracts
-        run: node --experimental-strip-types --test evals/encryption-pqc-audit/test_*.mts
-      - name: Test container optimization eval contracts
-        run: node --test evals/optimize-container/test-eval.mjs
-      - name: Test workflow routing eval contracts
-        run: node --experimental-strip-types --test evals/workflow-routing/test_*.mts
+      - name: Test deterministic eval suites
+        run: >-
+          node --experimental-strip-types --test --test-concurrency=1
+          "evals/*/test[-_]*.m[jt]s"
+          evals/dependency-validation/upstream/fixtures/zip/test_catalog.mts
+      - name: Test dependency validation CLI contracts
+        run: node evals/dependency-validation/run.mjs contracts --cli sdk/typescript/bin/codex-security.mjs
 
   ci:
     name: ci

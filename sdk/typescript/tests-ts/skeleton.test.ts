@@ -15,7 +15,12 @@ import {
   CodexSecurity,
   type ScanOptions,
 } from "../src/index.js";
-import { bashCommand, runCommand } from "./support/shell.js";
+import {
+  bashCommand,
+  gitText,
+  runCommand,
+  writeSource,
+} from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { workflow, type WorkflowStep } from "./support/workflow.js";
 
@@ -210,27 +215,42 @@ describe("TypeScript package skeleton", () => {
     );
   });
 
-  test("requires the deterministic eval suites and their cross-project dependency pin", () => {
+  test("requires the deterministic eval suites and their cross-project dependency pin", async () => {
     const requiredSteps = ci.jobs["eval-contracts"]!.steps!.filter(
       (step) => !step.if && !step["continue-on-error"],
     );
-    expect(requiredSteps).toContainEqual(
-      expect.objectContaining({
-        "working-directory": "evals/triage-finding",
-        run: "node --run test:deterministic",
-      }),
-    );
-    const commands = requiredSteps.map((step) => step.run).join("\n");
-    for (const suite of [
-      "secret-discovery",
-      "standard-time-budget",
-      "encryption-pqc-audit",
-      "workflow-routing",
-    ]) {
-      expect(commands).toContain(`--test evals/${suite}/test_*.mts`);
+    // Git's * spans directories, so this includes triage and the nested ZIP test.
+    const cwd = join(import.meta.dir, "../../..");
+    const tests = gitText(["ls-files", "evals/*/test[-_]*.m[jt]s"], { cwd });
+    const files = tests.trim().split("\n");
+    files.push("sdk/typescript/tests-ts/codex-dependency-pins.test.ts");
+
+    // Exercise discovery without loading the eval dependencies or calling a model.
+    await using fixture = await scopedTemporaryDirectory("eval discovery ");
+    const root = fixture.path;
+    for (const file of files)
+      writeSource(root, file, `console.log(${JSON.stringify(file)})`);
+    const manifest = "evals/triage-finding/package.json";
+    writeSource(root, manifest, await readFile(join(cwd, manifest)));
+    const live = "evals/records/dependency-severity.mts";
+    writeSource(root, live, 'throw Error("live eval")');
+    const cli = "evals/dependency-validation/run.mjs";
+    writeSource(root, cli, 'console.log(process.argv.slice(2).join(" "))');
+
+    let output = "";
+    for (const step of requiredSteps) {
+      if (!step.run?.match(/^(node|bun) /)) continue;
+      const result = await runCommand(bashCommand(), ["-e", "-c", step.run], {
+        cwd: join(root, step["working-directory"] ?? "."),
+        // The fixture files only log their names. Run them in one process per suite.
+        env: { ...process.env, NODE_OPTIONS: "--test-isolation=none" },
+      });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      output += result.stdout;
     }
-    expect(commands).toContain(
-      "bun test sdk/typescript/tests-ts/codex-dependency-pins.test.ts",
+    for (const file of files) expect(output).toContain(file);
+    expect(output).toContain(
+      "contracts --cli sdk/typescript/bin/codex-security.mjs",
     );
     const setup = requiredSteps.find(
       (step) => step.uses === "./.github/actions/setup-tools",
