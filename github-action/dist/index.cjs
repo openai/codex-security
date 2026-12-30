@@ -99702,6 +99702,7 @@ async function runProcess(executable, args, options) {
     };
     let killTimer;
     let stopped = false;
+    let exited = false;
     const kill = (signal) => {
       if (!child.pid) return;
       try {
@@ -99711,7 +99712,12 @@ async function runProcess(executable, args, options) {
         if (asRecord(error2)?.code !== "ESRCH") child.kill(signal);
       }
     };
+    const closePipes = () => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    };
     const stop = () => {
+      if (exited) return closePipes();
       if (stopped) return;
       stopped = true;
       kill("SIGTERM");
@@ -99734,13 +99740,20 @@ async function runProcess(executable, args, options) {
       buffers[name].push(chunk);
       if (name === "stderr" && options.log) logStderr(stderrDecoder.write(chunk));
     });
-    const finish = () => {
+    const clearCancellation = () => {
       clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
       process.removeListener("SIGINT", interrupt);
       process.removeListener("SIGTERM", interrupt);
       options.signal?.removeEventListener("abort", interrupt);
+    };
+    child.once("close", clearCancellation);
+    child.once("error", clearCancellation);
+    const finish = () => {
+      if (exited) return;
+      exited = true;
+      clearTimeout(killTimer);
       kill("SIGKILL");
+      if (stopped) closePipes();
     };
     child.once("error", (error2) => {
       finish();

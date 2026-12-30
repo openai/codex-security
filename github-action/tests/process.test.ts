@@ -103,6 +103,38 @@ for (const timeoutMs of [undefined, 1000]) {
   });
 }
 
+for (const reason of ['timeout', 'abort']) {
+  test(`${reason} releases pipes held by a detached descendant after child exit`, {
+    timeout: 15_000, skip: process.platform === 'win32',
+  }, async t => {
+    t.mock.timers.enable({apis: ['setTimeout']});
+    const kill = t.mock.method(process, 'kill');
+    const controller = new AbortController();
+    const descendant = `
+      process.stderr.on('error', () => process.exit());
+      const pulse = setInterval(() => console.error('holding'), 25);
+      setTimeout(() => { clearInterval(pulse); console.error('expired'); }, 5000);
+    `;
+    const result = await runProcess(process.execPath, ['-e', `
+      require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}],
+        {detached: true, stdio: ['ignore', 'inherit', 'inherit']}).unref();
+      process.stdout.write('result');
+    `], {cwd: tmpdir(), env: {}, ...(reason === 'timeout' && {timeoutMs: 200}), signal: controller.signal, log: () => {
+      // Wait for the direct child's exit-time group cleanup, independent of startup speed.
+      if (!kill.mock.callCount()) return;
+      if (reason === 'timeout') t.mock.timers.tick(200);
+      else controller.abort();
+    }});
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.signal, null);
+    assert.equal(result.timedOut, reason === 'timeout');
+    assert.equal(result.interrupted, reason === 'abort');
+    assert.equal(result.stdout, 'result');
+    assert.doesNotMatch(result.stderr, /expired/);
+    assert.deepEqual(kill.mock.calls.map(call => call.arguments[1]), ['SIGKILL']);
+  });
+}
+
 test('timeout terminates an owned process group', async () => {
   const result = await runProcess(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { cwd: tmpdir(), env: {}, timeoutMs: 100 });
   assert.equal(result.timedOut, true);
