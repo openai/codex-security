@@ -9,6 +9,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { mock, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { parse as parseToml } from "smol-toml";
@@ -17,6 +18,18 @@ import {
   preflightProviderDefinitions,
   profileConfigOverrides,
 } from "../../scripts/codex_profile.mjs";
+import { jsonLines } from "../../scripts/json-lines.mjs";
+
+test("profile output delivers complete events before a read error", async () => {
+  const input = new PassThrough();
+  const lines = jsonLines(input)[Symbol.asyncIterator]();
+  const failure = new Error("read failed");
+  const first = lines.next();
+  input.write('{"done":true}\n{"incomplete":true}');
+  input.destroy(failure);
+  assert.deepEqual(await first, { value: '{"done":true}', done: false });
+  await assert.rejects(lines.next(), (error) => error === failure);
+});
 
 test("native startup provider metadata preserves identity and auth without private configuration", () => {
   const providers = {
@@ -119,11 +132,11 @@ async function fixture(mode = "success") {
       process.exit(3);
     }
     if (process.env.PROFILE_TEST_MODE === "malformed") {
-      process.stdout.write("synthetic malformed token=fixture-secret\n");
+      process.stdout.write('{"message":"synthetic malformed token=fixture-secret\\\u2029"}\n');
       process.exit(0);
     }
     if (process.env.PROFILE_TEST_MODE === "wait") process.on("SIGTERM", () => {});
-    emit({ type: "thread.started", thread_id: args.includes("resume") ? args.at(-1) : "fixture-thread", native_field: "preserved" });
+    emit({ type: "thread.started", thread_id: args.includes("resume") ? args.at(-1) : "fixture-thread", native_field: "preserved\u2028\u2029" });
     if (process.env.PROFILE_TEST_MODE === "turn_failed") {
       emit({ type: "turn.failed", error: { message: "synthetic token=fixture-secret: upstream turn failure" } });
       process.exit(0);
@@ -223,7 +236,7 @@ test("native profile turns preserve settings, JSON events, schema cleanup, and r
     assert.deepEqual(received[0], {
       type: "thread.started",
       thread_id: "fixture-thread",
-      native_field: "preserved",
+      native_field: "preserved\u2028\u2029",
     });
     assert.equal(thread.id, "fixture-thread");
     assert.deepEqual(received.at(-1), {
@@ -338,7 +351,7 @@ test("native profile failures preserve upstream diagnostics and remove schema fi
         mode === "error"
           ? /code 3: synthetic token=fixture-secret: upstream diagnostic/
           : mode === "malformed"
-            ? /Failed to parse item: synthetic malformed token=fixture-secret/
+            ? /Failed to parse item: .*synthetic malformed token=fixture-secret/
             : /synthetic token=fixture-secret: upstream turn failure/,
       );
       const record = await f.record();

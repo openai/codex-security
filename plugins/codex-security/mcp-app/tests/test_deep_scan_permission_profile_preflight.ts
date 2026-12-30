@@ -757,7 +757,7 @@ test(async function testDirectScanSession() {
         {
           path: {
             type: "path",
-            path: path.resolve("synthetic", "private [home]"),
+            path: path.resolve("synthetic", "private\u2028[home]"),
           },
           access: "deny",
         },
@@ -827,6 +827,7 @@ test(async function testParentTurnCyberAccessProgram() {
     type: "turn_context",
     payload: {
       turn_id: turnId,
+      cwd: "workspace\u2028directory",
       ...(program === undefined ? {} : { cyber_access_program: program }),
     },
   });

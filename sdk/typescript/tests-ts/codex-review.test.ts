@@ -905,7 +905,7 @@ test("reports raw diagnostics despite throwing, rejected and pending observers",
     type: "commandExecution",
     status: "completed",
     exitCode: 7,
-    aggregatedOutput: "Source lookup failed: " + apiKey,
+    aggregatedOutput: "Source lookup\u2028failed: " + apiKey,
   };
   const usage = ["nested-review", "review-thread"].map((threadId) => ({
     method: "thread/tokenUsage/updated",

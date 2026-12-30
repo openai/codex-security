@@ -1,6 +1,6 @@
 import { createReadStream } from "node:fs";
 import zlib from "node:zlib";
-import { recordFrames } from "./record-lines.js";
+import { jsonLines } from "./json-lines.js";
 import { pipeline, type Transform } from "node:stream";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -34,20 +34,12 @@ export async function* sessionLines(
   const file = createReadStream(path);
   const stream =
     decompressor !== null ? pipeline(file, decompressor, () => {}) : file;
-  const lines = stream.pipe(recordFrames(stream));
-  // Drain records from verified frames before reporting a corrupt suffix.
-  // Destroying the line stream on error would lose its buffered records.
-  let failure: Error | undefined;
-  stream.on("error", (error) => {
-    failure = error;
-    lines.end();
-  });
   try {
-    yield* lines;
-    if (failure) {
-      if (!damage || failure !== decompressor?.decodeError) throw failure;
-      damage.error ??= failure;
-    }
+    yield* jsonLines(stream);
+  } catch (error) {
+    const decodeError = decompressor?.decodeError;
+    if (!damage || !decodeError || error !== decodeError) throw error;
+    damage.error ??= decodeError;
   } finally {
     stream.destroy();
   }

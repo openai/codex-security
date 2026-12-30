@@ -46,6 +46,11 @@ for (const module of [
   await mkdir(dirname(destination), { recursive: true });
   await copyFile(join(plugin, "mcp-app/src", file), destination);
 }
+for (const [source, destination] of [
+  ["json-lines.mjs", "json-lines.js"],
+  ["json-lines.d.mts", "json-lines.d.ts"],
+])
+  await cp(join(plugin, "scripts", source), join(sdk, "src", destination));
 await cp(join(plugin, "multi-pass"), join(sdk, "multi-pass"), {
   recursive: true,
 });
