@@ -69,7 +69,7 @@ test(
         path === targetPath || path === linked,
         path,
       );
-      if (path === linked)
+      if (path === linked || path === unborn)
         assert.deepEqual(
           target,
           await command("inspect-target", { targetPath: path }),
