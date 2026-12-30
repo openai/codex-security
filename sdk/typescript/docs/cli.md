@@ -218,11 +218,17 @@ output directories outside the target and every enclosing Git worktree,
 including when scanning a nested repository. This private home also serves
 providers with `requires_openai_auth = true`.
 
-If you manually hard-linked the two homes’ `auth.json` files, keep both homes
-accessible when running `codex-security logout`. When the CLI verifies the
-two hard links, it removes the private link before invoking native logout.
-If the ambient home is unavailable, the configured credential store handles
-logout normally.
+For a renewable ChatGPT login, Codex Security links the private `auth.json`
+to the original so both clients can save renewals. A scan or status check
+can also replace an exact copy or hard link with a symbolic link. Scans deny
+shell access to both the private home and the resolved login file. An explicit
+keyring setting takes precedence.
+
+Codex Security restores its last private copy if the original disappears,
+becomes read-only or no longer matches the same user and workspace. Sign in
+again if the saved token is spent or revoked. To start a separate session,
+run `codex-security login`. Both login and logout leave Codex signed in
+when the clients share a login.
 
 Codex carries credential-storage, forced-login, and workspace settings from the
 ambient configuration into this home. Managed-device policies still apply;
@@ -252,11 +258,11 @@ session before using the CLI or SDK.
 $env:CODEX_SECURITY_STATE_DIR = (Resolve-Path -LiteralPath 'D:\Private\MyAccount\codex-security' -ErrorAction Stop).ProviderPath
 ```
 
-If you use file-based ChatGPT credentials with both Codex and Codex Security,
-run `codex-security login` before your first scan or status check to give Codex
-Security its own session. An imported sign-in shares a single-use refresh token.
-When either client renews it, the other client's next refresh can fail even
-while its login status reports that it is signed in.
+If Codex cannot update the login file or symbolic links are unavailable
+(for example, on Windows without Developer Mode), run `codex-security login`
+before your first scan or status check. Otherwise the clients copy a single-use
+refresh token. Renewal by either client can leave the other unable to renew,
+even when it still appears signed in.
 
 If Codex Security reports that the refresh token was already used, run
 `codex-security logout`, then `codex-security login`. If your Codex CLI or app
@@ -1569,7 +1575,9 @@ ignores directory symlinks.
 
 Codex also reads Maven descriptors in WAR, EAR, and Jenkins plugin archives
 (`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`. In an EAR, it
-reads JARs under `lib` and the WAR and JAR modules at the root of the archive.
+reads JARs directly under `lib` and WAR and JAR modules at the root. It
+scans those modules and their nested libraries before reading JARs directly
+under WebLogic's `APP-INF/lib`.
 
 For a project's own `pom.xml`, Codex resolves properties, `dependencyManagement`
 and parent POMs that are in the checkout. It checks inherited direct
@@ -1609,8 +1617,9 @@ The reviewer checks how the application uses the affected code before reporting 
 Codex downloads ecosystem archives from `osv-vulnerabilities.storage.googleapis.com`
 and matches versions locally. It sends no package names or versions to OSV
 and never installs or downloads packages. It checks active advisories at
-every severity, including unrated entries, and skips malware records
-(`MAL-*`). If an archive is unavailable, setup stops. To use a saved report
+every severity, including unrated entries. It skips malware records
+(`MAL-*`) except for the seven Nx records for CVE-2025-10894.
+If an archive is unavailable, setup stops. To use a saved report
 instead, disable automatic matching with `--include-dependencies=false`
 and [pass the report as leads](lead-scans.md#use-a-sarif-report).
 
@@ -1846,9 +1855,9 @@ credentials, and workflow resume behavior.
 For `dedupe --scan latest`, matching across worktrees or clones requires a Git
 executable outside all saved scan targets. If a historical target includes the
 available Git installation, use `codex-security dedupe --scan SCAN_ID` with an
-explicit saved scan ID. Exact-path `latest` lookup works without Git for non-Git
-scan targets; recorded Git generations require a trusted Git executable to verify
-that the checkout still owns its saved history.
+explicit saved scan ID. Exact-path `latest` lookup works without Git for scans
+with no recorded Git generation; recorded Git generations require a trusted Git
+executable to verify that the checkout still owns its saved history.
 
 Repeat `--codex KEY=VALUE` for supported native settings. For example,
 `--codex "model_reasoning_effort='high'"` passes the TOML string `high` in Bash,
@@ -2291,7 +2300,11 @@ cs dependency alerts ./project > alerts.sarif
 ```
 
 The command writes SARIF 2.1.0 to standard output and warnings to standard
-error. It counts repeated pnpm releases once and skips conflicting IDs.
+error. Maven archive scans share a 512 MiB expansion limit across each outer
+archive and its nested contents, with a 128 MiB limit per entry. When either
+limit prevents a complete inventory, the command keeps the results it found
+and warns on standard error and in the SARIF tool execution notifications.
+It counts repeated pnpm releases once and skips conflicting IDs.
 Each result points to the files that establish the affected version. Review
 the match to determine whether the vulnerable code is reachable. For
 [relative pnpm tarballs](dependency-scans.md#check-coverage), the SARIF
@@ -3361,7 +3374,8 @@ least eight characters. Reading empty history leaves the workbench database unin
 
 Linked Git worktrees share scans, findings, and reviewer decisions when their
 scans record the same repository generation in the selected state database.
-Older scans without this evidence remain target-local. Removed worktrees retain
+Scans without this evidence, such as older scans and scans of checkouts that Git
+could not identify, remain target-local. Removed worktrees retain
 their recorded history; a reused checkout path does not inherit its previous
 owner's history. Separately verified clones can still be compared explicitly,
 but their finding histories remain separate. When comparing clone origins,
