@@ -15,7 +15,10 @@ import {
 import type { RunArtifactWorkbench } from "./artifact-context.js";
 import { openScanReadRoot } from "./scan-read-root.js";
 import { isWithin } from "./trusted-executable.js";
-import { portableRelativePath } from "./contract-values.js";
+import {
+  portableRelativePath,
+  SealedContractError,
+} from "./contract-values.js";
 import { handoffClaimTokenSchema } from "./server/handoff-tools.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { workbenchArgs } from "./workbench-arguments.js";
@@ -147,35 +150,26 @@ async function storageContext(
   return { ...context, root: canonicalRoot };
 }
 
-function components(path: string): string[] {
-  const parts = path.split("/");
-  if (
-    parts.some(
-      (part) =>
-        !part ||
-        part === "." ||
-        part === ".." ||
-        /[<>:"\\|?*\x00-\x1f]/.test(part) ||
-        /[. ]$/.test(part) ||
-        /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part),
-    )
-  ) {
-    throw new Error("Artifact path must be a portable relative file path.");
+function artifactPath(path: string): string {
+  // Supplemental names must be portable and already canonical.
+  try {
+    if (portableRelativePath(path, "Saved artifact") === path) return path;
+  } catch (error) {
+    if (!(error instanceof SealedContractError)) throw error;
   }
-  return parts;
+  throw new Error("Artifact path must be a portable relative file path.");
 }
 
 function supplementalPath(
   input: ArtifactLocation,
   context: StorageContext,
   write = false,
-): string[] {
-  const parts = components(input.path!);
-  if (input.storage === "temporary") return parts;
-  const path = parts.join("/").toLowerCase();
+): string {
+  const name = artifactPath(input.path!);
+  if (input.storage === "temporary") return name;
+  const path = name.toLowerCase();
   const allowed =
-    (parts.length > 1 &&
-      ["artifacts", "findings", "hardening"].includes(parts[0]!)) ||
+    /^(?:artifacts|findings|hardening)\//u.test(name) ||
     path === "report_validation.md" ||
     (path === "threatmodel.md" && (!context.scanId || !write)) ||
     (!context.scanId && !write && path === "threat_model.md");
@@ -184,7 +178,7 @@ function supplementalPath(
       "Use the existing scan tools for canonical artifacts, ledgers and checkpoints.",
     );
   }
-  return parts;
+  return name;
 }
 
 export async function saveCodexSecurityArtifact(
@@ -203,13 +197,13 @@ export async function saveCodexSecurityArtifact(
       "Omit path to prepare the directory, or provide path and exactly one of content or sourcePath.",
     );
   }
-  const parts =
+  const path =
     input.path === undefined
       ? undefined
       : supplementalPath(input, context, true);
   const selected = await storageContext(context, input.storage, true);
   selected.root = await requireArtifactRoot(selected.root, "Artifact storage");
-  if (!parts) return { storage: input.storage, directory: selected.root };
+  if (!path) return { storage: input.storage, directory: selected.root };
 
   let bytes: Buffer;
   if (input.sourcePath !== undefined) {
@@ -224,18 +218,18 @@ export async function saveCodexSecurityArtifact(
     }
     bytes = await readArtifactBytes(
       scratch,
-      components(relative(scratch.root, source).split(sep).join("/")),
+      artifactPath(relative(scratch.root, source).split(sep).join("/")),
       runWorkbench,
     );
   } else {
     bytes = Buffer.from(input.content!, "utf8");
   }
-  const destination = join(selected.root, ...parts);
+  const destination = join(selected.root, path);
   if (input.storage === "persistent" && context.scanId) {
     await runWorkbench(
       workbenchArgs("save-scan-artifact", {
         scanId: context.scanId,
-        artifactPath: parts.join("/"),
+        artifactPath: path,
         claimToken: context.handoffClaimToken || undefined,
         modelThreadId: context.modelThreadId,
       }),
@@ -245,7 +239,7 @@ export async function saveCodexSecurityArtifact(
     await runWorkbench(
       workbenchArgs("save-artifact", {
         artifactRoot: selected.root,
-        artifactPath: parts.join("/"),
+        artifactPath: path,
       }),
       bytes,
     );
@@ -254,7 +248,7 @@ export async function saveCodexSecurityArtifact(
     storage: input.storage,
     directory: selected.root,
     path: destination,
-    relativePath: parts.join("/"),
+    relativePath: path,
     sha256: createHash("sha256").update(bytes).digest("hex"),
   };
 }
@@ -264,14 +258,14 @@ export async function readCodexSecurityArtifact(
   input: z.infer<typeof readArtifactInputSchema>,
   runWorkbench: RunArtifactWorkbench,
 ): Promise<Record<string, unknown>> {
-  const parts = supplementalPath(input, context);
+  const path = supplementalPath(input, context);
   const selected = await storageContext(context, input.storage, false);
-  const bytes = await readArtifactBytes(selected, parts, runWorkbench);
+  const bytes = await readArtifactBytes(selected, path, runWorkbench);
   return {
     storage: input.storage,
     directory: selected.root,
-    path: join(selected.root, ...parts),
-    relativePath: parts.join("/"),
+    path: join(selected.root, path),
+    relativePath: path,
     encoding: input.encoding,
     content: bytes.toString(input.encoding),
   };
@@ -279,10 +273,9 @@ export async function readCodexSecurityArtifact(
 
 async function readArtifactBytes(
   context: StorageContext,
-  parts: string[],
+  artifactPath: string,
   runWorkbench: RunArtifactWorkbench,
 ): Promise<Buffer> {
-  const artifactPath = parts.join("/");
   const bytes = await tryReadSupplementalFile(context.root, artifactPath);
   if (bytes) return bytes;
   const result = await runWorkbench(
@@ -303,10 +296,6 @@ async function tryReadSupplementalFile(
   if (process.platform !== "linux" || !usesLoadedWorkbench()) return;
   let reader;
   try {
-    relativePath = portableRelativePath(
-      relativePath.toWellFormed(),
-      "Saved artifact",
-    );
     reader = openScanReadRoot(directory, true);
   } catch {
     return;

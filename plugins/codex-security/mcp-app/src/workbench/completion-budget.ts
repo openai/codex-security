@@ -161,7 +161,7 @@ export function budgetDraft(
     stripScanText(message ?? "") ||
     `Deep Scan reached its cost limit after an estimated $${price}; completed discovery was preserved.`;
   const dir = scan.scan_dir,
-    mode = expectedCoverageMode(scan);
+    mode = expectedCoverageMode(scan, recipe);
   const inputDigests = new Map<string, string>();
   const ledger =
     run.manifest_path === join(dir, "scan-manifest.json")

@@ -1,5 +1,9 @@
 import { readScanFile, type ScanFile } from "./scan-read-root.js";
 import { isRecord } from "./record.js";
+import { needsNumberReviver } from "./contract-json.js";
+import { rawLines } from "./record-lines.js";
+import { isUtf8 } from "node:buffer";
+import { parseJsonNumbers, rawJsonNumber } from "./helpers/json.js";
 import { canonicalDirectory } from "./artifact-context.js";
 import type { ZodType, ZodError } from "zod/v4";
 import { randomUUID } from "node:crypto";
@@ -79,7 +83,9 @@ export async function readArtifactTextWithMetadata(
   label: string,
 ): Promise<{ contents: string; modifiedMs: number }> {
   return readArtifactFile(context, components, label, (file) =>
-    file.readText(),
+    // Parent digests and checkpoint ownership require the exact stored bytes.
+    // Keep truncated worker results eligible for checkpoint recovery.
+    file.readText(context.layout === "scan" || components[0] === "checkpoints"),
   );
 }
 
@@ -87,7 +93,7 @@ export async function readArtifactFile<T>(
   context: ArtifactContext,
   components: readonly string[],
   label: string,
-  read: (file: ScanFile) => Promise<T>,
+  read: (file: ScanFile) => T | Promise<T>,
 ) {
   const root = await artifactSource(context, components, label);
   try {
@@ -159,55 +165,62 @@ export async function readArtifactJsonl<Row>(
   components: readonly string[],
   label: string,
   rowSchema: ZodType<Row>,
+  keep?: (row: Row) => boolean,
 ): Promise<Row[]> {
-  const source = await readArtifactText(context, components, label);
+  const stream = await readArtifactFile(context, components, label, (file) =>
+    file.takeReadStream(),
+  );
   const rows: Row[] = [];
-  for (const [index, line] of source.split(/\r?\n/u).entries()) {
+  let lineNumber = 0;
+  for await (const bytes of rawLines(stream)) {
+    const location = `${label}: row ${++lineNumber}`;
+    if (!isUtf8(bytes)) throw new Error(`${location} is not valid UTF-8.`);
+    const line = bytes.toString("utf8");
     if (!line.trim()) continue;
-
     let value: unknown;
     try {
-      value = JSON.parse(line);
-    } catch {
-      throw new Error(label + ": row " + (index + 1) + " is not valid JSON.");
+      value = needsNumberReviver(line)
+        ? parseJsonNumbers(line, (number, token) => {
+            // Enrichment must preserve large integers in open-ended evidence.
+            if (typeof number === "string") return rawJsonNumber(number);
+            if (!Number.isFinite(number))
+              throw new Error(`${location} contains a non-finite number.`);
+            return Number.isInteger(number) && !Number.isSafeInteger(number)
+              ? rawJsonNumber(token)
+              : number;
+          })
+        : JSON.parse(line);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      throw new Error(`${location} is not valid JSON.`);
     }
-    if (value === null || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error(
-        label + ": row " + (index + 1) + " must be a JSON object.",
-      );
-    }
+    if (!isRecord(value)) throw new Error(`${location} must be a JSON object.`);
     const parsed = rowSchema.safeParse(value);
-    if (!parsed.success) {
+    if (!parsed.success)
       throw new Error(
-        label +
-          ": row " +
-          (index + 1) +
-          " does not match its artifact schema" +
-          formatRowSchemaError(parsed.error),
+        `${location} does not match its artifact schema${formatRowSchemaError(parsed.error)}`,
       );
-    }
-    rows.push(parsed.data);
+    if (!keep || keep(parsed.data)) rows.push(parsed.data);
   }
   return rows;
 }
 
-export function paginateArtifactRows<Row>(
-  rows: readonly Row[],
+/** Read and validate the entire artifact, retaining only the requested rows. */
+export async function paginateArtifactRows<Row>(
   page: ArtifactPage,
   label: string,
+  read: (keep: () => boolean) => Promise<Row[]>,
 ) {
-  // The MCP tool schemas validate cursor syntax and limit bounds.
   const start = Number(page.cursor ?? "0");
-  if (!Number.isSafeInteger(start) || start > rows.length) {
+  const end = start + (page.limit ?? 200);
+  let total = 0;
+  const rows = await read(() => {
+    const index = total++;
+    return index >= start && index < end;
+  });
+  if (!Number.isSafeInteger(start) || start < 0 || start > total)
     throw new Error(label + ": cursor is outside the available rows.");
-  }
-
-  const limit = page.limit ?? 200;
-  const end = Math.min(rows.length, start + limit);
-  return {
-    rows: rows.slice(start, end),
-    ...(end < rows.length ? { nextCursor: String(end) } : {}),
-  };
+  return { rows, ...(end < total ? { nextCursor: String(end) } : {}) };
 }
 
 /**
@@ -285,7 +298,7 @@ async function publishArtifact(
 
 export async function replaceArtifactText(
   path: string,
-  content: string,
+  content: string | Iterable<string>,
 ): Promise<void> {
   const temporary = join(dirname(path), "." + randomUUID() + ".tmp");
   const handle = await fs.open(temporary, "wx", 0o600);
@@ -320,12 +333,21 @@ export async function replaceArtifactJson(
 
 export async function replaceArtifactJsonl(
   path: string,
-  rows: readonly unknown[],
+  rows: Iterable<unknown>,
+  serialize: (row: unknown) => string = JSON.stringify,
 ): Promise<void> {
-  const content = rows.length
-    ? rows.map((row) => JSON.stringify(row)).join("\n") + "\n"
-    : "";
-  await replaceArtifactText(path, content);
+  function* chunks() {
+    let pending = "";
+    for (const row of rows) {
+      pending += serialize(row) + "\n";
+      if (pending.length >= 64 * 1024) {
+        yield pending;
+        pending = "";
+      }
+    }
+    if (pending) yield pending;
+  }
+  await replaceArtifactText(path, chunks());
 }
 
 function validateArtifactComponents(

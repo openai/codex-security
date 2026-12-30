@@ -1,5 +1,6 @@
 import { toolsFor, type ToolRegistry } from "./tool-annotations.js";
 import { AsyncLock } from "../async-lock.js";
+import { isRawJSON } from "../helpers/json.js";
 import { withScanDraftLock } from "../workbench/completion-lock.js";
 import { statePath } from "../workbench/state-path.js";
 import { readCompletedValidation } from "../validation-provider.js";
@@ -327,14 +328,15 @@ function compact<Input>(
     let structured = true;
     const text = JSON.stringify(value, (key, item: unknown) => {
       if (
+        isRawJSON(item) ||
         !key.isWellFormed() ||
         (typeof item === "string" && !item.isWellFormed())
       )
         structured = false;
       return item;
     });
-    // Codex's native JSON decoder rejects lone surrogates; the JSON text retains
-    // their exact escaped representation, including raw POSIX filename bytes.
+    // JSON text keeps exact numbers and escaped POSIX filename bytes that a
+    // structured decoder might round or reject.
     return {
       content: [{ type: "text" as const, text }],
       ...(structured ? { structuredContent: value as JsonRecord } : {}),

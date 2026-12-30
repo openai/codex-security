@@ -43,6 +43,7 @@ import {
   artifactSource,
   ArtifactUnavailable,
   inspectOptionalPath,
+  readArtifactFile,
   readArtifactJsonObject,
   readArtifactTextWithMetadata,
   replaceArtifactJson,
@@ -370,12 +371,12 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
     );
     if (context.mode === "standard")
       checkGroupedFindings(reviewState.surfaces, scopedFindings);
-    const hasHardening =
-      (await readOptionalArtifactTextWithMetadata(
-        context,
-        ["hardening", "hardening.md"],
-        "scan draft hardening portfolio",
-      )) !== undefined;
+    const hasHardening = await readArtifactFile(
+      context,
+      ["hardening", "hardening.md"],
+      "scan draft hardening portfolio",
+      () => true,
+    ).catch(optionalArtifact);
     const manifestScan: JsonObject = {
       ...(reconciled.complete === false ? { complete: false } : {}),
       target,
@@ -621,21 +622,18 @@ export async function saveScanDraftCheckpoint(
   const { handoffClaimToken: _claim, ...snapshot } = input;
   const contents = JSON.stringify(snapshot, null, 2) + "\n";
   const name = scanDraftCheckpointName(snapshot);
+  const parts = ["checkpoints", name];
   const destination = await artifactDestination(
     context,
-    ["checkpoints", name],
+    parts,
     "scan checkpoint",
   );
-  try {
-    const existing = await fs.readFile(destination, "utf8");
-    if (existing !== contents)
-      throw new Error(
-        "scan checkpoint: existing content does not match its digest.",
-      );
-  } catch (error) {
-    if (asRecord(error)?.code !== "ENOENT") throw error;
-    await replaceArtifactText(destination, contents);
-  }
+  const existing = await readOptionalArtifactTextWithMetadata(context, parts);
+  if (!existing) await replaceArtifactText(destination, contents);
+  else if (existing.contents !== contents)
+    throw new Error(
+      "scan checkpoint: existing content does not match its digest.",
+    );
   if (context.layout === "worker" && updateHead) {
     const head = await artifactDestination(
       context,
@@ -2749,17 +2747,19 @@ async function readArchivedWorkerCheckpoints(
   return archived;
 }
 
-async function readOptionalArtifactTextWithMetadata(
+function optionalArtifact(error: unknown): undefined {
+  if (!(error instanceof ArtifactUnavailable)) throw error;
+}
+
+function readOptionalArtifactTextWithMetadata(
   context: ArtifactContext,
   components: readonly string[],
-  label = "previous scan draft",
 ) {
-  try {
-    return await readArtifactTextWithMetadata(context, components, label);
-  } catch (error) {
-    if (error instanceof ArtifactUnavailable) return undefined;
-    throw error;
-  }
+  return readArtifactTextWithMetadata(
+    context,
+    components,
+    "previous scan draft",
+  ).catch(optionalArtifact);
 }
 
 function parseJsonObject(contents: string, label: string): JsonObject {
