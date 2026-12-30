@@ -2911,6 +2911,62 @@ test("a component cannot raise its own invocation limit", async () => {
   expect(raised).toBe(0);
   expect(continued).toBe(false);
 });
+test("an inherited total budget caps the component worker", async () => {
+  const paths = await fixture();
+  const limits: (number | undefined)[] = [];
+  class Batch {
+    get maxTotalCostUsd() {
+      return 1;
+    }
+  }
+  await runComponentScans(
+    Object.assign(new Batch(), paths, {
+      components: pair.slice(0, 1),
+      createSecurity: client(async (repo, options) => {
+        limits.push(options.maxCostUsd);
+        return completed(repo, options);
+      }),
+    }),
+  );
+  expect(limits).toEqual([1]);
+});
+
+test("component scans read per-scan limits and policy once, including inherited getters", async () => {
+  const paths = await fixture();
+  const seen: ScanOptions[] = [];
+  const reads = { options: 0, mock: 0, limit: 0, severity: 0 };
+  class Settings {
+    get mock() {
+      reads.mock++;
+      return false;
+    }
+    get maxCostUsd() {
+      reads.limit++;
+      return 0.125;
+    }
+    get failureSeverity() {
+      reads.severity++;
+      return "high" as const;
+    }
+  }
+  const result = await runComponentScans({
+    ...paths,
+    components: pair.slice(0, 1),
+    maxTotalCostUsd: 1,
+    get scanOptions() {
+      reads.options++;
+      return new Settings();
+    },
+    createSecurity: client(async (repo, options) => {
+      seen.push(options);
+      return completed(repo, options);
+    }),
+  });
+  expect(seen).toMatchObject([{ maxCostUsd: 0.125, failureSeverity: "high" }]);
+  expect(result.policyFailed).toBe(true);
+  expect(reads).toEqual({ options: 1, mock: 1, limit: 1, severity: 1 });
+});
+
 test("post-scan work uses the policy selected before dispatch", async () => {
   const paths = await fixture();
   let matched = false;
@@ -2939,7 +2995,7 @@ test("post-scan work uses the policy selected before dispatch", async () => {
   expect(matched).toBe(false);
 });
 
-test.each(["measurement", "event", "progress"] as const)(
+test.each(["measurement", "event", "progress", "cost", "usage"] as const)(
   "%s observer cannot change saved partial evidence",
   async (source) => {
     const paths = await fixture();
@@ -2965,12 +3021,19 @@ test.each(["measurement", "event", "progress"] as const)(
       maxTotalCostUsd: 0.01,
       createSecurity: client(async (repo, o) => {
         if (scope(repo, o) === "apps/web") second = true;
-        o.onMeasurement?.(structuredClone(partial));
+        const reading = structuredClone(partial);
+        o.onCost?.(reading.cost!);
+        o.onUsage?.(reading.usage!);
+        o.onMeasurement?.(reading);
         throw Error("Synthetic disconnect");
       }),
       scanOptions: source === "measurement" ? { onMeasurement: mutate } : {},
       onScanEvent: (e) => {
         if (source === "event" && e.type === "measurement") mutate(e.value);
+        if (source === "cost" && e.type === "cost")
+          Object.assign(e.value, { estimatedUsd: 0 });
+        if (source === "usage" && e.type === "usage")
+          Object.assign(e.value, { total_tokens: 0 });
       },
       onProgress: (r) => {
         if (source === "progress" && r.measurement) mutate(r.measurement);

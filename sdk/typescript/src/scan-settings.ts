@@ -209,9 +209,12 @@ const settingKeys: (keyof ScanSettings)[] = [
 ];
 
 /** Pick defined scan settings without copying callbacks or workflow controls. */
-export function pickScanSettings(settings: ScanSettings): ScanSettings {
+export function pickScanSettings(
+  settings: ScanSettings,
+  keys: readonly (keyof ScanSettings)[] = settingKeys,
+): ScanSettings {
   const selected: ScanSettings = {};
-  settingKeys.forEach(<K extends keyof ScanSettings>(key: K) => {
+  keys.forEach(<K extends keyof ScanSettings>(key: K) => {
     const value = settings[key];
     if (value !== undefined) selected[key] = value;
   });
