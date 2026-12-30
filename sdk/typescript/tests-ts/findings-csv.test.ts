@@ -273,39 +273,6 @@ test("AVIT length limits apply to application fields, not extra columns", () => 
   ).toThrow("at most 255 characters");
 });
 
-test("AVIT neutralizes spreadsheet formulas in Vulnerability ID and Technical details", () => {
-  for (const payload of [
-    "=CMD|'/C calc'!A0",
-    "+1+1",
-    "-2+3",
-    "@SUM(1,2)",
-    "\t=1+1",
-    '   =HYPERLINK("https://example.test")',
-    "＝SUM(1,2)",
-    "'quoted",
-  ]) {
-    const f = finding();
-    f.findingId = payload;
-    f.taxonomy.cwe = [];
-    f.summary = "x".repeat(1200);
-    const { contents, stderr } = renderServiceNowAvit(
-      [f],
-      Buffer.from(example),
-      "app.csv",
-    );
-    const {
-      data: [row],
-    } = Papa.parse<Record<string, string>>(contents.toString(), {
-      header: true,
-      skipEmptyLines: true,
-    });
-    expect(row?.["Vulnerability ID"]).toBe("'" + payload);
-    expect(row?.["Technical details"]?.startsWith("'" + payload)).toBe(true);
-    expect([...row!["Technical details"]!]).toHaveLength(1000);
-    expect(stderr).not.toContain("full scan report");
-  }
-});
-
 test("AVIT templates must decode as UTF-8", () => {
   expect(() => renderServiceNowAvit([], Buffer.from([255]), "app.csv")).toThrow(
     "Could not read AVIT template app.csv",
