@@ -20,11 +20,11 @@ export default {
     `${plugin}/src/{helpers/checkmarx/collect,session-decompression,deep-scan/permission-profile-preflight}.ts`,
     `${plugin}/src/{standalone-validation,standalone-dependencies}.ts`,
     // The SDK imports staged copies, so count their plugin originals too.
-    ...pluginFiles.map((file) => `${plugin}/${file}`),
+    ...pluginFiles.map(({ source }) => `${plugin}/${source}`),
     `${sdk}/src/multi-pass/host.ts`,
     // Schema generators load built JS or bundle these sources in memory.
     `${sdk}/src/validation/analyzers/stacks/packet.ts`,
-    `${plugin}/src/{artifact-contracts,artifact-schema-loader,artifact-format,contract-values,windows-path}.ts`,
+    `${plugin}/src/{artifact-contracts,artifact-schema-loader}.ts`,
     "github-action/src/{entry,post}.ts",
     // The coordinator test fixture bundles this module via esbuild stdin.
     `${plugin}/src/deep-scan/registry.ts`,
@@ -39,7 +39,6 @@ export default {
   ],
   ignore: [
     `${sdk}/src/{models,external-import-models,deep-scan-defaults,default-severity-rubric,artifact-format,contract-values,windows-path}.ts`,
-    `${plugin}/src/models.ts`,
   ],
   // importSource and importPluginSource resolve from the MCP app root, even
   // in nested test helpers. Model literal calls as imports for Knip only.
