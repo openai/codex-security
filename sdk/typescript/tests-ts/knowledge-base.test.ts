@@ -327,18 +327,17 @@ test.each(["LE", "BE"] as const)(
   },
 );
 
-// Word stores each text box as DrawingML and again as VML for older readers.
-const textBox = (content: string) =>
-  `<w:txbxContent><w:p><w:r>${content}</w:r></w:p></w:txbxContent>`;
+const textBox = (runs: string) =>
+  `<w:txbxContent><w:p>${runs}</w:p></w:txbxContent>`;
 const alternates = (choices: string[], fallback: string) =>
-  '<w:r><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">' +
+  '<w:r><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">' +
   choices
     .map((choice) => `<mc:Choice Requires="wps">${choice}</mc:Choice>`)
     .join("") +
-  `<mc:Fallback><w:pict>${fallback}</w:pict></mc:Fallback></mc:AlternateContent></w:r>`;
-const mfaBox = textBox("<w:t>Require MFA.</w:t>");
+  `<mc:Fallback>${fallback}</mc:Fallback></mc:AlternateContent></w:r>`;
+const mfaBox = textBox("<w:r><w:t>Require MFA.</w:t></w:r>");
 const accessBox = (label: string) =>
-  `<w:t>${label} access: </w:t>${textBox("<w:t>Admins</w:t>")}`;
+  `<w:t>${label} access: </w:t>${textBox("<w:r><w:t>Admins</w:t></w:r>")}`;
 
 test.each([
   [
@@ -530,9 +529,25 @@ test.each([
     "Before Rule 12700.\nRule 12700. After.\n",
   ],
   [
-    "a text box repeated in its compatibility fallback",
-    `<w:p>${alternates([mfaBox], mfaBox)}<w:r><w:t>Audit weekly.</w:t></w:r></w:p>`,
+    "an indented DrawingML text box and its VML fallback",
+    `<w:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml">${alternates(
+      [
+        `<w:drawing><a:graphic>
+          <a:graphicData><wps:wsp>
+            <wps:txbx>${textBox('<w:r><w:t>Require</w:t><w:t xml:space="preserve"> </w:t><w:t>MFA.</w:t></w:r>')}</wps:txbx>
+          </wps:wsp></a:graphicData>
+        </a:graphic></w:drawing>`,
+      ],
+      `<w:pict><v:shape>
+        <v:textbox>${mfaBox}</v:textbox>
+      </v:shape></w:pict>`,
+    )}<w:r><w:t>Audit weekly.</w:t></w:r></w:p>`,
     "Require MFA.\nAudit weekly.\n",
+  ],
+  [
+    "distinct equal-length choices and a fallback matching the second",
+    `<w:p>${alternates([accessBox("Read"), accessBox("Edit")], accessBox("Edit"))}</w:p>`,
+    "Read access: Admins\nEdit access: Admins\n\n",
   ],
   [
     "a text box repeated in two choices and a fallback",
@@ -542,8 +557,8 @@ test.each([
   [
     "a repeated text box inside another repeated text box",
     `<w:p>${alternates(
-      [textBox(`</w:r>${alternates([mfaBox], mfaBox)}<w:r>`)],
-      textBox(`</w:r>${alternates([mfaBox], mfaBox)}<w:r>`),
+      [textBox(alternates([mfaBox], mfaBox))],
+      textBox(alternates([mfaBox], mfaBox)),
     )}</w:p>`,
     "Require MFA.\n\n\n",
   ],

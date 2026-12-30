@@ -427,6 +427,17 @@ async function extractDocx(
       "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
       "http://purl.oclc.org/ooxml/wordprocessingml/main",
     ]);
+    const markupNamespaces = new Set([
+      ...wordNamespaces,
+      ...drawingLayout.keys(),
+      MARKUP_COMPATIBILITY,
+      "http://schemas.openxmlformats.org/drawingml/2006/main",
+      "http://purl.oclc.org/ooxml/drawingml/main",
+      "http://schemas.microsoft.com/office/drawing/2010/main",
+      "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
+      "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+      "urn:schemas-microsoft-com:vml",
+    ]);
     // Saxes namespace mode walks all ancestor tags per name. Index declarations
     // by prefix and decode once so deeply nested document XML stays linear.
     const declarations = new Map<string, string[]>();
@@ -435,14 +446,17 @@ async function extractDocx(
       const key = colon < 0 ? "xmlns" : "xmlns:" + name.slice(0, colon);
       return declarations.get(key)?.at(-1) ?? "";
     };
+    type Branch = { target: string[]; start: number };
+    type Alternatives = Map<number, string | Set<string>>;
     const elements: {
       wordName?: string;
       hidden?: boolean;
       deletedBreak?: boolean;
       ignored?: boolean;
       layout: boolean;
-      alternatives?: string[];
-      branch?: { target: string[]; start: number };
+      ignoreWhitespace: boolean;
+      alternatives?: Alternatives;
+      branch?: Branch;
     }[] = [];
     let documentElement = false;
     let instructionText = false;
@@ -477,15 +491,22 @@ async function extractDocx(
     // Word repeats a text box as DrawingML and VML. Drop a branch only when its
     // visible text matches an earlier one, so differing text is never lost.
     const finishBranch = (
-      { target, start }: { target: string[]; start: number },
-      alternatives: string[],
+      { target, start }: Branch,
+      alternatives: Alternatives,
     ) => {
       // Leave a branch alone when a field starts or ends partway through it.
       if (output() !== target) return;
-      // Concatenate instead of joining so deeply nested alternatives stay linear.
+      // Avoid copying or hashing nested text until another branch has the
+      // same length. A Set avoids a linear search through many such choices.
       const branch = target.splice(start).reduce((all, part) => all + part, "");
-      if (!branch || alternatives.includes(branch)) return;
-      alternatives.push(branch);
+      if (!branch) return;
+      const previous = alternatives.get(branch.length);
+      if (previous === branch) return;
+      if (previous === undefined) alternatives.set(branch.length, branch);
+      else if (typeof previous === "string")
+        alternatives.set(branch.length, new Set([previous, branch]));
+      else if (previous.has(branch)) return;
+      else previous.add(branch);
       target.push(branch);
     };
     const finishField = (closed: boolean) => {
@@ -531,14 +552,23 @@ async function extractDocx(
         ignored,
         hidden: parent?.hidden,
         layout: drawingLayout.get(uri)?.has(localName) ?? false,
+        ignoreWhitespace:
+          localName !== "t" &&
+          localName !== "instrText" &&
+          markupNamespaces.has(uri),
       });
       // Hidden wrappers can contain field markers that delimit visible results.
       if (ignored || (parent?.hidden && wordName !== "fldChar")) return;
       if (uri === MARKUP_COMPATIBILITY) {
         const element = elements.at(-1)!;
-        if (localName === "AlternateContent") element.alternatives = [];
-        else if (parent?.alternatives)
-          element.branch = { target: output(), start: output().length };
+        if (localName === "AlternateContent") element.alternatives = new Map();
+        else if (
+          parent?.alternatives &&
+          (localName === "Choice" || localName === "Fallback")
+        ) {
+          const target = output();
+          element.branch = { target, start: target.length };
+        }
       }
       if (localName === "sdt") placeholders.push(false);
       else if (localName === "showingPlcHdr" && placeholders.length)
@@ -599,14 +629,8 @@ async function extractDocx(
       const element = elements.at(-1);
       if (!element || element.layout || element.ignored || element.hidden)
         return;
-      // Pretty-printing between runs must not split words or add blank lines.
-      if (
-        element.wordName &&
-        element.wordName !== "t" &&
-        element.wordName !== "instrText" &&
-        /^[ \t\r\n]+$/.test(value)
-      )
-        return;
+      // XML indentation differs between drawings and their VML fallbacks.
+      if (element.ignoreWhitespace && /^[ \t\r\n]+$/.test(value)) return;
       append(value);
     };
     parser.on("text", (value) => appendCharacters(decodeXml(value)));
