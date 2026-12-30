@@ -570,7 +570,6 @@ async function sealScanLocked(
         deferred: pending?.review.deferred ?? prepared.coverage.deferred,
         checkpoint,
         costStopCheckpoint: checkpoint,
-        budgetStopLimitUsd: stop?.maxCostUsd,
       })
     : selection
       ? JSON.stringify({ ...selection, manifestDigest: digest })

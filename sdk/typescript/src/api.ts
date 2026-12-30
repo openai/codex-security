@@ -2333,7 +2333,7 @@ export class CodexSecurity {
     ]);
     let cyberAccessProgram = options.cyberAccessProgram;
     let maxCostUsd = options.maxCostUsd;
-    let supportsBudgetStopLimit = false;
+    let registration: JsonObject = {};
     let latestCost: Readonly<ScanCost> | null = null;
     let latestCostComplete = false;
     let latestMeasurement: Readonly<ScanUsageMeasurement> | null = null;
@@ -3080,7 +3080,7 @@ export class CodexSecurity {
           ),
         });
       const requestedScanId = randomUUID();
-      const registration =
+      registration =
         resumeRegistration !== undefined
           ? resumeRegistration
           : await workbench(
@@ -3165,8 +3165,6 @@ export class CodexSecurity {
         options.resumeScanId === undefined
           ? undefined
           : registration["threadId"];
-      supportsBudgetStopLimit =
-        registration["supportsBudgetStopLimit"] === true;
       const pendingBudgetStop =
         resumeRegistration?.["pendingBudgetStop"] === true;
       if (options.resumeScanId !== undefined) {
@@ -4610,15 +4608,15 @@ export class CodexSecurity {
           const completion = await workbench(
             { ...activeScan.options, signal: undefined },
             [
-              "complete-budget-exhausted-scan",
+              ...budgetStopCommand(
+                registration,
+                failure,
+                verifiedCost.estimatedUsd,
+              ),
               "--scan-id",
               activeScan.id,
               "--cost-json",
               JSON.stringify(measuredScanCost(snapshot.measurement)),
-              ...(supportsBudgetStopLimit
-                ? ["--max-cost-usd", String(failure.maxCostUsd)]
-                : []),
-              `--message=${failure.message}`,
             ],
           );
           if (terminalTurnStatus !== null)
@@ -4628,8 +4626,8 @@ export class CodexSecurity {
               completion["scan"],
               terminalTurnStatus,
             );
-          // Older workbenches may seal a completed report. Preserve its saved
-          // lifecycle, but the SDK still fails the run for exceeding the limit.
+          // Publication preserves the saved lifecycle. The SDK still fails
+          // the invocation for exceeding its limit.
           activeScan = null;
           notifyScanLifecycle(options, completion["scan"]);
           runPostScan = null;
@@ -7417,6 +7415,34 @@ function validationBinding(
 interface ObservedScanPhase {
   phase: ScanProgress["phase"];
   observedAt: string;
+}
+
+function budgetStopCommand(
+  registration: JsonObject,
+  failure: ScanCostLimitExceededError,
+  estimatedUsd: number,
+) {
+  // Resume verified the existing seal. Recheck and index it without replacing
+  // the manifest with a failed draft or starting another turn.
+  if (typeof registration["sealedProducerVersion"] === "string")
+    return ["complete-scan"];
+
+  const message = `--message=${failure.message}`;
+  const command = "complete-budget-exhausted-scan";
+  if (registration["supportsBudgetStopLimit"] === true)
+    return [command, "--max-cost-usd", String(failure.maxCostUsd), message];
+
+  // Older helpers can only publish a budget draft above the saved approval.
+  // Otherwise use their normal failure path to retain the saved findings.
+  const recipe = asRecord(registration["recipe"]);
+  const approved = recipe?.["maxCostUsd"];
+  if (
+    recipe &&
+    (approved === undefined ||
+      (typeof approved === "number" && estimatedUsd <= approved))
+  )
+    return ["fail-scan", message];
+  return [command, message];
 }
 
 async function stopRegisteredScan(

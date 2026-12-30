@@ -1470,7 +1470,7 @@ test("Deep resume finishes a recorded cost stop without another turn even when u
   });
 });
 
-test("an interrupted bulk stop retains this invocation's lower limit and publishes discovery on resume", async () => {
+async function interruptedBulkAfterIncrease() {
   const budget = { maxCostUsd: 0.01, ownerSuggestions: false };
   const f = await interruptedScan({
     bulk: true,
@@ -1484,6 +1484,63 @@ test("an interrupted bulk stop retains this invocation's lower limit and publish
   });
   await f.scanCommand("set-scan-cost-limit", "--max-cost-usd", "0.4");
   await finishDiscovery(f, true);
+  return f;
+}
+
+test.each(["sealed", "changed seal", "older helper"] as const)(
+  "a lower bulk limit preserves discovery on resume (%s)",
+  async (scenario) => {
+    const f = await interruptedBulkAfterIncrease();
+    const sealed = scenario !== "older helper";
+    if (sealed) await f.scanCommand("prepare-scan-completion");
+    const manifest = join(f.scanDir, "scan-manifest.json");
+    const bytes = await readFile(manifest);
+    const turn = mock(() => fail("Unexpected turn"));
+    const deps = resumeDependencies(
+      f,
+      () => resumingCodex(f.threadId, turn),
+      {},
+      {
+        runWorkbench: async (options, args, input) => {
+          if (args[0] === "read-scan-usage")
+            return measuredScanUsage(10000, 0, 2000);
+          const reply = await runWorkbench(options, args, input);
+          if (args[0] === "get-cli-scan-resume") {
+            if (!sealed) delete reply["supportsBudgetStopLimit"];
+            if (scenario === "changed seal")
+              await writeFile(manifest, "\n", { flag: "a" });
+          }
+          return reply;
+        },
+      },
+    );
+    const { code, error } = await f.resume(deps, "--max-cost", "0.01");
+    expect(code, error).toBe(2);
+    expect(error).toContain("$0.01 limit");
+    expect(turn).not.toHaveBeenCalled();
+    const scan = (await f.scanCommand("get-scan"))["scan"];
+    if (scenario === "changed seal") {
+      expect(scan).toMatchObject({
+        progress: { status: "running" },
+        findingCount: 0,
+      });
+      expect(error).toContain("confirm publication");
+    } else {
+      expect(scan).toMatchObject({
+        progress: { status: sealed ? "complete" : "failed" },
+        cost: { estimatedUsd: 0.11 },
+        findingCount: 1,
+      });
+      if (sealed) expect(await readFile(manifest)).toEqual(bytes);
+    }
+    expect(await f.scanCommand("get-scan-recipe")).toMatchObject({
+      recipe: { maxCostUsd: 0.4, scanRequestMaxCostUsd: 0.01 },
+    });
+  },
+);
+
+test("an interrupted bulk stop retains this invocation's lower limit and publishes discovery on resume", async () => {
+  const f = await interruptedBulkAfterIncrease();
   const saved = await f.scanCommand("get-scan-recipe");
   await expect(
     f.scanCommand(
