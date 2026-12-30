@@ -98,8 +98,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node --experimental-strip-types sdk/typescript/scripts/check-devcontainer-cooldown.mts
-      - name: Test CI selection, result gating and the release guide
-        run: node --test .github/scripts/test-ci-selection.mjs .github/scripts/test-verify-pr-source.mjs .github/scripts/test-release-guide.mjs
+      - name: Test CI, release tooling and npm archive inspection
+        run: node --run test:workflows
       - name: Typecheck
         run: pnpm --dir sdk/typescript run types
       - name: Lint SDK and MCP sources
@@ -434,6 +434,12 @@ jobs:
         run: |
           node .github/scripts/check_plugin_source_compatibility.mjs
           node --test .github/scripts/test_check_plugin_source_compatibility.mjs
+      - name: Test plugin checkout and symlinks on Windows
+        if: runner.os == 'Windows'
+        run: >-
+          node --test --test-reporter=./.github/scripts/require_native_report.mjs
+          --test-name-pattern="^(checkout preserves|does not follow tracked symlinks)"
+          .github/scripts/test_check_plugin_source_compatibility.mjs
       - name: Build bundled plugin for native tests
         working-directory: sdk/typescript
         run: node --run build:plugin
@@ -620,6 +626,30 @@ jobs:
           node --experimental-strip-types --test --test-reporter=tap
           --test-name-pattern="reaps .*worker|deadline"
           tests/test_deep_scan_permission_profile_preflight.ts tests/test_deep_scan_coordinator.ts
+      - name: Test Deep Scan checkout and permission checks on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(only registered paths|snapshots cover|broken .* checkout|rejects .* after an allowed profile|rejects extra grants|test(AllowedProfile|OpenAiApiKey|SelectedProfile|MalformedAndUnsupported|MissingWorkerDirectory|DirectScanSession|ParentTurnCyberAccess|UnsafeArtifacts)|artifact context binds|a replacement reserves|Deep Scan lifecycle$|enrichment matches|listing and both updates|.* binds its snapshot|only explicit recovery|recover later worker|a failed recovery replays|.* scan starts in the right phase)"
+          plugins/codex-security/mcp-app/tests/test_artifact_foundation.ts
+          plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
+          plugins/codex-security/mcp-app/tests/test_deep_scan_empty_target.ts
+          plugins/codex-security/mcp-app/tests/test_deep_scan_permission_profile_preflight.ts
+          plugins/codex-security/mcp-app/tests/test_artifact_candidate_ledger.ts
+          plugins/codex-security/mcp-app/tests/test_artifact_scan_draft.ts
+          plugins/codex-security/mcp-app/tests/test_retained_checkpoints.ts
+          plugins/codex-security/mcp-app/tests/test_scan_usage.ts
+      - name: Test worker recovery and draft identity on Windows
+        if: matrix.shard == 2
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          plugins/codex-security/mcp-app/tests/test_artifact_scan_draft_recovery.ts
+          plugins/codex-security/mcp-app/tests/test_artifact_scan_identity.ts
+          plugins/codex-security/mcp-app/tests/test_threat_model_document.ts
       - name: Test saved drafts and usage records on Windows
         if: matrix.shard == 1
         env: *windows-shard-env
@@ -637,6 +667,32 @@ jobs:
           node --experimental-strip-types --test --test-reporter=tap
           --test-name-pattern="^Deep worker (runtime settings|executable selection)$"
           tests/test_deep_scan_executor.ts
+      - name: Test repository origin matching on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(only known providers|HTTPS origin matching|remote matching folds)"
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_comparison.ts
+      - name: Test saved reports and SARIF paths on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(SARIF |reports keep structured|grouped findings link|scan history exposes|latest confirmation|rediscovery after|history orders UTC|only an explained dismissal|same-target feedback|unscoped history|Standard model progress|external imports preserve|history repairs a lost|database-info upgrades a linked|Python session previews|publication and service writers|an empty legacy coverage|a saved scan keeps|native dependency review|.* handoff gives only)"
+          plugins/codex-security/mcp-app/tests/test_scan_projections.ts
+          plugins/codex-security/mcp-app/tests/test_report_findings.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_history_queries.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_list.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_progress.ts
+          plugins/codex-security/mcp-app/tests/test_external_findings.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_database.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_findings.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_completion.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_start.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_handoff.ts
       - name: Test coordinator failure and heartbeat recovery on Windows
         if: matrix.shard == 1
         env: *windows-shard-env
@@ -645,20 +701,29 @@ jobs:
           --test-reporter=./.github/scripts/require_native_report.mts
           --test-name-pattern="^(a classified terminal failure|heartbeat retries)"
           plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
-      - name: Test Git inventory paths and diff selection on Windows
+      - name: Test Git inventory, diff selection and validation output on Windows
         if: matrix.shard == 1
         env: *windows-shard-env
         run: >-
           node --experimental-strip-types --test
           --test-reporter=./.github/scripts/require_native_report.mts
-          --test-name-pattern="^(root and scoped inventories|deep gitlink scopes|scoped inventories include|inventory keeps a competing|Git returns only requested|diff selection and normalization)"
+          --test-name-pattern="^(root and scoped inventories|deep gitlink scopes|scoped inventories include|inventory keeps a competing|Git returns only requested|diff selection and normalization|explicit completion retries|model-authored supplemental)"
           plugins/codex-security/mcp-app/tests/test_inventory_paths.ts
           plugins/codex-security/mcp-app/tests/test_artifact_discovery.ts
+          plugins/codex-security/mcp-app/tests/test_validation_provider.ts
       - name: Test MCP helper paths on Windows
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app
         env: *windows-shard-env
         run: node --experimental-strip-types --test --test-reporter=tap tests/test_helper_files.ts tests/test_normalize_candidates.ts
+      - name: Test MCP transport disconnects on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^disconnect rejects queued responses"
+          plugins/codex-security/mcp-app/tests/test_stdio_transport.ts
       - name: Test scan projections and SARIF source paths on Windows
         if: matrix.shard == 1
         env: *windows-shard-env
@@ -666,10 +731,16 @@ jobs:
           node --experimental-strip-types --test
           --test-reporter=./.github/scripts/require_native_report.mts
           plugins/codex-security/mcp-app/tests/test_scan_projections.ts
-      - name: Test MCP app with long saved patch paths on Windows
+      - name: Check source extraction and Black Duck credentials on Windows
         if: matrix.shard == 4
-        working-directory: plugins/codex-security/mcp-app
         env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          .github/scripts/invoice-desk-source.test.mjs
+          examples/blackduck/export.test.mts
+      - name: Install ripgrep for Windows MCP tests
+        if: matrix.shard == 4
         shell: pwsh
         run: |
           $version = '16.0.0'
@@ -680,7 +751,25 @@ jobs:
             throw 'Unexpected ripgrep archive checksum'
           }
           Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
-          $env:PATH = (Join-Path $env:RUNNER_TEMP $ripgrep) + ";" + $env:PATH
+          Join-Path $env:RUNNER_TEMP $ripgrep >> $env:GITHUB_PATH
+      - name: Test Windows checkout, inventory and directory swaps
+        if: matrix.shard == 4
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(a diff retains the selected|Git discovery includes|a directory swapped|history repair requires|inventory excludes directories|joining caller rechecks)"
+          plugins/codex-security/mcp-app/tests/test_compact_artifact_server.ts
+          plugins/codex-security/mcp-app/tests/test_dependency_trace_provider.ts
+          plugins/codex-security/mcp-app/tests/test_repository_migrations.ts
+          plugins/codex-security/mcp-app/tests/test_scan_exclusions.ts
+          plugins/codex-security/mcp-app/tests/test_deep_scan_store_integration.ts
+      - name: Test MCP app with long saved patch paths on Windows
+        if: matrix.shard == 4
+        working-directory: plugins/codex-security/mcp-app
+        env: *windows-shard-env
+        shell: pwsh
+        run: |
           $deepTemp = Join-Path $env:TEMP 'remediation-smoke\local-app-workspace\temporary-files'
           New-Item -ItemType Directory -Path $deepTemp -Force | Out-Null
           $env:TEMP = $env:TMP = $env:TMPDIR = $deepTemp
