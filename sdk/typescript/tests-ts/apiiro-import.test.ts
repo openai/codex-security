@@ -619,6 +619,91 @@ test("Apiiro previews and replays a file with a false positive and an exclusion"
   ]);
 });
 
+test("a custom apiiro preview replays under the original stored identity", async () => {
+  const sourceKey = "legacy/project";
+  await using fixture = await localReportFixture(
+    "apiiro.json",
+    { ...source, sourceKey },
+    { remote: repositoryUrl },
+  );
+  const input = {
+    read: 1,
+    findings: [
+      {
+        source_finding_id: "risk",
+        evidence: {
+          title: "Unsafe subprocess",
+          severity: "high" as const,
+          source_data: { format: "custom/v1", score: 7 },
+        },
+      },
+    ],
+    excluded: [],
+    report: { job: "example-run" },
+  };
+  await expect(
+    fixture.prepareNormalized({ ...input, read: 2 }),
+  ).rejects.toThrow(/Every source record/u);
+  const prepared = await fixture.prepareNormalized(input);
+  expect(prepared.matchesRepositoryRemote).toBe(true);
+  expect(prepared.preview).toMatchObject({
+    ...input,
+    source: { provider: "apiiro", source_key: sourceKey },
+  });
+  expect(existsSync(fixture.stateDirectory)).toBe(false);
+  const saved = await prepared.import();
+  expect(saved.counts.created).toBe(1);
+  const replay = await fixture.prepareNormalized(
+    JSON.parse(JSON.stringify(prepared.preview)),
+  );
+  expect(replay.preview).toEqual(prepared.preview);
+  expect((await replay.import()).counts.unchanged).toBe(1);
+  expect(await fixture.read()).toEqual(saved.findings);
+  expect(saved.findings[0]).toMatchObject({
+    provider: "apiiro",
+    sourceKey,
+    sourceFindingId: "risk",
+    version: 1,
+  });
+});
+
+test("incomplete or mixed Apiiro previews cannot replay as custom findings", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson([secret]);
+  const { preview } = await fixture.prepare();
+  const custom = {
+    source_finding_id: "custom",
+    evidence: { title: "Custom finding", severity: "high" as const },
+  };
+  const reportOnly = { ...preview, findings: [custom] };
+  await expect(fixture.prepareNormalized(reportOnly)).rejects.toThrow(
+    /retained risk/u,
+  );
+  delete reportOnly.report!["format"];
+  await expect(fixture.prepareNormalized(reportOnly)).rejects.toThrow(
+    /apiiro reader/u,
+  );
+
+  const native = preview.findings[0]!;
+  const data = native.evidence.source_data!;
+  (data["risk"] as Risk)["secretDigest"] = "synthetic";
+  for (const source_data of [
+    { format: data["format"] },
+    { format: "apiiro-risks/v2" },
+    { risk: data["risk"] },
+  ]) {
+    native.evidence.source_data = source_data;
+    await expect(
+      fixture.prepareNormalized({
+        read: 2,
+        findings: [custom, native],
+        excluded: [],
+      }),
+    ).rejects.toThrow(/apiiro reader/u);
+  }
+  expect(existsSync(fixture.stateDirectory)).toBe(false);
+});
+
 test("Apiiro verifies the declared checkout for reports and normalized replay", async () => {
   await using fixture = await checkout();
   await fixture.writeJson([sast]);

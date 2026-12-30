@@ -20,7 +20,8 @@ import {
 } from "./scanner-import.js";
 import { scannerRepositoryBinding } from "./scanner-repository-url.js";
 
-export const apiiroReportFormat = "apiiro-risks/v1";
+const apiiroFormatPrefix = "apiiro-risks/";
+export const apiiroReportFormat = `${apiiroFormatPrefix}v1`;
 
 type Risk = Record<string, unknown>;
 
@@ -422,6 +423,21 @@ export function apiiroReportNotes(report: ExternalFindings["report"]) {
         ]
       : []),
   ];
+}
+
+/** A partial or mixed preview still needs the native reader's checks. */
+export function hasNativeApiiroData({ report, findings }: ExternalFindings) {
+  function isApiiroFormat(format: unknown) {
+    return typeof format === "string" && format.startsWith(apiiroFormatPrefix);
+  }
+  return (
+    isApiiroFormat(report?.["format"]) ||
+    (report?.["repositoryKey"] !== undefined && "repositoryUrl" in report) ||
+    findings.some(({ evidence }) => {
+      const data = evidence?.source_data;
+      return isApiiroFormat(data?.["format"]) || data?.["risk"] !== undefined;
+    })
+  );
 }
 
 /** Keep normalized reimports bound to their native risk and declared repository. */

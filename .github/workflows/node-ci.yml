@@ -553,11 +553,6 @@ jobs:
           node --experimental-strip-types --test --test-reporter=tap
           --test-name-pattern="^Deep worker (runtime settings|executable selection)$"
           tests/test_deep_scan_executor.ts
-      - name: Test Apiiro export and credentials on Windows
-        if: matrix.shard == 1
-        env: *windows-shard-env
-        working-directory: examples/apiiro
-        run: python -m unittest -v test_export
       - name: Test MCP helper paths on Windows
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app
@@ -582,6 +577,11 @@ jobs:
           New-Item -ItemType Directory -Path $deepTemp -Force | Out-Null
           $env:TEMP = $env:TMP = $env:TMPDIR = $deepTemp
           node --experimental-strip-types --test --test-reporter=tap tests/test_mcp_app_smoke.ts
+      - name: Test Apiiro export and credentials on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        working-directory: examples/apiiro
+        run: python -m unittest -v test_export
       - name: Upload Windows test reports
         if: always()
         continue-on-error: true

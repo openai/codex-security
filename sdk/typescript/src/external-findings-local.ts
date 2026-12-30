@@ -100,6 +100,7 @@ import { veracodeReportRepositories } from "./veracode-findings.js";
 import { inspectorReportRepository } from "./inspector-findings.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 import { armorCodeRepositoryUrls } from "./armorcode-findings.js";
+import { hasNativeApiiroData } from "./apiiro-findings.js";
 import { sonarRepositoryUrls } from "./sonar-findings.js";
 import { isRecord } from "./record.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
@@ -886,6 +887,15 @@ export async function prepareNormalizedLocalImport(
   requireIdentity(settings.sourceKey, "Source key");
   const current = snapshotNormalizedFindings(input, checkStoredNumber);
   validateSourceEnvelope(current);
+  return prepareCustomLocalImport(current, settings, dependencies, references);
+}
+
+async function prepareCustomLocalImport(
+  current: ExternalFindings,
+  settings: NormalizedLocalImportOptions,
+  dependencies: LocalExternalImportDependencies,
+  references: readonly ExternalSourceRepository[],
+) {
   validateLocalFindings(current);
   validateSourceRecords(current, "custom");
 
@@ -1113,7 +1123,17 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
-  if (parsedInput === undefined) validateSourceEnvelope(current);
+  if (parsedInput === undefined) {
+    validateSourceEnvelope(current);
+    // Custom parsers used this name before the native reader existed.
+    if (provider === "apiiro" && !hasNativeApiiroData(current))
+      return prepareCustomLocalImport(
+        current,
+        options,
+        dependencies,
+        readerSources,
+      );
+  }
   validateLocalFindings(current, options.provider);
   checkTrivyReportProvider(options.provider, current.report);
   let dependabotSource: string | undefined;
