@@ -332,6 +332,18 @@ async function runInvalid(args: string[]) {
 }
 
 describe("scan argument errors", () => {
+  const missingPatch = "--patch-severity requires --patch";
+
+  test("reports a missing --patch only on stderr in text mode", async () => {
+    const { stdout, stderr } = await runInvalid([
+      "scan",
+      "--patch-severity",
+      "high",
+    ]);
+    expect(stdout).toBe("");
+    expect(stderr).toContain(missingPatch);
+  });
+
   test.each(["sync", "async"] as const)(
     "keeps the argument exit status when stderr fails (%s)",
     async (kind) => {
@@ -361,7 +373,7 @@ describe("scan argument errors", () => {
     { args: ["--format", "jsonl", "--workers", "0"], message: "--workers" },
     {
       args: ["--json", "--patch-severity", "high"],
-      message: "--patch-severity requires --patch",
+      message: missingPatch,
     },
     { args: ["--json", "--path"], message: "Missing value" },
     { args: ["--json", "one", "two"], message: "Unexpected positional" },

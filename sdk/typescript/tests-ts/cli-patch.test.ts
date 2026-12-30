@@ -1006,36 +1006,49 @@ describe("scan and patch workflow", () => {
   });
 
   test.each([
-    ["missing", "assessment must be a JSON object"],
-    ["unclosed fence", "assessment must be a JSON object"],
-    ["duplicate patch", 'Duplicate JSON key "patch"'],
-    ["schema version", "schemaVersion"],
-    ["recommendation", "block requires affirmative failure evidence"],
-  ])(
+    ["missing", "assessment must be a JSON object", () => ""],
+    [
+      "unclosed fence",
+      "assessment must be a JSON object",
+      (patch) =>
+        "\n```json" +
+        "\n".repeat(32_768) +
+        JSON.stringify({ ...riskReceipt(), patch }),
+    ],
+    [
+      "duplicate patch",
+      'Duplicate JSON key "patch"',
+      (patch) => receipt(patch).replace('"patch":', '"patch":{},"patch":'),
+    ],
+    [
+      "schema version",
+      "schemaVersion",
+      (patch) =>
+        JSON.stringify({ ...riskReceipt(), patch, schemaVersion: 999 }),
+    ],
+    [
+      "recommendation",
+      "block requires affirmative failure evidence",
+      (patch) =>
+        JSON.stringify({
+          ...riskReceipt(),
+          patch,
+          recommendation: "block",
+          workflowLabel: "block",
+        }),
+    ],
+  ] satisfies [string, string, (patch: unknown) => string][])(
     "rejects invalid patch-risk data (%s) before publication",
-    async (fault, diagnostic) => {
+    async (_fault, diagnostic, suffix) => {
       const f = await publicationFixtures(initialPatchFiles);
       const outcome = await runWorkflow(
         [...savedPatch, "--assess-patch-risk", "--create-pr"],
         {
           ...f,
           onRepositoryCommand: runGitRepositoryCommand,
-          onCodex: withAssessment(f.onCodex, (patch) => {
-            const data = { ...riskReceipt(), patch };
-            if (fault === "schema version") data.schemaVersion = 999;
-            if (fault === "recommendation")
-              data.recommendation = data.workflowLabel = "block";
-            let suffix = JSON.stringify(data);
-            if (fault === "missing") suffix = "";
-            if (fault === "unclosed fence")
-              suffix = "\n```json" + "\n".repeat(32_768) + suffix;
-            if (fault === "duplicate patch")
-              suffix = receipt(patch).replace(
-                '"patch":',
-                '"patch":{},"patch":',
-              );
-            return patchRiskAssessment(summary, suffix);
-          }),
+          onCodex: withAssessment(f.onCodex, (patch) =>
+            patchRiskAssessment(summary, suffix(patch)),
+          ),
         },
       );
       expect(outcome.stderr).toContain(diagnostic);

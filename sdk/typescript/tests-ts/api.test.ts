@@ -1186,33 +1186,38 @@ describe("CodexSecurity orchestration", () => {
     expect(JSON.stringify(savedRecipe)).not.toContain("synthetic-private");
   });
 
-  test("Deep preflight prices a Bedrock budget by region without starting inference", async () => {
-    const { repository } = await repositoryDirectories();
-    const model = "openai.gpt-5.6-cyber";
-    const fixture = localClient(
-      { codexOverrides: { model_provider: "amazon-bedrock", model } },
-      {
-        AWS_REGION: "us-east-2",
-        AWS_PROFILE: "synthetic",
-        AWS_BEARER_TOKEN_BEDROCK: "   ",
-      },
-    );
-    await using client = fixture.client;
-    await expect(
-      client.preflight(repository, { mode: "deep", maxCostUsd: 1 }),
-    ).resolves.toMatchObject({
-      model,
-      modelProvider: "amazon-bedrock",
-      mode: "deep",
-      maxCostUsd: 1,
-      authentication: {
-        method: "aws_credentials",
-        source: "AWS_PROFILE",
-        verified: false,
-      },
-    });
-    expect(fixture.prepareRuntime).not.toHaveBeenCalled();
-  });
+  test.each([
+    ["deep", "openai.gpt-5.6-cyber", "us-east-2"],
+    ["standard", "openai.gpt-daybreak-blue-6-sol", "us-east-1"],
+  ] as const)(
+    "%s preflight prices %s in %s without starting inference",
+    async (mode, model, region) => {
+      const { repository } = await repositoryDirectories();
+      const fixture = localClient(
+        { codexOverrides: { model_provider: "amazon-bedrock", model } },
+        {
+          AWS_REGION: region,
+          AWS_PROFILE: "synthetic",
+          AWS_BEARER_TOKEN_BEDROCK: "   ",
+        },
+      );
+      await using client = fixture.client;
+      await expect(
+        client.preflight(repository, { mode, maxCostUsd: 1 }),
+      ).resolves.toMatchObject({
+        model,
+        modelProvider: "amazon-bedrock",
+        mode,
+        maxCostUsd: 1,
+        authentication: {
+          method: "aws_credentials",
+          source: "AWS_PROFILE",
+          verified: false,
+        },
+      });
+      expect(fixture.prepareRuntime).not.toHaveBeenCalled();
+    },
+  );
 
   test.each([
     ["missing", {}, /openai\.gpt-5\.6-cyber\. Set the Bedrock billing region/],

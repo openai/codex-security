@@ -69,10 +69,11 @@ async function rejectsBeforeRuntime(
   f: PolicyFixture,
   message: string,
   path?: string,
+  policy?: string,
 ) {
-  await expect(f.generate({ path })).rejects.toThrow(message);
-  expect(f.prepare).not.toHaveBeenCalled();
-  expect(await readdir(f.outputDir)).toEqual([]);
+  await expect(f.generate({ path }), policy).rejects.toThrow(message);
+  expect(f.prepare, policy).not.toHaveBeenCalled();
+  expect(await readdir(f.outputDir), policy).toEqual([]);
 }
 
 function policyFilesystem(f: PolicyFixture) {
@@ -689,32 +690,37 @@ describe("CodexSecurity policy API", () => {
     }
   });
 
+  const repositoryLinks = [
+    [".", "child"],
+    ["component", "."],
+  ] as const;
   test.each([
-    ["../outside.md", "outside the repository"],
-    [".git/config", "Git metadata"],
-    ["notes.md", "outside the selected component"],
+    ["../outside.md", "outside the repository", repositoryLinks],
+    [".git/config", "Git metadata", repositoryLinks],
+    [
+      "notes.md",
+      "outside the selected component",
+      [
+        ["component", "component/child"],
+        ["component", "."],
+        ["component", ".github"],
+        ["component", "docs"],
+      ],
+    ],
   ] as const)(
     "rejects guidance links to %s before starting Codex",
-    async (destination, message) => {
+    async (destination, message, links) => {
       await using f = await setup();
       policyGit(f.repository, "init", "--quiet");
       const file = join(f.repository, destination);
       if (destination !== ".git/config")
         await writeFile(file, "Unrelated notes");
       await mkdir(join(f.repository, "component"));
-      const directories =
-        destination === "notes.md"
-          ? ["component/child", ".", ".github", "docs"]
-          : ["child", "."];
-      for (const directory of directories) {
+      for (const [scope, directory] of links) {
         const policy = join(f.repository, directory, "SECURITY.md");
         await mkdir(dirname(policy), { recursive: true });
         await symlink(file, policy, "file");
-        await rejectsBeforeRuntime(
-          f,
-          message,
-          directory === "child" ? "." : "component",
-        );
+        await rejectsBeforeRuntime(f, message, scope, policy);
         await rm(policy);
       }
     },
@@ -769,7 +775,7 @@ describe("CodexSecurity policy API", () => {
       await link(join(f.repository, ".git", "config"), target);
       if (ignored)
         await writeFile(join(f.repository, ".gitignore"), `${policyPath}\n`);
-      await rejectsBeforeRuntime(f, "hard-linked", scope);
+      await rejectsBeforeRuntime(f, "hard-linked", scope, policyPath);
       await rm(target);
     }
   });
