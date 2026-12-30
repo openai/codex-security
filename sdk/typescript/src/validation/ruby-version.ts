@@ -1,20 +1,27 @@
 const release =
   /^\d+(?:\.[0-9A-Za-z]+)*(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
-// A native gem can end in -rc1-linux or -rc1-x86_64-linux. Only remove a
-// recognized CPU immediately before an OS, preserving other prerelease tags.
-const osSuffix =
-  /-(?:(?:aix|darwin|freebsd|java|openbsd|solaris)(?:-?\d+(?:\.\d+)*)?|cygwin|netbsdelf|linux(?:-\w+)?|(?:mingw|mswin)\d*(?:[-_][\w.-]+)?)$/u;
-const cpuSuffix =
-  /-(?:universal(?:\.x86_64)?|x86(?:_64h?)?|i\d86|i86pc|ia64|x64|amd64|arm(?:64e?|64_32|v\d+[a-z]*|hf|el)?|aarch64(?:_be)?|sparc(?:64|v9)?|(?:powerpc|ppc)(?:64(?:le)?)?|rs6000|riscv(?:32|64)|s390x?|alpha|hppa|loongarch64|mips(?:64)?(?:el)?)$/u;
+// Gemfile.lock appends the platform of a native gem, as in 1.16.2-x86_64-linux.
+// On a bare platform such as rc1-solaris2.8, rc1 belongs to the version.
+const unixCpu =
+  /(?:x86(?:_64)?|i\d86|i86pc|x64|amd64|arm(?:64|v\d+l?)?|aarch64|sparc(?:64|v9)?|(?:powerpc|ppc)(?:64)?|rs6000|riscv64|universal)/;
+const unixOs =
+  /(?:(?:aix|openbsd|solaris)(?:-?\d+(?:\.\d+)?)?|cygwin|netbsdelf)/;
+const platform = new RegExp(
+  [
+    /-(?:universal-)?java(?:-[\d.]+)?$/.source,
+    /-universal\.x86_64-darwin-\d+$/.source,
+    /-(?:wasm(?:32|64)-)?wasi$/.source,
+    /-(?:\w+-)?(?:linux|darwin|mingw|mswin|freebsd)(?:[-\d.][\w.-]*)?$/.source,
+    `-(?:${unixCpu.source}-)?${unixOs.source}$`,
+  ].join("|"),
+  "u",
+);
 
 function parse(version: string) {
   const raw = version.trim();
   // Reject invalid characters before searching for a platform suffix.
   if (/[^\w.-]/u.test(raw)) return;
-  const os = osSuffix.exec(raw);
-  const text = os
-    ? raw.slice(0, os.index).replace(cpuSuffix, "")
-    : raw.replace(/-(?:wasm(?:32|64)-)?wasi$/u, "");
+  const text = raw.replace(platform, "");
   if (!release.test(text)) return;
   const segments = Array.from(
     text.replaceAll("-", ".pre.").matchAll(/\d+|[A-Za-z]+/gu),
