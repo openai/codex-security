@@ -23,27 +23,16 @@ async function generate(parser, source, ...outputs) {
   }
 }
 
-const deepSettings = await readFile(
-  new URL("mcp-app/src/deep-scan-settings.ts", plugin),
-  "utf8",
-);
 const rubricPath = "references/default-severity-rubric.md";
 const rubric = await readFile(new URL(rubricPath, plugin), "utf8");
 
-for (const [filename, source] of [
-  [
-    "deep-scan-defaults.ts",
-    `// Generated from the plugin Deep Scan defaults and settings. Run pnpm build.\n${deepSettings}`,
-  ],
-  [
-    "default-severity-rubric.ts",
-    `// Generated from the plugin ${rubricPath}. Run pnpm build.\nexport const defaultSeverityRubric = ${JSON.stringify(rubric)};\n`,
-  ],
-]) {
-  await generate("typescript", source, new URL(`src/${filename}`, sdk));
-}
+await generate(
+  "typescript",
+  `// Generated from the plugin ${rubricPath}. Run pnpm build.\nexport const defaultSeverityRubric = ${JSON.stringify(rubric)};\n`,
+  new URL("src/default-severity-rubric.ts", sdk),
+);
 
-// The project schema uses the generated Deep Scan defaults.
+// The project schema uses the staged Deep Scan defaults.
 const bundled = await build({
   entryPoints: [fileURLToPath(new URL("src/project-config-schema.ts", sdk))],
   bundle: true,

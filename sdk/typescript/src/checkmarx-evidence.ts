@@ -1,8 +1,13 @@
 import type { ExternalFindingEvidence } from "./external-import-models.js";
 import { scannerSeverity, text } from "./scanner-import.js";
 
+export const checkmarxScanners = {
+  "checkmarx-one-json": "Checkmarx One SAST",
+  "cxsast-xml": "CxSAST",
+} as const;
+
 interface CheckmarxReport extends Record<string, unknown> {
-  format: "checkmarx-one-json" | "cxsast-xml";
+  format: keyof typeof checkmarxScanners;
   sourceRepositoryUrl: string;
   scanId: string;
 }
@@ -41,10 +46,7 @@ export function checkmarxEvidence(
     details: {
       kind: "sast",
       repository: { url: report.sourceRepositoryUrl },
-      scanner_origin:
-        report.format === "checkmarx-one-json"
-          ? "Checkmarx One SAST"
-          : "CxSAST",
+      scanner_origin: checkmarxScanners[report.format],
       rule: { id: idText(row.ruleId), name: row.title },
       source_status: text(row.status),
       scanner_verdict: text(row.verdict),
