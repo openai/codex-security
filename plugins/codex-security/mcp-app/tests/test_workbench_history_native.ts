@@ -1,3 +1,4 @@
+import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
@@ -80,7 +81,9 @@ function checkout(t: TestContext, source?: string) {
   assert.ok(tools?.git, "could not discover a trusted Git");
   process.env.CODEX_SECURITY_GIT = tools.git;
   const git = (...args: string[]) =>
-    execFileSync(tools.git, ["-C", repository, ...args]);
+    execFileSync(tools.git, ["-C", repository, ...args], {
+      env: gitFixtureEnv(),
+    });
   git("init", "--quiet");
   if (source) {
     writeFileSync(join(repository, source), "fixture");
@@ -146,7 +149,7 @@ if (process.platform !== "win32")
     const { repository: repo, git } = checkout(t, "source.txt");
     const outer = dirname(repo);
     const prefix = join(outer, "brew");
-    execFileSync(git, ["init", "-q", prefix]);
+    execFileSync(git, ["init", "-q", prefix], { env: gitFixtureEnv() });
     const plugin = join(prefix, "lib/node_modules/plugin");
     mkdirSync(join(plugin, "mcp"), { recursive: true });
     mkdirSync(join(prefix, "Cellar/git/1/bin"), { recursive: true });
@@ -246,7 +249,7 @@ if (process.platform !== "win32")
 
     // A portable installation inside a project cannot exempt that project.
     process.env.CODEX_SECURITY_GIT = brewGit;
-    execFileSync(git, ["init", "-q", outer]);
+    execFileSync(git, ["init", "-q", outer], { env: gitFixtureEnv() });
     assert.throws(() => app.setupTools(repo), refused);
   });
 
@@ -464,7 +467,9 @@ test("a fresh history can register a checkout without rebinding unverified legac
 
   const original = join(dirname(path), "original-checkout");
   renameSync(repository, original);
-  execFileSync(git, ["clone", "--quiet", "--no-local", original, repository]);
+  execFileSync(git, ["clone", "--quiet", "--no-local", original, repository], {
+    env: gitFixtureEnv(),
+  });
   await assert.rejects(
     start(repository, "replacement", fresh),
     /refusing to reuse/,
@@ -662,7 +667,7 @@ if (process.platform === "win32")
     // Git inventories sorted the complete native path instead.
     rmSync(link);
     const git = process.env.CODEX_SECURITY_GIT!;
-    execFileSync(git, ["init", "--quiet", root]);
+    execFileSync(git, ["init", "--quiet", root], { env: gitFixtureEnv() });
     const command = join(repository, "run.CMD");
     writeFileSync(command, "x");
     const saved = digest([

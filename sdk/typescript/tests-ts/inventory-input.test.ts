@@ -1007,54 +1007,58 @@ testPosix("rejects a PATH cycle before a usable ripgrep", () => {
   expect(result.status).toBe(2);
   expect(result.stderr).toContain("ELOOP");
 });
-for (const command of [inventory, scoped]) {
-  testPosix(
-    `${command} selects both ripgrep and its wrapper interpreter outside the checkout`,
-    () => {
-      const f = fixture();
-      f.write("scope/visible.py");
-      for (const name of ["rg", "sh"]) {
-        const shim = f.write(
-          name,
-          "#!/bin/sh\nprintf called > shim-ran\nexit 73\n",
-        );
-        chmodSync(shim, 0o700);
-      }
-      const tools = join(f.root, "operator:tools");
-      const alias = join(f.root, "tools");
-      mkdirSync(tools);
-      symlinkSync(tools, alias, "dir");
-      const interpreters = join(f.root, "interpreters");
-      mkdirSync(interpreters);
-      symlinkSync(join(f.repo, "sh"), join(interpreters, "sh"));
-      symlinkSync(join(f.repo, "sh"), join(interpreters, "final-sh"));
-      const checkoutRuntime = join(f.repo, "runtime");
-      copyFileSync(process.execPath, checkoutRuntime);
-      const loader = join(interpreters, "loader");
-      symlinkSync(checkoutRuntime, loader);
-      const scripts = join(f.root, "scripts");
-      mkdirSync(scripts);
-      script(
-        join(scripts, "sh"),
-        `#!${loader}\nawait Bun.write("shim-ran", "used"); process.exit(73);\n`,
+testPosix(
+  "both inventories select ripgrep and its interpreters outside the checkout",
+  () => {
+    const f = toolFixture();
+    for (const name of ["rg", "sh"]) {
+      const shim = f.write(
+        name,
+        "#!/bin/sh\nprintf called > shim-ran\nexit 73\n",
       );
-      const missing = join(f.root, "incomplete");
-      mkdirSync(missing);
-      symlinkSync(join(f.repo, "missing"), join(missing, "stale-helper"));
-      script(join(missing, "sh"), "#!/missing-interpreter\n");
-      const shell = join(f.root, "operator's shell");
-      mkdirSync(shell);
-      // Multicall implementations select the utility by its executable name.
-      const envAlias = join(f.root, "env");
-      symlinkSync("/usr/bin/env", envAlias);
-      symlinkSync("/bin/sh", join(shell, "final-sh"));
-      script(join(shell, "sh"), `#!${envAlias} final-sh\nexec /bin/sh "$@"\n`);
-      expect(f.rg).not.toBeNull();
-      // Keep this helper available even though its neighbor points into the checkout.
-      symlinkSync(f.rg, join(interpreters, "inventory-search"));
-      // Neither of these aliases can supply this wrapper's interpreter.
-      symlinkSync(join(f.repo, "sh"), join(tools, "unrelated"));
-      symlinkSync(f.write("guide.md", "Ordinary document."), join(tools, "sh"));
+      chmodSync(shim, 0o700);
+    }
+    const tools = join(f.root, "operator:tools");
+    const alias = join(f.root, "tools");
+    mkdirSync(tools);
+    symlinkSync(tools, alias, "dir");
+    const interpreters = join(f.root, "interpreters");
+    mkdirSync(interpreters);
+    symlinkSync(join(f.repo, "sh"), join(interpreters, "sh"));
+    symlinkSync(join(f.repo, "sh"), join(interpreters, "final-sh"));
+    const checkoutRuntime = join(f.repo, "runtime");
+    copyFileSync(process.execPath, checkoutRuntime);
+    const loader = join(interpreters, "loader");
+    symlinkSync(checkoutRuntime, loader);
+    const scripts = join(f.root, "scripts");
+    mkdirSync(scripts);
+    script(
+      join(scripts, "sh"),
+      `#!${loader}\nawait Bun.write("shim-ran", "used"); process.exit(73);\n`,
+    );
+    const missing = join(f.root, "incomplete");
+    mkdirSync(missing);
+    symlinkSync(join(f.repo, "missing"), join(missing, "stale-helper"));
+    script(join(missing, "sh"), "#!/missing-interpreter\n");
+    const shell = join(f.root, "operator's shell");
+    mkdirSync(shell);
+    // Multicall implementations select the utility by its executable name.
+    const envAlias = join(f.root, "env");
+    symlinkSync("/usr/bin/env", envAlias);
+    symlinkSync("/bin/sh", join(shell, "final-sh"));
+    script(join(shell, "sh"), `#!${envAlias} final-sh\nexec /bin/sh "$@"\n`);
+    expect(f.rg).not.toBeNull();
+    // Keep this helper available even though its neighbor points into the checkout.
+    symlinkSync(f.rg, join(interpreters, "inventory-search"));
+    // Neither of these aliases can supply this wrapper's interpreter.
+    symlinkSync(join(f.repo, "sh"), join(tools, "unrelated"));
+    symlinkSync(f.write("guide.md", "Ordinary document."), join(tools, "sh"));
+    script(join(missing, "rg"), "#!/missing-interpreter\n");
+    const unsafe = 'await Bun.write("shim-ran", "used"); process.exit(73);';
+    script(join(scripts, "rg"), `#!${loader}\n${unsafe}\n`);
+    if (process.platform === "linux")
+      script(join(interpreters, "rg"), `#!${join(scripts, "sh")}\n${unsafe}\n`);
+    for (const command of [inventory, scoped]) {
       const split =
         command === scoped &&
         spawnSync("/usr/bin/env", ["-S", "sh -c 'exit 0'"]).status === 0;
@@ -1062,7 +1066,7 @@ for (const command of [inventory, scoped]) {
         join(tools, "rg"),
         `#!${split ? envAlias : "/usr/bin/env"} ${split ? "-S 'sh' -e" : "sh"}\nprintf used > wrapper-ran\nexec inventory-search "$@"\n`,
       );
-      const result = runPathInventory(f, command, {
+      f.selected(command, {
         ...f.toolEnvironment,
         TMPDIR: f.root,
         PATH: [
@@ -1084,36 +1088,8 @@ for (const command of [inventory, scoped]) {
       ).toEqual([]);
       expect(readdirSync(f.repo)).not.toContain("shim-ran");
       expect(readdirSync(f.repo)).toContain("wrapper-ran");
-      expect(result.status, result.stderr).toBe(0);
-      expect(f.read()).toContain("scope/visible.py");
-    },
-  );
-}
-
-testPosix(
-  "skips missing and checkout-owned interpreters before a trusted ripgrep",
-  () => {
-    const f = toolFixture();
-    const tools = ["missing", "direct", "nested", "fallback"].map((name) =>
-      join(f.root, name),
-    );
-    tools.forEach((directory) => mkdirSync(directory));
-    script(join(tools[0]!, "rg"), "#!/unavailable-synthetic-interpreter\n");
-    const shell = join(tools[1]!, "shell");
-    // A native interpreter also works on macOS, which rejects nested shebangs.
-    const runtime = join(f.repo, "runtime");
-    copyFileSync(process.execPath, runtime);
-    symlinkSync(runtime, shell);
-    const unsafe = 'await Bun.write("unsafe","used"); process.exit(73);\n';
-    script(join(tools[1]!, "rg"), "#!" + shell + "\n" + unsafe);
-    if (process.platform === "linux") {
-      const nested = join(tools[2]!, "interpreter");
-      script(nested, "#!" + shell + "\n" + unsafe);
-      script(join(tools[2]!, "rg"), "#!" + nested + "\n" + unsafe);
+      rmSync(join(f.repo, "wrapper-ran"));
     }
-    symlinkSync(f.rg, join(tools[3]!, "rg"));
-    f.selected(scoped, f.lookup(tools.join(delimiter)));
-    expect(existsSync(join(f.repo, "unsafe"))).toBe(false);
   },
 );
 
@@ -1350,53 +1326,65 @@ test("mixed file and directory scopes keep explicit and ignored tracked files wi
   ]);
 });
 
-for (const mode of ["revisions", "local-patch"]) {
-  test(
-    mode + " previews text and reject binary data beyond the preview window",
-    () => {
-      const f = fixture();
-      f.write("base");
-      const base = f.commit();
-      const source = "    text = 'café 😀\t  �\u0085a separator'  ";
-      const body = "\n \t\n" + source + "\r\n    return text  \r\n\n";
-      const preview = source + "\n    return text  ";
-      f.write("empty", "");
-      f.write("incomplete", Buffer.from([0xff, 0xfe, 0]));
-      for (const [prefix, bytes] of [
-        ["ok", body],
-        ["binary", "x".repeat(96 * 1024) + "\0"],
-      ]) {
-        f.write(prefix + "8", bytes);
-        const utf16 = Buffer.from("\ufeff" + bytes, "utf16le");
-        f.write(prefix + "LE", utf16);
-        f.write(prefix + "BE", utf16.swap16());
-      }
-      f.write(
-        "late-bom",
-        Buffer.concat([
-          Buffer.alloc(64 * 1024, 120),
-          Buffer.from([0xff, 0xfe, 104, 0, 105, 0]),
-        ]),
-      );
-      f.write(
-        "window",
-        "\n".repeat(64_000) +
-          "kept\n" +
-          "\n".repeat(16_000) +
-          "outside_window\n",
-      );
-      if (mode === "revisions") f.commit();
-      f.diff(base, mode, {
-        empty: "",
-        incomplete: "",
-        ok8: preview,
-        okBE: preview,
-        okLE: preview,
-        window: "kept",
-      });
-    },
+test("both diff modes select changed sources and preview text without including binary tails", () => {
+  const f = fixture();
+  f.write("changed.py", "old\n");
+  f.write("deleted.py", "delete\n");
+  f.write("renamed.py", "rename\n");
+  f.commit();
+  git(f.repo, "branch", "changed.py");
+  rmSync(join(f.repo, "deleted.py"));
+  git(f.repo, "mv", "renamed.py", "moved.py");
+  f.write("staged", "index\n");
+  git(f.repo, "add", ".");
+  f.write("changed.py", "unstaged\n");
+  f.write("untracked", "local\n");
+  f.write("binary", Buffer.from([0]));
+  const source = "    text = 'café 😀\t  �\u0085a separator'  ";
+  const body = "\n \t\n" + source + "\r\n    return text  \r\n\n";
+  const preview = source + "\n    return text  ";
+  f.write("empty", "");
+  f.write("incomplete", Buffer.from([0xff, 0xfe, 0]));
+  for (const [prefix, bytes] of [
+    ["ok", body],
+    ["binary", "x".repeat(96 * 1024) + "\0"],
+  ]) {
+    f.write(prefix + "8", bytes);
+    const utf16 = Buffer.from("\ufeff" + bytes, "utf16le");
+    f.write(prefix + "LE", utf16);
+    f.write(prefix + "BE", utf16.swap16());
+  }
+  f.write(
+    "late-bom",
+    Buffer.concat([
+      Buffer.alloc(64 * 1024, 120),
+      Buffer.from([0xff, 0xfe, 104, 0, 105, 0]),
+    ]),
   );
-}
+  f.write(
+    "window",
+    "\n".repeat(64_000) + "kept\n" + "\n".repeat(16_000) + "outside_window\n",
+  );
+  const expected = {
+    "changed.py": "unstaged",
+    "deleted.py": "",
+    empty: "",
+    incomplete: "",
+    "moved.py": "rename",
+    ok8: preview,
+    okBE: preview,
+    okLE: preview,
+    "renamed.py": "",
+    staged: "index",
+    untracked: "local",
+    window: "kept",
+  };
+  f.diff("changed.py", "local-patch", expected);
+  f.commit();
+  f.write("changed.py", "wrong source\n");
+  f.write("extra");
+  f.diff("changed.py", "revisions", expected);
+});
 for (const budget of [0, -1, 30, 220]) {
   test(`preview budget ${budget} preserves source and complete UTF-8 units`, () => {
     const f = fixture(),
@@ -1432,39 +1420,6 @@ test("explicit scope names are literal and JSONL escapes Unicode separators", ()
   ]);
 });
 
-for (const mode of ["revisions", "local-patch"]) {
-  test(
-    mode + " selects added, changed, deleted, and renamed regular files",
-    () => {
-      const f = fixture();
-      f.write("changed.py", "old\n");
-      f.write("deleted.py", "delete\n");
-      f.write("renamed.py", "rename\n");
-      f.commit();
-      git(f.repo, "branch", "changed.py");
-      rmSync(join(f.repo, "deleted.py"));
-      git(f.repo, "mv", "renamed.py", "moved.py");
-      f.write("staged", "index\n");
-      git(f.repo, "add", ".");
-      f.write("changed.py", "unstaged\n");
-      f.write("untracked", "local\n");
-      f.write("binary", Buffer.from([0]));
-      if (mode === "revisions") {
-        f.commit();
-        f.write("changed.py", "wrong source\n");
-        f.write("extra");
-      }
-      f.diff("changed.py", mode, {
-        "changed.py": "unstaged",
-        "deleted.py": "",
-        "moved.py": "rename",
-        "renamed.py": "",
-        staged: "index",
-        untracked: "local",
-      });
-    },
-  );
-}
 test("selected revisions list deleted and renamed files in a partial clone", () => {
   const f = fixture("source", "partial");
   git(f.repo, "config", "uploadpack.allowFilter", "true");
@@ -1529,6 +1484,7 @@ test("local diff retains the historical text when a rename destination cannot be
 for (const mode of ["revisions", "local-patch"]) {
   test(mode + " reviews replaced files from the base", () => {
     const f = fixture();
+    git(f.repo, "config", "--local", "core.symlinks", "true");
     const file = join(f.repo, "to-file");
     const undone = join(f.repo, "undone");
     const link = (path: string) => symlinkSync("README.md", path, "file");
