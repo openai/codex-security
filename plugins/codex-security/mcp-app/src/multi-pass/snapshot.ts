@@ -66,17 +66,6 @@ function nested(): never {
 // is text with CRLF. hash-object never reads the index, so check for that here.
 function keepsCrlf(path: string) {
   if (!modes.has(path)) return false;
-  const query = ["check-attr", "-z", "--stdin", "text", "crlf", "eol"];
-  const [, , text, , , crlf, , , eol] = git(
-    ["-C", source!, ...query],
-    path + "\0",
-  ).split("\0");
-  // Git still reads crlf, the old name of the text attribute.
-  const conversion = text === "unspecified" ? crlf : text;
-  const automatic =
-    conversion === "auto" ||
-    (conversion === "unspecified" && eol === "unspecified");
-  if (!automatic) return false;
   // ls-files --eol also opens the file in the work tree. Point it away from the
   // checkout, so that it only reads the index.
   const indexed = git([
@@ -88,7 +77,21 @@ function keepsCrlf(path: string) {
     "--",
     path,
   ]);
-  return /^i\/(?:crlf|mixed) /u.test(indexed);
+  if (!/^i\/(?:crlf|mixed) /u.test(indexed)) return false;
+
+  const query = ["check-attr", "-z", "--stdin", "text", "crlf", "eol"];
+  const [, , text, , , crlf, , , eol] = git(
+    ["-C", source!, ...query],
+    path + "\0",
+  ).split("\0");
+  // Git still reads crlf, the old name of the text attribute.
+  const conversion = text === "unspecified" ? crlf : text;
+  // Only lf and crlf count as explicit eol values. Clearing an inherited
+  // setting with -eol leaves core.autocrlf in effect.
+  return (
+    conversion === "auto" ||
+    (conversion === "unspecified" && eol !== "lf" && eol !== "crlf")
+  );
 }
 
 function blob(path: string, name: string, entry: BigIntStats) {

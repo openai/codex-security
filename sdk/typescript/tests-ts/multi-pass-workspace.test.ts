@@ -136,6 +136,7 @@ test("LF and CRLF edits give cached and fresh reviewers the configured CRLF file
 test.each([
   ["* text=auto\n", undefined],
   ["* text=auto ident\n", undefined],
+  ["* eol=lf\n*.txt -eol\n", "true"],
   ["", "true"],
 ])(
   "editing files committed with CRLF changes only the edited lines (%j, core.autocrlf=%p)",
