@@ -19,9 +19,12 @@ export const writingAnnotations = {
 type Audience = "model" | "app";
 export type ToolRegistry<A extends Audience> = ReturnType<typeof toolsFor<A>>;
 
-export function toolsFor<A extends Audience>(server: McpServer, audience: A) {
+export function toolsFor<A extends Audience>(
+  server: McpServer,
+  ...audiences: [A, ...A[]]
+) {
   // The in-memory MCP transport can return nested UI metadata by reference.
-  const meta = () => ({ ui: { visibility: [audience] } });
+  const meta = () => ({ ui: { visibility: [...audiences] } });
   function register(annotations: typeof readingAnnotations) {
     return <S extends z.ZodRawShape | z.ZodType>(
       name: string,
@@ -39,6 +42,10 @@ export function toolsFor<A extends Audience>(server: McpServer, audience: A) {
   return {
     meta,
     read: register(readingAnnotations),
+    nonIdempotentRead: register({
+      ...readingAnnotations,
+      idempotentHint: false,
+    }),
     write: register(writingAnnotations),
     destructive: register({ ...writingAnnotations, destructiveHint: true }),
     nonIdempotentWrite: register({
