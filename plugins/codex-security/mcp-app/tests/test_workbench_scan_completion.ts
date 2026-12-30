@@ -68,10 +68,9 @@ for (const candidate of [false, true])
     const saved = (await readJson(manifest)).scan;
     assert.equal(saved.mode, "scoped_path");
     assert.deepEqual(saved.scope.includePaths, ["fixture.py"]);
-    assert.equal(
-      (await readJson(join(scanDir, "findings.json"))).findings.length,
-      1,
-    );
+    const { findings } = await readJson(join(scanDir, "findings.json"));
+    assert.equal(findings.length, 1);
+    if (candidate) assert.equal(findings[0].provenance.candidateId, "route");
   });
 
 test("resuming a dependency scan requires a chain verdict before sealing and preserves it on retry", async (t) => {
