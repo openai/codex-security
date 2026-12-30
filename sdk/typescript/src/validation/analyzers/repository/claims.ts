@@ -6,7 +6,7 @@ import {
 } from "../../advisory.js";
 import type { Capture, IndexedStackPacket } from "../stacks/packet.js";
 import { affectedSinkVersion, matchesSink } from "../stacks/sinks.js";
-import { pnpmVersions } from "../../../locked-node.js";
+import { nodeLockVersions } from "../../../locked-packages.js";
 import { portableRelativePath } from "../../../contract-values.js";
 import { verifyAttribution } from "../stacks/attribution.js";
 import { fail, text, byteBudget } from "../../schemas.js";
@@ -271,8 +271,10 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
     name.flags + "gm",
   );
   return (quote: string, path?: string) => {
-    if (pkg.ecosystem === "npm" && path?.endsWith("pnpm-lock.yaml"))
-      return pnpmVersions(pkg.name, quote);
+    if (pkg.ecosystem === "npm" && path) {
+      const versions = nodeLockVersions(path, pkg.name, quote);
+      if (versions) return versions;
+    }
     const resolved = Array.from(quote.matchAll(yarn), (m) => m[1]!);
     const declarations: string[] = [];
     function collect(value: unknown, key = ""): void {
