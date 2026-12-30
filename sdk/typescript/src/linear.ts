@@ -76,13 +76,10 @@ export async function importLinearIssues(options: {
   try {
     const issues: Awaited<ReturnType<LinearClient["issue"]>>[] = [];
     if (options.project !== undefined) {
-      const suppliedFilter = linearIssueFilter(options.filter);
-      const filter = Object.hasOwn(suppliedFilter, "state")
-        ? suppliedFilter
-        : {
-            state: { type: { nin: ["completed", "canceled", "duplicate"] } },
-            ...suppliedFilter,
-          };
+      const filter = {
+        state: { type: { nin: ["completed", "canceled", "duplicate"] } },
+        ...linearIssueFilter(options.filter),
+      };
       const projects = await client.projects({
         filter: { name: { eqIgnoreCase: options.project } },
         first: 2,
