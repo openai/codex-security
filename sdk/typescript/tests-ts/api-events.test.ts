@@ -571,7 +571,7 @@ describe("one-shot scan events", () => {
     expect(onScanStarted).not.toHaveBeenCalled();
   });
 
-  test("forwards command transitions and reasoning without exposing command output", async () => {
+  test("keeps command output out of activity summaries and emits progress on completion", async () => {
     const activities: ScanActivity[] = [];
     const updates: Array<[ScanProgress, unknown]> = [];
     const command = {

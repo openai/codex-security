@@ -951,11 +951,31 @@ test(
   },
 );
 
-for (const reduced of [false, true]) {
+const decisionErrors = {
+  conflict: [{ receiptRefs: ["artifacts/A.txt"] }, "duplicate artifact path"],
+  missing: [{ receiptRefs: ["artifacts/missing.txt"] }, "missing artifact"],
+  invalid: [{ disposition: ["rejected"] }, "review disposition"],
+} as const;
+const decisionCases = {
+  before: [
+    ["conflict", "partial"],
+    ["missing", "partial"],
+    ["missing", "terminal"],
+    ["invalid", "partial"],
+    ["invalid", "terminal"],
+  ],
+  after: [
+    ["conflict", "terminal"],
+    ["missing", "partial"],
+    ["invalid", "terminal"],
+  ],
+} as const;
+for (const [phase, cases] of Object.entries(decisionCases)) {
   test(
-    `invalid decisions cannot erase worker findings ${reduced ? "after" : "before"} reduction`,
+    `invalid decisions cannot erase worker findings ${phase} reduction`,
     linux,
     async (t) => {
+      const reduced = phase === "after";
       const f = await fixture(t, reduced);
       // Saved workers are read in ID order. Reserve the lowercase path first.
       let peer = await f.worker("peer");
@@ -968,35 +988,26 @@ for (const reduced of [false, true]) {
       });
 
       const expected = [];
-      const both = [false, true];
-      const conflicting = { receiptRefs: ["artifacts/A.txt"] };
-      const missing = { receiptRefs: ["artifacts/missing.txt"] };
-      const invalid = { disposition: ["rejected"] };
-      for (const [kind, patch, outcomes, warning] of [
-        ["conflict", conflicting, [reduced], "duplicate artifact path"],
-        ["missing", missing, reduced ? [false] : both, "missing artifact"],
-        ["invalid", invalid, reduced ? [true] : both, "review disposition"],
-      ] as const) {
-        for (const terminal of outcomes) {
-          const id = kind + (terminal ? "-terminal" : "-partial");
-          const w = kind === "conflict" ? conflict : await f.worker(id);
-          const report = candidate(id);
-          report.identity.anchor = "earlier-" + id;
-          await w.checkpoint([report]);
-          const surface = {
-            ...apiSurface("rejected", []),
-            candidateId: id,
-            ...patch,
-          };
-          const decision = {
-            surfaces: [surface],
-            deferred: [],
-            explicitExclusions: [],
-          };
-          if (w === conflict) await w.checkpoint([], decision);
-          await w.result(terminal, [], decision);
-          expected.push({ w, id, warning });
-        }
+      for (const [kind, outcome] of cases) {
+        const [patch, warning] = decisionErrors[kind];
+        const id = `${kind}-${outcome}`;
+        const w = kind === "conflict" ? conflict : await f.worker(id);
+        const report = candidate(id);
+        report.identity.anchor = "earlier-" + id;
+        await w.checkpoint([report]);
+        const surface = {
+          ...apiSurface("rejected", []),
+          candidateId: id,
+          ...patch,
+        };
+        const decision = {
+          surfaces: [surface],
+          deferred: [],
+          explicitExclusions: [],
+        };
+        if (w === conflict) await w.checkpoint([], decision);
+        await w.result(outcome === "terminal", [], decision);
+        expected.push({ w, id, warning });
       }
       const { anchors, findings, review, warnings } = await f.finish();
       if (reduced) assert.equal(findings[0].identity.anchor, "parent");
