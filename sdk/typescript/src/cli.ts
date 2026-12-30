@@ -11646,8 +11646,15 @@ async function publishPatchBranch(
       publisher,
       pushBranch: async (branch) => {
         const ref = `refs/heads/${branch}`;
-        const refspec = `${commit}:${ref}`;
-        await run("git", ["push", "--no-follow-tags", "origin", refspec]);
+        // A branch we never fetched may already exist. An empty lease allows
+        // creating the ref or retrying the same commit without advancing it.
+        await run("git", [
+          "push",
+          "--no-follow-tags",
+          `--force-with-lease=${ref}:`,
+          "origin",
+          `${commit}:${ref}`,
+        ]);
         // A SHA refspec cannot set upstream implicitly.
         const key = `branch.${branch}`;
         await run("git", ["config", "--local", `${key}.remote`, "origin"]);
@@ -11995,19 +12002,18 @@ async function createPatchPullRequest(
     selection.target,
     signal,
   );
-  const name = `codex-security/patch-${patchId.replaceAll(/[^a-z\d._-]/giu, "-")}`;
   const body =
     patchRisk === undefined
       ? introduction
       : `${introduction}\n\n## Patch risk assessment\n\n${patchRisk.summary}`;
   const run = (args: string[]) =>
     dependencies.runRepositoryCommand("git", args, repository);
-  // An earlier patch for the same scan or issue keeps its branch.
+  const name = `codex-security/patch-${patchId.replaceAll(/[^a-z\d._-]/giu, "-")}`;
   const refs = await run([
     "for-each-ref",
     "--format=%(refname:lstrip=-2)",
-    "refs/heads/codex-security/",
-    "refs/remotes/origin/codex-security/",
+    `refs/heads/${name}*`,
+    `refs/remotes/origin/${name}*`,
   ]);
   const existing = new Set(refs.split(/\r?\n/u));
   let branch = name;

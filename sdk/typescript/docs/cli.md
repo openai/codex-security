@@ -4457,12 +4457,14 @@ have their own model settings.
 
 `--create-pr` commits generated patch files and opens a draft GitHub PR with `gh`
 or a GitLab merge request with `glab`. Authenticate the appropriate CLI first.
+
 The CLI creates a branch from the current commit and leaves it checked out.
-If the scan or issue branch already exists locally or as an `origin` tracking
-branch, the CLI adds a suffix such as `-2` or `-3`.
-To publish independent fixes from one scan, switch back to the original base
-branch before each new `patch --create-pr` run. Otherwise the next branch
-includes the previous fix.
+For independent fixes from one scan, switch back to the base branch before
+each `patch --create-pr` run. If the scan or issue branch already exists
+locally or as an `origin` tracking branch, the CLI tries `-2`, `-3`, and so on.
+If the remote already has that branch at a different commit, the CLI stops
+and keeps your patch commit locally. You can publish it manually under a new
+branch name.
 
 Use a single push URL for `origin`. Publication rejects ambiguous remote URLs
 before review lookup. This includes SSH URLs with encoded slashes in the

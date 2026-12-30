@@ -2320,52 +2320,39 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
     );
   });
 
-  test("publishes each finding of a scan in its own pull request", async () => {
-    const source = Object.fromEntries(
-      [1, 2, 3].map((id) => [`src/finding-${id}.ts`, "unsafe\n"]),
-    );
-    const f = await publicationFixtures(source, ["high", "high", "high"]);
-    const patch = async (id: number) => {
+  test.each(["fetched", "unfetched"])(
+    "preserves local and %s remote branches when patching the same scan",
+    async (state) => {
+      const f = await publicationFixtures(initialPatchFiles);
+      const remote = repositoryGit(f.remote);
+      const second = `${branch}-2`;
+      f.git("switch", "-c", branch);
+      writeSource(f.currentDirectory, "unrelated.ts", "earlier fix\n");
+      f.git("commit", "-am", "First fix");
       f.git("switch", "main");
-      const file = `src/finding-${id}.ts`;
-      const outcome = await runWorkflow(
-        ["patch", `occ_${id}`, "--scan", "scan-1", "--create-pr", "--json"],
-        {
-          ...f,
-          onCodex: async (_args, output) => {
-            await writeFile(join(f.currentDirectory, file), "fixed\n");
-            completePatch(output, { files: [file] });
-            return 0;
-          },
-          onRepositoryCommand: (cmd, args, cwd, options) =>
-            cmd === "git"
-              ? runGitRepositoryCommand(cmd, args, cwd, options)
-              : args[1] === "create"
-                ? "https://github.example.test/example/repository/pull/1"
-                : "[]",
-        },
-      );
+      f.git("push", "origin", "main");
+      remote("branch", second, "main");
+      if (state === "fetched") f.git("fetch", "origin");
+
+      const outcome = await runWorkflow([...savedPatch, "--create-pr"], {
+        ...f,
+        onRepositoryCommand: localPublication,
+      });
+      expect(remote("rev-parse", second)).toBe(f.git("rev-parse", "main"));
+      if (state === "unfetched") {
+        expect(outcome.exitCode, outcome.stderr).toBe(2);
+        expect(outcome.stderr).toContain(`--resume-pr ${second}`);
+        return;
+      }
+
       expect(outcome.exitCode, outcome.stderr).toBe(0);
-      const { pullRequest } = JSON.parse(outcome.stdout);
-      expect(
-        repositoryGit(f.remote)(
-          "diff",
-          "--name-only",
-          "main",
-          pullRequest.branch,
-        ),
-      ).toBe(file);
-      return pullRequest.branch;
-    };
-    f.git("push", "origin", "main");
-    expect(await patch(1)).toBe(branch);
-    // A local branch and a branch that is only known at origin both keep their name.
-    f.git("update-ref", "-d", `refs/remotes/origin/${branch}`);
-    expect(await patch(2)).toBe(`${branch}-2`);
-    f.git("switch", "main");
-    f.git("branch", "-D", `${branch}-2`);
-    expect(await patch(3)).toBe(`${branch}-3`);
-  });
+      const published = JSON.parse(outcome.stdout).pullRequest.branch;
+      expect(published).toBe(`${branch}-3`);
+      expect(remote("diff", "--name-only", "main", published)).toBe(
+        "src/finding-1.ts",
+      );
+    },
+  );
 
   function expectUncommittedPatch(
     git: ReturnType<typeof repositoryGit>,
