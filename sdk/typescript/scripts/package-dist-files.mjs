@@ -106,6 +106,7 @@ const distModules = [
   "validation/linked-resources",
   "validation/maven-version",
   "validation/nuget-version",
+  "validation/numeric-version",
   "validation/options",
   "validation/package",
   "validation/pub-version",
