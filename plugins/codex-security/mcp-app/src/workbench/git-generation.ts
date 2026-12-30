@@ -232,7 +232,7 @@ function registeredWorktree(
     return sameFile(admin, common) && sameFile(admin, dotGit);
   if (!entry.isFile()) return false;
   const pointer = (path: string) =>
-    decodeUtf8(readFileSync(path)).replace(/\r?\n$/u, "");
+    decodeUtf8(readFileSync(path)).replace(/[\r\n]+$/u, "");
   const forward = pointer(dotGit);
   if (!forward.startsWith("gitdir: ")) return false;
   const pointsTo = (base: string, path: string, expected: string) =>

@@ -118,6 +118,8 @@ test(
     fs.unlinkSync(join(peer, ".git"));
     fs.linkSync(join(linked, ".git"), join(peer, ".git"));
     assert.equal(generation(peer), undefined);
+    // Git strips all trailing CR and LF bytes from a pointer.
+    fs.appendFileSync(join(linked, ".git"), "\r");
     assert.equal(generation(linked), main);
 
     const other = join(linked, "other");
@@ -137,6 +139,7 @@ test(
     const separate = join(dir, "separate");
     const admin = join(dir, "metadata");
     git("init", "-q", "--separate-git-dir", admin, separate);
+    assert.equal(generation(separate), undefined);
     const included = join(dir, "include");
     git("config", "--file", included, "core.worktree", separate);
     git("-C", separate, "config", "include.path", included);
