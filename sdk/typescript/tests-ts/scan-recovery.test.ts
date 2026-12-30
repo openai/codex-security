@@ -82,9 +82,16 @@ test("preserves recorded artifact paths when archiving a completed scan", async 
     "--archive-existing",
   ];
 
-  await expect(fixture.workbench(registration)).rejects.toThrow(
-    "The archived scan directory is required to preserve existing scan artifacts.",
-  );
+  const refusesReuse = () =>
+    expect(fixture.workbench(registration)).rejects.toThrow(archived);
+  await refusesReuse();
+  const manifest = join(archived, "scan-manifest.json");
+  const original = await readFile(manifest);
+  await rm(manifest);
+  await refusesReuse();
+  await writeFile(manifest, "{}");
+  await refusesReuse();
+  await writeFile(manifest, original);
   expect(await readdir(scanDir)).toEqual([]);
   await fixture.workbench([...registration, "--archived-scan-dir", archived]);
   expect(
@@ -109,19 +116,18 @@ test("preserves recorded artifact paths when archiving a completed scan", async 
 test("--archive-existing reuses an output directory after its results were deleted", async () => {
   const fixture = await startDraftScan();
   await fixture.run("complete-scan");
-  const { repository, scanDir, scanId } = fixture;
+  const { repository, scanDir, scanId, workbench } = fixture;
   await rm(scanDir, { recursive: true });
   await copyCompletedScanFixture(scanDir + ".previous-other", "completed-scan");
   await mkdir(scanDir + ".previous-notes", { mode: 0o700 });
   await mkdir(scanDir, { mode: 0o700 });
 
   const args = scanRegistrationArguments(repository, scanDir);
-  await expect(fixture.workbench(args)).rejects.toThrow("--archive-existing");
-  const next = await fixture.workbench([...args, "--archive-existing"]);
-
+  await expect(workbench(args)).rejects.toThrow("--archive-existing");
+  const next = await workbench([...args, "--archive-existing"]);
   const archived = next["archivedScanDir"] as string;
   expect(await readdir(archived)).toEqual([]);
-  const { scans } = await fixture.workbench(["list-scans"]);
+  const { scans } = await workbench(["list-scans"]);
   expect(scans).toEqual([
     expect.objectContaining({ scanId: next["scanId"], scanDir }),
     expect.objectContaining({ scanId, scanDir: archived }),

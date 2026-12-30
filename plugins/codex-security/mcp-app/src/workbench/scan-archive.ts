@@ -13,7 +13,7 @@ import {
 import { expandHome } from "../helpers/resolve-security-md";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { isRecord } from "../record";
+import { asRecord, isNonEmptyString } from "../record";
 import { isWithin } from "../trusted-executable";
 import { resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
@@ -76,24 +76,35 @@ export function previousSibling(dir: string, sibling: string) {
 }
 
 function owner(db: DatabaseSync, dir: string) {
-  return db.prepare("SELECT id,status FROM scans WHERE scan_dir=?").get(dir);
+  return db
+    .prepare(
+      `SELECT id,status,EXISTS(SELECT 1 FROM scan_artifacts WHERE scan_id=scans.id) AS has_artifacts
+       FROM scans WHERE scan_dir=?`,
+    )
+    .get(dir);
 }
 
-// Callers can move the results themselves without registering the new path.
-function hasMovedResults(dir: string, scanId: unknown) {
+// A manual move leaves the database pointing at the empty output directory.
+function checkMovedResults(dir: string, scanId: string) {
   const parent = dirname(dir);
-  return readdirSync(parent, { withFileTypes: true }).some((entry) => {
+  for (const entry of readdirSync(parent, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
     const sibling = join(parent, entry.name);
-    if (!entry.isDirectory() || !previousSibling(dir, sibling)) return false;
+    if (!previousSibling(dir, sibling)) continue;
     try {
-      const bytes = readCompletionFile(sibling, "scan-manifest.json");
-      const scan = bytes && completionDocument(bytes)?.scan;
-      return isRecord(scan) && scan.id === scanId;
+      const manifest = readCompletionFile(sibling, "scan-manifest.json");
+      const bytes = manifest ?? readCompletionFile(sibling, "findings.json");
+      if (!bytes) continue;
+      const document = completionDocument(bytes);
+      const id = manifest ? asRecord(document?.scan)?.id : document?.scanId;
+      if (isNonEmptyString(id) && id !== scanId) continue;
     } catch {
-      // Results that cannot be read may still belong to the scan.
-      return true;
+      // An unreadable archive may still belong to the previous scan.
     }
-  });
+    throw new Error(
+      `The previous scan may have been moved to ${sibling}. Restore its results to the output directory before using --archive-existing or choose a different output directory.`,
+    );
+  }
 }
 
 function relocate(
@@ -279,17 +290,8 @@ export function archiveTransaction<T extends SyncValue>(
       protectArchivePaths(db, dir, sibling, args.configuredState, fresh);
     if (fresh) return sibling;
     if (!sibling) {
-      if (
-        previous &&
-        !occupied &&
-        db
-          .prepare("SELECT 1 FROM scan_artifacts WHERE scan_id=? LIMIT 1")
-          .get(previous.id) &&
-        hasMovedResults(dir, previous.id)
-      )
-        throw new Error(
-          "The archived scan directory is required to preserve existing scan artifacts.",
-        );
+      if (!occupied && previous?.has_artifacts)
+        checkMovedResults(dir, String(previous.id));
       confirmChange();
       requireScanDirectory(dir);
       sibling = archiveDestination(dir);

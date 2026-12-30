@@ -966,11 +966,14 @@ directory. Use `scans` to list saved runs and `findings` to list their findings.
 You can export the archived results by the original scan ID.
 
 If you deleted the results, use `--archive-existing` to reuse the empty directory.
-The previous scan stays in history, but its files are unavailable for export.
-If you moved the results yourself, restore them to the original directory before
-archiving to keep them available by scan ID. The CLI refuses to reuse an empty
-directory if a sibling with an archive name contains the previous scan's
-manifest or the manifest cannot be read.
+The previous scan stays in history, but you can no longer export its files by ID.
+If the results are temporarily unavailable, wait for them to return. If you moved
+them, restore them to the output directory before archiving.
+
+The CLI checks sibling archives for the previous scan ID in `scan-manifest.json`
+or, if that file is missing, in `findings.json`. It refuses reuse if the ID matches
+or it cannot read the ID from an existing file. If both files are missing, the CLI
+cannot detect a move.
 
 Scans also attempt to write SARIF to `<scan-dir>/exports/results.sarif`. If that
 optional export fails, the scan can still complete. Use the
