@@ -1,5 +1,6 @@
 import { unicodeEscape } from "./json.ts";
-import { isWithin } from "../trusted-executable.ts";
+import { windowsToolPaths } from "../executable-path.ts";
+import { isWithin, ordinaryWindowsPath } from "../windows-path.ts";
 import {
   changedVersionFields,
   sameFileMetadata,
@@ -225,13 +226,6 @@ function interpreterCheck(
   return allows;
 }
 
-// libuv can return Win32 link targets using the extended drive or UNC spelling.
-export function windowsLinkPath(path: string): string {
-  return path
-    .replace(/^\\\\[?.]\\UNC\\/iu, "\\\\")
-    .replace(/^\\\\[?.]\\(?=[a-z]:\\)/iu, "");
-}
-
 function linkTarget(path: string): string | undefined {
   if (sep === "\\") {
     let info: ReturnType<typeof lstat>;
@@ -243,7 +237,7 @@ function linkTarget(path: string): string | undefined {
       throw error;
     }
     if (!info.isSymbolicLink()) return;
-    return windowsLinkPath(
+    return ordinaryWindowsPath(
       decodeUtf8(readlinkSync(fsPath(path), { encoding: "buffer" })),
     );
   }
@@ -254,7 +248,7 @@ function linkTarget(path: string): string | undefined {
 
 function canonicalComponent(path: string): string {
   return sep === "\\"
-    ? windowsLinkPath(canonical(path, false))
+    ? ordinaryWindowsPath(canonical(path, false))
     : decodePosixBytes(resolvePosixPath(encodePosixPath(path), false));
 }
 
@@ -271,7 +265,7 @@ export function campaignPathResolver(
     // Win32 normalizes drive-relative and rooted names before filesystem
     // lookup. POSIX processes ".." after following the preceding symlink.
     const path =
-      sep === "\\" ? resolve(directory, windowsLinkPath(target)) : target;
+      sep === "\\" ? resolve(directory, ordinaryWindowsPath(target)) : target;
     const root = parse(path).root;
     let parent =
       root && sep === "\\" ? canonicalComponent(root) : root || directory;
@@ -521,7 +515,7 @@ function protectedPathBoundary(
   aliases?: ReturnType<typeof patchGrantAliases>,
 ) {
   const key = (path: string) =>
-    sep === "\\" ? windowsLinkPath(path).toLowerCase() : path;
+    sep === "\\" ? ordinaryWindowsPath(path).toLowerCase() : path;
   const boundaries = new Set(roots.map(key));
   return (entry: string) => {
     for (const parent of ancestors(entry))
@@ -671,16 +665,13 @@ function* trustedTools(
     );
   const searchPath =
     environmentValue("PATH") ?? (windows ? ".;C:\\bin" : "/usr/bin:/bin");
-  const directories =
-    windows && name === "rg"
-      ? windowsToolPaths(searchPath)
-      : searchPath.split(delimiter);
+  const directories = windows
+    ? windowsToolPaths(searchPath)
+    : searchPath.split(delimiter);
   const candidates =
     configured !== undefined
       ? [configured]
-      : directories.flatMap((entry) => {
-          const directory =
-            windows && name === "git" ? entry.replace(/^"|"$/gu, "") : entry;
+      : directories.flatMap((directory) => {
           const names = windows
             ? name === "rg"
               ? ["rg.com", "rg.exe"]
@@ -747,24 +738,6 @@ function* trustedTools(
   }
   if (lookupDenied)
     throw Object.assign(new Error("spawn rg EACCES"), { code: "EACCES" });
-}
-
-function windowsToolPaths(searchPath: string): string[] {
-  const paths: string[] = [];
-  for (let start = 0; start < searchPath.length;) {
-    let end = start;
-    const quote = searchPath[start];
-    if (quote === '"' || quote === "'") {
-      end = searchPath.indexOf(quote, start + 1);
-      if (end < 0) end = searchPath.length;
-    }
-    end = searchPath.indexOf(";", end);
-    if (end < 0) end = searchPath.length;
-    const entry = searchPath.slice(start, end).replace(/^["']|["']$/gu, "");
-    if (entry) paths.push(entry);
-    start = end + 1;
-  }
-  return paths;
 }
 
 type ToolOptions = SpawnOptions & {
@@ -1111,7 +1084,7 @@ export async function git(repo: string, args: string[]): Promise<ToolResult> {
   return unavailableGit;
 }
 
-export { decodeGitPath, encodeGitPath };
+export { decodeGitPath, encodeGitPath, paths as decodePaths };
 
 export function gitLine(data: Buffer): string {
   return decodeGitPath(data).replace(windows ? /\r?\n$/u : /\n$/u, "");

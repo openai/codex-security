@@ -20,14 +20,16 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { filesystemId } from "../src/workbench/git-generation.ts";
 import { macVolumes } from "../src/workbench/mac-volume.ts";
-import { importModule, importPluginSource } from "./import-module.ts";
+import { importModule } from "./import-module.ts";
 import { installedPlugin } from "./support/commands.ts";
 import { replaceEnvironment, setEnv } from "./support/environment.ts";
 import { open } from "./workbench-database-fixture.ts";
 
 const {
   setupTools,
+  startScan,
   archiveTransaction,
+  archivedPath,
   registerCliScan,
   scanFeedback,
   listGlobalFindings,
@@ -43,7 +45,9 @@ const {
   stdin: {
     contents: `
       export { setupTools } from "./repository-scope";
+      export { startScan } from "./scan-start";
       export { archiveTransaction } from "./scan-archive";
+      export { archivedPath } from "./deep-manifest";
       export { registerCliScan } from "./scan-registration";
       export { scanFeedback } from "./scan-feedback";
       export { listGlobalFindings, listRepositories } from "./finding-index";
@@ -55,8 +59,6 @@ const {
     resolveDir: resolve(import.meta.dirname, "../src/workbench"),
   },
 });
-
-const { startScan } = await importPluginSource("src/workbench/scan-start.ts");
 
 function checkout(t: TestContext, source?: string) {
   const root = realpathSync.native(
@@ -112,7 +114,14 @@ function checkout(t: TestContext, source?: string) {
       resolve(import.meta.dirname, "../.."),
     );
   }
-  return { repository, linked, outputs, path, start, git: tools.git };
+  const prompt = (scanRoot = outputs) =>
+    startScan(path, "start-prompt-only-scan", {
+      targetPath: repository,
+      scanRoot,
+      mode: "standard",
+      threadId: "owner",
+    });
+  return { repository, linked, outputs, path, start, prompt, git: tools.git };
 }
 
 function completeFirstScanWithFeedback(db: DatabaseSync) {
@@ -242,29 +251,20 @@ if (process.platform !== "win32")
   });
 
 test("long scan directories retain their owner and literal artifact names during archival", async (t) => {
-  const { repository, outputs, path } = checkout(t);
+  const { outputs, path, prompt } = checkout(t);
   let scanRoot = outputs;
   while (scanRoot.length < 260) scanRoot = join(scanRoot, "nested-output");
   const {
     scan: { scanId, scanDir },
-  } = await startScan(path, "start-prompt-only-scan", {
-    targetPath: repository,
-    scanRoot,
-    mode: "standard",
-    threadId: "owner",
-  });
+  } = await prompt(scanRoot);
   assert.equal(dirname(scanDir), join(scanRoot, "repository"));
   const db = new DatabaseSync(path);
   try {
     const legacy = toNamespacedPath(scanDir);
     db.prepare("UPDATE scans SET scan_dir=? WHERE id=?").run(legacy, scanId);
+    const options = { scanDir, archiveExisting: true };
     const archive = () =>
-      archiveTransaction(
-        db,
-        { scanDir, archiveExisting: true },
-        "now",
-        (move: () => string) => move(),
-      );
+      archiveTransaction(db, options, "now", (move: () => string) => move());
     assert.throws(archive, /running scan/);
     db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(scanId);
     const file = join(legacy, "report.md.");
@@ -281,6 +281,7 @@ test("long scan directories retain their owner and literal artifact names during
       .get(scanId)!;
     assert.equal(row.scan_dir, archived);
     assert.equal(row.path, join(toNamespacedPath(archived), "report.md."));
+    assert.equal(archivedPath(archived, file), row.path);
     assert.equal(readFileSync(String(row.path), "utf8"), "original");
   } finally {
     db.close();
@@ -467,7 +468,7 @@ const serials: [type: string, high: bigint][] =
     : [];
 for (const [type, high] of serials)
   test(`Windows history saved by Python with ${type} volume serials stays available`, async (t) => {
-    const { repository, linked, outputs, path, start } = checkout(t);
+    const { repository, linked, outputs, path, start, prompt } = checkout(t);
     await start(repository, "python");
     const db = new DatabaseSync(path);
     const { dev, ino } = statSync(repository, { bigint: true });
@@ -508,13 +509,6 @@ for (const [type, high] of serials)
       assert.equal(await list(repository), 2);
       assert.equal(await list(linked), 2);
 
-      const prompt = () =>
-        startScan(path, "start-prompt-only-scan", {
-          targetPath: repository,
-          scanRoot: outputs,
-          mode: "standard",
-          threadId: "owner",
-        });
       const created = await prompt();
       save(dev);
       const joined = await prompt();

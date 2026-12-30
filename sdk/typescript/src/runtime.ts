@@ -1765,8 +1765,7 @@ export async function planOutputArchive(
   if (entries === null || entries.length === 0) return null;
   const id = randomUUID().slice(0, 8);
   const archive = `${outputDirectory}${outputArchiveSuffix(id)}`;
-  if (process.platform === "win32" || !(await archiveNameTooLong(archive)))
-    return archive;
+  if (!(await archiveNameTooLong(archive))) return archive;
   // The workbench reserves a sibling with an eight-character random suffix.
   const sibling = `${outputDirectory}.previous-${id}`;
   if (!(await archiveNameTooLong(sibling))) return sibling;
@@ -1777,6 +1776,7 @@ export async function planOutputArchive(
 }
 
 async function archiveNameTooLong(path: string): Promise<boolean> {
+  if (process.platform === "win32") return basename(path).length > 255;
   try {
     await lstat(path);
     return false;

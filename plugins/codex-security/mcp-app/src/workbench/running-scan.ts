@@ -45,15 +45,16 @@ export function createScanDirectory(
     throw new Error(
       "The scan artifact directory must be outside the selected target.",
     );
+  const uid = process.geteuid?.();
   for (const path of [...ancestors(parent)].reverse()) {
-    if (!lstatSync(path, { throwIfNoEntry: false }))
-      mkdirSync(path, { mode: 0o700 });
-    const problem = scanParentProblem(lstatSync(path), process.geteuid?.());
+    const existing = lstatSync(path, { throwIfNoEntry: false });
+    if (!existing) mkdirSync(path, { mode: 0o700 });
+    const problem = scanParentProblem(existing ?? lstatSync(path), uid);
     if (problem) throw new Error(`Scan output parent ${problem}.`);
   }
   const date = timestamp.replace(/[-:]|\.\d+/gu, "");
   // mkdtemp needs the extended Windows prefix, but scan records use the canonical parent.
-  const prefix = join(parent, segment(revision) + "_" + date + "_");
+  const prefix = join(parent, `${segment(revision)}_${date}_`);
   return join(parent, basename(mkdtempSync(toNamespacedPath(prefix))));
 }
 

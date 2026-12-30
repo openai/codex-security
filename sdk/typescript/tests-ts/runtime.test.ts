@@ -2597,7 +2597,7 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
       const root = await temporaryDirectory();
       const output = join(
         root,
-        process.platform === "win32" ? "scan" : "é".repeat(125),
+        "é".repeat(process.platform === "win32" ? 250 : 125),
       );
       await mkdir(output, { mode: 0o700 });
       await writeFile(join(output, "previous.txt"), "previous scan\n");
