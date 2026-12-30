@@ -76,12 +76,7 @@ export function previousSibling(dir: string, sibling: string) {
 }
 
 function owner(db: DatabaseSync, dir: string) {
-  return db
-    .prepare(
-      `SELECT id,status,EXISTS(SELECT 1 FROM scan_artifacts WHERE scan_id=scans.id) AS has_artifacts
-       FROM scans WHERE scan_dir=?`,
-    )
-    .get(dir);
+  return db.prepare("SELECT id,status FROM scans WHERE scan_dir=?").get(dir);
 }
 
 // A manual move leaves the database pointing at the empty output directory.
@@ -290,7 +285,13 @@ export function archiveTransaction<T extends SyncValue>(
       protectArchivePaths(db, dir, sibling, args.configuredState, fresh);
     if (fresh) return sibling;
     if (!sibling) {
-      if (!occupied && previous?.has_artifacts)
+      if (
+        previous &&
+        !occupied &&
+        db
+          .prepare("SELECT 1 FROM scan_artifacts WHERE scan_id=? LIMIT 1")
+          .get(previous.id)
+      )
         checkMovedResults(dir, String(previous.id));
       confirmChange();
       requireScanDirectory(dir);
