@@ -220,7 +220,9 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
     trace: [],
     coverage: {
       complete: false,
-      limits: [expect.stringContaining("full checkout")],
+      ...(Bun.which("rg")
+        ? { limits: [expect.stringContaining("full checkout")] }
+        : { partial: [{ reason: "ripgrep is unavailable." }] }),
     },
   });
   await run(["record-observations"], document("handler"));
