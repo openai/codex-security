@@ -44,6 +44,7 @@ test("retains native triage and ordered flow with snippets for each CxSAST resul
     locations: [],
     details: {
       repository: { url: repository },
+      scanner_origin: "CxSAST",
       source_status: "Recurrent",
       scanner_verdict: "False positive",
       weakness_ids: ["CWE-89"],

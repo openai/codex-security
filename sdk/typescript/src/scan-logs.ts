@@ -4,12 +4,12 @@ import {
   firstNativeSessionLine,
   type HeaderDamage,
   parseSessionLine,
+  sessionFiles,
   sessionLines,
 } from "./session-lines.js";
 import { asRecord, isRecord } from "./record.js";
 import { observedEventKey, readActivityPaths } from "./observed-activities.js";
 import { isSessionToolCall } from "./scan-activity.js";
-import { sessionFiles } from "./cost.js";
 import { CodexSecurityError } from "./errors.js";
 import { z } from "zod";
 import {
@@ -196,14 +196,14 @@ export async function readScanLogs(options: ScanLogOptions) {
     typeof timestamp === "string" &&
     compareTimestamps(timestamp, end) >= 0;
 
-  const included = new Set([
+  const registered = new Set([
     ...(options.threadId ? [options.threadId] : []),
     ...(options.threadIds ?? []),
-    ...(options.executionThreadIds ?? []),
   ]);
   // A Desktop owner can contain other work. Include its log without treating
   // the whole conversation tree as part of this scan.
-  const traversed = new Set(options.executionThreadIds ?? included);
+  const traversed = new Set(options.executionThreadIds ?? registered);
+  const selected = (id: string) => registered.has(id) || traversed.has(id);
   const children = Map.groupBy(
     logs.values().map(([session]) => session),
     (session) => session.parentThreadId,
@@ -225,7 +225,7 @@ export async function readScanLogs(options: ScanLogOptions) {
   // widening traversal to other tasks in those threads.
   const recovered = new Set<string>();
   for (const link of options.rolloutSessions ?? []) {
-    if (included.has(link.threadId)) continue;
+    if (selected(link.threadId)) continue;
     const session = logs.get(link.threadId)?.[0];
     if (session?.parentThreadId === link.parentThreadId && inWindow(session))
       recovered.add(link.threadId);
@@ -288,7 +288,6 @@ export async function readScanLogs(options: ScanLogOptions) {
         inWindow(session) &&
         directories.some((root) => isScanArtifactDirectory(root, cwd))
       ) {
-        included.add(session.threadId);
         traversed.add(session.threadId);
       }
     }
@@ -296,13 +295,12 @@ export async function readScanLogs(options: ScanLogOptions) {
   for (const parentId of traversed) {
     for (const session of children.get(parentId) ?? []) {
       if (startsAfterCompletion(session.timestamp, endFor(parentId))) continue;
-      if (recovered.has(parentId) && !included.has(session.threadId))
+      if (recovered.has(parentId) && !selected(session.threadId))
         recovered.add(session.threadId);
-      included.add(session.threadId);
       traversed.add(session.threadId);
     }
   }
-  for (const id of recovered) included.add(id);
+  const included = registered.union(traversed).union(recovered);
   // A damaged header might belong to a missing owner or registered worker.
   if (damage.error && (!included.size || !included.isSubsetOf(logs)))
     throw damage.error;
@@ -342,12 +340,15 @@ export async function readScanLogs(options: ScanLogOptions) {
       if (event["type"] === "session_meta" && payload)
         replaying = payload["id"] !== threadId;
       const message = event["type"] === "event_msg" ? payload : undefined;
-      const taskStarted = message?.["type"] === "task_started";
+      const taskEnded =
+        message?.["type"] === "task_complete" ||
+        message?.["type"] === "turn_aborted";
       const timestamp = event["timestamp"];
-      if (taskStarted) {
+      if (message?.["type"] === "task_started") {
         if (replaying && !sessionOwnsTurn(session, message)) continue;
         if (startsAfterCompletion(timestamp, end)) break;
         replaying = false;
+        inTurn = true;
         // Another start ends an interrupted turn. Keep the preamble.
         if (pendingTurn?.beforeScan) events.length = pendingTurn.index;
         pendingTurn = {
@@ -357,7 +358,6 @@ export async function readScanLogs(options: ScanLogOptions) {
         };
       }
       // Bound orphaned messages by their own time.
-      inTurn ||= taskStarted;
       if (
         !inTurn &&
         (message || event["type"] === "response_item") &&
@@ -367,11 +367,7 @@ export async function readScanLogs(options: ScanLogOptions) {
             compareTimestamps(timestamp, logStart) < 0))
       )
         continue;
-      if (
-        message?.["type"] === "task_complete" ||
-        message?.["type"] === "turn_aborted"
-      )
-        inTurn = false;
+      if (taskEnded) inTurn = false;
       if (replaying) continue;
       if (
         pendingTurn &&
@@ -382,10 +378,7 @@ export async function readScanLogs(options: ScanLogOptions) {
         const order = compareTimestamps(timestamp, logStart);
         if (order >= 0) pendingTurn = undefined;
         else if (order < 0) {
-          if (
-            message?.["type"] === "task_complete" ||
-            message?.["type"] === "turn_aborted"
-          ) {
+          if (taskEnded) {
             events.length = pendingTurn.index;
             pendingTurn = undefined;
             continue;

@@ -1240,6 +1240,7 @@ test.each([
   { args: ["scan", "--host", "--exclude-path", "generated"] },
   { args: ["scan", ".", "--host"] },
   { args: ["scan", "--host", "--diff"] },
+  { args: ["scan", "--host", "--diff=main", "--diff=other"] },
   { args: ["scan", "--host", "--diff", "main", "--head", "other"] },
   { args: ["patch", "--host", "--create-pr"] },
   { args: ["verify-fix", "finding.md", "--host"] },

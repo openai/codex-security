@@ -246,14 +246,19 @@ export function formatTokenUsage(
   ].join(", ");
 }
 
-export function formatScanCostTokens(cost: Readonly<ScanCost>): string {
-  return formatTokenUsage({
+export function scanCostTokens(cost: Readonly<ScanCost>) {
+  return {
     input_tokens: cost.inputTokens,
     cached_input_tokens: cost.cachedInputTokens,
     cache_write_input_tokens: cost.cacheWriteInputTokens,
-    cache_write_input_tokens_reported: cost.cacheWriteInputTokensReported,
+    cache_write_input_tokens_reported:
+      cost.cacheWriteInputTokensReported !== false,
     output_tokens: cost.outputTokens,
-  })!;
+  };
+}
+
+export function formatScanCostTokens(cost: Readonly<ScanCost>): string {
+  return formatTokenUsage(scanCostTokens(cost))!;
 }
 
 export function formatScanCost(cost: Readonly<ScanCost>): string {

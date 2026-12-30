@@ -75,15 +75,6 @@ export interface OperationTelemetryOptions {
   onError?: (error: unknown) => void;
 }
 
-const finishDetails = [
-  "failureCategory",
-  "findingCount",
-  "artifactComplete",
-  "reviewedSurfaceCount",
-  "deferredCount",
-  "validationDisposition",
-] as const;
-
 const reviewBinding = z.object({ operationId: z.string() });
 const scanBinding = reviewBinding.extend({ usageScopeId: z.uuidv4() });
 
@@ -265,7 +256,7 @@ export class OperationTelemetry {
 
   async finish(
     outcome: OperationOutcome,
-    details: Pick<OperationTelemetryEvent, (typeof finishDetails)[number]> = {},
+    details: Pick<OperationTelemetryEvent, keyof typeof finishDetails> = {},
   ): Promise<void> {
     if (this.#finished) return;
     this.#finished = true;
@@ -400,6 +391,21 @@ const emptyMeasurement = measurement
   .transform(() => undefined);
 
 const id = z.string().min(1);
+const finishDetails = {
+  failureCategory: z.enum(failureCategories).exactOptional(),
+  findingCount: count.exactOptional(),
+  reviewedSurfaceCount: count.exactOptional(),
+  deferredCount: count.exactOptional(),
+  validationDisposition: z.enum(VALIDATION_DISPOSITIONS).exactOptional(),
+  artifactComplete: z.boolean().exactOptional(),
+};
+// Legacy starts can carry a validation disposition.
+const finishOnly = Object.keys(finishDetails).filter(
+  (field) => field !== "validationDisposition",
+);
+// Preserve property order when SDK consumers serialize replayed receipts.
+const { failureCategory, validationDisposition, artifactComplete, ...counts } =
+  finishDetails;
 const receiptFields = z.object({
   schemaVersion: z.literal(1),
   eventId: id,
@@ -416,15 +422,13 @@ const receiptFields = z.object({
   // Older receipts without this flag were counted as initial attempts.
   resumed: z.boolean().default(false),
   reusedResult: z.boolean().exactOptional(),
-  failureCategory: z.enum(failureCategories).exactOptional(),
+  failureCategory,
   durationMs: amount.exactOptional(),
-  findingCount: count.exactOptional(),
-  reviewedSurfaceCount: count.exactOptional(),
-  deferredCount: count.exactOptional(),
+  ...counts,
   pluginVersion: z.string().exactOptional(),
   providerFamily: z.string().exactOptional(),
-  validationDisposition: z.enum(VALIDATION_DISPOSITIONS).exactOptional(),
-  artifactComplete: z.boolean().exactOptional(),
+  validationDisposition,
+  artifactComplete,
   collection: z.object({ persisted: count, writeFailures: count }),
 });
 const receipt = z.looseObject({
@@ -441,13 +445,7 @@ const savedEvent = z.discriminatedUnion("type", [
       reusedResult: z.never().exactOptional(),
       measurement: z.never().exactOptional(),
     })
-    .refine((event) =>
-      // Legacy starts can carry a validation disposition.
-      finishDetails.every(
-        (field) =>
-          field === "validationDisposition" || event[field] === undefined,
-      ),
-    ),
+    .refine((event) => finishOnly.every((field) => event[field] === undefined)),
   receipt.extend({
     type: z.literal("attempt_finished"),
     outcome: z.enum(outcomes),

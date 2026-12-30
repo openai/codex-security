@@ -839,12 +839,9 @@ test.each([
 describe("scan cost", () => {
   test("ignores token-count events without a usage snapshot in both readers", async () => {
     const home = await codexHome();
-    const rollout = ownershipRollout([]);
-    rollout.splice(
-      2,
-      0,
-      rateLimitOnly("2026-07-26T12:04:00Z", { limit_id: "replayed" }),
-    );
+    const rollout = ownershipRollout([], {
+      replay: [rateLimitOnly("2026-07-26T12:04:00Z", { limit_id: "replayed" })],
+    });
     rollout.push(
       rateLimitOnly("2026-07-26T12:03:00Z", { primary: { used_percent: 5 } }),
     );
@@ -1369,20 +1366,17 @@ describe("live scan cost tracking", () => {
       const home = await codexHome();
       const parent = { ...basicUsage(1000, 100), cache_write_input_tokens: 12 };
       await writeSession(home, scanThreadId, parent);
-      const rollout = ownershipRollout([lowerUuid7Turn]);
-      // After the 1,100-token parent snapshot, replay a smaller total
-      // immediately before the worker's first turn.
-      rollout.splice(
-        -4,
-        1,
-        legacyUsageRecord(parent),
-        ...(newReplay
-          ? [{ type: "session_meta", payload: { id: "other" } }]
-          : []),
-        legacyUsageRecord(basicUsage(500, 50)),
-      );
-      // The worker omits writes from its cumulative snapshot.
-      rollout.splice(-2, 1, legacyUsageRecord(basicUsage(1100, 110)));
+      const rollout = ownershipRollout([lowerUuid7Turn], {
+        replay: [
+          legacyUsageRecord(parent),
+          ...(newReplay
+            ? [{ type: "session_meta", payload: { id: "other" } }]
+            : []),
+        ],
+        inherited: basicUsage(500, 50),
+        // The worker omits writes from its cumulative snapshot.
+        owned: basicUsage(1100, 110),
+      });
       await writeRollout(home, childUuid7Thread, rollout);
       const tracker = startCostTracker(home);
       expect((await tracker.stop()).usage).toMatchObject({
@@ -1402,21 +1396,11 @@ describe("live scan cost tracking", () => {
         cache_write_input_tokens: writes,
       };
       await writeSession(home, scanThreadId, parent);
-      const rollout = ownershipRollout([lowerUuid7Turn]);
-      rollout.splice(
-        -4,
-        1,
-        legacyUsageRecord(parent),
-        legacyUsageRecord(basicUsage(1000, 100)),
-      );
-      rollout.splice(
-        -2,
-        1,
-        legacyUsageRecord({
-          ...basicUsage(1100, 110),
-          cache_write_input_tokens: 20,
-        }),
-      );
+      const rollout = ownershipRollout([lowerUuid7Turn], {
+        replay: [legacyUsageRecord(parent)],
+        inherited: basicUsage(1000, 100),
+        owned: { ...basicUsage(1100, 110), cache_write_input_tokens: 20 },
+      });
       await writeRollout(home, childUuid7Thread, rollout);
       const tracker = startCostTracker(home);
       const snapshot = await tracker.stop();
@@ -1473,10 +1457,14 @@ describe("live scan cost tracking", () => {
     const receipt = nativeUsageRecord(scanThreadId, "parent", inherited);
     const parent = await writeSession(home, scanThreadId, inherited);
     await appendRecord(parent, receipt);
-    const rollout = ownershipRollout([lowerUuid7Turn]);
-    rollout.splice(3, 0, receipt, {
-      type: "event_msg",
-      payload: { type: "turn_aborted", turn_id: lowerUuid7Turn },
+    const rollout = ownershipRollout([lowerUuid7Turn], {
+      replay: [
+        receipt,
+        {
+          type: "event_msg",
+          payload: { type: "turn_aborted", turn_id: lowerUuid7Turn },
+        },
+      ],
     });
     rollout.push(
       nativeUsageRecord(childUuid7Thread, "first", ownedSdkUsage),
@@ -3120,6 +3108,23 @@ describe("live scan cost tracking", () => {
       "validation",
       "discovery",
     ]);
+  });
+
+  test("rejects a delayed live message after its saved response and native copies", async () => {
+    const { parent, tracker, poll, updates } = await parentReplay();
+    const earlier = scanProgress("validation", 8, 8);
+    const later = scanProgress("reporting", 8, 8);
+    const text = progressText(earlier);
+    await poll(
+      parent,
+      responseMessage(text),
+      customToolOutput(progressText(later)),
+      nativeMessage(text),
+    );
+    expect(updates).toEqual([earlier, later]);
+    expect(
+      tracker.recordParentProgress(earlier, completedMessage("late", text)),
+    ).toBe(false);
   });
 
   test("a repeated multipart response advances before its matching native copy", async () => {

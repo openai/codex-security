@@ -88,6 +88,68 @@ export async function withProtectedExecutableRoots<T>(
   }
 }
 
+// The checked Standard patch grants arrive at thread/start. Keep one tool
+// view until the invocation finishes, including verification and publication.
+// A later finding may narrow its grants, but earlier writes persist.
+interface PatchTools {
+  roots?: readonly string[];
+  view?: ToolPathView;
+  git?: string | null;
+}
+
+const patchScope = new AsyncLocalStorage<PatchTools>();
+
+export async function withPatchToolPath<T>(run: () => Promise<T>): Promise<T> {
+  const scope: PatchTools = {};
+  try {
+    return await patchScope.run(scope, run);
+  } finally {
+    scope.view?.cleanup();
+  }
+}
+
+export async function bindPatchToolPath(
+  writable: readonly string[],
+  needsGit: boolean,
+) {
+  const scope = patchScope.getStore();
+  if (!scope) return;
+  if (scope.view) throw new Error("Patch tool path has already been bound.");
+  const { inventoryToolPath } = await bundledToolHelpers();
+  // /proc/self links can resolve differently in Git or its children.
+  const roots =
+    process.platform === "linux" ? [...writable, "/proc"] : writable;
+  const cwd = process.cwd();
+  const windows = process.platform === "win32";
+  const entries = searchEntries(searchPath(process.env));
+  const view = inventoryToolPath(
+    entries.join(delimiter) || (windows ? "" : "/dev/null"),
+    cwd,
+    roots,
+    "patch",
+  );
+  scope.roots = roots;
+  scope.view = view;
+
+  const safe: string[] = [];
+  for (const entry of view.path.split(delimiter)) {
+    // SDK launchers use string paths. Windows inherits whole directories
+    // instead of a projection that omits unsafe helper links.
+    if (
+      entry &&
+      entry.isWellFormed() &&
+      (!windows || (await view.safeHelpers(entry).catch(() => false)))
+    )
+      safe.push(entry);
+  }
+  view.path = safe.join(delimiter);
+  const git = needsGit
+    ? await resolveTrustedExecutable("git", process.env, roots)
+    : null;
+  scope.git = git?.executable ?? null;
+  return { git, safeHelpers: view.safeHelpers };
+}
+
 /** Bind an actual host launcher and its environment within this campaign. */
 export function campaignExecutable(
   candidate: string,
@@ -121,6 +183,13 @@ function searchPath(
   );
 }
 
+function searchEntries(path = "") {
+  let entries = path.split(delimiter);
+  if (process.platform === "win32")
+    entries = entries.map((entry) => entry.replace(/^"(.*)"$/su, "$1"));
+  return [...new Set(entries.filter(Boolean))];
+}
+
 export async function resolveTrustedExecutable(
   candidate: string,
   environment: Readonly<Record<string, string | undefined>>,
@@ -152,10 +221,14 @@ export async function inspectTrustedExecutable(
         (root) => !campaign.roots.some((base) => isWithin(base, root)),
       )
     : selectedRoots;
-  const roots = campaign ? [...campaign.roots, ...extra] : selectedRoots;
+  const patch = ["git", "gh", "glab"].includes(candidate)
+    ? patchScope.getStore()
+    : undefined;
+  const roots = [...(campaign?.roots ?? []), ...extra, ...(patch?.roots ?? [])];
   const isProtected = (path: string) =>
     roots.some((root) => isWithin(root, path));
   const path =
+    patch?.view?.path ??
     searchPath(environment) ??
     (campaign
       ? process.platform === "win32"
@@ -163,15 +236,7 @@ export async function inspectTrustedExecutable(
         : "/usr/bin:/bin"
       : undefined);
   const entries: string[] = [];
-  for (let entry of path?.split(delimiter) ?? []) {
-    if (
-      process.platform === "win32" &&
-      entry.startsWith('"') &&
-      entry.endsWith('"')
-    ) {
-      entry = entry.slice(1, -1);
-    }
-    if (entry.length === 0) continue;
+  for (const entry of searchEntries(path)) {
     const canonical = await realpath(entry).catch(() => null);
     if (canonical === null || isProtected(canonical)) continue;
     // A directory containing the separator can be on PATH through a safe alias.
@@ -235,7 +300,7 @@ export async function inspectTrustedExecutable(
   const unsafeEntries = new Set<string>();
   let executable: string | null = null;
   for (const current of candidates) {
-    const crossesSource = view !== undefined && !view.allows(current.path);
+    const crossesSource = (view ?? patch?.view)?.allows(current.path) === false;
     if (!pathLike && crossesSource) {
       if (current.entry !== null) unsafeEntries.add(current.entry);
       continue;
@@ -286,9 +351,17 @@ export async function inspectTrustedExecutable(
     entries.filter((entry) => !unsafeEntries.has(entry)).join(delimiter);
   // An empty POSIX PATH searches the current directory.
   sanitizedEnvironment["PATH"] =
-    campaign && process.platform !== "win32" && !filteredPath
+    (campaign || patch?.view) && process.platform !== "win32" && !filteredPath
       ? "/dev/null"
       : filteredPath;
+  // Only the Git whose installation we checked may run after the turn.
+  if (
+    candidate === "git" &&
+    patch?.git !== undefined &&
+    patch.git !== executable
+  )
+    executable = null;
+  if (executable !== null) patch?.view?.verifyLinkedTools();
   return { executable, environment: sanitizedEnvironment };
 }
 
