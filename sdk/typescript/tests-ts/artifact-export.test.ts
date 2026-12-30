@@ -16,7 +16,6 @@ import { basename, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PassThrough, Writable } from "node:stream";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import Papa from "papaparse";
 import { exportArtifact } from "../src/index.js";
 import { gitText } from "./support/shell.js";
 import {
@@ -154,31 +153,18 @@ describe("offline artifact export", () => {
     },
   );
 
-  test("AVIT escapes formula steps and rejects formula IDs before export", async () => {
-    const scan = await trackingFixture(await fixtures.temporaryDirectory());
-    const finding = scan.findings.findings[0]!;
-    finding.taxonomy.cwe = [];
-    finding.attackPath = { steps: ["  =SUM(1,2)"] };
-    finding.title = 'Input",=1+1\r\n=2+2';
+  test("AVIT rejects a formula ID before writing even the first valid finding", async () => {
+    const scan = await trackingFixture(await fixtures.temporaryDirectory(), 2);
+    const second = scan.findings.findings[1]!;
+    second.taxonomy.cwe = [];
+    second.findingId = "=1+1";
     await scan.save();
 
-    const args = projection(scan.scanDir, "servicenow-avit");
-    const csv = (await runArtifactExport(args, undefined, new PassThrough()))!;
-    const { data, errors } = Papa.parse(csv, {
-      header: true,
-      skipEmptyLines: true,
-    });
-    expect(errors).toEqual([]);
-    expect(data).toHaveLength(1);
-    expect(data[0]).toMatchObject({
-      "Vulnerability ID": finding.findingId,
-      "Steps to reproduce": "'  =SUM(1,2)",
-      "Technical details": expect.stringContaining(finding.title),
-    });
-
-    finding.findingId = "=1+1";
-    await scan.save();
-    await expect(runArtifactExport(args)).rejects.toThrow("findingId");
+    const output = new PassThrough();
+    await expect(
+      runArtifactExport(projection(scan.scanDir, "servicenow-avit"), output),
+    ).rejects.toThrow("findingId");
+    expect(output.read()).toBeNull();
   });
 
   test("matches GitHub line hashes across chunk and newline boundaries", async () => {
