@@ -1617,8 +1617,9 @@ The reviewer checks how the application uses the affected code before reporting 
 Codex downloads ecosystem archives from `osv-vulnerabilities.storage.googleapis.com`
 and matches versions locally. It sends no package names or versions to OSV
 and never installs or downloads packages. It checks active advisories at
-every severity, including unrated entries, and skips malware records
-(`MAL-*`). If an archive is unavailable, setup stops. To use a saved report
+every severity, including unrated entries. It skips malware records
+(`MAL-*`) except for the seven Nx records for CVE-2025-10894.
+If an archive is unavailable, setup stops. To use a saved report
 instead, disable automatic matching with `--include-dependencies=false`
 and [pass the report as leads](lead-scans.md#use-a-sarif-report).
 
@@ -3404,8 +3405,9 @@ By default, `findings list` returns all open findings for the repository.
 Use `--all-repositories` for all saved repositories or `--scan` with an ID
 or unique prefix for one run. Omit the repository argument with either option.
 Narrow results with `--query TEXT`, `--severity LEVEL` or `--status open|closed`.
-Search matches every recorded source path on the displayed occurrence, even
-when the list shows a different path.
+`--query` searches the displayed occurrence's title, summary and every recorded
+source path, including paths omitted from the list. To search saved checkout
+paths as well, use `--all-repositories`.
 Filtered lists and explicit scan or all-repository views return a page of 20
 by default. Use `--limit` for a smaller page and pass `nextOffset` to
 `--offset` to continue. Repository views return at most 20 groups per page.
@@ -4283,6 +4285,8 @@ codex-security verify-fix finding.md --verification-mode static
 
 `--assess-patch-risk` runs an advisory assessment after patching. Human-readable
 output prints its report and saved-finding JSON includes `patchRisk.report`.
+For supplied issues in standard mode, the assessment and file list cover
+changes under the current directory and use paths relative to the Git root.
 For saved findings the assessment covers verified patch files. The report
 notes how many other changed files need separate review.
 With `--create-pr`, the draft description includes the concise Markdown summary.
@@ -4535,9 +4539,11 @@ without a digest use the current settings.
 
 ### Patch Linear issues
 
-Repeat `--linear-issue ISSUE` (ID or URL), or select `--linear-project "PROJECT"`
-with optional native JSON `--linear-filter`. Completed/canceled issues are
-excluded unless the filter sets `state`.
+Repeat `--linear-issue ISSUE` for specific IDs or URLs. By default,
+`--linear-project "PROJECT"` skips completed, canceled and duplicate issues.
+Set a top-level `state` in the native JSON filter to replace that default.
+For example, `--linear-filter '{"state":{"type":{"eq":"duplicate"}}}'`
+selects only duplicates.
 
 Use `CODEX_SECURITY_LINEAR_API_KEY` or `LINEAR_API_KEY` for an API key, or
 `LINEAR_ACCESS_TOKEN` for OAuth. Prefer environment variables over
