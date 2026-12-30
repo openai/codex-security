@@ -513,11 +513,14 @@ test("an unknown entity invalidates project and vendored POMs", async () => {
   expect(warnings).toEqual(["Could not parse 1 dependency lockfile: pom.xml."]);
 });
 
-test("nonbreaking spaces cannot turn a version into an exact release", async () => {
-  const { pins, warnings } = await inventory({
-    "pom.xml": pom("app", dependencies(dependency("codec", "&nbsp;1.0"))),
-    "vendor/lib/pom.xml": pom("lib", "").replace("1.0", "&nbsp;1.0"),
-  });
-  expect(pins).toEqual([]);
-  expect(warnings.join(" ")).toContain("org.example:codec");
-});
+test.each(["&nbsp;1.0", "&#160;1.0", "\u00a01.0"])(
+  "a version with a nonbreaking space (%s) is not an exact release",
+  async (version) => {
+    const { pins, warnings } = await inventory({
+      "pom.xml": pom("app", dependencies(dependency("codec", version))),
+      "vendor/lib/pom.xml": pom("lib", "").replace("1.0", version),
+    });
+    expect(pins).toEqual([]);
+    expect(warnings.join(" ")).toContain("org.example:codec");
+  },
+);
