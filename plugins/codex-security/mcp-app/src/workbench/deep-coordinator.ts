@@ -1,3 +1,4 @@
+import { isRecord } from "../record";
 import type { DeepState } from "./deep-state";
 import { readdirSync } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
@@ -89,12 +90,13 @@ function heartbeat(dir: string, generation: number): string | undefined {
     );
     if (!file) return;
     try {
-      const value = JSON.parse(
+      const value: unknown = JSON.parse(
         new TextDecoder("utf-8", { fatal: true }).decode(
           Buffer.concat([...file.chunks()]),
         ),
       );
-      if (value?.coordinatorGeneration !== generation) return;
+      if (!isRecord(value) || value.coordinatorGeneration !== generation)
+        return;
       if (typeof value.updatedAt !== "string") return;
       if (scanStartKey(value.updatedAt)) return value.updatedAt;
     } catch {

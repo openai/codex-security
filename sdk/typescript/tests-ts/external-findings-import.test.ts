@@ -12,7 +12,7 @@ import {
   prepareNormalizedLocalImport,
 } from "../src/external-findings-local.js";
 import { runWorkbench } from "../src/runtime.js";
-import { readVendorFindings } from "../src/wiz-findings.js";
+import { readWizSelection } from "../src/wiz-findings.js";
 import {
   expectLookupCancellation,
   localFindingsFixture,
@@ -377,8 +377,8 @@ test.each([
     else {
       await f.writeJson([record]);
       if (format === "normalized gzip") {
-        const { findings } = await readVendorFindings(f.file, "local");
-        await writeFile(f.file, gzipSync(JSON.stringify(findings[0])));
+        const { findings: parsed } = await readWizSelection(f.file, "local");
+        await writeFile(f.file, gzipSync(JSON.stringify(parsed.findings[0])));
       }
     }
     const prepared = await f.prepare();

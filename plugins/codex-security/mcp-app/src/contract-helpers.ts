@@ -74,6 +74,10 @@ export interface ContractHelpers {
     findings: readonly CitedFinding[] | ReadonlyMap<number, CitedFinding>,
   ): Promise<string[]>;
   chainReferences(finding: ParsedFinding): readonly object[];
+  createDraftDigest(): {
+    update(name: string, contents: Buffer | undefined): void;
+    finish(): string;
+  };
   parseCanonicalScanDraft(input: {
     scanId?: string;
     manifest: Record<string, unknown>;
@@ -90,6 +94,12 @@ export interface ContractHelpers {
     path: string,
     cwd: string,
     roots: readonly string[],
-    mode: "campaign",
-  ): { path: string; cleanup(): void; allows(path: string): boolean };
+    mode: "campaign" | "patch",
+  ): {
+    path: string;
+    cleanup(): void;
+    allows(path: string): boolean;
+    safeHelpers(path: string): Promise<boolean>;
+    verifyLinkedTools(): void;
+  };
 }
