@@ -2248,27 +2248,25 @@ async function checkoutRevision(
     return result.stdout;
   };
   await git(["init", "--quiet"]);
-  // On macOS, Git composes accents in its arguments. Keep a local path's
-  // spelling, so that only a rewrite can change it.
-  const literalPath = isAbsolute(task.repository)
-    ? ["-c", "core.precomposeunicode=false"]
-    : [];
+  // Git on macOS can compose accents in arguments. Keep the local path
+  // unchanged so lookup and fetch apply the same insteadOf rules.
+  const { repository } = task;
+  const sourceArgs = (...args: string[]) => [
+    ...(isAbsolute(repository) ? ["-c", "core.precomposeunicode=false"] : []),
+    ...args,
+    "--",
+    repository,
+  ];
   // Inspect Git's rewrite without contacting the source. Setting an allowlist
   // on fetch would override stricter protocol.*.allow settings from the host.
-  const sourceBytes = await git([
-    ...literalPath,
-    "ls-remote",
-    "--get-url",
-    "--",
-    task.repository,
-  ]);
+  const sourceBytes = await git(sourceArgs("ls-remote", "--get-url"));
   if (!isUtf8(sourceBytes))
     throw new Error(
       "Git's rewritten repository path or URL must be valid UTF-8.",
     );
   // Git emits LF even on Windows. A preceding CR belongs to the URL.
   const source = sourceBytes.toString("utf8").replace(/\n$/u, "");
-  const authority = fetchAuthority(task.repository, source);
+  const authority = fetchAuthority(repository, source);
   const github = authority === httpsAuthority(host);
   const credentials = github
     ? githubTokens
@@ -2279,7 +2277,6 @@ async function checkoutRevision(
   // Fetch the original name so Git applies the rewrite exactly once.
   await git(
     [
-      ...literalPath,
       ...(github ? buildGitHubCredentialArgs(githubHost) : []),
       // URL-specific settings outrank the generic setting. --config-env keeps
       // an '=' in the repository path from changing the configuration key.
@@ -2290,13 +2287,13 @@ async function checkoutRevision(
             `--config-env=http.${source}.followRedirects=CODEX_SECURITY_GIT_FOLLOW_REDIRECTS`,
           ]
         : []),
-      "fetch",
-      "--quiet",
-      "--no-tags",
-      "--no-recurse-submodules",
-      "--depth=1",
-      "--",
-      task.repository,
+      ...sourceArgs(
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--depth=1",
+      ),
       task.revision,
     ],
     {

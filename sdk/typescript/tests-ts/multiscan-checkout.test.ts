@@ -1065,18 +1065,15 @@ describe("multiscan", () => {
       const cmd = traceEvents.find(
         ({ event, name }) => event === "cmd_name" && name === stage,
       );
-      const settings = params.filter(({ sid }) => sid === cmd.sid);
-      expect(
-        settings
-          .filter(({ param }) => param === "core.precomposeunicode")
-          .at(-1)?.value,
-      ).toBe(stage === "checkout" ? "true" : "false");
-      expect(settings).toContainEqual(
-        expect.objectContaining({
-          param: "core.fsmonitor",
-          value: "false",
-        }),
+      const settings = Object.fromEntries(
+        params
+          .filter(({ sid }) => sid === cmd.sid)
+          .map(({ param, value }) => [param, value]),
       );
+      expect(settings).toMatchObject({
+        "core.fsmonitor": "false",
+        "core.precomposeunicode": stage === "checkout" ? "true" : "false",
+      });
     }
   });
 
@@ -1185,6 +1182,7 @@ describe("multiscan", () => {
     process.env["GH_TOKEN"] = "synthetic-csv-token";
     process.env["GIT_ALLOW_PROTOCOL"] = "";
     process.env["GIT_TRACE2_ENV_VARS"] = "GH_TOKEN";
+    process.env["GIT_TRACE2_CONFIG_PARAMS"] = "core.precomposeunicode";
     for (const name of ["Gh_Host", "Codex_Security_Git_Host"]) {
       delete process.env["GH_HOST"];
       delete process.env["CODEX_SECURITY_GIT_HOST"];
@@ -1197,7 +1195,7 @@ describe("multiscan", () => {
         paths.input,
         [
           "id,repository,revision",
-          `enterprise,https://${host}/repo.git,${"a".repeat(40)}`,
+          `enterprise,https://${host}/Mu\u0308ller.git,${"a".repeat(40)}`,
           `cloud,https://github.com/repo.git,${"a".repeat(40)}`,
         ].join("\n"),
       );
@@ -1206,6 +1204,13 @@ describe("multiscan", () => {
       );
       expect(summary.failed).toBe(2);
       const events = await readJsonLines(trace);
+      // Neither lookup nor fetch should override Git's remote URL spelling.
+      expect(events).not.toContainEqual(
+        expect.objectContaining({
+          scope: "command",
+          param: "core.precomposeunicode",
+        }),
+      );
       const fetches = events.filter(
         ({ event, name }) => event === "cmd_name" && name === "fetch",
       );
@@ -1283,26 +1288,15 @@ describe("multiscan", () => {
     "a Git rewrite cannot substitute an unselected local checkout",
     async () => {
       const { paths, source } = await repositoryFixture("selected");
-      const remote = "https://mirror.example.test/Mu\u0308ller";
+      const remote = "https://mirror.example.test/sample";
       await writeFile(
         paths.input,
         `id,repository,revision\nrepo,${remote},${source.revision}\n`,
       );
       process.env["GIT_ALLOW_PROTOCOL"] = "";
       process.env["GIT_CONFIG_COUNT"] = "1";
-      process.env["GIT_CONFIG_KEY_0"] = "core.precomposeunicode";
-      process.env["GIT_CONFIG_VALUE_0"] = "true";
-      // Use this Git's spelling of a remote URL, which may compose accents.
-      const effective = git(
-        source.path,
-        "ls-remote",
-        "--get-url",
-        "--",
-        remote,
-      );
-      process.env["GIT_CONFIG_COUNT"] = "2";
-      process.env["GIT_CONFIG_KEY_1"] = `url.${source.path}.insteadOf`;
-      process.env["GIT_CONFIG_VALUE_1"] = effective;
+      process.env["GIT_CONFIG_KEY_0"] = `url.${source.path}.insteadOf`;
+      process.env["GIT_CONFIG_VALUE_0"] = remote;
       const summary = await runMultiscan(
         options(paths, client(completeRun), { maxAttempts: 1 }),
       );
