@@ -1,7 +1,6 @@
 import { isRecord, isStringList } from "./record.js";
 import { nonblank, pathText, text } from "./threat-model-format.js";
 import { threatModelSchemas } from "./threat-model-schema.js";
-import * as z from "zod/v4";
 
 export const sections = [
   ["Assets", "assets"],
@@ -10,10 +9,9 @@ export const sections = [
   ["Security Objectives", "securityObjectives"],
   ["Assumptions", "assumptions"],
 ] as const;
-const shapes = threatModelSchemas(
-  z.array(z.string().min(1)),
-  z.string().regex(/\S/u),
-);
+export const missingModelSummary =
+  "No explicit canonical threat-model summary was recorded.";
+const shapes = threatModelSchemas();
 
 const fields = [
   ["source", "Source"],
@@ -36,7 +34,9 @@ export interface ThreatModelRenderInput {
   };
 }
 
-function markdownContent(model: Record<string, unknown>): string | undefined {
+export function markdownContent(
+  model: Record<string, unknown>,
+): string | undefined {
   return model.format === "markdown"
     ? shapes.markdown.shape.content.safeParse(model.content).data
     : undefined;
@@ -53,12 +53,12 @@ export function escapeMarker(value: string): string {
 
 function body(model: Record<string, unknown>, legacyMarkers: boolean): string {
   const markdown = markdownContent(model);
-  const structured = shapes.schema.options[0].safeParse(model);
   if (markdown !== undefined) {
     // Structured models permit legacy metadata as extension fields.
-    if (!structured.success) validateMarkdownMetadata(model);
+    if (!shapes.structured.validate(model)) validateMarkdownMetadata(model);
     return markdown;
   }
+  const structured = shapes.structured.safeParse(model);
   if (!structured.success) {
     const [key, index] = structured.error.issues[0]!.path;
     if (key === "summary")
@@ -76,11 +76,7 @@ function body(model: Record<string, unknown>, legacyMarkers: boolean): string {
   const field = (value: string) =>
     legacyMarkers ? value : escapeMarker(value);
   const { summary } = structured.data;
-  const result = [
-    nonblank(summary)
-      ? field(summary)
-      : "No explicit canonical threat-model summary was recorded.",
-  ];
+  const result = [nonblank(summary) ? field(summary) : missingModelSummary];
   for (const [heading, key] of sections) {
     const values = structured.data[key];
     if (values?.length)
@@ -97,7 +93,7 @@ function body(model: Record<string, unknown>, legacyMarkers: boolean): string {
 function validateMarkdownMetadata(model: Record<string, unknown>): void {
   // Keep the retained renderer's field order and diagnostics while sharing the
   // authored-tool schema.
-  if (!shapes.markdown.shape.origin.safeParse(model.origin).success)
+  if (!shapes.markdown.shape.origin.validate(model.origin))
     throw new Error("threatModel.origin: unsupported value");
   if (!("scope" in model)) return;
   const scope = model.scope;
