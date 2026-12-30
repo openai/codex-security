@@ -32,7 +32,7 @@ import {
   withoutProviderKeys,
 } from "./auth.js";
 import {
-  DEFAULT_CODEX_CONFIG,
+  windowsSandboxConfig,
   deepMerge,
   isBedrockProvider,
   isExternalModelProvider,
@@ -662,10 +662,11 @@ export async function withReadOnlyCodex<T>(
     deepMerge(structuredClone(homeExecutionConfig), resolved),
     home,
   );
-  const windows =
+  const windows = windowsSandboxConfig(
     resolveCodexProfile(overrides ?? {})["windows"] === undefined
-      ? (homeExecutionConfig["windows"] ?? DEFAULT_CODEX_CONFIG["windows"])
-      : resolved["windows"];
+      ? homeExecutionConfig["windows"]
+      : resolved["windows"],
+  );
   const route = scanProviderAuth(providerConfig);
   const { modelProvider, commandAuth, providerEnvKey } = route;
   const hostAuth = usesHostAuth(route, options.auth);

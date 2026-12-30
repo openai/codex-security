@@ -151,6 +151,7 @@ try {
     await check(t, testManagedWorkerApprovals);
     await check(t, testLargeScopeTransport);
     await check(t, testOpenAiCredentialsReachWorker);
+    await check(t, testExternalProviderCredentialsReachWorker);
     await check(t, testWorkerSelectedProfileFiles, "selected profile files");
     await check(t, testUnsupportedProviderSnapshotFailsBeforeLaunch);
     await check(t, testWorkerCyberAccessSettings, "cyber access settings");
@@ -167,7 +168,6 @@ try {
       await check(t, testRuntimePermissionProfileFallbackStopsAndDiscards);
       await check(t, testSdkInvocationAndThreadCapture);
       await check(t, testBedrockCredentialsReachWorker);
-      await check(t, testExternalProviderCredentialsReachWorker);
     }
   });
 
@@ -2012,7 +2012,13 @@ async function testWorkerRuntimeSettings(t: TestContext) {
   };
   t.mock.method(os, "userInfo", () => account);
   syncBuiltinMocks(t);
-  const launchRoot = path.join(account.homedir, ".codex-security-launches");
+  // The directory may have been created with different casing on NTFS.
+  const launchRoot = path.join(
+    account.homedir,
+    process.platform === "win32"
+      ? ".CODEX-SECURITY-LAUNCHES"
+      : ".codex-security-launches",
+  );
   await mkdir(launchRoot, { recursive: true, mode: 0o700 });
   const scans = [
     await configureScan(fixture.root, "inherited"),
@@ -2265,7 +2271,9 @@ async function testExternalProviderCredentialsReachWorker() {
               name: provider,
               base_url: `https://${provider}.example.test/v1`,
               wire_api: "responses",
-              env_key: key,
+              // The snapshot can spell the key differently on Windows. A
+              // header named OPENAI_API_KEY must never become CODEX_API_KEY.
+              env_key: process.platform === "win32" ? key.toLowerCase() : key,
               ...(headerKey === "OPENAI_API_KEY"
                 ? { requires_openai_auth: true }
                 : {}),

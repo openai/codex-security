@@ -1156,6 +1156,7 @@ describe("semantic scan comparison", () => {
   const unelevated = { windows: { sandbox: "unelevated" } };
   const selected = { profile: "selected" };
   test.each([
+    ["partial home", { windows: {} }, {}, "elevated"],
     ["home", unelevated, {}, "unelevated"],
     [
       "legacy home",

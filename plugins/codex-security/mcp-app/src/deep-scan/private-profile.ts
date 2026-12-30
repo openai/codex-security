@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { lstat, realpath } from "node:fs/promises";
+import { basename, dirname, join, relative } from "node:path";
 import { stringify } from "smol-toml";
 import {
   privateLaunchRoot,
@@ -96,10 +96,20 @@ export async function sdkWorkerProfileDirectory(snapshot: string) {
   const directory = dirname(await realpath(snapshot));
   if (!basename(directory).startsWith("worker-")) return;
   const root = privateLaunchRoot();
-  if (
-    dirname(directory) === join(await realpath(dirname(root)), basename(root))
-  )
-    return directory;
+  const expected = join(await realpath(dirname(root)), basename(root));
+  const parent = dirname(directory);
+  if (parent === expected) return directory;
+  // NTFS preserves the original casing. Verify the actual directory instead
+  // of accepting a case-sensitive sibling or following a junction.
+  if (process.platform === "win32" && relative(expected, parent) === "") {
+    const metadata = await lstat(expected);
+    if (
+      metadata.isDirectory() &&
+      !metadata.isSymbolicLink() &&
+      (await realpath(expected)) === parent
+    )
+      return directory;
+  }
 }
 
 export async function createTemporaryProfile(

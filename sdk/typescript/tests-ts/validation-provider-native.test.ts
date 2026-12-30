@@ -20,9 +20,11 @@ import {
 import { nativeTestTimeoutMs } from "./support/native-request.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
+import { shouldScheduleNativeSandboxTests } from "./support/native-sandbox.js";
 
-async function unixSandboxAvailable() {
-  if (process.platform === "win32") return false;
+async function sandboxAvailable() {
+  if (!shouldScheduleNativeSandboxTests(process.platform, process.env))
+    return false;
   await using home = await scopedTemporaryDirectory("sandbox-probe-");
   return await probeCodexSandbox(
     resolveCodexCommand({}),
@@ -46,7 +48,7 @@ const answer = JSON.stringify({
   ],
 });
 
-const sandboxTest = test.skipIf(!(await unixSandboxAvailable()));
+const sandboxTest = test.skipIf(!(await sandboxAvailable()));
 const concurrent =
   "concurrent validation shells cannot read either staged provider config";
 const custom = "custom schema validation cannot read private provider homes";
@@ -65,7 +67,11 @@ sandboxTest(
 
 async function check(name: string, providers: string[]) {
   await using tmp = await scopedTemporaryDirectory("provider-test-");
-  if (runTestInSubprocess(import.meta.path, name, { TMPDIR: tmp.path })) return;
+  if (
+    process.platform !== "win32" &&
+    runTestInSubprocess(import.meta.path, name, { TMPDIR: tmp.path })
+  )
+    return;
   using spawns = spyOn(childProcess, "spawn");
   const staged = providers.map(() =>
     Promise.withResolvers<{ profile: string; extra: string[] }>(),
@@ -73,6 +79,9 @@ async function check(name: string, providers: string[]) {
   const probed = providers.map(() => Promise.withResolvers<void>());
 
   async function launch(provider: string, index: number) {
+    const windowsMixed = process.platform === "win32" && name === mixed;
+    if (windowsMixed && provider === "blue")
+      await staged[providers.indexOf("red")]!.promise;
     const scan = name === mixed && index > 0;
     const home = join(tmp.path, provider);
     // Red shares validation's managed home. Blue uses a separate home.
@@ -102,6 +111,23 @@ async function check(name: string, providers: string[]) {
     let reply = "";
     let profile = "";
     let files: string[] = [];
+    async function stageProfile() {
+      const extra: string[] = [];
+      if (scan) {
+        // Include saved replay settings and any additional native profiles.
+        for (const directory of new Set([dirname(profile), dirname(managed)])) {
+          for (const file of await readdir(directory)) {
+            const path = join(directory, file);
+            if (
+              path !== profile &&
+              /^codex_security_.*\.config\.(json|toml)$/.test(file)
+            )
+              extra.push(path);
+          }
+        }
+      }
+      staged[index]!.resolve({ profile, extra });
+    }
     using server = loopbackModel(async ({ body }, headers) => {
       auth.push([
         headers.get("authorization"),
@@ -117,24 +143,9 @@ async function check(name: string, providers: string[]) {
           profile = join(exec[2]!.env!["CODEX_HOME"]!, "config.toml");
           expect(await Bun.file(profile).text()).toContain(token);
         }
-        const extra: string[] = [];
-        if (scan) {
-          // Include saved replay settings and any additional native profiles.
-          for (const directory of new Set([
-            dirname(profile),
-            dirname(managed),
-          ])) {
-            for (const file of await readdir(directory)) {
-              const path = join(directory, file);
-              if (
-                path !== profile &&
-                /^codex_security_.*\.config\.(json|toml)$/.test(file)
-              )
-                extra.push(path);
-            }
-          }
-        }
-        staged[index]!.resolve({ profile, extra });
+        if (!windowsMixed || !scan) await stageProfile();
+        if (windowsMixed && !scan)
+          await probed[providers.indexOf("blue")]!.promise;
         // Hold all launches open until every shell has tried every staged file.
         const launches = await Promise.all(staged.map((s) => s.promise));
         files = [
@@ -151,6 +162,7 @@ async function check(name: string, providers: string[]) {
           join(repo.path, "probe.cjs"),
           `
             const fs = require("fs");
+            process.chdir(__dirname);
             console.log(fs.readFileSync("caller.js", "utf8"));
             if (Object.values(process.env).some(value => value.includes("synthetic-credential-")))
               console.log("ENV_LEAK");
@@ -164,13 +176,22 @@ async function check(name: string, providers: string[]) {
             catch { console.log("READONLY"); }
           `,
         );
+        const exec = JSON.parse(body).tools.some(
+          (tool: { name: string }) => tool.name === "exec_command",
+        );
+        const cmd =
+          process.platform === "win32"
+            ? "node --preserve-symlinks-main '" +
+              join(repo.path, "probe.cjs").replaceAll("'", "''") +
+              "'"
+            : "node probe.cjs";
         return responseStream(1, [
           {
             type: "function_call",
-            name: "exec_command",
+            name: exec ? "exec_command" : "shell_command",
             call_id: "probe",
             arguments: JSON.stringify({
-              cmd: "node probe.cjs",
+              ...(exec ? { cmd } : { command: cmd }),
               workdir: repo.path,
               login: false,
             }),
@@ -233,6 +254,14 @@ async function check(name: string, providers: string[]) {
               `${options.nativeProfile}.config.toml`,
             );
             expect(await Bun.file(profile).text()).not.toContain(token);
+            if (windowsMixed) {
+              await stageProfile();
+              // Provisioning a second home can invalidate the first native
+              // sandbox logon. Keep every client and profile live, and gate
+              // setup on the previous shell reaching the provider.
+              if (provider === "blue")
+                await probed[providers.indexOf("red")]!.promise;
+            }
             return DEFAULT_DEPENDENCIES.createCodex(options);
           },
         },
@@ -316,5 +345,14 @@ async function check(name: string, providers: string[]) {
     } else expect(reply.match(/BLOCKED/g)).toHaveLength(files.length);
   }
 
-  await Promise.all(providers.map(launch));
+  const pending = providers.map(launch);
+  try {
+    await Promise.all(pending);
+  } catch (error) {
+    // Don't leave other native processes waiting for a failed launch.
+    for (const stage of staged) stage.resolve({ profile: "", extra: [] });
+    for (const probe of probed) probe.resolve();
+    await Promise.allSettled(pending);
+    throw error;
+  }
 }

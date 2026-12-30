@@ -1465,7 +1465,8 @@ function environmentVariable(
 ): string | undefined {
   const value = env[name];
   if (value !== undefined || platform !== "win32") return value;
-  return Object.entries(env).find(([key]) => key.toUpperCase() === name)?.[1];
+  const upper = name.toUpperCase();
+  return Object.entries(env).find(([key]) => key.toUpperCase() === upper)?.[1];
 }
 
 function isBareCommandName(value: string): boolean {

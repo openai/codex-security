@@ -239,14 +239,22 @@ export function filterProviderEnvironment<V extends string | undefined>(
   const spelling = (key: string) =>
     process.platform === "win32" ? key.toUpperCase() : key;
   const inactive = new Set(providerEnvironmentNames(providers).map(spelling));
-  for (const key of providerEnvironmentNames(
-    selectedDefinition(providers, selected),
-  ))
-    inactive.delete(spelling(key));
+  const definition = selectedDefinition(providers, selected);
+  const active = new Set(providerEnvironmentNames(definition).map(spelling));
+  for (const key of active) inactive.delete(key);
   for (const key of OPENAI_KEY_VARIABLES) inactive.delete(key);
-  return Object.fromEntries(
-    Object.entries(environment).filter(([key]) => !inactive.has(spelling(key))),
+  // Windows child processes collapse case aliases before launch. Remove
+  // every spelling first so an old alias cannot shadow a rotated credential.
+  const windows = process.platform === "win32";
+  const result = Object.fromEntries(
+    Object.entries(environment).filter(
+      ([key]) =>
+        !inactive.has(spelling(key)) && !(windows && active.has(spelling(key))),
+    ),
   );
+  if (windows)
+    Object.assign(result, declaredProviderEnvironment(definition, environment));
+  return result;
 }
 
 export function selectedProviderEnvironment(
@@ -289,14 +297,9 @@ export function declaredProviderEnvironment(
   providers: unknown,
   environment: ProcessEnvironment,
 ): Record<string, string> {
-  const keys =
-    process.platform === "win32" ? Object.keys(environment).sort() : undefined;
   const entries: [string, string][] = [];
   for (const name of providerEnvironmentNames(providers)) {
-    const key = keys
-      ? keys.find((key) => key.toUpperCase() === name.toUpperCase())
-      : name;
-    const value = key === undefined ? undefined : environment[key];
+    const value = environmentEntry(environment, name);
     if (value !== undefined) entries.push([name, value]);
   }
   return Object.fromEntries(entries);

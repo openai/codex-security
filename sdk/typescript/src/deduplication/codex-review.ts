@@ -50,7 +50,7 @@ import {
 import { nullIfMissingPath } from "../targets.js";
 import { isWithin } from "../trusted-executable.js";
 import {
-  DEFAULT_CODEX_CONFIG,
+  windowsSandboxConfig,
   inlineToml,
   modelProviderConfigOverride,
   normalizeLegacyWindowsSandboxOverride,
@@ -342,7 +342,7 @@ export class CodexReviewRunner {
       // executable. The elevated Windows sandbox requires root read access.
       const filesystem: JsonObject =
         process.platform === "win32"
-          ? { ":root": "read" }
+          ? { ":root": "read", ...literalPathRules([workingDirectory], "read") }
           : {
               ":minimal": "read",
               ":workspace_roots": "read",
@@ -376,13 +376,46 @@ export class CodexReviewRunner {
         reviewSqliteHome(environment, executionConfig),
         join(homedir(), ".ssh"),
         join(expandHome("~", environment), ".ssh"),
-        stateDatabase,
-        `${stateDatabase}-wal`,
-        `${stateDatabase}-shm`,
         await canonicalConfigPath(privateLaunchRoot()),
         directory,
       ]))
         await protect(path);
+      // Exact Windows denials create directories at missing file paths,
+      // which would prevent SQLite from creating the database or sidecars.
+      const databaseFiles = [
+        stateDatabase,
+        `${stateDatabase}-wal`,
+        `${stateDatabase}-shm`,
+      ];
+      if (process.platform === "win32") {
+        // The elevated backend grants its sandbox users read access to the
+        // shared temporary directory. Protect native logins in other
+        // temporary homes, even when reached through a checkout symlink.
+        const temporary = await canonicalConfigPath(tmpdir());
+        filesystem[
+          join(
+            temporary.replace(/[*?[\]{}]/gu, "[$&]"),
+            "**",
+            "{auth.json,config.toml,*.config.toml,*.config.json}",
+          )
+        ] = "deny";
+        const state = await canonicalConfigPath(
+          codexSecurityStateDirectory(environment),
+        );
+        filesystem[
+          join(
+            state.replace(/[*?[\]{}]/gu, "[$&]"),
+            "{workbench.sqlite3,workbench.sqlite3-wal,workbench.sqlite3-shm}",
+          )
+        ] = "deny";
+        for (const file of databaseFiles) {
+          const target =
+            await realCredentialPath(file).catch(nullIfMissingPath);
+          if (target) filesystem[target] = deny;
+        }
+      } else {
+        for (const file of databaseFiles) await protect(file);
+      }
       const permissions = { filesystem, network: { enabled: false } };
       args.push(
         "--config",
@@ -390,7 +423,7 @@ export class CodexReviewRunner {
         "--config",
         `permissions.codex_security_review=${inlineToml(permissions)}`,
         "--config",
-        `windows=${inlineToml(executionConfig["windows"] ?? DEFAULT_CODEX_CONFIG["windows"]!)}`,
+        `windows=${inlineToml(windowsSandboxConfig(executionConfig["windows"]))}`,
       );
       if (apiKey)
         args.push("--config", 'cli_auth_credentials_store="ephemeral"');

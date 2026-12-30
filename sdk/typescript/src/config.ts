@@ -783,6 +783,14 @@ export async function loadCodexConfig(
   };
 }
 
+/** @internal A partial Windows table must retain the default sandbox. */
+export function windowsSandboxConfig(value: JsonValue | undefined) {
+  return deepMerge(
+    { windows: DEFAULT_CODEX_CONFIG["windows"]! },
+    { windows: value ?? {} },
+  )["windows"]!;
+}
+
 /** @internal Preserve existing native Windows backend selections. */
 export function normalizeLegacyWindowsSandboxOverride(
   overrides: JsonObject,

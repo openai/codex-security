@@ -60,7 +60,7 @@ export function loopbackModel(
   return Bun.serve({
     hostname: "127.0.0.1",
     // Concurrent fixtures can hold a request until a second native process starts.
-    idleTimeout: 60,
+    idleTimeout: process.platform === "win32" ? 180 : 60,
     port: 0,
     routes,
     async fetch(request) {

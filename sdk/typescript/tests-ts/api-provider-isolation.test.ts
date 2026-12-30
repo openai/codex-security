@@ -1,6 +1,7 @@
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { writeSession } from "./support/usage-rollout.js";
 import { DEFAULT_DEPENDENCIES } from "../src/api.js";
+import { scanHelperEnvironment } from "../src/scan-environment.js";
 import { planComponents } from "../src/component-plan.js";
 import { matchScanFindings } from "../src/scan-comparison.js";
 import { resolveNativeConfig } from "../src/project-config.js";
@@ -614,8 +615,8 @@ function credentialInputs(
   if (inline && providerId !== "synthetic.gateway")
     environment[key] = " private-key\n";
   if (header === "synthetic_custom_header") {
-    environment["SYNTHETIC_CUSTOM_HEADER"] = " private-child-header ";
-    worker[header] = " private-child-header ";
+    // The declared spelling must win over a stale case alias on Windows.
+    environment["SYNTHETIC_CUSTOM_HEADER"] = " private-stale-header ";
   }
   const parent: Record<string, string> = competing
     ? { OPENROUTER_API_KEY: "private-unrelated", ...worker }
@@ -977,6 +978,43 @@ async function shellEnvironmentProbe(
   );
 }
 
+test.skipIf(process.platform !== "win32")(
+  "Windows launches keep the declared key and header across case collisions",
+  () => {
+    const config = {
+      model_provider: "gateway",
+      model_providers: {
+        gateway: {
+          env_key: "gateway_access",
+          env_http_headers: { "X-Route": "Gateway_Route" },
+        },
+        peer: { env_key: "PEER_ACCESS" },
+      },
+    };
+    const fresh = { gateway_access: "fresh", Gateway_Route: "current" };
+    const stale = {
+      GATEWAY_ACCESS: "old",
+      GATEWAY_ROUTE: "old-route",
+      Peer_Access: "inactive",
+    };
+    for (const env of [
+      { ...fresh, ...stale },
+      { ...stale, ...fresh },
+    ])
+      expect(scanHelperEnvironment(env, "auto", config)).toEqual(fresh);
+    expect(
+      scanHelperEnvironment(
+        { ...stale, ...fresh, Gateway_Route: "" },
+        "auto",
+        config,
+      ),
+    ).toEqual({ ...fresh, Gateway_Route: "" });
+    expect(() =>
+      scanHelperEnvironment({ ...stale, gateway_access: "" }, "auto", config),
+    ).toThrow("gateway_access");
+  },
+);
+
 test.each(["host", "custom", "header-only"])(
   "fresh and resumed standard scans isolate %s credentials from tool shells",
   async (route) => {
@@ -1018,7 +1056,11 @@ test.each(["host", "custom", "header-only"])(
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
       CODEX_API_KEY: "synthetic-probe-codex",
       OPENAI_API_KEY: "synthetic-probe-openai",
-      GATEWAY_ACCESS: "synthetic-probe-access",
+      ...(custom &&
+        process.platform === "win32" && {
+          GATEWAY_ACCESS: "synthetic-probe-stale",
+        }),
+      gateway_access: "synthetic-probe-access",
       GATEWAY_ROUTE: "synthetic-probe-route",
       PEER_ACCESS: "synthetic-probe-peer",
       PEER_ROUTE: "synthetic-probe-peer-header",
@@ -1042,7 +1084,7 @@ test.each(["host", "custom", "header-only"])(
               base_url: new URL("/v1", server.url).href,
               requires_openai_auth: false,
               http_headers: { "x-codex-key": "fallback" },
-              ...(custom && { env_key: "GATEWAY_ACCESS" }),
+              ...(custom && { env_key: "gateway_access" }),
               env_http_headers: headerNames,
             },
             peer: {
@@ -1090,7 +1132,7 @@ test.each(["host", "custom", "header-only"])(
     for (const resumeScanId of [undefined, "scan_example_001"]) {
       if (resumeScanId) {
         environment.CODEX_API_KEY += "-rotated";
-        environment.GATEWAY_ACCESS += "-rotated";
+        environment.gateway_access += "-rotated";
         environment.GATEWAY_ROUTE += "-rotated";
       }
       await expect(
@@ -1104,7 +1146,7 @@ test.each(["host", "custom", "header-only"])(
       const expected = [
         custom ? environment.GATEWAY_ROUTE : environment.CODEX_API_KEY,
         explicit ? null : environment.OPENAI_API_KEY,
-        custom ? "Bearer " + environment.GATEWAY_ACCESS : null,
+        custom ? "Bearer " + environment.gateway_access : null,
       ];
       expect(headers.slice(resumeScanId ? 2 : 0)).toEqual([expected, expected]);
     }
@@ -1116,6 +1158,7 @@ test.each(["host", "custom", "header-only"])(
       expect(output).not.toContain(environment.OPENAI_API_KEY);
       if (custom) {
         expect(output).not.toContain("synthetic-probe-access");
+        expect(output).not.toContain("synthetic-probe-stale");
         expect(output).not.toContain("synthetic-probe-route");
       }
       expect(output).not.toContain("synthetic-probe-peer");

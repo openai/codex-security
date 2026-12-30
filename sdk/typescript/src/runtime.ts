@@ -3071,10 +3071,10 @@ export async function bootstrapPlugin(
   try {
     output = await addPlugin();
   } catch (first) {
-    if (!isRolledBackPluginActivation(first)) throw first;
+    if (!isRetryablePluginActivation(first)) throw first;
     throwIfAborted(options.signal);
     if (!(await isBundledPluginInstaller(command))) throw first;
-    // The bundled CLI restored the old cache. A short-lived Windows reader
+    // The bundled CLI left no new live entry. A short-lived Windows reader
     // of the new tree can release it before a fresh installation attempt.
     try {
       await delay(100, undefined, { signal: options.signal });
@@ -3090,7 +3090,7 @@ export async function bootstrapPlugin(
       retried = true;
     } catch (second) {
       throwIfAborted(options.signal);
-      throw isRolledBackPluginActivation(second) ? first : second;
+      throw isRetryablePluginActivation(second) ? first : second;
     }
   }
 
@@ -3730,12 +3730,12 @@ export async function probeCodexSandbox(
   );
 }
 
-class RolledBackPluginActivationError extends Error {}
+class RetryablePluginActivationError extends Error {}
 
-function isRolledBackPluginActivation(error: unknown): boolean {
+function isRetryablePluginActivation(error: unknown): boolean {
   return (
     error instanceof PluginBootstrapError &&
-    error.cause instanceof RolledBackPluginActivationError
+    error.cause instanceof RetryablePluginActivationError
   );
 }
 
@@ -3766,19 +3766,19 @@ async function runPluginCommand(
         stderr.trim() ||
         stdout.trim() ||
         `Codex exited with status ${exitCode}.`;
-      // This native headline is emitted only after the previous entry was
-      // restored. The Windows message itself may be localized.
+      // The bundled installer emits these headlines when the first rename
+      // failed or the previous entry was restored. Windows may localize the error.
       if (
         process.platform === "win32" &&
         args[0] === "plugin" &&
         args[1] === "add" &&
         exitCode === 1 &&
-        /^Error: failed to activate updated plugin cache entry: [^\r\n]+ \(os error 5\)(?:\r?\n|$)/u.test(
+        /^Error: failed to activate (?:updated )?plugin cache entry: [^\r\n]+ \(os error 5\)(?:\r?\n|$)/u.test(
           stderr,
         ) &&
         !stderr.includes("failed to restore previous cache entry")
       )
-        throw new RolledBackPluginActivationError(detail);
+        throw new RetryablePluginActivationError(detail);
       throw new Error(detail);
     }
     return stdout;

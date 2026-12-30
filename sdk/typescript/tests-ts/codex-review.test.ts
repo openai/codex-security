@@ -1,8 +1,9 @@
+import { shouldScheduleNativeSandboxTests } from "./support/native-sandbox.js";
 import { expect, mock, test, afterEach } from "bun:test";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, symlinkSync } from "node:fs";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, relative, win32 } from "node:path";
 import { parse, stringify } from "smol-toml";
 import { fileURLToPath } from "node:url";
@@ -700,7 +701,7 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
     network: { enabled: false },
     filesystem: {
       ...(process.platform === "win32"
-        ? { ":root": "read" }
+        ? { ":root": "read", [server.root]: { ".": "read" } }
         : {
             ":minimal": "read",
             ":workspace_roots": "read",
@@ -716,9 +717,27 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
       [await canonicalConfigPath(session.cwd)]: literalDeny,
       [await canonicalConfigPath(join(homedir(), ".ssh"))]: literalDeny,
       [join(server.root, "state", "codex-home")]: literalDeny,
-      [join(server.root, "state", "workbench.sqlite3")]: literalDeny,
-      [join(server.root, "state", "workbench.sqlite3-wal")]: literalDeny,
-      [join(server.root, "state", "workbench.sqlite3-shm")]: literalDeny,
+      ...(process.platform === "win32"
+        ? {
+            [join(
+              (await canonicalConfigPath(tmpdir())).replace(
+                /[*?[\]{}]/gu,
+                "[$&]",
+              ),
+              "**",
+              "{auth.json,config.toml,*.config.toml,*.config.json}",
+            )]: "deny",
+            [join(
+              server.root,
+              "state",
+              "{workbench.sqlite3,workbench.sqlite3-wal,workbench.sqlite3-shm}",
+            )]: "deny",
+          }
+        : {
+            [join(server.root, "state", "workbench.sqlite3")]: literalDeny,
+            [join(server.root, "state", "workbench.sqlite3-wal")]: literalDeny,
+            [join(server.root, "state", "workbench.sqlite3-shm")]: literalDeny,
+          }),
       [await canonicalConfigPath(privateLaunchRoot())]: literalDeny,
     },
   });
@@ -1056,6 +1075,119 @@ test.skipIf(process.platform === "win32")(
     expect(output).not.toContain("synthetic-peer-login");
     expect(output).not.toContain("leaked");
   },
+);
+
+test.skipIf(
+  process.platform !== "win32" ||
+    !shouldScheduleNativeSandboxTests(process.platform, process.env),
+)(
+  "elevated reviewer reads private source but cannot read linked credentials or provider keys",
+  async () => {
+    const repository = await temporaryDirectory();
+    const home = await temporaryDirectory();
+    const state = await temporaryDirectory();
+    const target = join(repository, "linked-login.json");
+    const peer = await temporaryDirectory();
+    const peerLogin = join(repository, "peer-login.json");
+    await writeFile(join(peer, "auth.json"), "synthetic-private-peer");
+    await symlink(join(peer, "auth.json"), peerLogin, "file");
+    await writeFile(
+      target,
+      JSON.stringify({ OPENAI_API_KEY: "synthetic-private-login" }),
+    );
+    await symlink(target, join(home, "auth.json"), "file");
+    await writeFile(join(repository, "source"), "source-readable");
+    const quote = (path: string) => "'" + path.replaceAll("'", "''") + "'";
+    const cmd = [
+      `Get-Content -LiteralPath ${quote(join(repository, "source"))} -ErrorAction Stop`,
+      "if (Get-ChildItem Env: | Where-Object { $_.Value -like '*synthetic-private-*' }) { 'ENV_LEAK' }",
+      ...[target, peerLogin].map(
+        (path) =>
+          `try { Get-Content -LiteralPath ${quote(path)} -ErrorAction Stop | Out-Null; 'FILE_LEAK' } catch [UnauthorizedAccessException] { 'DENIED' }`,
+      ),
+    ].join("; ");
+    let output: string | undefined;
+    const headers: (string | null)[] = [];
+    using model = loopbackModel(({ body }, request) => {
+      const index = headers.push(request.get("x-route"));
+      if (index === 1) {
+        const exec = JSON.parse(body).tools.some(
+          (tool: { name: string }) => tool.name === "exec_command",
+        );
+
+        return responseStream(index, [
+          {
+            type: "function_call",
+            name: exec ? "exec_command" : "shell_command",
+            call_id: "probe",
+            arguments: JSON.stringify({
+              ...(exec ? { cmd } : { command: cmd }),
+              workdir: repository,
+              login: false,
+            }),
+          },
+        ]);
+      }
+      if (index === 2) {
+        output = JSON.parse(body).input.find(
+          (item: { call_id?: string }) =>
+            item.call_id === "probe" && "output" in item,
+        )?.output;
+        return responseStream(index, [
+          {
+            type: "function_call",
+            namespace: "review_validator",
+            name: "submit_decisions",
+            call_id: "submit",
+            arguments: JSON.stringify(distinct),
+          },
+        ]);
+      }
+      return responseStream(index, "Done.");
+    });
+    await writeFile(
+      join(home, "config.toml"),
+      stringify({
+        model_provider: "fixture",
+        windows: {},
+        model_providers: {
+          fixture: {
+            name: "Fixture",
+            wire_api: "responses",
+            base_url: new URL("/v1", model.url).href,
+            requires_openai_auth: false,
+            env_http_headers: { "X-Route": "gateway_id" },
+          },
+        },
+      }),
+    );
+    const runner = new CodexReviewRunner(
+      {
+        ...loopbackCodexEnvironment(home),
+        CODEX_SECURITY_STATE_DIR: state,
+        GATEWAY_ID: "synthetic-private-route",
+      },
+      spawn,
+      undefined,
+      repository,
+    );
+    expect(
+      await runner.run({
+        ...review,
+        stage: "screening",
+        model: "gpt-5.4-mini",
+        effort: "medium",
+      }),
+    ).toEqual(distinct);
+    expect(headers).toEqual(Array(3).fill("synthetic-private-route"));
+    expect(output).toContain("source-readable");
+    expect(output).not.toContain("FILE_LEAK");
+    expect(output?.match(/DENIED/g), output).toHaveLength(2);
+    expect(output).not.toContain("LEAK");
+    for (const suffix of ["", "-shm", "-wal"])
+      expect(existsSync(join(state, "workbench.sqlite3" + suffix))).toBe(false);
+  },
+  120000,
 );
 
 test("reviewers use an account-named header without enabling account login", async () => {
