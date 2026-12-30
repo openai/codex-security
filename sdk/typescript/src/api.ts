@@ -2956,6 +2956,9 @@ export class CodexSecurity {
           replayOverrides,
           { replay: true, launchRoot: session.launchRoot },
         );
+        await session.windowsExecutor?.protectProfile(
+          savedProviderProfile.path,
+        );
       }
       let severityRubric: SeverityRubricSnapshot | undefined;
       if (

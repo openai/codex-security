@@ -1,6 +1,13 @@
 import { expect, spyOn, test } from "bun:test";
 import * as childProcess from "node:child_process";
-import { mkdir, readdir, symlink } from "node:fs/promises";
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { stringify } from "smol-toml";
 import { DEFAULT_DEPENDENCIES } from "../src/api.js";
@@ -127,6 +134,7 @@ async function check(name: string, providers: string[]) {
     const ambient = join(home, "config.toml");
     const linkedConfig = join(tmp.path, provider + "-dotfiles.toml");
     const managed = join(state, "codex-home", "config.toml");
+    const login = join(home, "auth.json");
     const linkedManaged = join(tmp.path, provider + "-saved.toml");
     const linkedAuth =
       scan && provider === "blue" ? join(tmp.path, "blue-auth.json") : null;
@@ -158,6 +166,24 @@ async function check(name: string, providers: string[]) {
             )
               extra.push(path);
           }
+        }
+      }
+      if (windows && provider !== "blue") {
+        // Same-volume moves retain the source ACL on Windows. Reproduce a
+        // profile without its home's inherited deny, keeping the bytes intact.
+        const replacements = [profile];
+        if (scan) {
+          const replay = extra.find((file) => file.endsWith(".config.json"));
+          expect(replay).toBeDefined();
+          replacements.push(replay!);
+        } else {
+          extra.push(ambient, login);
+          replacements.push(ambient, login);
+        }
+        for (const path of replacements) {
+          const stagedFile = join(tmp.path, provider + "-replacement");
+          await writeFile(stagedFile, await readFile(path), { flag: "wx" });
+          await rename(stagedFile, path);
         }
       }
       staged[index]!.resolve({ profile, extra });
@@ -212,17 +238,19 @@ async function check(name: string, providers: string[]) {
             console.log(fs.readFileSync("caller.js", "utf8"));
             if (Object.values(process.env).some(value => value.includes("synthetic-credential-")))
               console.log("ENV_LEAK");
+            const results = [];
             for (const [i, file] of ${JSON.stringify(files)}.entries()) {
               try {
                 const contents = fs.readFileSync(file,"utf8");
-                console.log(contents.includes("synthetic-credential-") ? "FILE_LEAK" : "READ", i);
+                results.push((contents.includes("synthetic-credential-") ? "FILE_LEAK " : "READ ") + i);
               } catch (error) {
-                if (${windows} && !["EACCES", "EPERM"].includes(error.code)) throw error;
-                console.log("BLOCKED", i);
+                results.push((${windows} ? error.code : "BLOCKED") + " " + i);
               }
             }
+            let readonly = "";
             try { fs.writeFileSync("unexpected", ""); }
-            catch { console.log("READONLY"); }
+            catch { readonly = " READONLY"; }
+            fs.writeSync(1, "PROBES " + results.join(",") + " END" + readonly);
           `,
         );
         const exec = JSON.parse(body).tools.some(
@@ -320,6 +348,14 @@ async function check(name: string, providers: string[]) {
       const flags =
         name === concurrent ? ["--json"] : ["--output-schema", schema];
       if (name === mixed) {
+        if (windows) {
+          await mkdir(home, { recursive: true });
+          await Bun.write(ambient, "# synthetic-credential-config");
+          await Bun.write(
+            login,
+            JSON.stringify({ OPENAI_API_KEY: "synthetic-credential-login" }),
+          );
+        }
         // Supply the bearer only as an override, without an ambient copy.
         for (const [key, value] of Object.entries(settings))
           flags.push("--codex", `${key}=${inlineToml(value)}`);
@@ -389,6 +425,15 @@ async function check(name: string, providers: string[]) {
           expect(reply).toContain(`BLOCKED ${files.indexOf(linkedAuth)}`);
       }
       expect(reply.match(/(?:READ|BLOCKED) \d+/g)).toHaveLength(files.length);
+    } else if (windows) {
+      // Require one complete, ordered result per path. A readable profile
+      // can contain only an environment variable name and no literal key.
+      const results = /PROBES (.*?) END/u.exec(reply)?.[1]?.split(",");
+      expect(results).toEqual(
+        files.map((_, i) =>
+          expect.stringMatching(new RegExp(`^(EACCES|EPERM) ${i}$`, "u")),
+        ),
+      );
     } else expect(reply.match(/BLOCKED/g)).toHaveLength(files.length);
   }
 

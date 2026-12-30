@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { link, mkdir, readdir, unlink } from "node:fs/promises";
+import { link, mkdir, readdir, realpath, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import * as runtime from "../src/runtime.js";
 import { windowsSandbox } from "../src/windows-sandbox.js";
@@ -36,17 +36,44 @@ test.skipIf(process.platform !== "win32")(
     expect(await Bun.file(path).text()).toEqual(settings);
     expect(probe).not.toHaveBeenCalled();
     await unlink(path);
+    const profile = join(
+      home,
+      `codex_security_${crypto.randomUUID()}.config.toml`,
+    );
+    const replay = join(
+      home,
+      `codex_security_${crypto.randomUUID()}.config.json`,
+    );
+    await Bun.write(profile, "");
     const first = await start();
     expect(first).toBeDefined();
+    await Bun.write(replay, "{}");
+    await first!.protectProfile(replay);
+    async function targets() {
+      const [lease] = await readdir(active);
+      const directory = join(active, lease!);
+      const names = await readdir(directory);
+      return (
+        await Promise.all(names.map((name) => realpath(join(directory, name))))
+      ).sort();
+    }
+    const expected = (
+      await Promise.all([home, profile, replay].map((file) => realpath(file)))
+    ).sort();
+    expect(await targets()).toEqual(expected);
     const second = await start();
     expect(second).toBeDefined();
     expect(probe).toHaveBeenCalledTimes(1);
     expect(await readdir(active)).toHaveLength(2);
     await first![Symbol.asyncDispose]();
     expect(await readdir(active)).toHaveLength(1);
+    // A new client must keep both profiles protected after the writer closes.
+    expect(await targets()).toEqual(expected);
     const generated = await Bun.file(path).text();
     expect(generated).toContain("exec-server");
     await second![Symbol.asyncDispose]();
+    await unlink(profile);
+    await unlink(replay);
     expect(await readdir(active)).toEqual([]);
     expect(await readdir(home)).toEqual([]);
 

@@ -721,6 +721,7 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
       ...(process.platform === "win32"
         ? {
             ...windowsCredentialDenials(),
+            [join(server.home, "config.toml")]: literalDeny,
             [join(
               (await canonicalConfigPath(tmpdir())).replace(
                 /[*?[\]{}]/gu,

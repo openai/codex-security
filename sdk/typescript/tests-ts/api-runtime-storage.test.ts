@@ -663,6 +663,9 @@ test.each(["directory", "zip"])(
                 ":workspace_roots": "write",
                 [repository]: { ".": "read" },
                 [environment["CODEX_HOME"]!]: { ".": "deny" },
+                [join(environment["CODEX_HOME"]!, "config.toml")]: {
+                  ".": "deny",
+                },
                 [await runtime.preparePrivateLaunchRoot([])]: { ".": "deny" },
                 ...windowsCredentialDenials(),
                 ...(movedArchive ? {} : { [plugin]: { ".": "read" } }),

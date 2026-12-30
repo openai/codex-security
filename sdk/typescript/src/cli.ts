@@ -3071,7 +3071,9 @@ async function runCodexSkillProcess(
             },
             configuredCodexHome(processEnvironment),
           );
-          await writeCodexConfig(join(isolatedHome, "config.toml"), config);
+          const profile = join(isolatedHome, "config.toml");
+          await writeCodexConfig(profile, config);
+          await executor?.protectProfile(profile);
         } else credentialConfig = ambientConfig;
         selected = { ...selected, CODEX_HOME: isolatedHome };
       }

@@ -100,7 +100,8 @@ export async function windowsSandbox(
     async () => {
       // Leave operator-configured environments alone. Each active SDK client
       // holds one hard link to the same non-secret file in its managed home.
-      await recoverInterruptedClients(active, home);
+      const entries = await readdir(home);
+      await recoverInterruptedClients(active, home, entries);
       const saved = await lstat(path).catch(nullIfMissingFile);
       if (saved) {
         if (!saved.isFile() || saved.nlink < 2) return;
@@ -127,27 +128,38 @@ export async function windowsSandbox(
           await removeDenials(lease);
         }
       }
+      let next = 0;
+      async function deny(target: string, directory = false) {
+        try {
+          await symlink(
+            target,
+            join(lease, String(next++)),
+            directory ? "junction" : "file",
+          );
+        } catch (cause) {
+          if (nodeErrorCode(cause) !== "EPERM") throw cause;
+          throw new SandboxUnavailableError(
+            "Protecting Windows credentials requires permission to create symbolic links. Enable Developer Mode or grant the account this permission.",
+            { cause },
+          );
+        }
+      }
       try {
         // The elevated backend reconciles deny ACLs per sandbox group. Include
         // all active targets in every request, including later launches, so a
         // refresh cannot remove another client's credential masks.
-        for (const [i, target] of denied.entries()) {
+        for (const target of denied) {
           if (target === root) continue;
           const metadata = await stat(target).catch(nullIfMissingFile);
-          if (!metadata) continue;
-          try {
-            await symlink(
-              target,
-              join(lease, String(i)),
-              metadata.isDirectory() ? "junction" : "file",
-            );
-          } catch (cause) {
-            if (nodeErrorCode(cause) !== "EPERM") throw cause;
-            throw new SandboxUnavailableError(
-              "Protecting Windows credentials requires permission to create symbolic links. Enable Developer Mode or grant the account this permission.",
-              { cause },
-            );
-          }
+          if (metadata) await deny(target, metadata.isDirectory());
+        }
+        // A file moved into a protected Windows directory can retain its
+        // original ACL. Register native and saved profiles by path as well.
+        for (const file of entries) {
+          if (
+            /^codex_security_[a-f0-9-]{36}\.config\.(?:toml|json)$/u.test(file)
+          )
+            await deny(join(home, file));
         }
         if (saved) await link(path, reference);
         else {
@@ -156,6 +168,10 @@ export async function windowsSandbox(
         }
         return {
           environmentId,
+          // Validation and replay settings are written after registration.
+          async protectProfile(profile: string) {
+            await withCredentialHomeLock(executor, () => deny(profile), signal);
+          },
           async [Symbol.asyncDispose]() {
             await withCredentialHomeLock(executor, cleanup);
           },
@@ -316,12 +332,16 @@ function interrupted(name: string) {
   }
 }
 
-async function recoverInterruptedClients(active: string, home: string) {
+async function recoverInterruptedClients(
+  active: string,
+  home: string,
+  entries: string[],
+) {
   for (const entry of await readdir(active, { withFileTypes: true })) {
     if (entry.isDirectory() && interrupted(entry.name))
       await removeDenials(join(active, entry.name));
   }
-  for (const name of await readdir(home)) {
+  for (const name of entries) {
     if (!name.endsWith(".toml") || !interrupted(name.slice(0, -5))) continue;
     const reference = join(home, name);
     if (

@@ -216,6 +216,10 @@ describe("CodexSecurity policy API", () => {
     const sharedConfigPath = join(f.runtime.codexHome, "config.toml");
     await writeCodexConfig(sharedConfigPath, scanRuntimeCodexConfig({}));
     const sharedConfig = await readFile(sharedConfigPath, "utf8");
+    const sharedConfigDeny =
+      process.platform === "win32"
+        ? { [await realpath(sharedConfigPath)]: { ".": "deny" } }
+        : {};
 
     await f.generate();
 
@@ -231,6 +235,7 @@ describe("CodexSecurity policy API", () => {
           [await realpath(f.runtime.codexHome)]: { ".": "deny" },
           [await runtime.preparePrivateLaunchRoot([])]: { ".": "deny" },
           ...windowsCredentialDenials(),
+          ...sharedConfigDeny,
           [f.runtime.deepScanConfigPath!]: { ".": "deny" },
         },
       },
@@ -250,6 +255,7 @@ describe("CodexSecurity policy API", () => {
           [await realpath(f.runtime.codexHome)]: { ".": "deny" },
           [await runtime.preparePrivateLaunchRoot([])]: { ".": "deny" },
           ...windowsCredentialDenials(),
+          ...sharedConfigDeny,
           ...(process.platform === "win32"
             ? { [f.ambientCredentialsGlob]: "deny" }
             : {}),
@@ -306,10 +312,12 @@ describe("CodexSecurity policy API", () => {
           expect(filesystem[path]).toEqual({ ".": "deny" });
         }
         for (const name of ["auth.json", "config.toml"]) {
-          // A whole-home deny covers its files. Otherwise every platform
-          // protects the resolved credential paths.
+          // Windows also needs direct denials for files inside the home.
           expect(filesystem[await realpath(join(f.ambientHome, name))]).toEqual(
-            f.runtime.codexHome === f.ambientHome ? undefined : { ".": "deny" },
+            process.platform !== "win32" &&
+              f.runtime.codexHome === f.ambientHome
+              ? undefined
+              : { ".": "deny" },
           );
         }
         expect(filesystem[f.ambientCredentialsGlob]).toBe(

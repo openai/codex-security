@@ -357,12 +357,16 @@ export class CodexReviewRunner {
       async function protect(path: string, files: string[] = []) {
         const root = await canonicalConfigPath(expandHome(path, environment));
         filesystem[root] = deny;
-        // Directory denials don't cover linked credentials outside the home.
+        // Deny linked targets and Windows files with independent permissions.
         for (const file of files) {
           const target = await realCredentialPath(join(root, file)).catch(
             nullIfMissingPath,
           );
-          if (target && !isWithin(root, target)) filesystem[target] = deny;
+          if (
+            target &&
+            (process.platform === "win32" || !isWithin(root, target))
+          )
+            filesystem[target] = deny;
         }
       }
       for (const home of new Set([

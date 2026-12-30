@@ -437,8 +437,11 @@ Scans use an isolated Codex configuration. See
 for supported overrides and defaults.
 
 Windows defaults to `windows.sandbox = "elevated"` to enforce credential read
-denials. Explicit `windows.sandbox` settings remain unchanged; Codex reports
-policies unsupported by the selected backend.
+denials. The bundled elevated executor needs permission to create file symlinks
+to protect [credentials and provider profiles](cli.md#authentication), including
+profiles that reference environment variables. The SDK preserves explicit
+`windows.sandbox` settings. Codex reports policies unsupported by the selected
+backend.
 
 ### Load a project file
 

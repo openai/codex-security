@@ -738,7 +738,7 @@ export async function hasSharedLogin(home: string, file?: Stats | null) {
   return copy?.isFile() === true;
 }
 
-/** Include credential files outside the denied directories, including shared logins. */
+/** Include linked credentials and files that may not inherit directory permissions. */
 export async function credentialDenials(
   homes: readonly string[],
   roots: readonly string[],
@@ -747,8 +747,13 @@ export async function credentialDenials(
   const paths = [...roots];
   for (const home of homes) {
     for (const target of await credentialFilePaths(home, profile)) {
-      // A second mask inside a denied directory fails in the Linux sandbox.
-      if (!paths.some((path) => isWithin(path, target))) paths.push(target);
+      // A second mask inside a denied directory fails on Linux. Windows
+      // files moved into the home can retain their original permissions.
+      const covered =
+        process.platform === "win32"
+          ? paths.includes(target)
+          : paths.some((path) => isWithin(path, target));
+      if (!covered) paths.push(target);
     }
   }
   return paths;
@@ -2156,6 +2161,7 @@ async function credentialFilePaths(
   profile?: unknown,
 ): Promise<string[]> {
   const files = ["auth.json", "config.toml"];
+  if (process.platform === "win32") files.push(SHARED_LOGIN_COPY);
   if (typeof profile === "string" && /^[A-Za-z0-9_-]+$/u.test(profile))
     files.push(`${profile}.config.toml`);
   const paths = await Promise.all(

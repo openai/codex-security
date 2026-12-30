@@ -225,10 +225,9 @@ in the OS account's home directory. The directory
 must be writable and private. It holds Deep worker snapshots, validation
 homes, and the contents of profiles with literal credentials or other private
 settings. Native Codex looks up profiles by name, so the SDK links these files
-into the managed Codex home. On Windows those profiles require permission to
-create file symlinks, for example through Developer Mode. Validation, patching,
-patch risk assessment, and fix verification default to the elevated Windows
-sandbox. An explicitly selected backend must support read restrictions.
+into the managed Codex home. Validation, patching, patch risk assessment, and
+fix verification default to the elevated Windows sandbox. An explicitly
+selected backend must support read restrictions.
 
 On Windows, the bundled CLI can run scans and provider validation concurrently
 in elevated sandboxes. Each client keeps its own credentials and session
@@ -236,8 +235,15 @@ history. Local tool executors use `.codex-security-windows-sandbox` in the OS
 account's home directory for native setup. Keep that directory private and
 writable. The SDK temporarily installs `environments.toml` in its managed
 homes to start the executors over standard input and output. It preserves
-existing custom environments. Protecting linked credentials during concurrent
-runs requires file symlink permissions.
+existing custom environments.
+
+Moving a Windows file into a protected directory can preserve its old
+permissions. The SDK registers login files, configuration files, provider
+profiles and saved replay settings individually so the elevated sandbox can
+deny reads when tools start. This requires permission to create file symlinks
+even for profiles that only reference environment variables. If the SDK
+cannot create a required link, it stops the launch. Enable Developer Mode or
+ask your administrator for the symlink permission.
 
 Windows sandbox accounts are shared across installations. If another Codex
 home resets their passwords during a scan, the SDK lets one executor repair
