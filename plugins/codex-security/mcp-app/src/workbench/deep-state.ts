@@ -455,7 +455,10 @@ export async function deepScanCommand(
         request.resumeGeneration !== undefined
       ) {
         const scan = completionScan(db, scanId);
-        if (!scan.target_snapshot_digest || (await targetWarning(db, scan)))
+        if (
+          !scan.target_snapshot_digest ||
+          (await targetWarning(db, scan, true))
+        )
           throw new Error(
             "Cannot verify the saved checkout. Restore the original snapshot or cancel the paused scan.",
           );

@@ -137,7 +137,7 @@ export const commands = {
   "acknowledge-deep-scan-result": command("scan-id"),
   "claim-deep-scan-coordinator": longCommand(
     "scan-id thread-id",
-    "claim-token coordinator-generation resume-generation",
+    "claim-token coordinator-generation resume-generation model reasoning-effort",
   ),
   "upsert-deep-scan-worker": longCommand(
     "scan-id worker-id kind status prompt-path artifact-dir",

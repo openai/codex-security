@@ -53,7 +53,11 @@ export async function findingSourceWarnings(
   );
 }
 
-export async function targetWarning(db: DatabaseSync, scan: CompletionScan) {
+export async function targetWarning(
+  db: DatabaseSync,
+  scan: CompletionScan,
+  fullCheckout = false,
+) {
   const working = scan.diff_target_kind === "working_tree";
   if (!working && !scan.target_snapshot_digest) return null;
   const revision = String(
@@ -85,7 +89,7 @@ export async function targetWarning(db: DatabaseSync, scan: CompletionScan) {
       },
       revision,
       expected,
-      { headChanged: drift.head, fullCheckout: false },
+      { headChanged: drift.head, fullCheckout },
     );
     if (!capture)
       return revision === "unversioned"

@@ -235,6 +235,8 @@ export class WorkbenchDeepScanStore {
       scanId,
       threadId,
       resumeGeneration: input.resumeGeneration,
+      model: input.model,
+      reasoningEffort: input.reasoningEffort,
       coordinatorGeneration: this.coordinatorGeneration(scanId),
       claimToken: handoffClaimToken || undefined,
     });

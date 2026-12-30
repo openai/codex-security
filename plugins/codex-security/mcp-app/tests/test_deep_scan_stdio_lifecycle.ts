@@ -251,12 +251,31 @@ for (const expired of [false, true]) {
     async (fixture) => {
       await fixture.workerMode("quota");
       const first = await fixture.connect();
+      const before = { model: "gpt-5.6-sol", reasoning_effort: "high" };
+      const after = { model: "gpt-6.1-sol", reasoning_effort: "low" };
+      const git = (...args: string[]) =>
+        exec("git", ["-C", fixture.targetPath, ...args]);
+      if (!expired) {
+        await git("init", "-q");
+        await git("add", "fixture.py");
+        await git(
+          "-c",
+          "user.name=Fixture",
+          "-c",
+          "user.email=fixture@example.org",
+          "commit",
+          "--no-gpg-sign",
+          "-qm",
+          "baseline",
+        );
+      }
       const claimed = expired
         ? undefined
         : (await handoff(fixture, first)).resume;
       const paused = await first.success(
         startTool,
         claimed ?? { targetPath: fixture.targetPath },
+        { [turnMetadata]: before },
       );
       const { scanId, resumeGeneration } = paused;
       assert.equal(paused.status, "interrupted");
@@ -267,6 +286,11 @@ for (const expired of [false, true]) {
       await fixture.workerMode("complete");
       const next = await fixture.connect();
       const identity = claimed ?? { scanId };
+      const settings = () =>
+        fixture.query(
+          "SELECT model, reasoning_effort FROM scans WHERE id=?",
+          scanId,
+        );
       assert.equal(
         (await next.success(startTool, identity)).resumeGeneration,
         resumeGeneration,
@@ -300,6 +324,19 @@ for (const expired of [false, true]) {
           /checkout/i,
         );
         await rm(extra);
+        const file = path.join(fixture.targetPath, "fixture.py");
+        const original = await readFile(file);
+        await git("update-index", "--assume-unchanged", "fixture.py");
+        await writeFile(file, "# changed");
+        assert.equal((await git("status", "--porcelain")).stdout, "");
+        assert.match(
+          toolError(
+            await next.call(startTool, resume, { [turnMetadata]: after }),
+          ),
+          /checkout/i,
+        );
+        assert.deepEqual(settings(), before);
+        await writeFile(file, original);
       }
       assert.equal((await fixture.starts()).length, 2);
       await writeFile(
@@ -309,6 +346,7 @@ for (const expired of [false, true]) {
       const finished = await next.success(startTool, resume, {
         [turnMetadata]: {
           thread_id: threadId,
+          ...after,
           thread_source: "security_scan",
           turn_id: "resumed",
         },
@@ -316,7 +354,20 @@ for (const expired of [false, true]) {
       assert.equal(finished.scanId, scanId);
       if (expired) assert.match(finished.instructions, /deadline expired/);
       assert.equal(finished.completedAudits, expired ? 1 : 2);
-      assert.equal((await fixture.starts()).length, expired ? 2 : 3);
+      const workers = await fixture.starts();
+      assert.equal(workers.length, expired ? 2 : 3);
+      // Scan history reflects the coordinating turn, even if no new audit can run.
+      assert.deepEqual(settings(), after);
+      if (!expired) {
+        assert.equal((await git("ls-files", "-v")).stdout, "h fixture.py\n");
+        checkWorker(
+          fixture,
+          workers[2],
+          scanId,
+          after.model,
+          after.reasoning_effort,
+        );
+      }
       const sealed = await fixture.scan(scanId);
       assert.equal(sealed.reportAvailable, true);
       assert.ok(

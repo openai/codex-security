@@ -3,7 +3,11 @@ import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { parseJson } from "../helpers/json";
 import { isRecord } from "../record";
-import { deepClaimError, requireOrchestrator } from "./deep-coordinator";
+import {
+  deepClaimError,
+  requireOrchestrator,
+  saveWorkerSettings,
+} from "./deep-coordinator";
 import { timestamp, upsert } from "./deep-workers";
 import { matchesGeneration, repositoryScope } from "./repository-scope";
 import { saved } from "./running-scan";
@@ -124,14 +128,9 @@ export function beginRegistered(
     throw new Error("Deep Scan orchestration requires a scan in deep mode.");
   if (request.joinOnly && stored.existing === null && stored.config === null)
     return { newScanTarget: path };
-  const model = optionalText(request.model, 200);
-  if (
-    (stored.existing === null || stored.existing === "running") &&
-    (model || request.reasoningEffort !== undefined)
-  )
-    db.prepare(
-      "UPDATE scans SET model=COALESCE(?,model),reasoning_effort=COALESCE(?,reasoning_effort) WHERE id=?",
-    ).run(model, request.reasoningEffort ?? null, scanId);
+  // A paused scan records the new settings only when its resume claim commits.
+  if (stored.existing === null || stored.existing === "running")
+    saveWorkerSettings(db, request);
   const config =
     stored.config === null
       ? stored.existing === null
