@@ -553,18 +553,18 @@ jobs:
           node --experimental-strip-types --test --test-reporter=tap
           --test-name-pattern="^Deep worker (runtime settings|executable selection)$"
           tests/test_deep_scan_executor.ts
-      - name: Test report projections on Windows
+      - name: Test MCP helper paths on Windows
+        if: matrix.shard == 1
+        working-directory: plugins/codex-security/mcp-app
+        env: *windows-shard-env
+        run: node --experimental-strip-types --test --test-reporter=tap tests/test_helper_files.ts tests/test_normalize_candidates.ts
+      - name: Test scan projections and SARIF source paths on Windows
         if: matrix.shard == 1
         env: *windows-shard-env
         run: >-
           node --experimental-strip-types --test
           --test-reporter=./.github/scripts/require_native_report.mts
           plugins/codex-security/mcp-app/tests/test_scan_projections.ts
-      - name: Test MCP helper paths on Windows
-        if: matrix.shard == 1
-        working-directory: plugins/codex-security/mcp-app
-        env: *windows-shard-env
-        run: node --experimental-strip-types --test --test-reporter=tap tests/test_helper_files.ts tests/test_normalize_candidates.ts
       - name: Test MCP app with long saved patch paths on Windows
         if: matrix.shard == 4
         working-directory: plugins/codex-security/mcp-app
