@@ -137,7 +137,7 @@ export async function readRolloutUsage(
   let boundary = false;
   let directControl = false;
   let current: unknown;
-  let afterCompletion = false;
+  let completionEnd: "task_complete" | "turn_aborted" | undefined;
   let completionMeasured = false;
   let receipts: Tokens | undefined;
   let observed = emptyTokens();
@@ -221,7 +221,7 @@ export async function readRolloutUsage(
   for await (const line of lines) {
     const first = ++lineNumber === 1;
     if (line.at(-1) !== 10) {
-      if (!afterCompletion) warnings.add("rollout_record_incomplete");
+      if (!completionEnd) warnings.add("rollout_record_incomplete");
       continue;
     }
     let event: unknown;
@@ -254,18 +254,20 @@ export async function readRolloutUsage(
       continue;
     }
     if (!isRecord(event)) {
-      if (boundary && !afterCompletion) warnings.add("rollout_record_invalid");
+      if (boundary && !completionEnd) warnings.add("rollout_record_invalid");
       continue;
     }
     const { payload, type } = event;
     if (!isRecord(payload)) continue;
     const message = type === "event_msg" ? payload.type : undefined;
     const turn = payload.turn_id ?? undefined;
-    // A response receipt can trail a terminal event. Only its explicit
-    // thread and turn can bind it to the scan after the counter window closes.
-    if (afterCompletion) {
-      if (message === "task_started") break;
-      if (
+    // A closed turn accepts only explicitly bound late receipts. A same-ID
+    // restart after an abort goes through the usual start and replay handling.
+    if (completionEnd) {
+      if (message === "task_started") {
+        if (completionEnd !== "turn_aborted" || turn !== completedTurnId) break;
+        completionEnd = undefined;
+      } else if (
         type !== "token_usage_record" ||
         turn !== completedTurnId ||
         payload.thread_id !== threadId
@@ -325,8 +327,8 @@ export async function readRolloutUsage(
           if (message === "turn_aborted") warnings.add("turn_interrupted");
         }
       }
-      afterCompletion =
-        completedTurnId !== undefined && terminal === completedTurnId;
+      if (completedTurnId !== undefined && terminal === completedTurnId)
+        completionEnd = message;
     } else if (type === "compacted") {
       legacy.compacted();
       const time = timestamp(event.timestamp);
