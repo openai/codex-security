@@ -59,7 +59,7 @@ export function otherRunningDeepScans(
     if (!old(updatedAt)) return false;
     return !coordinatorLeaseLive(
       database,
-      JSON.parse(String(run.dir)),
+      JSON.parse(String(run.dir)) as string,
       scan.scanId,
       { coordinatorGeneration: Number(run.coordinator_generation), updatedAt },
       new Date(now).toISOString(),
@@ -93,6 +93,9 @@ export function workspaceVersion(db: DatabaseSync, id: string) {
     default_scope,user_context,deep_scan_config_json) AS setup FROM workspaces WHERE id=?`,
     )
     .get(id)!;
-  const digest = hash("sha256", asciiJsonArray(JSON.parse(String(row.setup))));
+  const digest = hash(
+    "sha256",
+    asciiJsonArray(JSON.parse(String(row.setup)) as (string | null)[]),
+  );
   return { digest, version: digest + "." + row.updated_at };
 }

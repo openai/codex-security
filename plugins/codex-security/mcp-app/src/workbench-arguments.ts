@@ -56,7 +56,7 @@ export function scanUuid(
 export const shortScanPrefixMessage =
   "Scan ID prefixes must be at least eight characters.";
 
-// SQLite substr counts code points. Measure the original prefix before case folding.
+// Count code points before lowercasing, which can expand a character.
 export function scanLookup(requested: string) {
   const uuid = scanUuid(requested, "lookup");
   if (uuid) return { uuid };

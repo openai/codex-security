@@ -239,7 +239,7 @@ export async function savedExport(path: string, payload: unknown) {
           "SELECT json_quote(active_scan_id) AS id FROM workspaces WHERE id=?",
         )
         .get(scan.workspace_id);
-      const active = owner && JSON.parse(String(owner.id));
+      const active: unknown = owner && JSON.parse(String(owner.id));
       const saved = scanResult(db, id);
       const selected =
         active === id

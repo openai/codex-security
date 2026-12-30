@@ -161,7 +161,16 @@ test(
     });
     await compareFindings({ targetId, offset: 1, limit: 1 });
     await compareFindings({ query: "\u0085STRASSE\u3000" });
-    await compareFindings({ query: "%" });
+    // The literal percent sign is beyond the title preview.
+    const matches = await compareFindings({
+      repository: targetPath,
+      query: "%",
+    });
+    assert.deepEqual(
+      matches.map((row) => row.occurrenceId),
+      ["c"],
+    );
+    assert.equal(matches[0].title, page[0].title);
 
     await compareRepositories();
     await compareRepositories({ status: "not_scanned" });

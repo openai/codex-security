@@ -94,6 +94,12 @@ export interface ContractHelpers {
     path: string,
     cwd: string,
     roots: readonly string[],
-    mode: "campaign",
-  ): { path: string; cleanup(): void; allows(path: string): boolean };
+    mode: "campaign" | "patch",
+  ): {
+    path: string;
+    cleanup(): void;
+    allows(path: string): boolean;
+    safeHelpers(path: string): Promise<boolean>;
+    verifyLinkedTools(): void;
+  };
 }

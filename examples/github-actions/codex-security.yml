@@ -26,6 +26,8 @@ jobs:
        github.event.pull_request.draft == false)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      exit-code: ${{ steps.scan.outputs.exit-code }}
     permissions:
       contents: read
       id-token: write
@@ -148,3 +150,20 @@ jobs:
             ${{ runner.temp }}/codex-security-scan/report.md
             ${{ runner.temp }}/codex-security-scan/scan-manifest.json
             ${{ runner.temp }}/codex-security-scan/findings.json
+
+  # Require this check in repository rules because GitHub accepts skipped jobs.
+  scan-completion:
+    name: Codex Security ${{ github.event_name == 'pull_request' && 'scan' || 'full scan' }} completion
+    needs: scan
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check the scan result
+        env:
+          SCAN_RESULT: ${{ needs.scan.result }}
+          SCAN_EXIT_CODE: ${{ needs.scan.outputs.exit-code }}
+        run: |
+          echo "Scan job $SCAN_RESULT, CLI exit code ${SCAN_EXIT_CODE:-missing}"
+          test "$SCAN_RESULT" = success && test "$SCAN_EXIT_CODE" = 0

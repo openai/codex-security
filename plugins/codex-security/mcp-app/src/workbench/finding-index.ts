@@ -2,7 +2,7 @@ import * as lists from "./collection-filters";
 import { lstatSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { expandHome } from "../helpers/resolve-security-md";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { findingSearch, previewText } from "./finding-text";
 import { decodedRows, iterateRows } from "./sqlite-rows";
@@ -130,10 +130,14 @@ export async function listGlobalFindings(
     // Search the full text but only load descriptions for the requested page.
     const source = `FROM finding_occurrences o JOIN scans s ON s.id=o.scan_id
       JOIN security_targets t ON t.id=s.target_id WHERE o.id=?`;
-    const search =
-      query &&
-      database.prepare(`SELECT 1 ${source} AND (
-      ${findingSearch(database, decoder, query)} OR finding_matches(CAST(t.current_path AS BLOB)))`);
+    let search: StatementSync | undefined;
+    if (query) {
+      let match = findingSearch(database, decoder, query);
+      // Only global and targetId searches include the checkout path.
+      if (request.repository === undefined)
+        match += " OR finding_matches(CAST(t.current_path AS BLOB))";
+      search = database.prepare(`SELECT 1 ${source} AND (${match})`);
+    }
     const description = database.prepare(`
       SELECT json_object('title',o.title,'summary',o.summary,'severity',o.severity,
         'scope',s.scope,'targetId',s.target_id,'targetPath',t.current_path,
@@ -161,9 +165,9 @@ export async function listGlobalFindings(
       .slice(offset, offset + limit)
       .map(({ group, status }) => {
         const { latest, decision } = group;
-        const item: Description = JSON.parse(
+        const item = JSON.parse(
           String(description.get(latest.id)!.details),
-        );
+        ) as Description;
         const last = latestScan.get(scope ? "" : latest.generation);
         const scans = [...group.scans].sort(
           ([idA, a], [idB, b]) =>
