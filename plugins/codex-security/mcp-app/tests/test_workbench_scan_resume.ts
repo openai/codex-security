@@ -96,6 +96,7 @@ test(
       dbPath,
       openDatabase,
       prepareRegistration,
+      registerScan,
       targetPath: repository,
     } = await createRepositoryHistory(t);
     const args = await prepareRegistration("output", {
@@ -151,7 +152,10 @@ test(
       join(repository, ".git/info/attributes"),
       "* filter=broken\n",
     );
-    assert.match((await compare()).unavailable, /fixture\\u202e\.py.*'broken'/);
+    const failure =
+      /Could not snapshot the selected working-tree changes: .*fixture\\u202e\.py.*'broken'/u;
+    await assert.rejects(registerScan("broken", {}), failure);
+    assert.match((await compare()).unavailable, failure);
     await rename(repository, repository + "-moved");
     await symlink(repository + "-moved", repository);
     assert.match((await compare()).unavailable, /replaced/);
@@ -161,8 +165,8 @@ test(
 );
 
 test("bulk recovery still rejects dirty submodules", linux, async (t) => {
-  const { targetPath, git, commit, command, registerStandard } =
-    await createRepositoryHistory(t);
+  const repo = await createRepositoryHistory(t);
+  const { targetPath, git, commit, command, registerStandard } = repo;
   git("clone", "-q", targetPath, "lib");
   git("add", "--no-warn-embedded-repo", "lib");
   commit("-qm", "track submodule");
@@ -173,6 +177,12 @@ test("bulk recovery still rejects dirty submodules", linux, async (t) => {
     command("get-cli-scan-resume", { scanId, allowUnavailable: true }),
     /Dirty Git submodules/,
   );
+  // A concurrent session change must not mask the submodule error.
+  const writer = new DatabaseSync(repo.dbPath);
+  t.after(() => writer.close());
+  const pending = resumeCliScan(repo.openDatabase(), scanId, true);
+  writer.exec("UPDATE scans SET continuation_thread_id='new-owner'");
+  await assert.rejects(pending, /Dirty Git submodules/);
 });
 
 test(

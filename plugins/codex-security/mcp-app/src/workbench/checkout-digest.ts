@@ -765,16 +765,13 @@ export async function worktreeContentDigest(
   root: string,
   pathspec: string,
   expected?: ExpectedDigest,
-  {
-    copy,
-    order,
-    reportDiffError,
-  }: {
+  options: {
     copy?: CheckoutReplay;
     order?: "component";
     reportDiffError?: boolean;
   } = {},
 ) {
+  const { copy, order } = options;
   const replay = copy?.repositories.get(root);
   if (copy && !replay) return;
   const run = (args: string[], env?: NodeJS.ProcessEnv, output?: number) =>
@@ -866,16 +863,14 @@ export async function worktreeContentDigest(
         stable ? { GIT_DIFF_OPTS: "" } : undefined,
         output,
       );
-      if (diff.status !== 0) {
-        // Remediation comparisons return no digest when Git cannot compare.
-        if (!reportDiffError) return;
-        const reason = diff.stderr?.toString().trim().replace(/\r?\n/gu, "; ");
-        throw new SnapshotDiffError(
-          "Could not snapshot the selected working-tree changes" +
-            (reason ? ": " + escapeControls(reason) : "."),
-        );
-      }
-      return trackedHash(output, stable, hash);
+      if (diff.status === 0) return trackedHash(output, stable, hash);
+      // Remediation comparisons return no digest when Git cannot compare.
+      if (!options.reportDiffError) return;
+      const reason = diff.stderr?.toString().trim().replace(/\r?\n/gu, "; ");
+      throw new SnapshotDiffError(
+        "Could not snapshot the selected working-tree changes" +
+          (reason ? ": " + escapeControls(reason) : "."),
+      );
     } finally {
       if (output !== undefined) closeSync(output);
       rmSync(temporary, { recursive: true, force: true });

@@ -217,15 +217,14 @@ export async function resumeCliScan(
         throw new Error(retry);
     });
   };
-  let digest;
-  try {
-    digest = await checkout.digest(String(scan.target_snapshot_digest));
-  } catch (error) {
-    if (!(error instanceof SnapshotDiffError)) throw error;
-    return unavailable(error.message);
-  } finally {
-    checkSavedScan();
-  }
+  const digest = await checkout
+    .digest(String(scan.target_snapshot_digest))
+    .catch((error: unknown) => {
+      if (error instanceof SnapshotDiffError) return error;
+      throw error;
+    });
+  checkSavedScan();
+  if (digest instanceof SnapshotDiffError) return unavailable(digest.message);
   if (!alive()) return unavailable(replaced);
   if (!digest || digest !== scan.target_snapshot_digest || !checkout.current())
     return unavailable(changed);
