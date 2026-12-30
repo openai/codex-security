@@ -1,9 +1,7 @@
 import { comparePythonVersions } from "./python-version.js";
 
-// At most one qualifier after the dotted numeric core, such as Final, jre8 or M1.
-// A number attached to the qualifier can continue with dotted numbers, as in
-// Liferay's quarterly releases 2024.Q1.13.
-const suffix = /^(?:([.-]?)([A-Za-z]+)(?:([.-]?)(\d+)((?:\.\d+)*))?)?$/u;
+// One optional qualifier with a numeric suffix, as in Final, jre8 or Q1.13.
+const suffix = /^(?:([.-]?)([A-Za-z]+)(?:([.-]?)(\d+(?:\.\d+)*))?)?$/u;
 // Stop only at a qualifier or the end. Empty dotted components and non-ASCII
 // digits can extend Maven's numeric core beyond what we can parse.
 const leadingNumbers = /^\d+(?:\.\d+)*(?=$|-|\.?[A-Za-z])/u;
@@ -21,28 +19,27 @@ const aliases = new Map([
 function parseQualifier(text: string) {
   const parts = suffix.exec(text);
   if (!parts) return;
-  const [, prefix, label, separator, digits, rest = ""] = parts;
+  const [, prefix, label, separator, serial = ""] = parts;
   let qualifier = label?.toLowerCase() ?? "";
-  if (rest && separator) return;
   if (
     separator &&
     (prefix !== "-" || !/^(alpha|beta|milestone|rc|cr|sp)$/u.test(qualifier))
   )
     return;
   // Maven expands the single letters a, b and m only when a digit follows.
-  if (qualifier.length > 1 || digits !== undefined)
+  if (qualifier.length > 1 || serial)
     qualifier = aliases.get(qualifier) ?? qualifier;
-  // Final1.2 stays unsupported. The alias disappears and leaves the numbers.
-  if (rest && !qualifier) return;
-  const serial = BigInt(digits ?? 0);
+  // Only attached numbers form a dotted list. Final1.2 loses the qualifier.
+  if (serial.includes(".") && (separator || !qualifier)) return;
+  const nonzero = /[1-9]/u.test(serial);
   let rank = qualifiers.indexOf(qualifier);
   if (rank < 0) rank = qualifiers.length;
   // In Final1 the alias disappears, leaving a number. Maven sorts that
   // after all named qualifiers. A trailing zero disappears as well.
-  if (!qualifier && serial !== 0n) rank = qualifiers.length + 1;
+  if (!qualifier && nonzero) rank = qualifiers.length + 1;
   // A zero serial disappears, so 1.0-rc.0 is the same release as 1.0-rc.
-  const dotted = separator === "." && serial !== 0n;
-  return { qualifier, serial, rank, dotted, serials: `${serial}${rest}` };
+  const dotted = separator === "." && nonzero;
+  return { qualifier, serial: serial || "0", rank, dotted };
 }
 
 function numbers(version: string) {
@@ -78,5 +75,5 @@ export function compareMavenVersions(left: string, right: string) {
   // Maven orders -rc-9 like -rc9, but -rc.1 sorts after both.
   if (a.dotted !== b.dotted) return a.dotted ? 1 : -1;
   // Zero-padded like the numeric core, so Q1.0 is Q1 and Q3 precedes Q3.5.
-  return comparePythonVersions(a.serials, b.serials);
+  return comparePythonVersions(a.serial, b.serial);
 }
