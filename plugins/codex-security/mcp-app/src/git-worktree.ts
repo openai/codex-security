@@ -179,3 +179,24 @@ function compareLfs(pointer: RegExp) {
     send();
   }
 }
+
+// C-quoted paths represent bytes. Callers decide whether to compare those
+// bytes directly or decode the unescaped value as UTF-8.
+export const quotedGitPath = /"((?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*)"/;
+const escapeCodes: Record<string, string> = {
+  a: "\x07",
+  b: "\b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  v: "\v",
+};
+
+export function decodeGitPathBytes(value: string) {
+  return value.replace(/\\([0-3][0-7]{2}|.)/g, (_, code: string) =>
+    code.length === 3
+      ? String.fromCharCode(parseInt(code, 8))
+      : (escapeCodes[code] ?? code),
+  );
+}
