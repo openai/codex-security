@@ -45,6 +45,19 @@ async function publication(root: string) {
   };
 }
 
+// Capture what Workbench receives when a test does not need a saved legacy draft.
+export async function submittedDraft(context: ArtifactContext, input: unknown) {
+  let draft: Awaited<ReturnType<typeof readJson>>;
+  const result = await draftApi.recordCodexSecurityScanDraftViaWorkbench(
+    context,
+    input,
+    async (args: string[]) => {
+      draft = await readJson(args[args.indexOf("--draft-path") + 1]);
+    },
+  );
+  return { draft, result };
+}
+
 // Unit publication boundary; real lock/binding behavior is covered by the workbench integration suite.
 export async function recordCodexSecurityScanDraft(
   context: ArtifactContext,

@@ -25,6 +25,7 @@ import {
   finding,
   recoveryPair,
   savedWorker,
+  stoppedWorker,
   recoverAndFinalize,
   dateDraftFiles,
 } from "./scan-identity-recovery-fixture.ts";
@@ -1086,7 +1087,7 @@ for (const layout of ["parent", "worker"] as const)
 for (const archived of [false, true])
   for (const source of ["result", "checkpoint"])
     test(`stopping skips an invalid worker duplicate in a ${source}, archived=${archived}`, async (t) => {
-      const { normal, recovered, recover } = await recoveryPair(t, "deep");
+      const { recovered, recover } = await stoppedWorker(t);
       const current = await worker(recovered);
       const target = archived
         ? await worker(current, "attempts/attempt-1")
@@ -1100,9 +1101,9 @@ for (const archived of [false, true])
       ]);
       if (source === "result") await writeJson(target.findingsPath, draft);
       else await target.checkpoint(draft);
-      await normal.writeFindings([valid, independent], { complete: true });
       const result = await recover({
-        workers: [{ ...savedWorker(current.root), attempt: archived ? 2 : 1 }],
+        ...savedWorker(current.root),
+        attempt: archived ? 2 : 1,
       });
       assert.deepEqual(result.recovered.map((row) => row.title).sort(), [
         "Sibling",
@@ -1475,11 +1476,11 @@ function selectedCheckpoint(w: DraftFixture) {
 
 for (const moved of [false, true])
   test(`a partial worker revision respects the selected paths, moved=${moved}`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
     // Older workers received "." when the host selected multiple files.
-    (
-      normal.context.targetContract!.scope as Record<string, unknown>
-    ).requiredIncludePaths = ["src/example.py", "src/sibling.py"];
+    const { recovered, recover } = await stoppedWorker(t, [
+      "src/example.py",
+      "src/sibling.py",
+    ]);
     const w = await worker(recovered);
     const first = assessment("high", "First");
     const revision = {
@@ -1495,8 +1496,7 @@ for (const moved of [false, true])
     await dateDraftFiles(w.root, 100);
     await save(w.findingsDraft([revision, extra]));
     const expected = moved ? first : revision;
-    await normal.writeFindings([expected, extra], { complete: true });
-    const result = await recover({ workers: [savedWorker(w.root)] });
+    const result = await recover(savedWorker(w.root));
     assert.deepEqual(result.recovered.map((row) => row.title).sort(), [
       "Independent",
       "Review",
@@ -1512,7 +1512,7 @@ for (const moved of [false, true])
 
 for (const receipt of ["missing", "local", "shared", "deleted", "generic"])
   test(`a selected rejection needs its referenced receipt, receipt=${receipt}`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const { recovered, recover } = await stoppedWorker(t);
     const w = await worker(
       recovered,
       "artifacts/deep_discovery/reviewer/output",
@@ -1539,11 +1539,8 @@ for (const receipt of ["missing", "local", "shared", "deleted", "generic"])
       findings: [extra],
     });
     if (succeeded) await rm(path.join(dir, ref));
-    await normal.writeFindings([extra], { complete: true });
     const status = succeeded ? "succeeded" : "canceled";
-    const result = await recover({
-      workers: [savedWorker(w.root, "reviewer", status)],
-    });
+    const result = await recover(savedWorker(w.root, "reviewer", status));
     const unavailable = receipt === "missing" || receipt === "deleted";
     assert.deepEqual(
       result.recovered.map((row) => row.title).sort(),
@@ -1564,7 +1561,7 @@ for (const receipt of ["missing", "local", "shared", "deleted", "generic"])
 
 for (const reject of [true, false]) {
   test(`an unselected checkpoint adds evidence without withdrawing a selected report, rejection=${reject}`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const { recovered, recover } = await stoppedWorker(t);
     const w = await worker(recovered);
     const report = candidate("Accepted");
     const extra = candidate("Independent", "other");
@@ -1572,10 +1569,7 @@ for (const reject of [true, false]) {
     await dateDraftFiles(w.root, 100);
     const surfaces = reject ? [rejection] : [];
     await w.checkpoint({ ...w.draft({ surfaces }, true), findings: [extra] });
-    await normal.writeFindings([report, extra], { complete: true });
-    const results = await recover({
-      workers: [savedWorker(w.root, "reviewer", "succeeded")],
-    });
+    const results = await recover(savedWorker(w.root, "reviewer", "succeeded"));
     assert.deepEqual(results.recovered.map((row) => row.title).sort(), [
       "Accepted",
       "Independent",
@@ -1584,7 +1578,7 @@ for (const reject of [true, false]) {
 }
 
 async function archiveFixture(t: TestContext, live = false) {
-  const { normal, recovered, recover } = await recoveryPair(t, "deep");
+  const { recovered, recover } = await stoppedWorker(t);
   const current = await worker(
     recovered,
     live ? "artifacts/deep_discovery/workers/reviewer/output" : "reviewer",
@@ -1615,10 +1609,7 @@ async function archiveFixture(t: TestContext, live = false) {
     findings: [extra, candidate("Resolved", "settled")],
   });
   async function check(missing = false) {
-    await normal.writeFindings([report, extra], { complete: true });
-    const result = await recover({
-      workers: [{ ...savedWorker(current.root), attempt: 2 }],
-    });
+    const result = await recover({ ...savedWorker(current.root), attempt: 2 });
     assert.deepEqual(result.recovered.map((row) => row.title).sort(), [
       "Accepted",
       "Independent",
@@ -1690,7 +1681,7 @@ test("a retry cannot replace a missing archived receipt with a new local file", 
 
 for (const interrupted of [false, true])
   test(`a loose checkpoint cannot reopen a selected worker rejection, interrupted=${interrupted}`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const { recovered, recover } = await stoppedWorker(t);
     const w = await worker(recovered);
     await w.writeFindings([candidate("Rejected")]);
     const reject = () => w.finishReview({ surfaces: [rejection] });
@@ -1701,8 +1692,7 @@ for (const interrupted of [false, true])
     await w.checkpoint(
       w.findingsDraft([candidate("Rejected"), extra], { complete: true }),
     );
-    await normal.writeFindings([extra], { complete: true });
-    const result = await recover({ workers: [savedWorker(w.root)] });
+    const result = await recover(savedWorker(w.root));
     assert.deepEqual(
       result.recovered.map((row) => [row.title, row.candidateId]),
       [["Independent", rejection.id]],
@@ -1710,7 +1700,7 @@ for (const interrupted of [false, true])
   });
 
 test("a selected report sharing a surface ID does not undo a loose rejection of another candidate", async (t) => {
-  const { normal, recovered, recover } = await recoveryPair(t, "deep");
+  const { recovered, recover } = await stoppedWorker(t);
   const w = await worker(recovered);
   const report = candidate("Accepted", rejection.id);
   await w.writeFindings([report], { complete: true });
@@ -1718,8 +1708,7 @@ test("a selected report sharing a surface ID does not undo a loose rejection of 
   await w.checkpoint(w.findingsDraft([candidate("Rejected")]));
   await dateDraftFiles(w.root, 200, true);
   await w.checkpoint(w.draft({ surfaces: [rejection] }, true));
-  await normal.writeFindings([report], { complete: true });
-  const result = await recover({ workers: [savedWorker(w.root)] });
+  const result = await recover(savedWorker(w.root));
   assert.deepEqual(
     result.recovered.map((row) => [row.title, row.candidateId]),
     [["Accepted", rejection.id]],
