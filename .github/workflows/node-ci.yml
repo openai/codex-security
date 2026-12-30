@@ -555,16 +555,6 @@ jobs:
           node --experimental-strip-types --test --test-reporter=tap
           --test-name-pattern="^Deep worker (runtime settings|executable selection)$"
           tests/test_deep_scan_executor.ts
-      - name: Test discovery failure handling on Windows
-        if: matrix.shard == 1
-        env: *windows-shard-env
-        run: >-
-          node --experimental-strip-types --test
-          --test-reporter=./.github/scripts/require_native_report.mts
-          --test-name-pattern="^(discovery acceptance|a saved scan keeps|native dependency review|concurrent scan registrations)"
-          plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
-          plugins/codex-security/mcp-app/tests/test_workbench_scan_start.ts
-          plugins/codex-security/mcp-app/tests/test_workbench_workflow_state.ts
       - name: Test MCP helper paths on Windows
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app
@@ -609,6 +599,16 @@ jobs:
           TMPDIR: ${{ steps.windows-temp.outputs.path }}
           CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST: "true"
         run: bun test --timeout 360000 ./tests-ts/windows-machine-policy.test.ts
+      - name: Test discovery failure handling on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(discovery acceptance|a saved scan keeps|native dependency review|concurrent scan registrations)"
+          plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_start.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_workflow_state.ts
       - name: Set up Node 26 for the Windows UNC helper test
         if: matrix.shard == 3
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
