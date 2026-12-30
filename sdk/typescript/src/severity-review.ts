@@ -86,16 +86,11 @@ export async function reviewSeverity(
 ): Promise<SeverityDecision> {
   const decisions: SeverityDecision[] = [];
   for (let run = 0; run < runs; run++) decisions.push(await review());
-  // Exclusion is a distinct vote; any assessed severity wins a tied vote.
-  const levels = [...SCAN_SEVERITIES, null];
-  const count = (level: SeverityDecision["level"]) =>
-    decisions.filter((decision) => decision.level === level).length;
-  return decisions.reduce((winner, decision) => {
-    const difference = count(decision.level) - count(winner.level);
-    return difference > 0 ||
-      (difference === 0 &&
-        levels.indexOf(decision.level) < levels.indexOf(winner.level))
-      ? decision
-      : winner;
-  });
+  const votes = Map.groupBy(decisions, (decision) => decision.level);
+  // Visit levels in tie-break order, with exclusions last.
+  const winner = [...SCAN_SEVERITIES, null]
+    .map((level) => votes.get(level))
+    .filter((group) => group !== undefined)
+    .reduce((best, group) => (group.length > best.length ? group : best));
+  return winner[0]!;
 }

@@ -12,10 +12,12 @@ import {
   unsupportedWorkbenchResponse,
   type WorkbenchFields,
 } from "./workbench-arguments.js";
-import { preserveProfilePaths } from "./helpers/helper-files.js";
+import {
+  environmentValue,
+  preserveProfilePaths,
+} from "./helpers/helper-files.js";
 import { workbenchRequest } from "./workbench-request.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
-import { environmentValue } from "./helpers/helper-files.js";
 import { canonicalScanRoot, statePath } from "./workbench/state-path.js";
 
 const execFileAsync = promisify(execFile);
@@ -81,7 +83,8 @@ export async function savedScanCommand(
           ? { ...fields, patchBase64: Buffer.from(stdin).toString("base64") }
           : fields,
     },
-    (_key, value) => (typeof value === "string" ? value.toWellFormed() : value),
+    (_key, value: unknown) =>
+      typeof value === "string" ? value.toWellFormed() : value,
   );
   return executeWorkbench(command, input, signal);
 }
@@ -106,12 +109,18 @@ export async function runWorkbench(
   );
 }
 
-function workbenchExitMessage(error: unknown, command: string) {
-  if (!isRecord(error) || typeof error.stderr !== "string") return;
+function exitMessage(error: unknown, command: string, timeout: number) {
+  if (!isRecord(error)) return;
+  const operation = `Codex Security workbench ${command}`;
+  if (
+    error.killed === true &&
+    error.signal === "SIGTERM" &&
+    error instanceof Error
+  )
+    return `${operation} timed out after ${timeout / 1000} seconds: ${error.message}`;
+  if (typeof error.stderr !== "string") return;
   const stderr = error.stderr.trim();
   if (stderr) return stderr;
-
-  const operation = `Codex Security workbench ${command}`;
   if (typeof error.signal === "string")
     return `${operation} was terminated by signal ${error.signal}.`;
   if (typeof error.code === "number")
@@ -163,24 +172,11 @@ async function executeWorkbench(
       signal,
     },
   );
-  execution.child.stdin!.on("error", () => {
-    // The workbench may exit before consuming stdin; surface its process error.
-  });
-  execution.child.stdin!.end(input);
+  // A failed launch may leave no pipe. If it closes early, surface the
+  // process error from the execution promise.
+  execution.child.stdin?.on("error", () => {}).end(input);
   const { stdout } = await execution.catch((error: unknown) => {
-    if (
-      error instanceof Error &&
-      "killed" in error &&
-      error.killed === true &&
-      "signal" in error &&
-      error.signal === "SIGTERM"
-    ) {
-      throw new Error(
-        `Codex Security workbench ${command} timed out after ${timeout / 1000} seconds: ${error.message}`,
-        { cause: error },
-      );
-    }
-    const message = workbenchExitMessage(error, command);
+    const message = exitMessage(error, command, timeout);
     if (message) throw new Error(message, { cause: error });
     throw error;
   });

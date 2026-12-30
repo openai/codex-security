@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -14,6 +14,7 @@ import {
 } from "../scan-comparison.js";
 import {
   appServerTurnId,
+  canonicalConfigPath,
   codexSecurityCredentialHome,
   codexSecurityStateDirectory,
   executablePathForSpawn,
@@ -32,6 +33,8 @@ import {
   errorMessage,
 } from "../errors.js";
 import { configuredCodexHome, readCodexHomeConfig } from "../auth.js";
+import { nullIfMissingPath } from "../targets.js";
+import { isWithin } from "../trusted-executable.js";
 import {
   DEFAULT_CODEX_CONFIG,
   inlineToml,
@@ -131,6 +134,19 @@ export function reviewSqliteHome(
       );
 }
 
+function githubConfigDirectories(environment: NodeJS.ProcessEnv): string[] {
+  const override = environmentEntry(environment, "GH_CONFIG_DIR");
+  if (override) return [override];
+  // Keep the default protected even if gh now uses another location.
+  const fallback = join(homedir(), ".config", "gh");
+  const xdg = environmentEntry(environment, "XDG_CONFIG_HOME");
+  if (xdg) return [fallback, join(xdg, "gh")];
+  const appData = environmentEntry(environment, "APPDATA");
+  if (process.platform === "win32" && appData)
+    return [fallback, join(appData, "GitHub CLI")];
+  return [fallback, join(expandHome("~", environment), ".config", "gh")];
+}
+
 export class CodexReviewRunner {
   constructor(
     private readonly environment: NodeJS.ProcessEnv = process.env,
@@ -143,6 +159,7 @@ export class CodexReviewRunner {
     } = {},
     private readonly onDiagnostic?: DeduplicationDiagnosticObserver,
     private readonly surface: CodexSecuritySurface = "sdk",
+    private readonly originalCodexHome = configuredCodexHome(environment),
   ) {}
 
   async run<T>(review: CodexReview<T>): Promise<T> {
@@ -267,22 +284,37 @@ export class CodexReviewRunner {
         "workbench.sqlite3",
       );
       const filesystem: JsonObject = {};
-      for (const path of [
-        environmentEntry(environment, "CODEX_HOME") ||
-          join(homedir(), ".codex"),
+      // A scoped "." keeps paths literal even when they contain glob syntax.
+      const deny = { ".": "deny" };
+      async function protect(path: string, files: string[] = []) {
+        const root = await canonicalConfigPath(expandHome(path, environment));
+        filesystem[root] = deny;
+        // Directory denials don't cover linked credentials outside the home.
+        for (const file of files) {
+          const target = await realpath(join(root, file)).catch(
+            nullIfMissingPath,
+          );
+          if (target && !isWithin(root, target)) filesystem[target] = deny;
+        }
+      }
+      for (const home of new Set([
+        this.originalCodexHome,
+        configuredCodexHome(environment),
         codexSecurityCredentialHome(environment),
+      ]))
+        await protect(home, ["auth.json", "config.toml"]);
+      for (const home of new Set(githubConfigDirectories(environment)))
+        await protect(home, ["hosts.yml", "config.yml"]);
+      for (const path of new Set([
         reviewSqliteHome(environment, executionConfig),
         join(homedir(), ".ssh"),
-        environmentEntry(environment, "GH_CONFIG_DIR") ||
-          join(homedir(), ".config", "gh"),
+        join(expandHome("~", environment), ".ssh"),
         stateDatabase,
         `${stateDatabase}-wal`,
         `${stateDatabase}-shm`,
         directory,
-      ]) {
-        // A scoped "." keeps paths literal even when they contain glob syntax.
-        filesystem[resolve(expandHome(path, environment))] = { ".": "deny" };
-      }
+      ]))
+        await protect(path);
       const permissions = { extends: ":read-only", filesystem };
       args.push(
         "--config",
