@@ -521,6 +521,7 @@ test.each([
   ["crates.io", "SEMVER", "0", "0.62", "0.61.9", "0.62.0"],
   ["crates.io", "SEMVER", "0.16", "0.19.0", "0.16.0", "0.15.9"],
   ["Go", "SEMVER", "0", "19.03.9", "v19.3.8+incompatible", "v25.0.14"],
+  ["Go", "SEMVER", "0", "v19.03.9+incompatible", "v19.3.8", "v19.3.9"],
   ["Go", "SEMVER", "19.03.0", "v23.0.15", "v23.0.14", "v19.2.1"],
   ["Go", "ECOSYSTEM", "4.0", "136", "v135.9.9", "v3.9.9"],
   ["Go", "ECOSYSTEM", "0", "17.06.0-ce", "v17.5.0", "v28.5.2+incompatible"],
@@ -569,6 +570,9 @@ test("a malformed SemVer boundary stays undecided", () => {
   for (const fixed of [
     "1.0.25.1",
     "2018-05-19",
+    "2024+1",
+    "1.2+",
+    "1.2-rc.01+build",
     "1.02-rc.01",
     "9.6.0b1",
     "1.x",
@@ -952,6 +956,7 @@ test.each([
   ["nuget", "NuGet", "> 2.0, <= 3.0", "3.0", "2.0"],
   ["rubygems", "RubyGems", ">= 7.0.0.0, <= 7.0.2.1", "7.0.2.1", "7.0.2.2"],
   ["composer", "Packagist", "< 1.9.1", "1.9.1-RC1", "v1.9.1"],
+  ["go", "Go", "<= 28.5+incompatible", "v28.5.0+incompatible", "v28.5.1"],
   ["go", "Go", "< 0.17.0", "v0.16.0", "v0.17.0"],
   ["go", "Go", "< 17.06.0-ce", "v17.5.0", "v28.5.2+incompatible"],
   ["rust", "crates.io", "= 0.62", "0.62.0", "0.62.1"],
@@ -988,6 +993,7 @@ test.each([
   ["> 0, <= 5.10.9", "0.9.0", "5.10.10"],
   ["= 12.0", "12.0.0", "12.0.1"],
   ["<= 1.1", "1.1.0", "1.1.1"],
+  ["< 1.2+build.1", "1.2.0-rc.1", "1.2.0"],
   ["< 0.70", "0.70.0-rc.1", "0.70.0"],
   [">= 6.0, < 7", "6.0.0", "7.0.0"],
   [">= 0, < 1.2", "0.0.0-canary.1", "1.2.0"],
@@ -1004,64 +1010,6 @@ test.each([
 test("ordinary npm constraints keep their partial-version semantics", () => {
   expect(versionInRange("semver", "12.0.1", "= 12.0")).toBe(true);
   expect(versionInRange("semver", "0.9.0", "> 0")).toBe(false);
-});
-
-test("normalizes shortened and zero-padded SemVer boundaries with build metadata", () => {
-  const zeroPadded = {
-    ranges: [
-      {
-        type: "SEMVER",
-        events: [{ introduced: "0" }, { fixed: "v19.03.9+incompatible" }],
-      },
-    ],
-  };
-  expect(affectedByOsvEntry("Go", "v19.3.8+incompatible", zeroPadded)).toBe(
-    true,
-  );
-  expect(affectedByOsvEntry("Go", "v19.3.9+incompatible", zeroPadded)).toBe(
-    false,
-  );
-
-  const shortenedGo = githubRange("go", "<= 28.5+incompatible");
-  expect(
-    affectedByFrozenVersion(
-      { ecosystem: "Go", name: "example" },
-      "v28.5.0+incompatible",
-      [shortenedGo],
-    ),
-  ).toBe(true);
-  expect(
-    affectedByFrozenVersion(
-      { ecosystem: "Go", name: "example" },
-      "v28.5.1+incompatible",
-      [shortenedGo],
-    ),
-  ).toBe(false);
-
-  const shortenedNpm = githubRange("npm", "< 1.2+build.1");
-  expect(
-    affectedByFrozenVersion({ ecosystem: "npm", name: "example" }, "1.1.9", [
-      shortenedNpm,
-    ]),
-  ).toBe(true);
-  expect(
-    affectedByFrozenVersion({ ecosystem: "npm", name: "example" }, "1.2.0", [
-      shortenedNpm,
-    ]),
-  ).toBe(false);
-
-  for (const invalid of ["2024+1", "1.2+", "1.2-rc.01+build"]) {
-    expect(
-      affectedByOsvEntry("Go", "v1.0.0", {
-        ranges: [
-          {
-            type: "SEMVER",
-            events: [{ introduced: "0" }, { fixed: invalid }],
-          },
-        ],
-      }),
-    ).toBeUndefined();
-  }
 });
 
 test("a GitHub Pub range leaves the gap before the first patched build inconclusive", () => {

@@ -641,11 +641,10 @@ const releaseOrder = new Map([
   ["RubyGems", compareRubyVersions],
 ]);
 
-// GitHub advisories can shorten or zero-pad a boundary, such as 0.62, 19.03.9,
-// 2.10-rc2 or 19.03.9+incompatible. Like OSV, fill missing parts with zero and
-// drop the padding.
+// Like OSV, fill missing parts with zero and drop padding from advisory
+// boundaries such as 0.62, 19.03.9 or 2.10-rc2. Preserve the suffix.
 function semverBoundary(boundary: string) {
-  // Require at least major.minor before a prerelease or build suffix to avoid coercing dates.
+  // Require at least major.minor before a suffix to avoid coercing dates.
   const parts = /^v?(\d+)(?:\.(\d+)(?:\.(\d+))?([+-].+)?)?$/u.exec(boundary);
   if (!parts) return boundary;
   const [, major, minor = "0", patch = "0", suffix = ""] = parts;
