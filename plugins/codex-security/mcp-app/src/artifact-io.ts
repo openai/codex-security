@@ -1,6 +1,7 @@
 import { readScanFile, type ScanFile } from "./scan-read-root.js";
 import { isRecord } from "./record.js";
 import { needsNumberReviver } from "./contract-json.js";
+import { assertUniqueJsonKeys, parseUniqueJson } from "./json-keys.js";
 import { rawLines } from "./record-lines.js";
 import { isUtf8 } from "node:buffer";
 import { parseJsonNumbers, rawJsonNumber } from "./helpers/json.js";
@@ -142,18 +143,21 @@ export async function artifactSource(
   return root;
 }
 
+export function parseStoredJson(source: string, label: string) {
+  try {
+    return parseUniqueJson(source);
+  } catch (cause) {
+    throw new Error(label + ": stored JSON is malformed.", { cause });
+  }
+}
+
 export async function readArtifactJsonObject(
   context: ArtifactContext,
   components: readonly string[],
   label: string,
 ): Promise<Record<string, unknown>> {
   const source = await readArtifactText(context, components, label);
-  let value: unknown;
-  try {
-    value = JSON.parse(source);
-  } catch {
-    throw new Error(label + ": stored JSON is malformed.");
-  }
+  const value = parseStoredJson(source, label);
   if (!isRecord(value)) {
     throw new Error(label + ": stored JSON must contain an object.");
   }
@@ -190,6 +194,7 @@ export async function readArtifactJsonl<Row>(
               : number;
           })
         : JSON.parse(line);
+      assertUniqueJsonKeys(line);
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
       throw new Error(`${location} is not valid JSON.`);

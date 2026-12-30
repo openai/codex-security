@@ -15,7 +15,7 @@ import {
   recoverSavedDraft,
   recoverThreatModel,
 } from "../artifact-scan-draft";
-import { contractJson, parseContractJson } from "../contract-json";
+import { contractJsonDigest, parseContractJson } from "../contract-json";
 import {
   normalizedScanRelativePath,
   portableRelativePath,
@@ -211,14 +211,17 @@ export function frozenSelection(
       (pending && { data: pending, modified: 0n });
     if (!file) throw new Error("Missing saved scan source: " + path);
     const value = parseContractJson(file.data);
-    if (!isRecord(value) || hash("sha256", contractJson(value)) !== digest)
+    if (!isRecord(value) || contractJsonDigest(value) !== digest)
       throw new Error("Saved checkpoint changed after the scan stopped.");
     if (value.scanId !== undefined && value.scanId !== scanId)
       throw new Error("Saved checkpoint belongs to another scan.");
     if (path.startsWith("source-order/")) orders.push(value);
     else
       files.set(path, {
-        contents: file.data.toString("utf8"),
+        // Only a worker checkpoint can attest to the exact bytes of a receipt claim.
+        bytesDigest: path.includes("/checkpoints/")
+          ? hash("sha256", file.data)
+          : undefined,
         value,
         modifiedMs: observedMillis(file.modified),
       });
@@ -433,7 +436,7 @@ export function observeDrafts(
           if (name === "checkpoints/" + proof) committed = value;
           if (name === "result.json") published = value;
         }
-        const digest = hash("sha256", contractJson(value));
+        const digest = contractJsonDigest(value);
         // Earlier writers hashed compact JSON, pretty-printed bytes or the
         // original input. Bind parsed content and observation order separately.
         files.sources[path] = { digest, observedAtNs: String(file.modified) };

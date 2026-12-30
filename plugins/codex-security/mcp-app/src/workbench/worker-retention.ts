@@ -1,5 +1,4 @@
 import type { ScanDocuments } from "./completion-parent";
-import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   buildFindings,
@@ -7,7 +6,11 @@ import {
   findingsWithinScope,
   scanDraftInputSchema,
 } from "../artifact-scan-draft";
-import { canonicalManifestDigest, contractJson } from "../contract-json";
+import {
+  canonicalManifestDigest,
+  contractJson,
+  contractJsonDigest,
+} from "../contract-json";
 import { projectAcceptedReview } from "../deep-scan/artifact-validation";
 import { isRecord } from "../record";
 import {
@@ -119,7 +122,7 @@ export function reviewRows(
       const sourceId =
         typeof item.id === "string" && item.id
           ? item.id
-          : `saved-${hash("sha256", contractJson(row)).slice(0, 16)}`;
+          : `saved-${contractJsonDigest(row).slice(0, 16)}`;
       if (key === "surfaces") row.receiptRefs ??= [];
       if (key === "deferred" && Array.isArray(item.surfaceIds)) {
         if (item.surfaceIds.some((id) => !surfaceIds.has(id))) return false;

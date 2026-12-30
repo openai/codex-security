@@ -7,7 +7,7 @@ import type {
 import { asRecord, isRecord as isObject } from "./record.js";
 import type { JsonObject } from "./types.js";
 
-export type Checkpoint = NamedDraft & { snapshot: JsonObject };
+export type Checkpoint = NamedDraft & { publication: unknown };
 type Previous = { input?: SavedScanDraft["input"]; modifiedMs: number };
 
 export function newestDraftFirst(left: NamedDraft, right: NamedDraft) {
@@ -30,7 +30,7 @@ export function selectDeepReplacement(saved: Checkpoint[], previous: Previous) {
   const projections = new Set<string>();
   while (ancestor && !chain.has(ancestor)) {
     chain.add(ancestor);
-    const link = byName.get(ancestor)?.snapshot.publication;
+    const link = byName.get(ancestor)?.publication;
     if (!isObject(link)) break;
     if (typeof link.previousCheckpoint === "string")
       projections.add(link.previousCheckpoint);
@@ -56,8 +56,7 @@ export function selectDeepReplacement(saved: Checkpoint[], previous: Previous) {
       !chain.has(item.name) &&
       !projections.has(item.name),
   );
-  const pending = terminals.find(({ snapshot }) => {
-    const link = snapshot.publication;
+  const pending = terminals.find(({ publication: link }) => {
     return (
       isObject(link) &&
       link.previousCheckpoint === (head?.name ?? null) &&
@@ -71,7 +70,7 @@ export function selectDeepReplacement(saved: Checkpoint[], previous: Previous) {
       entry.input.complete === false && entry.modifiedMs >= chosen.modifiedMs,
   );
   const legacy = terminals.filter(
-    (entry) => !entry.snapshot.publication && !entry.input.scope,
+    (entry) => !entry.publication && !entry.input.scope,
   );
   const input = structuredClone(chosen.input);
   input.threatModel ??= previous.input?.threatModel ?? head?.input.threatModel;
@@ -220,9 +219,9 @@ export function selectObservationModel(
 }
 
 export function withoutPreviousFindings(finding: JsonObject): JsonObject {
-  const result = structuredClone(finding);
-  if (isObject(result.provenance)) delete result.provenance.previousFindings;
-  return result;
+  if (!isObject(finding.provenance)) return { ...finding };
+  const { previousFindings: _history, ...provenance } = finding.provenance;
+  return { ...finding, provenance };
 }
 
 export function containsSavedFinding(
@@ -265,7 +264,7 @@ export function containsSavedValue(
 export type FrozenDraftFile = {
   value: JsonObject;
   modifiedMs: number;
-  contents: string;
+  bytesDigest?: string;
 };
 export type FrozenDraft = {
   archives?: Map<string, FrozenDraft>;
