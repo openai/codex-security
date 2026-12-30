@@ -20,6 +20,7 @@ import {
   link,
   mkdir,
   readFile,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -77,13 +78,13 @@ function patchRiskAssessment(text: string, suffix: string) {
 
 function withAssessment(
   patch: OnCodex,
-  assess: (identity: Record<string, unknown>) => string,
+  assess: (identity: Record<string, unknown>, diff: string) => string,
 ): OnCodex {
   return async (...args) => {
     const output = args[1];
     if (output?.telemetryCommand !== "assess-patch-risk") return patch(...args);
-    const { identity } = await readRiskArtifact(output.appServer!.prompt);
-    output.stdout.write(assess(identity));
+    const artifact = await readRiskArtifact(output.appServer!.prompt);
+    output.stdout.write(assess(artifact.identity, artifact.patch));
     return 0;
   };
 }
@@ -998,6 +999,70 @@ describe("scan and patch workflow", () => {
 
     expect(outcome.exitCode, outcome.stderr).toBe(0);
     expect(outcome.stderr).toContain("Patch risk assessment:");
+  });
+
+  const assessIssue = [
+    "patch",
+    "Synthetic issue",
+    "--assess-patch-risk",
+    "--json",
+  ];
+  test.each([false, true])(
+    "lists and assesses only the subdirectory rename (publish=%p)",
+    async (publish) => {
+      const { currentDirectory: root, git } = await publicationFixtures({
+        "app/old.ts": "original\n",
+      });
+      git("config", "diff.renames", "true");
+      const app = join(root, "app");
+      const outcome = await runWorkflow(
+        publish ? [...assessIssue, "--create-pr"] : assessIssue,
+        {
+          currentDirectory: app,
+          onRepositoryCommand: localPublication,
+          onCodex: withAssessment(
+            async () => {
+              await rename(join(app, "old.ts"), join(app, "new.ts"));
+              await writeFile(join(root, "notes.md"), "concurrent edit\n");
+              return 0;
+            },
+            (identity, diff) => {
+              expect(identity["changedFiles"]).toEqual(["app/new.ts"]);
+              expect(diff).toContain("app/old.ts");
+              expect(diff).toContain("app/new.ts");
+              expect(diff).not.toContain("notes.md");
+              return patchRiskAssessment(summary, receipt(identity));
+            },
+          ),
+        },
+      );
+      expect(outcome.exitCode, outcome.stderr).toBe(0);
+      expect(outcome.stderr).toContain(summary);
+      expect(JSON.parse(outcome.stdout)).toMatchObject({
+        files: ["app/new.ts"],
+        filesChanged: 1,
+      });
+    },
+  );
+
+  test("an edit outside the assessed directory is not a patch", async () => {
+    const { currentDirectory: root } =
+      await publicationFixtures(initialPatchFiles);
+    const outcome = await runWorkflow(assessIssue, {
+      currentDirectory: join(root, "src"),
+      onRepositoryCommand: runGitRepositoryCommand,
+      onCodex: async () => {
+        await writeFile(join(root, "unrelated.ts"), "concurrent edit\n");
+        return 0;
+      },
+    });
+    expect(outcome.exitCode).toBe(2);
+    expect(JSON.parse(outcome.stdout)).toMatchObject({
+      applied: false,
+      filesChanged: 0,
+      files: [],
+      error: { code: "NO_PATCH_APPLIED" },
+    });
   });
 
   const invalidRisk = "Invalid patch risk assessment";

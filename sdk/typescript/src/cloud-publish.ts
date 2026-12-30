@@ -39,11 +39,16 @@ const cloudTokens = z.object({
 });
 export type CloudCredentials = z.infer<typeof cloudTokens>;
 
-const credentialsSchema = z.object({
-  auth_mode: z.literal("chatgpt").optional(),
-  OPENAI_API_KEY: z.null().optional(),
-  tokens: cloudTokens,
-});
+const credentialsSchema = z
+  .object({
+    auth_mode: z.literal("chatgpt").optional(),
+    OPENAI_API_KEY: z.string().nullish(),
+    tokens: cloudTokens,
+  })
+  // A saved key selects API-key login only when Codex omitted the mode.
+  .refine(
+    (auth) => auth.auth_mode === "chatgpt" || auth.OPENAI_API_KEY == null,
+  );
 
 const receiptSchema = z.object({
   status: z.literal("accepted"),
