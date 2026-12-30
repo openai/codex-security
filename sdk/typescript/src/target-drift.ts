@@ -28,7 +28,7 @@ export function startHeadDriftMonitor(
     } catch {
       // Failed reads and warning observers must not interrupt the scan.
     }
-    if (!signal.aborted) timer = setTimeout(check, 1_000).unref();
+    if (!signal.aborted) timer = setTimeout(() => void check(), 1_000).unref();
   }
 
   void check();

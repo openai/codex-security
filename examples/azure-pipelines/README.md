@@ -52,7 +52,7 @@ Choose **Run pipeline** from the trusted tooling branch, then set:
 | --------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `targetRef`                 | Target branch or tag, defaulting to `refs/heads/main`.                                                                 |
 | `scanMode`                  | `full` for a baseline, or `diff` for changes relative to a base revision.                                              |
-| `baseRevision`              | Used only for `diff`; defaults to `HEAD^` (the preceding commit). Prefer an exact base commit SHA for reproducibility. |
+| `baseRevision`              | Literal diff base, default `HEAD^` (the previous commit). Prefer an exact commit SHA. Empty bases or `$(` are invalid. |
 | `failOnSeverity`            | `none` is report-only; select a severity to fail on findings at or above it.                                           |
 | `publishToAdvancedSecurity` | Opt in to native SARIF publishing after completing its setup.                                                          |
 

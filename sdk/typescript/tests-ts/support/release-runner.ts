@@ -29,6 +29,7 @@ export function releaseRunner(
       join(workspace, selected["working-directory"] ?? "."),
       prelude + "\n" + selected.run,
       {
+        GITHUB_JOB: job,
         GITHUB_WORKSPACE: workspace,
         GITHUB_OUTPUT: output,
         GITHUB_SERVER_URL: "https://github.com",

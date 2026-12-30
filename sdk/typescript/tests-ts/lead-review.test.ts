@@ -447,25 +447,16 @@ test.each([false, true])(
       locations: [prefix + "node_modules/signer/package.json"],
       source: signer.path,
     };
+    const matched = [
+      { ...alert, match: { copies: [copy], ids: [ruleId, alias.ruleId] } },
+      { ...second, match: { copies: [signerCopy], ids: [second.ruleId] } },
+    ];
     const warnings: string[] = [];
     const rows = await reviewLeads({
       inputs: indexLeadReports(
         new Map([
-          [
-            report,
-            {
-              hasScores: false,
-              runs: [[alert, second]],
-              matches: [
-                { copies: [copy], ids: [ruleId, alias.ruleId] },
-                { copies: [signerCopy], ids: [second.ruleId] },
-              ],
-            },
-          ],
-          [
-            "unmatched.sarif",
-            { hasScores: false, runs: [[alert]], matches: [] },
-          ],
+          [report, { hasScores: false, runs: [matched] }],
+          ["unmatched.sarif", { hasScores: false, runs: [[alert]] }],
           ["supplied.sarif", { sha256: "a".repeat(64), runs: [[alias]] }],
         ]),
       ),
@@ -547,15 +538,21 @@ test.each([false, true])(
       },
     });
     expect(warnings[0]).toContain("lost connection");
-    expect(rows[0]?.provenance?.["lead"]).toMatchObject({
-      ruleId,
+    expect(rows[0]?.provenance?.["lead"]).toEqual({
+      ...alert,
       versions: ["1.0.0"],
+      report,
+      run: 0,
+      advisoryIds: [ruleId, "GHSA-EXAMPLE"],
+      advisoryAliasGroups: [[ruleId, "GHSA-EXAMPLE"]],
       implementations: [{ version: "1.0.0", path: source }],
       cveIds: [ruleId, second.ruleId],
       chainDescription,
       chain: [
         {
           ...second,
+          versions: ["2.0.0"],
+          advisoryIds: [second.ruleId],
           report,
           run: 0,
           implementations: [{ version: "2.0.0", path: signer.path }],

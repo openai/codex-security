@@ -116,8 +116,9 @@ function readMarkers(text: string, agent: boolean) {
     !(agent && text.includes(WORKER_STATUS_PREFIX))
   )
     return { updates, workerStatus: null };
-  const dispatches: string[] = [];
-  let fence: { marker: string; length: number } | null = null;
+  // Keep only a unique payload. A second marker makes dispatch ambiguous.
+  let dispatch: string | null | undefined;
+  let fence: string | null = null;
   for (const line of text.split(/\r\n?|\n/u)) {
     const delimiter = /^\s*(`{3,}|~{3,})(.*)$/u.exec(line);
     if (delimiter !== null) {
@@ -125,12 +126,8 @@ function readMarkers(text: string, agent: boolean) {
       if (fence === null) {
         // A backtick fence cannot contain backticks in its info string.
         if (run[0] === "`" && delimiter[2]!.includes("`")) continue;
-        fence = { marker: run[0]!, length: run.length };
-      } else if (
-        run[0] === fence.marker &&
-        run.length >= fence.length &&
-        delimiter[2]!.trim() === ""
-      ) {
+        fence = run;
+      } else if (run.startsWith(fence) && delimiter[2]!.trim() === "") {
         fence = null;
       }
       continue;
@@ -142,15 +139,14 @@ function readMarkers(text: string, agent: boolean) {
       );
       if (parsed.success) updates.push(parsed.data);
     } else if (agent && line.startsWith(WORKER_STATUS_PREFIX)) {
-      dispatches.push(line.slice(WORKER_STATUS_PREFIX.length));
+      dispatch =
+        dispatch === undefined ? line.slice(WORKER_STATUS_PREFIX.length) : null;
     }
   }
-  return { updates, workerStatus: dispatchStatus(dispatches) };
-}
-
-function dispatchStatus(payloads: string[]): ScanWorkerStatus | null {
-  const payload = payloads[0];
-  if (payloads.length !== 1 || payload === undefined) return null;
-  const parsed = dispatchSchema.safeParse(parseJson(() => payload));
-  return parsed.success ? { kind: "dispatch", ...parsed.data } : null;
+  const status =
+    dispatch && dispatchSchema.safeParse(parseJson(() => dispatch)).data;
+  return {
+    updates,
+    workerStatus: status ? { kind: "dispatch" as const, ...status } : null,
+  };
 }
