@@ -339,6 +339,7 @@ const distModules = [
   "version",
   "sqlite",
   "windows-path",
+  "windows-sandbox",
   "worker-progress",
   "xml-encoding",
 ];

@@ -2,6 +2,7 @@
 import type * as CodexSession from "../../../plugins/codex-security/scripts/codex_session.mjs";
 import type { WorkflowSource, WorkflowReviewBinding } from "./finding-store.js";
 import { preloadIntegrationClients } from "./integration-clients.js";
+import { windowsSandbox } from "./windows-sandbox.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import type { ResolvedTarget } from "./target-schema.js";
 import { requireSelectedScan } from "./saved-scan.js";
@@ -356,6 +357,7 @@ import {
   importManagedAmbientAuth,
   hasSharedLogin,
   credentialDenials,
+  credentialPathRules,
   literalPathRules,
   refreshChangedLogin,
   refreshSharedLogin,
@@ -455,6 +457,7 @@ interface PreparedRuntime extends RuntimePaths {
 
 interface PreparedSession {
   parentProfile?: ProviderProfile;
+  windowsExecutor?: Awaited<ReturnType<typeof windowsSandbox>>;
   toolRoots: readonly string[];
   pricingContext?: ScanPricingContext;
   safetyIdentifier?: string;
@@ -1139,6 +1142,7 @@ export class CodexSecurity {
     }
     let outputDir = "";
     let tracker: ScanCostTracker | null = null;
+    let executor: Awaited<ReturnType<typeof windowsSandbox>>;
     let finalUsage: unknown;
     let knowledgeBase: PreparedKnowledgeBase | undefined;
     let preparedPrompt:
@@ -1459,6 +1463,7 @@ export class CodexSecurity {
       const scanPermissions = permissions[
         SCAN_PERMISSION_PROFILE
       ] as JsonObject;
+      executor = await this.#windowsSandbox(session, signal);
       const validationPermissions = {
         ...scanPermissions,
         filesystem: {
@@ -1598,7 +1603,11 @@ export class CodexSecurity {
       // A late child can invalidate an earlier complete measurement.
       const snapshot = await tracker?.stop(finalUsage).catch(() => undefined);
       if (snapshot?.cost) optionalObserver(options, "onCost")?.(snapshot.cost);
-      await preparedPrompt?.[Symbol.asyncDispose]();
+      try {
+        await executor?.[Symbol.asyncDispose]();
+      } finally {
+        await preparedPrompt?.[Symbol.asyncDispose]();
+      }
       try {
         await knowledgeBase?.cleanup();
       } catch {
@@ -2442,6 +2451,7 @@ export class CodexSecurity {
         mode,
       );
       scanSession = session;
+      session.windowsExecutor = await this.#windowsSandbox(session, signal);
       const {
         runtime,
         runtimeHome,
@@ -4764,6 +4774,7 @@ export class CodexSecurity {
           clean(leadsDirectory),
           ...scopeFiles.map(removeScopeFile),
           clean(stagedPluginDirectory),
+          scanSession?.windowsExecutor?.[Symbol.asyncDispose](),
           scanSession?.parentProfile?.cleanup(),
           // Save a renewed login in case the Codex file goes away. Another sign-in can
           // hold the lock for minutes.
@@ -5131,6 +5142,24 @@ export class CodexSecurity {
     } finally {
       release();
     }
+  }
+
+  async #windowsSandbox(session: PreparedSession, signal: AbortSignal) {
+    if (
+      process.platform !== "win32" ||
+      !session.launchRoot ||
+      this.#dependencies.prepareRuntime
+    )
+      return;
+    return windowsSandbox(
+      this.#codexCommand(),
+      resolveCodexProfile(session.effectiveConfig)["windows"],
+      session.runtimeHome,
+      session.launchRoot,
+      session.toolRoots,
+      session.credentialPaths,
+      signal,
+    );
   }
 
   async #createSessionCodex(
@@ -7740,7 +7769,7 @@ function filesystemPermissions(
     ":workspace_roots": profile === "scan" ? "write" : "read",
     // Linux's sandbox re-executes Codex, including installations outside /usr.
     ...literalPathRules(readPaths, "read"),
-    ...literalPathRules(deniedPaths, "deny"),
+    ...credentialPathRules(deniedPaths),
   };
   if (process.platform === "win32" && ambientHome !== undefined) {
     // A glob avoids materializing absent credentials as directories on Windows.

@@ -229,9 +229,20 @@ into the managed Codex home. On Windows those profiles require permission to
 create file symlinks, for example through Developer Mode. Validation, patching,
 patch risk assessment, and fix verification default to the elevated Windows
 sandbox. An explicitly selected backend must support read restrictions.
-If the elevated sandbox reports `CreateProcessWithLogonW failed: 1326`
-while starting separate Codex homes, let other sandbox launches finish
-before retrying. Keep the elevated backend enabled.
+
+On Windows, the bundled CLI can run scans and provider validation concurrently
+in elevated sandboxes. Each client keeps its own credentials and session
+history. Local tool executors use `.codex-security-windows-sandbox` in the OS
+account's home directory for native setup. Keep that directory private and
+writable. The SDK temporarily installs `environments.toml` in its managed
+homes to start the executors over standard input and output. It preserves
+existing custom environments. Protecting linked credentials during concurrent
+runs requires file symlink permissions.
+
+Other Codex installations can still reset the machine's sandbox passwords.
+If Windows reports `CreateProcessWithLogonW failed: 1326`, let other setup
+processes finish before retrying. Error 1909 means the sandbox account is
+locked. Wait for the Windows lockout period to expire before retrying.
 
 Temporary files are removed when validation exits or the SDK client closes.
 An abrupt exit can leave files behind. Saved private replay settings persist

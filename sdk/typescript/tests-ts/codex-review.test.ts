@@ -720,6 +720,12 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
       ...(process.platform === "win32"
         ? {
             [join(
+              privateLaunchRoot().replace(/[*?[\]{}]/gu, "[$&]"),
+              "windows-denials",
+              "*",
+              "*",
+            )]: "deny",
+            [join(
               (await canonicalConfigPath(tmpdir())).replace(
                 /[*?[\]{}]/gu,
                 "[$&]",

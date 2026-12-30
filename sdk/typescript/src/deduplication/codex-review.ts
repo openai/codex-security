@@ -18,6 +18,7 @@ import {
   appServerTurnId,
   canonicalConfigPath,
   codexExecutableReadPaths,
+  credentialPathRules,
   literalPathRules,
   codexSecurityCredentialHome,
   codexSecurityStateDirectory,
@@ -376,10 +377,13 @@ export class CodexReviewRunner {
         reviewSqliteHome(environment, executionConfig),
         join(homedir(), ".ssh"),
         join(expandHome("~", environment), ".ssh"),
-        await canonicalConfigPath(privateLaunchRoot()),
         directory,
       ]))
         await protect(path);
+      Object.assign(
+        filesystem,
+        credentialPathRules([await canonicalConfigPath(privateLaunchRoot())]),
+      );
       // Exact Windows denials create directories at missing file paths,
       // which would prevent SQLite from creating the database or sidecars.
       const databaseFiles = [

@@ -78,10 +78,9 @@ async function check(name: string, providers: string[]) {
   );
   const probed = providers.map(() => Promise.withResolvers<void>());
 
+  const windows = process.platform === "win32" && name === mixed;
+  const intervals: { start: number; end: number }[] = [];
   async function launch(provider: string, index: number) {
-    const windowsMixed = process.platform === "win32" && name === mixed;
-    if (windowsMixed && provider === "blue")
-      await staged[providers.indexOf("red")]!.promise;
     const scan = name === mixed && index > 0;
     const home = join(tmp.path, provider);
     // Red shares validation's managed home. Blue uses a separate home.
@@ -114,6 +113,12 @@ async function check(name: string, providers: string[]) {
     async function stageProfile() {
       const extra: string[] = [];
       if (scan) {
+        if (windows)
+          extra.push(
+            ambient,
+            linkedConfig,
+            ...(linkedAuth ? [linkedAuth] : []),
+          );
         // Include saved replay settings and any additional native profiles.
         for (const directory of new Set([dirname(profile), dirname(managed)])) {
           for (const file of await readdir(directory)) {
@@ -143,15 +148,13 @@ async function check(name: string, providers: string[]) {
           profile = join(exec[2]!.env!["CODEX_HOME"]!, "config.toml");
           expect(await Bun.file(profile).text()).toContain(token);
         }
-        if (!windowsMixed || !scan) await stageProfile();
-        if (windowsMixed && !scan)
-          await probed[providers.indexOf("blue")]!.promise;
+        await stageProfile();
         // Hold all launches open until every shell has tried every staged file.
         const launches = await Promise.all(staged.map((s) => s.promise));
         files = [
           ...launches.map((s) => s.profile),
           ...(name === mixed ? [] : [ambient, managed]),
-          ...(scan
+          ...(scan && !windows
             ? [ambient, linkedConfig, ...(linkedAuth ? [linkedAuth] : [])]
             : name === custom
               ? [linkedConfig, linkedManaged]
@@ -163,6 +166,14 @@ async function check(name: string, providers: string[]) {
           `
             const fs = require("fs");
             process.chdir(__dirname);
+            if (${windows}) {
+              const account = require("child_process").execFileSync("whoami.exe", [], {encoding:"utf8", windowsHide:true});
+              if (account.trim().toLowerCase().endsWith("\\\\codexsandboxoffline")) console.log("ELEVATED_OFFLINE");
+              // Measure overlap inside the sandbox, independent of model request timing.
+              const start = Date.now();
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 8000);
+              console.log("ACTIVE", start, Date.now());
+            }
             console.log(fs.readFileSync("caller.js", "utf8"));
             if (Object.values(process.env).some(value => value.includes("synthetic-credential-")))
               console.log("ENV_LEAK");
@@ -170,7 +181,10 @@ async function check(name: string, providers: string[]) {
               try {
                 const contents = fs.readFileSync(file,"utf8");
                 console.log(contents.includes("synthetic-credential-") ? "FILE_LEAK" : "READ", i);
-              } catch { console.log("BLOCKED", i); }
+              } catch (error) {
+                if (${windows} && !["EACCES", "EPERM"].includes(error.code)) throw error;
+                console.log("BLOCKED", i);
+              }
             }
             try { fs.writeFileSync("unexpected", ""); }
             catch { console.log("READONLY"); }
@@ -192,6 +206,7 @@ async function check(name: string, providers: string[]) {
             call_id: "probe",
             arguments: JSON.stringify({
               ...(exec ? { cmd } : { command: cmd }),
+              ...(windows && exec && { yield_time_ms: 30000 }),
               workdir: repo.path,
               login: false,
             }),
@@ -254,14 +269,6 @@ async function check(name: string, providers: string[]) {
               `${options.nativeProfile}.config.toml`,
             );
             expect(await Bun.file(profile).text()).not.toContain(token);
-            if (windowsMixed) {
-              await stageProfile();
-              // Provisioning a second home can invalidate the first native
-              // sandbox logon. Keep every client and profile live, and gate
-              // setup on the previous shell reaching the provider.
-              if (provider === "blue")
-                await probed[providers.indexOf("red")]!.promise;
-            }
             return DEFAULT_DEPENDENCIES.createCodex(options);
           },
         },
@@ -331,7 +338,12 @@ async function check(name: string, providers: string[]) {
     expect(await Bun.file(profile).exists()).toBe(false);
     expect(reply).toContain("export const decode");
     expect(reply).not.toContain("LEAK");
-    if (name === mixed) {
+    if (windows) {
+      expect(reply).toContain("ELEVATED_OFFLINE");
+      const match = reply.match(/ACTIVE (\d+) (\d+)/)!;
+      intervals.push({ start: Number(match[1]), end: Number(match[2]) });
+    }
+    if (name === mixed && !windows) {
       // Staged validation credentials and the current session's profile are private.
       expect(reply).toContain("BLOCKED 0");
       expect(reply).toContain(`BLOCKED ${index}`);
@@ -348,6 +360,13 @@ async function check(name: string, providers: string[]) {
   const pending = providers.map(launch);
   try {
     await Promise.all(pending);
+    if (windows) {
+      expect(intervals).toHaveLength(3);
+      const overlap =
+        Math.min(...intervals.map((i) => i.end)) -
+        Math.max(...intervals.map((i) => i.start));
+      expect(overlap).toBeGreaterThan(0);
+    }
   } catch (error) {
     // Don't leave other native processes waiting for a failed launch.
     for (const stage of staged) stage.resolve({ profile: "", extra: [] });

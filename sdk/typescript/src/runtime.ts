@@ -762,6 +762,19 @@ export function literalPathRules(
   return Object.fromEntries(paths.map((path) => [path, { ".": access }]));
 }
 
+export const WINDOWS_DENIALS = "windows-denials";
+
+/** Elevated ACL refreshes reconcile the entire sandbox group. Each client,
+ * worker and reviewer must retain the other active clients' protected paths. */
+export function credentialPathRules(paths: readonly string[]): JsonObject {
+  const rules: JsonObject = literalPathRules(paths, "deny");
+  if (process.platform === "win32" && paths.length) {
+    const root = privateLaunchRoot().replace(/[*?[\]{}]/gu, "[$&]");
+    rules[join(root, WINDOWS_DENIALS, "*", "*")] = "deny";
+  }
+  return rules;
+}
+
 /** Signing out of this login would also sign Codex out. */
 async function sharesAmbientLogin(
   home: string,

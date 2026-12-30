@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { preloadIntegrationClients } from "./integration-clients.js";
+import { windowsSandbox } from "./windows-sandbox.js";
 import { lfsSnapshot, worktreeConfig } from "./git-worktree.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { resolvedTargetSchema } from "./target-schema.js";
@@ -474,7 +475,7 @@ import {
   codexSecurityHasStoredFileCredentials,
   refreshChangedLogin,
   credentialDenials,
-  literalPathRules,
+  credentialPathRules,
   codexSecurityStateDirectory,
   logoutCredentialHome,
   appServerRequests,
@@ -2760,6 +2761,8 @@ async function runCodexSkillProcess(
   let releaseCredentialHome: (() => Promise<void>) | undefined;
   let isolatedHome: string | undefined;
   let validationProfile: ProviderProfile | undefined;
+  let executor: Awaited<ReturnType<typeof windowsSandbox>>;
+  let sandboxConfig: unknown;
   let coordinatorProvider: JsonObject | undefined;
   let shellLaunchRoot: string | undefined;
   let adapter: Awaited<ReturnType<typeof startXaiAdapter>>;
@@ -2993,27 +2996,39 @@ async function runCodexSkillProcess(
           ),
           { windows: resolved.config["windows"] ?? {} },
         );
+        sandboxConfig = windows;
         args = [...args, "--config", `windows=${inlineToml(windows!)}`];
       }
       if (launchRoot) {
         const managedHome = await canonicalConfigPath(
           codexSecurityCredentialHome(processEnvironment),
         );
+        const denied = await credentialDenials(
+          [ambientHome, managedHome],
+          [ambientHome, managedHome, launchRoot],
+          output.codexOverrides?.["profile"],
+        );
+        if (isolated)
+          isolatedHome = await createIsolatedHome(launchRoot, checkHome);
+        if (validationProvider && !output.appServer && (isolatedHome || stored))
+          executor = await windowsSandbox(
+            command,
+            sandboxConfig,
+            isolatedHome ?? managedHome,
+            launchRoot,
+            protectedRoots,
+            denied,
+            output.signal,
+          );
         const permissions = dependencyAgentPermissions(
           output.stackTarget && !output.readOnly ? output.directory : undefined,
-          await credentialDenials(
-            [ambientHome, managedHome],
-            [ambientHome, managedHome, launchRoot],
-            output.codexOverrides?.["profile"],
-          ),
+          denied,
         );
         args = [
           ...args,
           "--config",
           `permissions.dependency_investigation=${inlineToml(permissions)}`,
         ];
-        if (isolated)
-          isolatedHome = await createIsolatedHome(launchRoot, checkHome);
       } else if (protectedShell) {
         shellLaunchRoot = await preparePrivateLaunchRoot(protectedRoots);
       }
@@ -3466,12 +3481,19 @@ async function runCodexSkillProcess(
       await adapter?.close();
     } finally {
       try {
-        await validationProfile?.cleanup();
+        try {
+          await validationProfile?.cleanup();
+        } finally {
+          await releaseCredentialHome?.();
+        }
       } finally {
-        await releaseCredentialHome?.();
+        try {
+          await executor?.[Symbol.asyncDispose]();
+        } finally {
+          if (isolatedHome)
+            await rm(isolatedHome, { recursive: true, force: true });
+        }
       }
-      if (isolatedHome)
-        await rm(isolatedHome, { recursive: true, force: true });
     }
   }
 }
@@ -13218,7 +13240,7 @@ function dependencyAgentPermissions(
     filesystem: {
       ":root": "read",
       ...(writableDirectory && { [writableDirectory]: { ".": "write" } }),
-      ...literalPathRules(deniedHomes, "deny"),
+      ...credentialPathRules(deniedHomes),
     },
     network: { enabled: false },
   };
@@ -14577,7 +14599,7 @@ function skillShellProfiles(launchRoot: string, patch: boolean) {
           ":root": "read",
           ...(patch && { ":workspace_roots": "write" }),
           ...(tmp && { ":slash_tmp": "write" }),
-          ...literalPathRules([launchRoot], "deny"),
+          ...credentialPathRules([launchRoot]),
         },
         network: { enabled: network },
       };

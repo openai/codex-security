@@ -81,7 +81,7 @@ import {
   executablePathForSpawn,
   hasSharedLogin,
   credentialDenials,
-  literalPathRules,
+  credentialPathRules,
   refreshChangedLogin,
   prepareCodexSecurityCredentialHome,
   preparePrivateLaunchRoot,
@@ -831,12 +831,11 @@ export async function withReadOnlyCodex<T>(
           extends: ":read-only",
           filesystem: {
             ":root": "read",
-            ...literalPathRules(
+            ...credentialPathRules(
               await credentialDenials(
                 [launchHome],
                 [dirname(profile.path), launchRoot],
               ),
-              "deny",
             ),
           },
           network: { enabled: false },
