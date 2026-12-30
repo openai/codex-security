@@ -49,6 +49,12 @@ export async function collectScanUsage(
 ) {
   const scan = transaction(db, "BEGIN", () => usageScan(db, state, request));
   const { warnings } = scan;
+  // Only registered Deep workers and dedicated Standard scans resume a thread.
+  const resumable = threads(
+    scan.mode === "standard" && scan.dedicated
+      ? [scan.continuation]
+      : scan.workers,
+  );
   // Only registered roots belong in history. Live requests can add other IDs.
   const links = request.sessionLinks;
   if (links)
@@ -121,12 +127,7 @@ export async function collectScanUsage(
       startedAt: started,
       completedAt: ended,
       completedTurnId: id === request.threadId ? completedTurnId : undefined,
-      // Deep Scan retries a review in the worker's own thread.
-      resumeOwner:
-        scan.workers.includes(id) ||
-        (scan.mode === "standard" &&
-          !!scan.dedicated &&
-          scan.continuation === id),
+      resumeOwner: resumable.has(id),
       isScanOwner: scan.mode === "deep" && scan.owner === id,
     }).catch(() => {
       missing.add(id);
