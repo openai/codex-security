@@ -105,6 +105,11 @@ jobs:
       - name: Verify bundle paths and hashes in the manifest
         run: node --input-type=module -e "import { validateReleaseBundles } from './scripts/release.mjs'; await validateReleaseBundles('.')"
       - run: node --test tests/release.test.mjs tests/dependency-patches.test.mjs
+      - name: Test read-only SARIF fallback on Windows
+        run: >-
+          node --test --test-reporter=../.github/scripts/require_native_report.mts
+          --test-name-pattern="^read-only fallback accepts"
+          tests/results.test.ts
 
   smoke:
     name: Hosted Action smoke tests
