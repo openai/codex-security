@@ -65,6 +65,11 @@ jobs:
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run validate
+      - name: Lint Action sources
+        working-directory: .
+        run: |
+          corepack pnpm install --frozen-lockfile --ignore-scripts
+          corepack pnpm run lint:action
       - name: Set up Bun for Action release contracts
         if: inputs.sdk-contracts
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2

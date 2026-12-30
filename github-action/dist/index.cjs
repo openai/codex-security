@@ -99956,7 +99956,7 @@ var package_default = {
   name: "codex-security-action-runtime",
   private: true,
   dependencies: {
-    "@openai/codex-security": "0.14.1"
+    "@openai/codex-security": "0.17.0"
   }
 };
 
@@ -100031,12 +100031,6 @@ function runtimeEnvironment(paths, credentials) {
     env.CODEX_MCP_NODE_PATH = (0, import_node_path4.join)(paths.root, "bin", "node");
   }
   if (paths.runnerLibraryPath !== void 0) env.LD_LIBRARY_PATH = paths.runnerLibraryPath;
-  if (paths.legacyPython) Object.assign(env, {
-    PYTHON: "python3",
-    PYTHONNOUSERSITE: "1",
-    PYTHONSAFEPATH: "1",
-    PYTHONUTF8: "1"
-  });
   if (credentials?.provider === "amazon-bedrock") {
     Object.assign(env, credentials.environment);
   } else if (credentials) {
@@ -100164,29 +100158,12 @@ async function checkSandbox(nodePath, cliPath, options, env) {
     throw new Error(message);
   }
 }
-async function writeLauncher(path6, executable, name, value) {
-  const quote = (value2) => "'" + value2.replaceAll("'", "'\\''") + "'";
-  const setting = value === void 0 ? "" : `export ${name}=${quote(value)}
-`;
-  await (0, import_promises3.writeFile)(path6, `#!/bin/sh
-${setting}exec ${quote(executable)} "$@"
-`, { mode: 448, flag: "wx" });
-}
 function writeNodeLauncher(path6, trackingId) {
-  return writeLauncher(path6, process.execPath, "RUNNER_TRACKING_ID", trackingId);
-}
-async function prepareLegacyCli(cliPackage, repository, paths, env) {
-  if (!import_node_fs.default.existsSync((0, import_node_path4.join)(cliPackage, "_bundled_plugin/scripts/workbench_db.py"))) return false;
-  for (const directory of paths.runnerPath.split(import_node_path4.delimiter)) {
-    const python = await which((0, import_node_path4.join)(directory, "python3"));
-    if (!python || inCheckout(await (0, import_promises3.realpath)(python), repository)) continue;
-    const launcher = (0, import_node_path4.join)(paths.root, "bin", "python3");
-    await writeLauncher(launcher, python, "LD_LIBRARY_PATH", paths.runnerLibraryPath);
-    const result = await runProcess(launcher, ["-I", "-c", "import sqlite3, tomllib"], { cwd: paths.root, env, timeoutMs: 1e4 });
-    if (result.exitCode === 0 && !result.timedOut && !result.interrupted && !result.signal) return true;
-    break;
-  }
-  throw new Error("This pinned CLI needs Python 3.11 or later with sqlite3 and tomllib. Use actions/setup-python to select a compatible interpreter.");
+  const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+  return (0, import_promises3.writeFile)(path6, `#!/bin/sh
+export RUNNER_TRACKING_ID=${quote(trackingId)}
+exec ${quote(process.execPath)} "$@"
+`, { mode: 448, flag: "wx" });
 }
 async function setupRuntime(options) {
   if (process.platform !== "linux" || process.arch !== "x64") throw new Error("Codex Security Action currently supports Linux x64 runners only.");
@@ -100255,9 +100232,7 @@ async function setupRuntime(options) {
       throw new Error(`Integrity-locked CLI installation failed (exit ${install.exitCode}${install.timedOut ? ", timed out" : ""}${install.interrupted ? ", interrupted" : ""}).
 ${details}`);
     }
-    const cliPackage = (0, import_node_path4.join)(destination, "node_modules", "@openai", "codex-security");
-    const cliPath = await regularFile((0, import_node_path4.join)(cliPackage, "bin", "codex-security.mjs"));
-    const legacyPython = await prepareLegacyCli(cliPackage, options.repository, paths, env);
+    const cliPath = await regularFile((0, import_node_path4.join)(destination, "node_modules", "@openai", "codex-security", "bin", "codex-security.mjs"));
     if (options.model) {
       const { RUNNER_ENVIRONMENT: runnerEnvironment, ImageOS: imageOS } = process.env;
       await ensureSandbox(
@@ -100277,7 +100252,7 @@ ${details}`);
     }
     const resultsDirectory = await (0, import_promises3.mkdtemp)((0, import_node_path4.join)(tempRoot, "codex-security-reports-"));
     await (0, import_promises3.chmod)(resultsDirectory, 448);
-    return { ...paths, nodePath, cliPath, resultsDirectory, legacyPython };
+    return { ...paths, nodePath, cliPath, resultsDirectory };
   } catch (error2) {
     await cleanupRuntime(root, tempRoot);
     throw error2;
