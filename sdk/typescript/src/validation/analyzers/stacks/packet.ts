@@ -216,7 +216,7 @@ export function captureObservations(
       if (unboundSinks?.has(frame.name))
         leads.push({ sinkId: frame.name, rawIndex });
       for (const sink of byName.get(frame.name) ?? []) {
-        if (frame.package && !matchesSink(sink, frame.package.name)) continue;
+        if (frame.package && !matchesSink(sink, frame.package)) continue;
         (frame.package ? sinkMatches : leads).push({
           sinkId: sink.definition.id,
           rawIndex,

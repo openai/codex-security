@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { PackagePin } from "../src/dependency-leads.js";
 import { pnpmPackages, pnpmVersions } from "../src/locked-node.js";
-import { lockfileParser } from "../src/locked-packages.js";
+import { lockfileParser, nodeLockVersions } from "../src/locked-packages.js";
 
 test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
   const lock = JSON.stringify({
@@ -181,14 +181,96 @@ test("pnpm importer aliases identify the resolved release with or without a sect
 });
 
 test("conflicting peer resolutions cannot prove a release through an importer alias", () => {
+  const alias =
+    "  alias: {specifier: npm:codec@1.2.3, version: codec@1.2.3(peer@1.0.0)}";
   const lock = `dependencies:
-  alias: {specifier: npm:codec@1.2.3, version: codec@1.2.3(peer@1.0.0)}
+${alias}
 packages:
   codec@1.2.3(peer@1.0.0): {resolution: {integrity: first}}
   codec@1.2.3(peer@2.0.0): {resolution: {integrity: second}}
 `;
   expect(pnpmPackages(lock, false, () => {})).toEqual([]);
   expect(pnpmVersions("codec", lock)).toEqual([]);
+  const cite = (text: string) =>
+    nodeLockVersions("pnpm-lock.yaml", "codec", alias, Buffer.from(text));
+  expect(cite(lock)).toEqual([]);
+  expect(cite(lock.replace("second", "first"))).toEqual(["1.2.3"]);
+});
+
+test("a narrow pnpm citation cannot borrow a resolution from another registry or version", () => {
+  const alias =
+    "  alias: {specifier: npm:codec@1, version: example.org/codec/1.0.0}";
+  const valid = "  codec@1.0.0: {resolution: {integrity: first}}";
+  const rows = `${valid}
+  example.org/codec/1.0.0: {resolution: {directory: ../local}}
+  example.org/codec/1.0.1: {}`;
+  const lock = Buffer.from(`dependencies:\n${alias}\npackages:\n${rows}`);
+  expect(nodeLockVersions("pnpm-lock.yaml", "codec", alias, lock)).toEqual([]);
+  expect(nodeLockVersions("pnpm-lock.yaml", "codec", valid, lock)).toEqual([
+    "1.0.0",
+  ]);
+});
+
+test("identical pnpm alias citations use their own lockfile document", () => {
+  const alias = "  alias: {specifier: npm:codec@1, version: codec@1.0.0}";
+  const document = (source: string) =>
+    `---\ndependencies:\n${alias}\npackages:\n  codec@1.0.0: {resolution: {${source}}}\n`;
+  const lock = Buffer.from(
+    document("integrity: valid") + document("directory: ../local"),
+  );
+  const cite = (line: number) =>
+    nodeLockVersions("pnpm-lock.yaml", "codec", alias, lock, line);
+  expect(cite(3)).toEqual(["1.0.0"]);
+  expect(cite(8)).toEqual([]);
+});
+
+test.each(["packages", "snapshots"])(
+  "pnpm %s shard citations check uncited peer variants",
+  (section) => {
+    const path = `pnpm-lock/shards/${section}/c.yaml`;
+    const row = "codec@1.0.0(peer@1): {resolution: {integrity: first}}";
+    const lock =
+      row + "\ncodec@1.0.0(peer@2): {resolution: {integrity: second}}";
+    const packages =
+      section === "snapshots" ? Buffer.from("codec@1.0.0: {}") : undefined;
+    const cite = (text: string) =>
+      nodeLockVersions(path, "codec", row, Buffer.from(text), 1, packages);
+    expect(cite(lock)).toEqual([]);
+    expect(cite(lock.replace("second", "first"))).toEqual(["1.0.0"]);
+  },
+);
+
+test("a narrow pnpm snapshot needs its own package and consistent peer sources", () => {
+  const row = "  codec@1.0.0(peer@1): {}";
+  const snapshots = `snapshots:\n${row}\n`;
+  const cite = (packages: string) =>
+    nodeLockVersions(
+      "pnpm-lock.yaml",
+      "codec",
+      row,
+      Buffer.from(snapshots + packages),
+      2,
+    );
+  expect(cite("packages:\n  codec@1.0.0: {}")).toEqual(["1.0.0"]);
+  expect(cite("")).toEqual([]);
+  expect(cite("dependencies:\n  codec: 1.0.0")).toEqual([]);
+  expect(cite("packages:\n  codec@1.0.0: invalid")).toEqual([]);
+  const nested =
+    "snapshots:\n  app@1.0.0:\n    dependencies:\n      codec: 1.0.0\n";
+  expect(pnpmVersions("codec", nested)).toEqual([]);
+  expect(
+    pnpmVersions("codec", nested + "packages:\n  codec@1.0.0: {}"),
+  ).toEqual(["1.0.0"]);
+  const path = "pnpm-lock/shards/snapshots/c.yaml";
+  const shard = Buffer.from(row);
+  expect(nodeLockVersions(path, "codec", row, shard)).toEqual([]);
+  const peers = `codec@1.0.0(peer@1): {resolution: {integrity: first}}
+codec@1.0.0(peer@2): {resolution: {integrity: second}}`;
+  const fromShard = (text: string) =>
+    nodeLockVersions(path, "codec", row, shard, 1, Buffer.from(text));
+  expect(fromShard(peers)).toEqual([]);
+  expect(fromShard(peers.replace("second", "first"))).toEqual(["1.0.0"]);
+  expect(fromShard("codec@1.0.0: *alias")).toEqual([]);
 });
 
 test("pnpm reads package releases once across peers, excluding local and Git sources", () => {

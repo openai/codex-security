@@ -116,7 +116,7 @@ function sinkError(
     pkg.ecosystem !== sink.pkg.ecosystem
   )
     return `expected ecosystem ${sink.pkg.ecosystem}, got ${pkg.ecosystem}`;
-  if (!matchesSink(sink, pkg.name, proof.sink?.function))
+  if (!matchesSink(sink, pkg, proof.sink?.function))
     return `expected ${sink.pkg.name} / ${sink.definition.function}, got ${pkg.name} / ${proof.sink?.function ?? "(unspecified)"}`;
 
   if (version && affectedSinkVersion(sink, version, catalog) === false)
