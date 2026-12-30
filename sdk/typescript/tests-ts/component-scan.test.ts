@@ -563,10 +563,15 @@ test("resumes skipped matching from saved findings without repeating scans", asy
   expect(saved).toEqual(await readFindings(summary.findingsPath!));
 });
 
-test("resumed matches keep input order and severity ties without changing the saved groups", async () => {
+test("resumed transitive matches keep input order, earliest severity ties and saved groups", async () => {
   const paths = await fixture();
   const batches = {
-    "apps/api": [finding("a"), finding("unmatched"), finding("b")],
+    "apps/api": [
+      finding("a"),
+      finding("unmatched"),
+      finding("b"),
+      finding("earlier", "critical"),
+    ],
     "apps/web": [finding("c", "critical"), finding("d")],
     shared: [finding("e", "critical"), finding("f")],
   };
@@ -578,19 +583,19 @@ test("resumed matches keep input order and severity ties without changing the sa
       matches:
         after[0]!.occurrenceId === "c"
           ? [match(["b"], ["c"]), match(["a"], ["d"])]
-          : [match(["c"], ["e"]), match(["d"], ["f"])],
+          : [match(["earlier", "c"], ["e"]), match(["d"], ["f"])],
       uncertain: [],
     })),
   });
   expect(groups(result)).toEqual([
     ["a", "d", "f"],
     ["unmatched"],
-    ["b", "c", "e"],
+    ["b", "earlier", "c", "e"],
   ]);
   expect(result.findings.map(({ finding }) => finding.occurrenceId)).toEqual([
     "a",
     "unmatched",
-    "c",
+    "earlier",
   ]);
   expect(saved).toEqual(await readFindings(summary.findingsPath!));
 });
@@ -611,30 +616,6 @@ test("resumed component and finding IDs cannot alias across separators", async (
     matchFindings: matcher(() => noMatches),
   });
   expect(groups(result)).toEqual([["apps/api"], ["apps/web"]]);
-});
-
-test("a transitive join keeps the earliest finding tied for highest severity", async () => {
-  const paths = await fixture();
-  const batches = {
-    "apps/api": [finding("a"), finding("b", "critical")],
-    "apps/web": [finding("c", "critical")],
-    shared: [finding("d")],
-  };
-  const summary = await scanBatches(paths, batches, { maxTotalCostUsd: 9 });
-  const saved = await readFindings(summary.findingsPath!);
-  const result = await resumeComponentMatching(saved, {
-    repository: paths.repository,
-    matchFindings: matcher(({ after }) => ({
-      matches: [
-        after[0]!.occurrenceId === "c"
-          ? match(["a"], ["c"])
-          : match(["b", "c"], ["d"]),
-      ],
-      uncertain: [],
-    })),
-  });
-  expect(groups(result)).toEqual([["a", "b", "c", "d"]]);
-  expect(result.findings[0]!.finding.occurrenceId).toBe("b");
 });
 
 test("rejects already matched or inconsistent component results before matching", async () => {

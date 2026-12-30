@@ -627,40 +627,7 @@ test.each([true, false])(
   },
 );
 
-test("replay never sends unrelated, overlapping or malformed groups to the findings service", async () => {
-  const f = await groupWrite();
-  await f.run();
-  const state = (await f.workflow.get())!;
-  const members = f.result.duplicateGroups.flat();
-  const overlap = [
-    ...f.result.uniqueFindingIds,
-    ...f.result.scanRepresentativeFindingIds,
-  ];
-  const unrelated = [members, ["outside", "unrelated"]];
-  for (const groups of [
-    unrelated,
-    [members, overlap],
-    [[...members, ...members]],
-    [[...members, ""]],
-  ]) {
-    state.stages.dedupe = {
-      status: "failed",
-      error: "Interrupted",
-      result: { ...f.result, duplicateGroups: groups },
-      pendingWrite: { groups },
-    };
-    // Keep one real legacy upgrade and exercise the same SDK checks for each
-    // additional receipt without restarting the workbench.
-    if (groups === unrelated) restoreLegacyWorkflow(f.environment, state);
-    const replay = async () => JSON.parse(JSON.stringify({ workflow: state }));
-    await expect(
-      f.run(undefined, groups === unrelated ? undefined : replay),
-    ).rejects.toThrow("sealed scan");
-  }
-  f.expectWrites(1);
-});
-
-test("an interrupted request replays a legacy pending write and prepares only the scan-local representative for publication", async () => {
+test("legacy replay rejects invalid groups before sending and prepares only the scan-local representative for publication", async () => {
   const f = await groupWrite();
   const controller = new AbortController();
   const error = new Error("Canceled during group write");
@@ -671,6 +638,33 @@ test("an interrupted request replays a legacy pending write and prepares only th
   await expect(f.run(controller.signal)).rejects.toBe(error);
   const state = (await f.workflow.get())!;
   expect(state.stages.dedupe).toMatchObject({ status: "failed", ...f.pending });
+
+  const members = f.result.duplicateGroups.flat();
+  const unrelated = [members, ["outside", "unrelated"]];
+  for (const groups of [
+    unrelated,
+    [members, members.slice(0, 2)],
+    [[...members, ...members]],
+    [[...members, ""]],
+  ]) {
+    const invalid = structuredClone(state);
+    invalid.stages.dedupe = {
+      status: "failed",
+      error: "Interrupted",
+      result: { ...f.result, duplicateGroups: groups },
+      pendingWrite: { groups },
+    };
+    // Keep one real legacy upgrade and exercise the same SDK checks for each
+    // additional receipt without restarting the workbench.
+    if (groups === unrelated) restoreLegacyWorkflow(f.environment, invalid);
+    const replay = async () =>
+      JSON.parse(JSON.stringify({ workflow: invalid }));
+    await expect(
+      f.run(undefined, groups === unrelated ? undefined : replay),
+    ).rejects.toThrow("sealed scan");
+  }
+  f.expectWrites(1);
+
   // The old scan-ID workflow omitted the checkout path and stored only the global representative.
   delete state.repositoryPath;
   delete state.stages.dedupe.result!.scanRepresentativeFindingIds;
@@ -761,7 +755,7 @@ test("the Node workbench stores and resumes typed screening and pair decisions o
     async run<T>(review: CodexReview<T>): Promise<T> {
       calls++;
       return review.validate(
-        review.model === "gpt-5.6-luna"
+        review.stage === "screening"
           ? {
               decisions: { "pair-1": { ...distinct } },
             }
@@ -866,16 +860,16 @@ test("source snapshots include revisions and ignored content without following d
   for (const name of ["linked", "tracked-directory"]) {
     const path = join(repository, name);
     await rm(path, { recursive: true, force: true });
-    await writeFile(join(outside, "source.txt"), "before");
     await symlink(
       outside,
       path,
       process.platform === "win32" ? "junction" : "dir",
     );
-    const before = await workflow.sourceSnapshot(repository);
-    await writeFile(join(outside, "source.txt"), "after");
-    expect(await workflow.sourceSnapshot(repository)).toEqual(before);
   }
+  await writeFile(join(outside, "source.txt"), "before");
+  const before = await workflow.sourceSnapshot(repository);
+  await writeFile(join(outside, "source.txt"), "after");
+  expect(await workflow.sourceSnapshot(repository)).toEqual(before);
 });
 
 test("plain source snapshots ignore nested Git metadata and still track nested files", async () => {

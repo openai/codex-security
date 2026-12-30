@@ -22,6 +22,7 @@ test("forwards resolved efforts through the SDK independently for concurrent thr
   await writeFile(
     preload,
     [
+      'if (process.argv.includes("--help")) process.exit(0);',
       "for await (const _chunk of process.stdin) {}",
       "const send = (event) => console.log(JSON.stringify(event));",
       'send({ type: "thread.started", thread_id: "fixture-thread" });',

@@ -153,8 +153,8 @@ test("fresh and resumed workflows reuse embeddings from directory dedupe", async
   const resumed = { workflowId: "resumed" };
   expect((await f.dedupe()).deduplicationStatus).toBe("completed");
   expect(f.embed).toHaveBeenCalledWith([f.anchor]);
-  await f.dedupe(resumed);
   f.embed.mockClear();
+  await f.dedupe(resumed);
   for (const options of [resumed, { workflowId: "fresh" }]) {
     expect((await f.dedupe(options)).deduplicationStatus).toBe("completed");
   }

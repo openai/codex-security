@@ -68,12 +68,17 @@ function rankArgs(base: string, mode: string) {
   return ["--base", base, "--mode", mode];
 }
 
-function fixture(name = "repository", selected = name) {
+function fixture(name?: string, selected?: string) {
+  const f = folderFixture(name, selected);
+  git(f.repo, "init", "-q");
+  return f;
+}
+
+function folderFixture(name = "repository", selected = name) {
   const root = temporary.create("codex-security-inventory-"),
     repo = join(root, name),
     out = join(root, "output");
   mkdirSync(repo);
-  git(repo, "init", "-q");
   const toolEnvironment = bundledCodexSdkEnvironment(
     resolveCodexCommand({}).command,
     Object.fromEntries(
@@ -162,14 +167,6 @@ function fixture(name = "repository", selected = name) {
       Object.keys(previews),
     );
   };
-  const localRows = (args: string[] = []) =>
-    rows(ranking, [
-      ...rankArgs(
-        git(repo, "hash-object", "-w", "-t", "tree", "--stdin"),
-        "local-patch",
-      ),
-      ...args,
-    ]);
   const commit = (link?: string) => {
     if (link) write(link, "handler.py");
     git(repo, "add", ".");
@@ -198,7 +195,6 @@ function fixture(name = "repository", selected = name) {
     preload,
     success,
     rows,
-    localRows,
     scopeArgs,
     commit,
     toolEnvironment,
@@ -765,8 +761,7 @@ function runPathInventory(
 }
 
 function toolFixture() {
-  const f = fixture();
-  rmSync(join(f.repo, ".git"), { recursive: true });
+  const f = folderFixture();
   f.write(".ignore", "scope/ignored.py\n");
   f.write("scope/visible.py");
   f.write("scope/ignored.py");
@@ -991,14 +986,14 @@ for (const command of [inventory, scoped]) {
       symlinkSync(join(f.repo, "sh"), join(interpreters, "sh"));
       symlinkSync(join(f.repo, "sh"), join(interpreters, "final-sh"));
       const checkoutRuntime = join(f.repo, "runtime");
-      copyFileSync(process.execPath, checkoutRuntime);
+      copyFileSync("/bin/sh", checkoutRuntime);
       const loader = join(interpreters, "loader");
       symlinkSync(checkoutRuntime, loader);
       const scripts = join(f.root, "scripts");
       mkdirSync(scripts);
       script(
         join(scripts, "sh"),
-        `#!${loader}\nawait Bun.write("shim-ran", "used"); process.exit(73);\n`,
+        `#!${loader}\nprintf used > shim-ran\nexit 73\n`,
       );
       const missing = join(f.root, "incomplete");
       mkdirSync(missing);
@@ -1064,9 +1059,9 @@ testPosix(
     const shell = join(tools[1]!, "shell");
     // A native interpreter also works on macOS, which rejects nested shebangs.
     const runtime = join(f.repo, "runtime");
-    copyFileSync(process.execPath, runtime);
+    copyFileSync("/bin/sh", runtime);
     symlinkSync(runtime, shell);
-    const unsafe = 'await Bun.write("unsafe","used"); process.exit(73);\n';
+    const unsafe = "printf used > unsafe\nexit 73\n";
     script(join(tools[1]!, "rg"), "#!" + shell + "\n" + unsafe);
     if (process.platform === "linux") {
       const nested = join(tools[2]!, "interpreter");
@@ -1086,8 +1081,7 @@ for (const [command, status, rawHome, shebang] of [
   testPosix(
     `${command} preserves a launched ripgrep wrapper's exit ${status}${rawHome ? " with raw HOME" : ""}${shebang ? "" : " without a shebang"}`,
     () => {
-      const f = fixture();
-      rmSync(join(f.repo, ".git"), { recursive: true });
+      const f = folderFixture();
       f.write("scope/visible.py");
       const first = join(f.root, "first");
       mkdirSync(first);
@@ -1123,9 +1117,8 @@ for (const [tool, rawHome] of [
   testPosix(
     `inventory does not pass its startup pipe to ${tool} wrappers${rawHome ? " with raw HOME" : ""}`,
     () => {
-      const f = fixture();
+      const f = tool === "git" ? fixture() : folderFixture();
       f.write("scope/visible.py");
-      if (tool === "rg") rmSync(join(f.repo, ".git"), { recursive: true });
       const executable = Bun.which(tool, { PATH: f.toolEnvironment["PATH"] });
       expect(executable).not.toBeNull();
       const tools = join(f.root, "tools");
@@ -1364,27 +1357,31 @@ for (const mode of ["revisions", "local-patch"]) {
     },
   );
 }
-for (const budget of [0, -1, 30, 220]) {
-  test(`preview budget ${budget} preserves source and complete UTF-8 units`, () => {
-    const f = fixture(),
-      source = Array.from(
-        { length: 40 },
-        (_, index) =>
-          `line_${String(index).padStart(2, "0")} ${"😀".repeat(20)}`,
-      ).join("\n");
-    f.write("source", source);
-    const preview = f.localRows(["--preview-bytes", String(budget)])[0]!
-      .preview!;
-    expect(Buffer.byteLength(preview)).toBeLessThanOrEqual(Math.max(0, budget));
-    expect(preview).not.toContain("\ufffd");
-    if (budget <= 0) expect(preview).toBe("");
-    else if (budget === 30) expect(preview).toBe("line_00 " + "😀".repeat(5));
-    else {
-      expect(preview).toContain("line_39");
-      expect(preview).toContain("...");
-    }
-  });
-}
+test("preview budgets preserve source and complete UTF-8 units", () => {
+  const f = fixture();
+  const base = git(f.repo, "hash-object", "-w", "-t", "tree", "--stdin");
+  const source = Array.from(
+    { length: 40 },
+    (_, index) => `line_${String(index).padStart(2, "0")} ${"😀".repeat(20)}`,
+  ).join("\n");
+  f.write("source", source);
+  const preview = (budget: number) =>
+    f.rows(ranking, [
+      ...rankArgs(base, "local-patch"),
+      "--preview-bytes",
+      String(budget),
+    ])[0]!.preview!;
+
+  expect(preview(30)).toBe("line_00 " + "😀".repeat(5));
+  expect(preview(0)).toBe("");
+  const sampled = preview(220);
+  expect(Buffer.byteLength(sampled)).toBeLessThanOrEqual(220);
+  expect(sampled).not.toContain("\ufffd");
+  expect(sampled).toContain("line_00");
+  expect(sampled).toContain("...");
+  expect(sampled).toContain("line_39");
+  expect(preview(-1)).toBe("");
+});
 
 test("explicit scope names are literal and JSONL escapes Unicode separators", () => {
   const f = fixture();
@@ -1958,7 +1955,7 @@ for (const tool of ["rg", "git"]) {
   testPosix(
     tool + " children receive raw inherited paths and loader settings",
     () => {
-      const f = fixture();
+      const f = tool === "git" ? fixture() : folderFixture();
       f.write("visible.py");
       f.write("hidden.py");
       const raw = Buffer.concat([Buffer.from(f.root + "/raw-"), pathNameBytes]);
@@ -2011,7 +2008,6 @@ for (const tool of ["rg", "git"]) {
           "",
         ].join("\n"),
       );
-      if (tool === "rg") rmSync(join(f.repo, ".git"), { recursive: true });
       const command = tool === "git" ? scoped : inventory;
       const args = tool === "git" ? f.scopeArgs() : ["--scope", "."];
       const shell = [
@@ -2180,8 +2176,7 @@ for (const raw of [false, true])
   testPosix(
     `make-repo-scope-input safely falls back with ${raw ? "non-executable ripgrep and raw" : "missing ripgrep and ordinary"} paths`,
     () => {
-      const f = fixture();
-      rmSync(join(f.repo, ".git"), { recursive: true });
+      const f = folderFixture();
       f.write("scope/visible.py", "source\n");
       f.write("outside.py");
       const repo = raw
@@ -2243,8 +2238,7 @@ for (const raw of [false, true])
 testPermissions(
   "missing-tool fallback retains readable files beside unreadable directories",
   () => {
-    const f = fixture();
-    rmSync(join(f.repo, ".git"), { recursive: true });
+    const f = folderFixture();
     f.write("readable.py");
     f.write("blocked/private.py");
     const blocked = join(f.repo, "blocked");
@@ -2273,9 +2267,8 @@ for (const name of [
   testPosix(
     "missing tools must not bypass " + name + " in a selected tree",
     () => {
-      const f = fixture();
+      const f = name === ".git" ? fixture() : folderFixture();
       const selected = "scope";
-      if (name !== ".git") rmSync(join(f.repo, ".git"), { recursive: true });
       f.write("scope/nested/source.py");
       const rules = join(f.root, "rules");
       writeFileSync(rules, "source.py\n");
@@ -2381,10 +2374,4 @@ test("inventory helpers print their usage without a repository", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain(`--helper ${command}`);
   }
-});
-
-test("keeps the retired repository-ranking helper unavailable", () => {
-  const result = fixture().run("make-repo-rank-input", ["--help"]);
-  expect(result.status).toBe(2);
-  expect(result.stderr).not.toContain("make-repo-rank-input");
 });

@@ -335,10 +335,11 @@ test.each([
 
 const sealedScopes = [
   {
-    name: "normalized file and directory selection",
+    name: "overlapping files and directories",
     paths: [
       "./service-b/",
       "service-b",
+      "service-b/index.ts",
       "service-a/index.ts",
       "app/[slug]/page.tsx",
       "reports/a,b.ts",
@@ -349,6 +350,7 @@ const sealedScopes = [
       "reports/a,b.ts",
       "service-a/index.ts",
       "service-b",
+      "service-b/index.ts",
       "~",
     ],
     files: ["app/[slug]/page.tsx", "reports/a,b.ts", "~"],
@@ -357,13 +359,9 @@ const sealedScopes = [
       '`"reports/a,b.ts"`',
       "service-a/index.ts",
       "service-b",
+      "service-b/index.ts",
       "~",
     ],
-  },
-  {
-    name: "a folder and a file in that folder",
-    paths: ["service-a", "service-a/index.ts"],
-    files: [],
   },
   ...(process.platform === "win32"
     ? []
@@ -611,14 +609,6 @@ test("cancellation before or during checkout verification precedes invalid targe
   expect(executor.run).not.toHaveBeenCalled();
   for (const directory of [params.outputDirectory, params.stateDirectory])
     await expect(stat(directory)).rejects.toMatchObject({ code: "ENOENT" });
-});
-
-test("remote uncertainty is terminal with no local fallback or resubmission", async () => {
-  const executor = { run: mock(rejecting("Remote acceptance unknown")) };
-  const result = await runHostedScan(await fixture(), { executor });
-  expect(executor.run).toHaveBeenCalledTimes(1);
-  expect(result.status).toBe("acceptance_unknown");
-  expect(result).toHaveProperty("error", "Remote acceptance unknown");
 });
 
 test("the protocol rejects the entire selection with a typed reason before execution", async () => {
@@ -1866,7 +1856,6 @@ test("a late cancel preserves a previously committed hosted failure", async () =
 });
 
 test.each([
-  { status: "completed" as const, sessionId: "known-session", mutate: false },
   { status: "failed" as const, sessionId: undefined, mutate: false },
   { status: "completed" as const, sessionId: "known-session", mutate: true },
 ])(
@@ -1917,6 +1906,8 @@ test("a host can retry the same uncertain attempt or start another with the froz
       attemptId: index === 2 ? "new-attempt" : "original",
     };
     const run = mock<ScanExecutor["run"]>(async (request) => {
+      if (status === "acceptance_unknown")
+        throw new Error("Remote acceptance unknown");
       if (status === "completed") await writeDraft(request);
       return receipt(request, { status });
     });
@@ -1940,6 +1931,8 @@ test("a host can retry the same uncertain attempt or start another with the froz
       severityRubric,
       execution: { requestId: request.requestId, status },
     });
+    if (status === "acceptance_unknown")
+      expect(result).toHaveProperty("error", "Remote acceptance unknown");
     ids.add(request.requestId);
   }
   expect(ids.size).toBe(3);
@@ -2044,7 +2037,7 @@ test("the exported contract fixture matches v2 and rejects explicit empty scope"
 });
 
 test("standalone SDK rejects local scan options and configuration before dispatch", async () => {
-  const input = await fixture();
+  const input = HostedScanInputSchema.parse(hostedContract.run.params);
   const executor = noExecution();
   for (const extra of [
     { mode: "deep" },

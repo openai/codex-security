@@ -518,128 +518,115 @@ const measuredUsage = {
   totalTokens: 13,
 };
 const fallbackModel = "gpt-5.6-sol";
-const turnUsage = {
-  input_tokens: 10,
-  cached_input_tokens: 2,
-  output_tokens: 3,
-};
-test.each([
-  ["completed receipt", fullCost, fullCost],
-  [
-    "unknown upper bound",
-    {
-      ...openRangeCost,
-      pricing: { ...historicalPricing, longContextUsdPerMillionTokens: {} },
-    },
-    openRangeCost,
-  ],
-  [
-    "lost receipt",
-    { ...historicalCost, estimatedUsdRange: null },
-    historicalCost,
-  ],
-  [
-    "malformed optional fields",
-    {
-      ...historicalCost,
-      estimatedUsdRange: { min: 0.001, context: "unknown" },
-      pricing: {},
-      cacheWriteInputTokensReported: "false",
-    },
-    historicalCost,
-  ],
-  [
-    "partial worker usage",
-    {
-      usage: { ...measuredUsage, coverage: "partial", missingThreadCount: 1 },
-      cost: fullCost,
-    },
-    null,
-  ],
-  [
-    "earlier cost estimate",
-    {
-      usage: {
-        ...measuredUsage,
-        inputTokens: 23,
-        warnings: ["cost_estimate_covers_earlier_usage"],
-        totalTokens: 26,
-      },
-      cost: fullCost,
-    },
-    null,
-  ],
-  [
-    "complete measured usage",
-    { usage: measuredUsage, cost: fullCost },
-    fullCost,
-  ],
-  ["different scan directory", fullCost, null],
-  [
-    "unreadable cost",
-    "{",
-    expect.objectContaining({ model: fallbackModel, estimatedUsd: 0.000131 }),
-  ],
-] as const)(
-  "replays historical cost only for the bound scan: %s",
-  async (scenario, saved, expected) => {
-    const { root, repository, scanDir, scanId, environment, workflow } =
-      await registeredWorkflow(scenario === "different scan directory");
-    await copyCompletedScan(root);
-    await writePublicationFindings(scanDir, scanId, 1);
-    const storedCost =
-      scenario === "lost receipt"
-        ? {
-            usage: {
-              coverage: "unavailable",
-              source: "codex_rollout",
-              threadCount: 0,
-            },
-            cost: saved,
-          }
-        : saved;
+const fallback = expect.objectContaining({
+  model: fallbackModel,
+  estimatedUsd: 0.000131,
+});
+
+async function pricedWorkflow(differentDirectory = false) {
+  const { root, repository, scanDir, scanId, environment, workflow } =
+    await registeredWorkflow(differentDirectory);
+  await copyCompletedScan(root);
+  await writePublicationFindings(scanDir, scanId, 1);
+  function setCost(saved: unknown) {
     using database = new Database(
       join(environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
     );
-    database.run("UPDATE scans SET status='complete', cost_json=? WHERE id=?", [
-      typeof storedCost === "string" ? storedCost : JSON.stringify(storedCost),
+    database.run("UPDATE scans SET status='complete',cost_json=? WHERE id=?", [
+      typeof saved === "string" ? saved : JSON.stringify(saved),
       scanId,
     ]);
-    if (scenario !== "lost receipt") {
-      await workflow.complete("scan", {
-        threadId: "thread-1",
-        turnResult: {
-          status: "completed",
-          model:
-            scenario === "unreadable cost" ||
-            (typeof saved === "object" && "usage" in saved)
-              ? fallbackModel
-              : historicalCost.model,
-          usage: turnUsage,
-        },
-      });
-    }
+  }
+  return { repository, scanId, environment, workflow, setCost };
+}
+
+test("completing a lost receipt keeps the historical estimate and announces completion once", async () => {
+  const { repository, scanId, environment, workflow, setCost } =
+    await pricedWorkflow();
+  setCost({
+    usage: { coverage: "unavailable", source: "codex_rollout", threadCount: 0 },
+    cost: {
+      ...historicalCost,
+      estimatedUsdRange: null,
+      pricing: {},
+      cacheWriteInputTokensReported: "false",
+    },
+  });
+  await using client = TestClient.withDependencies({
+    environment,
+    runWorkbench,
+  });
+  const onLifecycle = mock<NonNullable<ScanOptions["onLifecycle"]>>();
+  const replay = () =>
+    client.run(repository, { workflowId: workflow.id, onLifecycle });
+  expect((await replay()).cost).toEqual(historicalCost);
+  expect(onLifecycle).toHaveBeenCalledWith(
+    expect.objectContaining({ scanId, status: "completed" }),
+  );
+  expect((await replay()).toJSON()["cost"]).toEqual(historicalCost);
+  expect(onLifecycle).toHaveBeenCalledTimes(1);
+});
+
+const partial = {
+  ...measuredUsage,
+  coverage: "partial",
+  missingThreadCount: 1,
+};
+const outdated = {
+  ...measuredUsage,
+  inputTokens: 23,
+  totalTokens: 26,
+  warnings: ["cost_estimate_covers_earlier_usage"],
+};
+test.each([
+  [
+    "saved estimates",
+    [
+      [fullCost, fullCost],
+      [{ usage: measuredUsage, cost: openRangeCost }, openRangeCost],
+      ["{", fallback],
+    ],
+  ],
+  [
+    "incomplete estimates",
+    [
+      [{ usage: partial, cost: fullCost }, null],
+      [{ usage: outdated, cost: fullCost }, null],
+    ],
+  ],
+  ["different scan directory", [[fullCost, fallback]]],
+] as const)(
+  "replays %s without another scan lookup",
+  async (scenario, prices) => {
+    const { repository, environment, workflow, setCost } = await pricedWorkflow(
+      scenario === "different scan directory",
+    );
+    await workflow.complete("scan", {
+      threadId: "thread-1",
+      turnResult: {
+        status: "completed",
+        model: fallbackModel,
+        usage: { input_tokens: 10, cached_input_tokens: 2, output_tokens: 3 },
+      },
+    });
     await using client = TestClient.withDependencies({
       environment,
-      runWorkbench: async (options, args, input) => {
-        if (args[0] === "get-scan") expect(scenario).toBe("lost receipt");
+      runWorkbench: (options, args, input) => {
+        expect(args[0]).not.toBe("get-scan");
         return runWorkbench(options, args, input);
       },
     });
     const onLifecycle = mock<NonNullable<ScanOptions["onLifecycle"]>>();
-    const options = { workflowId: workflow.id, onLifecycle };
-    const result = await client.run(repository, options);
-    expect(result.cost).toEqual(expected);
-    expect(result.toJSON()["cost"]).toEqual(expected);
-    if (scenario === "lost receipt") {
-      expect(onLifecycle).toHaveBeenCalledWith(
-        expect.objectContaining({ scanId, status: "completed" }),
-      );
-      await client.run(repository, options);
+    for (const [price, expected] of prices) {
+      setCost(price);
+      const result = await client.run(repository, {
+        workflowId: workflow.id,
+        onLifecycle,
+      });
+      expect(result.cost).toEqual(expected);
+      expect(result.toJSON()["cost"]).toEqual(expected);
     }
-    expect(onLifecycle).toHaveBeenCalledTimes(
-      scenario === "lost receipt" ? 1 : 0,
-    );
+    expect(onLifecycle).not.toHaveBeenCalled();
   },
 );
 

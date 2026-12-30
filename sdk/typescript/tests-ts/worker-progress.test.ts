@@ -145,28 +145,41 @@ test("only the host validates and reports completed review counts", () => {
   }
 });
 
-test("reports valid progress in order through mixed command output, ignoring dispatch markers", () => {
-  const event = command(
-    [
-      progress(0),
-      "--- server.py ---",
-      progress(3),
-      dispatch(1),
-      `50%\r   \r${progress(2)}`,
-    ].join("\r\n"),
-  );
-  const { updates, workerStatus } = scanProgressFromEvent(event);
-  expect(updates).toEqual([
+test("reads live and saved command progress around fenced examples and terminal progress bars", () => {
+  const output = [
+    progress(0),
+    "   ````markdown",
+    "````text",
+    progress(1),
+    "```",
+    progress(1),
+    "   ````  ",
+    "Inline ``` is not a fence.",
+    progress(3),
+    dispatch(1),
+    `50%\r   \r${progress(2)}`,
+  ].join("\r\n");
+  const expected: ScanProgress[] = [
     { phase: "discovery", filesCompleted: 0, filesTotal: 2 },
     { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
-  ]);
-  expect(workerStatus).toBeNull();
+  ];
+  expect(scanProgressFromEvent(command(output))).toEqual({
+    updates: expected,
+    workerStatus: null,
+  });
+  expect(scanProgressUpdatesFromText(output)).toEqual(expected);
 });
 
-test("reads multiple updates, extra fields and large worker counts after verbose output", () => {
+test("reads live progress and large worker counts after long output and quoted examples", () => {
   const event = message(
     [
       "x".repeat(65 * 1024),
+      "~~~text",
+      "```",
+      progress(0),
+      dispatch(1),
+      "~~~",
+      "```example with `ticks```",
       'CODEX_SECURITY_WORKER_STATUS {"phase":"ranking","planned":2048,"started":1025,"timestamp":1}',
       'CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":1,"filesTotal":2,"path":"/repository"}',
       progress(2),
@@ -182,49 +195,6 @@ test("reads multiple updates, extra fields and large worker counts after verbose
     phase: "ranking",
     planned: 2048,
     started: 1025,
-  });
-});
-
-test("live and replayed progress ignore markers inside indented and nested Markdown fences", () => {
-  const output = [
-    "   ````markdown",
-    "````text",
-    progress(0),
-    "```",
-    progress(1),
-    "   ````  ",
-    "Inline ``` is not a fence.",
-    progress(2),
-  ].join("\n");
-  const expected: ScanProgress[] = [
-    { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
-  ];
-  expect(scanProgressFromEvent(command(output)).updates).toEqual(expected);
-  expect(scanProgressUpdatesFromText(output)).toEqual(expected);
-});
-
-test("reports only the live progress and dispatch after fenced and inline examples", () => {
-  const event = message(
-    [
-      "~~~text",
-      "```",
-      progress(1),
-      dispatch(1),
-      "~~~",
-      "```example with `ticks```",
-      progress(2),
-      dispatch(2),
-    ].join("\n"),
-  );
-  const { updates, workerStatus } = scanProgressFromEvent(event);
-  expect(updates).toEqual([
-    { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
-  ]);
-  expect(workerStatus).toEqual({
-    kind: "dispatch",
-    phase: "ranking",
-    planned: 2,
-    started: 2,
   });
 });
 

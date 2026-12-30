@@ -984,11 +984,11 @@ describe("CodexSecurity orchestration", () => {
   });
 
   test.each([
-    ["amazon-bedrock", "openai.gpt-6-cyber"],
-    ["amazon-bedrock-runtime", "us.openai.gpt-6-cyber"],
+    ["amazon-bedrock", "openai.gpt-6-cyber", 1],
+    ["amazon-bedrock-runtime", "us.openai.gpt-6-cyber", undefined],
   ] as const)(
     "%s uses AWS credentials and rejects a Cyber program that cannot override the model ID",
-    async (provider, model) => {
+    async (provider, model, maxCostUsd) => {
       const { repository } = await repositoryDirectories();
       const fixture = localClient(
         {
@@ -998,13 +998,28 @@ describe("CodexSecurity orchestration", () => {
             profiles: { selected: { model_provider: provider, model } },
           },
         },
-        { AWS_PROFILE: "synthetic", OPENAI_API_KEY: "competing" },
+        {
+          AWS_BEARER_TOKEN_BEDROCK: "   ",
+          AWS_PROFILE: "synthetic",
+          AWS_REGION: "us-east-1",
+          OPENAI_API_KEY: "competing",
+        },
       );
       await using client = fixture.client;
-      await expect(client.preflight(repository)).resolves.toMatchObject({
+      const preview = await client.preflight(repository, {
+        mode: "deep",
+        maxCostUsd,
+      });
+      expect(preview.maxCostUsd).toBe(maxCostUsd);
+      expect(preview).toMatchObject({
+        mode: "deep",
         model,
         modelProvider: provider,
-        authentication: { method: "aws_credentials", source: "AWS_PROFILE" },
+        authentication: {
+          method: "aws_credentials",
+          source: "AWS_PROFILE",
+          verified: false,
+        },
       });
       const options = { cyberAccessProgram: "standard" } as const;
       for (const operation of ["preflight", "run"] as const)

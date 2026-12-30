@@ -11,6 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { afterEach, expect, test } from "bun:test";
 import { parse, stringify } from "smol-toml";
@@ -169,7 +170,7 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
         "--input-type=module",
         "-e",
         script,
-        runtime,
+        pathToFileURL(runtime).href,
         PLUGIN_ROOT,
         ...workbenchArgs("set-scan-cost-limit", { scanId, maxCostUsd: 2.5 }),
       ],
@@ -229,6 +230,7 @@ test("successful registration retains private clears when the client closes", as
 type Mode = "standard" | "deep";
 const interrupted = "Stopped after scan registration";
 type Launch = {
+  scanId: string;
   threadId: string;
   config: JsonObject;
   providers: unknown;
@@ -416,6 +418,7 @@ async function campaign(
             ? parse(await readFile(profile, "utf8"))["model_providers"]
             : undefined;
           launch ??= {
+            scanId: options.env!["CODEX_SECURITY_SCAN_ID"]!,
             threadId: id,
             config: options.config as JsonObject,
             providers,
@@ -506,11 +509,7 @@ async function campaign(
       ["scan", repository, "--mode", mode, "--output-dir", scanDir, ...extra],
       overrides,
     );
-    const scans = (await command(["list-scans", "--repository", repository]))[
-      "scans"
-    ] as { scanId: string }[];
-    expect(scans).toHaveLength(1);
-    const id = scans[0]!.scanId;
+    const id = launch.scanId;
     const recipe = (await command(["get-scan-recipe", "--scan-id", id]))[
       "recipe"
     ] as JsonObject;

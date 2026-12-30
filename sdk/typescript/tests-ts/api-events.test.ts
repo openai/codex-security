@@ -1,4 +1,8 @@
-import { completedMessage, scanProgress } from "./support/usage-rollout.js";
+import {
+  completedMessage,
+  progressMarker,
+  scanProgress,
+} from "./support/usage-rollout.js";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
 import { once } from "node:events";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -170,14 +174,6 @@ describe("one-shot scan events", () => {
     );
   });
 
-  test("reports granted access once without a warning", async () => {
-    const item = tacToolCall("granted");
-    expect(await runTacEvents([item, item])).toEqual({
-      statuses: ["granted"],
-      warnings: [],
-    });
-  });
-
   const personal = "https://chatgpt.com/cyber";
   const organization =
     "https://openai.com/form/enterprise-trusted-access-for-cyber/";
@@ -290,10 +286,11 @@ describe("one-shot scan events", () => {
     }
   });
 
-  test("does not trust similarly named tools from other MCP servers", async () => {
+  test("reports granted access once and ignores unrelated tools and servers", async () => {
     const { warnings, statuses } = await runTacEvents([
       tacToolCall("not_granted", { server: "untrusted_server" }),
       tacToolCall("not_granted", { tool: "unrelated_tool" }),
+      tacToolCall("granted"),
       tacToolCall("granted"),
     ]);
     expect(warnings).toEqual([]);
@@ -620,20 +617,12 @@ describe("one-shot scan events", () => {
     const updates: ScanProgress[] = [];
     const events = stream(
       completedMessage(
-        "dispatch",
-        'CODEX_SECURITY_WORKER_STATUS {"phase":"ranking","planned":6,"started":3}',
-      ),
-      completedMessage(
-        "start",
-        'CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":0,"filesTotal":8}',
-      ),
-      completedMessage(
-        "review",
-        'CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":3,"filesTotal":8}',
-      ),
-      completedMessage(
-        "phase",
-        'CODEX_SECURITY_SCAN_PROGRESS {"phase":"validation","filesCompleted":8,"filesTotal":8}',
+        "update",
+        [
+          'CODEX_SECURITY_WORKER_STATUS {"phase":"ranking","planned":6,"started":3}',
+          progressMarker("discovery", 3, 8),
+          progressMarker("validation", 8, 8),
+        ].join("\n"),
       ),
     );
     await runEvents(
@@ -648,7 +637,6 @@ describe("one-shot scan events", () => {
       { kind: "dispatch", phase: "ranking", planned: 6, started: 3 },
     ]);
     expect(updates).toEqual([
-      scanProgress("discovery", 0, 8),
       scanProgress("discovery", 3, 8),
       scanProgress("validation", 8, 8),
     ]);
@@ -660,13 +648,16 @@ test.each([
   ["scan-manifest.json", "{}"],
   ["scan-manifest.json", '{"scan":{"reviewState":[]}}'],
   ["findings.json", "["],
-  ["findings.json", Buffer.from([0xff])],
+  ["findings.json", Buffer.from([0x22, 0xff, 0x22])],
 ] as const)("rejects invalid draft %s containing %p", async (file, bytes) => {
   const scanDir = await copyCompletedScan(await temporaryDirectory());
   await writeFile(join(scanDir, file), bytes);
-  await expect(runEvents(scanDir, completedEvents())).rejects.toBeInstanceOf(
-    IncompleteScanError,
-  );
+  const result = runEvents(scanDir, completedEvents());
+  await expect(result).rejects.toBeInstanceOf(IncompleteScanError);
+  if (file === "findings.json")
+    await expect(result).rejects.toThrow(
+      "Invalid JSON in scan draft findings.json",
+    );
 });
 
 test("preserves the reason a required scan artifact cannot be read", async () => {

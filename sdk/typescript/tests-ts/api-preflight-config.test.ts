@@ -183,52 +183,6 @@ excluded_tool_namespaces = ["synthetic_tools"]
     },
   );
 
-  for (const [mode, model, region = "us-east-2"] of [
-    ["standard", "openai.gpt-daybreak-blue-5.6-sol"],
-    ["deep", "openai.gpt-5.6-cyber"],
-    ["standard", "openai.gpt-daybreak-blue-6-sol", "us-east-1"],
-    ["deep", "openai.gpt-daybreak-blue-6-luna", "us-east-1"],
-    ["deep", "openai.gpt-6-cyber", "us-east-1"],
-  ] as const) {
-    test(`accepts a cost limit for a ${mode} Bedrock ${model} scan in ${region} without starting inference`, async () => {
-      const root = await temporaryDirectory();
-      const repository = join(root, "repository");
-      await mkdir(repository);
-      await using client = new TestClient(
-        {
-          codexOverrides: {
-            model_provider: "amazon-bedrock",
-            model,
-          },
-        },
-        {
-          environment: {
-            AWS_BEARER_TOKEN_BEDROCK: "   ",
-            AWS_PROFILE: "synthetic-bedrock-profile",
-            AWS_REGION: region,
-            CODEX_SECURITY_STATE_DIR: join(root, "state"),
-          },
-          prepareRuntime: async () => {
-            throw new Error("Local preflight must not start the runtime");
-          },
-        },
-      );
-      await expect(
-        client.preflight(repository, { mode, maxCostUsd: 1 }),
-      ).resolves.toMatchObject({
-        mode,
-        modelProvider: "amazon-bedrock",
-        model,
-        maxCostUsd: 1,
-        authentication: {
-          method: "aws_credentials",
-          source: "AWS_PROFILE",
-          verified: false,
-        },
-      });
-    });
-  }
-
   test("separates writable scans from read-only policy permissions", () => {
     const original = {
       responses_api_metadata: { request_trace: "caller-trace" },

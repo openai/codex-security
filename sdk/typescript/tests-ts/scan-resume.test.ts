@@ -244,46 +244,20 @@ async function interruptedScan({
   const scanId = registration["scanId"] as string;
   if (knowledgeSnapshot !== undefined)
     await saveScanKnowledge(scanDir, knowledgeSnapshot);
-  const setupCommands = [
-    ["set-scan-thread", "--scan-id", scanId, "--thread-id", threadId],
-  ];
-
   await appendRecord(sessionPath, {
     type: "session_meta",
     payload: { id: threadId, cwd: scanDir },
   });
-  if (mode === "deep" && !beforeCheckpoint) {
-    setupCommands.push([
+  const scanCommand = (name: string, ...args: string[]) =>
+    command([name, "--scan-id", scanId, ...args]);
+  await scanCommand("set-scan-thread", "--thread-id", threadId);
+  if (mode === "deep" && !beforeCheckpoint)
+    await scanCommand(
       "begin-deep-scan",
-      "--scan-id",
-      scanId,
       "--thread-id",
       threadId,
-      "--workflow-version",
-      "deep-scan-mcp/v1",
-    ]);
-    const workerId = randomUUID();
-    const prompt = join(scanDir, "setup-prompt.md");
-    await writeFile(prompt, "Saved setup prompt.\n");
-    for (const status of ["running", "succeeded"]) {
-      setupCommands.push([
-        "upsert-deep-scan-worker",
-        "--scan-id",
-        scanId,
-        "--worker-id",
-        workerId,
-        "--kind",
-        "setup",
-        "--status",
-        status,
-        "--prompt-path",
-        prompt,
-        "--artifact-dir",
-        scanDir,
-      ]);
-    }
-  }
-  for (const args of setupCommands) await command(args);
+      "--workflow-version=deep-scan-mcp/v1",
+    );
 
   const args = bulk
     ? ["bulk-scan", input, "--output-dir", root, "--recover", "--json"]
@@ -300,8 +274,7 @@ async function interruptedScan({
     scanId,
     args,
     resume,
-    scanCommand: (name: string, ...args: string[]) =>
-      command([name, "--scan-id", scanId, ...args]),
+    scanCommand,
   };
 }
 type Scan = Awaited<ReturnType<typeof interruptedScan>>;
@@ -359,6 +332,35 @@ function resumeDependencies(
         ...overrides,
       }),
   };
+}
+
+async function checkpointSetupWorker(f: Scan) {
+  const id = randomUUID();
+  const prompt = join(f.scanDir, "setup-prompt.md");
+  await writeFile(prompt, "Saved setup prompt.\n");
+  for (const status of ["running", "succeeded"]) {
+    await f.scanCommand(
+      "upsert-deep-scan-worker",
+      "--worker-id",
+      id,
+      "--kind=setup",
+      "--status",
+      status,
+      "--prompt-path",
+      prompt,
+      "--artifact-dir",
+      f.scanDir,
+    );
+  }
+  const before = await f.scanCommand(
+    "get-deep-scan",
+    "--thread-id",
+    f.threadId,
+  );
+  expect(before).toMatchObject({
+    deepScan: { workers: [{ id, kind: "setup", status: "succeeded" }] },
+  });
+  return before;
 }
 
 async function finishDiscovery(f: Scan, keepFinding = false) {
@@ -524,11 +526,7 @@ async function resumeWithPlugin(source: string) {
       },
     },
   });
-  const before = await f.scanCommand(
-    "get-deep-scan",
-    "--thread-id",
-    f.threadId,
-  );
+  const before = await checkpointSetupWorker(f);
 
   const deps = resumeDependencies(
     f,
@@ -1821,8 +1819,7 @@ test("Deep resume stages original knowledge after edits and deletion, and reject
   const f = await interruptedScan({ settings: { knowledgeBasePaths: docs } });
   const saved = join(f.scanDir, ".scan-knowledge.json");
   const original = await readFile(saved, "utf8");
-  const state = () => f.scanCommand("get-deep-scan", "--thread-id", f.threadId);
-  const before = await state();
+  const before = await checkpointSetupWorker(f);
   const tampered = JSON.parse(original);
   tampered.documents["0-a.md.txt"] = "Tampered";
   async function refused() {
@@ -1855,7 +1852,9 @@ test("Deep resume stages original knowledge after edits and deletion, and reject
   expect(error).toContain(disconnected);
   expect(await readFile(saved, "utf8")).toBe(original);
   expect(await readdir(staged).catch(() => null)).toBeNull();
-  expect(await state()).toEqual(before);
+  expect(
+    await f.scanCommand("get-deep-scan", "--thread-id", f.threadId),
+  ).toEqual(before);
   expect((await f.scanCommand("get-cli-scan-resume"))["recipe"]).toEqual(
     f.recipe,
   );

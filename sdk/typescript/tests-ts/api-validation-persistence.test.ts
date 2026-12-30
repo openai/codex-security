@@ -161,10 +161,7 @@ describe("CodexSecurity finding validation", () => {
     if (change === "deleted output")
       await rm(first.outputDir, { recursive: true });
     if (change === "changed Git metadata")
-      await writeFile(
-        join(first.outputDir, ".git", "HEAD"),
-        "Changed metadata",
-      );
+      await writeFile(join(first.outputDir, ".git", "HEAD"), "Evidence X");
     const second = await client.validate(request);
     expect(await fixture.readProof(second.outputDir)).toBe("Evidence 2");
     expect(await client.validate(request)).toEqual(second);
