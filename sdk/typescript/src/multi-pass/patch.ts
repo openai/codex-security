@@ -209,6 +209,15 @@ export async function applyMultiPassWinner(
     throw new CodexSecurityError(
       "The checkout changed between multi-pass findings. Local edits were kept for review.",
     );
+  // A batch can replace unavailable HEAD blobs with local edits. Validate
+  // only the tree the roles will read, without fetching missing objects.
+  if (sparse.size) {
+    const check = ["rev-list", "--objects", "--missing=print", "--quiet"];
+    if (await worktree([...check, before]))
+      throw new CodexSecurityError(
+        "Multi-pass patch needs files missing from the sparse checkout's object store. Download the missing files or use a full clone.",
+      );
+  }
   const commit = snapshot ? await pinTree(git, before, parent) : parent;
   const submodules = await snapshotSubmodules(
     repository,

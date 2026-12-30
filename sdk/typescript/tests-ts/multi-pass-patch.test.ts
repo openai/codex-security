@@ -1525,10 +1525,12 @@ test("a sparse partial clone requires the omitted HEAD blobs before multi-pass",
   await rename(repo, source);
   await mkdir(join(source, "docs"));
   await writeFile(join(source, "docs/file"), "not downloaded\n");
+  await writeFile(join(source, "visible"), "older\n");
   git(source, "add", ".");
   git(source, "commit", "-qm", "Add docs");
   const blob = git(source, "rev-parse", "HEAD:docs/file");
   await writeFile(join(source, "docs/file"), "staged\n");
+  await writeFile(join(source, "visible"), "newer\n");
   git(source, "commit", "-qam", "Edit docs");
   git(source, "config", "uploadpack.allowFilter", "true");
   git(
@@ -1550,9 +1552,22 @@ test("a sparse partial clone requires the omitted HEAD blobs before multi-pass",
   git(repo, "show", "HEAD:docs/file");
   git(repo, "reset", "--soft", "HEAD~1");
   await refused([finding, "Other path"]);
-  const tree = git(repo, "rev-list", "--objects", "--missing=print", "HEAD");
-  expect(tree).toContain("?" + blob);
-  expect(git(repo, "status", "--porcelain")).toBe("M  docs/file");
+  const missing = () =>
+    git(repo, "rev-list", "--objects", "--missing=print", "HEAD");
+  expect(missing()).toContain("?" + blob);
+  const staged = git(repo, "ls-files", "--stage");
+  git(repo, "show", "HEAD:docs/file");
+  // A single repair still needs HEAD. A batch reads materialized files from disk.
+  await refused([finding]);
+  const batch = await f.cli([finding, "Other path"], {
+    async runCodex(args, output) {
+      if (output!.command !== "verify-fix") return f.codex(args, output);
+      return reportVerification(output!, "fixed");
+    },
+  });
+  expect(batch.exitCode, batch.stderr).toBe(0);
+  expect(missing()).toContain("?" + git(source, "rev-parse", "HEAD~1:visible"));
+  expect(git(repo, "ls-files", "--stage")).toBe(staged);
 });
 
 test.each([

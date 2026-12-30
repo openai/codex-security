@@ -12389,6 +12389,8 @@ async function runPatchRiskAssessment(
   }
 }
 
+const localPatchObjects = { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" };
+
 // Read the caller's index before any edits. Enabling sparse checkout clears
 // skip-worktree in memory for present files, so subsequent deletions count.
 async function sparseFiles(
@@ -12406,22 +12408,6 @@ async function sparseFiles(
   const sparse = new Set<string>();
   for (const entry of entries.split("\n"))
     if (entry.startsWith("S ")) sparse.add(entry.slice(2));
-  if (sparse.size && (await hasGitHead(git))) {
-    // Roles start from HEAD even when the index has a newer version.
-    // --missing=print prevents lazy fetching. --quiet emits only missing IDs.
-    const missing = await git([
-      "--no-replace-objects",
-      "rev-list",
-      "--objects",
-      "--missing=print",
-      "--quiet",
-      "HEAD^{tree}",
-    ]);
-    if (missing)
-      throw new CodexSecurityError(
-        "Multi-pass patch needs files missing from the sparse checkout's object store. Download the omitted files or use a full clone.",
-      );
-  }
   return sparse;
 }
 
@@ -12515,8 +12501,7 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
         GIT_CONFIG_KEY_0: "core.autocrlf",
         GIT_CONFIG_VALUE_0: autocrlf,
         GIT_CONFIG_PARAMETERS: "",
-        GIT_NO_LAZY_FETCH: "1",
-        GIT_ALLOW_PROTOCOL: "",
+        ...localPatchObjects,
       };
       await dependencies.runRepositoryCommand(
         "git",
@@ -12571,6 +12556,7 @@ async function withPatchIndex<T>(
       (args, input, trim) =>
         dependencies.runRepositoryCommand("git", args, repository, {
           environment: {
+            ...(privateGit?.sparse.size ? localPatchObjects : {}),
             ...environment,
             GIT_INDEX_FILE: join(root, "index"),
             GIT_LITERAL_PATHSPECS: "0",
@@ -12737,7 +12723,9 @@ async function snapshotPatchTree(
           );
       } else await refreshPatchFiles(run, sourcePathspecs.slice(1), "--all");
       await preserveLfsExtensions(run);
-      const tree = await worktree(["write-tree"]);
+      // Check completeness against the final multi-pass tree before starting any roles.
+      const flags = privateGit?.sparse.size ? ["--missing-ok"] : [];
+      const tree = await worktree(["write-tree", ...flags]);
       if (!localInputs || localInputs.present) return tree;
 
       // Use the snapshot index so staging cannot hide local helpers.
