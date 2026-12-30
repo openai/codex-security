@@ -2795,14 +2795,18 @@ function candidateOrigin({ provenance, extensions }: CanonicalFinding) {
   return [provenance.workerId, extensions?.reportId, extensions?.ledgerRowId];
 }
 
+function locationKeys(locations: Finding["locations"] = []) {
+  return locations
+    .map(({ path, startLine, endLine }) =>
+      JSON.stringify([path, startLine, endLine ?? startLine]),
+    )
+    .sort();
+}
+
 function candidateSite(row: CanonicalFinding) {
   return JSON.stringify([
     row.ruleId,
-    row.locations
-      .map(({ path, startLine, endLine }) =>
-        JSON.stringify([path, startLine, endLine ?? startLine]),
-      )
-      .sort(),
+    locationKeys(row.locations),
     ...candidateOrigin(row),
   ]);
 }
@@ -2867,9 +2871,6 @@ function reconcileStandardCandidates(
   authored.reverse();
   const drafts = saved.map(({ input }) => input);
   if (submitted) drafts.unshift(submitted);
-  const titles = new Set(
-    drafts.flatMap(({ findings }) => findings.map(({ title }) => title)),
-  );
   function idsOf({ provenance, extensions }: CanonicalFinding) {
     const candidate = provenance.candidateId;
     const tracking = extensions?.candidateId;
@@ -3060,18 +3061,18 @@ function reconcileStandardCandidates(
           !other.identity &&
           isDeepStrictEqual(new Set(ids), new Set(idsOf(other))),
       );
+      // Accept legacy projections or an anchor derived from evidence at this site.
+      const matchesAnchor = (anchor: string) =>
+        isDeepStrictEqual(row.identity, {
+          anchor: semanticIdentifier(anchor, wrong),
+        });
       const generated =
         projections.has(draft) &&
-        // An anchor keeps the first title of its finding. Drafts from older
-        // versions have anchors without a title.
-        [
-          wrong,
-          ...titles.values().map((title) => candidateAnchor(wrong, title)),
-        ].some((anchor) =>
-          isDeepStrictEqual(row.identity, {
-            anchor: semanticIdentifier(anchor, wrong),
-          }),
-        );
+        (matchesAnchor(wrong) ||
+          prior.some(
+            (other) =>
+              !other.identity && matchesAnchor(candidateAnchor(wrong, other)),
+          ));
       if (
         !unanchored ||
         !originals.length ||
@@ -3883,13 +3884,16 @@ function buildScope(
   };
 }
 
-// Another finding can be "candidate-1" in the next scan and would inherit the
-// triage of this one. Add the title if the only number of an ID is at its end,
-// except for the hashed IDs of the candidate normalizer.
-function candidateAnchor(id: string, title: string) {
-  const counted =
-    /^\P{N}*\p{N}+\s*$/u.test(id) && !/^candidate-[0-9a-f]{16}$/u.test(id);
-  return counted ? `${id} ${title}` : id;
+// Counters can refer to a different bug in the next scan, even within one
+// worker. Bind them to the evidence so an old dismissal cannot follow them.
+function candidateAnchor(id: string, row: JsonObject) {
+  const counter =
+    /^(?:\P{N}*|.*(?:candidate|cand|finding)[^\p{L}\p{N}]*)\p{N}+\s*$/iu;
+  // The normalizer generates candidate-<16 hex digits>.
+  if (!counter.test(id) || /^candidate-[0-9a-f]{16}$/iu.test(id)) return id;
+  const sites = locationKeys(row.locations as Finding["locations"]);
+  const digest = sha256Text(JSON.stringify([row.title, sites]));
+  return `${id}-${digest.slice(0, 16)}`;
 }
 
 export function buildFindings<Row extends JsonObject>(
@@ -3905,7 +3909,7 @@ export function buildFindings<Row extends JsonObject>(
     const anchor =
       supplied === undefined
         ? semanticIdentifier(
-            candidate ? candidateAnchor(candidate, title) : title,
+            candidate ? candidateAnchor(candidate, finding) : title,
             fallback,
           )
         : supplied.anchor;

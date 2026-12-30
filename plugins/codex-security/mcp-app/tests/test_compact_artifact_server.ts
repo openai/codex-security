@@ -876,11 +876,13 @@ async function dismissBetweenScans(
   t: TestContext,
   dismissed: string,
   next: string[],
+  nextLine = 1,
   candidateId?: string,
 ) {
   const { repo, connect } = await artifactFixture(t);
+  await writeFile(path.join(repo, fixtureFile), "exportOrders();\nsearch();\n");
   const tools = await connect();
-  async function scan(titles: string[]) {
+  async function scan(titles: string[], startLine = 1) {
     const { scanId, handoffClaimToken } = await tools.call<ScanClaim>(
       "start_codex_security_standard_scan",
       { targetPath: repo },
@@ -894,6 +896,7 @@ async function dismissBetweenScans(
         ...finding("output", fixtureFile),
         identity: undefined,
         title,
+        locations: [{ path: fixtureFile, startLine }],
         extensions: { candidateId },
       })),
     });
@@ -908,7 +911,7 @@ async function dismissBetweenScans(
     closeReason: "false_positive",
     note: "Only administrators can access this route.",
   });
-  await scan(next);
+  await scan(next, nextLine);
   const page = await tools.call<{ findings: { title: string }[] }>(
     "list_codex_security_global_findings",
     { status: "open" },
@@ -923,12 +926,15 @@ test("dismissing a finding titled in another script does not hide the next one",
   assert.deepEqual(open, [added]);
 });
 
-test("dismissing a finding does not hide the next one with the same number", async (t) => {
-  const dismissed = "Order export lacks an owner check";
-  const next = ["User search lacks an owner check"];
-  const open = await dismissBetweenScans(t, dismissed, next, "CAND-001");
-  assert.deepEqual(open, next);
-});
+for (const [id, title, line] of [
+  ["CAND-001", "Export", 2],
+  ["worker1-candidate-1", "Search", 1],
+  ["CAND-001", "Search", 1],
+] as const)
+  test(`dismissing ${id} does not hide ${title} at line ${line}`, async (t) => {
+    const open = await dismissBetweenScans(t, "Export", [title], line, id);
+    assert.deepEqual(open, [title]);
+  });
 
 test("a final draft can resolve a task from an overlapping progress save", async (t) => {
   const { repo, connect } = await artifactFixture(t);
