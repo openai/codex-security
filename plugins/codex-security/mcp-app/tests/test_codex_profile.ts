@@ -5,11 +5,9 @@ import {
 } from "./assertions.ts";
 import assert from "node:assert/strict";
 import childProcess, { type SpawnOptions } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { mock, test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { parse as parseToml } from "smol-toml";
 import {
@@ -17,6 +15,9 @@ import {
   preflightProviderDefinitions,
   profileConfigOverrides,
 } from "../../scripts/codex_profile.mjs";
+import { syncBuiltinMocks } from "./import-module.ts";
+import { replaceEnvironment } from "./support/environment.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 test("native startup provider metadata preserves identity and auth without private configuration", () => {
   const providers = {
@@ -90,8 +91,10 @@ test("native overrides reject null array elements", () => {
   );
 });
 
-async function fixture(mode = "success") {
-  const directory = await mkdtemp(path.join(tmpdir(), "codex-profile-test-"));
+async function fixture(t: TestContext, mode = "success") {
+  const directory = await testDirectories(t, false).create(
+    "codex-profile-test-",
+  );
   const script = path.join(directory, "native-fixture.mjs");
   const marker = path.join(directory, "marker.json");
   await writeFile(
@@ -178,181 +181,171 @@ async function fixture(mode = "success") {
     directory,
     options,
     record: async () => JSON.parse(await readFile(marker, "utf8")),
-    cleanup: () => rm(directory, { recursive: true, force: true }),
   };
 }
 
-test("native profile turns preserve settings, JSON events, schema cleanup, and resume identity", async () => {
-  const f = await fixture();
-  const previousEnvironment = process.env.PROFILE_CLIENT_SHOULD_NOT_LEAK;
-  process.env.PROFILE_CLIENT_SHOULD_NOT_LEAK = "synthetic-parent-only-value";
-  try {
-    const client = createCodexProfileClient({
-      ...f.options,
-      baseUrl: "https://provider.example.test/v1",
-      config: {
-        features: { plugins: true, optional: null },
-        service_tier: null,
-        empty: {},
-        values: [1, { "dotted.key": "value", optional: null }],
-      },
-      configOverrides: ["features.plugins=false"],
-    });
-    const thread = client.startThread({
-      model: "fixture-model",
-      threadSource: "sdk",
-      sandboxMode: "read-only",
-      workingDirectory: path.join(f.directory, "scan workspace"),
-      additionalDirectories: [path.join(f.directory, "extra workspace")],
-      skipGitRepoCheck: true,
-      modelReasoningEffort: "medium",
-      networkAccessEnabled: false,
-      webSearchMode: "cached",
-      approvalPolicy: "never",
-    });
-    const schema = {
-      type: "object",
-      properties: { answer: { type: "string" } },
-    };
-    const { events } = await thread.runStreamed("first synthetic prompt", {
-      outputSchema: schema,
-      cyberAccessProgram: "standard",
-    });
-    const received = [];
-    for await (const event of events) received.push(event);
-    assert.deepEqual(received[0], {
-      type: "thread.started",
-      thread_id: "fixture-thread",
-      native_field: "preserved\u2028\u2029",
-    });
-    assert.equal(thread.id, "fixture-thread");
-    assert.deepEqual(received.at(-1), {
-      type: "turn.completed",
-      usage: {
-        input_tokens: 2,
-        cached_input_tokens: 1,
-        cache_write_input_tokens: 0,
-        cache_write_input_tokens_reported: false,
-        output_tokens: 3,
-        reasoning_output_tokens: 0,
-      },
-    });
-    const first = await f.record();
-    assert.equal(path.basename(first.args[0]), "exec");
-    for (const [name, value] of Object.entries({
-      "--profile": "scan_fixture_1",
-      "--model": "fixture-model",
-      "--thread-source": "sdk",
-      "--sandbox": "read-only",
-      "--cd": path.join(f.directory, "scan workspace"),
-      "--add-dir": path.join(f.directory, "extra workspace"),
-      "--cyber-access-program": "standard",
-    }))
-      assertFlagPair(first.args, name, value);
-    for (const flag of ["--experimental-json", "--skip-git-repo-check"])
-      assert.ok(first.args.includes(flag), flag);
-    assertConfigOverrides(first.args, {
-      "features.plugins": false,
-      openai_base_url: "https://provider.example.test/v1",
-      model_reasoning_effort: "medium",
-      "sandbox_workspace_write.network_access": false,
-      web_search: "cached",
-      approval_policy: "never",
-    });
-    const configs = nativeConfigOverrides(first.args).map((value) =>
-      JSON.parse(JSON.stringify(parseToml(value))),
-    );
-    assert.deepEqual(
-      configs.filter((c) => c.features).map((c) => c.features),
-      [{ plugins: true }, { plugins: false }],
-    );
-    assert.deepEqual(configs.find((c) => c.empty)?.empty, {});
-    assert.deepEqual(configs.find((c) => c.values)?.values, [
-      1,
-      { "dotted.key": "value" },
-    ]);
-    assert.ok(configs.every((c) => !("service_tier" in c)));
-    assert.equal(first.input, "first synthetic prompt");
-    assert.deepEqual(first.schema, schema);
-    assert.deepEqual(first.environment, {
-      CODEX_HOME: f.options.env.CODEX_HOME,
-      CODEX_API_KEY: "synthetic-api-key",
-      CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "codex_sdk_ts",
-    });
-    assert.ok(!first.args.join(" ").includes("synthetic-api-key"));
-    await assert.rejects(readFile(first.schemaPath), { code: "ENOENT" });
-    const result = await thread.run("second synthetic prompt");
-    assert.equal(result.finalResponse, "synthetic token=fixture-secret");
-    assert.equal(result.items.length, 1);
-    assert.equal(result.usage?.cache_write_input_tokens, 9);
-    const second = await f.record();
-    assert.ok(!second.args.includes("--thread-source"));
-    assert.deepEqual(second.args.slice(-3), ["resume", "--", "fixture-thread"]);
-    const resumed = client.resumeThread("--existing-fixture", {
-      webSearchEnabled: false,
-    });
-    const explicit = await resumed.run("resumed synthetic prompt");
-    assert.equal(explicit.usage?.cache_write_input_tokens, 0);
-    assert.equal(
-      Object.hasOwn(explicit.usage!, "cache_write_input_tokens_reported"),
-      false,
-    );
-    const third = await f.record();
-    assertConfigOverrides(third.args, { web_search: "disabled" });
-    assert.deepEqual(third.args.slice(-3), [
-      "resume",
-      "--",
-      "--existing-fixture",
-    ]);
-    assert.equal(resumed.id, "--existing-fixture");
-  } finally {
-    if (previousEnvironment === undefined)
-      delete process.env.PROFILE_CLIENT_SHOULD_NOT_LEAK;
-    else process.env.PROFILE_CLIENT_SHOULD_NOT_LEAK = previousEnvironment;
-    await f.cleanup();
-  }
+test("native profile turns preserve settings, JSON events, schema cleanup, and resume identity", async (t) => {
+  t.after(
+    replaceEnvironment({
+      PROFILE_CLIENT_SHOULD_NOT_LEAK: "synthetic-parent-only-value",
+    }),
+  );
+  const f = await fixture(t);
+  const client = createCodexProfileClient({
+    ...f.options,
+    baseUrl: "https://provider.example.test/v1",
+    config: {
+      features: { plugins: true, optional: null },
+      service_tier: null,
+      empty: {},
+      values: [1, { "dotted.key": "value", optional: null }],
+    },
+    configOverrides: ["features.plugins=false"],
+  });
+  const thread = client.startThread({
+    model: "fixture-model",
+    threadSource: "sdk",
+    sandboxMode: "read-only",
+    workingDirectory: path.join(f.directory, "scan workspace"),
+    additionalDirectories: [path.join(f.directory, "extra workspace")],
+    skipGitRepoCheck: true,
+    modelReasoningEffort: "medium",
+    networkAccessEnabled: false,
+    webSearchMode: "cached",
+    approvalPolicy: "never",
+  });
+  const schema = {
+    type: "object",
+    properties: { answer: { type: "string" } },
+  };
+  const { events } = await thread.runStreamed("first synthetic prompt", {
+    outputSchema: schema,
+    cyberAccessProgram: "standard",
+  });
+  const received = [];
+  for await (const event of events) received.push(event);
+  assert.deepEqual(received[0], {
+    type: "thread.started",
+    thread_id: "fixture-thread",
+    native_field: "preserved\u2028\u2029",
+  });
+  assert.equal(thread.id, "fixture-thread");
+  assert.deepEqual(received.at(-1), {
+    type: "turn.completed",
+    usage: {
+      input_tokens: 2,
+      cached_input_tokens: 1,
+      cache_write_input_tokens: 0,
+      cache_write_input_tokens_reported: false,
+      output_tokens: 3,
+      reasoning_output_tokens: 0,
+    },
+  });
+  const first = await f.record();
+  assert.equal(path.basename(first.args[0]), "exec");
+  for (const [name, value] of Object.entries({
+    "--profile": "scan_fixture_1",
+    "--model": "fixture-model",
+    "--thread-source": "sdk",
+    "--sandbox": "read-only",
+    "--cd": path.join(f.directory, "scan workspace"),
+    "--add-dir": path.join(f.directory, "extra workspace"),
+    "--cyber-access-program": "standard",
+  }))
+    assertFlagPair(first.args, name, value);
+  for (const flag of ["--experimental-json", "--skip-git-repo-check"])
+    assert.ok(first.args.includes(flag), flag);
+  assertConfigOverrides(first.args, {
+    "features.plugins": false,
+    openai_base_url: "https://provider.example.test/v1",
+    model_reasoning_effort: "medium",
+    "sandbox_workspace_write.network_access": false,
+    web_search: "cached",
+    approval_policy: "never",
+  });
+  const configs = nativeConfigOverrides(first.args).map((value) =>
+    JSON.parse(JSON.stringify(parseToml(value))),
+  );
+  assert.deepEqual(
+    configs.filter((c) => c.features).map((c) => c.features),
+    [{ plugins: true }, { plugins: false }],
+  );
+  assert.deepEqual(configs.find((c) => c.empty)?.empty, {});
+  assert.deepEqual(configs.find((c) => c.values)?.values, [
+    1,
+    { "dotted.key": "value" },
+  ]);
+  assert.ok(configs.every((c) => !("service_tier" in c)));
+  assert.equal(first.input, "first synthetic prompt");
+  assert.deepEqual(first.schema, schema);
+  assert.deepEqual(first.environment, {
+    CODEX_HOME: f.options.env.CODEX_HOME,
+    CODEX_API_KEY: "synthetic-api-key",
+    CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "codex_sdk_ts",
+  });
+  assert.ok(!first.args.join(" ").includes("synthetic-api-key"));
+  await assert.rejects(readFile(first.schemaPath), { code: "ENOENT" });
+  const result = await thread.run("second synthetic prompt");
+  assert.equal(result.finalResponse, "synthetic token=fixture-secret");
+  assert.equal(result.items.length, 1);
+  assert.equal(result.usage?.cache_write_input_tokens, 9);
+  const second = await f.record();
+  assert.ok(!second.args.includes("--thread-source"));
+  assert.deepEqual(second.args.slice(-3), ["resume", "--", "fixture-thread"]);
+  const resumed = client.resumeThread("--existing-fixture", {
+    webSearchEnabled: false,
+  });
+  const explicit = await resumed.run("resumed synthetic prompt");
+  assert.equal(explicit.usage?.cache_write_input_tokens, 0);
+  assert.equal(
+    Object.hasOwn(explicit.usage!, "cache_write_input_tokens_reported"),
+    false,
+  );
+  const third = await f.record();
+  assertConfigOverrides(third.args, { web_search: "disabled" });
+  assert.deepEqual(third.args.slice(-3), [
+    "resume",
+    "--",
+    "--existing-fixture",
+  ]);
+  assert.equal(resumed.id, "--existing-fixture");
 });
 
 for (const mode of ["null_usage", "missing_usage"]) {
-  test(`native profile collection preserves ${mode} on completion`, async () => {
-    const f = await fixture(mode);
-    try {
-      const result = await createCodexProfileClient(f.options)
-        .startThread()
-        .run("prompt");
-      assert.equal(result.usage, mode === "null_usage" ? null : undefined);
-      assert.equal(result.finalResponse, "synthetic token=fixture-secret");
-    } finally {
-      await f.cleanup();
-    }
+  test(`native profile collection preserves ${mode} on completion`, async (t) => {
+    const f = await fixture(t, mode);
+    const result = await createCodexProfileClient(f.options)
+      .startThread()
+      .run("prompt");
+    assert.equal(result.usage, mode === "null_usage" ? null : undefined);
+    assert.equal(result.finalResponse, "synthetic token=fixture-secret");
   });
 }
 
-test("native profile failures preserve upstream diagnostics and remove schema files", async () => {
-  for (const mode of ["error", "malformed", "turn_failed"]) {
-    const f = await fixture(mode);
-    try {
-      const thread = createCodexProfileClient(f.options).startThread();
-      await assert.rejects(
-        thread.run("synthetic prompt", { outputSchema: { type: "object" } }),
-        mode === "error"
-          ? /code 3: synthetic token=fixture-secret: upstream diagnostic/
-          : mode === "malformed"
-            ? /Failed to parse item: .*synthetic malformed token=fixture-secret/
-            : /synthetic token=fixture-secret: upstream turn failure/,
-      );
-      const record = await f.record();
-      await assert.rejects(readFile(record.schemaPath), { code: "ENOENT" });
-    } finally {
-      await f.cleanup();
-    }
-  }
-});
+for (const [mode, expected] of [
+  ["error", /code 3: synthetic token=fixture-secret: upstream diagnostic/],
+  [
+    "malformed",
+    /Failed to parse item: .*synthetic malformed token=fixture-secret/,
+  ],
+  ["turn_failed", /synthetic token=fixture-secret: upstream turn failure/],
+] as const) {
+  test(`native profile ${mode} preserves upstream diagnostics and removes the schema file`, async (t) => {
+    const f = await fixture(t, mode);
+    const thread = createCodexProfileClient(f.options).startThread();
+    await assert.rejects(
+      thread.run("synthetic prompt", { outputSchema: { type: "object" } }),
+      expected,
+    );
+    const record = await f.record();
+    await assert.rejects(readFile(record.schemaPath), { code: "ENOENT" });
+  });
+}
 
-function captureChildClose() {
+function captureChildClose(t: TestContext) {
   let closed: Promise<void> | undefined;
   const originalSpawn = childProcess.spawn;
-  const spawnSpy = mock.method(
+  t.mock.method(
     childProcess,
     "spawn",
     (command: string, args: readonly string[], options: SpawnOptions) => {
@@ -362,79 +355,59 @@ function captureChildClose() {
       return child;
     },
   );
-  syncBuiltinESMExports();
-  return {
-    wait: () => {
-      assert.ok(closed);
-      return closed;
-    },
-    restore: () => {
-      spawnSpy.mock.restore();
-      syncBuiltinESMExports();
-    },
+  syncBuiltinMocks(t);
+  return async () => {
+    assert.ok(closed);
+    await closed;
   };
 }
 
-test("native profile abort and abandoned streams close the actual child", async () => {
-  for (const abort of [true, false]) {
-    const f = await fixture("wait");
-    const childClose = captureChildClose();
-    try {
-      const controller = new AbortController();
-      const thread = createCodexProfileClient(f.options).startThread();
-      const { events } = await thread.runStreamed("synthetic prompt", {
-        signal: controller.signal,
-      });
-      assert.equal((await events.next()).value.type, "thread.started");
-      const record = await f.record();
-      if (abort) {
-        controller.abort();
-        await assert.rejects(events.next(), { name: "AbortError" });
-      } else {
-        await events.return(undefined);
-      }
-      assert.throws(() => process.kill(record.pid, 0), { code: "ESRCH" });
-      await childClose.wait();
-    } finally {
-      childClose.restore();
-      await f.cleanup();
+for (const abort of [true, false]) {
+  test(`native profile closes the actual child on ${abort ? "abort" : "stream abandonment"}`, async (t) => {
+    const waitForClose = captureChildClose(t);
+    const f = await fixture(t, "wait");
+    const controller = new AbortController();
+    const thread = createCodexProfileClient(f.options).startThread();
+    const { events } = await thread.runStreamed("synthetic prompt", {
+      signal: controller.signal,
+    });
+    assert.equal((await events.next()).value.type, "thread.started");
+    const record = await f.record();
+    if (abort) {
+      controller.abort();
+      await assert.rejects(events.next(), { name: "AbortError" });
+    } else {
+      await events.return(undefined);
     }
-  }
-});
+    assert.throws(() => process.kill(record.pid, 0), { code: "ESRCH" });
+    await waitForClose();
+  });
+}
 
-test("a late native permission fallback discards the turn and closes the actual child", async () => {
-  for (const mode of ["fallback_item", "fallback_event"]) {
-    const f = await fixture(mode);
-    const childClose = captureChildClose();
-    try {
-      const thread = createCodexProfileClient({
-        ...f.options,
-        requestedPermissionProfile: "synthetic_read_only",
-      }).startThread();
-      await assert.rejects(
-        thread.run("synthetic prompt", { outputSchema: { type: "object" } }),
-        /results were discarded[\s\S]*falling back from `synthetic_read_only` to required value `:workspace`\./,
-      );
-      const record = await f.record();
-      await childClose.wait();
-      assert.throws(() => process.kill(record.pid, 0), { code: "ESRCH" });
-      await assert.rejects(readFile(record.schemaPath), { code: "ENOENT" });
-    } finally {
-      childClose.restore();
-      await f.cleanup();
-    }
-  }
-});
-
-test("native profile launch failures do not hang the stream", async () => {
-  const f = await fixture();
-  try {
+for (const mode of ["fallback_item", "fallback_event"]) {
+  test(`a late native ${mode} discards the turn and closes the actual child`, async (t) => {
+    const waitForClose = captureChildClose(t);
+    const f = await fixture(t, mode);
     const thread = createCodexProfileClient({
       ...f.options,
-      codexPathOverride: path.join(f.directory, "missing-native"),
+      requestedPermissionProfile: "synthetic_read_only",
     }).startThread();
-    await assert.rejects(thread.run("synthetic prompt"), { code: "ENOENT" });
-  } finally {
-    await f.cleanup();
-  }
+    await assert.rejects(
+      thread.run("synthetic prompt", { outputSchema: { type: "object" } }),
+      /results were discarded[\s\S]*falling back from `synthetic_read_only` to required value `:workspace`\./,
+    );
+    const record = await f.record();
+    await waitForClose();
+    assert.throws(() => process.kill(record.pid, 0), { code: "ESRCH" });
+    await assert.rejects(readFile(record.schemaPath), { code: "ENOENT" });
+  });
+}
+
+test("native profile launch failures do not hang the stream", async (t) => {
+  const f = await fixture(t);
+  const thread = createCodexProfileClient({
+    ...f.options,
+    codexPathOverride: path.join(f.directory, "missing-native"),
+  }).startThread();
+  await assert.rejects(thread.run("synthetic prompt"), { code: "ENOENT" });
 });
