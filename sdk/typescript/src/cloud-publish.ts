@@ -67,23 +67,36 @@ interface CloudPublicationDependencies {
   dryRun?: boolean;
 }
 
+function cloudUpload(dependencies: CloudPublicationDependencies) {
+  if (dependencies.dryRun) return;
+  return {
+    attemptedPayloads: dependencies.attemptedPayloads,
+    environment: dependencies.environment ?? process.env,
+    request: dependencies.fetch ?? globalThis.fetch,
+  };
+}
+
 export async function publishScanToCloud(
   scanDirectory: string,
   dependencies: CloudPublicationDependencies & {
     expectedScanId?: string;
   } = {},
 ): Promise<CloudPublicationResult> {
+  const { signal, expectedScanId } = dependencies;
+  const upload = cloudUpload(dependencies);
   const { manifest, findings } = await loadContract(scanDirectory, {
     pluginRoot: await bundledPluginRoot(),
-    signal: dependencies.signal,
-    expectedScanId: dependencies.expectedScanId,
+    signal,
+    expectedScanId,
   });
   if (findings.findings.length === 0) {
     throw new CodexSecurityError(
       "The completed scan has no findings to publish.",
     );
   }
-  return publishCloudPayload(manifest.scan, findings.findings, dependencies);
+  signal?.throwIfAborted();
+  if (!upload) return previewPublication(manifest.scan.id, findings.findings);
+  return publishCloudPayload(manifest.scan, findings.findings, upload, signal);
 }
 
 export async function publishFindingsCsvToCloud(
@@ -92,7 +105,9 @@ export async function publishFindingsCsvToCloud(
     onRetryHint?: (hint: string) => void;
   } = {},
 ): Promise<CloudPublicationResult> {
-  dependencies.signal?.throwIfAborted();
+  const { signal } = dependencies;
+  signal?.throwIfAborted();
+  const upload = cloudUpload(dependencies);
   let source: string;
   try {
     source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
@@ -104,14 +119,13 @@ export async function publishFindingsCsvToCloud(
       { cause: error },
     );
   }
-  dependencies.signal?.throwIfAborted();
+  signal?.throwIfAborted();
   const rows = parseFindingsCsv(source);
   if (rows.length === 0) {
     throw new CodexSecurityError(
       "Findings CSV must contain at least one finding.",
     );
   }
-  const digest = sha256(source);
   const scanId = `scan_csv_${sha256(
     ["codex-security-csv-import/v1", VERSION, source].join("\0"),
   ).slice(0, 24)}`;
@@ -121,6 +135,11 @@ export async function publishFindingsCsvToCloud(
     scanId,
     CSV_TARGET_ID,
   );
+  const retryHint = ` CSV scan ${scanId}. To keep the same scan ID on retry, use the unchanged CSV and Codex Security ${VERSION}.`;
+  notify(() => dependencies.onRetryHint?.(retryHint));
+  signal?.throwIfAborted();
+  if (!upload) return previewPublication(scanId, findings);
+  const digest = sha256(source);
   const timestamp = "1970-01-01T00:00:00.000Z";
   const findingsDocument = JSON.stringify({
     documentType: "codex-security.findings",
@@ -161,33 +180,36 @@ export async function publishFindingsCsvToCloud(
       },
     ],
   };
-  const retryHint = ` CSV scan ${scanId}. To keep the same scan ID on retry, use the unchanged CSV and Codex Security ${VERSION}.`;
-  notify(() => dependencies.onRetryHint?.(retryHint));
-  return publishCloudPayload(scan, findings, dependencies, retryHint);
+  return publishCloudPayload(scan, findings, upload, signal, retryHint);
+}
+
+function previewPublication(
+  scanId: string,
+  findings: Finding[],
+): CloudPublicationResult & PublicationDelivery {
+  return {
+    scanId,
+    findingIds: [],
+    findingCount: findings.length,
+    dryRun: true,
+    findings,
+  };
 }
 
 async function publishCloudPayload(
   scan: ScanManifest["scan"],
   findings: Finding[],
-  dependencies: CloudPublicationDependencies,
+  {
+    environment,
+    request,
+    attemptedPayloads,
+  }: NonNullable<ReturnType<typeof cloudUpload>>,
+  signal?: AbortSignal,
   retryHint = "",
 ): Promise<CloudPublicationResult & PublicationDelivery> {
-  dependencies.signal?.throwIfAborted();
-  if (dependencies.dryRun) {
-    return {
-      scanId: scan.id,
-      findingIds: [],
-      findingCount: findings.length,
-      dryRun: true,
-      findings,
-    };
-  }
-  const environment = dependencies.environment ?? process.env;
   const publishUrl = cloudPublishUrl(environment);
-  const credentials = await readCloudCredentials(
-    environment,
-    dependencies.signal,
-  );
+  const credentials = await readCloudCredentials(environment, signal);
+  signal?.throwIfAborted();
   const payload = {
     schemaVersion: "1.0",
     // The v1 publication endpoint includes this legacy member in its payload identity.
@@ -196,22 +218,19 @@ async function publishCloudPayload(
   };
   // Different directories can contain copies of the same sealed report.
   // A lost response is still an attempt, so record it before sending.
-  if (dependencies.attemptedPayloads) {
+  if (attemptedPayloads) {
     const digest = sha256(canonicalJson(payload));
-    if (dependencies.attemptedPayloads.has(digest)) {
+    if (attemptedPayloads.has(digest)) {
       throw new CodexSecurityError(
         `Skipped a duplicate upload for scan ${scan.id}. Check the earlier attempt in this batch before retrying.`,
       );
     }
-    dependencies.attemptedPayloads.add(digest);
+    attemptedPayloads.add(digest);
   }
   const timeout = AbortSignal.timeout(30_000);
-  const signal = dependencies.signal
-    ? AbortSignal.any([dependencies.signal, timeout])
-    : timeout;
   let response: Response;
   try {
-    response = await (dependencies.fetch ?? globalThis.fetch)(publishUrl, {
+    response = await request(publishUrl, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${credentials.access_token}`,
@@ -221,10 +240,10 @@ async function publishCloudPayload(
       },
       body: JSON.stringify(payload),
       redirect: "error",
-      signal,
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
   } catch (error) {
-    dependencies.signal?.throwIfAborted();
+    signal?.throwIfAborted();
     // A lost response does not establish whether the server accepted the POST.
     throw new CodexSecurityError(
       `Cloud publication was not confirmed: ${errorMessage(error)}. The request was not retried; check whether it was accepted before submitting again.${retryHint}`,
@@ -249,7 +268,7 @@ async function publishCloudPayload(
   }
   const receipt = receiptSchema.safeParse(
     await response.json().catch(() => {
-      dependencies.signal?.throwIfAborted();
+      signal?.throwIfAborted();
       return undefined;
     }),
   );
