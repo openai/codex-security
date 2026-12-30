@@ -3887,6 +3887,28 @@ describe("live scan cost tracking", () => {
     return { workerReceipts: { directory, scanId }, save };
   }
 
+  test.each(["EPERM", "ENOSPC"])("receipt replacement on %s", async (code) => {
+    const home = await codexHome();
+    const { workerReceipts } = await receiptStore(home);
+    const { directory } = workerReceipts;
+    const onError = jest.fn();
+    const tracker = costTracker(home, { workerReceipts, onError });
+    tracker.recordUsage(null, scanThreadId);
+    await tracker.refresh();
+    const name = (await filesystem.readdir(directory))[0]!;
+    const error = Object.assign(new Error(code), { code });
+    using rename = spyOn(filesystem, "rename").mockRejectedValueOnce(error);
+    const usage = basicUsage(100, 10);
+    tracker.recordUsage(usage, scanThreadId);
+    await tracker.stop();
+    const retry = process.platform === "win32" && code === "EPERM";
+    expect(rename).toHaveBeenCalledTimes(retry ? 2 : 1);
+    expect(onError.mock.calls).toEqual(retry ? [] : [[error]]);
+    expect(await filesystem.readdir(directory)).toEqual([name]);
+    const receipt = await Bun.file(join(directory, name)).json();
+    expect(receipt.usage).toEqual(retry ? tokenUsage(usage) : null);
+  });
+
   test.each([
     ["reported zero", { cache_write_input_tokens: 0 }, {}, 0],
     [
