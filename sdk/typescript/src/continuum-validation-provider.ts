@@ -524,11 +524,10 @@ export class ContinuumValidationProvider implements ValidationProvider {
     );
     const { now, signal, timedOut } = batch;
     context = { ...context, signal };
-    const results: (PollResult | undefined)[] = [];
-    const submitted: (
-      { index: number; finding: AnyFinding; submission: Submission } | undefined
-    )[] = [];
-    const invalid = new Set<number>();
+    type Outcome =
+      | { submission: Submission; result?: PollResult }
+      | { submission?: undefined; result: PollResult; invalid: boolean };
+    const jobs: (Outcome & { finding: AnyFinding })[] = [];
     let send: ContinuumRequest;
     const request: ContinuumRequest = async (...args) => {
       let backoff = 1_000;
@@ -569,8 +568,8 @@ export class ContinuumValidationProvider implements ValidationProvider {
       return prepareContinuumSubmissions(request, environmentId, context);
     };
     let ready: ReturnType<typeof prepare> | undefined;
-    await batch.each(supplied.entries(), async ([index, item]) => {
-      let document: Record<string, unknown>;
+    await batch.each(supplied.slice().entries(), async ([index, item]) => {
+      let document: Record<string, unknown> | undefined;
       try {
         if (typeof item === "string")
           throw new Error(
@@ -581,76 +580,66 @@ export class ContinuumValidationProvider implements ValidationProvider {
           now(),
           this.#options.includeLocalValidation,
         );
-      } catch (error) {
-        invalid.add(index);
-        results[index] = unavailableAssessment(
-          this,
-          `${errorMessage(error)} No upload attempted for this finding. Correct the input before submitting again.`,
-        );
-        return;
-      }
-      try {
         const submit = await (ready ??= prepare());
-        submitted[index] = {
-          index,
+        jobs[index] = {
           finding: item,
           submission: await submit(document, now()),
         };
       } catch (error) {
-        results[index] = unavailableAssessment(this, error);
+        jobs[index] = {
+          finding: typeof item === "string" ? {} : item,
+          invalid: !document,
+          result: unavailableAssessment(
+            this,
+            document
+              ? error
+              : `${errorMessage(error)} No upload attempted for this finding. Correct the input before submitting again.`,
+          ),
+        };
       }
     });
-    const pending = new Set(submitted.filter((job) => job !== undefined));
+    const pending = new Set(jobs.filter((job) => job.submission !== undefined));
     const membership = (submission: Submission) =>
       submission.issueUnlinked ? null : submission.issueArn;
     try {
       await batch.poll(pending, 5_000, async (job) => {
-        const { index, finding, submission } = job;
-        const previousIssue = membership(submission);
+        const { finding, submission } = job;
+        const before = membership(submission);
         const partial = submission.provisional;
         delete submission.provisional;
         try {
-          results[index] = await this.#poll(
-            finding,
-            submission,
-            request,
-            timedOut,
-          );
+          job.result = await this.#poll(finding, submission, request, timedOut);
         } catch (error) {
-          results[index] =
-            timedOut() && membership(submission) === previousIssue && partial
+          job.result =
+            partial && timedOut() && membership(submission) === before
               ? partial
               : unavailableAssessment(this, error);
-        } finally {
-          if (
-            previousIssue !== undefined &&
-            membership(submission) !== previousIssue
-          )
-            submission.issueChanged = true;
         }
-        return !!results[index];
+        if (before !== undefined && membership(submission) !== before)
+          submission.issueChanged = true;
+        return !!job.result;
       });
     } catch (error) {
-      for (const { index } of pending)
-        results[index] = unavailableAssessment(this, error);
+      for (const job of pending)
+        job.result = unavailableAssessment(this, error);
     }
-    return supplied.map((item, index) => {
-      const submission = submitted[index]?.submission;
-      let { observation, ...assessment }: PollResult =
-        results[index] ??
-        submission?.provisional ??
-        unavailableAssessment(
-          this,
-          `timed out waiting for Continuum validation evidence for ${submission!.findingId}`,
-        );
-      const finding = typeof item === "string" ? {} : item;
+    return jobs.map((job) => {
+      const { submission, finding } = job;
+      let { observation, ...assessment }: PollResult = !submission
+        ? job.result
+        : (job.result ??
+          submission.provisional ??
+          unavailableAssessment(
+            this,
+            `timed out waiting for Continuum validation evidence for ${submission.findingId}`,
+          ));
       const record = assessment.record ?? {
         ...validationRecord(
           this.name,
           occurrence(finding),
           severityLevel(finding),
         ),
-        ...(invalid.has(index) && { invalidInput: true }),
+        ...(!submission && job.invalid && { invalidInput: true }),
         unavailable: assessment.unavailable,
       };
       record.disposition = assessment.disposition;
