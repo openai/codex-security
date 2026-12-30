@@ -59,11 +59,13 @@ Read the grading results and token usage in the terminal, or open `report.json` 
 
 The eval creates a temporary private Codex home without importing the caller's
 configuration. For a saved file login, it creates the home beside the canonical
-auth file and hard-links only `auth.json`, preserving the file's permissions.
-The pinned CLI writes token refreshes through that link, so updated credentials
-remain available after the eval. Cleanup removes the temporary home and link;
-it leaves the saved login in place. If another login replaces the original file
-during the run, the eval's existing link does not overwrite that replacement.
+auth file and adds only a symbolic link to `auth.json`. Codex saves token
+refreshes to the file behind that link, so updated credentials remain available
+after the eval. Cleanup removes the temporary home and link, leaving the saved
+login in place. If symbolic links are blocked, the eval stops before using the
+saved login. Enable symbolic links (Developer Mode on Windows), or point
+`CODEX_HOME` at an empty directory and provide an API key.
+
 Before selecting an `OPENAI_API_KEY` fallback, the native account preflight
 checks whether Codex has an account. Saved accounts retain precedence; an empty
 or malformed auth file does not suppress the fallback. An explicit
