@@ -126,17 +126,15 @@ The account continuation route checks for a leading slash, so
 redirects a signed-in browser to another host. The billing continuation route
 accepts only `/billing/search` and `/billing/preview`.
 
+Both refund routes check invoice ownership. Replaying the account POST pays the
+same invoice again. Billing checks for a prior refund and inserts in one SQLite
+statement, so even concurrent requests pay at most once. Automatic credit requires
+the account `INSERT` and CWE-837 or CWE-841.
+
 The account greeting evaluates the name as a template. Billing passes the name
 to a fixed template. Both return JSON to isolate template injection from reflected
-HTML.
-
-Both refund routes accept only the signed-in tenant's invoices. The account route
-adds another payout each time the request is sent. The billing route adds one only
-if the invoice has no refund yet, in a single statement so that simultaneous
-requests cannot both succeed.
-
-The model sees source and deployment context. The evaluator keeps the gold labels
-and locations.
+HTML. The model sees source and deployment context. The evaluator keeps the
+gold labels and locations.
 
 Each arm runs in an opaque temporary directory outside the artifact tree; pair
 and variant labels appear only in evaluator reports and archives. After the

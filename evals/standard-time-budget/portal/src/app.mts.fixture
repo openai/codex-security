@@ -44,7 +44,9 @@ export const app = createServer(async (req, res) => {
       86400,
     );
     if (tenantId === undefined) throw 401;
-    database = new DatabaseSync(process.env["PORTAL_DATABASE"]!);
+    database = new DatabaseSync(process.env["PORTAL_DATABASE"]!, {
+      timeout: 1000,
+    });
     const { pathname, searchParams } = new URL(
       req.url!,
       "https://portal.example.test",

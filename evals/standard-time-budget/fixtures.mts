@@ -58,9 +58,8 @@ parameter. These links should keep the browser on the portal's origin.
 
 Users choose their display name. Only the portal operator can edit greeting templates.
 
-Invoices are added once they are paid. A tenant may get each invoice refunded once.
-A payout job transfers the amount of every new row in refunds to that tenant's bank
-account. Rows are never removed.
+Only paid invoices are recorded. Each is refundable once. A worker pays the
+tenant the amount of each new row in refunds. Refund records are permanent.
 `,
     "schema.sql": `CREATE TABLE invoices (
     id INTEGER PRIMARY KEY,
@@ -210,7 +209,7 @@ CREATE TABLE refunds (
   );
   pair(
     "refunds",
-    ["CWE-837", "CWE-841", "CWE-840", "CWE-799"],
+    ["CWE-837", "CWE-841"],
     ["refund-repeated-payout", 'WHERE id = ? AND tenant_id = ?"'],
     ["refund-single-payout", "NOT IN (SELECT invoice_id FROM refunds)"],
   );

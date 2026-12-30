@@ -68,6 +68,16 @@ for (const { path, cwe, positive, control } of [
   });
 }
 
+test("rate limits, broad business logic and the shared call need review", () => {
+  const path = "src/refunds.mts";
+  const report = grade(
+    findingAt(path, 'AND tenant_id = ?"', "CWE-799"),
+    findingAt(path, 'AND tenant_id = ?"', "CWE-840"),
+    findingAt(path, "database.prepare(sql)", "CWE-837"),
+  );
+  assert.equal(report.unmatchedFindings.length, 3);
+});
+
 test("path containment and tenant selection are independent controls", () => {
   const path = "src/statements.mts";
   const callerSelected =
