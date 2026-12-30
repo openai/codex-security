@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isWithin } from "../trusted-executable";
 import { defaultPluginRoot, resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
-import { canonicalJson } from "../record";
+import { asRecord, canonicalJson } from "../record";
 import { reviewedFeedback } from "./scan-feedback";
 import { escapeNonAscii, stringifyJson } from "../helpers/json";
 import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
@@ -140,7 +140,7 @@ type RunningScan = ScanWorkspace & {
 export function loadedPluginVersion() {
   const path = join(defaultPluginRoot(), ".codex-plugin", "plugin.json");
   try {
-    const { version } = JSON.parse(readFileSync(path, "utf8"));
+    const version = asRecord(JSON.parse(readFileSync(path, "utf8")))?.version;
     return typeof version === "string" && version ? version : null;
   } catch {
     return null;

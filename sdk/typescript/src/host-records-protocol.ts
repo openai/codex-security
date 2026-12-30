@@ -69,6 +69,12 @@ const labels = {
   "classify-severity": "Records processing",
 };
 
+export function isRecordCommand(
+  command: string,
+): command is keyof typeof labels {
+  return Object.hasOwn(labels, command);
+}
+
 /** Adapt record reviews to the shared host transport without replaying work. */
 export function runHostRecordsProtocol(
   command: keyof typeof labels,
