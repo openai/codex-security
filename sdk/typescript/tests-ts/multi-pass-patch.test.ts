@@ -1476,6 +1476,7 @@ test("multi-pass keeps files left out of a sparse checkout", async () => {
   expect(existing.exitCode, existing.stderr).toBe(0);
   expect(existing.result.patches[0].status).toBe("already_fixed");
 
+  git(repo, "config", "sparse.expectFilesOutsideOfPatterns", "true");
   await mkdir(join(repo, "docs"));
   await writeFile(join(repo, "docs/edited"), "local edit\n");
   await writeFile(join(repo, "docs/old"), "same\n");
@@ -1500,6 +1501,7 @@ test("multi-pass keeps files left out of a sparse checkout", async () => {
   expect(batch.exitCode, batch.stderr).toBe(0);
   expect(existsSync(join(repo, "docs/old"))).toBe(false);
 
+  git(repo, "config", "--unset", "sparse.expectFilesOutsideOfPatterns");
   git(repo, "add", "--sparse", ".");
   git(repo, "commit", "-qm", "Save the batch");
   f.script.apply = apply;

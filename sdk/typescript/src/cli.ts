@@ -12399,6 +12399,8 @@ async function sparseFiles(
     "core.quotePath=true",
     "-c",
     "core.sparseCheckout=true",
+    "-c",
+    "sparse.expectFilesOutsideOfPatterns=false",
   ];
   const entries = await git([...config, "ls-files", "-t"], false);
   const sparse = new Set<string>();
