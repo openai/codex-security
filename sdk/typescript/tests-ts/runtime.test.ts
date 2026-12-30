@@ -1,4 +1,3 @@
-import { pathToFileURL } from "node:url";
 import { collidingInodes } from "./support/colliding-inodes.js";
 import { nativeRequest } from "./support/native-request.js";
 
