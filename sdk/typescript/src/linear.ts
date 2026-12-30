@@ -1,8 +1,8 @@
 import { loadLinearSdk } from "./integration-clients.js";
+import { isRecord } from "./record.js";
 import { parseJson } from "./value.js";
 import type { webcrypto } from "node:crypto";
 import type { LinearClient } from "@linear/sdk";
-import type { JsonObject } from "./config.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 
 // Linear's DPoP declarations use these global types even for Node-only clients.
@@ -95,7 +95,7 @@ export async function importLinearIssues(options: {
       issues.push(...page.nodes);
       if (issues.length === 0) {
         throw new CodexSecurityError(
-          `No open Linear issues matched project "${options.project}" and its filter.`,
+          `No Linear issues matched project "${options.project}" and its filter.`,
         );
       }
     } else {
@@ -157,12 +157,10 @@ export async function importLinearIssues(options: {
   }
 }
 
-function linearIssueFilter(input: string | undefined): JsonObject {
+function linearIssueFilter(input: string | undefined) {
   if (input === undefined) return {};
   const filter = parseJson(() => input);
-  if (typeof filter === "object" && filter !== null && !Array.isArray(filter)) {
-    return filter as JsonObject;
-  }
+  if (isRecord(filter)) return filter;
   throw new CodexSecurityError(
     "--linear-filter must be a JSON Linear issue filter.",
   );

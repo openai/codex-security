@@ -4502,9 +4502,11 @@ without a digest use the current settings.
 
 ### Patch Linear issues
 
-Repeat `--linear-issue ISSUE` (ID or URL), or select `--linear-project "PROJECT"`
-with optional native JSON `--linear-filter`. Completed, canceled and duplicate
-issues are excluded unless the filter sets `state`.
+Repeat `--linear-issue ISSUE` for specific IDs or URLs. By default,
+`--linear-project "PROJECT"` skips completed, canceled and duplicate issues.
+Set a top-level `state` in the native JSON filter to replace that default.
+For example, `--linear-filter '{"state":{"type":{"eq":"duplicate"}}}'`
+selects only duplicates.
 
 Use `CODEX_SECURITY_LINEAR_API_KEY` or `LINEAR_API_KEY` for an API key, or
 `LINEAR_ACCESS_TOKEN` for OAuth. Prefer environment variables over
