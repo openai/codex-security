@@ -2,7 +2,9 @@
 
 ## Source collection
 
-Directory discovery uses ripgrep from the host’s trusted `PATH`. If it is unavailable, the SDK investigation host checks its bundled Codex tools. If neither provides ripgrep, discovery reports incomplete coverage. Explicit file lookups such as a single `package.json` can still run.
+Directory discovery uses ripgrep from the host’s trusted `PATH`. If it is unavailable, the SDK investigation host checks its bundled Codex tools. If neither provides ripgrep, discovery reports incomplete coverage. Explicit file lookups such as a single `package.json` can still run. Local search tools receive the same filtered environment as other offline tools.
+
+In a Git checkout, searching a subdirectory requires Git to check whether its parent excludes it. If that check is unavailable or fails, discovery reports incomplete coverage and returns no hits for that subdirectory. A checkout-wide search can still use ripgrep, with incomplete coverage for tracked files that match ignore rules.
 
 Directory discovery collects every matching filename, including tracked files that match ignore rules, and analyzes files in batches of 16. Exact file lists use the same batch size; dependency manifests are inspected separately. Complete source batches stay cached until a file in the batch changes. Each source file has a 1 MiB limit.
 
@@ -16,7 +18,7 @@ A session binds its reads to the original checkout. If the checkout or search di
 
 Manifest searches return text matches in package declarations and lockfiles, including .NET, PHP, Elixir, Dart, Swift and Gradle version catalogs. Only `package.json`, `Dockerfile` and `Containerfile` have analyzers that can turn a match into a cited dependency.
 
-Package and manifest searches include Python requirements files named `*requirements*.txt` and any `.txt` file beneath a `requirements` directory in the checkout. For example, a search scoped to `requirements/extras` still finds `requirements/extras/redis.txt`. These are text matches and can include comments or optional extras. The graph follows structural declarations before checking the additional files under `requirements/`. If the time budget expires during this step, the trace keeps verified matches and reports incomplete coverage. If a manifest is unreadable, discovery reports incomplete coverage and retains matches from readable files.
+Package and manifest searches include Python requirements files named `*requirements*.txt` and any `.txt` file beneath a `requirements` directory in the checkout. For example, a search scoped to `requirements/extras` still finds `requirements/extras/redis.txt`. These are text matches and can include comments or optional extras. The scheduler prioritizes structural declarations. Free workers can check additional text files while other scans run. Tracked manifests named `*requirements*.txt` are checked before the extra directory walk. If the time budget expires during this step, the trace keeps verified matches and reports incomplete coverage. If a manifest is unreadable, discovery reports incomplete coverage and retains matches from readable files.
 
 The host graph and candidate registry receive the full collected results before the model's view is limited to pages of 128 items and 32 KiB.
 Paging does not discard candidates or mark completed collection incomplete.

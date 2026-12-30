@@ -88,9 +88,12 @@ export interface ScopeResult {
   reason?: string;
 }
 
-// Directory searches can finish their text-only work after the scheduler
-// has recorded primary matches and followed structural declarations.
-export type DeferDiscovery = (finish: () => Promise<ScopeResult>) => void;
+// Additional text leads can arrive incrementally, but never introduce hops.
+export type PublishDiscovery = (hit: TextMatch | DiscoveryOmission) => void;
+export type DiscoverText = (
+  publish: PublishDiscovery,
+) => Promise<Pick<ScopeResult, "complete" | "reason">>;
+export type DeferDiscovery = (work: DiscoverText) => void;
 
 export interface TraceProvider {
   close?(): void;

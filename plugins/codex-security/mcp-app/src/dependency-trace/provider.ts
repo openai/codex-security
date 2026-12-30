@@ -22,6 +22,7 @@ import {
 import { killProcessTree } from "../helpers/kill-process-tree.ts";
 import { bomEncoding } from "../helpers/source-preview.ts";
 import { decodeUtf8 } from "../helpers/utf8.ts";
+import { localToolEnvironment } from "../multi-pass/environment.ts";
 import {
   isWithin,
   resolveTrustedExecutable,
@@ -30,10 +31,11 @@ import {
 } from "../trusted-executable.ts";
 import { catalogEvidence, catalogNames, maxCatalogBytes } from "./catalog.ts";
 import { configIdentity } from "./rule-config.ts";
-import type { DiscoveryScope } from "./discovery-scope.ts";
+import type { DiscoveryOmission, DiscoveryScope } from "./discovery-scope.ts";
 import { dependencyEvidence, isDependencyManifest } from "./dependencies.ts";
 import type {
   DeferDiscovery,
+  PublishDiscovery,
   TextMatch,
   TraceEvidence,
   TraceScope,
@@ -228,7 +230,7 @@ async function invoke(
           "pipe",
         ],
     env: {
-      ...tool.environment,
+      ...localToolEnvironment(tool.environment),
       SEMGREP_SEND_METRICS: "off",
       SEMGREP_ENABLE_VERSION_CHECK: "0",
       OPENGREP_ENABLE_VERSION_CHECK: "0",
@@ -613,6 +615,19 @@ function taintIntrafile(scope: TraceScope) {
   );
 }
 
+// Standalone lookups collect hits on the result. The scheduler publishes
+// them directly to the live scope so a deadline preserves completed reads.
+export function discoveryPublisher(
+  target: Pick<ScopeResult, "textMatches" | "omissions">,
+  signal: AbortSignal,
+): PublishDiscovery {
+  return (hit) => {
+    signal.throwIfAborted();
+    if ("source" in hit) (target.textMatches ??= []).push(hit);
+    else (target.omissions ??= []).push(hit);
+  };
+}
+
 // Keep repository configuration, filenames and ignore rules out of the native
 // parser. The temporary input is exactly the bytes whose fingerprint we cache.
 export function localProvider(
@@ -785,11 +800,11 @@ export function localProvider(
 
   async function searchRequirements(
     paths: Set<string>,
-    tracked: Set<string>,
     { path, verify }: Awaited<ReturnType<typeof target>>,
     needle: string,
     signal: AbortSignal,
-    result: ScopeResult,
+    onMatch: (source: string) => void,
+    tracked = paths,
   ) {
     if (!paths.size) return;
     const scratch = Buffer.allocUnsafe(64 * 1024);
@@ -821,13 +836,9 @@ export function localProvider(
         handle?.close();
       }
 
-      // The scheduler retains these arrays on timeout. Publish only verified
-      // matches and never append after the trace has returned.
       signal.throwIfAborted();
       verify();
-      const excluded = discoveryScope?.omit([name], false);
-      if (excluded?.length) (result.omissions ??= []).push(...excluded);
-      else (result.textMatches ??= []).push({ source: name, text: needle });
+      onMatch(name);
     }
     verify();
     return gap;
@@ -1303,8 +1314,9 @@ export function localProvider(
             return undefined;
           }
           const git = await checkoutGit().catch(noteGitGap);
-          // An explicitly passed directory is traversed by rg even if its parent
-          // ignores it. In that case only inspect the tracked files below it.
+          // rg traverses an explicit directory even when its parent ignores it.
+          // Only the checkout root can be searched if the Git check fails.
+          if (path !== root && gitGap !== undefined) return empty(gitGap);
           let ignoredRoot = false;
           if (git && path !== root) {
             const ignored = await invoke(
@@ -1323,8 +1335,10 @@ export function localProvider(
               tmpdir(),
               signal,
               "grep",
-            ).catch(noteGitGap);
-            ignoredRoot = Boolean(ignored?.stdout.length);
+            );
+            if (ignored.truncated)
+              return empty("Git ignore check did not finish.");
+            ignoredRoot = Boolean(ignored.stdout.length);
           }
           // A symbol search only scans supported source. Dependency discovery
           // reads known manifests and can point to imports in source files.
@@ -1407,13 +1421,26 @@ export function localProvider(
               );
             });
           const candidates: string[] = [];
-          const trackedRequirements = new Set<string>();
+          const namedRequirements = new Set<string>();
+          const trackedSplit = new Set<string>();
           for (const name of ignored?.paths ?? []) {
             const absolute = resolve(root, name);
-            if (extname(name).toLowerCase() === ".txt")
-              trackedRequirements.add(absolute);
-            else candidates.push(absolute);
+            if (matches.has(absolute)) continue;
+            if (extname(name).toLowerCase() !== ".txt")
+              candidates.push(absolute);
+            else if (manifestWildcard.test(basename(name)))
+              namedRequirements.add(absolute);
+            else trackedSplit.add(absolute);
           }
+          // Keep named requirements in the primary lookup even when Git
+          // supplied the filenames. Only split files need the extra walk.
+          const namedGap = await searchRequirements(
+            namedRequirements,
+            location,
+            needle,
+            signal,
+            (source) => matches.add(resolve(root, source)),
+          );
           const searchGap = await searchTrackedFiles(
             candidates,
             path,
@@ -1433,16 +1460,24 @@ export function localProvider(
             tracked?.truncated &&
               "Tracked ignored file listing did not finish.",
             ignored?.reason,
+            namedGap,
             searchGap,
           ]
             .filter(Boolean)
             .join(" ");
-          const omissions =
-            supported && discoveryScope
-              ? discoveryScope.omit([...matches].map(toRelative), symbolSearch)
-              : [];
-          for (const omitted of omissions)
-            matches.delete(resolve(root, omitted.path));
+          const omissionFor = supported
+            ? discoveryScope?.createFilter(symbolSearch)
+            : undefined;
+          const omissions: DiscoveryOmission[] = [];
+          if (omissionFor) {
+            for (const file of matches) {
+              const excluded = omissionFor(toRelative(file));
+              if (excluded) {
+                omissions.push(excluded);
+                matches.delete(file);
+              }
+            }
+          }
           const coverage = {
             complete: !reason,
             ...(omissions.length && { omissions }),
@@ -1497,13 +1532,13 @@ export function localProvider(
             ...coverage,
           };
 
-          if (symbolSearch || (ignoredRoot && !trackedRequirements.size))
+          if (symbolSearch || (ignoredRoot && !trackedSplit.size))
             return result;
 
-          // A positive glob would override ignores. List filenames only, then
-          // check the checkout-relative directory before opening any contents.
-          async function finish() {
+          async function finish(publish: PublishDiscovery) {
             verify();
+            // A positive glob would override ignores. List filenames only,
+            // then check the checkout-relative directory before opening files.
             const listing = await discover(
               [
                 "--files",
@@ -1516,29 +1551,27 @@ export function localProvider(
             );
             verify();
             const paths = listing?.paths ?? new Set<string>();
-            for (const tracked of trackedRequirements)
-              if (!matches.has(tracked)) paths.add(tracked);
-            const gap = await searchRequirements(
+            for (const tracked of trackedSplit) paths.add(tracked);
+            const splitGap = await searchRequirements(
               paths,
-              trackedRequirements,
               location,
               needle,
               signal,
-              result,
+              (source) =>
+                publish(omissionFor?.(source) ?? { source, text: needle }),
+              trackedSplit,
             );
-            if (!listing?.reason && !gap) return result;
-            return {
-              ...result,
-              complete: false,
-              reason: [result.reason, listing?.reason, gap]
-                .filter(Boolean)
-                .join(" "),
-            };
+            const reason = [coverage.reason, listing?.reason, splitGap]
+              .filter(Boolean)
+              .join(" ");
+            return { complete: !reason, ...(reason && { reason }) };
           }
-          if (!defer) return await finish();
-          // A first omission can arrive during the supplemental search.
-          if (discoveryScope) result.omissions = omissions;
-          defer(finish);
+          if (defer) defer(finish);
+          else
+            Object.assign(
+              result,
+              await finish(discoveryPublisher(result, signal)),
+            );
           return result;
         }
         const analyzer = fileAnalyzer(scope, path);

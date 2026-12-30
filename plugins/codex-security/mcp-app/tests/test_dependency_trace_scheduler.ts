@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import {
+  localProvider,
+  openTraceCheckout,
+} from "../src/dependency-trace/provider.ts";
 import type {
   ScopeResult,
   TraceRequest,
@@ -10,6 +14,11 @@ import {
   createDependencyTracer,
   traceConcurrency,
 } from "../src/dependency-trace/trace.ts";
+import { importSource } from "./import-module.ts";
+import { writeSources } from "./support/dependency-trace.ts";
+import { available } from "./support/native-trace-rules.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
+
 const request: TraceRequest = {
   package: "sample",
   paths: ["a", "b"],
@@ -199,6 +208,35 @@ test("a check shares memory-limited slots across simultaneous traces", async (t)
     );
 });
 
+test("a blocked structural lookup leaves a free worker for supplemental discovery", async () => {
+  const release = Promise.withResolvers<void>();
+  const started: string[] = [];
+  const result = await processTrace(
+    { ...request, paths: ["a"] },
+    async ({ path }, signal, defer) => {
+      if (path === "a") {
+        defer(async (publish) => {
+          started.push("text");
+          publish({ source: "a/requirements/base.txt", text: "sample" });
+          release.resolve();
+          return { complete: true };
+        });
+        return finished(file("a/demo.py"));
+      }
+      started.push("structure");
+      signal.addEventListener("abort", () => release.resolve(), { once: true });
+      await release.promise;
+      return finished();
+    },
+    2,
+  );
+  assert.deepEqual(started, ["structure", "text"]);
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.scopes[0].textMatches, [
+    { source: "a/requirements/base.txt", text: "sample" },
+  ]);
+});
+
 test("a slow directory leaves the other worker free for remaining text searches", async () => {
   const release = Promise.withResolvers<void>();
   const started: string[] = [];
@@ -222,4 +260,55 @@ test("a slow directory leaves the other worker free for remaining text searches"
   );
   assert.equal(result.complete, true);
   assert.deepEqual(started.sort(), ["a", "b", "c"]);
+});
+
+test("primary and deferred matches share policy reads only within one search", async (t) => {
+  if (!(await available("rg"))) return t.skip("rg required");
+  const { createDiscoveryScope } = await importSource(
+    "src/dependency-trace/discovery-scope.ts",
+  );
+  const root = await testDirectories(t).create("trace-policy-");
+  const files = [
+    "docs/requirements/requirements.txt",
+    ...Array.from({ length: 20 }, (_, i) => `docs/requirements/${i}.txt`),
+  ].sort();
+  await writeSources(root, {
+    "SECURITY.md": "root policy",
+    ...Object.fromEntries(files.map((file) => [file, "sample==1"])),
+  });
+  const checkout = openTraceCheckout(root);
+  const scope = await createDiscoveryScope(root, checkout.readRoot, [], true);
+  const tracer = createDependencyTracer(
+    root,
+    localProvider(checkout, scope),
+    1,
+  );
+  t.after(() => tracer.close());
+  const openFile = checkout.readRoot.openFile.bind(checkout.readRoot);
+  let policyReads = 0;
+  t.mock.method(checkout.readRoot, "openFile", (name: string) => {
+    if (name === "SECURITY.md") policyReads++;
+    return openFile(name);
+  });
+  async function search() {
+    const result = await tracer.trace({
+      package: "sample",
+      max_hops: 0,
+      time_budget_ms: 30000,
+    });
+    assert.equal(result.complete, true);
+    return result.scopes[0];
+  }
+  const first = await search();
+  assert.deepEqual(first.omissions?.map(({ path }) => path).sort(), files);
+  // One policy lookup for the matching directory and one for the parent of docs.
+  assert.ok(policyReads <= 2, `Read SECURITY.md ${policyReads} times`);
+
+  await writeSources(root, { "docs/requirements/SECURITY.md": "local policy" });
+  const second = await search();
+  assert.deepEqual(
+    second.textMatches?.map(({ source }) => source).sort(),
+    files,
+  );
+  assert.deepEqual(second.omissions ?? [], []);
 });

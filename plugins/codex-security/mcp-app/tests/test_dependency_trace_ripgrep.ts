@@ -1,17 +1,60 @@
 import assert from "node:assert/strict";
-import { symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import childProcess from "node:child_process";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import {
   localProvider,
   openTraceCheckout,
 } from "../src/dependency-trace/provider.ts";
 import { resolveTrustedExecutable } from "../src/trusted-executable.ts";
+import { syncBuiltinMocks } from "./import-module.ts";
 import { replaceEnvironment } from "./support/environment.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
 
 const windows = process.platform === "win32";
 const rg = windows ? "rg.exe" : "rg";
+
+for (const source of ["PATH", "bundle"]) {
+  test(`ripgrep from ${source} runs without host or provider credentials`, async (t) => {
+    const root = await testDirectories(t).create("trace-root-");
+    const installed = await resolveTrustedExecutable("rg", process.env, root);
+    if (!installed) return t.skip("rg required");
+    const tools = dirname(installed.executable);
+    const path = source === "PATH" ? tools : "";
+    t.after(
+      replaceEnvironment({
+        PATH: path,
+        HACKERONE_API_TOKEN: "synthetic-host-token",
+        OPENAI_API_KEY: "synthetic-provider-key",
+        TRACE_TEST_SETTING: "keep",
+      }),
+    );
+    await mkdir(join(root, "app"));
+    await writeFile(join(root, "build.yml"), "project: app");
+    const provider = localProvider(openTraceCheckout(root, () => tools));
+    t.after(provider.close);
+    const launches = t.mock.method(childProcess, "spawn");
+    syncBuiltinMocks(t);
+    const result = await provider.run(
+      { kind: "manifests", path: ".", package: "example" },
+      new AbortController().signal,
+    );
+    assert.equal(result.complete, true, result.reason);
+    const services = await provider.findProjectReferences("app");
+    assert.deepEqual(services.references, [{ path: "build.yml", line: 1 }]);
+    // Manifest search, supplemental filename listing and project references.
+    assert.equal(launches.mock.callCount(), 3);
+    for (const call of launches.mock.calls) {
+      const env = call.arguments[2].env;
+      assert.equal(env?.PATH, path);
+      assert.equal(env?.TRACE_TEST_SETTING, "keep");
+      assert.equal(env?.HACKERONE_API_TOKEN, undefined);
+      assert.equal(env?.OPENAI_API_KEY, undefined);
+    }
+    assert.equal(process.env.HACKERONE_API_TOKEN, "synthetic-host-token");
+  });
+}
 
 test("trace discovery prefers PATH and keeps fallback tools off the child PATH", async (t) => {
   const dirs = testDirectories(t);

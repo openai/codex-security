@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess, { execFile } from "node:child_process";
 import { open, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { after } from "node:test";
 import { promisify } from "node:util";
 import { createDependencyTracer } from "../src/dependency-trace/trace.ts";
@@ -11,8 +11,10 @@ import {
   openTraceCheckout,
 } from "../src/dependency-trace/provider.ts";
 import type { TraceScope } from "../src/dependency-trace/types.ts";
+import { resolveTrustedExecutable } from "../src/trusted-executable.ts";
 import { importSource, syncBuiltinMocks } from "./import-module.ts";
 import { writeSources } from "./support/dependency-trace.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { available } from "./support/native-trace-rules.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
 
@@ -181,6 +183,42 @@ test("unreadable text files affect coverage only for eligible manifests", async 
     await withUnreadable(name, () => check("manifests", name));
 });
 
+test("tracked requirements.txt survives a deadline during the first structural lookup", async (t) => {
+  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  const root = await testDirectories(t).create("trace-tracked-");
+  await writeSources(root, {
+    ".gitignore": "/requirements.txt\n",
+    "requirements.txt": "sample==1",
+    "package.json": '{"dependencies":{"sample":"1"}}',
+    "requirements/base.txt": "other==1",
+  });
+  const git = (...args: string[]) =>
+    promisify(execFile)("git", ["-C", root, ...args]);
+  await git("init", "-q");
+  await git("add", "-f", "requirements.txt");
+  const checkout = openTraceCheckout(root);
+  const tracer = createDependencyTracer(root, createProvider(checkout), 1);
+  t.after(() => tracer.close());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const openFile = checkout.readRoot.openFile.bind(checkout.readRoot);
+  t.mock.method(checkout.readRoot, "openFile", (name: string) => {
+    if (name === "package.json") t.mock.timers.tick(5000);
+    return openFile(name);
+  });
+  const result = traceResponse(
+    await tracer.trace({
+      package: "sample",
+      max_hops: 1,
+      time_budget_ms: 5000,
+    }),
+  );
+  assert.deepEqual(result.coverage.limits, ["time budget"]);
+  assert.deepEqual(result.textMatches.map(({ source }) => source).sort(), [
+    "package.json",
+    "requirements.txt",
+  ]);
+});
+
 test("Git discovery includes the worktree copy of force-tracked ignored files", async (t) => {
   if (!rg || !(await available("git"))) return t.skip("rg and git required");
   const dirs = testDirectories(t);
@@ -254,6 +292,55 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
     ["catalog", "vendor/catalog-info.yaml"],
     file,
   ]);
+});
+
+test("bundled ripgrep cannot bypass an ignored directory when Git is unavailable", async (t) => {
+  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  const root = await testDirectories(t).create("trace-bundled-git-");
+  const tool = await resolveTrustedExecutable("rg", process.env, root);
+  assert.ok(tool);
+  await promisify(execFile)("git", ["-C", root, "init", "-q"]);
+  await writeSources(root, {
+    ".gitignore": "vendor/\n",
+    "vendor/package.json": '{"dependencies":{"image_lib":"1"}}',
+    "vendor/requirements/base.txt": "image_lib==1",
+    "requirements/base.txt": "image_lib==2",
+  });
+  t.after(replaceEnvironment({ PATH: "" }));
+  const bundledTools = t.mock.fn(() => dirname(tool.executable));
+  const provider = createProvider(openTraceCheckout(root, bundledTools));
+  t.after(provider.close);
+  const scope = { kind: "search", package: "image_lib" } as const;
+  const scoped = await provider.run({ ...scope, path: "vendor" }, signal);
+  assert.equal(scoped.complete, false);
+  assert.match(scoped.reason ?? "", /Git unavailable/);
+  assert.deepEqual(scoped.textMatches ?? [], []);
+  assert.deepEqual(scoped.next, []);
+  assert.equal(bundledTools.mock.callCount(), 0);
+
+  const all = await provider.run({ ...scope, path: "." }, signal);
+  assert.equal(all.complete, false);
+  assert.match(all.reason ?? "", /Git unavailable/);
+  assert.deepEqual(all.textMatches, [
+    { source: "requirements/base.txt", text: "image_lib" },
+  ]);
+  assert.deepEqual(all.next, []);
+});
+
+test("a failed git check-ignore stops scoped discovery", async (t) => {
+  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  const root = await testDirectories(t).create("trace-broken-git-");
+  await writeSources(root, {
+    ".git": "gitdir: missing\n",
+    "app/package.json": '{"dependencies":{"image_lib":"1"}}',
+  });
+  const result = await localProvider(root).run(
+    { kind: "manifests", package: "image_lib", path: "app" },
+    signal,
+  );
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.textMatches ?? [], []);
+  assert.deepEqual(result.next, []);
 });
 
 test("a requirements read error preserves matches in the same and later batches", async (t) => {

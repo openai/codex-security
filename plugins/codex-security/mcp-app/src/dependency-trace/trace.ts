@@ -1,9 +1,14 @@
 import { availableParallelism } from "node:os";
 import { createTraceCache } from "./cache.ts";
 import { scopeSummary } from "./rule-config.ts";
-import { localProvider, sourceFileScopes } from "./provider.ts";
+import {
+  discoveryPublisher,
+  localProvider,
+  sourceFileScopes,
+} from "./provider.ts";
 import type {
   DeferDiscovery,
+  DiscoverText,
   ScopeResult,
   TraceProvider,
   TraceRequest,
@@ -67,11 +72,10 @@ export async function processTrace(
   type Scheduled = {
     node: TraceResult["scopes"][number];
     children: TraceScope[];
-    finish?: () => Promise<ScopeResult>;
   };
   const scheduled = new Map<string, Scheduled>();
   const pending = new Set<Scheduled>();
-  const deferred: Scheduled[] = [];
+  const deferred = new Map<Scheduled, DiscoverText>();
   const frontier = new Map<string, TraceScope>();
   const limits = new Set<string>();
 
@@ -106,10 +110,45 @@ export async function processTrace(
     for (const child of children) schedule(child, discovery ? hops : hops + 1);
   }
 
-  const running = new Map<
-    Scheduled,
-    Promise<{ entry: Scheduled; result: ScopeResult }>
-  >();
+  const running = new Set<Promise<void>>();
+  async function run(entry: Scheduled, finish?: DiscoverText) {
+    const { node } = entry;
+    try {
+      if (finish) {
+        const status = await finish(discoveryPublisher(node, stopped));
+        if (!stopped.aborted) {
+          node.complete = status.complete;
+          node.reason = status.reason;
+        }
+      } else {
+        let additional: DiscoverText | undefined;
+        const result = await lookup(node.scope, stopped, (work) => {
+          additional = work;
+        });
+        if (stopped.aborted) return;
+        node.complete = result.complete && !additional;
+        node.reason = result.reason;
+        node.evidence = result.evidence;
+        if (result.ruleExecution) node.ruleExecution = result.ruleExecution;
+        if (result.textMatches) node.textMatches = result.textMatches;
+        if (result.omissions) node.omissions = result.omissions;
+        entry.children = result.next;
+        expand(entry);
+        if (additional) deferred.set(entry, additional);
+      }
+    } catch (error) {
+      if (!stopped.aborted) {
+        node.complete = false;
+        node.reason = error instanceof Error ? error.message : String(error);
+      }
+    }
+  }
+
+  function start(entry: Scheduled, finish?: DiscoverText) {
+    const task = run(entry, finish).finally(() => running.delete(task));
+    running.add(task);
+  }
+
   try {
     const base = { package: request.package, version: request.version };
     const operation = {
@@ -140,54 +179,21 @@ export async function processTrace(
       schedule(scope, 0);
     while (
       !stopped.aborted &&
-      (pending.size || running.size || deferred.length)
+      (pending.size || running.size || deferred.size)
     ) {
-      // Finish primary work first, even with a single worker. Resuming the same
-      // scope neither consumes a hop nor discards evidence on a deadline.
-      if (!pending.size && !running.size) {
-        for (const entry of deferred) pending.add(entry);
-        deferred.length = 0;
-      }
+      // Structural work has priority. A busy worker must not prevent another
+      // worker from reporting text hits for a completed directory lookup.
       for (const entry of pending) {
         if (running.size >= concurrency) break;
         pending.delete(entry);
-        const finish = entry.finish;
-        entry.finish = undefined;
-        const search = finish
-          ? finish()
-          : lookup(entry.node.scope, stopped, (work) => {
-              entry.finish = work;
-              deferred.push(entry);
-            });
-        const task = search.catch((error: unknown): ScopeResult => ({
-          evidence: entry.node.evidence,
-          next: entry.children,
-          complete: false,
-          reason: error instanceof Error ? error.message : String(error),
-        }));
-        running.set(
-          entry,
-          task.then((result) => ({ entry, result })),
-        );
+        start(entry);
       }
-      const done = await Promise.race([
-        interrupted.promise,
-        ...running.values(),
-      ]);
-      if (!done || stopped.aborted) break;
-      const { entry, result } = done;
-      running.delete(entry);
-      const { node } = entry;
-      node.complete = result.complete && !entry.finish;
-      node.reason = result.reason;
-      node.evidence = result.evidence;
-      if (result.ruleExecution) node.ruleExecution = result.ruleExecution;
-      if (result.textMatches) node.textMatches = result.textMatches;
-      if (result.omissions) node.omissions = result.omissions;
-      if (entry.children !== result.next) {
-        entry.children = result.next;
-        expand(entry);
+      for (const [entry, finish] of deferred) {
+        if (running.size >= concurrency) break;
+        deferred.delete(entry);
+        start(entry, finish);
       }
+      await Promise.race([interrupted.promise, ...running]);
     }
     signal?.throwIfAborted();
     if (request.source_terms) {
@@ -225,7 +231,7 @@ export function createDependencyTracer(
   provider: TraceProvider = localProvider(root),
   concurrency = traceConcurrency(),
 ) {
-  const running = new Set<Promise<ScopeResult>>();
+  const running = new Set<Promise<unknown>>();
   const cache = createTraceCache();
   const lifetime = new AbortController();
 
@@ -246,7 +252,7 @@ export function createDependencyTracer(
     }
     signal.throwIfAborted();
     const result = await provider.run(scope, signal, (work) =>
-      defer(() => acquire(work, signal)),
+      defer((publish) => acquire(() => work(publish), signal)),
     );
     if (result.complete && result.fingerprint) {
       signal.throwIfAborted();
@@ -262,10 +268,7 @@ export function createDependencyTracer(
     return result;
   }
 
-  async function acquire(
-    work: () => Promise<ScopeResult>,
-    signal: AbortSignal,
-  ) {
+  async function acquire<T>(work: () => Promise<T>, signal: AbortSignal) {
     while (running.size >= concurrency) {
       signal.throwIfAborted();
       await Promise.race(running).catch(() => {});
