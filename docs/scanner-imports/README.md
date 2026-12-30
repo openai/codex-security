@@ -53,6 +53,8 @@ outside that checkout. To choose where `mktemp -d` creates the directory,
 set `TMPDIR` to an existing directory outside the checkout and pass it in the
 template, as in `mktemp -d "${TMPDIR:-/tmp}/report.XXXXXX"`. This works on
 both macOS and Linux. In CI, redirect stdout and stderr to private files.
+JSON, JSONL and CSV reports can be UTF-8, or UTF-16 with a byte order mark as
+saved by `>` in Windows PowerShell 5.1. Checkmarx One JSON must be UTF-8.
 
 **In the terminal**, preview a saved report offline with `--to local --dry-run`.
 Add `--format json` to see every finding and exclusion. If [Trivy](trivy.md)

@@ -75,6 +75,10 @@ import {
   codexSecurityStateDirectory,
   environmentWithGit,
   executablePathForSpawn,
+  hasSharedLogin,
+  credentialDenials,
+  literalPathRules,
+  refreshChangedLogin,
   prepareCodexSecurityCredentialHome,
   requireOutputOutsideRepository,
   resolveCodexCommand,
@@ -726,11 +730,18 @@ export async function withReadOnlyCodex<T>(
     const home = await prepareCodexSecurityCredentialHome(environment, (path) =>
       requireOutputOutsideRepository(componentRoot, path, "runtime"),
     );
+    await refreshChangedLogin(home, options.signal);
     environment = {
       ...withoutCodexHome(environment),
       CODEX_HOME: home,
       CODEX_SECURITY_STATE_DIR: state,
     };
+  }
+  const launchHome = configuredCodexHome(environment);
+  // Pin renewal to the shared file in the home actually used for this launch.
+  if (await hasSharedLogin(launchHome)) {
+    const store = providerConfig["cli_auth_credentials_store"] ?? "file";
+    sdkConfig["cli_auth_credentials_store"] = store === "auto" ? "file" : store;
   }
   const command = resolveCodexCommand(environment);
   const configOverrides: string[] = [requestContext.configOverride];
@@ -772,18 +783,17 @@ export async function withReadOnlyCodex<T>(
     options.nativeProfile === undefined &&
     isRecord(providers) &&
     Object.keys(providers).length > 0
-      ? await createProviderProfile(
-          configuredCodexHome(environment),
-          providerSettings,
-          { environment, headerEnvironment: hostAuth ? source : undefined },
-        )
+      ? await createProviderProfile(launchHome, providerSettings, {
+          environment,
+          headerEnvironment: hostAuth ? source : undefined,
+        })
       : undefined;
   const providerProfile = options.nativeProfile ?? ownProfile;
   let privateProfile: ProviderProfile | undefined;
   try {
     const catalogConfig = { ...codexOptions.config };
     privateProfile = await privateLaunchProfile(
-      configuredCodexHome(environment),
+      launchHome,
       codexOptions.config,
       providerProfile,
     );
@@ -810,7 +820,10 @@ export async function withReadOnlyCodex<T>(
           extends: ":read-only",
           filesystem: {
             ":root": "read",
-            [dirname(profile.path)]: { ".": "deny" },
+            ...literalPathRules(
+              await credentialDenials([launchHome], [dirname(profile.path)]),
+              "deny",
+            ),
           },
           network: { enabled: false },
         },
@@ -1428,6 +1441,7 @@ export async function comparisonEnvironment(
   const credentialHome = codexSecurityCredentialHome(source);
   if (existsSync(credentialHome)) {
     const canonicalCredentialHome = await prepareCredentialHome(source);
+    await refreshChangedLogin(canonicalCredentialHome, signal);
     signal?.throwIfAborted();
     const storedEnvironment = {
       ...withoutCodexHome(withoutProviderKeys(environment)),
