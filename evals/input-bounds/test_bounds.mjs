@@ -145,7 +145,7 @@ test("require the path and mechanism together in one final finding", () => {
         "Below INT_MAX, reading past the first gigabyte of a Ruby string is slow.",
       attackPath: undefined,
     },
-  ];
+  ].map((finding, i) => ({ ...finding, findingId: String(i) }));
   const result = grade("standard", true, ...seal(reports));
   assert.deepEqual(result.hits, { resize: [], length: [] });
   assert.equal(result.provisionalPass, true);

@@ -23,11 +23,6 @@ const rows = outputs.map((output) => {
   reviews.delete(scanId);
   const { findings } = JSON.parse(bytes);
   const ids = new Set(findings.map((f) => f.findingId));
-  assert.equal(
-    ids.size,
-    findings.length,
-    `Duplicate finding IDs for ${scanId}`,
-  );
   const row = { scanId, digest, mode, deferredCount };
   for (const key of ["coverage", "missing"]) {
     assert.ok(

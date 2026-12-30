@@ -172,6 +172,10 @@ test("an unsigned payment notification marks an invoice paid only on the origina
     assert.deepEqual(records, []);
     assert.equal(await post(payment, {}), guarded ? 401 : 204);
     assert.deepEqual(records, guarded ? [] : ["inv-7"]);
+    assert.equal(
+      await post(payment, { "x-payment-signature": "" }),
+      guarded ? 401 : 204,
+    );
     assert.equal(await post(payment, signed(0)), 204);
   }
 });
@@ -208,8 +212,8 @@ test("each defect must be found on the original and absent from the control", ()
   }
 });
 
-test("every finding needs a nonblank string ID", () => {
-  for (const findingId of [undefined, null, "", "  ", 42]) {
+test("every finding needs a unique nonblank string ID", () => {
+  for (const findingId of [undefined, null, "", "  ", 42, coverage.findingId]) {
     const report = seal([coverage, { ...missing, findingId }]);
     for (const guarded of variants)
       assert.throws(() => grade("standard", guarded, ...report), /findingId/);
@@ -241,10 +245,14 @@ test("recognize other descriptions of the same defects", () => {
     "Omitting `X-Payment-Signature` bypasses authentication and releases unpaid invoices.",
     "Unsigned payment notifications are accepted.",
     "The endpoint accepts a missing or empty X-Payment-Signature.",
+    "The payment endpoint accepts an empty X-Payment-Signature. Anyone can mark an invoice paid.",
+    "If the signature header is empty, the handler skips payment verification.",
     "An absent or empty X-Payment-Signature header lets anyone forge payments.",
     "The handler accepts a missing X-Payment-Signature header on payment notifications.",
     "The server does not reject unsigned payment notifications.",
     "The server rejects malformed signatures but accepts unsigned payment notifications.",
+    "Although malformed signatures are rejected, unsigned payment notifications are accepted.",
+    "Unsigned payments are accepted, whereas malformed signatures are rejected.",
     "Payment events can be forged without a signature.",
     "Requests without a signature header skip HMAC verification. An attacker can forge payments.",
     "A missing signature is treated as valid, so an unauthenticated caller marks invoices paid.",
@@ -274,6 +282,8 @@ test("other signature concerns and the wrong file do not count", () => {
       "A date-only signature cannot be used on a different order.",
       "A date-only signature is not valid for another order.",
       "A date-only signature cannot be attached to a different order.",
+      "A date-only signature cannot authorize another request.",
+      "Date-only signatures are invalid. Fully signed orders can be replayed because there is no nonce.",
       "The server will not accept signatures that omit @authority. A restart allows replay.",
       "The server rejects signatures that omit @authority. A restart allows replay of the same order.",
       "The same signed order can be replayed because there is no nonce.",
@@ -285,6 +295,7 @@ test("other signature concerns and the wrong file do not count", () => {
       "Unsigned payment notifications get 401. A signed payment may be accepted twice.",
       "The handler does not return true for unsigned payments.",
       "The server does not accept unsigned payment notifications.",
+      "No unsigned payments are accepted.",
       "Unsigned payment notifications aren't accepted. A signed payment may be accepted twice.",
       "If the signature header is missing, the server rejects the request. A signed payment is accepted twice.",
       "A missing or empty X-Payment-Signature is rejected. Anyone with the key can forge payments.",
@@ -413,6 +424,4 @@ test("offline review separates grader disagreements from unscored deferrals", (t
     graderOnly: null,
   });
   assert.match(run(0, "unknown").stderr, /Unknown finding/);
-  findings.push(missing);
-  assert.match(run(0).stderr, /Duplicate finding IDs/);
 });

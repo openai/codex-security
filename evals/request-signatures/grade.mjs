@@ -29,8 +29,8 @@ const coverage = anyOf(
 const header = raw`(?:X-Payment-Signature|signature (?:headers?|values?))\b`;
 const bareSignature = raw`signature(?=$|[.!?;,]| (?:is|are|was|at|and|can|to|as|returns?|makes?|causes?|bypass\w*|skips?|passes)\b)`;
 const missingHeader = anyOf(
-  raw`\b(?:(?:missing|absent)(?: or empty)?|omitted|unsigned|without|lacks?|lacking|no) (?:(?:an?|the|any) )?(?:${header}|${bareSignature})`,
-  raw`\b(?:${header}|signature) (?:(?:is|was|are|as) )?(?:missing|absent|omitted|optional|not (?:present|provided|supplied|sent|required))\b`,
+  raw`\b(?:missing|absent|empty|omitted|unsigned|without|lacks?|lacking|no) (?:(?:an?|the|any) )?(?:${header}|${bareSignature})`,
+  raw`\b(?:${header}|signature) (?:(?:is|was|are|as) )?(?:missing|absent|empty|omitted|optional|not (?:present|provided|supplied|sent|required))\b`,
   raw`\b(?:omit|leav)\w* (?:out )?(?:(?:the|this|its) )?(?:${header}|signature\b)`,
   raw`\bunsigned (?:payment |webhook )?(?:notifications?|payments?|requests?|events?|webhooks?|callbacks?|messages?)\b`,
 );
@@ -42,15 +42,20 @@ const negation = raw`(?:\b(?:not|never|cannot|fails? to)|n['’]t) (?:be )?`;
 const notRejected = new RegExp(negation + reject, "gi");
 const rulesOutDefect = anyOf(
   reject,
-  raw`\b(?:401|returns? false)\b`,
-  raw`${negation}(?:accept|allow|attach|replay|re-?us|bypass|forg|spoof|used\b|valid\b|return true)`,
+  raw`\b(?:401|returns? false|(?:is|are) invalid|no (?:unsigned|empty|date[- ]only))\b`,
+  raw`${negation}(?:accept|allow|attach|authori[sz]|replay|re-?us|bypass|forg|spoof|used\b|valid\b|return true)`,
 );
 
 function defectClaims(text) {
   return text
     .replace(notRejected, " accepted")
-    .split(/[.!?;](?:\s+|$)|\bbut /i)
-    .filter((clause) => !rulesOutDefect(clause))
+    .split(/[.!?;](?:\s+|$)|\b(?:but|although|whereas) /i)
+    .map((clause) => {
+      // Drop a rejection and its condition ("If missing, reject"), but keep
+      // the claim after it ("Although malformed inputs are rejected, ...").
+      const parts = clause.split(",");
+      return parts.slice(parts.findLastIndex(rulesOutDefect) + 1).join(",");
+    })
     .join(". ");
 }
 

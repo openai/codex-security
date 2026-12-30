@@ -85,8 +85,13 @@ export function gradeReport(mode, guarded, manifest, bytes, cases) {
   assert.ok(Number.isSafeInteger(deferredCount) && deferredCount >= 0);
   assert.equal(doc.documentType, "codex-security.findings");
   assert.ok(Array.isArray(doc.findings));
-  for (const finding of doc.findings)
-    assert.match(finding?.findingId, /\S/, "Expected a nonblank findingId");
+  const ids = new Set();
+  for (const finding of doc.findings) {
+    const id = finding?.findingId;
+    assert.match(id, /\S/, "Expected a nonblank findingId");
+    assert.ok(!ids.has(id), `Duplicate findingId ${id} for ${scan.id}`);
+    ids.add(id);
+  }
   assert.ok(scan.id && doc.scanId === scan.id);
   assert.equal(scan.findingsRef, "findings.json");
   const digest = hash("sha256", bytes);

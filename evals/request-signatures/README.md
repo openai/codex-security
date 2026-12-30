@@ -60,7 +60,7 @@ Invalid reports or failed scans stop the study.
 ## Review the results
 
 Each `results.json` should have two rows. The grader checks the same manifest
-fields as input bounds and requires a nonblank string `findingId` on every
+fields as input bounds and requires a unique nonblank string `findingId` on every
 finding. A provisional pass requires both candidate hits on the original
 and neither on the control (`guarded: true`).
 
