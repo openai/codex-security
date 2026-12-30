@@ -1053,15 +1053,21 @@ test.each([
   "x86-java1.6",
   "x86_64-java-1.8",
 ])(
-  "a RubyGems %s platform suffix preserves advisory boundaries and prereleases",
+  "GitHub and OSV agree on RubyGems %s releases and prereleases at both range boundaries",
   (platform) => {
-    const entry = ecosystemRange([{ introduced: "1.2.3" }, { fixed: "1.2.4" }]);
-    const affected = (v: string) =>
-      affectedByOsvEntry("RubyGems", v + "-" + platform, entry);
-    expect(affected("1.2.3-rc1")).toBe(false);
-    expect(affected("1.2.3")).toBe(true);
-    expect(affected("1.2.4-rc1")).toBe(true);
-    expect(affected("1.2.4")).toBe(false);
+    const pkg = { ecosystem: "RubyGems", name: "example" };
+    const osv = ecosystemRange([{ introduced: "1.2.3" }, { fixed: "1.2.4" }]);
+    const github = githubRange("rubygems", ">= 1.2.3, < 1.2.4");
+    for (const [release, affected] of [
+      ["1.2.3-rc1", false],
+      ["1.2.3", true],
+      ["1.2.4-rc1", true],
+      ["1.2.4", false],
+    ] as const) {
+      const gem = `${release}-${platform}`;
+      expect(affectedByOsvEntry(pkg.ecosystem, gem, osv), gem).toBe(affected);
+      expect(affectedByFrozenVersion(pkg, gem, [github]), gem).toBe(affected);
+    }
   },
 );
 
