@@ -502,6 +502,109 @@ test("Pub ranges follow pub_semver order", () => {
   expect(affectedByOsvEntry("Pub", "0.3.5+1", listed)).toBe(false);
 });
 
+const action = { ecosystem: "GitHub Actions", name: "example" };
+
+async function lookupAction(...entries: object[]) {
+  const affected = entries.map((entry) => ({ package: action, ...entry }));
+  const { advisories } = await lookupDependencyAdvisory(
+    cve,
+    undefined,
+    async () => Response.json({ id: cve, affected }),
+  );
+  const frozen = frozenDependencyAdvisorySchema.array().parse(advisories);
+  return (tag: string) => affectedByFrozenVersion(action, tag, frozen);
+}
+
+test("GitHub Actions keeps a fix separate from an older affected major", async () => {
+  // GHSA-vqf5-2xx6-9wfm records the upper bound for 2.x only in metadata.
+  const check = await lookupAction(
+    {
+      ...ecosystemRange([{ introduced: "3.26.11" }, { fixed: "3.28.3" }]),
+      database_specific: { last_known_affected_version_range: "<= 3.28.2" },
+    },
+    {
+      ...ecosystemRange([{ introduced: "2.26.11" }]),
+      database_specific: { last_known_affected_version_range: "< 3.0.0" },
+    },
+  );
+  for (const tag of ["2.26.11", "v3.28.2"]) expect(check(tag)).toBe(true);
+  for (const tag of ["v2.26.10", "v3.0.0", "v3.28.3", "4.0.0"])
+    expect(check(tag)).toBe(false);
+  for (const ref of ["v3.28.3-rc.1", "v3", "main", "a".repeat(40)])
+    expect(check(ref)).toBeUndefined();
+});
+
+test("Actions leaves the gap before a fix inconclusive", () => {
+  const old = ecosystemRange([{ fixed: "46.0.1" }, { introduced: "0" }]);
+  expect(affectedByOsvEntry("GitHub Actions", "v46.0.0", old)).toBeUndefined();
+  const entry = {
+    ...old,
+    last_known_affected_version_range: "<= 45.0.7",
+  };
+  const check = (tag: string) =>
+    affectedByOsvEntry("GitHub Actions", tag, entry);
+  expect(check("45.0.7")).toBe(true);
+  expect(check("v46.0.0")).toBeUndefined();
+  expect(check("v46.0.1")).toBe(false);
+});
+
+test("Actions matches a moving tag only when explicitly named", async () => {
+  // GHSA-qmg3-hpqr-gqvc names the moving tag v1 as 1.
+  const listed = await lookupAction({ versions: ["1"] });
+  const github = (tag: string, range = "= 1") =>
+    affectedByFrozenVersion(action, tag, [githubRange("actions", range)]);
+  for (const check of [listed, github]) {
+    for (const tag of ["1", "v1"]) expect(check(tag)).toBe(true);
+    for (const tag of ["v1.0.0", "v1.0.1"]) expect(check(tag)).toBe(false);
+    for (const ref of ["v2", "main", "a".repeat(40)])
+      expect(check(ref)).toBeUndefined();
+  }
+  expect(github("v1", "< 2")).toBeUndefined();
+});
+
+test("Actions checks full releases against a range alongside enumerated Git tags", () => {
+  const git = {
+    type: "GIT",
+    events: [{ introduced: "0" }, { fixed: "a".repeat(40) }],
+  };
+  const events = [{ introduced: "0.32.0" }, { fixed: "0.33.0" }];
+  const entry = {
+    last_known_affected_version_range: null,
+    versions: ["v0.32.0"],
+    ranges: [{ type: "ECOSYSTEM", events }, git],
+  };
+  const check = (tag: string, data = entry) =>
+    affectedByOsvEntry("GitHub Actions", tag, data);
+  expect(check("0.32.0")).toBe(true);
+  // GHSA-rm8w-w798-g545 names only 0.32.0 despite the later fix.
+  expect(check("v0.32.1")).toBeUndefined();
+  // An explicit SemVer interval is authoritative even alongside Git tags.
+  const semver = { type: "SEMVER", events };
+  expect(check("v0.32.1", { ...entry, ranges: [git, semver] })).toBe(true);
+  expect(check("v0.31.0")).toBe(false);
+  expect(check("v0.33.0")).toBe(false);
+  expect(check("a".repeat(40))).toBeUndefined();
+  expect(check("v0.33.0", { ...entry, ranges: [git] })).toBeUndefined();
+  expect(check("v0.33.0", { ...entry, versions: [] })).toBeUndefined();
+});
+
+test("Actions can use the fix alone when lookup found no separate bound", async () => {
+  const check = await lookupAction(
+    ecosystemRange([{ introduced: "0" }, { fixed: "41" }]),
+  );
+  expect(check("v40.2.3")).toBe(true);
+  expect(check("v41.0.0")).toBe(false);
+});
+
+test("an older Actions record without its upper bound still identifies listed versions", () => {
+  const entry = {
+    ...ecosystemRange([{ introduced: "2.26.11" }]),
+    versions: ["2.27.0"],
+  };
+  expect(affectedByOsvEntry("GitHub Actions", "2.27.0", entry)).toBe(true);
+  expect(affectedByOsvEntry("GitHub Actions", "3.28.3", entry)).toBeUndefined();
+});
+
 test("evaluates disjoint OSV intervals in release order", () => {
   const entry = ecosystemRange([
     { fixed: "4.10" },
@@ -975,6 +1078,8 @@ test.each([
   ["rust", "crates.io", "= 0.62", "0.62.0", "0.62.1"],
   ["erlang", "Hex", ">= 1.2.0", "1.2.0", "1.2.0-rc.1"],
   ["swift", "SwiftURL", "<= 1.4", "1.4.0", "1.4.1"],
+  ["actions", "GitHub Actions", "= 1.0.0", "v1.0.0", "v1.0.1"],
+  ["actions", "GitHub Actions", "<= 45.0.7", "v45.0.7", "v46.0.1"],
   ["pub", "Pub", "<= 0.3.5", "0.3.5", "0.3.5+1"],
   // `= 0` names one release. `>= 0` also covers Go releases below v0.0.0.
   ["maven", "Maven", "= 0", "0", "0-rc1"],
