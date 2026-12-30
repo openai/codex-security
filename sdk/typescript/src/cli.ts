@@ -3670,7 +3670,7 @@ export async function main(
   const literalArgs = separator < 0 ? [] : argv.slice(separator + 1);
   if (separator >= 0) argv = argv.slice(0, separator);
   // Keep the bare boolean form from consuming the repository positional.
-  let validationProviderOverride: string | undefined;
+  const validationProviders = new Map<string, string>();
   argv = argv.map((argument) => {
     if (
       !argument.startsWith("--validate=") ||
@@ -3678,9 +3678,11 @@ export async function main(
       argument === "--validate=false"
     )
       return argument;
-    validationProviderOverride = argument.slice("--validate=".length);
+    const name = argument.slice("--validate=".length);
+    validationProviders.set(name.trim().toLowerCase(), name);
     return "--validate";
   });
+  const [validationProviderOverride] = validationProviders.values();
   const inspection = argv.some((arg) => INSPECTION_FLAGS.includes(arg));
   const actionFlags = argv.filter(
     (arg) => arg === "--mcp" || arg === "--update",
@@ -6978,17 +6980,17 @@ export async function main(
         outputDir:
           "New or empty artifact directory outside the enclosing Git worktree (default: Codex Security state; CODEX_SECURITY_STATE_DIR).",
         archiveExisting: ARCHIVE_EXISTING_OPTION.describe(
-          "Archive existing results in the output directory set by --output-dir or configuration.",
+          "Archive existing results in the output directory set by --output-dir or configuration. Use --archive-existing=false to disable.",
         ),
         ...RUNTIME_OPTION_SCHEMAS,
         failOnSeverity: FailureSeveritySchema.optional().describe(
           "Exit 1 if findings at or above LEVEL remain after optional patching.",
         ),
         patch: optInFlag(
-          `Patch and verify findings after a scan without a cost limit. Unless a model is set, prefer ${PREFERRED_PATCH_MODEL} when compatible.`,
+          `Patch and verify findings after a scan without a cost limit. Use --patch=false to disable. Unless a model is set, prefer ${PREFERRED_PATCH_MODEL} when compatible.`,
         ),
         validate: optInFlag(
-          "Validate after sealing the scan. Uses the configured provider, or the existing Codex validator. --validate=NAME overrides the provider.",
+          "Validate after sealing the scan. Uses the configured provider, or the existing Codex validator. --validate=NAME overrides the provider. Use --validate=false to disable.",
         ),
         patchSeverity: FailureSeveritySchema.optional().describe(
           "Patch threshold (default: low); requires --patch. Interactive runs can select findings.",
@@ -10101,6 +10103,8 @@ export async function main(
         return "--filter-output must select path for init.";
     }
     if (command === "scan" && !inspection) {
+      if (validationProviders.size > 1)
+        return "Conflicting values for --validate.";
       if (frameworkFlags.filters.length) {
         return "--filter-output is not supported for scan results.";
       }
