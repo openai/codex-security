@@ -209,8 +209,9 @@ per-launch variable names and clears them in tool shells. The provider
 profile and saved recipe contain variable names. Set the original variables
 again to use their current values when resuming.
 
-Local scans, validation and deduplication reviews block shell access to
-`.codex-security-launches` in the OS account's home directory. The directory
+Local scans, validation, deduplication reviews, patching, patch risk assessments
+and fix verification block sandboxed shell access to `.codex-security-launches`
+in the OS account's home directory. The directory
 must be writable and private. It holds Deep worker snapshots, validation
 homes, and the contents of profiles with literal credentials or other private
 settings. Native Codex looks up profiles by name, so the SDK links these files
@@ -4286,8 +4287,9 @@ On Windows, patches require a configured sandbox backend. Standalone
 patches with stored logins read the private credential home's settings.
 Scans rewrite that configuration, so `scan --patch` with a stored login
 can lose a backend set only in that home. With
-`--external-sandbox`, the container must protect the installation and
-configuration files and enforce write limits throughout the batch.
+`--external-sandbox`, the container must protect the installation,
+configuration files and private launch directory and enforce write limits
+throughout the batch.
 
 `--validation-prompt-file PATH` supplies setup, authorized targets, expected
 results, and cleanup for dynamic validation. It works with saved findings,

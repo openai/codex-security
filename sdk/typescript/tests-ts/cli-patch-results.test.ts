@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
 import { exportEnvironment } from "../src/artifact-export.js";
 import { ConfigurationError } from "../src/errors.js";
+import { privateLaunchRoot } from "../src/launch-profile-files.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import { windowsPathKey } from "../src/scan-activity.js";
 import {
@@ -221,6 +222,35 @@ async function runSandboxPatch(
   };
 }
 
+async function checkedPatchTurn(
+  { requests, directory }: Awaited<ReturnType<typeof runSandboxPatch>>,
+  index = 0,
+) {
+  const params = (method: string) =>
+    requests.filter((request) => request.method === method)[index].params;
+  const policy = params("command/exec").sandboxPolicy;
+  const turn = params("turn/start");
+  expect(turn.sandboxPolicy).toBeUndefined();
+  expect(turn.runtimeWorkspaceRoots).toEqual([
+    ...new Set([directory, ...policy.writableRoots]),
+  ]);
+  expect(turn.permissions).toBeString();
+  const profile = params("thread/start").config.permissions[turn.permissions];
+  expect(profile).toMatchObject({
+    filesystem: {
+      ":root": "read",
+      ":workspace_roots": "write",
+      [await realpath(privateLaunchRoot())]: { ".": "deny" },
+    },
+    network: { enabled: policy.networkAccess === true },
+  });
+  expect(profile.filesystem).not.toHaveProperty(":tmpdir");
+  if (process.platform !== "win32" && !policy.excludeSlashTmp)
+    expect(profile.filesystem[":slash_tmp"]).toBe("write");
+  else expect(profile.filesystem).not.toHaveProperty(":slash_tmp");
+  return policy;
+}
+
 describe("patch outcomes", () => {
   test.each(["direct", "saved"])(
     "retains the worker diagnostic and changed files on a failed %s patch",
@@ -258,6 +288,7 @@ describe("patch outcomes", () => {
     expect(result.request("thread/start").sandbox).toBe("workspace-write");
     expect(result.request("command/exec").sandboxPolicy).toEqual(policy);
     expect(result.request("turn/start").sandboxPolicy).toEqual(policy);
+    expect(result.request("turn/start").permissions).toBeUndefined();
     expect(result.stderr).toContain(
       "WARNING: --external-sandbox disables Codex sandbox enforcement",
     );
@@ -392,7 +423,7 @@ describe("patch outcomes", () => {
       { [windows ? "TEMP" : "TMPDIR"]: shell },
     );
     expect(result.status, result.stderr).toBe(0);
-    const policy = result.request("command/exec").sandboxPolicy;
+    const policy = await checkedPatchTurn(result);
     expect(policy).toMatchObject({
       type: "workspaceWrite",
       networkAccess: true,
@@ -404,7 +435,6 @@ describe("patch outcomes", () => {
       expect(policy.writableRoots).not.toContain(slashTmp);
       expect(policy.excludeSlashTmp).toBe(extra.startsWith(slashTmp + sep));
     }
-    expect(result.request("turn/start").sandboxPolicy).toEqual(policy);
   });
 
   test.skipIf(process.platform === "win32")(
@@ -417,7 +447,7 @@ describe("patch outcomes", () => {
         undefined,
         { TMPDIR: "/tmp" },
       );
-      const policy = result.request("turn/start").sandboxPolicy;
+      const policy = await checkedPatchTurn(result);
       expect(policy.writableRoots).toEqual([]);
       expect(policy.excludeSlashTmp).toBe(
         result.directory.startsWith((await realpath("/tmp")) + sep),
@@ -446,9 +476,9 @@ describe("patch outcomes", () => {
       );
       if (origin === "user") {
         expect(result.status, result.stderr).toBe(0);
-        expect(
-          result.request("turn/start").sandboxPolicy.writableRoots,
-        ).toEqual(writableRoots);
+        expect((await checkedPatchTurn(result)).writableRoots).toEqual(
+          writableRoots,
+        );
       } else {
         expect(result.status, result.stderr).toBe(2);
         expect(result.threads).toBe(0);
@@ -548,14 +578,15 @@ describe("patch outcomes", () => {
       (sharedTmp &&
         fixture.directory.startsWith((await realpath("/tmp")) + sep));
     expect(outcome.status, outcome.stderr).toBe(allowed ? 0 : 2);
-    for (const method of ["command/exec", "turn/start"]) {
-      const grants = outcome.requests
-        .filter((request) => request.method === method)
-        .map((request) => {
-          expect(request.params.sandboxPolicy.excludeSlashTmp).toBe(true);
-          return request.params.sandboxPolicy.writableRoots;
-        });
-      expect(grants).toEqual(allowed ? [first, second] : [first]);
+    const grants = allowed ? [first, second] : [first];
+    for (const method of ["command/exec", "turn/start"])
+      expect(
+        outcome.requests.filter((request) => request.method === method),
+      ).toHaveLength(grants.length);
+    for (const [index, roots] of grants.entries()) {
+      const policy = await checkedPatchTurn(outcome, index);
+      expect(policy.excludeSlashTmp).toBe(true);
+      expect(policy.writableRoots).toEqual(roots);
     }
     expect(outcome.source).toBe("fixed\n");
   });
@@ -617,9 +648,7 @@ describe("patch outcomes", () => {
       fixture.directory.startsWith((await realpath("/tmp")) + sep)
     ) {
       expect(outcome.status, outcome.stderr).toBe(0);
-      expect(outcome.request("turn/start").sandboxPolicy.excludeSlashTmp).toBe(
-        true,
-      );
+      expect((await checkedPatchTurn(outcome)).excludeSlashTmp).toBe(true);
       return;
     }
     expect(outcome.status, outcome.stderr).toBe(2);
@@ -657,9 +686,7 @@ describe("patch outcomes", () => {
         workspaceGrants([lower]),
       );
       expect(result.status, result.stderr).toBe(0);
-      expect(result.request("turn/start").sandboxPolicy.writableRoots).toEqual([
-        actual,
-      ]);
+      expect((await checkedPatchTurn(result)).writableRoots).toEqual([actual]);
     },
   );
 
@@ -674,9 +701,7 @@ describe("patch outcomes", () => {
       excludeSlashTmp: true,
       writableRoots: [requested],
     });
-    expect(result.request("turn/start").sandboxPolicy.writableRoots).toContain(
-      actual,
-    );
+    expect((await checkedPatchTurn(result)).writableRoots).toContain(actual);
   });
 
   test.each(process.platform === "win32" ? [""] : ["", "/../scratch"])(
@@ -730,7 +755,7 @@ describe("patch outcomes", () => {
       },
       { TMPDIR: shared, TEMP: shared, TMP: shared },
     );
-    expect(result.request("turn/start").sandboxPolicy).toMatchObject({
+    expect(await checkedPatchTurn(result)).toMatchObject({
       excludeTmpdirEnvVar: true,
       excludeSlashTmp: true,
       writableRoots: [],

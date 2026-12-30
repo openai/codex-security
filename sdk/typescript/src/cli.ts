@@ -2760,6 +2760,7 @@ async function runCodexSkillProcess(
   let isolatedHome: string | undefined;
   let validationProfile: ProviderProfile | undefined;
   let coordinatorProvider: JsonObject | undefined;
+  let shellLaunchRoot: string | undefined;
   let adapter: Awaited<ReturnType<typeof startXaiAdapter>>;
   try {
     let apiKey: string | undefined;
@@ -2999,6 +3000,8 @@ async function runCodexSkillProcess(
         ];
         if (isolated)
           isolatedHome = await createIsolatedHome(launchRoot, checkHome);
+      } else if (output.appServer && !output.appServer.externalSandbox) {
+        shellLaunchRoot = await preparePrivateLaunchRoot(protectedRoots);
       }
       // Native startup validates default_permissions, so supply the profile first.
       if (stored && output.appServer !== undefined) {
@@ -3315,6 +3318,7 @@ async function runCodexSkillProcess(
                       checkPatchInstall,
                       modelProvider,
                       coordinatorProvider,
+                      shellLaunchRoot,
                       onThreadStarted: releaseCredentialHome,
                       recovery,
                       input: invocation.stdin!,
@@ -14527,6 +14531,49 @@ function repositoryMcpOverrides(layers: unknown[]) {
   return { conflict, overrides: { mcp_servers: Object.fromEntries(entries) } };
 }
 
+// Codex needs the profiles at thread/start, but only returns the effective
+// workspace grants then. Select the matching profile after checking those
+// grants. A legacy sandboxPolicy alone cannot express a read denial.
+function skillShellProfiles(launchRoot: string, patch: boolean) {
+  const permissions: JsonObject = {};
+  // Keep project-defined permission tables out of this launch's profiles.
+  const prefix = `codex_security_${randomUUID()}`;
+  const name = (network: boolean, tmp: boolean) =>
+    `${prefix}_${network ? "network" : "offline"}${tmp ? "_tmp" : ""}`;
+  const allowSlashTmp = patch && process.platform !== "win32";
+  for (const network of patch ? [false, true] : [false]) {
+    for (const tmp of allowSlashTmp ? [false, true] : [false]) {
+      permissions[name(network, tmp)] = {
+        filesystem: {
+          ":root": "read",
+          ...(patch && { ":workspace_roots": "write" }),
+          ...(tmp && { ":slash_tmp": "write" }),
+          ...literalPathRules([launchRoot], "deny"),
+        },
+        network: { enabled: network },
+      };
+    }
+  }
+  return {
+    permissions,
+    turn(directory: string, policy?: JsonObject): JsonObject {
+      if (!patch) return { permissions: name(false, false) };
+      if (policy?.["type"] !== "workspaceWrite")
+        throw new SandboxUnavailableError(
+          "Patching requires a workspace-write sandbox.",
+        );
+      const roots = z.array(z.string()).parse(policy["writableRoots"] ?? []);
+      return {
+        permissions: name(
+          policy["networkAccess"] === true,
+          allowSlashTmp && policy["excludeSlashTmp"] !== true,
+        ),
+        runtimeWorkspaceRoots: [...new Set([directory, ...roots])],
+      };
+    },
+  };
+}
+
 // Keep thread history and status for investigation recovery.
 const appServerThreadReply = z.object({
   thread: z.looseObject({
@@ -14545,6 +14592,7 @@ export async function readSkillCommandOutput(
     readonly apiKey?: string;
     readonly checkPatchAccount?: boolean;
     readonly coordinatorProvider?: JsonObject;
+    readonly shellLaunchRoot?: string;
     readonly checkPatchInstall?: Awaited<ReturnType<typeof patchInstallCheck>>;
     readonly modelProvider?: string;
     readonly onThreadStarted?: () => Promise<void>;
@@ -14585,13 +14633,18 @@ export async function readSkillCommandOutput(
   const externalSandbox = appServer?.externalSandbox
     ? { type: "externalSandbox", networkAccess: "enabled" }
     : undefined;
-  let turnSandbox: JsonObject | undefined = externalSandbox;
+  let turnAccess: JsonObject = externalSandbox
+    ? { sandboxPolicy: externalSandbox }
+    : {};
   const send = (request: JsonObject): void => {
     appServer?.input.write(`${JSON.stringify(request)}\n`);
   };
   const sendRequest = appServerRequests<JsonObject>(send);
   const patch =
     appServer?.threadSource === CODEX_SECURITY_THREAD_SOURCES.remediation;
+  const shellProfiles = appServer?.shellLaunchRoot
+    ? skillShellProfiles(appServer.shellLaunchRoot, patch)
+    : undefined;
   const requested = appServer?.cyberAccessProgram;
   const checkCatalog = patch || requested === "auto";
   const login = (apiKey: string) =>
@@ -14659,7 +14712,7 @@ export async function readSkillCommandOutput(
         sendRequest(3, "turn/start", {
           threadId: threadId!,
           ...(cyberAccessProgram === undefined ? {} : { cyberAccessProgram }),
-          ...(turnSandbox ? { sandboxPolicy: turnSandbox } : {}),
+          ...turnAccess,
           ...(patchSchema && { outputSchema: patchSchema }),
           input: [{ type: "text", text: prompt, text_elements: [] }],
         });
@@ -14705,6 +14758,12 @@ export async function readSkillCommandOutput(
   };
   const startThread = (threadConfig?: JsonObject): void => {
     if (appServer === undefined) return;
+    if (shellProfiles)
+      threadConfig = {
+        ...threadConfig,
+        default_permissions: patch ? ":workspace" : ":read-only",
+        permissions: shellProfiles.permissions,
+      };
     // An explicit cwd makes Codex persist trust for a new project.
     // Inherit the child process cwd and preserve the user's decision.
     sendRequest(2, resumeId ? "thread/resume" : "thread/start", {
@@ -14951,13 +15010,13 @@ export async function readSkillCommandOutput(
             continue;
           }
           if (patch) {
-            const sandboxPolicy = externalSandbox ?? result.sandbox;
+            let sandboxPolicy = externalSandbox ?? result.sandbox;
             if (!sandboxPolicy) {
               fail("Codex did not return the patch thread's sandbox policy.");
               continue;
             }
-            if (!externalSandbox && appServer.checkPatchInstall) {
-              try {
+            try {
+              if (!externalSandbox && appServer.checkPatchInstall) {
                 // A legacy policy can discard a named profile's read-only
                 // exceptions when applied to command/exec or turn/start.
                 const profile = result.activePermissionProfile;
@@ -14969,34 +15028,43 @@ export async function readSkillCommandOutput(
                   throw new ConfigurationError(
                     "Standard patching cannot preserve this active permission profile. The patch requires Codex's built-in workspace-write policy.",
                   );
-                turnSandbox = await appServer.checkPatchInstall(
+                sandboxPolicy = await appServer.checkPatchInstall(
                   sandboxPolicy,
                   config,
                   layers,
                   origins,
                 );
-              } catch (error) {
-                sandboxUnavailable = error instanceof SandboxUnavailableError;
-                if (!sandboxUnavailable)
-                  callbackFailure = {
-                    cause:
-                      error instanceof ConfigurationError
-                        ? error
-                        : new ConfigurationError(errorMessage(error), {
-                            cause: error,
-                          }),
-                  };
-                fail(errorMessage(error));
-                continue;
               }
+              if (shellProfiles)
+                turnAccess = shellProfiles.turn(
+                  appServer.directory!,
+                  sandboxPolicy,
+                );
+              else if (appServer.checkPatchInstall)
+                turnAccess = { sandboxPolicy };
+            } catch (error) {
+              sandboxUnavailable = error instanceof SandboxUnavailableError;
+              if (!sandboxUnavailable)
+                callbackFailure = {
+                  cause:
+                    error instanceof ConfigurationError
+                      ? error
+                      : new ConfigurationError(errorMessage(error), {
+                          cause: error,
+                        }),
+                };
+              fail(errorMessage(error));
+              continue;
             }
             sendRequest(5, "command/exec", {
               command: [process.execPath, "-e", ""],
               cwd: appServer.directory!,
-              sandboxPolicy: turnSandbox ?? sandboxPolicy,
+              sandboxPolicy,
             });
             continue;
           }
+          if (shellProfiles)
+            turnAccess = shellProfiles.turn(appServer.directory!);
           if (resumeId && recovery) {
             const saved = recoveredDependencyTurn(result.thread, recovery);
             if (saved.kind === "completed") {
