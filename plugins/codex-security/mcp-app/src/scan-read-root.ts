@@ -315,6 +315,7 @@ function mutateFromDirectory(
     const stat = name => fs.lstatSync(name, {bigint:true, throwIfNoEntry:false});
     const check = (a,b) => {
       if (!b || a.dev !== b.dev || a.ino !== b.ino) throw Error("Scan path changed while publishing");
+      return a;
     };
     process.chdir(root);
     check(info(3), stat("."));
@@ -365,22 +366,22 @@ function mutateFromDirectory(
       if (op.seconds !== undefined) fs.futimesSync(out, op.seconds, op.seconds);
       fs.fsyncSync(out);
       if (op.binding === "path") check(stat("."), stat(require("node:path").join(root, ...parts)));
-      // On exFAT and FAT, a file gets its inode number with its first bytes.
-      const staged = info(out);
-      check(staged, stat(temp));
+      // On FAT and exFAT the first write can change the file's inode.
+      const staged = check(info(out), stat(temp));
       if (expected !== undefined && version(stat(leaf)) !== expected) return changed();
       fs.renameSync(temp, leaf);
-      const installed = info(out);
+      const installed = check(info(out), stat(leaf));
       if (installed.size !== staged.size || installed.mtimeNs !== staged.mtimeNs) return changed();
-      check(installed, stat(leaf));
       if (expected !== undefined) fs.writeSync(1, version(installed));
     } finally {
-      const held = info(out);
-      fs.closeSync(out);
-      const entry = stat(temp);
-      if (entry) {
-        check(held, entry);
-        fs.unlinkSync(temp);
+      try {
+        const entry = stat(temp);
+        if (entry) {
+          check(info(out), entry);
+          fs.unlinkSync(temp);
+        }
+      } finally {
+        fs.closeSync(out);
       }
     }
   }
