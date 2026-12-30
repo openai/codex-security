@@ -91,7 +91,7 @@ import {
   win32,
 } from "node:path";
 import { promisify } from "node:util";
-import { createInterface } from "node:readline";
+import { recordFrames } from "./record-lines.js";
 import type { Duplex } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { crc32 } from "node:zlib";
@@ -3445,17 +3445,24 @@ export function openCodexStdio(
   signal?: AbortSignal,
   onDiagnostic?: (chunk: string) => void,
 ) {
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const lines = child.stdout.pipe(recordFrames(child.stdout));
+  const closeLines = () => {
+    child.stdout.unpipe(lines);
+    // Another stdout listener can cancel during delivery of this chunk.
+    queueMicrotask(() => lines.end());
+  };
+  child.stdout.once("close", closeLines);
+  child.stdout.on("error", (error) => lines.destroy(error));
   const errors: { process?: Error; input?: Error; stderr: string } = {
     stderr: "",
   };
   child.once("error", (error) => {
     errors.process = error;
-    lines.close();
+    closeLines();
   });
   child.stdin.on("error", (error) => {
     errors.input ??= error;
-    lines.close();
+    closeLines();
   });
   child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
     errors.stderr += chunk;
@@ -3468,7 +3475,7 @@ export function openCodexStdio(
   let closing = false;
   const shutdown = () => {
     if (!closing && !signal?.aborted) return;
-    lines.close();
+    closeLines();
     // A descendant may still hold the pipes after the direct child exits.
     if (running()) return;
     child.stdin.destroy();

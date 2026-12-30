@@ -1,4 +1,4 @@
-import { digest, nonempty as text } from "../../schemas.js";
+import { parseEvidenceJson, digest, nonempty as text } from "../../schemas.js";
 import { isUtf8 } from "node:buffer";
 import { glob, lstat, readdir } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
@@ -327,7 +327,7 @@ async function explicitFiles(
 
 function parseJson(bytes: Buffer, name: string): unknown {
   try {
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    return parseEvidenceJson(bytes);
   } catch (error) {
     throw new Error(
       `Invalid JSON in ${name}: ${error instanceof Error ? error.message : String(error)}`,

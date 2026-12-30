@@ -19,6 +19,7 @@
 /src/finding-csv-rows.ts
 /src/finding-store.ts
 /src/git-worktree.ts
+/src/record-lines.ts
 /src/repository-origin.ts
 /src/scan-cost-schema.ts
 /src/scan-time-budget.ts

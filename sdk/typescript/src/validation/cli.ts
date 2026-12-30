@@ -1,6 +1,6 @@
 import { dirname } from "node:path";
 import { buffer } from "node:stream/consumers";
-import { text, filePath } from "./schemas.js";
+import { parseEvidenceJson, text, filePath } from "./schemas.js";
 import { endpointScope } from "./caller-scope.js";
 import { investigationSubject } from "./package.js";
 import { Cli, type Formatter, z } from "incur";
@@ -514,9 +514,7 @@ export function createValidationSessionCli(
           const dir = context.currentDirectory();
           let input: unknown;
           if ("jsonStdin" in opts && opts.jsonStdin) {
-            const json = (await buffer(context.recordsInput)).toString("utf8");
-            // PowerShell can prefix piped input with a BOM; 5.1 can add two.
-            input = JSON.parse(json.replace(/^\uFEFF+/u, ""));
+            input = parseEvidenceJson(await buffer(context.recordsInput), true);
           } else if (needsInput && tool.name !== "init") {
             throw new CodexSecurityError(
               "Use --json-stdin to provide input for " + tool.name + ".",
