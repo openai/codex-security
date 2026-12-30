@@ -66,8 +66,8 @@ function docxBody(
   return zipSync({ "word/document.xml": bytes });
 }
 
-function pdfContent(stream: string, form: string, type0 = "null"): Uint8Array {
-  const font = "/Font << /F1 4 0 R /F2 7 0 R >>";
+function pdfContent(stream: string, form: string, extraFont = ""): Uint8Array {
+  const font = `/Font << /F1 4 0 R ${extraFont} >>`;
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
     "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -75,7 +75,6 @@ function pdfContent(stream: string, form: string, type0 = "null"): Uint8Array {
     "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`,
     `<< /Type /XObject /Subtype /Form /BBox [0 0 300 100] /Resources << ${font} >> /Length ${Buffer.byteLength(form)} >>\nstream\n${form}\nendstream`,
-    type0,
   ];
   let output = "%PDF-1.4\n";
   const offsets = [0];
@@ -326,15 +325,12 @@ test.each([
 ])(
   "reads PDF text in the predefined %s encoding",
   async (encoding, ordering, code, expected) => {
-    const path = await document(
-      "guide.pdf",
-      pdfContent(
-        `BT /F1 12 Tf 72 720 Td (Refund approval:) Tj /F2 12 Tf 0 -20 Td <${code}> Tj ET`,
-        "",
-        `<< /Type /Font /Subtype /Type0 /BaseFont /Sample /Encoding /${encoding} /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Sample ` +
-          `/CIDSystemInfo << /Registry (Adobe) /Ordering (${ordering}) /Supplement 2 >> /FontDescriptor << /Type /FontDescriptor /FontName /Sample /Flags 4 >> >>] >>`,
-      ),
-    );
+    const font = `/F2 << /Type /Font /Subtype /Type0 /BaseFont /Sample /Encoding /${encoding}
+      /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Sample
+        /CIDSystemInfo << /Registry (Adobe) /Ordering (${ordering}) /Supplement 2 >>
+        /FontDescriptor << /Type /FontDescriptor /FontName /Sample /Flags 4 >> >>] >>`;
+    const stream = `BT /F1 12 Tf 72 720 Td (Refund approval:) Tj /F2 12 Tf 0 -20 Td <${code}> Tj ET`;
+    const path = await document("guide.pdf", pdfContent(stream, "", font));
     expect(await documents(path)).toEqual([`Refund approval:\n${expected}`]);
   },
 );

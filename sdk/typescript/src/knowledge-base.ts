@@ -10,11 +10,11 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, extname, join, resolve } from "node:path";
 import { addAbortSignal } from "node:stream";
 import { buffer } from "node:stream/consumers";
+import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
 import { SaxesParser } from "saxes";
 import { fromBufferPromise, type Entry } from "yauzl";
@@ -323,13 +323,11 @@ async function extractPdf(
   try {
     const { getDocument, VerbosityLevel } =
       await import("pdfjs-dist/legacy/build/pdf.mjs");
-    const pdfjs = dirname(
-      createRequire(import.meta.url).resolve("pdfjs-dist/package.json"),
-    );
+    const pdfjs = import.meta.resolve("pdfjs-dist/package.json");
     const loadingTask = getDocument({
       data: new Uint8Array(bytes),
-      // Without these tables, PDF.js drops text in predefined CJK encodings.
-      cMapUrl: join(pdfjs, "cmaps") + "/",
+      // PDF.js reads local CJK maps and requires a final "/" even on Windows.
+      cMapUrl: fileURLToPath(new URL("./cmaps", pdfjs)) + "/",
       stopAtErrors: true,
       verbosity: VerbosityLevel.ERRORS,
     });
