@@ -2918,10 +2918,10 @@ function reconcileStandardCandidates(
       tasks.set(row.id, owners);
     }
   }
-  const observations = Map.groupBy(
-    candidates.size ? authored.flatMap((input) => input.findings) : [],
-    candidateSite,
-  );
+  const checkpoints = candidates.size
+    ? authored.flatMap((input) => input.findings)
+    : [];
+  const observations = Map.groupBy(checkpoints, candidateSite);
   const independent = new Set<string>();
   const explicitKey = (row: CanonicalFinding) =>
     JSON.stringify([
@@ -3061,7 +3061,8 @@ function reconcileStandardCandidates(
           !other.identity &&
           isDeepStrictEqual(new Set(ids), new Set(idsOf(other))),
       );
-      // Accept legacy projections or an anchor derived from evidence at this site.
+      // Location and title corrections keep the first generated anchor. Verify
+      // its raw checkpoint against the projection and its retained history.
       const matchesAnchor = (anchor: string) =>
         isDeepStrictEqual(row.identity, {
           anchor: semanticIdentifier(anchor, wrong),
@@ -3069,9 +3070,17 @@ function reconcileStandardCandidates(
       const generated =
         projections.has(draft) &&
         (matchesAnchor(wrong) ||
-          prior.some(
+          checkpoints.some(
             (other) =>
-              !other.identity && matchesAnchor(candidateAnchor(wrong, other)),
+              !other.identity &&
+              other.ruleId === row.ruleId &&
+              findingIdentityCandidate(other) === wrong &&
+              isDeepStrictEqual(candidateOrigin(row), candidateOrigin(other)) &&
+              matchesAnchor(candidateAnchor(wrong, other)) &&
+              [row, ...asArray(row.provenance.previousFindings)].some(
+                (revision) =>
+                  isObject(revision) && containsSavedFinding(revision, other),
+              ),
           ));
       if (
         !unanchored ||

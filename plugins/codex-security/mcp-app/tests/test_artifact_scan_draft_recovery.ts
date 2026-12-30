@@ -479,18 +479,27 @@ test("a conflicting checkpoint cannot vouch for its own revised evidence", async
   );
 });
 
-for (const variant of ["current", "legacy", "retitled"])
-  test(`a task can use a reassigned number in a ${variant} draft`, async (t) => {
+for (const variant of [
+  "current",
+  "legacy",
+  "retitled",
+  "relocated",
+  "unrelated",
+])
+  test(`task reassigned to a numbered candidate: ${variant} evidence`, async (t) => {
     const f = await fixture(t, "standard");
     const task = (candidateId: string) => ({
       deferred: [{ id: "review", ...generic, candidate: { candidateId } }],
     });
     const saves = ["CAND-001", "CAND-003"];
-    if (variant === "retitled") saves.push("CAND-003", "CAND-001");
+    const moved = variant === "relocated" || variant === "unrelated";
+    const revised = variant === "retitled" || moved;
+    if (revised) saves.push("CAND-003", "CAND-001");
     const published: FixtureFinding[] = [];
     for (const [i, id] of saves.entries()) {
       const title = i < 2 ? "Missing check" : "Missing owner check";
       const row = { ...findingFor(id), title };
+      if (moved && i >= 2) row.locations[0]!.startLine = 2;
       const review = i === 0 ? task(id) : {};
       const draft = { ...f.draft(review), findings: [row] };
       if (variant === "legacy") {
@@ -501,12 +510,27 @@ for (const variant of ["current", "legacy", "retitled"])
       } else await f.write(draft);
       await dateDraftFiles(f.root, 100 * (i + 1), true);
     }
+    if (variant === "unrelated") {
+      // Reusing a generated anchor without its source history is ambiguous.
+      const rows: FixtureFinding[] = (await readJson(f.findingsPath)).findings;
+      for (const row of rows) delete row.provenance.previousFindings;
+      await f.checkpoint({
+        ...f.draft({ mode: "repository" }),
+        findings: rows,
+      });
+      await assert.rejects(
+        f.writeReviewState(task("CAND-003")),
+        /ambiguous saved candidate identity/,
+      );
+      return;
+    }
     await f.writeReviewState(task("CAND-003"));
     const { findings } = await readJson(f.findingsPath);
     assert.deepEqual(
       findings.map((row: FixtureFinding) => row.title),
-      [variant === "retitled" ? "Missing owner check" : "Missing check"],
+      [revised ? "Missing owner check" : "Missing check"],
     );
+    assert.equal(findings[0].locations[0].startLine, moved ? 2 : 1);
   });
 
 test("an authored task-like anchor is ambiguous, even if it looks generated", async (t) => {
