@@ -23,7 +23,7 @@ interface Step {
   condition?: string;
   fetchDepth?: number;
   persistCredentials?: boolean;
-  env?: Record<string, string>;
+  env?: Record<string, string | Record<string, string>>;
   inputs?: Record<string, string | boolean>;
 }
 
@@ -81,11 +81,10 @@ function runStep(
 ) {
   const directory = temporaryDirectories.create("codex azure example ");
   mkdirSync(join(directory, "repository with spaces"));
-  mkdirSync(join(directory, "scan"));
-  if (step !== scan) mkdirSync(join(directory, "reports"));
-  for (const file of scanFiles) {
+  if (step !== scan)
+    for (const child of ["scan", "reports"]) mkdirSync(join(directory, child));
+  for (const file of scanFiles)
     writeFileSync(join(directory, "scan", file), "synthetic fixture");
-  }
   // Git Bash accepts forward-slash drive paths on Windows.
   const root = directory.replaceAll("\\", "/");
   const result = runWorkflowScript(
@@ -97,7 +96,7 @@ function runStep(
       SCAN_DIRECTORY: `${root}/scan`,
       REPORT_DIRECTORY: `${root}/reports`,
       SCAN_MODE: "full",
-      BASE_REVISION: "HEAD^",
+      BASE_REVISION: "",
       FAIL_ON_SEVERITY: "none",
       ...overrides,
     },
@@ -107,7 +106,7 @@ function runStep(
 }
 
 test("runs a report-only full scan outside the target checkout", () => {
-  const result = runStep(scan);
+  const result = runStep(scan, { BASE_REVISION: "$(unused)" });
   expect(result.status).toBe(0);
   expect(result.stdout).toContain(
     "##vso[task.setvariable variable=scanExitCode]0\n",
@@ -131,11 +130,55 @@ test("runs a report-only full scan outside the target checkout", () => {
   ]);
 });
 
-test("passes a diff revision literally, without evaluating shell syntax", () => {
-  const base = "revision with spaces; $(exit 99)";
-  const result = runStep(scan, { SCAN_MODE: "diff", BASE_REVISION: base });
-  expect(result.status).toBe(0);
+test("only binds the revision in the macro-free diff branch", () => {
+  const guard =
+    "${{ if and(eq(parameters.scanMode, 'diff'), not(contains(parameters.baseRevision, '$('))) }}";
+  expect(scan.env).toMatchObject({
+    [guard]: { BASE_REVISION: "${{ parameters.baseRevision }}" },
+    "${{ else }}": { BASE_REVISION: "" },
+  });
+  // The guard and its binding must be the only uses of the raw parameter.
+  expect(
+    JSON.stringify(pipeline).match(/parameters\.baseRevision/g),
+  ).toHaveLength(2);
+  expect(scan.env).not.toHaveProperty("BASE_REVISION");
+});
+
+test.each(["HEAD^", "a".repeat(40), "revision with spaces; `exit 99`"])(
+  "passes diff revision %s literally",
+  (base) => {
+    const result = runStep(scan, { SCAN_MODE: "diff", BASE_REVISION: base });
+    expect(result.status).toBe(0);
+    expect(argumentsFor(result.directory).slice(-2)).toEqual(["--diff", base]);
+  },
+);
+
+test("keeps the CLI diagnostic for an unknown ref", () => {
+  const base = "refs/heads/missing";
+  const message = `Unknown revision '${base}'\n`;
+  const result = runStep(scan, {
+    SCAN_MODE: "diff",
+    BASE_REVISION: base,
+    MOCK_EXIT_CODE: "2",
+    MOCK_STDERR: message,
+  });
+  expect(result.status).toBe(2);
   expect(argumentsFor(result.directory).slice(-2)).toEqual(["--diff", base]);
+  expect(readFileSync(join(result.directory, "reports/scan.log"), "utf8")).toBe(
+    message,
+  );
+});
+
+test("rejects a withheld or empty diff revision without invoking the CLI", () => {
+  const result = runStep(scan, { SCAN_MODE: "diff" });
+  const files = readdirSync(result.directory);
+  for (const path of ["arguments", "scan", "reports"])
+    expect(files).not.toContain(path);
+  expect(result.status).toBe(2);
+  expect(result.stdout).toBe("");
+  expect(result.stderr).toBe(
+    "Diff scans require a nonempty base revision without Azure macros.\n",
+  );
 });
 
 const diagnostic = "##vso[task.setvariable variable=synthetic]unexpected\n";

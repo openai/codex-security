@@ -9,7 +9,7 @@ import {
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { nodeCommand } from "./support/shell.js";
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import * as childProcess from "node:child_process";
 import { once } from "node:events";
 import { writeFileSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
@@ -2138,35 +2138,74 @@ describe("connected Linear publication", () => {
     ).toBe(true);
   });
 
-  test.each(process.platform === "win32" ? ["ENOENT"] : ["ENOENT", "EACCES"])(
-    "removes source-bearing handoffs when Codex spawn fails with %s",
-    async (code) => {
-      const publication = preparedPublication();
-      const options = { ...OPTIONS, onTelemetry: mock() };
-      const persisted = mock(copyPublishedIssues);
-      const executable = join(await temporaryDirectory(), "unavailable-codex");
-      if (code === "EACCES")
-        await writeFile(executable, "synthetic", { mode: 0o600 });
-      const injected = dependencies(publication, {
-        resolveCodex: () => ({ command: executable }),
-        runCodex: undefined,
-        recordPublishedIssues: persisted,
-      });
-      await expect(
-        publishScanInternal(publication.scanDirectory, options, injected),
-      ).rejects.toMatchObject({
-        cause: { code },
-        message: expect.stringContaining(executable),
-      });
-      const handoffRoot = publicationHandoffRoot(injected);
-      expect(await readdir(handoffRoot)).toEqual([]);
-      expect(persisted).not.toHaveBeenCalled();
-      expect(options.onTelemetry.mock.lastCall?.[0]).toMatchObject({
-        outcome: "failed",
-        counts: { created: 0, acknowledged: 0, failed: 1 },
-      });
-    },
-  );
+  test("removes an unused handoff on cancellation just before launch", async () => {
+    const publication = preparedPublication();
+    const controller = new AbortController();
+    const injected = dependencies(publication);
+    const options = {
+      ...OPTIONS,
+      signal: controller.signal,
+      onTelemetry: mock(),
+      onProgress: () => controller.abort("SIGINT"),
+    };
+    await expect(
+      publishScanInternal(publication.scanDirectory, options, injected),
+    ).rejects.toBe("SIGINT");
+    expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
+    expect(options.onTelemetry.mock.lastCall?.[0]).toMatchObject({
+      attempted: false,
+      outcome: "canceled",
+    });
+  });
+
+  test.each([
+    "synchronous",
+    "queued",
+    "ENOENT",
+    ...(process.platform === "win32" ? [] : ["EACCES"]),
+  ])("removes source-bearing handoffs on %s spawn failure", async (mode) => {
+    const publication = preparedPublication();
+    const options = {
+      ...OPTIONS,
+      signal: new AbortController().signal,
+      onTelemetry: mock(),
+    };
+    const persisted = mock(copyPublishedIssues);
+    const executable = join(await temporaryDirectory(), "unavailable-codex");
+    if (mode === "EACCES")
+      await writeFile(executable, "synthetic", { mode: 0o600 });
+    const injected = dependencies(publication, {
+      resolveCodex: () => ({ command: executable }),
+      runCodex: undefined,
+      recordPublishedIssues: persisted,
+    });
+    const error = new Error("synthetic launch failure");
+    const failSpawn = () => {
+      if (mode === "synchronous") throw error;
+      const child = new childProcess.ChildProcess();
+      process.nextTick(() => child.emit("error", error));
+      return child;
+    };
+    using stub =
+      mode === "queued" || mode === "synchronous"
+        ? spyOn(childProcess, "spawn").mockImplementationOnce(
+            failSpawn as typeof childProcess.spawn,
+          )
+        : undefined;
+
+    await expect(
+      publishScanInternal(publication.scanDirectory, options, injected),
+    ).rejects.toMatchObject({
+      cause: stub ? error : { code: mode },
+      message: expect.stringContaining(stub ? error.message : executable),
+    });
+    expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
+    expect(persisted).not.toHaveBeenCalled();
+    expect(options.onTelemetry.mock.lastCall?.[0]).toMatchObject({
+      outcome: "failed",
+      counts: { created: 0, acknowledged: 0, failed: 1 },
+    });
+  });
 
   test.each([
     ["initial handoff-only read", 1, false, false],
@@ -2351,7 +2390,10 @@ describe("connected Linear publication", () => {
   test.skipIf(process.platform === "win32")(
     "signals the direct publication child when it has no process group of its own",
     async () => {
-      const child = spawn(process.execPath, ["-e", "process.stdin.resume()"]);
+      const child = childProcess.spawn(process.execPath, [
+        "-e",
+        "process.stdin.resume()",
+      ]);
       const closed = once(child, "close");
       try {
         terminatePublicationProcessGroup(child, "SIGTERM");

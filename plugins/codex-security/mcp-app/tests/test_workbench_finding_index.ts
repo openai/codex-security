@@ -53,7 +53,12 @@ test(
       await createLinkedHistory(t);
     async function compareFindings(filters: Filters = {}) {
       const page = (await compareRead("list-global-findings", filters)) as {
-        findings: { occurrenceId: string; targetId: string }[];
+        findings: {
+          occurrenceId: string;
+          targetId: string;
+          title: string;
+          summary: string;
+        }[];
       };
       return page.findings;
     }
@@ -145,6 +150,8 @@ test(
       page.map((row) => row.occurrenceId),
       ["c", "d", "clone", "e"],
     );
+    assert.equal(page[0].title, "界".repeat(170));
+    assert.equal(page[0].summary, "test\0" + "界".repeat(665));
     const targetId = page[0].targetId;
     await compareFindings({
       repository: linked,

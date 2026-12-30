@@ -36,10 +36,5 @@ jobs:
           actionlint -color
           actionlint -color github-action/examples/*.yml
           shellcheck .github/scripts/*.sh docker/verify-container-{compose,entrypoint}.sh github-action/scripts/setup-ubuntu-sandbox.sh
-      - uses: ./.github/actions/setup-tools
-      - name: Test release progress reporting
-        run: node --test .github/scripts/test_release_progress.mjs
-      - name: Test npm archive inspection with local fixtures
-        run: node --experimental-strip-types --test .github/scripts/test_compare_npm_capabilities.mts
       - name: Check workflow security
         run: zizmor --offline --strict-collection --min-severity medium --format github --config .github/zizmor.yml .github

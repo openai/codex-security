@@ -8,7 +8,7 @@ const unixOs =
   /(?:(?:aix|openbsd|solaris)(?:-?\d+(?:\.\d+)?)?|cygwin|netbsdelf)/;
 const platform = new RegExp(
   [
-    /-(?:universal-)?java(?:-[\d.]+)?$/.source,
+    String.raw`-(?:universal-|${unixCpu.source}-)?java(?:-\d+(?:\.\d+)*)?$`,
     /-(?:wasm(?:32|64)-)?wasi$/.source,
     /-(?:\w+-)?(?:linux|darwin|mingw|mswin|freebsd)(?:[-\d.][\w.-]*)?$/.source,
     `-(?:${unixCpu.source}-)?${unixOs.source}$`,

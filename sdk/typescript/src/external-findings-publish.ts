@@ -57,7 +57,13 @@ import {
   snykFileRepositories,
   type CloudFindingsReader,
 } from "./external-findings-read.js";
-import { asRecord, canonicalJson, isRecord } from "./record.js";
+import {
+  asRecord,
+  canonicalDigest,
+  canonicalJson,
+  canonicalNumber,
+  isRecord,
+} from "./record.js";
 import { notify } from "./value.js";
 import { wizCsvRepositoryUrl } from "./wiz-csv.js";
 import { isWizPackageFinding, wizFindingRepository } from "./wiz-findings.js";
@@ -129,7 +135,6 @@ import {
   type ExternalImportSummary,
 } from "./external-findings.js";
 import {
-  canonicalNumber,
   isCloudImportProvider,
   cloudRepositoryUrlKey,
   validateImportRequest,
@@ -260,29 +265,26 @@ export function cloudReviewDigest(
   checkout: string,
   findings?: readonly StoredFindingVersion[],
 ) {
-  return hash(
-    "sha256",
-    canonicalJson({
-      checkout,
-      api: preview.cloudApiUrl,
-      account: preview.accountId,
-      repository: preview.destination.id,
-      connector: preview.destination.repo_connector_id,
-      url: preview.destination.url,
-      reset: preview.destination.reset_marker,
-      source: preview.source,
-      privateImport: preview.privateImport,
-      ...(findings && { findings, excluded: preview.excluded }),
-      items: preview.requests.flatMap((request) =>
-        request.items.map((item) => [
-          item.source_finding_id,
-          item.expected_version,
-          request.repository.environment_id,
-          item.evidence,
-        ]),
-      ),
-    }),
-  );
+  return canonicalDigest({
+    checkout,
+    api: preview.cloudApiUrl,
+    account: preview.accountId,
+    repository: preview.destination.id,
+    connector: preview.destination.repo_connector_id,
+    url: preview.destination.url,
+    reset: preview.destination.reset_marker,
+    source: preview.source,
+    privateImport: preview.privateImport,
+    ...(findings && { findings, excluded: preview.excluded }),
+    items: preview.requests.flatMap((request) =>
+      request.items.map((item) => [
+        item.source_finding_id,
+        item.expected_version,
+        request.repository.environment_id,
+        item.evidence,
+      ]),
+    ),
+  });
 }
 
 /** A split CLI approval must refer to the revision shown by the dry run. */
@@ -1381,23 +1383,20 @@ async function preparePublicationInput(
     destination,
     readerSources,
   );
-  const key = hash(
-    "sha256",
-    canonicalJson([
-      "external-findings/2",
-      apiBaseUrl,
-      credentials.account_id,
-      destination.id,
-      destination.repo_connector_id,
-      source,
-      publicationIdentity(parsed, provider),
-      ...(workbench === "preview"
-        ? ["preview"]
-        : workbench
-          ? [workbench.checkout, workbench.findings]
-          : []),
-    ]),
-  );
+  const key = canonicalDigest([
+    "external-findings/2",
+    apiBaseUrl,
+    credentials.account_id,
+    destination.id,
+    destination.repo_connector_id,
+    source,
+    publicationIdentity(parsed, provider),
+    ...(workbench === "preview"
+      ? ["preview"]
+      : workbench
+        ? [workbench.checkout, workbench.findings]
+        : []),
+  ]);
   const pendingPath = join(state, key + ".pending.json");
   const underPublishLock = <T>(operation: () => Promise<T>) =>
     withImportLock(state, key, dependencies.signal, operation);
@@ -1436,18 +1435,15 @@ async function preparePublicationInput(
   }
   function suppliedSemgrepScopeDigest() {
     const scope = semgrepPlatformReportScope(report, provider);
-    return hash(
-      "sha256",
-      canonicalJson(
-        scope?.format
-          ? [
-              scope.deployment,
-              canonicalNumber(scope.projectId),
-              scope.ref,
-              scope.product,
-            ]
-          : null,
-      ),
+    return canonicalDigest(
+      scope?.format
+        ? [
+            scope.deployment,
+            canonicalNumber(scope.projectId),
+            scope.ref,
+            scope.product,
+          ]
+        : null,
     );
   }
   function readSaved(input: unknown): SavedSubmission {

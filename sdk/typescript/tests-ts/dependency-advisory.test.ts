@@ -769,6 +769,8 @@ test.each([
   ["RubyGems", "1.16.1-java", "1.16.2", true],
   ["RubyGems", "1.16.2-rc1-java", "1.16.2", true],
   ["RubyGems", "1.16.2-javascript", "1.16.2", true],
+  ["RubyGems", "1.16.2-arm64-javascript", "1.16.2", true],
+  ["RubyGems", "1.16.2-arm64-java-1..8", "1.16.2", undefined],
   ["RubyGems", "1.16.2-universal-java-1.8", "1.16.2", false],
   ["RubyGems", "1.0_1", "2.0", undefined],
   ["RubyGems", "1.0" + "-java".repeat(1000) + "!", "1.0", undefined],
@@ -781,6 +783,8 @@ test.each([
   ["Packagist", "dev-main", "1.0", undefined],
   ["Packagist", "1.0", "1.0-beta" + "1".repeat(26) + "x", undefined],
   ["Packagist", "1.0-beta12.3", "1.0-beta12.10", true],
+  ["Packagist", "1.0-beta", "1.0-beta0", true],
+  ["Packagist", "1.9007199254740992", "1.9007199254740993", true],
 ] as const)(
   "%s release %s with a fix in %s: affected is %p",
   (ecosystem, version, fixed, affected) => {
@@ -829,6 +833,8 @@ test.each([
   "wasi",
   "wasm32-wasi",
   "wasm64-wasi",
+  "arm64-java",
+  "x86_64-java-1.8",
   "sparc-solaris-2.8",
   "amd64-openbsd-7.6",
   "powerpc-aix-7",
@@ -843,11 +849,17 @@ test.each([
   "a RubyGems %s platform suffix preserves advisory boundaries and prereleases",
   (platform) => {
     const entry = ecosystemRange([{ introduced: "1.2.3" }, { fixed: "1.2.4" }]);
-    const affected = (v: string) =>
-      affectedByOsvEntry("RubyGems", v + "-" + platform, entry);
-    expect(affected("1.2.3")).toBe(true);
-    expect(affected("1.2.4-rc1")).toBe(true);
-    expect(affected("1.2.4")).toBe(false);
+    const github = githubRange("rubygems", ">= 1.2.3, < 1.2.4");
+    const pkg = { ecosystem: "RubyGems", name: "example" };
+    function check(release: string, affected: boolean) {
+      const gem = `${release}-${platform}`;
+      expect(affectedByOsvEntry(pkg.ecosystem, gem, entry)).toBe(affected);
+      expect(affectedByFrozenVersion(pkg, gem, [github])).toBe(affected);
+    }
+    check("1.2.3-rc1", false);
+    check("1.2.3", true);
+    check("1.2.4-rc1", true);
+    check("1.2.4", false);
   },
 );
 

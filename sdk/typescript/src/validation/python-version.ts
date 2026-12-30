@@ -1,3 +1,5 @@
+import { compareNumericParts, numericParts, order } from "./numeric-version.js";
+
 // PEP 440 allows spelling variants such as 1.0-alpha1, 1.0a1 and v1.0a1.
 const versionPattern = new RegExp(
   [
@@ -26,7 +28,7 @@ function parse(version: string) {
   } = parts;
   return {
     epoch: BigInt(epoch ?? 0),
-    release: release!.split(".").map(BigInt),
+    release: numericParts(release!),
     pre: pre?.toLowerCase(),
     serial: BigInt(serial ?? 0),
     post: post === undefined ? undefined : BigInt(post),
@@ -49,24 +51,12 @@ function phase({ pre, dev, post }: Version) {
   return 4; // final or post-release
 }
 
-function order(a: bigint | number, b: bigint | number) {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function compareRelease(a: Version, b: Version) {
-  for (let i = 0; i < Math.max(a.release.length, b.release.length); i++) {
-    const diff = order(a.release[i] ?? 0n, b.release[i] ?? 0n);
-    if (diff) return diff;
-  }
-  return 0;
-}
-
 function compare(a: Version, b: Version) {
   // A post-release follows its base. A dev build precedes its release.
   return (
     order(a.epoch, b.epoch) ||
-    compareRelease(a, b) ||
-    phase(a) - phase(b) ||
+    compareNumericParts(a.release, b.release) ||
+    order(phase(a), phase(b)) ||
     order(a.serial, b.serial) ||
     order(a.post ?? -1n, b.post ?? -1n) ||
     order(a.dev ?? Infinity, b.dev ?? Infinity)
@@ -86,7 +76,7 @@ export function comparePythonVersions(left: string, right: string) {
   const a = parse(left);
   const b = parse(right);
   if (!a || !b) return;
-  const publicOrder = Math.sign(compare(a, b));
+  const publicOrder = compare(a, b);
   if (publicOrder || a.local === b.local) return publicOrder;
   // Local labels break ties after the public version. Numeric segments
   // sort after text and compare numerically.
@@ -151,7 +141,7 @@ function unrelatedSourceTag(name: string, candidate: Version) {
   const core = name.replace(/^py[23]-|(?:-git|\.fix\d+|\.svn\.r\d+)$/u, "");
   if (core === name) return false;
   const tag = parse(core);
-  return !!tag && compareRelease(tag, candidate) !== 0;
+  return !!tag && compareNumericParts(tag.release, candidate.release) !== 0;
 }
 
 export function pythonListMatches(

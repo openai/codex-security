@@ -52,3 +52,14 @@ export function scanUuid(
   if (/^[0-9a-f]{32}$/.test(value))
     return value.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
 }
+
+export const shortScanPrefixMessage =
+  "Scan ID prefixes must be at least eight characters.";
+
+// SQLite substr counts code points. Measure the original prefix before case folding.
+export function scanLookup(requested: string) {
+  const uuid = scanUuid(requested, "lookup");
+  if (uuid) return { uuid };
+  if (Array.from(requested).length >= 8)
+    return { prefix: requested.toLowerCase() };
+}

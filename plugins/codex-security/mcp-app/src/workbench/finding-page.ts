@@ -7,7 +7,7 @@ import { compareCodePoints } from "../helpers/json";
 import type { FindingsDocument } from "../models";
 import { sourceForScan } from "./scan-source";
 import { databaseDecoder, readHistory } from "./database";
-import { findingSearch, severityOrder } from "./finding-index";
+import { findingSearch } from "./finding-text";
 import { findingRelations } from "./finding-relations";
 import { renderFindings } from "./finding-result";
 import { folded, optionalText, stripScanText } from "./scan-text";
@@ -34,11 +34,10 @@ export type FindingOccurrence = Record<(typeof fields)[number], string>;
 export const occurrenceColumns = fields
   .map((field) => `'${field}', o.${field}`)
   .join(", ");
+const { severityOrder, severityRank, findingPreviewLimit } = lists;
 const rank = severityOrder
   .map((level, i) => `WHEN '${level}' THEN ${i}`)
   .join(" ");
-
-export const scanFindingLimit = 20;
 
 // New occurrences share a timestamp. Check relations for the first page
 // before publishing. Source excerpts are optional and resolved at render time.
@@ -52,11 +51,10 @@ export function canPreviewFindings(
   const page = [...findings]
     .sort(
       (a, b) =>
-        severityOrder.indexOf(a.severity.level) -
-          severityOrder.indexOf(b.severity.level) ||
+        severityRank(a.severity.level) - severityRank(b.severity.level) ||
         compareCodePoints(a.occurrenceId, b.occurrenceId),
     )
-    .slice(0, scanFindingLimit);
+    .slice(0, findingPreviewLimit);
   const scan = db
     .prepare("SELECT json_quote(started_at) AS started FROM scans WHERE id=?")
     .get(scanId);
@@ -81,7 +79,7 @@ function pageRows(
     .prepare(
       `
     SELECT json_object(${occurrenceColumns}) AS occurrence ${from}
-    ORDER BY CASE o.severity ${rank} ELSE 5 END ${sort === "severity_asc" ? "DESC" : "ASC"}, o.created_at, o.id
+    ORDER BY CASE o.severity ${rank} ELSE ${severityOrder.length} END ${sort === "severity_asc" ? "DESC" : "ASC"}, o.created_at, o.id
     LIMIT ? OFFSET ?
   `,
     )
@@ -98,7 +96,7 @@ export function scanFindings(
     database,
     "FROM finding_occurrences o WHERE o.scan_id=?",
     [scanId],
-    scanFindingLimit,
+    findingPreviewLimit,
     0,
   );
   if (occurrenceId !== undefined) {
@@ -183,7 +181,7 @@ export function getFinding(
 
 export function listFindings(path: string, request: FindingPageRequest) {
   const {
-    limit = scanFindingLimit,
+    limit = findingPreviewLimit,
     offset = 0,
     severity,
     sort,
