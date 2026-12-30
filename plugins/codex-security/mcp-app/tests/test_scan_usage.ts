@@ -849,7 +849,10 @@ test("a retried Deep worker is complete once its thread total matches", async (t
     "deep",
   );
   await receipt("scan", "scan-parent", 10);
-  const { path } = await rollout("worker", 0);
+  // Discover the rollout by directory even before the worker is registered.
+  const { path } = await rollout("worker", 0, {
+    cwd: join(state, "scan", "artifacts", "deep_discovery"),
+  });
   const event = (type: string, payload: object) =>
     JSON.stringify({ type, timestamp: begin, payload }) + "\n";
   const turn = (id: string, type: string, error?: object) =>
@@ -877,7 +880,9 @@ test("a retried Deep worker is complete once its thread total matches", async (t
   await writeReceipt(join(state, "codex-home", "worker-usage", id), null, {
     threadId: "worker",
   });
-  assert.equal((await collect()).coverage, "partial");
+  const unregistered = await collect();
+  assert.equal(unregistered.totalTokens, 30);
+  assert.equal(unregistered.coverage, "partial");
   db.prepare(
     "INSERT INTO deep_scan_worker_threads(scan_id,worker_id,sdk_thread_id) VALUES(?,?,?)",
   ).run(id, "discovery", "worker");
