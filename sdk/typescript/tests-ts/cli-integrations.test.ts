@@ -358,12 +358,21 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
     const home = homedir();
     const { expectCliExit } = await import("./support/cli-expect.js");
     const executable = String.raw`C:\Program Files\tool's "server".exe`;
-    const filename = "server with spaces.exe";
+    const filename = "server with 'spaces'.exe";
     await mkdir("server");
     await writeFile(filename, "", { mode: 0o700 });
     const args = ["--mcp", "", "two words", "--json", "one=two"];
     const httpUrl = "HTTP://mcp.example.invalid/MCP?mode=ReadOnly";
     const nonAsciiScheme = "httpſ://mcp.example.invalid";
+    for (const command of ['./"Demo Tools/node --version', '"" --version'])
+      await expectCliExit(2, [
+        "mcp",
+        "add",
+        "--agent=cursor",
+        "--command",
+        command,
+      ]);
+    expect(await readdir(home)).toEqual([]);
     for (const [launcher, expected] of [
       // Re-register the command entry produced by older versions for this URL.
       [[`--exec=${httpUrl}`], { command: httpUrl, args: [] }],
@@ -397,10 +406,20 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
         [`--command=.\\"${filename}" --mcp`],
         { command: `.\\${filename}`, args: ["--mcp"] },
       ],
+      [['--command=./"Tools"/node'], { command: "./Tools/node", args: [] }],
+      [
+        ['--command="./Demo Tools/node" --version'],
+        { command: "./Demo Tools/node", args: ["--version"] },
+      ],
+      [
+        ['--command=./"Demo Tools"/node --version'],
+        { command: "./Demo Tools/node", args: ["--version"] },
+      ],
       [
         ['--command=/usr/bin/node "server entry.js" --mcp'],
         { command: "/usr/bin/node", args: ["server entry.js", "--mcp"] },
       ],
+      [["-c", "server --mcp"], { command: "server", args: ["--mcp"] }],
     ] as const) {
       await expectCliExit(
         0,

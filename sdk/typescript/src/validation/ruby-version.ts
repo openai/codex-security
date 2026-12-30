@@ -1,26 +1,20 @@
 const release =
   /^\d+(?:\.[0-9A-Za-z]+)*(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
-// Gemfile.lock appends the platform of a native gem, as in 1.16.2-x86_64-linux.
-// On a bare platform such as rc1-solaris2.8, rc1 belongs to the version.
-const unixCpu =
-  /(?:x86(?:_64)?|i\d86|i86pc|x64|amd64|arm(?:64|v\d+l?)?|aarch64|sparc(?:64|v9)?|(?:powerpc|ppc)(?:64)?|rs6000|riscv64)/;
-const unixOs =
-  /(?:(?:aix|openbsd|solaris)(?:-?\d+(?:\.\d+)?)?|cygwin|netbsdelf)/;
-const platform = new RegExp(
-  [
-    String.raw`-(?:universal-|${unixCpu.source}-)?java(?:-\d+(?:\.\d+)*)?$`,
-    /-(?:wasm(?:32|64)-)?wasi$/.source,
-    /-(?:\w+-)?(?:linux|darwin|mingw|mswin|freebsd)(?:[-\d.][\w.-]*)?$/.source,
-    `-(?:${unixCpu.source}-)?${unixOs.source}$`,
-  ].join("|"),
-  "u",
-);
+const osSuffix =
+  /-(?:(?:aix|darwin|freebsd|java|openbsd|solaris)(?:-?\d+(?:\.\d+)*)?|cygwin|netbsdelf|linux(?:-\w+)?|(?:mingw|mswin)\d*(?:[-_][\w.-]+)?)$/u;
+// Bundler can write any CPU before the OS. Keep common prerelease labels
+// in raw versions like 1.2.4-rc1-linux. Bare alpha is itself a CPU.
+const cpuSuffix =
+  /-(?!alpha\d+$|(?:beta|dev|nightly|pre|preview|rc|snapshot)\d*$)(?:\w+|universal\.x86_64)$/iu;
 
 function parse(version: string) {
   const raw = version.trim();
   // Reject invalid characters before searching for a platform suffix.
   if (/[^\w.-]/u.test(raw)) return;
-  const text = raw.replace(platform, "");
+  const os = osSuffix.exec(raw);
+  const text = os
+    ? raw.slice(0, os.index).replace(cpuSuffix, "")
+    : raw.replace(/-(?:wasm(?:32|64)-)?wasi$/u, "");
   if (!release.test(text)) return;
   const segments = Array.from(
     text.replaceAll("-", ".pre.").matchAll(/\d+|[A-Za-z]+/gu),

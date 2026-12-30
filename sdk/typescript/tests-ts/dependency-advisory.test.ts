@@ -7,6 +7,7 @@ import {
   frozenDependencyAdvisorySchema,
   lookupDependencyAdvisory,
   lookupPackageAdvisories,
+  versionInRange,
 } from "../src/validation/advisory.js";
 import { issueScopes } from "../src/validation/analyzers/repository/scopes.js";
 import {
@@ -462,6 +463,22 @@ test("Hex and Swift ranges follow SemVer order", () => {
   expect(affectedByOsvEntry("SwiftURL", "main", swift)).toBeUndefined();
 });
 
+test("Swift version lists accept a leading v only on numbered tags", () => {
+  const listed = { versions: ["2.0.0-alpha.1"] };
+  expect(affectedByOsvEntry("SwiftURL", "v2.0.0-alpha.1", listed)).toBe(true);
+  expect(affectedByOsvEntry("SwiftURL", "v2.0.0-alpha.2", listed)).toBe(false);
+  expect(affectedByOsvEntry("SwiftURL", "vmain", { versions: ["main"] })).toBe(
+    false,
+  );
+  // An explicit match is decisive even when the Git range is inconclusive.
+  expect(
+    affectedByOsvEntry("SwiftURL", "1.1.0", {
+      ranges: [{ type: "GIT", events: [{ introduced: "0" }] }],
+      versions: ["v1.1.0"],
+    }),
+  ).toBe(true);
+});
+
 test("Pub ranges follow pub_semver order", () => {
   // GHSA-vm9r-h74p-hg97 is fixed by a build suffix, which SemVer ignores.
   const jose = ecosystemRange([{ introduced: "0" }, { fixed: "0.3.5+1" }]);
@@ -485,6 +502,109 @@ test("Pub ranges follow pub_semver order", () => {
   expect(affectedByOsvEntry("Pub", "0.3.5+1", listed)).toBe(false);
 });
 
+const action = { ecosystem: "GitHub Actions", name: "example" };
+
+async function lookupAction(...entries: object[]) {
+  const affected = entries.map((entry) => ({ package: action, ...entry }));
+  const { advisories } = await lookupDependencyAdvisory(
+    cve,
+    undefined,
+    async () => Response.json({ id: cve, affected }),
+  );
+  const frozen = frozenDependencyAdvisorySchema.array().parse(advisories);
+  return (tag: string) => affectedByFrozenVersion(action, tag, frozen);
+}
+
+test("GitHub Actions keeps a fix separate from an older affected major", async () => {
+  // GHSA-vqf5-2xx6-9wfm records the upper bound for 2.x only in metadata.
+  const check = await lookupAction(
+    {
+      ...ecosystemRange([{ introduced: "3.26.11" }, { fixed: "3.28.3" }]),
+      database_specific: { last_known_affected_version_range: "<= 3.28.2" },
+    },
+    {
+      ...ecosystemRange([{ introduced: "2.26.11" }]),
+      database_specific: { last_known_affected_version_range: "< 3.0.0" },
+    },
+  );
+  for (const tag of ["2.26.11", "v3.28.2"]) expect(check(tag)).toBe(true);
+  for (const tag of ["v2.26.10", "v3.0.0", "v3.28.3", "4.0.0"])
+    expect(check(tag)).toBe(false);
+  for (const ref of ["v3.28.3-rc.1", "v3", "main", "a".repeat(40)])
+    expect(check(ref)).toBeUndefined();
+});
+
+test("Actions leaves the gap before a fix inconclusive", () => {
+  const old = ecosystemRange([{ fixed: "46.0.1" }, { introduced: "0" }]);
+  expect(affectedByOsvEntry("GitHub Actions", "v46.0.0", old)).toBeUndefined();
+  const entry = {
+    ...old,
+    last_known_affected_version_range: "<= 45.0.7",
+  };
+  const check = (tag: string) =>
+    affectedByOsvEntry("GitHub Actions", tag, entry);
+  expect(check("45.0.7")).toBe(true);
+  expect(check("v46.0.0")).toBeUndefined();
+  expect(check("v46.0.1")).toBe(false);
+});
+
+test("Actions matches a moving tag only when explicitly named", async () => {
+  // GHSA-qmg3-hpqr-gqvc names the moving tag v1 as 1.
+  const listed = await lookupAction({ versions: ["1"] });
+  const github = (tag: string, range = "= 1") =>
+    affectedByFrozenVersion(action, tag, [githubRange("actions", range)]);
+  for (const check of [listed, github]) {
+    for (const tag of ["1", "v1"]) expect(check(tag)).toBe(true);
+    for (const tag of ["v1.0.0", "v1.0.1"]) expect(check(tag)).toBe(false);
+    for (const ref of ["v2", "main", "a".repeat(40)])
+      expect(check(ref)).toBeUndefined();
+  }
+  expect(github("v1", "< 2")).toBeUndefined();
+});
+
+test("Actions checks full releases against a range alongside enumerated Git tags", () => {
+  const git = {
+    type: "GIT",
+    events: [{ introduced: "0" }, { fixed: "a".repeat(40) }],
+  };
+  const events = [{ introduced: "0.32.0" }, { fixed: "0.33.0" }];
+  const entry = {
+    last_known_affected_version_range: null,
+    versions: ["v0.32.0"],
+    ranges: [{ type: "ECOSYSTEM", events }, git],
+  };
+  const check = (tag: string, data = entry) =>
+    affectedByOsvEntry("GitHub Actions", tag, data);
+  expect(check("0.32.0")).toBe(true);
+  // GHSA-rm8w-w798-g545 names only 0.32.0 despite the later fix.
+  expect(check("v0.32.1")).toBeUndefined();
+  // An explicit SemVer interval is authoritative even alongside Git tags.
+  const semver = { type: "SEMVER", events };
+  expect(check("v0.32.1", { ...entry, ranges: [git, semver] })).toBe(true);
+  expect(check("v0.31.0")).toBe(false);
+  expect(check("v0.33.0")).toBe(false);
+  expect(check("a".repeat(40))).toBeUndefined();
+  expect(check("v0.33.0", { ...entry, ranges: [git] })).toBeUndefined();
+  expect(check("v0.33.0", { ...entry, versions: [] })).toBeUndefined();
+});
+
+test("Actions can use the fix alone when lookup found no separate bound", async () => {
+  const check = await lookupAction(
+    ecosystemRange([{ introduced: "0" }, { fixed: "41" }]),
+  );
+  expect(check("v40.2.3")).toBe(true);
+  expect(check("v41.0.0")).toBe(false);
+});
+
+test("an older Actions record without its upper bound still identifies listed versions", () => {
+  const entry = {
+    ...ecosystemRange([{ introduced: "2.26.11" }]),
+    versions: ["2.27.0"],
+  };
+  expect(affectedByOsvEntry("GitHub Actions", "2.27.0", entry)).toBe(true);
+  expect(affectedByOsvEntry("GitHub Actions", "3.28.3", entry)).toBeUndefined();
+});
+
 test("evaluates disjoint OSV intervals in release order", () => {
   const entry = ecosystemRange([
     { fixed: "4.10" },
@@ -506,6 +626,10 @@ test.each([
   ["Go", "SEMVER", "0", "19.03.9", "v19.3.8+incompatible", "v25.0.14"],
   ["Go", "SEMVER", "19.03.0", "v23.0.15", "v23.0.14", "v19.2.1"],
   ["Go", "ECOSYSTEM", "4.0", "136", "v135.9.9", "v3.9.9"],
+  ["Go", "ECOSYSTEM", "0", "17.06.0-ce", "v17.5.0", "v28.5.2+incompatible"],
+  ["Go", "ECOSYSTEM", "2.10.0-rc1", "2.10-rc2", "v2.10.0-rc1", "v2.10.0-rc2"],
+  ["Go", "SEMVER", "0", "1.02-rc.10", "v1.2.0-rc.9", "v1.2.0-rc.10"],
+  ["Go", "ECOSYSTEM", "3.0-beta1", "7.5.15", "v3.0.0-beta1", "v2.9.0"],
   ["npm", "SEMVER", "0", "1.10", "1.10.0-rc.1", "1.10.0"],
   ["npm", "SEMVER", "00", "v001.002.003", "0.0.0", "0.0.0-rc.1"],
   ["Hex", "ECOSYSTEM", "1.2", "1.3", "1.3.0-rc.1", "1.3.0"],
@@ -545,7 +669,14 @@ test("shortened boundaries also order repeated intervals and limits", () => {
 });
 
 test("a malformed SemVer boundary stays undecided", () => {
-  for (const fixed of ["1.0.25.1", "17.06.0-ce", "9.6.0b1", "1.x", "1."]) {
+  for (const fixed of [
+    "1.0.25.1",
+    "2018-05-19",
+    "1.02-rc.01",
+    "9.6.0b1",
+    "1.x",
+    "1.",
+  ]) {
     const range = { type: "SEMVER", events: [{ introduced: "0" }, { fixed }] };
     const affected = affectedByOsvEntry("Go", "v1.0.0", { ranges: [range] });
     expect(affected).toBeUndefined();
@@ -625,6 +756,22 @@ test("uses Maven's qualifier order to decide which releases include a fix", () =
   expect(affected("1.0", "1.0-sp.1")).toBe(true);
   expect(affected("1.0.rc.1", "1.1")).toBeUndefined();
   expect(affected("1.0.1-vendor-2", "1.2")).toBe(true);
+});
+
+test("Maven orders the dotted numbers that follow a qualifier", () => {
+  // Liferay DXP quarterly releases, with the range from GHSA-xq4r-4xfh-vch8.
+  const entry = ecosystemRange([
+    { introduced: "2023.Q3" },
+    { fixed: "2023.Q3.5" },
+  ]);
+  const affected = (version: string) =>
+    affectedByOsvEntry("Maven", version, entry);
+  for (const version of ["2023.Q3", "2023.Q3.0", "2023.q3.4", "2023.Q3.4.9"])
+    expect(affected(version)).toBe(true);
+  for (const version of ["2023.Q2.9", "2023.Q3.5", "2023.Q3.10", "2023.Q4.0"])
+    expect(affected(version)).toBe(false);
+  for (const suffix of [".Final3.1", ".Q-3.1", ".Q.3.1", "-rc-3.1", "-rc.3.1"])
+    expect(affected("2023" + suffix)).toBeUndefined();
 });
 
 test("Maven's leading numbers order releases with unsupported qualifiers", () => {
@@ -740,8 +887,10 @@ test.each([
   ["RubyGems", "1.16.2-x86_64-linux", "1.16.2", false],
   ["RubyGems", "1.16.1-java", "1.16.2", true],
   ["RubyGems", "1.16.2-rc1-java", "1.16.2", true],
+  ["RubyGems", "0.23.0-SNAPSHOT-java", "0.23.0", true],
   ["RubyGems", "1.16.2-javascript", "1.16.2", true],
   ["RubyGems", "1.16.2-arm64-javascript", "1.16.2", true],
+  ["RubyGems", "1.16.2-arm64", "1.16.2", true],
   ["RubyGems", "1.16.2-arm64-java-1..8", "1.16.2", undefined],
   ["RubyGems", "1.16.2-universal-java-1.8", "1.16.2", false],
   ["RubyGems", "1.0_1", "2.0", undefined],
@@ -766,7 +915,22 @@ test.each([
 test.each([
   ["NuGet", "4.7.0.0", "4.7"],
   ["RubyGems", "1.16.2-x86_64-linux", "1.16.2"],
+  ["RubyGems", "1.2.4-m68k-linux-gnu", "1.2.4"],
+  ["RubyGems", "1.2.4-mipsisa32r6el-linux-gnu", "1.2.4"],
+  ["RubyGems", "1.2.4-sh4-linux-gnu", "1.2.4"],
   ["RubyGems", "1.16.2-rc1-wasm32-wasi", "1.16.2-rc1"],
+  ["RubyGems", "1.16.2-rc1-linux", "1.16.2.pre.rc1"],
+  ["RubyGems", "1.16.2-Beta2-darwin", "1.16.2.pre.Beta2"],
+  ["RubyGems", "1.16.2-alpha1-linux", "1.16.2.pre.alpha1"],
+  ["RubyGems", "1.16.2-preview7-linux", "1.16.2.pre.preview7"],
+  ["RubyGems", "0.23.0-SNAPSHOT-java", "0.23.0.pre.SNAPSHOT"],
+  ["RubyGems", "1.2.4-nightly-openbsd", "1.2.4.pre.nightly"],
+  ["RubyGems", "1.16.2.pre.rc1-loongarch64-linux-gnu", "1.16.2-rc1"],
+  // Bundler lockfile entries for libv8, sys-proctable and aws_assume_role.
+  ["RubyGems", "3.16.14.15-universal.x86_64-darwin-15", "3.16.14.15"],
+  ["RubyGems", "1.1.5-universal-solaris", "1.1.5"],
+  ["RubyGems", "1.1.5-universal-aix-5", "1.1.5"],
+  ["RubyGems", "1.2.3-universal-openbsd", "1.2.3"],
   ["Packagist", "v7.4.4", "7.4.4"],
   ["Maven", "1.2", "1.2.Final"],
   ["Maven", "1.2-rc.0", "1.2-rc"],
@@ -777,11 +941,30 @@ test.each([
   (ecosystem, v, alias) => {
     const check = (...versions: string[]) =>
       affectedByOsvEntry(ecosystem, v, { versions });
+    expect(check(alias)).toBe(true);
     expect(check("unknown", alias)).toBe(true);
     expect(check("0.1")).toBe(false);
     expect(check("unknown")).toBeUndefined();
   },
 );
+
+test("named Maven releases do not obscure a fix in an OSV range", () => {
+  const fixed = "32.0.0-android";
+  const range = ecosystemRange([{ introduced: "0" }, { fixed }]);
+  const affected = (version: string, ...versions: string[]) =>
+    affectedByOsvEntry("Maven", version, { ...range, versions });
+  expect(affected(fixed, "r09")).toBe(false);
+  expect(affected("33.4.0-jre", "r03", "r09", "31.1-jre")).toBe(false);
+  expect(affected("33.4.0-jre", "r09", "33.4-jre")).toBe(true);
+  expect(affected("r09", "r09")).toBe(true);
+  expect(affected("30.0-jre", "r09")).toBe(true);
+  expect(affected("33.4.0-jre", "r09", "33.4.0_1")).toBeUndefined();
+
+  // Maven normalizes both ga and 0.0 to the empty version.
+  const ga = { ...ecosystemRange([{ introduced: "1" }]), versions: ["ga"] };
+  expect(affectedByOsvEntry("Maven", "0.0", ga)).toBeUndefined();
+  expect(affectedByOsvEntry("Maven", "0.1", ga)).toBe(false);
+});
 
 test("NuGet release lists distinguish adjacent oversized prerelease labels", () => {
   const entry = { versions: ["1.2.3-rc.9007199254740993"] };
@@ -803,8 +986,6 @@ test.each([
   "wasi",
   "wasm32-wasi",
   "wasm64-wasi",
-  "arm64-java",
-  "x86_64-java-1.8",
   "sparc-solaris-2.8",
   "amd64-openbsd-7.6",
   "powerpc-aix-7",
@@ -815,21 +996,51 @@ test.each([
   "aix",
   "cygwin",
   "netbsdelf",
+  "linux",
+  "linux-musl",
+  "darwin",
+  "darwin-21",
+  "freebsd",
+  "mingw32",
+  "mswin32",
+  "mswin64-100",
+  "x64-mingw-ucrt",
+  "universal-darwin",
+  "universal.x86_64-darwin-15",
+  "x86_64h-darwin",
+  "powerpc64le-linux",
+  "ppc64le-linux",
+  "s390x-linux-gnu",
+  "alpha-linux-gnu",
+  "hppa-linux-gnu",
+  "loongarch64-linux-gnu",
+  "m68k-linux-gnu",
+  "mipsel-linux-gnu",
+  "sh4-linux",
+  "armhf-linux",
+  "armel-linux",
+  "armv7hl-linux",
+  "aarch64_be-linux",
+  "arm64_32-darwin",
+  "arm64-java",
+  "x86-java1.6",
+  "x86_64-java-1.8",
 ])(
-  "a RubyGems %s platform suffix preserves advisory boundaries and prereleases",
+  "GitHub and OSV agree on RubyGems %s releases and prereleases at both range boundaries",
   (platform) => {
-    const entry = ecosystemRange([{ introduced: "1.2.3" }, { fixed: "1.2.4" }]);
-    const github = githubRange("rubygems", ">= 1.2.3, < 1.2.4");
     const pkg = { ecosystem: "RubyGems", name: "example" };
-    function check(release: string, affected: boolean) {
-      const gem = `${release}-${platform}`;
-      expect(affectedByOsvEntry(pkg.ecosystem, gem, entry)).toBe(affected);
-      expect(affectedByFrozenVersion(pkg, gem, [github])).toBe(affected);
+    const osv = ecosystemRange([{ introduced: "1.2.3" }, { fixed: "1.2.4" }]);
+    const github = githubRange("rubygems", ">= 1.2.3, < 1.2.4");
+    for (const [release, affected] of [
+      ["1.2.3-rc1", false],
+      ["1.2.3", true],
+      ["1.2.4-rc1", true],
+      ["1.2.4", false],
+    ] as const) {
+      const version = `${release}-${platform}`;
+      expect(affectedByOsvEntry(pkg.ecosystem, version, osv)).toBe(affected);
+      expect(affectedByFrozenVersion(pkg, version, [github])).toBe(affected);
     }
-    check("1.2.3-rc1", false);
-    check("1.2.3", true);
-    check("1.2.4-rc1", true);
-    check("1.2.4", false);
   },
 );
 
@@ -930,14 +1141,20 @@ function githubRange(ecosystem: string, range: string, fix?: string) {
 test.each([
   ["maven", "Maven", ">= 2.13.0, < 2.15.0", "2.14.1", "2.15.0"],
   ["maven", "Maven", ">= 2.0-beta9, < 2.3.1", "2.0-rc1", "2.0-beta8"],
+  ["maven", "Maven", "= 2023.Q3.5", "2023.Q3.5.0", "2023.Q3.4"],
   ["nuget", "NuGet", "< 13.0.1", "12.0.3", "13.0.1"],
   ["nuget", "NuGet", "> 2.0, <= 3.0", "3.0", "2.0"],
   ["rubygems", "RubyGems", ">= 7.0.0.0, <= 7.0.2.1", "7.0.2.1", "7.0.2.2"],
+  ["rubygems", "RubyGems", "< 1.2.4", "1.2.4-rc1-linux", "1.2.4-arm64-java"],
+  ["rubygems", "RubyGems", "< 1.2.4", "1.2.4-dev-java", "1.2.4-java"],
   ["composer", "Packagist", "< 1.9.1", "1.9.1-RC1", "v1.9.1"],
   ["go", "Go", "< 0.17.0", "v0.16.0", "v0.17.0"],
+  ["go", "Go", "< 17.06.0-ce", "v17.5.0", "v28.5.2+incompatible"],
   ["rust", "crates.io", "= 0.62", "0.62.0", "0.62.1"],
   ["erlang", "Hex", ">= 1.2.0", "1.2.0", "1.2.0-rc.1"],
   ["swift", "SwiftURL", "<= 1.4", "1.4.0", "1.4.1"],
+  ["actions", "GitHub Actions", "= 1.0.0", "v1.0.0", "v1.0.1"],
+  ["actions", "GitHub Actions", "<= 45.0.7", "v45.0.7", "v46.0.1"],
   ["pub", "Pub", "<= 0.3.5", "0.3.5", "0.3.5+1"],
   // `= 0` names one release. `>= 0` also covers Go releases below v0.0.0.
   ["maven", "Maven", "= 0", "0", "0-rc1"],
@@ -962,6 +1179,30 @@ test.each([
       expect(affected(vulnerable, unclear)).toBeUndefined();
   },
 );
+
+test.each([
+  // GitHub uses `> 0` in malware advisories. It includes 0.x releases.
+  ["> 0", "0.0.1", "0.0.0"],
+  ["> 0, <= 5.10.9", "0.9.0", "5.10.10"],
+  ["= 12.0", "12.0.0", "12.0.1"],
+  ["<= 1.1", "1.1.0", "1.1.1"],
+  ["< 0.70", "0.70.0-rc.1", "0.70.0"],
+  [">= 6.0, < 7", "6.0.0", "7.0.0"],
+  [">= 0, < 1.2", "0.0.0-canary.1", "1.2.0"],
+  ["= 1.x || >= 3.0", "1.5.0", "2.0.0"],
+])("fills in shortened GitHub npm bounds in %s", (range, vulnerable, safe) => {
+  const affected = (version: string) =>
+    affectedByFrozenVersion({ ecosystem: "npm", name: "example" }, version, [
+      githubRange("npm", range),
+    ]);
+  expect(affected(vulnerable)).toBe(true);
+  expect(affected(safe)).toBe(false);
+});
+
+test("ordinary npm constraints keep their partial-version semantics", () => {
+  expect(versionInRange("semver", "12.0.1", "= 12.0")).toBe(true);
+  expect(versionInRange("semver", "0.9.0", "> 0")).toBe(false);
+});
 
 test("a GitHub Pub range leaves the gap before the first patched build inconclusive", () => {
   const pkg = { ecosystem: "Pub", name: "example" };

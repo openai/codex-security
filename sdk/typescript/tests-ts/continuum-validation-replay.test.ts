@@ -418,17 +418,17 @@ describe("explicitly fake outcome variations", () => {
     ]) {
       addArtifact(fake, {
         ...structuredClone(artifact),
-        artifactId: "older-" + artifact.artifactId,
+        artifactId: "older" + artifact.artifactId,
         createdAt,
       });
       addArtifact(fake, {
         ...artifact,
-        artifactId: "undated-" + artifact.artifactId,
+        artifactId: "undated" + artifact.artifactId,
         createdAt: "invalid",
       });
       fake.artifactLists[artifact.artifactType].items.reverse();
     }
-    const older = fake.artifacts["older-" + proofId];
+    const older = fake.artifacts["older" + proofId];
     older.body.validationEvidence.perFindingResults[0].exploitable =
       "NOT_EXPLOITABLE";
     const assertLatest = async () => {
@@ -653,6 +653,7 @@ describe("explicitly fake outcome variations", () => {
     "score error",
     "same issue",
     "changed issue",
+    "invalid issue",
   ])(
     "a deadline retains the pending verdict only for its issue (%s)",
     async (stage) => {
@@ -679,6 +680,8 @@ describe("explicitly fake outcome variations", () => {
           ) {
             if (stage === "changed issue")
               response["mergedIntoIssueId"] = "new";
+            if (stage === "invalid issue")
+              response["mergedIntoIssueId"] = " " + recorded.issueId;
             milliseconds = 60_000;
           }
           return response;
@@ -691,12 +694,17 @@ describe("explicitly fake outcome variations", () => {
         },
       );
       const result = await p.validate(finding, context);
-      if (stage === "changed issue") {
+      if (stage === "changed issue" || stage === "invalid issue") {
         expect(continuumObservations.get(result.record!)?.issueChanged).toBe(
           true,
         );
         expect(result.record?.verdict).toBe("UNAVAILABLE");
-        expect(result.record?.issueId).toBe("new");
+        if (stage === "changed issue")
+          expect(result.record?.issueId).toBe("new");
+        else {
+          expect(result.record?.issueId).toBeUndefined();
+          expect(result.record?.issueUnlinked).toBe(true);
+        }
         return;
       }
       expect(
@@ -723,12 +731,12 @@ test("a sibling's disputed score cannot mask an older individual verdict on retr
   const { fake, proof, score } = scoringFixture();
   fake.issue.findingIds.push("sibling");
   const sibling = structuredClone(proof);
-  sibling.artifactId = "sibling-proof";
+  sibling.artifactId = "siblingproof";
   sibling.createdAt = "2026-11-06T15:41:00Z";
   sibling.body.validationEvidence.perFindingResults[0].findingId = "sibling";
   fake.artifacts[sibling.artifactId] = sibling;
   fake.artifactLists.VALIDATION_EVIDENCE.items = [sibling];
-  for (const artifactId of ["sibling-score-1", "sibling-score-2"]) {
+  for (const artifactId of ["siblingscore1", "siblingscore2"]) {
     const tied = { ...structuredClone(score), artifactId };
     tied.body.prevalidationSignals.signals[0].exploitability.sourceValidationArtifactId =
       sibling.artifactId;
@@ -874,7 +882,7 @@ test.each(["FAILED", "PARTIAL", "COMPLETED"])(
     const fake = withObservation();
     const newer = {
       ...fake.artifacts[proofId],
-      artifactId: "failed-newer",
+      artifactId: "failednewer",
       createdAt: "2026-11-06T20:00:00Z",
       body: {
         validationEvidence: {
@@ -899,10 +907,10 @@ test.each(["FAILED", "PARTIAL", "COMPLETED"])(
 test("remembers lost membership while waiting for a linked score", async () => {
   const ready = withObservation();
   const waiting = scoringFixture();
-  waiting.exploitability.sourceValidationArtifactId = "older-proof";
-  waiting.score.artifactId = "older-score";
-  waiting.fake.artifacts["older-score"] = waiting.score;
-  waiting.fake.artifactLists.EVIDENCE.items[0].artifactId = "older-score";
+  waiting.exploitability.sourceValidationArtifactId = "olderproof";
+  waiting.score.artifactId = "olderscore";
+  waiting.fake.artifacts["olderscore"] = waiting.score;
+  waiting.fake.artifactLists.EVIDENCE.items[0].artifactId = "olderscore";
   let polls = 0;
   const result = await provider(async (operation, args) => {
     if (operation === "get-code-finding") polls++;
