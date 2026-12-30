@@ -159,17 +159,23 @@ export interface Backend {
   ): Promise<Decision>;
 }
 
-export type MultiPassPatchResult =
-  | { status: "failed"; rounds: number }
-  | { status: "already_fixed"; rounds: 1; report: z.infer<typeof report> }
-  | {
-      status: "accepted";
-      rounds: number;
-      accepted_round: number;
-      candidate: Attempt["candidate"];
-      rating: z.infer<typeof ratingSchema>;
-      justification: string;
-    };
+export const patchResultSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("failed"), rounds: count }),
+  z.object({
+    status: z.literal("already_fixed"),
+    rounds: z.literal(1),
+    report,
+  }),
+  z.object({
+    status: z.literal("accepted"),
+    rounds: count,
+    accepted_round: count,
+    candidate: reviewedAttempt.shape.candidate,
+    rating: ratingSchema,
+    justification: text,
+  }),
+]);
+export type MultiPassPatchResult = z.infer<typeof patchResultSchema>;
 
 export function validateDecision(
   value: unknown,
