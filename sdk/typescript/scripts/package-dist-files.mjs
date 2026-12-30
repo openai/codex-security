@@ -146,6 +146,7 @@ const distModules = [
   "tenzai-findings",
   "tenzai-submissions",
   "tenzai-validation-provider",
+  "apiiro-findings",
   "crowdstrike-findings",
   "modelscan-findings",
   "wiz-findings",
