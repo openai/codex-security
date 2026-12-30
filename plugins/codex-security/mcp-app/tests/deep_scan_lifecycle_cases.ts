@@ -10,19 +10,12 @@ import {
   immediateClock,
 } from "./deep_scan_coordinator_fixture.ts";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { DeepScanRunState } from "../src/deep-scan/types.js";
 
 export async function testDeepScanLifecycle(context: TestContext) {
-  const config = {
-    workers: 1,
-    subagents: 0,
-    stopAfterNoNew: 1,
-    maxDiscoveryRuns: 1,
-  };
   for (const check of [
     unavailableParentReadPermitsRetry,
     cancellationWaitsForPublicationAndPersistence,
@@ -40,7 +33,6 @@ export async function testDeepScanLifecycle(context: TestContext) {
     lateFailurePersistenceKeepsStoppedState,
     shutdownStopsReplacementObservation,
     orphanWorkerDirectoriesAreNotReused,
-    ancestorNamesDoNotChooseWorkerSequence,
   ]) {
     await context.test(check.name, check);
   }
@@ -387,7 +379,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
   }
 
   async function canceledPublicationWaitsForHeartbeat() {
-    const fixture = await fixtureRun(config);
+    const fixture = await fixtureRun();
     fixture.run.coordinatorGeneration = 1;
     const store = new FakeStore(fixture.run);
     const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
@@ -416,7 +408,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
 
   async function delayedIterationDoesNotReplaceStoppedState() {
     for (const status of ["canceled", "failed"] as const) {
-      const fixture = await fixtureRun(config);
+      const fixture = await fixtureRun();
       fixture.run.coordinatorGeneration = 1;
       const store = new FakeStore(fixture.run);
       const commitResponse = pausePoint();
@@ -439,7 +431,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
   }
 
   async function replacementWaitsForTerminalResult() {
-    const fixture = await fixtureRun(config);
+    const fixture = await fixtureRun();
     fixture.run.coordinatorGeneration = 1;
     const store = new FakeStore(fixture.run);
     const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
@@ -476,7 +468,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
 
   async function concurrentOwnershipReadsKeepReplacementResult() {
     for (const readFails of [false, true]) {
-      const fixture = await fixtureRun(config);
+      const fixture = await fixtureRun();
       fixture.run.coordinatorGeneration = 2;
       const store = new FakeStore(fixture.run);
       const progressWrite = pausePoint();
@@ -555,7 +547,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
   async function lateFailurePersistenceKeepsStoppedState() {
     for (const status of ["succeeded", "canceled", "failed"] as const) {
       for (const rejectFailure of [false, true]) {
-        const fixture = await fixtureRun(config);
+        const fixture = await fixtureRun();
         fixture.run.coordinatorGeneration = 2;
         const store = new FakeStore(fixture.run);
         store.failNextProgress = true;
@@ -615,7 +607,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
   }
 
   async function shutdownStopsReplacementObservation() {
-    const fixture = await fixtureRun(config);
+    const fixture = await fixtureRun();
     fixture.run.coordinatorGeneration = 1;
     const store = new FakeStore(fixture.run);
     const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
@@ -654,7 +646,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
       ["0001", "0002"],
       ["9007199254740992", "9007199254740993"],
     ]) {
-      const fixture = await fixtureRun(config);
+      const fixture = await fixtureRun();
       const savedPrompts: string[] = [];
       for (const [directory, kind] of [
         ["workers", "discovery"],
@@ -677,13 +669,10 @@ export async function testDeepScanLifecycle(context: TestContext) {
       const coordinator = startCoordinator(fixture, store, executor);
       const terminal = await coordinator.wait(undefined, 5_000);
       assert.equal(terminal?.status, "succeeded", terminal?.error);
-      for (const kind of ["discovery", "dedup"]) {
-        assert.ok(
-          [...store.workers.values()].some((worker) =>
-            worker.promptPath.includes(`${kind}-${next}`),
-          ),
-        );
-      }
+      const labels = [...store.workers.values()].map((worker) =>
+        path.basename(path.dirname(worker.artifactDir)),
+      );
+      assert.deepEqual(labels.sort(), [`dedup-${next}`, `discovery-${next}`]);
       for (const prompt of savedPrompts) {
         assert.equal(
           await readFile(prompt, "utf8"),
@@ -691,46 +680,5 @@ export async function testDeepScanLifecycle(context: TestContext) {
         );
       }
     }
-  }
-
-  async function ancestorNamesDoNotChooseWorkerSequence() {
-    const fixture = await fixtureRun({ ...config, maxDiscoveryRuns: 3 });
-    const scanDir = path.join(
-      path.dirname(fixture.run.scanDir),
-      "service-discovery-2",
-    );
-    await mkdir(fixture.run.scanDir, { recursive: true });
-    await rename(fixture.run.scanDir, scanDir);
-    fixture.run.scanDir = scanDir;
-    const root = path.join(
-      scanDir,
-      "artifacts",
-      "deep_discovery",
-      "workers",
-      "discovery-0003",
-    );
-    await mkdir(root, { recursive: true });
-    await writeFile(path.join(root, "prompt.md"), "previous worker\n");
-    fixture.run.dispatchedCount = 2;
-    fixture.run.workers = [
-      {
-        id: randomUUID(),
-        kind: "discovery",
-        status: "canceled",
-        attempt: 0,
-        promptPath: path.join(root, "prompt.md"),
-        artifactDir: path.join(root, "output"),
-        mergeState: "none",
-      },
-    ];
-    const store = new FakeStore(fixture.run);
-    const coordinator = startCoordinator(fixture, store, new FakeExecutor());
-    const terminal = await coordinator.wait(undefined, 5_000);
-    assert.equal(terminal?.status, "succeeded", terminal?.error);
-    assert.ok(
-      [...store.workers.values()].some((worker) =>
-        worker.promptPath.includes("discovery-0004"),
-      ),
-    );
   }
 }

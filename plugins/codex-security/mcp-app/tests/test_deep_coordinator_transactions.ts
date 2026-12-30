@@ -562,17 +562,7 @@ for (const pending of [false, true]) {
         "exec",
         function (this: DatabaseSync, sql: string) {
           if (sql === "BEGIN IMMEDIATE" && locked) {
-            fixture.git(
-              "-c",
-              "user.name=Fixture",
-              "-c",
-              "user.email=fixture@example.invalid",
-              "commit",
-              "--no-gpg-sign",
-              "--allow-empty",
-              "-qm",
-              "new revision",
-            );
+            fixture.commit("--allow-empty", "-qm", "new revision");
             exec.call(db, "COMMIT");
             locked = false;
           }
