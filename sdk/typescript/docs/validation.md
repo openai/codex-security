@@ -106,7 +106,9 @@ cs validate --package npm:lodash --report-file review.json
 
 With `--report-file PATH` the default file format is JSON, regardless of the extension. Specify `--format md` or `--format html` to save a human-readable report and print a summary and path. Without a path, HTML creates `validation_report_<timestamp>.html` in the working directory. For JSON on stdout, use `--format json` or `--json`.
 
-Use a new filename. The CLI stages the report in the destination directory and links the complete file into place, or copies it on a filesystem without hard links. Keep reports and progress logs in a trusted directory outside the checkout. The CLI follows directory links in the paths you choose.
+Use a new filename in a trusted directory outside the checkout. Keep progress logs there too. The CLI follows directory links in the paths you choose.
+
+The CLI stages the report in the destination directory and publishes it with a hard link when possible. If it must copy the report, the file can appear before the copy finishes. Wait for the command to succeed or for a `report_ready` event with the report path before reading the file.
 
 ### Interpret a verdict
 
@@ -307,9 +309,9 @@ Use `sources.json` to define entry points and `sinks.json` to supply affected fu
 Save the report as JSON and read `vulnerabilities[]`. Use a new path for each output. The same query works for first-party findings, CVEs, packages and supplied descriptions.
 
 ```sh
-cs validate CVE-2019-10744 --report-file check.json --progress-events events.jsonl
-jq '.vulnerabilities[] |
-    {vulnerability: (.id // .description), status, verdict: .result.verdict, questions: .result.questions}' check.json
+cs validate CVE-2019-10744 --report-file check.json --progress-events events.jsonl &&
+  jq '.vulnerabilities[] |
+      {vulnerability: (.id // .description), status, verdict: .result.verdict, questions: .result.questions}' check.json
 ```
 
 Each completed vulnerability has a result, even if the analyzers recorded no findings. An `unknown` verdict lists the missing evidence as questions. Both `blocked` and `pending` vulnerabilities have `result: null`.

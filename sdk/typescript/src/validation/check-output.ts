@@ -365,7 +365,7 @@ export async function writeDependencyReportFile(
   try {
     await file.writeFile(body).finally(() => file.close());
     signal.throwIfAborted();
-    // Publish the complete file without replacing a concurrent writer.
+    // The exclusive copy fallback can expose the path before the save finishes.
     await publishExclusive(temporary, reportFile);
   } finally {
     await unlink(temporary).catch(() => {});

@@ -458,24 +458,19 @@ test("canceling a report save before publication leaves the name available", asy
   expect(JSON.parse(await readFile(path, "utf8"))).toEqual(data);
 });
 
-test("a finished report is saved on a drive without hard links", async () => {
+test("saving without hard links still preserves the first report", async () => {
   await using dir = await scopedTemporaryDirectory("report-links-");
-  const reportFile = join(dir.path, "output.json");
-  const data = exploitabilityReportSchema.parse(repositoryReport(report([])));
-  using _link = spyOn(fs, "link").mockRejectedValue(
-    Object.assign(new Error("Links unsupported"), { code: "ENOTSUP" }),
-  );
-  await withDependencyCheckOutput(
-    { subject: "npm:sample", signal, reportFile, warn() {} },
-    async () => data,
-  );
-  // Another run that started before the save must not replace this report.
+  const path = join(dir.path, "output.json");
+  const data = repositoryReport(report([]));
+  using link = spyOn(fs, "link").mockRejectedValue({ code: "ENOTSUP" });
+  await writeDependencyReportFile(path, data, signal);
+  expect(link).toHaveBeenCalled();
   await expect(
-    writeDependencyReportFile(reportFile, "other", signal),
+    writeDependencyReportFile(path, "other", signal),
   ).rejects.toMatchObject({ code: "EEXIST" });
-  expect(JSON.parse(await readFile(reportFile, "utf8"))).toEqual(data);
+  expect(JSON.parse(await readFile(path, "utf8"))).toEqual(data);
   if (process.platform !== "win32")
-    expect((await stat(reportFile)).mode & 0o077).toBe(0);
+    expect((await stat(path)).mode & 0o077).toBe(0);
   expect(await readdir(dir.path)).toEqual(["output.json"]);
 });
 
