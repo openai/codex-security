@@ -6,6 +6,7 @@ import { fitCell, wrapLine } from "./terminal-columns.js";
 import { z } from "zod";
 import { asRecord } from "./record.js";
 import { formatCoverageScopeParts } from "./coverage-presentation.js";
+import { SCAN_SEVERITIES } from "./scan-settings.js";
 import { CLI_NAME } from "./version.js";
 import { historicalTime } from "./workbench/completion-time.js";
 
@@ -126,7 +127,7 @@ function clean(value: unknown): string {
     .replace(/[\u0000-\u001F\u007F-\u009F]/g, " ");
 }
 
-const severityOrder = Object.keys(SEVERITY_COLORS);
+const severityOrder = SCAN_SEVERITIES.map((level) => level.toUpperCase());
 function bySeverity(a: string, b: string) {
   return (
     severityOrder.indexOf(a.toUpperCase()) -

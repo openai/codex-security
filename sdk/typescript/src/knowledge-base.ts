@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { addAbortSignal } from "node:stream";
 import { buffer } from "node:stream/consumers";
+import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
 import { SaxesParser } from "saxes";
 import { fromBufferPromise, type Entry } from "yauzl";
@@ -228,41 +229,35 @@ export async function prepareKnowledgeBase(
   }
 }
 
-async function discover(
-  directory: string,
-  signal?: AbortSignal,
-): Promise<string[]> {
-  signal?.throwIfAborted();
+async function discover(root: string, signal?: AbortSignal): Promise<string[]> {
   const documents: string[] = [];
-  const entries = await readdir(directory, { withFileTypes: true });
-  signal?.throwIfAborted();
-  for (const entry of entries) {
+  const pending = [root];
+  while (pending.length) {
     signal?.throwIfAborted();
-    if (
-      (process.platform === "win32" ? entry.name.toLowerCase() : entry.name) ===
-      ".git"
-    )
-      continue;
-    const path = join(directory, entry.name);
-    if (entry.name.toLowerCase() === ".git") {
-      const marker = await stat(join(directory, ".git"), {
-        bigint: true,
-      }).catch(nullIfMissingFile);
-      if (marker !== null) {
-        const candidate = await lstat(path, { bigint: true });
-        if (candidate.dev === marker.dev && candidate.ino === marker.ino) {
+    const directory = pending.pop()!;
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      signal?.throwIfAborted();
+      const path = join(directory, entry.name);
+      if (entry.name.toLowerCase() === ".git") {
+        if (entry.name === ".git" || process.platform === "win32") continue;
+        const marker = await stat(join(directory, ".git"), {
+          bigint: true,
+        }).catch(nullIfMissingFile);
+        if (marker !== null) {
+          const candidate = await lstat(path, { bigint: true });
+          if (candidate.dev === marker.dev && candidate.ino === marker.ino) {
+            continue;
+          }
+        }
+        if (
+          entry.isDirectory() &&
+          (await isGitMetadataDirectory(path, signal))
+        ) {
           continue;
         }
       }
-      if (entry.isDirectory() && (await isGitMetadataDirectory(path, signal))) {
-        continue;
-      }
-    }
-    if (entry.isDirectory()) {
-      for (const document of await discover(path, signal)) {
-        documents.push(document);
-      }
-    } else if (entry.isFile()) {
+      if (entry.isDirectory()) pending.push(path);
+      if (!entry.isFile()) continue;
       // Office keeps a "~$" owner file next to each open document.
       if (entry.name.startsWith("~$")) continue;
       if (entry.name.startsWith("._") && (await isAppleDouble(path))) continue;
@@ -282,6 +277,7 @@ async function discover(
       documents.push(path);
     }
   }
+  signal?.throwIfAborted();
   return documents;
 }
 
@@ -322,8 +318,11 @@ async function extractPdf(
   try {
     const { getDocument, VerbosityLevel } =
       await import("pdfjs-dist/legacy/build/pdf.mjs");
+    const pdfjs = import.meta.resolve("pdfjs-dist/package.json");
     const loadingTask = getDocument({
       data: new Uint8Array(bytes),
+      // PDF.js reads local CJK maps and requires a final "/" even on Windows.
+      cMapUrl: fileURLToPath(new URL("./cmaps", pdfjs)) + "/",
       stopAtErrors: true,
       verbosity: VerbosityLevel.ERRORS,
     });
@@ -400,13 +399,10 @@ async function extractDocx(
     const document = await readDocxPart(bytes, signal);
     signal?.throwIfAborted();
     const xml = decodeText(path, document, xmlEncoding(document));
-    let text: string[] = [];
-    let fields: {
-      instructions: boolean;
-      literal: string[];
-      result: string[];
-    }[] = [];
-    const stories: { text: string[]; fields: typeof fields }[] = [];
+    // A text box starts a story. Field markers cannot cross story boundaries.
+    const scopes: (
+      { story: string[] } | { literal: string[]; result?: string[] }
+    )[] = [{ story: [] }];
     const parser = new SaxesParser();
     const positions = new Set(["align", "posOffset"]);
     const drawingLayout = new Map([
@@ -461,17 +457,19 @@ async function extractDocx(
     const isEnabled = (value: string) =>
       !["0", "false", "off"].includes(value.trim());
     const append = (value: string) => {
-      const field = fields.at(-1);
-      if (field === undefined) text.push(value);
-      else if (!field.instructions) field.result.push(value);
-      else if (!instructionText) field.literal.push(value);
+      const scope = scopes.at(-1)!;
+      if ("story" in scope) scope.story.push(value);
+      else if (scope.result) scope.result.push(value);
+      else if (!instructionText) scope.literal.push(value);
     };
-    const finishField = (closed: boolean) => {
-      const field = fields.pop();
-      if (field !== undefined) {
-        // Unclosed fields retain ordinary runs; completed fields show only results.
-        append((closed ? "" : field.literal.join("")) + field.result.join(""));
+    const finishStory = () => {
+      let scope = scopes.pop()!;
+      while (!("story" in scope)) {
+        // Unclosed fields retain ordinary runs as well as results.
+        append(scope.literal.join("") + (scope.result?.join("") ?? ""));
+        scope = scopes.pop()!;
       }
+      return scope.story.join("");
     };
     parser.on("attribute", ({ name, value }) => {
       if (name !== "xmlns" && !name.startsWith("xmlns:")) return;
@@ -524,20 +522,19 @@ async function extractDocx(
         run?.wordName === "r"
       )
         run.hidden = isEnabled(wordAttribute(attributes, "val", true));
-      if (localName === "txbxContent") {
-        // Text boxes have their own field boundaries.
-        stories.push({ text, fields });
-        text = [];
-        fields = [];
-      } else if (localName === "document") documentElement = true;
+      if (localName === "txbxContent") scopes.push({ story: [] });
+      else if (localName === "document") documentElement = true;
       else if (localName === "instrText") instructionText = true;
       else if (localName === "fldChar") {
         const type = wordAttribute(attributes, "fldCharType");
-        if (type === "begin")
-          fields.push({ instructions: true, literal: [], result: [] });
-        else if (type === "separate" && fields.length > 0)
-          fields.at(-1)!.instructions = false;
-        else if (type === "end") finishField(true);
+        const scope = scopes.at(-1)!;
+        if (type === "begin") scopes.push({ literal: [] });
+        else if ("story" in scope) return;
+        else if (type === "separate") scope.result ??= [];
+        else if (type === "end") {
+          scopes.pop();
+          if (scope.result) append(scope.result.join(""));
+        }
       } else if (localName === "br" || localName === "cr") append("\n");
       else if (localName === "tab" || localName === "ptab") append("\t");
       else if (localName === "noBreakHyphen") append("-");
@@ -553,12 +550,7 @@ async function extractDocx(
       if (element?.ignored || element?.hidden) return;
       const localName = local(name);
       if (localName === "sdt") placeholders.pop();
-      if (localName === "txbxContent") {
-        while (fields.length > 0) finishField(false);
-        const content = text.join("");
-        ({ text, fields } = stories.pop()!);
-        append(content);
-      }
+      if (localName === "txbxContent") append(finishStory());
       if (localName === "instrText") instructionText = false;
       if (!isSelfClosing && localName === "p" && !element?.deletedBreak)
         append("\n");
@@ -586,8 +578,7 @@ async function extractDocx(
     // CDATA is literal text, so only undo this escaping in its handler.
     parser.write(xml.replaceAll("&", "&amp;")).close();
     if (!documentElement) throw new Error("Malformed word/document.xml.");
-    while (fields.length > 0) finishField(false);
-    return text.join("");
+    return finishStory();
   } catch (error) {
     signal?.throwIfAborted();
     throw new Error(`Cannot extract text from knowledge base DOCX: ${path}`, {
