@@ -430,7 +430,7 @@ function versionKey(info?: BigIntStats) {
   return info ? versionFields.map((key) => info[key]).join(":") : "";
 }
 
-function sameFileMetadata(a?: BigIntStats, b?: BigIntStats) {
+export function sameFileMetadata(a?: BigIntStats, b?: BigIntStats) {
   return metadataFields.every((key) => a?.[key] === b?.[key]);
 }
 

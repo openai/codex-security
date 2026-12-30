@@ -181,12 +181,11 @@ async function runSandboxPatch(
   fixture: Awaited<ReturnType<typeof repositoryFixture>>,
   flags: string[],
   settings: (index: number) => NodeJS.ProcessEnv,
-  { probeGit = false } = {},
+  afterTurn?: (index: number, file: string, directory: string) => Promise<void>,
 ) {
   const log = fixture.path("../requests.jsonl");
   const batch = flags.includes("--scan");
   const invocation = proxyInvocation();
-  const probes: string[] = [];
   let index = 0;
   const outcome = await fixture.patch(batch ? flags : ["issue", ...flags], {
     ...(batch ? patchBatch(fixture.directory) : {}),
@@ -204,27 +203,16 @@ async function runSandboxPatch(
           SYNTHETIC_PROVIDER_LOG: log,
           SYNTHETIC_PATCH_FILE: fixture.path(file),
           SYNTHETIC_PATCH_RESULT: batch ? reply.text() : undefined,
-          ...settings(index++),
+          ...settings(index),
         },
         undefined,
         invocation,
       );
-      // Exercise Git's helper lookup after the edit, inside the host patch scope.
-      if (probeGit && status === 0)
-        probes.push(
-          await runRepositoryCommand(
-            "git",
-            ["patch-probe", file],
-            fixture.directory,
-          ),
-        );
+      if (status === 0) await afterTurn?.(index, file, fixture.directory);
+      index++;
       return status;
     },
   });
-  if (probeGit)
-    expect(probes, outcome.stderr).toEqual(
-      batch ? ["fixed", "fixed"] : ["fixed"],
-    );
   const requests = await readJsonLines(log);
   return {
     ...outcome,
@@ -534,8 +522,54 @@ describe("patch outcomes", () => {
   );
 
   const unix = process.platform !== "win32";
+  test.skipIf(!unix).each(["unlink", "excluded", "chmod"])(
+    "checks only reachable hard-linked tools between saved patch turns (%s)",
+    async (change) => {
+      await using f = await repositoryFixture();
+      const tools = f.path("../tools");
+      const grant = f.path("../grant");
+      await mkdir(tools);
+      await mkdir(grant);
+      const file = join(tools, change === "unlink" ? "LICENSE" : "git-probe");
+      const alias = join(grant, "alias");
+      // A shebang into the grant excludes this helper from the host PATH.
+      const excluded = change === "excluded";
+      const text = excluded ? `#!${join(grant, "loader")}\n` : "example";
+      await writeFile(file, text, { mode: excluded ? 0o755 : 0o644 });
+      await link(file, alias);
+      using _env = gitEnvironment({
+        PATH: [tools, process.env["PATH"]].join(delimiter),
+      });
+      const result = await runSandboxPatch(
+        f,
+        ["--scan", "scan-1"],
+        (index) => grantedPatch(index === 0 ? [grant] : []),
+        async (index) => {
+          if (index === 0)
+            await (change === "chmod" ? chmod(alias, 0o755) : rm(alias));
+        },
+      );
+      expect(await readFile(file, "utf8")).toBe(text);
+      if (change === "chmod") {
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain("Hard-linked host tool changed");
+        expect(result.threads).toBe(1);
+      } else {
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.result.files).toEqual(["app.ts", "second.ts"]);
+      }
+    },
+  );
+
   const gitProbe =
     '#!/bin/sh\nif command -v synthetic-helper >&2; then exit 1; fi\ncat "$1"\n';
+
+  // Exercise helper lookup after every edit inside the host patch scope.
+  async function probeGit(_index: number, file: string, directory: string) {
+    expect(
+      await runRepositoryCommand("git", ["patch-probe", file], directory),
+    ).toBe("fixed");
+  }
 
   async function checkGitShim(
     fixture: Awaited<ReturnType<typeof repositoryFixture>>,
@@ -546,7 +580,7 @@ describe("patch outcomes", () => {
       fixture,
       [],
       () => ({ ...grantedPatch([grant]), SYNTHETIC_GIT_SHIM: shim }),
-      { probeGit: true },
+      probeGit,
     );
     expect(result.status, result.stderr).toBe(0);
     expect(result.result.files).toEqual(["app.ts"]);
@@ -584,7 +618,7 @@ describe("patch outcomes", () => {
           ...grantedPatch(index === 0 ? [grant] : []),
           SYNTHETIC_GIT_SHIM: index === 0 ? shim : undefined,
         }),
-        { probeGit: unix },
+        unix ? probeGit : undefined,
       );
       expect(result.status, result.stderr).toBe(0);
       expect(result.result.files).toEqual(
@@ -750,7 +784,7 @@ describe("patch outcomes", () => {
           SYNTHETIC_GIT_SHIM: route === "unchanged" ? undefined : child,
           SYNTHETIC_EXIT_AFTER_PATCH: route === "PATH" ? "1" : undefined,
         }),
-        { probeGit: route === "unchanged" },
+        route === "unchanged" ? probeGit : undefined,
       );
       expect(result.source, result.stderr).toBe("fixed\n");
       if (route === "unchanged") {
