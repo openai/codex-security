@@ -163,7 +163,9 @@ test("${name} timeout=" + process.env.CODEX_SECURITY_TEST_TIMEOUT_MS, () => {});
 test("keeps worker tests assigned when Linux runs their MCP suite separately", async () => {
   const { root, file, run } = await runner();
   const worker = "deep-scan-worker-shutdown.test.ts";
-  await copyFile(new URL(worker, import.meta.url), file(worker));
+  await mkdir(file("support"));
+  for (const name of [worker, "support/mcp-tests.ts"])
+    await copyFile(new URL(name, import.meta.url), file(name));
   const mcpApp = join(root, "../../plugins/codex-security/mcp-app");
   const executor = join(mcpApp, "tests/test_deep_scan_executor.ts");
   const executed = join(root, "worker-ran");
