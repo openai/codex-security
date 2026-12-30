@@ -614,25 +614,22 @@ test("Wiz inventory and replay keep the literal Azure repository name", async ()
   row.evidence.details!.repository!.url = url;
   await f.writeJson(row);
   await expect(f.prepare()).rejects.toThrow("does not match");
+  const replay = () =>
+    f.prepareNormalized(findings, { sourceRepositories: [{ url }] });
   delete row.evidence.details;
-  await expect(
-    f.prepareNormalized(findings, { sourceRepositories: [{ url }] }),
-  ).rejects.toThrow("does not match");
+  await expect(replay()).rejects.toThrow("does not match");
 
   f.git("remote", "add", "sibling", remote + ".git");
   const asset = { type: "REPOSITORY_BRANCH", cloudProviderURL: url };
   row.evidence.source_data!["vulnerableAsset"] = asset;
   row.evidence.details = { kind: "sast", repository: { url } };
   await expect(f.prepareNormalized(findings)).rejects.toThrow("does not match");
+  row.evidence.details.scanner_origin = "CxSAST";
+  await expect(f.prepareNormalized(findings)).rejects.toThrow("does not match");
   delete row.evidence.details;
-  const mapping = { sourceRepositories: [{ url }] };
-  await expect(f.prepareNormalized(findings, mapping)).rejects.toThrow(
-    "does not match",
-  );
+  await expect(replay()).rejects.toThrow("does not match");
   asset.cloudProviderURL = repository.url;
-  expect(
-    (await f.prepareNormalized(findings, mapping)).matchesRepositoryRemote,
-  ).toBe(true);
+  expect((await replay()).matchesRepositoryRemote).toBe(true);
 });
 
 test("unbound vendor files honor the declared source checkout", async () => {

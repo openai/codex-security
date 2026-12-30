@@ -701,6 +701,10 @@ function azureSourcePath(url = "") {
   return /^https:\/\/dev\.azure\.com(?::443)?(\/.+?)\/?$/iu.exec(url)?.[1];
 }
 
+function azureKey(url: string) {
+  return azureSourcePath(verifiedGitUrl(url, "literal") ?? url);
+}
+
 // Readers can project SSH paths as HTTPS. Leave native report URLs alone.
 function projectedRepositoryUrl(url: string) {
   return url.replace(
@@ -782,7 +786,7 @@ export async function requireMatchingRepository(
   // Keep Azure names literal. For other remotes use ordinary Git keys
   // with the platform hints retained in native rows as well as reader URLs.
   const checkoutKey = (url: string) =>
-    azureSourcePath(verifiedGitUrl(url, "literal") ?? url) ??
+    azureKey(url) ??
     remoteRepository(url, provider, false, platformFor?.({ url }, true))?.key;
   const strictMatches = new Map<string, string>();
   let aliasKeys: Set<string> | undefined;
@@ -1480,14 +1484,16 @@ export async function prepareLocalImport(
       bound.get(finding.source_finding_id) ?? checkmarxRepository(finding);
     const native = nativeSources.get(finding) ?? [];
     const url = finding.evidence.details?.repository?.url;
-    if (provider === "wiz") {
-      // The branch asset and code finding describe the same repository,
-      // even if a reader omitted the display URL.
-      const expected = url ?? native[0]?.url;
-      for (const source of native)
-        if (source.url !== expected) azureClaims.push([[source.url], expected]);
-    } else if (url && native.length)
-      azureClaims.push([native.map(({ url }) => url), url]);
+    if (native.length) {
+      const urls = native.map(({ url }) => url);
+      if (provider === "wiz") {
+        // A branch and code finding must agree even without a checkout alias.
+        if (url) urls.push(projectedRepositoryUrl(url));
+        const keys = urls.map((url) => azureKey(url) ?? identify(url).key);
+        if (new Set(keys).size > 1)
+          throw new CodexSecurityError(sourceMismatch);
+      } else if (url) azureClaims.push([urls, url]);
+    }
     const sarif =
       hasPlatformEvidence || (provider === "semgrep" && !parsedInput)
         ? semgrepSarifRepositories(finding)
