@@ -143,6 +143,8 @@ function lineage(
   }
 }
 
+const propertyLimit = 256;
+
 // Expand properties with the values the child project sees. A property that
 // is unknown or refers to itself leaves the whole value undefined.
 function interpolator(chain: readonly Project[]) {
@@ -181,12 +183,15 @@ function interpolator(chain: readonly Project[]) {
     offset: 0,
     result: "",
   });
-  return function expand(value: string | undefined): string | undefined {
+  return function expand(
+    value: string | undefined,
+    resultLimit = propertyLimit,
+  ) {
     if (!value?.includes("${")) return value || undefined;
     const pending = [frame("", value)];
-    const limit = 256;
     while (pending.length) {
       const current = pending.at(-1)!;
+      const limit = current.name ? propertyLimit : resultLimit;
       reference.lastIndex = current.offset;
       const match = reference.exec(current.value);
       const end = match?.index ?? current.value.length;
@@ -224,13 +229,22 @@ function localArtifacts(
   projects: ReadonlyMap<string, Project>,
   contexts: ReadonlyMap<Project, { expand: ReturnType<typeof interpolator> }>,
 ) {
+  // Module paths may exceed coordinate length. Bound their growth by the
+  // longest inventoried POM path, while allowing the original relative prefix.
+  let longestPath = 0;
+  for (const path of projects.keys())
+    longestPath = Math.max(longestPath, path.length);
   const children = new Map<Project, Project[]>();
   const nested = new Set<Project>();
   for (const [project, { expand }] of contexts) {
     if (expand(project.packaging) !== "pom") continue;
     const members: Project[] = [];
     for (const path of project.modules) {
-      const member = relativeProject(projects, project.path, expand(path));
+      const member = relativeProject(
+        projects,
+        project.path,
+        expand(path, Math.max(propertyLimit, path.length + longestPath)),
+      );
       if (member) {
         members.push(member);
         nested.add(member);

@@ -478,13 +478,11 @@ test("a malformed pom.xml does not hide its siblings", async () => {
   ]);
 });
 
-test("bounds Maven substitutions without losing siblings or long literal module paths", () => {
+test("bounds Maven substitutions without losing sibling dependencies", () => {
   const half = "1".repeat(128);
-  const path = "nested/".repeat(40) + "lib";
   const root = pom(
     "root",
-    modules(path) +
-      `<properties><p>${half}</p><pair>\${p}\${p}</pair><long>\${pair}\${p}</long></properties>` +
+    `<properties><p>${half}</p><pair>\${p}\${p}</pair><long>\${pair}\${p}</long></properties>` +
       dependencies(
         dependency("prefix", half + half + "${p}"),
         dependency("amplified", "${pair}".repeat(8)),
@@ -492,16 +490,10 @@ test("bounds Maven substitutions without losing siblings or long literal module 
         dependency("exact", "${pair}"),
         dependency("middle", "${p}.${p}"),
         dependency("suffix", "${pair}0"),
-        dependency("lib", "1.0"),
       ),
   );
-  const lib =
-    "<project><groupId>org.example</groupId><artifactId>lib</artifactId><version>1.0</version></project>";
   const { packages, unresolved } = projectDependencies(
-    new Map([
-      ["pom.xml", parseProject("pom.xml", root)],
-      [path + "/pom.xml", parseProject(path + "/pom.xml", lib)],
-    ]),
+    new Map([["pom.xml", parseProject("pom.xml", root)]]),
   );
   expect(unresolved).toEqual(
     ["amplified", "middle", "nested", "prefix", "suffix"].map(
@@ -511,4 +503,33 @@ test("bounds Maven substitutions without losing siblings or long literal module 
   expect(packages.get("pom.xml")).toEqual([
     { ecosystem: "Maven", name: "org.example:exact", version: half + half },
   ]);
+});
+
+test("long literal and interpolated module paths keep reactor dependencies local", () => {
+  const segment = "nested/".repeat(24);
+  const prefix = segment + segment;
+  const lib = parseProject(
+    prefix + "lib/pom.xml",
+    "<project><groupId>org.example</groupId><artifactId>lib</artifactId><version>1.0</version></project>",
+  );
+  for (const path of [
+    prefix + "lib",
+    prefix + "${module}",
+    "${segment}${segment}${module}",
+  ]) {
+    const root = pom(
+      "root",
+      modules(path) +
+        `<properties><segment>${segment}</segment><module>lib</module></properties>` +
+        dependencies(dependency("lib", "1.0")),
+    );
+    const { packages, unresolved } = projectDependencies(
+      new Map([
+        ["pom.xml", parseProject("pom.xml", root)],
+        [lib.path, lib],
+      ]),
+    );
+    expect(unresolved).toEqual([]);
+    expect(packages.get("pom.xml")).toEqual([]);
+  }
 });
