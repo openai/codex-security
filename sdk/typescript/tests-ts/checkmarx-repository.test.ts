@@ -200,6 +200,40 @@ test("a projected Checkmarx row under Wiz retains the report and original asset 
   await check([sdk("sdk-row"), retained("wiz-row", other)], source);
 });
 
+test("an independent Azure alias preserves a projected Checkmarx row's strict SSH path", async () => {
+  const url = "https://git.example.test/team/My%20Repo";
+  await using selection = await selectionFixture(
+    "git@git.example.test:team/My Repo",
+  );
+  const strict = sdk(projectedId, {
+    source_data: {
+      vulnerableAsset: { type: "REPOSITORY_BRANCH", cloudProviderURL: url },
+    },
+    details: { kind: "sast", repository: { url } },
+  });
+  const azure = sdk("azure", {
+    details: {
+      kind: "sast",
+      repository: { url: "https://dev.azure.com/example/project/_git/repo" },
+    },
+  });
+  selection.git(
+    "remote",
+    "add",
+    "azure",
+    "git@ssh.dev.azure.com:v3/example/project/repo",
+  );
+  const check = () => selection.check([strict, azure], { provider: "wiz" });
+  await check();
+  selection.git(
+    "remote",
+    "set-url",
+    "origin",
+    "git@git.example.test:team/My%20Repo",
+  );
+  await expect(check()).rejects.toThrow(mismatchedRemote);
+});
+
 test("a projected Checkmarx report must match a hosted Semgrep project even with both Git remotes", async () => {
   await using selection = await selectionFixture(source);
   selection.git("remote", "add", "other", other);

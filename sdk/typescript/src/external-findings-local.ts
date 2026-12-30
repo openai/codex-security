@@ -784,6 +784,7 @@ export async function requireMatchingRepository(
   const checkoutKey = (url: string) =>
     azureSourcePath(verifiedGitUrl(url, "literal") ?? url) ??
     remoteRepository(url, provider, false, platformFor?.({ url }, true))?.key;
+  const strictMatches = new Map<string, string>();
   let aliasKeys: Set<string> | undefined;
   for (const source of sources) {
     const strict = options.strictSources?.get(source.url);
@@ -794,8 +795,14 @@ export async function requireMatchingRepository(
       remoteRepository(url, sourceProvider, bound, platform, fallbackHost);
     const targets = comparable.flatMap((remote) => identity(remote) ?? []);
     const target = identity(source.url);
-    if (target && targets.some((remote) => matchingRemote(remote, target)))
+    if (target && targets.some((remote) => matchingRemote(remote, target))) {
+      if (strict) {
+        const host = URL.parse(target.key)?.hostname;
+        if (host && host !== "dev.azure.com" && host !== "ssh.dev.azure.com")
+          strictMatches.set(source.url, target.key);
+      }
       continue;
+    }
     const azure = !bound && azureSourcePath(source.url);
     if (azure) {
       aliasKeys ??= new Set(
@@ -820,6 +827,9 @@ export async function requireMatchingRepository(
       const expected =
         declared && checkoutKey(projectedRepositoryUrl(declared));
       const matches = urls.some((url) => {
+        // Other hosts already proved their strict transport identity above.
+        const strict = strictMatches.get(url);
+        if (strict) return !declared || strict === strictMatches.get(declared);
         const key = checkoutKey(url);
         return key && aliasKeys.has(key) && (!declared || key === expected);
       });
@@ -1470,7 +1480,13 @@ export async function prepareLocalImport(
       bound.get(finding.source_finding_id) ?? checkmarxRepository(finding);
     const native = nativeSources.get(finding) ?? [];
     const url = finding.evidence.details?.repository?.url;
-    if (url && native.length)
+    if (provider === "wiz") {
+      // The branch asset and code finding describe the same repository,
+      // even if a reader omitted the display URL.
+      const expected = url ?? native[0]?.url;
+      for (const source of native)
+        if (source.url !== expected) azureClaims.push([[source.url], expected]);
+    } else if (url && native.length)
       azureClaims.push([native.map(({ url }) => url), url]);
     const sarif =
       hasPlatformEvidence || (provider === "semgrep" && !parsedInput)
