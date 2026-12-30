@@ -184,13 +184,17 @@ function option(args: string[], flag: string) {
   const index = args.indexOf(flag);
   return index === -1 ? undefined : args[index + 1];
 }
-function sources(repositories: readonly string[], s3 = false) {
+function sources(
+  repositories: readonly string[],
+  s3 = false,
+  integrationId = "git",
+) {
   return {
     configuration: {
       codeConfiguration: {
         sourceConfiguration: {
           repositorySources: repositories.map((repository) => ({
-            integrationId: "git",
+            integrationId,
             repository,
           })),
           s3Sources: s3
@@ -207,6 +211,7 @@ function awsFixture({
   artifacts = issueArtifacts as Artifact[],
   gitlab = false,
   s3 = false,
+  integrationId = "git",
 } = {}) {
   const run: Aws = async (args) => {
     const id = option(args, "--issue-id");
@@ -216,9 +221,10 @@ function awsFixture({
         return sources(
           [gitlab ? "example/team/project" : "example/project"],
           s3,
+          integrationId,
         );
       case "get-integration":
-        if (option(args, "--integration-id") === "git")
+        if (option(args, "--integration-id") === integrationId)
           return gitlab
             ? {
                 integrationType: "GITLAB",
@@ -321,6 +327,17 @@ test("bulk import with S3 omits patches and reuses a finding shared by two issue
     if (args[1] !== "get-integration")
       expect(option(args, "--environment-id")).toBe("example");
   }
+});
+
+test("imports accept a hyphenated integration ID and refuse one that looks like an option", async () => {
+  const aws = awsFixture({ integrationId: "a1b2-c3d4" });
+  const { capture } = await collect(aws);
+  expect(capture.sourceRepositoryUrl).toBe(continuumRepository);
+  expect((await collect(aws, selectedArgs)).capture.finding).toEqual(parent);
+  const refused = awsFixture({ integrationId: "--debug" });
+  expect((await collect(refused, [], 2)).stderr).toContain(
+    "Use a short Continuum integration ID",
+  );
 });
 
 test("Git-only import binds self-managed GitLab and preserves patches through normalization", async () => {

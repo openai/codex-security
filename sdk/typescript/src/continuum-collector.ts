@@ -24,6 +24,14 @@ export const continuumId = z
     /^[a-z0-9]{1,64}$/u,
     "Use a short Continuum ID with lowercase letters and digits.",
   );
+// AWS also allows hyphens in integration IDs. A leading one would look like an
+// option to the AWS CLI.
+const continuumIntegrationId = z
+  .string()
+  .regex(
+    /^[a-z0-9][a-z0-9-]{0,63}$/u,
+    "Use a short Continuum integration ID that starts with a lowercase letter or digit and contains only lowercase letters, digits and hyphens.",
+  );
 export const continuumEnvironmentId = continuumId.describe(
   "Short Continuum environment ID.",
 );
@@ -79,7 +87,7 @@ const environmentSources = z.object({
     .optional(),
 });
 const repositorySource = z.object({
-  integrationId: continuumId,
+  integrationId: continuumIntegrationId,
   repository: z.string().regex(/^[a-z0-9_.-]+(?:\/[a-z0-9_.-]+)+$/iu),
 });
 const gitLabIntegration = z.object({
@@ -183,7 +191,10 @@ export function continuumClient(environmentId: string, send: ContinuumRequest) {
   return {
     getEnvironment: () => request("get-environment"),
     getIntegration: (id: string) =>
-      send("get-integration", ["--integration-id", continuumId.parse(id)]),
+      send("get-integration", [
+        "--integration-id",
+        continuumIntegrationId.parse(id),
+      ]),
     listIssues: () => request("list-code-issues"),
     getIssue,
     getFinding: (id: string) =>
