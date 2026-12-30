@@ -557,6 +557,11 @@ test.each([
   ],
   ["gpt-6-astra", { provider: "gcp" }, false],
   ["openai/gpt-oss-120b-maas", { provider: "gcp" }, true],
+  [
+    "openai/gpt-oss-120b-maas",
+    { provider: "gcp", managedEndpoint: false },
+    false,
+  ],
 ] as const)(
   "shows cost for %s only where %j provides a rate",
   (model, pricingContext, priced) => {
@@ -565,9 +570,10 @@ test.each([
       pricingContext,
       showCost: true,
     });
-    expect(/^\s*COST\b/m.test(t.frame())).toBe(priced);
+    const cost = () => /^\s*COST\b(.*)/m.exec(t.frame())?.[1]?.trim();
+    expect(cost()).toBe(priced ? "waiting for usage" : undefined);
     t.dashboard.setMeasurement(measurementFromUsage(null, model));
-    expect(/COST\s+unavailable/.test(t.frame())).toBe(priced);
+    expect(cost()).toBe(priced ? "unavailable" : undefined);
   },
 );
 
