@@ -94,7 +94,9 @@ The investigator identifies the copy each caller uses and checks the conditions 
 
 ## Read a report
 
-The default summary gives a verdict for each issue. Use Markdown to read the full report in your terminal, HTML to filter results in a browser, or JSON for scripts.
+The default summary gives a verdict for each issue. Use Markdown to read the full report in your terminal, HTML to follow the evidence offline in a browser, or JSON for scripts.
+
+Open the HTML report index to jump to a finding. Search and verdict filters narrow the index only. The full report stays available for reading and printing. Follow linked call sites and expand **Reasoning and evidence** to check source excerpts, receipts and review decisions. The links and disclosures work without JavaScript. Share the file only with readers who can access the cited source.
 
 Use `--filter-output report` to select the assessment as Markdown text. To encode the text as a single TOON string, use `--format toon --filter-output report`. Use `--json --filter-output status` to select the status as JSON.
 

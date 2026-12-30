@@ -56,9 +56,6 @@ importers:
       pdfjs-dist:
         specifier: 6.5.438
         version: 6.5.438
-      prismjs:
-        specifier: 1.30.0
-        version: 1.30.0
       react:
         specifier: 19.3.1
         version: 19.3.1
@@ -99,9 +96,6 @@ importers:
       '@types/papaparse':
         specifier: 5.5.3
         version: 5.5.3
-      '@types/prismjs':
-        specifier: 1.26.6
-        version: 1.26.6
       '@types/react':
         specifier: 19.3.4
         version: 19.3.4
@@ -565,9 +559,6 @@ packages:
   '@types/papaparse@5.5.3':
     resolution: {integrity: sha512-sIPjMQNgLRk4ZaZHRDv89N9h3017DEVqSLqwjbkvh5Jdv+hgotdaT2U/wRSDbNCqWKOFm8pPWYPBJe3UaxV2mQ==}
 
-  '@types/prismjs@1.26.6':
-    resolution: {integrity: sha512-vqlvI7qlMvcCBbVe0AKAb4f97//Hy0EBTaiW8AalRnG/xAN5zOiWWyrNqNXeq8+KAuvRewjCVY1+IPxk4RdNYw==}
-
   '@types/react@19.3.4':
     resolution: {integrity: sha512-T+yZThgNTZ3fbdj82vUZZMO8JtHd6YiHXHhd65LkIyi8wrWmc3rMXgQsFM0M7AqNqkr+A0Yvvg9+Do6MlK5GbA==}
 
@@ -958,10 +949,6 @@ packages:
     resolution: {integrity: sha512-BTnIlluKDaNehpeqxmLdnGWzqQymkp9A7bk0oPcKBeXaTGreVa0Kc/Wmu/T1baKNCbxvDPBVCaRP4ZGCfL16QA==}
     engines: {node: '>=14'}
     hasBin: true
-
-  prismjs@1.30.0:
-    resolution: {integrity: sha512-DEvV2ZF2r2/63V+tK8hQvrR2ZGn10srHbXviTlcv7Kpzw8jWiNTqbVgjO3IY8RxrrOUF8VPMQQFysYYYv0YZxw==}
-    engines: {node: '>=6'}
 
   pure-rand@8.4.2:
     resolution: {integrity: sha512-vvuOGgcuPJAirlHvuQw1TrOiw7ptaIXXmIbNuiNOY6lNGJJH49PQ1Kj4nd783nPdQhQdicgOjVI2yI/9BD6/Ng==}
@@ -1416,8 +1403,6 @@ snapshots:
     dependencies:
       '@types/node': 26.6.12
 
-  '@types/prismjs@1.26.6': {}
-
   '@types/react@19.3.4':
     dependencies:
       csstype: 3.2.3
@@ -1733,8 +1718,6 @@ snapshots:
   picomatch@4.0.7: {}
 
   prettier@3.10.3: {}
-
-  prismjs@1.30.0: {}
 
   pure-rand@8.4.2: {}
 

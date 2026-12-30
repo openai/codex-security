@@ -1,42 +1,4 @@
-import Prism from "prismjs";
-import loadLanguages from "prismjs/components/index.js";
 import * as model from "./model.js";
-import type { PremiseRef } from "../analyzers/repository/review-queue.js";
-
-// Only these bundled grammars can be loaded. File paths never select a module.
-const languages = {
-  javascript: "js mjs cjs jsx",
-  typescript: "ts mts cts tsx",
-  python: "py pyi",
-  go: "go",
-  rust: "rs",
-  cpp: "c h cc hh cpp hpp cxx hxx",
-  java: "java",
-  csharp: "cs",
-  swift: "swift",
-  kotlin: "kt kts",
-  json: "json jsonc",
-  yaml: "yaml yml",
-  bash: "sh bash zsh ksh fish bashrc zshrc profile",
-};
-loadLanguages(Object.keys(languages));
-const grammarByExtension = new Map(
-  Object.entries(languages).flatMap(([name, extensions]) =>
-    extensions.split(" ").map((ext) => [ext, Prism.languages[name]] as const),
-  ),
-);
-const tokenStyles = new Map([
-  ["comment", "comment"],
-  ["keyword", "keyword"],
-  ["string", "string"],
-  ["template-string", "string"],
-  ["char", "string"],
-  ["number", "number"],
-  ["boolean", "literal"],
-  ["null", "literal"],
-  ["property", "property"],
-  ["key", "property"],
-]);
 
 const escapes: Record<string, string> = {
   "&": "&amp;",
@@ -50,8 +12,7 @@ export const esc = (text: string) =>
   text.replace(/[&<>"'\r]/gu, (character) => escapes[character]!);
 
 /** Match an explicitly reported expression once, in the original text before escaping. */
-function argumentRange(line: string | undefined, expression: string) {
-  if (!line || !expression) return;
+function argumentRange(line: string, expression: string) {
   const start = line.indexOf(expression);
   if (start < 0 || start !== line.lastIndexOf(expression)) return;
   const end = start + expression.length;
@@ -63,71 +24,28 @@ function argumentRange(line: string | undefined, expression: string) {
 
 export function renderDependencyCode(
   text: string,
-  path: string,
   firstLine: number,
-  highlightedLines?: ReadonlySet<number>,
-  argument?: { line: number; expression: string },
-  follow = false,
-  relatedLines?: ReadonlySet<number>,
+  active?: number,
+  argument?: string,
+  related?: ReadonlySet<number>,
 ): string {
-  const extension = /\.([a-z\d]+)$/iu.exec(path)?.[1]?.toLowerCase() ?? "";
-  const grammar = grammarByExtension.get(extension);
-  const lines = [""];
-  const argumentLine = argument && argument.line - firstLine;
-  const range =
-    argument && argumentLine !== undefined
-      ? argumentRange(text.split("\n")[argumentLine], argument.expression)
-      : undefined;
-  let column = 0;
-  function append(value: string, token?: string) {
-    for (const [index, part] of value.split("\n").entries()) {
-      if (index) {
-        lines.push("");
-        column = 0;
-      }
-      if (!part) continue;
-      const row = lines.length - 1;
-      const styled = (s: string) =>
-        s && token ? `<span class="tok-${token}">${esc(s)}</span>` : esc(s);
-      if (
-        range &&
-        row === argumentLine &&
-        column < range.end &&
-        column + part.length > range.start
-      ) {
-        const from = Math.max(range.start - column, 0);
-        const to = Math.min(range.end - column, part.length);
-        lines[row] += styled(part.slice(0, from));
-        if (column + from === range.start)
-          lines[row] += '<mark class="trace-argument">';
-        lines[row] += styled(part.slice(from, to));
-        if (column + to === range.end) lines[row] += "</mark>";
-        lines[row] += styled(part.slice(to));
-      } else {
-        lines[row] += styled(part);
-      }
-      column += part.length;
-    }
-  }
-
-  // Use token lengths and fixed CSS classes. Only escaped original text enters the report.
-  let offset = 0;
-  for (const token of grammar ? Prism.tokenize(text, grammar) : [text]) {
-    const end = offset + token.length;
-    append(
-      text.slice(offset, end),
-      typeof token === "string" ? undefined : tokenStyles.get(token.type),
-    );
-    offset = end;
-  }
-  const rows = lines
-    .map((line, index) => {
-      const number = firstLine + index;
-      const highlighted = highlightedLines?.has(number);
-      return `<span class="code-row" data-line="${number}"${highlighted ? " data-highlighted" : relatedLines?.has(number) ? ' data-related title="Another step in this path"' : ""}><span class="code-number" aria-hidden="true">${number}</span><span class="code-text">${line}</span>${follow && highlighted ? '<button type="button" data-follow data-js hidden aria-label="Next recorded frame" title="Next recorded frame">→</button>' : ""}</span>`;
-    })
-    .join("");
-  return `<pre class="code-listing"><code>${rows}</code></pre>`;
+  const rows = text.split("\n").map((line, i) => {
+    const n = firstLine + i;
+    const range = n === active && argument && argumentRange(line, argument);
+    const content = range
+      ? esc(line.slice(0, range.start)) +
+        `<mark>${esc(line.slice(range.start, range.end))}</mark>` +
+        esc(line.slice(range.end))
+      : esc(line);
+    const highlight =
+      n === active
+        ? " data-highlighted"
+        : related?.has(n)
+          ? ' data-related title="Another step in this path"'
+          : "";
+    return `<span class="code-row" data-line="${n}"${highlight}><span aria-hidden="true">${n} </span>${content}</span>`;
+  });
+  return `<pre><code>${rows.join("\n")}</code></pre>`;
 }
 
 export const code = (value: string) => `<code>${esc(value)}</code>`;
@@ -149,30 +67,17 @@ export function safeLink(value: string, label = value) {
     : code(label);
 }
 export function prose(text: string) {
-  return text
-    .split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/u)
-    .map((part) =>
-      part.startsWith("`") && part.endsWith("`")
-        ? code(part.slice(1, -1))
-        : part.startsWith("**") && part.endsWith("**")
-          ? `<strong>${esc(part.slice(2, -2))}</strong>`
-          : esc(part),
-    )
-    .join("");
+  return esc(text).replace(
+    /`([^`\n]+)`|\*\*([^*\n]+)\*\*/gu,
+    (_, inline, strong) =>
+      inline ? `<code>${inline}</code>` : `<strong>${strong}</strong>`,
+  );
 }
 const deploymentLabels = {
   observed: "Observed running",
   configured: "Configured",
   assumed_not_deployed: "Assumed not deployed in the stated scope",
   unknown: "Deployment unverified",
-} as const;
-const placeLabels = {
-  service: "Service",
-  job: "Job",
-  configured_build: "Configured build",
-  artifact: "Artifact",
-  library_caller: "Library caller",
-  unknown: "Place type unverified",
 } as const;
 const factLabels: Record<string, string> = {
   affected_copy: "Selected dependency copy",
@@ -187,14 +92,10 @@ function facts(rows: Field[]) {
       value ? `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>` : "",
     )
     .join("");
-  return body ? `<dl class="facts">${body}</dl>` : "";
+  return body ? `<dl>${body}</dl>` : "";
 }
-const group = (label: string, html: string) =>
+export const group = (label: string, html: string) =>
   html ? `<h4>${esc(label)}</h4>${html}` : "";
-const audit = (label: string, html: string) =>
-  html
-    ? `<details class="audit"><summary>${esc(label)}</summary><div class="audit-body">${html}</div></details>`
-    : "";
 export function list(entries: string[], idPrefix?: string) {
   if (!entries.length) return "";
   const rows = entries.map((value, i) => {
@@ -206,21 +107,22 @@ export function list(entries: string[], idPrefix?: string) {
 export const para = (value?: string | null) =>
   value ? `<p>${prose(value)}</p>` : "";
 function serviceRows(finding: model.Finding) {
+  if (finding.unconfirmedServices)
+    return para(
+      "The proposed service mapping was not confirmed by this item’s evidence.",
+    );
   const services = finding.item.services;
   if (!services?.length) return "";
-  let positions: Map<string, number> | undefined;
+  const positions = new Map(
+    finding.receipts.map((r, i) => [model.receiptReferenceKey(r), i]),
+  );
   const refLink = (ref: model.DependencyReviewReference) => {
-    let at: number;
-    if (ref.kind === "source") {
-      at = finding.item.evidence.findIndex((cite) =>
-        model.containsSource(cite, ref),
-      );
-    } else {
-      positions ??= new Map(
-        finding.receipts.map((r, i) => [model.receiptReferenceKey(r), i]),
-      );
-      at = positions.get(model.receiptReferenceKey(ref)) ?? -1;
-    }
+    const at =
+      ref.kind === "source"
+        ? finding.item.evidence.findIndex((cite) =>
+            model.containsSource(cite, ref),
+          )
+        : (positions.get(model.receiptReferenceKey(ref)) ?? -1);
     const label = ref.kind === "source" ? model.rangeLabel(ref) : ref.receiptId;
     return at < 0
       ? code(label)
@@ -237,8 +139,11 @@ function originalEvidence(f: model.Finding) {
   const supports = (keys: string[]) =>
     para(keys.map((k) => factLabels[k] ?? k).join(" · "));
   const sources = f.item.evidence.map((cite) => {
-    const text = cite.text;
-    return `${code(model.rangeLabel(cite))}${cite.commit ? " · " + code(cite.commit) : ""}${supports(cite.supports)}${text !== undefined ? `<details><summary>Source excerpt</summary>${renderDependencyCode(text, cite.path, cite.startLine)}</details>` : ""}`;
+    const excerpt =
+      cite.text === undefined
+        ? ""
+        : renderDependencyCode(cite.text, cite.startLine);
+    return `${code(model.rangeLabel(cite))}${cite.commit ? " · " + code(cite.commit) : ""}${supports(cite.supports)}${excerpt}`;
   });
   const receipts = f.receipts.map((r) => {
     const fields = facts([
@@ -246,10 +151,7 @@ function originalEvidence(f: model.Finding) {
       ["Tool", r.tool],
       ["Outcome", r.outcome],
       ["SHA-256", r.originalPayloadSha256],
-      [
-        "Selected record",
-        r.selection ? JSON.stringify(r.selection) : undefined,
-      ],
+      ["Selected record", JSON.stringify(r.selection)],
     ]);
     return code(r.receiptId) + fields;
   });
@@ -271,7 +173,7 @@ function target(f: model.Finding) {
   const fields = facts([
     ["Component", use?.component],
     ["Version", use?.version],
-    ["Target", p ? placeLabels[p.kind] : undefined],
+    ["Place type", p?.kind.replaceAll("_", " ")],
     ["Deployment", p ? deploymentLabels[p.deploymentBasis] : use?.deployment],
     ["Basis", p?.deploymentDetail],
     ["Workload", p?.workload],
@@ -286,47 +188,18 @@ function target(f: model.Finding) {
     ["Patch or backport", p?.patch],
     ["Tags", model.tagsFor(f).join(" · ")],
   ]);
-  return (
-    group("Target and dependency", fields) +
-    group(
-      "Service associations",
-      f.unconfirmedServices
-        ? para(
-            "The proposed service mapping was not confirmed by this item’s evidence.",
-          )
-        : serviceRows(f),
-    )
-  );
-}
-function questions(f: model.Finding) {
-  return group(
-    "What would decide this",
-    list((f.item.place?.unresolvedQuestions ?? []).map(prose)),
-  );
-}
-
-function claimLabel(ref: PremiseRef) {
-  return `${code(ref.id)} · r${ref.revision} · ${code(ref.hash)}`;
+  return group("Target and dependency", fields);
 }
 function checkClaims(f: model.Finding) {
   const entries = (f.claimDecisions ?? []).map(
     ({ ref, reason }) =>
       (reason === undefined ? "Missing claim: " : "") +
-      claimLabel(ref) +
+      `${code(ref.id)} · r${ref.revision} · ${code(ref.hash)}` +
       para(reason),
   );
   return group("Claim decisions", list(entries));
 }
-function captureRecords(a: model.ReportObservation) {
-  const records = facts(model.captureFields(a));
-  const labels = facts(Object.entries(a.labels ?? {}));
-  const selectors = facts(model.searchSelectors(a));
-  return `<details><summary>Capture details</summary>
-    ${records}${group("Labels", labels)}${group("Search selectors", selectors)}
-    </details>`;
-}
-
-function frameRecords(o: model.ReportObservation) {
+function captureRecords(o: model.ReportObservation) {
   // Captured binaries, offsets, matches and full paths are kept out of the
   // walkthrough, but remain available for reproducing a captured frame.
   const sinks = Map.groupBy(o.sinkMatches, (m) => m.rawIndex);
@@ -354,123 +227,98 @@ function frameRecords(o: model.ReportObservation) {
       ]);
       return `<strong>#${rawIndex} ${esc(frame.name)}</strong>${info}`;
     });
-  return entries.length
-    ? `<details><summary>Captured frame metadata</summary>${list(entries)}</details>`
-    : "";
+  return `<details><summary>Capture details</summary>
+    ${facts(model.captureFields(o))}
+    ${group("Labels", facts(Object.entries(o.labels ?? {})))}
+    ${group("Search selectors", facts(model.searchSelectors(o)))}
+    ${group("Captured frame metadata", list(entries))}</details>`;
 }
-export function findingAudit(finding: model.Finding) {
-  const { item, capture } = finding;
-  const handoff =
-    finding.kind === "coverage" ? finding.item.handoff : undefined;
-  const parts = [
-    group("Full assessment", para(item.reason)),
-    group("Independent review", para(finding.reviewReason)),
-    questions(finding),
+
+export function decision({ item }: model.Finding) {
+  const questions = item.place?.unresolvedQuestions ?? [];
+  return (
+    para(item.reason) +
+    group("What would decide this", list(questions.map(prose)))
+  );
+}
+
+export function findingAudit(f: model.Finding) {
+  const handoff = f.kind === "coverage" && f.item.handoff;
+  const progress =
     handoff &&
-      group(
-        "Handoff",
-        facts([
-          ["Last verified", handoff.verified],
-          ["Missing link", handoff.missing],
-        ]),
-      ),
-    target(finding),
-    capture && captureRecords(capture) + frameRecords(capture),
-    originalEvidence(finding),
-    checkClaims(finding),
-  ];
-  return audit("Reasoning and evidence", parts.join(""));
+    facts([
+      ["Last verified", handoff.verified],
+      ["Missing link", handoff.missing],
+    ]);
+  return `<details><summary>Reasoning and evidence</summary>
+    ${group("Independent review", para(f.reviewReason))}
+    ${progress ? group("Handoff", progress) : ""}
+    ${target(f)}
+    ${group("Service associations", serviceRows(f))}
+    ${f.capture ? captureRecords(f.capture) : ""}
+    ${originalEvidence(f)}
+    ${checkClaims(f)}</details>`;
 }
-function limitations(
-  repo: model.ExploitabilityAnalysis,
-  findings: model.Finding[],
-) {
-  const grouped = new Map<string, Set<string>>();
-  for (const value of repo.coverage?.limitations ?? []) {
-    const split = value.indexOf(" Unresolved source locations:");
-    const reason = split < 0 ? value : value.slice(0, split);
-    const refs = grouped.get(reason) ?? new Set<string>();
-    if (split !== -1) refs.add(value.slice(split).trim());
-    grouped.set(reason, refs);
-  }
-  const byReason = Map.groupBy(findings, (f) => f.item.reason);
-  const rows = [...grouped].map(([reason, refs]) => {
-    const affected = (byReason.get(reason) ?? []).map(
-      (f) => `<a href="#${f.id}">${esc(f.item.location ?? f.label)}</a>`,
-    );
-    return (
-      prose(reason) +
-      (affected.length ? `<p>Affected: ${affected.join(", ")}</p>` : "") +
-      [...refs].map(para).join("")
-    );
-  });
-  return (
-    list(rows) ||
-    para(
-      "Check each finding for missing evidence. No other limitations were recorded.",
-    )
-  );
-}
-function searchRecords(
-  repo: model.ExploitabilityAnalysis,
-  dismissed: model.Finding[],
-) {
-  const searches = (repo.coverage?.searches ?? []).map(
-    (s) =>
-      `<strong>${esc(s.source)} / ${esc(s.tool)}</strong>` +
-      facts([
-        ["Scope", s.scope.join(", ")],
-        ...model.searchMetadata(s),
-        ["Details", s.details.join("; ")],
-        ["References", s.evidenceReferences.join(" · ")],
-      ]),
-  );
-  const ignored = dismissed.map((f) => {
-    const c = f.kind === "coverage" ? f.item.classification : undefined;
-    return `<details id="${f.id}"><summary>${esc(f.item.location ?? f.label)}</summary>${para(f.item.reason)}${para(c?.replaceAll("_", " "))}${findingAudit(f)}</details>`;
-  });
-  return (
-    group("Assumptions", list((repo.coverage?.assumptions ?? []).map(prose))) +
-    group(
-      "Search records",
-      list(searches) || para("No saved search records."),
-    ) +
-    group("Dismissed candidates", list(ignored))
-  );
-}
+
 export function sectionAudit({
   analyses,
   observations,
   prepared,
 }: model.Section) {
   if (!prepared) return "";
-  const { findings, dismissed } = prepared;
-  let limits = "",
-    scope = "";
-  if (observations.length) {
-    const capture = model.captureCounts(observations);
-    limits =
-      para(
+  const warning = observations.length
+    ? para(
         "Each stack records one call path. An exclusion applies only to the captured frames. Missing stacks cannot rule out execution.",
-      ) + list(capture.limits.map(prose));
-    scope = facts([["Returned stacks", capture.observed]]);
-  }
-  for (const analysis of analyses) {
-    scope += facts(model.blockMetadata(analysis));
-    if (!analysis.coverage) continue;
-    limits += limitations(
-      analysis,
-      findings.filter((f) => f.analyzer === analysis.analyzer),
+      )
+    : "";
+  const records = analyses.map((analysis) => {
+    const { analyzer, coverage, audit } = analysis;
+    const fields = facts([
+      ["Input digest", audit?.inputDigest],
+      ...model.blockMetadata(analysis),
+    ]);
+    if (!coverage) return fields;
+    const affected = Map.groupBy(
+      prepared.findings.filter((f) => f.analyzer === analyzer),
+      (f) => f.item.reason,
     );
-    scope +=
-      facts([["Input digest", analysis.audit?.inputDigest]]) +
-      searchRecords(
-        analysis,
-        dismissed.filter((f) => f.analyzer === analysis.analyzer),
+    const reasons = Map.groupBy(
+      new Set(coverage.limitations),
+      (value) => value.split(" Unresolved source locations:")[0]!,
+    );
+    const limits = [...reasons].map(([reason, values]) => {
+      const links = affected
+        .get(reason)
+        ?.map((f) => `<a href="#${f.id}">${esc(f.label)}</a>`);
+      return (
+        prose(reason) +
+        values
+          .map((value) => para(value.slice(reason.length).trim()))
+          .join("") +
+        (links ? `<p>Affected: ${links.join(", ")}</p>` : "")
       );
-  }
+    });
+    const searches = coverage.searches.map(
+      (s) =>
+        `<strong>${esc(s.source)} / ${esc(s.tool)}</strong>` +
+        facts([
+          ["Scope", s.scope.join(", ")],
+          ...model.searchMetadata(s),
+          ["Details", s.details.join("; ")],
+          ["References", s.evidenceReferences.join(" · ")],
+        ]),
+    );
+    return `<h4>${analyzer === "repository" ? "Repository" : "Stacks"} analyzer</h4>
+      ${fields}${group("Assumptions", list(coverage.assumptions.map(prose)))}
+      ${group("Report limitations", list(limits) || para("Check each finding for missing evidence. No other limitations were recorded."))}
+      ${searches.length ? `<details><summary>Search records</summary>${list(searches)}</details>` : para("No saved search records.")}`;
+  });
+  const ignored = prepared.dismissed.map((f) => {
+    const c = f.kind === "coverage" ? f.item.classification : undefined;
+    return `<details id="${f.id}"><summary>${esc(f.label)} · ${f.analyzer}</summary>
+      ${decision(f)}${para(c?.replaceAll("_", " "))}${findingAudit(f)}</details>`;
+  });
   return (
-    audit("Report limitations", limits) +
-    audit("Investigation scope and search coverage", scope)
+    warning + records.join("") + group("Dismissed candidates", list(ignored))
   );
 }

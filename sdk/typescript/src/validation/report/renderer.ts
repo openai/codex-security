@@ -1,31 +1,10 @@
 import { createHash } from "node:crypto";
 import * as model from "./model.js";
-import { inspectPath, type PathFrame, type PathInspector } from "./path.js";
-import {
-  code,
-  esc,
-  findingAudit,
-  list,
-  para,
-  prose,
-  renderDependencyCode,
-  safeLink,
-  sectionAudit,
-} from "./audit.js";
+import { inspectPath, type PathInspector } from "./path.js";
+import { containsLine } from "../source-identity.js";
+import * as audit from "./audit.js";
+import { code, esc, group, list, para, prose } from "./audit.js";
 import { reportInteractions, reportStyles } from "./ui.js";
-
-type State = keyof typeof labels;
-type Entry = {
-  id: string;
-  state: State;
-  file: string;
-  name: string;
-  scope: string;
-  location?: string;
-  finding?: model.Finding;
-  path?: PathInspector;
-};
-type Group = { section: model.Section; sites: Entry[][] };
 
 const labels = {
   ...model.findingLabels,
@@ -33,161 +12,31 @@ const labels = {
   pending: "Not started",
   empty: "No findings",
 };
+const join = (values: (string | undefined | null)[]) =>
+  values.filter(Boolean).join(" · ");
 
-function status(state: State): string {
-  return `<span class="status" data-verdict="${state}">${labels[state]}</span>`;
-}
-function basename(path: string): string {
-  return path.split(/[\\/]/u).at(-1) || path;
-}
-function join(values: (string | undefined | null | false)[]) {
-  return [...new Set(values.filter(Boolean))].join(" · ");
-}
-function scope(f: model.Finding) {
-  if (f.capture) return join([f.capture.id, model.captureContext(f.capture)]);
-  return join([
-    ...(f.item.services ?? []).map((s) => s.name),
-    ...model.placeScope(f),
-  ]);
-}
-function label(f: model.Finding, path: PathInspector): string {
-  if (f.kind === "use" && f.capture) {
-    return (
-      path.frames.find((frame) => frame.role === "call_site")?.label ??
-      f.item.proof?.sink?.function ??
-      path.destination?.label ??
-      path.frames.find((frame) => frame.role === "lead")?.label ??
-      path.frames.at(-1)?.label ??
-      "Captured call"
-    );
-  }
-  if (f.kind === "coverage") return f.item.location ?? labels.unresolved;
-  return f.item.location || f.item.proof?.sink?.function || f.item.component;
+function indexLink(
+  id: string,
+  state: keyof typeof labels,
+  title: string,
+  terms: string[] = [],
+) {
+  return `<a href="#${id}" data-entry="${id}" data-verdict="${state}" data-search-text="${esc(terms.join(" "))}">${esc(title)} — <strong>${labels[state]}</strong></a>`;
 }
 
-function sites(section: model.Section, index: number): Entry[][] {
-  const single = (entry: Entry) => [[entry]];
-  if (section.firstParty) {
-    const { id, title, result, evidence } = section.firstParty;
-    return single({
-      id: "finding-" + index,
-      state: result.verdict,
-      name: title,
-      file: id,
-      scope: evidence[0] ? model.rangeLabel(evidence[0]) : "",
-    });
-  }
-  const { findings } = section.prepared;
-  if (!findings.length)
-    return single({
-      id: "empty-" + index,
-      state: section.incomplete?.status ?? "empty",
-      name: "",
-      file: section.title,
-      scope: "",
-    });
-  const items = findings.map((finding): Entry => {
-    const { anchor } = finding;
-    const path = inspectPath(finding, section.target);
-    const location = anchor ? anchor.path + ":" + anchor.line : undefined;
-    const name = label(finding, path);
-    return {
-      id: finding.id,
-      state: model.findingState(finding),
-      file: location ? basename(location) : name,
-      name,
-      scope: scope(finding),
-      location,
-      finding,
-      path,
-    };
-  });
-  for (const group of Map.groupBy(items, (item) => item.file).values()) {
-    if (group.every((item) => item.location === group[0]!.location)) continue;
-    for (const item of group) if (item.location) item.file = item.location;
-  }
-  // Each variant keeps its own verdict and URL. Only exact source locations
-  // share a heading. Group order follows the highest-priority use at each site.
-  return [...Map.groupBy(items, (entry) => entry.location ?? entry).values()];
-}
-function searchTerms(entry: Entry, section: model.Section) {
-  const f = entry.finding;
-  return [
-    section.title,
-    ...(section.firstParty?.evidence.map(model.rangeLabel) ?? []),
-    entry.location,
-    entry.scope,
-    f?.item.location,
-    ...(entry.path?.frames.map((frame) => frame.label) ?? []),
-    f && f.kind !== "coverage" ? f.item.component : undefined,
-  ]
-    .filter(Boolean)
-    .join(" ");
-}
-function queueGroup({ section, sites }: Group, multi: boolean) {
-  const rows = sites
-    .map((variants) => {
-      const nested = variants.length > 1;
-      const key = (v: Entry) => JSON.stringify([v.name, v.scope, v.state]);
-      const repeats = Map.groupBy(variants, key);
-      const links = variants
-        .map((entry, i) => {
-          const name = entry.name === entry.file ? "" : entry.name;
-          const duplicate = repeats.get(key(entry))!.length > 1;
-          const detail = join([
-            entry.scope,
-            duplicate ? "Assessment " + (i + 1) : undefined,
-          ]);
-          return `<a class="queue-item" data-entry="${entry.id}" data-verdict="${entry.state}" data-search-text="${esc(searchTerms(entry, section))}" href="#${entry.id}">
-        <span class="queue-file${nested ? " sr-only" : ""}">${esc(entry.file)}</span>
-        ${name ? `<span class="queue-name">${esc(name)}</span>` : ""}
-        ${detail ? `<span class="queue-context">${esc(detail)}</span>` : ""}
-        ${status(entry.state)}
-      </a>`;
-        })
-        .join("");
-      if (!nested) return links;
-      const first = variants[0]!;
-      return `<div class="site-group"><div class="site-group-title queue-file">${esc(first.file)}</div>${links}</div>`;
-    })
-    .join("");
-  return `<div class="queue-group">${multi ? `<h3 class="queue-title">${esc(section.title)}</h3>` : ""}${rows}</div>`;
-}
-function rail(groups: Group[]): string {
-  const items = groups.flatMap((group) => group.sites.flat());
-  const otherStates = (
-    ["unresolved", "blocked", "pending", "empty"] as const
-  ).filter((s) => items.some((e) => e.state === s));
-  const buttons = [...model.verdictOrder, ...otherStates]
-    .map((s) => `<option value="${s}">${labels[s]}</option>`)
-    .join("");
-  const heading =
-    items.length && items.every((e) => !e.finding)
-      ? "Assessments"
-      : "Call sites";
-  const nav = groups
-    .map((group) =>
-      queueGroup(group, groups.length > 1 && !group.section.firstParty),
-    )
-    .join("");
+function navigation(rows: string[]) {
+  const options = Object.entries(labels).map(
+    ([value, label]) => `<option value="${value}">${label}</option>`,
+  );
   const tools =
-    items.length > 1
-      ? `<div class="rail-tools" data-js hidden>
-      <input aria-label="Search report" type="search" data-search placeholder="Search files or functions" autocomplete="off">
-      <select aria-label="Filter by verdict" data-verdict-filter><option value="">All verdicts</option>${buttons}</select>
-    </div>`
+    rows.length > 1
+      ? `<div hidden data-tools>
+    <label>Search index <input type="search" data-search></label>
+    <label>Verdict <select data-verdict-filter><option value="">All verdicts</option>${options.join("")}</select></label>
+    <output></output></div>`
       : "";
-  return `<aside class="rail">
-    <details class="rail-disclosure" open>
-      <summary class="rail-toggle">${heading}</summary>
-      <div class="rail-body">
-        <div class="rail-heading"><h2>${heading}</h2><span class="count" data-count aria-label="Visible assessments" aria-live="polite">${items.length}</span></div>
-        ${tools}
-        <nav aria-label="${heading}">${nav}</nav>
-        <p data-empty hidden>No matching assessments.</p>
-      </div>
-    </details>
-  </aside>`;
+  return `<nav aria-label="Report index"><details><summary>Report index · ${rows.length}</summary>
+    <div id="index">${tools}${list(rows)}</div></details></nav>`;
 }
 
 function packages(details: model.Advisory[]) {
@@ -222,54 +71,31 @@ function packages(details: model.Advisory[]) {
 }
 
 function advisoryDetails(details: model.Advisory[]) {
-  const functions = model.advisoryFunctions(details).map(code);
-  const sources = details.map(({ url, id }) => safeLink(url, id));
-  const field = (name: string, values: string[]) =>
-    values.length ? `<dt>${name}</dt><dd>${values.join("<br>")}</dd>` : "";
-  const rows =
-    field("Affected packages", packages(details)) +
-    field("Vulnerable functions", functions) +
-    field("Advisory sources", sources);
-  const body = rows ? `<dl class="facts">${rows}</dl>` : "";
-  return body
-    ? `<details class="advisory-more"><summary>Advisory details</summary>${body}</details>`
-    : "";
+  if (!details.length) return "";
+  const sources = details.map((a) => audit.safeLink(a.url, a.id));
+  return `<details><summary>Advisory details</summary>
+    ${group("Affected packages", list(packages(details)))}
+    ${group("Vulnerable functions", list(model.advisoryFunctions(details).map(code)))}
+    ${group("Advisory sources", list(sources))}</details>`;
 }
 
-function checkout(target: model.Report["target"]) {
-  if (!target) return '<p class="checkout">Checkout not recorded</p>';
-  const sha = esc(target.sha);
-  return `<div class="checkout"><span class="checkout-repo">Repository <code>${esc(target.repository)}</code></span><details class="checkout-commit"><summary>Analyzed commit <code title="${sha}">${sha.slice(0, 12)}</code></summary><code>${sha}</code></details></div>`;
+function outcome(section: model.Section) {
+  const { result, resultFindingIds, incomplete } = section;
+  if (incomplete)
+    return `<p><strong>${incomplete.heading}</strong> · ${prose(incomplete.reason)}</p>`;
+  if (!result) return "";
+  const links = resultFindingIds?.map(
+    (id) => `<a href="#${id}">${findingNumber(id)}</a>`,
+  );
+  return `<h3>Overall result — ${labels[result.verdict]}</h3>${para(result.reason)}
+    ${result.questions.length ? "<h4>Open questions</h4>" + list(result.questions.map(prose)) : ""}
+    <p>${result.review.status === "approved" ? "Independently reviewed" : "Not independently reviewed"}${result.review.reason ? " · " + prose(result.review.reason) : ""}</p>
+    ${links?.length ? "<p>Supporting findings: " + links.join(", ") + "</p>" : ""}`;
 }
 
-function captureSummary({ observations, prepared }: model.Section) {
-  if (!observations.length) return "";
-  const findings = prepared?.findings.filter((f) => f.capture) ?? [];
-  const { observed, limits } = model.captureCounts(observations);
-  return para(join([observed, ...model.counts(findings).outcomes, ...limits]));
-}
-
-function advisoryHeader(report: model.Report, section?: model.Section): string {
-  const details = section ? model.sectionAdvisories(section) : [];
-  const summary = details.find((d) => d.summary)?.summary;
-  const overview =
-    details.find((d) => d.overview)?.overview ?? report.description;
-  const id = section?.title ?? report.title;
-  const title = summary || id;
-  const eyebrow = join([
-    report.subjectKind === "package" ? report.title : undefined,
-    title !== id ? id : undefined,
-  ]);
-  return `<header class="advisory-head">
-   ${eyebrow ? `<p class="eyebrow">${esc(eyebrow)}</p>` : ""}
-   <h1>${prose(title)}</h1>
-   ${overview && overview !== title ? `<p class="overview">${prose(overview)}</p>` : ""}
-   ${advisoryDetails(details)}
-   ${section ? captureSummary(section) : ""}
-   ${section?.result ? `<section class="aggregate-result"><h2>Overall result ${status(section.result.verdict)}</h2>${para(section.result.reason)}${section.result.questions.length ? `<h3>Open questions</h3>${list(section.result.questions.map(prose))}` : ""}<p>${section.result.review.status === "approved" ? "Independently reviewed" : "Not independently reviewed"}${section.result.review.reason ? " · " + prose(section.result.review.reason) : ""}</p>${section.resultFindingIds?.length ? `<p>Supporting findings: ${section.resultFindingIds.map((id, i) => `<a href="#${esc(id)}">${i + 1}</a>`).join(", ")}</p>` : ""}</section>` : ""}
-   ${section?.analyses.length ? `<p>${section.analyses.map((a) => `${a.analyzer === "repository" ? "Repository" : "Stacks"} analyzer · ${esc(a.status)}${a.reason ? " · " + prose(a.reason) : ""}`).join("<br>")}</p>` : ""}
-   ${section?.incomplete ? `<p><strong>${section.incomplete.heading}</strong> · ${prose(section.incomplete.reason)}</p>` : ""}
- </header>`;
+function findingNumber(id: string) {
+  const [kind, , number] = id.split("-");
+  return (kind === "coverage" ? "Candidate " : "Finding ") + number;
 }
 
 const roles = {
@@ -282,227 +108,189 @@ const roles = {
 };
 const line = (path: string, n?: number) =>
   path + (n !== undefined ? ":" + n : "");
-// Consecutive frames with identical source share a set of related lines.
-// Highlighting the active line takes precedence over marking it as related.
-function relatedLines(frames: PathFrame[]) {
-  let lines: Set<number>;
-  return frames.map(({ code, line, omittedBefore }, i) => {
-    const prev = frames[i - 1]?.code?.excerpt;
-    const current = code?.excerpt;
-    if (!current) return;
-    if (
-      !prev ||
-      omittedBefore ||
-      current.path !== prev.path ||
-      current.commit !== prev.commit ||
-      current.startLine !== prev.startLine ||
-      current.text !== prev.text
-    )
+function callPath(
+  { basis, frames, destination, initialIndex, notes, caller }: PathInspector,
+  id: string,
+) {
+  if (!frames.length && !notes.length) return "";
+  // The path inspector reuses the exact citation for adjacent steps.
+  let lines = new Set<number>();
+  const related = frames.map(({ code, line, omittedBefore }, i) => {
+    if (omittedBefore || code?.excerpt !== frames[i - 1]?.code?.excerpt)
       lines = new Set();
     if (line !== undefined) lines.add(line);
     return lines;
   });
-}
-function frameContents(
-  frame: PathFrame,
-  id: string,
-  follow: boolean,
-  related?: Set<number>,
-) {
-  const { line: n, argument } = frame;
-  const code = frame.code?.excerpt;
-  if (!code)
-    return `<p class="unavailable">${esc(frame.unavailable || "No matching source excerpt in this report.")}</p>`;
-  const listing = renderDependencyCode(
-    code.text,
-    code.path,
-    code.startLine,
-    n ? new Set([n]) : undefined,
-    n && argument ? { line: n, expression: argument } : undefined,
-    follow,
-    related,
-  );
-  const position = esc(line(code.path, n));
-  const citation = `<a href="#${id}-source-${code.citationIndex + 1}">${position}</a>`;
-  return `<div class="code-meta">${citation}${code.commit ? `<span title="${esc(code.commit)}">${esc(code.commit.slice(0, 10))}</span>` : ""}</div>${listing}`;
-}
-function frameRows({ frames, initialIndex }: PathInspector, id: string) {
-  const related = relatedLines(frames);
-  const last = frames.findLastIndex((f) => f.role !== "gap");
-  return frames
-    .map((frame, index) => {
-      if (frame.role === "gap")
-        return `<p class="gap">${prose(frame.label)}</p>`;
-      const pathName = frame.code?.excerpt.path || frame.path;
-      const location = pathName ? line(basename(pathName), frame.line) : "";
-      const omitted = frame.omittedBefore;
-      const before = omitted
-        ? `<p class="gap">${model.quantity(omitted, "frame")} omitted from this report</p>`
-        : "";
-      return `${before}<details class="frame" id="${id}-frame-${index}" data-frame="${index}" data-role="${frame.role}"${index === initialIndex ? " open" : ""}>
-   <summary${frame.rawIndex === undefined ? "" : ` id="${id}-raw-${frame.rawIndex}"`}><span class="frame-role">${roles[frame.role]}</span><span class="frame-name">${esc(frame.label)}</span><span class="frame-location" title="${esc(pathName || "")}">${esc(join([location, frame.rawIndex !== undefined && "Frame " + frame.rawIndex]))}</span></summary>
-   <div class="frame-body">${frameContents(frame, id, index < last, related[index])}</div></details>`;
-    })
-    .join("");
-}
-function inspector(path: PathInspector, id: string) {
-  if (!path.frames.length && !path.notes.length) return "";
-  const frames = path.frames.filter((f) => f.role !== "gap");
-  const description =
-    path.basis === "captured" ? "Observed stack" : "Source review";
-  const heading =
-    frames.length === 1 && frames[0]?.role === "call_site"
-      ? "Call site"
-      : "Call path";
-  const { destination } = path;
-  const tools =
-    frames.length > 1
-      ? `<div class="inspector-tools" data-js hidden>
-   ${destination ? '<button type="button" data-jump="' + path.frames.indexOf(destination) + '">Jump to ' + roles[destination.role].toLowerCase() + "</button>" : ""}
-   <button type="button" data-prev aria-label="Previous frame" title="Previous frame">←</button>
-   <span data-position aria-live="polite"></span>
-   <button type="button" data-next aria-label="Next frame" title="Next frame">→</button>
-   <button type="button" data-expand aria-pressed="false">Expand all</button>
-   <button type="button" data-focus aria-pressed="false">Focus</button></div>`
+  const rows = frames.map((frame, i) => {
+    if (frame.role === "gap") return para("Gap · " + frame.label);
+    const { rawIndex, omittedBefore, line: n } = frame;
+    const excerpt = frame.code?.excerpt;
+    const path = excerpt?.path ?? frame.path;
+    const location = path ? line(path, n) : n && "Line " + n;
+    const raw = rawIndex === undefined ? "" : `Frame ${rawIndex} · `;
+    const before = omittedBefore
+      ? para(
+          model.quantity(omittedBefore, "frame") + " omitted from this report",
+        )
       : "";
-  return `<section class="inspector" data-inspector aria-label="${description}">
-   <div class="inspector-head"><div><p class="eyebrow">${description}</p><h3>${heading}</h3></div>${tools}</div>
-   ${frameRows(path, id)}
-   ${path.notes.length ? `<p class="inspector-notes">${esc(path.notes.join(" "))}</p>` : ""}</section>`;
+    const body = excerpt
+      ? `<a href="#${id}-source-${excerpt.citationIndex + 1}">Source reference ${excerpt.citationIndex + 1}</a>` +
+        audit.renderDependencyCode(
+          excerpt.text,
+          excerpt.startLine,
+          n,
+          frame.argument,
+          related[i],
+        )
+      : para(frame.unavailable ?? "No matching source excerpt in this report.");
+    const content =
+      rawIndex === undefined
+        ? body
+        : `<div id="${id}-raw-${rawIndex}">${body}</div>`;
+    return `${before}<details class="frame" data-role="${frame.role}"${i === initialIndex ? " open" : ""}>
+      <summary>${raw}${roles[frame.role]} · ${code(frame.label)} ${location ? code(location) : ""}</summary>
+      <div id="${id}-frame-${i}">${content}</div></details>`;
+  });
+  let jump = "";
+  if (destination && frames.length > 1) {
+    const target =
+      destination.rawIndex === undefined
+        ? "frame-" + frames.indexOf(destination)
+        : "raw-" + destination.rawIndex;
+    jump = `<a href="#${id}-${target}">Jump to ${roles[destination.role].toLowerCase()}</a>`;
+  }
+  const separate =
+    caller && !caller.frame && caller.cite.text !== undefined
+      ? `<h4>Cited call site · ${code(line(caller.site.path, caller.site.line))}</h4>
+       ${audit.renderDependencyCode(caller.cite.text, caller.cite.startLine, caller.site.line)}
+       <p>The capture does not link this source line to a specific frame.</p>`
+      : "";
+  return `<h4>${basis === "captured" ? "Captured stack · caller first" : "Source review"}</h4>
+    ${jump}${rows.join("")}${list(notes.map(prose))}${separate}`;
 }
+
 function conditions(f: model.Finding) {
   const conditions =
     f.kind === "coverage" ? [] : f.item.proof?.conditions || [];
   if (!conditions.length) return "";
   const evidence = f.item.evidence;
   const byPath = Map.groupBy(evidence.keys(), (i) => evidence[i]!.path);
-  return `<section class="conditions"><h3>Advisory conditions</h3>
-   <ul class="condition-list">${conditions
-     .map((c) => {
-       const refs = c.citations.map(({ path, line: n }) => {
-         const matches = (byPath.get(path) ?? []).filter((i) => {
-           const cite = evidence[i]!;
-           return cite.startLine <= n && n <= cite.endLine;
-         });
-         const label = esc(line(basename(path), n));
-         if (
-           !matches.length ||
-           new Set(matches.map((i) => evidence[i]!.commit)).size !== 1
-         )
-           return label;
-         return `<a href="#${f.id}-source-${matches[0]! + 1}" title="${esc(path)}">${label}</a>`;
-       });
-       return `<li data-condition="${c.status}"><span class="condition-state">${model.conditionLabels[c.status]}</span><div><strong>${prose(c.label)}</strong><p>${prose(c.explanation)}</p>${refs.length ? `<p class="condition-refs">${refs.join(" · ")}</p>` : ""}</div></li>`;
-     })
-     .join("")}</ul></section>`;
-}
-function decision(f: model.Finding) {
-  // Prefer a recorded deciding question over the full stack narrative, which remains in the evidence.
-  if (f.capture && f.kind === "use" && f.item.verdict === "unknown") {
-    const q = f.item.place.unresolvedQuestions[0];
-    if (q) return `<strong>Open question</strong> ${prose(q)}`;
-  }
-  return prose(f.item.reason);
-}
-// Repository evidence can identify the caller even when the profile has no
-// build binding for that frame. Display it independently of the captured path.
-function citedCaller(path: PathInspector) {
-  if (!path.caller || path.caller.frame) return "";
-  const { site, cite } = path.caller;
-  const excerpt = cite.text;
-  if (excerpt === undefined) return "";
-  return `<section class="inspector"><div class="inspector-head"><div><p class="eyebrow">Repository evidence</p><h3>Cited call site</h3></div></div>
-  <div class="frame-body"><div class="code-meta">${esc(line(site.path, site.line))}</div>${renderDependencyCode(excerpt, site.path, cite.startLine, new Set([site.line]))}</div>
-  <p class="inspector-notes">The capture does not link this source line to a specific frame.</p></section>`;
-}
-function evidencePreview(f: model.Finding) {
-  for (const c of f.item.evidence) {
-    const excerpt = c.text;
-    if (excerpt === undefined) continue;
-    return `<section class="inspector"><div class="inspector-head"><h3>Cited evidence</h3></div>
-     <div class="frame-body"><div class="code-meta">${esc(line(c.path, c.startLine))}</div>${renderDependencyCode(excerpt, c.path, c.startLine)}</div></section>`;
-  }
-  return "";
-}
-function content(section: model.Section, e: Entry) {
-  if (section.firstParty) {
-    const { coverage, evidence } = section.firstParty;
-    const sectionList = (title: string, items: string[]) =>
-      items.length ? `<h2>${title}</h2>${list(items)}` : "";
-    return (
-      sectionList("Coverage", coverage.map(prose)) +
-      sectionList(
-        "Evidence",
-        evidence.map(
-          (cite) => code(model.rangeLabel(cite)) + " — " + prose(cite.reason),
-        ),
+  const rows = conditions.map((c) => {
+    const refs = c.citations.map(({ path, line: n }) => {
+      const matches = (byPath.get(path) ?? []).filter((i) =>
+        containsLine(evidence[i]!, path, n),
+      );
+      const label = esc(line(path, n));
+      if (
+        !matches.length ||
+        new Set(matches.map((i) => evidence[i]!.commit)).size !== 1
       )
-    );
-  }
-  const f = e.finding;
-  if (!f) {
-    if (section.incomplete)
-      return section.incomplete.status === "pending"
-        ? "<h2>Investigation pending</h2>"
-        : `<h2>Investigation blocked</h2>${para(section.incomplete.reason)}`;
-    return `<h2>No findings</h2><p>${section.observations.length ? "No stacks from this capture were assessed." : "No dependency use was reviewed."}</p>`;
-  }
-  const path = e.path!;
-  const source = path.frames.find((fr) => fr.role === "source");
-  const sink = path.destination;
-  const title =
-    source && sink ? source.label + " → " + sink.label : e.name || e.file;
-  const component =
-    f.kind !== "coverage" && f.item.component
-      ? f.item.component + (f.item.version ? " " + f.item.version : "")
-      : "";
-  const context = join([
-    f.analyzer === "stacks" ? "Stacks analyzer" : "Repository analyzer",
-    component,
-    e.scope,
-  ]);
-  const deciding = f.item.place?.unresolvedQuestions[0];
-  return `<header class="finding-head">
-       <div class="finding-line"><h2>${esc(title)}</h2>${status(e.state)}</div>
-       ${context ? `<p class="finding-scope">${esc(context)}</p>` : ""}
-       <p class="decision">${decision(f)}</p>
-     </header>
-     ${citedCaller(path)}
-     ${inspector(path, e.id) || evidencePreview(f)}
-     ${conditions(f)}
-     ${deciding && deciding !== f.item.reason ? `<div class="deciding-check"><h3>What would decide this</h3><p>${prose(deciding)}</p></div>` : ""}
-     ${findingAudit(f)}`;
+        return label;
+      return `<a href="#${f.id}-source-${matches[0]! + 1}" title="${esc(path)}">${label}</a>`;
+    });
+    return `<strong data-condition="${c.status}">${model.conditionLabels[c.status]} · ${prose(c.label)}</strong>
+        ${para(c.explanation)}${refs.join(" · ")}`;
+  });
+  return group("Advisory conditions", list(rows));
 }
+
+function sectionBody(section: model.Section, i: number, index: string[]) {
+  const id = "check-" + (i + 1);
+  const { firstParty, prepared, title, observations } = section;
+  if (firstParty) {
+    const { result, evidence, coverage } = firstParty;
+    const key = "finding-" + (i + 1);
+    index.push(
+      indexLink(key, result.verdict, title, evidence.map(model.rangeLabel)),
+    );
+    return `<h2 id="${key}">${esc(title)}</h2>${outcome(section)}
+      <h3>Coverage</h3>${list(coverage.map(prose))}
+      <h3>Evidence</h3>${list(evidence.map((c) => code(model.rangeLabel(c)) + " — " + prose(c.reason)))}`;
+  }
+  const { findings } = prepared;
+  const emptyId = "empty-" + (i + 1);
+  if (!findings.length)
+    index.push(
+      indexLink(emptyId, section.incomplete?.status ?? "empty", title),
+    );
+  const { reviewed, unresolved, outcomes } = model.counts(findings);
+  const capture = model.captureCounts(observations);
+  const summary = join([
+    reviewed,
+    unresolved,
+    ...outcomes,
+    observations.length ? capture.observed : undefined,
+    ...capture.limits,
+  ]);
+  // Keep variants of one exact call site together in verdict priority order.
+  const sites = Map.groupBy(findings, (f) =>
+    f.anchor ? line(f.anchor.path, f.anchor.line) : f,
+  );
+  const articles = [...sites.values()].flat().map((f) => {
+    const path = inspectPath(f, section.target);
+    const state = model.findingState(f);
+    const site = f.anchor && line(f.anchor.path, f.anchor.line);
+    const scope = f.capture
+      ? [f.capture.id, model.captureContext(f.capture)]
+      : [...(f.item.services ?? []).map((s) => s.name), ...model.placeScope(f)];
+    const component =
+      f.kind === "use"
+        ? [f.item.component, f.item.version].filter(Boolean).join(" ")
+        : "";
+    const label = findingNumber(f.id) + " · " + f.label;
+    const name = join([title, site, label, ...scope]);
+    index.push(
+      indexLink(f.id, state, name, [
+        component,
+        ...path.frames.map((frame) => frame.label),
+      ]),
+    );
+    return `<article id="${f.id}">
+      <h3>${esc(label)} — ${labels[state]}</h3>
+      <p>${esc(join([f.analyzer === "stacks" ? "Stacks analyzer" : "Repository analyzer", site, component, ...scope]))}</p>
+      ${audit.decision(f)}${callPath(path, f.id)}${conditions(f)}${audit.findingAudit(f)}
+      <p class="back"><a href="#index">Back to index</a> · <a href="#${id}">Overall result</a></p>
+    </article>`;
+  });
+  const details = model.sectionAdvisories(section);
+  const heading = details[0]?.summary || title;
+  const empty = observations.length
+    ? "No stacks from this capture were assessed."
+    : "No dependency use was reviewed.";
+  return `<h2${findings.length ? "" : ` id="${emptyId}"`}>${prose(heading === title ? title : title + " · " + heading)}</h2>
+    ${details.map((a) => (a.summary !== heading ? para(a.summary) : "") + para(a.overview)).join("")}
+    ${advisoryDetails(details)}${outcome(section)}
+    ${section.analyses.map((a) => para(join([a.analyzer === "repository" ? "Repository analyzer" : "Stacks analyzer", a.status, a.reason]))).join("")}
+    ${findings.length || observations.length ? para(summary) : ""}
+    <a href="#${id}-scope">Limitations and search coverage</a>
+    ${articles.join("") || (section.incomplete ? "" : "<h3>No findings</h3>" + para(empty))}
+    <h3 id="${id}-scope">Investigation scope</h3>${audit.sectionAudit(section)}`;
+}
+
+const hash = createHash("sha256").update(reportInteractions).digest("base64");
+const policy = `default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-${hash}'; base-uri 'none'; form-action 'none'`;
+const htmlReportHeader = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="${policy}"><meta name="referrer" content="no-referrer">`;
 
 export function renderDependencyReport(value: unknown): string {
   const report = model.prepareDependencyReport(value);
-  const groups = report.sections.map((section, i) => ({
-    section,
-    sites: sites(section, i + 1),
-  }));
-  const pages = groups
-    .map(({ section, sites }, i) => {
-      const articles = sites
-        .flat()
-        .map(
-          (e) =>
-            `<article class="finding" data-finding id="${e.id}" data-verdict="${e.state}">${content(section, e)}</article>`,
-        );
-      return `<section class="advisory" data-section id="check-${i + 1}">
-  ${advisoryHeader(report, section)}
-  ${articles.join("")}
-  ${sectionAudit(section)}</section>`;
-    })
-    .join("");
-  const hash = createHash("sha256").update(reportInteractions).digest("base64");
-  const policy = `default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-${hash}'; base-uri 'none'; form-action 'none'`;
-  const empty = `${advisoryHeader(report)}${report.status === "blocked" ? `<p><strong>Investigation blocked</strong> · ${prose(report.reason ?? "No vulnerability could be assessed.")}</p>` : "<p>No vulnerabilities were recorded.</p>"}`;
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="${policy}"><meta name="referrer" content="no-referrer">
-<title>${esc(report.title)} · Validation report</title><style>${reportStyles}</style></head>
-<body><header class="masthead"><span class="brand">Codex Security</span><span class="product">Validation report</span>${checkout(report.target)}</header>
-<div class="workspace">${rail(groups)}
-  <main class="reader"><p data-no-results hidden>No findings match these filters.</p>${pages || empty}</main>
-</div><script>${reportInteractions}</script></body></html>\n`;
+  const { title, target, sections } = report;
+  const index: string[] = [];
+  const pages = sections.map(
+    (section, i) => `<section class="advisory" id="check-${i + 1}">
+    ${sectionBody(section, i, index)}
+    <p class="back"><a href="#index">Back to index</a></p>
+  </section>`,
+  );
+  return `${htmlReportHeader}
+<title>${esc(title)} · Validation report</title><style>${reportStyles}</style></head>
+<body><header class="masthead">Codex Security · Validation report
+<h1>${esc(title)}</h1>${para(report.description)}
+<p>${target ? "Repository " + code(target.repository) + " · Analyzed commit " + code(target.sha) : "Checkout not recorded"}</p>
+${report.status === "blocked" ? "<strong>Investigation blocked</strong>" + para(report.reason) : ""}
+</header>
+${index.length ? navigation(index) : ""}
+<main id="results">${pages.join("") || (report.status === "blocked" ? "" : "<p>No vulnerabilities were recorded.</p>")}</main>
+<script>${reportInteractions}</script></body></html>\n`;
 }
