@@ -421,8 +421,8 @@ test("reads older and extended receipts around malformed events without losing p
     collection: { ...events[0]!.collection, extension: 3 },
     validationDisposition: "deferred" as const,
   };
-  const measurement = {
-    ...measurementFromUsage({ input_tokens: 3, output_tokens: 1 }, "unpriced"),
+  const partial = {
+    ...measurement(4, -1),
     coverage: "partial" as const,
     missingThreadCount: 1,
     extension: 2,
@@ -430,53 +430,41 @@ test("reads older and extended receipts around malformed events without losing p
   const end = {
     ...events[1]!,
     command: start.command,
-    measurement: { ...measurement, cost: {} },
+    measurement: partial,
+  };
+  const failed = {
+    ...events[1]!,
+    eventId: "stub",
+    attemptId: "stub",
+    usageScopeId: "stub",
+    outcome: "failed" as const,
+  };
+  const stub = {
+    ...failed,
+    measurement: { coverage: "complete", cost: {} },
   };
   const corrupt = { ...end, attemptId: "bad", eventId: "bad", command: 42 };
   await writeFile(
     join(directory, "telemetry", `${journal.attemptId}.jsonl`),
-    [start, corrupt, end].map((e) => JSON.stringify(e)).join("\n"),
+    [start, corrupt, end, stub].map((e) => JSON.stringify(e)).join("\n"),
   );
   const saved = await readOperationTelemetry(directory);
   expect(saved.parseFailures).toBe(1);
   expect(saved.events).toEqual([
     { ...start, resumed: false },
-    { ...end, measurement: { ...measurement, cost: null } },
+    { ...end, measurement: { ...partial, cost: null } },
+    failed,
   ]);
   expect(summarizeOperationTelemetry(saved.events)).toMatchObject({
-    attempts: 1,
-    outcomes: { completed: 1 },
+    attempts: 2,
+    outcomes: { completed: 1, failed: 1 },
+    observedCostUsd: 0,
+    totalEstimatedCostUsd: null,
     observedTokens: 4,
     totalTokens: null,
     pricedAttempts: 0,
   });
 });
-
-test.each([{}, { estimatedUsd: -1 }])(
-  "a saved cost with no valid estimate leaves the attempt unpriced: %p",
-  async (cost) => {
-    const directory = await temporaryDirectory();
-    const journal = await startJournal(directory);
-    await journal.finish("failed");
-    const { events } = await readOperationTelemetry(directory);
-    await writeFile(
-      join(directory, "telemetry", `${journal.attemptId}.jsonl`),
-      JSON.stringify({
-        ...events[1],
-        measurement: { coverage: "complete", cost },
-      }),
-    );
-    const saved = await readOperationTelemetry(directory);
-    expect(saved.parseFailures).toBe(0);
-    expect(saved.events[0]).not.toHaveProperty("measurement");
-    expect(summarizeOperationTelemetry(saved.events)).toMatchObject({
-      attempts: 1,
-      pricedAttempts: 0,
-      observedCostUsd: 0,
-      totalEstimatedCostUsd: null,
-    });
-  },
-);
 
 test.each(["operationId", "usageScopeId"] as const)(
   "an incomplete resume binding preserves its %s",
@@ -636,14 +624,17 @@ test("a canceled scan, cumulative resume and fresh retry charge each usage scope
   const scan = await startJournal(directory, { context });
   context.parentAttemptId = "next";
   await scan.bindScan("canceled-scan");
-  scan.measurement = measurement(4, 0.05);
+  scan.measurement = measurement(4, 0.1);
   await scan.finish("canceled");
 
+  const observed: OperationTelemetryEvent[] = [];
   const resume = await startJournal(directory, {
     resumeScanId: "canceled-scan",
+    onEvent: (event) => observed.push(structuredClone(event)),
   });
+  expect(observed[0]?.resumed).toBe(true);
   await resume.bindScan("canceled-scan");
-  resume.measurement = measurement(7, 0.1);
+  resume.measurement = measurement(7, 0.05);
   await resume.finish("completed", { findingCount: 1 });
   await resume.finish("canceled");
 
@@ -655,6 +646,14 @@ test("a canceled scan, cumulative resume and fresh retry charge each usage scope
 
   const { events } = await readOperationTelemetry(directory);
   expect(events).toHaveLength(6);
+  expect(finishedAttempt(observed)).toMatchObject({
+    operationId: "batch",
+    usageScopeId: scan.attemptId,
+    resumed: true,
+  });
+  expect(observed).toEqual(
+    events.filter((e) => e.attemptId === resume.attemptId),
+  );
   for (const event of events.filter((e) => e.attemptId === scan.attemptId))
     expect(event.parentAttemptId).toBe("first");
   for (const input of [events, [...events].reverse().concat(events)]) {
@@ -669,12 +668,7 @@ test("a canceled scan, cumulative resume and fresh retry charge each usage scope
   }
 });
 
-test.each([false, true])(
-  "counts cumulative resume costs, retries, cached results and interrupted calls, deferred resume %j",
-  checkAttemptSummary,
-);
-
-async function checkAttemptSummary(deferred: boolean) {
+test("counts a deferred resume, retry, cached result and interrupted call", async () => {
   const directory = await temporaryDirectory();
   const first = await startJournal(directory);
   await first.bindScan("synthetic-scan");
@@ -684,13 +678,11 @@ async function checkAttemptSummary(deferred: boolean) {
   const observed: OperationTelemetryEvent[] = [];
   const resumed = await startJournal(directory, {
     resumeScanId: "synthetic-scan",
-    deferPersistence: deferred ? "workflow" : undefined,
+    deferPersistence: "workflow",
     onEvent: (event) => observed.push(structuredClone(event)),
   });
-  if (deferred) {
-    expect(observed).toEqual([]);
-    await resumed.activatePersistence([]);
-  }
+  expect(observed).toEqual([]);
+  await resumed.activatePersistence([]);
   const binding = await bindingFile(directory);
   const prior = join(directory, "old-binding");
   await link(binding, prior);
@@ -760,7 +752,7 @@ async function checkAttemptSummary(deferred: boolean) {
       totalEstimatedCostUsd: null,
     });
   }
-}
+});
 
 test("summarizes cached, partial and unlinked usage without double counting", () => {
   const timestamp = "2026-01-01T00:00:00Z";

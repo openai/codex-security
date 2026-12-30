@@ -6,7 +6,6 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
-  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -58,7 +57,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map(removeTemporaryDirectory));
 });
 
-test("binds exact requested scopes and preserves unrelated JSON values", () => {
+test("binds exact scopes and preserves unrelated JSON, symlinks and POSIX modes", () => {
   const scopes = [
     "src",
     "src/runtime.py",
@@ -74,6 +73,10 @@ test("binds exact requested scopes and preserves unrelated JSON values", () => {
     f.manifest,
     '{"scan":{"scope":{"includePaths":["old"],"excludePaths":["excluded"]}},"integer":9007199254740993,"negativeInteger":-9007199254740993,"values":[-0.0,1e20,1e-7],"nested":{"9":{},"1":[]}}',
   );
+  const target = join(f.root, "manifest-target.json");
+  renameSync(f.manifest, target);
+  if (process.platform !== "win32") chmodSync(target, 0o640);
+  symlinkSync(target, f.manifest, "file");
   const result = run(
     f,
     [
@@ -86,6 +89,9 @@ test("binds exact requested scopes and preserves unrelated JSON values", () => {
   expect(result.stdout).toBe(
     `Bound 8 requested scopes into the scan contract${newline}`,
   );
+  expect(realpathSync(f.manifest)).toBe(target);
+  if (process.platform !== "win32")
+    expect(statSync(target).mode & 0o777).toBe(0o640);
   const contents = readFileSync(f.manifest, "utf8");
   expect(contents).toMatch(/"integer":\s*9007199254740993/);
   expect(contents).toMatch(/"negativeInteger":\s*-9007199254740993/);
@@ -212,24 +218,6 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
-test.skipIf(process.platform === "win32")(
-  "preserves output symlinks and file modes",
-  () => {
-    const f = fixture();
-    const target = join(f.root, "manifest-target.json");
-    writeFileSync(target, readFileSync(f.manifest), { mode: 0o640 });
-    chmodSync(target, 0o640);
-    rmSync(f.manifest);
-    symlinkSync(target, f.manifest);
-    expect(run(f).status).toBe(0);
-    expect(realpathSync(f.manifest)).toBe(target);
-    expect(
-      JSON.parse(readFileSync(target, "utf8")).scan.scope.includePaths,
-    ).toEqual(JSON.parse(readFileSync(f.scopes, "utf8")));
-    expect(statSync(target).mode & 0o777).toBe(0o640);
-  },
-);
-
 for (const location of ["absolute", "relative", "unc"] as const)
   test.skipIf(
     process.platform !== "win32" ||
@@ -323,12 +311,17 @@ for (const location of ["absolute", "relative", "unc"] as const)
     },
   );
 
-for (const [args, status] of [
-  [[], 2],
-  [["--help"], 0],
-  [["--", "--help"], 2],
-] as [string[], number][]) {
-  test(`reports argument status for ${JSON.stringify(args)}`, () => {
-    expect(run(fixture(), args).status).toBe(status);
-  });
-}
+test("shows help but rejects missing options and positional help before binding", () => {
+  const f = fixture();
+  const before = readFileSync(f.manifest);
+  const help = run(f, ["--help"]);
+  expect(help.status).toBe(0);
+  expect(help.stdout).toContain("--helper bind-repo-scopes");
+  const flags = ["--scopes-file", f.scopes, "--manifest", f.manifest];
+  for (const args of [[], [...flags, "--", "--help"]]) {
+    const result = run(f, args);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("--helper bind-repo-scopes");
+    expect(readFileSync(f.manifest)).toEqual(before);
+  }
+});
