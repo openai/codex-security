@@ -577,21 +577,13 @@ test("checks a sparse checkout only where every tracked file is present", async 
   git(repo, "add", ".");
   git(repo, "commit", "-qm", "Add service");
   git(repo, "sparse-checkout", "set", "--no-cone", "/service/");
-  let calls = 0;
+  const reply = mock(respondWithAssessment);
   const check = (directory: string) =>
-    run(
-      ["validate", finding.title, "--json"],
-      (args, output) => {
-        calls++;
-        return respondWithAssessment(args, output);
-      },
-      undefined,
-      directory,
-    );
+    run(["validate", finding.title, "--json"], reply, undefined, directory);
   const root = await check(repo);
   expect(root.status).not.toBe(0);
-  expect(root.stderr).toContain("sparse checkout leaves out tracked files");
-  expect(calls).toBe(0);
+  expect(root.stderr).toContain("git sparse-checkout disable");
+  expect(reply).not.toHaveBeenCalled();
 
   const service = await check(join(repo, "service"));
   expect(service.status, service.stderr).toBe(0);
@@ -601,7 +593,13 @@ test("checks a sparse checkout only where every tracked file is present", async 
   git(repo, "update-index", "--skip-worktree", "service/src.js");
   const flagged = await check(repo);
   expect(flagged.status, flagged.stderr).toBe(0);
-  expect(calls).toBe(2);
+  expect(reply).toHaveBeenCalledTimes(2);
+
+  writeSource(repo, "service/src.js", "export const page = other;\n");
+  expect((await check(repo)).stderr).toContain("search scope differs");
+  expect(git(repo, "ls-files", "-t", "service/src.js")).toBe(
+    "S service/src.js",
+  );
 });
 
 test("plain validation uses the standalone assessment before the first commit", async () => {

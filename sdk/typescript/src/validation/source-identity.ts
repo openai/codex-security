@@ -1,12 +1,12 @@
 import { createHash, hash } from "node:crypto";
-import { lstat, realpath } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
 import { z } from "zod";
 import { portableRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
 import { parseGitRemote } from "../git-remote.js";
 import { readRegularInputFileBytes } from "../prompt-files.js";
-import { gitOutput, nullIfMissingPath } from "../targets.js";
+import { gitOutput } from "../targets.js";
 
 export const dependencyGitCommitSchema = z
   .string()
@@ -61,55 +61,55 @@ export async function readDependencyTarget(
   return sha && repository ? { repository, sha } : undefined;
 }
 
-/** Git reports no change for tracked files that a sparse checkout leaves out. */
-export async function sparseCheckoutOmits(
-  repository: string,
-  paths: string[],
-  signal?: AbortSignal,
-) {
-  const tracked = await gitOutput(
-    repository,
-    ["ls-files", "-v", "-z", "--", ...paths],
-    signal,
-    { overrides: localObjects },
-  );
-  for (const entry of tracked.split("\0"))
-    // A file can carry the same flag and still be on disk.
-    if (
-      /^[Ss] /u.test(entry) &&
-      !(await lstat(join(repository, entry.slice(2))).catch(nullIfMissingPath))
-    )
-      return true;
-  return false;
-}
-
 /** A negative worktree search cannot clear a changed scope at the pinned commit. */
 export async function dependencyScopeChanged(
   repository: string,
   revision: string,
   paths: string[],
   signal?: AbortSignal,
+  findingInputs?: ReadonlySet<string>,
 ) {
-  const changes = await gitOutput(
-    repository,
-    [
-      "diff",
-      "--name-only",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--no-renames",
-      "--relative",
-      "-z",
-      revision,
-      "--",
-      ...paths,
-    ],
-    signal,
-    { overrides: localObjects },
+  // In sparse mode Git clears skip-worktree for files on disk, so diff sees
+  // their edits and ls-files tags only omitted paths. Leave the index intact.
+  const mode = [
+    "--no-optional-locks",
+    "-c",
+    "core.sparseCheckout=true",
+    "-c",
+    "sparse.expectFilesOutsideOfPatterns=false",
+  ];
+  const git = (...args: string[]) =>
+    gitOutput(repository, [...mode, ...args, "--", ...paths], signal, {
+      overrides: localObjects,
+    });
+  const others = findingInputs ? ["--others", "--exclude-standard"] : [];
+  const files = await git("ls-files", "--cached", "-t", "-z", ...others);
+  if (/(?:^|\0)S /u.test(files)) {
+    if (findingInputs)
+      throw new CodexSecurityError(
+        "The search scope omits tracked files. Restore them with `git sparse-checkout disable` or run validation from a fully checked out directory that the finding paths refer to.",
+      );
+    return true;
+  }
+  // Supplied findings and progress logs can live alongside the source.
+  if (findingInputs)
+    for (const entry of files.split("\0"))
+      if (
+        entry.startsWith("? ") &&
+        !findingInputs.has(join(repository, entry.slice(2)))
+      )
+        return true;
+  const changes = await git(
+    "diff",
+    "--name-only",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--relative",
+    "-z",
+    revision,
   );
-  return (
-    changes.length > 0 || (await sparseCheckoutOmits(repository, paths, signal))
-  );
+  return changes.length > 0;
 }
 
 /** Resolve the exact regular blob in the requested commit, including when the worktree is dirty. */
@@ -222,22 +222,14 @@ export function createFindingSourceCheck(
   return {
     prefix,
     gitPath,
-    async changed() {
-      const scope = prefix || ".";
-      if (await dependencyScopeChanged(repository, commit, [scope], signal))
-        return true;
-      // The caller can keep inputs and progress logs alongside the source.
-      // They cannot serve as evidence unless they also exist in the commit.
-      const untracked = await gitOutput(
+    changed: () =>
+      dependencyScopeChanged(
         repository,
-        ["ls-files", "--others", "--exclude-standard", "-z", "--", scope],
+        commit,
+        [prefix || "."],
         signal,
-        { overrides: localObjects },
-      );
-      return untracked
-        .split("\0")
-        .some((path) => path && !nonSourcePaths.has(join(repository, path)));
-    },
+        nonSourcePaths,
+      ),
     async verify(ranges: SourceRange[]) {
       const files = Map.groupBy(ranges, (range) => gitPath(range.path));
       for (const [path, citations] of files) {
