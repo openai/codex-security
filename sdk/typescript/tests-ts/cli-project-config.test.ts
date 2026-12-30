@@ -25,12 +25,7 @@ import { snykSarif } from "./support/snyk-import-fixtures.js";
 import { rejecting, throwing } from "./support/errors.js";
 import { registeredCampaignResult } from "./support/multiscan.js";
 import { expectCliExit } from "./support/cli-expect.js";
-import {
-  createCliTest,
-  captureCli,
-  failingOutput,
-  runCapturedCli,
-} from "./support/cli-run.js";
+import { createCliTest, failingOutput } from "./support/cli-run.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "cli-project-config-");
 
@@ -55,20 +50,18 @@ async function dryRun(
       { environment: env, prepareRuntime, createCodex },
       { surface: "cli" },
     );
-  const { runCli, stdout, stderr } = createCliTest(main);
-  const status = await runCli(
+  const { stdout, stderr } = await expectCliExit(
+    error === undefined ? 0 : 2,
     ["scan", "-c", input.config, "--dry-run", "--json", ...flags],
     deps,
   );
-  expect(status, stderr.text()).toBe(error === undefined ? 0 : 2);
   expect(createCodex).not.toHaveBeenCalled();
   expect(prepareRuntime).not.toHaveBeenCalled();
-  if (error) expect(stderr.text().toLowerCase()).toContain(error.toLowerCase());
-  const plan = JSON.parse(stdout.text());
-  if (flags.includes("--verbose") && status === 0) {
+  if (error) expect(stderr.toLowerCase()).toContain(error.toLowerCase());
+  const plan = JSON.parse(stdout);
+  if (flags.includes("--verbose") && error === undefined) {
     for (const event of ["scan.configuration", "scan.preflight.completed"]) {
       const log = stderr
-        .text()
         .split("\n")
         .find((line) =>
           line.startsWith("codex-security: debug: " + event + " "),
@@ -159,12 +152,11 @@ test("init writes unpinned starters and preserves user changes on retry", async 
     [["init", "--json"], join(root, "codex-security.yaml")],
     [["init", "link/../starter.json", "--json"], join(parent, "starter.json")],
   ] as const) {
-    const output = captureCli(main, "stdout");
-    expect(await output.run(args, deps)).toBe(0);
-    expect(JSON.parse(output.text())).toEqual({ path });
+    const { stdout } = await expectCliExit(0, args, deps);
+    expect(JSON.parse(stdout)).toEqual({ path });
     expect((await readProjectConfig(path)).input).toEqual({});
     await writeFile(path, "edited");
-    expect(await runCapturedCli(main, args, deps)).toBe(2);
+    await expectCliExit(2, args, deps);
     expect(await readFile(path, "utf8")).toBe("edited");
   }
 });
@@ -190,15 +182,17 @@ test.each(["sync", "async"] as const)(
 test("init shows how to select a custom config and info reports the same preview", async () => {
   const file = "config for review.yaml";
   const deps = dependencies({ currentDirectory: await temporaryDirectory() });
-  const init = captureCli(main, "stdout", true);
-  expect(await init.run(["init", file], deps)).toBe(0);
+  const { stdout: init } = await expectCliExit(0, ["init", file], deps, {
+    stdout: true,
+  });
   const preview = "codex-security scan . -c 'config for review.yaml' --dry-run";
-  expect(init.text()).toContain(preview);
-  const info = captureCli(main, "stdout", true);
-  expect(await info.run(["info", "-c", file], deps)).toBe(0);
-  expect(info.text()).toContain(preview);
-  expect(info.text()).toContain("Scope: repository");
-  expect(info.text()).not.toContain("codex.reasoning");
+  expect(init).toContain(preview);
+  const { stdout: info } = await expectCliExit(0, ["info", "-c", file], deps, {
+    stdout: true,
+  });
+  expect(info).toContain(preview);
+  expect(info).toContain("Scope: repository");
+  expect(info).not.toContain("codex.reasoning");
 });
 
 test("init encodes URI-sensitive directories in YAML and JSON schema references", async () => {
@@ -222,7 +216,7 @@ test("init encodes URI-sensitive directories in YAML and JSON schema references"
   const deps = dependencies({ currentDirectory: workspace });
   for (const name of ["starter.yaml", "starter.json"]) {
     const path = join(root, name);
-    expect(await runCapturedCli(main, ["init", path, "--json"], deps)).toBe(0);
+    await expectCliExit(0, ["init", path, "--json"], deps);
     const { input } = await readProjectConfig(path);
     const reference = new URL(input.$schema!, pathToFileURL(path));
     expect(reference.href).toBe(pathToFileURL(schema).href);
@@ -1704,20 +1698,18 @@ test.each([
       config: {},
       ...extra,
     };
-    const { stdout, stderr, runCli } = createCliTest(main);
     const onRun = mock();
-    expect(
-      await runCli(
-        ["scans", "rerun", "saved", "--json", "--full-output"],
-        dependencies({
-          currentDirectory: repository,
-          onWorkbench: async () => ({ recipe, scanId: "saved" }),
-          onRun,
-        }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(message);
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["scans", "rerun", "saved", "--json", "--full-output"],
+      dependencies({
+        currentDirectory: repository,
+        onWorkbench: async () => ({ recipe, scanId: "saved" }),
+        onRun,
+      }),
+    );
+    expect(stderr).toContain(message);
+    expect(JSON.parse(stdout)).toMatchObject({
       ok: false,
       error: { message: expect.stringContaining(message) },
     });
