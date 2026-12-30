@@ -98,7 +98,10 @@ import { checkmarxSelection } from "./checkmarx-repository.js";
 import { continuumReportRepositories } from "./continuum-findings.js";
 import { veracodeReportRepositories } from "./veracode-findings.js";
 import { inspectorReportRepository } from "./inspector-findings.js";
-import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
+import {
+  declaredScannerRepositoryUrl,
+  validScannerRepositoryUrl,
+} from "./scanner-repository-url.js";
 import { armorCodeRepositoryUrls } from "./armorcode-findings.js";
 import { hasNativeApiiroData } from "./apiiro-findings.js";
 import { sonarRepositoryUrls } from "./sonar-findings.js";
@@ -491,6 +494,10 @@ function fetchAliasMatchers<
 
 /** A credential-free Sonar repository binding from a supported Git fetch transport. */
 export function sonarRepositoryForRemote(origin: string): string | undefined {
+  return verifiedGitUrl(origin, "sonar");
+}
+
+function verifiedGitUrl(origin: string, binding: "sonar" | "azure") {
   try {
     if (/[\s\\\p{Cc}?#]/u.test(origin)) return;
     const remote = parseGitRemote(origin);
@@ -503,28 +510,24 @@ export function sonarRepositoryForRemote(origin: string): string | undefined {
       ? remote.path
       : /^[^:/]+:\/\/[^/]+\/(.+)$/u.exec(origin)?.[1];
     if (!path) return;
-    const hostname = url.hostname.toLowerCase();
-    let candidate: string | undefined;
-    if (url.protocol === "http:" || url.protocol === "https:") {
-      candidate = `${url.origin}/${path}`;
-    } else if (url.username === "git" && isGitHubSshOverHttps(url)) {
-      candidate = `https://github.com/${path}`;
-    } else if (
-      isGitSsh(url.protocol) &&
-      url.username === "git" &&
-      (!url.port || url.port === "22") &&
-      isPublicGitHost(hostname)
-    ) {
-      candidate = `https://${hostname}/${path}`;
-    } else {
-      candidate = azureReposHttpsUrl(url, path);
+    let source = azureReposHttpsUrl(url, path);
+    if (binding === "sonar") {
+      const hostname = url.hostname.toLowerCase();
+      if (url.protocol === "http:" || url.protocol === "https:") {
+        source = `${url.origin}/${path}`;
+      } else if (url.username === "git" && isGitHubSshOverHttps(url)) {
+        source = `https://github.com/${path}`;
+      } else if (
+        isGitSsh(url.protocol) &&
+        url.username === "git" &&
+        (!url.port || url.port === "22") &&
+        isPublicGitHost(hostname)
+      ) {
+        source = `https://${hostname}/${path}`;
+      }
+      source = source?.replace(/\.git$/iu, "");
     }
-    if (!candidate) return;
-    const source = declaredScannerRepositoryUrl(
-      candidate.replace(/\.git$/iu, ""),
-      "Sonar",
-      "local",
-    );
+    if (!source || !validScannerRepositoryUrl(source, "local")) return;
     const candidateRemote = remoteRepository(origin, "sonar", true);
     const target = remoteRepository(source, "sonar", true);
     if (isGitSsh(url.protocol) && candidateRemote?.account !== "git") return;
@@ -757,19 +760,13 @@ export async function requireMatchingRepository(
     const target = identity(source.url);
     if (target && targets.some((remote) => matchingRemote(remote, target)))
       continue;
-    // Azure's SSH clone URL has a second spelling on dev.azure.com.
-    // Verify the original Git transport and path before accepting that alias.
+    // Keep the raw path, including any literal .git in the Azure repository name.
     const azurePath =
       !bound &&
-      /^https:\/\/dev\.azure\.com(?::443)?(\/.+)$/iu.exec(source.url)?.[1];
+      /^https:\/\/dev\.azure\.com(?::443)?(\/.+?)\/?$/iu.exec(source.url)?.[1];
     if (azurePath) {
-      const key = repositoryUrlKey(`https://dev.azure.com${azurePath}`);
-      if (
-        comparable.some((remote) => {
-          const verified = sonarRepositoryForRemote(remote);
-          return verified !== undefined && repositoryUrlKey(verified) === key;
-        })
-      )
+      const url = `https://dev.azure.com${azurePath}`;
+      if (comparable.some((remote) => verifiedGitUrl(remote, "azure") === url))
         continue;
     }
     allSourcesMatched = false;

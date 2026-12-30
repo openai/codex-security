@@ -1324,24 +1324,26 @@ describe("local normalized scanner findings", () => {
   );
 
   test.each([
-    "git@ssh.dev.azure.com:v3/example/My%20Project/repo",
-    "ssh://git@ssh.dev.azure.com/v3/example/My%20Project/repo",
-  ])(
-    "matches the Azure Repos SSH remote %s to its HTTPS URL",
-    async (remote) => {
-      const { match } = await fixture({ remote });
-      const path = "/example/My%20Project/_git/repo";
-      for (const source of [
-        "https://dev.azure.com" + path,
-        "https://dev.azure.com:443" + path,
-        "https://ssh.dev.azure.com/v3/example/My%20Project/repo",
-      ]) {
-        expect((await match(source)).matchesRepositoryRemote).toBe(true);
-        await expect(match(source + "-other")).rejects.toThrow(mismatch);
-      }
-      await expect(match("https://dev.azure.com:8443" + path)).rejects.toThrow(
-        mismatch,
+    ["git@ssh.dev.azure.com:", "repo", "repo.git"],
+    ["ssh://git@ssh.dev.azure.com/", "repo.git", "repo"],
+  ] as const)(
+    "matches Azure Repos remote %s with exact repository name %s",
+    async (prefix, name, other) => {
+      const sshPath = "v3/example/My%20Project/" + name;
+      const { match } = await fixture({ remote: prefix + sshPath });
+      const path = "/example/My%20Project/_git/";
+      const url = "https://dev.azure.com" + path;
+      const result = await match(
+        url + name,
+        "https://dev.azure.com:443" + path + name,
+        "https://ssh.dev.azure.com/" + sshPath,
       );
+      expect(result.matchesRepositoryRemote).toBe(true);
+      await expect(match(url + other)).rejects.toThrow(mismatch);
+      await expect(match(url + name + "-other")).rejects.toThrow(mismatch);
+      await expect(
+        match("https://dev.azure.com:8443" + path + name),
+      ).rejects.toThrow(mismatch);
     },
   );
 
