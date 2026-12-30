@@ -5,7 +5,7 @@ const osSuffix =
 // Bundler can write any CPU before the OS. Keep common prerelease labels
 // in raw versions like 1.2.4-rc1-linux. Bare alpha is itself a CPU.
 const cpuSuffix =
-  /-(?!alpha\d+$|(?:beta|pre|preview|rc)\d*$)(?:\w+|universal\.x86_64)$/iu;
+  /-(?!alpha\d+$|(?:beta|dev|nightly|pre|preview|rc|snapshot)\d*$)(?:\w+|universal\.x86_64)$/iu;
 
 function parse(version: string) {
   const raw = version.trim();
