@@ -103,7 +103,12 @@ function composerPackages(text: string) {
   const pins: PackagePin[] = [];
   for (const row of rows.flat()) {
     const pkg = asRecord(row);
-    if (!pkg) throw new Error("Expected a Composer package.");
+    if (
+      !pkg ||
+      typeof pkg["name"] !== "string" ||
+      typeof pkg["version"] !== "string"
+    )
+      throw new Error("Expected a Composer package with a name and version.");
     const notify = pkg["notification-url"];
     // Older lockfiles record the plain HTTP address.
     if (

@@ -12,6 +12,9 @@ const stabilities = [
   ["patch", "pl", "p"],
 ];
 
+export const isComposerRelease = (version: string) =>
+  release.test(version.trim());
+
 function parse(version: string) {
   const [, numeric, stability = "stable", serial = ""] =
     release.exec(version.trim()) ?? [];

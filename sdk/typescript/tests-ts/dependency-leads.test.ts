@@ -771,6 +771,51 @@ test("warns once for affected missing releases and fails before model work in st
   expect(warnings[0]).toContain("--dependency-source");
 });
 
+test("Packagist matches point to advisory export when source cannot be resolved", async () => {
+  await using tmp = await scopedTemporaryDirectory("composer-lock-");
+  await using output = await scopedTemporaryDirectory("composer-scan-");
+  const name = "lib/codec";
+  await writeJson(join(tmp.path, "composer.lock"), {
+    packages: [
+      {
+        name,
+        version: "v1.2.3",
+        "notification-url": "https://packagist.org/downloads/",
+      },
+    ],
+  });
+  const options: DependencyResolution = {
+    repository: tmp.path,
+    scanDir: output.path,
+    scope: ".",
+    excludePaths: [],
+    signal: new AbortController().signal,
+    onSources() {},
+    async request() {
+      return osvArchive({
+        id: "GHSA-example",
+        affected: [
+          { package: { ecosystem: "Packagist", name }, versions: ["1.2.3"] },
+        ],
+      });
+    },
+    async run() {
+      throw new Error("Unexpected source resolution");
+    },
+  };
+  await expect(resolveDependencies(options)).rejects.toThrow(
+    "dependency alerts",
+  );
+  const warnings: string[] = [];
+  await resolveDependencies({
+    ...options,
+    warn: (message) => warnings.push(message),
+  });
+  expect(warnings[0]).toContain("Packagist:lib/codec@v1.2.3");
+  expect(warnings[0]).toContain("dependency alerts");
+  expect(warnings[0]).not.toContain("--dependency-source");
+});
+
 test("an external wheel supplies source only for a matching lockfile release", async () => {
   await using tmp = await scopedTemporaryDirectory("external-wheel-");
   const repository = join(tmp.path, "repo");

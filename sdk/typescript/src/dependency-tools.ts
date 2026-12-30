@@ -425,20 +425,24 @@ function missingSources(
     .sort();
   const examples =
     names.slice(0, 3).join(", ") + (names.length > 3 ? ", …" : "");
-  const absent = missing.filter((pin) => !pin.locations.length);
+  const supported = missing.filter((pin) => pin.ecosystem !== "Packagist");
+  const absent = supported.filter((pin) => !pin.locations.length);
   const byEcosystem = Array.from(
     Map.groupBy(absent, (pin) => pin.ecosystem),
     ([ecosystem, versions]) => ecosystem + " " + versions.length,
   ).sort();
-  const message =
-    `Missing readable local source for ${missing.length} matched dependency version${missing.length === 1 ? "" : "s"} (${examples}). ` +
-    (absent.length
-      ? `Locked versions without a local installation (${byEcosystem.join(", ")}). `
-      : "") +
-    "Provide matching source in the checkout" +
-    (missing.some((pin) => pin.lockfiles)
-      ? " or pass --dependency-source <dir> for locked versions."
-      : ".");
+  let message = `Missing readable local source for ${missing.length} matched dependency version${missing.length === 1 ? "" : "s"} (${examples}).`;
+  if (supported.length < missing.length)
+    message +=
+      " Packagist source resolution is unavailable. Use cs dependency alerts to export Packagist matches.";
+  if (absent.length)
+    message += ` Locked versions without a local installation (${byEcosystem.join(", ")}).`;
+  if (supported.length)
+    message +=
+      " Provide matching source in the checkout" +
+      (supported.some((pin) => pin.lockfiles)
+        ? " or pass --dependency-source <dir> for locked versions."
+        : ".");
   if (!warn)
     throw new ConfigurationError(
       message +

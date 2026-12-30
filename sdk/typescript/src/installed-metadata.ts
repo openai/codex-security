@@ -3,7 +3,7 @@ import semverValid from "semver/functions/valid.js";
 import { parse as parseToml } from "smol-toml";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import type { InstalledPackage, PackagePin } from "./dependency-leads.js";
-import { compareComposerVersions } from "./validation/composer-version.js";
+import { isComposerRelease } from "./validation/composer-version.js";
 import { isPythonVersion } from "./validation/python-version.js";
 import { asRecord } from "./record.js";
 
@@ -18,8 +18,7 @@ const versionChecks = {
   npm: semverValid,
   "crates.io": semverValid,
   PyPI: isPythonVersion,
-  Packagist: (version: string) =>
-    compareComposerVersions(version, version) !== undefined,
+  Packagist: isComposerRelease,
 };
 
 export function packageRelease(
