@@ -32,8 +32,9 @@ export async function prepareLocalExternalImport(
   options: LocalExternalImportOptions,
   dependencies: LocalExternalImportDependencies = {},
 ) {
-  const { environment, runWorkbench, signal } = dependencies;
+  const { runWorkbench, signal } = dependencies;
   signal?.throwIfAborted();
+  const environment = { ...(dependencies.environment ?? process.env) };
   const settings = snapshotImportOptions(options);
   const readerSources = distinctSourceRepositories(
     snapshotSourceRepositories(dependencies.sourceRepositories),

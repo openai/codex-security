@@ -1009,6 +1009,25 @@ returned `preview`, then call `import()` to save locally or `publish()` to
 upload. The [scanner import guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md)
 list the supported report formats and destinations for each provider.
 
+Local imports recheck the checkout, Git metadata and workbench state path
+before committing. If the workbench detects a change before SQLite commits,
+it rolls back the batch. Prepare a new preview before saving.
+
+The workbench associates imported findings, versions and publication
+receipts with the checkout directory and its Git metadata at the selected
+path. A replacement checkout has separate history, even with the same
+remote. Restore the original checkout at that path to resume the original
+import. If the checkout has been removed, local readback by path is available
+when the history identifies a single checkout. Selecting pinned versions for
+publication and recording receipts require the checkout to be present.
+
+Older workbench rows that identify a checkout only by path stay in SQLite,
+but no checkout can list them, publish them or inherit their receipts. The
+workbench cannot tell which directory originally occupied that path. Review
+the original scanner export and import it again in the intended checkout.
+This creates new finding and import IDs. Repeating that import in the same
+checkout reuses the new finding IDs.
+
 For CrowdStrike FCS reports, set `sourceCheckout` in the third argument of
 `prepareExternalPublication` or `prepareNormalizedExternalPublication` to
 the directory that FCS scanned. It defaults to the current working directory.
