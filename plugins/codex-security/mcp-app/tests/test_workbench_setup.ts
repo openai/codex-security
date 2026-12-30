@@ -62,11 +62,14 @@ test(
     await mkdir(plain);
     const unborn = targetPath + "-unborn";
     git("init", "-q", unborn);
-    for (const path of [plain, unborn, targetPath, subdir, linked, bare])
-      assert.deepEqual(
-        inspectTarget(path).target,
-        await command("inspect-target", { targetPath: path }),
-      );
+    const metadata = (path: string) =>
+      inspectTarget(path).target.targetMetadata;
+    assert.equal(metadata(plain).reviewChangesSupported, false);
+    const empty = metadata(unborn);
+    assert.equal(empty.isWorktree, true);
+    assert.equal(empty.hasHead, false);
+    assert.equal(metadata(bare).isWorktree, false);
+    assert.equal(metadata(subdir).reviewChangesSupported, false);
 
     const first = {
       targetPath,
@@ -75,20 +78,38 @@ test(
       diffTargetKind: "commit",
       diffHeadRevision: "HEAD",
     };
-    assert.deepEqual(
-      (await inspectSetup(first)).setup,
-      await command("inspect-setup", first),
-    );
+    const baseRevision = git("rev-parse", "HEAD").trim();
+    assert.deepEqual((await inspectSetup(first)).setup.diffTarget, {
+      kind: "commit",
+      baseRevision: git("hash-object", "-t", "tree", "--stdin").trim(),
+      headRevision: baseRevision,
+    });
     commit("--allow-empty", "-qm", "next");
-    for (const setup of [
-      first,
-      { ...first, diffTargetKind: "range", diffBaseRevision: "HEAD~" },
-      { targetPath, scope: subdir, mode: "standard" },
-    ])
-      assert.deepEqual(
-        (await inspectSetup(setup)).setup,
-        await command("inspect-setup", setup),
-      );
+    const headRevision = git("rev-parse", "HEAD").trim();
+    const scoped = await inspectSetup({
+      targetPath,
+      scope: subdir,
+      mode: "standard",
+    });
+    assert.equal(scoped.setup.scope, "part");
+    const root = scoped.setup.target.targetMetadata;
+    assert.equal(root.revision, headRevision);
+    assert.equal(root.branch, git("symbolic-ref", "--short", "HEAD").trim());
+    assert.equal(root.commitSubject, "next");
+    const { targetMetadata: detached } = await command("inspect-target", {
+      targetPath: linked,
+    });
+    assert.equal(detached.detachedHead, true);
+    assert.equal(detached.revision, baseRevision);
+    assert.equal(detached.commitSubject, "fixture");
+    for (const kind of ["commit", "range"]) {
+      const { diffTarget } = await command("inspect-setup", {
+        ...first,
+        diffTargetKind: kind,
+        diffBaseRevision: "HEAD~",
+      });
+      assert.deepEqual(diffTarget, { kind, baseRevision, headRevision });
+    }
     for (const [selection, error] of [
       [{ targetPath: bare }, /bare Git/],
       [{ scope: "escape" }, /stay inside/],
@@ -104,7 +125,6 @@ test(
     ] as const) {
       const setup = { targetPath, mode: "standard", scope: ".", ...selection };
       await assert.rejects(inspectSetup(setup), error);
-      await assert.rejects(command("inspect-setup", setup), error);
     }
     // Even an explicitly selected executable inside an enclosing checkout cannot run.
     const trap = join(targetPath, "git");
@@ -121,9 +141,9 @@ test(
   "commit review reads the raw first parent even for a large shallow commit",
   linux,
   async (t) => {
-    const { targetPath, commit, command } = await createRepositoryHistory(t);
-    const revision = () =>
-      inspectTarget(targetPath).target.targetMetadata.revision;
+    const { targetPath, git, commit, command } =
+      await createRepositoryHistory(t);
+    const revision = () => git("rev-parse", "HEAD").trim();
     const parent = revision();
     const message = join(targetPath, "message");
     await writeFile(message, "next\n\n" + "x".repeat(16 * 1024 * 1024));
@@ -136,43 +156,36 @@ test(
       diffTargetKind: "commit",
       diffHeadRevision: "HEAD",
     };
-    const { setup } = await inspectSetup(args);
+    const setup = await command("inspect-setup", args);
     assert.equal(setup.diffTarget.baseRevision, parent);
-    assert.deepEqual(setup, await command("inspect-setup", args));
+    assert.equal(setup.diffTarget.headRevision, revision());
   },
 );
 
 test(
-  "workspace setup writes match the CLI and never rebind unresolved checkout history",
+  "workspace setup follows the selected checkout and rolls back rejected saves",
   linux,
   async (t) => {
-    const { command, openDatabase, state, targetPath, linked } =
+    const { command, git, openDatabase, state, targetPath, linked } =
       await createLinkedHistory(t);
     const workspaceId = randomUUID();
-    const path = join(state, "native.sqlite3");
-    const compare = async (name: string, fields: Record<string, string>) => {
-      const args = { workspaceId, ...fields };
-      const expected = await command(name, args);
-      const native = await workspaceCommand(path, name, args);
-      assert.deepEqual({ ...native, updatedAt: expected.updatedAt }, expected);
-      return native;
-    };
+    const path = join(state, "workbench.sqlite3");
+    const save = (fields: Record<string, string>) =>
+      workspaceCommand(path, "save-workspace", { workspaceId, ...fields });
+    const reopen = (threadId = "owner") =>
+      workspaceCommand(path, "get-workspace", { workspaceId, threadId });
     const basic = { mode: "standard", scope: ".", targetPath };
-    await compare("create-workspace", {
+    await command("create-workspace", {
       ...basic,
       workspaceId: "urn:uuid:" + workspaceId,
       threadId: "owner",
       targetTitle: "Mine",
       targetSummary: "Summary",
     });
-    await compare("save-workspace", { ...basic, userContext: "User context" });
-    const diff = {
-      targetPath: linked,
-      scope: ".",
-      mode: "diff",
-      diffTargetKind: "commit",
-      diffHeadRevision: "HEAD",
-    };
+    const initial = await save({ ...basic, userContext: "User context" });
+    assert.equal(initial.targetTitle, "Mine");
+    assert.equal(initial.targetSummary, "Summary");
+    assert.equal(initial.userContext, "User context");
     const working = {
       targetPath: linked,
       scope: ".",
@@ -180,58 +193,63 @@ test(
       diffTargetKind: "working_tree",
     };
     await writeFile(join(linked, "untracked"), "A");
-    const workingSetup = await compare("save-workspace", working);
-    await compare("get-workspace", { threadId: "owner" });
+    const workingSetup = await save(working);
     await writeFile(join(linked, "untracked"), "B");
-    const stale = {
-      ...working,
-      workspaceId,
-      diffContentDigest: workingSetup.diffTarget.contentDigest,
-    };
     await assert.rejects(
-      workspaceCommand(path, "save-workspace", stale),
+      command("save-workspace", {
+        ...working,
+        workspaceId,
+        diffContentDigest: workingSetup.diffTarget.contentDigest,
+      }),
       /contents changed/,
     );
-    await assert.rejects(command("save-workspace", stale), /contents changed/);
-    const setup = await compare("save-workspace", {
-      ...diff,
+    const stale = await reopen();
+    assert.equal(stale.setupValidation.valid, false);
+    assert.match(stale.setupValidation.error, /contents changed/);
+    assert.deepEqual(stale.diffTarget, workingSetup.diffTarget);
+    const setup = await save({
+      ...working,
+      diffTargetKind: "commit",
+      diffHeadRevision: "HEAD",
       targetSummary: "",
     });
-    assert.match(setup.targetSummary, /^Commit [0-9a-f]{7}$/u);
-    await compare("get-workspace", { threadId: "owner" });
-    await assert.rejects(
-      workspaceCommand(path, "get-workspace", {
-        workspaceId,
-        threadId: "other",
-      }),
-      /not found in this thread/,
+    assert.equal(setup.targetPath, linked);
+    const revision = git("rev-parse", "HEAD").trim();
+    assert.equal(setup.targetSummary, "Commit " + revision.slice(0, 7));
+    await assert.rejects(reopen("other"), /not found in this thread/);
+    const db = openDatabase();
+    const targets = db.prepare(
+      "SELECT id,current_path,git_checkout_root,repository_identity FROM security_targets ORDER BY current_path",
     );
-    const db = new DatabaseSync(path);
-    t.after(() => db.close());
-    const rows = (db: DatabaseSync) =>
-      db
-        .prepare(
-          "SELECT id,current_path,git_checkout_root,repository_identity FROM security_targets ORDER BY id",
-        )
-        .all();
-    assert.deepEqual(rows(db), rows(openDatabase()));
+    const before = targets.all();
+    assert.deepEqual(
+      before.map((row) => row.current_path),
+      [targetPath, linked],
+    );
+    assert.ok(before[0].repository_identity);
+    assert.equal(before[0].repository_identity, before[1].repository_identity);
 
     const plain = targetPath + "-plain";
     await mkdir(plain);
     db.exec(
       "CREATE TRIGGER reject_setup BEFORE UPDATE ON workspaces BEGIN SELECT RAISE(ABORT, 'stop setup'); END",
     );
-    await assert.rejects(
-      workspaceCommand(path, "save-workspace", {
-        ...basic,
-        workspaceId,
-        targetPath: plain,
-      }),
-      /stop setup/,
-    );
-    assert.deepEqual(rows(db), rows(openDatabase()));
+    await assert.rejects(save({ ...basic, targetPath: plain }), /stop setup/);
+    assert.deepEqual(targets.all(), before);
+    assert.deepEqual(await reopen(), setup);
     db.exec("DROP TRIGGER reject_setup");
-    await compare("save-workspace", { ...basic, targetPath: plain });
+    const rebound = await save({ ...basic, targetPath: plain });
+    assert.equal(rebound.targetPath, plain);
+    // A plain sibling shares any enclosing checkout that contains TMPDIR.
+    const outer = targets.all().find((row) => row.current_path === plain)!;
+    const root = outer.git_checkout_root;
+    assert.ok(root);
+    for (const row of before) {
+      assert.equal(
+        row.git_checkout_root,
+        root === plain ? row.current_path : root,
+      );
+    }
     const config = join(state, "config.toml");
     t.after(
       replaceEnvironment({ CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: config }),
@@ -251,51 +269,41 @@ test(
         },
       }),
     };
-    assert.deepEqual(
-      await inspectionCommand("inspect-setup", deep),
-      await command("inspect-setup", deep),
-    );
-    const saved = await compare("save-workspace", deep);
+    const saved = await save(deep);
+    assert.equal(saved.validationProvider, "continuum");
+    assert.match(saved.validationNotice, /selected/);
     for (const invalid of [{ settings: {} }, { path: "project" }])
       await assert.rejects(
-        workspaceCommand(path, "save-workspace", {
-          ...deep,
-          workspaceId,
-          deepScanProjectJson: JSON.stringify(invalid),
-        }),
+        save({ ...deep, deepScanProjectJson: JSON.stringify(invalid) }),
         /requires a path and settings object/,
       );
     await writeFile(
       config,
       '[deep_scan]\nworkers = "auto"\nmax_time_hours = 1.5\n',
     );
-    const selected = await inspectionCommand("inspect-setup", deep);
-    assert.deepEqual(selected, await command("inspect-setup", deep));
+    const selected = await command("inspect-setup", deep);
     assert.equal(selected.deepScanConfig.settings.workers, 2);
     assert.equal(selected.deepScanConfig.settings.maxTimeHours, 1.5);
     assert.equal(selected.deepScanConfig.sources.maxTimeHours, "legacy");
     assert.equal(selected.deepScanConfig.legacyConfigPath, config);
     await writeFile(config, "[deep_scan]\nunknown = 1\n");
-    await assert.rejects(
-      inspectionCommand("inspect-setup", deep),
-      /Unknown Codex Security Deep Scan configuration unknown/,
-    );
-    await assert.rejects(
-      workspaceCommand(path, "save-workspace", { ...deep, workspaceId }),
-      /Unknown Codex Security Deep Scan configuration unknown/,
-    );
-    assert.deepEqual(
-      await workspaceCommand(path, "get-workspace", {
-        workspaceId,
-        threadId: "owner",
-      }),
-      saved,
-    );
+    const unknown = /Unknown Codex Security Deep Scan configuration unknown/;
+    await assert.rejects(inspectionCommand("inspect-setup", deep), unknown);
+    await assert.rejects(save(deep), unknown);
+    assert.deepEqual(await reopen(), saved);
 
     await rename(join(targetPath, ".git"), join(targetPath, "old.git"));
     // An unscanned checkout can be rebound when its Git metadata is removed.
-    await compare("save-workspace", basic);
-    assert.deepEqual(rows(db), rows(openDatabase()));
+    assert.equal(
+      (await save(basic)).targetMetadata.isGit,
+      rebound.targetMetadata.isGit,
+    );
+    const [main, sibling] = targets.all();
+    assert.equal(main.id, before[0].id);
+    assert.notEqual(main.repository_identity, before[0].repository_identity);
+    if (rebound.targetMetadata.isGit) assert.ok(main.repository_identity);
+    else assert.equal(main.repository_identity, null);
+    assert.deepEqual(sibling, before[1]);
   },
 );
 
@@ -319,9 +327,9 @@ test(
       (await command("get-scan", { scanId })).reviewerFeedbackPath,
       feedback,
     );
-    const saved = await workspaceCommand(path, "get-workspace", args);
+    const saved = await command("get-workspace", args);
     assert.equal(saved.results.reviewerFeedbackPath, undefined);
-    assert.deepEqual(saved, await command("get-workspace", args));
+    assert.equal(saved.results.scanId, scanId);
     await assert.rejects(
       workspaceCommand(path, "get-workspace", {
         ...args,
@@ -359,6 +367,7 @@ test(
       /not a readable local directory/,
     );
     assert.equal(invalid.targetPath, missing);
+    assert.equal(invalid.scope, "src");
     const db = openDatabase();
     const binding = db.prepare(
       "SELECT target_id, target_path_unvalidated,rejected_checkout_roots_json FROM workspaces WHERE id=?",
