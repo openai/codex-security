@@ -635,11 +635,12 @@ async function checkDirectWorkers(program: "daybreak_blue" | "standard") {
   const git = Bun.which("git")!;
   // A local launch may pin this Git, but workers must not search the
   // same directory for a Node launcher pointing into the scan target.
-  if (process.platform !== "win32") {
-    await symlink(git, join(mixed, "git"));
-    await writeFile(join(repository, "node"), "checkout-owned");
-    await symlink(join(repository, "node"), join(mixed, "node"));
-  }
+  const windows = process.platform === "win32";
+  const gitAlias = join(mixed, windows ? "git.exe" : "git");
+  const node = windows ? "node.exe" : "node";
+  await symlink(git, gitAlias, "file");
+  await writeFile(join(repository, node), "checkout-owned");
+  await symlink(join(repository, node), join(mixed, node), "file");
   environment["PATH"] = [repository, mixed, hostPath].join(delimiter);
   const prompt = join(repository, "prompt.md");
   await writeFile(prompt, "Test scan.");
@@ -705,10 +706,8 @@ async function checkDirectWorkers(program: "daybreak_blue" | "standard") {
             .split(delimiter)
             .map(toNamespacedPath);
           expect(directories).not.toContain(toNamespacedPath(repository));
-          if (process.platform !== "win32") {
-            expect(directories).not.toContain(mixed);
-            expect(launch.git).toBe(join(mixed, "git"));
-          }
+          expect(directories).not.toContain(toNamespacedPath(mixed));
+          expect(toNamespacedPath(launch.git)).toBe(toNamespacedPath(gitAlias));
         }
         expect(fresh.threadId).toBeString();
         expect(fresh).toMatchObject({ ...expected, resumed: false });

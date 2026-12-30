@@ -207,26 +207,24 @@ test("a failed lookup sanitizes PATH for a tool installed later", async () => {
   }
 });
 
-posix(
-  "hosted Git comes from PATH after excluding an unchecked Node launcher",
-  async () => {
-    const { root, repository, trusted } = await fixture();
-    const mixed = join(root, "mixed");
-    await mkdir(mixed);
-    await binary(join(mixed, git));
-    await binary(join(trusted, git));
-    await binary(join(repository, "node"));
-    await symlink(join(repository, "node"), join(mixed, "node"));
-    const inspected = await inspectTrustedExecutable(
-      git,
-      { PATH: [mixed, trusted].join(delimiter) },
-      repository,
-      "hosted",
-    );
-    expect(inspected.executable).toBe(join(trusted, git));
-    expect(inspected.environment["PATH"]).toBe(trusted);
-  },
-);
+test("hosted Git comes from PATH after excluding an unchecked Node launcher", async () => {
+  const { root, repository, trusted } = await fixture();
+  const mixed = join(root, "mixed");
+  await mkdir(mixed);
+  await binary(join(mixed, git));
+  await binary(join(trusted, git));
+  const node = windows ? "node.exe" : "node";
+  await binary(join(repository, node));
+  await symlink(join(repository, node), join(mixed, node), "file");
+  const inspected = await inspectTrustedExecutable(
+    "git",
+    { PATH: [mixed, trusted].join(delimiter) },
+    repository,
+    "hosted",
+  );
+  expect(inspected.executable).toBe(join(trusted, git));
+  expect(inspected.environment["PATH"]).toBe(trusted);
+});
 
 posix(
   "an explicitly selected launcher escapes both protected lexical and canonical parents",
