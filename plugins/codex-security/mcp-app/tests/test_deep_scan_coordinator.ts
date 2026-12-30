@@ -26,6 +26,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { testDeepScanLifecycle } from "./deep_scan_lifecycle_cases.ts";
 import {
   DeepScanCoordinatorRegistry,
@@ -1727,8 +1728,7 @@ test("worker_finished follows the terminal failure write even if executor cleanu
     delete fixture.run.workerUsageDirectory;
     const update = store.updateWorker.bind(store);
     store.updateWorker = async (input) => {
-      if (input.terminalFailure)
-        await new Promise<void>((resolve) => setImmediate(resolve));
+      if (input.terminalFailure) await setImmediate();
       return update(input);
     };
     const message = "Request blocked by cyberPolicy.";
