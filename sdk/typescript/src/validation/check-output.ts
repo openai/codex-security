@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 import { closeSync, fstatSync, openSync, writeFileSync } from "node:fs";
-import { link, lstat, open, stat, unlink } from "node:fs/promises";
+import { lstat, open, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Formatter } from "incur";
 import * as reachability from "./reachability.js";
 import * as schema from "./report/schema.js";
 import { parseSubject } from "./package.js";
+import { publishExclusive } from "../runtime.js";
 import { formatSecurityPolicyText } from "../security-policy.js";
 import { asRecord } from "../record.js";
 import { CodexSecurityError, errorMessage } from "../errors.js";
@@ -364,8 +365,8 @@ export async function writeDependencyReportFile(
   try {
     await file.writeFile(body).finally(() => file.close());
     signal.throwIfAborted();
-    // Publish the complete file without replacing a concurrent writer.
-    await link(temporary, reportFile);
+    // The exclusive copy fallback can expose the path before the save finishes.
+    await publishExclusive(temporary, reportFile);
   } finally {
     await unlink(temporary).catch(() => {});
   }

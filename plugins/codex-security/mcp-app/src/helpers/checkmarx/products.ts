@@ -1,3 +1,4 @@
+import { asRecord } from "../../record";
 import { decodeReport } from "../../checkmarx-encoding";
 import { parseArgs } from "node:util";
 import { hasRequiredFindingText } from "../../contract-values";
@@ -123,8 +124,8 @@ function one(cx: string, scanId: string, blocked: Boundary, work: string) {
       name,
     ],
     verify(path: string) {
-      const id = JSON.parse(
-        decodeUtf8(readFile(path)).replace(/^\ufeff/u, ""),
+      const id = asRecord(
+        JSON.parse(decodeUtf8(readFile(path)).replace(/^\ufeff/u, "")),
       )?.scanID;
       if (typeof id !== "string" || id.toLowerCase() !== scanId.toLowerCase())
         throw new Error(

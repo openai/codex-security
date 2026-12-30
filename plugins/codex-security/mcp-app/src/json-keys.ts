@@ -12,7 +12,7 @@ export function duplicateJsonKey(source: string): string | undefined {
       const end = i + 1;
       while (i + 1 < source.length && /\s/u.test(source[i + 1]!)) i++;
       if (source[i + 1] !== ":") continue;
-      const key: string = JSON.parse(source.slice(start, end));
+      const key = JSON.parse(source.slice(start, end)) as string;
       const keys = objects.at(-1)!;
       if (keys.has(key)) return key;
       keys.add(key);

@@ -39,8 +39,7 @@ function stableJson(value: unknown): string {
   return JSON.stringify(value, jsonFields);
 }
 
-export const pathKey = (value: string) =>
-  windows ? value.toLowerCase() : value;
+const pathKey = (value: string) => (windows ? value.toLowerCase() : value);
 
 function inside(path: string, root: string, allowMissing = false): string {
   const result = windows
@@ -78,7 +77,7 @@ export function candidateRelativePath(value: unknown): string {
   return raw;
 }
 
-export function relativeFile(
+function relativeFile(
   value: unknown,
   root: string,
   sources?: ReadonlyMap<string, CandidateSource>,

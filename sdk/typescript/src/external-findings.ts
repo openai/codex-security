@@ -128,7 +128,7 @@ export function validateSourceRecords(
 
 export const sourceSummarySchema = sourceRecords.omit({ findings: true });
 
-export function hasNoExternalRecords(input: ExternalFindings): boolean {
+function hasNoExternalRecords(input: ExternalFindings): boolean {
   return input.read === 0 && !input.findings.length && !input.excluded.length;
 }
 
@@ -174,7 +174,7 @@ export function reportForJson(report: ExternalFindings["report"]) {
 }
 
 const isScannerError = Error.isError ?? isNativeError;
-export const nativeErrorStackGetter = Object.getOwnPropertyDescriptor(
+const nativeErrorStackGetter = Object.getOwnPropertyDescriptor(
   new Error(),
   "stack",
 )?.get;

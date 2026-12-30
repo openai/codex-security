@@ -518,11 +518,9 @@ export async function acquireCodexSecurityCredentialHomeLock(
       throw error;
     }
 
-    const heartbeat = setInterval(async () => {
-      try {
-        const now = new Date();
-        await utimes(lock, now, now);
-      } catch {}
+    const heartbeat = setInterval(() => {
+      const now = new Date();
+      utimes(lock, now, now).catch(() => {});
     }, CREDENTIAL_LOCK_HEARTBEAT_MILLISECONDS);
     heartbeat.unref();
 
@@ -1884,16 +1882,11 @@ export async function writeScanDraft(
 ) {
   for (const name of ["scan-manifest.json", "findings.json"] as const) {
     signal?.throwIfAborted();
+    const contents = JSON.stringify(documents[name], null, 2) + "\n";
     const temporary = join(scanDir, `.${randomUUID()}.tmp`);
-    const file = await open(temporary, "wx");
+    const file = await open(temporary, "wx", 0o600);
     try {
-      try {
-        await file.writeFile(`${JSON.stringify(documents[name], null, 2)}\n`, {
-          signal,
-        });
-      } finally {
-        await file.close();
-      }
+      await file.writeFile(contents, { signal }).finally(() => file.close());
       signal?.throwIfAborted();
       await publishExclusive(temporary, join(scanDir, name));
     } finally {

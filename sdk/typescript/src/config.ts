@@ -342,13 +342,8 @@ export function resolveCommandAuthConfig(
     for (const provider of Object.values(providers)) {
       if (!isObject(provider) || !isObject(provider["auth"])) continue;
       const auth = provider["auth"];
-      const cwd = auth["cwd"];
-      if (
-        cwd == null ||
-        (typeof cwd === "string" && !/^~(?:[/\\]|$)/u.test(cwd))
-      ) {
-        auth["cwd"] = resolve(home, cwd ?? ".");
-      }
+      auth["cwd"] ??= ".";
+      resolveConfigPath(auth, "cwd", home);
     }
   }
   return resolved;
@@ -824,10 +819,8 @@ export async function writePrivateConfig(
   const parent = dirname(path);
   await mkdir(parent, { recursive: true, mode: 0o700 });
   const temporary = join(parent, `.${randomUUID()}.config.toml.tmp`);
-  let created = false;
+  const handle = await open(temporary, "wx", 0o600);
   try {
-    const handle = await open(temporary, "wx", 0o600);
-    created = true;
     try {
       await handle.chmod(0o600);
       await handle.writeFile(contents, "utf8");
@@ -836,11 +829,9 @@ export async function writePrivateConfig(
       await handle.close();
     }
     await rename(temporary, path);
-    created = false;
-  } finally {
-    if (created) {
-      await unlink(temporary).catch(() => undefined);
-    }
+  } catch (error) {
+    await unlink(temporary).catch(() => undefined);
+    throw error;
   }
 }
 
