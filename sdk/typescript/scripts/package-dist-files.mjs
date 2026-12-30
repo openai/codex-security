@@ -304,6 +304,7 @@ const distModules = [
   "workbench/completion-time",
   "workbench/progress-phases",
   "executable-path",
+  "tool-search-path",
   "finding-workflow",
   "workflow-receipts",
   "findings-client",

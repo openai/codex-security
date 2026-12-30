@@ -1,13 +1,12 @@
 import type { AgentType, McpServerConfig } from "add-mcp";
-import { isUtf8 } from "node:buffer";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, realpath, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { splitCommand } from "./command-words.js";
 import { editMcpConfig } from "./cli-mcp-config.js";
-import { readUtf8File } from "./utf8.js";
+import { readPathUtf8, readUtf8File } from "./utf8.js";
 import { nullIfMissingFile, pathAncestors } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 
@@ -69,14 +68,12 @@ function mcpServerConfig(options: Launcher): McpServerConfig {
   return { command: tokens[0], args: tokens.slice(1) };
 }
 
-async function realpathUtf8(path: string) {
-  // Keep the identity of the resolved path when converting it to a string.
-  const bytes = await realpath(path, { encoding: "buffer" });
-  if (!isUtf8(bytes))
-    throw new Error(
-      `Resolved MCP configuration path must be valid UTF-8: ${path}`,
-    );
-  return bytes.toString("utf8");
+function realpathUtf8(path: string) {
+  return readPathUtf8(
+    path,
+    () =>
+      new Error(`Resolved MCP configuration path must be valid UTF-8: ${path}`),
+  );
 }
 
 async function resolveConfig(file: string, root?: string) {

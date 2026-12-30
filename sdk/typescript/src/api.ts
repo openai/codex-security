@@ -57,6 +57,7 @@ import { scanSkillConfig } from "./scan-skill-paths.js";
 import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
 import { asRecord, isRecord } from "./record.js";
 import { parseUniqueJson } from "./json-keys.js";
+import { searchPath } from "./tool-search-path.js";
 import {
   FindingPatchSchema,
   hasPatchEvidence,
@@ -1200,6 +1201,7 @@ export class CodexSecurity {
             inputs.repository,
           ...(knowledgeBase?.protectedRoots ?? []),
         ],
+        "local",
       );
       const workbench = this.#dependencies.runWorkbench ?? runWorkbench;
       const workbenchOptions: WorkbenchCommandOptions = {
@@ -2469,10 +2471,6 @@ export class CodexSecurity {
         approvalPolicy,
       } = session;
       const gitEnvironment = scanGitEnvironment(session, options.auth);
-      let git: InspectedExecutable = {
-        executable: null,
-        environment: gitEnvironment,
-      };
       const hosted = this.#dependencies.hostedScan !== undefined;
       session.toolRoots = [
         ...new Set([
@@ -2482,19 +2480,12 @@ export class CodexSecurity {
           requestedOutput ?? join(stateDirectory, "scans"),
         ]),
       ];
-      for (const root of session.toolRoots) {
-        git = await inspectTrustedExecutable("git", git.environment, root);
-        if (this.#dependencies.hostedScan !== undefined) {
-          // Match the hosted MCP launchers' PATH-based tool lookups.
-          for (const command of process.platform === "win32"
-            ? ["node"]
-            : ["dirname", "node"]) {
-            git.environment = (
-              await inspectTrustedExecutable(command, git.environment, root)
-            ).environment;
-          }
-        }
-      }
+      const git = await inspectTrustedExecutable(
+        "git",
+        gitEnvironment,
+        session.toolRoots,
+        hosted ? "hosted" : "local",
+      );
       checkOpen();
       // Markerless plugins require a Node lookup. Check the version and
       // collect every untrusted root before probing, and keep output intact.
@@ -5428,6 +5419,18 @@ export class CodexSecurity {
       );
     }
     const profile = session.parentProfile ?? runtime.providerProfile;
+    // With no inherited directories the bundled SDK supplies its own tools.
+    // Native and pinned launches may have no tools to prepend. Keep their
+    // empty-search sentinel so a shell cannot search the checkout.
+    if (
+      sdkEnvironment["PATH"] === "/dev/null" &&
+      codexPathOverride === undefined &&
+      !profile &&
+      mode !== "deep" &&
+      searchPath(execution) === undefined &&
+      bundledCodexSdkEnvironment(resolveCodexCommand({}).command, {})["PATH"]
+    )
+      sdkEnvironment["PATH"] = "";
     const codexOptions: CodexOptions & { nativeProfile?: string } = {
       ...(codexPathOverride === undefined
         ? {}

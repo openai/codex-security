@@ -17,6 +17,7 @@ for (const module of [
   "scan-cost-schema",
   "scan-time-budget",
   "sqlite",
+  "tool-search-path",
   "token-usage",
   "workbench-arguments",
   "xml-encoding",

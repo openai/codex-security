@@ -24,6 +24,7 @@
 /src/scan-cost-schema.ts
 /src/scan-time-budget.ts
 /src/sqlite.ts
+/src/tool-search-path.ts
 /src/token-usage.ts
 /src/workbench-arguments.ts
 /src/xml-encoding.ts

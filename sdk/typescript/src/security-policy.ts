@@ -4,15 +4,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { sha256Text as digest } from "./contract.js";
 import { constants } from "node:fs";
-import {
-  lstat,
-  open,
-  readlink,
-  realpath,
-  rename,
-  rm,
-  stat,
-} from "node:fs/promises";
+import { lstat, open, readlink, rename, rm, stat } from "node:fs/promises";
 import {
   basename,
   dirname,
@@ -51,6 +43,7 @@ import {
   readTargetDirectory,
   targetNameBytes,
 } from "./targets.js";
+import { readPathUtf8 } from "./utf8.js";
 import { isWithin, relativeWithin } from "./trusted-executable.js";
 
 export type SecurityPolicyStage = "architecture" | "threat_model" | "policy";
@@ -405,7 +398,11 @@ function policyReader(
       }
       if (seen.has(canonical)) cycle();
       seen.add(canonical);
-      const destination = await readlink(canonical);
+      const destination = await readPathUtf8(
+        canonical,
+        invalidPolicyPath,
+        readlink,
+      );
       links.push([relativePath, destination]);
       current = isAbsolute(destination)
         ? destination
@@ -638,6 +635,16 @@ function requirePolicyEvidenceScope(
   throw new InvalidTargetError(
     `Security-policy link is outside the selected component and its policy guidance: ${path}`,
   );
+}
+
+function invalidPolicyPath(path: string) {
+  return new InvalidTargetError(
+    `Security-policy paths must use valid UTF-8: ${path}`,
+  );
+}
+
+function realpath(path: string) {
+  return readPathUtf8(path, invalidPolicyPath);
 }
 
 function policyRelativePath(repository: string, path: string): string {
