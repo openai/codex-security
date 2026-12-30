@@ -60,7 +60,7 @@ import {
   selectedReceiptValue,
   type DependencyReceiptSelection,
 } from "../../evidence.js";
-import { ignoresPackageCase, nameSeparator } from "../../package.js";
+import { packageCaseFolding } from "../../package.js";
 import { isRecord } from "../../../record.js";
 import { CodexSecurityError } from "../../../errors.js";
 
@@ -242,14 +242,15 @@ type FindingContext = {
 };
 
 function identifier(value: string, ecosystem?: string) {
-  const separator = nameSeparator(ecosystem);
+  const fold = packageCaseFolding(ecosystem);
+  const separator = fold?.separator;
   const parts = separator ? value.split(separator) : [value];
   const escaped = parts
     .map((part) => part.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"))
     .join(separator?.source);
   return new RegExp(
     `(?<![\\p{L}\\p{N}_/+~-]|[\\p{L}\\p{N}]\\.)${escaped}(?![\\p{L}\\p{N}_/+~-]|\\.[\\p{L}\\p{N}])`,
-    ignoresPackageCase(ecosystem) ? "iu" : "u",
+    fold ? "iu" : "u",
   );
 }
 

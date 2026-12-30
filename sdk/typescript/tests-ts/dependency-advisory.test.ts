@@ -293,46 +293,53 @@ test("crates.io packages match across case, hyphens and underscores", () => {
   expect(issueScopes(advisories, "a".repeat(40))).toHaveLength(1);
 });
 
-test("NuGet and Packagist packages match across letter case", () => {
-  const url = "https://example.invalid/advisory";
-  const events = [{ introduced: "0" }, { fixed: "2.5.14" }];
-  for (const [ecosystem, name] of [
-    ["NuGet", "Sample.Codec.OpenSSL"],
-    ["Packagist", "Sample/Codec"],
-  ] as const) {
-    const pkg = { ecosystem, name };
-    const lowercase = { ...pkg, name: name.toLowerCase() };
-    expect(matchesPackage(pkg, lowercase)).toBe(true);
-    expect(matchesPackage(lowercase, pkg)).toBe(true);
-    expect(matchesPackage(pkg, { name: lowercase.name })).toBe(true);
-    // Only letter case is ignored. Separators still tell packages apart.
-    const hyphenated = lowercase.name.replace(/[./]/u, "-");
-    expect(matchesPackage(pkg, { ...pkg, name: hyphenated })).toBe(false);
-    // Other registries can publish both spellings as different packages.
-    for (const other of ["npm", "Go", "Maven"])
-      expect(
-        matchesPackage(
-          { ...pkg, ecosystem: other },
-          { ...lowercase, ecosystem: other },
-        ),
-      ).toBe(false);
+const caseAliases = [
+  ["NuGet", "Sample.Codec.OpenSSL", "sample.codec.openssl"],
+  ["Packagist", "Sample/Codec", "sample/codec"],
+] as const;
 
-    const advisories = [pkg, lowercase].map((entry, i) => ({
+test.each(caseAliases)(
+  "%s names ignore case but preserve punctuation",
+  (ecosystem, name, alias) => {
+    const pkg = { ecosystem, name },
+      alternate = { ecosystem, name: alias };
+    expect(matchesPackage(pkg, alternate)).toBe(true);
+    expect(matchesPackage(alternate, pkg)).toBe(true);
+    expect(matchesPackage(pkg, { name: alias })).toBe(true);
+    expect(matchesPackage(pkg, { name: alias.replace(/[./]/u, "-") })).toBe(
+      false,
+    );
+    for (const other of ["npm", "Go", "Maven"])
+      expect(matchesPackage({ ecosystem: other, name }, { name: alias })).toBe(
+        false,
+      );
+    const events = [{ introduced: "0" }, { fixed: "2.5.14" }];
+    const advisories = [pkg, alternate].map((entry, i) => ({
       id: "SAMPLE-" + i,
-      url,
+      url: "https://example.invalid/advisory",
       affected: [{ package: entry, ranges: [{ type: "ECOSYSTEM", events }] }],
     }));
-    for (const query of [pkg, lowercase]) {
-      expect(affectedByFrozenVersion(query, "2.5.13", advisories)).toBe(true);
-      for (const advisory of advisories) {
-        expect(affectedByFrozenVersion(query, "2.5.13", [advisory])).toBe(true);
-        expect(affectedByFrozenVersion(query, "2.5.14", [advisory])).toBe(
-          false,
-        );
-      }
-    }
     expect(issueScopes(advisories, "a".repeat(40))).toHaveLength(1);
+    const tool = versionTools.find((t) => t.name === "is-version-affected")!;
+    for (const query of [name, alias])
+      for (const records of [advisories, ...advisories.map((item) => [item])])
+        for (const version of ["2.5.13", "2.5.14"])
+          expect(
+            tool.run({ package: `${ecosystem}:${query}`, version }, records),
+          ).toMatchObject({
+            affected: version === "2.5.13",
+            advisories: records.map(({ id }) => ({ id })),
+          });
+  },
+);
 
+test.each([
+  ["PyPI", "sample-codec", "Sample_Codec"],
+  ["crates.io", "sample-codec", "Sample_Codec"],
+  ...caseAliases,
+] as const)(
+  "inferred %s sinks cannot attribute shared aliases",
+  (ecosystem, name, alias) => {
     const sinks = (other: string) =>
       effectiveSinks({
         format: "codex-security.sinks/v2",
@@ -340,49 +347,23 @@ test("NuGet and Packagist packages match across letter case", () => {
         advisoryDetails: [
           {
             id,
-            url,
-            affected: [{ package: { ecosystem: other, name: lowercase.name } }],
+            url: "https://example.invalid/advisory",
+            affected: [{ package: { ecosystem: other, name: alias } }],
             vulnerabilities: [
-              { package: pkg, vulnerable_functions: ["decode"] },
+              {
+                package: { ecosystem, name },
+                vulnerable_functions: ["decode"],
+              },
             ],
           },
         ],
       });
     expect(sinks("npm")).toEqual([]);
     expect(sinks(ecosystem)).toMatchObject([
-      { definition: { package: lowercase.name, function: "decode" } },
+      { definition: { package: alias, function: "decode" } },
     ]);
-  }
-});
-
-test("inferred sinks cannot attribute aliases shared with another ecosystem", () => {
-  const sinks = (ecosystem: string, otherEcosystem: string) =>
-    effectiveSinks({
-      format: "codex-security.sinks/v2",
-      cve,
-      advisoryDetails: [
-        {
-          id,
-          url: "https://example.invalid/advisory",
-          affected: [
-            { package: { ecosystem: otherEcosystem, name: "Sample_Codec" } },
-          ],
-          vulnerabilities: [
-            {
-              package: { ecosystem, name: "sample-codec" },
-              vulnerable_functions: ["decode"],
-            },
-          ],
-        },
-      ],
-    });
-  for (const ecosystem of ["PyPI", "crates.io"]) {
-    expect(sinks(ecosystem, "npm")).toEqual([]);
-    expect(sinks(ecosystem, ecosystem)).toMatchObject([
-      { definition: { package: "Sample_Codec", function: "decode" } },
-    ]);
-  }
-});
+  },
+);
 
 test("package lookup keeps distinct advisories and unifies aliases across pages", async () => {
   const pkg = parseDependencyPackage("npm:sample-codec");

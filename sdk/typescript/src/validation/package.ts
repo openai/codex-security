@@ -32,32 +32,24 @@ export interface DependencyPackage {
   name: string;
 }
 
-// PyPI folds separator runs. crates.io substitutes one hyphen per underscore.
-const nameSeparators = new Map([
-  ["PyPI", /[-_.]+/gu],
-  ["crates.io", /[-_]/gu],
+// All four registries ignore case. Only PyPI and crates.io fold separators.
+const caseInsensitive = new Map<string, { separator?: RegExp }>([
+  ["PyPI", { separator: /[-_.]+/gu }],
+  ["crates.io", { separator: /[-_]/gu }],
+  ["NuGet", {}],
+  ["Packagist", {}],
 ]);
 
-export function nameSeparator(ecosystem: string | undefined) {
-  return nameSeparators.get(ecosystem ?? "");
-}
-
-// NuGet resolves package IDs without regard to case, and Composer names are
-// lowercase. Advisories can still spell one package in more than one case.
-const caseInsensitive = new Set([
-  ...nameSeparators.keys(),
-  "NuGet",
-  "Packagist",
-]);
-
-export function ignoresPackageCase(ecosystem: string | undefined) {
-  return caseInsensitive.has(ecosystem ?? "");
+export function packageCaseFolding(ecosystem?: string) {
+  return caseInsensitive.get(ecosystem ?? "");
 }
 
 function canonicalName(name: string, ecosystem: string | undefined) {
-  if (!ignoresPackageCase(ecosystem)) return name;
-  const separator = nameSeparator(ecosystem);
-  return (separator ? name.replace(separator, "-") : name).toLowerCase();
+  const fold = packageCaseFolding(ecosystem);
+  if (!fold) return name;
+  return (
+    fold.separator ? name.replace(fold.separator, "-") : name
+  ).toLowerCase();
 }
 
 // Match aliases without changing the installed names used in reports.
@@ -91,7 +83,8 @@ export function unqualifiedPackageKey(
   packages: Iterable<{ ecosystem: string; name: string | null } | undefined>,
 ) {
   const known = new Map<string, Set<string>>();
-  for (const ecosystem of caseInsensitive) known.set(ecosystem, new Set());
+  for (const ecosystem of caseInsensitive.keys())
+    known.set(ecosystem, new Set());
   for (const pkg of packages)
     if (pkg?.name)
       known.get(pkg.ecosystem)?.add(canonicalName(pkg.name, pkg.ecosystem));
