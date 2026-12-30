@@ -11,6 +11,7 @@ import {
   expectLookupCancellation,
   localFindingsFixture,
   localReportFixture,
+  withSarifRepositories,
 } from "./external-findings-local-helpers.js";
 
 const selection = {
@@ -296,46 +297,46 @@ test.each(["endor", "wiz"] as const)(
   async (provider) => {
     const remote = "git@ssh.dev.azure.com:v3/example/project/repo";
     const url = "https://dev.azure.com/example/project/_git/repo";
-    await using f = await localReportFixture(
-      "report.json",
-      { ...selection, provider },
-      { remote },
-    );
-    const write = (...urls: string[]) => {
-      if (provider === "wiz")
-        return f.writeJson(
-          urls.map((cloudProviderURL, i) => ({
-            ...packageRecord,
-            id: packageRecord.id + i,
-            vulnerableAsset: {
-              ...packageRecord.vulnerableAsset,
-              cloudProviderURL,
-            },
-          })),
-        );
-      const sarif = endorSarif();
-      const versionControlProvenance = urls.map((repositoryUri) => ({
-        repositoryUri,
-      }));
-      return f.writeJson({
-        ...sarif,
-        runs: [{ ...sarif.runs[0], versionControlProvenance }],
-      });
+    const source = { ...selection, provider };
+    await using f = await localReportFixture("report.json", source, { remote });
+    const enterprise = "https://git.example.test/Example/Project";
+    const write = (...urls: string[]) =>
+      f.writeJson(
+        provider === "endor"
+          ? withSarifRepositories(endorSarif(), urls)
+          : urls.map((cloudProviderURL, i) => ({
+              ...packageRecord,
+              id: packageRecord.id + i,
+              vulnerableAsset: {
+                ...packageRecord.vulnerableAsset,
+                cloudProviderURL,
+                cloudPlatform:
+                  cloudProviderURL === enterprise ? "GITHUB" : undefined,
+              },
+            })),
+      );
+    const replay = async () => {
+      const { findings } = await readExternalFindings(f.file, source, "local");
+      return f.prepareNormalized(findings, { sourceRepositories: [{ url }] });
     };
     await write(url + "2");
-    const { findings } = await readExternalFindings(
-      f.file,
-      { provider },
-      "local",
-    );
-    await expect(
-      f.prepareNormalized(findings, { sourceRepositories: [{ url }] }),
-    ).rejects.toThrow("does not match");
+    await expect(replay()).rejects.toThrow("does not match");
     const ssh = "ssh://git@ssh.dev.azure.com/v3/example/project/repo";
     await write(url, ssh);
     expect((await f.prepare()).matchesRepositoryRemote).toBe(true);
     await write(url, ssh + ".git");
     await expect(f.prepare()).rejects.toThrow("does not match");
+
+    if (provider === "wiz") {
+      await write(url, enterprise);
+      const github = "git@git.example.test:example/";
+      f.git("remote", "add", "github", github + "project.git");
+      expect((await f.prepare()).matchesRepositoryRemote).toBe(true);
+      expect((await replay()).matchesRepositoryRemote).toBe(true);
+      f.git("remote", "set-url", "github", github + "other.git");
+      await expect(f.prepare()).rejects.toThrow("does not match");
+      await expect(replay()).rejects.toThrow("does not match");
+    }
   },
 );
 

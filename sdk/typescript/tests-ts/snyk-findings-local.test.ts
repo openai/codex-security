@@ -4,7 +4,10 @@ import {
   readSnykFindings,
 } from "../src/snyk-findings.js";
 import { expect, test } from "bun:test";
-import { localReportFixture } from "./external-findings-local-helpers.js";
+import {
+  localReportFixture,
+  withSarifRepositories,
+} from "./external-findings-local-helpers.js";
 import {
   snykJson,
   snykPluginExport,
@@ -206,13 +209,8 @@ test("Snyk checks Azure repositories in SARIF and plugin exports against each re
   const url = "https://dev.azure.com/example/project/_git/repo";
   const remote = "git@ssh.dev.azure.com:v3/example/project/repo";
   await using fixture = await checkout(remote);
-  const input = snykSarif();
-  const report = (...urls: string[]) => {
-    const versionControlProvenance = urls.map((repositoryUri) => ({
-      repositoryUri,
-    }));
-    return { ...input, runs: [{ ...input.runs[0], versionControlProvenance }] };
-  };
+  const report = (...urls: string[]) =>
+    withSarifRepositories(snykSarif(), urls);
   const mapping = { sourceRepositories: [{ url }] };
   const prepare = (...urls: string[]) =>
     fixture.prepareNormalized(normalizeSnykSarif(report(...urls)), mapping);
@@ -226,20 +224,23 @@ test("Snyk checks Azure repositories in SARIF and plugin exports against each re
     await expect(prepare(claim)).rejects.toThrow("does not match");
 
   const plugin = snykPluginExport();
+  const preparePlugin = () =>
+    fixture.prepareNormalized(normalizeSnykFindingsExport(plugin), mapping);
   for (const claim of [
     remote + ".git",
     "ssh://git@ssh.dev.azure.com/v3/example/project/repo.git",
   ]) {
     plugin.collection.target.repository = claim;
-    await expect(
-      fixture.prepareNormalized(normalizeSnykFindingsExport(plugin), mapping),
-    ).rejects.toThrow("does not match");
+    await expect(preparePlugin()).rejects.toThrow("does not match");
   }
   plugin.findings = [];
   plugin.collection.scans[0]!.issueCount = 0;
-  await expect(
-    fixture.prepareNormalized(normalizeSnykFindingsExport(plugin), mapping),
-  ).rejects.toThrow("does not match");
+  await expect(preparePlugin()).rejects.toThrow("does not match");
+  const empty = normalizeSnykFindingsExport(plugin);
+  empty.report = { collection: { scanner: "custom" } };
+  expect(
+    (await fixture.prepareNormalized(empty, mapping)).preview.report,
+  ).toEqual(empty.report);
   await fixture.writeJson(report(url, remote + ".git"));
   await expect(fixture.prepare()).rejects.toThrow("does not match");
   fixture.git("remote", "add", "second", remote + "-second");

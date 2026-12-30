@@ -73,6 +73,18 @@ type Overrides = {
   sourceRepositories?: readonly ExternalSourceRepository[];
 };
 
+/** Add repository provenance to a single-run scanner fixture. */
+export function withSarifRepositories(
+  input: { version: string; runs: object[] },
+  urls: string[],
+) {
+  const versionControlProvenance = urls.map((repositoryUri, index) => ({
+    repositoryUri,
+    branch: index === 0 ? "main" : "release",
+  }));
+  return { ...input, runs: [{ ...input.runs[0], versionControlProvenance }] };
+}
+
 export async function localReportFixture(
   filename: string,
   source: Omit<LocalExternalImportOptions, "repository">,

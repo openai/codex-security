@@ -9,7 +9,10 @@ import {
   normalizeSemgrepSarif,
   readSemgrepFindings,
 } from "../src/semgrep-findings.js";
-import { localReportFixture } from "./external-findings-local-helpers.js";
+import {
+  localReportFixture,
+  withSarifRepositories,
+} from "./external-findings-local-helpers.js";
 import {
   semgrepJson,
   semgrepSarif,
@@ -23,6 +26,8 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const repositoryUrl = "https://github.com/example/project";
 const formats = ["JSON", "SARIF"] as const;
+const sarifWithRepositories = (urls: string[]) =>
+  withSarifRepositories(semgrepSarif(), urls);
 
 const loginPlaceholder = "requires login";
 function jsonPair(line: number) {
@@ -208,22 +213,6 @@ test.each(formats)(
   },
 );
 
-function sarifWithRepositories(urls: string[]) {
-  const input = semgrepSarif();
-  return {
-    ...input,
-    runs: [
-      {
-        ...input.runs[0],
-        versionControlProvenance: urls.map((repositoryUri, index) => ({
-          repositoryUri,
-          branch: index === 0 ? "main" : "release",
-        })),
-      },
-    ] satisfies [unknown],
-  };
-}
-
 test.each([
   ["repo", "repo.git"],
   ["repo.git", "repo"],
@@ -241,43 +230,32 @@ test.each([
     const wrong = { sourceRepositoryUrl: base + other };
     const normalize = (repo: string) =>
       normalizeSemgrepSarif(sarifWithRepositories([base + repo]), options);
+    const { prepareNormalized: prepare } = fixture;
+    const mapping = (repo: string) => ({
+      sourceRepositories: [{ url: base + repo }],
+    });
+    const mismatch = "does not match";
     const exact = normalize(name);
-    expect(
-      (await fixture.prepareNormalized(exact, options)).matchesRepositoryRemote,
-    ).toBe(true);
-    await expect(fixture.prepareNormalized(exact, wrong)).rejects.toThrow(
-      "does not match",
-    );
+    expect((await prepare(exact, options)).matchesRepositoryRemote).toBe(true);
+    await expect(prepare(exact, wrong)).rejects.toThrow(mismatch);
     const conflict = normalize(other);
-    await expect(fixture.prepareNormalized(conflict, options)).rejects.toThrow(
-      "does not match",
-    );
-    await expect(fixture.prepareNormalized(conflict)).rejects.toThrow(
-      "does not match",
-    );
+    await expect(prepare(conflict, options)).rejects.toThrow(mismatch);
+    await expect(prepare(conflict)).rejects.toThrow(mismatch);
     const projected = normalize(other);
     delete projected.findings[0]!.evidence.details;
-    await expect(
-      fixture.prepareNormalized(projected, {
-        sourceRepositories: [{ url: base + name }],
-      }),
-    ).rejects.toThrow("does not match");
+    await expect(prepare(projected, mapping(name))).rejects.toThrow(mismatch);
     const input = sarifWithRepositories([base + name]);
     await fixture.writeJson({
       ...input,
       runs: [{ ...input.runs[0], results: [] }],
     });
-    await expect(fixture.prepare(wrong)).rejects.toThrow("does not match");
+    await expect(fixture.prepare(wrong)).rejects.toThrow(mismatch);
 
     // A second remote cannot make two different declarations consistent.
     fixture.git("remote", "add", "second", ssh + other);
     await fixture.writeJson(input);
-    await expect(fixture.prepare(wrong)).rejects.toThrow("does not match");
-    await expect(
-      fixture.prepareNormalized(conflict, {
-        sourceRepositories: [{ url: base + other }],
-      }),
-    ).rejects.toThrow("does not match");
+    await expect(fixture.prepare(wrong)).rejects.toThrow(mismatch);
+    await expect(prepare(conflict, mapping(other))).rejects.toThrow(mismatch);
   },
 );
 
