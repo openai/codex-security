@@ -1,6 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { main } from "../src/cli.js";
 import { dependencies, type OnCodex } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
@@ -212,9 +212,15 @@ test("evidence can come from shared code above the source root", async () => {
     { ...evidence, path: "services/api/route.js" },
     evidence,
   ]);
-  const outside = await cite("../../../src.js");
-  expect(outside.status).toBe(2);
-  expect(outside.stderr).toContain("Finding evidence path");
+  // Git rejects paths that leave the checkout, even if they name it again.
+  for (const path of [
+    `../../../${basename(repo)}/src.js`,
+    join(repo, "src.js"),
+  ]) {
+    const outside = await cite(path);
+    expect(outside.status, path).toBe(2);
+    expect(outside.stderr).toContain("safe scan-relative POSIX path");
+  }
 });
 
 test("validate saves an HTML validation report for first-party findings", async () => {
