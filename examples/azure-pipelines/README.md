@@ -34,7 +34,8 @@ SARIF to the target repository's Advanced Security view.
    identity permission to publish its results. Then opt in when queuing a run.
    See [third-party SARIF publishing](https://learn.microsoft.com/en-us/azure/devops/repos/security/github-advanced-security-code-scanning-third-party?view=azure-devops).
 
-The template pins the CLI, Node, and Python. Azure Pipelines resolves task
+The template pins the CLI and Node.js. It sets up Python only for older CLI
+releases that include the Python database helper. Azure Pipelines resolves task
 updates within the selected major versions. To update `codexSecurityVersion`,
 choose a reviewed CLI release with native Bedrock authentication, committed-diff
 scans, and SARIF export. On the selected hosted agent, check
@@ -51,7 +52,7 @@ Choose **Run pipeline** from the trusted tooling branch, then set:
 | --------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `targetRef`                 | Target branch or tag, defaulting to `refs/heads/main`.                                                                 |
 | `scanMode`                  | `full` for a baseline, or `diff` for changes relative to a base revision.                                              |
-| `baseRevision`              | Used only for `diff`; defaults to `HEAD^` (the preceding commit). Prefer an exact base commit SHA for reproducibility. |
+| `baseRevision`              | Literal diff base, default `HEAD^` (the previous commit). Prefer an exact commit SHA. Empty bases or `$(` are invalid. |
 | `failOnSeverity`            | `none` is report-only; select a severity to fail on findings at or above it.                                           |
 | `publishToAdvancedSecurity` | Opt in to native SARIF publishing after completing its setup.                                                          |
 
@@ -75,6 +76,16 @@ successful export. Check the JSON/report for findings, scope, runtime, and
 usage. Scope exclusions and deferred investigations do not fail the scan or
 bypass the findings policy; exit `2` indicates an execution error.
 
+Download the artifact to read scan progress and errors in `scan.log` and,
+if export ran, its output in `export.log`. Keep both CLI streams out of the
+task log. Do not print or replay these files into another task log.
+When updating a copy of the template, include the scan, export, staging, and
+publication steps together. The scan creates a fresh private report directory
+directly under the agent’s temporary directory. Keep it exclusive to this job.
+Staging skips linked scan reports and checks the existing diagnostics and SARIF
+before either publisher runs. Unexpected files or links in the report directory
+stop publication, including after a failed scan.
+
 | Scan exit     | Pipeline behavior                                                                                    |
 | ------------- | ---------------------------------------------------------------------------------------------------- |
 | `0`           | Completed scan; export SARIF and retain reports.                                                     |
@@ -95,9 +106,10 @@ repository and commit, OIDC trust, permissions, model access, and SARIF ingestio
   lifecycle scripts disabled. Checkout does not persist its credential. The AWS
   task supplies temporary credentials only to the scan step; no PAT or Azure
   access token is explicitly passed to the CLI.
-- Reports can contain source excerpts and vulnerability details. Restrict artifact
-  access and configure your project's pipeline-run retention policy. The example
-  retains selected reports, not raw scan state, transcripts, or authentication
+- Reports and diagnostics can contain source excerpts, vulnerability details,
+  and other sensitive data. Agent log masking does not apply to artifact files.
+  Restrict artifact access and configure your project's pipeline-run retention
+  policy. The example excludes raw scan state, transcripts, and authentication
   files.
 - For automatic Azure Repos PR checks, configure a target-branch **build validation
   policy** and a PR-aware checkout/pipeline design. YAML `pr:` triggers do not

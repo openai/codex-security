@@ -2,11 +2,11 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test, mock, onTestFinished } from "bun:test";
 import Ajv2020 from "ajv/dist/2020.js";
-import type { Finding, FindingsDocument } from "../src/models.js";
+import type { Finding } from "../src/models.js";
 import type {
   FindingNeighborhood,
   FindingSourceSnapshot,
-} from "../src/finding-retrieval.js";
+} from "../src/finding-store.js";
 import type { CodexReview } from "../src/deduplication/codex-review.js";
 import {
   contradictionFreeSubgroups,
@@ -22,15 +22,12 @@ import {
   deduplicateScanDirectoryInternal,
   deduplicateScanInternal,
 } from "../src/deduplication/scan.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import { readJson } from "./support/json.js";
+import { legacyFindings } from "./plugin-root.js";
 import { workflowFixture } from "./support/workflow-fixture.js";
 import { rejecting } from "./support/errors.js";
 import { writePublicationFindings } from "./support/sealed-scan.js";
 
-const document = await readJson<FindingsDocument>(
-  join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-);
+const document = await legacyFindings();
 function entry(index: number): Finding {
   return {
     ...structuredClone(document.findings[0]!),
@@ -72,11 +69,11 @@ function merge(finding: Finding) {
   };
 }
 
-function ids(findings: readonly Finding[]) {
+function ids(findings: readonly Pick<Finding, "findingId">[]) {
   return findings.map((finding) => finding.findingId);
 }
 function screening(
-  findings: readonly Finding[],
+  findings: readonly Pick<Finding, "findingId">[],
   nominate: (a: string, b: string) => boolean = () => true,
 ) {
   const [anchor, ...neighbors] = ids(findings);
@@ -188,27 +185,45 @@ test.each(["screen:a", "pair:bx", "cancel"])(
   },
 );
 
-test.each(["a", "b"])(
-  "a delayed reciprocal screening of %s preserves a DISTINCT veto",
-  async (delayed) => {
-    const release = Promise.withResolvers<void>();
-    const reviewPair = mock(async () => recommend);
-    const done = new FindingDeduplicator(candidates([named("a"), named("b")]), {
-      async screen(findings) {
-        if (findings[0]!.findingId === delayed) await release.promise;
-        return screening(findings, (anchor) => anchor === "a");
-      },
-      reviewPair,
-    }).run(["a", "b"]);
-    await tick();
-    release.resolve();
-    expect(await done).toMatchObject({
-      uniqueFindingIds: ["a", "b"],
-      duplicateGroups: [],
-    });
-    expect(reviewPair).not.toHaveBeenCalled();
-  },
-);
+for (const [first, last] of [
+  ["a", "b"],
+  ["b", "a"],
+] as const) {
+  test.each(["none", "a", "b", "pair review"])(
+    `reciprocal screenings finish ${first} then ${last} with veto from %s`,
+    async (veto) => {
+      const release = Promise.withResolvers<void>();
+      const calls: string[] = [];
+      const done = new FindingDeduplicator(
+        candidates([named("a"), named("b")]),
+        {
+          async screen(findings) {
+            const anchor = findings[0]!.findingId;
+            if (anchor === last) await release.promise;
+            calls.push(`screen:${anchor}`);
+            return screening(findings, () => anchor !== veto);
+          },
+          async reviewPair(findings) {
+            calls.push(`pair:${ids(findings).join(",")}`);
+            return veto === "pair review" ? distinct : recommend;
+          },
+        },
+      ).run(["a", "b"]);
+      await tick();
+      release.resolve();
+      const result = await done;
+      const screenings = [`screen:${first}`, `screen:${last}`];
+      expect(calls).toEqual(
+        veto === "a" || veto === "b" ? screenings : [...screenings, "pair:b,a"],
+      );
+      expect(result).toEqual({
+        deduplicationStatus: "completed",
+        uniqueFindingIds: veto === "none" ? ["a"] : ["a", "b"],
+        duplicateGroups: veto === "none" ? [["a", "b"]] : [],
+      });
+    },
+  );
+}
 
 const findingsUrl = "http://synthetic.test/api/";
 test("cancellation and invalid concurrency stop before artifact or history lookup", async () => {
@@ -243,8 +258,11 @@ test("only selected anchors are screened, including one selected twice and an is
   const screen = mock(async (values: readonly Finding[]) => screening(values));
   const service = new FindingDeduplicator(
     {
-      potentialDuplicates: (id: string) =>
-        candidates(id === "d" ? [alone] : connected).potentialDuplicates(id),
+      // A service can include the requested finding in its search results.
+      potentialDuplicates: async (id: string) => ({
+        finding: id === "d" ? alone : connected[1]!,
+        potentialDuplicates: id === "d" ? [alone] : connected,
+      }),
     },
     { screen, reviewPair: async () => recommend },
   );

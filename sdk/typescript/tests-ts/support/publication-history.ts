@@ -5,11 +5,11 @@ import { runWorkbench } from "../../src/runtime.js";
 import type { FindingsDocument } from "../../src/models.js";
 import { copyCompletedScanFixture, PLUGIN_ROOT } from "../plugin-root.js";
 import { readJson } from "./json.js";
-import { useTestPython } from "./python.js";
 import { writePublicationFindings } from "./sealed-scan.js";
-import { createLegacyWorkbench } from "./workbench-fixtures.js";
-
-const pythonPath = useTestPython(false);
+import {
+  createLegacyWorkbench,
+  workbenchInProcess,
+} from "./workbench-fixtures.js";
 
 export async function copyPublicationScan(
   scanDirectory: string,
@@ -31,8 +31,6 @@ export async function publicationHistory(
     stateDirectoryName = "state",
   } = {},
 ) {
-  const python = pythonPath();
-  if (!python) throw new Error("Publication tests require Python.");
   const scanDirectory = join(root, "scan");
   const stateDirectory = join(root, stateDirectoryName);
   const databasePath = join(stateDirectory, "workbench.sqlite3");
@@ -40,13 +38,13 @@ export async function publicationHistory(
   const environment: NodeJS.ProcessEnv = {
     PATH: process.env["PATH"],
     SystemRoot: process.env["SystemRoot"],
-    PYTHON: python,
     CODEX_SECURITY_STATE_DIR: stateDirectory,
   };
   const workbench = (args: readonly string[], input?: string) =>
-    runWorkbench({ python, pluginRoot: PLUGIN_ROOT, environment }, args, input);
+    runWorkbench({ pluginRoot: PLUGIN_ROOT, environment }, args, input);
   if (databaseVersion !== "missing") {
-    if (databaseVersion === "current") await workbench(["database-info"]);
+    if (databaseVersion === "current")
+      await workbenchInProcess({ environment }, ["database-info"]);
     else await createLegacyWorkbench(stateDirectory, databaseVersion);
     if (seedScan) await seedPublicationScan(databasePath, scanDirectory);
   }
@@ -54,7 +52,6 @@ export async function publicationHistory(
     databasePath,
     environment,
     findings,
-    python,
     scanDirectory,
     stateDirectory,
     workbench,

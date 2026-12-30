@@ -4,7 +4,7 @@ import { checkmarxEvidence } from "./checkmarx-evidence.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import {
   array,
-  normalizeRecords,
+  normalizeScannerFindings,
   record,
   requiredText,
   stableId,
@@ -229,28 +229,23 @@ export function normalizeCheckmarxXml(
       ...(instance && { instance }),
       sourceRepositoryUrl: repository,
     } as const;
-    return normalizeRecords(
+    return normalizeScannerFindings(
       rows,
       (row) => {
         const { query, result } = row;
-        return checkmarxEvidence(
-          report,
-          {
-            title: requiredText(query["name"], "CxSAST Query name"),
-            ruleId: query["id"],
-            severity: text(result["Severity"]) ?? query["Severity"],
-            description: result["Remark"],
-            status: result["Status"],
-            verdict:
-              result["FalsePositive"]?.toLowerCase() === "true"
-                ? "False positive"
-                : (resultStates.get(result["state"]) ?? result["state"]),
-            cwe: query["cweId"],
-            sourceData:
-              !row["instance"] && instance ? { ...row, instance } : row,
-          },
-          target,
-        );
+        return checkmarxEvidence(report, {
+          title: requiredText(query["name"], "CxSAST Query name"),
+          ruleId: query["id"],
+          severity: text(result["Severity"]) ?? query["Severity"],
+          description: result["Remark"],
+          status: result["Status"],
+          verdict:
+            result["FalsePositive"]?.toLowerCase() === "true"
+              ? "False positive"
+              : (resultStates.get(result["state"]) ?? result["state"]),
+          cwe: query["cweId"],
+          sourceData: !row["instance"] && instance ? { ...row, instance } : row,
+        });
       },
       (row) => {
         const scope = checkmarxXmlScope(row, scanId, project.projectId);

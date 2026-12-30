@@ -10,18 +10,19 @@ import { asRecord } from "./record.js";
 import {
   continuumClient,
   continuumCommand,
+  continuumId,
   type ContinuumClient,
   type ContinuumRequest,
 } from "./continuum-collector.js";
 import {
   continuumObservations,
   type ContinuumObservation,
-  linkedIssueId,
+  linkedIssueIds,
   selectFindingValidationArtifact,
 } from "./continuum-validation-evidence.js";
-import type { Finding } from "./models.js";
-import { resourceNames } from "./validation-provider-report.js";
+import { issueExposure, resourceNames } from "./validation-provider-report.js";
 import {
+  type ValidationInput,
   type ValidationProvider,
   type ValidationProviderAssessment,
   type ValidationProviderContext,
@@ -64,7 +65,7 @@ export interface ContinuumValidationOptions {
   delay?: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
 }
 
-type AnyFinding = Finding | Record<string, unknown>;
+type AnyFinding = Exclude<ValidationInput, string>;
 
 function continuumIssueUrl(
   { environmentId, consoleBaseUrl }: ContinuumValidationOptions,
@@ -221,7 +222,9 @@ function evidenceRows(artifact: Record<string, unknown>) {
   const signals = asRecord(object(artifact["body"])["prevalidationSignals"])?.[
     "signals"
   ];
-  return Array.isArray(signals) ? signals.map(object) : [];
+  if (!Array.isArray(signals)) return [];
+  // Skip holes in custom launcher arrays, but still validate explicit entries.
+  return signals.flatMap<Record<string, unknown>>(object);
 }
 
 function createdAt(artifact: Record<string, unknown>) {
@@ -304,7 +307,30 @@ function scoreDetails(score: Record<string, unknown>) {
     row["value"] === undefined
       ? "No issue reachability signal was returned."
       : `Basis: ${basis} — reachableFromAttacker: ${value ?? "unknown"} (${safeText(resourceNames(text(row["reason"]) ?? ""), 180)}).${caution}`;
-  return { rows, factors, value, basis, signal };
+  const exposure = issueExposure(value, "exposure unknown");
+  const lines = [
+    `Issue ${exposure} (basis ${basis}).`,
+    `Issue scoring at ${createdAt(score)}: ${factors}.`,
+    signal,
+  ];
+  const reasons = [
+    { basis: "INFERRED", reason: factors },
+    { basis, reason: signal },
+  ];
+  for (const evidence of rows) {
+    const details = {
+      ...object(evidence["preconditions"]),
+      ...object(evidence["impactDimensions"]),
+    };
+    for (const [name, raw] of Object.entries(details)) {
+      const detail = object(raw);
+      reasons.push({
+        basis: basisLabel(detail["basis"]),
+        reason: `${name}: ${safeText(String(detail["value"]), 80)} — ${safeText(detail["reason"], 180)}`,
+      });
+    }
+  }
+  return { lines, reasons, value };
 }
 
 function validationBody(artifact: Record<string, unknown>) {
@@ -356,8 +382,8 @@ async function* issueArtifacts(
   const candidates = [];
   for (const item of items) {
     const summary = object(item);
-    const id = text(summary["artifactId"]);
-    if (!id) continue;
+    const id = summary["artifactId"];
+    if (typeof id !== "string" || !id) continue;
     const time = createdAt(summary);
     const artifact = time ? undefined : await readArtifact(id);
     candidates.push({
@@ -478,14 +504,14 @@ export class ContinuumValidationProvider implements ValidationProvider {
   }
 
   async validate(
-    supplied: AnyFinding | string,
+    supplied: ValidationInput,
     context: ValidationProviderContext,
   ): Promise<ValidationProviderAssessment> {
     return (await this.validateBatch([supplied], context))[0]!;
   }
 
   async validateBatch(
-    supplied: readonly (AnyFinding | string)[],
+    supplied: readonly ValidationInput[],
     context: ValidationProviderContext,
   ): Promise<ValidationProviderAssessment[]> {
     if (supplied.length === 0) return [];
@@ -498,9 +524,10 @@ export class ContinuumValidationProvider implements ValidationProvider {
     );
     const { now, signal, timedOut } = batch;
     context = { ...context, signal };
-    const results: (PollResult | undefined)[] = [];
-    const submissions: Submission[] = [];
-    const invalid = new Set<number>();
+    type Outcome =
+      | { submission: Submission; result?: PollResult }
+      | { submission?: undefined; result: PollResult; invalid: boolean };
+    const jobs: (Outcome & { finding: AnyFinding })[] = [];
     let send: ContinuumRequest;
     const request: ContinuumRequest = async (...args) => {
       let backoff = 1_000;
@@ -541,10 +568,8 @@ export class ContinuumValidationProvider implements ValidationProvider {
       return prepareContinuumSubmissions(request, environmentId, context);
     };
     let ready: ReturnType<typeof prepare> | undefined;
-    const pending = new Set(supplied.keys());
-    await batch.each(pending.values(), async (index) => {
-      const item = supplied[index]!;
-      let document: Record<string, unknown>;
+    await batch.each(supplied.slice().entries(), async ([index, item]) => {
+      let document: Record<string, unknown> | undefined;
       try {
         if (typeof item === "string")
           throw new Error(
@@ -555,73 +580,66 @@ export class ContinuumValidationProvider implements ValidationProvider {
           now(),
           this.#options.includeLocalValidation,
         );
-      } catch (error) {
-        pending.delete(index);
-        invalid.add(index);
-        results[index] = unavailableAssessment(
-          this,
-          `${errorMessage(error)} No upload attempted for this finding. Correct the input before submitting again.`,
-        );
-        return;
-      }
-      try {
         const submit = await (ready ??= prepare());
-        submissions[index] = await submit(document, now());
+        jobs[index] = {
+          finding: item,
+          submission: await submit(document, now()),
+        };
       } catch (error) {
-        pending.delete(index);
-        results[index] = unavailableAssessment(this, error);
+        jobs[index] = {
+          finding: typeof item === "string" ? {} : item,
+          invalid: !document,
+          result: unavailableAssessment(
+            this,
+            document
+              ? error
+              : `${errorMessage(error)} No upload attempted for this finding. Correct the input before submitting again.`,
+          ),
+        };
       }
     });
+    const pending = new Set(jobs.filter((job) => job.submission !== undefined));
     const membership = (submission: Submission) =>
       submission.issueUnlinked ? null : submission.issueArn;
     try {
-      await batch.poll(pending, 5_000, async (index) => {
-        const submission = submissions[index]!;
-        const previousIssue = membership(submission);
+      await batch.poll(pending, 5_000, async (job) => {
+        const { finding, submission } = job;
+        const before = membership(submission);
         const partial = submission.provisional;
         delete submission.provisional;
         try {
-          results[index] = await this.#poll(
-            supplied[index] as AnyFinding,
-            submission,
-            request,
-            timedOut,
-          );
+          job.result = await this.#poll(finding, submission, request, timedOut);
         } catch (error) {
-          results[index] =
-            timedOut() && membership(submission) === previousIssue && partial
+          job.result =
+            partial && timedOut() && membership(submission) === before
               ? partial
               : unavailableAssessment(this, error);
-        } finally {
-          if (
-            previousIssue !== undefined &&
-            membership(submission) !== previousIssue
-          )
-            submission.issueChanged = true;
         }
-        return !!results[index];
+        if (before !== undefined && membership(submission) !== before)
+          submission.issueChanged = true;
+        return !!job.result;
       });
     } catch (error) {
-      for (const index of pending)
-        results[index] = unavailableAssessment(this, error);
+      for (const job of pending)
+        job.result = unavailableAssessment(this, error);
     }
-    return supplied.map((item, index) => {
-      const submission = submissions[index];
-      let { observation, ...assessment }: PollResult =
-        results[index] ??
-        submission?.provisional ??
-        unavailableAssessment(
-          this,
-          `timed out waiting for Continuum validation evidence for ${submission!.findingId}`,
-        );
-      const finding = typeof item === "string" ? {} : item;
+    return jobs.map((job) => {
+      const { submission, finding } = job;
+      let { observation, ...assessment }: PollResult = !submission
+        ? job.result
+        : (job.result ??
+          submission.provisional ??
+          unavailableAssessment(
+            this,
+            `timed out waiting for Continuum validation evidence for ${submission.findingId}`,
+          ));
       const record = assessment.record ?? {
         ...validationRecord(
           this.name,
           occurrence(finding),
           severityLevel(finding),
         ),
-        ...(invalid.has(index) && { invalidInput: true }),
+        ...(!submission && job.invalid && { invalidInput: true }),
         unavailable: assessment.unavailable,
       };
       record.disposition = assessment.disposition;
@@ -672,12 +690,14 @@ export class ContinuumValidationProvider implements ValidationProvider {
       );
     const status = text(current["status"]);
     const terminal = status && TERMINAL_WITHOUT_ISSUE.has(status);
-    const issueId = linkedIssueId(current)?.trim();
-    if (terminal || !issueId) {
+    const [issueId] = linkedIssueIds(current);
+    if (terminal || !continuumId.validate(issueId)) {
       delete submission.issueId;
       delete submission.issueArn;
       if (!terminal) {
         submission.issueUnlinked = true;
+        if (issueId !== undefined)
+          throw new Error("Continuum returned an invalid issue ID.");
         return;
       }
       delete submission.issueUnlinked;
@@ -815,69 +835,27 @@ export class ContinuumValidationProvider implements ValidationProvider {
         : "Continuum returned a result for the submitted finding.",
       verdictText,
       `Codex finding severity: ${severity} (retained).`,
+      statusMessage,
+      !terminalStatus && unavailable,
     ];
-    if (statusMessage) report.push(statusMessage);
-    if (unavailable && !terminalStatus) report.push(unavailable);
     if (validationArtifactId) {
       report.push(
         "Codex has not independently verified that this result reproduces the submitted flaw. Deployment source identity is not compared.",
-      );
-      if (issueVerdict)
-        report.push(`Continuum issue verdict: ${issueVerdict}.`);
-      if (providerSeverity)
-        report.push(`Continuum issue severity: ${providerSeverity}.`);
-      if (issueFindingCount)
-        report.push(`Findings in issue: ${issueFindingCount}.`);
-      report.push(
+        issueVerdict && `Continuum issue verdict: ${issueVerdict}.`,
+        providerSeverity && `Continuum issue severity: ${providerSeverity}.`,
+        !!issueFindingCount && `Findings in issue: ${issueFindingCount}.`,
         `Validation artifact: ${validationArtifactId} (${evidenceCreatedAt ?? "creation time unknown"}).`,
-      );
-      if (stale)
-        report.push(
-          "Evidence is possibly stale because it predates submission.",
-        );
-      if (joinedValidatedIssue)
-        report.push(
+        stale && "Evidence is possibly stale because it predates submission.",
+        joinedValidatedIssue &&
           "This finding joined an issue Continuum had already validated. The issue proof predates this submission.",
-        );
-      if (terminalStatus === "FAILED")
-        report.push(
+        terminalStatus === "FAILED" &&
           "To investigate the failed run, ask AWS privately for worker logs for this validation artifact.",
-        );
+      );
     }
-    let reachableFromAttacker: boolean | undefined;
-    if (score) {
-      const {
-        rows,
-        factors,
-        basis: signalBasis,
-        signal,
-        value,
-      } = scoreDetails(score);
-      reachableFromAttacker = value;
-      const exposure =
-        reachableFromAttacker === true
-          ? "reachable from attacker"
-          : reachableFromAttacker === false
-            ? "not reachable from attacker"
-            : "exposure unknown";
-      report.push(
-        `Issue ${exposure} (basis ${signalBasis}).`,
-        `Issue scoring at ${createdAt(score)}: ${factors}.`,
-        signal,
-      );
-      reasons.push(
-        { basis: "INFERRED", reason: factors },
-        { basis: signalBasis, reason: signal },
-        ...rows.flatMap((row) =>
-          Object.entries({
-            ...object(row["preconditions"]),
-            ...object(row["impactDimensions"]),
-          }).map(([name, raw]) => ({
-            basis: basisLabel(object(raw)["basis"]),
-            reason: `${name}: ${safeText(String(object(raw)["value"]), 80)} — ${safeText(object(raw)["reason"], 180)}`,
-          })),
-        ),
-      );
+    const details = score && scoreDetails(score);
+    if (details) {
+      report.push(...details.lines);
+      for (const reason of details.reasons) reasons.push(reason);
     } else if (pendingScoreReason) {
       unavailable = pendingScoreReason;
       disposition = "deferred";
@@ -888,7 +866,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
       disposition,
       observation,
       ...(unavailable && { unavailable }),
-      report: report.join("\n\n"),
+      report: report.filter(Boolean).join("\n\n"),
       record: {
         ...validationRecord(this.name, occurrence(finding), severity),
         ...outcome,
@@ -902,7 +880,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
         resultScope,
         issueFindingCount,
         joinedValidatedIssue,
-        reachableFromAttacker,
+        reachableFromAttacker: details?.value,
         reasons,
         freshness: {
           evidenceCreatedAt,

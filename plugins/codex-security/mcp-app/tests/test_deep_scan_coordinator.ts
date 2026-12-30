@@ -7,6 +7,7 @@ import {
   testWorkerUsageWithoutHostDirectory,
   withCumulativeUsage,
   workerUsage,
+  workerReceipts,
 } from "./deep_scan_worker_usage_assertions.ts";
 import type {
   DeepScanConfig,
@@ -15,7 +16,7 @@ import type {
 } from "../src/deep-scan/types.js";
 import { after, mock, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import {
   mkdir,
   readFile,
@@ -25,6 +26,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { testDeepScanLifecycle } from "./deep_scan_lifecycle_cases.ts";
 import {
   DeepScanCoordinatorRegistry,
@@ -49,6 +51,7 @@ import {
   createCoordinator,
   runCoordinator,
   recordingClock,
+  recordCodexSecurityWorkerScanDraft,
   type TestWorker,
 } from "./deep_scan_coordinator_fixture.ts";
 
@@ -126,6 +129,8 @@ test("a transient execution failure resumes the same logical worker with its con
   assert.match(continuation, /complete:false/);
   assert.doesNotMatch(continuation, /Deterministic validation retry/);
   for (const turn of [prompt, continuation]) {
+    assert.match(turn, /top-level scanId, findings and reviewState/);
+    assert.match(turn, /Reuse saved surface and deferred task IDs/);
     assert.ok(turn.includes(JSON.stringify(feedbackPath)));
     assert.ok(turn.includes(rubric.markdown));
     assert.ok(turn.includes("severityRubric.markdown"));
@@ -151,17 +156,17 @@ async function testDiscoveryAllocatesUniqueLabelsAfterRecovery() {
   });
   const root = path.join(deepRoot(fixture), "workers");
   store.run.dispatchedCount = 2;
-  store.run.persistedWorkers = [
+  store.run.workers = [
     { ...rejectedWorker(path.join(root, "discovery-0009")), status: "failed" },
     rejectedWorker(path.join(root, "discovery-0010")),
   ];
   // A stale coordinator writes its final prompt after the new coordinator's listing.
   const occupied = path.join(root, "discovery-0011", "prompt.md");
-  const updateProgress = store.updateProgress.bind(store);
-  store.updateProgress = async (input) => {
+  const startDiscovery = store.startDiscovery.bind(store);
+  store.startDiscovery = async (...args) => {
     await mkdir(path.dirname(occupied), { recursive: true });
     await writeFile(occupied, "old coordinator");
-    await updateProgress(input);
+    await startDiscovery(...args);
   };
   const executor = new FakeExecutor();
   const terminal = await runCoordinator(fixture, store, executor, {
@@ -271,7 +276,11 @@ async function testWorkerScopedCandidateSourceAggregation() {
   assert.equal(executor.discoveryCalls, 2);
   const reducer = await readJson(store.iterations[0].resultPath);
   assert.equal(reducer.scanId, fixture.run.scanId);
-  assert.deepEqual(reducer.findings, reports);
+  assert.equal(reducer.findings.length, 1);
+  const { deepScanPublicationIdentity, ...provenance } =
+    reducer.findings[0].provenance;
+  assert.deepEqual(provenance, reports[0].provenance);
+  assert.deepEqual(deepScanPublicationIdentity, reports[0].identity);
 }
 
 test("namespace exhaustion takes priority over a tool failure and requires fresh threads", async () => {
@@ -287,6 +296,11 @@ test("namespace exhaustion takes priority over a tool failure and requires fresh
         message: "Sandbox namespace unavailable",
       },
     ],
+  });
+  const run = executor.run.bind(executor);
+  executor.run = async (request) => ({
+    ...(await run(request)),
+    draftSubmissionFailure: "rejected",
   });
   const sleeps: number[] = [];
   const terminal = await runCoordinator(fixture, store, executor, {
@@ -395,11 +409,47 @@ test("a classified terminal failure stops after the first attempt", async () => 
   const { fixture, store } = await coordinatorFixture();
   const message = "Request blocked by cyberPolicy.";
   const executor = new FakeExecutor({ nonRetryableDiscoveryMessage: message });
-  const terminal = await runCoordinator(fixture, store, executor);
+  // Without receipt I/O, cleanup could finish before the failure write.
+  delete fixture.run.workerUsageDirectory;
+  const updateWorker = store.updateWorker.bind(store);
+  store.updateWorker = async (update) => {
+    if (update.terminalFailure) await setImmediate();
+    return updateWorker(update);
+  };
+  const statesAtFinish: string[] = [];
+  const terminal = await runCoordinator(fixture, store, executor, {
+    log: (event) => {
+      if (event.event === "worker_finished")
+        statesAtFinish.push(discoveries(store)[0].status);
+    },
+  });
   assert.equal(terminal.status, "failed");
   assert.equal(terminal.error, message);
   assert.equal(executor.discoveryCalls, 1);
-  assert.equal(discoveries(store)[0].status, "failed");
+  assert.deepEqual(statesAtFinish, ["failed"]);
+});
+
+test("a thrown worker denial survives adoption if the coordinator cannot mark the run failed", async () => {
+  const { fixture, store } = await coordinatorFixture(twoRunConfig());
+  const message =
+    "cs_artifacts.record_codex_security_scan_draft is unavailable";
+  store.rejectFailurePersistence = true;
+  await runCoordinator(
+    fixture,
+    store,
+    new FakeExecutor({ nonRetryableDiscoveryMessage: message }),
+  );
+  store.rejectFailurePersistence = false;
+  const run = await store.get();
+  assert.equal(run.status, "running");
+  assert.equal(run.error, message);
+  assert.equal(discoveries(store)[0].error, message);
+  const replacement = new FakeExecutor();
+  const adopted = await runCoordinator(fixture, store, replacement, { run });
+  assert.equal(replacement.discoveryCalls, 0);
+  assert.equal(adopted.status, "failed");
+  assert.equal(adopted.error, message);
+  assert.equal(store.finishCalls.length, 0);
 });
 
 async function testDiscoveryPhasePersistenceFailureStopsDispatch() {
@@ -425,9 +475,11 @@ async function testCancellationClearsRetryWait() {
     blockDiscoveryAfterCalls: 1,
   });
   const sleepStarted = Promise.withResolvers<DeepScanLogEvent>();
+  const outcomes: DeepScanLogEvent["outcome"][] = [];
   const coordinator = createCoordinator(fixture, store, executor, {
     clock: undefined,
     log: (event) => {
+      if (event.event === "worker_finished") outcomes.push(event.outcome);
       if (event.event === "worker_retry_scheduled") sleepStarted.resolve(event);
     },
   });
@@ -438,12 +490,50 @@ async function testCancellationClearsRetryWait() {
   const terminal = await coordinator.wait(undefined, 5_000);
   assert.equal(terminal?.status, "canceled");
   assert.equal(executor.runningDiscovery, 0);
+  assert.deepEqual(outcomes, ["failed"]);
   assert.equal(
     executor.discoveryCalls,
     callsAtCancellation,
     "canceling a retry delay must not launch another attempt",
   );
 }
+
+test("missing worker results report draft activity and still resume the original thread", async () => {
+  for (const [draftCall, expected] of [
+    ["unobserved", /No cs_artifacts draft call was observed/],
+    ["in_progress", /started without a recorded outcome/],
+    ["failed", /draft call failed\. EACCES/],
+    ["completed", /draft call completed but result\.json is missing/],
+  ] as const) {
+    const { fixture, store } = await coordinatorFixture();
+    const executor = new FakeExecutor({
+      missingResults: 1,
+      discoveryDiagnostics:
+        draftCall === "failed"
+          ? [{ code: "artifact_tool_failed", message: "EACCES" }]
+          : [],
+    });
+    const terminal = await runCoordinator(
+      fixture,
+      store,
+      {
+        async run(request) {
+          return { ...(await executor.run(request)), draftCall };
+        },
+      },
+      { retryDelaysMs: [0] },
+    );
+    assert.equal(terminal.status, "succeeded", terminal.error);
+    const [first, retry] = executor.attempts;
+    assert.equal(retry.resumeThreadId, first.threadId);
+    assert.ok(
+      store.workerUpdates.some(
+        ({ error }) =>
+          error && expected.test(error) && error.includes("ENOENT"),
+      ),
+    );
+  }
+});
 
 test("after a missing result, a file change diagnostic overrides a reconnect notice", async () => {
   const { fixture, store } = await coordinatorFixture();
@@ -514,6 +604,56 @@ for (const diagnostic of [
       realpath(path.resolve(retry.workingDirectory, "../attempts/attempt-01")),
       { code: "ENOENT" },
     );
+  });
+}
+
+for (const draftSubmissionFailure of ["rejected", "transport"] as const) {
+  test(`a worker stopped after a ${draftSubmissionFailure} submission resumes its partial draft and accepts its complete draft`, async () => {
+    const { fixture, store } = await coordinatorFixture();
+    const { scanId, targetPath } = fixture.run;
+    const executor = new FakeExecutor({ missingResults: 2 });
+    const sleeps: number[] = [];
+    const { drafts, onComplete } = captureDrafts();
+    const terminal = await runCoordinator(
+      fixture,
+      store,
+      {
+        async run(request) {
+          const result = await executor.run(request);
+          const complete = executor.discoveryCalls === 2;
+          if (complete) await request.onUsage?.(workerUsage(2), "resumed-turn");
+          const candidate = complete ? undefined : "retained";
+          await recordCodexSecurityWorkerScanDraft(
+            { ...request.artifactContext!, scanId, repoRoot: targetPath },
+            { ...standardScanDraft(scanId, candidate, "worker"), complete },
+          );
+          return {
+            ...result,
+            draftSubmissionFailure,
+            diagnostics: [
+              { code: "artifact_tool_failed", message: "Bad draft" },
+            ],
+          };
+        },
+      },
+      {
+        onComplete,
+        clock: recordingClock(sleeps),
+        random: () => 0,
+        retryDelaysMs: [60_000],
+      },
+    );
+    assert.equal(terminal.status, "succeeded", terminal.error);
+    const [first, retry] = executor.attempts;
+    assert.equal(retry.resumeThreadId, first.threadId);
+    if (draftSubmissionFailure === "rejected") {
+      assert.deepEqual(sleeps, [0]);
+      assert.match(retry.continuationPrompt!, /Bad draft/);
+    } else assert.deepEqual(sleeps, [60_000]);
+    assert.equal(drafts[0].findings.length, 1);
+    const usage = await workerReceipts(fixture.run.workerUsageDirectory!);
+    assert.equal(usage.find((r) => r.attempt === 1)?.usage, null);
+    assert.equal(usage.find((r) => r.resumed)?.usage?.total_tokens, 24);
   });
 }
 
@@ -626,7 +766,8 @@ async function testWaiterDetachAndCancellation() {
   const coordinator = createCoordinator(fixture, store, executor);
   coordinator.start();
   await executor.discoveryStarted.promise;
-  assert.equal(coordinator.snapshot().dispatchedCount, 2);
+  await eventually(() => executor.runningDiscovery === 2);
+  assert.equal(store.run.dispatchedCount, 2);
 
   const waiterAbort = new AbortController();
   const detached = coordinator.wait(waiterAbort.signal);
@@ -660,13 +801,16 @@ async function testCancellationDropsUnvalidatedDiscoveryResult() {
     "checkpoint-candidate",
     "saved",
   );
+  let checkpoint = "";
   const originalRun = executor.run.bind(executor);
   executor.run = async (request) => {
     const result = await originalRun(request);
     await request.onUsage!(workerUsage(1), "synthetic-turn");
     const checkpointDir = path.join(request.workingDirectory, "checkpoints");
     await mkdir(checkpointDir, { recursive: true });
-    await writeJson(path.join(checkpointDir, "saved.json"), saved);
+    const draft = await readJson(request.workingDirectory, "result.json");
+    checkpoint = hash("sha256", JSON.stringify(draft)) + ".json";
+    await writeJson(path.join(checkpointDir, checkpoint), saved);
     coordinator.cancel("fixture canceled before host validation");
     return result;
   };
@@ -693,15 +837,19 @@ async function testCancellationDropsUnvalidatedDiscoveryResult() {
       code: "ENOENT",
     },
   );
-  assert.deepEqual(await readJson(checkpointDir, "saved.json"), saved);
+  assert.deepEqual(await readJson(checkpointDir, checkpoint), saved);
 }
 
-async function testDiscoveryAcceptanceFailureFinishesWorkerAsFailed() {
+async function testFailedAcceptance(
+  fault: "write failure" | "missing sequence",
+) {
   const { fixture, store } = await coordinatorFixture();
   const updateWorker = store.updateWorker.bind(store);
   store.updateWorker = async (update) => {
     if (update.kind === "discovery" && update.status === "succeeded") {
-      throw new Error("Synthetic acceptance write failed");
+      if (fault === "write failure")
+        throw new Error("Synthetic acceptance write failed");
+      return { ...(await updateWorker(update)), completionSequence: undefined };
     }
     return updateWorker(update);
   };
@@ -710,6 +858,12 @@ async function testDiscoveryAcceptanceFailureFinishesWorkerAsFailed() {
     log: (event) => events.push(event),
   });
   assert.equal(terminal?.status, "failed");
+  assert.match(
+    terminal.error ?? "",
+    fault === "write failure"
+      ? /acceptance write failed/
+      : /did not receive a completion sequence/,
+  );
   const finished = events.filter((event) => event.event === "worker_finished");
   assert.equal(finished.length, 1);
   assert.equal(finished[0].outcome, "failed");
@@ -882,6 +1036,8 @@ async function testTerminalReadFailureIsNotRecordedAsPublicationFailure() {
   assert.deepEqual(store.publicationFailureMessages, []);
 }
 
+const busy = "database is locked";
+
 async function testCoordinatorHeartbeatsStopAfterOwnershipChanges() {
   const fixture = await fixtureRun(twoRunConfig());
   const run = {
@@ -890,15 +1046,12 @@ async function testCoordinatorHeartbeatsStopAfterOwnershipChanges() {
     updatedAt: new Date().toISOString(),
   };
   const store = new FakeStore(run);
-  const heartbeatCoordinator = mock.fn(async () => {
-    return structuredClone(store.run);
-  });
+  const heartbeatCoordinator = mock.fn(async () => {});
   store.heartbeatCoordinator = heartbeatCoordinator;
   let reads = 0;
   store.get = async () => {
     reads += 1;
-    if (reads === 1)
-      throw new Error("sqlite3.OperationalError: database is locked");
+    if (reads === 1) throw new Error(busy);
     if (reads === 3) store.run = { ...store.run, coordinatorGeneration: 3 };
     if (reads >= 4)
       store.run = {
@@ -943,6 +1096,40 @@ async function testCoordinatorHeartbeatsStopAfterOwnershipChanges() {
   );
 }
 
+test("heartbeat retries a failed parent check and honors a subsequent refusal", async () => {
+  const fixture = await fixtureRun(twoRunConfig());
+  fixture.run.coordinatorGeneration = 2;
+  const store = new FakeStore(fixture.run);
+  const refusal = "Parent stopped the scan";
+  let failures = 0;
+  let reads = 0;
+  class RefusingExecutor extends FakeExecutor {
+    async readParentRefusal() {
+      if (++reads === 1) throw new Error("parent check failed");
+      return refusal;
+    }
+  }
+  const executor = new RefusingExecutor({ blockDiscoveryAfterCalls: 0 });
+  const coordinator = startCoordinator(fixture, store, executor, {
+    threadId: "thread-fixture",
+    heartbeatIntervalMs: 5,
+    log: (event) => {
+      if (event.event === "coordinator_heartbeat_failed") failures++;
+    },
+  });
+  try {
+    const terminal = await coordinator.wait(undefined, 5_000);
+    assert.equal(terminal?.status, "failed");
+    assert.equal(terminal.error, refusal);
+    assert.equal(store.finishCalls.length, 0);
+    assert.equal(failures, 1);
+    assert.equal(reads, 2);
+  } finally {
+    coordinator.cancel("heartbeat test completed");
+    await coordinator.settled();
+  }
+});
+
 async function testCoordinatorHeartbeatsContinueDuringBlockedOwnershipRead() {
   const fixture = await fixtureRun(twoRunConfig());
   const run = { ...fixture.run, coordinatorGeneration: 2 };
@@ -952,7 +1139,6 @@ async function testCoordinatorHeartbeatsContinueDuringBlockedOwnershipRead() {
   let reads = 0;
   store.heartbeatCoordinator = async () => {
     heartbeats += 1;
-    return structuredClone(store.run);
   };
   store.get = async () => {
     reads += 1;
@@ -996,7 +1182,6 @@ async function expiredObserver(t: TestContext) {
   t.mock.method(Date, "now", () => expired);
   return { store, observer };
 }
-const busy = "sqlite3.OperationalError: database is locked";
 
 test("a remote waiter survives a locked poll, a locked claim, and a lost race with cancellation", async (t) => {
   const { store, observer } = await expiredObserver(t);
@@ -1026,16 +1211,19 @@ test("a denied claim returns a newly terminal run but rejects a running scan", a
   store.claimCoordinator = async () => {
     throw denial;
   };
-  await assert.rejects(observer.wait(undefined, 0), denial);
+  await assert.rejects(observer.wait(AbortSignal.timeout(0)), denial);
   store.claimCoordinator = async () => {
     store.run.status = "succeeded";
     throw denial;
   };
-  assert.equal((await observer.wait(undefined, 0)).status, "succeeded");
+  assert.equal(
+    (await observer.wait(AbortSignal.timeout(0))).status,
+    "succeeded",
+  );
   store.get = async () => {
     throw denial;
   };
-  await assert.rejects(observer.wait(undefined, 0), denial);
+  await assert.rejects(observer.wait(AbortSignal.timeout(0)), denial);
 });
 
 test("a live claim suppresses further claims while its SQLite heartbeat is stale", async (t) => {
@@ -1044,16 +1232,19 @@ test("a live claim suppresses further claims while its SQLite heartbeat is stale
     acquired: false,
     run: store.run,
   }));
-  assert.equal(await observer.wait(undefined, 0), undefined);
-  assert.equal(await observer.wait(undefined, 0), undefined);
-  assert.equal(claim.mock.callCount(), 1);
+  for (let i = 0; i < 2; i++) {
+    const signal = AbortSignal.timeout(0);
+    await assert.rejects(observer.wait(signal), { name: "AbortError" });
+    assert.ok(signal.aborted);
+    assert.equal(claim.mock.callCount(), 1);
+  }
 });
 
 async function testStaleMutationObservesReplacement() {
   const fixture = await fixtureRun(twoRunConfig());
   const run = { ...fixture.run, coordinatorGeneration: 2 };
   const store = new FakeStore(run);
-  store.updateProgress = async () => {
+  store.startDiscovery = async () => {
     throw new Error(
       "Deep Scan coordinator lease belongs to a newer generation.",
     );
@@ -1105,12 +1296,14 @@ for (const point of ["progress", "failure write", "retried finish"]) {
     let failures = 0,
       finishes = 0,
       reads = 0;
+    const progressAcks: unknown[] = [];
     const persisted = new WorkbenchDeepScanStore(
-      async ([command]: string[]) => {
+      async (command: string, fields: Record<string, unknown>) => {
         switch (command) {
           case "claim-deep-scan-coordinator":
             return { deepScan: run, coordinatorDisposition: "claimed" };
           case "update-progress":
+            progressAcks.push(fields.ackOnly);
             if (point === "failure write") throw new Error("original failure");
             throw stale;
           case "finish-deep-scan":
@@ -1142,7 +1335,7 @@ for (const point of ["progress", "failure write", "retried finish"]) {
     store.get = persisted.get.bind(persisted);
     if (point === "retried finish")
       store.finish = persisted.finish.bind(persisted);
-    else store.updateProgress = persisted.updateProgress.bind(persisted);
+    else store.startDiscovery = persisted.startDiscovery.bind(persisted);
     const registry = new DeepScanCoordinatorRegistry();
     const coordinator = registry.start({
       run,
@@ -1157,6 +1350,7 @@ for (const point of ["progress", "failure write", "retried finish"]) {
     assert.equal(terminal.coordinatorGeneration, 3);
     assert.equal(registry.get(run.scanId), undefined);
     assert.equal(persisted.coordinatorGeneration(run.scanId), undefined);
+    assert.deepEqual(progressAcks, point === "retried finish" ? [] : [true]);
     assert.equal(failures, point === "failure write" ? 1 : 0);
     assert.equal(finishes, point === "retried finish" ? 2 : 0);
   });
@@ -1165,7 +1359,7 @@ for (const point of ["progress", "failure write", "retried finish"]) {
 async function snapshotForRestart(store: FakeStore) {
   store.run = {
     ...(await store.get()),
-    persistedDedupInputs: store.iterations.flatMap(iterationInputs),
+    dedupInputs: store.iterations.flatMap(iterationInputs),
   };
   for (const worker of discoveries(store))
     await rm(worker.promptPath, { force: true });
@@ -1218,7 +1412,7 @@ test("a restarted coordinator claims its handoff token and publishes accepted wo
   const executor = new FakeExecutor();
   const { drafts, onComplete } = captureDrafts();
   const registry = new DeepScanCoordinatorRegistry();
-  const { coordinator } = await startOrJoinDeepScanCoordinator({
+  const { coordinator, joined } = await startOrJoinDeepScanCoordinator({
     run: store.run,
     registry,
     options: {
@@ -1231,6 +1425,7 @@ test("a restarted coordinator claims its handoff token and publishes accepted wo
       handoffClaimToken,
     },
   });
+  assert.equal(joined, false);
   const terminal = await coordinator.wait(undefined, 5_000);
   assert.equal(terminal?.status, "succeeded", terminal?.error);
   assert.deepEqual(claims, [handoffClaimToken]);
@@ -1351,7 +1546,7 @@ test("the persisted error limit stops dispatch even after prompts were deleted",
   Object.assign(store.run, {
     consecutiveErrors: 2,
     dispatchedCount: 1,
-    persistedWorkers: [
+    workers: [
       {
         ...rejectedWorker(path.join(fixture.run.scanDir, "failed")),
         error: "transient_error: persisted worker failure",
@@ -1394,7 +1589,7 @@ async function testRestartRestoresDispatchOrderAfterMixedResults(
   );
   for (const worker of persisted) store.workers.set(worker.id, worker);
   Object.assign(store.run, {
-    persistedWorkers: persisted,
+    workers: persisted,
     consecutiveErrors: 1,
     dispatchedCount: 2,
   });
@@ -1583,6 +1778,40 @@ test("a sub-millisecond limit can expire before the first dispatch", async () =>
   assert.equal(store.workers.size, 0);
 });
 
+test("worker_finished follows the terminal failure write even if executor cleanup finishes first", async () => {
+  for (const cleanupThrows of [false, true]) {
+    const { fixture, store } = await coordinatorFixture({ workers: 1 });
+    // Without usage-file I/O, a finish event can overtake the store write.
+    delete fixture.run.workerUsageDirectory;
+    const update = store.updateWorker.bind(store);
+    store.updateWorker = async (input) => {
+      if (input.terminalFailure) await setImmediate();
+      return update(input);
+    };
+    const message = "Request blocked by cyberPolicy.";
+    const savedAtFinish: (string | undefined)[] = [];
+    const terminal = await runCoordinator(
+      fixture,
+      store,
+      {
+        async run(request) {
+          request.onNonRetryableError?.(codexWorkerTurnError(message));
+          if (cleanupThrows) throw new Error("later cleanup failure");
+          return {};
+        },
+      },
+      {
+        log(event) {
+          if (event.event === "worker_finished")
+            savedAtFinish.push(store.run.error);
+        },
+      },
+    );
+    assert.equal(terminal?.error, message);
+    assert.deepEqual(savedAtFinish, [message]);
+  }
+});
+
 async function testTerminalFailureStopsDispatchBeforeWorkerShutdown() {
   const { fixture, store } = await coordinatorFixture({
     workers: 2,
@@ -1695,7 +1924,9 @@ test(testCancellationAfterCommittedAggregateRemainsCanceled);
 test(testRejectedFinishDoesNotOverwriteReplacementManifest);
 test(testWaiterDetachAndCancellation);
 test(testCancellationDropsUnvalidatedDiscoveryResult);
-test(testDiscoveryAcceptanceFailureFinishesWorkerAsFailed);
+for (const fault of ["write failure", "missing sequence"] as const)
+  test(`discovery acceptance ${fault} finishes the worker as failed`, () =>
+    testFailedAcceptance(fault));
 test(testCancellationDuringDiscoveryAcceptanceRejectsLateSuccess);
 test(testTerminalReadFailureIsNotRecordedAsPublicationFailure);
 test(testCoordinatorHeartbeatsStopAfterOwnershipChanges);

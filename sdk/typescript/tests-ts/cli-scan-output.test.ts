@@ -15,17 +15,14 @@ import {
   installStaleSkill,
   savedRecipe,
 } from "./cli-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest, failingOutput } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
 
 type CliOptions = Parameters<typeof dependencies>[0];
 
-async function run(args: string[], options: CliOptions = {}, expectedExit = 0) {
-  const { runCli, stdout, stderr } = createCliTest(main);
-  expect(await runCli(args, dependencies(options)), stderr.text()).toBe(
-    expectedExit,
-  );
-  return { stdout: stdout.text(), stderr: stderr.text() };
+function run(args: string[], options: CliOptions = {}, expectedExit = 0) {
+  return expectCliExit(expectedExit, args, dependencies(options));
 }
 
 let validate: ValidateFunction;
@@ -52,39 +49,72 @@ async function scanJson(
   return data;
 }
 
+function expectFailureCodes(accepts: ValidateFunction, command: string) {
+  const status = "failed";
+  const message = "Failed";
+  for (const [code, allowed] of [
+    ["SCAN_FAILED", true],
+    ["SCAN_IMPORT_FAILED", command === "rerun"],
+    ["SCAN_REPLAY_UNAVAILABLE", command === "rerun"],
+    ["SCAN_RESUME_UNAVAILABLE", command === "resume"],
+    ["UNKNOWN", false],
+  ] as const) {
+    const error = { code, message };
+    expect(accepts({ status, ...error }), code).toBe(allowed);
+    expect(accepts({ ok: false, error, meta: {} }), code).toBe(allowed);
+  }
+  const code = "SCAN_FAILED";
+  expect(accepts({ status, message })).toBe(false);
+  expect(accepts({ status, code })).toBe(false);
+  expect(accepts({ code, message })).toBe(false);
+}
+
 describe("scan output schema", () => {
-  test.each(["rerun", "resume"])(
+  test("documents execution failures for new scans", () => {
+    expectFailureCodes(validate, "scan");
+  });
+
+  test.each([
+    ["rerun", "SCAN_REPLAY_UNAVAILABLE"],
+    ["resume", "SCAN_RESUME_UNAVAILABLE"],
+  ])(
     "validates transformed scans %s output and errors",
-    async (verb) => {
+    async (verb, unavailable) => {
       const command = ["scans", verb];
       const schema = await run([...command, "--schema", "--json"]);
       const accepts = new Ajv2020({ strict: false }).compile(
         JSON.parse(schema.stdout).output,
       );
+      expectFailureCodes(accepts, verb);
       const saved = () => ({
         ...savedRecipe(),
         scanDir: join(tmpdir(), "saved-scan"),
       });
-      const fail = throwing("Synthetic replay failure");
-      for (const [options, status] of [
-        [{ onWorkbench: saved }, 0],
-        [{ onWorkbench: saved, onRun: fail }, 2],
-        [{ onWorkbench: fail }, 2],
+      async function output(flags: string[], failure?: CliOptions) {
+        const { stdout } = await run(
+          [...command, "scan-original", "--json", ...flags],
+          { onWorkbench: saved, ...failure },
+          failure ? 2 : 0,
+        );
+        const data = JSON.parse(stdout);
+        expect(accepts(data), JSON.stringify(accepts.errors)).toBe(true);
+        return data;
+      }
+      expect(await output([])).toHaveProperty("manifest");
+      expect(await output(["--full-output"])).toHaveProperty("data.manifest");
+      const count = await output(["--token-count"]);
+      expect(count).toBeGreaterThan(2);
+      const excerpt = await output(["--token-limit=2"]);
+      expect(excerpt).toContain(`showing tokens 0–2 of ${count}`);
+      const window = ["--full-output", "--token-limit=2"];
+      expect((await output(window)).data).toBe(excerpt);
+      const message = "Synthetic replay failure";
+      for (const [failure, code] of [
+        [{ onRun: throwing(message) }, "SCAN_FAILED"],
+        [{ onWorkbench: throwing(message) }, unavailable],
       ] as const) {
-        for (const flags of [
-          [],
-          ["--full-output"],
-          ["--token-count"],
-          ["--token-limit=2"],
-          ["--full-output", "--token-limit=2"],
-        ]) {
-          const args = [...command, "scan-original", "--json", ...flags];
-          const { stdout } = await run(args, options, status);
-          expect(
-            accepts(JSON.parse(stdout)),
-            JSON.stringify(accepts.errors),
-          ).toBe(true);
-        }
+        const envelope = await output(window, failure);
+        expect(envelope).toMatchObject({ ok: false, error: { code, message } });
       }
     },
   );
@@ -274,6 +304,53 @@ test("accepts token-truncated full-output data", async () => {
     "--token-offset=2",
   ]);
   expect(output.data).toContain("[truncated: showing tokens 2");
+});
+
+test("escapes controls only in terminal TOON scan output after pagination", async () => {
+  const result = fakeResult(["high"]);
+  const title = "C1\u009b0mMARK";
+  result.findings.findings[0]!.title = title;
+  async function scan(tty: boolean, ...flags: string[]) {
+    const args = ["scan", ...flags];
+    const deps = dependencies({ result });
+    return (await expectCliExit(0, args, deps, { stdout: tty })).stdout;
+  }
+  const toon = "--format=toon";
+  const piped = await scan(false, toon);
+  expect(piped).toContain(title);
+  expect(await scan(true, "--json")).toBe(await scan(false, "--json"));
+  const count = Number(await scan(false, toon, "--token-count"));
+  expect(Number(await scan(true, toon, "--token-count"))).toBe(count);
+
+  const window = ["--token-offset=1", `--token-limit=${count - 2}`];
+  expect(await scan(false, toon, ...window, "--full-output")).toContain(title);
+  for (const flags of [[], window, [...window, "--full-output"]]) {
+    const displayed = await scan(true, toon, ...flags);
+    expect(displayed).not.toContain("\u009b");
+    expect(displayed).toContain("C1\\u009b0mMARK");
+    if (flags.length === 0)
+      expect(displayed).toBe(piped.replace(title, '"C1\\u009b0mMARK"'));
+    else
+      expect(displayed).toContain(`showing tokens 1–${count - 1} of ${count}`);
+  }
+});
+
+test("quotes a filtered terminal TOON scan string as a single value", async () => {
+  const result = fakeResult();
+  result.ownerSuggestionsError = "first,\u009blast";
+  const args = [
+    "scans",
+    "rerun",
+    "scan-original",
+    "--format=toon",
+    "--filter-output=ownerSuggestionsError",
+  ];
+  const display = async (tty: boolean) => {
+    const deps = dependencies({ result, onWorkbench: () => savedRecipe() });
+    return (await expectCliExit(0, args, deps, { stdout: tty })).stdout;
+  };
+  expect(await display(false)).toBe(result.ownerSuggestionsError + "\n");
+  expect(await display(true)).toBe('"first,\\u009blast"\n');
 });
 
 async function runInvalid(args: string[]) {

@@ -42,11 +42,11 @@ try {
   git("init", "-q");
   git("config", "user.email", "fixture@example.invalid");
   git("config", "user.name", "Fixture");
-  await writeFile(join(cwd, "unchanged.py"), "value = 1\n");
+  await writeFile(join(cwd, "unchanged.ts"), "const value = 1\n");
   git("add", ".");
   git("commit", "-qm", "base");
   const baseRevision = git("rev-parse", "HEAD");
-  await writeFile(join(cwd, "handler.py"), "value = 2\n");
+  await writeFile(join(cwd, "handler.ts"), "const value = 2\n");
   git("add", ".");
   git("commit", "-qm", "head");
   const headRevision = git("rev-parse", "HEAD");
@@ -74,7 +74,7 @@ try {
     const prepared = await call("prepare_codex_security_review_items", bound);
     assert.equal(prepared.reviewItemsTotal, 1);
     const inventory = await call("list_codex_security_review_items", bound);
-    assert.deepEqual(inventory.items, [{ path: "handler.py" }]);
+    assert.deepEqual(inventory.items, [{ path: "handler.ts" }]);
   } finally {
     await rpc.close();
   }

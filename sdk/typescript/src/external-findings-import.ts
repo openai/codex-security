@@ -33,7 +33,8 @@ export async function prepareLocalExternalImport(
   options: LocalExternalImportOptions,
   dependencies: LocalExternalImportDependencies = {},
 ) {
-  dependencies.signal?.throwIfAborted();
+  const { environment, runWorkbench, signal } = dependencies;
+  signal?.throwIfAborted();
   const settings = snapshotImportOptions(options);
   const readerSources = distinctSourceRepositories(
     snapshotSourceRepositories(dependencies.sourceRepositories),
@@ -41,15 +42,16 @@ export async function prepareLocalExternalImport(
   const requested = resolveInputPath(
     settings.repository,
     process.cwd(),
-    dependencies.environment,
+    environment,
   );
   const selected = await abortable(
     () => stat(requested, { bigint: true }).catch(() => null),
-    dependencies.signal,
+    signal,
   );
+  const local = { repository: requested, references: readerSources, signal };
   const parsed = await abortable(
-    () => readExternalFindings(path, settings, "local", readerSources),
-    dependencies.signal,
+    () => readExternalFindings(path, settings, "local", local),
+    signal,
   );
   const normalizedOptions = {
     ...settings,
@@ -86,7 +88,6 @@ export async function prepareLocalExternalImport(
         })),
       ];
   }
-  const { environment, runWorkbench, signal } = dependencies;
   const prepared = await prepareLocalImport(
     parsed.findings,
     normalizedOptions,
@@ -96,7 +97,7 @@ export async function prepareLocalExternalImport(
   );
   const destination = await abortable(
     () => stat(prepared.preview.repository, { bigint: true }),
-    dependencies.signal,
+    signal,
   );
   if (
     !selected ||

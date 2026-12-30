@@ -233,8 +233,9 @@ export async function testDeepScanLifecycle(context: TestContext) {
           onStopped,
         });
         await finalRead.entered;
+        const persistenceError = new Error("cancellation rejected");
         const persist = t.mock.fn(async () => {
-          throw new Error("cancellation rejected");
+          throw persistenceError;
         });
         const read = async () => {
           const { status, error } = store.run;
@@ -259,7 +260,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
         if (race === "rejected cancellation") {
           await Promise.all(
             [first, joined, terminal].map((p) =>
-              assert.rejects(p, /cancellation rejected/),
+              assert.rejects(p, (error: unknown) => error === persistenceError),
             ),
           );
           assert.equal(persist.mock.callCount(), 1);
@@ -490,7 +491,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
       let reads = 0;
       let failureCalls = 0;
       let observations = 0;
-      store.updateProgress = async () => {
+      store.startDiscovery = async () => {
         await progressWrite.pause();
         throw new Error(
           "Deep Scan coordinator lease belongs to a newer generation.",
@@ -631,14 +632,22 @@ export async function testDeepScanLifecycle(context: TestContext) {
     });
     await executor.discoveryStarted.promise;
     store.run.coordinatorGeneration = 2;
+    const get = store.get.bind(store);
+    store.get = async (...args) => {
+      // Only the replacement observer reads after the registry detaches the coordinator.
+      if (!registry.get(fixture.run.scanId))
+        registry.shutdown("fixture transport closed");
+      return get(...args);
+    };
     const heartbeat = coordinator.renewHeartbeat();
-    await new Promise(setImmediate);
-    registry.shutdown("fixture transport closed");
-    const terminal = await coordinator.wait(undefined, 100);
-    // Release the old implementation's detached observer even on failure.
-    store.run.status = "succeeded";
-    await heartbeat;
-    assert.equal(terminal?.status, "canceled");
+    try {
+      const terminal = await coordinator.wait(undefined, 5_000);
+      assert.equal(terminal?.status, "canceled");
+    } finally {
+      // Release a detached observer even if shutdown failed.
+      store.run.status = "succeeded";
+      await heartbeat;
+    }
   }
 
   async function orphanWorkerDirectoriesAreNotReused() {
@@ -704,7 +713,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
     await mkdir(root, { recursive: true });
     await writeFile(path.join(root, "prompt.md"), "previous worker\n");
     fixture.run.dispatchedCount = 2;
-    fixture.run.persistedWorkers = [
+    fixture.run.workers = [
       {
         id: randomUUID(),
         kind: "discovery",

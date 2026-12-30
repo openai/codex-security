@@ -8,23 +8,39 @@ export interface ScanManifest {
     producer: {
       name: string;
       version: string;
+      /**
+       * @minItems 1
+       */
+      instructionDigests?: string[];
       [k: string]: unknown;
     };
     status: "completed" | "failed" | "canceled" | "interrupted";
     warnings?: string[];
     startedAt: string;
     completedAt: string;
-    target: {
-      kind: "git_revision" | "git_worktree" | "git_diff" | "directory_snapshot";
-      targetId: string;
-      displayName: string;
-      remote?: string;
-      revision?: string;
-      baseRevision?: string;
-      headRevision?: string;
-      snapshotDigest?: string;
-      [k: string]: unknown;
-    };
+    target:
+      | {
+          kind: "git_revision";
+          targetId: string;
+          displayName: string;
+          remote?: string;
+          revision: string;
+          baseRevision?: string;
+          headRevision?: string;
+          snapshotDigest?: string;
+          [k: string]: unknown;
+        }
+      | {
+          kind: "git_worktree" | "git_diff" | "directory_snapshot";
+          targetId: string;
+          displayName: string;
+          remote?: string;
+          revision?: string;
+          baseRevision?: string;
+          headRevision?: string;
+          snapshotDigest: string;
+          [k: string]: unknown;
+        };
     scope: {
       includePaths: string[];
       excludePaths: string[];

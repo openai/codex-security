@@ -56,7 +56,7 @@ title category.
 
 ## Dependency updates
 
-Dependabot checks npm packages, Python test dependencies, and GitHub Actions
+Dependabot checks npm packages and GitHub Actions
 daily, including weekends. OpenAI dependencies have no release cooldown; other
 releases must be at least seven days old. Security updates do not wait for the
 version-update cooldown.
@@ -125,18 +125,19 @@ boundary commit. Confirm the squash commit subject matches the current PR title,
 
 The proposal updates the SDK version and the Action version in
 `github-action/package.json` and `github-action/package-lock.json` together.
-The Action's runtime dependency and lockfile keep an already published CLI
-baseline until npm publishes the proposed version. This development baseline
-does not necessarily track the latest CLI release. Release packaging then
-updates that pin and lockfile to the verified publication. This lets release
-PRs run CI while the next npm version is still unavailable; `node-ci` also
-tests the Action against the packed CLI candidate before publication.
+The Action pins a published CLI with Node-only helpers. Its development
+lockfile also pins the [Wolfi build fixture](docker/wolfi/README.md).
+This lets release PRs run CI before the proposed version is available on npm.
+`node-ci` also tests the Action against the packed CLI candidate. Release
+packaging updates the Action pin and lockfile after verifying the publication.
 
-The standalone workflow in `examples/github-actions/codex-security.yml` also
-pins `CODEX_SECURITY_VERSION` to the proposed release version. Only that value
-changes; other workflow content comes from the latest `main`. After the release
-PR merges, this example can reference the new version before npm publication
-finishes. Wait for publication before using that pin.
+The GitHub Actions and Azure Pipelines examples pin `CODEX_SECURITY_VERSION`
+and `codexSecurityVersion` to the proposed release. The updater changes only
+those values. Invoice Desk takes its pin from the SDK manifest at the trusted
+workflow revision. After the release PR merges, wait for npm publication before
+running these workflows. The GitHub Actions and Azure Pipelines examples
+also support older CLI pins. They set up Python only when the installed plugin
+contains the legacy database helper.
 
 The updater sets the `version` in [CITATION.cff](CITATION.cff) to the same
 package version. The tagged GitHub release supplies the publication date.
@@ -301,8 +302,13 @@ for that exact commit:
 1. `node-release-cut` verifies that the version increased, checks the reviewed
    summary, and creates the exact `npm-vX.Y.Z` tag.
 2. For a new npm version, `node-release` packs the SDK and plugin from the tagged source.
-   An arm64 macOS runner extracts the packed npm archive and prepares a
-   diff inventory with a released desktop Node that enforces library validation.
+   It inspects each archive, records its SHA-256 checksum and uploads it before
+   a separate job runs smoke tests on downloaded copies. The publisher downloads
+   the same artifact IDs, checks the original checksums and reinspects each
+   archive before publishing either package.
+   An arm64 macOS runner checks the SDK archive checksum before extraction and
+   after preparing a diff inventory with a released desktop Node that enforces
+   library validation.
    Three TypeScript test shards and the MCP tests also run before publication.
    After every shard and package check passes, approve the **npm** deployment
    for **Publish npm and container images**. This authorizes the npm archive
@@ -319,14 +325,23 @@ for that exact commit:
    version and integrity, and fetches the locked runtime through Socket Firewall
    with an empty cache before executing it. The lock retains public npm URLs.
    It builds and tests the distribution in a job with read-only repository
-   permissions. A fresh publisher checks out the same
-   source, downloads only the tested runtime lock by artifact ID, and rebuilds
-   and verifies the bundles without executing the CLI. It creates
+   permissions. A second read-only job downloads the tested runtime lock by
+   artifact ID and independently rebuilds and checks the distribution. A fresh
+   publisher downloads the rebuilt distribution by exact artifact ID, checks
+   its SHA-256 against the independent verifier before parsing it, checks its release/run identity, and
+   promotes only the matching distribution without installing build dependencies.
+   It revalidates the remote tag before publishing release metadata. It creates
    `action-vX.Y.Z` and publishes a companion GitHub Release with the Action
    manifest and SBOM attached before publication makes those assets immutable.
    The companion links to the `npm-vX.Y.Z` changelog and lists the full Action
-   distribution commit SHA. It is never marked Latest. A final status job
-   reports publication, installation smoke, Action, and container results.
+   distribution commit SHA. The workflow leaves the previous **Latest** release
+   in place while it prepares the Action. After publishing and verifying the
+   Action metadata, it rechecks npm and GitHub for newer stable versions. If
+   npm lists this version and it is still the newest stable version, the workflow
+   marks `action-vX.Y.Z` **Latest** so
+   Marketplace's **Use latest version** button selects the tested distribution.
+   A final status job reports publication, installation smoke, Action, and
+   container results.
 
 Recovery of an already published
 version uses the original npm archive.
@@ -403,6 +418,61 @@ builds require only Debian. Earlier releases or releases without a Dockerfile
 skip containers. For retry instructions and independent Wolfi OS revisions, see
 [Container releases](docker/README.md#publishing).
 
+## Publish Daybreak alongside Codex Security
+
+By default, the npm release publishes only `@openai/codex-security`.
+Before enabling Daybreak, have an npm organization owner confirm that
+direct trusted publishing is permitted for both packages. If npm requires
+[dual-use declarations](https://docs.npmjs.com/policies/dual-use/), both
+packages need disclosure metadata and a root `DISCLOSURE` file. Keep
+pairing disabled until the workflow supports staged publication with
+provenance and npm two-factor approval.
+
+The name must exist before configuring [trusted publishing](https://docs.npmjs.com/trusted-publishers/).
+If direct publication is permitted and the name is new, have an
+authorized maintainer publish a reviewed public
+`0.0.0-bootstrap.0` prerelease with two-factor authentication under the
+`bootstrap` tag. Leave the intended stable version unused. Configure
+`@openai/daybreak` for this repository, `node-release.yml`, the protected
+`npm` environment and direct publication. Disallow publish tokens.
+Complete the first trusted publication within two days or recreate the
+expired configuration.
+
+Set the Actions repository variable `PUBLISH_DAYBREAK` to `true` before
+cutting a new release. The same deployment approval covers both packages.
+Review both verified artifacts before approving it. The archives carry
+the same version, commit, SDK exports and bundled runtime. Only the name,
+description, command map and README differ. Daybreak installs `daybreak`.
+The original package keeps `codex-security` and `cs`. The GitHub release,
+Action and containers keep using the original archive. Both packages
+remain supported.
+
+Check a pair locally from the repository root with build dependencies installed.
+
+```sh
+out="$(mktemp -d)"
+pnpm --dir sdk/typescript pack --pack-destination "$out"
+node sdk/typescript/scripts/check-package.mjs --pack-daybreak "$out/daybreak" "$out"/*.tgz plugins/codex-security/plugin-files.json
+node sdk/typescript/scripts/check-package.mjs --daybreak "$out"/daybreak/*.tgz plugins/codex-security/plugin-files.json
+node sdk/typescript/scripts/smoke-daybreak.mjs "$out"/*.tgz "$out"/daybreak/*.tgz
+```
+
+The protected workflow publishes Daybreak first and verifies its integrity
+and signed provenance before publishing Codex Security. Each publish sets
+that package's `latest` tag independently. There can be a brief version
+difference. The signing job records whether Daybreak was verified. For paired
+releases, `published-install-smoke` checks both packages at the exact version,
+including on GitHub release retries. To repeat these checks manually, select
+`paired` and supply `X.Y.Z`. Check both `latest` tags before announcing.
+
+If Daybreak succeeds and Codex Security fails, leave the variable enabled
+and rerun the failed jobs on the same `npm-vX.Y.Z` tag to reuse both verified
+artifacts. The signed Daybreak archive must match the candidate byte for byte.
+A different rebuild, a newer stable Daybreak version or a provenance mismatch
+stops the release. Resolve partial releases before tagging another version.
+Recovery of a published Codex Security release never adds Daybreak.
+Unset the variable to return future releases to Codex Security only.
+
 ## Publish to GitHub Marketplace
 
 Before announcing a new release that includes the GitHub Action, a maintainer
@@ -421,9 +491,10 @@ must publish the companion `action-vX.Y.Z` release to GitHub Marketplace.
 4. Select **Security** as the primary category and **Code review** as the
    optional secondary category. Confirm the security contact and complete any
    organization-owned Marketplace agreement requirements.
-5. Review the listing details, keep the Action release unmarked as **Latest**,
-   and choose **Update release**. Verify that the public Marketplace page links
-   to this repository and offers the intended `action-vX.Y.Z` version.
+5. Review the listing details, leave the workflow's **Latest** selection in
+   place, and choose **Update release**. On the public Marketplace page, verify
+   that **Use latest version** shows `uses: openai/codex-security@action-vX.Y.Z`
+   for the newest version. For a backfill, select the older version explicitly.
 
 Changing the Marketplace display name does not change the repository reference
 used by workflows or the npm package name. Existing releases retain their tagged
@@ -450,8 +521,10 @@ Check the published state before announcing the release:
   runtime lock identify the same CLI version and npm integrity.
 - For new releases with the Action, the public Marketplace listing offers the
   matching `action-vX.Y.Z` version.
-- The newest npm release is marked Latest. Action releases and historical
-  backfills are not.
+- GitHub's **Latest** release is `action-vX.Y.Z` for the newest stable version
+  with an Action. Only releases that predate the Action can mark `npm-vX.Y.Z`
+  **Latest**, and only if no newer stable version exists. Backfills leave the
+  newer release in place.
 - For releases created under this process, the reviewed highlights, category
   headings, documentation links, and full comparison link are correct.
   Historical releases may have generated notes only.
@@ -479,14 +552,19 @@ from the repository. Omit the version to check `latest`.
 
 ## Recover or repair a release
 
-Do not retarget a release tag or publish a second package under the same
-version. The workflows can recover from partial publication while keeping the
-original tag and package identity.
+Do not retarget a release tag or replace a published package version.
+For each npm name, recover the original signed archive. See
+[paired npm releases](#publish-daybreak-alongside-codex-security) for a
+partial Daybreak release.
 
 `node-release` can recover only the highest stable version published on npm.
 A newer stable version stops recovery before approval. On eligible retries,
 **Verify existing npm release** requests **npm** approval to check the
-original archive and its signed provenance.
+original archive and its signed provenance. This recovery job has read-only
+access. Only the new-version publisher can request an npm publishing token.
+When updating the npm CLI in `.github/scripts/release-npm.sh`, update its
+version and SHA-512 digest together. The release jobs verify the archive
+before unpacking it.
 
 Container publication reuses the signing attempt’s combined approval.
 If none was recorded, the coordinator requests **container** approval before
@@ -503,7 +581,10 @@ lockfiles against the reviewed source and CLI release identity before installing
 dependencies or running package scripts. It then reuses that distribution commit.
 Do not move that tag or regenerate the release from newer Action source.
 The workflow verifies existing Action release assets and can finish a partial
-draft before publishing it. It does not replace assets on a published release.
+draft before publishing it. It stops if the release is marked as a prerelease
+and never replaces assets on a published release. If only the **Latest** update
+failed, rerun the workflow for the same tag. It checks for newer versions again
+before promoting the Action.
 
 For example, if `npm-v0.4.0` is already immutable and its Action publication
 failed, rerun `node-github-release` from `main` with `tag: npm-v0.4.0`. The retry

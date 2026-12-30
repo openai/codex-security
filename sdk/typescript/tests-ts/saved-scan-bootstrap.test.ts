@@ -1,6 +1,8 @@
 import type { JsonObject } from "../src/config.js";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
+import { sqliteFilename } from "../src/windows-path.js";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
@@ -28,7 +30,7 @@ import {
 } from "../src/saved-scan-bootstrap.js";
 import { inspectTrustedExecutable } from "../src/trusted-executable.js";
 import { resolveCompletedScan } from "../src/saved-scan.js";
-import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
+import { runWorkbench } from "../src/runtime.js";
 import { SqliteFindingsStore } from "../src/server/sqlite-store.js";
 import {
   LocalDeduplication,
@@ -37,13 +39,13 @@ import {
 import { EMBEDDING_MODEL } from "../src/server/embeddings.js";
 import { mockEmbeddingApi } from "./support/deduplication.js";
 import { readJson } from "./support/json.js";
-import { createPythonVenv } from "./support/python-probe.js";
+import { nodeCommand } from "./support/shell.js";
 import type { FindingsDocument, Finding } from "../src/models.js";
 import type { CodexReview } from "../src/deduplication/codex-review.js";
 import { screeningPairSlot } from "../src/deduplication/deduplication-reviewer.js";
 import { git } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { rejecting } from "./support/errors.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import {
@@ -53,41 +55,39 @@ import {
   completeFixtureScans,
 } from "./support/workbench-fixtures.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "saved-scan-bootstrap-résumé-",
 );
-afterEach(cleanup);
 
 function seedSavedLifecycle(filename: string): void {
-  const database = new Database(filename, { create: true });
+  const database = new DatabaseSync(filename);
   try {
     database.exec("CREATE TABLE scan_lifecycles (scan_id TEXT, snapshot TEXT)");
     database
-      .query("INSERT INTO scan_lifecycles VALUES (?, ?)")
+      .prepare("INSERT INTO scan_lifecycles VALUES (?, ?)")
       .run("synthetic", JSON.stringify({ completed: true }));
   } finally {
     database.close();
   }
 }
 
-function recordSavedDatabaseOpens(rejectedFilename?: string): unknown[] {
-  const opened: unknown[] = [];
-  class RecordedDatabase extends Database {
-    constructor(...args: ConstructorParameters<typeof Database>) {
-      opened.push(args[0]);
-      if (rejectedFilename !== undefined && args[0] === rejectedFilename)
-        throw new Error("Ordinary long SQLite filename unavailable");
-      super(...args);
-    }
-  }
-  mock.module("bun:sqlite", () => ({ Database: RecordedDatabase }));
-  return opened;
-}
+test("saved history releases the read lock before a schema upgrade", async () => {
+  const state = await temporaryDirectory();
+  const filename = join(state, "workbench.sqlite3");
+  seedSavedLifecycle(filename);
+  expect(
+    readSavedScanLifecycle({ CODEX_SECURITY_STATE_DIR: state }, "synthetic"),
+  ).toEqual({ completed: true });
+  using db = new DatabaseSync(filename);
+  db.exec(
+    "PRAGMA busy_timeout = 0; ALTER TABLE scan_lifecycles ADD COLUMN version INTEGER",
+  );
+});
 
 const legacyPathTest =
   "reads saved history when ordinary long Windows filenames are unavailable";
 test.skipIf(process.platform !== "win32")(legacyPathTest, async () => {
-  if (runTestInSubprocess(import.meta.path, legacyPathTest)) return;
   const root = await temporaryDirectory();
   const filename = "workbench.sqlite3";
   const padding = Math.max(0, 260 - join(root, filename).length);
@@ -97,17 +97,15 @@ test.skipIf(process.platform !== "win32")(legacyPathTest, async () => {
   if (ordinary === namespaced || Buffer.byteLength(namespaced) > 1032) return;
   await mkdir(state, { recursive: true });
   seedSavedLifecycle(namespaced);
-  const opened = recordSavedDatabaseOpens(ordinary);
+  expect(sqliteFilename(ordinary)).toBe(namespaced);
   expect(
     readSavedScanLifecycle({ CODEX_SECURITY_STATE_DIR: state }, "synthetic"),
   ).toEqual({ completed: true });
-  expect(opened).toEqual([namespaced]);
 });
 
 const byteLimitTest =
-  "Bun reads saved history near the Win32 SQLite filename limit";
+  "reads saved history near the Win32 SQLite filename limit";
 test.skipIf(process.platform !== "win32")(byteLimitTest, async () => {
-  if (runTestInSubprocess(import.meta.path, byteLimitTest)) return;
   const filename = "workbench.sqlite3";
   // A 1,030-byte filename fits the default VFS until a drive namespace is added.
   const targetBytes = 1030;
@@ -122,25 +120,21 @@ test.skipIf(process.platform !== "win32")(byteLimitTest, async () => {
   try {
     seedSavedLifecycle(ordinary);
   } catch (error) {
-    // Exercise the compatibility boundary only where Bun itself can open this filename.
-    if (
-      error instanceof Error &&
-      "code" in error &&
-      error.code === "SQLITE_CANTOPEN"
-    )
+    // Only exercise a path this SQLite build can open.
+    if (error instanceof Error && "errcode" in error && error.errcode === 14)
       return;
     throw error;
   }
-  const opened = recordSavedDatabaseOpens();
+  expect(sqliteFilename(ordinary)).toBe(ordinary);
   expect(
     readSavedScanLifecycle({ CODEX_SECURITY_STATE_DIR: state }, "synthetic"),
   ).toEqual({ completed: true });
-  expect(opened).toEqual([ordinary]);
 });
 
 const posix = test.skipIf(process.platform === "win32");
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
-const unusablePython = "PYTHON interpreter is unavailable or unusable";
+const unknownBoundary =
+  "Could not establish the saved checkout boundary for Node.js discovery";
 const explicitScan = "codex-security dedupe --scan SCAN_ID";
 
 async function probe(executable: string, forward?: string) {
@@ -161,7 +155,7 @@ test.each([
   { recorded: true, corrected: true },
   { recorded: false, corrected: true },
 ])(
-  "a rejected workspace excludes its former checkout from Python discovery: %j",
+  "a rejected workspace excludes its former checkout from tool discovery: %j",
   async ({ recorded, corrected }) => {
     const root = await temporaryDirectory();
     const checkout = join(root, "untrusted");
@@ -209,17 +203,14 @@ test.each([
     const roots = await savedDiscoveryRoots(boundaries, []);
     if (recorded) expect(roots).toContain(checkout);
 
-    if (process.platform !== "win32") {
-      const marker = await probe(join(checkout, "python3"));
-      await expect(
-        resolvePluginPython({
-          configuredPath: "python3",
-          environment: { PATH: checkout },
-          discoveryProtectedRoots: roots,
-          allowPathLookup: boundaries?.complete,
-          managedRuntimeRoots: [],
-        }),
-      ).rejects.toThrow();
+    if (process.platform !== "win32" && recorded) {
+      const marker = await probe(join(checkout, "node"));
+      const tools = await inspectTrustedExecutable(
+        "node",
+        { PATH: checkout },
+        roots,
+      );
+      expect(tools.executable).toBeNull();
       expect(existsSync(marker)).toBe(false);
     }
   },
@@ -240,7 +231,7 @@ function addDetachedWorktree(repository: string, linked: string) {
   git(repository, "worktree", "add", "--quiet", "--detach", linked);
 }
 
-const origin = "https://example.test/team/components.git";
+const origin = "https://git.bücher.example/team/components.git";
 function cloneWithMatchingOrigin(repository: string, clone: string) {
   git(repository, "remote", "add", "origin", origin);
   git(repository, "clone", "--quiet", repository, clone);
@@ -249,7 +240,7 @@ function cloneWithMatchingOrigin(repository: string, clone: string) {
     "remote",
     "set-url",
     "origin",
-    "git@example.test:team/components.git",
+    "git@GIT.BÜCHER.EXAMPLE:team/components.git",
   );
 }
 async function commitComponents(repository: string, ...dirs: string[]) {
@@ -282,7 +273,6 @@ async function workspace(versioned = false) {
     CODEX_HOME: join(root, "codex"),
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
-  const python = await resolvePluginPython({ environment });
 
   const databasePath = join(
     environment.CODEX_SECURITY_STATE_DIR,
@@ -305,7 +295,7 @@ async function workspace(versioned = false) {
   async function select(
     request: string,
     directory = repository,
-    overrides: NodeJS.ProcessEnv = { PYTHON: python },
+    overrides: NodeJS.ProcessEnv = {},
   ) {
     const scan = await resolveCompletedScan(request, {
       currentDirectory: () => directory,
@@ -317,7 +307,6 @@ async function workspace(versioned = false) {
   let sequence = 0;
   function register(...targets: string[]) {
     return registerFixtureScans(
-      python,
       environment,
       targets.map((target) => ({
         target,
@@ -359,11 +348,10 @@ async function workspace(versioned = false) {
       );
       if (timestamp !== undefined)
         execFileSync(
-          python,
+          nodeCommand().command,
           [
-            "-I",
-            "-B",
-            join(PLUGIN_ROOT, "scripts", "finalize_scan_contract.py"),
+            join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
+            "finalize-scan-contract",
             "--scan-dir",
             scanDir,
             "--source-root",
@@ -372,7 +360,7 @@ async function workspace(versioned = false) {
           { env: environment },
         );
     }
-    await completeFixtureScans(python, environment, scans);
+    await completeFixtureScans(environment, scans);
     return scans;
   }
   const scan = async (target = repository) =>
@@ -380,7 +368,6 @@ async function workspace(versioned = false) {
   return {
     root,
     repository,
-    python,
     environment,
     databasePath,
     open,
@@ -492,19 +479,31 @@ test("reviews carry each occurrence's historical revision", async () => {
 
 test("dedupe can resume by uppercase prefix without another review or group write", async () => {
   const f = await pair();
-  const options = { embedding: f.embedding, workflowId: "saved-scan" };
-  const dependencies = {
-    environment: f.environment,
-    reviewer: f.reviewer,
-    fetch: rejecting("Unexpected HTTP request"),
-  };
-  const first = await deduplicateScanInternal(f.first, options, dependencies);
+  const alias = join(f.root, "alias");
+  const marker =
+    process.platform === "win32"
+      ? undefined
+      : await probe(join(f.repository, "node"), nodeCommand().command);
+  if (marker) await symlink(f.repository, alias, "dir");
+  const dedupe = (id: string, directory: string) =>
+    deduplicateScanInternal(
+      id,
+      { embedding: f.embedding, workflowId: "saved-scan" },
+      {
+        environment: marker
+          ? {
+              ...f.environment,
+              PATH: directory + delimiter + f.environment.PATH,
+            }
+          : f.environment,
+        reviewer: f.reviewer,
+        fetch: rejecting("Unexpected HTTP request"),
+      },
+    );
+  const first = await dedupe(f.first, f.repository);
   expect(first.duplicateGroups).toHaveLength(1);
-  const again = await deduplicateScanInternal(
-    f.first.slice(0, 8).toUpperCase(),
-    options,
-    dependencies,
-  );
+  const again = await dedupe(f.first.slice(0, 8).toUpperCase(), alias);
+  if (marker) expect(existsSync(marker)).toBe(false);
   expect(again.duplicateGroups).toEqual(first.duplicateGroups);
   expect(f.embed).toHaveBeenCalledTimes(1);
   expect(f.reviewer.reviewPair).toHaveBeenCalledTimes(1);
@@ -512,51 +511,16 @@ test("dedupe can resume by uppercase prefix without another review or group writ
   expect(
     await store.listDedupeGroups(first.duplicateGroups[0]![0]!),
   ).toHaveLength(1);
-  expect(
-    await f.select(
-      "urn:uuid:{{" + f.first.replaceAll("-", "").toUpperCase() + "}}",
-    ),
-  ).toBe(f.first);
+  expect(await f.select("urn:uuid:" + f.first.toUpperCase())).toBe(f.first);
+  expect(await f.select("uuid:" + f.first)).toBe(f.first);
+  await expect(f.select("uuid:uuid:" + f.first)).rejects.toThrow(
+    "scan not found",
+  );
+  expect(await f.select(f.first.replaceAll("-", ""))).toBe(f.first);
+  await expect(f.select("urn:uuid:{{" + f.first + "}}")).rejects.toThrow(
+    "scan not found",
+  );
 });
-
-posix(
-  "fresh and resumed dedupe exclude the saved repository from Python discovery",
-  async () => {
-    const f = await pair();
-    const python = join(f.repository, "python3");
-    const marker = await probe(python, f.python);
-    const alias = join(f.root, "python");
-    await symlink(python, alias);
-    const workflowId = "bootstrap-workflow";
-    const dedupe = (overrides: NodeJS.ProcessEnv) =>
-      deduplicateScanInternal(
-        f.first,
-        { workflowId, embedding: f.embedding },
-        {
-          environment: { ...f.environment, ...overrides },
-          reviewer: f.reviewer,
-        },
-      );
-    const completed = await dedupe({
-      PATH: f.repository + delimiter + f.environment.PATH,
-    });
-    expect(completed.duplicateGroups).toHaveLength(1);
-    await expect(dedupe({ PYTHON: alias })).rejects.toThrow(unusablePython);
-    for (const args of [
-      ["--scan", f.first.slice(0, 8)],
-      ["--workflow-id", workflowId],
-    ]) {
-      const result = spawnSync(process.execPath, [cli, "dedupe", ...args], {
-        cwd: f.root,
-        env: { ...f.environment, PYTHON: python },
-        encoding: "utf8",
-      });
-      expect(result.status).toBe(2);
-      expect(result.stderr).toContain(unusablePython);
-    }
-    expect(existsSync(marker)).toBe(false);
-  },
-);
 
 posix(
   "native helpers protect the saved checkout across replacement, and refuse discovery after losing its boundary",
@@ -571,7 +535,6 @@ posix(
     const { embedding, reviewer } = models();
     const environment = {
       ...f.environment,
-      PYTHON: f.python,
       PATH: f.repository + delimiter + f.environment.PATH,
     };
     const dedupe = () =>
@@ -581,53 +544,10 @@ posix(
     db.query(
       "UPDATE security_targets SET git_checkout_root=NULL WHERE current_path=?",
     ).run(component);
-    await expect(dedupe()).rejects.toThrow(
-      "Run local deduplication with Node.js",
-    );
+    await expect(dedupe()).rejects.toThrow(unknownBoundary);
     expect(existsSync(marker)).toBe(false);
   },
 );
-
-const nativeCaller =
-  "native helpers protect a different caller and its enclosing checkout";
-posix(nativeCaller, async () => {
-  const input = process.env["CODEX_SECURITY_NATIVE_CALLER_FIXTURE"];
-  if (input !== undefined) {
-    const { environment, repository, finding } = JSON.parse(input);
-    const local = new LocalDeduplication(
-      environment,
-      { allRepositories: true },
-      repository,
-    );
-    await local.potentialDuplicates(finding);
-    return;
-  }
-  const f = await pair();
-  const seeded = await deduplicateScanInternal(
-    f.first,
-    { embedding: f.embedding },
-    { environment: f.environment, reviewer: f.reviewer },
-  );
-  const caller = join(f.root, "caller");
-  const nested = join(caller, "nested");
-  await mkdir(nested, { recursive: true });
-  const marker = await probe(join(caller, "node"));
-  const fixture = {
-    CODEX_SECURITY_NATIVE_CALLER_FIXTURE: JSON.stringify({
-      environment: {
-        ...f.environment,
-        PYTHON: f.python,
-        PATH: caller + delimiter + f.environment.PATH,
-      },
-      repository: f.repository,
-      finding: seeded.duplicateGroups[0]![0]!,
-    }),
-  };
-  runTestInSubprocess(import.meta.path, nativeCaller, fixture, caller);
-  await mkdir(join(caller, ".git"));
-  runTestInSubprocess(import.meta.path, nativeCaller, fixture, nested);
-  expect(existsSync(marker)).toBe(false);
-});
 
 test("history that excludes the host Git requires an explicit scan, including a lost group acknowledgement", async () => {
   const f = await pair(true);
@@ -639,7 +559,6 @@ test("history that excludes the host Git requires an explicit scan, including a 
   insertSavedTarget(db, "unrelated-target", dirname(await realpath(hostGit)));
   const environment = {
     ...f.environment,
-    PYTHON: f.python,
     CODEX_SECURITY_GIT: hostGit,
   };
   await expect(f.select("latest", linked, environment)).rejects.toThrow(
@@ -674,7 +593,7 @@ test("history that excludes the host Git requires an explicit scan, including a 
   expect(f.embed).toHaveBeenCalledTimes(1);
 });
 
-test("bootstrap fails before Python for ambiguous, absent, malformed and changed targets and never creates a database", async () => {
+test("bootstrap fails before helper startup for ambiguous, absent, malformed and changed targets and never creates a database", async () => {
   const f = await workspace();
   const scans = await f.register(f.repository, f.repository);
   const first = scans[0]!.scanId;
@@ -682,14 +601,16 @@ test("bootstrap fails before Python for ambiguous, absent, malformed and changed
   const options = {
     environment: {
       ...f.environment,
-      PYTHON: join(f.repository, "must-not-run"),
+      PATH: join(f.repository, "must-not-run"),
     },
     pluginRoot: PLUGIN_ROOT,
     currentDirectory: f.root,
   };
-  await expect(savedScanWorkbench("short", options)).rejects.toThrow(
-    "at least eight",
-  );
+  for (const prefix of ["short", "123456🪲"]) {
+    await expect(savedScanWorkbench(prefix, options)).rejects.toThrow(
+      "at least eight",
+    );
+  }
   await expect(savedScanWorkbench("ffffffff", options)).rejects.toThrow(
     "not found",
   );
@@ -726,7 +647,7 @@ test("bootstrap fails before Python for ambiguous, absent, malformed and changed
   }
   const pinned = await savedScanWorkbench(first, {
     ...options,
-    environment: { ...f.environment, PYTHON: f.python },
+    environment: f.environment,
   });
 
   using db = f.open();
@@ -748,7 +669,7 @@ test("bootstrap fails before Python for ambiguous, absent, malformed and changed
 });
 
 posix(
-  "replacing a nested checkout keeps its former parent outside Git and Python discovery",
+  "replacing a nested checkout keeps its former parent outside Git and Node discovery",
   async () => {
     const f = await workspace(true);
     const main = await f.scan();
@@ -765,18 +686,16 @@ posix(
       .executable!;
 
     const gitProbe = await probe(join(outer, "git"), hostGit);
-    const pythonProbe = await probe(join(outer, "python3"), f.python);
+    const nodeProbe = await probe(join(outer, "node"));
     const PATH = outer + delimiter + f.environment.PATH;
     const latest = (configured?: string) =>
       f.select("latest", caller, {
         PATH,
-        PYTHON: f.python,
         CODEX_SECURITY_GIT: configured,
       });
     const getById = async () => {
       const workbench = await f.workbench(scanId, caller, {
         PATH,
-        PYTHON: "python3",
       });
       return workbench(["get-scan", "--scan-id", scanId]);
     };
@@ -790,16 +709,46 @@ posix(
       await expect(latest(configured)).rejects.toThrow(
         "codex-security dedupe --scan SCAN_ID",
       );
-    await expect(getById()).rejects.toThrow("absolute trusted interpreter");
-    expect(await latest(hostGit)).toBe(main);
+    await expect(getById()).rejects.toThrow(unknownBoundary);
+    await expect(latest(hostGit)).rejects.toThrow(unknownBoundary);
     expect(existsSync(gitProbe)).toBe(false);
-    expect(existsSync(pythonProbe)).toBe(false);
+    expect(existsSync(nodeProbe)).toBe(false);
   },
 );
 
+// Node callers use their own trusted executable even when the pre-registry
+// schema has no checkout roots to protect ambient PATH discovery.
+function workbenchWithNode(
+  environment: NodeJS.ProcessEnv,
+  args: string[],
+  input?: string,
+) {
+  const stateDirectory = environment["CODEX_SECURITY_STATE_DIR"];
+  const bytes = execFileSync(
+    nodeCommand().command,
+    [join(PLUGIN_ROOT, "mcp", "helpers.mjs"), "workbench-cli"],
+    {
+      env: environment,
+      encoding: "utf8",
+      input: JSON.stringify({
+        stateDirectory,
+        configuredState: stateDirectory,
+        args,
+        input,
+      }),
+    },
+  );
+  return JSON.parse(bytes);
+}
+function listWithNode(environment: NodeJS.ProcessEnv, args: string[]) {
+  return workbenchWithNode(environment, ["list-scans", ...args]).scans.map(
+    (scan: { scanId: string }) => scan.scanId,
+  );
+}
+
 for (const history of ["scan", "workspace"] as const) {
   test.skipIf(process.platform === "win32")(
-    `scans list avoids ambient Python from a former unborn checkout with a legacy ${history}`,
+    `scans list avoids ambient Node from a former unborn checkout with a legacy ${history}`,
     async () => {
       const f = await workspace();
       const former = join(f.root, "former");
@@ -822,85 +771,50 @@ for (const history of ["scan", "workspace"] as const) {
       const state = join(f.root, "legacy-60");
       await createLegacyWorkbench(state, 60, f.databasePath);
       await rename(join(former, ".git"), join(f.root, "previous-metadata"));
-      const executable = join(former, "python3");
-
-      const marker = await probe(executable, f.python);
-      const cache = join(f.root, "cache");
+      const marker = await probe(join(former, "node"));
       const command = ["scans", "list", "--scan-root", scanDir, "--json"];
-      function list(python?: string) {
-        return spawnSync(process.execPath, [cli, ...command], {
-          cwd: f.repository,
-          env: {
-            ...f.environment,
-            CODEX_SECURITY_STATE_DIR: state,
-            XDG_CACHE_HOME: cache,
-            PYTHON: python,
-            PATH: former + delimiter + f.environment.PATH,
-          },
-          encoding: "utf8",
-        });
-      }
-      for (const python of [undefined, "python3"]) {
-        const result = list(python);
-        expect(existsSync(marker)).toBe(false);
-        expect(result.status).toBe(2);
-        expect(result.stderr).toContain("absolute trusted interpreter");
-      }
-      const managed = join(
-        cache,
-        "codex-runtimes",
-        "codex-primary-runtime/dependencies/python/bin/python3",
-      );
-      await mkdir(dirname(managed), { recursive: true });
-      await symlink(f.python, managed);
-      for (const python of [f.python, undefined]) {
-        const result = list(python);
-        expect(result.status, result.stderr).toBe(0);
-        expect(
-          JSON.parse(result.stdout).scans.map(
-            (scan: { scanId: string }) => scan.scanId,
-          ),
-        ).toEqual(expected);
-        expect(existsSync(marker)).toBe(false);
-      }
+      const env = {
+        ...f.environment,
+        CODEX_SECURITY_STATE_DIR: state,
+        PATH: former + delimiter + f.environment.PATH,
+      };
+      const result = spawnSync(process.execPath, [cli, ...command], {
+        cwd: f.repository,
+        env,
+        encoding: "utf8",
+      });
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stderr).toContain(unknownBoundary);
+      expect(existsSync(marker)).toBe(false);
+      const listing = listWithNode(env, ["--scan-root", scanDir]);
+      expect(listing).toEqual(expected);
+      expect(existsSync(marker)).toBe(false);
     },
   );
 }
 
-const pythonCaller =
-  "Python discovery protects nested and aliased binaries in the caller's PATH";
-posix(pythonCaller, async () => {
-  const input = process.env["CODEX_SECURITY_PYTHON_CALLER_FIXTURE"];
+const nodeCaller =
+  "Node discovery protects nested and aliased binaries in the caller's PATH";
+posix(nodeCaller, async () => {
+  const input = process.env["CODEX_SECURITY_NODE_CALLER_FIXTURE"];
   if (input !== undefined) {
-    const { environment, repository, python, scanId } = JSON.parse(input);
-    if (environment.PYTHON) {
-      await expect(
-        resolvePluginPython({ protectedRoot: repository, environment }),
-      ).rejects.toThrow(unusablePython);
-      return;
-    }
-    const command = ["get-scan", "--scan-id", scanId];
-    const options = {
+    const { environment, repository, finding } = JSON.parse(input);
+    const local = new LocalDeduplication(
       environment,
-      protectedRoot: repository,
-      pluginRoot: PLUGIN_ROOT,
-      managedRuntimeRoots: [],
-    };
-    for (const settings of [
-      {},
-      { environment: { ...environment, PYTHON: ".python" } },
-      { configuredPath: ".python" },
-    ]) {
-      const selected = await resolvePluginPython({ ...options, ...settings });
-      expect(await realpath(selected)).toBe(await realpath(python));
-    }
-    expect((await runWorkbench(options, command))["scan"]).toMatchObject({
-      scanId,
-    });
+      { allRepositories: true },
+      repository,
+    );
+    const neighbors = await local.potentialDuplicates(finding);
+    expect(neighbors.finding.findingId).toBe(finding);
     return;
   }
-  const f = await workspace();
-  const scanId = (await f.register(f.repository))[0]!.scanId;
+  const f = await pair();
+  const seeded = await deduplicateScanInternal(
+    f.first,
+    { embedding: f.embedding },
+    { environment: f.environment, reviewer: f.reviewer },
+  );
+  const scanId = f.first;
   const caller = join(f.root, "caller");
   const nested = join(caller, "bin");
   const linked = join(f.root, "linked");
@@ -908,15 +822,13 @@ posix(pythonCaller, async () => {
   await mkdir(nested, { recursive: true });
   await mkdir(linked);
   await mkdir(trusted);
-  const markers = [];
-  for (const name of ["python3", ".python"]) {
-    await symlink(f.python, join(trusted, name));
-    markers.push(
-      await probe(join(caller, name), f.python),
-      await probe(join(nested, name), f.python),
-    );
-    await symlink(join(nested, name), join(linked, name));
-  }
+  const node = nodeCommand().command;
+  await symlink(node, join(trusted, "node"));
+  const markers = [
+    await probe(join(caller, "node"), node),
+    await probe(join(nested, "node"), node),
+  ];
+  await symlink(join(nested, "node"), join(linked, "node"));
   const environment = {
     ...f.environment,
     XDG_CACHE_HOME: join(f.root, "empty-cache"),
@@ -926,31 +838,20 @@ posix(pythonCaller, async () => {
   // The bootstrap receives a caller independently of the process cwd.
   const workbench = await f.workbench(scanId, caller, environment);
   expect((await workbench(command))["scan"]).toMatchObject({ scanId });
-  const check = (cwd: string, environment: NodeJS.ProcessEnv) =>
-    runTestInSubprocess(
-      import.meta.path,
-      pythonCaller,
-      {
-        CODEX_SECURITY_PYTHON_CALLER_FIXTURE: JSON.stringify({
-          environment,
-          repository: f.repository,
-          python: f.python,
-          scanId,
-        }),
-      },
-      cwd,
-    );
-  check(caller, environment);
+  const fixture = {
+    CODEX_SECURITY_NODE_CALLER_FIXTURE: JSON.stringify({
+      environment,
+      repository: f.repository,
+      finding: seeded.duplicateGroups[0]![0]!,
+    }),
+  };
+  runTestInSubprocess(import.meta.path, nodeCaller, fixture, caller);
   await mkdir(join(caller, ".git"));
-  const explicit = { ...environment, PYTHON: join(caller, "python3") };
-  check(nested, explicit);
-  await expect(
-    resolvePluginPython({ protectedRoot: nested, environment: explicit }),
-  ).rejects.toThrow(unusablePython);
+  runTestInSubprocess(import.meta.path, nodeCaller, fixture, nested);
   for (const marker of markers) expect(existsSync(marker)).toBe(false);
 });
 
-test("latest and workflow accept a configured interpreter inside unrelated saved history", async () => {
+test("latest and workflow isolate tools inside unrelated saved history", async () => {
   const f = await pair(true);
   const workflowId = "scoped-bootstrap";
   await deduplicateScanInternal(
@@ -963,40 +864,26 @@ test("latest and workflow accept a configured interpreter inside unrelated saved
   const target = join(unrelated, "component");
   await commitComponents(unrelated, target);
   await f.scan(target);
-  async function workflow(python: string) {
-    const workbench = await f.workbench({ workflowId }, f.repository, {
-      PYTHON: python,
-    });
+  async function workflow(environment: NodeJS.ProcessEnv = {}) {
+    const workbench = await f.workbench(
+      { workflowId },
+      f.repository,
+      environment,
+    );
     const result = await workbench(
       ["finding-workflow"],
       JSON.stringify({ id: workflowId, action: "get" }),
     );
     return result["workflow"];
   }
-  const configured = createPythonVenv(f.python, join(target, "venv"));
-  expect(await f.select("latest", f.repository, { PYTHON: configured })).toBe(
-    f.second,
-  );
-  expect(await workflow(configured)).toMatchObject({ scanId: f.first });
-
+  expect(await f.select("latest")).toBe(f.second);
+  expect(await workflow()).toMatchObject({ scanId: f.first });
   if (process.platform === "win32") return;
   await rm(target, { recursive: true });
-  const python = join(unrelated, "python3");
-  const marker = await probe(python, f.python);
-  const discover = {
-    PATH: unrelated + delimiter + f.environment.PATH,
-    XDG_CACHE_HOME: join(f.root, "empty-cache"),
-  };
-  for (const PYTHON of [undefined, "python3"])
-    expect(
-      await f.select("latest", f.repository, { ...discover, PYTHON }),
-    ).toBe(f.second);
+  const marker = await probe(join(unrelated, "node"));
+  const discover = { PATH: unrelated + delimiter + f.environment.PATH };
+  expect(await f.select("latest", f.repository, discover)).toBe(f.second);
   expect(existsSync(marker)).toBe(false);
-  expect(await f.select("latest", f.repository, { PYTHON: python })).toBe(
-    f.second,
-  );
-  expect(existsSync(marker)).toBe(true);
-  await rm(marker);
   const blocked = join(f.root, "private");
   await mkdir(blocked);
   using db = f.open();
@@ -1005,15 +892,21 @@ test("latest and workflow accept a configured interpreter inside unrelated saved
   ).run(join(blocked, "target"), f.second);
   await chmod(blocked, 0);
   try {
-    expect(await workflow(python)).toMatchObject({ scanId: f.first });
-    expect(existsSync(marker)).toBe(true);
+    await expect(workflow(discover)).rejects.toThrow(unknownBoundary);
+    const result = workbenchWithNode(
+      { ...f.environment, ...discover },
+      ["finding-workflow"],
+      JSON.stringify({ id: workflowId, action: "get" }),
+    );
+    expect(result.workflow).toMatchObject({ scanId: f.first });
+    expect(existsSync(marker)).toBe(false);
   } finally {
     await chmod(blocked, 0o700);
   }
 });
 
 posix(
-  "legacy workflow state protects its bound target before Python discovery",
+  "legacy workflow state protects its bound target before Node discovery",
   async () => {
     const f = await workspace();
     const scanId = "11111111-1111-4111-8111-111111111111";
@@ -1029,17 +922,16 @@ posix(
       JSON.stringify({ scanId }),
     );
 
-    const python = join(f.repository, "python3");
-    const marker = await probe(python);
+    const marker = await probe(join(f.repository, "node"));
     const workbench = await f.workbench({ workflowId }, f.root, {
-      PYTHON: python,
+      PATH: f.repository,
     });
     await expect(
       workbench(
         ["finding-workflow"],
         JSON.stringify({ id: workflowId, action: "get" }),
       ),
-    ).rejects.toThrow(unusablePython);
+    ).rejects.toThrow(unknownBoundary);
     expect(existsSync(marker)).toBe(false);
   },
 );
@@ -1049,12 +941,20 @@ test("latest reads and upgrades pre-registry history with and without progress",
   for (const version of [1, 15]) {
     const state = join(f.root, `legacy-${version}`);
     await createLegacyWorkbench(state, version, f.databasePath);
+    const environment = { ...f.environment, CODEX_SECURITY_STATE_DIR: state };
+    await expect(f.select("latest", f.repository, environment)).rejects.toThrow(
+      unknownBoundary,
+    );
     expect(
-      await f.select("latest", f.repository, {
-        PYTHON: f.python,
-        CODEX_SECURITY_STATE_DIR: state,
-      }),
-    ).toBe(f.second);
+      listWithNode(environment, [
+        "--repository",
+        f.repository,
+        "--status",
+        "complete",
+        "--limit",
+        "1",
+      ]),
+    ).toEqual([f.second]);
     using db = f.open(join(state, "workbench.sqlite3"));
     expect(db.query("SELECT current_path FROM security_targets").all()).toEqual(
       [{ current_path: f.repository }],
@@ -1081,9 +981,7 @@ test("latest orders updates from scan and progress by exact instant, then start 
     );
   }
   async function latest() {
-    const workbench = await f.workbench("latest", f.repository, {
-      PYTHON: f.python,
-    });
+    const workbench = await f.workbench("latest", f.repository, {});
     const history = await workbench([
       "list-scans",
       "--repository",
@@ -1102,6 +1000,7 @@ test("latest orders updates from scan and progress by exact instant, then start 
     ["0001-01-01T00:00:00Z", "0001-01-01T00:00:00.1Z"],
     ["9999-12-31T23:30:00Z", "9999-12-31T23:30:00-01:00"],
     ["2099-01-01T00:00:00", "2099-01-01T01:00:00"],
+    ["2099-01-01T00:00:00Z\0a", "2099-01-01T00:00:00Z\0b"],
     [huge + "1Z", huge + "2Z"],
   ] as const) {
     update(a, before);
@@ -1116,6 +1015,16 @@ test("latest orders updates from scan and progress by exact instant, then start 
   expect(await latest()).toBe(b);
   db.query("UPDATE scans SET canceled_at=? WHERE id=?").run(newer, b);
   expect(await latest()).toBe(a);
+
+  // A damaged ID must never authorize the shorter, valid UUID.
+  db.query("UPDATE scans SET id=id||char(0)||'suffix' WHERE id=?").run(a);
+  db.query(
+    "UPDATE scan_progress SET scan_id=scan_id||char(0)||'suffix' WHERE scan_id=?",
+  ).run(a);
+  const workbench = await f.workbench("latest");
+  await expect(workbench(["get-scan", "--scan-id", a])).rejects.toThrow(
+    "history changed",
+  );
 });
 
 test("latest deduplication reuses directory embeddings from an earlier registration with a later seal", async () => {
@@ -1208,7 +1117,6 @@ posix(
       expect(
         await f.select("latest", f.repository, {
           PATH: [...paths, f.environment.PATH].join(delimiter),
-          PYTHON: f.python,
         }),
       ).toBe(f.first);
       for (const marker of markers) expect(existsSync(marker)).toBe(false);
@@ -1225,14 +1133,13 @@ posix(
     const id = (await f.register(f.repository))[0]!.scanId;
     const target = join(f.root, "wal-target");
     await mkdir(target);
-    const python = join(target, "python3");
-    const marker = await probe(python);
+    const marker = await probe(join(target, "node"));
     using db = f.open();
     db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
     db.query("UPDATE scans SET target_path=? WHERE id=?").run(target, id);
-    await expect(
-      f.select(id, f.repository, { PYTHON: python }),
-    ).rejects.toThrow(unusablePython);
+    await expect(f.select(id, f.repository, { PATH: target })).rejects.toThrow(
+      unknownBoundary,
+    );
     expect(existsSync(marker)).toBe(false);
   },
 );
@@ -1289,21 +1196,20 @@ posix(
     const linked = join(f.root, "linked");
     addDetachedWorktree(f.repository, linked);
     const caller = join(linked, "component");
-    const python = join(f.repository, "python3");
-    const marker = await probe(python, f.python);
-    const explicit = () => f.select("latest", caller, { PYTHON: python });
+    const marker = await probe(join(f.repository, "node"));
+    const explicit = () =>
+      f.select("latest", caller, {
+        PATH: f.repository + delimiter + f.environment.PATH,
+      });
     expect(await f.select("latest", caller)).toBe(id);
-    await expect(explicit()).rejects.toThrow(unusablePython);
+    expect(await explicit()).toBe(id);
     await rm(component, { recursive: true });
-    await expect(explicit()).rejects.toThrow(unusablePython);
-    await expect(f.select(id, linked, { PYTHON: python })).rejects.toThrow(
-      unusablePython,
-    );
+    expect(await explicit()).toBe(id);
+    expect(await f.select(id, linked, { PATH: f.repository })).toBe(id);
     await symlink(caller, component);
     expect(
       await f.select(id, linked, {
         PATH: f.repository + delimiter + f.environment.PATH,
-        PYTHON: "python3",
       }),
     ).toBe(id);
     expect(existsSync(marker)).toBe(false);
@@ -1334,6 +1240,62 @@ posix(
   },
 );
 
+test("latest keeps literal SCP paths separate from escaped SSH paths", async () => {
+  const f = await workspace(true);
+  const clone = join(f.root, "clone");
+  cloneWithMatchingOrigin(f.repository, clone);
+  const setOrigin = (dir: string, url: string) =>
+    git(dir, "remote", "set-url", "origin", url);
+  setOrigin(f.repository, "ssh://example.test/team%2Frepo.git");
+  setOrigin(clone, "git@example.test:team%2Frepo.git");
+  const [local, other] = await f.complete([f.repository, clone]);
+  const state = join(f.root, "history-before-upgrade");
+  await createLegacyWorkbench(state, 87, f.databasePath);
+  const latest = () =>
+    f.select("latest", f.repository, { CODEX_SECURITY_STATE_DIR: state });
+  expect(await latest()).toBe(local!.scanId);
+  setOrigin(clone, "git@example.test:team/repo.git");
+  expect(await latest()).toBe(other!.scanId);
+});
+
+test.each([true, false])(
+  "latest separates custom origins differing by .git (caller scanned: %s)",
+  async (scanned) => {
+    const f = await workspace(true);
+    const other = join(f.root, "other");
+    await mkdir(other);
+    git(other, "init", "-q");
+    await commitComponents(other, other);
+    const remote = "https://example.test/team/repo";
+    git(f.repository, "remote", "add", "origin", remote);
+    git(other, "remote", "add", "origin", remote + ".git");
+    const scans = await f.complete(scanned ? [f.repository, other] : [other]);
+    const state = join(f.root, "history-before-upgrade");
+    await createLegacyWorkbench(state, 87, f.databasePath);
+    for (const env of [{}, { CODEX_SECURITY_STATE_DIR: state }]) {
+      const latest = f.select("latest", f.repository, env);
+      if (scanned) expect(await latest).toBe(scans[0]!.scanId);
+      else await expect(latest).rejects.toThrow("No completed saved scan");
+    }
+  },
+);
+
+test("latest matches a clone with a bracketed SCP-style IPv6 origin", async () => {
+  const f = await workspace(true);
+  const clone = join(f.root, "clone");
+  cloneWithMatchingOrigin(f.repository, clone);
+  for (const repo of [f.repository, clone])
+    git(
+      repo,
+      "remote",
+      "set-url",
+      "origin",
+      "git@[2001:db8::1]:org/project.git",
+    );
+  const id = await f.scan();
+  expect(await f.select("latest", clone)).toBe(id);
+});
+
 test("latest enforces component scope across linked worktrees and same-origin clones", async () => {
   const f = await workspace(true);
   const a = join(f.repository, "a");
@@ -1351,7 +1313,6 @@ test("latest enforces component scope across linked worktrees and same-origin cl
     process.platform === "win32" ? null : await probe(join(clone, "git"));
   expect(
     await f.select("latest", a, {
-      PYTHON: f.python,
       PATH: clone + delimiter + f.environment.PATH,
     }),
   ).toBe(remote!.scanId);
@@ -1391,4 +1352,29 @@ test("generation-bound history survives removal and replacement of a linked work
   expect(await f.select("latest")).toBe(other!.scanId);
   git(linked, "init", "-q");
   expect(await f.select("latest")).toBe(other!.scanId);
+});
+
+test("scan lookups preserve prefixes and UUID spellings but resolved IDs are exact", async () => {
+  const scanId = "deadbeef-aaaa-4000-8000-aaaaaaaaaaaa";
+  const scanDir = process.cwd();
+  const dependencies = {
+    currentDirectory: () => scanDir,
+    runWorkbench: async (): Promise<JsonObject> => ({
+      scans: [{ scanId: "deadbeef" }],
+      scan: { scanId, scanDir, progress: { status: "complete" } },
+    }),
+  };
+  for (const selector of [
+    "DEADBEEF",
+    scanId.replaceAll("-", ""),
+    "urn:uuid:" + scanId,
+    "{" + scanId.toUpperCase() + "}",
+  ])
+    expect((await resolveCompletedScan(selector, dependencies)).scanId).toBe(
+      scanId,
+    );
+  for (const selector of ["deadbee", "badbeef0", "latest"])
+    await expect(resolveCompletedScan(selector, dependencies)).rejects.toThrow(
+      "different scan",
+    );
 });

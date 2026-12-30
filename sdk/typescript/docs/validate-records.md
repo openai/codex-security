@@ -3,7 +3,7 @@
 `codex-security validate --records` assesses findings against source
 evidence. Pass `--records` alone. Your host provides the authorized checkout,
 runs the model, and decides whether to update stored findings. To let the CLI
-manage the model and sandbox, use [standalone validation](cli.md#validate-and-patch-findings).
+manage the model and sandbox, use [the validation guide](validation.md#use-a-custom-output-schema).
 
 ## Send the findings
 

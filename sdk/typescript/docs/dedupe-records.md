@@ -26,7 +26,7 @@ this exchange makes zero model calls.
 For a populated batch, supply observations and candidate relationships as below.
 [Answer each review](#review-exchange) using its own request ID, then read the
 [terminal result](#final-response-and-persistence) using your original run ID.
-The [Python host](#runnable-python-fake-host) demonstrates the complete exchange.
+The [Node.js host](#runnable-nodejs-fake-host) demonstrates the complete exchange.
 
 ## Input and identities
 
@@ -328,62 +328,53 @@ controls timeouts by sending cancellation or terminating the process. It must
 keep reading both stdout and stderr and must not share one execution session or
 workspace concurrently on the assumption that reviews are independent.
 
-## Runnable Python fake host
+## Runnable Node.js fake host
 
-This demonstrates the bidirectional process boundary only. It does **not** call
-Managed Agents or assess real duplicates. Save as `fake_host.py` and run
-`python fake_host.py request.json`, where `request.json` contains the `params`
-object described above with complete synthetic findings. With a source checkout,
-first build the SDK and replace the command with
-`["node", "sdk/typescript/bin/codex-security.mjs", "dedupe", "--records"]`.
+Save this example as `fake-host.mjs` and run `node fake-host.mjs request.json`
+with the synthetic `params` object described above. The example responds to each
+review with a fixed decision so you can test the exchange without an agent session.
 
-```python
-import json
-import subprocess
-import sys
+```js
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { createInterface } from "node:readline";
 
-with open(sys.argv[1], encoding="utf-8") as source:
-    params = json.load(source)
-
-with subprocess.Popen(
-    ["codex-security", "dedupe", "--records"],
-    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-    stderr=None, text=True, encoding="utf-8", bufsize=1,
-) as child:
-    def send(message):
-        child.stdin.write(json.dumps(message) + "\n")
-        child.stdin.flush()
-
-    send({"jsonrpc": "2.0", "id": "run-1", "method": "run", "params": params})
-    for line in child.stdout:
-        message = json.loads(line)
-        if message.get("method") == "review.run":
-            request = message["params"]
-            assert request["requestId"] == message["id"]
-            # Fake only: read the records suffix and declare every pair distinct.
-            # The real adapter executes trustedInstructions/prompt/model/effort
-            # through its own remote session and returns schema-conforming output.
-            records = json.loads(request["prompt"].rsplit("\n\n", 1)[1])["findings"]
-            distinct = {"decision": "DISTINCT", "rationale": "Synthetic fake-host nonmatch."}
-            result = distinct if request["stage"] == "pair-review" else {
-                "decisions": {
-                    f"pair-{index}": distinct
-                    for index in range(1, len(records))
-                }
-            }
-            send({"jsonrpc": "2.0", "id": message["id"], "result": result})
-        else:
-            assert message["id"] == "run-1"
-            print(json.dumps(message, indent=2))
-            break
-    child.stdin.close()
-    returncode = child.wait()
-    if returncode:
-        raise SystemExit(returncode)
+const params = JSON.parse(await readFile(process.argv[2], "utf8"));
+const child = spawn("codex-security", ["dedupe", "--records"], {
+  stdio: ["pipe", "pipe", "inherit"],
+});
+const exit = new Promise((resolve, reject) => {
+  child.once("error", reject);
+  child.once("close", (code) => resolve(code ?? 1));
+});
+const send = (message) => child.stdin.write(JSON.stringify(message) + "\n");
+send({ jsonrpc: "2.0", id: "run-1", method: "run", params });
+try {
+  for await (const line of createInterface({ input: child.stdout })) {
+    const message = JSON.parse(line);
+    if (message.method !== "review.run") {
+      assert.equal(message.id, "run-1");
+      console.log(JSON.stringify(message, null, 2));
+      break;
+    }
+    const { requestId, prompt, stage } = message.params;
+    assert.equal(requestId, message.id);
+    const { findings } = JSON.parse(prompt.split("\n\n").at(-1));
+    const distinct = { decision: "DISTINCT", rationale: "Synthetic nonmatch." };
+    const decisions = Object.fromEntries(
+      findings.slice(1).map((_, i) => [`pair-${i + 1}`, distinct]),
+    );
+    const result = stage === "pair-review" ? distinct : { decisions };
+    send({ jsonrpc: "2.0", id: requestId, result });
+  }
+} finally {
+  child.stdin.end();
+  process.exitCode = await exit;
+}
 ```
 
-The production Python adapter replaces the fake answer block, returns explicit
-errors for incomplete/uncertain remote outcomes, and owns remote cancellation
-and persistence. Fake-host tests do not establish live Managed Agents
-compatibility; that requires an integration test with the separately implemented
-adapter.
+In production, send the trusted instructions, prompt, model, and effort to
+the review session. Return schema-conforming output or explicit errors for
+incomplete outcomes. The host owns remote cancellation and persistence.
+Verify the integration against the actual adapter.

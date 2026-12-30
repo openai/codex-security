@@ -5,7 +5,7 @@ import { basename, join } from "node:path";
 import {
   readDependencySourceCitation,
   readDependencyTarget,
-} from "../src/exploitability/source-identity.js";
+} from "../src/validation/source-identity.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { writeSource } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";

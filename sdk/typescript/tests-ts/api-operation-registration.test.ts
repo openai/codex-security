@@ -1,30 +1,24 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { CodexSecurity } from "../src/api.js";
+import { TestClient } from "./support/api-client.js";
+import { throwing } from "./support/errors.js";
 import * as targets from "../src/targets.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "operation-registration-",
 );
-afterEach(cleanup);
 
 const invalid = { repositoryPath: "/synthetic-never-read", finding: "" };
 const invalidFinding = "A finding must be nonempty text or a JSON object";
 const busy = "operation is already in progress";
 
 async function client() {
-  const forbidden = () => {
-    throw new Error("Unexpected runtime or model boundary");
-  };
-  return new CodexSecurity(
-    {},
-    {
-      environment: { CODEX_SECURITY_STATE_DIR: await temporaryDirectory() },
-      createCodex: forbidden,
-      prepareRuntime: forbidden,
-    },
-    { surface: "sdk" },
-  );
+  return TestClient.withDependencies({
+    environment: { CODEX_SECURITY_STATE_DIR: await temporaryDirectory() },
+    createOperationTelemetry: undefined,
+    prepareRuntime: throwing("Unexpected runtime or model boundary"),
+  });
 }
 
 test.each(["validate", "patch"] as const)(
@@ -78,14 +72,30 @@ test.each(["validate", "patch"] as const)(
 test("a synchronous operation callback failure permits same-turn retry", async () => {
   await using security = await client();
   const failure = new Error("Synthetic option getter");
-  const pending = security.run(invalid.repositoryPath, {
+  const beforeRegistration = security.run(invalid.repositoryPath, {
     get workflowId(): string {
+      throw failure;
+    },
+  });
+  let nested: Promise<unknown> | undefined;
+  const pending = security.validate({
+    ...invalid,
+    get signal(): AbortSignal {
+      nested = security.validate(invalid);
       throw failure;
     },
   });
   const immediate = security.validate(invalid);
   const concurrent = security.validate(invalid);
-  await Promise.allSettled([pending, immediate, concurrent]);
+  await Promise.allSettled([
+    beforeRegistration,
+    nested,
+    pending,
+    immediate,
+    concurrent,
+  ]);
+  await expect(beforeRegistration).rejects.toBe(failure);
+  await expect(nested!).rejects.toThrow(busy);
   await expect(pending).rejects.toBe(failure);
   await expect(immediate).rejects.toThrow(invalidFinding);
   await expect(concurrent).rejects.toThrow(busy);

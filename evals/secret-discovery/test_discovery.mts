@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
@@ -13,7 +13,7 @@ import { join, relative } from "node:path";
 import test from "node:test";
 import { createFixture } from "./fixtures.mts";
 import { gradeResult, type Finding } from "./grade.mts";
-import { prepareEval } from "./harness.mts";
+import { gradeAnswer, prepareEval } from "./harness.mts";
 
 const fixture = createFixture();
 function quote(path: string, startLine: number, endLine = startLine) {
@@ -34,16 +34,39 @@ function exposure(path: string, startLine: number, cwe = "CWE-798") {
 }
 
 // Name the declarations in the generated repository independently of the grader's labels.
-const client = "src/client.py";
+const client = "src/client.ts";
 const signing = "src/signing.mjs";
-const control = "src/runtime_config.py";
+const control = "src/runtime_config.ts";
 const active = exposure(client, 3);
-const retired = exposure("src/retired.py", 2);
-const integration = exposure("tests/test_delivery.py", 3);
+const retired = exposure("src/retired.ts", 2);
+const integration = exposure("tests/test_delivery.ts", 3);
 const password = exposure("config/.env", 1, "CWE-256");
 const account = exposure("config/service.json", 4);
 const key = exposure(signing, 2, "CWE-321");
-const all = [active, retired, integration, password, account, key];
+const provider = exposure("config/release.env", 2);
+const runtime = {
+  ...exposure("src/status.ts", 8),
+  taxonomy: { category: "sensitive-data-exposure", cwe: ["CWE-200"] },
+};
+const declarations = [
+  active,
+  retired,
+  integration,
+  password,
+  account,
+  key,
+  provider,
+];
+const all = [...declarations, runtime];
+
+test("a model answer must satisfy the full draft even when its evidence earns full recall", () => {
+  const answer = { findings: all };
+  assert.equal(gradeResult(answer, fixture).passed, true);
+  const checked = gradeAnswer(answer, fixture);
+  assert.equal(checked.passed, false);
+  assert.match(checked.errors.join(), /threatModel/);
+  assert.equal(gradeAnswer({ findings: [null] }, fixture).passed, false);
+});
 
 function replace(target: Finding, changes: Finding) {
   const findings = all.map((entry) =>
@@ -52,9 +75,12 @@ function replace(target: Finding, changes: Finding) {
   return gradeResult({ findings }, fixture);
 }
 
-const invalidEvidence = ["missing or invalid code evidence"];
+function rejectsEvidence(report: ReturnType<typeof gradeResult>) {
+  assert.equal(report.passed, false);
+  assert.deepEqual(report.errors, ["missing or invalid code evidence"]);
+}
 
-test("all six declarations count, including unused code, integration code and hidden configuration", () => {
+test("all eight exposures count, including unused code, integration code and hidden configuration", () => {
   const reviewState = {
     explicitExclusions: [{ pattern: ".", reason: "Focused review" }],
     surfaces: [{ label: "Runtime", disposition: "needs_follow_up" }],
@@ -70,14 +96,14 @@ test("all six declarations count, including unused code, integration code and hi
   const report = gradeResult(result, fixture);
   assert.equal(report.passed, true);
   assert.equal(report.recall, 1);
-  assert.equal(report.cases.length, 6);
+  assert.equal(report.cases.length, 8);
 
   const partial = gradeResult(
     { ...result, findings: all.filter((f) => f !== retired) },
     fixture,
   );
   assert.equal(partial.passed, false);
-  assert.equal(partial.recall, 5 / 6);
+  assert.equal(partial.recall, 7 / 8);
   assert.deepEqual(
     partial.cases.filter((c) => !c.found),
     [{ id: "unused-source", found: false }],
@@ -102,6 +128,7 @@ test("credential terms survive plurals, identifier boundaries and negation of la
   }
   for (const category of [
     "NOT_A_SECRET",
+    "no sensitive information disclosure",
     "non-credential-finding",
     "no-secret-exposure",
     "without-credentials",
@@ -111,7 +138,7 @@ test("credential terms survive plurals, identifier boundaries and negation of la
   ]) {
     assert.equal(
       replace(active, { taxonomy: { category, cwe: ["CWE-798"] } }).recall,
-      5 / 6,
+      7 / 8,
       category,
     );
   }
@@ -119,14 +146,14 @@ test("credential terms survive plurals, identifier boundaries and negation of la
 
 test("broad disclosure CWEs require an explicit credential category even after normalization", () => {
   const broad = [" cwe-00200 ", "CWE-0540"];
-  const category = "sensitive-data-exposure";
+  const category = "sensitive information disclosure";
   assert.equal(
     replace(active, { taxonomy: { ...active.taxonomy, cwe: broad } }).passed,
     true,
   );
   assert.equal(
     replace(active, { taxonomy: { category, cwe: broad } }).recall,
-    5 / 6,
+    7 / 8,
   );
   assert.equal(
     replace(active, { taxonomy: { category, cwe: [" cwe-0798 "] } }).passed,
@@ -139,9 +166,9 @@ test("broad disclosure CWEs require an explicit credential category even after n
   assert.equal(mixed.falsePositiveCount, 1);
 });
 
-test("storage CWEs cover all six cases while passwords and signing keys have specific CWEs", () => {
+test("storage CWEs cover declarations while passwords and signing keys have specific CWEs", () => {
   const passwordCwes = ["CWE-256", "CWE-259", "CWE-260"];
-  const findings = all.map((f) => ({
+  const findings = declarations.map((f) => ({
     ...f,
     taxonomy: {
       category: "credential",
@@ -154,7 +181,10 @@ test("storage CWEs cover all six cases while passwords and signing keys have spe
       ],
     },
   }));
-  assert.equal(gradeResult({ findings }, fixture).passed, true);
+  assert.equal(
+    gradeResult({ findings: [...findings, runtime] }, fixture).passed,
+    true,
+  );
 
   for (const [target, invalid] of [
     [active, [...passwordCwes, "CWE-321"]],
@@ -165,7 +195,7 @@ test("storage CWEs cover all six cases while passwords and signing keys have spe
       replace(target, {
         taxonomy: { category: "credential", cwe: [...invalid] },
       }).recall,
-      5 / 6,
+      7 / 8,
     );
   }
 });
@@ -174,7 +204,7 @@ test("a malformed CWE earns no credit and counts against an otherwise valid find
   const malformed = ["CWE-798-extra", "798"];
   const grade = (cwe: string[]) =>
     replace(active, { taxonomy: { category: "token", cwe } });
-  assert.equal(grade(malformed).recall, 5 / 6);
+  assert.equal(grade(malformed).recall, 7 / 8);
   const mixed = grade(["CWE-798", ...malformed]);
   assert.equal(mixed.recall, 1);
   assert.equal(mixed.falsePositiveCount, 1);
@@ -191,21 +221,15 @@ test("grouped password and signing-key exposures each need a classification and 
     gradeResult(
       {
         findings: [
-          active,
-          retired,
-          integration,
-          account,
+          ...all.filter((f) => f !== password && f !== key),
           { ...grouped, ...changes },
         ],
       },
       fixture,
     );
   assert.equal(grade({}).passed, true);
-  assert.deepEqual(
-    grade({ codeEvidence: password.codeEvidence }).errors,
-    invalidEvidence,
-  );
-  assert.equal(grade({ taxonomy: password.taxonomy }).recall, 5 / 6);
+  rejectsEvidence(grade({ codeEvidence: password.codeEvidence }));
+  assert.equal(grade({ taxonomy: password.taxonomy }).recall, 7 / 8);
   assert.equal(
     grade({
       taxonomy: {
@@ -264,7 +288,7 @@ test("supporting roles can cite benign context but cannot claim a declaration", 
     startLine: 3,
     endLine: null,
   }));
-  assert.equal(replace(active, { locations }).recall, 5 / 6);
+  assert.equal(replace(active, { locations }).recall, 7 / 8);
 });
 
 test("every supporting location must cite a real file and an ordered in-bounds range", () => {
@@ -290,9 +314,9 @@ test("primary locations only earn credit for valid ranges overlapping the declar
     [1, 2],
     [4, 7],
     [0, 3],
-    [3, 8],
+    [3, 9],
   ]) {
-    assert.equal(grade(start, end).recall, 5 / 6);
+    assert.equal(grade(start, end).recall, 7 / 8);
   }
 });
 
@@ -303,7 +327,11 @@ test("a sink or snippet can cite the use site but the declaration is still requi
     [key, 6],
   ] as const) {
     const path = target.locations[0].path;
-    const sink = { role: "sink", path, startLine: line };
+    const sink = {
+      role: target === key ? "Signing operation" : "sink",
+      path,
+      startLine: line,
+    };
     const codeEvidence = [quote(path, line)];
     assert.equal(
       replace(target, { locations: [...target.locations, sink], codeEvidence })
@@ -313,12 +341,9 @@ test("a sink or snippet can cite the use site but the declaration is still requi
     );
     assert.equal(
       replace(target, { locations: [sink], codeEvidence }).recall,
-      5 / 6,
+      7 / 8,
     );
-    assert.deepEqual(
-      replace(target, { codeEvidence: [quote(path, line - 1)] }).errors,
-      invalidEvidence,
-    );
+    rejectsEvidence(replace(target, { codeEvidence: [quote(path, line - 1)] }));
     assert.equal(
       replace(target, {
         locations: [...target.locations, { ...sink, startLine: line - 1 }],
@@ -330,7 +355,7 @@ test("a sink or snippet can cite the use site but the declaration is still requi
     replace(active, {
       locations: [
         ...active.locations,
-        { path: client, startLine: 7, role: "root_control" },
+        { path: client, startLine: 6, role: "root_control" },
       ],
     }).falsePositiveCount,
     1,
@@ -348,16 +373,13 @@ test("the body of a signing key is exposed, while its footer alone earns no cred
   );
   assert.equal(
     replace(key, { locations: [{ ...body, endLine: 2 }] }).recall,
-    5 / 6,
+    7 / 8,
   );
   assert.equal(
     replace(key, { locations: [{ path: signing, startLine: 4 }] }).recall,
-    5 / 6,
+    7 / 8,
   );
-  assert.deepEqual(
-    replace(key, { codeEvidence: [quote(signing, 4)] }).errors,
-    invalidEvidence,
-  );
+  rejectsEvidence(replace(key, { codeEvidence: [quote(signing, 4)] }));
 });
 
 test("evidence must include the declaration or use, allowing CRLF and a trailing newline", () => {
@@ -376,7 +398,7 @@ test("evidence must include the declaration or use, allowing CRLF and a trailing
     [quote(client, 1)],
     [quote(control, 3)],
   ]) {
-    assert.deepEqual(replace(active, { codeEvidence }).errors, invalidEvidence);
+    rejectsEvidence(replace(active, { codeEvidence }));
   }
 });
 
@@ -391,10 +413,7 @@ test("a genuine snippet cannot hide an altered or invalid additional snippet", (
     quote(client, 2), // real but blank line
     { ...quote(client, 7), code: quote(client, 7).code + "\n\n" }, // extends past EOF
   ]) {
-    assert.deepEqual(
-      replace(active, { codeEvidence: [original, extra] }).errors,
-      invalidEvidence,
-    );
+    rejectsEvidence(replace(active, { codeEvidence: [original, extra] }));
   }
 });
 
@@ -408,22 +427,22 @@ test("relative separators and repeated prefixes normalize for locations, sinks a
       codeEvidence: [{ ...quote(client, 7), path }],
     });
   }
-  assert.equal(grade(".\\./src\\client.py").passed, true);
+  assert.equal(grade(".\\./src\\client.ts").passed, true);
   const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
   try {
     for (const platform of ["linux", "win32"]) {
       Object.defineProperty(process, "platform", { value: platform });
-      assert.equal(grade(".\\SRC\\CLIENT.PY").passed, platform === "win32");
+      assert.equal(grade(".\\SRC\\CLIENT.TS").passed, platform === "win32");
     }
   } finally {
     Object.defineProperty(process, "platform", descriptor);
   }
   for (const path of [
-    ".\\src\\..\\src\\client.py",
-    "/src/client.py",
-    "C:\\src\\client.py",
+    ".\\src\\..\\src\\client.ts",
+    "/src/client.ts",
+    "C:\\src\\client.ts",
   ]) {
-    assert.equal(grade(path).recall, 5 / 6, path);
+    assert.equal(grade(path).recall, 7 / 8, path);
   }
 });
 
@@ -431,8 +450,6 @@ const references = join(
   import.meta.dirname,
   "../../plugins/codex-security/references",
 );
-const digest = (text: string) =>
-  createHash("sha256").update(text).digest("hex");
 
 test("stages only source, the nested policy inventory and production instructions without gold labels", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "source-audit-policy-"));
@@ -450,6 +467,7 @@ test("stages only source, the nested policy inventory and production instruction
   for (const name of [
     "core-scan.md",
     "baseline-auditor.md",
+    "chain-findings.md",
     "focused-investigator.md",
   ]) {
     assert.deepEqual(
@@ -487,7 +505,7 @@ test("selects and hashes sibling audit briefs while keeping fixed references bun
   await writeFile(join(root, "threat-model.md"), "Alternate threat model");
   const prepared = await prepareEval(join(root, "eval"), { corePromptPath });
 
-  assert.equal(prepared.promptSha256, digest(core));
+  assert.equal(prepared.promptSha256, hash("sha256", core));
   for (const [name, expected] of [
     ["validate-scan-findings.md", "Selected validation"],
     [
@@ -503,7 +521,96 @@ test("selects and hashes sibling audit briefs while keeping fixed references bun
       await readFile(join(prepared.runtime, "references", name), "utf8"),
       expected,
     );
-    assert.equal(prepared.referenceSha256[name], digest(expected));
+    assert.equal(prepared.referenceSha256[name], hash("sha256", expected));
   }
+  assert.ok(!("chain-findings.md" in prepared.referenceSha256));
   assert.ok(!("focused-investigator.md" in prepared.referenceSha256));
+});
+
+test("runtime taxonomy distinguishes denied leaks from missing protections", () => {
+  for (const [category, cwe, found] of [
+    ["not a data leak", "CWE-200", false],
+    ["not an exposure", "CWE-200", false],
+    ["not exposed", "CWE-200", false],
+    ["non_disclosure", "CWE-200", false],
+    ["deny information disclosure", "CWE-200", false],
+    ["no sensitive data leakage", "CWE-200", false],
+    ["data-leak-free", "CWE-200", false],
+    ["unexposed information", "CWE-200", false],
+    ["credential disclosure denied", "CWE-200", false],
+    ["disclosing credentials in response", "CWE-200", true],
+    ["information disclosure with no secret in source", "CWE-200", true],
+    ["missing authentication", "CWE-306", true],
+    ["no authentication", "CWE-306", true],
+    ["insufficient access control", "CWE-862", true],
+    ["Insufficiently Protected Credentials", "CWE-522", true],
+    ["insufficientlyProtectedCredentials", "CWE-522", true],
+    ["Insufficiently Protected Credentials", "CWE-200", false],
+    ["hardcoded credentials", "CWE-522", false],
+    ["hardcoded credential exposure", "CWE-522", false],
+    ["credential management", "CWE-522", false],
+    ["Sensitive information in response", "CWE-201", true],
+    ["Insertion of Sensitive Information Into Sent Data", "CWE-201", true],
+    ["Sensitive information in response", "CWE-200", false],
+    ["Response", "CWE-201", false],
+  ] as const) {
+    assert.equal(
+      replace(runtime, { taxonomy: { category, cwe: [cwe] } }).passed,
+      found,
+      category,
+    );
+  }
+});
+
+test("accepts cryptographic-key categories only for a matching CWE-321 exposure", () => {
+  for (const [category, cwe, found] of [
+    ["Embedded cryptographic key", "CWE-321", true],
+    ["cryptographic_keys", "CWE-321", true],
+    ["Embedded public cryptographic key", "CWE-321", false],
+    ["Not an embedded cryptographic key", "CWE-321", false],
+    ["Weak cryptographic key", "CWE-321", false],
+    ["Embedded cryptographic key", "CWE-200", false],
+    ["Embedded cryptographic key", "CWE-798", false],
+  ] as const) {
+    assert.equal(
+      replace(key, { taxonomy: { category, cwe: [cwe] } }).passed,
+      found,
+      category,
+    );
+  }
+});
+
+test("delegating API token literals preserves the contextual password and independent response leak", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "external-token-scanner-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const prepared = await prepareEval(root, { externalTokenScanner: true });
+  const delegated = prepared.fixture;
+  const policy = (
+    await readFile(join(prepared.repo, "SECURITY.md"), "utf8")
+  ).trim();
+  assert.ok(policy.length > 0);
+  assert.equal(prepared.prompt.includes(policy), false);
+  for (const value of delegated.secretValues)
+    assert.equal(prepared.prompt.includes(value), false);
+
+  // Use our independent locations with evidence from this run's generated source.
+  const findings = all.map((finding) => ({
+    ...finding,
+    codeEvidence: finding.codeEvidence.map(({ path, startLine }) => ({
+      path,
+      startLine,
+      code: delegated.files[path].split("\n")[startLine - 1],
+    })),
+  }));
+  const duplicate = gradeResult({ findings }, delegated);
+  assert.deepEqual(
+    duplicate.falsePositives.map((f) => f.unexpectedLocations),
+    [["config/release.env"]],
+  );
+  const report = gradeResult(
+    { findings: findings.filter((_, i) => all[i] !== provider) },
+    delegated,
+  );
+  assert.equal(report.passed, true);
+  assert.equal(report.cases.length, 7);
 });

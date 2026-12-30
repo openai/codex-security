@@ -5,7 +5,6 @@ import {
   mkdir,
   readFile,
   realpath,
-  rename,
   symlink,
   unlink,
   writeFile,
@@ -15,24 +14,16 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, expect, test } from "bun:test";
 import {
   inspectTrustedExecutable,
-  isWithin,
   resolveTrustedExecutable,
   withProtectedExecutableRoots,
 } from "../src/trusted-executable.js";
 import { bundledCodexSdkEnvironment } from "../src/codex-sdk-environment.js";
-import { localGitProtectionRoots } from "../src/local-git-metadata.js";
 import { resolveCodexCommand } from "../src/runtime.js";
-import { git as runGit } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { PYTHON } from "./support/security-policy.js";
 import { nodeCommand } from "./support/shell.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "trusted-executable-",
-);
-
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "trusted-executable-");
 
 const windows = process.platform === "win32";
 const posix = test.skipIf(windows);
@@ -159,32 +150,6 @@ test.skipIf(process.platform === "win32")(
   },
 );
 
-test.skipIf(process.platform !== "linux")(
-  "Git lookup excludes a UTF-8 alias of a non-UTF-8 metadata directory",
-  async () => {
-    const { root, repository, trusted } = await fixture();
-    const raw = Buffer.concat([
-      Buffer.from(join(root, "admin-")),
-      Buffer.from([255]),
-    ]);
-    const alias = raw.toString();
-    runGit(repository, "init", "-q", "--separate-git-dir", alias);
-    await rename(alias, raw);
-    await symlink(raw, alias);
-    await binary(join(alias, git));
-    await binary(join(trusted, git));
-    const env = { PATH: [alias, trusted].join(delimiter) };
-    const roots = await localGitProtectionRoots(repository, env);
-    // Ignore enclosing checkouts of the temporary directory itself.
-    const selected = await resolveTrustedExecutable(
-      git,
-      env,
-      roots.filter((path) => isWithin(root, path)),
-    );
-    expect(selected?.executable).toBe(join(trusted, git));
-  },
-);
-
 test("relative PATH entries retain a trusted launcher and drop empty, source and aliased source paths", async () => {
   const { root, repository, trusted } = await fixture();
   const alias = join(root, "alias");
@@ -280,8 +245,7 @@ posix(
     await mkdir(child);
     await symlink(child, join(root, "linked"));
     await binary(join(root, "python"));
-    // Keep the valid wrapper executable in the physical parent of the link.
-    await binary(intended, '#!/bin/sh\nexec "$TEST_INTERPRETER" "$@"\n');
+    await binary(intended);
     const runtime = join(root, "runtime.mjs");
     const built = spawnSync(
       process.execPath,
@@ -302,9 +266,9 @@ posix(
     import {relative} from "node:path";
     const {resolveTrustedExecutable} = await import(process.argv[1]);
     const {resolvePluginPython} = await import(process.argv[2]);
-    const [root,source,tools,python]=process.argv.slice(3);
+    const [root,source,tools]=process.argv.slice(3);
     const executable=tools+"/python", suffix="/linked/../python";
-    const env={HOME:root,PATH:"",TEST_INTERPRETER:python};
+    const env={HOME:root,PATH:""};
     const select=(parent,protectedRoot=source)=>resolveTrustedExecutable(parent+suffix,env,protectedRoot);
     assert.equal((await select(root)).executable,executable);
     assert.equal(await resolvePluginPython({environment:env,configuredPath:"~"+suffix,protectedRoot:source}),executable);
@@ -327,7 +291,6 @@ posix(
         root,
         repository,
         trusted,
-        Bun.which(PYTHON) ?? PYTHON,
       ],
       { encoding: "utf8" },
     );
@@ -372,7 +335,7 @@ test.skipIf(!windows)(
     const result = await resolveTrustedExecutable(
       "tool",
       {
-        pAtH: [repository, alias, trusted]
+        pAtH: [repository, alias, "a;" + root + ";b", trusted]
           .map((v) => '"' + v + '"')
           .join(delimiter),
         PATHEXT,

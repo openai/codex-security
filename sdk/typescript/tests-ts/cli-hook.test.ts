@@ -1,246 +1,195 @@
 import { execFileSync } from "node:child_process";
-import { constants } from "node:fs";
-import * as fs from "node:fs/promises";
-import { basename, dirname, join, relative } from "node:path";
+import * as fs from "node:fs";
+import { basename, join, relative } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { installPreCommitHook } from "../src/cli-hook.js";
-import { git, initGitFixture } from "./git-fixture.js";
-import { runCommand } from "./support/shell.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { git, gitFixtureEnv, initGitFixture } from "./git-fixture.js";
+import { runCommand, writeSource } from "./support/shell.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("cli-hook-");
-afterEach(cleanup);
-
+const temporaryDirectory = useTestDirectory(afterEach, "cli-hook-");
 const linux = test.skipIf(process.platform !== "linux");
 const posix = test.skipIf(process.platform === "win32");
 const source = join(import.meta.dir, "../src/cli.ts");
-const cliFiles = { "cli.js": "", "cli-pre-commit.js": "" };
-const hookAt = (admin: string) => join(admin, "hooks", "pre-commit");
 const install = (
   target: string,
   cli = source,
   level: "high" | "medium" = "high",
-) => installPreCommitHook(target, level, cli, process.cwd(), process.env);
+) => installPreCommitHook(target, level, cli, target, gitFixtureEnv());
 
-async function expectNoHook(path: string) {
-  await expect(fs.readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
-}
-
-async function expectRejectedHook(
-  target: string,
-  installation: string,
-  admin = join(target, ".git"),
-  environment = process.env,
-) {
-  const cli = join(installation, "cli.js");
-  await expect(
-    installPreCommitHook(target, "high", cli, target, environment),
-  ).rejects.toThrow("outside");
-  await expectNoHook(hookAt(admin));
-}
-
-async function localRuntime(directory: string) {
-  const runtime = join(directory, basename(process.execPath));
-  await fs.copyFile(process.execPath, runtime);
-  return (target: string) => expectCliError(runtime, target, "outside");
+async function fixture() {
+  const root = await temporaryDirectory();
+  const repo = join(root, "primary");
+  const linked = join(root, "linked checkout");
+  const common = join(repo, ".git");
+  const hook = join(common, "hooks", "pre-commit");
+  const cli = join(root, "cli.js");
+  const launcher = join(root, "cli-pre-commit.js");
+  fs.writeFileSync(cli, "");
+  fs.writeFileSync(
+    launcher,
+    'require("node:fs").writeFileSync("hook-ran", process.argv.at(-1))',
+  );
+  initGitFixture(repo, { "cli.js": "", "cli-pre-commit.js": "" });
+  function addWorktree(from = repo) {
+    git(from, "worktree", "add", "-q", "--detach", linked);
+    return git(linked, "rev-parse", "--absolute-git-dir");
+  }
+  return { root, repo, linked, common, hook, cli, launcher, addWorktree };
 }
 
 async function expectCliError(runtime: string, target: string, reason: string) {
   const result = await runCommand(runtime, [source, "install-hook", target], {
-    timeout: 30_000,
+    env: gitFixtureEnv(),
   });
   expect(result.status, result.stderr).toBe(2);
   expect(result.stderr).toContain(reason);
 }
 
-async function linkedCheckout() {
-  const root = await temporaryDirectory();
-  const repo = join(root, "primary");
-  const linked = join(root, "linked");
-  initGitFixture(repo, cliFiles);
-  git(repo, "config", "extensions.worktreeConfig", "true");
-  git(repo, "worktree", "add", "-q", "--detach", linked);
-  const admin = git(linked, "rev-parse", "--absolute-git-dir");
-  return { root, repo, linked, admin, common: join(repo, ".git") };
-}
-
-test("hooks reject runtimes in a separate primary checkout even with custom hooks", async () => {
-  const root = await temporaryDirectory();
-  const repo = join(root, "primary");
-  const linked = join(root, "linked checkout");
+test("relative hooks require a checkout and reject its sibling's runtime", async () => {
+  const { root, repo, linked, cli, addWorktree } = await fixture();
   const admin = join(root, "metadata");
-  initGitFixture(repo, { "src/file": "fixture" });
-  // Git lists the metadata directory as the primary worktree here.
   git(repo, "init", "-q", "--separate-git-dir", admin);
-  git(repo, "worktree", "add", "-q", "--detach", linked);
-  const expectRejected = await localRuntime(repo);
-  await expectRejected(join(repo, "src"));
-  await expectRejected(linked);
-  await expectNoHook(hookAt(admin));
+  addWorktree();
+  const runtime = join(repo, basename(process.execPath));
+  fs.copyFileSync(process.execPath, runtime);
+  await expectCliError(runtime, linked, "outside");
+  expect(fs.existsSync(join(admin, "hooks", "pre-commit"))).toBe(false);
   git(repo, "config", "core.hooksPath", ".custom hooks");
-  await expectRejected(linked);
-  await expectNoHook(join(linked, ".custom hooks", "pre-commit"));
+  await expect(install(linked, join(repo, "cli.js"))).rejects.toThrow(
+    "outside",
+  );
+  const env = {
+    ...gitFixtureEnv(),
+    [process.platform === "win32" ? "Git_Config" : "GIT_CONFIG"]: "/dev/null",
+  };
+  await expect(
+    installPreCommitHook(admin, "high", cli, admin, env),
+  ).rejects.toThrow("core.hooksPath");
+  const hook = join(linked, ".custom hooks", "pre-commit");
+  expect(fs.existsSync(hook)).toBe(false);
+  expect(fs.existsSync(join(admin, ".custom hooks"))).toBe(false);
+  expect(await install(linked, cli, "medium")).toBe(hook);
+  git(linked, "commit", "--allow-empty", "-qm", "run hook");
+  expect(fs.readFileSync(join(linked, "hook-ran"), "utf8")).toBe("medium");
+});
+
+test("bare repositories share hooks but cannot use a linked checkout's CLI", async () => {
+  const { root, repo, linked, addWorktree } = await fixture();
+  const bare = join(root, "store.git");
+  git(root, "clone", "-q", "--bare", repo, bare);
+  addWorktree(bare);
+  await expect(install(bare, join(linked, "cli.js"))).rejects.toThrow(
+    "outside",
+  );
+  expect(await install(bare)).toBe(join(bare, "hooks", "pre-commit"));
 });
 
 test.each(["--local", "--worktree"])(
-  "hooks reject a primary checkout identified only by %s core.worktree",
+  "protects the primary checkout identified only by %s core.worktree",
   async (scope) => {
-    const root = await temporaryDirectory();
-    const repo = join(root, "primary");
+    const { root, repo, linked, common, addWorktree } = await fixture();
     const admin = join(root, "metadata");
-    const linked = join(root, "linked");
-    initGitFixture(repo, cliFiles);
-    await fs.rename(join(repo, ".git"), admin);
+    fs.renameSync(common, admin);
     if (scope === "--worktree")
       git(admin, "config", "extensions.worktreeConfig", "true");
     git(admin, "config", scope, "core.worktree", "../primary");
-    git(admin, "worktree", "add", "-q", "--detach", linked);
-    await expectRejectedHook(linked, repo, admin);
-    const empty = join(root, "empty-config");
-    await fs.writeFile(empty, "");
-    await expectRejectedHook(linked, repo, admin, {
-      ...process.env,
-      GIT_CONFIG: empty,
-    });
+    addWorktree(admin);
+    await expect(install(linked, join(repo, "cli.js"))).rejects.toThrow(
+      "outside",
+    );
+    expect(fs.existsSync(join(admin, "hooks", "pre-commit"))).toBe(false);
   },
 );
 
-test("hooks respect linked core.worktree even with the marker offline", async () => {
-  const { root, repo, linked, admin } = await linkedCheckout();
+test("linked configuration permits relative includes and protects offline worktrees", async () => {
+  const { root, repo, linked, common, hook, addWorktree } = await fixture();
+  git(repo, "config", "extensions.worktreeConfig", "true");
+  const admin = addWorktree();
+  writeSource(admin, "local.inc", "[user]\nname = Fixture\n");
+  git(linked, "config", "--worktree", "include.path", "local.inc");
   const other = join(root, "other");
-  await fs.mkdir(other);
+  fs.mkdirSync(other);
   git(linked, "config", "--worktree", "core.worktree", relative(admin, other));
   git(linked, "checkout", "--", ".");
-  await expectRejectedHook(repo, other);
-  await fs.rename(linked, join(root, "offline"));
-  await expectRejectedHook(repo, other);
+  fs.renameSync(linked, join(root, "offline"));
+  await expect(install(repo, join(other, "cli.js"))).rejects.toThrow("outside");
+  writeSource(common, "worktrees/archive/config.worktree", "[broken\n");
+  expect(await install(common)).toBe(hook);
+  fs.unlinkSync(hook);
+  writeSource(admin, "config.worktree", "[broken\n");
+  await expect(install(repo)).rejects.toThrow();
+  expect(fs.existsSync(hook)).toBe(false);
 });
 
-test("hooks ignore an archived config without a worktree registration", async () => {
-  const { repo, common } = await linkedCheckout();
-  const archive = join(common, "worktrees", "archive");
-  await fs.mkdir(archive);
-  const config = join(archive, "config.worktree");
-  git(repo, "config", "--file", config, "core.worktree", dirname(source));
-  expect(await install(repo)).toBe(hookAt(common));
-});
+posix(
+  "rejects hook paths that Git cannot traverse at commit time",
+  async () => {
+    const { repo } = await fixture();
+    git(repo, "config", "core.hooksPath", "missing/../hooks");
+    await expect(install(repo)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(fs.existsSync(join(repo, "hooks"))).toBe(false);
+  },
+);
 
-posix("hooks reject a config.worktree FIFO without blocking", async () => {
-  const { repo, linked, admin, common } = await linkedCheckout();
-  const config = join(admin, "config.worktree");
+posix("config.worktree FIFOs cannot block installation", async () => {
+  const { repo, linked, hook, addWorktree } = await fixture();
+  git(repo, "config", "extensions.worktreeConfig", "true");
+  const config = join(addWorktree(), "config.worktree");
   execFileSync("mkfifo", [config]);
   // Closing our writer releases a blocked Git reader if the installer times out.
-  await using _writer = await fs.open(
+  await using _writer = await fs.promises.open(
     config,
-    constants.O_RDWR | constants.O_NONBLOCK,
+    fs.constants.O_RDWR | fs.constants.O_NONBLOCK,
   );
   for (const target of [repo, linked])
     await expectCliError(process.execPath, target, "config.worktree");
-  await expectNoHook(hookAt(common));
+  expect(fs.existsSync(hook)).toBe(false);
 });
 
-linux.each([
-  [
-    ".git",
-    // A move leaves the original name under .git/worktrees.
-    String.raw`old=$(printf '../linked-\377')
-      git config extensions.worktreeConfig true
-      git worktree add -q --detach "$old"
-      git worktree move "$old" ../linked
-      git -C ../linked config --worktree include.path local.inc`,
-  ],
-  [
-    "commondir",
-    String.raw`git worktree add -q --detach ../linked
-      meta=$(git -C ../linked rev-parse --absolute-git-dir)
-      alias=$(printf 'alias-\377')
-      ln -s "$PWD/.git" "$meta/$alias"
-      printf '%s\n' "$alias" > "$meta/commondir"`,
-  ],
-] as const)(
-  "hooks identify a linked checkout through a non-UTF-8 %s pointer",
-  async (_, script) => {
-    const root = await temporaryDirectory();
-    const repo = join(root, "primary");
-    const linked = join(root, "linked");
-    initGitFixture(repo, cliFiles);
-    const setup = await runCommand("sh", ["-ec", script], { cwd: repo });
-    expect(setup.status, setup.stderr).toBe(0);
-    await expectRejectedHook(repo, linked);
-    const unrelated = join(root, "unrelated");
-    git(root, "init", "-q", unrelated);
-    expect(await install(unrelated, join(linked, "cli.js"))).toBe(
-      hookAt(join(unrelated, ".git")),
+linux.each([".git", "commondir"])(
+  "follows non-UTF-8 %s pointers",
+  async (pointer) => {
+    const { repo, linked, common, addWorktree } = await fixture();
+    const admin = addWorktree();
+    const raw = Buffer.concat([
+      Buffer.from(pointer === ".git" ? admin : common),
+      Buffer.from([255]),
+    ]);
+    if (pointer === ".git") {
+      git(repo, "config", "extensions.worktreeConfig", "true");
+      git(linked, "config", "--worktree", "include.path", "local.inc");
+      fs.renameSync(admin, raw);
+      fs.writeFileSync(
+        join(linked, ".git"),
+        Buffer.concat([Buffer.from("gitdir: "), raw]),
+      );
+    } else {
+      fs.symlinkSync(common, raw);
+      fs.writeFileSync(join(admin, "commondir"), raw);
+    }
+    await expect(install(repo, join(linked, "cli.js"))).rejects.toThrow(
+      "outside",
     );
+    if (pointer === ".git") {
+      // A replacement-character alias must not select undecodable metadata.
+      fs.symlinkSync(raw, raw.toString());
+      await expect(install(linked)).rejects.toThrow("UTF-8");
+    }
   },
 );
 
-test("a bare repository shares its hook and rejects tools in linked checkouts", async () => {
-  const root = await temporaryDirectory();
-  const tools = join(root, "source");
-  const bare = join(root, "store.git");
-  const linked = join(root, "linked");
-  initGitFixture(tools, {
-    "cli.js": "",
-    "cli-pre-commit.js":
-      'require("node:fs").writeFileSync("hook-ran", process.argv.at(-1))',
-  });
-  git(root, "clone", "-q", "--bare", tools, bare);
-  git(bare, "worktree", "add", "-q", "--detach", linked);
-  await expectRejectedHook(bare, linked, bare);
-  const expectRejected = await localRuntime(linked);
-  await expectRejected(bare);
-  await expectNoHook(hookAt(bare));
-  expect(await install(bare, join(tools, "cli.js"), "medium")).toBe(
-    hookAt(bare),
-  );
-  git(linked, "commit", "--allow-empty", "-qm", "run shared hook");
-  expect(await fs.readFile(join(linked, "hook-ran"), "utf8")).toBe("medium");
-});
-
-test("Git metadata paths can select a shared hook without a toplevel", async () => {
-  const { linked, admin, common } = await linkedCheckout();
-  git(linked, "config", "--worktree", "include.path", "local.inc");
-  for (const target of [common, admin])
-    expect(await install(target)).toBe(hookAt(common));
-});
-
-async function launcherFixture() {
-  const root = await temporaryDirectory();
-  const repo = join(root, "repo");
-  git(root, "init", "-q", repo);
-  const cli = join(root, "cli.js");
-  await fs.writeFile(cli, "");
-  const hook = hookAt(join(repo, ".git"));
-  const launcher = join(root, "cli-pre-commit.js");
-  const run = (level: "high" | "medium" = "high") => install(repo, cli, level);
-  async function expectPreserved(edit: Buffer | string) {
-    await fs.writeFile(hook, edit);
-    await expect(run("medium")).rejects.toThrow("already exists");
-    expect(await fs.readFile(hook)).toEqual(Buffer.from(edit));
-  }
-  return { root, repo, cli, launcher, hook, run, expectPreserved };
-}
-
-linux("invalid UTF-8 cannot alias a launcher or an edited hook", async () => {
-  const { root, launcher, hook, run, expectPreserved } =
-    await launcherFixture();
-  const bytes = Buffer.concat([
-    Buffer.from(root + "/"),
-    Buffer.from([255]),
-    Buffer.from(".js"),
-  ]);
-  const decoded = bytes.toString();
-  await fs.writeFile(bytes, "");
-  await fs.writeFile(decoded, "");
-  await fs.symlink(bytes, launcher);
-  await expect(run()).rejects.toThrow("UTF-8");
-  await expectNoHook(hook);
-
-  await fs.unlink(launcher);
-  await fs.symlink(decoded, launcher);
-  await run();
-  const original = await fs.readFile(hook);
+linux("rejects lossy launcher and hook text", async () => {
+  const { root, repo, launcher, cli, hook } = await fixture();
+  const raw = Buffer.concat([Buffer.from(root + "/"), Buffer.from([255])]);
+  fs.renameSync(launcher, raw);
+  fs.writeFileSync(raw.toString(), "");
+  fs.symlinkSync(raw, launcher);
+  await expect(install(repo, cli)).rejects.toThrow("UTF-8");
+  fs.unlinkSync(launcher);
+  fs.symlinkSync(raw.toString(), launcher);
+  await install(repo, cli);
+  const original = fs.readFileSync(hook);
   const offset = original.lastIndexOf("\uFFFD");
   expect(offset).toBeGreaterThan(0);
   const edited = Buffer.concat([
@@ -248,59 +197,49 @@ linux("invalid UTF-8 cannot alias a launcher or an edited hook", async () => {
     Buffer.from([255]),
     original.subarray(offset + 3),
   ]);
-  await expectPreserved(edited);
+  fs.writeFileSync(hook, edited);
+  await expect(install(repo, cli)).rejects.toThrow("already exists");
+  expect(fs.readFileSync(hook)).toEqual(edited);
 });
 
 test("a source launcher resolves cli.js before the cli.ts fallback", async () => {
-  const { root, repo, hook } = await launcherFixture();
-  const sourceCli = join(root, "cli.ts");
-  await fs.writeFile(sourceCli, "");
-  await fs.writeFile(join(root, "cli-pre-commit.ts"), 'import "./cli.js";');
-  await expect(install(repo, sourceCli)).rejects.toThrow("CLI");
-  await expectNoHook(hook);
+  const { root, repo } = await fixture();
+  writeSource(root, "cli.ts", "");
+  writeSource(root, "cli-pre-commit.ts", 'import "./cli.js";');
+  await expect(install(repo, join(root, "cli.ts"))).rejects.toThrow("CLI");
 });
 
-posix("a resolved launcher must import the installing CLI", async () => {
-  const { root, repo, cli, launcher, hook, run } = await launcherFixture();
-  const other = join(root, "other");
-  await fs.mkdir(other);
-  const imported = join(other, "cli.js");
-  const target = join(other, "cli-pre-commit.js");
-  await fs.writeFile(target, 'import "./cli.js";');
-  await fs.symlink(target, launcher);
-  await fs.writeFile(join(repo, "cli.js"), "");
-  await fs.symlink(join(repo, "cli.js"), imported);
-  await expect(run()).rejects.toThrow("CLI");
-  await expectNoHook(hook);
-  await fs.unlink(imported);
-  await fs.symlink(cli, imported);
-  expect(await run()).toBe(hook);
+posix("rejects launcher aliases outside the CLI directory", async () => {
+  const { root, repo, cli, launcher, hook } = await fixture();
+  fs.unlinkSync(launcher);
+  writeSource(root, "other/resolved.js", 'import "./cli.js";');
+  fs.symlinkSync(cli, join(root, "other", "cli.js"));
+  fs.symlinkSync("other/resolved.js", launcher);
+  await expect(install(repo, cli)).rejects.toThrow("CLI");
+  expect(fs.existsSync(hook)).toBe(false);
 });
 
 posix("only unedited hooks migrate from a launcher symlink", async () => {
-  const { root, repo, cli, launcher, hook, run, expectPreserved } =
-    await launcherFixture();
-  const target = join(root, "resolved.js");
-  await fs.writeFile(launcher, "");
-  await run();
-  const legacy = await fs.readFile(hook, "utf8");
-  await fs.rename(launcher, target);
-  // Resolve the directory link before "..", even if the lexical path exists.
-  await fs.mkdir(join(repo, "sub"));
-  await fs.symlink(join(repo, "sub"), join(root, "alias"));
-  await fs.writeFile(join(repo, "resolved.js"), "");
-  await fs.symlink(cli, join(repo, "cli.js"));
-  await fs.symlink("alias/../resolved.js", launcher);
-  await expect(run("medium")).rejects.toThrow("outside");
-  expect(await fs.readFile(hook, "utf8")).toBe(legacy);
-  await fs.unlink(launcher);
-  await fs.symlink(target, launcher);
-
-  await expectPreserved(legacy.replace("scan .", "scan /"));
-
-  await fs.writeFile(hook, legacy);
-  await run("medium");
-  const updated = await fs.readFile(hook, "utf8");
+  const { root, repo, cli, launcher, hook } = await fixture();
+  await install(repo, cli);
+  const legacy = fs.readFileSync(hook, "utf8");
+  fs.renameSync(launcher, join(root, "resolved.js"));
+  // Resolving ".." before the directory symlink would pick the trusted file.
+  fs.mkdirSync(join(repo, "sub"));
+  fs.symlinkSync(join(repo, "sub"), join(root, "alias"));
+  writeSource(repo, "resolved.js", "");
+  fs.symlinkSync("alias/../resolved.js", launcher);
+  await expect(install(repo, cli)).rejects.toThrow("CLI");
+  expect(fs.readFileSync(hook, "utf8")).toBe(legacy);
+  fs.unlinkSync(launcher);
+  fs.symlinkSync("resolved.js", launcher);
+  const edited = legacy.replace("cli-pre-commit.js", "custom-script.js");
+  fs.writeFileSync(hook, edited);
+  await expect(install(repo, cli)).rejects.toThrow("already exists");
+  expect(fs.readFileSync(hook, "utf8")).toBe(edited);
+  fs.writeFileSync(hook, legacy);
+  await install(repo, cli, "medium");
+  const updated = fs.readFileSync(hook, "utf8");
   expect(updated).toContain("resolved.js");
   expect(updated).toContain("--fail-on-severity medium");
 });

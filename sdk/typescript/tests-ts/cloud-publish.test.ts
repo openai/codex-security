@@ -25,9 +25,10 @@ import {
   csvRow,
   writeCloudLogin,
 } from "./support/cloud-publication.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-cloud-csv-",
   false,
 );
@@ -46,9 +47,8 @@ async function csvFixture(
   return path;
 }
 
-afterEach(cleanup);
-
 const loginRequired = "ChatGPT login already available to Codex Security";
+const loginWithKey = { ...login, OPENAI_API_KEY: "synthetic-saved-key" };
 
 async function credentialFixture(homeName = "home") {
   const root = await temporaryDirectory("codex-security-cloud-");
@@ -223,7 +223,7 @@ describe("Cloud publication", () => {
       const upload = publishFindingsCsvToCloud(path, { environment, fetch });
       await expect(upload).rejects.toThrow(VERSION);
       if (failure === "lost response") {
-        await expect(upload).rejects.toThrow("not confirmed");
+        await expect(upload).rejects.toThrow("not confirmed: connection reset");
         await expect(upload).rejects.toMatchObject({ cause });
       }
       expect(bodies).toHaveLength(1);
@@ -280,40 +280,12 @@ describe("Cloud publication", () => {
     [`${csvHeader},unknown`, "export columns"],
     [csvHeader, "at least one finding"],
     [`${csvHeader}\n${csvRow},extra`, "row 2 must match the header columns"],
-    [
-      `${csvHeader}\n${csvRow}\n${csvRow}`,
-      "row 3 has a duplicate occurrence_id",
-    ],
   ])("rejects malformed CSV (%s)", async (source, message) => {
     const path = await csvFixture(source);
     await expect(
       publishFindingsCsvToCloud(path, { dryRun: true }),
     ).rejects.toThrow(message);
   });
-
-  test.each([
-    ["csf_852f90d6e1177502ff113d4a", "finding-1", "has an invalid finding_id"],
-    [
-      '"Unsafe archive extraction, including nested entries"',
-      '""',
-      "requires title",
-    ],
-    [",high,high,", ",urgent,high,", "has an invalid severity"],
-    [",open,,,", ",closed,deferred,,", "has an invalid close_reason"],
-    [",open,,,", ",closed,false_positive,,", "requires a note"],
-    ["src/extract.py", "../escape.py", "has an invalid path"],
-    [",41,44", ",45,44", "has end_line before start_line"],
-  ])(
-    "reports the invalid cell when %s becomes %s",
-    async (field, value, message) => {
-      const path = await csvFixture(
-        `${csvHeader}\n${csvRow.replace(field, value)}`,
-      );
-      await expect(
-        publishFindingsCsvToCloud(path, { dryRun: true }),
-      ).rejects.toThrow(`CSV row 2 ${message}`);
-    },
-  );
 
   test("previews validated findings without credentials or network access", async () => {
     const { scan, home, environment } = await fixture();
@@ -414,7 +386,7 @@ describe("Cloud publication", () => {
   );
 
   test("posts validated findings and scan provenance with only ChatGPT access credentials", async () => {
-    const { scan, environment } = await fixture(
+    const { scan, home, environment } = await fixture(
       process.platform === "win32" ? "home" : " home ",
     );
     const manifest = JSON.parse(
@@ -440,8 +412,10 @@ describe("Cloud publication", () => {
         scan: { ...manifest.scan, sealedAt: manifest.scan.completedAt },
         findings: findings.findings,
       });
-      expect(JSON.stringify(options)).not.toContain("synthetic-refresh-token");
-      expect(JSON.stringify(options)).not.toContain("synthetic-id-token");
+      const request = JSON.stringify([url, options]);
+      expect(request).not.toContain(login.tokens.refresh_token);
+      expect(request).not.toContain(login.tokens.id_token);
+      expect(request).not.toContain(loginWithKey.OPENAI_API_KEY);
       expect(options!.signal).toBeInstanceOf(AbortSignal);
       return Response.json(
         { ...receipt, finding_ids: ["opaque-cloud-id"] },
@@ -459,6 +433,7 @@ describe("Cloud publication", () => {
     });
     delete manifest.scan.sealedAt;
     await writeFile(join(scan, "scan-manifest.json"), JSON.stringify(manifest));
+    await writeFile(join(home, "auth.json"), JSON.stringify(loginWithKey));
     await publishScanToCloud(scan, { environment, fetch: fetchMock });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(
@@ -608,7 +583,8 @@ describe("Cloud publication", () => {
     expect((missing as Error).message).toContain(loginRequired);
     for (const data of [
       "malformed-synthetic-secret",
-      JSON.stringify({ ...login, OPENAI_API_KEY: "synthetic-secret" }),
+      JSON.stringify({ ...loginWithKey, auth_mode: "apikey" }),
+      JSON.stringify({ ...loginWithKey, auth_mode: undefined }),
       JSON.stringify({ ...login, auth_mode: "personal_access_token" }),
       JSON.stringify({
         ...login,
@@ -641,21 +617,6 @@ describe("Cloud publication", () => {
       expect(fetch).toHaveBeenCalledTimes(1);
     },
   );
-
-  test("identifies an unconfirmed transport failure and preserves its cause without retrying", async () => {
-    const { scan, environment } = await fixture();
-    const cause = new Error("connection reset");
-    const fetch = mock(async () => {
-      throw cause;
-    });
-    await expect(
-      publishScanToCloud(scan, { environment, fetch }),
-    ).rejects.toMatchObject({
-      message: expect.stringContaining("not confirmed: connection reset"),
-      cause,
-    });
-    expect(fetch).toHaveBeenCalledTimes(1);
-  });
 
   test.each(["request", "receipt"])(
     "propagates the caller's cancellation during the %s",

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { updateStoredFinding } from "./external-findings-local-helpers.js";
 import {
   normalizeSnykIssues,
@@ -14,6 +14,23 @@ import {
   snykTransport as transport,
   snykIssue as issue,
 } from "./support/snyk-rest-fixtures.js";
+
+test("Snyk replay cannot return a partial batch when retaining issue JSON exhausts the stack", () => {
+  const other = issue();
+  other.id = "55555555-5555-4555-8555-555555555555";
+  other.attributes.key = "second-key";
+  const report = snykRestFixture("open-source", { issues: [issue(), other] });
+  expect(normalizeSnykIssues(report).findings).toHaveLength(2);
+
+  // Simulate deeply nested native data without relying on a runtime's stack size.
+  const stringify = JSON.stringify;
+  const overflow = new RangeError("Maximum call stack size exceeded.");
+  using _bounded = spyOn(JSON, "stringify").mockImplementation((...args) => {
+    if (args[0]?.id === other.id) throw overflow;
+    return Reflect.apply(stringify, JSON, args);
+  });
+  expect(() => normalizeSnykIssues(report)).toThrow(overflow);
+});
 
 test("the Issues normalizer keeps long issue titles by default", () => {
   const row = issue();
@@ -173,12 +190,40 @@ test("an explicit token can select a new region only if it differs from the envi
   ]);
 });
 
+test("collects issues when the first page links to a previous page", async () => {
+  // A single-page response can link back with an empty cursor.
+  const self = `/rest/orgs/${options.organizationId}/issues`;
+  const single = transport(project(), {
+    data: [issue()],
+    links: { self, prev: self + "?ending_before=" },
+  });
+  const first = normalizeSnykIssues(await single.collect());
+  expect(first.findings).toHaveLength(1);
+
+  const other = issue();
+  other.id = "55555555-5555-4555-8555-555555555555";
+  other.attributes.key = "second-key";
+  const prev = "?ending_before=first-row";
+  const next = "?starting_after=last-row";
+  const paged = transport(
+    project(),
+    { data: [issue()], links: { prev, next } },
+    { data: [other], links: { self: next, prev } },
+  );
+  const { findings } = normalizeSnykIssues(await paged.collect());
+  expect(findings).toHaveLength(2);
+  expect(findings[0]).toEqual(first.findings[0]);
+});
+
 test("rejects malformed cursors and links that leave the scoped Issues endpoint", async () => {
   for (const [links, error] of [
     [123, "page links"],
     [{ self: "?starting_after=more" }, "requested cursor"],
     [{ self: "?scan_item.id=another-project" }, "selected Issues query"],
-    [{ prev: "?ending_before=more" }, "first Snyk issue page"],
+    [
+      { prev: "https://other.invalid/steal?ending_before=more" },
+      "selected Issues endpoint",
+    ],
     [
       { next: "https://other.invalid/steal?starting_after=more" },
       "selected Issues endpoint",

@@ -9,6 +9,7 @@ import {
   requireFiniteNumbers,
   stringifyJson,
 } from "../helpers/json";
+import { iterateRows } from "./sqlite-rows";
 import { requireSqliteText } from "./database";
 import { transaction } from "./transaction";
 
@@ -39,18 +40,7 @@ export interface ExternalFindingSelection {
   findings?: Pick<StoredExternalFinding, "id" | "version">[];
 }
 
-export interface StoredExternalFinding {
-  id: string;
-  repository: string;
-  provider: string;
-  sourceKey: string;
-  sourceFindingId: string;
-  evidence: Record<string, unknown>;
-  assessment: { state: "not_assessed" };
-  version: number;
-  createdAt: string;
-  updatedAt: string;
-}
+export type StoredExternalFinding = ReturnType<typeof fromRow>;
 
 export function requireText(
   value: unknown,
@@ -69,11 +59,11 @@ export function requireRepository(
     throw new TypeError("repository must be an absolute local path.");
 }
 
-function parseEvidence(json: string): StoredExternalFinding["evidence"] {
-  return parseJson(json) as StoredExternalFinding["evidence"];
+function parseEvidence(json: string): ExternalFindingInput["evidence"] {
+  return parseJson(json) as ExternalFindingInput["evidence"];
 }
 
-function fromRow(row: Record<string, unknown>): StoredExternalFinding {
+function fromRow(row: Record<string, unknown>) {
   return {
     id: String(row.id),
     repository: String(row.repository),
@@ -81,7 +71,7 @@ function fromRow(row: Record<string, unknown>): StoredExternalFinding {
     sourceKey: String(row.source_key),
     sourceFindingId: String(row.source_finding_id),
     evidence: parseEvidence(String(row.evidence_json)),
-    assessment: { state: "not_assessed" },
+    assessment: { state: "not_assessed" as const },
     version: Number(row.version),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
@@ -183,11 +173,11 @@ export function storeExternalFindings(
         `SELECT id, source_finding_id FROM external_source_reports
          WHERE repository = ? AND provider = ? AND source_key = ?`,
       );
-      for (const row of existing.iterate(
+      for (const row of iterateRows(existing, [
         input.repository,
         input.provider,
         input.sourceKey,
-      )) {
+      ])) {
         const key = String(row.source_finding_id).toLowerCase();
         if (!sourceIds.has(key)) continue;
         if (storedIds.has(key))

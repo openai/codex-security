@@ -1,18 +1,19 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { lstat, readdir, realpath } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { CodexSecurityError, InvalidTargetError } from "./errors.js";
+import { localToolEnvironment } from "./codex-sdk-environment.js";
+import { normalizedScanRelativePath } from "./contract-values.js";
 import type { OwnerFinding } from "./suggest-owners.js";
 import {
   nullIfMissingFile,
   enclosingGitWorktreeRoot,
   gitMetadataDirectories,
   normalizeRepository,
-  relativePathIsOutside,
   validatedGitEnvironment,
 } from "./targets.js";
-import { resolveTrustedExecutable } from "./trusted-executable.js";
+import { isWithin, resolveTrustedExecutable } from "./trusted-executable.js";
 import {
   codeownersForPath,
   parseCodeowners,
@@ -67,11 +68,15 @@ export async function ownerRepository(
   );
   if (executable === null)
     throw new CodexSecurityError("Git is required to suggest owners.");
+  const env = localToolEnvironment({
+    ...executable.environment,
+    GIT_NO_LAZY_FETCH: "1",
+  });
   const run = async (cwd: string, args: string[], encoding: BufferEncoding) => {
     signal?.throwIfAborted();
     const { stdout } = await execFile(executable.executable, args, {
       cwd,
-      env: { ...executable.environment, GIT_NO_LAZY_FETCH: "1" },
+      env,
       signal,
       maxBuffer: Infinity,
       encoding: "buffer",
@@ -85,9 +90,7 @@ export async function ownerRepository(
   const metadataDirectories = [...new Set([gitDirectory, commonDirectory])];
   if (
     objectDirectories.some((path) =>
-      metadataDirectories.every((root) =>
-        relativePathIsOutside(relative(root, path)),
-      ),
+      metadataDirectories.every((root) => !isWithin(root, path)),
     )
   ) {
     throw new InvalidTargetError(
@@ -170,11 +173,7 @@ async function requireBoundMetadata(
     const entry = await lstat(path).catch(nullIfMissingFile);
     if (entry?.isSymbolicLink()) {
       const destination = await realpath(path);
-      if (
-        metadataDirectories.every((root) =>
-          relativePathIsOutside(relative(root, destination)),
-        )
-      ) {
+      if (metadataDirectories.every((root) => !isWithin(root, destination))) {
         throw new InvalidTargetError(
           "Git metadata is not bound to the selected checkout. Select the intended checkout or repair its Git metadata.",
         );
@@ -221,7 +220,10 @@ export async function collectOwnerEvidence(
   const add = (item: Omit<OwnerEvidence, "id">) => {
     context.evidence.push({ id: `e${context.evidence.length + 1}`, ...item });
   };
-  const locationsByPath = Map.groupBy(finding.locations, ({ path }) => path);
+  const locationsByPath = Map.groupBy(
+    finding.locations,
+    ({ path }) => normalizedScanRelativePath(path) ?? path,
+  );
   const codeowners = await repository.codeowners();
   if (codeowners !== null) {
     if (codeowners.rules === null) {

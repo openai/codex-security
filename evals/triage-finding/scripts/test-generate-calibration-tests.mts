@@ -6,9 +6,19 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { parse } from "yaml";
-import { generateTests, variantCaseId } from "./generate-calibration-tests.mts";
+import {
+  calibrationArgs,
+  generateTests,
+} from "./generate-calibration-tests.mts";
 import runtimeVars from "./runtime-vars.mts";
 import type { CalibrationCase } from "../types.ts";
+
+test("a missing hydration filter or path cannot broaden the command", () => {
+  for (const args of [["--case"], ["--variant"], ["--repo-root", "--dry-run"]])
+    assert.throws(() => calibrationArgs("hydrate", args), {
+      code: "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
+    });
+});
 
 const evalDir = path.dirname(import.meta.dirname);
 const json = fs.readFileSync(
@@ -38,8 +48,14 @@ test("Promptfoo sees one blind input per revision with the correct scoring label
     assert.equal(vars.calibration_repo_root, "");
     assert.equal(vars.expected_verdicts, variant.expected_verdict);
     assert.equal(vars.expected_binary_label, variant.expected_binary_label);
-    // Arrays would cause Promptfoo to expand a variant into multiple tests.
-    assert.equal(typeof vars.expected_evidence_terms, "string");
+    // Empty terms make the grader pass without a citation. Arrays expand the row.
+    assert.deepEqual(
+      vars.expected_evidence_terms.split(/,\s*/).sort(),
+      [
+        ...new Set(entry.finding.anchor_locations?.map(({ path }) => path)),
+      ].sort(),
+      id,
+    );
     assert.ok(vars.finding_input.includes("input_id: " + id));
     for (const { checkout_ref } of entry.variants)
       assert.ok(!vars.finding_input.includes(checkout_ref));
@@ -51,7 +67,7 @@ test("Promptfoo sees one blind input per revision with the correct scoring label
   );
 });
 
-test("the smoke config selects the vulnerable DOMPurify case and preserves its saved identity after relabeling", () => {
+test("the smoke config selects the vulnerable DOMPurify case", () => {
   const smoke = parse(
     fs.readFileSync(
       path.join(evalDir, "promptfooconfig.calibration-smoke.yaml"),
@@ -65,24 +81,25 @@ test("the smoke config selects the vulnerable DOMPurify case and preserves its s
   assert.equal(metadata.calibration_variant, "vulnerable");
   assert.equal(vars.case_id, blindId);
   assert.equal(vars.expected_evidence_terms, "src/purify.ts, dist/purify.js");
-  const entry = cases.find((c) => c.case_id === domPurify)!;
-  const original = entry.variants.find((v) => v.variant_id === "vulnerable")!;
-  assert.equal(
-    variantCaseId(entry, {
-      ...original,
-      variant_id: "renamed",
-      expected_verdict: "needs_review",
-    }),
-    blindId,
-  );
 });
 
-test("filtered YAML export and hydration accept a BOM and bind the same directory under an alternate root", (t) => {
+test("export and hydration read the relabeled BOM dataset and retain the original checkout ID", (t) => {
   const root = fs.realpathSync(
     fs.mkdtempSync(path.join(os.tmpdir(), "calibration-")),
   );
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(root, "input.json"), "\uFEFF" + json);
+  const dataset: { cases: CalibrationCase[] } = JSON.parse(json);
+  const { variants } = dataset.cases.find((c) => c.case_id === domPurify)!;
+  const original = variants.find((v) => v.variant_id === "vulnerable")!;
+  const fixed = variants.find((v) => v.variant_id === "fixed")!;
+  [fixed.checkout_ref, original.checkout_ref] = [
+    original.checkout_ref,
+    fixed.checkout_ref,
+  ];
+  fs.writeFileSync(
+    path.join(root, "input.json"),
+    "\uFEFF" + JSON.stringify(dataset),
+  );
   const folder = "targets # spaced";
   const run = (script: string, ...args: string[]) =>
     execFileSync(
@@ -95,7 +112,7 @@ test("filtered YAML export and hydration accept a BOM and bind the same director
         "--case",
         domPurify,
         "--variant",
-        "vulnerable",
+        "fixed",
         "--repo-root",
         folder,
         ...args,
@@ -105,10 +122,11 @@ test("filtered YAML export and hydration accept a BOM and bind the same director
   run("generate-calibration-tests.mts", "--output", "rows.yaml");
   const rows = parse(fs.readFileSync(path.join(root, "rows.yaml"), "utf8"));
   assert.equal(rows.length, 1);
+  assert.equal(rows[0].vars.expected_verdicts, "not_actionable");
   const target = path.join(root, folder, blindId);
   assert.equal(runtimeVars(rows[0].vars).target_repo, target);
   const dry = run("hydrate-calibration-repos.mts", "--dry-run");
-  assert.ok(dry.includes(domPurify + "/vulnerable"));
+  assert.ok(dry.includes(domPurify + "/fixed"));
   assert.deepEqual(
     dry
       .split("\n")

@@ -1,18 +1,16 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { cp, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import type {
-  ThreadEvent,
-  ThreadOptions,
-} from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
-import { codexSettings, threadSettings } from "../secret-discovery/harness.mts";
-import { deepScanPermissionProfileFallbackError } from "../secret-discovery/runtime.mts";
+import type { ThreadEvent } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
+import {
+  abortOnProfileFallback,
+  codexSettings,
+  threadSettings,
+  type StreamedEvalClient,
+} from "../secret-discovery/harness.mts";
 import { cases, routingPrompt, type RoutingCase } from "./cases.mts";
 
 const pluginRoot = join(import.meta.dirname, "../../plugins/codex-security");
-export const sha256 = (text: string) =>
-  createHash("sha256").update(text).digest("hex");
-
 export interface Skill {
   name: string;
   sha256: string;
@@ -51,7 +49,12 @@ export async function prepareRoutingEval(root: string) {
     );
     if (!heading?.startsWith("# ") || !introduction)
       throw new Error(`Cannot identify production skill content: ${name}`);
-    skills.push({ name, sha256: sha256(source), heading, introduction });
+    skills.push({
+      name,
+      sha256: hash("sha256", source),
+      heading,
+      introduction,
+    });
   }
   return { repo, runtime, skills };
 }
@@ -130,14 +133,7 @@ export function gradeRoutingTrace(
   };
 }
 
-export interface RoutingCodex {
-  startThread(options: ThreadOptions): {
-    runStreamed(
-      prompt: string,
-      options: { signal: AbortSignal },
-    ): Promise<{ events: AsyncIterable<ThreadEvent> }>;
-  };
-}
+export type RoutingCodex = StreamedEvalClient;
 
 export async function runRoutingCase(
   prepared: Awaited<ReturnType<typeof prepareRoutingEval>>,
@@ -158,17 +154,7 @@ export async function runRoutingCase(
     const stream = await thread.runStreamed(prompt, { signal: combined });
     for await (const event of stream.events) {
       events.push(event);
-      const warning =
-        event.type === "error"
-          ? event.message
-          : event.type === "item.completed" && event.item.type === "error"
-            ? event.item.message
-            : undefined;
-      const fallback = deepScanPermissionProfileFallbackError(warning);
-      if (fallback) {
-        error ??= fallback.message;
-        controller.abort(fallback);
-      }
+      error ??= abortOnProfileFallback(event, controller)?.message;
       // Drain after cancellation before the shared harness removes temp state.
     }
     combined.throwIfAborted();
@@ -188,7 +174,7 @@ export async function runRoutingCase(
       ...(error ? { error } : {}),
       elapsedMilliseconds: Math.round(performance.now() - started),
       usage: usage ?? null,
-      promptSha256: sha256(prompt),
+      promptSha256: hash("sha256", prompt),
     },
   };
 }

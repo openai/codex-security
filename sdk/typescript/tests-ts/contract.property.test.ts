@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { ContractValidationError, loadContract } from "../src/index.js";
 import type { ScanManifest } from "../src/models.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -21,8 +21,8 @@ describe("canonical scan contract", () => {
     const manifest = await readJson<ScanManifest>(manifestPath);
     await mkdir(dirname(artifactPath), { recursive: true });
 
-    await fc.assert(
-      fc.asyncProperty(
+    return fc.assert(
+      fc.property(
         fc.uint8Array({ minLength: 1, maxLength: 256 }),
         fc.nat(),
         fc.integer({ min: 1, max: 255 }),
@@ -51,10 +51,7 @@ describe("canonical scan contract", () => {
           ).rejects.toBeInstanceOf(ContractValidationError);
         },
       ),
-      {
-        ...propertyOptions,
-        numRuns: Number(process.env["CODEX_SECURITY_PROPERTY_RUNS"] ?? "20"),
-      },
+      propertyOptions(20),
     );
   });
 });

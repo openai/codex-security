@@ -18,7 +18,7 @@ export function promptPacket(prompt: string) {
   return JSON.parse(prompt.split("\n\n").at(-1)!);
 }
 
-export const noBuild = JSON.stringify({
+const noBuild = JSON.stringify({
   uses: [],
   limitations: ["No candidate build."],
 });
@@ -37,8 +37,6 @@ export const answer: OnCodex = async (_args, output, _env, prompt) => {
   );
   return 0;
 };
-
-export const enabled = { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" };
 
 export async function checkPackage(
   path: string,
@@ -64,16 +62,9 @@ export async function checkPackage(
     stderr.stream,
     dependencies({
       currentDirectory: path,
-      environment: { ...enabled, TERM: "dumb", ...options.environment },
+      environment: { TERM: "dumb", ...options.environment },
       onCodex: options.onCodex ?? answer,
     }),
   );
   return { status, stdout: stdout.text().trim(), stderr: stderr.text() };
-}
-
-export async function progressEvents(path: string) {
-  return (await Bun.file(path).text())
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
 }

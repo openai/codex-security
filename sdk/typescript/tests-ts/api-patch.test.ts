@@ -22,15 +22,13 @@ import type {
 } from "../src/index.js";
 import { once } from "node:events";
 import type { JsonObject } from "../src/config.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import { completedTurn, preparedRuntime } from "./support/api-events.js";
 
 describe("CodexSecurity headless patching", () => {
-  const { cleanup, temporaryDirectory } = createApiTestFixtures();
-
-  afterEach(cleanup);
+  const temporaryDirectory = useTestDirectory(afterEach);
 
   const verified = {
     status: "verified",
@@ -56,10 +54,7 @@ describe("CodexSecurity headless patching", () => {
         aggregated_output: "",
       },
     };
-    yield completedMessage(
-      "result",
-      typeof response === "string" ? response : JSON.stringify(response),
-    );
+    yield completedMessage("result", JSON.stringify(response));
     if (complete) {
       yield completedTurn({
         input_tokens: 10,
@@ -107,7 +102,6 @@ describe("CodexSecurity headless patching", () => {
           ...preparedRuntime(codexHome),
           environment,
         }),
-        resolvePluginPython: async () => "/managed/python",
         runWorkbench: workbench,
         createCodex,
       },
@@ -300,6 +294,7 @@ describe("CodexSecurity headless patching", () => {
     });
     expect(requestMetadata(captured.codex?.configOverrides)).toMatchObject({
       codex_security_surface: "sdk",
+      codex_security_patch_mode: "standard",
     });
     expect(captured.thread).not.toHaveProperty("sandboxMode");
     expect(captured.thread).not.toHaveProperty("networkAccessEnabled");
@@ -491,12 +486,24 @@ describe("CodexSecurity headless patching", () => {
     "C:\\outside.ts",
     "C:outside.ts",
     "\\\\server\\share\\outside.ts",
-  ])("rejects a non-relative changed-file path: %s", async (changedFile) => {
+    "src/../",
+    "dir/",
+    "dir/.",
+    "src/dir/..",
+    "dir\\",
+    "dir\\.",
+    "src\\dir\\..",
+    "src/a\0.ts",
+  ])("rejects an invalid changed-file path: %p", async (changedFile) => {
     const { client, options } = await patchClient(() =>
       patchEvents({ ...verifiedResponse, changedFiles: [changedFile] }),
     );
     await using security = client;
-    await expect(security.patch(options)).rejects.toThrow("invalid result");
+    const result = security.patch(options);
+    await expect(result).rejects.toThrow(
+      "relative file path inside the repository",
+    );
+    await expect(result).rejects.not.toThrow(changedFile);
   });
 
   test("rejects invalid inputs and malformed or incomplete patch results", async () => {
@@ -537,12 +544,6 @@ describe("CodexSecurity headless patching", () => {
     expect(prepareRuntime).not.toHaveBeenCalled();
 
     for (const [response, complete, message] of [
-      ["not JSON", true, "invalid result"],
-      [
-        { ...verifiedResponse, verificationReport: " " },
-        true,
-        "invalid result",
-      ],
       [
         {
           status: "no_change",
@@ -559,6 +560,21 @@ describe("CodexSecurity headless patching", () => {
           changedFiles: [],
           verificationReport: null,
           reason: null,
+        },
+        true,
+        "invalid result",
+      ],
+      [
+        { ...verifiedResponse, verificationReport: "\x1b[0m" },
+        true,
+        "invalid result",
+      ],
+      [
+        {
+          status: "failed",
+          changedFiles: [],
+          verificationReport: null,
+          reason: "\x1b[31m\x1b[0m",
         },
         true,
         "invalid result",

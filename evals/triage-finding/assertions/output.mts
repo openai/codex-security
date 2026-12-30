@@ -1,6 +1,6 @@
-import type { TriageFinding, TriageResult } from "../types.ts";
+import { asRecord } from "../../../sdk/typescript/src/record.ts";
 
-export function fixHandoffError(finding: TriageFinding) {
+export function fixHandoffError(finding: Record<string, unknown>) {
   const handoff = finding.fix_finding_handoff;
   if (finding.verdict === "confirmed") {
     if (typeof handoff !== "string" || !handoff.trim()) {
@@ -11,8 +11,8 @@ export function fixHandoffError(finding: TriageFinding) {
   }
 }
 
-export function rankError(finding: TriageFinding) {
-  const priority = finding.exploitability_stack_rank;
+export function readRank(finding: Record<string, unknown>) {
+  const priority = asRecord(finding.exploitability_stack_rank);
   if (finding.verdict === "not_actionable") {
     if (
       priority?.rank !== null ||
@@ -22,11 +22,16 @@ export function rankError(finding: TriageFinding) {
     ) {
       return "not_actionable finding must use null rank and rank_queue and no drivers";
     }
-  } else if (priority?.rank_queue !== finding.verdict) {
+    return null;
+  }
+  if (priority?.rank_queue !== finding.verdict) {
     return `rank_queue must match verdict ${finding.verdict}`;
-  } else if (!Number.isInteger(priority?.rank) || priority.rank! < 1) {
+  }
+  const rank = priority?.rank;
+  if (typeof rank !== "number" || !Number.isInteger(rank) || rank < 1) {
     return "actionable or unresolved finding must use a positive integer rank";
   }
+  return rank;
 }
 
 export function gradeFailures(failures: string[], successReason: string) {
@@ -108,7 +113,7 @@ export function parseExpected(
 
 function parseTriageJson(candidate: string) {
   try {
-    const result = JSON.parse(candidate) as TriageResult;
+    const result = asRecord(JSON.parse(candidate));
     if (result?.schema_version === "triage-finding/v0") return result;
   } catch {
     // The output may contain other text or invalid fenced blocks.

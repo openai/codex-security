@@ -34,6 +34,34 @@ const result = {
   semanticResult,
 };
 
+test("the staged account portal contains only source and type-checks", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "portal-types-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const { repo, fixture } = await prepareStandardEval(
+    root,
+    "/synthetic/plugin",
+  );
+  assert.deepEqual(
+    Object.keys(await snapshotFiles(repo)).sort(),
+    Object.keys(fixture.files).sort(),
+  );
+  await writeFixture(repo, {
+    files: {
+      "tsconfig.json": JSON.stringify({
+        extends: join(import.meta.dirname, "../tsconfig.json"),
+        include: ["src/*.mts"],
+      }),
+    },
+  });
+  const tsc = join(
+    import.meta.dirname,
+    "../../sdk/typescript/node_modules/typescript/bin/tsc",
+  );
+  execFileSync(process.execPath, [tsc, "--project", repo], {
+    stdio: "inherit",
+  });
+});
+
 test("readers keep the last complete attempt list during an update", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "time-budget-report-"));
   context.after(() => rm(root, { recursive: true, force: true }));
@@ -56,10 +84,22 @@ test("readers keep the last complete attempt list during an update", async (cont
   assert.deepEqual((await readdir(root)).sort(), ["runs.json", "summary.json"]);
 });
 
+test("source snapshots include nested files and special object keys", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "time-budget-files-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  await writeFixture(root, {
+    files: { "nested/index.ts": "file", ["__proto__"]: "special" },
+  });
+  assert.deepEqual(await snapshotFiles(root), {
+    ["__proto__"]: hash("sha256", "special"),
+    "nested/index.ts": hash("sha256", "file"),
+  });
+});
+
 test("evaluator provenance tracks implementation and shared helpers, not reports", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "time-budget-provenance-"));
   context.after(() => rm(root, { recursive: true, force: true }));
-  const directory = join(root, "standard-time-budget");
+  const directory = join(root, "evals", "standard-time-budget");
   const sources = [
     "run.mts",
     "production.mts",
@@ -67,8 +107,11 @@ test("evaluator provenance tracks implementation and shared helpers, not reports
     "fixtures.mts",
     "grade.mts",
     "summary.mts",
+    "usage.mts",
     "../secret-discovery/fixtures.mts",
     "../secret-discovery/runtime.mts",
+    "../secret-discovery/runtime-helpers.mts",
+    "../../sdk/typescript/scripts/eval-sdk.mjs",
   ];
   await writeFixture(directory, {
     files: {
@@ -86,19 +129,11 @@ test("evaluator provenance tracks implementation and shared helpers, not reports
   );
 });
 
-test("stages only source and alternates the advisory budget, measuring runner time alone", async (context) => {
-  const root = await mkdtemp(join(tmpdir(), "time-budget-eval-"));
-  context.after(() => rm(root, { recursive: true, force: true }));
-  const prepared = await prepareStandardEval(root, "/synthetic/plugin");
-  const sourceBefore = await snapshotFiles(prepared.repo);
-  assert.deepEqual(
-    Object.keys(sourceBefore).sort(),
-    Object.keys(prepared.fixture.files).sort(),
-  );
+test("alternate the advisory budget and measure runner time alone", async () => {
   let elapsed = 0;
   const budgets: (number | undefined)[] = [];
   const records = await runComparison({
-    prepared,
+    prepared: preparedStub,
     config,
     elapsedNow: () => elapsed,
     onStart: async () => {
@@ -256,6 +291,13 @@ test("regrading shared cases exposes a release regression hidden by new cases", 
   assert.equal(unsuccessful.comparableRecallDelta, null);
   assert.equal(baseline.reference.missing, 1);
   assert.equal(unsuccessful.reference.delivery.recall, 0.25);
+
+  assert.equal(unsuccessful.reference.meanElapsedMs, null);
+  await saveJson(join(cwd, "after", "runs.json"), [
+    { ...runs[1], elapsedMs: "20" },
+    { ...runs[2], elapsedMs: 30 },
+  ]);
+  assert.throws(() => compare("after"), /Invalid elapsedMs/u);
 
   for (const mixed of [
     { ...runs[0], advisoryBudgetMinutes: config.budgetMinutes },

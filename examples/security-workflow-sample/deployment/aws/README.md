@@ -29,14 +29,15 @@ need AWS CLI 2.38.5 or later; deployment and a console-based scan do not.
 From the sample root, choose a new globally unique S3 bucket name and a new
 CloudFormation stack name. The bucket stores the three source archives that
 Lambda runs. Keep the run folder outside the checkout.
+Use Node.js 22.18 or later and `zip` to package the handlers.
 
 ```sh
 run_dir=$(mktemp -d "${TMPDIR:-/tmp}/sw003.XXXXXX")
 artifact_bucket=<new-globally-unique-bucket>
 stack_name=<new-stack-name>
-integration_external_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
+integration_external_id=$(node -p 'crypto.randomUUID()')
 printf '%s\n' "$integration_external_id" > "$run_dir/integration-external-id.txt"
-python3 deployment/aws/package.py "$run_dir"
+node deployment/aws/package.mts "$run_dir"
 shasum -a 256 "$run_dir"/*.zip > "$run_dir/source-sha256.txt"
 aws s3 mb "s3://$artifact_bucket" --region "$AWS_REGION"
 for name in order billing analytics; do
@@ -56,7 +57,7 @@ aws cloudformation describe-stack-resources --stack-name "$stack_name" \
   --output json > "$run_dir/resources.json"
 ```
 
-`package.py` archives only `app/`, the billing module, and the analytics
+`package.mts` compiles and archives only `app/`, the billing module, and the analytics
 module. It excludes `qa/` and the answer key. Record the archive hashes, the
 three Lambda ARNs, API ID and route, and EventBridge rule from the stack
 responses. The stack also outputs a Continuum S3 integration role ARN.
@@ -161,7 +162,7 @@ Compare observed results with `qa/expected-findings.json`:
 - `SW-003`: all three deployed resources and source revisions are accounted
   for. The billing entry point is private, and the analytics worker has no
   HTTP route. Do not infer a live route from its unused
-  `legacy_region_export` function.
+  `legacyRegionExport` function.
 
 Report code findings, network context, and runtime validation separately. If
 Continuum cannot associate an archive with its Lambda deployment, record that

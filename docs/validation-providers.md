@@ -4,6 +4,9 @@ After a scan, assess exploitability with AWS Continuum, test a running
 application with Tenzai, or compare both. The sealed report, Codex severities,
 and `--fail-on-severity` result reflect the original scan.
 
+To investigate a findings file, CVE or package against your checkout, use the
+[validation guide](../sdk/typescript/docs/validation.md).
+
 ## Choose the destination
 
 In a [trusted project file](project-configuration.md#validation-provider-settings),
@@ -56,7 +59,9 @@ codex-security validate --scan SCAN_ID -c codex-security.yaml --provider tenzai 
 ```
 
 New submissions require the original checkout and source snapshot.
-`--scan latest` spans linked worktrees. Use exact IDs for retries and comparisons.
+For submissions, `--scan latest` selects the most recent completed scan in this
+worktree. With `--history` it spans linked worktrees. Use exact IDs to select a
+scan from another worktree or for retries and comparisons.
 
 ## Compare saved assessments
 

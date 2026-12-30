@@ -7,20 +7,17 @@ import {
   workbenchCommand,
 } from "./support/workbench-command.js";
 import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
-import { useTestPython } from "./support/python.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { readJson, writeJson } from "./support/json.js";
 import { main } from "../src/cli.js";
 import { ScanInterruptedError } from "../src/errors.js";
 import { dependencies, fakeSecurity } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 
-const pythonExecutable = useTestPython();
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-scan-recovery-",
 );
-
-afterEach(cleanup);
 
 async function workspace() {
   const root = await temporaryDirectory();
@@ -35,7 +32,7 @@ async function workspace() {
     stateDir,
     scanDir,
     source,
-    workbench: workbenchCommand(pythonExecutable()!, stateDir),
+    workbench: workbenchCommand(stateDir),
   };
 }
 

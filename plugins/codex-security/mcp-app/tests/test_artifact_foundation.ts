@@ -3,7 +3,8 @@ import * as z from "zod/v4";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { readJson } from "./support/json.ts";
 import assert from "node:assert/strict";
-import {
+import nativeFs from "node:fs";
+import fs, {
   chmod,
   mkdir,
   readFile,
@@ -14,11 +15,11 @@ import {
 } from "node:fs/promises";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import path from "node:path";
-import { importSource } from "./import-module.ts";
+import { artifactSchemaDocuments } from "../src/artifact-contracts.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
 
 const io = await importSource("src/artifact-io.ts");
 const contextApi = await importSource("src/artifact-context.ts");
-const schemas = await importSource("src/artifact-contracts.ts");
 const fixture = await temporaryDirectory("artifact-foundation-", true);
 
 const context = {
@@ -36,7 +37,7 @@ before(async () => {
 
 test("artifact paths stay inside the repository in native and exported schemas", async () => {
   const { repositoryPath, candidateId } =
-    schemas.artifactSchemaDocuments["definitions/artifact-common"].$defs;
+    artifactSchemaDocuments["definitions/artifact-common"].$defs;
   const exported = await readJson(
     import.meta.dirname,
     "../../schemas/definitions/artifact-common.schema.json",
@@ -87,7 +88,6 @@ test(async function testScanContext() {
     runWorkbench,
     {
       requireRunning: true,
-      requireClaim: true,
       handoffClaimToken: "fixture-claim",
     },
   );
@@ -96,8 +96,11 @@ test(async function testScanContext() {
   assert.deepEqual(bound.targetContract, contract);
 
   await assert.rejects(
+    contextApi.createScanArtifactContext(scanId, runWorkbench),
+    /requires its current continuation claim/,
+  );
+  await assert.rejects(
     contextApi.createScanArtifactContext(scanId, runWorkbench, {
-      requireClaim: true,
       handoffClaimToken: "different-claim",
     }),
     /different continuation/,
@@ -216,7 +219,7 @@ test("competing ledger replacements publish complete rows despite a stale lock",
   );
 });
 
-test(async function testUnsafeArtifacts() {
+test(async function testUnsafeArtifacts(t) {
   for (const components of [
     [],
     ["..", "outside.json"],
@@ -260,6 +263,46 @@ test(async function testUnsafeArtifacts() {
     await readFile(outsideFile, "utf8"),
     "outside remains unchanged\n",
   );
+
+  if (process.platform === "linux" || process.platform === "darwin") {
+    const file = path.join(context.root, "swapped.json");
+    await writeFile(file, "initial");
+    const { openSync } = nativeFs;
+    t.mock.method(
+      nativeFs,
+      "openSync",
+      (...args: Parameters<typeof openSync>) => {
+        if (path.basename(String(args[0])) === "swapped.json")
+          nativeFs.renameSync(linkedFile, file);
+        return openSync(...args);
+      },
+    );
+    syncBuiltinMocks(t);
+    await assert.rejects(
+      io.readArtifactText(context, ["swapped.json"], "scan_manifest"),
+      /cannot be read/,
+    );
+    assert.equal(await fs.readlink(file), outsideFile);
+
+    const parent = path.join(context.root, "relinked");
+    const name = path.basename(outsideFile);
+    await mkdir(parent);
+    await writeFile(path.join(parent, name), "inside");
+    const { realpath } = fs;
+    t.mock.method(fs, "realpath", async (value: string) => {
+      const resolved = await realpath(value);
+      if (resolved === path.join(parent, name)) {
+        await fs.rename(parent, parent + ".old");
+        await fs.symlink(outside, parent);
+      }
+      return resolved;
+    });
+    await assert.rejects(
+      io.readArtifactText(context, ["relinked", name], "scan_manifest"),
+      /cannot be read/,
+    );
+    assert.equal(await fs.readlink(parent), outside);
+  }
 
   const linkedRoot = path.join(fixture, "linked-root");
   await symlink(context.root, linkedRoot);

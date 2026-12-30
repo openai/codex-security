@@ -1,12 +1,20 @@
+import { shouldScheduleNativeSandboxTests } from "./support/native-sandbox.js";
 import type { CodexOptions, ThreadOptions } from "@openai/codex-sdk";
 import { preparedRuntime } from "./support/api-events.js";
-import { InternalSecurity } from "./support/internal-security.js";
-import { policyGit, policyPlugin, PYTHON } from "./support/security-policy.js";
+import { policyGit, policyPlugin } from "./support/security-policy.js";
 import { nodeCommand } from "./support/shell.js";
-import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rmdir,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { parse } from "smol-toml";
+import { prepareLoginConfig, readNativeCodexHomeConfig } from "../src/auth.js";
 import { scanRuntimeCodexConfig } from "../src/api.js";
 import {
   type JsonObject,
@@ -14,12 +22,15 @@ import {
   quoteTomlString,
   modelProviderConfigOverride,
   resolveCodexProfile,
+  parseCodexSettings,
+  readCodexAuthConfig,
   resolveCommandAuthConfig,
   scanPricingContext,
   scanModelConfiguration,
   scanModelProvider,
 } from "../src/config.js";
 import {
+  CodexSecurity,
   ConfigurationError,
   DEFAULT_CODEX_CONFIG,
   mergedCodexConfig,
@@ -27,6 +38,7 @@ import {
 } from "../src/index.js";
 import {
   prepareCodexSecurityCredentialHome,
+  preserveCredentialHomeSettings,
   prepareOutputDir,
   requireSecureCredentialHome,
 } from "../src/runtime.js";
@@ -186,21 +198,6 @@ function macOsSandboxUnavailable(): boolean {
   );
 }
 
-function shouldScheduleNativeSandboxTests(
-  platform: NodeJS.Platform,
-  environment: NodeJS.ProcessEnv,
-): boolean {
-  if (platform !== "win32") return true;
-  const setting =
-    environment["CODEX_SECURITY_TEST_WINDOWS_SANDBOX"]?.toLowerCase();
-  if (setting === "1" || setting === "true") return true;
-  if (setting === "0" || setting === "false") return false;
-  return (
-    environment["GITHUB_ACTIONS"] === "true" &&
-    environment["RUNNER_ENVIRONMENT"] === "github-hosted"
-  );
-}
-
 const skipNativeSandboxTests =
   !shouldScheduleNativeSandboxTests(process.platform, process.env) ||
   macOsSandboxUnavailable();
@@ -312,16 +309,45 @@ async function scanSandboxFixture() {
 }
 
 describe("Codex configuration", () => {
-  test("uses the sign-in settings from the user's Codex config below explicit overrides", async () => {
+  test("native rewrites preserve dates and all integer digits outside sign-in settings", async () => {
     const home = await temporaryDirectory();
+    const path = join(home, "config.toml");
+    const original =
+      'cli_auth_credentials_store = "file"\n[unknown]\ndate = 2026-04-05\nsize = 9223372036854775807';
+    await writeFile(path, original);
+    expect(await readCodexAuthConfig(home)).toEqual({
+      cli_auth_credentials_store: "file",
+    });
+    await prepareLoginConfig(home, { forced_login_method: "chatgpt" }, home);
+    const raw = await readNativeCodexHomeConfig({ CODEX_HOME: home });
+    expect(raw).toEqual({
+      ...parseCodexSettings(original),
+      forced_login_method: "chatgpt",
+    });
+    expect(raw["unknown"]).toMatchObject({
+      size: 9223372036854775807n,
+      date: expect.any(Date),
+    });
+    await writeFile(path, "chatgpt_base_url = 2026-04-05");
+    await expect(preserveCredentialHomeSettings(home, {})).rejects.toThrow(
+      /chatgpt_base_url/,
+    );
+    await writeFile(path, "forced_chatgpt_workspace_id = 9223372036854775807");
+    await expect(readCodexAuthConfig(home)).rejects.toThrow(/JSON-compatible/);
+  });
+
+  test("native sign-in settings respect overrides and require UTF-8 only at login", async () => {
+    const home = await temporaryDirectory();
+    const path = join(home, "config.toml");
     expect(
       (await mergedCodexConfig({}, home))["cli_auth_credentials_store"],
     ).toBe("auto");
     await writeFile(
-      join(home, "config.toml"),
+      path,
       [
         'cli_auth_credentials_store = "file"',
         'forced_login_method = "chatgpt"',
+        'forced_chatgpt_workspace_id = "example"',
         'model = "ambient-model"',
       ].join("\n"),
     );
@@ -330,16 +356,19 @@ describe("Codex configuration", () => {
     expect(config).toMatchObject({
       cli_auth_credentials_store: "file",
       forced_login_method: "chatgpt",
+      forced_chatgpt_workspace_id: "example",
+      model: DEFAULT_CODEX_CONFIG["model"],
     });
-    expect(config["model"]).toBe(DEFAULT_CODEX_CONFIG["model"]);
-    expect(
-      (
-        await mergedCodexConfig(
-          { codexOverrides: { cli_auth_credentials_store: "keyring" } },
-          home,
-        )
-      )["cli_auth_credentials_store"],
-    ).toBe("keyring");
+    const codexOverrides = { cli_auth_credentials_store: "keyring" };
+    const overridden = await mergedCodexConfig({ codexOverrides }, home);
+    expect(overridden["cli_auth_credentials_store"]).toBe("keyring");
+
+    await writeFile(path, "\n# café", { encoding: "latin1", flag: "a" });
+    await expect(mergedCodexConfig({}, home, "login")).rejects.toMatchObject({
+      name: "ConfigurationError",
+      message: expect.stringContaining(`UTF-8: ${path}`),
+    });
+    expect(await mergedCodexConfig({}, home, "scan")).toEqual(config);
   });
 
   test("anchors inherited file paths to the native profile and preserves explicit path origins", async () => {
@@ -549,6 +578,13 @@ ca-certificate = "~/certificates/ca.pem"
     const path = join(home, "review.config.toml");
     const load = () =>
       mergedCodexConfig({ codexOverrides: { profile: "review" } }, home);
+    await writeFile(path, 'model = "café"', "latin1");
+    await expect(load()).rejects.toMatchObject({
+      name: "ConfigurationError",
+      message: expect.stringContaining(`UTF-8: ${path}`),
+    });
+    await writeFile(path, '\uFEFFmodel = "café"');
+    expect((await load())["model"]).toBe("café");
     await writeFile(path, "[invalid");
     await expect(load()).rejects.toThrow("Could not read Codex profile review");
     await writeFile(path, 'profile = "another"');
@@ -909,6 +945,21 @@ ca-certificate = "~/certificates/ca.pem"
           "sandbox",
           "--config",
           "permissions.codex_security_scan.network.enabled=true",
+          // Mirror the SDK launch. Windows needs named read roots for a
+          // private checkout and the plugin containing the helper.
+          ...(process.platform === "win32"
+            ? [
+                "--config",
+                "permissions.codex_security_scan.filesystem=" +
+                  inlineToml({
+                    ":root": "read",
+                    ":workspace_roots": "write",
+                    [codexHome]: { ".": "deny" },
+                    [repository]: { ".": "read" },
+                    [PLUGIN_ROOT]: { ".": "read" },
+                  }),
+              ]
+            : []),
           "--permission-profile",
           "codex_security_scan",
           "--cd",
@@ -969,7 +1020,7 @@ ca-certificate = "~/certificates/ca.pem"
       let overrides: string[] = [];
       let roots: string[] = [];
       let policy = "";
-      await using client = new InternalSecurity(
+      await using client = new CodexSecurity(
         {},
         {
           environment: {
@@ -985,7 +1036,6 @@ ca-certificate = "~/certificates/ca.pem"
               installedRoot: plugin,
             },
           }),
-          resolvePluginPython: async () => PYTHON,
           repositoryRevision: async () => "fixture",
           createCodex: (settings: CodexOptions) => ({
             startThread(options: ThreadOptions) {
@@ -1272,6 +1322,17 @@ ca-certificate = "~/certificates/ca.pem"
       );
     },
   );
+
+  test("discards private settings after a failed replacement and permits retry", async () => {
+    const home = await temporaryDirectory();
+    const path = join(home, "config.toml");
+    await mkdir(path);
+    await expect(writeCodexConfig(path, { model: "first" })).rejects.toThrow();
+    expect(await readdir(home)).toEqual(["config.toml"]);
+    await rmdir(path);
+    await writeCodexConfig(path, { model: "second" });
+    expect(parse(await readFile(path, "utf8"))).toEqual({ model: "second" });
+  });
 
   test("writes nested hook tables and numeric overrides as private TOML", async () => {
     const path = join(await temporaryDirectory(), "home", "config.toml");

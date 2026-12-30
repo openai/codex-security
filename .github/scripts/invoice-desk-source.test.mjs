@@ -1,5 +1,5 @@
+import { fixtureGit } from "../../plugins/codex-security/mcp-app/tests/support/git-fixture.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import {
   mkdtempSync,
   mkdirSync,
@@ -19,8 +19,7 @@ function fixture(t) {
   const repository = join(root, "repository");
   const app = join(repository, "examples/invoice-desk/app");
   mkdirSync(app, { recursive: true });
-  const git = (...args) =>
-    execFileSync("git", args, { cwd: repository, encoding: "utf8" }).trim();
+  const git = (...args) => fixtureGit(repository, args);
   git("init", "--quiet");
   writeFileSync(
     join(app, "server.mjs"),
@@ -35,7 +34,7 @@ function fixture(t) {
     "Sample metadata\n",
   );
   git("add", ".");
-  return { root, repository, app, git, destination: join(root, "source") };
+  return { repository, app, git, destination: join(root, "source") };
 }
 
 test("extracts exact blobs despite archive attributes and dirty checkout files", (t) => {
@@ -91,10 +90,7 @@ test("rejects lossy filename decoding before any source files can collide", (t) 
     Buffer.from([0xff]),
     Buffer.from(".mjs\0"),
   ]);
-  execFileSync("git", ["update-index", "-z", "--index-info"], {
-    cwd: repository,
-    input: index,
-  });
+  fixtureGit(repository, ["update-index", "-z", "--index-info"], index);
   assert.throws(
     () => extractApplication(repository, git("write-tree"), destination),
     /encoded data/,

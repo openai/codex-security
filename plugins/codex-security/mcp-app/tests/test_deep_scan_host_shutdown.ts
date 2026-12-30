@@ -152,6 +152,7 @@ async function checkShutdown(reason: string) {
     assert.equal(store.run.status, "running");
     const worker = store.workerUpdates.at(-1)!;
     assert.equal(worker.status, "canceled");
+    assert.equal(!!worker.coordinatorShutdown, reason !== "user_canceled_scan");
     assert.equal(
       worker.error,
       reason === "user_canceled_scan"

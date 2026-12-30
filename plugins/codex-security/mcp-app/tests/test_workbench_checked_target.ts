@@ -1,0 +1,71 @@
+import assert from "node:assert/strict";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { test } from "node:test";
+import { importPluginSource } from "./import-module.ts";
+import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+
+const { getScan } = await importPluginSource("src/workbench/scan-context.ts");
+const { registerCliScan } = await importPluginSource(
+  "src/workbench/scan-registration.ts",
+);
+
+test(
+  "committed and working-tree scans verify the registered checkout before validation",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const {
+      git,
+      commit,
+      targetPath: repository,
+      scanRoot,
+      state,
+      command,
+    } = await createRepositoryHistory(t);
+    const db = join(state, "workbench.sqlite3");
+    async function register(kind: string) {
+      const scanDir = join(scanRoot, kind);
+      await mkdir(scanDir, { recursive: true, mode: 0o700 });
+      const target = { kind, paths: [], base: "HEAD", head: "HEAD" };
+      const recipe = { repository, mode: "standard", target, config: {} };
+      const { scanId } = await registerCliScan(db, {
+        repository,
+        scanDir,
+        registration: JSON.stringify({ recipe }),
+      });
+      assert.ok(scanId);
+      const request = { scanId, checkTarget: true };
+      return {
+        native: () => getScan(db, request),
+        reference: () => command("get-scan", request),
+      };
+    }
+    const committed = await register("refs");
+    assert.deepEqual(await committed.native(), await committed.reference());
+    git("update-index", "--skip-worktree", "fixture.py");
+    await assert.rejects(committed.native(), /full repository checkout/);
+    await assert.rejects(committed.reference(), /full repository checkout/);
+    git("update-index", "--no-skip-worktree", "fixture.py");
+    git("update-index", "--assume-unchanged", "fixture.py");
+    assert.deepEqual(await committed.native(), await committed.reference());
+    const tracked = join(repository, "fixture.py");
+    const original = await readFile(tracked);
+    await writeFile(tracked, "edited despite the index flag\n");
+    await assert.rejects(committed.native(), /assume-unchanged changed/);
+    await assert.rejects(committed.reference(), /assume-unchanged changed/);
+    assert.equal(git("ls-files", "-v", "fixture.py"), "h fixture.py\n");
+    await writeFile(tracked, original);
+    git("update-index", "--no-assume-unchanged", "fixture.py");
+    const untracked = join(repository, "new.txt");
+    await writeFile(untracked, "first");
+    await assert.rejects(committed.native(), /contents changed/);
+    const local = await register("working_tree");
+    assert.deepEqual(await local.native(), await local.reference());
+    await writeFile(untracked, "other");
+    await assert.rejects(local.native(), /contents changed/);
+    await assert.rejects(local.reference(), /contents changed/);
+    git("add", "new.txt");
+    commit("-qm", "changed HEAD");
+    await assert.rejects(local.native(), /Repository HEAD changed/);
+  },
+);

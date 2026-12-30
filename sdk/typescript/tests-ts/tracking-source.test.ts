@@ -22,13 +22,11 @@ import {
   validateTrackingSource,
 } from "./support/tracking-fixture.js";
 import { readJson, writeJson } from "./support/json.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { windowsHelperFixture } from "./windows-helper-command.js";
 
 const node = Bun.which("node")!;
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("tracking-source-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "tracking-source-");
 const fixture = async (count = 1) =>
   trackingFixture(await temporaryDirectory(), count);
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -241,10 +239,7 @@ test.skipIf(process.platform !== "win32")(
     const f = await fixture(2);
     const scanDir = join(f.root, "scan %USERNAME% !EXPAND! 雪's");
     await rename(f.scanDir, scanDir);
-    const launcher = windowsHelperFixture(f.root, {
-      PYTHON: join(f.root, "unavailable"),
-      NODE_PATH: "",
-    });
+    const launcher = windowsHelperFixture(f.root, { NODE_PATH: "" });
     await cp(join(PLUGIN_ROOT, "schemas"), join(launcher.plugin, "schemas"), {
       recursive: true,
     });
@@ -274,7 +269,7 @@ test.skipIf(process.platform !== "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
-  "a copied launcher preserves POSIX scan directory bytes and uses its own schemas without Python",
+  "a copied launcher preserves POSIX scan directory bytes and uses its own schemas",
   async () => {
     const f = await fixture();
     // APFS requires UTF-8 names; Linux permits undecodable path bytes.
@@ -309,7 +304,6 @@ test.skipIf(process.platform === "win32")(
           env: {
             ...process.env,
             PATH: "",
-            PYTHON: join(f.root, "unavailable"),
             NODE_PATH: "",
             CODEX_MCP_NODE_PATH: node,
           },

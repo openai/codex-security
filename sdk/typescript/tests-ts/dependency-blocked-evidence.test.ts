@@ -2,13 +2,13 @@ import { expect, test } from "bun:test";
 import {
   createDependencyBlockEvidence,
   dependencyAbortTool,
-} from "../src/exploitability/analyzers/repository/blocked-evidence.js";
+} from "../src/validation/analyzers/repository/blocked-evidence.js";
 import {
   createDependencyEvidenceCapture,
   type DependencyEvidenceRecord,
-} from "../src/exploitability/evidence-sources.js";
-import { createDependencyCoordinatorSession } from "../src/exploitability/analyzers/repository/coordinator.js";
-import { runReviewedDependencyCheck } from "../src/exploitability/analyzers/repository/check.js";
+} from "../src/validation/evidence-sources.js";
+import { createDependencyCoordinatorSession } from "../src/validation/analyzers/repository/coordinator.js";
+import { runReviewedDependencyCheck } from "../src/validation/analyzers/repository/check.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { initGitFixture } from "./git-fixture.js";
 

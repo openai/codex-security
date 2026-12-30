@@ -1,23 +1,21 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { after, test } from "node:test";
+import { test } from "node:test";
+import { parseJson, stringifyJson } from "../src/helpers/json.ts";
 import { bundledMcpUrl, importSource } from "./import-module.ts";
 import { open } from "./workbench-database-fixture.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import type * as Findings from "../src/workbench/findings.ts";
 
-const { storeFindings, listStoredFindings } = (await importSource(
-  "src/workbench/findings.ts",
-)) as typeof Findings;
-const { parseJson, stringifyJson } = await importSource("src/helpers/json.ts");
+const { indexFindings, storeFindings, listStoredFindings } =
+  (await importSource("src/workbench/findings.ts")) as typeof Findings;
 const { findPotentialDuplicates, listDedupeGroups } = (await importSource(
   "src/workbench/duplicates.ts",
 )) as typeof import("../src/workbench/duplicates.ts");
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 
 function entry(id: string): Findings.EmbeddedFinding {
   return {
@@ -31,30 +29,6 @@ function entry(id: string): Findings.EmbeddedFinding {
     },
     embedding: { model: "synthetic-model", vector: [1, 0] },
   };
-}
-
-function pythonUpsert(path: string, finding: Findings.Finding | string): void {
-  execFileSync(
-    process.env.PYTHON ?? "python",
-    [
-      "-I",
-      "-X",
-      "utf8",
-      "-c",
-      `import json, sqlite3, sys
-sys.path.insert(0, sys.argv[1])
-from workbench_finding_index import upsert_finding
-with sqlite3.connect(sys.argv[2]) as db:
-    db.row_factory = sqlite3.Row
-    upsert_finding(db, json.load(sys.stdin), "python")`,
-      fileURLToPath(new URL("../../scripts/", import.meta.url)),
-      path,
-    ],
-    {
-      input: typeof finding === "string" ? finding : stringifyJson(finding),
-      encoding: "utf8",
-    },
-  );
 }
 
 test("equivalent JSON retains its bytes and local cache across service updates", (t) => {
@@ -146,6 +120,34 @@ test("finding helper help exits without reading stdin", async () => {
   const usage = spawnSync(process.execPath, [helper], { encoding: "utf8" });
   assert.equal(usage.status, 2);
   for (const command of commands) assert.ok(usage.stderr.includes(command));
+});
+
+test("finding helpers ignore only leading UTF-8 BOMs on stdin", async () => {
+  const helper = fileURLToPath(bundledMcpUrl("helpers"));
+  const stateDirectory = await temporary.create("finding-helper-bom-");
+  const run = (command: string, input: string | Buffer) =>
+    spawnSync(process.execPath, [helper, command], {
+      input,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+  const saved = entry("bom-finding");
+  const title = "Synthetic\uFEFFfinding";
+  saved.finding.title = title;
+  const request = (payload: object) =>
+    JSON.stringify({ stateDirectory, payload });
+  const store = request({ entries: [saved] });
+  const list = request({ limit: 1, offset: 0 });
+  const stored = run("store-findings", "\uFEFF" + store);
+  assert.equal(stored.status, 0, stored.stderr);
+  // Invalid UTF-8 inside a JSON string must fail before it can overwrite the finding.
+  const malformed = Buffer.from("\uFEFF" + store);
+  malformed[malformed.indexOf(title)] = 0xff;
+  assert.equal(run("store-findings", malformed).status, 1);
+  const listed = run("list-stored-findings", "\uFEFF\uFEFF" + list);
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.deepEqual(JSON.parse(listed.stdout).findings, [saved.finding]);
+  assert.equal(run("list-stored-findings", list + "\uFEFF").status, 1);
 });
 
 test("import batches preserve identity, repository memberships and stable pages", (t) => {
@@ -252,13 +254,35 @@ test("timestamp ordering keeps time zones, page boundaries, and stable ties", (t
   );
 });
 
-test("mixed writers retain unchanged Python embeddings and replace supplied Node embeddings", async (t) => {
+test("publication and service writers preserve equivalent JSON and invalidate stale embeddings", async (t) => {
   const directory = await temporary.create("workbench-findings-");
   const path = join(directory, "workbench.sqlite3");
   const database = open(t, path);
   const item = entry("finding");
   item.finding.extensions = { opaqueId: 9007199254740993n };
-  item.finding.severity = { score: 10 };
+  Object.assign(item.finding, {
+    occurrenceId: "occurrence",
+    severity: { level: "high", score: 10 },
+    confidence: { level: "high" },
+    summary: "summary",
+    remediation: "fix",
+    locations: [],
+  });
+  database.exec(
+    "INSERT INTO workspaces (id,created_at,updated_at) VALUES ('w','t','t')",
+  );
+  database.exec(
+    "INSERT INTO scans(id,workspace_id,mode,status,phase,target_path,target_revision,scope,scan_dir,started_at,created_at,updated_at) VALUES ('s','w','standard','complete','reporting','/synthetic','r','.','/scan','t','t','t')",
+  );
+  function publish(data: Findings.Finding | string) {
+    const finding = typeof data === "string" ? parseJson(data) : data;
+    indexFindings(
+      database,
+      "s",
+      { findings: [finding] } as Parameters<typeof indexFindings>[2],
+      "published",
+    );
+  }
   storeFindings(database, [item], "initial");
   const details = () =>
     database
@@ -268,8 +292,7 @@ test("mixed writers retain unchanged Python embeddings and replace supplied Node
     database.prepare("SELECT model, vector_json FROM finding_embeddings").get();
   const original = details();
   assert.match(String(original), /9007199254740993/u);
-  pythonUpsert(
-    path,
+  publish(
     stringifyJson(
       Object.fromEntries(Object.entries(item.finding).reverse()),
     ).replace('"score": 10', '"score": 10.0'),
@@ -277,12 +300,12 @@ test("mixed writers retain unchanged Python embeddings and replace supplied Node
   assert.equal(details(), original);
   assert.ok(embedding());
   const changed = { ...item.finding, title: "Updated finding", scores: [1e23] };
-  pythonUpsert(path, changed);
+  publish(changed);
   assert.equal(embedding(), undefined);
-  const pythonDetails = details();
+  const publishedDetails = details();
   item.embedding = { model: "replacement-model", vector: [0, 1] };
   storeFindings(database, [{ ...item, finding: changed }], "node");
-  assert.equal(details(), pythonDetails);
+  assert.equal(details(), publishedDetails);
   const stored = embedding()!;
   assert.equal(stored.model, item.embedding.model);
   assert.deepEqual(parseJson(String(stored.vector_json)), [0, 1]);
@@ -295,7 +318,7 @@ test("mixed writers retain unchanged Python embeddings and replace supplied Node
     [{ ...item, finding: { ...changed, extensions: { foo: true } } }],
     "node",
   );
-  pythonUpsert(path, { ...changed, extensions: { foo: 1 } });
+  publish({ ...changed, extensions: { foo: 1 } });
   assert.equal(JSON.parse(String(details())).extensions.foo, 1);
   assert.equal(embedding(), undefined);
 });

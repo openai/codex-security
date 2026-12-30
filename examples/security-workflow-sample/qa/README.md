@@ -22,10 +22,10 @@ Security or AWS Continuum automatically merges pull requests. Likewise,
 
 ## Run behavior checks
 
-From the sample root:
+Run from the sample root with Node.js 22.18 or later, `zip` and `unzip` installed.
 
 ```bash
-python3 -m unittest discover -s qa -p 'test_*.py' -v
+node --test qa/test_*.mts
 ```
 
 The tests start fresh loopback servers, confirm the two seeded weaknesses,
@@ -33,13 +33,13 @@ check normal and anonymous behavior, and validate the three-source inventory.
 They test the vulnerable sample, not scanner detection or a live AWS deployment.
 The detailed answer key is in `expected-findings.json`.
 
-`test_aws_adapters.py` also checks the Lambda entry points and confirms the
+`test_aws_adapters.mts` also checks the Lambda entry points and confirms the
 deployment archives exclude the answer key. These tests do not create AWS
 resources. If the test environment disallows loopback sockets, the Lambda adapter
 exercises the same routes and queries. From the sample root, run
 
 ```bash
-python3 -m unittest qa.test_aws_adapters qa.test_scenarios.DeploymentInventoryScenario
+node --test --test-name-pattern='Lambda|inventory|packaged|deployed' qa/test_*.mts
 ```
 
 To score a real scan, record the scanner version, input revision, scan status,

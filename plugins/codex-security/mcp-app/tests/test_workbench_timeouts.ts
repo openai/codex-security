@@ -6,22 +6,27 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import { importSource } from "./import-module.ts";
 
-test("workbench publication gets five minutes and timeout errors retain the helper diagnostic", async (t) => {
+test("workbench timeouts retain diagnostics and other process errors pass through", async (t) => {
   let failure: Error = Object.assign(new Error("helper diagnostic"), {
     killed: true,
     signal: "SIGTERM",
     stderr: "",
   });
   let timeout: number | undefined;
+  const spawnError = Object.assign(new Error("spawn EMFILE"), {
+    code: "EMFILE",
+  });
   const launch = Object.assign(() => {}, {
     [promisify.custom]: (
-      _python: string,
+      _node: string,
       _args: string[],
       options: { timeout?: number },
     ) => {
       timeout = options.timeout;
       return Object.assign(Promise.reject(failure), {
-        child: { stdin: new PassThrough() },
+        child: {
+          stdin: failure === spawnError ? undefined : new PassThrough(),
+        },
       });
     },
   });
@@ -58,12 +63,14 @@ test("workbench publication gets five minutes and timeout errors retain the help
     await assert.rejects(runWorkbench([name]), /timed out.*30 /);
     assert.equal(timeout, 30_000);
   }
-  failure = Object.assign(new Error("buffer too large"), {
+  const bufferError = Object.assign(new Error("buffer too large"), {
     killed: true,
     code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
   });
-  await assert.rejects(
-    runWorkbench(["cancel-scan"]),
-    (error: unknown) => error === failure,
-  );
+  for (failure of [spawnError, bufferError]) {
+    await assert.rejects(
+      runWorkbench(["cancel-scan"]),
+      (error) => error === failure,
+    );
+  }
 });
