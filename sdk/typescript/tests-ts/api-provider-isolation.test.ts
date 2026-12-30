@@ -672,6 +672,7 @@ for (const [mode, providerId, key, scenario, header] of providerCases)
     if (!inline) await writeFile(profile, stringifyToml(config));
 
     let nativeProfile: string | undefined;
+    let workerProfile: string | undefined;
     await using client = new TestClient(
       {
         pluginPath: await createPluginProbe(root, report),
@@ -707,6 +708,18 @@ for (const [mode, providerId, key, scenario, header] of providerCases)
           expect(saved).toMatchObject({
             model_providers: { [providerId]: provider },
           });
+          if (mode === "deep") {
+            workerProfile = (await workerRuntimeSettings(env)).nativeProfile;
+            expect(workerProfile).toBeDefined();
+            const workerSettings = await readProviderProfile(
+              env["CODEX_HOME"]!,
+              workerProfile!,
+            );
+            expect(workerSettings).toMatchObject({
+              model_providers: { [providerId]: provider },
+            });
+            expect(workerSettings).not.toHaveProperty("mcp_servers");
+          }
           for (const text of [
             await readFile(env["CODEX_SECURITY_CONFIG_PATH"]!, "utf8"),
             await readFile(join(env["CODEX_HOME"]!, "config.toml"), "utf8"),
@@ -776,7 +789,7 @@ for (const [mode, providerId, key, scenario, header] of providerCases)
     ]);
     if (mode === "deep")
       expect(await Bun.file(report).json()).toEqual({
-        nativeProfile,
+        nativeProfile: workerProfile,
         providerId,
         inherited: {
           SYNTHETIC_CUSTOM_API_KEY: null,

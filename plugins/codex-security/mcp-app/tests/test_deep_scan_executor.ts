@@ -1624,6 +1624,7 @@ async function configureScan(
           ...sdk,
           ...forbidden,
           environment: selectedEnv,
+          artifact_environment_id: "windows",
           native_profile: mode,
         },
       }),
@@ -1899,6 +1900,9 @@ async function configureScan(
     ]);
     assert.equal(mcp_servers["codex-security"].enabled, false);
     const writer = mcp_servers.cs_artifacts;
+    assert.equal(writer.environment_id, explicit ? "windows" : undefined);
+    assert.equal(writer.cwd, explicit ? plugin : undefined);
+    assert.equal(runtime.artifact_environment_id, undefined);
     assert.equal(writer.command, process.execPath);
     assert.deepEqual(writer.args, [
       path.join(plugin, "mcp", "server.mjs"),

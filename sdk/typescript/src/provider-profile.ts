@@ -288,16 +288,27 @@ export async function privateLaunchProfile(
   config: Record<string, unknown>,
   provider?: Omit<ProviderProfile, "cleanup">,
   launchRoot?: string,
+  coordinatorServers?: JsonObject,
 ): Promise<ProviderProfile | undefined> {
   const native = await nativePermissionPreflight();
   const settings = native.takePrivateProfile(config);
-  if (!settings) return;
+  if (!settings && !coordinatorServers) return;
   const pinned = provider
     ? parseCodexSettings(await readUtf8File(provider.path))
     : {};
+  const registered = pinned["mcp_servers"];
   const { name, path: target } = await native.createTemporaryProfile(
     launchRoot ?? home,
-    { ...pinned, ...settings },
+    {
+      ...pinned,
+      ...settings,
+      ...(coordinatorServers && {
+        mcp_servers: {
+          ...coordinatorServers,
+          ...(isRecord(registered) && registered),
+        },
+      }),
+    },
     "parent",
   );
   const path = join(home, basename(target));

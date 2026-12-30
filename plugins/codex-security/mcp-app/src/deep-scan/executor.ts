@@ -105,6 +105,7 @@ interface BoundCodexExecutable {
 const accountKeys = ["OPENAI_API_KEY", "CODEX_API_KEY"];
 
 interface CodexSdkWorkerRuntimeSettings {
+  artifactEnvironmentId?: string;
   providerKeys?: string[];
   hasProviderEnvKey?: boolean;
   environment?: Record<string, string>;
@@ -496,6 +497,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         discovery &&
         this.compactArtifactServer(
           discovery,
+          runtimeSettings.artifactEnvironmentId,
           includePaths && includePathsFile,
           deepConfigFile,
         );
@@ -773,6 +775,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
 
   private compactArtifactServer(
     request: CodexWorkerRequest,
+    environmentId?: string,
     includePathsFile?: string,
     attemptFile?: string,
   ) {
@@ -788,6 +791,12 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     return {
       // Keep every qualified worker tool within Codex's existing name limit.
       cs_artifacts: {
+        // The shared Windows executor has no local stdio fallback. Route the
+        // writer and its preflight to the same executor as the worker.
+        ...(environmentId && {
+          environment_id: environmentId,
+          cwd: scan.pluginRoot,
+        }),
         command: process.execPath,
         args: [
           join(scan.pluginRoot, "mcp", "server.mjs"),
@@ -1197,11 +1206,14 @@ export async function workerRuntimeSettings(
     ? parseToml(await fs.readFile(workerConfigPath, "utf8")).worker_runtime
     : undefined;
   const {
+    artifact_environment_id: artifactEnvironmentId,
     environment: workerEnvironment,
     native_profile: nativeProfile,
     model_providers: legacyProviders,
     ...workerConfig
   } = isRecord(snapshot) ? snapshot : {};
+  if (typeof artifactEnvironmentId === "string")
+    settings.artifactEnvironmentId = artifactEnvironmentId;
   if (workerEnvironment !== undefined) {
     if (!isStringEnvironment(workerEnvironment))
       throw new DeepScanNonRetryableError(

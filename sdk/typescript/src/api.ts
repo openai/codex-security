@@ -163,6 +163,7 @@ import {
   deepScanParentToolOverrides,
   readDeepScanParentConfig,
   runDeepScan,
+  windowsDeepScanServer,
   type DeepScanDiagnostic,
 } from "./deep-scan.js";
 import {
@@ -2346,6 +2347,7 @@ export class CodexSecurity {
     let findingUpdateTracker: FindingUpdateTracker | undefined;
     let scanSession: PreparedSession | undefined;
     let savedProviderProfile: ProviderProfile | undefined;
+    let coordinatorProfile: ProviderProfile | undefined;
     let artifactRestorationFailure: OutputDirectoryError | null = null;
     let validationInput: CustomValidationInput | undefined;
     const customValidation = {
@@ -2584,6 +2586,7 @@ export class CodexSecurity {
           runtime.deepScanConfigPath!,
           deepScanConfiguration,
           {
+            artifactEnvironmentId: session.windowsExecutor?.environmentId,
             nativeProfile: runtime.providerProfile?.name,
             environment: Object.keys(environment).length
               ? environment
@@ -4104,6 +4107,28 @@ export class CodexSecurity {
             },
           }),
         });
+        if (
+          session.windowsExecutor &&
+          parentConfig &&
+          pluginServers !== "native"
+        ) {
+          const servers = windowsDeepScanServer(
+            parentConfig,
+            pluginServers,
+            runtime.plugin,
+            session.windowsExecutor.environmentId,
+          );
+          // Keep plugin arguments and environment values off argv and out of
+          // the provider profile shared with workers and follow-up turns.
+          if (servers)
+            coordinatorProfile = await privateLaunchProfile(
+              runtimeHome,
+              {},
+              session.parentProfile ?? runtime.providerProfile,
+              session.launchRoot,
+              servers,
+            );
+        }
         const overrides =
           parentConfig === undefined
             ? []
@@ -4111,10 +4136,13 @@ export class CodexSecurity {
                 parentConfig,
                 pluginServers === "native" ? {} : pluginServers,
               );
-        if (overrides.length > 0) {
+        if (overrides.length > 0 || coordinatorProfile) {
           // Only the coordinator turn needs to keep its MCP call outside a yielding cell.
           parentCodex = await this.#dependencies.createCodex({
             ...codexOptions,
+            ...(coordinatorProfile && {
+              nativeProfile: coordinatorProfile.name,
+            }),
             configOverrides: [
               ...(codexOptions.configOverrides ?? []),
               ...overrides,
@@ -4776,6 +4804,7 @@ export class CodexSecurity {
           clean(stagedPluginDirectory),
           scanSession?.windowsExecutor?.[Symbol.asyncDispose](),
           scanSession?.parentProfile?.cleanup(),
+          coordinatorProfile?.cleanup(),
           // Save a renewed login in case the Codex file goes away. Another sign-in can
           // hold the lock for minutes.
           scanSession &&

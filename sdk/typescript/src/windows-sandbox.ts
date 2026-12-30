@@ -57,14 +57,15 @@ export async function windowsSandbox(
     await requireSecureCredentialHome(directory);
   }
   const path = join(home, "environments.toml");
+  const environmentId = "windows";
   const settings =
     managedHeader +
     stringify({
       include_local: false,
-      default: "windows",
+      default: environmentId,
       environments: [
         {
-          id: "windows",
+          id: environmentId,
           program: process.execPath,
           cwd: executor,
           args: [
@@ -152,6 +153,7 @@ export async function windowsSandbox(
           await link(reference, path);
         }
         return {
+          environmentId,
           async [Symbol.asyncDispose]() {
             await withCredentialHomeLock(executor, cleanup);
           },
