@@ -1,4 +1,5 @@
 import {
+  comparisonIssue,
   comparisonSchema,
   type Comparison,
 } from "./workbench/comparison-schema.js";
@@ -364,15 +365,25 @@ export async function matchScanFindingsInternal(
   if (index === undefined) {
     return { matches: [], uncertain: [] };
   }
-  const reconcile = (response: ScanComparisonResult) =>
-    reconcileComparison(
-      index,
-      response,
-      options.allowHistoricalUncertainty ?? false,
+  const { catalogue, after } = index;
+  const validate = (
+    before: ReadonlyMap<string, unknown>,
+    result: Comparison,
+  ) => {
+    const issue = comparisonIssue(
+      { before, after },
+      result,
+      options.allowHistoricalUncertainty,
     );
+    if (issue) throw new CodexSecurityError(issue.message);
+  };
+  const reconcile = (response: ScanComparisonResult) => {
+    const result = reconcileComparison(index, response);
+    validate(index.before, result.comparison);
+    return result;
+  };
   const known = reconcile({ matches: [], uncertain: [] });
   if (known.complete) return known.comparison;
-  const { catalogue, after } = index;
   const initialCatalogue = {
     before: [...catalogue.values()].map(catalogueCard),
     after: input.after.map(compactFinding),
@@ -460,11 +471,7 @@ export async function matchScanFindingsInternal(
         if (unseenPage !== undefined) {
           request = { kind: "catalogue", page: unseenPage };
         } else {
-          validateComparison(
-            { before: catalogue, after },
-            result,
-            options.allowHistoricalUncertainty ?? false,
-          );
+          validate(catalogue, result);
           // Omitted descriptions need evidence even for a no-match decision.
           request = requiredEvidenceRequest(
             result.matches,
@@ -1017,7 +1024,6 @@ export async function matchCompletedScan(
 function reconcileComparison(
   input: NonNullable<ReturnType<typeof indexComparisonInput>>,
   response: ScanComparisonResult,
-  allowHistoricalUncertainty: boolean,
 ) {
   const expandBefore = (id: string) =>
     input.catalogue.get(id)!.map((finding) => finding.occurrenceId);
@@ -1075,7 +1081,6 @@ function reconcileComparison(
       ? {}
       : { related: expandPairs(response.related) }),
   };
-  validateComparison(input, comparison, allowHistoricalUncertainty);
   return {
     comparison,
     complete: matches.length === before.size && matches.length === after.size,
@@ -1496,57 +1501,4 @@ function indexComparisonInput(
       input.knownLeadIds,
     ),
   };
-}
-
-function validateComparison(
-  input: Record<"before" | "after", ReadonlyMap<string, unknown>>,
-  response: ScanComparisonResult,
-  allowHistoricalUncertainty: boolean,
-): void {
-  const matched = new Map<string, number>();
-  for (const [group, match] of response.matches.entries()) {
-    for (const side of ["before", "after"] as const) {
-      for (const id of match[`${side}OccurrenceIds`]) {
-        if (!input[side].has(id)) {
-          throw new CodexSecurityError(
-            `Scan comparison referenced an unknown ${side} occurrence.`,
-          );
-        }
-        if (matched.has(id)) {
-          throw new CodexSecurityError(
-            `Scan comparison matched a ${side} occurrence more than once.`,
-          );
-        }
-        matched.set(id, group);
-      }
-    }
-  }
-
-  const pairs = new Set<string>();
-  for (const kind of ["uncertain", "related"] as const) {
-    for (const candidate of response[kind] ?? []) {
-      const { beforeOccurrenceId, afterOccurrenceId } = candidate;
-      const pair = JSON.stringify([beforeOccurrenceId, afterOccurrenceId]);
-      const beforeGroup = matched.get(beforeOccurrenceId);
-      const afterGroup = matched.get(afterOccurrenceId);
-      const conflicts =
-        kind === "uncertain"
-          ? beforeGroup !== undefined ||
-            (!allowHistoricalUncertainty && afterGroup !== undefined)
-          : beforeGroup !== undefined && beforeGroup === afterGroup;
-      if (
-        !input.before.has(beforeOccurrenceId) ||
-        !input.after.has(afterOccurrenceId) ||
-        conflicts ||
-        pairs.has(pair)
-      ) {
-        throw new CodexSecurityError(
-          kind === "uncertain" && pairs.has(pair)
-            ? "Scan comparison returned a duplicate uncertain pair."
-            : `Scan comparison returned an invalid ${kind} pair.`,
-        );
-      }
-      pairs.add(pair);
-    }
-  }
 }

@@ -1,4 +1,9 @@
-import type { Comparison } from "./comparison-schema";
+import { z } from "zod";
+import {
+  comparisonIssue,
+  comparisonSchemaFor,
+  type Comparison,
+} from "./comparison-schema";
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { hasRequiredFindingText } from "../contract-values";
@@ -40,83 +45,46 @@ export function parseComparisons(beforeScanId: string, matchesJson: string) {
   return { batch: false, comparisons: new Map([[beforeScanId, payload]]) };
 }
 
-function text(value: unknown): value is string {
-  return hasRequiredFindingText(value) && value.isWellFormed();
-}
+const text = z
+  .string()
+  .refine((value) => hasRequiredFindingText(value) && value.isWellFormed());
+const stored = comparisonSchemaFor(text, text);
+// Saved matches allow extensions and report missing confidence or reason before bad IDs.
+const { confidence, reason, ...ids } = stored.shape.matches.element.shape;
+const savedComparison = stored.extend({
+  matches: z.array(z.looseObject({ confidence, reason, ...ids })),
+});
+const errors = {
+  matches: "Scan comparison matches must identify distinct scan findings.",
+  uncertain:
+    "Uncertain scan comparison matches must identify distinct findings.",
+  related: "Related scan comparison findings must identify distinct findings.",
+};
 
 export function validateComparison(
   payload: unknown,
-  beforeIds: ReadonlyMap<string, unknown>,
-  afterIds: ReadonlyMap<string, unknown>,
+  before: ReadonlyMap<string, unknown>,
+  after: ReadonlyMap<string, unknown>,
 ): Comparison {
-  if (
-    !isRecord(payload) ||
-    !Array.isArray(payload.matches) ||
-    !Array.isArray(payload.uncertain) ||
-    ("related" in payload && !Array.isArray(payload.related)) ||
-    Object.keys(payload).some(
-      (key) => !["matches", "uncertain", "related"].includes(key),
-    )
-  )
-    throw new Error(
-      "Scan comparison matches must contain matches and uncertain arrays.",
-    );
-  const before = new Map<string, number>();
-  const after = new Map<string, number>();
-  function consume(
-    ids: unknown,
-    allowed: ReadonlyMap<string, unknown>,
-    used: Map<string, number>,
-    group: number,
-  ) {
-    const error =
-      "Scan comparison matches must identify distinct scan findings.";
-    if (!Array.isArray(ids) || !ids.length) throw new Error(error);
-    for (const id of ids) {
-      if (typeof id !== "string" || !allowed.has(id) || used.has(id))
-        throw new Error(error);
-      used.set(id, group);
-    }
-  }
-  for (const [group, match] of payload.matches.entries()) {
-    if (!isRecord(match) || match.confidence !== "high" || !text(match.reason))
+  const parsed = savedComparison.safeParse(payload);
+  if (!parsed.success) {
+    const { issues } = parsed.error;
+    if (issues.some(({ path }) => path.length < 2))
       throw new Error(
-        "Scan comparison matches must have high confidence and a reason.",
+        "Scan comparison matches must contain matches and uncertain arrays.",
       );
-    consume(match.beforeOccurrenceIds, beforeIds, before, group);
-    consume(match.afterOccurrenceIds, afterIds, after, group);
+    const [kind, , field] = issues[0]!.path;
+    if (kind === "uncertain" || kind === "related")
+      throw new Error(errors[kind]);
+    if (field !== undefined && Object.hasOwn(ids, field))
+      throw new Error(errors.matches);
+    throw new Error(
+      "Scan comparison matches must have high confidence and a reason.",
+    );
   }
-  const seen = new Set<string>();
-  for (const key of ["uncertain", "related"] as const) {
-    const error =
-      key === "uncertain"
-        ? "Uncertain scan comparison matches must identify distinct findings."
-        : "Related scan comparison findings must identify distinct findings.";
-    for (const pair of (payload[key] ?? []) as unknown[]) {
-      if (
-        !isRecord(pair) ||
-        Object.keys(pair).length !== 3 ||
-        !text(pair.reason) ||
-        !text(pair.beforeOccurrenceId) ||
-        !text(pair.afterOccurrenceId)
-      )
-        throw new Error(error);
-      const { beforeOccurrenceId: a, afterOccurrenceId: b } = pair;
-      const identity = JSON.stringify([a, b]);
-      const conflict =
-        key === "uncertain"
-          ? before.has(a) || after.has(b)
-          : before.has(a) && before.get(a) === after.get(b);
-      if (
-        !beforeIds.has(a) ||
-        !afterIds.has(b) ||
-        conflict ||
-        seen.has(identity)
-      )
-        throw new Error(error);
-      seen.add(identity);
-    }
-  }
+  const issue = comparisonIssue({ before, after }, parsed.data);
+  if (issue) throw new Error(errors[issue.kind]);
+  // Preserve original key order and extension values when serializing the row.
   return payload as Comparison;
 }
 

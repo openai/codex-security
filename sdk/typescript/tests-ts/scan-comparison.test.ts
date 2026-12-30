@@ -56,6 +56,15 @@ function finding(occurrenceId: string): ScanComparisonInput["before"][number] {
   return { occurrenceId };
 }
 
+async function validateSaved(input: ScanComparisonInput, result: unknown) {
+  const source =
+    "../../../plugins/codex-security/mcp-app/src/workbench/comparison-save.ts";
+  const { validateComparison } = await import(source);
+  const index = (findings: ScanComparisonInput["before"]) =>
+    new Map(findings.map((item) => [item.occurrenceId, item]));
+  return validateComparison(result, index(input.before), index(input.after));
+}
+
 const pair = { before: [finding("before")], after: [finding("after")] };
 const noMatches = { matches: [], uncertain: [] };
 const provider = {
@@ -1368,6 +1377,7 @@ describe("semantic scan comparison", () => {
         ),
       ],
     } satisfies ScanComparisonResult;
+    expect(await validateSaved(input, result)).toEqual(result);
     const { codex, calls } = recordingCodex(result);
     const controller = new AbortController();
 
@@ -1892,6 +1902,7 @@ describe("semantic scan comparison", () => {
     };
     const { codex } = recordingCodex(response);
     expect(await matchScanFindings(input, { codex })).toEqual(response);
+    expect(await validateSaved(input, response)).toEqual(response);
   });
 
   test("never lets a model split a confirmed historical group", async () => {
@@ -1981,6 +1992,8 @@ describe("semantic scan comparison", () => {
       }),
     ).toEqual(response);
 
+    await expect(validateSaved(input, response)).rejects.toThrow(/Uncertain/);
+
     const overlapBefore = {
       matches: [match()],
       uncertain: [uncertain("after-2")],
@@ -1993,16 +2006,44 @@ describe("semantic scan comparison", () => {
     ).rejects.toThrow("invalid uncertain pair");
   });
 
-  const withMatches = (...matches: unknown[]) => ({ ...noMatches, matches });
+  const withMatches = <T>(...matches: T[]) => ({ ...noMatches, matches });
   const withRelated = (...related: unknown[]) => ({ ...noMatches, related });
   const withUncertain = (...uncertain: unknown[]) => ({
     ...noMatches,
     uncertain,
   });
+  const input = { before: [finding("before-1")], after: [finding("after-1")] };
+  const compare = (result: unknown) =>
+    matchScanFindings(input, { codex: recordingCodex(result).codex });
+
+  test("saved matches retain extensions and use the producer's text rules", async () => {
+    for (const result of [
+      withMatches({ ...match(), score: 1 }),
+      withMatches({ ...match(), reason: "\ufeff" }),
+    ]) {
+      expect(await validateSaved(input, result)).toEqual(result);
+      await expect(compare(result)).rejects.toThrow("invalid match result");
+    }
+    for (const reason of ["\u001c\u0085", "\ud800"]) {
+      const result = withMatches({ ...match(), reason });
+      expect(await compare(result)).toEqual(result);
+      await expect(validateSaved(input, result)).rejects.toThrow(
+        /high confidence/,
+      );
+    }
+  });
+
+  test("an incomplete saved match reports missing confidence and reason first", async () => {
+    await expect(validateSaved(input, withMatches({}))).rejects.toThrow(
+      /high confidence and a reason/,
+    );
+  });
+
   const invalidResponses = {
     "invalid match result": {
       "missing arrays": {},
       "unexpected result fields": { ...noMatches, unexpected: true },
+      "unexpected pair fields": withRelated({ ...uncertain(), extra: true }),
       "blank match reasons": withMatches({ ...match(), reason: " " }),
       "null related pairs": { ...noMatches, related: null },
       "malformed related pairs": withRelated({
@@ -2011,6 +2052,17 @@ describe("semantic scan comparison", () => {
       }),
       "low confidence": withMatches({ ...match(), confidence: "low" }),
       "empty groups": withMatches(match([])),
+    },
+    "outside its findings": {
+      "unknown evidence IDs": {
+        ...noMatches,
+        request: {
+          kind: "evidence",
+          beforeOccurrenceIds: ["invented"],
+          afterOccurrenceIds: [],
+          offset: 0,
+        },
+      },
     },
     "unknown before occurrence": {
       "invented occurrences": withMatches(match(["invented"])),
@@ -2040,19 +2092,24 @@ describe("semantic scan comparison", () => {
       "duplicate uncertain pairs": withUncertain(uncertain(), uncertain()),
     },
     "invalid related pair": {
+      "related within a confirmed group": {
+        ...withMatches(match()),
+        related: [uncertain()],
+      },
+      "both uncertain and related": {
+        ...withUncertain(uncertain()),
+        related: [uncertain()],
+      },
       "invented related occurrences": withRelated(uncertain("invented")),
     },
   };
   for (const [error, cases] of Object.entries(invalidResponses))
     for (const [label, result] of Object.entries(cases))
       test(`rejects ${label}`, async () => {
-        const { codex } = recordingCodex(result);
-        await expect(
-          matchScanFindings(
-            { before: [finding("before-1")], after: [finding("after-1")] },
-            { codex },
-          ),
-        ).rejects.toThrow(error);
+        await expect(compare(result)).rejects.toThrow(error);
+        await expect(validateSaved(input, result)).rejects.toThrow(
+          /scan comparison/i,
+        );
       });
 });
 
