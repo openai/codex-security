@@ -120,6 +120,8 @@ import {
 import { Cli, Errors, Filter, Formatter, Mcp, z } from "incur";
 import {
   cliOutputFormats,
+  optionSpelling,
+  unwrapOption,
   completeCli,
   completionShell,
   firstNonGlobal,
@@ -275,7 +277,10 @@ import {
   createSeverityDiagnostics,
   severityDiagnosticsEnabled,
 } from "./classify-severity-diagnostics.js";
-import { runHostRecordsProtocol } from "./host-records-protocol.js";
+import {
+  isRecordCommand,
+  runHostRecordsProtocol,
+} from "./host-records-protocol.js";
 import { runHostedScanProtocol } from "./hosted-scan-protocol.js";
 import { runHostedRemediationProtocol } from "./hosted-remediation-protocol.js";
 import { patchRunCommands } from "./multi-pass/steps-cli.js";
@@ -9969,7 +9974,7 @@ export async function main(
   const entry = command === undefined ? undefined : commands.get(command);
   const verbIndex = firstNonGlobal(argv, commandIndex + 1, command === "scan");
   let following = argv[verbIndex];
-  const scanImport = command === "scan" && following === "import";
+  const scanCommand = command === "scan" && following !== "import";
   const importArgs = normalizeImportArguments(
     argv,
     verbIndex,
@@ -9978,7 +9983,7 @@ export async function main(
   );
   argv = importArgs.args;
   if (
-    ((command === "scan" && !scanImport) ||
+    (scanCommand ||
       (command === "patch" && following !== "run") ||
       (command === "validate" && following !== "session")) &&
     (literalArgs.length ||
@@ -10010,15 +10015,61 @@ export async function main(
     dependencyReport,
   } = selectCommand(entry, argv, commandIndex);
   const subcommand = selectedIndex === commandIndex ? undefined : following;
-  const protocolFlag =
-    ["scan", "patch", "verify-fix"].includes(command ?? "") && !scanImport
-      ? "--host"
-      : ["validate", "classify-severity", "dedupe"].includes(commandPath)
-        ? "--records"
-        : undefined;
-  let protocol = false;
-  let classificationRuns: number | undefined;
-  let hostedDiff: string | undefined;
+  type Protocol = (signal: AbortSignal) => Promise<number>;
+  function selectProtocol(): Protocol | string | undefined {
+    const records = isRecordCommand(commandPath);
+    const classify = commandPath === "classify-severity";
+    const remediation = command === "patch" || command === "verify-fix";
+    if (inspection || !(records || remediation || scanCommand)) return;
+    const flag = records ? "--records" : "--host";
+    const negative = "--no-" + flag.slice(2);
+    const isFlag = (arg: string) =>
+      arg === flag || arg.startsWith(flag + "=") || arg === negative;
+    const last = argv.findLast(isFlag);
+    if (last !== flag && last !== flag + "=true") return;
+    const rest = argv.slice(1).filter((arg) => !isFlag(arg));
+    if (
+      commandIndex !== 0 ||
+      literalArgs.length ||
+      (rest.length && !scanCommand && !classify)
+    )
+      return `${flag} must be used alone with ${command}.`;
+
+    const input = dependencies.recordsInput ?? process.stdin;
+    if (remediation) {
+      const operation = command === "patch" ? "patch" : "verify";
+      return (signal) =>
+        runHostedRemediationProtocol(input, output, signal, operation);
+    }
+    try {
+      const option = classify ? "runs" : "diff";
+      let value: string | undefined;
+      if (rest.length) {
+        const { values } = parseArgs({
+          args: rest,
+          options: { [option]: { type: "string", multiple: true } },
+        });
+        [value] = z.tuple([optionValue("--" + option)]).parse(values[option]);
+      }
+      if (!records)
+        return (signal) => runHostedScanProtocol(input, output, signal, value);
+      const classificationRuns =
+        value === undefined ? undefined : reviewRunsOption.parse(Number(value));
+      return (signal) =>
+        runHostRecordsProtocol(commandPath, input, output, {
+          signal,
+          classificationRuns,
+          diagnostics:
+            classify && severityDiagnosticsEnabled()
+              ? createSeverityDiagnostics(() => dependencies.now())
+              : undefined,
+        });
+    } catch {
+      return classify
+        ? `Use --records with only --runs (an integer from 1 to 10; default: ${DEFAULT_REVIEW_RUNS}).`
+        : "--host must be used alone or with --diff REF for scan.";
+    }
+  }
   function validateCliArguments(): string | undefined {
     if (argv.includes("--incur-update-check"))
       return "Unknown flag: --incur-update-check";
@@ -10049,56 +10100,7 @@ export async function main(
       return inspection
         ? `Unknown command ${diagnosticValue(command + " " + following)}. Use ${CLI_NAME} ${command} --help.`
         : undefined;
-    if (protocolFlag && !inspection) {
-      const negative = "--no-" + protocolFlag.slice(2);
-      const flags = argv.filter(
-        (arg) =>
-          arg === protocolFlag ||
-          arg.startsWith(protocolFlag + "=") ||
-          arg === negative,
-      );
-      const last = flags.at(-1);
-      protocol = last === protocolFlag || last === protocolFlag + "=true";
-      if (protocol) {
-        const rest = argv.filter(
-          (arg, index) => index !== commandIndex && !flags.includes(arg),
-        );
-        if (
-          command === "classify-severity" &&
-          commandIndex === 0 &&
-          !literalArgs.length
-        ) {
-          try {
-            const { values } = parseArgs({
-              args: rest,
-              options: { runs: { type: "string" } },
-            });
-            if (values.runs !== undefined)
-              classificationRuns = reviewRunsOption.parse(Number(values.runs));
-          } catch {
-            return `Use --records with only --runs (an integer from 1 to 10; default: ${DEFAULT_REVIEW_RUNS}).`;
-          }
-        } else if (
-          command === "scan" &&
-          commandIndex === 0 &&
-          !literalArgs.length
-        ) {
-          try {
-            const { values } = parseArgs({
-              args: rest,
-              options: { diff: { type: "string", multiple: true } },
-            });
-            if (values.diff)
-              [hostedDiff] = z
-                .tuple([optionValue("--diff")])
-                .parse(values.diff);
-          } catch {
-            return "--host must be used alone or with --diff REF for scan.";
-          }
-        } else if (rest.length || literalArgs.length || commandIndex !== 0)
-          return `${protocolFlag} must be used alone with ${command}.`;
-      }
-    }
+    if (typeof protocol === "string") return protocol;
     const structuredOutput = frameworkFlags.formats.some(isJsonFormat);
     if (structuredOutput && !supportsJsonOutput(commandPath) && !inspection) {
       return `${command} does not support noninteractive JSON output; run it without --json, --format json, or --format jsonl.`;
@@ -10153,10 +10155,7 @@ export async function main(
       }
       const equals = value.indexOf("=");
       const option = equals < 0 ? value : value.slice(0, equals);
-      const canonicalOption = option.replace(
-        /[A-Z]/g,
-        (letter) => `-${letter.toLowerCase()}`,
-      );
+      const canonicalOption = optionSpelling(option);
       const spacedBoolean =
         equals < 0 && /^(true|false)$/i.test(argv[index + 1] ?? "");
       if (commandPath === "validate" && canonicalOption === "--package") {
@@ -10264,7 +10263,6 @@ export async function main(
   let escapeFindings =
     !inspection &&
     ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath);
-  const scanCommand = command === "scan" && !scanImport;
   const batchScan =
     commandPath === "bulk-scan" || commandPath === "scan-components";
   const frameworkFlags = parseFrameworkArguments(argv, {
@@ -10345,49 +10343,15 @@ export async function main(
     }
     return 2;
   };
+  const protocol = selectProtocol();
   const argumentError = validateCliArguments();
   if (argumentError !== undefined && (!policyFullOutput || envelopeFormat))
     return reportError(argumentError);
-  if (protocol) {
-    const recordsCommand =
-      command === "dedupe" ||
-      command === "validate" ||
-      command === "classify-severity"
-        ? command
-        : undefined;
-    const remediationOperation =
-      command === "patch"
-        ? "patch"
-        : command === "verify-fix"
-          ? "verify"
-          : undefined;
-    const { signal, removeSignals } = commandSignal(dependencies);
-    let exitCode: number;
-    try {
-      const input = dependencies.recordsInput ?? process.stdin;
-      const code =
-        recordsCommand !== undefined
-          ? await runHostRecordsProtocol(recordsCommand, input, output, {
-              signal,
-              classificationRuns,
-              diagnostics:
-                recordsCommand === "classify-severity" &&
-                severityDiagnosticsEnabled()
-                  ? createSeverityDiagnostics(() => dependencies.now())
-                  : undefined,
-            })
-          : remediationOperation !== undefined
-            ? await runHostedRemediationProtocol(
-                input,
-                output,
-                signal,
-                remediationOperation,
-              )
-            : await runHostedScanProtocol(input, output, signal, hostedDiff);
-      exitCode = interruptedExitCode(signal) ?? code;
-    } finally {
-      removeSignals();
-    }
+  if (typeof protocol === "function") {
+    const exitCode = await withSignal(async (signal) => {
+      const code = await protocol(signal);
+      return interruptedExitCode(signal) ?? code;
+    });
     // Protocol writes have flushed or been canceled. Node's stdout ignores destroy().
     if (output === process.stdout) process.exit(exitCode);
     return exitCode;
@@ -10784,7 +10748,7 @@ function normalizeImportArguments(
     const token = argv[index]!;
     const equals = token.indexOf("=");
     const name = equals < 0 ? token : token.slice(0, equals);
-    const flag = name.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+    const flag = optionSpelling(name);
     let value = equals < 0 ? argv[index + 1] : token.slice(equals + 1);
     let canonical = providerAliases[flag] ?? flag;
     if (scanImport && (flag === "--csv" || flag === "--json")) {
@@ -10977,7 +10941,7 @@ function cliOptionName(flag: string): string {
 }
 
 function cliOptionFlag(key: string): string {
-  return `--${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
+  return "--" + optionSpelling(key);
 }
 
 function cliOptionTokens(options: Record<string, unknown>): string[] {
@@ -10996,13 +10960,6 @@ function cliOptionTokens(options: Record<string, unknown>): string[] {
     }
   }
   return tokens;
-}
-
-function unwrapOption(field: unknown): unknown {
-  while (field instanceof z.ZodOptional || field instanceof z.ZodDefault) {
-    field = field.unwrap();
-  }
-  return field;
 }
 
 function prepareCliCommands(
