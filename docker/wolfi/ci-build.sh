@@ -4,9 +4,12 @@
 set -euo pipefail
 die() { echo "$*" >&2; exit 1; }
 [[ $# == 1 && $1 == /* && ! -e $1 ]] || die 'Usage: ci-build.sh NEW_ABSOLUTE_OUTPUT_DIRECTORY'
-[[ ${RUNNER_ENVIRONMENT:-} == github-hosted && $(uname -s -m) == 'Linux x86_64' ]] ||
+platform=$(uname -s -m)
+[[ ${RUNNER_ENVIRONMENT:-} == github-hosted && $platform == 'Linux x86_64' ]] ||
   die 'Use a disposable GitHub-hosted Ubuntu 24.04 amd64 VM'
-[[ $(id -u) != 0 && $(npm --version) == 11.* ]] || die 'Run as the runner user with npm 11 on PATH'
+[[ $EUID != 0 ]] || die 'Run as the runner user'
+npm_version=$(npm --version)
+[[ $npm_version == 11.* ]] || die 'Expected npm 11'
 
 recipe=$(cd "$(dirname "$0")" && pwd -P)
 out=$1
@@ -47,8 +50,9 @@ cat > "$tools/offline-melange" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ $1 == build ]]; then
+  gid=$(id -g)
   exec sudo -n /usr/bin/unshare --net -- /usr/bin/setpriv \
-    --reuid "$(id -u)" --regid "$(id -g)" --clear-groups --reset-env -- "$REAL_MELANGE" "$@"
+    --reuid "$EUID" --regid "$gid" --clear-groups --reset-env -- "$REAL_MELANGE" "$@"
 fi
 exec "$REAL_MELANGE" "$@"
 EOF

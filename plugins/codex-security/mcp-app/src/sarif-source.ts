@@ -3,7 +3,7 @@ import { setImmediate } from "node:timers/promises";
 import { decodePosixBytes } from "./helpers/posix-path.js";
 import { safeRelativePath } from "./contract-values.js";
 import type { FindingLocation } from "./models.js";
-import { openScanReadRoot } from "./scan-read-root.js";
+import { openScanReadRoot, unsafeSourceLocation } from "./scan-read-root.js";
 
 // GitHub's primaryLocationLineHash covers 100 UTF-16 units starting
 // at each line, continuing onto subsequent lines when necessary.
@@ -85,6 +85,7 @@ export async function sarifSourceHashes(
   try {
     for (const [path, group] of paths) {
       signal?.throwIfAborted();
+      if (unsafeSourceLocation(path)) continue;
       const lines = new Set(group.map((location) => location.startLine));
       // Missing, linked, or unreadable sources do not invalidate the report.
       const hashes = await lineHashes(reader, path, lines, signal).catch(() => {

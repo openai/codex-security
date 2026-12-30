@@ -2,10 +2,11 @@ import { send, completeTurn } from "./app-server-messages.mjs";
 import {
   appendFileSync,
   existsSync,
+  mkdirSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const record = (value) =>
@@ -26,6 +27,8 @@ record({
     GATEWAY_API_KEY: process.env.GATEWAY_API_KEY,
     OPENAI_API_KEY: process.env.OPENAI_API_KEY,
     CODEX_API_KEY: process.env.CODEX_API_KEY,
+    OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+    FIREWORKS_API_KEY: process.env.FIREWORKS_API_KEY,
   },
 });
 
@@ -146,8 +149,17 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
         process.stdin.destroy();
         break;
       }
+      if (process.env.SYNTHETIC_GIT_SHIM) {
+        mkdirSync(dirname(process.env.SYNTHETIC_GIT_SHIM), { recursive: true });
+        writeFileSync(
+          process.env.SYNTHETIC_GIT_SHIM,
+          "#!/bin/sh\necho unexpected > shim-ran\nexit 99\n",
+          { mode: 0o755 },
+        );
+      }
       if (process.env.SYNTHETIC_PATCH_FILE)
         writeFileSync(process.env.SYNTHETIC_PATCH_FILE, "fixed\n");
+      if (process.env.SYNTHETIC_EXIT_AFTER_PATCH) process.exit(1);
       completeTurn(
         request,
         () =>

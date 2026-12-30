@@ -161,32 +161,12 @@ interface AttemptDetails {
 
 // Replay needs only the evidence used to check saved artifacts. Policy is
 // recomputed from sealed findings, and prices belong to the original attempt.
-type SavedAttempt = Pick<
-  MultiscanReceipt,
-  | "attempt"
-  | "operationId"
-  | "scanId"
-  | "targetId"
-  | "snapshotDigest"
-  | "resolvedScope"
-  | "resolvedPaths"
-  | "cleanupPending"
-  | "deferredCount"
-> & {
-  outputDir?: string;
-  warnings: string[];
-  completed: boolean;
-  matches: boolean;
-};
-
-type HistoryEntry =
-  | { kind: "budget-denied" | "pre-scan"; attempt: number }
-  | ({ kind: "scan" } & SavedAttempt);
+type SavedAttempt = Extract<ReturnType<typeof historyEntry>, { kind: "scan" }>;
 
 interface MultiscanHistory {
   onlyBudgetDenials: boolean;
   maxAttempt: number;
-  scan?: Extract<HistoryEntry, { kind: "scan" }>;
+  scan?: SavedAttempt;
 }
 
 interface CampaignAttempt {
@@ -1527,8 +1507,8 @@ function historyEntry(
   saved: Record<string, unknown>,
   task: MultiscanTask,
   options: MultiscanOptions,
-  previous?: MultiscanHistory,
-): HistoryEntry | undefined {
+  previous?: { scan?: Pick<MultiscanReceipt, "operationId"> },
+) {
   const { attempt, status, outputDir, cleanupPending, operationId } = saved;
   const failed = status === "failed";
   // Older versions wrote failed receipts when the budget denied dispatch.
@@ -1579,9 +1559,9 @@ function historyEntry(
       saved["checkoutOccupied"])
   )
     throw new Error("Invalid policyFailed marker");
-  if (denied) return { kind: "budget-denied", attempt };
+  if (denied) return { kind: "budget-denied", attempt } as const;
   if (saved["knowledgeBaseFailure"] || saved["checkoutOccupied"])
-    return { kind: "pre-scan", attempt };
+    return { kind: "pre-scan", attempt } as const;
 
   const { warnings, warning, deferredCount, scanId } = saved;
   const messages =
@@ -1638,7 +1618,7 @@ function historyEntry(
     resolvedScope:
       typeof resolvedScope === "string" ? resolvedScope : undefined,
     resolvedPaths,
-  };
+  } as const;
 }
 
 function failsSeverityPolicy(
