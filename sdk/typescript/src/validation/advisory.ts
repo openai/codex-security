@@ -67,8 +67,23 @@ const affected = z.object({
   versions: z.array(z.string()).optional(),
 });
 const osvAffected = affected
-  .extend({ ecosystem_specific: z.unknown().optional() })
-  .transform(({ ecosystem_specific, ...entry }) => {
+  .extend({
+    ecosystem_specific: z.unknown().optional(),
+    database_specific: z.unknown().optional(),
+  })
+  .transform(({ ecosystem_specific, database_specific, ...entry }) => {
+    // GitHub can supply an upper bound without naming a fix. Keep it as
+    // an OSV limit on the affected interval when freezing the advisory.
+    if (entry.package?.ecosystem === "GitHub Actions") {
+      const upper =
+        asRecord(database_specific)?.["last_known_affected_version_range"];
+      const limit =
+        typeof upper === "string" && /^<\s*([^=\s*]+)$/u.exec(upper)?.[1];
+      if (limit)
+        for (const { type, events } of entry.ranges ?? [])
+          if (type === "ECOSYSTEM" && events.every((e) => "introduced" in e))
+            events.push({ limit });
+    }
     const schema =
       entry.package?.ecosystem === "crates.io"
         ? rustAffects
@@ -749,6 +764,10 @@ function inRange(
   }
   if (
     !kinds.has("introduced") ||
+    // Older frozen Actions records may have discarded an upper bound.
+    (ecosystem === "GitHub Actions" &&
+      range.type === "ECOSYSTEM" &&
+      kinds.size === 1) ||
     (kinds.has("fixed") && kinds.has("last_affected"))
   )
     return;

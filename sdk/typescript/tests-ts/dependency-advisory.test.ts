@@ -502,19 +502,43 @@ test("Pub ranges follow pub_semver order", () => {
   expect(affectedByOsvEntry("Pub", "0.3.5+1", listed)).toBe(false);
 });
 
-test("GitHub Actions ranges follow SemVer order", () => {
-  const slug = ecosystemRange([{ introduced: "4.0.0" }, { fixed: "4.4.1" }]);
-  for (const tag of ["4.0.0", "v4.4.0", "v4.4.1-rc.1"])
-    expect(affectedByOsvEntry("GitHub Actions", tag, slug)).toBe(true);
-  for (const tag of ["v3.9.0", "v4.4.1", "5.0.0"])
-    expect(affectedByOsvEntry("GitHub Actions", tag, slug)).toBe(false);
-  // GitHub shortens some boundaries, such as a fix in major version 41.
-  const major = ecosystemRange([{ introduced: "0" }, { fixed: "41" }]);
-  expect(affectedByOsvEntry("GitHub Actions", "v40.7.0", major)).toBe(true);
-  expect(affectedByOsvEntry("GitHub Actions", "v41.0.0", major)).toBe(false);
-  // A moving major tag, a branch or a commit SHA has no place in the order.
-  for (const ref of ["v40", "main", "0d103c3126aa41d772a8362f6aa67afac040f80c"])
-    expect(affectedByOsvEntry("GitHub Actions", ref, major)).toBeUndefined();
+test("GitHub Actions keeps a fix separate from an older affected major", async () => {
+  // GHSA-vqf5-2xx6-9wfm records the upper bound for 2.x only in metadata.
+  const pkg = { ecosystem: "GitHub Actions", name: "example/action" };
+  const affected = [
+    {
+      package: pkg,
+      ...ecosystemRange([{ introduced: "3.26.11" }, { fixed: "3.28.3" }]),
+      database_specific: { last_known_affected_version_range: "<= 3.28.2" },
+    },
+    {
+      package: pkg,
+      ...ecosystemRange([{ introduced: "2.26.11" }]),
+      database_specific: { last_known_affected_version_range: "< 3.0.0" },
+    },
+  ];
+  const { advisories } = await lookupDependencyAdvisory(
+    cve,
+    undefined,
+    async () => Response.json({ id: cve, affected }),
+  );
+  const frozen = frozenDependencyAdvisorySchema.array().parse(advisories);
+  const check = (tag: string) => affectedByFrozenVersion(pkg, tag, frozen);
+  for (const tag of ["2.26.11", "v3.28.2", "v3.28.3-rc.1"])
+    expect(check(tag)).toBe(true);
+  for (const tag of ["v2.26.10", "v3.0.0", "v3.28.3", "4.0.0"])
+    expect(check(tag)).toBe(false);
+  for (const ref of ["v3", "main", "0d103c3126aa41d772a8362f6aa67afac040f80c"])
+    expect(check(ref)).toBeUndefined();
+});
+
+test("an older Actions record without its upper bound still identifies listed versions", () => {
+  const entry = {
+    ...ecosystemRange([{ introduced: "2.26.11" }]),
+    versions: ["2.27.0"],
+  };
+  expect(affectedByOsvEntry("GitHub Actions", "2.27.0", entry)).toBe(true);
+  expect(affectedByOsvEntry("GitHub Actions", "3.28.3", entry)).toBeUndefined();
 });
 
 test("evaluates disjoint OSV intervals in release order", () => {
@@ -546,6 +570,7 @@ test.each([
   ["npm", "SEMVER", "00", "v001.002.003", "0.0.0", "0.0.0-rc.1"],
   ["Hex", "ECOSYSTEM", "1.2", "1.3", "1.3.0-rc.1", "1.3.0"],
   ["SwiftURL", "ECOSYSTEM", "v1", "1.02", "v1.1.0", "v1.2.0"],
+  ["GitHub Actions", "ECOSYSTEM", "0", "41", "v40.7.0", "v41.0.0"],
 ] as const)(
   "%s %s range from %s to %s includes %s but not %s",
   (ecosystem, type, introduced, fixed, inside, outside) => {
