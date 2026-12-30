@@ -201,6 +201,33 @@ test("read-only progress polls tolerate missing file receipts and phase history"
   );
 });
 
+test("a delayed progress report cannot replace a resumed scan's observation", async (t) => {
+  const { command, registerStandard, openDatabase } =
+    await createWorkbenchFixture(t);
+  const { scanId } = await registerStandard("resumed");
+  openDatabase()
+    .prepare("UPDATE scans SET continuation_thread_id='owner' WHERE id=?")
+    .run(scanId);
+  const observe = (phase: string, expectedVersion?: number) =>
+    command("update-progress", {
+      scanId,
+      expectedVersion,
+      observedPhase: phase,
+      phaseObservedAt: "2026-01-02T12:00:00.000Z",
+    });
+  await observe("discovery");
+  const resumed = await command("get-cli-scan-resume", { scanId });
+  const saved = await observe("validation", resumed.phaseVersion);
+  // A helper from the original process finishes after the resumed SDK saved.
+  const stale = await observe("discovery", resumed.phaseVersion);
+  assert.deepEqual(stale, { retry: true, phaseVersion: saved.phaseVersion });
+  const { scan } = await command("get-scan", { scanId });
+  assert.deepEqual(scan.progress.lastObservedPhase, {
+    phase: "validation",
+    observedAt: "2026-01-02T12:00:00.000Z",
+  });
+});
+
 test("a running scan saves its latest reported phase until it completes", async (t) => {
   const { command, registerDraft, openDatabase } =
     await createWorkbenchFixture(t);
@@ -219,15 +246,18 @@ test("a running scan saves its latest reported phase until it completes", async 
       const { lastObservedPhase, ...checkpoint } = result.scan.progress;
       return { lastObservedPhase, checkpoint };
     };
+    let expectedVersion: number | undefined;
     const report = (value: ReturnType<typeof observation>) =>
-      command("update-progress", { scanId, ...fields(value) });
+      command("update-progress", { scanId, expectedVersion, ...fields(value) });
     const { checkpoint } = await read();
     assert.equal(checkpoint.status, "running");
     // The clock can move back between two reports.
     const discovery = observation("discovery", 2);
     const validation = observation("validation", 1);
     for (const lastObservedPhase of [discovery, validation]) {
-      assert.deepEqual(await report(lastObservedPhase), { retry: false });
+      const result = await report(lastObservedPhase);
+      assert.equal(result.retry, false);
+      expectedVersion = result.phaseVersion;
       assert.deepEqual(await read(), { lastObservedPhase, checkpoint });
     }
 

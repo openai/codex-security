@@ -3512,6 +3512,7 @@ await import(pathToFileURL(process.argv[1]));
     "no observer",
     "older plugin",
     "busy database",
+    "version conflict",
     "failed save",
   ] as const)(
     "saves each accepted coordinator phase while the scan is running (%s)",
@@ -3528,31 +3529,31 @@ await import(pathToFileURL(process.argv[1]));
       }
       const observedAt = "2026-01-02T12:00:00.000Z";
       let now = Date.parse(observedAt);
-      using timer = spyOn(globalThis, "setInterval");
-      const saved: (readonly string[])[] = [];
+      let tracker: ScanProgressTracker | undefined;
+      using _start = spyOn(
+        ScanProgressTracker.prototype,
+        "start",
+      ).mockImplementation(function (this: ScanProgressTracker) {
+        tracker = this;
+      });
+      const saved: (string | undefined)[][] = [];
       let failures = 0;
       let reads = 0;
       const warnings: string[] = [];
-      const poll = async (expected: number) => {
-        const polls = timer.mock.calls.filter(([, delay]) => delay === 5_000);
-        for (let attempt = 0; attempt < 50; attempt++) {
-          for (const [tick] of polls) tick();
-          await Bun.sleep(1);
-          if (saved.length >= expected) return;
-        }
-      };
       async function* events(): AsyncGenerator<ThreadEvent> {
         yield completedMessage("review", progressMarker("discovery", 0, 8));
-        await poll(1);
+        await tracker?.refresh();
         now += 60_000;
         // A source read can quote a valid marker.
         yield completedCommand(
           "cat example.txt",
           progressMarker("validation", 0, 8),
         );
-        await poll(1);
+        await tracker?.refresh();
         yield completedMessage("trace", progressMarker("attack_path", 1, 8));
-        await poll(2);
+        await tracker?.refresh();
+        // Retry a busy write without duplicating an acknowledged one.
+        await tracker?.refresh();
         throw new Error("Synthetic scan interruption");
       }
       const runWorkbench = workbenchWithFileCount(8);
@@ -3565,16 +3566,26 @@ await import(pathToFileURL(process.argv[1]));
           if (args[0] === "get-scan") reads++;
           if (args[0] === "update-progress") {
             if (failures === 0) {
-              if (scenario === "busy database") {
+              if (scenario === "busy database" && saved.length === 1) {
                 failures = reads + 1;
                 return { retry: true };
+              }
+              if (scenario === "version conflict") {
+                failures = reads + 1;
+                return { retry: true, phaseVersion: 3 };
               }
               if (scenario === "failed save") {
                 failures = reads + 1;
                 throw new Error("database or disk is full");
               }
             }
-            saved.push(args.slice(-4));
+            const version = flag(args, "--expected-version");
+            saved.push([
+              flag(args, "--observed-phase"),
+              flag(args, "--phase-observed-at"),
+              version,
+            ]);
+            return { retry: false, phaseVersion: Number(version ?? 0) + 1 };
           }
           return runWorkbench(options, args, input);
         },
@@ -3593,18 +3604,14 @@ await import(pathToFileURL(process.argv[1]));
       // Progress is still read in the poll that could not save the phase.
       if (failures) expect(reads).toBeGreaterThan(failures);
       expect(warnings).toEqual([]);
+      const conflict = scenario === "version conflict";
       expect(saved).toEqual(
         scenario === "older plugin"
           ? []
           : [
-              ["discovery", observedAt],
-              ["attack_path", "2026-01-02T12:01:00.000Z"],
-            ].map(([phase, time]) => [
-              "--observed-phase",
-              phase!,
-              "--phase-observed-at",
-              time!,
-            ]),
+              ["discovery", observedAt, conflict ? "3" : undefined],
+              ["attack_path", "2026-01-02T12:01:00.000Z", conflict ? "4" : "1"],
+            ],
       );
     },
   );

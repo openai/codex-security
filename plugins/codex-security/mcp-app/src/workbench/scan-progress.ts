@@ -36,6 +36,7 @@ const update = z.strictObject({
   reportableFindingsCount: count,
   model: z.string().optional(),
   reasoningEffort: z.string().optional(),
+  expectedVersion: z.int().positive().optional(),
   observedPhase: z.string().optional(),
   phaseObservedAt: z.string().optional(),
 });
@@ -87,7 +88,7 @@ SELECT coalesce(run.updated_at, '') AS review_updated_at,
            ),
            CASE
                WHEN ${observedPhase} IS NOT NULL
-                   THEN json_object('lastObservedPhase', json(${observedPhase}))
+                   THEN json_object('lastObservedPhase', json_remove(${observedPhase}, '$.version'))
                WHEN run.scan_id IS NULL THEN '{}' ELSE (
                SELECT json_object('independentReviews', json_object(
                    'active', active,
@@ -185,13 +186,23 @@ function refreshScopeFileCount(
   return refreshed ?? { ...empty, retry: true };
 }
 
-// The latest report wins while a scan runs. A late SDK cleanup may fill in a
-// missing observation. Never change the checkpoint, the first stop outcome, or
-// an observation recorded before the scan ended.
+// Only provisional observations have a version. Keep it out of scan history.
+export function phaseVersion(db: DatabaseSync, scanId: string) {
+  const value = db
+    .prepare(
+      "SELECT json_extract(last_observed_phase_json, '$.version') AS version FROM scan_progress WHERE scan_id=?",
+    )
+    .get(scanId)?.version;
+  return typeof value === "number" ? value : undefined;
+}
+
+// Polls are provisional. The first direct SDK stop can supersede a poll even
+// after a coordinator stopped the scan. Replayed stops keep that final report.
 export function recordObservedPhase(
   db: DatabaseSync,
   { row }: { row: Record<string, unknown> },
   report: { scanId: string; observedPhase?: string; phaseObservedAt?: string },
+  version?: number,
 ) {
   if (row.mode !== "standard" || !report.observedPhase) return;
   const phase = phaseSchema.safeParse(report.observedPhase);
@@ -199,9 +210,10 @@ export function recordObservedPhase(
   if (!phase.success || !observedAt || !Number.isFinite(Date.parse(observedAt)))
     return;
   db.prepare(
-    "UPDATE scan_progress SET last_observed_phase_json=? WHERE scan_id=? AND (? OR last_observed_phase_json IS NULL)",
+    `UPDATE scan_progress SET last_observed_phase_json=? WHERE scan_id=?
+      AND (? OR last_observed_phase_json IS NULL OR json_extract(last_observed_phase_json, '$.version') IS NOT NULL)`,
   ).run(
-    JSON.stringify({ phase: phase.data, observedAt }),
+    JSON.stringify({ phase: phase.data, observedAt, version }),
     report.scanId,
     Number(row.status === "running"),
   );
@@ -211,11 +223,16 @@ export function recordObservedPhase(
 function observeRunningPhase(db: DatabaseSync, args: z.infer<typeof update>) {
   const observed = tryTransaction(db, () => {
     const scan = scanOwner(db, args.scanId);
-    if (scan.row.status === "running") {
-      requireClaim(scan, args.claimToken, ownershipError);
-      recordObservedPhase(db, scan, args);
-    }
-    return { retry: false };
+    if (scan.row.status !== "running") return { retry: false };
+    requireClaim(scan, args.claimToken, ownershipError);
+    // A delayed helper from a previous run may outlive the SDK that launched
+    // it. Compare under the writer lock, independently of wall-clock order.
+    const current = phaseVersion(db, args.scanId);
+    if (current !== args.expectedVersion)
+      return { retry: true, phaseVersion: current };
+    const next = (current ?? 0) + 1;
+    recordObservedPhase(db, scan, args, next);
+    return { retry: false, phaseVersion: next };
   });
   return observed ?? { retry: true };
 }

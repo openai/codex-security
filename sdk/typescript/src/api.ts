@@ -3566,6 +3566,7 @@ export class CodexSecurity {
         let progressWarningReported = false;
         let lastScopeReceipt: string | undefined;
         let savedPhase: ObservedScanPhase | undefined;
+        let phaseVersion = resumeRegistration?.["phaseVersion"];
         scanProgressTracker = new ScanProgressTracker({
           read: async (progressSignal) => {
             const progressOptions = {
@@ -3599,10 +3600,14 @@ export class CodexSecurity {
                 progressOptions,
                 workbenchArgs("update-progress", {
                   scanId,
+                  expectedVersion:
+                    typeof phaseVersion === "number" ? phaseVersion : undefined,
                   observedPhase: report.phase,
                   phaseObservedAt: report.observedAt,
                 }),
               ).catch(() => null);
+              if (typeof result?.["phaseVersion"] === "number")
+                phaseVersion = result["phaseVersion"];
               if (result && result["retry"] !== true) savedPhase = report;
             }
             if (mode !== "deep" && options.onProgress === undefined)

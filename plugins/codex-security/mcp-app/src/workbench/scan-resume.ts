@@ -23,6 +23,7 @@ import { canonicalManifestBytes } from "../contract-json";
 import { verifiedReviewUpdate } from "./scan-manifest";
 import { resolveScanId } from "./scan-thread";
 import { scanContract } from "./scan-contract";
+import { phaseVersion } from "./scan-progress";
 import { inspectTarget } from "./setup-inspection";
 import { setupTools, scanCheckoutScope } from "./repository-scope";
 import { checkoutFailure } from "./scan-target";
@@ -268,7 +269,9 @@ export async function resumeCliScan(
       });
     }
   }
+  const version = scan.mode === "standard" && phaseVersion(db, id);
   return {
+    ...(version && { phaseVersion: version }),
     ...(publication?.pendingBudgetStop && { pendingBudgetStop: true }),
     ...(publication?.sealedProducerVersion && {
       sealedProducerVersion: publication.sealedProducerVersion,

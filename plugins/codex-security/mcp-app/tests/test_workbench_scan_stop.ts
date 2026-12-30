@@ -197,12 +197,15 @@ for (const stop of ["cancel-scan", "fail-scan"]) {
     };
     const detail = async () => (await command("get-scan", { scanId })).scan;
     const before = await detail();
-    // The coordinator may have recorded the stop before SDK cleanup.
-    await command(
-      stop,
-      stop === "fail-scan" ? options : { ...options, ...observation },
-    );
+    // The coordinator can stop a scan between the last poll and SDK cleanup.
+    await command("update-progress", {
+      scanId,
+      observedPhase: "discovery",
+      phaseObservedAt: "2026-01-02T12:00:00.000Z",
+    });
+    await command(stop, options);
     const stopped = await detail();
+    assert.equal(stopped.progress.lastObservedPhase.phase, "discovery");
     await command(stop, { ...options, ...observation });
     await command(stop, {
       ...options,
