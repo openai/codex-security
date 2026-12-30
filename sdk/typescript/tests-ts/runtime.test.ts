@@ -74,8 +74,10 @@ import {
 import {
   acquireCodexSecurityCredentialHomeLock,
   bundledPluginCandidates,
+  canonicalConfigPath,
   canonicalizeModelSafePath,
   beginCredentialLogin,
+  credentialDenials,
   credentialHomeUsesFileStorage,
   codexSecurityCredentialAllowsAmbientImport,
   codexSecurityHasStoredFileCredentials,
@@ -1583,6 +1585,34 @@ describe("runtime directories and plugin execution", () => {
       expect((await stat(home)).mode & 0o777).toBe(0o700);
   });
 
+  test.skipIf(process.platform !== "linux")(
+    "credential denials distinguish linked logins with invalid bytes from U+FFFD",
+    async () => {
+      const root = await temporaryDirectory();
+      const home = join(root, "home");
+      await mkdir(home);
+      const login = join(home, "auth.json");
+      const prefix = join(root, "login-");
+      const valid = prefix + "\uFFFD";
+      await writeFile(valid, "{}");
+      await symlink(valid, login);
+      expect(await credentialDenials([home], [home])).toEqual([home, valid]);
+      await rm(login);
+
+      const raw = Buffer.concat([Buffer.from(prefix), Buffer.of(0xff)]);
+      await writeFile(raw, "{}");
+      try {
+        await symlink(raw, login);
+        await expect(canonicalConfigPath(login)).rejects.toThrow("valid UTF-8");
+        await expect(credentialDenials([home], [home])).rejects.toThrow(
+          "valid UTF-8",
+        );
+      } finally {
+        await rm(raw);
+      }
+    },
+  );
+
   testPosix("rejects unsafe persistent credential homes", async () => {
     const root = await temporaryDirectory();
     const stateDirectory = join(root, "state");
@@ -2597,7 +2627,7 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
       const root = await temporaryDirectory();
       const output = join(
         root,
-        process.platform === "win32" ? "scan" : "é".repeat(125),
+        "é".repeat(process.platform === "win32" ? 250 : 125),
       );
       await mkdir(output, { mode: 0o700 });
       await writeFile(join(output, "previous.txt"), "previous scan\n");

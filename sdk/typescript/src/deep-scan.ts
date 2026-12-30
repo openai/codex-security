@@ -4,7 +4,7 @@ import {
   type engineInputSchema,
 } from "./deep-scan/session-schema.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { CodexOptions } from "@openai/codex-sdk";
 import { parse } from "smol-toml";
 import {
@@ -15,11 +15,12 @@ import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   deepMerge,
   inlineToml,
+  isConfigTable,
   isJsonSetting,
   type JsonObject,
   type JsonValue,
 } from "./config.js";
-import { isArray, isRecord } from "./record.js";
+import { asRecord, isArray, isRecord } from "./record.js";
 import { notify } from "./value.js";
 import {
   captureCommandOutput,
@@ -27,8 +28,9 @@ import {
   PLUGIN_NAME,
   runCodexCommand,
   type CodexCommand,
+  type PluginInstall,
 } from "./runtime.js";
-import { resolveTrustedExecutable } from "./trusted-executable.js";
+import { isWithin, resolveTrustedExecutable } from "./trusted-executable.js";
 import {
   nativePermissionPreflight,
   nativeProfileClient,
@@ -186,6 +188,46 @@ export async function readDeepScanParentConfig(
 
 const bareNamespace = normalizedServerName(PLUGIN_NAME);
 const prefixedNamespace = `mcp__${bareNamespace}`;
+
+/**
+ * @internal The managed Windows executor replaces "local", the default for
+ * stdio MCP. A native registration takes precedence over the plugin and must
+ * supply its entire transport. Keep the launcher, allowlist and tool policy.
+ */
+export function windowsDeepScanServer(
+  config: Record<string, unknown>,
+  pluginServers: Record<string, unknown>,
+  { installedRoot, marketplaceName }: PluginInstall,
+  environmentId: string,
+): JsonObject | undefined {
+  const server = pluginServers[PLUGIN_NAME];
+  const plugin = asRecord(config["plugins"])?.[
+    `${PLUGIN_NAME}@${marketplaceName}`
+  ];
+  if (
+    asRecord(config["features"])?.["plugins"] === false ||
+    asRecord(plugin)?.["enabled"] === false ||
+    Object.hasOwn(asRecord(config["mcp_servers"]) ?? {}, PLUGIN_NAME) ||
+    !isConfigTable(server) ||
+    server["enabled"] === false ||
+    server["environment_id"] !== undefined ||
+    typeof server["command"] !== "string" ||
+    (server["cwd"] !== undefined && typeof server["cwd"] !== "string")
+  )
+    return;
+  const cwd = resolve(installedRoot, server["cwd"] ?? ".");
+  if (!isWithin(installedRoot, cwd)) return;
+  let command = server["command"];
+  if (!isAbsolute(command) && /[\\/]/u.test(command)) {
+    if (command === "./scripts/launch_codex_security_mcp_sdk")
+      command += ".cmd";
+    command = resolve(installedRoot, command);
+    if (!isWithin(installedRoot, command)) return;
+  }
+  return {
+    [PLUGIN_NAME]: { ...server, command, cwd, environment_id: environmentId },
+  };
+}
 
 function* competingPeers(servers: Record<string, unknown>) {
   for (const [name, settings] of Object.entries(servers)) {

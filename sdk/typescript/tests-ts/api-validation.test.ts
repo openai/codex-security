@@ -1,3 +1,5 @@
+import { windowsCredentialDenials } from "./support/windows-acl.js";
+import { preparePrivateLaunchRoot } from "../src/runtime.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { once } from "node:events";
 import {
@@ -362,6 +364,8 @@ describe("CodexSecurity finding validation", () => {
     });
     const credentialHome = captured.codex!.env!["CODEX_HOME"]!;
     const credentialDenies = {
+      [await preparePrivateLaunchRoot([])]: { ".": "deny" },
+      ...windowsCredentialDenials(),
       [credentialHome]: { ".": "deny" },
       [join(credentialHome, "deep-scan.toml")]: { ".": "deny" },
     };

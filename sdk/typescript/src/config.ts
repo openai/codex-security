@@ -1,3 +1,4 @@
+import { providerEnvironmentNames } from "./launch-profile-files.js";
 import { nodeErrorCode } from "./record.js";
 import type { ScanPricingContext } from "./cost-model.js";
 import { randomUUID } from "node:crypto";
@@ -221,6 +222,13 @@ export function validateScanCyberAccessProgram(
     );
 }
 
+export function providerEntry(config: Readonly<JsonObject>, id: unknown) {
+  const providers = config["model_providers"];
+  const entry =
+    typeof id === "string" && isObject(providers) ? providers[id] : undefined;
+  return isObject(entry) ? entry : undefined;
+}
+
 function bedrockPricingRegion(
   provider: JsonValue | undefined,
   environment: Readonly<Record<string, string | undefined>>,
@@ -299,12 +307,7 @@ export function scanProviderAuth(
   resolved = resolveCodexProfile(config),
 ) {
   const modelProvider = scanModelProvider(config);
-  const providers = resolved["model_providers"];
-  const entry =
-    typeof modelProvider === "string" && isObject(providers)
-      ? providers[modelProvider]
-      : undefined;
-  const provider = isObject(entry) ? entry : undefined;
+  const provider = providerEntry(resolved, modelProvider);
   let providerEnvKey: string | undefined;
   let providerManaged = false;
   if (
@@ -326,6 +329,7 @@ export function scanProviderAuth(
     modelProvider,
     providerEnvKey,
     providerManaged,
+    headerKeys: providerManaged ? providerEnvironmentNames({ provider }) : [],
     commandAuth: provider?.["auth"] != null,
   };
 }
@@ -341,12 +345,30 @@ export function resolveCommandAuthConfig(
     (selectedScanProfile(resolved) ?? resolved)["model_providers"] = providers;
     for (const provider of Object.values(providers)) {
       if (!isObject(provider) || !isObject(provider["auth"])) continue;
-      const auth = provider["auth"];
-      auth["cwd"] ??= ".";
-      resolveConfigPath(auth, "cwd", home);
+      provider["auth"] = resolveCommandDirectory(provider["auth"], home);
     }
   }
   return resolved;
+}
+
+function resolveCommandDirectory(auth: JsonObject, home: string) {
+  const resolved = { ...auth, cwd: auth["cwd"] ?? "." };
+  resolveConfigPath(resolved, "cwd", home);
+  return resolved;
+}
+
+/** Only the selected helper needs an override when leaving the user's working directory. */
+export function reviewAuthOverrides(resolved: JsonObject, home: string) {
+  const id = resolved["model_provider"];
+  const auth = providerEntry(resolved, id)?.["auth"];
+  if (typeof id !== "string" || !isObject(auth)) return [];
+  const cwd = resolveCommandDirectory(auth, home)["cwd"];
+  if (typeof cwd !== "string" || cwd === auth["cwd"]) return [];
+  // Codex reads the command and its arguments from the same home. Keep
+  // those settings out of the app-server process arguments.
+  return modelProviderConfigOverride({
+    model_providers: { [id]: { auth: { cwd } } },
+  });
 }
 
 /** @internal CLI dotted keys cannot represent provider IDs containing dots. */
@@ -757,6 +779,14 @@ export async function loadCodexConfig(
     config: deepMerge(defaults, effectiveOverrides),
     overrides: effectiveOverrides,
   };
+}
+
+/** @internal A partial Windows table must retain the default sandbox. */
+export function windowsSandboxConfig(value: JsonValue | undefined) {
+  return deepMerge(
+    { windows: DEFAULT_CODEX_CONFIG["windows"]! },
+    { windows: value ?? {} },
+  )["windows"]!;
 }
 
 /** @internal Preserve existing native Windows backend selections. */
