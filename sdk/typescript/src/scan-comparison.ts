@@ -20,6 +20,8 @@ import { characterCount, MAX_CODEX_INPUT_CHARACTERS } from "./codex-prompt.js";
 import type { CodexSecuritySurface, ScanAuthMode } from "./api.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
 import {
+  environmentApiKey,
+  filterProviderEnvironment,
   scanHelperEnvironment,
   withoutCodexHome,
   usesHostAuth,
@@ -1424,12 +1426,18 @@ export async function comparisonEnvironment(
   }
   const effectiveConfig =
     config ?? (await readCodexHomeConfig(environment, signal));
+  const resolved = resolveCodexProfile(effectiveConfig);
   const { commandAuth, modelProvider, providerManaged, providerEnvKey } =
-    scanProviderAuth(effectiveConfig);
+    scanProviderAuth(effectiveConfig, resolved);
   if (commandAuth) return withoutProviderKeys(environment);
-  // Standalone reviewers load their native provider from this home. Do not
-  // switch them to a managed account before selecting the provider inputs.
-  if (config === undefined && (providerManaged || providerEnvKey !== undefined))
+  // Standalone reviewers keep the native provider when it handles auth or
+  // its key is available. An unset key still permits a stored login.
+  if (
+    config === undefined &&
+    (providerManaged ||
+      (providerEnvKey !== undefined &&
+        environmentApiKey(environment, modelProvider, providerEnvKey) !== null))
+  )
     return environment;
   const provider = modelProvider ?? "openai";
   if (
@@ -1461,8 +1469,18 @@ export async function comparisonEnvironment(
     const canonicalCredentialHome = await prepareCredentialHome(source);
     await refreshChangedLogin(canonicalCredentialHome, signal);
     signal?.throwIfAborted();
+    // A standalone review switching homes must leave the original provider's
+    // keys and headers behind, including during the account probe.
+    const storedSource =
+      config === undefined && home !== canonicalCredentialHome
+        ? filterProviderEnvironment(
+            environment,
+            resolved["model_providers"],
+            undefined,
+          )
+        : environment;
     const storedEnvironment = {
-      ...withoutCodexHome(withoutProviderKeys(environment)),
+      ...withoutCodexHome(withoutProviderKeys(storedSource)),
       CODEX_HOME: canonicalCredentialHome,
     };
     const status = await nativeAccountStatus(

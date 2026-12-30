@@ -1014,6 +1014,35 @@ describe("semantic scan comparison", () => {
     },
   );
 
+  test("a blank provider key allows stored review without forwarding provider headers", async () => {
+    const home = await temporaryDirectory();
+    const state = join(home, "state");
+    const stored = join(state, "codex-home");
+    await mkdir(stored, { recursive: true, mode: 0o700 });
+    await writeConfig(
+      home,
+      selection({
+        ...provider,
+        env_key: "GATEWAY_KEY",
+        env_http_headers: { route: "GATEWAY_HEADER" },
+      }),
+    );
+    const selected = await comparisonEnvironment(
+      {
+        CODEX_HOME: home,
+        CODEX_SECURITY_STATE_DIR: state,
+        GATEWAY_KEY: "  ",
+        GATEWAY_HEADER: "synthetic",
+      },
+      async (_command, env) => {
+        expect(env).not.toHaveProperty("GATEWAY_HEADER");
+        return { authenticated: true, details: "Signed in" };
+      },
+    );
+    expect(selected["CODEX_HOME"]).toBe(await realpath(stored));
+    expect(selected).not.toHaveProperty("GATEWAY_HEADER");
+  });
+
   test("does not substitute managed login for an explicitly configured command provider", async () => {
     const home = await temporaryDirectory("codex-security-command-login-");
     const state = join(home, "state");
