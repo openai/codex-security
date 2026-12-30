@@ -656,6 +656,20 @@ jobs:
           --test-name-pattern="^(a final draft can resolve|standard checkpoints assign|grouped findings link)"
           plugins/codex-security/mcp-app/tests/test_compact_artifact_server.ts
           plugins/codex-security/mcp-app/tests/test_report_findings.ts
+      - name: Test scan identity, scoped drafts and remote matching on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(parent publication builds|candidate-derived task IDs|generated tasks reserve|anonymous and candidate|.* binds an unversioned directory|standard coverage reflects|.* binds its snapshot|stopping skips an invalid|a partial worker revision|a selected rejection|an unselected checkpoint|a loose checkpoint|a selected report sharing|remote matching folds|unscoped history|Standard model progress|testConcurrentCheckpoint|testDiscoveryWorkers|testCancellation|testTerminalRead|testDiscoveryDeadline|shutdown preserves)"
+          plugins/codex-security/mcp-app/tests/test_artifact_scan_draft.ts
+          plugins/codex-security/mcp-app/tests/test_artifact_scan_identity.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_comparison.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_list.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_progress.ts
+          plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
+          plugins/codex-security/mcp-app/tests/test_deep_scan_host_shutdown.ts
       - name: Test MCP helper paths on Windows
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app
