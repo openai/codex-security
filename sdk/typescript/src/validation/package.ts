@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { CodexSecurityError } from "../errors.js";
+import { pythonVersionKey } from "./python-version.js";
 
 export const cveIdSchema = z.string().regex(/^CVE-\d{4}-\d{4,}$/u);
 
@@ -32,6 +33,20 @@ export interface DependencyPackage {
   name: string;
 }
 
+export const packagePin = z.object({
+  ecosystem: z.enum(["npm", "PyPI", "Go", "crates.io", "Maven"]),
+  name: z.string().trim().min(1),
+  version: z.string().trim().min(1),
+});
+export type PackagePin = z.infer<typeof packagePin> & {
+  unverifiedPnpmRegistry?: true;
+};
+export type InstalledPackage = PackagePin & {
+  locations: string[];
+  roots?: string[];
+  lockfiles?: string[];
+};
+
 // PyPI folds separator runs. crates.io substitutes one hyphen per underscore.
 const nameSeparators = new Map([
   ["PyPI", /[-_.]+/gu],
@@ -54,6 +69,17 @@ export function advisoryKey({ ecosystem, name }: DependencyPackage) {
 
 export function pythonName(name: string) {
   return canonicalName(name, "PyPI");
+}
+
+export function packageKey({ ecosystem, name }: DependencyPackage) {
+  return ecosystem + ":" + (ecosystem === "PyPI" ? pythonName(name) : name);
+}
+
+export function releaseKey(pin: PackagePin) {
+  let version = pin.version;
+  if (pin.ecosystem === "npm") version = version.replace(/^v/u, "");
+  if (pin.ecosystem === "PyPI") version = pythonVersionKey(version) ?? version;
+  return JSON.stringify([packageKey(pin), version]);
 }
 
 type PackageName = { name: string; ecosystem?: string };

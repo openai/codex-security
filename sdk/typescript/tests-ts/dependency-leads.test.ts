@@ -11,9 +11,9 @@ import {
 import { dirname, join, posix } from "node:path";
 import {
   matchDependencies,
-  type InstalledPackage,
   type LeadRequest,
 } from "../src/dependency-leads.js";
+import type { InstalledPackage } from "../src/validation/package.js";
 import {
   ownsSource,
   readSource,
@@ -593,43 +593,6 @@ test("warns once about unsupported lockfiles that belong to the checkout", async
   expect(await installedPackages(strict)).toEqual([]);
 });
 
-test("uv pins share installed PyPI releases across equivalent spellings only", async () => {
-  await using tmp = await scopedTemporaryDirectory("python-release-");
-  const location = "site/demo-1.0rc1.dist-info/METADATA";
-  await writeFixture(tmp.path, location, "Name: Demo\nVersion: 1.0rc1\n");
-  const pin = (version: string) => `[[package]]
-name = "demo"
-version = "${version}"
-source = { registry = "https://pypi.org/simple" }
-`;
-  await writeFixture(
-    tmp.path,
-    "uv.lock",
-    pin("1.0.0-rc.1") + pin("1.0rc1+vendor"),
-  );
-  const packages = await installedPackages({
-    repository: tmp.path,
-    excludePaths: [],
-    signal: new AbortController().signal,
-  });
-  expect(packages).toEqual([
-    {
-      ecosystem: "PyPI",
-      name: "Demo",
-      version: "1.0rc1",
-      locations: [location],
-      lockfiles: ["uv.lock"],
-    },
-    {
-      ecosystem: "PyPI",
-      name: "demo",
-      version: "1.0rc1+vendor",
-      locations: [],
-      lockfiles: ["uv.lock"],
-    },
-  ]);
-});
-
 test("resolves an installed wheel from its own file list before delegating", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-wheel-");
   const repository = join(tmp.path, "repo");
@@ -808,19 +771,44 @@ test("warns once for affected missing releases and fails before model work in st
   expect(warnings[0]).toContain("--dependency-source");
 });
 
+const uvPin = (version: string) => `[[package]]
+name = "test-dep"
+version = "${version}"
+source = { registry = "https://pypi.org/simple" }
+`;
+
+test("uv pins and installed wheels share only equivalent PyPI releases", async () => {
+  await using tmp = await scopedTemporaryDirectory("python-release-");
+  const path = "site/test_dep-1.0rc1.dist-info/METADATA";
+  await writeFixture(tmp.path, path, "Name: Test_Dep\nVersion: 1.0rc1\n");
+  const versions = ["1.0.0-rc.1", "1.0rc1+vendor", "1!1.0rc1"];
+  await writeFixture(tmp.path, "uv.lock", versions.map(uvPin).join(""));
+
+  const packages = await installedPackages({
+    repository: tmp.path,
+    excludePaths: [],
+    signal: new AbortController().signal,
+  });
+  expect(packages).toMatchObject([
+    {
+      name: "Test_Dep",
+      version: "1.0rc1",
+      locations: [path],
+      lockfiles: ["uv.lock"],
+    },
+    { version: "1.0rc1+vendor", locations: [] },
+    { version: "1!1.0rc1", locations: [] },
+  ]);
+});
+
 test("an external wheel supplies source only for a matching lockfile release", async () => {
   await using tmp = await scopedTemporaryDirectory("external-wheel-");
   const repository = join(tmp.path, "repo");
   const scanDir = join(tmp.path, "work");
   const site = join(tmp.path, "venv");
   for (const path of [repository, scanDir, site]) await mkdir(path);
-  const lock = (version: string) => `[[package]]
-name = "test-dep"
-version = "${version}"
-source = { registry = "https://pypi.org/simple" }
-`;
-  await writeFile(join(repository, "uv.lock"), lock("1.0") + lock("2.0"));
-  const dist = join(site, "test_dep-1.0.dist-info");
+  await writeFile(join(repository, "uv.lock"), uvPin("1.0") + uvPin("2.0"));
+  const dist = join(site, "test_dep-1.0.0.dist-info");
   await mkdir(dist);
   await writeFile(join(dist, "METADATA"), "Name: Test_Dep\nVersion: 1.0.0\n");
   await writeFile(join(dist, "RECORD"), "decoder.py,,\nescape.py,,\n");
@@ -858,7 +846,7 @@ source = { registry = "https://pypi.org/simple" }
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({
         version: "1.0",
-        locations: [prefix + "test_dep-1.0.dist-info/METADATA"],
+        locations: [prefix + "test_dep-1.0.0.dist-info/METADATA"],
       });
       const call = toolServer(overrides)!;
       await writeJson(file, [{ ...rows[0], source: prefix + "decoder.py" }]);

@@ -229,6 +229,23 @@ export function ambiguousGitIpHost(url: string): boolean {
   return rawHost.toLowerCase() !== host;
 }
 
+export function invalidGitHttpRemote(url: string) {
+  const userinfo = /^https?:\/\/([^/?#]*)@/iu.exec(url)?.[1] ?? "";
+  // Git passes raw URL paths to its HTTP transport. Do not turn backslashes,
+  // controls or an encoded traversal into a match via web URL serialization.
+  return (
+    !/^https?:\/\//iu.test(url) ||
+    /[\\\x00-\x20\x7f?#]/u.test(url) ||
+    // libcurl accepts encoded userinfo but rejects multiple literal authority delimiters.
+    userinfo.includes("@") ||
+    // Git rejects a decoded line feed in credentials and libcurl rejects a NUL in usernames.
+    /%0a/iu.test(userinfo) ||
+    /^[^:]*%00/u.test(userinfo) ||
+    ambiguousGitIpHost(url) ||
+    ambiguousHostedHttpPath(url)
+  );
+}
+
 /** Match a Git checkout to an independently selected hosted repository. */
 export function hostedRepositoryMatches(
   source: { url: string; platform?: string },
@@ -241,21 +258,7 @@ export function hostedRepositoryMatches(
     source.url,
     github || source.platform === "gitlab",
   );
-  const userinfo = /^https?:\/\/([^/?#]*)@/iu.exec(url)?.[1] ?? "";
-  // Git passes raw URL paths to its HTTP transport. Do not turn backslashes,
-  // controls or an encoded traversal into a match via web URL serialization.
-  if (
-    !/^https?:\/\//iu.test(url) ||
-    /[\\\x00-\x20\x7f?#]/u.test(url) ||
-    // libcurl accepts encoded userinfo but rejects multiple literal authority delimiters.
-    userinfo.includes("@") ||
-    // Git rejects a decoded line feed in credentials and libcurl rejects a NUL in usernames.
-    /%0a/iu.test(userinfo) ||
-    /^[^:]*%00/u.test(userinfo) ||
-    ambiguousGitIpHost(url) ||
-    ambiguousHostedHttpPath(url)
-  )
-    return false;
+  if (invalidGitHttpRemote(url)) return false;
   // The local checkout's credentials and default HTTP port don't change the server path.
   const key = (value: string) =>
     hostedRepositoryUrlKey(

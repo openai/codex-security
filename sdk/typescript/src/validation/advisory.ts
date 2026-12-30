@@ -67,8 +67,18 @@ const affected = z.object({
   versions: z.array(z.string()).optional(),
 });
 const osvAffected = affected
-  .extend({ ecosystem_specific: z.unknown().optional() })
-  .transform(({ ecosystem_specific, ...entry }) => {
+  .extend({
+    ecosystem_specific: z.unknown().optional(),
+    database_specific: z.unknown().optional(),
+  })
+  .transform(({ ecosystem_specific, database_specific, ...entry }) => {
+    if (entry.package?.ecosystem === "GitHub Actions") {
+      const upper =
+        asRecord(database_specific)?.["last_known_affected_version_range"];
+      // Null means OSV supplied no bound. Older snapshots dropped this field.
+      if (upper === undefined || typeof upper === "string")
+        return { ...entry, last_known_affected_version_range: upper ?? null };
+    }
     const schema =
       entry.package?.ecosystem === "crates.io"
         ? rustAffects
@@ -152,6 +162,7 @@ const advisoryFields = {
   affected: z.array(
     affected.extend({
       ecosystem_specific: z.union([goImports, rustAffects]).optional(),
+      last_known_affected_version_range: z.string().nullish(),
     }),
   ),
 };
@@ -630,7 +641,14 @@ export function compareVersions(scheme: string, left: string, right: string) {
     return semverCompare(left, right);
 }
 
-const semverEcosystems = new Set(["npm", "Go", "crates.io", "Hex", "SwiftURL"]);
+const semverEcosystems = new Set([
+  "npm",
+  "Go",
+  "crates.io",
+  "Hex",
+  "SwiftURL",
+  "GitHub Actions",
+]);
 
 // Ecosystem release order. Some ecosystems have separate equality rules for lists.
 const releaseOrder = new Map([
@@ -770,6 +788,7 @@ export function anyAffected(values: (boolean | undefined)[]) {
 
 // GitHub and OSV use different ecosystem labels. Keep the original records intact.
 const githubEcosystems = new Map([
+  ["actions", "GitHub Actions"],
   ["pip", "PyPI"],
   ["go", "Go"],
   ["maven", "Maven"],
@@ -798,19 +817,65 @@ export function githubPackages(advisory: Pick<Advisory, "vulnerabilities">) {
   });
 }
 
+// Only explicit tag matches can resolve moving Actions refs such as v1.
+function movingTag(version: string) {
+  return /^v?(\d+(?:\.\d+)?)$/u.exec(version)?.[1];
+}
+
+function affectedActionVersion(version: string, entry: Affected) {
+  const { versions = [], ranges = [] } = entry;
+  const moving = movingTag(version);
+  if (!moving && !semverValid(version)) return;
+  const alias = version.startsWith("v") ? version.slice(1) : `v${version}`;
+  if (versions.includes(alias)) return true;
+  if (moving) return;
+  if (!ranges.length) return versions.length ? false : undefined;
+
+  // OSV enumerates the tags covered by a Git range alongside the releases.
+  const releases = ranges.filter((r) => r.type !== "GIT" || !versions.length);
+  if (!releases.length) return;
+  const upper = entry.last_known_affected_version_range;
+  const hasGitTags = releases.length < ranges.length;
+  function match(range: Range) {
+    if (range.type !== "ECOSYSTEM")
+      return inRange(version, range, "GitHub Actions");
+    if (upper === undefined) return;
+    const { events } = range;
+    if (upper === null) {
+      if (events.every((e) => "introduced" in e)) return;
+      const hit = inRange(version, range, "GitHub Actions");
+      // An unlisted tag may fall between a single affected tag and its fix.
+      return hit && hasGitTags ? undefined : hit;
+    }
+    // GitHub may report an upper bound before the first fix.
+    const start = events.find((e) => "introduced" in e);
+    const fix = events.find((e) => "fixed" in e);
+    if (
+      !start ||
+      events.length !== (fix ? 2 : 1) ||
+      !upper.trimStart().startsWith("<")
+    )
+      return;
+    const bounds = `>= ${start.introduced}, ${upper}`;
+    return githubRange("GitHub Actions", version, bounds, fix?.fixed);
+  }
+  return anyAffected(releases.map(match));
+}
+
 export function affectedByOsvEntry(
   ecosystem: string,
   version: string,
-  entry: Pick<Affected, "ranges" | "versions">,
+  entry: Affected,
   query: "release" | "source" = "source",
 ) {
-  const versions = entry.versions ?? [];
+  const { versions = [], ranges = [] } = entry;
   if (versions.includes(version)) return true;
+  if (ecosystem === "GitHub Actions")
+    return affectedActionVersion(version, entry);
   if (ecosystem === "SwiftURL" && /^v?\d/u.test(version)) {
     const tag = version.startsWith("v") ? version.slice(1) : `v${version}`;
     if (versions.includes(tag)) return true;
   }
-  const ranges = entry.ranges ?? [];
   const publicRange =
     ecosystem === "PyPI" &&
     !version.includes("+") &&
@@ -862,10 +927,6 @@ function githubRange(
   range: string,
   patched?: string | null,
 ) {
-  const semver = semverEcosystems.has(ecosystem);
-  const compare = releaseComparator(ecosystem, semver);
-  if (!compare || compare(version, version) === undefined) return;
-  const boundary = (v: string) => (semver ? semverBoundary(v) : v);
   const bounds = new Map<string, string>();
   for (const term of range.split(",")) {
     const [, op, value] =
@@ -877,6 +938,15 @@ function githubRange(
   const lower = bounds.get(">") ?? bounds.get(">=");
   const upper = bounds.get("<") ?? bounds.get("<=");
   if (bounds.size > 1 && (bounds.size !== 2 || !lower || !upper)) return;
+  const tag = ecosystem === "GitHub Actions" && exact && movingTag(exact);
+  if (tag) {
+    if (!patched && tag === movingTag(version)) return true;
+    return semverValid(version) ? false : undefined;
+  }
+  const semver = semverEcosystems.has(ecosystem);
+  const compare = releaseComparator(ecosystem, semver);
+  if (!compare || compare(version, version) === undefined) return;
+  const boundary = (v: string) => (semver ? semverBoundary(v) : v);
   // GitHub uses >= 0 for all versions, including Go pseudo-versions.
   const first = exact ?? lower;
   const start = first && bounds.get(">=") !== "0" ? boundary(first) : undefined;

@@ -5,7 +5,7 @@ import {
   packageKey,
   releaseKey,
   type InstalledPackage,
-} from "./dependency-leads.js";
+} from "./validation/package.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";
@@ -276,6 +276,7 @@ export async function installedPackages({
   const {
     packages: declared,
     unresolved,
+    unresolvedModules,
     unresolvedParents,
   } = projectDependencies(projects);
   for (const { path } of files) {
@@ -290,6 +291,10 @@ export async function installedPackages({
     warn?.(
       `Could not resolve ${unresolvedParents.length} Maven parent POM${unresolvedParents.length === 1 ? "" : "s"} with version ranges in the checkout: ${unresolvedParents.slice(0, 3).join(", ")}. Inherited dependencies may be missing.`,
     );
+  if (unresolvedModules.length)
+    warn?.(
+      `Could not resolve ${unresolvedModules.length} Maven module path${unresolvedModules.length === 1 ? "" : "s"} in the checkout: ${unresolvedModules.slice(0, 3).join(", ")}. Local dependencies may be reported as external.`,
+    );
   if (malformed.size) {
     incomplete(
       `Could not parse ${malformed.size} dependency lockfile${malformed.size === 1 ? "" : "s"}: ${examples(malformed)}.`,
@@ -300,15 +305,15 @@ export async function installedPackages({
     warn?.(
       `Skipped ${unsupported.length} unsupported dependency lockfile${unsupported.length === 1 ? "" : "s"}: ${unsupported.sort().slice(0, 3).join(", ")}. Versions listed only there were not checked.`,
     );
-  const packages = [...releases.values()];
   if (skipped.length) {
     const message = uvCoverageWarning(
       files,
-      packages,
+      releases,
       skipped.filter(({ path }) => !malformed.has(path)),
     );
     if (message) incomplete(message);
   }
+  const packages = [...releases.values()];
   assignPythonSites(packages);
   return packages;
 }
@@ -317,7 +322,7 @@ type SkippedUvRelease = { key: string; path: string; host: string };
 
 function uvCoverageWarning(
   files: MetadataFile[],
-  packages: InstalledPackage[],
+  releases: ReadonlyMap<string, InstalledPackage>,
   skipped: SkippedUvRelease[],
 ) {
   // Every uv.lock bounds its own project, even if it lists no private releases.
@@ -325,10 +330,9 @@ function uvCoverageWarning(
   for (const file of files)
     if (file.parse === uvPackages)
       projects.set(posix.dirname(file.path), new Set());
-  for (const pin of packages) {
-    if (pin.ecosystem !== "PyPI" || !pin.locations.length) continue;
-    const key = releaseKey(pin);
-    for (const location of pin.locations) {
+  for (const [key, { ecosystem, locations }] of releases) {
+    if (ecosystem !== "PyPI") continue;
+    for (const location of locations) {
       let dir = posix.dirname(location);
       while (dir !== "." && !projects.has(dir)) dir = posix.dirname(dir);
       projects.get(dir)?.add(key);

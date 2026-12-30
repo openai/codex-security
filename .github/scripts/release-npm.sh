@@ -18,7 +18,10 @@ install_release_npm() {
   local digest
   mkdir "$release_npm_bin" || return 1
   curl -fsS "https://openai.firewall.socket.dev/npm/npm/-/npm-$release_npm_version.tgz" > "$archive" || return 1
-  digest="$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" || return 1
+  digest=$(
+    set -o pipefail
+    openssl dgst -sha512 -binary "$archive" | openssl base64 -A
+  ) || return 1
   if [[ "$digest" != "$release_npm_sha512" ]]; then
     echo "Unexpected release npm archive digest" >&2
     return 1
