@@ -6,7 +6,7 @@ import {
 import { findingEntry } from "./value.js";
 import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
-import { workflowDigest } from "./finding-workflow.js";
+import { canonicalDigest } from "./record.js";
 import { readKnowledgeBaseSnapshot } from "./knowledge-base.js";
 import type { DocumentRoots } from "./prompt-files.js";
 import type { Finding } from "./models.js";
@@ -140,7 +140,7 @@ export async function classifySeverityInternal(
   const knowledge = options.knowledgeBasePaths?.length
     ? await readDocuments(options.knowledgeBasePaths, options.signal, roots)
     : null;
-  const rubricCheckpointSha256 = workflowDigest(rubric);
+  const rubricCheckpointSha256 = canonicalDigest(rubric);
   const metadata = {
     schemaVersion: 1 as const,
     classificationRuns,
@@ -156,7 +156,7 @@ export async function classifySeverityInternal(
               ? hash("sha256", rubric[0]!)
               : rubricCheckpointSha256,
         }),
-    knowledgeBaseSha256: knowledge === null ? null : workflowDigest(knowledge),
+    knowledgeBaseSha256: knowledge === null ? null : canonicalDigest(knowledge),
   };
   const result: SeverityClassification = { ...metadata, assessments: [] };
   const checkpoint = await begin?.([...ids], {
@@ -166,7 +166,7 @@ export async function classifySeverityInternal(
   const cached = new Map(checkpoint?.assessments.map(findingEntry));
   for (const finding of findings) {
     options.signal?.throwIfAborted();
-    const inputSha256 = workflowDigest(finding);
+    const inputSha256 = canonicalDigest(finding);
     const previous = cached.get(finding.findingId);
     if (previous?.inputSha256 === inputSha256) {
       validateSeverityClassification({ ...result, assessments: [previous] }, [
@@ -240,7 +240,7 @@ export function validateSeverityClassification(
     if (
       !finding ||
       assessment.occurrenceId !== (finding.occurrenceId ?? null) ||
-      assessment.inputSha256 !== workflowDigest(finding) ||
+      assessment.inputSha256 !== canonicalDigest(finding) ||
       (assessment.source === "rubric") !== (result.rubricSha256 !== null) ||
       (assessment.source === "rubric"
         ? !isRubricDecision(assessment)

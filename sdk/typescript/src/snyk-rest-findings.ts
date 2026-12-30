@@ -1,5 +1,4 @@
 import {
-  canonicalNumber,
   validateExternalEvidence,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
@@ -36,7 +35,7 @@ import {
   hostedRepositoryUrl,
   type HostedScannerHttpOptions,
 } from "./hosted-scanner-http.js";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord, canonicalNumber, isRecord } from "./record.js";
 import { isSafeNonNegativeInteger } from "./value.js";
 import { checkSnykTokenOrigin, snykApiToken } from "./snyk-token-origin.js";
 import { z } from "zod";

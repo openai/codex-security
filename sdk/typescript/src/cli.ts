@@ -213,7 +213,11 @@ import {
   formatItemCount,
   type DeepScanProgress,
 } from "./scan-progress.js";
-import { asRecord, isRecord as isJsonObject } from "./record.js";
+import {
+  asRecord,
+  canonicalDigest,
+  isRecord as isJsonObject,
+} from "./record.js";
 import { suggestOwnersInternal } from "./suggest-owners.js";
 import { parseImportedFindings } from "./findings-import.js";
 import { publishScanToCustom } from "./custom-publish.js";
@@ -375,7 +379,6 @@ import {
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
 import { restoreScanKnowledge, scanInputIdentity } from "./scan-inputs.js";
-import { workflowDigest } from "./finding-workflow.js";
 import {
   DeduplicateScanResultSchema,
   recoveredUsage,
@@ -13654,7 +13657,7 @@ async function prepareMultiPassRuntime(
     judge: options.judgeModel ?? config.model,
   };
   // Only a digest crosses into the controller or binds a checkpoint.
-  const digest = workflowDigest({
+  const digest = canonicalDigest({
     ...config,
     models,
     provider,
@@ -16057,8 +16060,8 @@ async function executeScan(
         ? (["scanPromptSha256", "knowledgeBase"] as const)
             .filter(
               (key) =>
-                workflowDigest(previousInputs[key] ?? null) !==
-                workflowDigest(currentInputs[key] ?? null),
+                canonicalDigest(previousInputs[key] ?? null) !==
+                canonicalDigest(currentInputs[key] ?? null),
             )
             .map((key) =>
               key === "scanPromptSha256"

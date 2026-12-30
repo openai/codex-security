@@ -5,7 +5,7 @@ import { VERSION } from "../version.js";
 import { notify } from "../value.js";
 import { sha256Text } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
-import { workflowDigest } from "../finding-workflow.js";
+import { canonicalDigest } from "../record.js";
 import { commandGitProtectionRoots } from "../local-git-metadata.js";
 import { runController, type MultiPassProgress } from "./controller.js";
 import type { MultiPassPatchResult } from "./contracts.js";
@@ -348,7 +348,7 @@ export async function runMultiPassWorker(
     submodules,
     autocrlf,
   } = input;
-  const fingerprint = workflowDigest({
+  const fingerprint = canonicalDigest({
     version: VERSION,
     repository,
     commit,
