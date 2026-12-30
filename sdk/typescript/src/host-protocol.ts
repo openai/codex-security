@@ -1,5 +1,5 @@
 import { parseUniqueJson } from "./json-keys.ts";
-import { recordFrames } from "./record-lines.ts";
+import { jsonLineStream } from "./json-lines.js";
 import { isErrored, type Readable, Writable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { z } from "zod";
@@ -115,7 +115,7 @@ export async function runHostProtocol(
     complete(2);
     stream?.destroy();
   };
-  const frames = recordFrames(input, () => fail(-32700, "Invalid UTF-8."));
+  const frames = jsonLineStream(input, () => fail(-32700, "Invalid UTF-8."));
   let activeRun: Promise<void> | undefined;
   const send = async (message: object, onFlushed?: () => void) => {
     // Optional metadata rides the required write. It never opens another

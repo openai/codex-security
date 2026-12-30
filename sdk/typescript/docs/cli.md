@@ -3454,6 +3454,10 @@ contain other tasks, so its children need their own scan association.
 When a scan completes, fails, or is canceled, local history retains the observed
 IDs and links even if you replace the output directory or remove the receipts.
 Older scans depend on the registrations and receipts still available.
+If a saved log changes owners during export, retry after the files stop
+changing. A live scan keeps the usage already measured and reports partial
+coverage when it detects another session at the same path.
+
 To keep events, export `scans logs SCAN_ID --json` before the native logs expire.
 Keep exports private because they can include prompts and source code.
 

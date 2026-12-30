@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
+import { jsonLines } from "./json-lines.mjs";
 
 // Native startup needs provider identity and auth selection, while exec reads
 // the full provider configuration from its private profile file.
@@ -222,7 +222,7 @@ async function* execute(options, args, input, signal) {
   });
   const stderr = [];
   child.stderr.on("data", (chunk) => stderr.push(chunk));
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const lines = jsonLines(child.stdout);
   const running = () => child.exitCode === null && child.signalCode === null;
   // spawn sends SIGTERM on abort. Escalate even if the child stops emitting events.
   let force;

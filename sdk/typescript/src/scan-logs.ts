@@ -132,25 +132,29 @@ export function readSavedScanLogs(
 
 type SessionLog = NonNullable<Awaited<ReturnType<typeof findScanSession>>>;
 
+function sessionHeader(
+  first: Record<string, unknown> | undefined,
+  path: string,
+) {
+  if (first?.["type"] !== "session_meta" || !isRecord(first["payload"])) return;
+  const metadata = first["payload"];
+  const threadId = metadata["id"];
+  if (typeof threadId !== "string") return;
+  const timestamp = metadata["timestamp"];
+  return {
+    threadId,
+    parentThreadId: sessionParentThreadId(metadata),
+    startedAt: sessionStartedAt(timestamp),
+    timestamp: typeof timestamp === "string" ? timestamp : null,
+    workingDirectory: sessionWorkingDirectory(metadata["cwd"]),
+    path,
+  };
+}
+
 async function* scanSessions(directory: string, damage: HeaderDamage) {
   for await (const path of sessionFiles(directory)) {
-    const first = await firstSessionEvent(path, damage);
-    if (first?.["type"] !== "session_meta" || !isRecord(first["payload"]))
-      continue;
-    const metadata = first["payload"];
-    const threadId = metadata["id"];
-    if (typeof threadId !== "string") continue;
-    yield {
-      threadId,
-      parentThreadId: sessionParentThreadId(metadata),
-      startedAt: sessionStartedAt(metadata["timestamp"]),
-      timestamp:
-        typeof metadata["timestamp"] === "string"
-          ? metadata["timestamp"]
-          : null,
-      workingDirectory: sessionWorkingDirectory(metadata["cwd"]),
-      path,
-    };
+    const session = sessionHeader(await firstSessionEvent(path, damage), path);
+    if (session) yield session;
   }
 }
 
@@ -338,7 +342,17 @@ export async function readScanLogs(options: ScanLogOptions) {
       { index: number; start: number; beforeScan: boolean } | undefined;
     let replaying = false;
     let inTurn = false;
+    let first = true;
     for await (const event of sessionEvents(session.path)) {
+      // Reopening the path can reach another rollout. Only later headers
+      // on this stream can represent copied history from a different owner.
+      if (first) {
+        if (!isDeepStrictEqual(sessionHeader(event, session.path), session))
+          throw new CodexSecurityError(
+            "Saved session changed during log export. Retry the export.",
+          );
+        first = false;
+      }
       const payload = asRecord(event["payload"]);
       if (event["type"] === "session_meta")
         replaying = payload?.["id"] !== threadId;

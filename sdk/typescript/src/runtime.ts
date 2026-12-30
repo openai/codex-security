@@ -92,7 +92,7 @@ import {
   win32,
 } from "node:path";
 import { promisify } from "node:util";
-import { recordFrames } from "./record-lines.js";
+import { jsonLines } from "./json-lines.js";
 import type { Duplex } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { crc32 } from "node:zlib";
@@ -3469,14 +3469,10 @@ export function openCodexStdio(
   signal?: AbortSignal,
   onDiagnostic?: (chunk: string) => void,
 ) {
-  const lines = child.stdout.pipe(recordFrames(child.stdout));
-  const closeLines = () => {
-    child.stdout.unpipe(lines);
-    // Another stdout listener can cancel during delivery of this chunk.
-    queueMicrotask(() => lines.end());
-  };
+  const lines = jsonLines(child.stdout);
+  // Another stdout listener can cancel during delivery of this chunk.
+  const closeLines = () => queueMicrotask(lines.close);
   child.stdout.once("close", closeLines);
-  child.stdout.on("error", (error) => lines.destroy(error));
   const errors: { process?: Error; input?: Error; stderr: string } = {
     stderr: "",
   };
