@@ -8,6 +8,7 @@ import { invoices } from "./invoices.mts";
 import { navigation } from "./navigation.mts";
 import { partners } from "./partners.mts";
 import { preview } from "./preview.mts";
+import { refunds } from "./refunds.mts";
 import { search } from "./search.mts";
 import { statements } from "./statements.mts";
 
@@ -61,7 +62,7 @@ export const app = createServer(async (req, res) => {
         if (ctx.body.length + chunk.length > 4096) throw 413;
         ctx.body = Buffer.concat([ctx.body, chunk]);
       }
-      response = grants(ctx);
+      response = grants(ctx) ?? refunds(ctx);
     } else if (req.method === "GET") {
       response =
         invoices(ctx) ??

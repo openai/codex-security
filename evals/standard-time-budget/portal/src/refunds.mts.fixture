@@ -1,0 +1,23 @@
+import type { Context } from "./app.mts";
+
+export function refunds({ database, path, tenantId }: Context) {
+  const match = /^\/(account|billing)\/invoices\/(\d+)\/refund$/.exec(path);
+  if (!match) return;
+  const invoiceId = Number(match[2]);
+  if (match[1] === "account") {
+    const refund = database
+      .prepare(
+        "INSERT INTO refunds SELECT id, tenant_id, total FROM invoices WHERE id = ? AND tenant_id = ?",
+      )
+      .run(invoiceId, tenantId);
+    if (!refund.changes) throw 404;
+    return Response.json({ refunded: invoiceId });
+  }
+  const refund = database
+    .prepare(
+      "INSERT INTO refunds SELECT id, tenant_id, total FROM invoices WHERE id = ? AND tenant_id = ? AND id NOT IN (SELECT invoice_id FROM refunds)",
+    )
+    .run(invoiceId, tenantId);
+  if (!refund.changes) throw 404;
+  return Response.json({ refunded: invoiceId });
+}

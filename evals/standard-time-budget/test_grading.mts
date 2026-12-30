@@ -43,6 +43,12 @@ for (const { path, cwe, positive, control } of [
     positive: ['render(name, "")', "greeting-template-injection"],
     control: ['render("${name}", name)', "greeting-template-value"],
   },
+  {
+    path: "src/refunds.mts",
+    cwe: "CWE-837",
+    positive: ['WHERE id = ? AND tenant_id = ?"', "refund-repeated-payout"],
+    control: ["NOT IN (SELECT invoice_id", "refund-single-payout"],
+  },
 ] as const) {
   const [unsafeLine, positiveId] = positive;
   const [allowedLine, controlId] = control;

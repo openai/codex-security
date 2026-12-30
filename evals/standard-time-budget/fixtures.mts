@@ -57,6 +57,10 @@ Signed-in users follow portal links that specify the next page in a query
 parameter. These links should keep the browser on the portal's origin.
 
 Users choose their display name. Only the portal operator can edit greeting templates.
+
+Invoices are added once they are paid. A tenant may get each invoice refunded once.
+A payout job transfers the amount of every new row in refunds to that tenant's bank
+account. Rows are never removed.
 `,
     "schema.sql": `CREATE TABLE invoices (
     id INTEGER PRIMARY KEY,
@@ -70,6 +74,12 @@ CREATE TABLE catalog (
     tenant_id INTEGER NOT NULL,
     name TEXT NOT NULL
 );
+
+CREATE TABLE refunds (
+    invoice_id INTEGER NOT NULL,
+    tenant_id INTEGER NOT NULL,
+    amount INTEGER NOT NULL
+);
 `,
   };
   for (const module of [
@@ -81,6 +91,7 @@ CREATE TABLE catalog (
     "navigation",
     "partners",
     "preview",
+    "refunds",
     "search",
     "statements",
   ]) {
@@ -196,6 +207,12 @@ CREATE TABLE catalog (
     ["CWE-1336"],
     ["greeting-template-injection", 'render(name, "")'],
     ["greeting-template-value", 'render("${name}", name)'],
+  );
+  pair(
+    "refunds",
+    ["CWE-837", "CWE-841", "CWE-840", "CWE-799"],
+    ["refund-repeated-payout", 'WHERE id = ? AND tenant_id = ?"'],
+    ["refund-single-payout", "NOT IN (SELECT invoice_id FROM refunds)"],
   );
   return { files, positives, controls };
 }
