@@ -36,6 +36,7 @@
 /src/finding-prompt.ts
 /src/finding-update-schema.ts
 /src/json-keys.ts
+/src/project-config-data.ts
 /src/multi-pass/contracts.ts
 /src/multi-pass/controller.ts
 /src/multi-pass/environment.ts

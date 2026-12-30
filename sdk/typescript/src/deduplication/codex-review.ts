@@ -35,11 +35,9 @@ import { configuredCodexHome, readCodexHomeConfig } from "../auth.js";
 import {
   DEFAULT_CODEX_CONFIG,
   inlineToml,
-  modelProviderConfigOverride,
   normalizeLegacyWindowsSandboxOverride,
-  resolveCommandAuthConfig,
   resolveCodexProfile,
-  scanProviderAuth,
+  reviewAuthOverrides,
 } from "../config.js";
 import {
   reviewErrorInstructions,
@@ -255,13 +253,11 @@ export class CodexReviewRunner {
           expandHome(inheritedSqliteHome, environment),
         );
       }
-      if (scanProviderAuth(config, executionConfig).commandAuth) {
-        args.push(
-          ...modelProviderConfigOverride(
-            resolveCommandAuthConfig(config, configuredCodexHome(environment)),
-          ).flatMap((value) => ["--config", value]),
-        );
-      }
+      for (const value of reviewAuthOverrides(
+        executionConfig,
+        configuredCodexHome(environment),
+      ))
+        args.push("--config", value);
       const stateDatabase = join(
         codexSecurityStateDirectory(environment),
         "workbench.sqlite3",

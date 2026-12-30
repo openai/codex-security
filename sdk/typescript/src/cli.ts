@@ -312,7 +312,6 @@ import {
   createBulkScanDiscoveryDependencies,
   createTerminalPrompt,
   runBulkScanWizard,
-  type BulkScanDiscoveryDependencies,
   type BulkScanPrompt,
 } from "./bulk-scan-discovery.js";
 import {
@@ -2039,7 +2038,6 @@ interface CliDependencies {
       lfsOptions?: readonly string[];
     },
   ): Promise<string>;
-  bulkScan?: BulkScanDiscoveryDependencies;
   planComponents?: typeof planComponents;
   linearClient?: LinearClientFactory;
   importGitHubAlerts?: typeof importGitHubCodeScanningAlerts;
@@ -8012,12 +8010,11 @@ export async function main(
           let githubHost: string | undefined;
           if (args.input === undefined) {
             const wizard = await runBulkScanWizard(
-              dependencies.bulkScan ??
-                createBulkScanDiscoveryDependencies({
-                  output: errorOutput,
-                  now: dependencies.now,
-                  currentDirectory: dependencies.currentDirectory,
-                }),
+              createBulkScanDiscoveryDependencies({
+                output: errorOutput,
+                now: dependencies.now,
+                currentDirectory: dependencies.currentDirectory,
+              }),
               signal,
               settings.outputDir,
             );
@@ -14125,6 +14122,9 @@ async function runSkill(
   let overrides = options.skillOverrides
     ? structuredClone(options.skillOverrides)
     : skillOverrides(configuration);
+  // Reuse an automatic model selection on subsequent patch and verification turns.
+  if (configuration.model !== undefined)
+    overrides["model"] ??= configuration.model;
   Object.assign(overrides, options.scanOverrides);
   const { model, reasoningEffort } = scanModelConfiguration(
     await mergedCodexConfig({ codexOverrides: overrides }),
@@ -14312,9 +14312,9 @@ async function runSkill(
         configure(`daybreak=${inlineToml(overrides["daybreak"])}`);
       for (const [key, value] of Object.entries(options.daybreakFeatures ?? {}))
         configure(`features.${key}=${inlineToml(value)}`);
-      for (const value of configuration.codex)
-        if (value.startsWith("analytics.") || value.startsWith("analytics="))
-          configure(value);
+      const analytics = overrides["analytics"];
+      if (isJsonObject(analytics) && analytics["enabled"] !== undefined)
+        configure(`analytics.enabled=${inlineToml(analytics["enabled"])}`);
       if (options.otel !== undefined)
         configure(`otel=${inlineToml(options.otel)}`);
       if (provider !== undefined)
@@ -15571,7 +15571,7 @@ async function executeScan(
         showCost,
         model: effectiveModel,
         pricingContext: scanPricingContext(
-          effectiveConfiguration,
+          resolvedConfiguration,
           dependencies.environment,
         ),
         ...(arguments_.maxCostUsd === undefined
@@ -16618,21 +16618,20 @@ async function executeScan(
       patchStatus = await runFindingPatches(
         selected,
         patches,
-        {
-          codex: [
-            ...(explicitScanModel || implicitDaybreak
-              ? [`model=${quoteTomlString(effectiveModel.model)}`]
-              : []),
-            `model_reasoning_effort=${quoteTomlString(effectiveModel.reasoningEffort)}`,
-            `daybreak=${inlineToml(resolvedConfiguration["daybreak"] ?? false)}`,
-            ...(isJsonObject(analytics) && analytics["enabled"] !== undefined
-              ? [`analytics.enabled=${JSON.stringify(analytics["enabled"])}`]
-              : []),
-          ],
-        },
+        { codex: [] },
         errorOutput,
         snapshots.dependencies,
         {
+          skillOverrides: {
+            ...(explicitScanModel || implicitDaybreak
+              ? { model: effectiveModel.model }
+              : {}),
+            model_reasoning_effort: effectiveModel.reasoningEffort,
+            daybreak: resolvedConfiguration["daybreak"] ?? false,
+            ...(isJsonObject(analytics) && analytics["enabled"] !== undefined
+              ? { analytics: { enabled: analytics["enabled"] } }
+              : {}),
+          },
           ...providerOptions,
           scanOverrides,
           requestMetadata: codexSecurityRequestContext(resolvedConfiguration, {
@@ -17610,16 +17609,21 @@ function parseCodexOverrideValues(
     ) {
       throw new CodexSecurityError("Invalid --codex key");
     }
-    let parsed: unknown;
+    let document;
     try {
-      parsed = parseToml(`value = ${literal}`, {
+      document = parseToml(`value = ${literal}`, {
         integersAsBigInt: "asNeeded",
-      })["value"];
+      });
     } catch {
       throw new CodexSecurityError(
         "Invalid --codex TOML value. Preserve string quotes in the shell, for example: --codex \"model_reasoning_effort='high'\".",
       );
     }
+    if (Object.keys(document).length !== 1)
+      throw new CodexSecurityError(
+        "Use a separate --codex flag for each KEY=VALUE.",
+      );
+    const parsed = document["value"];
     if (!isJsonSetting(parsed))
       throw new CodexSecurityError("--codex values must be JSON-compatible.");
     let cursor = result;

@@ -197,6 +197,17 @@ export async function resolveSecurityPolicyTarget(
   path = ".",
   signal?: AbortSignal,
 ): Promise<SecurityPolicyTarget> {
+  const target = await bindPolicyTarget(repository, path, signal);
+  await policyReader(target, signal).checkGit(target.targetPath);
+  await readSecurityPolicy(target.targetPath);
+  return target;
+}
+
+async function bindPolicyTarget(
+  repository: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<SecurityPolicyTarget> {
   const selectedRoot = await normalizeRepository(repository, signal);
   const normalized = await normalizeSourceTarget(selectedRoot, [path], signal);
   const directory = await realpath(join(selectedRoot, normalized.paths[0]));
@@ -213,8 +224,6 @@ export async function resolveSecurityPolicyTarget(
     targetPath: join(directory, "SECURITY.md"),
   };
   securityPolicyRepositoryBindings.set(target, binding);
-  await policyReader(target, signal).checkGit(target.targetPath);
-  await readSecurityPolicy(target.targetPath);
   return target;
 }
 
@@ -1038,8 +1047,7 @@ export async function securityPolicyDiff(
   signal?: AbortSignal,
 ): Promise<string> {
   draft = { ...draft };
-  const target = await resolveDraftTarget(draft, signal);
-  await requireUnchangedSecurityPolicy(target, draft, signal);
+  await requireCurrentDraft(draft, signal);
   if (draft.previousContent === draft.content) return "";
   if (typeof python === "function") await python();
   const label = relative(draft.repository, draft.targetPath)
@@ -1052,11 +1060,7 @@ export async function securityPolicyDiff(
     diffLabel(`b/${label}`),
     signal,
   );
-  await requireUnchangedSecurityPolicy(
-    await resolveDraftTarget(draft, signal),
-    draft,
-    signal,
-  );
+  await requireCurrentDraft(draft, signal);
   return diff;
 }
 
@@ -1073,11 +1077,11 @@ export function formatSecurityPolicyText(
   );
 }
 
-async function resolveDraftTarget(
+async function requireCurrentDraft(
   draft: SecurityPolicyDraft,
   signal?: AbortSignal,
-): Promise<SecurityPolicyTarget> {
-  const target = await resolveSecurityPolicyTarget(
+): Promise<void> {
+  const target = await bindPolicyTarget(
     draft.repository,
     dirname(draft.targetPath),
     signal,
@@ -1091,7 +1095,7 @@ async function resolveDraftTarget(
       "The security-policy destination changed. Review a new draft before writing.",
     );
   }
-  return target;
+  await requireUnchangedSecurityPolicy(target, draft, signal);
 }
 
 function validatePolicyContent(

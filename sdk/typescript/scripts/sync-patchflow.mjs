@@ -29,6 +29,7 @@ for (const module of [
   "finding-prompt",
   "finding-update-schema",
   "json-keys",
+  "project-config-data",
   "multi-pass/contracts",
   "multi-pass/controller",
   "multi-pass/environment",
