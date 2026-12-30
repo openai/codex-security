@@ -1,6 +1,6 @@
 import { lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, posix } from "node:path";
+import { isAbsolute, join, posix, relative, sep } from "node:path";
 import { z } from "zod";
 import type { CodexSecuritySurface, ScanAuthMode } from "./api.js";
 import {
@@ -347,12 +347,19 @@ async function inventoryFiles(
         // to the scan root while using the checkout's own index and ignore rules.
         const name = utf8.decode(bytes);
         const nested = await directGitChild(repository, name);
+        if (!nested) continue;
+        // The index may still use the old spelling after a case-only rename.
+        // Apply exclusions to the checkout before reading its own index.
+        const stored = pathBytes(
+          relative(repository, nested).split(sep).join("/"),
+        );
         if (
-          !nested ||
+          skip?.(stored) ||
           !(await lstat(join(nested, ".git")).catch(nullIfMissingFile))
         )
           continue;
-        const skipChild = skip && ((child: string) => skip(path + "/" + child));
+        const skipChild =
+          skip && ((child: string) => skip(stored + "/" + child));
         for (const file of await inventoryFiles(nested, skipChild, signal))
           files.push(join(nested, file));
       }

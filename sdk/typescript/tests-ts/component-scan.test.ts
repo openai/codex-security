@@ -1931,21 +1931,30 @@ test.each(["outside", "inside"])(
   },
 );
 
-test("plans a nested checkout below a folder renamed in letter case", async () => {
+test("honors nested checkout exclusions after a case-only rename", async () => {
   const { repository } = await fixture();
   const nested = join(repository, "Libs", "payments");
-  await mkdir(nested, { recursive: true });
+  const tools = join(nested, "tools");
+  await mkdir(tools, { recursive: true });
+  await writeFile(join(tools, "build.ts"), "export {};\n");
   await writeFile(join(nested, "refund.ts"), "export {};\n");
-  for (const directory of [nested, repository]) {
+  for (const directory of [tools, nested, repository]) {
     git(directory, "init", "-q");
     commit(directory);
   }
   await rename(join(repository, "Libs"), join(repository, "moved"));
   await rename(join(repository, "moved"), join(repository, "libs"));
-  const plan = await planComponents(repository, {
-    codex: fakeCodex(() => ({ components: pair })),
-  });
-  expect(plan.components.at(-1)!.paths).toContain("libs");
+  const otherPaths = async (exclude: string) => {
+    // Git must never open the excluded index, even before filtering the plan.
+    await writeFile(join(repository, exclude, ".git", "index"), "broken index");
+    const plan = await planComponents(repository, {
+      excludePaths: [exclude],
+      codex: fakeCodex(() => ({ components: pair })),
+    });
+    return plan.components.at(-1)!.paths;
+  };
+  expect(await otherPaths("libs/payments/tools")).toContain("libs");
+  expect(await otherPaths("libs/payments")).not.toContain("libs");
 });
 
 test.each(["Git", "plain directory"])(

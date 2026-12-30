@@ -791,7 +791,7 @@ describe("scan target normalization", () => {
 
   test.each([
     ["letter case", "Vendor", "vendor"],
-    ["accent encoding", "Mu\u0308ller", "Mu\u0308ller"],
+    ["accent encoding", "Müller", "Mu\u0308ller"],
   ])(
     "validates a submodule whose folder differs from Git's path in %s",
     async (_difference, recorded, stored) => {
@@ -809,12 +809,17 @@ describe("scan target normalization", () => {
       git(repo, "commit", "-m", "add child");
       await rename(join(repo, recorded), join(repo, "moved"));
       await rename(join(repo, "moved"), join(repo, stored));
-      // On a case-sensitive disk, the renamed folder is a different one.
-      if (!existsSync(child)) return;
       const target = await normalizeTarget(
         repo,
         DiffTarget.refs({ base: "HEAD" }),
       );
+      // On disks that distinguish these names the tracked checkout is missing.
+      if (!existsSync(child)) {
+        await expect(
+          validateCommittedDiffCheckout(repo, target),
+        ).rejects.toThrow(/clean repository checkout/u);
+        return;
+      }
       await validateCommittedDiffCheckout(repo, target);
       await writeFile(join(child, "src/app.ts"), "changed");
       await expect(validateCommittedDiffCheckout(repo, target)).rejects.toThrow(
