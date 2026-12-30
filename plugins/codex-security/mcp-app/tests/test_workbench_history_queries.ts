@@ -146,20 +146,15 @@ test("repository search finds secondary locations and displays the preferred pat
   );
 });
 
-test("search inside one repository ignores the name of its checkout folder", async (t) => {
-  const { db, findings, targets } = await history(t);
-  const search = async (repository?: string) => {
-    const page = await findings({ query: "needle", repository });
-    return page.findings.map(
-      (row: { occurrenceId: string }) => row.occurrenceId,
-    );
-  };
-  assert.deepEqual(await search(targets[0]), []);
+test("repository search ignores checkout-only matches before pagination", async (t) => {
+  const { db, findings, targets } = await history(t, true);
   db.exec(
-    "UPDATE finding_occurrences SET title='Needle' WHERE id='occurrence-0'",
+    "UPDATE finding_occurrences SET title='Needle' WHERE id='occurrence-1'",
   );
-  assert.deepEqual(await search(targets[0]), ["occurrence-0"]);
-  assert.deepEqual(await search(), ["occurrence-0", "occurrence-1"]);
+  const repository = targets[0];
+  const page = await findings({ repository, query: "needle", limit: 1 });
+  assert.equal(page.findings[0]?.occurrenceId, "occurrence-1");
+  assert.equal(page.nextOffset, null);
 });
 
 test("scan, repository and finding search, status and target filters precede pagination", async (t) => {

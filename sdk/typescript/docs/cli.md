@@ -3371,9 +3371,9 @@ By default, `findings list` returns all open findings for the repository.
 Use `--all-repositories` for all saved repositories or `--scan` with an ID
 or unique prefix for one run. Omit the repository argument with either option.
 Narrow results with `--query TEXT`, `--severity LEVEL` or `--status open|closed`.
-Search matches every recorded source path on the displayed occurrence, even
-when the list shows a different path. With `--all-repositories`, it also matches
-the path of the saved checkout.
+`--query` searches the displayed occurrence's title, summary and every recorded
+source path, including paths omitted from the list. To search saved checkout
+paths as well, use `--all-repositories`.
 Filtered lists and explicit scan or all-repository views return a page of 20
 by default. Use `--limit` for a smaller page and pass `nextOffset` to
 `--offset` to continue. Repository views return at most 20 groups per page.
