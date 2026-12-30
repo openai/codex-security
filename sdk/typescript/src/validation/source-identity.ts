@@ -6,7 +6,7 @@ import { portableRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
 import { parseGitRemote } from "../git-remote.js";
 import { readRegularInputFileBytes } from "../prompt-files.js";
-import { gitOutput } from "../targets.js";
+import { gitOutput, trackedFilesMismatch } from "../targets.js";
 
 export const dependencyGitCommitSchema = z
   .string()
@@ -71,6 +71,7 @@ export async function dependencyScopeChanged(
   const changes = await gitOutput(
     repository,
     [
+      "--no-optional-locks",
       "diff",
       "--name-only",
       "--no-ext-diff",
@@ -85,7 +86,24 @@ export async function dependencyScopeChanged(
     signal,
     { overrides: localObjects },
   );
-  return changes.length > 0;
+  if (changes.length > 0) return true;
+  // Diff compares the index to the commit, but trusts assume-unchanged
+  // entries on disk. Replay only those entries in a private index.
+  const tracked = await gitOutput(
+    repository,
+    ["ls-files", "--full-name", "-v", "--stage", "-z", "--", ...paths],
+    signal,
+    { overrides: localObjects, encoding: "buffer" },
+  );
+  // Preserve Git's exact filename bytes, including tabs and newlines.
+  const assumed = tracked
+    .toString("latin1")
+    .split("\0")
+    .filter((entry) => /^[hs] /u.test(entry))
+    .map((entry) => entry.slice(2));
+  if (!assumed.length) return false;
+  const records = Buffer.from(assumed.join("\0") + "\0", "latin1");
+  return !!(await trackedFilesMismatch(repository, records, signal));
 }
 
 /** Resolve the exact regular blob in the requested commit, including when the worktree is dirty. */

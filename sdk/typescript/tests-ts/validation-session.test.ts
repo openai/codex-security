@@ -188,6 +188,7 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
   git(repo, "add", ".");
   git(repo, "-c", "commit.gpgSign=false", "commit", "-qm", "Add manifests");
   await run(["init", ...hypothesis, "--repo", repo]);
+  git(repo, "update-index", "--assume-unchanged", "worker/package.json");
   await writeFile(join(repo, "worker", "package.json"), manifest("other"));
   const trace = (file: string) =>
     run(["trace-code"], {

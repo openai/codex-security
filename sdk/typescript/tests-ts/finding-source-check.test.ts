@@ -1,5 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdir, unlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { main } from "../src/cli.js";
 import * as targets from "../src/targets.js";
@@ -35,6 +36,7 @@ async function fixture(count = 1) {
     [path]: "checkOwner(id);\nlookup(id);\n",
     [`${service}/${path}`]: "lookup(id);\n",
     [`${service}/router.ts`]: "route(api);\n",
+    [`${service}/other route.ts`]: "route(other);\n",
   });
   await writeJson(
     join(root, "findings.json"),
@@ -57,6 +59,8 @@ async function fixture(count = 1) {
 
 test("nested findings use the caller's source root and share one Git blob across the batch", async () => {
   const { repo, root, validate } = await fixture(20);
+  const assumed = [`${service}/router.ts`, `${service}/other route.ts`];
+  git(repo, "update-index", "--assume-unchanged", path, ...assumed);
   // A different service's changes are outside this search.
   await writeFile(join(repo, path), "unrelated();\n");
   const assessments = Array.from({ length: 20 }, (_, index) => ({
@@ -64,6 +68,7 @@ test("nested findings use the caller's source root and share one Git blob across
     index,
   }));
   using calls = spyOn(targets, "gitOutput");
+  using checks = spyOn(targets, "trackedFilesMismatch");
   const result = await validate((_, output, _env, prompt) => {
     expect(output?.directory).toBe(root);
     expect(prompt).toContain(service);
@@ -82,6 +87,10 @@ test("nested findings use the caller's source root and share one Git blob across
     expect(
       calls.mock.calls.filter(([, args]) => args[0] === command),
     ).toHaveLength(1);
+  expect(checks).toHaveBeenCalledTimes(2);
+  const expected = git(repo, "ls-files", "--stage", "-z", "--", ...assumed);
+  for (const [, records] of checks.mock.calls)
+    expect(records.toString()).toBe(expected);
 });
 
 test("a nested citation cannot borrow a line from the identically named root file", async () => {
@@ -122,9 +131,26 @@ test("same-line changes to cited bytes cannot support a verdict, even when Git a
 test("Git's CRLF checkout conversion preserves the committed citation", async () => {
   const { repo, root, validate } = await fixture();
   git(repo, "config", "core.autocrlf", "true");
+  git(repo, "update-index", "--assume-unchanged", `${service}/router.ts`);
+  const index = await readFile(join(repo, ".git", "index"));
   await writeFile(join(root, path), "lookup(id);\r\n");
+  await writeFile(join(root, "router.ts"), "route(api);\r\n");
   const result = await validate(answer);
   expect(result.status, result.stderr + result.stdout).toBe(0);
+  expect(await readFile(join(repo, ".git", "index"))).toEqual(index);
+});
+
+test("checking an assume-unchanged caller never runs the checkout's clean filter", async () => {
+  const { repo, validate } = await fixture();
+  git(repo, "update-index", "--assume-unchanged", `${service}/router.ts`);
+  await writeFile(
+    join(repo, ".git", "info", "attributes"),
+    "router.ts filter=fixture\n",
+  );
+  git(repo, "config", "filter.fixture.clean", "echo ran > .git/filter-ran");
+  const result = await validate(answer);
+  expect(result.status).toBe(2);
+  expect(existsSync(join(repo, ".git", "filter-ran"))).toBe(false);
 });
 
 test("a changed caller invalidates a negative search even when the cited file is clean", async () => {
@@ -136,6 +162,26 @@ test("a changed caller invalidates a negative search even when the cited file is
   expect(result.status).toBe(2);
   expect(result.stderr).toContain("scope");
 });
+
+test.each(["before", "during"])(
+  "an uncited assume-unchanged caller edited %s the search invalidates a dismissal",
+  async (when) => {
+    const { repo, root, validate } = await fixture();
+    const caller = join(root, "router.ts");
+    git(repo, "update-index", "--assume-unchanged", `${service}/router.ts`);
+    const index = await readFile(join(repo, ".git", "index"));
+    const edited = "checkOwner(id); route(api);\n";
+    if (when === "before") await writeFile(caller, edited);
+    const result = await validate(async (...args) => {
+      await writeFile(caller, when === "before" ? "route(api);\n" : edited);
+      expect(git(repo, "diff", "--name-only", "HEAD")).toBe("");
+      return answer(...args);
+    });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("scope");
+    expect(await readFile(join(repo, ".git", "index"))).toEqual(index);
+  },
+);
 
 test("a preexisting untracked caller invalidates a search even if removed before the answer", async () => {
   const { root, validate } = await fixture();
@@ -217,7 +263,8 @@ test("directory and glob stack inputs exempt only the selected captures and keep
 });
 
 test("a dirty search can still report an unresolved question without citing changed evidence", async () => {
-  const { root, validate } = await fixture();
+  const { repo, root, validate } = await fixture();
+  git(repo, "update-index", "--assume-unchanged", `${service}/router.ts`);
   await writeFile(join(root, "router.ts"), "newRoute(api);\n");
   const unresolved = {
     ...assessment,
