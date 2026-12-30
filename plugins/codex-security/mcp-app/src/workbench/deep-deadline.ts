@@ -1,10 +1,13 @@
+import { storedCompletionWarnings } from "./scan-summary";
 import { hash } from "node:crypto";
-import type { FindingsDocument } from "../models";
-import { recoverUnsealedFindings } from "./retained-findings";
+import {
+  recoverUnsealedFindings,
+  type UnsealedFindingsDocument,
+} from "./retained-findings";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { recoverSavedDraft } from "../artifact-scan-draft";
-import { isRecord } from "../record";
+import { isArray, isRecord } from "../record";
 import { contractJson } from "../contract-json";
 import {
   checkpointReviewState,
@@ -36,14 +39,16 @@ function markDeadline(
   review: Record<string, unknown>,
   preserveReduction: boolean,
 ) {
-  const deferred = Array.isArray(review.deferred) ? review.deferred : [];
+  const deferred = isArray(review.deferred) ? review.deferred : [];
   if (preserveReduction) {
-    const resolved = Array.isArray(review.resolvedDeferred)
+    const resolved = isArray(review.resolvedDeferred)
       ? review.resolvedDeferred
       : [];
     if (
       [...deferred, ...resolved].some(
-        (row) => row?.id === reduced.id || row?.candidateId === reduced.id,
+        (row) =>
+          isRecord(row) &&
+          (row.id === reduced.id || row.candidateId === reduced.id),
       )
     )
       return;
@@ -110,11 +115,8 @@ export async function prepareDeepDeadline(
   // The completed reduction has already passed strict validation. Salvage
   // each unfinished worker finding independently before combining it with
   // that authoritative parent, keeping all valid siblings.
-  if (
-    Array.isArray(draft.findings) &&
-    draft.findings.length > plan.workerStart
-  ) {
-    const worker: FindingsDocument = {
+  if (isArray(draft.findings) && draft.findings.length > plan.workerStart) {
+    const worker: UnsealedFindingsDocument = {
       documentType: "codex-security.findings",
       schemaVersion: "1.0",
       scanId: id,
@@ -138,7 +140,7 @@ export async function prepareDeepDeadline(
     );
     draft.findings.push(...worker.findings);
     if (discarded.length) {
-      const deferred = Array.isArray(review.deferred) ? review.deferred : [];
+      const deferred = isArray(review.deferred) ? review.deferred : [];
       review.deferred = [
         ...deferred,
         ...discarded.map((reason, index) => ({
@@ -150,8 +152,9 @@ export async function prepareDeepDeadline(
           reason,
         })),
       ];
-      if (Array.isArray(review.surfaces))
+      if (isArray(review.surfaces))
         for (const row of review.surfaces) {
+          if (!isRecord(row)) continue;
           const id = workerId(row);
           if (id && owners.includes(id) && row.disposition === "reported")
             row.disposition = "needs_follow_up";
@@ -200,9 +203,7 @@ export async function prepareDeepDeadline(
     "scan-manifest.json",
     encode({ ...prepared.manifest, scan: body }),
   );
-  const warnings = JSON.parse(
-    String(scan.completion_warnings_json),
-  ) as string[];
+  const warnings = storedCompletionWarnings(scan.completion_warnings_json);
   warnings.push(...plan.warnings, ...prepared.warnings);
   return async (commit: (verify: () => void) => void) => {
     await publishStoppedOutputs(

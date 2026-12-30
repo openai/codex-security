@@ -554,7 +554,7 @@ export type AssessmentContext = FindingContext & {
   indexed?: IndexedStackPacket;
 };
 
-export async function verifyAssessment(
+async function verifyAssessment(
   context: AssessmentContext,
   item: { use: ProposedUse } | { disposition: DispositionInput },
 ): Promise<Extract<Claim["value"], { kind: "use" | "disposition" }>> {

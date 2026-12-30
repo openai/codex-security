@@ -160,7 +160,7 @@ export async function crowdstrikeCheckout(
   input: ExternalFindings,
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
-  repository: string,
+  { repository }: { repository: string },
   signal?: AbortSignal,
   cloudPrefix?: string,
 ): Promise<ExternalSourceRepository | undefined> {
