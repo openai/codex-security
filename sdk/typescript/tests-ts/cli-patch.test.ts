@@ -1001,7 +1001,7 @@ describe("scan and patch workflow", () => {
     expect(outcome.stderr).toContain("Patch risk assessment:");
   });
 
-  test("assesses both sides of a rename from a repository subdirectory", async () => {
+  test("assesses both sides of a rename only within the patch subdirectory", async () => {
     const { currentDirectory: root } = await publicationFixtures({
       "app/old.ts": "original\n",
     });
@@ -1014,11 +1014,13 @@ describe("scan and patch workflow", () => {
         onCodex: withAssessment(
           async () => {
             await rename(join(app, "old.ts"), join(app, "new.ts"));
+            await writeFile(join(root, "notes.md"), "concurrent edit\n");
             return 0;
           },
           (identity, diff) => {
             expect(diff).toContain("app/old.ts");
             expect(diff).toContain("app/new.ts");
+            expect(diff).not.toContain("notes.md");
             return patchRiskAssessment(summary, receipt(identity));
           },
         ),

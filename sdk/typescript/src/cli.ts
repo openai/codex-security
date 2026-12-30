@@ -9377,7 +9377,8 @@ export async function main(
                   environment: snapshots.assessmentEnvironment(environment),
                   base: publication?.parent ?? git.base,
                   head: publication?.tree ?? git.head,
-                  files: verified,
+                  // Match publication's directory scope for supplied issues.
+                  files: !selected && !publication ? ["."] : verified,
                   observedFiles: selected ? files : undefined,
                   configuration: patchConfiguration,
                   auth: options.auth,
