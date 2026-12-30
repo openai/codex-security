@@ -49,11 +49,11 @@ test('stderr streams before exit with split diagnostic text and UTF-8 safely rea
     setTimeout(() => {
       process.stderr.write(Buffer.concat([Buffer.from('secret '), Buffer.from('🔎').subarray(0, 2)]));
       setTimeout(() => {
-        process.stderr.write(Buffer.concat([Buffer.from('🔎').subarray(2), Buffer.from(' ready\\n')]));
+        process.stderr.write(Buffer.concat([Buffer.from('🔎').subarray(2), Buffer.from(' ready\\n#')]));
         const poll = setInterval(() => {
           if (fs.existsSync(process.argv[1])) {
             clearInterval(poll);
-            process.stderr.write('final line without newline');
+            process.stderr.write('#[warning]final line without newline');
           }
         }, 10);
       }, 20);
@@ -66,7 +66,29 @@ test('stderr streams before exit with split diagnostic text and UTF-8 safely rea
   assert.equal(result.exitCode, 0);
   assert.equal(result.timedOut, false);
   assert.equal(result.stdout, 'private structured output');
-  assert.deepEqual(logs, ['[codex-security] ::warning::split-secret 🔎 ready', '[codex-security] final line without newline']);
+  assert.deepEqual(logs, ['[codex-security] ::warning::split-secret 🔎 ready', '[codex-security] ##\\[warning]final line without newline']);
+});
+
+test('a failed child logs a long stderr line without repeatedly searching its unfinished text', async t => {
+  const length = 1024 * 1024;
+  const logs: string[] = [];
+  const {mock} = t.mock.method(String.prototype, 'lastIndexOf');
+  const result = await runProcess(process.execPath, ['-e', String.raw`
+    process.stderr.write('start\n::error::' + 'd'.repeat(${length}) + '\r##[warning]detail 🔎\r\nnext\nfinal');
+    process.exitCode = 2;
+  `], {cwd: tmpdir(), env: {}, log: line => logs.push(line)});
+  mock.restore();
+  assert.equal(result.exitCode, 2);
+  const diagnostic = '::error::' + 'd'.repeat(length);
+  assert.equal(result.stderr, `start\n${diagnostic}\r##[warning]detail 🔎\r\nnext\nfinal`);
+  assert.deepEqual(logs, [
+    '[codex-security] start', `[codex-security] ${diagnostic}`, '[codex-security] ##\\[warning]detail 🔎',
+    '[codex-security] next', '[codex-security] final',
+  ]);
+  // Count the text searched for newlines independently of pipe chunk sizes and machine speed.
+  const searched = mock.calls.filter(call => call.arguments[0] === '\n')
+    .reduce((total, call) => total + String(call.this).length, 0);
+  assert.ok(searched <= result.stderr.length);
 });
 
 test('optional diagnostic logging failures do not stop the child or lose captured output', async () => {
