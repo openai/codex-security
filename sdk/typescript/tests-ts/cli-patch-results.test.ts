@@ -522,8 +522,9 @@ describe("patch outcomes", () => {
   );
 
   const unix = process.platform !== "win32";
-  test.skipIf(!unix).each(["unlink", "excluded", "chmod"])(
-    "checks only reachable hard-linked tools between saved patch turns (%s)",
+  // Windows treats the whole PATH directory as a helper directory.
+  test.each(unix ? ["unlink", "excluded", "chmod"] : ["unlink"])(
+    "checks hard-linked PATH entries between saved patch turns (%s)",
     async (change) => {
       await using f = await repositoryFixture();
       const tools = f.path("../tools");
@@ -550,7 +551,8 @@ describe("patch outcomes", () => {
         },
       );
       expect(await readFile(file, "utf8")).toBe(text);
-      if (change === "chmod") {
+      // Only POSIX can rule out execution by checking mode bits after unlink.
+      if (!unix || change === "chmod") {
         expect(result.status).not.toBe(0);
         expect(result.stderr).toContain("Hard-linked host tool changed");
         expect(result.threads).toBe(1);
@@ -685,19 +687,19 @@ describe("patch outcomes", () => {
     return path.startsWith(data + "/") ? path.slice(data.length) : data + path;
   }
 
-  test.skipIf(process.platform !== "darwin").each(["existing", "missing"])(
-    "rejects a macOS exec path alias with a file grant (%s)",
+  test
+    .skipIf(unix && process.platform !== "darwin")
+    .each(["existing", "missing"])(
+    `rejects a ${unix ? "macOS exec path alias" : "Windows exec path junction"} with a file grant (%s)`,
     async (state) => {
       await using f = await repositoryFixture();
       const tools = f.path("../tools");
       await mkdir(tools);
       const grant = join(tools, "git-probe");
       if (state === "existing") await writeFile(grant, "");
-      const alias = dataAlias(tools);
-      expect(
-        await sameFile(tools, alias),
-        "Requires a macOS Data volume alias",
-      ).toBe(true);
+      const alias = unix ? dataAlias(tools) : f.path("../alias");
+      if (!unix) await symlink(tools, alias, "junction");
+      expect(await sameFile(tools, alias), "Requires a live alias").toBe(true);
       await expectRejectedExecPath(f, alias, grant);
     },
   );
@@ -748,9 +750,13 @@ describe("patch outcomes", () => {
     );
   }
 
-  test
-    .skipIf(!unix)
-    .each(["Git", "PATH", "exec path", "interpreter", "unchanged"])(
+  // Only the Git shim and interpreter cases need a POSIX script launcher.
+  test.each([
+    ...(unix ? ["Git", "interpreter"] : []),
+    "PATH",
+    "exec path",
+    "unchanged",
+  ])(
     "checks hard links into a directory grant after the turn (%s)",
     async (route) => {
       await using f = await repositoryFixture();
@@ -759,7 +765,14 @@ describe("patch outcomes", () => {
       const tools = f.path("../tools");
       await mkdir(grant);
       await mkdir(tools);
-      const helper = join(tools, route === "Git" ? "git" : "git-patch-probe");
+      const helper = join(
+        tools,
+        route === "Git"
+          ? "git"
+          : unix
+            ? "git-patch-probe"
+            : "git-patch-probe.exe",
+      );
       const git = Bun.which("git")!.replaceAll("'", "'\\''");
       await writeFile(
         child,
@@ -784,7 +797,7 @@ describe("patch outcomes", () => {
           SYNTHETIC_GIT_SHIM: route === "unchanged" ? undefined : child,
           SYNTHETIC_EXIT_AFTER_PATCH: route === "PATH" ? "1" : undefined,
         }),
-        route === "unchanged" ? probeGit : undefined,
+        unix && route === "unchanged" ? probeGit : undefined,
       );
       expect(result.source, result.stderr).toBe("fixed\n");
       if (route === "unchanged") {
