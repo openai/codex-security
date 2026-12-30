@@ -849,6 +849,7 @@ test.each([
   "mingw32",
   "mswin32",
   "s390x-linux-gnu",
+  "alpha-linux-gnu",
   "loongarch64-linux-gnu",
   "mipsel-linux-gnu",
   "armv7hl-linux",

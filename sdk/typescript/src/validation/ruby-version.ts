@@ -21,10 +21,10 @@ function parse(version: string) {
   const raw = version.trim();
   // Reject invalid characters before searching for a platform suffix.
   if (/[^\w.-]/u.test(raw)) return;
-  // RubyGems accepts arbitrary CPUs. Keep common prerelease labels when
-  // callers supply 1.2.3-rc1-linux instead of the normalized 1.2.3.pre.rc1-linux.
+  // Preserve numbered prereleases in inputs like 1.2.3-rc1-linux.
+  // A bare label like alpha can be the CPU in a native gem.
   const text = raw.replace(platform, (_, prefix?: string) =>
-    prefix && /^(?:alpha|beta|pre|rc)\d*$/iu.test(prefix) ? `-${prefix}` : "",
+    prefix && /^(?:alpha|beta|pre|rc)\d+$/iu.test(prefix) ? `-${prefix}` : "",
   );
   if (!release.test(text)) return;
   const segments = Array.from(
