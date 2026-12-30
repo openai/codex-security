@@ -19,20 +19,25 @@ database, and check the spendable balance. No network or model is needed.
 
 ## Compare scans
 
-Build the [CLI and plugin](../../sdk/typescript/TESTING.md), sign in and
-export `MODEL`. Use a private temporary directory outside any checkout.
+Build the [CLI and plugin](../../sdk/typescript/TESTING.md) and export
+`MODEL`. For ChatGPT, run `codex login` in a writable private `CODEX_HOME`
+and leave API keys unset. Each scan uses a separate workbench and ignores
+inherited project settings. Keep the study private and outside any checkout,
+including the workbenches that may hold credentials.
+
 The following pair consumes model usage. Repeat with `mode=deep` in a
-fresh directory. Keep the CLI, plugin, effort and model fixed.
+fresh directory. Keep the CLI, plugin, account, effort and model fixed.
 
 ```sh
 mode=standard
-study=$(mktemp -d)
+study=$(mktemp -d) || exit 1
 printf '%s\n' 'Review this synthetic service statically. Do not execute the target.' > "$study/prompt"
 for version in original control; do
-  run=$(mktemp -d "$study/case-XXXXXXXX")
+  run=$(mktemp -d "$study/case-XXXXXXXX") || exit 1
   node evals/payment-retries/fixture.mjs "$run/site" "$version" || exit 1
   printf '%s %s\n' "$run" "$version" >> "$study/key"
-  node sdk/typescript/bin/codex-security.mjs scan "$run/site" \
+  env -u CODEX_SECURITY_PROJECT_CONFIG CODEX_SECURITY_STATE_DIR="$run/state" \
+    node sdk/typescript/bin/codex-security.mjs scan "$run/site" \
     --mode "$mode" --model "$MODEL" --effort high --headless \
     --scan-prompt-file "$study/prompt" --output-dir "$run/output" || exit 1
 done
