@@ -201,6 +201,8 @@ type BulkAttemptResult = RecoveryResult &
 
 export interface MultiscanOptions extends ScanPromptSettings {
   inputPath: string;
+  /** @internal Use the approved rows directly for the first interactive scan. */
+  inventory?: string;
   outputDir: string;
   githubHost?: string;
   knowledgeBasePaths?: string[];
@@ -272,7 +274,7 @@ export async function runMultiscan(
     throw new Error("Multiscan max attempts must be a positive integer.");
   }
   const tasks = parseInventory(
-    await readUtf8File(options.inputPath),
+    options.inventory ?? (await readUtf8File(options.inputPath)),
     dirname(resolveTargetPath(options.inputPath)),
     options.mode,
   );
@@ -1433,8 +1435,18 @@ async function ensureManifest(
       ]),
     );
   const { codexOverrides: codex, pluginPath, pythonPath } = options.config;
+  const { scanOptionsByMode } = options;
+  // Bind both modes to the confirmed campaign directory. The original option
+  // may be an alias or a wizard default the user replaced.
   const configuration = {
-    scanOptions: options.scanOptionsByMode,
+    scanOptions:
+      scanOptionsByMode &&
+      Object.fromEntries(
+        Object.entries(scanOptionsByMode).map(([mode, settings]) => [
+          mode,
+          { ...settings, outputDir: dirname(path) },
+        ]),
+      ),
     codex,
     pluginPath,
   };
@@ -1471,12 +1483,15 @@ async function ensureManifest(
     const { knowledgeBaseDigests = {}, ...savedInputs } = saved;
     const parsed = knowledgeDigestsSchema.safeParse(knowledgeBaseDigests);
     if (!parsed.success) throw mismatch;
-    // Legacy manifests included the interpreter. Verify the complete original
-    // configuration before rewriting one without the now ignored option.
-    if (
+    // Keep a legacy path binding when the full original configuration matches.
+    // Only the retired interpreter binding needs migration.
+    const original = { scanOptions: scanOptionsByMode, codex, pluginPath };
+    const digest = savedInputs["configurationDigest"];
+    if (scanOptionsByMode && digest === workflowDigest(original)) {
+      manifest.configurationDigest = digest;
+    } else if (
       pythonPath !== undefined &&
-      savedInputs["configurationDigest"] ===
-        workflowDigest({ ...configuration, pythonPath })
+      digest === workflowDigest({ ...original, pythonPath })
     ) {
       savedInputs["configurationDigest"] = manifest.configurationDigest;
     }

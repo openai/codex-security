@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import {
   assetFields,
+  findingProperties,
   readAsset,
   readFindings,
   selectionOptions,
@@ -12,17 +13,8 @@ import { saveSelection, uuid, type Selection } from "./selection.mts";
 
 const endpoint = "/api/v1/t1/inventory/export";
 const maxBytes = 20 * 1024 * 1024;
-const findingProperties = [
-  "asset_id",
-  "finding_id",
-  "finding_name",
-  "finding_severity",
-  "state",
-  "finding_description",
-  "finding_solution",
-  "file_path",
-  "code_line_number",
-];
+const locationColumns = ["file_path", "code_line_number"] as const;
+const findingColumns = [...findingProperties, ...locationColumns];
 
 type Request = (
   method: "POST" | "GET",
@@ -106,7 +98,7 @@ async function* exportChunks(
 ) {
   const assets = kind === "assets";
   const query = new URLSearchParams({
-    properties: (assets ? assetFields : findingProperties).join(","),
+    properties: (assets ? assetFields : findingColumns).join(","),
     file_format: "CSV",
     use_readable_name: "false",
     max_chunk_file_size: String(maxBytes),
@@ -178,8 +170,7 @@ export async function download(
       const rows = await readFindings(
         exportChunks("findings", id, request, sleep),
         assetId,
-        "file_path",
-        "code_line_number",
+        ...locationColumns,
       );
       if (
         rows.length !== 1 ||

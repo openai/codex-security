@@ -16,7 +16,6 @@ import { PassThrough, Readable, Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { parse as parseToml } from "smol-toml";
-import { estimateTokenCount, sliceByTokens } from "tokenx";
 import { parse as parseYaml } from "yaml";
 import {
   readSkillCommandOutput,
@@ -1164,11 +1163,8 @@ describe("CLI skill commands", () => {
           currentDirectory: directory,
           onCodex: async (args, _output, _environment, input) => {
             expect(args.at(-1)).toBe("-");
-            const file = input!.match(/^".*finding\.json"$/m);
-            received =
-              file === null
-                ? input!.split("\n").at(-1)!
-                : await filesystem.readFile(JSON.parse(file[0]), "utf8");
+            const file = JSON.parse(input!.match(/^".+"$/m)![0]);
+            received = await filesystem.readFile(file, "utf8");
             return 0;
           },
         }),
@@ -1586,16 +1582,11 @@ process.stdout.write(JSON.stringify({
   });
 
   test("counts and pages the escaped TOON validation report", async () => {
-    const report = "\u007f".repeat(6);
-    const run = async (...flags: string[]) =>
-      (await filteredReport(report, [...toon, ...flags])).trimEnd();
-    const text = await run();
-    const total = estimateTokenCount(text);
-    expect(JSON.parse(text)).toBe(report);
-    expect(total).toBeGreaterThan(3);
-    expect(await run("--token-count")).toBe(String(total));
-    expect(await run("--token-limit", "3")).toBe(
-      `${sliceByTokens(text, 0, 3)}\n[truncated: showing tokens 0–3 of ${total}]`,
+    const run = (...flags: string[]) =>
+      filteredReport("\u007f\u007f", [...toon, ...flags]);
+    expect(await run("--token-count")).toBe("5\n");
+    expect(await run("--token-limit", "2")).toBe(
+      '"\\u007f\n[truncated: showing tokens 0–2 of 5]\n',
     );
   });
 

@@ -252,6 +252,8 @@ import {
 import { validateInspectorProjectMapping } from "./inspector-findings.js";
 import {
   readLocalExternalFindings,
+  selectLocalImportRepository,
+  type LocalExternalImportDependencies,
   type StoredExternalFinding,
 } from "./external-findings-local.js";
 import type { collectSonarIssues } from "./sonar-collector.js";
@@ -5827,7 +5829,11 @@ export async function main(
               options.to === "local"
                 ? resolveInputPath(options.repository, directory)
                 : options.repository;
-            const prepareFile = async (report: string, sourceKey: string) => {
+            const prepareFile = async (
+              report: string,
+              sourceKey: string,
+              verifyRepository?: LocalExternalImportDependencies["verifyRepository"],
+            ) => {
               const provider =
                 options.provider ??
                 (await detectScannerProvider(report, signal));
@@ -5852,12 +5858,14 @@ export async function main(
                 inspectorProjectMap,
               };
               if (options.to === "local") {
+                if (verifyRepository) await verifyRepository(repository);
                 const prepared = await (
                   dependencies.prepareLocalExternalImport ??
                   prepareLocalExternalImport
                 )(report, publicationOptions, {
                   environment: dependencies.environment,
                   signal,
+                  verifyRepository,
                 });
                 return { to: "local" as const, provider, prepared, report };
               }
@@ -5883,10 +5891,18 @@ export async function main(
                     "Provide a report file with --source-key or use --import-id.",
                   );
                 const report = resolveInputPath(args.file, directory);
-                const prepare = () => prepareFile(report, sourceKey);
-                return provider === undefined
-                  ? withScannerInput(report, prepare, signal)
-                  : prepare();
+                if (provider !== undefined)
+                  return prepareFile(report, sourceKey);
+                // Auto-detection reads the report before the local reader selects its checkout.
+                const verifyRepository =
+                  options.to === "local"
+                    ? await selectLocalImportRepository(repository, signal)
+                    : undefined;
+                return withScannerInput(
+                  report,
+                  () => prepareFile(report, sourceKey, verifyRepository),
+                  signal,
+                );
               }
               if (options.to !== "cloud")
                 throw new CodexSecurityError(
@@ -8086,33 +8102,25 @@ export async function main(
             overrides,
             currentDirectory,
           );
-          let inputPath: string;
-          let outputDir: string;
-          let githubHost: string | undefined;
-          if (args.input === undefined) {
-            const wizard = await runBulkScanWizard(
-              dependencies.bulkScan ??
-                createBulkScanDiscoveryDependencies({
-                  output: errorOutput,
-                  now: dependencies.now,
-                  currentDirectory: dependencies.currentDirectory,
-                }),
-              signal,
-              settings.outputDir,
-            );
-            if (wizard === null) return;
-            inputPath = wizard.inputPath;
-            outputDir = wizard.outputDir;
-            githubHost = wizard.githubHost;
-          } else {
-            if (settings.outputDir === undefined) {
-              throw new Error(
-                "--output-dir is required with a repository CSV.",
-              );
-            }
-            inputPath = resolveInputPath(args.input, currentDirectory);
-            outputDir = settings.outputDir;
-          }
+          if (args.input !== undefined && settings.outputDir === undefined)
+            throw new Error("--output-dir is required with a repository CSV.");
+          const selection =
+            args.input !== undefined
+              ? {
+                  inputPath: resolveInputPath(args.input, currentDirectory),
+                  outputDir: settings.outputDir!,
+                }
+              : await runBulkScanWizard(
+                  dependencies.bulkScan ??
+                    createBulkScanDiscoveryDependencies({
+                      output: errorOutput,
+                      now: dependencies.now,
+                      currentDirectory: dependencies.currentDirectory,
+                    }),
+                  signal,
+                  settings.outputDir,
+                );
+          if (!selection) return;
           const scanOptionsByMode =
             project === undefined && settings.chaining === undefined
               ? undefined
@@ -8130,10 +8138,8 @@ export async function main(
                 );
           let matchingNoticePending = options.maxTotalCost !== undefined;
           const result = await runMultiscan({
-            inputPath,
-            outputDir,
+            ...selection,
             environment: dependencies.environment,
-            ...(githubHost === undefined ? {} : { githubHost }),
             workers: options.workers,
             mode: settings.mode,
             maxAttempts: options.maxAttempts,

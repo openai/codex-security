@@ -21,12 +21,15 @@ import {
 import { once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  type FileHandle,
   appendFile,
   lstat,
   mkdir,
   mkdtemp,
   open,
   rm,
+  rmdir,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { dirname, join, win32 } from "node:path";
@@ -34,7 +37,7 @@ import { isDeepStrictEqual } from "node:util";
 import { regexes } from "zod/v4/core";
 import { nullIfMissingFile } from "./targets.js";
 import { readRegularInputFile } from "./prompt-files.js";
-import { isRecord } from "./record.js";
+import { isRecord, nodeErrorCode } from "./record.js";
 import type { LinearClient, Team, User } from "@linear/sdk";
 import {
   CodexSecurityError,
@@ -354,20 +357,20 @@ async function publishScanAttempt(
     total: prepared.issues.length,
   });
   let invocation: PublicationCodexResult | undefined;
-  telemetry.attempted = true;
-  telemetry.counts.submitted = prepared.issues.length;
-  telemetry.counts.created = null;
-  telemetry.counts.acknowledged = null;
-  telemetry.counts.failed = null;
-  telemetry.outcome = "indeterminate";
-  // Keep the inode allocated through reconciliation. On Windows an open
-  // reader can block the child from renaming the handoff.
-  const original =
-    !linearClient && process.platform !== "win32"
-      ? await open(handoff.file, "r")
-      : undefined;
+  let original: FileHandle | undefined;
   let handoffEvidence: PublicationHandoffEvidence[];
   try {
+    // Keep the inode allocated through reconciliation. On Windows an open
+    // reader can block the child from renaming the handoff.
+    if (!linearClient && process.platform !== "win32")
+      original = await open(handoff.file, "r");
+    options.signal?.throwIfAborted();
+    telemetry.attempted = true;
+    telemetry.counts.submitted = prepared.issues.length;
+    telemetry.counts.created = null;
+    telemetry.counts.acknowledged = null;
+    telemetry.counts.failed = null;
+    telemetry.outcome = "indeterminate";
     if (linearClient !== undefined) {
       await publishLinearApiIssues(
         handoff,
@@ -381,11 +384,24 @@ async function publishScanAttempt(
       invocation = await invokeCodex();
     }
     handoffEvidence = await collectPublicationHandoffEvidence(handoff);
-  } finally {
-    await original?.close();
+  } catch (error) {
+    // Free a descriptor before cleanup without masking the publication error.
+    await original?.close().catch(() => undefined);
+    const launchFailed =
+      !dependencies.runCodex && error instanceof PublicationSpawnError;
+    if (launchFailed) {
+      telemetry.outcome = "failed";
+      telemetry.counts.created = 0;
+      telemetry.counts.acknowledged = 0;
+      telemetry.counts.failed = telemetry.counts.submitted;
+    }
+    if (!telemetry.attempted || launchFailed)
+      await removeHandoff(handoff.directory);
+    throw error;
   }
+  await original?.close();
 
-  async function invokeCodex() {
+  function invokeCodex() {
     const requestContext = codexSecurityRequestContext(
       {},
       {
@@ -426,26 +442,7 @@ async function publishScanAttempt(
             });
           },
       options.signal,
-    ).catch(async (error: unknown) => {
-      const cause =
-        error instanceof CodexSecurityError ? error.cause : undefined;
-      if (
-        dependencies.runCodex === undefined &&
-        error instanceof CodexSecurityError &&
-        isRecord(cause) &&
-        typeof cause["syscall"] === "string" &&
-        cause["syscall"].startsWith("spawn ")
-      ) {
-        telemetry.outcome = "failed";
-        telemetry.counts.created = 0;
-        telemetry.counts.acknowledged = 0;
-        telemetry.counts.failed = prepared.issues.length;
-        await rm(handoff.directory, { recursive: true, force: true }).catch(
-          () => undefined,
-        );
-      }
-      throw error;
-    });
+    );
   }
   const failureMessage =
     linearClient !== undefined
@@ -621,9 +618,7 @@ async function publishScanAttempt(
     }
     throw new CodexSecurityError(`${reason}. ${recoveryDetails}`, { cause });
   }
-  await rm(handoff.directory, { recursive: true, force: true }).catch(
-    () => undefined,
-  );
+  await removeHandoff(handoff.directory);
   try {
     await saveReceipt(result, environment);
   } catch (error) {
@@ -1107,10 +1102,24 @@ async function createPublicationHandoff(
     const identity = await lstat(file, { bigint: true });
     return { directory, file, identity, publicationFile, issues, ...plan };
   } catch (error) {
-    await rm(directory, { recursive: true, force: true }).catch(
-      () => undefined,
-    );
+    await removeHandoff(directory);
     throw error;
+  }
+}
+
+async function removeHandoff(directory: string) {
+  try {
+    await rm(directory, { recursive: true, force: true });
+  } catch (error) {
+    // Recursive removal needs a descriptor to list the directory. With none
+    // left, unlink the known files by name without following a directory link.
+    const code = nodeErrorCode(error);
+    if (code !== "EMFILE" && code !== "ENFILE") return;
+    const current = await lstat(directory).catch(() => undefined);
+    if (!current?.isDirectory()) return;
+    for (const name of ["publication.json", "issues.jsonl"])
+      await unlink(join(directory, name)).catch(() => undefined);
+    await rmdir(directory).catch(() => undefined);
   }
 }
 
@@ -1475,6 +1484,16 @@ function codexFailureMessage(stderr: string, exitCode: number): string {
 
 const activePublicationProcesses = new Set<ChildProcessWithoutNullStreams>();
 
+// Only a failure before launch proves that no issue could have been created.
+class PublicationSpawnError extends CodexSecurityError {
+  constructor(cause: unknown) {
+    super(
+      `Could not start Codex for Linear publication: ${errorMessage(cause)}`,
+      { cause },
+    );
+  }
+}
+
 interface ForceTerminationDependencies {
   platform?: NodeJS.Platform;
   systemRoot?: string;
@@ -1501,23 +1520,28 @@ async function runPublicationCodex(
   signal?: AbortSignal,
 ): Promise<PublicationCodexResult> {
   signal?.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const child = spawn(executablePathForSpawn(command.command), [...args], {
+  let child: ChildProcessWithoutNullStreams;
+  try {
+    child = spawn(executablePathForSpawn(command.command), [...args], {
       env: environment,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       detached: process.platform !== "win32" && signal !== undefined,
     });
-    if (signal !== undefined) activePublicationProcesses.add(child);
+    // Node can queue a launch error without creating pipes. once rejects
+    // with that error before we register cancellation or touch the streams.
+    if (child.pid === undefined) await once(child, "spawn");
+  } catch (cause) {
+    throw new PublicationSpawnError(cause);
+  }
+  return new Promise((resolve, reject) => {
     let stdout = "";
     let stderr = "";
     let partialLine = "";
     let termination: Promise<void> | undefined;
     let forcedTermination: ReturnType<typeof setTimeout> | undefined;
-    let cancellationRequested = false;
     const onAbort = (): void => {
-      if (cancellationRequested) return;
-      cancellationRequested = true;
+      if (termination) return;
       termination = terminatePublicationProcess(child, signal);
       forcedTermination = setTimeout(() => {
         terminatePublicationProcessGroup(child, "SIGKILL");
@@ -1530,6 +1554,16 @@ async function runPublicationCodex(
       clearTimeout(forcedTermination);
       forcedTermination = undefined;
     };
+    child.once("error", (error) => {
+      cleanup();
+      reject(
+        new CodexSecurityError(
+          `Codex failed during Linear publication: ${errorMessage(error)}`,
+          { cause: error },
+        ),
+      );
+    });
+    if (signal !== undefined) activePublicationProcesses.add(child);
     signal?.addEventListener("abort", onAbort, { once: true });
     if (signal?.aborted === true) onAbort();
     child.stdout.setEncoding("utf8");
@@ -1553,21 +1587,10 @@ async function runPublicationCodex(
       stderr += chunk;
     });
     child.stdin.on("error", () => undefined);
-    child.once("error", (error) => {
-      cleanup();
-      reject(
-        new CodexSecurityError(
-          `Could not start Codex for Linear publication: ${errorMessage(error)}`,
-          {
-            cause: error,
-          },
-        ),
-      );
-    });
     child.once("close", (code, terminationSignal) => {
       void (termination ?? Promise.resolve())
         .then(() => {
-          if (cancellationRequested && process.platform !== "win32") {
+          if (termination && process.platform !== "win32") {
             terminatePublicationProcessGroup(child, "SIGKILL");
           }
           cleanup();

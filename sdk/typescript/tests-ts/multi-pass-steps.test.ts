@@ -282,22 +282,6 @@ test("a changed pin blocks both replay and submission", async () => {
   await expect(submit(solver, {})).rejects.toThrow(/pinned Git checkout/);
 });
 
-test("finalize exports the reviewed patch even at 0/10", async () => {
-  const { cli, judge, submit, repository } = await fixture();
-  const { request, decision } = await judge(0);
-  expect(await submit(request, decision)).toMatchObject({ status: "ready" });
-  expect(await cli("next")).toMatchObject({ status: "ready", requests: [] });
-  const outcome = await cli("finalize");
-  expect(outcome).toMatchObject({
-    status: "accepted",
-    rating: { score: 0, feedback: "Reviewed the diff." },
-  });
-  expect(outcome.evidence[0].selected_patch_id).toBeNull();
-  expect(outcome.candidate.output.patch).toContain("+fix 1");
-  expect(await cli("finalize")).toEqual(outcome);
-  expect(git(repository, "status", "--porcelain")).toBe("");
-});
-
 const node = Bun.which("node")!;
 
 // Exercise the sample's SQLite route in process, without starting a server.
@@ -326,7 +310,7 @@ db.close();
 console.log("Region and tenant isolation controls passed");
 `;
 
-test("a hosted reviewer exercises SW-002 and the exported patch reproduces the tested tree", async () => {
+test("the hosted SW-002 patch reproduces the tested tree even with a score of 0/10", async () => {
   const app = new URL(
     "../../../examples/security-workflow-sample/app/",
     import.meta.url,
@@ -387,10 +371,18 @@ test("a hosted reviewer exercises SW-002 and the exported patch reproduces the t
   const { candidates } = patchContext(judge);
   const id = Object.keys(candidates)[0]!;
   expect(candidates[id].reviews.behavior.assessment_md).toBe(evidence);
-  await submit(judge, await respond(judge));
-
+  expect(await submit(judge, await respond(judge, 0))).toMatchObject({
+    status: "ready",
+  });
+  expect(await cli("next")).toMatchObject({ status: "ready", requests: [] });
   const outcome = await cli("finalize");
-  expect(outcome.status).toBe("accepted");
+  expect(outcome).toMatchObject({
+    status: "accepted",
+    rating: { score: 0, feedback: "Reviewed the diff." },
+    candidate: { patch_id: id },
+  });
+  expect(outcome.evidence[0].selected_patch_id).toBeNull();
+  expect(await cli("finalize")).toEqual(outcome);
   expect(outcome.trees[id]).toBe(testedTree);
   expect(git(repository, "status", "--porcelain")).toBe("");
   const replay = join(root, "replay");
