@@ -111,6 +111,94 @@ test("modules inherit versions from parents inside the checkout", async () => {
   expect(warnings).toEqual([]);
 });
 
+test("resolves every spelling of a project's coordinates", async () => {
+  const own = pom("codec", "").replace("com.acme", "org.example");
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom("root", "<packaging>pom</packaging>").replace("1.0", "2.0"),
+    "codec/pom.xml": own.replace(
+      "</project>",
+      parent(undefined, "2.0") +
+        dependencies(
+          dependency("version", "${version}"),
+          dependency("parent-version", "${parent.version}"),
+          dependency("${artifactId}-api", "3.0"),
+          dependency("${project.parent.artifactId}-api", "4.0"),
+          "<dependency><groupId>${groupId}</groupId><artifactId>group</artifactId><version>5.0</version></dependency>",
+        ) +
+        "</project>",
+    ),
+    // A property named version overrides the form without a prefix.
+    "other/pom.xml": pom(
+      "other",
+      "<properties><version>6.0</version></properties>" +
+        dependencies(
+          dependency("property", "${version}"),
+          dependency("project", "${project.version}"),
+        ),
+    ),
+  });
+  expect(pins).toEqual([
+    "org.example:codec-api@3.0",
+    "org.example:group@5.0",
+    "org.example:parent-version@2.0",
+    "org.example:project@1.0",
+    "org.example:property@6.0",
+    "org.example:root-api@4.0",
+    "org.example:version@1.0",
+  ]);
+  expect(warnings).toEqual([]);
+});
+
+test("does not guess bare coordinates when a parent POM is missing", async () => {
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom(
+      "root",
+      parent("").replace("root", "remote") +
+        "<packaging>pom</packaging>" +
+        "<properties><parent.version>3.0</parent.version></properties>",
+    ),
+    "api/pom.xml": pom(
+      "api",
+      parent() +
+        dependencies(
+          dependency("unknown", "${version}"),
+          dependency("inherited", "${parent.version}"),
+          dependency("project", "${project.version}"),
+          dependency("${pom.parent.artifactId}-api", "${pom.parent.version}"),
+        ),
+    ),
+  });
+  expect(pins).toEqual([
+    "org.example:inherited@3.0",
+    "org.example:project@1.0",
+    "org.example:root-api@1.0",
+  ]);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("org.example:unknown");
+});
+
+test("does not substitute a bare coordinate that a profile may override", async () => {
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom(
+      "root",
+      "<packaging>pom</packaging><profiles><profile><id>default</id>" +
+        "<activation><activeByDefault>true</activeByDefault></activation>" +
+        "<properties><version>6.0</version></properties></profile></profiles>",
+    ),
+    "api/pom.xml": pom(
+      "api",
+      parent() +
+        dependencies(
+          dependency("unknown", "${version}"),
+          dependency("${artifactId}-helper", "${project.version}"),
+        ),
+    ),
+  });
+  expect(pins).toEqual(["org.example:api-helper@1.0"]);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("org.example:unknown");
+});
+
 test("resolves inherited dependencies in each child's context", async () => {
   const { packages, warnings } = await inventory({
     "pom.xml": pom(
