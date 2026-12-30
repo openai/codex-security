@@ -234,8 +234,13 @@ test(
 test("a saved scan keeps its dependency review choice on retry", async (t) => {
   const { command, createSavedWorkspace, scanRoot } =
     await createWorkbenchFixture(t);
-  for (const selected of [true, false]) {
-    const { workspaceId } = await createSavedWorkspace();
+  for (const [mode, selected] of [
+    ["standard", true],
+    ["standard", false],
+    ["deep", true],
+    ["deep", false],
+  ] as const) {
+    const { workspaceId } = await createSavedWorkspace({ mode });
     const launch = (includeDependencies: boolean) =>
       command("start-scan", { workspaceId, scanRoot, includeDependencies });
     const { results } = await launch(selected);
@@ -245,22 +250,19 @@ test("a saved scan keeps its dependency review choice on retry", async (t) => {
   }
 });
 
-test("native dependency review requires full Standard scope", async (t) => {
+test("native dependency review requires a full repository", async (t) => {
   const { command, createSavedWorkspace, targetPath, scanRoot } =
     await createWorkbenchFixture(t);
   await writePrivateFile(join(targetPath, "src", "fixture.ts"), "export {}");
-  for (const [mode, scope] of [
-    ["deep", "."],
-    ["standard", "src"],
-  ]) {
-    const { workspaceId } = await createSavedWorkspace({ mode, scope });
+  for (const mode of ["standard", "deep"]) {
+    const { workspaceId } = await createSavedWorkspace({ mode, scope: "src" });
     await assert.rejects(
       command("start-scan", {
         workspaceId,
         scanRoot,
         includeDependencies: true,
       }),
-      /full-repository Standard/,
+      /full-repository/,
     );
   }
 });

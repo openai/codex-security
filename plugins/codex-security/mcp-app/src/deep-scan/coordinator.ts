@@ -7,6 +7,10 @@ import {
   writeWorkerUsageReceipt,
 } from "./usage-receipt.js";
 import { mergeBatch } from "./iteration.js";
+import {
+  dependencyReview,
+  includeDependencyEvidence,
+} from "./dependency-review.js";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   createDeepScanArtifacts,
@@ -50,6 +54,7 @@ import type {
   DeepScanStore,
   DeepScanTerminalReason,
   PersistedDeepScanWorker,
+  WorkerTelemetryOptions,
 } from "./types.js";
 import { replaceableFailureKinds } from "./types.js";
 
@@ -99,6 +104,7 @@ export interface CoordinatorOptions {
     draft: ScanDraftInput,
     signal: AbortSignal,
     publication: DeepScanPublication,
+    reviewDependencies: () => Promise<ScanDraftInput>,
   ) => Promise<void>;
   onStopped?: (run: DeepScanRunState) => Promise<void>;
   onStart?: (coordinator: DeepScanCoordinator) => void;
@@ -383,10 +389,15 @@ export class DeepScanCoordinator {
           "Deep Scan aggregate does not match its authoritative scan identity.",
         );
       }
-      await this.options.onComplete?.(draft, this.abortController.signal, {
-        coordinatorGeneration: this.state.coordinatorGeneration,
-        resultPath: loopResult.resultPath ?? null,
-      });
+      await this.options.onComplete?.(
+        draft,
+        this.abortController.signal,
+        {
+          coordinatorGeneration: this.state.coordinatorGeneration,
+          resultPath: loopResult.resultPath ?? null,
+        },
+        () => this.reviewDependencies(draft, loopResult.result),
+      );
       if (this.canceled || this.externallyFailed) return;
       await this.checkParentRefusal();
       this.abortController.signal.throwIfAborted();
@@ -873,9 +884,41 @@ export class DeepScanCoordinator {
     }
   }
 
+  private async reviewDependencies(draft: ScanDraftInput, result?: ScanUnion) {
+    const signal = this.discoverySignal;
+    this.log({ event: "dependency_review_started", scanId: draft.scanId });
+    const review = await dependencyReview(
+      this.state,
+      this.artifacts,
+      this.options.pluginRoot,
+      draft,
+      signal,
+      (request) =>
+        this.withUsage("discovery", signal, (telemetry) =>
+          this.options.executor.run({ ...request, ...telemetry }),
+        ),
+    );
+    this.abortController.signal.throwIfAborted();
+    this.log({
+      event: "dependency_review_finished",
+      scanId: draft.scanId,
+      count: review?.result.findings.length ?? 0,
+    });
+    if (!review || !result) return draft;
+    // Merge against the original repair groups before projecting public identities.
+    const { stop } = await this.mergeAcceptedBatch(result, [review], signal);
+    if (stop) throw stop;
+    const findings = this.scopedFindings(result);
+    allocatePublicationIdentities(findings);
+    const merged = scanUnionToDraft({ ...result, findings });
+    includeDependencyEvidence(merged, review);
+    return merged;
+  }
+
   private async mergeAcceptedBatch(
     result: ScanUnion,
     batch: AcceptedDiscovery[],
+    signal = this.abortController.signal,
   ) {
     let stop: DeepScanNonRetryableError | undefined;
     const counts = await mergeBatch(
@@ -885,7 +928,7 @@ export class DeepScanCoordinator {
       async (prompt, schema, read) => {
         if (stop) throw stop;
         try {
-          return await this.compareReports(prompt, schema, read);
+          return await this.compareReports(prompt, schema, read, signal);
         } catch (error) {
           // Finish checkpointing accepted workers before stopping discovery.
           if (error instanceof DeepScanNonRetryableError) stop = error;
@@ -908,10 +951,11 @@ export class DeepScanCoordinator {
     prompt: string,
     schema: Record<string, unknown>,
     read: (response: string) => T,
+    signal: AbortSignal,
   ): Promise<T> {
     const { executor } = this.options;
-    if (!executor.compareFindings)
-      throw new Error("No Deep Scan finding comparison executor");
+    const compare = executor.compareFindings?.bind(executor);
+    if (!compare) throw new Error("No Deep Scan finding comparison executor");
     // Split oversized comparisons before recording an attempt. Codex rejects
     // these locally before a model turn can produce a usage receipt.
     if (prompt.length > MAX_CODEX_INPUT_CHARACTERS) {
@@ -924,12 +968,30 @@ export class DeepScanCoordinator {
           `Input exceeds the maximum length of ${MAX_CODEX_INPUT_CHARACTERS} characters (actual ${characters})`,
         );
     }
+    return this.withUsage("compare", signal, async (telemetry) =>
+      read(
+        await compare(
+          prompt,
+          this.artifacts.deepRoot,
+          signal,
+          schema,
+          telemetry,
+        ),
+      ),
+    );
+  }
+
+  private async withUsage<T>(
+    kind: "compare" | "discovery",
+    signal: AbortSignal,
+    run: (telemetry: WorkerTelemetryOptions) => Promise<T>,
+  ): Promise<T> {
+    signal.throwIfAborted();
     const { scanId, workerUsageDirectory } = this.state;
-    const signal = this.abortController.signal;
     const startedAt = new Date(this.clock.now()).toISOString();
     const attemptId = randomUUID();
     const receipt = createWorkerUsageReceipt(
-      { scanId, workerId: attemptId, kind: "compare", attemptId, attempt: 1 },
+      { scanId, workerId: attemptId, kind, attemptId, attempt: 1 },
       startedAt,
     );
     const persist = async () => {
@@ -948,26 +1010,19 @@ export class DeepScanCoordinator {
     };
     await persist();
     try {
-      const report = await executor.compareFindings(
-        prompt,
-        this.artifacts.deepRoot,
-        signal,
-        schema,
-        {
-          attemptId,
-          workerUsageDirectory,
-          onThreadStarted: async (id) => {
-            receipt.threadId = id;
-            await persist();
-          },
-          onUsage: async (usage, turnId) => {
-            receipt.usage = usage;
-            receipt.turnId = turnId;
-            await persist();
-          },
+      const result = await run({
+        attemptId,
+        workerUsageDirectory,
+        onThreadStarted: async (id) => {
+          receipt.threadId = id;
+          await persist();
         },
-      );
-      const result = read(report);
+        onUsage: async (usage, turnId) => {
+          receipt.usage = usage;
+          receipt.turnId = turnId;
+          await persist();
+        },
+      });
       receipt.outcome = "succeeded";
       return result;
     } catch (error) {

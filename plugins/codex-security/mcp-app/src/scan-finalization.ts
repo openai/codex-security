@@ -47,7 +47,10 @@ import {
   reviewSummary,
   trackingReviewState,
 } from "./sealed-contract";
-import { requireDependencyChainReview } from "./workbench/dependency-chain-review";
+import {
+  incompleteDependencyEvidence,
+  requireDependencyChainReview,
+} from "./workbench/dependency-chain-review";
 import { stripScanText } from "./workbench/scan-text";
 import { renderThreatModel } from "./threat-model-render";
 
@@ -308,13 +311,7 @@ async function dependencyWarning(reader: Reader) {
     const bytes = await reader.openFile(name)?.readAndClose();
     const summary = bytes && asRecord(parseContractJson(bytes));
     if (!summary) return unavailable;
-    if (
-      !Array.isArray(summary.index) ||
-      summary.error ||
-      (Array.isArray(summary.warnings) && summary.warnings.length) ||
-      (Array.isArray(summary.missing) && summary.missing.length) ||
-      summary.inconclusive
-    )
+    if (incompleteDependencyEvidence(summary))
       return `Dependency advisory coverage is incomplete. See ${name} for details.`;
   } catch {
     return unavailable;

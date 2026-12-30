@@ -287,10 +287,10 @@ async function start(
   const includeDependencies = args.includeDependencies ?? false;
   if (
     includeDependencies &&
-    (!saved || mode !== "standard" || fields.scope !== ".")
+    (!saved || mode === "diff" || fields.scope !== ".")
   )
     throw new Error(
-      "Dependency review requires a full-repository Standard scan.",
+      "Dependency review requires a saved full-repository Standard or Deep scan.",
     );
   const setup = { ...fields, targetPath: fields.targetPath, mode };
   const repository = resolvedPathText(

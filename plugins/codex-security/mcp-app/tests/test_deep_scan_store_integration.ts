@@ -17,6 +17,7 @@ import {
   writePrivateFile,
 } from "./workbench-command-fixture.ts";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -27,6 +28,7 @@ import {
   DeepScanCoordinator,
   DeepScanCoordinatorRegistry,
   FakeExecutor,
+  standardScanDraft,
 } from "./deep_scan_coordinator_fixture.ts";
 
 const {
@@ -34,6 +36,7 @@ const {
   startDeepScanEngine,
   createScanArtifactContext,
   recordCodexSecurityScanDraftViaWorkbench,
+  recordCodexSecurityWorkerScanDraft,
   saveScanDraftCheckpoint,
 } = await importDeepScanHost(engineDefine);
 
@@ -70,6 +73,7 @@ async function startCoordinator(
   runWorkbench: ReturnType<typeof createWorkbenchRunner>,
   threadId: string,
   executor = new FakeExecutor(),
+  handoffClaimToken?: string,
 ) {
   const registry = new DeepScanCoordinatorRegistry();
   const start = registry.start.bind(registry);
@@ -83,6 +87,7 @@ async function startCoordinator(
     pluginRoot: installedPlugin,
     parentSandbox: { filesystemDenies: [] },
     threadId,
+    handoffClaimToken,
   });
   assert.equal(joined, false);
   assert.ok("cancel" in coordinator);
@@ -609,6 +614,158 @@ async function testCancellationFreezesBothConcurrentParentDrafts(
     ),
   );
   assert.deepEqual(new Set(pending), new Set(["concurrent-a", "concurrent-b"]));
+}
+
+for (const [evidence, matched, disposition] of [
+  ["dependency only", true, "reported"],
+  ["duplicate", true, "reported"],
+  ["no matches", false, "not_applicable"],
+  ["missing source", false, "needs_follow_up"],
+  ["missing index", false, "needs_follow_up"],
+  ["missing verdict", true, "needs_follow_up"],
+  ["review failure", true, "needs_follow_up"],
+  ["deadline", true, "needs_follow_up"],
+] as const) {
+  test(`Deep Scan seals one report with dependency evidence: ${evidence}`, async (t) => {
+    const { request, runWorkbench, writeConfig, command } =
+      await createWorkbenchFixture(t);
+    const deadline = evidence === "deadline";
+    const passes = evidence === "duplicate" ? 2 : 1;
+    await writeConfig(
+      `[deep_scan]\nworkers = 1\nmax_discovery_runs = ${passes}\n` +
+        (deadline ? "max_time_hours = 1e-12\n" : ""),
+    );
+    const { threadId, targetPath, scanRoot, scope } = request;
+    const workspaceId = randomUUID();
+    const setup = { workspaceId, targetPath, scope, mode: "deep" };
+    await command("create-workspace", { ...setup, threadId });
+    await command("save-workspace", setup);
+    const { results } = await command("start-scan", {
+      workspaceId,
+      scanRoot,
+      includeDependencies: true,
+    });
+    const claim = { scanId: results.scanId, claimToken: randomUUID() };
+    await command("claim-handoff-delivery", claim);
+    await command("mark-handoff-delivered", { ...claim, threadId });
+    const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
+    const run = await store.begin({
+      scanId: claim.scanId,
+      threadId,
+      scanRoot,
+      handoffClaimToken: claim.claimToken,
+    });
+    const { scanId, scanDir, targetPath: repoRoot } = run;
+    if (evidence !== "missing index") {
+      const packageRef = [{ key: "PyPI:codec" }];
+      const index = matched ? packageRef : [];
+      const missing = evidence === "missing source" ? packageRef : [];
+      const matchedCount = index.length + missing.length;
+      const file = path.join(scanDir, "dependency-review", "index.json");
+      await writePrivateFile(
+        file,
+        JSON.stringify({ index, missing, matched: matchedCount }),
+      );
+    }
+    const executor = new FakeExecutor({
+      discoveryCandidateId: evidence === "dependency only" ? undefined : "code",
+    });
+    const discover = executor.run.bind(executor);
+    const reviews: string[] = [];
+    executor.run = async (turn) => {
+      const context = turn.artifactContext!;
+      if (context.discoveryBoard) return discover(turn);
+      reviews.push(path.join(path.dirname(turn.promptPath), "code.json"));
+      assert.equal(
+        turn.workingDirectory,
+        path.join(scanDir, "artifacts", "deep_discovery"),
+      );
+      assert.notEqual(context.root, turn.workingDirectory);
+      if (evidence === "review failure") throw new Error("Worker failed");
+      const draft = standardScanDraft(scanId, "codec", "library");
+      const lead = {
+        report: "input.sarif",
+        run: 0,
+        result: 0,
+        ruleId: "CVE-2099-1234",
+      };
+      draft.findings[0]!.provenance.lead = {
+        ...lead,
+        chain: [{ ...lead, result: 1, ruleId: "CVE-2099-5678" }],
+        chainDescription: "The upload passes the file to the affected codec.",
+      };
+      const verdict = reviewSurface(
+        evidence === "missing verdict"
+          ? "unrelated"
+          : "dependency-chain-review",
+        "Codec",
+        "reported",
+      );
+      draft.reviewState.surfaces = [
+        { ...verdict, notes: "Uploads reach the affected codec." },
+      ];
+      await recordCodexSecurityWorkerScanDraft(
+        { ...context, scanId, repoRoot },
+        draft,
+      );
+      return {};
+    };
+    let writes = 0;
+    const publish: typeof runWorkbench = async (args, input) => {
+      const reply = await runWorkbench(args, input);
+      if (args[0] === "write-scan-draft") {
+        writes++;
+        if (writes === 1 && evidence === "duplicate")
+          throw new Error("Lost acknowledgment after publication");
+      }
+      return reply;
+    };
+    const scanRun = await startCoordinator(
+      run,
+      store,
+      publish,
+      threadId,
+      executor,
+      claim.claimToken,
+    );
+    const terminal = await scanRun.settled();
+    assert.equal(terminal.status, "succeeded", terminal.error);
+    assert.equal(terminal.dispatchedCount, deadline ? 0 : passes);
+    assert.equal(reviews.length, matched && !deadline ? 1 : 0);
+    for (const file of reviews) {
+      const code = await readJson(file);
+      assert.equal(
+        code.findings.length,
+        evidence === "dependency only" ? 0 : 1,
+      );
+      assert.equal(code.reviewState.surfaces.length, passes);
+    }
+    assert.equal(writes, evidence === "duplicate" ? 2 : 1);
+    const { scan } = await command("complete-scan", { ...claim, threadId });
+    assert.equal(scan.reportAvailable, true);
+    const sealed = await readJson(scanDir, "scan-manifest.json");
+    const verdict = sealed.scan.extensions.dependencyChainReview;
+    assert.equal(verdict.disposition, disposition);
+    const { findings } = await readJson(scanDir, "findings.json");
+    if (deadline) return assert.deepEqual(findings, []);
+    assert.equal(findings.length, 1);
+    assert.equal(
+      findings[0].provenance.sourceFindingIds.length,
+      evidence === "duplicate" ? 3 : 1,
+    );
+    if (disposition === "reported") {
+      const report = await readFile(path.join(scanDir, "report.md"), "utf8");
+      assert.match(
+        report,
+        /The upload passes the file to the affected codec\./,
+      );
+      assert.equal(
+        report.match(/\| Linked CVEs \| CVE-2099-1234 → CVE-2099-5678/g)
+          ?.length,
+        1,
+      );
+    }
+  });
 }
 
 async function testReducerCommitAndFinishAgainstRealWorkbench(t: TestContext) {

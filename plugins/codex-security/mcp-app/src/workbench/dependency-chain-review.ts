@@ -3,6 +3,17 @@ import { isNonEmptyString } from "../record";
 
 export const dependencyChainReviewId = "dependency-chain-review";
 
+export function incompleteDependencyEvidence(summary: Record<string, unknown>) {
+  return Boolean(
+    !Array.isArray(summary.index) ||
+    summary.error ||
+    (!summary.index.length && summary.matched) ||
+    (Array.isArray(summary.warnings) && summary.warnings.length) ||
+    (Array.isArray(summary.missing) && summary.missing.length) ||
+    summary.inconclusive,
+  );
+}
+
 function chainFollowUp(task: DeferredCoverage) {
   const { id, reason, unverifiedStep, evidenceNeeded, paths, candidateId } =
     task;
@@ -20,7 +31,9 @@ function chainFollowUp(task: DeferredCoverage) {
   };
 }
 
-export function requireDependencyChainReview(coverage: CoverageDocument) {
+export function requireDependencyChainReview(
+  coverage: Pick<CoverageDocument, "surfaces" | "deferred">,
+) {
   const surface = coverage.surfaces?.find(
     (row) => row.id === dependencyChainReviewId,
   );

@@ -375,6 +375,16 @@ test("projection normalizes receipt aliases and qualifies linked surfaces while 
   assert.deepEqual(coverage.explicitExclusions[0].surfaceIds, ["opaque-id"]);
 });
 
+test("a worker's dangling reference cannot claim the dependency verdict", async (t) => {
+  const w = await worker(t);
+  const id = "dependency-chain-review";
+  await w.write(
+    review([apiSurface("no_issue_found", [])], { deferred: [task(id)] }),
+  );
+  const [pending] = (await w.project()).deferred;
+  assert.deepEqual(pending.surfaceIds, [`first-attempt-1-${id}`]);
+});
+
 test("legacy tasks sharing an authored ID all reach the parent", async (t) => {
   const w = await worker(t);
   const tasks = [

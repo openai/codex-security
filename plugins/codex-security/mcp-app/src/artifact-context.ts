@@ -86,6 +86,7 @@ export async function createScanArtifactContext(
     ),
     layout: "scan",
     scanId,
+    ...(scan.includeDependencies === true && { includeDependencies: true }),
     scope: optionalString(scan.scope),
     pluginRoot: options.pluginRoot,
     modelThreadId,
