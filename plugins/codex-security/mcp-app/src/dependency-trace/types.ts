@@ -69,7 +69,7 @@ export interface NativeMatch extends RuleProvenance {
   end: { line: number; col: number; offset: number };
 }
 
-/** A literal search hit. Directory discovery may only know its path. */
+/** A text lead. Directory discovery reports the search term in `text`. */
 export interface TextMatch extends RuleProvenance {
   source: string;
   text: string;

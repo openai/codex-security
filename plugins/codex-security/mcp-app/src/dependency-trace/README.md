@@ -7,7 +7,8 @@ Directory discovery collects every matching filename, including tracked files th
 For npm dependencies, the graph records direct declarations and workspace ranges. It checks pnpm catalog references against the nearest `pnpm-workspace.yaml` within the checkout before recording a dependency. Unresolved catalogs, aliases and paths cannot establish the package identity. A declaration does not establish the installed version.
 
 Pass project, file and graph node names exactly as they appear in the checkout. Leading and trailing spaces are significant. Directory discovery treats dollar signs in operation names such as `api.$read` literally.
-In Python manifests, it also finds other PyPI spellings of the package, such as `Flask_Cors` for `flask-cors`.
+
+In Python manifests, directory discovery also finds equivalent PyPI spellings. For example, a search for `flask-cors` finds `Flask_Cors` and returns the query `flask-cors` in `textMatches[].text`.
 
 File and directory lists have no count cutoff. Collection does not cap the total number of files, calls, scopes, evidence items, or expansions. Native scan output, cancellation, requested time or hop budgets, and graph retention limits can leave coverage incomplete; a large file count alone cannot.
 

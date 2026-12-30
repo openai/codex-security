@@ -533,7 +533,7 @@ test("Python manifests match every PyPI spelling of the package name", async (t)
     "requirements-dev.txt": "Flask_Cors==3.0.9\n",
     "api/pyproject.toml": 'dependencies = ["Flask-CORS"]\n',
     "api/uv.lock": 'name = "flask-cors"\n',
-    "api/pdm.lock": 'name = "Flask-Cors"\n',
+    "api/pdm.lock": 'name = "Flask-._Cors"\n',
     "api/pylock.toml": 'name = "flask_cors"\n',
     "api/setup.py": "install_requires=['flask.cors']\n",
     // Other ecosystems can publish these spellings as separate packages.
@@ -547,6 +547,8 @@ test("Python manifests match every PyPI spelling of the package name", async (t)
       const scope = { kind, package: name, path: "." };
       const result = await provider.run(scope, signal);
       assert.equal(result.complete, true, result.reason ?? "incomplete search");
+      assert.deepEqual(result.next, []);
+      for (const hit of result.textMatches ?? []) assert.equal(hit.text, name);
       return result.textMatches?.map(({ source }) => source).sort();
     };
     assert.deepEqual(await lookup("flask-cors"), [
