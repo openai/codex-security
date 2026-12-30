@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { addAbortSignal } from "node:stream";
 import { buffer } from "node:stream/consumers";
+import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
 import { SaxesParser } from "saxes";
 import { fromBufferPromise, type Entry } from "yauzl";
@@ -322,8 +323,11 @@ async function extractPdf(
   try {
     const { getDocument, VerbosityLevel } =
       await import("pdfjs-dist/legacy/build/pdf.mjs");
+    const pdfjs = import.meta.resolve("pdfjs-dist/package.json");
     const loadingTask = getDocument({
       data: new Uint8Array(bytes),
+      // PDF.js reads local CJK maps and requires a final "/" even on Windows.
+      cMapUrl: fileURLToPath(new URL("./cmaps", pdfjs)) + "/",
       stopAtErrors: true,
       verbosity: VerbosityLevel.ERRORS,
     });

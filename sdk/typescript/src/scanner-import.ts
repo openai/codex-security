@@ -15,6 +15,7 @@ import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
 import { asRecord, isRecord } from "./record.js";
 import { abortable } from "./targets.js";
+import { xmlEncoding } from "./xml-encoding.js";
 
 export function record(value: unknown, label: string): Record<string, unknown> {
   if (!isRecord(value)) throw new Error(`${label} must be an object.`);
@@ -334,7 +335,6 @@ export function stableId(prefix: string, fields: unknown[]): string {
   return `${prefix}:${hash("sha256", JSON.stringify(fields))}`;
 }
 
-const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
 const gunzipAsync = promisify(gunzip);
 
 async function loadScannerInput(
@@ -384,9 +384,14 @@ export async function readScannerBytes(
   return (await readScannerInput(path)).bytes;
 }
 
+/** Windows PowerShell redirection saves reports as UTF-16 with a BOM. */
+function decodeScannerReport(bytes: Buffer): string {
+  return new TextDecoder(xmlEncoding(bytes), { fatal: true }).decode(bytes);
+}
+
 export async function readScannerText(path: string): Promise<string> {
   const { bytes, gzip } = await readScannerInput(path);
-  const contents = strictUtf8.decode(bytes);
+  const contents = decodeScannerReport(bytes);
   // Empty JSONL is a valid stream of zero records; a blank JSON or CSV document isn't.
   if (!contents.trim()) {
     if (!gzip && /\.gz$/iu.test(path))
@@ -440,10 +445,10 @@ export async function readScannerJson(
   const bytes = await readScannerBytes(path);
   let decoded: string;
   try {
-    decoded = strictUtf8.decode(bytes);
+    decoded = decodeScannerReport(bytes);
   } catch (error) {
     throw new CodexSecurityError(
-      `Scanner report is not valid UTF-8. ${errorMessage(error)}`,
+      `Scanner report is not valid ${xmlEncoding(bytes).toUpperCase()}. ${errorMessage(error)}`,
       { cause: error },
     );
   }
