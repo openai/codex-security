@@ -209,6 +209,14 @@ export function emptySnykReportRepositories(input: unknown): { url: string }[] {
   });
 }
 
+/** @internal Plugin exports retain the collection on an empty report or on each finding. */
+export function snykCollectionRepository(value: unknown) {
+  const collection = record(value, "Snyk collection");
+  const target = record(collection["target"], "Snyk target");
+  const repository = text(target["repository"]);
+  return repository === "unknown" ? null : repository;
+}
+
 /** @internal Repository claims retained in original Snyk evidence. */
 export function snykRepositoryUrls(
   source: unknown,
@@ -223,10 +231,8 @@ export function snykRepositoryUrls(
 ): string[] {
   if (!isRecord(source)) return [];
   if (source["format"] === "snyk-findings-export/v1") {
-    const collection = record(source["collection"], "Snyk collection");
-    const target = record(collection["target"], "Snyk target");
-    const repository = text(target["repository"]);
-    if (repository === null || repository === "unknown") return [];
+    const repository = snykCollectionRepository(source["collection"]);
+    if (repository === null) return [];
     return [
       normalizeGitRemote
         ? normalizeGitRepositoryUrl(repository, cloudRepositoryUrl)

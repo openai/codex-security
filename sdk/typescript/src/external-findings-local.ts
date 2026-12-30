@@ -108,6 +108,7 @@ import { sonarRepositoryUrls } from "./sonar-findings.js";
 import { isRecord } from "./record.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import { retainedGitHubRepository } from "./github-findings.js";
+import { snykCollectionRepository } from "./snyk-findings.js";
 import {
   type SnykIssuesFindings,
   snykRestImportRepository,
@@ -789,7 +790,7 @@ export async function requireMatchingRepository(
       continue;
     if (targets.length || configured.length) throw mismatch(source.url);
   }
-  // A declared repository must match its own evidence. Independent Snyk
+  // A declared repository must match its own evidence. Independent
   // claims can each match a different fetch remote.
   if (aliasKeys?.size) {
     for (const [url, declared] of options.azureClaims ?? []) {
@@ -1240,16 +1241,17 @@ export async function prepareLocalImport(
       checkmarx.projections.has(finding),
   );
   const mixed = projected.length > 0 && readerSources.length > 0;
-  const snykClaims =
-    provider === "snyk" &&
-    (current.sourceRepositoryUrl ||
-      (!parsedInput &&
-        (readerSources.some(({ url }) => azureSourcePath(url)) ||
-          current.findings.some(({ evidence }) =>
-            azureSourcePath(evidence.details?.repository?.url ?? ""),
-          ))));
+  const collectNative =
+    mixed ||
+    normalizedSource ||
+    (provider === "snyk" && current.sourceRepositoryUrl) ||
+    (!parsedInput &&
+      (readerSources.some(({ url }) => azureSourcePath(url)) ||
+        current.findings.some(({ evidence }) =>
+          azureSourcePath(evidence.details?.repository?.url ?? ""),
+        )));
   const nativeSources = new Map(
-    (mixed || normalizedSource || snykClaims ? current.findings : projected)
+    (collectNative ? current.findings : projected)
       .filter(
         ({ evidence }) =>
           provider !== "endor" ||
@@ -1354,15 +1356,14 @@ export async function prepareLocalImport(
       bound.get(finding.source_finding_id) ?? checkmarxRepository(finding);
     const native = nativeSources.get(finding) ?? [];
     const url = finding.evidence.details?.repository?.url;
-    const azure = provider === "semgrep" && url && azureSourcePath(url);
+    const azure = url && azureSourcePath(url);
     const sarif =
       hasPlatformEvidence || (provider === "semgrep" && !parsedInput)
         ? semgrepSarifRepositories(finding)
         : [];
     for (const source of sarif) {
       if (normalizedSource) known.add(source.url);
-      else if (azure && source.url !== url)
-        azureClaims.push([source.url, azure]);
+      else if (source.url !== url) azureClaims.push([source.url, azure]);
     }
     const semgrep = semgrepPlatformFindingBinding(
       finding,
@@ -1691,11 +1692,25 @@ export async function prepareLocalImport(
       sources.set(normalizedSource, { url: normalizedSource });
   }
   const declared = sourceRepositoryUrl && azureSourcePath(sourceRepositoryUrl);
-  if (declared) for (const url of sources.keys()) known.add(url);
-  if (declared || provider === "snyk")
+  const ordinarySources = [...sources.values()];
+  if (declared || ordinarySources.some(({ url }) => azureSourcePath(url))) {
+    // Readers can spell an SSH path as an HTTPS reference. Only the
+    // configured remote can establish the alias for that exact path.
+    for (const url of sources.keys())
+      known.add(
+        url.replace(
+          /^https:\/\/ssh\.dev\.azure\.com(?::443)?\//iu,
+          "ssh://git@ssh.dev.azure.com/",
+        ),
+      );
+    const collection = current.report?.["collection"];
+    if (provider === "snyk" && collection && !current.findings.length) {
+      const url = snykCollectionRepository(collection);
+      if (url) known.add(url);
+    }
     for (const url of known)
       if (url !== sourceRepositoryUrl) azureClaims.push([url, declared]);
-  const ordinarySources = [...sources.values()];
+  }
   // A reader can identify the VCS for both a hosted project and an ordinary row.
   const { platformFor: loosePlatformFor } = localRepositoryResolver(
     provider,

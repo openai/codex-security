@@ -5,6 +5,7 @@ import { access, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, spyOn, test } from "bun:test";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
+import { readExternalFindings } from "../src/external-findings-read.js";
 import { readWizSelection } from "../src/wiz-findings.js";
 import {
   expectLookupCancellation,
@@ -289,6 +290,54 @@ test("inventory provenance survives named and normalized findings, while JSONL n
   expect((await hints.import()).counts.unchanged).toBe(3);
   expect(await f.read()).toEqual(initial);
 });
+
+test.each(["endor", "wiz"] as const)(
+  "%s retains every Azure repository claim across file and normalized imports",
+  async (provider) => {
+    const remote = "git@ssh.dev.azure.com:v3/example/project/repo";
+    const url = "https://dev.azure.com/example/project/_git/repo";
+    await using f = await localReportFixture(
+      "report.json",
+      { ...selection, provider },
+      { remote },
+    );
+    const write = (...urls: string[]) => {
+      if (provider === "wiz")
+        return f.writeJson(
+          urls.map((cloudProviderURL, i) => ({
+            ...packageRecord,
+            id: packageRecord.id + i,
+            vulnerableAsset: {
+              ...packageRecord.vulnerableAsset,
+              cloudProviderURL,
+            },
+          })),
+        );
+      const sarif = endorSarif();
+      const versionControlProvenance = urls.map((repositoryUri) => ({
+        repositoryUri,
+      }));
+      return f.writeJson({
+        ...sarif,
+        runs: [{ ...sarif.runs[0], versionControlProvenance }],
+      });
+    };
+    await write(url + "2");
+    const { findings } = await readExternalFindings(
+      f.file,
+      { provider },
+      "local",
+    );
+    await expect(
+      f.prepareNormalized(findings, { sourceRepositories: [{ url }] }),
+    ).rejects.toThrow("does not match");
+    const ssh = "ssh://git@ssh.dev.azure.com/v3/example/project/repo";
+    await write(url, ssh);
+    expect((await f.prepare()).matchesRepositoryRemote).toBe(true);
+    await write(url, ssh + ".git");
+    await expect(f.prepare()).rejects.toThrow("does not match");
+  },
+);
 
 test("unbound vendor files honor the declared source checkout", async () => {
   await using f = await report("https://github.com/example/project.git");

@@ -1340,6 +1340,9 @@ describe("local normalized scanner findings", () => {
       );
       expect(result.matchesRepositoryRemote).toBe(true);
       await expect(match(url + other)).rejects.toThrow(mismatch);
+      await expect(
+        match(url + name, prefix + "v3/example/My%20Project/" + other),
+      ).rejects.toThrow("does not match");
       await expect(match(url + name + "-other")).rejects.toThrow(mismatch);
       await expect(
         match("https://dev.azure.com:8443" + path + name),

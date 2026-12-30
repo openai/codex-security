@@ -255,6 +255,13 @@ test.each([
     await expect(fixture.prepareNormalized(conflict)).rejects.toThrow(
       "does not match",
     );
+    const projected = normalize(other);
+    delete projected.findings[0]!.evidence.details;
+    await expect(
+      fixture.prepareNormalized(projected, {
+        sourceRepositories: [{ url: base + name }],
+      }),
+    ).rejects.toThrow("does not match");
     const input = sarifWithRepositories([base + name]);
     await fixture.writeJson({
       ...input,

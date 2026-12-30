@@ -235,6 +235,11 @@ test("Snyk checks Azure repositories in SARIF and plugin exports against each re
       fixture.prepareNormalized(normalizeSnykFindingsExport(plugin), mapping),
     ).rejects.toThrow("does not match");
   }
+  plugin.findings = [];
+  plugin.collection.scans[0]!.issueCount = 0;
+  await expect(
+    fixture.prepareNormalized(normalizeSnykFindingsExport(plugin), mapping),
+  ).rejects.toThrow("does not match");
   await fixture.writeJson(report(url, remote + ".git"));
   await expect(fixture.prepare()).rejects.toThrow("does not match");
   fixture.git("remote", "add", "second", remote + "-second");
