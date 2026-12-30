@@ -4024,17 +4024,14 @@ export async function main(
       showLinkedFindings?: boolean;
       missingRepositoryHistory?: boolean;
     } = {},
-  ): T => {
-    if (!useInteractiveHistory(format)) {
-      return result;
-    }
+  ) => {
+    if (!useInteractiveHistory(format)) return result;
     renderedOutput = renderScanHistory(result, command, {
       columns: output.columns,
       color: supportsColor(dependencies.environment),
       now: dependencies.now(),
       ...settings,
     });
-    return result;
   };
   const hasIndexedSessions = (scan: ScanLogSource) =>
     Boolean(
@@ -4289,13 +4286,12 @@ export async function main(
             signal,
           },
         );
-        if (useInteractiveHistory(format))
-          renderedOutput = renderImportedFindings(
-            result.repository,
-            result.findings,
-            output.columns || 96,
-          );
-        return result;
+        if (!useInteractiveHistory(format)) return result;
+        renderedOutput = renderImportedFindings(
+          result.repository,
+          result.findings,
+          output.columns || 96,
+        );
       } catch (error) {
         if (signal.aborted) {
           exitCode = signal.reason === "SIGINT" ? 130 : 143;
@@ -10558,6 +10554,7 @@ export async function main(
   if (rawExportOutput) return exitCode;
   if (
     frameworkOutput.length === 0 &&
+    renderedOutput === undefined &&
     !(jsonFormat && frameworkFlags.tokenView?.count && exitCode === 0) &&
     streamedLogs === undefined &&
     scanOutput === undefined &&

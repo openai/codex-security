@@ -152,12 +152,13 @@ export function scanSource(
     const resolved = safeSourcePath(scan.path, path);
     if (resolved?.isWellFormed()) return resolved;
   }
-  let reader: ReturnType<typeof sourceReader>;
+  let reader: ReturnType<typeof sourceReader> | null = null;
   function open() {
-    if (!reader && requested) {
+    if (reader === null && requested) {
       const selected = checkout();
-      if (selected)
-        reader = sourceReader(
+      reader =
+        selected &&
+        sourceReader(
           selected,
           scan.path,
           scan.revision,

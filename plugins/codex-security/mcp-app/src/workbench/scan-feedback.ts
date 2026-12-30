@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { hasRequiredFindingText } from "../contract-values";
 import { parseJson } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
 import { iterateRows } from "./sqlite-rows";
@@ -12,7 +13,7 @@ import {
   repositoryScope,
   scanFilter,
 } from "./repository-scope";
-import { findingGroups, indexedScans } from "./finding-groups";
+import { decisionGroups, indexedScans } from "./finding-groups";
 import { resolveScanId } from "./scan-thread";
 
 // Rank every eligible occurrence before filtering. A newer, unreviewed
@@ -49,7 +50,7 @@ const sources = (scans: string) => `
   JOIN findings f ON f.id = r.finding_id
   JOIN finding_triage t ON t.occurrence_id = r.id
   JOIN finding_locations l ON l.id = r.location_id
-  WHERE r.rank = 1 AND t.status = 'closed' AND t.close_reason = 'false_positive' AND trim(t.note) != ''
+  WHERE r.rank = 1 AND t.status = 'closed' AND t.close_reason = 'false_positive'
   ORDER BY r.updated DESC, r.completed DESC, r.scan_id DESC, r.finding_id DESC`;
 
 type Preview = {
@@ -77,14 +78,21 @@ export function reviewedFeedback(
   targetId: string,
   aliases?: Set<string>,
 ) {
-  const scope = scanFilter(generation, targetId, aliases);
-  const { root, groups, times } = findingGroups(database, scope);
+  const scope = { ...scanFilter(generation, targetId, aliases), targetId };
+  const dismissal = database.prepare(`
+    SELECT 1 FROM finding_triage t
+    JOIN finding_occurrences o ON o.id=t.occurrence_id
+    JOIN scans ON scans.id=o.scan_id
+    WHERE t.close_reason='false_positive' AND ${scope.clause} LIMIT 1`);
+  const empty = { scanId, targetId, falsePositives: [] };
+  if (!dismissal.get(...scope.values)) return empty;
+  const { root, groups, times } = decisionGroups(database, scope);
   if (
     ![...groups.values()].some(
       (group) => group.decision?.reason === "false_positive",
     )
   )
-    return { scanId, targetId, falsePositives: [] };
+    return empty;
   database.function(
     "feedback_time",
     { deterministic: true },
@@ -112,6 +120,7 @@ export function reviewedFeedback(
       endLine,
       ...source
     } = parseJson(String(row.preview)) as Preview;
+    if (!hasRequiredFindingText(source.reason)) continue;
     const group = root(occurrenceId);
     const decision = groups.get(group)?.decision;
     if (decision?.status !== "closed" || decision.reason !== "false_positive")

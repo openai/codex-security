@@ -141,31 +141,27 @@ export async function listGlobalFindings(
       latestScan.set(scope ? "" : generation, id);
     }
 
-    // Load display fields only for the selected occurrence of each component.
-    // Queries match the original text before applying preview byte limits.
+    // Match full text before pagination, but load descriptions only for the page.
+    const from = `FROM finding_occurrences o JOIN scans s ON s.id=o.scan_id
+      JOIN security_targets t ON t.id=s.target_id WHERE o.id=?`;
     const filter = query
-      ? ` AND (${findingSearch(database, decoder, query)} OR finding_matches(CAST(t.current_path AS BLOB)))`
-      : "";
+      ? database.prepare(`SELECT 1 ${from} AND
+        (${findingSearch(database, decoder, query)} OR finding_matches(CAST(t.current_path AS BLOB)))`)
+      : undefined;
     const description = database.prepare(`
       SELECT json_object('title',o.title,'summary',o.summary,'severity',o.severity,
         'scope',s.scope,'targetId',s.target_id,'targetPath',t.current_path,
         'locationPath',(SELECT relative_path FROM finding_locations WHERE occurrence_id=o.id
           ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END,sort_order LIMIT 1)
-      ) AS details FROM finding_occurrences o JOIN scans s ON s.id=o.scan_id
-      JOIN security_targets t ON t.id=s.target_id WHERE o.id=?${filter}`);
-    const details = (id: string): Description | undefined => {
-      const row = description.get(id);
-      return row && JSON.parse(String(row.details));
-    };
+      ) AS details ${from}`);
     const selected = [];
     for (const group of index.groups.values()) {
       const status = index.status(group);
       if (request.status && request.status !== status) continue;
       if (request.severity && request.severity !== group.latest.severity)
         continue;
-      const item = query ? details(group.latest.id) : undefined;
-      if (query && !item) continue;
-      selected.push({ group, item, status });
+      if (filter && !filter.get(group.latest.id)) continue;
+      selected.push({ group, status });
     }
     selected.sort(
       (a, b) =>
@@ -176,8 +172,11 @@ export async function listGlobalFindings(
     );
     const findings = selected
       .slice(offset, offset + limit)
-      .map(({ group, item = details(group.latest.id)!, status }) => {
+      .map(({ group, status }) => {
         const { latest, decision } = group;
+        const item: Description = JSON.parse(
+          String(description.get(latest.id)!.details),
+        );
         const last = latestScan.get(scope ? "" : latest.generation);
         const scans = [...group.scans].sort(
           ([idA, a], [idB, b]) =>
