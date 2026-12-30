@@ -2522,10 +2522,11 @@ describe("connected Linear publication", () => {
     });
     failure.item.tool = "linear.save_issue";
     const updates: PublishScanProgress[] = [];
+    const state = join(directory, "state");
     const injected = dependencies(publication, {
       environment: {
         SystemRoot: process.env["SystemRoot"],
-        CODEX_SECURITY_STATE_DIR: join(directory, "state"),
+        CODEX_SECURITY_STATE_DIR: state,
         NODE_OPTIONS: `--require=${JSON.stringify(preload)}`,
         CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
         CODEX_PUBLICATION_TEST_EVENTS: JSON.stringify([
