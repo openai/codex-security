@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
+import apiiro from "../../../examples/apiiro/findings.json";
 import modelscan from "../../../examples/modelscan/report.json";
 import tenzai from "../../../examples/tenzai/findings.json";
 import type { ExternalFindingsReader } from "../src/external-findings-read.js";
@@ -39,6 +40,7 @@ const repository = "https://github.com/example/project";
 const emptyBomPage = blackDuckBomReport([]);
 emptyBomPage._meta.href += "?offset=0&limit=250";
 const reports = {
+  apiiro: [apiiro, apiiro[0], apiiro[0]!.items],
   armorcode: [
     { data: { findings: [{ id: 1, title: "Example", scanType: ["SAST"] }] } },
     { findings: [{ findingId: "AC-42", name: "Example", scanType: ["SAST"] }] },
@@ -87,27 +89,27 @@ test("scanner selection uses report content even for gzip with a misleading file
   }
 });
 
-test("XML, CSV and JSONL use the same reader names as their JSON equivalents", async () => {
+test("scanner selection recognizes UTF-8 and BOM-marked UTF-16 reports", async () => {
   await using root = await scopedTemporaryDirectory("scanner-detection-");
   const report = join(root.path, "export");
-  await writeFile(
-    report,
-    '\uFEFF<?xml version="1.0"?><CxXMLResults ProjectId="1" ScanId="2"></CxXMLResults>',
-    "utf16le",
-  );
-  expect(await detectScannerProvider(report)).toBe("checkmarx");
-  await writeFile(
-    report,
-    "ID,Name,DetailedName,AssetID,WizURL,CloudPlatform,CloudProviderURL\n",
-  );
-  expect(await detectScannerProvider(report)).toBe("wiz");
-  await writeFile(
-    report,
-    [importedAlert(), importedAdvisory()]
-      .map((row) => JSON.stringify(row))
-      .join("\n"),
-  );
-  expect(await detectScannerProvider(report)).toBe("github");
+  const jsonl = [importedAlert(), importedAdvisory()]
+    .map((row) => JSON.stringify(row))
+    .join("\r\n");
+  for (const [provider, contents] of [
+    ["trivy", JSON.stringify(trivyReport())],
+    ["github", jsonl],
+    ["checkmarx", '<CxXMLResults ProjectId="1" ScanId="2"></CxXMLResults>'],
+    [
+      "wiz",
+      "ID,Name,DetailedName,AssetID,WizURL,CloudPlatform,CloudProviderURL\r\n",
+    ],
+  ] as const) {
+    const le = Buffer.from("\uFEFF" + contents, "utf16le");
+    for (const bytes of [Buffer.from(contents), le, Buffer.from(le).swap16()]) {
+      await writeFile(report, bytes);
+      expect(await detectScannerProvider(report)).toBe(provider);
+    }
+  }
 });
 
 test("Checkmarx detection uses the XML root after comments and processing instructions", async () => {

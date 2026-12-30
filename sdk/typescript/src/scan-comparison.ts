@@ -75,6 +75,10 @@ import {
   codexSecurityStateDirectory,
   environmentWithGit,
   executablePathForSpawn,
+  hasSharedLogin,
+  credentialDenials,
+  literalPathRules,
+  refreshChangedLogin,
   prepareCodexSecurityCredentialHome,
   requireOutputOutsideRepository,
   resolveCodexCommand,
@@ -392,27 +396,19 @@ export async function matchScanFindingsInternal(
     }
   }
   let omittedEvidence = emptyEvidenceIds();
-  let pages = [initialCatalogue];
-  const pagePrompt = (page: number) =>
-    comparisonPrompt(
-      pages[page]!,
-      page,
-      pages.length,
-      crossModeSites,
-      !!compareCatalogue,
-    );
-  if (characterCount(pagePrompt(0)) > MAX_CODEX_INPUT_CHARACTERS) {
+  const render = (page: CataloguePage, index: number, count: number) =>
+    comparisonPrompt(page, index, count, crossModeSites, !!compareCatalogue);
+  const first = render(initialCatalogue, 0, 1);
+  let pages = new Map<number, string | CataloguePage>([[0, first]]);
+  if (characterCount(first) > MAX_CODEX_INPUT_CHARACTERS) {
     // Cost-limited scans retain the existing one-call post-scan allowance.
-    if (singleTurn) {
-      throw new CodexSecurityError(limitMessage);
-    }
+    if (singleTurn) throw new CodexSecurityError(limitMessage);
     ({ pages, omittedEvidence } = paginateCatalogue(
       initialCatalogue,
       crossModeSites,
     ));
   }
-  const remainingPages = new Set(pages.keys());
-  remainingPages.delete(0);
+  const pageCount = pages.size;
   const cursorBySelection = new Map<string, EvidenceCursor>();
   const cursorByOccurrence = new Map<string, EvidenceCursor>();
   const progress = (phase: ScanComparisonProgress["phase"], page?: number) => {
@@ -422,14 +418,25 @@ export async function matchScanFindingsInternal(
         beforeFindings: input.before.length,
         beforeIssues: catalogue.size,
         afterFindings: input.after.length,
-        ...(page === undefined ? {} : { page, pages: pages.length }),
+        ...(page === undefined ? {} : { page, pages: pageCount }),
       }),
     );
   };
+  function readPage(index: number) {
+    const page = pages.get(index);
+    if (!page)
+      throw new CodexSecurityError(
+        index >= pageCount
+          ? "Scan comparison requested an unknown catalogue page."
+          : "Scan comparison repeated a request without making progress.",
+      );
+    pages.delete(index);
+    progress("catalogue", index + 1);
+    return typeof page === "string" ? page : render(page, index, pageCount);
+  }
   const compare = async (startThread: StartReadOnlyThread) => {
     const thread = startThread();
-    let prompt = pagePrompt(0);
-    progress("catalogue", 1);
+    let prompt = readPage(0);
     for (;;) {
       options.signal?.throwIfAborted();
       const finalResponse = await thread.run(prompt);
@@ -449,7 +456,7 @@ export async function matchScanFindingsInternal(
       }
       let { request, ...result } = parsed.data;
       if (request == null) {
-        const unseenPage = remainingPages.values().next().value;
+        const unseenPage = pages.keys().next().value;
         if (unseenPage !== undefined) {
           request = { kind: "catalogue", page: unseenPage };
         } else {
@@ -483,18 +490,7 @@ export async function matchScanFindingsInternal(
         throw new CodexSecurityError(limitMessage);
       }
       if (request.kind === "catalogue") {
-        if (pages[request.page] === undefined) {
-          throw new CodexSecurityError(
-            "Scan comparison requested an unknown catalogue page.",
-          );
-        }
-        if (!remainingPages.delete(request.page)) {
-          throw new CodexSecurityError(
-            "Scan comparison repeated a request without making progress.",
-          );
-        }
-        prompt = pagePrompt(request.page);
-        progress("catalogue", request.page + 1);
+        prompt = readPage(request.page);
         continue;
       }
       const ids = {
@@ -726,11 +722,18 @@ export async function withReadOnlyCodex<T>(
     const home = await prepareCodexSecurityCredentialHome(environment, (path) =>
       requireOutputOutsideRepository(componentRoot, path, "runtime"),
     );
+    await refreshChangedLogin(home, options.signal);
     environment = {
       ...withoutCodexHome(environment),
       CODEX_HOME: home,
       CODEX_SECURITY_STATE_DIR: state,
     };
+  }
+  const launchHome = configuredCodexHome(environment);
+  // Pin renewal to the shared file in the home actually used for this launch.
+  if (await hasSharedLogin(launchHome)) {
+    const store = providerConfig["cli_auth_credentials_store"] ?? "file";
+    sdkConfig["cli_auth_credentials_store"] = store === "auto" ? "file" : store;
   }
   const command = resolveCodexCommand(environment);
   const configOverrides: string[] = [requestContext.configOverride];
@@ -772,18 +775,17 @@ export async function withReadOnlyCodex<T>(
     options.nativeProfile === undefined &&
     isRecord(providers) &&
     Object.keys(providers).length > 0
-      ? await createProviderProfile(
-          configuredCodexHome(environment),
-          providerSettings,
-          { environment, headerEnvironment: hostAuth ? source : undefined },
-        )
+      ? await createProviderProfile(launchHome, providerSettings, {
+          environment,
+          headerEnvironment: hostAuth ? source : undefined,
+        })
       : undefined;
   const providerProfile = options.nativeProfile ?? ownProfile;
   let privateProfile: ProviderProfile | undefined;
   try {
     const catalogConfig = { ...codexOptions.config };
     privateProfile = await privateLaunchProfile(
-      configuredCodexHome(environment),
+      launchHome,
       codexOptions.config,
       providerProfile,
     );
@@ -810,7 +812,10 @@ export async function withReadOnlyCodex<T>(
           extends: ":read-only",
           filesystem: {
             ":root": "read",
-            [dirname(profile.path)]: { ".": "deny" },
+            ...literalPathRules(
+              await credentialDenials([launchHome], [dirname(profile.path)]),
+              "deny",
+            ),
           },
           network: { enabled: false },
         },
@@ -1231,7 +1236,7 @@ function paginateCatalogue(input: CataloguePage, crossModeSites: boolean) {
     comparisonPrompt(empty(), maximumPages, maximumPages, crossModeSites),
   );
   let page = empty();
-  const pages = [page];
+  const pages = new Map([[0, page]]);
   let size = overhead;
   for (const side of ["before", "after"] as const) {
     for (const original of input[side]) {
@@ -1254,7 +1259,7 @@ function paginateCatalogue(input: CataloguePage, crossModeSites: boolean) {
       const separator = page[side].length > 0 ? 1 : 0;
       if (size + length + separator > MAX_CODEX_INPUT_CHARACTERS) {
         page = empty();
-        pages.push(page);
+        pages.set(pages.size, page);
         size = overhead;
       }
       size += length + (page[side].length > 0 ? 1 : 0);
@@ -1428,6 +1433,7 @@ export async function comparisonEnvironment(
   const credentialHome = codexSecurityCredentialHome(source);
   if (existsSync(credentialHome)) {
     const canonicalCredentialHome = await prepareCredentialHome(source);
+    await refreshChangedLogin(canonicalCredentialHome, signal);
     signal?.throwIfAborted();
     const storedEnvironment = {
       ...withoutCodexHome(withoutProviderKeys(environment)),
