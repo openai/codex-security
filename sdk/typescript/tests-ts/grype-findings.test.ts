@@ -205,6 +205,13 @@ function jar(location: object, virtualPath?: string, purl?: string) {
   return project({ type: "java-archive", purl, locations, metadata });
 }
 
+// Conflicting or incomplete paths must neither adopt a known installation's
+// ID nor collapse two different members into a single finding.
+function expectSeparate(actual: string[], known: string[]) {
+  expect(actual).toHaveLength(known.length);
+  for (const id of actual) expect(known).not.toContain(id);
+}
+
 test.each([
   ["dist/x:one.jar", "/checkout/dist/x:one.jar"],
   ["dist!/app.jar", "C:\\checkout\\dist!\\app.jar"],
@@ -282,11 +289,11 @@ test("a shared virtual member extends only its own archive", () => {
       .source_finding_id;
   const expected = id([{ path, fullPath }, other]);
   expect(id([other, { path }, { path }], fullPath)).toBe(expected);
-  expect(id([{ path }, other], "other.war!/lib/b.jar")).toBe(
+  expect(id([{ path }, other], "other.war!/lib/b.jar")).not.toBe(
     id([other, { path }]),
   );
   const ambiguous = [{ path: "app.war" }, { path: "dist/app.war" }];
-  expect(id(ambiguous, "/checkout/dist/app.war!/lib/a.jar")).toBe(
+  expect(id(ambiguous, "/checkout/dist/app.war!/lib/a.jar")).not.toBe(
     id(ambiguous),
   );
 });
@@ -381,7 +388,7 @@ test("absolute Java metadata keeps nested JARs distinct in a relative checkout",
   ])
     expect(ids(prefix, "dist\\app.war")).toEqual(expected);
   for (const prefix of ["/checkout/other", "/other.war!/", "other/"])
-    expect(ids(prefix)[0]).toBe(jar({ path }).source_finding_id);
+    expectSeparate(ids(prefix), expected);
 });
 
 test.each([
@@ -412,11 +419,13 @@ test.each([
     expect(ids[0]).not.toBe(ids[1]);
     const virtual = outer + "!/lib/parent.jar!/a.jar";
     const competing = [...rows, { path: root + "other/" + outer }];
-    expect(at(competing, virtual).source_finding_id).toBe(
+    const unresolved = at(competing, virtual);
+    expect(unresolved.evidence.locations).toEqual([]);
+    expect(unresolved.source_finding_id).not.toBe(
       at(competing).source_finding_id,
     );
     expect(at(competing.toReversed(), virtual).source_finding_id).toBe(
-      at(competing).source_finding_id,
+      unresolved.source_finding_id,
     );
     const only = [{ path }];
     // An explicit relative location takes precedence over an inferred suffix.
@@ -429,11 +438,11 @@ test.each([
       at(precise).source_finding_id,
     );
     for (const wrong of ["other/" + virtual, "../" + virtual, "x" + virtual])
-      expect(at(only, wrong).source_finding_id).toBe(
-        at(only).source_finding_id,
+      expect(at(only, wrong).source_finding_id).not.toBe(
+        at(only, virtual).source_finding_id,
       );
-    expect(at(only, virtual, "/elsewhere").source_finding_id).toBe(
-      at(only, undefined, "/elsewhere").source_finding_id,
+    expect(at(only, virtual, "/elsewhere").source_finding_id).not.toBe(
+      at(only, virtual).source_finding_id,
     );
   },
 );
@@ -488,11 +497,14 @@ test("absolute Java metadata identifies the complete relative file without inven
   expect(ids("c:/checkout/", [path], target)).toEqual(
     ids("C:/checkout/", [target], target),
   );
-  expect(ids("/checkout/", ["app.war", path])).toHaveLength(1);
-  expect(ids("/other.war!/")).toHaveLength(1);
-  expect(ids("/checkout/other")).toHaveLength(1);
-  expect(ids("D:/checkout/", [path], "C:/checkout/" + path)).toHaveLength(1);
-  expect(ids("//other/share/", [path], "//host/share/" + path)).toHaveLength(1);
+  expectSeparate(ids("/checkout/", ["app.war", path]), expected);
+  expectSeparate(ids("/other.war!/"), expected);
+  expectSeparate(ids("/checkout/other"), expected);
+  expectSeparate(ids("D:/checkout/", [path], "C:/checkout/" + path), expected);
+  expectSeparate(
+    ids("//other/share/", [path], "//host/share/" + path),
+    expected,
+  );
 });
 
 test.each([
@@ -523,13 +535,14 @@ test.each([
       expect(ids(outer, [target, path])).toEqual(expected);
       expect(ids(outer, [path, target, path])).toEqual(expected);
     }
-    expect(ids(path.replace("dist", "other/dist"))).toHaveLength(1);
+    expectSeparate(ids(path.replace("dist", "other/dist")), expected);
     expect(ids(target, [path, path])).toEqual(expected);
-    expect(ids("app.war")).toHaveLength(1);
-    expect(
+    expectSeparate(ids("app.war"), expected);
+    expectSeparate(
       ids(target, [path, path.replace("dist", "other/dist")]),
-    ).toHaveLength(1);
-    expect(ids(target, [path.replace("dist", "otherdist")])).toHaveLength(1);
+      expected,
+    );
+    expectSeparate(ids(target, [path.replace("dist", "otherdist")]), expected);
   },
 );
 
@@ -579,16 +592,17 @@ test.each([
     expect(ids(scan(conflicts))).not.toEqual(expected);
     expect(ids(scan(conflicts.toReversed()))).toEqual(ids(scan(conflicts)));
     const competing = [link, { path: root + "other.war", accessPath: target }];
-    expect(ids(scan(competing))).toHaveLength(1);
+    expectSeparate(ids(scan(competing)), expected);
     expect(ids(scan(competing.toReversed()))).toEqual(ids(scan(competing)));
     expect(ids(scan([{ path: resolved }]))).not.toEqual(expected);
     expect(
       ids({ ...aliases, matches: [...aliases.matches, ...original.matches] }),
     ).toEqual(expected);
-    await fixture.writeJson(original);
-    expect((await (await fixture.prepare()).import()).counts.created).toBe(2);
+    const relativeLink = scan([{ path: resolved, accessPath: path }]);
     for (const report of [
       aliases,
+      relativeLink,
+      scan([]),
       scan([link]),
       scan([{ path, accessPath: target }]),
       scan([{ path: "./" + path, accessPath: target }]),
@@ -601,23 +615,23 @@ test.each([
         path,
       ),
       scan(absolute, path),
-    ]) {
+    ])
       expect(ids(report)).toEqual(expected);
-      report.matches.reverse();
-      await fixture.writeJson(report);
-      const next = await fixture.prepare();
-      expect((await next.import()).counts.updated).toBe(2);
-      const stored = await fixture.read();
-      expect(stored).toHaveLength(2);
-      for (const [i, record] of report.matches.entries()) {
-        const row = stored.find((r) => r.sourceFindingId === expected[1 - i])!;
-        expect(row.evidence.locations).toEqual([]);
-        expect(row.evidence.source_data?.["match"]).toEqual(record);
-      }
+
+    await fixture.writeJson(original);
+    expect((await (await fixture.prepare()).import()).counts.created).toBe(2);
+    relativeLink.matches.reverse();
+    await fixture.writeJson(relativeLink);
+    const next = await fixture.prepare();
+    expect((await next.import()).counts.updated).toBe(2);
+    const stored = await fixture.read();
+    expect(stored).toHaveLength(2);
+    for (const [i, record] of relativeLink.matches.entries()) {
+      const row = stored.find((r) => r.sourceFindingId === expected[1 - i])!;
+      expect(row.evidence.locations).toEqual([]);
+      expect(row.evidence.source_data?.["match"]).toEqual(record);
     }
-    const replay = await fixture.prepareNormalized(
-      (await fixture.prepare()).preview,
-    );
+    const replay = await fixture.prepareNormalized(next.preview);
     expect((await replay.import()).counts.unchanged).toBe(2);
 
     const conflict = { path, accessPath: "/other/" + path };
@@ -625,17 +639,18 @@ test.each([
     const disputed = [conflict, { path, accessPath: target }];
     expect(ids(scan(disputed))).not.toEqual(expected);
     expect(ids(scan(disputed.toReversed()))).toEqual(ids(scan(disputed)));
-    expect(ids(scan([{ path }, { path: "app.war" }]))).toHaveLength(1);
+    expectSeparate(ids(scan([{ path }, { path: "app.war" }])), expected);
     for (const outer of [
       "other/" + path,
       "dist/App.war",
       "other.war!/" + path,
       "\\dist\\app.war",
     ])
-      expect(ids(scan(absolute, outer))).toHaveLength(1);
-    expect(
+      expectSeparate(ids(scan(absolute, outer)), expected);
+    expectSeparate(
       ids(scan([...absolute, { path: "/other/" + path }], path)),
-    ).toHaveLength(1);
+      expected,
+    );
   },
 );
 
@@ -671,7 +686,7 @@ test.each([
     expected,
   );
   const competing = { path: "/cache/other.war", fullPath };
-  expect(ids(competing, linked)).toHaveLength(1);
+  expectSeparate(ids(competing, linked), expected);
   expect(ids(linked, competing)).toEqual(ids(competing, linked));
 });
 
@@ -720,7 +735,7 @@ test("relative file targets bind absolute aliases only when access paths agree",
   expect(id([...locations, { fullPath: path + member }], target + member)).toBe(
     nested,
   );
-  expect(id(locations, "/other/" + target + member)).toBe(plain);
+  expect(id(locations, "/other/" + target + member)).not.toBe(nested);
   const conflict = [...locations, { path, accessPath: "/elsewhere/other.war" }];
   expect(id(conflict)).not.toBe(plain);
   expect(id(conflict.toReversed())).toBe(id(conflict));
@@ -768,9 +783,10 @@ test.each(["/checkout/", "C:/checkout/", "//host/share/checkout/", "C:/dir!/"])(
     expect(
       ids(target, { path: "symlink", accessPath: redundant }, target),
     ).toEqual(expected);
-    expect(
+    expectSeparate(
       ids(target, { path: target }, root + "other/../app.war"),
-    ).toHaveLength(1);
+      expected,
+    );
   },
 );
 
@@ -811,6 +827,72 @@ test.each(["C:/checkout", "//host/share/checkout"])(
   },
 );
 
+test.each([
+  ["C:/checkout/app.war", "\\\\?\\c:\\checkout\\app.war"],
+  [
+    "//host/share/checkout/app.war",
+    "\\\\?\\UNC\\HOST\\SHARE\\checkout\\app.war",
+  ],
+] as const)(
+  "extended Windows names identify the same members of %s",
+  async (target, extended) => {
+    await using fixture = await local();
+    const scan = (path: string, outer: string = target) => ({
+      source: { type: "file", target: outer },
+      matches: ["a.jar", "b.jar"].map((member) =>
+        match({
+          name: "parser",
+          type: "java-archive",
+          locations: [{ path }],
+          metadata: { virtualPath: outer + "!/lib/" + member },
+        }),
+      ),
+    });
+    const ids = (r: ReturnType<typeof scan>) =>
+      normalizeGrypeFindings(r).findings.map((f) => f.source_finding_id);
+    const original = scan(target);
+    const expected = ids(original);
+    expect(expected).toHaveLength(2);
+    expect(ids(scan(target, extended))).toEqual(expected);
+    expectSeparate(ids(scan(extended.replace("app.war", "App.war"))), expected);
+    await fixture.writeJson(original);
+    expect((await (await fixture.prepare()).import()).counts.created).toBe(2);
+    await fixture.writeJson(scan(extended));
+    const next = await fixture.prepare();
+    expect((await next.import()).counts.updated).toBe(2);
+    const replay = await fixture.prepareNormalized(next.preview);
+    expect((await replay.import()).counts.unchanged).toBe(2);
+  },
+);
+
+test("an unresolved virtual path distinguishes members without claiming a checkout path", async () => {
+  await using fixture = await local();
+  const competing = [{ path: "/one/app.war" }, { path: "/two/app.war" }];
+  const matches = [competing, []].flatMap((locations) =>
+    ["A.jar", "a.jar"].map((member) =>
+      match({
+        name: "parser",
+        type: "java-archive",
+        locations,
+        metadata: { virtualPath: "app.war!/lib/" + member },
+      }),
+    ),
+  );
+  await fixture.writeJson(report(...matches));
+  const prepared = await fixture.prepare();
+  expect((await prepared.import()).counts.created).toBe(4);
+  const saved = await fixture.read();
+  expect(saved).toHaveLength(4);
+  for (const { evidence } of saved) expect(evidence.locations).toEqual([]);
+  const replay = await fixture.prepareNormalized(prepared.preview);
+  expect((await replay.import()).counts.unchanged).toBe(4);
+  const data = prepared.preview.findings[0]!.evidence.source_data!;
+  data["match"] = matches[1];
+  await expect(fixture.prepareNormalized(prepared.preview)).rejects.toThrow(
+    "same finding",
+  );
+});
+
 const windowsArchives = [
   [
     "c:\\checkout\\app.war",
@@ -847,7 +929,7 @@ test.each(windowsArchives)(
     const expected = ids(path);
     expect(expected).toHaveLength(2);
     expect(ids(equivalent)).toEqual(expected);
-    for (const other of others) expect(ids(other)).toHaveLength(1);
+    for (const other of others) expectSeparate(ids(other), expected);
   },
 );
 
@@ -1150,8 +1232,9 @@ test("known Java members retain literal colons when access or metadata uses lega
   const id = (locations: object[], virtualPath?: string) =>
     project({ type: "java-archive", locations, metadata: { virtualPath } })
       .source_finding_id;
-  expect(id(parents, legacy + ":one.jar")).toBe(id(parents));
-  expect(id(parents.toReversed(), legacy + ":one.jar")).toBe(id(parents));
+  const one = id(parents, legacy + ":one.jar");
+  expect(one).not.toBe(id(parents, legacy + ":two.jar"));
+  expect(id(parents.toReversed(), legacy + ":one.jar")).toBe(one);
 });
 
 test("nested Java members keep their identity across Syft path formats and point to the outer archive", () => {

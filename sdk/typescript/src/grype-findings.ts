@@ -47,6 +47,15 @@ const windowsPath = /^(?:[a-z]:[\\/]|\\\\|\/\/[^/]+\/+[^/])/iu;
 const javaBoundary = /!\/|:(?![\\/])/gu;
 const memberBoundary = /!\//gu;
 
+// Syft can report an extended-length path alongside an ordinary drive or
+// UNC name. Strip only these two prefixes, before identifying the root.
+function windowsName(path: string) {
+  return path
+    .replaceAll("\\", "/")
+    .replace(/^\/\/\?\/(?=[a-z]:\/)/iu, "")
+    .replace(/^\/\/\?\/UNC\/(?=[^/]+\/[^/]+)/iu, "//");
+}
+
 function windowsLocation(value: unknown) {
   const { path, accessPath, fullPath } = record(value, "Grype location");
   return [path, accessPath, fullPath].some((p) =>
@@ -128,7 +137,7 @@ function parseSource(source: unknown) {
   let root = local ? (text(target) ?? "") : "";
   const windows = windowsPath.test(root);
   const absoluteRoot = windows || root.startsWith("/");
-  root = filesystemPath(windows ? root.replaceAll("\\", "/") : root);
+  root = filesystemPath(windows ? windowsName(root) : root);
   const checkout = directory && absoluteRoot;
   const fileTarget =
     type === "file" && absoluteRoot ? rootKey(root, windows) : "";
@@ -160,7 +169,7 @@ function parseSource(source: unknown) {
     known: string[] = [],
   ) {
     let name = text(value) ?? "";
-    if (windowsNames) name = name.replaceAll("\\", "/");
+    if (windowsNames) name = windowsName(name);
     if (!local) return name;
     // Full, access and virtual paths can include literal archive members.
     if (!boundary) return filesystemPath(name);
@@ -238,6 +247,11 @@ function parseSource(source: unknown) {
         return;
       if (namesArchive(key, declaredFile))
         return key.slice(declaredFile.length);
+      // A relative symlink name can itself contain a literal "!/".
+      if (fileTarget && key.includes("!/")) {
+        const end = relativeVirtualEnd(key, fileTarget);
+        if (end) return key.slice(end);
+      }
       if (!fileTarget && (key.startsWith("/") || windowsPath.test(key))) {
         const end = relativeArchiveEnd(key, declaredFile, key.search(boundary));
         if (end) return key.slice(end);
@@ -310,6 +324,9 @@ function parseSource(source: unknown) {
     const rows = values
       .map((value) => location(value, java, windowsNames, file, metadata))
       .filter((v) => v !== undefined);
+    // A file scan supplies its own outer path, even in a sparse SBOM.
+    if (file && !rows.length)
+      rows.push({ path: false, outer: file, raw: file, file, entry: "" });
     if (directory) {
       // Checkout aliases of the same resolved file share an archive.
       // Keep each location, but expand a shared virtual member only once.
@@ -340,8 +357,7 @@ function parseSource(source: unknown) {
             candidates.add(key);
         }
       }
-      const alias =
-        candidates.size === 1 ? candidates.values().next().value : undefined;
+      const alias = candidates.size === 1 ? [...candidates][0] : undefined;
       const bindings = new Map<string, boolean>();
       const linked = new Set<string>();
       for (const row of rows) {
@@ -349,7 +365,7 @@ function parseSource(source: unknown) {
         const access = rootKey(row.file, windowsNames);
         if (!access || access === key || key === file || key.includes("\0"))
           continue;
-        const bound = access === file || (!fileTarget && access === alias);
+        const bound = access === file || access === alias;
         if (bound && key !== alias) linked.add(key);
         if (bindings.get(key) !== false) bindings.set(key, bound);
       }
@@ -359,15 +375,17 @@ function parseSource(source: unknown) {
         if (bindings.get(row.outer) ?? row.outer === alias) row.outer = file;
       }
     }
-    if (!virtual) return rows;
+    if (!virtual) return { rows, unresolved: null };
     function name(s: string) {
       const unc = windowsNames && s.startsWith("//");
       return rootKey(unc ? s : s.replace(/^\.?\//u, ""), windowsNames);
     }
     const known = rows.flatMap((row) => [row.outer, row.raw, row.file]);
-    const path = name(
-      unroot(native(virtual, windowsNames, javaBoundary, known)),
-    );
+    const full = unroot(native(virtual, windowsNames, javaBoundary, known));
+    const path = name(full);
+    // A virtual path still distinguishes installations when the locations
+    // can't prove its owner. Never project it as a checkout file.
+    const unbound = { rows, unresolved: rootKey(full, windowsNames) };
     const absolute =
       windowsPath.test(virtual) ||
       virtual.startsWith("/") ||
@@ -396,12 +414,12 @@ function parseSource(source: unknown) {
     ) {
       const outers = new Set(rows.map((row) => row.outer));
       if (fileTarget && (outers.size !== 1 || !outers.has(fileTarget)))
-        return rows;
+        return unbound;
       for (const outer of outers) {
         if (!outer.startsWith("/") && !windowsPath.test(outer)) continue;
         const end = relativeVirtualEnd(path, outer);
         if (!end) continue;
-        if (owner) return rows;
+        if (owner) return unbound;
         owner = outer;
         boundary = end;
       }
@@ -410,7 +428,7 @@ function parseSource(source: unknown) {
     // the first member.
     if (!boundary && local && !absoluteRoot && absolute) {
       const first = path.search(javaBoundary);
-      if (first < 0) return rows;
+      if (first < 0) return unbound;
       for (const row of rows) {
         const outer = directory ? row.path : relative(row.outer);
         if (!outer) continue;
@@ -418,7 +436,7 @@ function parseSource(source: unknown) {
         if (outer === file && candidates.size) continue;
         const end = relativeArchiveEnd(path, name(outer), first);
         if (!end || end === path.length) continue;
-        if (owner && owner !== row.outer) return rows;
+        if (owner && owner !== row.outer) return unbound;
         owner = row.outer;
         boundary = end;
       }
@@ -446,17 +464,17 @@ function parseSource(source: unknown) {
           shorter.parent !== longer.parent &&
           !longer.parent.startsWith(shorter.parent + "!/")
         )
-          return rows;
+          return unbound;
         if (!selected || row.path) selected = row;
         best = longer;
       }
       if (selected) {
         selected.entry = best.parent + modernMember(tail.slice(best.end));
         others.push(selected);
+        return { rows: others, unresolved: null };
       }
-      return others;
     }
-    return rows;
+    return unbound;
   }
   return { imageID, locations };
 }
@@ -505,7 +523,10 @@ function parseMatch(value: unknown, source: Source) {
   const advisory = requiredText(vulnerability["id"], "Grype vulnerability id");
 
   const artifact = record(match["artifact"], "Grype artifact");
-  const { pkg, members, locations, arch } = parseArtifact(artifact, source);
+  const { pkg, members, locations, arch, unresolved } = parseArtifact(
+    artifact,
+    source,
+  );
   const registry = pkg.ecosystem;
   const fixed_versions = strings(asRecord(vulnerability["fix"])?.["versions"]);
   let name = pkg.name;
@@ -513,6 +534,7 @@ function parseMatch(value: unknown, source: Source) {
   if (registry === "nuget" || registry === "github") name = name.toLowerCase();
   const identity = [registry, advisory, name, members];
   if (arch) identity.push(arch);
+  if (unresolved) identity.push(["virtualPath", unresolved]);
   const aliases = new Set([advisory]);
   const related = match["relatedVulnerabilities"] ?? [];
   for (const row of array(related, "Grype advisories")) {
@@ -636,7 +658,7 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   const registry = key && (registries.get(key) ?? key);
   const locationId = installationKey(artifactName, version, registry);
   const all = array(artifact["locations"] ?? [], "Grype locations");
-  const rows = source.locations(all, virtual, java, paths);
+  const { rows, unresolved } = source.locations(all, virtual, java, paths);
   const aliases = new Set(paths);
   for (const { outer, entry } of rows) {
     aliases.delete(outer);
@@ -661,6 +683,7 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
       (coordinate && text(URL.parse(purl)?.searchParams.get("arch"))),
     locations: [...paths].sort().map((path) => ({ path, line: null })),
     members: [...members].sort(),
+    unresolved,
   };
 }
 
