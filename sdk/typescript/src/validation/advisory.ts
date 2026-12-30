@@ -2,6 +2,7 @@ import { nonempty as text } from "./schemas.js";
 import semverSatisfies from "semver/functions/satisfies.js";
 import semverValidRange from "semver/ranges/valid.js";
 import semverParse from "semver/functions/parse.js";
+import semverValid from "semver/functions/valid.js";
 import { z } from "zod";
 import {
   cveIdSchema,
@@ -628,9 +629,9 @@ export function versionInRange(scheme: string, version: string, range: string) {
 export function compareVersions(scheme: string, left: string, right: string) {
   if (scheme === "pep440") return comparePythonVersions(left, right);
   if (scheme === "semver") {
+    if (left === right) return semverValid(left) ? 0 : undefined;
     const a = semverParse(left);
     if (!a) return;
-    if (left === right) return 0;
     const b = semverParse(right);
     if (b) return a.compare(b);
   }
@@ -819,16 +820,12 @@ export function affectedByOsvEntry(
     ecosystem === "PyPI" &&
     !version.includes("+") &&
     ranges.some((range) => range.type === "ECOSYSTEM");
-  const releaseTag =
-    ecosystem === "Go" || ecosystem === "npm"
-      ? version.replace(/^v/u, "")
-      : undefined;
   const matches =
     ecosystem === "PyPI" && versions.length
       ? [pythonListMatches(version, versions, publicRange)]
       : versions.map((listed) => {
-          if (releaseTag !== undefined)
-            return listed.replace(/^v/u, "") === releaseTag;
+          if (ecosystem === "Go" || ecosystem === "npm")
+            return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
           if (ecosystem === "NuGet")
             return nugetVersionMatches(version, listed);
           const compare = releaseOrder.get(ecosystem);
