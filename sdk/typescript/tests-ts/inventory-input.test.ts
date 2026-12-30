@@ -350,6 +350,38 @@ test("SDK saves the same stored spelling for overlapping selections and exclusio
   expect(f.paths(...scope.normalized.paths)).toEqual(same ? [] : [stored]);
 });
 
+testPermissions(
+  "working-tree exclusions do not require listing ignored directories",
+  async () => {
+    const f = fixture();
+    f.write(".gitignore", "ignored/\n");
+    f.write("tracked", "before");
+    const base = f.commit();
+    f.write("tracked", "after");
+    const skipped = "ignored/private/skip";
+    const parent = dirname(f.write(skipped));
+    const staged = "ignored/private/staged";
+    f.write(staged);
+    git(f.repo, "add", "--force", staged);
+    const target = DiffTarget.workingTree({ base });
+    try {
+      for (const mode of [0o100, 0]) {
+        chmodSync(parent, mode);
+        const { excludePaths } = await normalizeScanScope(f.repo, target, [
+          skipped,
+        ]);
+        expect(excludePaths).toEqual([skipped]);
+        // A forced addition is eligible even inside an ignored directory.
+        await expect(
+          normalizeScanScope(f.repo, target, [staged]),
+        ).rejects.toMatchObject({ code: "EACCES" });
+      }
+    } finally {
+      chmodSync(parent, 0o700);
+    }
+  },
+);
+
 test("working-tree exclusions apply after a case-only rename", async () => {
   const f = fixture();
   f.write("src/File.ts", "original");
@@ -2366,6 +2398,28 @@ test("retains ignored tracked paths within a component of a linked worktree", ()
     lines(f.success(inventory, ["--repo", selected, "--scope", "."])),
   ).toEqual(["./ignored/tracked"]);
 });
+
+test("local diffs skip paths that resolve to metadata", () => {
+  const f = fixture();
+  f.write("keep.ts");
+  const base = f.commit();
+  const stored = f.write(".svn/config");
+  const distinct = !existsSync(join(f.repo, ".SVN/config"));
+  const alias = f.write(".SVN/config");
+  const env = f.preload(`
+const fs = require("node:fs");
+const native = fs.realpathSync.native;
+fs.realpathSync.native = (path, options) =>
+  native(String(path) === ${JSON.stringify(alias)} ? ${JSON.stringify(stored)} : path, options);
+`);
+  const args = rankArgs(base, "local-patch");
+  if (distinct)
+    expect(f.rows(ranking, args).map(({ path }) => path)).toEqual([
+      ".SVN/config",
+    ]);
+  expect(f.rows(ranking, args, env)).toEqual([]);
+});
+
 test("local diffs exclude SVN metadata and revision diffs retain it", () => {
   const f = fixture();
   const paths = (state: string) => [

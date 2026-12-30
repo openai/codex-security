@@ -4,11 +4,9 @@ import {
   decodeGitPath,
   diffArgs,
   diffEntries,
-  inventoryEntry,
   localChange,
   worktreeDiff,
 } from "../helpers/inventory-git";
-import { isSourceMetadata } from "../helpers/inventory-paths";
 import {
   checkoutGit,
   gitSelection,
@@ -84,20 +82,11 @@ export function diffPaths(git: string, root: string, diff: Diff) {
   const selected = new Set<string>();
   for (const [name, status] of files) {
     const change = localChange(root, name, status);
-    if (change) {
-      selected.add(change[0]);
-      continue;
-    }
-    // Git reports an untracked repository as a single directory. Expand it
-    // using its own index and exclusions, including any nested repositories.
-    const file = join(root, name);
-    if (
-      status === "A" &&
-      !isSourceMetadata(name) &&
-      inventoryEntry(root, file)?.isDirectory()
-    )
-      for (const child of gitSelection(git, file).names)
+    if (change === "directory") {
+      // An untracked repository uses its own index and exclusions.
+      for (const child of gitSelection(git, join(root, name)).names)
         files.push([name + "/" + child, "A"]);
+    } else if (change) selected.add(change[0]);
   }
   // Sort path components individually so a directory precedes a sibling
   // with the same prefix even if the next character sorts before '/'.

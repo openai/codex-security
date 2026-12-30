@@ -811,6 +811,23 @@ export async function normalizeScanScope(
   if (exclusions.size && !exclusions.has(".") && resolved.kind !== "refs") {
     const variants = Map.groupBy(exclusions, foldExclusion);
     const selections = overlapIndex(resolved.paths);
+    // Only ask Git for names on permission errors. Keep an exclusion literal
+    // if no tracked file or non-ignored addition could match it.
+    let relevant: Set<string> | undefined;
+    async function gitOmits(path: string) {
+      if (resolved.kind !== "working_tree") return false;
+      if (!relevant) {
+        const names = await gitOutput(
+          root,
+          ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+          signal,
+        );
+        const overlaps = overlapIndex([...exclusions]);
+        // Git reports nested repositories with a trailing slash.
+        relevant = new Set(names.split(/\/?\0/u).values().flatMap(overlaps));
+      }
+      return !relevant.has(path);
+    }
     const directories = new Map<string, Map<string, string[]>>();
     async function directoryNames(parent: string) {
       let names = directories.get(parent);
@@ -862,6 +879,8 @@ export async function normalizeScanScope(
         const info = await abortable(
           () =>
             lstat(child).catch(async (error) => {
+              if (nodeErrorCode(error) === "EACCES" && (await gitOmits(path)))
+                return null;
               // The component may be too long for this volume. A long
               // checkout prefix can also cause this error, so verify absence.
               if (
@@ -885,6 +904,7 @@ export async function normalizeScanScope(
           await directoryNames(current);
         } catch (error) {
           if (nodeErrorCode(error) !== "EACCES") throw error;
+          if (await gitOmits(path)) continue paths;
           // Reuse a verified selection spelling under a search-only parent.
           // Broader scopes and conflicting spellings still need the listing.
           const prefix = parts.slice(0, index + 1).join("/");

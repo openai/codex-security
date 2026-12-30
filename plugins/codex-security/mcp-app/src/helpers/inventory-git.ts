@@ -57,7 +57,6 @@ import {
   isSourceMetadata,
   linkedParent,
   lstat,
-  regular,
   sameFile,
   sourceMetadata,
   windows,
@@ -1365,12 +1364,12 @@ async function changed(repo: string, args: string[]) {
   return diffEntries(paths(requireSuccess(result)));
 }
 
-/** Check a file from a local diff, or return nothing if a scan leaves it out. */
+/** Return a local file change or a directory that may need its own Git listing. */
 export function localChange(
   repo: string,
   path: string,
   status: string,
-): Change | undefined {
+): Change | "directory" | undefined {
   if (isSourceMetadata(path)) return;
   if (status === "D") return [path, status];
   const absolute = append(repo, path);
@@ -1378,8 +1377,12 @@ export function localChange(
     // Files below a directory that became a link are gone, even if staged.
     if (linkedParent(repo, absolute))
       return status === "M" ? [path, "D"] : undefined;
-    // Findings use the name on disk, which can differ from the name in Git.
-    if (regular(absolute)) return [inside(repo, canonical(absolute)), status];
+    const entry = lstat(absolute);
+    if (!entry.isFile() && !(status === "A" && entry.isDirectory())) return;
+    // An alias such as .SVN can resolve to excluded metadata on disk.
+    const stored = inside(repo, canonical(absolute));
+    if (isSourceMetadata(stored)) return;
+    return entry.isDirectory() ? "directory" : [stored, status];
   } catch (error) {
     if (!isMissingPathError(error)) throw error;
   }
@@ -1395,9 +1398,9 @@ export async function changedPaths(
   const selected = new Map<string, string>();
   const select = (path: string, status: string) => {
     const change = localChange(repo, path, status);
+    if (!change || change === "directory") return;
     // A deleted file can share its name with one that is still there.
-    if (change && (change[1] !== "D" || !selected.has(change[0])))
-      selected.set(...change);
+    if (change[1] !== "D" || !selected.has(change[0])) selected.set(...change);
   };
   for (const change of worktreeDiff(
     await changed(repo, ["--cached", base]),
@@ -1415,11 +1418,9 @@ export async function changedPaths(
     }
     // Git reports an untracked nested repository as a single directory.
     // Use the nested index and ignore rules, just like a directory scan.
-    if (isSourceMetadata(path)) continue;
-    const directory = append(repo, path.slice(0, -1));
-    if (linkedParent(repo, directory) || !lstat(directory).isDirectory())
-      continue;
-    const files = await directoryPaths(directory);
+    const name = path.slice(0, -1);
+    if (localChange(repo, name, "A") !== "directory") continue;
+    const files = await directoryPaths(append(repo, name));
     if (!files)
       throw new Error("Could not inspect untracked directory: " + path);
     for (const child of files) select(inside(repo, child), "A");
