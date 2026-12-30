@@ -105,36 +105,39 @@ const renumberEmptyFiles = `{
 }
 `;
 
-test(
-  "macOS publication accepts an inode number that changes with the first bytes",
-  { skip: process.platform === "win32" },
-  async (t) => {
-    const { openArtifactRoot } = await importSource("src/scan-read-root.ts", {
-      define: { "process.platform": '"darwin"' },
-    });
-    const root = await testDirectories(t).create("publication-exfat-");
-    const reader = openArtifactRoot(root);
-    t.after(() => reader.close());
-    const { spawnSync } = childProcess;
-    const spawn = t.mock.method(
-      childProcess,
-      "spawnSync",
-      (command: string, args: string[], options: object) =>
-        spawnSync(
-          command,
-          args.map((arg, i) =>
-            args[i - 1] === "-e" ? renumberEmptyFiles + arg : arg,
-          ),
-          options,
+test("publication preserves contents when replacing nonempty and empty files", async (t) => {
+  // Simulate FAT in the macOS publisher on both POSIX hosts. Windows
+  // publishes in-process and runs the same sequence of writes.
+  const windows = process.platform === "win32";
+  const openRoot = windows
+    ? openArtifactRoot
+    : (
+        await importSource("src/scan-read-root.ts", {
+          define: { "process.platform": '"darwin"' },
+        })
+      ).openArtifactRoot;
+  const root = await testDirectories(t).create("publication-exfat-");
+  const reader = openRoot(root);
+  t.after(() => reader.close());
+  const { spawnSync } = childProcess;
+  const spawn = t.mock.method(
+    childProcess,
+    "spawnSync",
+    (command: string, args: string[], options: object) =>
+      spawnSync(
+        command,
+        args.map((arg, i) =>
+          args[i - 1] === "-e" ? renumberEmptyFiles + arg : arg,
         ),
-    );
-    syncBuiltinMocks(t);
-    const report = join(root, "artifacts", "report.md");
-    for (const text of ["first", "", "updated"]) {
-      reader.publishFile("artifacts/report.md", Buffer.from(text));
-      assert.deepEqual(fs.readdirSync(join(root, "artifacts")), ["report.md"]);
-      assert.equal(fs.readFileSync(report, "utf8"), text);
-    }
-    assert.equal(spawn.mock.callCount(), 3);
-  },
-);
+        options,
+      ),
+  );
+  syncBuiltinMocks(t);
+  const report = join(root, "artifacts", "report.md");
+  for (const text of ["first", "", "updated"]) {
+    reader.publishFile("artifacts/report.md", Buffer.from(text));
+    assert.deepEqual(fs.readdirSync(join(root, "artifacts")), ["report.md"]);
+    assert.equal(fs.readFileSync(report, "utf8"), text);
+  }
+  assert.equal(spawn.mock.callCount(), windows ? 0 : 3);
+});
