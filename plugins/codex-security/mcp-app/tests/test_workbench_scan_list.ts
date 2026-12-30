@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
-test("The helper and CLI list the same unscoped scan history and pages", async (t) => {
+test("unscoped history filters and orders scans before pagination", async (t) => {
   const {
     command,
     state,

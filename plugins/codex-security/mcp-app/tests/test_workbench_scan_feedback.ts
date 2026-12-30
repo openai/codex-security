@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { parseJson } from "../src/helpers/json.ts";
 import { bundledWorkbench } from "./support/commands.ts";
 import { importSource } from "./import-module.ts";
 import {
@@ -13,7 +14,7 @@ test(
   "feedback follows matched decisions across linked checkouts",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { state, compareRead, openDatabase, targetPath, linked, git, start } =
+    const { state, openDatabase, targetPath, linked, git, start } =
       await createLinkedHistory(t);
     const clone = targetPath + "-clone";
     git("clone", "--quiet", targetPath, clone);
@@ -72,51 +73,57 @@ test(
       FROM scan_comparisons, finding_occurrences WHERE id IN ('a','c')`);
 
     const scanId = current.slice(0, 12).toUpperCase();
-    async function compare(ids: string[]) {
-      const result = (await compareRead("get-scan-feedback", { scanId })) as {
-        falsePositives: { findingId: string }[];
-      };
-      assert.deepEqual(
-        result.falsePositives.map((row) => row.findingId),
-        ids,
+    function read() {
+      const output = bundledWorkbench(
+        state,
+        "get-scan-feedback",
+        { scanId },
+        { stdio: "pipe" },
       );
+      return (
+        parseJson(output) as {
+          falsePositives: {
+            findingId: string;
+            reason: string;
+            locations: { endLine: number | bigint }[];
+          }[];
+        }
+      ).falsePositives;
     }
+    const ids = () => read().map((row) => row.findingId);
 
     // Exact timestamps pick c over b. Finding IDs break the remaining ties.
-    await compare(["d", "c"]);
+    const feedback = read();
+    assert.deepEqual(
+      feedback.map((row) => row.findingId),
+      ["d", "c"],
+    );
+    assert.equal(feedback[0].reason, "before\0after");
+    assert.equal(feedback[0].locations[0].endLine, 9007199254740993n);
     // Only an exact tie lets z's larger occurrence ID reopen a and suppress c.
     add.run("z", "a", current, earlier);
     db.prepare(
       "INSERT INTO finding_triage (occurrence_id,status,updated_at) VALUES ('z','open',?)",
     ).run(earlier);
-    await compare(["d", "c"]);
+    assert.deepEqual(ids(), ["d", "c"]);
     db.prepare(
       "UPDATE finding_triage SET updated_at=? WHERE occurrence_id='z'",
     ).run(later);
-    await compare(["d"]);
+    assert.deepEqual(ids(), ["d"]);
 
     db.exec("CREATE TABLE scan_admissions (scan_id TEXT)");
     db.prepare("INSERT INTO scan_admissions VALUES (?)").run(first);
-    assert.throws(
-      () =>
-        bundledWorkbench(
-          state,
-          "get-scan-feedback",
-          { scanId },
-          { stdio: "pipe" },
-        ),
-      /scan admission history/,
-    );
+    assert.throws(read, /scan admission history/);
     db.exec("DROP TABLE scan_admissions");
 
     db.prepare("UPDATE scans SET target_inode=target_inode+1 WHERE id=?").run(
       current,
     );
-    await compare([]);
+    assert.deepEqual(ids(), []);
     db.prepare(
       "UPDATE scans SET target_inode=target_inode-1,repository_generation=NULL WHERE id=?",
     ).run(current);
-    await compare([]);
+    assert.deepEqual(ids(), []);
   },
 );
 

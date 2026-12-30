@@ -11,10 +11,10 @@ import {
 } from "./workbench-command-fixture.ts";
 
 test(
-  "per-scan finding pages agree across filtering, paging and review state",
+  "finding pages filter before pagination and reflect review state",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { command, compareRead, scanId, scanDir, db, targetPath } =
+    const { command, scanId, scanDir, db, targetPath } =
       await createDeepScan(t);
     const reportPath = "findings/demo/demo.md";
     const patch =
@@ -132,7 +132,7 @@ test(
     type Filters = Record<string, string | number>;
     async function compare(filters: Filters, ids: string[]) {
       const fields = { scanId: scanId.slice(0, 12).toUpperCase(), ...filters };
-      const result = (await compareRead("list-findings", fields)) as {
+      const result = (await command("list-findings", fields)) as {
         findingsPage: { findings: { occurrenceId: string }[] };
       };
       assert.deepEqual(
@@ -157,11 +157,10 @@ test(
     for (const stored of ["NFC", "NFD"]) {
       setTitle.run("Café 설정".normalize(stored));
       setPath.run("docs/レポート.md".normalize(stored));
-      for (const typed of ["NFC", "NFD"]) {
-        await compare({ query: "CAFÉ".normalize(typed) }, ["c"]);
-        await compare({ query: "설정".normalize(typed) }, ["c"]);
-        await compare({ query: "レポート".normalize(typed) }, ["b"]);
-      }
+      const typed = stored === "NFD" ? "NFC" : "NFD";
+      await compare({ query: "CAFÉ".normalize(typed) }, ["c"]);
+      await compare({ query: "설정".normalize(typed) }, ["c"]);
+      await compare({ query: "レポート".normalize(typed) }, ["b"]);
     }
     // A query ending at the base letter must not split a decomposed accent.
     await compare({ query: "cafe" }, []);

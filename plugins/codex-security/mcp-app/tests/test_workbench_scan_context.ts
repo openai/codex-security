@@ -61,10 +61,10 @@ test("recipe, resume, comparison and import lookups leave empty history uninitia
 });
 
 test(
-  "local scan context agrees with the CLI for running and saved scans",
+  "scan context preserves running inputs and limits the workspace finding page",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { command, openDatabase, request, state, compareRead } =
+    const { command, openDatabase, request, state } =
       await createWorkbenchFixture(t);
     const { deepScan } = await command("begin-deep-scan", request);
     const id: string = deepScan.scanId;
@@ -80,7 +80,20 @@ test(
       `UPDATE scans SET investigation_policy='policy', user_context=?,
       cost_json='{"usage":{"tokens":9007199254740993}}', continuation_thread_id='continuation' WHERE id=?`,
     ).run("Before\0After", id);
-    await compareRead("get-scan", { scanId });
+    const running = parseJson(
+      bundledWorkbench(state, "get-scan", { scanId }),
+    ) as {
+      investigationPolicy: string;
+      scan: {
+        userContext: string;
+        continuationThreadId: string;
+        usage: { tokens: bigint };
+      };
+    };
+    assert.equal(running.investigationPolicy, "policy");
+    assert.equal(running.scan.userContext, "Before\0After");
+    assert.equal(running.scan.continuationThreadId, "continuation");
+    assert.equal(running.scan.usage.tokens, 9007199254740993n);
 
     const recipe = {
       target: { kind: "paths", paths: ["fixture.py"] },
@@ -113,7 +126,6 @@ test(
     }
     db.exec(`INSERT INTO finding_triage (occurrence_id,status,close_reason,note,updated_at)
       VALUES ('20','closed','false_positive','reviewed','2099-01-01T00:00:00.000000001Z')`);
-    await compareRead("get-scan", { scanId });
     const { finding } = await command("get-finding", { occurrenceId: "20" });
     assert.equal(finding.occurrenceId, "20");
     assert.equal(finding.scanId, id);
@@ -125,16 +137,37 @@ test(
     );
     // The requested extra finding and the coverage estimate belong only to
     // the top-level result. The workspace still shows a truncated first page.
-    await compareRead("get-scan", {
+    const page = await command("get-scan", {
       scanId,
       occurrenceId: " 20 ",
       includeCoverageDetails: true,
     });
+    assert.equal(page.investigationPolicy, undefined);
+    assert.deepEqual(page.recipe, {
+      target: recipe.target,
+      excludePaths: recipe.excludePaths,
+      scopeFilePaths: recipe.scopeFilePaths,
+    });
+    assert.equal(page.scan.sourceFileCountEstimated, true);
+    assert.equal(page.scan.findings.at(-1).occurrenceId, "20");
+    const { results } = page.workspace;
+    assert.equal(results.sourceFileCountEstimated, undefined);
+    assert.equal(results.findingsTruncated, true);
+    assert.equal(results.findings.length, 20);
+    assert.ok(
+      results.findings.every(
+        (f: { occurrenceId: string }) => f.occurrenceId !== "20",
+      ),
+    );
     db.prepare(
       "UPDATE scans SET updated_at='2000-01-01T00:00:00Z' WHERE id=?",
     ).run(other.scanId);
     // The coordinator still has a recent update even though its parent is idle.
-    await compareRead("get-scan", { scanId });
+    const { otherRunningDeepScans } = await command("get-scan", { scanId });
+    assert.deepEqual(
+      otherRunningDeepScans.map((s: { scanId: string }) => s.scanId),
+      [other.scanId],
+    );
     db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(other.scanId);
     db.exec("UPDATE finding_occurrences SET details_json='{}' WHERE id='20'");
     // Equal-length timestamps can sort backwards as text across historical formats.

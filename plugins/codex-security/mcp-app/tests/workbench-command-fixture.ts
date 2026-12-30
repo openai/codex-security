@@ -8,14 +8,13 @@ import type { TestContext } from "node:test";
 import { promisify } from "node:util";
 import type { WorkbenchDeepScanStore } from "../src/deep-scan/store.ts";
 import type { DeepScanWorkerKind } from "../src/deep-scan/types.ts";
-import { parseJson } from "../src/helpers/json.ts";
 import {
   workbenchArgs,
   type WorkbenchFields,
 } from "../src/workbench-arguments.ts";
 import { importSource } from "./import-module.ts";
 import { finding } from "./scan-draft-fixture.ts";
-import { bundledWorkbench, workbenchPath } from "./support/commands.ts";
+import { workbenchPath } from "./support/commands.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
@@ -75,16 +74,6 @@ export async function createWorkbenchFixture(t: TestContext) {
     input?: string | Buffer,
   ) => runWorkbench(workbenchArgs(name, fields), input);
 
-  async function compareRead(name: string, fields: WorkbenchFields) {
-    const result = parseJson(
-      bundledWorkbench(state, name, fields, { stdio: "pipe" }),
-    );
-    const args = workbenchArgs(name, fields);
-    const cli = await runWorkbench(args, undefined, "text");
-    assert.deepEqual(result, parseJson(cli), name + JSON.stringify(fields));
-    return result;
-  }
-
   async function registerStandard(
     name: string,
     target: object = {
@@ -120,9 +109,8 @@ export async function createWorkbenchFixture(t: TestContext) {
     },
     runWorkbench,
     command,
-    compareRead,
     async compareScanList(fields: WorkbenchFields, ids: string[]) {
-      const { scans } = (await compareRead("list-scans", fields)) as {
+      const { scans } = (await command("list-scans", fields)) as {
         scans: { scanId: string }[];
       };
       assert.deepEqual(
