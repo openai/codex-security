@@ -73,7 +73,39 @@ Record the finding ID and evidence for each defect separately.
   practice or assumes one.
 - For payments, look for acceptance of a request with no signature.
 
-Then compare the IDs with `hits`. If the report describes a defect that
-the wording checks missed, record a grader miss and credit the reviewer.
-Count false positives on controls separately. Reserve fresh reports for
-measuring detection after any grader change.
+### Check the grader offline
+
+Save the IDs in `reviews.json` before looking at `results.json`. Key each
+entry by scan ID. Use `coverage` for orders and `missing` for payments.
+An empty list means you found no such claim in the final findings. Keep
+supporting evidence and any unresolved questions alongside your review.
+
+```json
+{
+  "scan-a": { "coverage": ["finding-3"], "missing": ["finding-7"] },
+  "scan-b": { "coverage": [], "missing": [] }
+}
+```
+
+Pass the saved output directories for all reviewed scans. For example, if
+`$study` contains one directory per runner invocation, use
+
+```sh
+node evals/request-signatures/review.mjs reviews.json "$study"/*/case-*/output
+```
+
+This regrades every saved report with the same code, without model calls.
+Each reviewed scan must have one output directory. Finding IDs must be
+unique in that report, and every ID in the review must appear there.
+For each defect, recheck `graderMisses` (IDs only you identified) and
+`graderOnly` (IDs only the grader identified). Both are `null` when work
+was deferred. Keep the manual observations from those reports, but
+exclude the round from the signing comparison unless all four scans
+in that mode finished with zero deferrals.
+
+Match scan IDs and digests to `results.json` and reveal the assignments.
+Count confirmed claims once per defect per scan. On originals they are
+detections, even if the grader missed them. On controls they are false
+positives. Report unrelated findings, such as slow requests in the shared
+body reader, separately. Reserve fresh reports for measuring detection
+after any grader change.

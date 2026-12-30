@@ -377,3 +377,42 @@ test("deferred reviews still require a valid count and an intact report", () => 
   manifest.scan.artifacts[0].sha256 = "wrong";
   assert.throws(check, /wrong/);
 });
+
+test("offline review separates grader disagreements from unscored deferrals", (t) => {
+  const output = temp(t);
+  const script = fileURLToPath(new URL("review.mjs", import.meta.url));
+  const file = join(output, "reviews.json");
+  const findings = [
+    coverage,
+    {
+      ...missing,
+      summary: "Anyone can settle an invoice by leaving the MAC out.",
+    },
+  ];
+  function run(count, id = "missing") {
+    const [manifest, bytes] = seal(findings, "deep_repository");
+    writeFileSync(join(output, "findings.json"), bytes);
+    manifest.scan.review.deferredCount = count;
+    writeFileSync(join(output, "scan-manifest.json"), JSON.stringify(manifest));
+    writeFileSync(
+      file,
+      JSON.stringify({ test: { coverage: [], missing: [id] } }),
+    );
+    return spawnSync(process.execPath, [script, file, output], {
+      encoding: "utf8",
+    });
+  }
+  const [complete] = JSON.parse(run(0).stdout);
+  assert.deepEqual(complete.coverage.graderOnly, ["coverage"]);
+  assert.deepEqual(complete.missing.graderMisses, ["missing"]);
+  const [deferred] = JSON.parse(run(2).stdout);
+  assert.equal(deferred.deferredCount, 2);
+  assert.deepEqual(deferred.missing, {
+    manual: ["missing"],
+    graderMisses: null,
+    graderOnly: null,
+  });
+  assert.match(run(0, "unknown").stderr, /Unknown finding/);
+  findings.push(missing);
+  assert.match(run(0).stderr, /Duplicate finding IDs/);
+});
