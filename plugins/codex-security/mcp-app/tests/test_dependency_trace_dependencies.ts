@@ -63,6 +63,18 @@ test("line citations follow effective JSON keys, including escaped and duplicate
   assert.deepEqual(npmFacts("\uFEFF" + contents), facts);
 });
 
+test("workspace ranges keep the declared package name", () => {
+  for (const range of ["*", "^", "~", "^1.2.0-beta.1", ">=1 <3"]) {
+    const request = `workspace:${range}`;
+    const facts = npmFacts(`{"dependencies":{\n"codec":"${request}"}}`);
+    assert.deepEqual(
+      facts.map(({ line, step }) => [line, step.to?.name]),
+      [[2, "codec"]],
+      request,
+    );
+  }
+});
+
 test("npm evidence requires a direct dependency key and a strict manifest", () => {
   for (const contents of [
     '{"name":"codec","description":"depends on codec","scripts":{"codec":"codec"}}',
@@ -71,6 +83,9 @@ test("npm evidence requires a direct dependency key and a strict manifest", () =
     '{"dependencies":{"codec":"npm:other@1"}}',
     '{"dependencies":{"codec":"file:../other"}}',
     '{"dependencies":{"codec":"other.tgz"}}',
+    '{"dependencies":{"codec":"workspace:other@*"}}',
+    '{"dependencies":{"codec":"workspace:3d-codec@^1"}}',
+    '{"dependencies":{"codec":"workspace:../other"}}',
     '{"dependencies":{"codec":{"version":"1"}}}',
     '{"dependencies":{"codec":"1"},}',
     '\uFEFF{"dependencies":{"codec":"1"},}',
