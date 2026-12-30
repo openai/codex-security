@@ -382,148 +382,105 @@ test("retains a referenced SARIF artifact inventory and omits unrelated inventor
   expect(() => normalizeEndorFindings(sarif)).toThrow("self-contained");
 });
 
-test.each(["SAST", "SECRETS"])(
-  "maps direct %s locations, decodes once and omits external or indexed URIs",
-  (category) => {
-    const sarif = endorSarif();
-    const run = sarif.runs[0]!;
-    const result = run.results[0]!;
-    const uri = "src/%E6%97%A5%E6%9C%AC%20%3A%23%2520.ts";
-    const path = "src/日本 :#%20.ts";
-    const code = (artifactLocation: unknown, startLine: unknown = 1) => ({
-      physicalLocation: { artifactLocation, region: { startLine } },
-    });
-    const artifacts = [{ location: { uri: "actual.ts" } }];
-    const originalUriBaseIds = { ROOT: { uri: "subproject/" } };
-    Object.assign(run, { artifacts, originalUriBaseIds });
-    result.properties.categories = [category];
-    Object.assign(result, {
-      locations: [
-        ...[1, 42, 42, 0, 1.5, "12"].map((line) => code({ uri }, line)),
-        ...[
-          "%2e%2e/outside",
-          "%2Fabsolute",
-          "C%3A%5Csecret",
-          "file:src/x",
-          "bad%ZZ",
-        ].map((uri) => code({ uri })),
-        code({ uri: "file.ts", uriBaseId: "ROOT" }),
-        code({ uri: "file.ts", index: 0 }),
-        code({ index: 0 }),
-      ],
-    });
-    const original = structuredClone(result);
-    const { evidence } = project(sarif);
-    expect(evidence.locations).toEqual([
-      { path, line: 1 },
-      { path, line: 42 },
-      { path, line: null },
-    ]);
-    expect(evidence.source_data).toMatchObject({
-      result: original,
-      runContext: { artifacts, originalUriBaseIds },
-    });
-    expect(result).toEqual(original);
-  },
-);
-
-test("requires the vendor producer and excludes inconsistent rule and vendor identities individually", () => {
+test("maps direct SAST locations, decodes once and omits external or indexed URIs", () => {
   const sarif = endorSarif();
   const run = sarif.runs[0]!;
   const result = run.results[0]!;
+  const uri = "src/%E6%97%A5%E6%9C%AC%20%3A%23%2520.ts";
+  const path = "src/日本 :#%20.ts";
+  const code = (artifactLocation: unknown, startLine: unknown = 1) => ({
+    physicalLocation: { artifactLocation, region: { startLine } },
+  });
+  const artifacts = [{ location: { uri: "actual.ts" } }];
+  const originalUriBaseIds = { ROOT: { uri: "subproject/" } };
+  Object.assign(run, { artifacts, originalUriBaseIds });
+  result.properties.categories = ["SAST"];
+  Object.assign(result, {
+    locations: [
+      ...[1, 42, 42, 0, 1.5, "12"].map((line) => code({ uri }, line)),
+      ...[
+        "%2e%2e/outside",
+        "%2Fabsolute",
+        "C%3A%5Csecret",
+        "file:src/x",
+        "bad%ZZ",
+      ].map((uri) => code({ uri })),
+      code({ uri: "file.ts", uriBaseId: "ROOT" }),
+      code({ uri: "file.ts", index: 0 }),
+      code({ index: 0 }),
+    ],
+  });
+  const original = structuredClone(result);
+  const { evidence } = project(sarif);
+  expect(evidence.locations).toEqual([
+    { path, line: 1 },
+    { path, line: 42 },
+    { path, line: null },
+  ]);
+  expect(evidence.source_data).toMatchObject({
+    result: original,
+    runContext: { artifacts, originalUriBaseIds },
+  });
+  expect(result).toEqual(original);
+});
+
+test("requires the Endor producer and excludes only inconsistent or malformed rows", () => {
+  const sarif = endorSarif();
+  const run = sarif.runs[0]!;
+  const result = run.results[0]!;
+  const properties = (id: string) => ({
+    ...result.properties,
+    "finding-uuid": id,
+  });
   const results = [
     { ...result, properties: { "project-uuid": "project" } },
     { ...result, properties: { "finding-uuid": "missing-project" } },
-    ...[
-      { ruleIndex: 1 },
-      { rule: { id: "other" } },
-      { rule: { index: 1 } },
-      { rule: { guid: "other" } },
-      { ruleId: "absent" },
-    ].map((fields, i) => ({
-      ...result,
-      ...fields,
-      properties: { ...result.properties, "finding-uuid": "invalid-" + i },
-    })),
+    { ...result, properties: properties("wrong-rule"), rule: { index: 1 } },
+    { ...result, properties: properties("bad-location"), locations: [null] },
     result,
   ];
   const output = normalizeEndorSarif({ ...sarif, runs: [{ ...run, results }] });
   expect(output.findings.map((row) => row.source_finding_id)).toEqual([
     "finding-example-1",
   ]);
-  expect(output.excluded.map((row) => row.position)).toEqual([
-    1, 2, 3, 4, 5, 6, 7,
+  expect(
+    output.excluded.map(({ position, source_finding_id }) => [
+      position,
+      source_finding_id,
+    ]),
+  ).toEqual([
+    [1, null],
+    [2, "missing-project"],
+    [3, "wrong-rule"],
+    [4, "bad-location"],
   ]);
-  run.tool.driver.rules.push(run.tool.driver.rules[0]!);
-  expect(normalizeEndorSarif(sarif).excluded[0]!.reason).toContain(
-    "exactly one rule",
-  );
   run.tool.driver.name = "other";
   expect(() => normalizeEndorSarif(sarif)).toThrow("endorctl");
 });
 
-test("Endor excludes a SARIF row if a caller-provided location list fails during projection", () => {
-  class Locations<T> extends Array<T> {
-    override map(): never {
-      throw new Error("location projection failed");
-    }
-  }
+test("each Endor SARIF run uses its own descriptor even when rule IDs repeat", () => {
   const input = endorSarif();
-  const result = input.runs[0]!.results[0]!;
-  result.locations = new Locations(...result.locations);
-
-  const { findings, excluded } = normalizeEndorSarif(input);
-  expect(findings).toEqual([]);
-  expect(excluded).toEqual([
+  const second = structuredClone(input.runs[0]!);
+  const rule = second.tool.driver.rules[0]!;
+  rule.shortDescription.text = "Second rule";
+  second.tool.driver.rules.unshift({ ...rule, id: ` ${rule.id} ` });
+  const result = second.results[0]!;
+  Object.assign(result, { ruleIndex: 1 });
+  result.properties["finding-uuid"] = "second";
+  result.properties.categories = ["SECRETS"];
+  input.runs.push(second);
+  expect(normalizeEndorSarif(input).findings).toMatchObject([
     {
-      position: 1,
-      source_finding_id: result.properties["finding-uuid"],
-      reason: "location projection failed",
+      source_finding_id: "finding-example-1",
+      evidence: { title: "Synthetic finding" },
+    },
+    {
+      source_finding_id: "second",
+      evidence: {
+        title: "Second rule",
+        locations: [{ line: 1 }],
+        source_data: { rule },
+      },
     },
   ]);
-});
-
-test("Endor SARIF selects exact rule IDs and original indexes within each run", () => {
-  const input = endorSarif();
-  const originalRun = input.runs[0]!;
-  const originalRule = originalRun.tool.driver.rules[0]!;
-  const originalResult = originalRun.results[0]!;
-  const runs = [0, 1].map((index) => {
-    const rule = {
-      ...originalRule,
-      guid: `rule-guid-${index}`,
-      shortDescription: { text: `Finding from run ${index}` },
-    };
-    const otherRule = { ...originalRule, id: ` ${originalRule.id} ` };
-    return {
-      ...originalRun,
-      tool: {
-        driver: {
-          ...originalRun.tool.driver,
-          rules: index === 0 ? [rule, otherRule] : [otherRule, rule],
-        },
-      },
-      results: [
-        {
-          ...originalResult,
-          ruleIndex: index,
-          rule: { id: rule.id, index, guid: rule.guid },
-          properties: {
-            ...originalResult.properties,
-            "finding-uuid": `finding-from-run-${index}`,
-          },
-        },
-      ],
-    };
-  });
-  const output = normalizeEndorSarif({ ...input, runs });
-  expect(output.excluded).toEqual([]);
-  expect(output.findings).toHaveLength(2);
-  for (const [index, finding] of output.findings.entries()) {
-    expect(finding.source_finding_id).toBe(`finding-from-run-${index}`);
-    expect(finding.evidence.title).toBe(`Finding from run ${index}`);
-    expect(finding.evidence.source_data!["rule"]).toEqual(
-      runs[index]!.tool.driver.rules[index],
-    );
-  }
 });

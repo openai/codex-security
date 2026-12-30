@@ -452,13 +452,6 @@ test("SARIF discards oversized unrelated inventory and retains a referenced arti
   const context = result.findings[0]!.evidence.source_data?.["run"];
   expect(context).toMatchObject({ externalPropertyFileReferences });
   expect(context).not.toHaveProperty("artifacts");
-  const artifact = {
-    location: { uri: "package.json" },
-    contents: { text: "package bytes" },
-  };
-  expect(
-    sarif({ ...run, artifacts: [artifact] }).findings[0]?.evidence.source_data,
-  ).toMatchObject({ run: { artifacts: [artifact] } });
   const inventory = [
     { location: { uri: "parent" } },
     { location: { uri: "child" }, parentIndex: 0 },

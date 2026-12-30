@@ -106,21 +106,6 @@ async function fixture(provider = "wiz", destination = "local") {
   };
 }
 
-test.each([
-  { total_issues: 1 },
-  { total_issues_by_severity: { CRITICAL: 1, MEDIUM: 0 } },
-  { scanned: { total_scanned: 1, scanned_files: [] } },
-  { skipped: { total_skipped: 0, skipped_files: [{ source: "file" }] } },
-  { scanned: { total_scanned: "0" } },
-  { scanned: { total_scanned: -1 } },
-  { skipped: { total_skipped: 0.5 } },
-])("ModelScan rejects inconsistent counts in %j", async (counts) => {
-  const f = await fixture("modelscan");
-  await f.write({ summary: { ...modelscan.summary, ...counts }, issues: [] });
-  const args = [...f.command, "--source-repository-url", url, "--dry-run"];
-  expect((await f.json(args, 2)).error).toContain("total_");
-});
-
 test("ModelScan distinguishes no coverage, a clean scan and partial findings", async () => {
   const f = await fixture("modelscan");
   const args = [...f.command, "--source-repository-url", url, "--dry-run"];

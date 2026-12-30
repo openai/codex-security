@@ -1245,7 +1245,7 @@ async function privateUploadFixture<
     interruptUpload: true,
     recoverUpload: false,
     status: "completed",
-    retryAfter: "0",
+    queued: [] as string[],
     sourceCheckpoint: undefined as string | undefined,
   };
   const uploads: { id: string; bytes: string }[] = [];
@@ -1253,14 +1253,17 @@ async function privateUploadFixture<
   const polls: string[] = [];
   const jobId = () =>
     "import_" + hash("sha256", jobs.at(-1)!.request_id).slice(0, 32);
-  const receipt = (status: string) =>
-    Response.json(privateJobReceipt(jobs.at(-1)!, jobId(), status), {
+  const receipt = () => {
+    const delay = inbox.queued.shift();
+    const status = delay ? "queued" : inbox.status;
+    return Response.json(privateJobReceipt(jobs.at(-1)!, jobId(), status), {
       headers: {
         Date: "Sat, 01 Jan 2000 00:00:00 GMT",
-        "Retry-After": inbox.retryAfter,
+        "Retry-After": delay ?? "0",
         "Content-Type": f.state.mediaType,
       },
     });
+  };
   const fileId = "aifile_" + "a".repeat(32);
   const deps = {
     ...f.deps,
@@ -1303,14 +1306,14 @@ async function privateUploadFixture<
         jobs.push(JSON.parse(String(init.body)));
         if (inbox.status === "interrupted")
           throw new Error("Lost job response");
-        return receipt(inbox.status);
+        return receipt();
       }
       if (jobs.length && path === `${jobsPath}/${jobId()}`) {
         expect(init.method).toBe("GET");
         polls.push(jobId());
         if (inbox.status === "unavailable")
           return new Response(null, { status: 503 });
-        return receipt(inbox.status === "queued" ? "completed" : inbox.status);
+        return receipt();
       }
       if (pathname.endsWith("/finding-imports/files")) {
         const form = init.body as FormData;
@@ -6669,36 +6672,7 @@ test("a private dry run shows the reviewed bytes and a changed inbox needs fresh
   expect(f.posts).toHaveLength(0);
 });
 
-test.each([
-  ["Sat, 01 Jan 2000 00:00:12 GMT", [12_000]],
-  ["2147484", [2_147_483_647, 353]],
-  ["later", [1_000]],
-] as const)(
-  "private import polling respects Retry-After %s",
-  async (hint, expected) => {
-    const { inbox, prepareFile, polls } = await privateUploadFixture(
-      sonarReport,
-      "sonar",
-      undefined,
-      3,
-    );
-    inbox.interruptUpload = false;
-    inbox.status = "queued";
-    inbox.retryAfter = hint;
-    const prepared = await prepareFile({
-      sourceRepositoryUrl: exampleRepository,
-    });
-    const wait = timers.setTimeout;
-    using delay = spyOn(timers, "setTimeout").mockImplementation((_, value) =>
-      wait(0, value),
-    );
-    const result = await prepared.publish();
-    expect(delay.mock.calls.map(([ms]) => ms)).toEqual([...expected]);
-    expect(polls).toEqual([result.privateJob!.id]);
-  },
-);
-
-test("a private import recovers lost upload and job responses on the original versioned route", async () => {
+test("a private import recovers lost upload and job responses and honors each Retry-After on the original versioned route", async () => {
   const { f, inbox, uploads, jobs, polls, prepareFile } =
     await privateUploadFixture(sonarReport, "sonar", undefined, 3);
   const prepare = () => prepareFile({ sourceRepositoryUrl: exampleRepository });
@@ -6724,8 +6698,16 @@ test("a private import recovers lost upload and job responses on the original ve
   await expect(retry.publish()).rejects.toThrow("Lost job response");
 
   delete f.state.catalogHeaders[jobVersionHeader];
-  inbox.status = "queued";
+  inbox.status = "completed";
+  inbox.queued = ["Sat, 01 Jan 2000 00:00:12 GMT", "2147484", "later"];
+  const wait = timers.setTimeout;
+  using delay = spyOn(timers, "setTimeout").mockImplementation((_, value) =>
+    wait(0, value),
+  );
   const result = await (await prepare()).publish();
+  expect(delay.mock.calls.map(([ms]) => ms)).toEqual([
+    12_000, 2_147_483_647, 353, 1_000,
+  ]);
   const id = result.privateJob!.id;
   expect(result).toMatchObject({
     status: "complete",
@@ -6735,7 +6717,7 @@ test("a private import recovers lost upload and job responses on the original ve
   });
   expect(jobs).toHaveLength(2);
   expect(jobs[1]).toEqual(jobs[0]);
-  expect(polls).toEqual([id]);
+  expect(polls).toEqual([id, id, id]);
   inbox.canCreate = false;
   expect((await (await prepare()).publish()).privateJob?.id).toBe(id);
   inbox.status = "unavailable";
@@ -6747,7 +6729,7 @@ test("a private import recovers lost upload and job responses on the original ve
       privateJob: { id },
     },
   });
-  expect(polls).toEqual([id, id, id]);
+  expect(polls).toEqual([id, id, id, id, id]);
   expect(uploads).toHaveLength(1);
 });
 
@@ -7360,19 +7342,26 @@ async function crowdstrikePublicationFixture() {
 const scopeChanged = /invalid import scope/;
 const providerChanged = /provider availability changed/;
 
-test.each([
-  ["personal", "crowdstrike", "workspace", "crowdstrike", scopeChanged],
-  ["workspace", "crowdstrike", "personal", "crowdstrike", scopeChanged],
-  ["workspace", "semgrep", "workspace", "crowdstrike", providerChanged],
-  ["workspace", "crowdstrike", "workspace", "semgrep", providerChanged],
-] as const)(
-  "CrowdStrike rejects a catalog change from %s/%s to %s/%s across pages",
-  async (firstScope, firstProvider, secondScope, secondProvider, error) => {
-    const { f, prepare, deps, uploads, jobs } =
-      await crowdstrikePublicationFixture();
-    f.state.mediaType = scannerMedia;
-    f.state.catalogHeaders[scopeHeader] = secondScope;
-    f.state.catalogHeaders[privateProvidersHeader] = secondProvider;
+test("CrowdStrike rejects conflicting scopes and provider availability across catalog pages", async () => {
+  const { f, prepare, deps, uploads, jobs } =
+    await crowdstrikePublicationFixture();
+  f.state.mediaType = scannerMedia;
+  const personal = {
+    [scopeHeader]: "personal",
+    [privateProvidersHeader]: "crowdstrike",
+  };
+  const workspace = {
+    [scopeHeader]: "workspace",
+    [privateProvidersHeader]: "crowdstrike",
+  };
+  const other = { ...workspace, [privateProvidersHeader]: "semgrep" };
+  for (const [first, second, error] of [
+    [personal, workspace, scopeChanged],
+    [workspace, personal, scopeChanged],
+    [other, workspace, providerChanged],
+    [workspace, other, providerChanged],
+  ] as const) {
+    Object.assign(f.state.catalogHeaders, second);
     await expect(
       prepare(async (input, init) => {
         const url = new URL(input);
@@ -7383,49 +7372,41 @@ test.each([
           return deps.fetch(input, init);
         return Response.json(
           { object: "page", data: [], has_more: true, next: "second" },
-          {
-            headers: {
-              "Content-Type": scannerMedia,
-              [scopeHeader]: firstScope,
-              [privateProvidersHeader]: firstProvider,
-            },
-          },
+          { headers: { "Content-Type": scannerMedia, ...first } },
         );
       }),
     ).rejects.toThrow(error);
-    expect(uploads).toHaveLength(0);
-    expect(jobs).toHaveLength(0);
-    expect(f.posts).toHaveLength(0);
-  },
-);
+  }
+  expect(uploads).toHaveLength(0);
+  expect(jobs).toHaveLength(0);
+  expect(f.posts).toHaveLength(0);
+});
 
-test.each([
-  ["personal", "scope", scopeChanged],
-  ["workspace", "scope", scopeChanged],
-  ["personal", "environment", /repository changed/],
-  ["workspace", "provider", providerChanged],
-  ["workspace", "repository", /repository changed/],
-] as const)(
-  "CrowdStrike rechecks the %s destination after preview if the %s changes",
-  async (scope, change, error) => {
-    const { f, uploads, jobs, prepare } = await crowdstrikePublicationFixture();
-    f.state.mediaType = scannerMedia;
-    f.state.catalogHeaders[scopeHeader] = scope;
-    const prepared = await prepare();
-    if (change === "scope")
-      f.state.catalogHeaders[scopeHeader] =
-        scope === "personal" ? "workspace" : "personal";
-    if (change === "provider")
-      delete f.state.catalogHeaders[privateProvidersHeader];
-    if (change === "environment") f.state.environmentId = "different";
-    if (change === "repository")
-      f.state.repositoryUrl = "https://github.com/other/project";
-    await expect(prepared.publish()).rejects.toThrow(error);
-    expect(uploads).toHaveLength(0);
-    expect(jobs).toHaveLength(0);
-    expect(f.posts).toHaveLength(0);
-  },
-);
+test("CrowdStrike pins personal and workspace destinations through confirmation", async () => {
+  const { f, uploads, jobs, prepare } = await crowdstrikePublicationFixture();
+  f.state.mediaType = scannerMedia;
+  f.state.catalogHeaders[scopeHeader] = "personal";
+  const personal = await prepare();
+  f.state.catalogHeaders[scopeHeader] = "workspace";
+  const workspace = await prepare();
+  await expect(personal.publish()).rejects.toThrow(scopeChanged);
+  f.state.catalogHeaders[scopeHeader] = "personal";
+  await expect(workspace.publish()).rejects.toThrow(scopeChanged);
+
+  const environment = f.state.environmentId;
+  f.state.environmentId = "different";
+  await expect(personal.publish()).rejects.toThrow(/repository changed/);
+  f.state.environmentId = environment;
+  f.state.catalogHeaders[scopeHeader] = "workspace";
+  delete f.state.catalogHeaders[privateProvidersHeader];
+  await expect(workspace.publish()).rejects.toThrow(providerChanged);
+  f.state.catalogHeaders[privateProvidersHeader] = "crowdstrike";
+  f.state.repositoryUrl = "https://github.com/other/project";
+  await expect(workspace.publish()).rejects.toThrow(/repository changed/);
+  expect(uploads).toHaveLength(0);
+  expect(jobs).toHaveLength(0);
+  expect(f.posts).toHaveLength(0);
+});
 
 test("a conflicting first confirmation page leaves the approved workspace route intact for retry", async () => {
   const { f, prepare, deps, uploads, jobs, inbox } =

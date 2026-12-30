@@ -502,28 +502,25 @@ test("SARIF selects the exact rule ID and preserves its original index and GUID"
   expect(output.findings).toHaveLength(1);
   expect(output.findings[0]!.evidence.details?.rule?.id).toBe(rule.id);
   expect(output.findings[0]!.evidence.source_data?.["rule"]).toEqual(rule);
+  rule.guid = "different";
+  expect(normalizeSemgrepSarif(input)).toMatchObject({
+    findings: [],
+    excluded: [{ position: 1 }],
+  });
 });
 
-test.each(["missing", "duplicate", "wrong index", "wrong GUID"])(
-  "SARIF excludes a result with a %s rule reference",
-  (kind) => {
-    const input = semgrepSarif();
-    const run = input.runs[0];
-    const rule = run.tool.driver.rules[0];
-    if (kind === "missing") rule.id = "another-rule";
-    else if (kind === "duplicate")
-      run.tool.driver.rules.push(structuredClone(rule));
-    else if (kind === "wrong index")
-      Object.assign(run.results[0], { ruleIndex: 1 });
-    else {
-      Object.assign(rule, { guid: "synthetic-rule-guid" });
-      Object.assign(run.results[0], { rule: { guid: "another-rule-guid" } });
-    }
-    const output = normalizeSemgrepSarif(input);
-    expect(output.findings).toEqual([]);
-    expect(output.excluded).toHaveLength(1);
-  },
-);
+test("Semgrep requires a unique matching rule in a nonempty descriptor list", () => {
+  const input = semgrepSarif();
+  const rules = input.runs[0].tool.driver.rules;
+  const rule = rules[0];
+  for (const descriptors of [[{ ...rule, id: "other" }], [rule, rule]]) {
+    rules.splice(0, rules.length, ...descriptors);
+    expect(normalizeSemgrepSarif(input)).toMatchObject({
+      findings: [],
+      excluded: [{ position: 1 }],
+    });
+  }
+});
 
 test.each([
   { ruleIndex: 0 },

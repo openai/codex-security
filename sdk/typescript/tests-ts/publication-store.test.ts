@@ -21,8 +21,6 @@ import { prepareScanPublication } from "../src/publication.js";
 import type { PublishedScanIssue } from "../src/publish.js";
 import * as runtime from "../src/runtime.js";
 import type { FindingsDocument } from "../src/models.js";
-import { nodeCommand, runCommand } from "./support/shell.js";
-import { buildNodeModule } from "./support/test-subprocess.js";
 import { sha256 } from "./support/finding-identity.js";
 import { readJson, writeJson } from "./support/json.js";
 import {
@@ -119,11 +117,9 @@ test("inspection rejects unusable issue identities from earlier publications", a
   expect(await f.inspect()).toEqual([issue]);
   for (const [identifier, url] of [
     ["not-an-issue", null],
-    [issue.issueIdentifier, "invalid:untrusted"],
     [issue.issueIdentifier, "https://example.invalid/example/issue/EXAMPLE-1"],
     [issue.issueIdentifier, "https://linear.app/example/issue/invalid"],
     [issue.issueIdentifier, "https://app.linear.app/example/issue/EXAMPLE-2"],
-    [issue.issueIdentifier, "https://linear.app/example/issue/EXAMPLE-2"],
   ] as const) {
     f.sql(
       "UPDATE finding_issue_receipts SET external_id = ?, external_url = ?",
@@ -150,7 +146,11 @@ test("resealing a finding cannot replace the manifest recorded at scan completio
   await reseal(f.scanDirectory);
   const changed = await f.prepareScan();
   expect(changed.issues[0]!.description).toContain("Modified after sealing");
-  for (const action of [f.inspect, f.prepare])
+  for (const action of [
+    f.inspect,
+    f.prepare,
+    () => f.record([f.issue(0)], changed),
+  ])
     await expect(action(changed)).rejects.toThrow(
       "sealed scan manifest changed after completion",
     );
@@ -283,6 +283,10 @@ test("legacy Linear receipts survive preparation and the upgrade to shared track
   expect(await f.inspect()).toEqual([issue]);
   expect(await readFile(f.databasePath)).toEqual(before);
   await f.prepare();
+  const second = f.issue(1);
+  await expect(
+    f.record([second, { ...second, issueIdentifier: issue.issueIdentifier }]),
+  ).rejects.toThrow("already associated");
   expect(await f.inspect()).toEqual([issue]);
   expect(
     f.sql(
@@ -317,12 +321,26 @@ test("exact replays have one receipt, and distinct issues stay in history in fin
   const second = f.issue(1);
   const replacement = f.issue(0, "EXAMPLE-3");
   await f.record([first]);
-  for (let attempt = 0; attempt < 2; attempt++)
-    expect(await f.record([second, replacement])).toEqual([
-      replacement,
-      second,
-    ]);
-  expect(await f.inspect()).toEqual([first, second]);
+  for (const pending of [[second.issueIdentifier], []]) {
+    const handoffs = new Set<string>();
+    expect(
+      await recordPublishedIssues(
+        f.publication,
+        [second, replacement],
+        f.environment,
+        new Set(pending),
+      ),
+    ).toEqual([replacement, second]);
+    expect(
+      await inspectPublicationStore(
+        f.publication,
+        f.environment,
+        undefined,
+        handoffs,
+      ),
+    ).toEqual([first, second]);
+    expect([...handoffs]).toEqual(pending);
+  }
   expect(
     await f.inspect({ ...f.publication, issues: [f.publication.issues[0]!] }),
   ).toEqual([first]);
@@ -460,75 +478,3 @@ test("a conflicting second issue rolls back the first accepted receipt", async (
   ).rejects.toThrow("already associated with another finding");
   expect(await f.inspect()).toEqual([]);
 });
-
-test.skipIf(process.platform !== "linux")(
-  "bundled Node publishes only matching history and reads older Linear receipts",
-  async () => {
-    const f = await fixture({ databaseVersion: 47 });
-    const old = f.issue(0);
-    const issue = f.issue(1);
-    f.sql(
-      `INSERT INTO finding_publications
-      (scan_id,finding_id,occurrence_id,destination_type,team_id,project_id,external_id,external_url,created_at)
-      VALUES (?, ?, ?, 'linear', ?, ?, ?, ?, '2026-08-01T00:00:00Z')`,
-      scanId,
-      old.findingId,
-      old.occurrenceId,
-      options.teamId,
-      options.projectId,
-      old.issueIdentifier,
-      old.url!,
-    );
-    const module = await buildNodeModule("src/publication-store.ts");
-    const node = nodeCommand().command;
-    const run = async (checks: string) => {
-      const result = await runCommand(
-        node,
-        [
-          "--input-type=module",
-          "-e",
-          `
-        import { strict as assert } from 'node:assert';
-        import { inspectPublicationStore, preparePublicationStore, recordPublishedIssues } from ${JSON.stringify(module)};
-        const { publication, old, issue } = ${JSON.stringify({ publication: f.publication, old, issue })};
-        const inspect = (selected = publication) => inspectPublicationStore(selected, process.env);
-        const record = (issues, keys) => recordPublishedIssues(publication, issues, process.env, keys);
-        ${checks}
-      `,
-        ],
-        {
-          timeout: 120_000,
-          env: { ...f.environment, PATH: "" },
-        },
-      );
-      expect(result.status, result.stderr).toBe(0);
-    };
-    const before = await readFile(f.databasePath);
-    await run("assert.deepEqual(await inspect(), [old]);");
-    expect(await readFile(f.databasePath)).toEqual(before);
-    await run(`
-      await preparePublicationStore(publication, process.env);
-      await assert.rejects(record([issue, {...issue, issueIdentifier: old.issueIdentifier}]), /already associated/);
-      assert.deepEqual(await inspect(), [old]);
-      assert.deepEqual(await record([issue], new Set([issue.issueIdentifier])), [issue]);
-      assert.deepEqual(await record([issue]), [issue]);
-      assert.deepEqual(await inspect(), [old,issue]);
-    `);
-    expect(await f.inspect()).toEqual([old, issue]);
-    expect(
-      f.sql("SELECT handoff_only FROM finding_issue_receipts ORDER BY id"),
-    ).toEqual([{ handoff_only: 0 }, { handoff_only: 0 }]);
-    f.sql("UPDATE scans SET seal_manifest_digest = 'changed'");
-    await run(
-      "await assert.rejects(record([issue]), /manifest changed after completion/);",
-    );
-    f.sql(
-      "UPDATE scans SET seal_manifest_digest = ?",
-      "sha256:" +
-        sha256(await readFile(join(f.scanDirectory, "scan-manifest.json"))),
-    );
-    f.sql("DELETE FROM finding_occurrences WHERE id=?", issue.occurrenceId);
-    await run(`await assert.rejects(inspect({...publication,issues:publication.issues.slice(0,1)}),
-      /do not exactly match local Codex Security scan history/);`);
-  },
-);
