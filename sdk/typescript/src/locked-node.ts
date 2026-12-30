@@ -20,7 +20,10 @@ function registryTarball(url: unknown, pin: PackagePin) {
   if (url === undefined) return true;
   if (typeof url !== "string" || !/^https?:\/\//u.test(url)) return false;
   // URL parsing resolves dot segments (including %2e) before checking the scope.
-  const path = URL.parse(url)?.pathname.replaceAll("%40", "@");
+  // Some registries encode the slash after a scope: @lib%2fcodec/-/codec-1.0.0.tgz.
+  const path = URL.parse(url)
+    ?.pathname.replaceAll("%40", "@")
+    .replace(/(\/@[^/%]+)%2f/giu, "$1/");
   if (!path) return false;
   if (path.startsWith("/packages/") && matchesNpmmirror(url, pin)) return true;
   const { name, version } = pin;
@@ -297,11 +300,14 @@ function registryResolution(source: unknown, pin: PackagePin) {
   );
 }
 
-// Registries may repeat the scope in the tarball filename.
+// Registries may repeat the scope in the tarball filename. Gitea, Forgejo and
+// Font Awesome put the file in a directory named after the release.
 function matchesNpmTarball(path: string, name: string, release: string) {
+  const file = `${posix.basename(name)}-${release}.tgz`;
   return (
-    path === `${name}/-/${posix.basename(name)}-${release}.tgz` ||
-    path === `${name}/-/${name}-${release}.tgz`
+    path === `${name}/-/${file}` ||
+    path === `${name}/-/${name}-${release}.tgz` ||
+    path === `${name}/-/${release}/${file}`
   );
 }
 
