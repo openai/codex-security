@@ -4710,6 +4710,35 @@ test("repository URLs and IDs share the same resumable destination", async () =>
   await f.verifyReplay(await f.prepareFile());
 });
 
+test("scanner discovery keeps the deployment paired with its credentials while reading the file", async () => {
+  const f = await fixture();
+  const origin = "https://cloud.example.test";
+  const deps = {
+    environment: {
+      ...f.deps.environment,
+      CODEX_SECURITY_CLOUD_BASE_URL: origin,
+    },
+    credentials: async () => ({
+      account_id: f.state.accountId,
+      access_token: "synthetic-token",
+    }),
+    fetch: (url: string, init: RequestInit) => {
+      expect(new URL(url).origin).toBe(origin);
+      return f.deps.fetch(url, init);
+    },
+  };
+  const preparing = prepareExternalPublication(f.file, options, deps);
+  deps.environment.CODEX_SECURITY_CLOUD_BASE_URL = "https://other.example.test";
+  deps.credentials = async () => ({
+    account_id: "another-account",
+    access_token: "another-token",
+  });
+  const { preview } = await preparing;
+  expect(preview.cloudApiUrl).toBe(`${origin}/external`);
+  expect(preview.accountId).toBe(f.state.accountId);
+  expect(f.state.catalogReads).toBeGreaterThan(0);
+});
+
 test("Cloud deployment routing covers every request and isolates saved retries", async () => {
   const f = await fixture();
   const cloudBase = "https://cloud.example.test/pilot/backend-api/aardvark";

@@ -669,8 +669,8 @@ function checkFindingProvider(
   }
 }
 
-// Keep discovery, upload and readback on the credentials, transport and
-// cancellation signal selected before reading the report.
+// Capture the deployment and login settings with the credential callback
+// before reading the report. Callers can reuse their environment for another host.
 function publicationContext(dependencies: ExternalPublicationDependencies) {
   let onProgress: ExternalPublicationDependencies["onProgress"];
   notify(() => {
@@ -680,7 +680,7 @@ function publicationContext(dependencies: ExternalPublicationDependencies) {
     onProgress,
     readerSources: snapshotSourceRepositories(dependencies.sourceRepositories),
     sourceCheckout: dependencies.sourceCheckout,
-    environment: dependencies.environment ?? process.env,
+    environment: { ...(dependencies.environment ?? process.env) },
     credentials: dependencies.credentials,
     request: dependencies.fetch ?? globalThis.fetch,
     signal: dependencies.signal,

@@ -2,6 +2,7 @@ import { writeFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { expect, test } from "bun:test";
 import { readVendorFindings } from "../src/wiz-findings.js";
+import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import {
   createAndReplayFinding,
   localReportFixture,
@@ -60,6 +61,24 @@ test("mixed reports bind the local package by cloudPlatform while skipping unusa
   asset.cloudProviderURL = "https://git.example.test/example/other/tree/main";
   await fixture.writeJson(finding);
   await expect(fixture.prepare()).rejects.toThrow("does not match");
+  const replay = () =>
+    prepareNormalizedLocalImport(
+      prepared.preview,
+      {
+        repository: fixture.repository,
+        provider: "wiz",
+        sourceKey: "example-project",
+      },
+      { environment: fixture.environment },
+    );
+  expect((await replay()).matchesRepositoryRemote).toBe(true);
+  fixture.git(
+    "remote",
+    "set-url",
+    "origin",
+    "git@git.example.test:example/other.git",
+  );
+  await expect(replay()).rejects.toThrow("does not match");
 });
 
 test("CSV and its normalized replay bind to the original GitHub Enterprise repository", async () => {

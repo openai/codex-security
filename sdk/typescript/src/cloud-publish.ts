@@ -71,7 +71,7 @@ function cloudUpload(dependencies: CloudPublicationDependencies) {
   if (dependencies.dryRun) return;
   return {
     attemptedPayloads: dependencies.attemptedPayloads,
-    environment: dependencies.environment ?? process.env,
+    environment: { ...(dependencies.environment ?? process.env) },
     request: dependencies.fetch ?? globalThis.fetch,
   };
 }

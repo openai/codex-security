@@ -713,6 +713,30 @@ describe("direct Linear API publication", () => {
     expect(createIssue).toHaveBeenCalledTimes(1);
   });
 
+  test("competing publishers with skipExisting share the recorded Linear issue", async () => {
+    const createIssue = mock(async () => ({
+      success: true,
+      issueId: issue.id,
+      issue: Promise.resolve(issue),
+    }));
+    let recorded: PublishedScanIssue[] = [];
+    const injected = dependencies(preparedPublication(), {
+      linearClient: recoveryClient({ createIssue }),
+      inspectPublicationStore: async () => recorded,
+      recordPublishedIssues: async (_scan, issues) => {
+        recorded = [...issues];
+        return recorded;
+      },
+    });
+    const run = () =>
+      publishScanInternal("scan", { ...options, skipExisting: true }, injected);
+    const results = await Promise.all([run(), run()]);
+    expect(createIssue).toHaveBeenCalledTimes(1);
+    expect(recorded).toMatchObject([{ issueIdentifier: issue.identifier }]);
+    expect(results.flatMap((result) => result.created)).toEqual(recorded);
+    expect(results.flatMap((result) => result.skipped!)).toEqual(recorded);
+  });
+
   test("retries verify an acknowledged issue without creating it again", async () => {
     const createIssue = interruptedCreate();
     let readback: typeof issue = { ...issue, id: randomUUID() };

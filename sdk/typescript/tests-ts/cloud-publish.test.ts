@@ -437,6 +437,28 @@ describe("Cloud publication", () => {
     ).not.toHaveProperty("sealedAt");
   });
 
+  test("CSV uploads retain the deployment and login selected before reading the file", async () => {
+    const path = await csvFixture();
+    const { environment, root } = await credentialFixture();
+    const url = "https://cloud.example.test/publish";
+    const settings = { ...environment, CODEX_SECURITY_CLOUD_PUBLISH_URL: url };
+    const fetch = mock(async (endpoint: string, request: RequestInit) => {
+      expect(endpoint).toBe(url);
+      expect(request.headers).toMatchObject({
+        Authorization: "Bearer synthetic-access-token",
+      });
+      return Response.json(receipt);
+    });
+    const posting = publishFindingsCsvToCloud(path, {
+      environment: settings,
+      fetch,
+    });
+    settings.CODEX_SECURITY_CLOUD_PUBLISH_URL = "https://other.example.test";
+    settings.CODEX_HOME = join(root, "other-home");
+    await posting;
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   test("uses the shared Cloud API base while preserving the publication URL override", async () => {
     const { scan, environment } = await fixture();
     const cloudBase = "https://cloud.example.test/pilot/backend-api/aardvark";
