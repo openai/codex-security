@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1200" height="544" viewBox="0 0 1200 544"
+     font-family="Arial, sans-serif" font-size="16" fill="#18313d">
+  <title>Request routing before and after scenario selection</title>
+  <desc>
+    The overview shows a caller reaching either service through a gateway.
+    Selecting the alternate route keeps the primary service visible in context.
+    The gateway owns an unverified audit hook. Requests continue past it.
+  </desc>
+  <defs>
+    <g id="workbench">
+      <rect width="1168" height="248" rx="10" fill="white" stroke="#dce4e6"/>
+      <path d="M200 0 V248 M842 0 V248 M200 53 H842" stroke="#dce4e6"/>
+      <g font-weight="bold">
+        <text x="20" y="33">Threat scenarios</text>
+        <text x="862" y="33">Path &amp; controls</text>
+      </g>
+      <text x="20" y="80">System overview</text>
+      <text x="20" y="132">Request routing</text>
+      <text x="20" y="154" font-size="14" fill="#546c78">Hypothesis</text>
+    </g>
+    <g id="route">
+      <g stroke="#b5c9cd" stroke-width="1.5">
+        <rect x="225" y="121" width="106" height="58" rx="8"/>
+        <rect x="424" y="121" width="132" height="58" rx="8"/>
+        <rect x="644" y="173" width="174" height="58" rx="8"/>
+      </g>
+      <g text-anchor="middle" fill="#24414c" font-weight="bold">
+        <text x="278" y="156">Caller</text>
+        <text x="490" y="156">Gateway</text>
+        <text x="731" y="208">Alternate service</text>
+      </g>
+    </g>
+    <g id="primary">
+      <path d="M556 139 H600 V98 H634" fill="none" stroke="#9db2bc" stroke-width="2"/>
+      <path d="M633 93 L644 98 L633 103 Z" fill="#9db2bc"/>
+      <rect x="644" y="69" width="174" height="58" rx="8" fill="white" stroke="#b5c9cd" stroke-width="1.5"/>
+      <text x="731" y="104" text-anchor="middle" font-weight="bold">Primary service</text>
+    </g>
+    <g id="request">
+      <path d="M331 150 H414"/>
+      <path d="M413 145 L424 150 L413 155 Z" stroke="none"/>
+      <text x="377" y="138" text-anchor="middle" stroke="none" font-size="14">Request</text>
+    </g>
+    <g id="alternate">
+      <path d="M556 161 H600 V202 H634" fill="none"/>
+      <path d="M633 197 L644 202 L633 207 Z" stroke="none"/>
+    </g>
+  </defs>
+
+  <rect width="1200" height="544" fill="#f6f8f7"/>
+  <g transform="translate(16 16)">
+    <use xlink:href="#workbench"/>
+    <rect x="9" y="54" width="182" height="42" rx="6" fill="none" stroke="#326d83"/>
+    <text x="225" y="34" font-size="19" font-weight="bold">Request flow</text>
+    <use xlink:href="#route" fill="white"/>
+    <use xlink:href="#primary"/>
+    <g stroke="#9db2bc" fill="#647783" stroke-width="2">
+      <use xlink:href="#request"/>
+      <use xlink:href="#alternate"/>
+    </g>
+    <text x="862" y="80" font-weight="bold">Architecture</text>
+    <text x="862" y="107">The gateway can route a request</text>
+    <text x="862" y="129">to either service.</text>
+    <text x="862" y="174" font-weight="bold">Evidence boundary</text>
+    <text x="862" y="201">Synthetic assessment only.</text>
+  </g>
+
+  <g transform="translate(16 280)">
+    <use xlink:href="#workbench"/>
+    <rect x="9" y="106" width="182" height="62" rx="6" fill="none" stroke="#326d83"/>
+    <text x="225" y="34" font-size="19" font-weight="bold">Request routing · Alternate service flow</text>
+    <use xlink:href="#route" fill="#fff0d5"/>
+    <use xlink:href="#primary" opacity=".65"/>
+    <use xlink:href="#request" stroke="#167765" fill="#167765" stroke-width="3"/>
+    <use xlink:href="#alternate" stroke="#bc541e" fill="#bc541e" stroke-width="3"/>
+    <circle cx="544" cy="121" r="11" fill="#bc541e"/>
+    <circle cx="544" cy="167" r="10" fill="#167765"/>
+    <g text-anchor="middle" font-size="13" font-weight="bold" fill="white">
+      <text x="544" y="126">1</text>
+      <text x="544" y="172">C</text>
+    </g>
+    <rect x="862" y="54" width="286" height="174" rx="8" fill="#eef6f3" stroke="#167765"/>
+    <text x="878" y="82" font-weight="bold">Audit hook</text>
+    <text x="878" y="107" fill="#126352">Existing · Effect unverified</text>
+    <text x="878" y="143">When enabled, the gateway</text>
+    <text x="878" y="165">may emit an audit event.</text>
+    <text x="878" y="201" font-weight="bold">Requests continue.</text>
+  </g>
+</svg>
