@@ -779,9 +779,10 @@ export function createCodexSecurityServer(): McpServer {
     },
   );
 
-  const registerScanStart = prepareDependencyReview
-    ? appTools.openWorldWrite
-    : appTools.nonIdempotentWrite;
+  const registerScanStart =
+    prepareDependencyReview !== undefined
+      ? appTools.openWorldWrite
+      : appTools.nonIdempotentWrite;
   registerScanStart(
     "start_codex_security_scan",
     startScanSchema,
