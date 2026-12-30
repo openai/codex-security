@@ -13,6 +13,12 @@ Each match with readable source becomes a [lead](lead-scans.md). An extra
 reviewer traces calls from your application to the affected code and adds
 findings to your Standard scan report.
 
+Under the [bundled severity rubric](cli.md#choose-a-severity-rubric), a crash
+in a dependency alone does not establish control of the calling service.
+Evidence of that control can support High on the tested build. Critical also
+requires evidence that an external attacker can achieve the same result on
+a reachable deployment.
+
 With a resolved dependency and a second distinct lead, the CLI saves both reviews and starts one
 fresh reviewer to check for [attack chains](lead-scans.md#check-for-chains).
 This uses more of the scan's time and cost budget.
@@ -63,6 +69,15 @@ Open `report.md` to see how many versions matched an advisory and how many
 had readable source. By default, the scan warns once and skips matches without
 source. Use `--on-lead-resolution-failure=fail` to stop before Standard starts
 if any match lacks source.
+
+For a relative pnpm tarball path such as `codec/download/codec-1.0.0.tgz`,
+Codex checks the locked name and version against public npm advisories when
+both match the path. To establish the public npm source, `resolution.registry`
+must point to `https://registry.npmjs.org/` and any host in the package ID
+must agree. A host alone does not identify the base URL for a relative path.
+The alert flags the version if any copy with a relative tarball lacks this
+evidence. Check the project's registry and confirm the installed package
+matches the public release before acting on the advisory.
 
 `uv.lock` records the index that each release came from. Only releases from PyPI
 are checked, because a private index can reuse a public package name. If your

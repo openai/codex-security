@@ -150,13 +150,12 @@ export function renderProgress(
   const githubStatus = (matches) =>
     jobStatus(githubJobs.filter(matches), github);
   const complete = github?.conclusion === "success";
+  const ids = Object.fromEntries(
+    workflows.map((name) => [name, runs[name]?.id]),
+  );
   return [
     marker,
-    `<!-- release-progress-runs: ${JSON.stringify(
-      Object.fromEntries(
-        Object.entries(runs).map(([name, run]) => [name, run.id]),
-      ),
-    )} -->`,
+    `<!-- release-progress-runs: ${JSON.stringify(ids)} -->`,
     complete ? "## Automated release complete" : "## Release progress",
     "",
     "| Stage | Status | Details |",
@@ -210,32 +209,30 @@ export function renderProgress(
   ].join("\n");
 }
 
-function workflowName(run) {
+async function resolveRelease(github, run) {
   const path = run.path?.split("@", 1)[0];
-  return workflows.find((name) => path === `.github/workflows/${name}.yml`);
-}
-
-async function releaseCommit(github, run) {
-  const name = workflowName(run);
+  const name = workflows.find(
+    (name) => path === `.github/workflows/${name}.yml`,
+  );
   if (!name) return null;
+  const { event, head_branch: branch, display_title: title } = run;
   if (name === "node-ci") {
-    return run.event === "push" && run.head_branch === "main"
-      ? run.head_sha
-      : null;
+    if (event !== "push" || branch !== "main") return null;
+    const version = title?.match(/npm-v(\d+\.\d+\.\d+)$/u)?.[1];
+    return { name, sha: run.head_sha, version };
   }
-  if (name === "node-release")
-    return ["push", "workflow_dispatch"].includes(run.event) &&
-      /^npm-v\d+\.\d+\.\d+$/u.test(run.head_branch)
-      ? run.head_sha
-      : null;
-  if (run.event !== "workflow_dispatch" || run.head_branch !== "main")
-    return null;
-  const tag = /^Publish (npm-v\d+\.\d+\.\d+)$/u.exec(run.display_title)?.[1];
-  if (!tag) return null;
-  const ref = await github.request("GET", `git/ref/tags/${tag}`);
-  return ref.object.type === "tag"
-    ? (await github.request("GET", `git/tags/${ref.object.sha}`)).object.sha
-    : ref.object.sha;
+  if (name === "node-release") {
+    if (!["push", "workflow_dispatch"].includes(event)) return null;
+    const version = /^npm-v(\d+\.\d+\.\d+)$/u.exec(branch)?.[1];
+    return version ? { name, sha: run.head_sha, version } : null;
+  }
+  if (event !== "workflow_dispatch" || branch !== "main") return null;
+  const version = /^Publish npm-v(\d+\.\d+\.\d+)$/u.exec(title)?.[1];
+  if (!version) return null;
+  let { object } = await github.request("GET", `git/ref/tags/npm-v${version}`);
+  if (object.type === "tag")
+    object = (await github.request("GET", `git/tags/${object.sha}`)).object;
+  return { name, sha: object.sha, version };
 }
 
 async function runJobs(github, id) {
@@ -269,8 +266,8 @@ async function progressBody(github, runs) {
   const jobRequests = Object.entries(runs)
     .filter(([name]) => name !== "node-ci")
     .map(async ([name, run]) => [name, await runJobs(github, run.id)]);
-  const jobs = Object.fromEntries(await Promise.all(jobRequests));
-  const [awaitingNpm, awaitingContainer] = await Promise.all([
+  const [jobs, awaitingNpm, awaitingContainer] = await Promise.all([
+    Promise.all(jobRequests).then(Object.fromEntries),
     awaitingEnvironment(github, runs["node-release"], "npm"),
     awaitingEnvironment(github, runs["node-github-release"], "container"),
   ]);
@@ -280,7 +277,7 @@ async function progressBody(github, runs) {
 function preferIncoming(name, incoming, saved) {
   if (!saved) return true;
   // Serialized releases keep an active approval ahead of queued duplicates.
-  if (name !== "node-ci" && incoming.id !== saved.id) {
+  if (name !== "node-ci") {
     const active = (run) => ["in_progress", "waiting"].includes(run.status);
     if (active(incoming) !== active(saved)) return active(incoming);
   }
@@ -297,12 +294,9 @@ export async function updateReleaseProgress(
   repo = createGitRepository(process.cwd()),
 ) {
   const incoming = await github.request("GET", `actions/runs/${runId}`);
-  const sha = await releaseCommit(github, incoming);
-  if (!sha) return { action: "ignored" };
-  const name = workflowName(incoming);
-  const version = (
-    name === "node-release" ? incoming.head_branch : incoming.display_title
-  )?.match(/npm-v(\d+\.\d+\.\d+)$/u)?.[1];
+  const release = await resolveRelease(github, incoming);
+  if (!release?.sha) return { action: "ignored" };
+  const { name, sha, version } = release;
   const findPull = async (commit) => {
     const pulls = await github.list(`commits/${commit}/pulls?per_page=100`);
     // The commit endpoint supplies the association; API 2026-03-10 omits merge_commit_sha.
@@ -341,7 +335,7 @@ export async function updateReleaseProgress(
   const ids = saved ? JSON.parse(saved) : {};
   const runs = {};
   for (const name of workflows) {
-    if (!ids[name]) continue;
+    if (!ids[name] || ids[name] === incoming.id) continue;
     try {
       runs[name] = await github.request("GET", `actions/runs/${ids[name]}`);
     } catch (error) {
@@ -352,7 +346,7 @@ export async function updateReleaseProgress(
     const releasedSha =
       runs["node-release"]?.head_sha ??
       (runs["node-github-release"] &&
-        (await releaseCommit(github, runs["node-github-release"])));
+        (await resolveRelease(github, runs["node-github-release"]))?.sha);
     if (releasedSha && releasedSha !== sha) return { action: "ignored" };
   }
   // A recovered release uses the tagged fix, not the original failed bump CI.
@@ -373,25 +367,25 @@ export async function updateReleaseProgress(
 }
 
 export async function watchReleaseProgress(github, runId, wait = setTimeout) {
+  const poll = () => github.request("GET", `actions/runs/${runId}`);
+  let run = await poll();
+  // The run identifies one workflow. Each dispatched update rechecks the tag.
+  const release = await resolveRelease(github, run);
+  if (!release?.sha || release.name === "node-ci") return;
   let previous;
   for (;;) {
-    const run = await github.request("GET", `actions/runs/${runId}`);
-    const name = workflowName(run);
-    if (name === "node-ci" || !(await releaseCommit(github, run))) return;
-    const current = await progressBody(github, { [name]: run });
+    const current = await progressBody(github, { [release.name]: run });
     if (current !== previous) {
       await github.request(
         "POST",
         "actions/workflows/release-progress.yml/dispatches",
-        {
-          ref: "main",
-          inputs: { "run-id": String(run.id) },
-        },
+        { ref: "main", inputs: { "run-id": String(run.id) } },
       );
     }
     if (run.status === "completed") return;
     previous = current;
     await wait(30_000);
+    run = await poll();
   }
 }
 

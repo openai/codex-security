@@ -10,7 +10,7 @@ import {
 import { EOL } from "node:os";
 import { hash } from "node:crypto";
 import { readScanFile } from "../scan-read-root";
-import { isRecord } from "../record";
+import { asRecord, isRecord } from "../record";
 import {
   basename,
   dirname,
@@ -133,12 +133,14 @@ async function scanExclusions(): Promise<string[]> {
       if (Number(info.size) !== bytes || info.nlink > 1n) throw invalid;
       const contents = await held.readBytes();
       if (hash("sha256", contents) !== sha256) throw invalid;
-      return JSON.parse(contents.toString()).excludePaths;
+      return asRecord(JSON.parse(contents.toString()))?.excludePaths;
     });
   }
   if (
     !Array.isArray(parsed) ||
-    !parsed.every((path) => typeof path === "string" && path.length > 0)
+    !parsed.every(
+      (path): path is string => typeof path === "string" && path.length > 0,
+    )
   )
     throw new Error("Invalid host-supplied scan exclusions.");
   return parsed;
@@ -487,30 +489,32 @@ export async function generateInventory(
     const selectedChanges = included
       ? changes.filter(([path]) => included(path))
       : changes;
-    const refs = selectedChanges.filter(
-      ([, status]) => mode === "revisions" || status === "D",
-    );
-    const samples = new Map(refs.map(([path], index) => [path, index]));
+    const committed = (status: string) =>
+      mode === "revisions" || status === "D";
     const previewBytes = inventory
       ? 0
       : (options.previewBytes ?? PREVIEW_BYTES);
     const blobs = await blobPreviews(
       repo,
-      refs.map(([path, status]) => ({
-        name: `${status === "D" ? base : head}:${path}`,
-        previewBytes: status === "D" ? 0 : previewBytes,
-      })),
+      selectedChanges
+        .filter(([, status]) => committed(status))
+        .map(([path, status]) => ({
+          name: `${status === "D" ? base : head}:${path}`,
+          previewBytes: status === "D" ? 0 : previewBytes,
+        })),
     );
+    let nextBlob = 0;
     for (const [path, status] of selectedChanges) {
       let preview = "";
-      if (samples.has(path)) {
-        const sample = blobs[samples.get(path)!];
-        if (!sample)
+      if (committed(status)) {
+        const sample = blobs[nextBlob++];
+        // A partial clone can omit a deleted file, which has no preview anyway.
+        if (!sample && status !== "D")
           throw new Error(
-            `Unable to read committed diff blob: ${status === "D" ? base : head}:${path}`,
+            `Unable to read committed diff blob: ${head}:${path}`,
           );
-        if (sample.binary) continue;
-        preview = sample.preview;
+        if (sample?.binary) continue;
+        preview = sample?.preview ?? "";
       } else {
         const absolute = append(repo, path);
         if (!regular(absolute)) continue;

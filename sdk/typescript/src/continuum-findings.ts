@@ -284,7 +284,7 @@ function findingPatchDestination(
   patches: readonly unknown[],
 ) {
   const links = linkedIssueIds(finding);
-  const destination = links[0];
+  const destination = text(links[0]) ?? undefined;
   if (!patches.length) return destination;
   if (!destination)
     throw new Error("Continuum patches require a finding linked to an issue.");
