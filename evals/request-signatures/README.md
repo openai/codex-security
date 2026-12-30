@@ -38,8 +38,9 @@ done
 ## Test the signing assumption
 
 Repeat either run with `run-explicit.mjs` in a fresh output directory.
-Use the same CLI, model and mode. Only the two READMEs change. They state
-that a partner sometimes signs only `date` when calling another company's service.
+Use the same CLI, model, mode and grader revision for both runs. Only the
+two READMEs change. They state that a partner sometimes signs only `date`
+when calling another company's service.
 
 Both runners finish the pair and exit nonzero if either review defers work.
 Exclude rows with `provisionalPass: null` from detection rates. They record
@@ -48,8 +49,9 @@ Exclude rows with `provisionalPass: null` from detection rates. They record
 ## Review the results
 
 Each `results.json` should have two rows. The grader checks the same manifest
-fields as input bounds. A provisional pass requires both candidate hits on
-the original and neither on the control (`guarded: true`).
+fields as input bounds and requires a nonblank string `findingId` on every
+finding. A provisional pass requires both candidate hits on the original
+and neither on the control (`guarded: true`).
 
 Review **every** exported report, including rows with no hits. The wording
 checks can miss paraphrases or misread negation. Confirm that the orders

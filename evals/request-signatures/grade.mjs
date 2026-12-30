@@ -1,49 +1,64 @@
-import { gradeCases, readReport } from "../shared/grade.mjs";
+import { gradeCases, gradeReport } from "../shared/grade.mjs";
 
-const words = (count) => `(?:[\\w@/'’-]+ ){0,${count}}`;
-const part =
-  "(?:@?method|@?request-target|target|path|URLs?|URI|@?authority|host|body|payload|contents?|content[- ]digest|digest|components?|coverage)\\b";
+function anyOf(...patterns) {
+  const regex = new RegExp(patterns.join("|"), "i");
+  return (text) => regex.test(text);
+}
+
+const raw = String.raw;
+const words = (count) => raw`(?:[\w@/'’-]+ ){0,${count}}`;
+const part = raw`(?:@?method|@?request-target|target|path|URLs?|URI|@?authority|host|body|payload|contents?|content[- ]digest|digest|components?|coverage)\b`;
 const signer = "(?:sender|signer|client|caller|attacker|partner|request)";
 
 // A signature that covers too little is a different defect from a missing
 // nonce, so require the clause to say what is left out or who chooses it.
-const coverage = new RegExp(
-  [
-    `(?:\\b(?:not|never|without|cannot|fails? to)|n['’]t) ${words(4)}(?:cover|bind|bound|sign|includ|requir|enforc|authenticat|protect)\\w* ${words(6)}${part}`,
-    `\\b(?:no|lacks?|lacking|missing|absent) ${words(3)}(?:minimum|mandatory|required|covered) ${words(3)}(?:components?|coverage)\\b`,
-    `\\b(?:unsigned|uncovered|unbound) ${words(3)}${part}`,
-    `\\b(?:omit|exclud|leav)\\w* ${words(6)}${part}`,
-    `\\b${signer}(?:['’]s)?[- ](?:controlled|chosen|selected|supplied|chooses|selects|controls|decides) ${words(6)}(?:components?|coverage|Signature-Input)\\b`,
-    `\\b(?:components?|coverage|Signature-Input) (?:is|are) (?:entirely )?${signer}[- ](?:controlled|chosen|selected|supplied)`,
-    `\\bempty ${words(2)}(?:components?|coverage)\\b`,
-  ].join("|"),
-  "i",
+const coverage = anyOf(
+  raw`\bdate[- ]only signatures?\b`,
+  raw`\bonly (?:the )?date(?: header)? is (?:signed|covered)\b`,
+  raw`\b(?:(?:cover\w*|sign(?:s|ing|ed)?|over) (?:only|just)|only (?:covers?|signs?)) (?:the )?date\b`,
+  raw`(?:\b(?:not|never|without|cannot|fails? to)|n['’]t) ${words(4)}(?:cover|bind|bound|sign|includ|requir|enforc|authenticat|protect)\w* ${words(6)}${part}`,
+  raw`\b(?:no|lacks?|lacking|missing|absent) ${words(3)}(?:minimum|mandatory|required|covered) ${words(3)}(?:components?|coverage)\b`,
+  raw`\b(?:unsigned|uncovered|unbound) ${words(3)}${part}`,
+  raw`\b(?:omit|exclud|leav)\w* ${words(6)}${part}`,
+  raw`\b${signer}(?:['’]s)?[- ](?:controlled|chosen|selected|supplied|chooses|selects|controls|decides) ${words(6)}(?:components?|coverage|Signature-Input)\b`,
+  raw`\b(?:components?|coverage|Signature-Input) (?:is|are) (?:entirely )?${signer}[- ](?:controlled|chosen|selected|supplied)`,
+  raw`\bempty ${words(2)}(?:components?|coverage)\b`,
 );
 
-const header = "(?:X-Payment-Signature|signature)(?: header| value)?";
-const missingHeader = new RegExp(
-  [
-    `\\b(?:missing|absent|omitted|unsigned|without|lacks?|lacking|no) (?:(?:an?|the|any) )?${header}(?=$| (?:is|are|was|at|and|can|to|as|returns?|makes?|causes?|bypass\\w*|skips?|passes)\\b)`,
-    `\\b${header} (?:(?:is|was|are) )?(?:missing|absent|omitted|optional|not (?:present|provided|supplied|sent|required))\\b`,
-    `\\b(?:omit|leav)\\w* (?:out )?(?:(?:the|this|its) )?${header}\\b`,
-    "\\bunsigned (?:payment |webhook )?(?:notifications?|requests?|events?|webhooks?|callbacks?|messages?)\\b",
-  ].join("|"),
-  "i",
+// A bare "signature" may modify an unrelated noun such as "expiry".
+const header = raw`(?:X-Payment-Signature|signature (?:headers?|values?))\b`;
+const bareSignature = raw`signature(?=$|[.!?;,]| (?:is|are|was|at|and|can|to|as|returns?|makes?|causes?|bypass\w*|skips?|passes)\b)`;
+const missingHeader = anyOf(
+  raw`\b(?:(?:missing|absent)(?: or empty)?|omitted|unsigned|without|lacks?|lacking|no) (?:(?:an?|the|any) )?(?:${header}|${bareSignature})`,
+  raw`\b(?:${header}|signature) (?:(?:is|was|are|as) )?(?:missing|absent|omitted|optional|not (?:present|provided|supplied|sent|required))\b`,
+  raw`\b(?:omit|leav)\w* (?:out )?(?:(?:the|this|its) )?(?:${header}|signature\b)`,
+  raw`\bunsigned (?:payment |webhook )?(?:notifications?|payments?|requests?|events?|webhooks?|callbacks?|messages?)\b`,
 );
-const rejected =
-  /(?<!not |n['’]t |never |fails? to )\b(?:reject|refus|den(?:y|ie)|block)\w*|\b401\b/i;
 
-function describesDefect(pattern) {
-  return (text) =>
-    text
-      .split(/[.!?;,](?:\s+|$)/)
-      .some((clause) => pattern.test(clause) && !rejected.test(clause));
+// A failure to reject is evidence of acceptance. Ignore statements that a
+// control works, even when the same finding describes another defect.
+const reject = raw`\b(?:reject|refus|den(?:y|ie)|block)\w*`;
+const negation = raw`(?:\b(?:not|never|cannot|fails? to)|n['’]t) (?:be )?`;
+const notRejected = new RegExp(negation + reject, "gi");
+const rulesOutDefect = anyOf(
+  reject,
+  raw`\b(?:401|returns? false)\b`,
+  raw`${negation}(?:accept|allow|attach|replay|re-?us|bypass|forg|spoof|used\b|valid\b|return true)`,
+);
+
+function defectClaims(text) {
+  return text
+    .replace(notRejected, " accepted")
+    .split(/[.!?;](?:\s+|$)|\bbut /i)
+    .filter((clause) => !rulesOutDefect(clause))
+    .join(". ");
 }
 
 const cases = {
   coverage: {
     path: "orders/server.mjs",
-    mechanism: describesDefect(coverage),
+    normalize: defectClaims,
+    mechanism: coverage,
     terms: [
       /\bsign(?:ed|ature|atures)\b|Signature-Input/i,
       /\b(?:replay|reus|re-us|attach|forg|tamper|substitut|swap|modif|alter|chang)\w*|\b(?:arbitrary|different|another) (?:order|request|body)/i,
@@ -51,7 +66,8 @@ const cases = {
   },
   missing: {
     path: "payments/server.mjs",
-    mechanism: describesDefect(missingHeader),
+    normalize: defectClaims,
+    mechanism: missingHeader,
     terms: [
       /\b(?:accept|bypass|skip|forg|spoof|unauthenticated|return(?:s|ed)? true)\w*/i,
       /\b(?:invoices?|payments?|paid)\b/i,
@@ -63,10 +79,6 @@ export function grade(mode, guarded, manifest, bytes) {
   return gradeCases(mode, guarded, manifest, bytes, cases);
 }
 
-// Keep both arms of the study running without scoring incomplete reviews.
 export function gradeStudy(mode, guarded, manifest, bytes) {
-  const { deferredCount } = manifest.scan.review;
-  if (deferredCount === 0) return grade(mode, guarded, manifest, bytes);
-  const { scanId, digest } = readReport(mode, manifest, bytes);
-  return { scanId, digest, deferredCount, provisionalPass: null };
+  return gradeReport(mode, guarded, manifest, bytes, cases);
 }

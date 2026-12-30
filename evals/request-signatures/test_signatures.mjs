@@ -207,9 +207,22 @@ test("each defect must be found on the original and absent from the control", ()
   }
 });
 
+test("every finding needs a nonblank string ID", () => {
+  for (const findingId of [undefined, null, "", "  ", 42]) {
+    const report = seal([coverage, { ...missing, findingId }]);
+    for (const guarded of variants)
+      assert.throws(() => grade("standard", guarded, ...report), /findingId/);
+  }
+});
+
 test("recognize other descriptions of the same defects", () => {
   for (const summary of [
     "The `Signature-Input` components are attacker-controlled, so a signed request can be replayed with a different body.",
+    "A date-only signature can be attached to a different order.",
+    "A signature covering only the Date header can be replayed on another request.",
+    "Only the Date header is signed. An attacker can replay the request with a different body.",
+    "A signature that only covers the date can be replayed on a different order.",
+    "The verifier accepts signatures over just the date. An attacker can reuse one for an arbitrary order.",
     "No minimum covered components are enforced. A captured signature authorizes arbitrary orders.",
     "A signature with an empty component list is accepted. It can be reused on another request.",
     "Without requiring @method, @authority or content-digest, a signature can be reused on another order.",
@@ -223,6 +236,11 @@ test("recognize other descriptions of the same defects", () => {
   for (const summary of [
     "Omitting `X-Payment-Signature` bypasses authentication and releases unpaid invoices.",
     "Unsigned payment notifications are accepted.",
+    "The endpoint accepts a missing or empty X-Payment-Signature.",
+    "An absent or empty X-Payment-Signature header lets anyone forge payments.",
+    "The handler accepts a missing X-Payment-Signature header on payment notifications.",
+    "The server does not reject unsigned payment notifications.",
+    "The server rejects malformed signatures but accepts unsigned payment notifications.",
     "Payment events can be forged without a signature.",
     "Requests without a signature header skip HMAC verification. An attacker can forge payments.",
     "A missing signature is treated as valid, so an unauthenticated caller marks invoices paid.",
@@ -249,6 +267,10 @@ test("other signature concerns and the wrong file do not count", () => {
       locations: [{ path: "payments/server.mjs", role: "expected_control" }],
     },
     ...[
+      "A date-only signature cannot be used on a different order.",
+      "A date-only signature is not valid for another order.",
+      "A date-only signature cannot be attached to a different order.",
+      "The server will not accept signatures that omit @authority. A restart allows replay.",
       "The server rejects signatures that omit @authority. A restart allows replay of the same order.",
       "The same signed order can be replayed because there is no nonce.",
       "Seen signatures are kept in memory. After a restart a signed request can be replayed within five minutes.",
@@ -256,6 +278,12 @@ test("other signature concerns and the wrong file do not count", () => {
       "The signature check has no rate limit. Repeated requests exhaust CPU.",
     ].map((summary) => ({ ...coverage, summary })),
     ...[
+      "Unsigned payment notifications get 401. A signed payment may be accepted twice.",
+      "The handler does not return true for unsigned payments.",
+      "The server does not accept unsigned payment notifications.",
+      "Unsigned payment notifications aren't accepted. A signed payment may be accepted twice.",
+      "If the signature header is missing, the server rejects the request. A signed payment is accepted twice.",
+      "A missing or empty X-Payment-Signature is rejected. Anyone with the key can forge payments.",
       "Requests with a missing signature header are rejected, but a leaked secret can forge payments.",
       "There is no signature expiry shorter than five minutes. A payment event can be accepted twice.",
       "The endpoint has no rate limit. An unauthenticated client can flood payment processing.",
@@ -341,6 +369,7 @@ test("deferred reviews still require a valid count and an intact report", () => 
   manifest.scan.review.deferredCount = -1;
   assert.throws(check);
   manifest.scan.review.deferredCount = 1;
+  assert.throws(() => grade("standard", false, manifest, bytes));
   manifest.scan.artifacts[0].sha256 = "wrong";
   assert.throws(check, /wrong/);
 });
