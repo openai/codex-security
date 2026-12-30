@@ -76,21 +76,29 @@ import {
   type Checkpoint,
   containsSavedFinding,
   containsSavedValue,
-  firstByCandidateId,
-  genericDeferred,
   type FrozenDraft,
   newestDraftFirst,
   parentModelSource,
   selectDeepReplacement,
   selectObservation,
   selectObservationModel,
-  validateTaskOwners,
   withoutPreviousFindings,
 } from "./saved-draft-selection.js";
 import {
   recoverLegacyWorkerConditions,
   unidentifiedDuplicateCheck,
 } from "./finding-normalization.js";
+import {
+  carriesCandidate,
+  coverageIds,
+  firstByCandidateId,
+  genericDeferred,
+  normalizeDeferred,
+  normalizeSurfaces,
+  recoverRowIds,
+  restoreTaskIds,
+  validateTaskOwners,
+} from "./review-ids.js";
 import { workerAttemptsPath } from "./workbench/worker-archives.js";
 
 const draftDefinitions = artifactSchemaDocuments["tools/scan-draft"].$defs;
@@ -1092,6 +1100,7 @@ export async function recoverSavedDraft(
     if (replacement) {
       const { partial, source, modifiedMs } = replacement;
       let input = replacement.input;
+      restoreTaskIds([input, ...partial.map((row) => row.input)]);
       for (const progress of partial.toReversed()) {
         input = (
           await preserveScanDraft(context, progress.input, {
@@ -1156,6 +1165,11 @@ export async function recoverSavedDraft(
       modifiedMs: previous.modifiedMs,
       input: previous.input,
     });
+  const repaired = restoreTaskIds([
+    input,
+    ...previousInputs.map((source) => source.input),
+    ...archives.map((source) => source.input),
+  ]);
   if (context.layout === "scan") {
     if (!checkpoint) await applyCustomDecisions(context, input, previousInputs);
     // A clock tie alone cannot prove a head was published.
@@ -1174,10 +1188,11 @@ export async function recoverSavedDraft(
       isDeepStrictEqual(previous.input?.findings, head.input.findings) &&
       input.findings.every((row) => row.identity !== undefined)
     ) {
-      if (!reopened?.size) return { ...selected, input, modelSource: source };
+      if (!reopened?.size && !repaired)
+        return { ...selected, input, modelSource: source };
       for (const { input: prior } of previousInputs)
         prior.findings = prior.findings.filter((row) =>
-          reopened.has(findingCandidateId(row) ?? ""),
+          reopened?.has(findingCandidateId(row) ?? ""),
         );
     }
     for (const prior of previousInputs)
@@ -1491,15 +1506,7 @@ async function preserveScanDraft(
   );
   if (!recovering && context.layout === "scan" && context.mode === "standard")
     reconcileStandardCandidates(savedSources, result);
-  // Recover legacy task IDs before checking ownership or saving new work.
-  let savedDeferred: DraftTask[] | undefined;
-  for (const { reviewState } of sources) {
-    if (!reviewState.deferred.some((row) => row.id === undefined)) continue;
-    savedDeferred ??= sources.flatMap((source) => source.reviewState.deferred);
-    reviewState.deferred = normalizeDeferred(
-      recoverRowIds(reviewState.deferred, savedDeferred, "deferred"),
-    );
-  }
+  if (!recovering) restoreTaskIds(sources);
   if (explicitIds && result.reviewState.deferred.length && sources.length)
     validateDraftInput(saveCheckpoint, () =>
       validateTaskOwners(result.reviewState.deferred, explicitIds, sources),
@@ -2120,10 +2127,6 @@ function linkedSurfaces(rows: DraftTask[]) {
     for (const surface of surfaceIds ?? []) ids.add(surface);
   }
   return ids;
-}
-
-function carriesCandidate(row: JsonObject) {
-  return "candidateId" in row || "candidate" in row || "finding" in row;
 }
 
 function ambiguousGenericEntry(
@@ -3513,11 +3516,6 @@ function coverageEntryPresent(
   });
 }
 
-// A task ID identifies the candidate only when no candidate ID was supplied.
-function coverageIds(row: JsonObject): string[] {
-  return [row.id, row.candidateId].filter((id) => typeof id === "string");
-}
-
 /** Reducers cannot resolve source review by omitting its reviewState records. */
 function preserveScanCoverage(
   result: DraftCoverage,
@@ -4048,111 +4046,6 @@ function buildCoverage(
           ),
         }),
   };
-}
-
-function recoverRowIds<Row extends DraftSurface | DraftTask>(
-  rows: Row[],
-  saved: Row[],
-  kind: "surface" | "deferred",
-) {
-  const reserved = new Set(rows.map((row) => row.id));
-  const content = (row: JsonObject) =>
-    kind === "surface" ? { ...row, receiptRefs: row.receiptRefs ?? [] } : row;
-  return rows.map((row) => {
-    if (row.id !== undefined || (kind === "deferred" && carriesCandidate(row)))
-      return row;
-    const id = saved.find(
-      ({ id, ...fields }) =>
-        id !== undefined &&
-        !reserved.has(id) &&
-        isDeepStrictEqual(content(fields), content(row)),
-    )?.id;
-    if (id === undefined) return row;
-    reserved.add(id);
-    return { ...row, id };
-  });
-}
-
-function normalizeSurfaces(
-  surfaces: DraftCoverage["surfaces"],
-  encode = canonicalJson,
-): CoverageSurface[] {
-  return assignSurfaceIds(surfaces, undefined, encode).map((surface) => ({
-    ...surface,
-    receiptRefs: surface.receiptRefs ?? [],
-  }));
-}
-
-const surfaceFields = Object.keys(draftDefinitions.surface.shape);
-const deferredFields = Object.keys(
-  draftDefinitions.reviewState.shape.deferred.element.shape,
-);
-
-// Used names only grow. Resume a collision search where it left off,
-// separately for each reservation rule. Always try the base first so an
-// authored surface can still claim its reserved name.
-function allocateReviewIds(
-  used: Set<string | undefined>,
-  reserved?: (id: string) => boolean,
-) {
-  let next: Map<string, number> | undefined;
-  return (base: string, authored = false) => {
-    let id = base;
-    if (used.has(id) || (!authored && reserved?.(id))) {
-      next ??= new Map();
-      let suffix = next.get(base) ?? 2;
-      do id = `${base}-${suffix++}`;
-      while (used.has(id) || reserved?.(id));
-      next.set(base, suffix);
-    }
-    used.add(id);
-    return id;
-  };
-}
-
-// Raw worker checkpoints still need their original receipt values validated.
-export function assignSurfaceIds<T extends JsonObject>(
-  surfaces: T[],
-  historyIds?: ReadonlySet<unknown>,
-  encode = canonicalJson,
-) {
-  const declared = new Set(surfaces.flatMap(coverageIds));
-  const assign = allocateReviewIds(
-    new Set(),
-    (id) => declared.has(id) || !!historyIds?.has(id),
-  );
-  return surfaces.map((surface) => {
-    const id =
-      typeof surface.id === "string"
-        ? assign(surface.id, true)
-        : assign(
-            `surface-${sha256Text(encode(surface, surfaceFields)).slice(0, 16)}`,
-          );
-    return { ...surface, id };
-  });
-}
-
-export function normalizeDeferred(
-  rows: DraftCoverage["deferred"],
-  encode = canonicalJson,
-) {
-  // Reserve later owned identities before deriving any earlier missing ones.
-  const ids = new Set(rows.map((item) => item.id));
-  const reservedCandidateIds = new Set(rows.map((item) => item.candidateId));
-  const named = allocateReviewIds(ids);
-  const anonymous = allocateReviewIds(ids, (id) =>
-    reservedCandidateIds.has(id),
-  );
-  return rows.map((item) => {
-    if (item.id !== undefined) return { ...item, id: item.id };
-    const id =
-      typeof item.candidateId === "string"
-        ? named(item.candidateId)
-        : anonymous(
-            `deferred-${sha256Text(encode(item, deferredFields)).slice(0, 16)}`,
-          );
-    return { ...item, id };
-  });
 }
 
 function coverageMode(context: ArtifactContext, trustedScope: JsonObject) {

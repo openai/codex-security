@@ -9,12 +9,12 @@ import {
   buildFindings,
   closesCandidate,
   findingCandidateId,
-  normalizeDeferred,
   preserveFindingDetails,
   findingsWithinScope,
   recoverSavedDraft,
   recoverThreatModel,
 } from "../artifact-scan-draft";
+import { normalizeDeferred } from "../review-ids";
 import { contractJsonDigest, parseContractJson } from "../contract-json";
 import {
   hasRequiredFindingText,

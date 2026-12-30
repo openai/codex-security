@@ -1,13 +1,12 @@
 import { isDeepStrictEqual } from "node:util";
 import {
-  assignSurfaceIds,
   closesCandidate,
   findingCandidateId,
   parseCurrentFindings,
 } from "../artifact-scan-draft";
 import { artifactSchemaDocuments } from "../artifact-contracts";
 import { isRecord } from "../record";
-import { genericDeferred } from "../saved-draft-selection";
+import { assignSurfaceIds, genericDeferred } from "../review-ids";
 import { registeredFindings, type CompletionScan } from "./completion-binding";
 import { retainedFinding } from "./worker-retention";
 
