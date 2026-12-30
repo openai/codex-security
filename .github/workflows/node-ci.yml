@@ -555,6 +555,14 @@ jobs:
           node --experimental-strip-types --test --test-reporter=tap
           --test-name-pattern="^Deep worker (runtime settings|executable selection)$"
           tests/test_deep_scan_executor.ts
+      - name: Test coordinator failure and heartbeat recovery on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(a classified terminal failure|heartbeat retries)"
+          plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
       - name: Test MCP helper paths on Windows
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app
