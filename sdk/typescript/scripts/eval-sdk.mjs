@@ -3,3 +3,4 @@ export const loadApi = () => import("../dist/api.js");
 export { configuredCodexHome, environmentEntry } from "../dist/auth.js";
 export { Codex } from "@openai/codex-sdk";
 export { z } from "zod";
+export { openCodexStdio } from "../dist/runtime.js";
