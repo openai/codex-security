@@ -839,12 +839,27 @@ test.each([
   "aix",
   "cygwin",
   "netbsdelf",
+  "linux",
+  "linux-gnu",
+  "linux-musl",
+  "darwin",
+  "darwin-21",
+  "freebsd",
+  "mingw32",
+  "mswin32",
+  "mswin64",
+  "powerpc64le-linux",
+  "ppc64le-linux",
+  "armhf-linux",
+  "armel-linux",
+  "x86_64h-darwin",
 ])(
   "a RubyGems %s platform suffix preserves advisory boundaries and prereleases",
   (platform) => {
     const entry = ecosystemRange([{ introduced: "1.2.3" }, { fixed: "1.2.4" }]);
     const affected = (v: string) =>
       affectedByOsvEntry("RubyGems", v + "-" + platform, entry);
+    expect(affected("1.2.3-rc1")).toBe(false);
     expect(affected("1.2.3")).toBe(true);
     expect(affected("1.2.4-rc1")).toBe(true);
     expect(affected("1.2.4")).toBe(false);
