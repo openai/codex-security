@@ -1,4 +1,4 @@
-import { scanUuid, workbenchArgs } from "./workbench-arguments.js";
+import { scanLookup, workbenchArgs } from "./workbench-arguments.js";
 import { isNonEmptyString } from "./value.js";
 import { lstat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
@@ -89,12 +89,12 @@ export function requireSelectedScan(
 ) {
   if (requested && requested === returned) return;
   if (allowLookup) {
-    const uuid = scanUuid(requested, "lookup");
+    const lookup = scanLookup(requested);
     if (
-      uuid
-        ? returned === uuid
-        : [...requested].length >= 8 &&
-          returned.startsWith(requested.toLowerCase())
+      lookup &&
+      (lookup.uuid !== undefined
+        ? returned === lookup.uuid
+        : returned.startsWith(lookup.prefix))
     )
       return;
   }
