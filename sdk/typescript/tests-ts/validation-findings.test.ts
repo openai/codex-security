@@ -14,14 +14,13 @@ import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "finding-check-");
 
-async function fixture() {
+async function fixture(paths = ["src.js"]) {
   const repo = await temporaryDirectory();
   const output = await temporaryDirectory();
   const input = join(output, "scan findings.json");
   const report = join(output, "report.json");
-  initGitFixture(repo, {
-    "src.js": "export const page = (input) => render(input);\n",
-  });
+  const source = "export const page = (input) => render(input);\n";
+  initGitFixture(repo, Object.fromEntries(paths.map((path) => [path, source])));
   async function run(
     args: string[],
     onCodex: OnCodex,
@@ -74,8 +73,12 @@ test("checks a findings file saved with a byte order mark", async () => {
   ]);
 });
 
-test("checks a scan export in one read-only run and attaches answers to the original occurrences", async () => {
-  const { repo, input, report, validate } = await fixture();
+test("checks a scan export once and reports each occurrence with its exact Git citations", async () => {
+  const paths = ["src.js"];
+  if (process.platform !== "win32")
+    paths.push("aux/con.js", "api/v1:render.js", " ../page.js", "src.js ");
+  const cited = paths.map((path) => ({ ...evidence, path: `./${path}` }));
+  const { repo, input, report, validate } = await fixture(paths);
   const other = {
     occurrenceId: "occ_000000000000000000000002",
     title: "Missing authorization",
@@ -124,7 +127,7 @@ test("checks a scan export in one read-only run and attaches answers to the orig
               questions: ["Which middleware applies?"],
               evidence: [],
             },
-            assessment,
+            { ...assessment, evidence: cited },
           ],
         }),
       );
@@ -160,7 +163,7 @@ test("checks a scan export in one read-only run and attaches answers to the orig
         id: finding.occurrenceId,
         title: finding.title,
         coverage: assessment.coverage,
-        evidence: [evidence],
+        evidence: paths.map((path) => ({ ...evidence, path })),
         result: {
           verdict: assessment.verdict,
           review: { status: "not_reviewed" },
@@ -684,30 +687,6 @@ test("rejects invalid inputs, conflicting dependency options and existing report
   expect(calls).toBe(0);
   expect(await readFile(report, "utf8")).toBe("preserve");
 });
-
-test.skipIf(process.platform === "win32")(
-  "accepts evidence in files with names that Windows reserves",
-  async () => {
-    const { repo, input, validate } = await fixture();
-    const paths = ["aux/src.js", "lib/con.js", "api/v1:render.js"];
-    initGitFixture(
-      repo,
-      Object.fromEntries(paths.map((path) => [path, "render(input);\n"])),
-    );
-    await writeJson(input, finding);
-    const { status, stdout, stderr } = await validate(input, (_, output) => {
-      const cited = paths.map((path) => ({ ...evidence, path }));
-      output!.stdout.write(
-        JSON.stringify({ assessments: [{ ...assessment, evidence: cited }] }),
-      );
-      return 0;
-    });
-    expect(status, stderr).toBe(0);
-    expect(JSON.parse(stdout).vulnerabilities[0].evidence).toMatchObject(
-      paths.map((path) => ({ path })),
-    );
-  },
-);
 
 test("never publishes incomplete, duplicate, unsupported or uncommitted assessments", async () => {
   const { repo, input, report, validate } = await fixture();

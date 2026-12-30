@@ -195,13 +195,8 @@ export function createFindingSourceCheck(
 ) {
   const prefix = relative(repository, sourceRoot).split(sep).join("/");
   if (prefix) sourceFilePath(prefix, "Finding source root");
-  function gitPath(value: string) {
-    const path = sourceFilePath(value, "Finding evidence path");
-    return prefix ? `${prefix}/${path}` : path;
-  }
   return {
     prefix,
-    gitPath,
     async changed() {
       const scope = prefix || ".";
       if (await dependencyScopeChanged(repository, commit, [scope], signal))
@@ -218,8 +213,11 @@ export function createFindingSourceCheck(
         .split("\0")
         .some((path) => path && !nonSourcePaths.has(join(repository, path)));
     },
-    async verify(ranges: SourceRange[]) {
-      const files = Map.groupBy(ranges, (range) => gitPath(range.path));
+    async verifyAndResolve(ranges: SourceRange[]) {
+      const files = Map.groupBy(ranges, ({ path }) => {
+        const local = sourceFilePath(path, "Finding evidence path");
+        return prefix ? `${prefix}/${local}` : local;
+      });
       for (const [path, citations] of files) {
         const { bytes } = await readDependencyGitSource(
           repository,
@@ -246,6 +244,8 @@ export function createFindingSourceCheck(
             throw new CodexSecurityError(
               `Citation extends past the end of ${path}.`,
             );
+          // Publish the exact repository-relative path checked against Git.
+          range.path = path;
         }
       }
     },
