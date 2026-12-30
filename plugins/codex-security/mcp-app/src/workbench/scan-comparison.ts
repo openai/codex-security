@@ -39,6 +39,7 @@ import {
 } from "./database";
 import { backfillLegacyDetails } from "./legacy-findings";
 import { repositoryScope } from "./repository-scope";
+import { iterateRows } from "./sqlite-rows";
 import { transaction } from "./transaction";
 
 export type { MatchingPlan };
@@ -193,6 +194,20 @@ export async function compareScans(path: string, request: CompareRequest) {
   });
 }
 
+function occurrenceIds(db: DatabaseSync, scanId: string) {
+  const decode = databaseDecoder(db);
+  const ids = new Set<string>();
+  const rows = db.prepare(
+    `SELECT CASE WHEN typeof(id)='text' THEN CAST(id AS BLOB) END AS id
+     FROM finding_occurrences WHERE scan_id=?`,
+  );
+  for (const row of iterateRows(rows, [scanId])) {
+    if (row.id === null) throw new Error("Invalid finding occurrence ID.");
+    ids.add(decode.decode(row.id as Uint8Array));
+  }
+  return ids;
+}
+
 export async function saveScanComparison(
   path: string,
   request: z.infer<typeof saveComparisonRequest>,
@@ -212,7 +227,9 @@ export async function saveScanComparison(
     const scope = await coverage(after, comparisonReader());
     return transaction(db, "BEGIN IMMEDIATE", () => {
       verifySnapshot(after, selectedScan(db, request.afterScanId));
-      const current = occurrences(db, after.id);
+      // Only a single-pair response needs titles, triage and sorted locations.
+      const current = batch ? undefined : occurrences(db, after.id);
+      const afterIds = current ?? occurrenceIds(db, after.id);
       const selected = [];
       const sameRepository = repositoryMatcher(db);
       for (const [id, payload] of comparisons) {
@@ -220,13 +237,13 @@ export async function saveScanComparison(
         if (batch && before.id !== id)
           throw new Error("Use full scan IDs for batched comparisons.");
         requirePair(before, after, sameRepository);
-        const previous = occurrences(db, before.id);
-        const matches = validateComparison(payload, previous, current);
-        selected.push({
-          before,
-          previous: batch ? undefined : previous,
-          matches,
-        });
+        const previous = batch ? undefined : occurrences(db, before.id);
+        const matches = validateComparison(
+          payload,
+          previous ?? occurrenceIds(db, before.id),
+          afterIds,
+        );
+        selected.push({ before, previous, matches });
       }
       // Validate the entire batch before writing. Every reverse
       // guard and the single-pair response share the same write transaction.
@@ -240,7 +257,7 @@ export async function saveScanComparison(
         before,
         after,
         previous!,
-        current,
+        current!,
         matches,
         scope,
       );

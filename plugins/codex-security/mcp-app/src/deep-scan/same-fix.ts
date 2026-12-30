@@ -1,5 +1,6 @@
 import * as z from "zod/v4";
 import { asRecord, canonicalJson } from "../record.js";
+import { parseUniqueJson } from "../json-keys.js";
 import { exceedsContext } from "./errors.js";
 import type { ComparisonReport, CompareReports } from "./iteration.js";
 
@@ -125,7 +126,7 @@ async function* gradeInContext<T, R>(
 }
 
 function repairKeys(response: string, records: ComparisonReport[]) {
-  const { defects, uncertain } = duplicate.parse(JSON.parse(response));
+  const { defects, uncertain } = duplicate.parse(parseUniqueJson(response));
   const keys = new Map<number, number[] | undefined>();
   for (const id of uncertain) {
     if (!records[id]) throw new Error("Invalid Deep Scan report ID");
@@ -244,7 +245,7 @@ async function confirmSources(
       },
     );
     function readSources(response: string) {
-      const sources = asRecord(JSON.parse(response))?.sources;
+      const sources = asRecord(parseUniqueJson(response))?.sources;
       return new Set(
         unambiguous(sources, "id", source)
           .filter((s) => s.same && !s.survivingPaths.length)
@@ -397,7 +398,7 @@ export async function checkSameFix(
     );
   }
   function readReviews(pairs: Pair[], response: string) {
-    const reviews = asRecord(JSON.parse(response))?.reviews;
+    const reviews = asRecord(parseUniqueJson(response))?.reviews;
     const proposed: Pair[] = [];
     const decisions = unambiguous(reviews, "pair", review);
     for (const { pair, decision, leftEvidence, rightEvidence } of decisions) {
