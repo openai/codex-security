@@ -69,20 +69,15 @@ test("shared chains keep each finding's CVE labels without rendering the details
 
 test("a finding shows its reproduction and reachability summaries once each", () => {
   const reproduction = "Rename an item of another tenant.";
-  const report = (summary?: string): string =>
+  const reachability = "Any signed-in caller.";
+  const summaries = (summary?: string) =>
     findingSection(1, {
       ...base,
       attackPath: { summary: reproduction, reachability: { summary } },
-    }).join("\n");
-  const both = report("Any signed-in caller.");
-  assert.ok(
-    both.includes(
-      `#### Reproduction summary\n\n${reproduction}\n\n#### Dataflow`,
-    ),
-  );
-  assert.ok(both.includes("#### Reachability\n\nAny signed-in caller."));
-  for (const same of [undefined, reproduction])
-    assert.equal(report(same).split(reproduction).length, 2);
+    }).filter((line: string) => line === reproduction || line === reachability);
+  assert.deepEqual(summaries(reachability), [reproduction, reachability]);
+  assert.deepEqual(summaries(), [reproduction]);
+  assert.deepEqual(summaries(` ${reproduction} `), [reproduction]);
 });
 
 test("inline, linked and grouped report findings match the report fixtures", () => {
