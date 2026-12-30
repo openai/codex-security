@@ -407,6 +407,29 @@ function registration(t: TestContext) {
 }
 
 test(
+  "a moved worktree keeps sibling history with a non-UTF-8 administrative name",
+  linux,
+  async (t) => {
+    const { root, dir } = await checkout(t);
+    const { list, record } = registration(t);
+    record(root, "main");
+    // Git keeps the original name under .git/worktrees after the move.
+    execFileSync(
+      "/bin/sh",
+      [
+        "-ec",
+        String.raw`old=../linked-$(printf '\377')
+"$0" worktree add --quiet --detach "$old"
+"$0" worktree move "$old" ../moved`,
+        gitPath,
+      ],
+      { cwd: root },
+    );
+    assert.deepEqual(list(join(dir, "moved")), ["main"]);
+  },
+);
+
+test(
   "a recreated Git component rejoins the same generation, while broken ownership cannot borrow sibling history",
   linux,
   async (t) => {

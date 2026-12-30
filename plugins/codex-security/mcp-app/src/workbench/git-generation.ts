@@ -2,7 +2,6 @@ import { execFileSync } from "node:child_process";
 import { macVolumes } from "./mac-volume.ts";
 import { hash } from "node:crypto";
 import {
-  readFileSync,
   realpathSync,
   lstatSync,
   statSync,
@@ -25,8 +24,9 @@ import {
   protectedHostPathResolver,
   toolHeader,
 } from "../helpers/inventory-git.ts";
-import { resolvedPathText } from "../helpers/helper-files.ts";
-import { ancestors, sameFile } from "../helpers/inventory-paths.ts";
+import { readFile, resolvedPathText } from "../helpers/helper-files.ts";
+import { ancestors, regular, sameFile } from "../helpers/inventory-paths.ts";
+import { decodePosixBytes } from "../helpers/posix-path.ts";
 import { decodeUtf8 } from "../helpers/utf8.ts";
 import { isWithin } from "../trusted-executable.ts";
 import { loadedPluginRoot } from "./loaded-plugin.ts";
@@ -218,6 +218,10 @@ export function sameDevice(saved: unknown, device: bigint | string) {
   return typeof serial === "bigint" && BigInt.asUintN(32, serial) === device;
 }
 
+// A moved worktree can keep a non-UTF-8 name under .git/worktrees.
+const decodeGitPath =
+  process.platform === "win32" ? decodeUtf8 : decodePosixBytes;
+
 // Git can list a submodule by its administrative directory and a stale
 // worktree by its old path. Check the selected checkout's own registration.
 function registeredWorktree(
@@ -232,7 +236,7 @@ function registeredWorktree(
     return sameFile(admin, common) && sameFile(admin, dotGit);
   if (!entry.isFile()) return false;
   const pointer = (path: string) =>
-    decodeUtf8(readFileSync(path)).replace(/[\r\n]+$/u, "");
+    decodeGitPath(readFile(path)).replace(/[\r\n]+$/u, "");
   const forward = pointer(dotGit);
   if (!forward.startsWith("gitdir: ")) return false;
   const pointsTo = (base: string, path: string, expected: string) =>
@@ -258,7 +262,7 @@ function registeredWorktree(
   }
   if (!sameFile(dirname(admin), join(common, "worktrees"))) return false;
   const backlink = join(admin, "gitdir");
-  if (!lstatSync(backlink).isFile()) return false;
+  if (!regular(backlink)) return false;
   const path = pointer(backlink);
   // A hard link can give another name or directory the same .git file.
   return (
@@ -354,7 +358,7 @@ export function gitGeneration(
       ["--show-prefix"],
     ];
     const read = (args: string[]) =>
-      decodeUtf8(probe("rev-parse", "--path-format=absolute", ...args));
+      decodeGitPath(probe("rev-parse", "--path-format=absolute", ...args));
     const fields = read(paths.flat()).split(
       process.platform === "win32" ? /\r?\n/u : "\n",
     );
@@ -365,7 +369,11 @@ export function gitGeneration(
       fields.length === paths.length
         ? fields
         : paths.map((args) => read(args).replace(/\n$/u, ""));
-    if (![common, admin, objects, top].every(isAbsolute)) return;
+    if (
+      !isAbsolute(admin) ||
+      ![common, objects, top].every((p) => p.isWellFormed() && isAbsolute(p))
+    )
+      return;
     const root = canonical(top);
     const component = relative(root, canonical(path)).split(sep).join("/");
     if (
