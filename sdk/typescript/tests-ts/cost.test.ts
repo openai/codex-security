@@ -1374,15 +1374,15 @@ describe("live scan cost tracking", () => {
       const parent = { ...basicUsage(1000, 100), cache_write_input_tokens: 12 };
       await writeSession(home, scanThreadId, parent);
       const rollout = ownershipRollout([lowerUuid7Turn], {
-        inherited: [
+        replay: [
           legacyUsageRecord(parent),
           ...(newReplay
             ? [{ type: "session_meta", payload: { id: "other" } }]
             : []),
-          legacyUsageRecord(basicUsage(500, 50)),
         ],
+        inherited: basicUsage(500, 50),
         // The worker omits writes from its cumulative snapshot.
-        owned: legacyUsageRecord(basicUsage(1100, 110)),
+        owned: basicUsage(1100, 110),
       });
       await writeRollout(home, childUuid7Thread, rollout);
       const tracker = startCostTracker(home);
@@ -1404,14 +1404,9 @@ describe("live scan cost tracking", () => {
       };
       await writeSession(home, scanThreadId, parent);
       const rollout = ownershipRollout([lowerUuid7Turn], {
-        inherited: [
-          legacyUsageRecord(parent),
-          legacyUsageRecord(basicUsage(1000, 100)),
-        ],
-        owned: legacyUsageRecord({
-          ...basicUsage(1100, 110),
-          cache_write_input_tokens: 20,
-        }),
+        replay: [legacyUsageRecord(parent)],
+        inherited: basicUsage(1000, 100),
+        owned: { ...basicUsage(1100, 110), cache_write_input_tokens: 20 },
       });
       await writeRollout(home, childUuid7Thread, rollout);
       const tracker = startCostTracker(home);

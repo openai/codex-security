@@ -570,10 +570,10 @@ test.each([
       pricingContext,
       showCost: true,
     });
-    expect(/^\s*COST\b/m.test(t.frame())).toBe(priced);
+    const cost = () => /^\s*COST\b(.*)/m.exec(t.frame())?.[1]?.trim();
+    expect(cost()).toBe(priced ? "waiting for usage" : undefined);
     t.dashboard.setMeasurement(measurementFromUsage(null, model));
-    if (priced) expect(t.frame()).toMatch(/COST\s+unavailable/);
-    else expect(t.frame()).not.toMatch(/^\s*COST\b/m);
+    expect(cost()).toBe(priced ? "unavailable" : undefined);
   },
 );
 
