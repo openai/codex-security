@@ -1424,8 +1424,8 @@ importers:
 `,
     "long/gradle-dependencies.txt": `test:fixture-parser:${longVersion} -> 4.2.1\n`,
     "maven-tree.txt": `+- test:helper:jar:1.0.0:compile
-|  \\- (test:fixture-parser:jar:1.0.0:compile - version managed from ${longVersion}; omitted for conflict with 4.2.2)
-\\- test:fixture-parser:jar:linux-x86_64:4.2.2:runtime
+|  \\- (test:fixture-parser:jar:1.0.0:compile - version managed from [${longVersion},2.0); omitted for conflict with 4.2.2)
+\\- test:fixture-parser:jar:linux-x86_64:4.2.3:runtime
 `,
     "importer/pnpm-lock.yaml":
       "  fixture-parser:\n    specifier: ^4.0.0\n    version: 4.0.4(helper@1.0.0)\n  helper:\n    version: 1.0.0\n",
@@ -1514,7 +1514,7 @@ dependencies:
       "test:fixture-parser",
     ],
     ["maven-tree.txt", 2, "Maven", "4.2.2", "test:fixture-parser"],
-    ["maven-tree.txt", 3, "Maven", "4.2.2", "test:fixture-parser"],
+    ["maven-tree.txt", 3, "Maven", "4.2.3", "test:fixture-parser"],
   ] as const) {
     const scope = { ...f.scope, ecosystem };
     if (name) scope.component = name;
