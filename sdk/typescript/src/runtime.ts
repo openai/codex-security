@@ -3212,16 +3212,20 @@ export function openCodexStdio(
   onDiagnostic?: (chunk: string) => void,
 ) {
   const lines = jsonLines(child.stdout);
+  const closeLines = () => {
+    child.stdout.unpipe(lines);
+    lines.end();
+  };
   const errors: { process?: Error; input?: Error; stderr: string } = {
     stderr: "",
   };
   child.once("error", (error) => {
     errors.process = error;
-    lines.close();
+    closeLines();
   });
   child.stdin.on("error", (error) => {
     errors.input ??= error;
-    lines.close();
+    closeLines();
   });
   child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
     errors.stderr += chunk;
@@ -3234,7 +3238,7 @@ export function openCodexStdio(
   let closing = false;
   const shutdown = () => {
     if (!closing && !signal?.aborted) return;
-    lines.close();
+    closeLines();
     // A descendant may still hold the pipes after the direct child exits.
     if (running()) return;
     child.stdin.destroy();

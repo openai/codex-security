@@ -119,7 +119,7 @@ async function fixture(mode = "success") {
       process.exit(3);
     }
     if (process.env.PROFILE_TEST_MODE === "malformed") {
-      process.stdout.write("synthetic malformed token=fixture-secret\n");
+      process.stdout.write('{"message":"synthetic malformed token=fixture-secret\\\u2029"}\n');
       process.exit(0);
     }
     if (process.env.PROFILE_TEST_MODE === "wait") process.on("SIGTERM", () => {});
@@ -338,7 +338,7 @@ test("native profile failures preserve upstream diagnostics and remove schema fi
         mode === "error"
           ? /code 3: synthetic token=fixture-secret: upstream diagnostic/
           : mode === "malformed"
-            ? /Failed to parse item: synthetic malformed token=fixture-secret/
+            ? /Failed to parse item: .*synthetic malformed token=fixture-secret/
             : /synthetic token=fixture-secret: upstream turn failure/,
       );
       const record = await f.record();

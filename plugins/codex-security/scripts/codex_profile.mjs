@@ -2,8 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
-import { pipeline, Transform } from "node:stream";
+import { Transform } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 
 // Native startup needs provider identity and auth selection, while exec reads
@@ -202,30 +201,36 @@ function toml(value) {
   throw new Error("Codex config overrides must contain finite TOML values");
 }
 
-// Read newline-delimited JSON without splitting records inside their strings.
-// JSON allows U+2028 and U+2029 there. Since Node 24, readline ends a line at them.
+// readline also splits valid JSON strings at U+2028 and U+2029.
+// Pass the original text to JSON.parse, including any malformed escapes.
 export function jsonLines(input) {
   const decoder = new StringDecoder("utf8");
-  const escaped = new Transform({
-    encoding: "utf8",
+  let pending = "";
+  let afterCR = false;
+  const lines = new Transform({
+    readableObjectMode: true,
     transform(chunk, _encoding, done) {
-      const text = decoder
-        .write(chunk)
-        .replace(/[\u2028\u2029]/gu, (separator) =>
-          separator === "\u2028" ? "\\u2028" : "\\u2029",
-        );
-      done(null, text);
+      const text = decoder.write(chunk);
+      if (text) {
+        const parts = text.split(/\r\n|[\r\n]/u);
+        if (afterCR && text.startsWith("\n")) parts.shift();
+        afterCR = text.endsWith("\r");
+        parts[0] = pending + parts[0];
+        pending = parts.pop();
+        for (const line of parts) this.push(line);
+      }
+      done();
     },
     flush(done) {
-      done(null, decoder.end());
+      pending += decoder.end();
+      if (pending) this.push(pending);
+      done();
     },
   });
-  const lines = createInterface({
-    input: pipeline(input, escaped, () => {}),
-    crlfDelay: Infinity,
-  });
-  // Unread output must not keep the child process's pipe open.
-  return lines.once("close", () => escaped.resume());
+  input.once("error", (error) => lines.destroy(error));
+  // An early iterator return must not block a child still writing to stdout.
+  lines.once("close", () => input.resume());
+  return input.pipe(lines);
 }
 
 async function* execute(options, args, input, signal) {
@@ -258,7 +263,7 @@ async function* execute(options, args, input, signal) {
     force ??= setTimeout(() => {
       if (running()) child.kill("SIGKILL");
       // Descendants can keep the pipes open after the worker exits.
-      lines.close();
+      lines.destroy(processError);
       child.stdin.destroy();
       child.stdout.destroy();
       child.stderr.destroy();
@@ -279,7 +284,7 @@ async function* execute(options, args, input, signal) {
     }
     if (inputError) throw inputError;
   } finally {
-    lines.close();
+    lines.destroy();
     signal?.removeEventListener("abort", scheduleKill);
     // An iterator return can stop a worker without aborting its signal.
     if (running() && !child.killed) child.kill();

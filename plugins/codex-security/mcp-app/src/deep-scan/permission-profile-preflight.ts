@@ -9,7 +9,6 @@ import type { JsonObject as JsonRecord } from "../types.js";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { asRecord as record } from "../record.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import type { Interface } from "node:readline";
 import { createReadStream } from "node:fs";
 import { open } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
@@ -345,7 +344,7 @@ export async function prepareCliDeepScanSession(
       ],
     });
     let permissionProfile: unknown;
-    const input = createReadStream(thread.path, { encoding: "utf8" });
+    const input = createReadStream(thread.path);
     const lines = jsonLines(input);
     try {
       for await (const line of lines) {
@@ -356,7 +355,7 @@ export async function prepareCliDeepScanSession(
         }
       }
     } finally {
-      lines.close();
+      lines.destroy();
       input.destroy();
     }
     if (permissionProfile === undefined) {
@@ -585,7 +584,7 @@ export async function withPreflightClient<T>(
 class AppServerPreflightClient {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly childClose: Promise<void>;
-  private readonly stdoutLines: Interface;
+  private readonly stdoutLines: ReturnType<typeof jsonLines>;
   private pending: PendingRequest | undefined;
   private nextId = 1;
   private readonly stderr: Buffer[] = [];
@@ -629,7 +628,7 @@ class AppServerPreflightClient {
     });
     this.child.stderr.on("data", (chunk) => this.stderr.push(chunk));
     this.stdoutLines = jsonLines(this.child.stdout);
-    this.stdoutLines.on("line", (line) => this.consumeStdoutLine(line));
+    this.stdoutLines.on("data", (line: string) => this.consumeStdoutLine(line));
     this.stdoutLines.on("error", this.onStdioError);
     this.child.stdin.on("error", this.onStdioError);
     this.child.on("error", (error) => {
@@ -832,7 +831,7 @@ class AppServerPreflightClient {
   }
 
   private stopChild(): void {
-    this.stdoutLines.close();
+    this.stdoutLines.destroy();
     if (!this.child.stdin.destroyed) this.child.stdin.end();
     if (this.child.exitCode === null && this.child.signalCode === null) {
       this.child.kill("SIGTERM");

@@ -34,7 +34,7 @@ export async function* sessionLines(
     if (!damage || !decodeError || error !== decodeError) throw error;
     damage.error ??= decodeError;
   } finally {
-    lines.close();
+    lines.destroy();
     stream.destroy();
   }
 }

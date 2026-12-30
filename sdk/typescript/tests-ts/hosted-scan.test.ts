@@ -2094,6 +2094,30 @@ test.each(["invalid", "truncated", "valid"])(
   },
 );
 
+test.each([
+  ["line", "\u2028"],
+  ["paragraph", "\u2029"],
+] as const)(
+  "rejects an invalid escape before a literal %s separator",
+  async (_name, separator) => {
+    const input = new PassThrough();
+    const output = capture();
+    const run = mock(async () => ({ status: "completed" }));
+    const finished = runHostProtocol(input, output.stream, hostOperation(run));
+    input.write('{"jsonrpc":"2.0","id":"\\');
+    const bytes = Buffer.from(separator);
+    input.write(bytes.subarray(0, 1));
+    input.write(bytes.subarray(1));
+    input.write('","method":"run","params":{}}\n');
+    expect(await finished).toBe(2);
+    expect(run).not.toHaveBeenCalled();
+    expect(JSON.parse(output.text())).toMatchObject({
+      error: { code: -32700 },
+    });
+    input.destroy();
+  },
+);
+
 test("an already interrupted host never starts a buffered run", async () => {
   const input = new PassThrough();
   const run = mock(async () => ({ status: "completed" }));

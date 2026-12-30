@@ -20,13 +20,15 @@ test.each(["rollout.jsonl", "rollout.jsonl.zst"])(
   "keeps Unicode line separators inside one event of %s",
   async (name) => {
     const path = join(await temporaryDirectory(), name);
-    const events = ["before\u2028after", "before\u2029after"];
-    const log = Buffer.from(
-      events.map((e) => JSON.stringify(e) + "\n").join(""),
-    );
+    const events = [
+      JSON.stringify({ message: "before\\\u2028after" }),
+      JSON.stringify({ message: "before\u2029after" }),
+      '{"message":"invalid\\\u2028escape"}',
+    ];
+    const log = Buffer.from(events.join("\r\n"));
     await writeFile(path, name.endsWith(".zst") ? zstdCompressSync(log) : log);
     const lines = await Array.fromAsync(sessionLines(path));
-    expect(lines.map((value) => JSON.parse(value))).toEqual(events);
+    expect(lines).toEqual(events);
   },
 );
 
