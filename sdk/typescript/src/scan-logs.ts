@@ -1,4 +1,4 @@
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   firstNativeSessionLine,
@@ -19,7 +19,8 @@ import {
   sessionStartedAt,
 } from "./scan-sessions.js";
 import { compareTimestamps } from "./timestamps.js";
-import { shortArchivePrefix } from "./scan-archive-path.js";
+import { archiveSource } from "./scan-archive-path.js";
+import { relativeWithin } from "./windows-path.js";
 
 interface ScanLogOptions {
   scanId: string;
@@ -245,47 +246,20 @@ export async function readScanLogs(options: ScanLogOptions) {
     typeof startedAt === "string" &&
     sessionStartedAt(startedAt) !== null
   ) {
-    const directories = [options.scanDirectory];
-    const name = basename(options.scanDirectory);
-    const parent = dirname(options.scanDirectory);
-    const originals = new Set<string>();
-    for (const marker of name.matchAll(/\.previous-/g)) {
-      if (marker.index)
-        originals.add(join(parent, name.slice(0, marker.index)));
-    }
-    if (name.startsWith(".previous-")) {
-      // A short archive has no readable source name. Only already-bound
-      // sessions can supply a sibling whose complete filename matches its hash.
-      const boundCwds = [
-        root?.workingDirectory,
-        ...Array.from(traversed, (id) => logs.get(id)?.[0].workingDirectory),
-      ];
-      for (const cwd of boundCwds) {
-        if (!cwd) continue;
-        const path = relative(parent, cwd);
-        const sibling = path.split(sep, 1)[0];
-        if (
-          sibling &&
-          sibling !== ".." &&
-          !isAbsolute(path) &&
-          name.startsWith(shortArchivePrefix(sibling))
-        ) {
-          originals.add(join(parent, sibling));
-        }
+    const scan = options.scanDirectory;
+    const directories = new Set([scan]);
+    if (basename(scan).includes(".previous-")) {
+      // A Desktop owner may work elsewhere. Its bound workers still identify the old directory.
+      const owner = root?.workingDirectory;
+      const original = owner && archiveSource(scan, owner);
+      if (original && relativeWithin(original, owner) === "")
+        directories.add(original);
+      for (const thread of traversed) {
+        const cwd = logs.get(thread)?.[0].workingDirectory;
+        const source = cwd && archiveSource(scan, cwd);
+        if (source && isScanArtifactDirectory(source, cwd))
+          directories.add(source);
       }
-    }
-    for (const original of originals) {
-      // A Desktop owner can work outside the scan directory. Its registered
-      // workers provide the same binding after archiving the output.
-      if (
-        (root?.workingDirectory != null &&
-          relative(original, root.workingDirectory) === "") ||
-        Array.from(traversed).some((threadId) => {
-          const cwd = logs.get(threadId)?.[0].workingDirectory;
-          return cwd != null && isScanArtifactDirectory(original, cwd);
-        })
-      )
-        directories.push(original);
     }
     for (const session of children.get(null) ?? []) {
       const cwd = session.workingDirectory;
@@ -293,7 +267,7 @@ export async function readScanLogs(options: ScanLogOptions) {
         session !== root &&
         cwd !== null &&
         inWindow(session) &&
-        directories.some((root) => isScanArtifactDirectory(root, cwd))
+        directories.values().some((root) => isScanArtifactDirectory(root, cwd))
       ) {
         traversed.add(session.threadId);
       }

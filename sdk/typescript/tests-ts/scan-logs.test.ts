@@ -14,7 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { unlinkSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, toNamespacedPath } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
@@ -264,22 +264,6 @@ describe("saved scan logs", () => {
     expect(result.events.slice(1).map((e) => e["event"])).toEqual([a, b, b, c]);
   });
 
-  test("a prefix, equal copy or longer divergence cannot displace the first complete rollout", async () => {
-    const a = legacyMessage("one");
-    const b = legacyMessage("two");
-    const first = await temporaryHome();
-    const original = await writeSession(first, "parent", [a, b]);
-    const homes = [first];
-    for (const copy of [[a], [a, b], [a, a, b]]) {
-      const home = await temporaryHome();
-      await writeSession(home, "parent", copy);
-      homes.push(home);
-    }
-    expect((await readParentLogs(homes)).sessions.map((s) => s.path)).toEqual([
-      original,
-    ]);
-  });
-
   test("does not export a later turn from a replaced worker log", async () => {
     const home = await temporaryHome();
     const worker = "019f9e4d-b3ba-7000-8000-000000000002";
@@ -301,6 +285,22 @@ describe("saved scan logs", () => {
     await expect(readParentLogs(home)).rejects.toThrow(
       "Saved log ownership changed",
     );
+  });
+
+  test("a prefix, equal copy or longer divergence cannot displace the first complete rollout", async () => {
+    const a = legacyMessage("one");
+    const b = legacyMessage("two");
+    const first = await temporaryHome();
+    const original = await writeSession(first, "parent", [a, b]);
+    const homes = [first];
+    for (const copy of [[a], [a, b], [a, a, b]]) {
+      const home = await temporaryHome();
+      await writeSession(home, "parent", copy);
+      homes.push(home);
+    }
+    expect((await readParentLogs(homes)).sessions.map((s) => s.path)).toEqual([
+      original,
+    ]);
   });
 
   test("a longer divergent rollout cannot change worker ownership", async () => {
@@ -423,7 +423,9 @@ describe("saved scan logs", () => {
     const artifacts = join(original, "artifacts");
     const deep = join(artifacts, "deep_discovery");
     const casing = (path: string) =>
-      process.platform === "win32" ? path.toUpperCase() : path;
+      process.platform === "win32"
+        ? toNamespacedPath(path.toUpperCase())
+        : path;
     const completedAt = "2026-08-11T12:03:00.124Z";
     await writeSession(home, "parent", [], { cwd: original, timestamp: start });
     await writeSession(home, "worker", [], {

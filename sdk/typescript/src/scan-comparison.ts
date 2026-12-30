@@ -19,7 +19,13 @@ import { z } from "zod";
 import { characterCount, MAX_CODEX_INPUT_CHARACTERS } from "./codex-prompt.js";
 import type { CodexSecuritySurface, ScanAuthMode } from "./api.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
-import { scanHelperEnvironment, withoutCodexHome } from "./scan-environment.js";
+import {
+  environmentApiKey,
+  filterProviderEnvironment,
+  scanHelperEnvironment,
+  withoutCodexHome,
+  usesHostAuth,
+} from "./scan-environment.js";
 import {
   accountStatus,
   configuredCodexHome,
@@ -28,7 +34,7 @@ import {
   withoutProviderKeys,
 } from "./auth.js";
 import {
-  DEFAULT_CODEX_CONFIG,
+  windowsSandboxConfig,
   deepMerge,
   isBedrockProvider,
   isExternalModelProvider,
@@ -77,9 +83,10 @@ import {
   executablePathForSpawn,
   hasSharedLogin,
   credentialDenials,
-  literalPathRules,
+  credentialPathRules,
   refreshChangedLogin,
   prepareCodexSecurityCredentialHome,
+  preparePrivateLaunchRoot,
   requireOutputOutsideRepository,
   resolveCodexCommand,
   runCodexCommand,
@@ -649,13 +656,14 @@ export async function withReadOnlyCodex<T>(
     deepMerge(structuredClone(homeExecutionConfig), resolved),
     home,
   );
-  const windows =
+  const windows = windowsSandboxConfig(
     resolveCodexProfile(overrides ?? {})["windows"] === undefined
-      ? (homeExecutionConfig["windows"] ?? DEFAULT_CODEX_CONFIG["windows"])
-      : resolved["windows"];
-  const { modelProvider, commandAuth, providerEnvKey, providerManaged } =
-    scanProviderAuth(providerConfig);
-  const hostAuth = providerManaged && (options.auth ?? "auto") === "auto";
+      ? homeExecutionConfig["windows"]
+      : resolved["windows"],
+  );
+  const route = scanProviderAuth(providerConfig);
+  const { modelProvider, commandAuth, providerEnvKey } = route;
+  const hostAuth = usesHostAuth(route, options.auth);
   if (commandAuth && options.auth !== undefined && options.auth !== "auto") {
     const requested = scanProviderAuth(config ?? {}, resolved);
     if (!requested.commandAuth || requested.modelProvider !== modelProvider)
@@ -771,12 +779,16 @@ export async function withReadOnlyCodex<T>(
     hostAuth,
   );
   const providers = providerSettings["model_providers"];
+  const launchRoot = await preparePrivateLaunchRoot(
+    componentRoot ? [componentRoot] : [],
+  );
   const ownProfile =
     options.nativeProfile === undefined &&
     isRecord(providers) &&
     Object.keys(providers).length > 0
       ? await createProviderProfile(launchHome, providerSettings, {
           environment,
+          launchRoot,
           headerEnvironment: hostAuth ? source : undefined,
         })
       : undefined;
@@ -788,6 +800,7 @@ export async function withReadOnlyCodex<T>(
       launchHome,
       codexOptions.config,
       providerProfile,
+      launchRoot,
     );
     const profile = privateProfile ?? providerProfile;
     let requestedPermissionProfile: string | undefined;
@@ -812,9 +825,11 @@ export async function withReadOnlyCodex<T>(
           extends: ":read-only",
           filesystem: {
             ":root": "read",
-            ...literalPathRules(
-              await credentialDenials([launchHome], [dirname(profile.path)]),
-              "deny",
+            ...credentialPathRules(
+              await credentialDenials(
+                [launchHome],
+                [dirname(profile.path), launchRoot],
+              ),
             ),
           },
           network: { enabled: false },
@@ -1403,8 +1418,19 @@ export async function comparisonEnvironment(
   }
   const effectiveConfig =
     config ?? (await readCodexHomeConfig(environment, signal));
-  const { commandAuth, modelProvider } = scanProviderAuth(effectiveConfig);
+  const resolved = resolveCodexProfile(effectiveConfig);
+  const { commandAuth, modelProvider, providerManaged, providerEnvKey } =
+    scanProviderAuth(effectiveConfig, resolved);
   if (commandAuth) return withoutProviderKeys(environment);
+  // Standalone reviewers keep the native provider when it handles auth or
+  // its key is available. An unset key still permits a stored login.
+  if (
+    config === undefined &&
+    (providerManaged ||
+      (providerEnvKey !== undefined &&
+        environmentApiKey(environment, modelProvider, providerEnvKey) !== null))
+  )
+    return environment;
   const provider = modelProvider ?? "openai";
   if (
     isBedrockProvider(provider) ||
@@ -1435,8 +1461,18 @@ export async function comparisonEnvironment(
     const canonicalCredentialHome = await prepareCredentialHome(source);
     await refreshChangedLogin(canonicalCredentialHome, signal);
     signal?.throwIfAborted();
+    // A standalone review switching homes must leave the original provider's
+    // keys and headers behind, including during the account probe.
+    const storedSource =
+      config === undefined && home !== canonicalCredentialHome
+        ? filterProviderEnvironment(
+            environment,
+            resolved["model_providers"],
+            undefined,
+          )
+        : environment;
     const storedEnvironment = {
-      ...withoutCodexHome(withoutProviderKeys(environment)),
+      ...withoutCodexHome(withoutProviderKeys(storedSource)),
       CODEX_HOME: canonicalCredentialHome,
     };
     const status = await nativeAccountStatus(
