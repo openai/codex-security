@@ -58,9 +58,11 @@ function isReleaseTitle(title) {
   return type === "release" || (type === "chore" && scope === "release");
 }
 
-function isReleasePull(pull) {
+function isReleasePull(pull, repository) {
   return (
-    isReleaseTitle(pull.title) || pull.head.ref.startsWith(releaseBranchPrefix)
+    isReleaseTitle(pull.title) ||
+    (pull.head.ref.startsWith(releaseBranchPrefix) &&
+      pull.head.repo?.full_name?.toLowerCase() === repository.toLowerCase())
   );
 }
 
@@ -545,7 +547,7 @@ function conflictingReleaseReason(openPulls, pullNumber, branch, repository) {
     (candidate) =>
       candidate.number !== pullNumber &&
       candidate.base.ref === "main" &&
-      isReleasePull(candidate),
+      isReleasePull(candidate, repository),
   );
   if (other)
     return `Another release PR is open: #${other.number}. It has not been changed.`;
