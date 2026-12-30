@@ -866,11 +866,9 @@ function remediationInputOptions(verb: "Patch" | "Verify") {
     linearIssue: repeatedValue("--linear-issue").describe(
       "Linear issue identifier or URL; repeat for more issues.",
     ),
-    linearProject:
-      verb === "Patch"
-        ? "Patch every open issue in this Linear project."
-        : "Verify issues in this Linear project.",
-    linearFilter: "JSON Linear issue filter for --linear-project.",
+    linearProject: `${verb} matching issues in this Linear project.`,
+    linearFilter:
+      "JSON filter for --linear-project. A top-level state overrides the default exclusion of completed, canceled and duplicate issues.",
     linearApiKey: LINEAR_API_KEY_OPTION,
   });
 }
@@ -9310,13 +9308,20 @@ export async function main(
           };
           if (!selected || preflightError)
             await target?.check().catch(comparisonFailed);
-          const diffOptions = publication ? ["--ignore-submodules=none"] : [];
-          if (publication && !selected) diffOptions.unshift("--relative");
+          // Count the same paths that the supplied-issue assessment will review.
+          const suppliedScope = !selected && riskReview ? ["."] : undefined;
+          const diffOptions = [];
+          if (suppliedScope) diffOptions.push(...PATCH_RISK_DIFF_OPTIONS);
+          else if (publication) {
+            if (!selected) diffOptions.push("--relative");
+            diffOptions.push("--ignore-submodules=none");
+          }
           const { files, git } = await capturePatchChanges(
             repository,
             patchBase,
             dependencies,
             diffOptions,
+            suppliedScope,
           ).catch(comparisonFailed);
           patchResult = {
             ...(selected ? patchResult : { repository }),
@@ -9359,16 +9364,12 @@ export async function main(
           let patchRisk: PatchRiskAssessment | undefined;
           if (riskReview && git) {
             // Published trees already contain just the selected changes.
-            // For local saved scans, assess only files verified per finding.
             const scope = publication
               ? undefined
               : selected
                 ? verifiedPatchFiles(selected, patches)
-                : files;
-            if (
-              !selected ||
-              (publication ? publication.hasChanges : scope?.length)
-            ) {
+                : suppliedScope;
+            if (!selected || publication?.hasChanges || scope?.length) {
               patchRisk = await runPatchRiskAssessment(
                 {
                   review: riskReview,
@@ -12092,7 +12093,8 @@ async function capturePatchChanges(
   repository: string,
   base: string | Map<string, string>,
   dependencies: CliDependencies,
-  diffOptions: readonly string[] = [],
+  diffOptions: readonly string[],
+  paths?: readonly string[],
 ): Promise<{ files: string[]; git?: { base: string; head: string } }> {
   if (base instanceof Map) {
     const head = await snapshotPatchDirectory(repository);
@@ -12108,6 +12110,7 @@ async function capturePatchChanges(
     base,
     head,
     diffOptions,
+    paths,
   );
   return { files, git: { base, head } };
 }
@@ -12118,6 +12121,7 @@ async function patchTreePaths(
   base: string,
   head: string,
   diffOptions: readonly string[] = ["--no-renames"],
+  paths: readonly string[] = [],
 ) {
   const output = await dependencies.runRepositoryCommand(
     "git",
@@ -12130,6 +12134,7 @@ async function patchTreePaths(
       base,
       head,
       "--",
+      ...paths,
     ],
     repository,
     { trim: false },
@@ -12265,56 +12270,57 @@ async function parsePatchRiskReport(
   return { report: cleanReport, summary };
 }
 
+// Assess stored blobs and gitlinks regardless of local diff display settings.
+const PATCH_RISK_DIFF_OPTIONS = [
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-color",
+  "--no-relative",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+  "--ignore-submodules=none",
+  "--submodule=short",
+];
+
 async function runPatchRiskAssessment(
   request: PatchRiskRequest,
   stderr: Writable,
   dependencies: CliDependencies,
 ): Promise<PatchRiskAssessment> {
   stderr.write("\nAssessing the completed patch...\n");
-  const run = (
-    args: string[],
-    options?: { trim?: boolean; environment?: NodeJS.ProcessEnv },
-  ) =>
-    dependencies.runRepositoryCommand("git", args, request.repository, options);
-  const pathspec =
-    request.files === undefined
-      ? []
-      : ["--", ...request.files.map((file) => file)];
   const root = await mkdtemp(
     join(await realpath(tmpdir()), "codex-security-patch-risk-"),
   );
   const patchPath = join(root, "patch.diff");
   try {
-    const { head } = request;
+    const { repository, base, head, files = [] } = request;
     await writeFile(patchPath, "", { encoding: "utf8", mode: 0o600 });
-    // Assess stored blobs and gitlinks regardless of local diff display settings.
-    const diff = [
-      "--literal-pathspecs",
-      "diff",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--no-color",
-      "--no-relative",
-      "--src-prefix=a/",
-      "--dst-prefix=b/",
-      "--ignore-submodules=none",
-      "--submodule=short",
-    ];
-    const [, changedFilesOutput] = await Promise.all([
-      run([
-        ...diff,
-        "--binary",
-        "--full-index",
-        `--output=${patchPath}`,
-        request.base,
+    const [, changedFiles] = await Promise.all([
+      dependencies.runRepositoryCommand(
+        "git",
+        [
+          "--literal-pathspecs",
+          "diff",
+          ...PATCH_RISK_DIFF_OPTIONS,
+          "--binary",
+          "--full-index",
+          `--output=${patchPath}`,
+          base,
+          head,
+          "--",
+          ...files,
+        ],
+        repository,
+      ),
+      patchTreePaths(
+        repository,
+        dependencies,
+        base,
         head,
-        ...pathspec,
-      ]),
-      run([...diff, "--name-only", "-z", request.base, head, ...pathspec], {
-        trim: false,
-      }),
+        PATCH_RISK_DIFF_OPTIONS,
+        files,
+      ),
     ]);
-    const changedFiles = changedFilesOutput.split("\0").filter(Boolean);
     if ((await lstat(patchPath)).size === 0 || changedFiles.length === 0) {
       throw new CodexSecurityError("No completed patch changes to assess.");
     }
@@ -12324,9 +12330,9 @@ async function runPatchRiskAssessment(
       digest.update(chunk);
     }
     const patch: PatchIdentity = {
-      repository: basename(resolve(request.repository)),
+      repository: basename(resolve(repository)),
       sourceType: "patch_file",
-      base: request.base,
+      base,
       head,
       changedFiles,
       sha256: digest.digest("hex"),
@@ -12340,7 +12346,7 @@ async function runPatchRiskAssessment(
       stderr,
       dependencies,
       {
-        directory: request.repository,
+        directory: repository,
         auth: request.auth,
         environment: request.environment,
         signal: request.signal,

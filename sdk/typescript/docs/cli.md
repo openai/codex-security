@@ -4285,6 +4285,8 @@ codex-security verify-fix finding.md --verification-mode static
 
 `--assess-patch-risk` runs an advisory assessment after patching. Human-readable
 output prints its report and saved-finding JSON includes `patchRisk.report`.
+For supplied issues in standard mode, the assessment and file list cover
+changes under the current directory and use paths relative to the Git root.
 For saved findings the assessment covers verified patch files. The report
 notes how many other changed files need separate review.
 With `--create-pr`, the draft description includes the concise Markdown summary.
@@ -4537,9 +4539,11 @@ without a digest use the current settings.
 
 ### Patch Linear issues
 
-Repeat `--linear-issue ISSUE` (ID or URL), or select `--linear-project "PROJECT"`
-with optional native JSON `--linear-filter`. Completed/canceled issues are
-excluded unless the filter sets `state`.
+Repeat `--linear-issue ISSUE` for specific IDs or URLs. By default,
+`--linear-project "PROJECT"` skips completed, canceled and duplicate issues.
+Set a top-level `state` in the native JSON filter to replace that default.
+For example, `--linear-filter '{"state":{"type":{"eq":"duplicate"}}}'`
+selects only duplicates.
 
 Use `CODEX_SECURITY_LINEAR_API_KEY` or `LINEAR_API_KEY` for an API key, or
 `LINEAR_ACCESS_TOKEN` for OAuth. Prefer environment variables over
