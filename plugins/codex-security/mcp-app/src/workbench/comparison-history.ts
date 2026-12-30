@@ -260,7 +260,13 @@ export function confirmedOccurrences(
     ),
     [JSON.stringify(ids)],
   )) {
-    const [id, scanId, finding, lead, links] = JSON.parse(String(row.item));
+    const [id, scanId, finding, lead, links] = JSON.parse(String(row.item)) as [
+      string,
+      string,
+      string,
+      SiteIdentity["lead"],
+      string[],
+    ];
     entries.set(id, { id, scanId, finding, lead });
     for (const other of links) pairs.push([id, other]);
   }

@@ -132,18 +132,12 @@ async function planBatches(
     const selected = new Set<string>();
     for (const { paths } of proposed.components) {
       for (const path of paths) {
-        const batchCount = batch.directories.get(path);
-        if (batchCount === undefined && !batchFiles.has(path)) {
+        if (!batchFiles.has(path) && !batch.complete(path)) {
+          const boundary = batch.directories.has(path)
+            ? "planning batch"
+            : "file inventory";
           throw new Error(
-            `Automatic component plan selected a path outside its file inventory: ${path}.`,
-          );
-        }
-        if (
-          batchCount !== undefined &&
-          batchCount !== batch.inventory.get(path)
-        ) {
-          throw new Error(
-            `Automatic component plan selected a path outside its planning batch: ${path}.`,
+            `Automatic component plan selected a path outside its ${boundary}: ${path}.`,
           );
         }
         if (selected.has(path)) throw overlappingPaths(path);
@@ -186,12 +180,7 @@ export function* componentPlanningBatches(
     const batch = indexBatch(subset, counts);
     const prompt = planningPrompt(batch);
     if (prompt.length <= MAX_PLANNING_PROMPT_CHARS) {
-      yield {
-        files: subset,
-        directories: batch.directories,
-        inventory: counts,
-        prompt,
-      };
+      yield { ...batch, inventory: counts, prompt };
       continue;
     }
     if (subset.length === 1) {
@@ -212,11 +201,12 @@ function indexBatch(
 ) {
   const entire = files.length === counts.get(".");
   const directories = entire ? counts : directoryCounts(files);
-  const complete = (path: string) => directories.get(path) === counts.get(path);
+  const complete = (path: string) =>
+    directories.has(path) && directories.get(path) === counts.get(path);
   const scopes = new Set<string>();
   if (entire) scopes.add(".");
   else for (const file of files) scopes.add(largestScope(file, complete));
-  return { files, directories, scopes: [...scopes] };
+  return { files, directories, complete, scopes: [...scopes] };
 }
 
 function planningPrompt({ files, directories, scopes }: PlanningBatch): string {
