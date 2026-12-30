@@ -1,4 +1,4 @@
-import { createHash, hash, randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { contractHelper } from "./bundled-plugin.js";
@@ -224,10 +224,10 @@ async function readDraft({
       },
     };
   // write-scan-draft checks these original bytes under the completion lock.
-  const digest = createHash("sha256");
+  const digest = (await contractHelper()).createDraftDigest();
   async function read(name: string) {
     const bytes = await readScanFile(scanDir, name, name, signal);
-    digest.update(`${name}\0present\0`).update(bytes).update("\0");
+    digest.update(name, bytes);
     return parseDraftObject(bytes, name);
   }
   const manifest = await read("scan-manifest.json");
@@ -247,8 +247,8 @@ async function readDraft({
     scan["reviewState"] == null
       ? await read("coverage.json")
       : draftObject(scan["reviewState"], "manifest.scan.reviewState");
-  if (scan["reviewState"]) digest.update("coverage.json\0missing\0");
-  const expectedDraftDigest = digest.digest("hex");
+  if (scan["reviewState"]) digest.update("coverage.json", undefined);
+  const expectedDraftDigest = digest.finish();
   return { draft: { manifest, findings, reviewState }, expectedDraftDigest };
 }
 
