@@ -78,12 +78,18 @@ Detailed package CSV requires `ID`, `Name`, `DetailedName`, `AssetID`, `WizURL`,
 `CloudPlatform` and `CloudProviderURL`. The platform must be GitHub and the
 provider URL must identify a repository branch. That repository must match a
 comparable checkout remote, when present, or the selected Cloud repository.
-The same check applies when replaying parsed CSV rows as normalized JSONL.
+Use a GitHub tree URL such as `https://github.com/example/project/tree/release/v1`.
+The reader accepts both `release/v1` and `release%2Fv1`. It excludes rows with
+malformed repository URLs or path traversal. These checks also apply when
+replaying CSV rows as normalized JSONL.
 
-CSV rows use `ID` as their occurrence ID. Severity comes from `Severity`, then
-`VendorSeverity`, then `CVSSSeverity`. The reader preserves every cell under
-`source_data.row`, including extra columns and quoted multiline values. A Git tree URL does not establish the branch or revision. The last-detected time does not establish when the record was updated.
-Duplicate headers, malformed CSV, invalid UTF-8 and duplicate IDs among
+CSV rows use `ID` as their occurrence ID. Each row needs a severity. The
+reader uses the first nonempty value in `Severity`, `VendorSeverity`, then
+`CVSSSeverity`. A reported `NONE` becomes `unknown`. The reader preserves every
+cell under `source_data.row`, including extra columns and quoted multiline
+values. A Git tree URL does not establish the branch or revision. The
+last-detected time does not establish when the record was updated.
+Duplicate headers, malformed CSV, invalid encoding and duplicate IDs among
 importable rows stop the import. Review any excluded rows.
 
 Raw package findings retain their reported severity and source data. Only
@@ -188,5 +194,5 @@ For example, one complete line of normalized package input looks like this.
 {"source_finding_id":"vendor-finding-42","evidence":{"title":"Vulnerable example package","severity":"high","source_data":{"id":"vendor-finding-42"}}}
 ```
 
-Use valid UTF-8 for all inputs and export integers outside JavaScript's safe
+Use UTF-8, or UTF-16 with a byte order mark, and export integers outside JavaScript's safe
 range as strings. Read `excluded` in the preview for record-level errors.

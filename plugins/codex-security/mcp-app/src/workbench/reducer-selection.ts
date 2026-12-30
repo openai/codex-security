@@ -24,7 +24,7 @@ export function latestResult(db: DatabaseSync, id: string) {
     ORDER BY coalesce(completed_at,'') DESC,id DESC`,
     )
     .all(id)) {
-    const path: string = JSON.parse(String(row.path));
+    const path = JSON.parse(String(row.path)) as string;
     const iteration = reducerIteration(dirname(path));
     if (iteration > latest) {
       latest = iteration;
