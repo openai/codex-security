@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import exampleFindings from "../../../examples/tenzai/findings.json";
 import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
+import { wireJson } from "../src/record.js";
 import { readTenzaiFindings } from "../src/tenzai-findings.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
 import { fileReader, localOnlyPreview } from "./support/local-only-import.js";
@@ -19,6 +20,24 @@ function checkout() {
 }
 
 const read = fileReader(readTenzaiFindings, source);
+
+test("only the Tenzai finding with a lossy score is excluded", async () => {
+  const raw = wireJson.rawJSON;
+  const result = await read({
+    page: 1,
+    pages: 1,
+    total: 2,
+    timing: raw("0.10000000000000001"),
+    items: [
+      { ...finding, cvssV4Score: raw("6.9000000000000001") },
+      { ...finding, id: anotherId, cvssV4Score: raw("69e-1") },
+    ],
+  });
+  expect(result.excluded[0]?.reason).toContain("loses precision");
+  expect(result.findings[0]?.evidence.source_data).toMatchObject({
+    finding: { cvssV4Score: 6.9 },
+  });
+});
 
 test("Tenzai accepts a complete items page and rejects missing or inconsistent pagination", async () => {
   const page = { items: [finding], page: 1, pages: 1, total: 1, size: 50 };

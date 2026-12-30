@@ -37,6 +37,21 @@ export function canonicalNumber(token: string): string {
   return sign + mantissa + suffix;
 }
 
+/** Leave lossy numbers as raw tokens for the row's identity and evidence checks. */
+export function parseEvidenceJson(source: string): unknown {
+  return JSON.parse(
+    source,
+    (_key: string, value: unknown, context?: { source: string }) => {
+      if (typeof value !== "number") return value;
+      const token = context!.source;
+      const encoded = String(value);
+      return token === encoded || canonicalNumber(token) === encoded
+        ? value
+        : wireJson.rawJSON(token);
+    },
+  );
+}
+
 /** Check the numeric value JSON emits before parsing can round a raw decimal. */
 export function checkEmittedJsonNumber(
   value: unknown,

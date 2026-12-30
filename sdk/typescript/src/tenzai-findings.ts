@@ -9,7 +9,7 @@ import type {
   ExternalSourceRepository,
 } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
-import { asRecord } from "./record.js";
+import { asRecord, parseEvidenceJson } from "./record.js";
 import {
   normalizeScannerFindings,
   array,
@@ -176,8 +176,8 @@ export async function readTenzaiFindings(
     "Tenzai",
     "local",
   );
-  const rows = reportRows(await readScannerJson(path)).map((row) =>
-    record(row, "Tenzai finding"),
+  const rows = reportRows(await readScannerJson(path, parseEvidenceJson)).map(
+    (row) => record(row, "Tenzai finding"),
   );
   const scope = testScope(rows);
   return normalizeScannerFindings(
@@ -212,7 +212,7 @@ export async function readTenzaiFindings(
         source_scan_id: scope.testId,
         source_data: {
           format: tenzaiReportFormat,
-          finding: structuredClone(finding),
+          finding,
         },
       };
     },

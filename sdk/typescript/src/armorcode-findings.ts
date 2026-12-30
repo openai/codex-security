@@ -191,7 +191,7 @@ export function normalizeArmorCodeFindings(
             ...(mitigation && { remediation_instructions: mitigation }),
           },
         }),
-        source_data: structuredClone(finding),
+        source_data: finding,
       } satisfies ExternalFindingEvidence;
       const fallback =
         typeof url === "string" && !primary ? text(findingUrl) : null;
