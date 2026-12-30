@@ -724,6 +724,10 @@ describe("pre-1.0 release policy", () => {
       body: "Details.\r\n\r\nRefs #42\r\nBREAKING CHANGE: removed --old.\r\nUse --new instead.\r\nReviewed-by: Example\r\n",
     },
     {
+      title: "fix: update the configuration",
+      body: 'BREAKING CHANGE: migrate to this configuration.\n```json\n{"newOption": true}\n```',
+    },
+    {
       title: "fix: change defaults",
       body: "Details.\n\nBREAKING CHANGE: remove the old flag\n\nSigned-off-by: Example",
     },

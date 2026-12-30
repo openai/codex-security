@@ -67,7 +67,7 @@ function isReleasePull(pull) {
 function hasBreakingFooter(body) {
   if (!body?.includes("BREAKING")) return false;
   // A footer can be followed by a separate sign-off or co-author block.
-  // Ordinary paragraphs and fenced examples end the run of trailers.
+  // A fenced example can illustrate a footer without contributing markers.
   const trailers = [];
   let start = true;
   let inTrailers = false;
@@ -78,13 +78,15 @@ function hasBreakingFooter(body) {
       if (delimiter?.[1].startsWith(fence) && !delimiter[2].trim()) fence = "";
       continue;
     }
-    if (delimiter && (delimiter[1][0] === "~" || !delimiter[2].includes("`")))
+    if (delimiter && (delimiter[1][0] === "~" || !delimiter[2].includes("`"))) {
       fence = delimiter[1];
+      continue;
+    }
     if (!line.trim()) {
       start = true;
       continue;
     }
-    if (start || fence) {
+    if (start) {
       inTrailers =
         /^BREAKING[ -]CHANGE:(?:[ \t]|$)/u.test(line) ||
         /^[\w-]+(?::[ \t]+| #)\S/u.test(line);
