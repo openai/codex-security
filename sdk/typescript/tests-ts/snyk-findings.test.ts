@@ -36,18 +36,11 @@ test("Snyk readers keep the primary ID first and deduplicate repeated aliases", 
 test("native JSON imports GHSA IDs after CVE IDs", () => {
   const json = snykJson();
   const row = json.vulnerabilities[0]!;
-  const ghsa = "GHSA-2345-6789-cfgh";
+  const ghsas = ["GHSA-2345-6789-cfgh", "GHSA-jmpq-rvwx-2345"];
   for (const CVE of [row.identifiers.CVE, []]) {
-    const identifiers = { CVE, GHSA: [ghsa, ghsa] };
-    const report = normalizeSnykJson({
-      ...json,
-      vulnerabilities: [{ ...row, identifiers }],
-    });
-    expect(report.findings[0]!.evidence.advisory_ids).toEqual([
-      row.id,
-      ...CVE,
-      ghsa,
-    ]);
+    Object.assign(row.identifiers, { CVE, GHSA: [...ghsas, ...ghsas] });
+    const [finding] = normalizeSnykJson(json).findings;
+    expect(finding!.evidence.advisory_ids).toEqual([row.id, ...CVE, ...ghsas]);
   }
 });
 

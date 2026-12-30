@@ -24,8 +24,8 @@ import {
   text,
 } from "./scanner-import.js";
 
-function advisoryIds(id: string, ...aliases: unknown[]) {
-  return [...new Set([id, ...aliases.flatMap(strings)])];
+function advisoryIds(id: string, cves: unknown, ghsas?: unknown) {
+  return [...new Set([id, ...strings(cves), ...strings(ghsas)])];
 }
 
 function snykIdentity(value: unknown, project: string | null): string {
