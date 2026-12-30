@@ -1527,6 +1527,21 @@ dependencies:
       "version",
     );
   }
+  // Fields inside a coordinate cannot establish another package's version.
+  for (const [path, endLine, component, version] of [
+    ["maven-tree.txt", 3, "fixture-parser:jar", "4.2.3"],
+    ["gradle-dependencies.txt", 2, "fixture-parser:1.0.0", "4.2.1"],
+  ] as const)
+    await expect(
+      verify(deployed, {
+        scope: { ...f.scope, ecosystem: "Maven", component },
+        version,
+        evidence: [
+          positive.evidence[0]!,
+          { ...positive.evidence[1]!, path, endLine },
+        ],
+      }),
+    ).rejects.toThrow("version");
   const embedded = {
     embeddedComponent: "test:fixture-parser",
     evidence: [

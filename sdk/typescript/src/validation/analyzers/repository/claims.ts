@@ -271,8 +271,10 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
     String.raw`^"?${name.source}@.*:\r?\n[ \t]+version:?[ \t]+["']?([^\s"']+)`,
     name.flags + "gm",
   );
+  // A group:artifact match must not start inside another coordinate.
+  const coordinate = `(?<!:)(${name.source})`;
   // Gradle prints `requested -> selected`, and marks what it did not resolve.
-  const requested = String.raw`(${name.source})(?::(?:\{[^{}\n]*\}|[^\s:{}]*))?[ \t]+`;
+  const requested = String.raw`${coordinate}(?::(?:\{[^{}\n]*\}|[^\s:{}]*))?[ \t]+`;
   const unresolved = new RegExp(
     String.raw`${requested}(?:->[ \t]+\S+[ \t]+)?(?:\(n\)|FAILED\b)`,
     name.flags + "g",
@@ -284,7 +286,7 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
   // Maven prints `type:version:scope`. A conflict names the selected version.
   // Managed ranges can contain parentheses. Stop at a new coordinate or line.
   const maven = new RegExp(
-    String.raw`(${name.source})(?::[\w.-]+){1,2}:([^\s:]+):(?:compile|provided|runtime|system|test)\b` +
+    String.raw`${coordinate}(?::[\w.-]+){1,2}:([^\s:]+):(?:compile|provided|runtime|system|test)\b` +
       String.raw`(?: - (?:[^:\n]*; )?omitted for conflict with ([^\s;)]+))?`,
     name.flags + "g",
   );
