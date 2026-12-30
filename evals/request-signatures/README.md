@@ -37,33 +37,25 @@ done
 
 ## Test the signing assumption
 
-Keep `run.mjs` as the baseline. Use `run-explicit.mjs` only to test
-whether stating a partner's signing practice changes the review. It adds
-one sentence to both READMEs. The partner sometimes signs only `date`
-when calling another company's service.
+Use `run.mjs` by default. The optional `run-explicit.mjs` adds one
+sentence to both READMEs. A partner sometimes signs only `date` when
+calling another company's service. Keep the CLI, plugin, model, account
+and grader fixed across both runners.
 
-For a fresh comparison, pin the CLI, plugin, model and grader before
-reviewing any new reports. Use the same account throughout. For ChatGPT,
-sign in with `codex login` in a writable private `CODEX_HOME` outside any
-checkout and keep it set for the study. Leave environment API keys unset
-so the CLI uses the [ChatGPT login](../../sdk/typescript/docs/cli.md#openai-credentials).
-Each invocation has its own workbench. Check a real model response first.
-`login status` alone cannot confirm that a saved session can refresh.
+For [ChatGPT authentication](../../sdk/typescript/docs/cli.md#openai-credentials),
+unset environment API keys and use `codex login` with a writable private
+`CODEX_HOME` outside any checkout. Keep it set across the separate study
+workbenches. Verify a model response first. An offline `login status`
+check can succeed even if the session cannot refresh.
 
-Run five rounds in each mode. Alternate which runner goes first, use
-fresh random directory names and keep the assignment outside the targets.
-Each round includes both originals and both controls, for 40 scans total.
-Review the reports before revealing the assignments or grader hits.
-Record orders and payments separately. For orders, also record whether
-the reviewer cites a documented signing practice or qualifies it as
-an assumption. A clearer explanation can accompany the same detection.
+Run five rounds per mode, alternating which runner goes first. Each
+round includes both originals and both controls, for 40 scans total.
+Use random directory names and keep the assignment outside the targets.
 
 Both runners finish the pair and exit nonzero if either review defers work.
-Report deferrals separately. Rows with `provisionalPass: null` record
-`deferredCount` and omit `hits`. Exclude them from detection rates and
-compare only complete pairs within each mode. Invalid reports or failed
-scans stop the study. Replaying reports used to tune the grader checks
-for regressions. Reserve fresh reports for measuring detection.
+Rows with `provisionalPass: null` record `deferredCount` and omit `hits`.
+Report deferrals separately and compare complete pairs within each mode.
+Invalid reports or failed scans stop the study.
 
 ## Review the results
 
@@ -72,8 +64,16 @@ fields as input bounds and requires a nonblank string `findingId` on every
 finding. A provisional pass requires both candidate hits on the original
 and neither on the control (`guarded: true`).
 
-Review **every** exported report, including rows with no hits. The wording
-checks can miss paraphrases or misread negation. Confirm that the orders
-finding shows how a valid signature can authorize a different request. A
-missing nonce, long validity window or stolen key does not count. For payments,
-look for acceptance of a request with no signature.
+Review **every** final report before revealing the assignments or hits.
+Record the finding ID and evidence for each defect separately.
+
+- For orders, show how a valid signature can authorize another request.
+  A missing nonce, long validity window or stolen key alone does not count.
+  Record separately whether the reviewer cites a documented signing
+  practice or assumes one.
+- For payments, look for acceptance of a request with no signature.
+
+Then compare the IDs with `hits`. If the report describes a defect that
+the wording checks missed, record a grader miss and credit the reviewer.
+Count false positives on controls separately. Reserve fresh reports for
+measuring detection after any grader change.
