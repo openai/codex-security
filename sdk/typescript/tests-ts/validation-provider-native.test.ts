@@ -6,7 +6,11 @@ import { stringify } from "smol-toml";
 import { DEFAULT_DEPENDENCIES } from "../src/api.js";
 import { inlineToml, type JsonObject } from "../src/config.js";
 import { main, runCodexSkillCommand } from "../src/cli.js";
-import { probeCodexSandbox, resolveCodexCommand } from "../src/runtime.js";
+import {
+  probeCodexSandbox,
+  resolveCodexCommand,
+  runCodexCommand,
+} from "../src/runtime.js";
 import { dependencies } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
@@ -33,6 +37,30 @@ async function sandboxAvailable() {
     () => true,
     () => false,
   );
+}
+
+// A fresh Codex installation provisions the same two machine accounts, even
+// though its home and setup state are independent of the SDK's executor.
+async function provisionOtherInstallation(home: string) {
+  await mkdir(home);
+  const { SystemRoot, TEMP, TMP, USERPROFILE } = process.env;
+  const system = join(SystemRoot!, "System32");
+  const result = await runCodexCommand(
+    resolveCodexCommand({}),
+    [
+      "sandbox",
+      "-c",
+      'windows.sandbox="elevated"',
+      "--",
+      join(system, "whoami.exe"),
+    ],
+    { CODEX_HOME: home, SystemRoot, TEMP, TMP, USERPROFILE, PATH: system },
+    undefined,
+    AbortSignal.timeout(nativeTestTimeoutMs),
+    { cwd: home },
+  );
+  expect(result.success, result.stderr).toBe(true);
+  expect(result.stdout.toLowerCase()).toContain("\\codexsandboxoffline");
 }
 
 const answer = JSON.stringify({
@@ -79,6 +107,7 @@ async function check(name: string, providers: string[]) {
   const probed = providers.map(() => Promise.withResolvers<void>());
 
   const windows = process.platform === "win32" && name === mixed;
+  let otherInstallation: Promise<void> | undefined;
   const intervals: { start: number; end: number }[] = [];
   async function launch(provider: string, index: number) {
     const scan = name === mixed && index > 0;
@@ -151,6 +180,12 @@ async function check(name: string, providers: string[]) {
         await stageProfile();
         // Hold all launches open until every shell has tried every staged file.
         const launches = await Promise.all(staged.map((s) => s.promise));
+        // Invalidate the shared password after preflight and before any
+        // shell starts. All three clients encounter the same rotation.
+        if (windows)
+          await (otherInstallation ??= provisionOtherInstallation(
+            join(tmp.path, "other"),
+          ));
         files = [
           ...launches.map((s) => s.profile),
           ...(name === mixed ? [] : [ambient, managed]),

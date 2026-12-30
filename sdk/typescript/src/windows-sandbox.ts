@@ -11,7 +11,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import { stringify } from "smol-toml";
 import { isBundledExecutable } from "./codex-sdk-environment.js";
 import { SandboxUnavailableError } from "./errors.js";
@@ -65,8 +65,19 @@ export async function windowsSandbox(
       environments: [
         {
           id: "windows",
-          program: command.command,
-          args: ["exec-server", "--listen", "stdio"],
+          program: process.execPath,
+          cwd: executor,
+          args: [
+            ...(process.versions["bun"] ? ["--no-env-file"] : []),
+            join(
+              import.meta.dirname,
+              "windows-executor" + extname(import.meta.filename),
+            ),
+            command.command,
+            "exec-server",
+            "--listen",
+            "stdio",
+          ],
           // Only the client talks to the provider. Different loopback proxies
           // would force the offline executor to reprovision its firewall.
           env: {
@@ -98,8 +109,8 @@ export async function windowsSandbox(
           );
       }
 
-      // Serialize only cold setup and registration. Model and tool launches
-      // never hold this lock. Let Codex itself check and repair stale logons.
+      // The executor takes this same lock during native logon. A second
+      // client can join a running scan without an extra setup probe.
       if (!(await readdir(active)).length)
         await checkLogon(command, executor, signal);
       const name = `codex-security-executor-${process.pid}-${randomUUID()}`;

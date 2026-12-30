@@ -239,10 +239,17 @@ homes to start the executors over standard input and output. It preserves
 existing custom environments. Protecting linked credentials during concurrent
 runs requires file symlink permissions.
 
-Other Codex installations can still reset the machine's sandbox passwords.
-If Windows reports `CreateProcessWithLogonW failed: 1326`, let other setup
-processes finish before retrying. Error 1909 means the sandbox account is
-locked. Wait for the Windows lockout period to expire before retrying.
+Windows sandbox accounts are shared across installations. If another Codex
+home resets their passwords during a scan, the SDK lets one executor repair
+the login before its peers try to start. This coordinates shell startup and
+sandboxed filesystem requests. The shells can run concurrently, and the SDK
+does not replay commands or provider requests.
+
+An independent installation can reset the password again during native
+recovery. If Windows reports `CreateProcessWithLogonW failed: 1326` after
+recovery, let other setup processes finish before retrying. Error 1909 means
+the sandbox account is locked. Wait for the Windows lockout period to expire
+before retrying.
 
 Temporary files are removed when validation exits or the SDK client closes.
 An abrupt exit can leave files behind. Saved private replay settings persist
