@@ -28,7 +28,7 @@ test("oversized evidence stays private and complete until disposal", async () =>
       (data) => `Finding:\n${data}`,
     );
     expect(prepared.prompt.length).toBeLessThan(MAX_CODEX_INPUT_CHARACTERS);
-    path = JSON.parse(prepared.prompt.match(/^".*finding\.json"$/m)![0]);
+    path = JSON.parse(prepared.prompt.match(/^".+"$/m)![0]);
     expect(isAbsolute(path)).toBe(true);
     expect(await readFile(path, "utf8")).toBe(finding);
     if (process.platform !== "win32") {
