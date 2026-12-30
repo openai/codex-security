@@ -18,7 +18,10 @@ import { prepareDependencyReview } from "#dependency-runtime";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import {
+  McpError,
+  type CallToolResult,
+} from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
 import {
   remediationAction,
@@ -2186,7 +2189,14 @@ async function logUserInputFailure(
   server: McpServer,
   error: unknown,
 ): Promise<void> {
-  const errorData = boundedErrorData(error);
+  // The host can echo the question or answer in an error. Never log host text.
+  const errorData = {
+    name: error instanceof McpError ? "McpError" : "Error",
+    message: "User-input elicitation failed.",
+    ...(error instanceof McpError && Number.isSafeInteger(error.code)
+      ? { code: error.code }
+      : {}),
+  };
   try {
     await server.sendLoggingMessage({
       level: "warning",
@@ -2202,20 +2212,6 @@ async function logUserInputFailure(
       JSON.stringify(errorData),
     );
   }
-}
-
-function boundedErrorData(error: unknown): { message: string; name: string } {
-  const name =
-    error instanceof Error && error.name.trim() ? error.name : "UnknownError";
-  return {
-    name: name.slice(0, 128),
-    message: (error instanceof Error
-      ? error.message
-      : typeof error === "string"
-        ? error
-        : "Unknown user-input elicitation failure."
-    ).slice(0, 1000),
-  };
 }
 
 function deepScanTerminalResult(

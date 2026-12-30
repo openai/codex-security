@@ -60,40 +60,51 @@ export class CodexSecurityStdioTransport extends StdioServerTransport {
     const line = serializeMessage(message);
     const bytes = Buffer.byteLength(line, "utf8");
     if (bytes <= NATIVE_STDIO_LINE_LIMIT_BYTES) {
-      if (!receipt || !("result" in message)) return super.send(message);
       await this.writeResult(line);
-      await receipt();
+      if ("result" in message) await receipt?.();
       return;
     }
 
-    return super.send({
-      jsonrpc: "2.0",
-      id: message.id,
-      error: {
-        code: ErrorCode.InternalError,
-        message:
-          `MCP response size ${bytes} bytes exceeds the native stdio line limit of ${NATIVE_STDIO_LINE_LIMIT_BYTES} bytes. ` +
-          "For paged reads, reduce the requested page byte budget and retry the same page. " +
-          "The operation may already have completed; check its result before repeating a write.",
-      },
-    });
+    return this.writeResult(
+      serializeMessage({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: {
+          code: ErrorCode.InternalError,
+          message:
+            `MCP response size ${bytes} bytes exceeds the native stdio line limit of ${NATIVE_STDIO_LINE_LIMIT_BYTES} bytes. ` +
+            "For paged reads, reduce the requested page byte budget and retry the same page. " +
+            "The operation may already have completed; check its result before repeating a write.",
+        },
+      }),
+    );
   }
+
+  private readonly pending = new Set<(error: Error) => void>();
+  private unwatch?: () => void;
 
   private writeResult(line: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      // A disconnected stdout can close without invoking the write callback.
-      const cleanup = finished(this.stdout, { readable: false }, (error) => {
-        cleanup();
-        reject(
-          error ?? new Error("stdout closed before the MCP result was written"),
-        );
+      // stdout can close without firing a write callback. Share one watcher
+      // across concurrent requests, removing it once all responses finish.
+      this.unwatch ??= finished(this.stdout, { readable: false }, (error) => {
+        this.unwatch?.();
+        this.unwatch = undefined;
+        const failure =
+          error ?? new Error("stdout closed before the MCP result was written");
+        for (const fail of this.pending) fail(failure);
+        this.pending.clear();
       });
+      this.pending.add(reject);
       this.stdout.write(line, (error) => {
         if (error) {
-          // Keep the error listener for the stream event emitted after this callback.
+          // Leave the watcher until the stream emits its error event.
           reject(error);
-        } else if (!this.stdout.destroyed) {
-          cleanup();
+        } else if (!this.stdout.destroyed && this.pending.delete(reject)) {
+          if (!this.pending.size) {
+            this.unwatch?.();
+            this.unwatch = undefined;
+          }
           resolve();
         }
       });

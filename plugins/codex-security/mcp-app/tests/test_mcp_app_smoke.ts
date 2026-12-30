@@ -760,17 +760,21 @@ test("form elicitation returns the caller's answers and logs failures without th
   }
   const failed = await ask();
   assert.ok(failed.prompt.params.message.startsWith(choice.question));
-  server.sendError(failed.prompt.id, -32603, "Fixture elicitation failure");
+  server.sendError(
+    failed.prompt.id,
+    -32098,
+    "Cannot answer " + choice.question,
+  );
   assert.deepEqual(await failed.result(), { status: "unavailable" });
   const { params: log } = await server.waitForMessage(
     (m) =>
       m.method === "notifications/message" &&
-      m.params.data.error?.message?.includes("Fixture elicitation failure"),
+      m.params.data.error?.code === -32098,
   );
   assert.equal(log.data.event, "elicitation_failed");
   assert.equal(log.level, "warning");
   assert.equal(log.logger, "codex-security.user-input");
-  assert.match(log.data.error.message, /Fixture elicitation failure/);
+  assert.equal(log.data.error.name, "McpError");
   assert.equal(log.data.error.stack, undefined);
   assert.ok(!JSON.stringify(log.data).includes(choice.question));
 });
