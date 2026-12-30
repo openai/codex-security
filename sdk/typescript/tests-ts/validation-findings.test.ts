@@ -599,25 +599,6 @@ test("validates a finding or list and skips empty exports with blank config vari
   expect(investigate).toHaveBeenCalledTimes(2);
 });
 
-test("validates tracker exports with numeric IDs and empty fields", async () => {
-  const { input, validate } = await fixture();
-  // The fields follow GitLab's vulnerabilities API.
-  await writeJson(input, [
-    { id: 1, title: "Weak generator", description: null },
-    { id: null, title: " ", summary: "", description: "Unescaped input" },
-  ]);
-  const result = await validate(input, (_, output) => {
-    const assessments = [assessment, { ...assessment, index: 1 }];
-    output!.stdout.write(JSON.stringify({ assessments }));
-    return 0;
-  });
-  expect(result.status, result.stderr).toBe(0);
-  expect(JSON.parse(result.stdout).vulnerabilities).toMatchObject([
-    { id: "1", title: "Weak generator" },
-    { id: "finding-2", title: "Unescaped input" },
-  ]);
-});
-
 test("hosted commands leave similar and explicitly literal findings alone", async () => {
   const { run } = await fixture();
   const onCodex = mock(respondWithAssessment);
@@ -675,9 +656,6 @@ test("rejects invalid inputs, conflicting dependency options and existing report
     ["{"],
     ['{"findings":[{}]}'],
     [JSON.stringify([finding, finding])],
-    [JSON.stringify({ ...finding, summary: {} })],
-    ['{"id":12345678901234567890,"title":"Rounded ID"}'],
-    [JSON.stringify([1, "1"].map((id) => ({ id, title: finding.title })))],
     [JSON.stringify(finding), "--vuln-description", "Package issue"],
     [JSON.stringify(finding), "--analyzer-input", "stacks=missing.json"],
     [JSON.stringify(finding), "--report-file", report],

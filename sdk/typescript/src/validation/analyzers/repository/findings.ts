@@ -30,7 +30,7 @@ const optionalText = z
   .string()
   .nullish()
   .transform((value) => value?.trim() || undefined);
-// JSON.parse rounds integers above 2^53, which would change the ID.
+// JSON.parse can round IDs outside the safe integer range.
 const optionalId = optionalText.or(z.int().transform(String));
 const finding = z.looseObject({
   occurrenceId: optionalId,
@@ -97,7 +97,7 @@ function readFindings(inputs: FindingInput[]) {
     const parsed = finding.safeParse(fields);
     if (!parsed.success)
       throw new CodexSecurityError(
-        `Invalid finding at index ${index}. Expected an object with text fields and text or integer IDs.`,
+        `Invalid finding at index ${index}. Expected an object with text fields and IDs that are strings or safe integers.`,
       );
     const data = parsed.data;
     const title = data.title ?? data.summary ?? data.description;

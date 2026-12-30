@@ -151,3 +151,31 @@ test("keeps Continuum artifacts and the source ID in a capture or its normalized
     ]);
   }
 });
+
+test("normalizes tracker IDs and blank fields only in the report", async () => {
+  const rows = [
+    { id: 1, title: "Weak generator", description: null },
+    { id: null, title: " ", summary: "", description: "Unescaped input" },
+    { occurrenceId: "", findingId: 0, id: 2, title: null, summary: "Caller" },
+  ];
+  expect(await checkFindings(rows, rows)).toMatchObject([
+    { id: "1", title: "Weak generator" },
+    { id: "finding-2", title: "Unescaped input" },
+    { id: "0", title: "Caller" },
+  ]);
+});
+
+test("rejects malformed fields, unsafe IDs and duplicate IDs before investigation", async () => {
+  const row = { id: 1, title: "Unchecked input" };
+  const investigate = mock(() => 1);
+  for (const [input, error] of [
+    [{ ...row, summary: {} }, "Invalid finding"],
+    [{ ...row, id: 2 ** 53 }, "safe integer"],
+    [[row, { ...row, id: "1" }], "Duplicate finding ID: 1"],
+  ] as const) {
+    const result = await validate(input, investigate);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain(error);
+  }
+  expect(investigate).not.toHaveBeenCalled();
+});
