@@ -146,11 +146,14 @@ function matches(
 
 export const isPythonVersion = (version: string) => !!parse(version);
 
+// Source tags can put a package name before the release or a label after it,
+// as in gradio@3.50.2, ray-0.7.0, 0.9-doduo and 2.0.svn.r42.
+const taggedRelease = /^(?:@?[a-z][\w./-]*?[@-])?v?(\d+(?:\.\d+)+)(?!\.?\d)/iu;
+
 function unrelatedSourceTag(name: string, candidate: Version) {
   if (name === "trunk" || name === "nightly-binary") return true;
-  const core = name.replace(/^py[23]-|(?:-git|\.fix\d+|\.svn\.r\d+)$/u, "");
-  if (core === name) return false;
-  const tag = parse(core);
+  const core = taggedRelease.exec(name)?.[1];
+  const tag = core && parse(core);
   return !!tag && compareRelease(tag, candidate) !== 0;
 }
 
