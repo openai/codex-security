@@ -23,6 +23,7 @@ import {
   codexSecurityCredentialHome,
   codexSecurityHasStoredFileCredentials,
   credentialHomeUsesFileStorage,
+  refreshSharedLogin,
   withCredentialHomeLock,
   expandHome,
 } from "./runtime.js";
@@ -305,6 +306,7 @@ export async function readCloudCredentials(
         ) {
           throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
         }
+        await refreshSharedLogin(dedicatedHome);
         if (await codexSecurityHasStoredFileCredentials(dedicatedHome)) {
           if (await credentialHomeUsesFileStorage(dedicatedHome))
             return readCloudLoginFile(dedicatedHome);
