@@ -1,3 +1,4 @@
+import { shouldScheduleNativeSandboxTests } from "./support/native-sandbox.js";
 import type { CodexOptions, ThreadOptions } from "@openai/codex-sdk";
 import { preparedRuntime } from "./support/api-events.js";
 import { policyGit, policyPlugin } from "./support/security-policy.js";
@@ -194,21 +195,6 @@ function macOsSandboxUnavailable(): boolean {
     result.exitCode !== 0 &&
     new TextDecoder().decode(result.stderr).trim() ===
       "sandbox-exec: sandbox_apply: Operation not permitted"
-  );
-}
-
-function shouldScheduleNativeSandboxTests(
-  platform: NodeJS.Platform,
-  environment: NodeJS.ProcessEnv,
-): boolean {
-  if (platform !== "win32") return true;
-  const setting =
-    environment["CODEX_SECURITY_TEST_WINDOWS_SANDBOX"]?.toLowerCase();
-  if (setting === "1" || setting === "true") return true;
-  if (setting === "0" || setting === "false") return false;
-  return (
-    environment["GITHUB_ACTIONS"] === "true" &&
-    environment["RUNNER_ENVIRONMENT"] === "github-hosted"
   );
 }
 
@@ -959,6 +945,21 @@ ca-certificate = "~/certificates/ca.pem"
           "sandbox",
           "--config",
           "permissions.codex_security_scan.network.enabled=true",
+          // Mirror the SDK launch. Windows needs named read roots for a
+          // private checkout and the plugin containing the helper.
+          ...(process.platform === "win32"
+            ? [
+                "--config",
+                "permissions.codex_security_scan.filesystem=" +
+                  inlineToml({
+                    ":root": "read",
+                    ":workspace_roots": "write",
+                    [codexHome]: { ".": "deny" },
+                    [repository]: { ".": "read" },
+                    [PLUGIN_ROOT]: { ".": "read" },
+                  }),
+              ]
+            : []),
           "--permission-profile",
           "codex_security_scan",
           "--cd",

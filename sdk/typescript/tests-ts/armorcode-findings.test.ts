@@ -202,6 +202,7 @@ test.each(["local", "cloud"] as const)(
     const link = "https://armorcode.example/1";
     const scoped = "https://[fe80::1%25eth0]/finding/1";
     const future = "https://[vF.example]:service/finding/2";
+    const ipv6 = "https://[::1]:non-numeric/finding";
     const { findings, excluded } = normalizeArmorCodeFindings(
       [
         { id: 1, title: "Primary", findingUrl: link },
@@ -215,11 +216,12 @@ test.each(["local", "cloud"] as const)(
         { id: 9, title: "Scoped IPv6", findingUrl: scoped },
         { id: 10, title: "IPvFuture", url: future },
         { id: 11, title: "Bad host", url: "https://[example.test]/1" },
+        { id: 12, title: "IPv6 named port", url: ipv6 },
       ],
       target,
     );
     const urls = findings.map((f) => f.evidence.url);
-    expect(urls).toEqual([link, link, null, null, null, scoped, future]);
+    expect(urls).toEqual([link, link, null, null, null, scoped, future, ipv6]);
     expect(excluded.map((e) => e.position)).toEqual([6, 7, 8, 11]);
   },
 );

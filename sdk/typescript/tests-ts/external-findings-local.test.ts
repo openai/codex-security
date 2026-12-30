@@ -1,5 +1,5 @@
+import { workbenchJsonInProcess } from "./support/workbench-fixtures.js";
 import * as fs from "node:fs/promises";
-import { expectLookupCancellation } from "./external-findings-local-helpers.js";
 import {
   buildNodeModule,
   runTestInSubprocess,
@@ -29,7 +29,10 @@ import {
   type StoredExternalFinding,
   type NormalizedLocalImportOptions,
 } from "../src/external-findings-local.js";
-import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import {
+  expectLookupCancellation,
+  localFindingsFixture,
+} from "./external-findings-local-helpers.js";
 
 async function fixture(
   options: Parameters<typeof localFindingsFixture>[0] = {},
@@ -55,17 +58,6 @@ async function fixture(
     read: (id?: string) =>
       listLocalExternalFindings({ repository, id }, { environment }),
     match: (...urls: string[]) => prepareAt(repository, environment, urls),
-    save: async (
-      data: ExternalFindings,
-      options: Partial<NormalizedLocalImportOptions> = {},
-    ) =>
-      (
-        await prepareNormalizedLocalImport(
-          data,
-          { repository, ...source, ...options },
-          { environment },
-        )
-      ).import(),
   };
 }
 
@@ -370,7 +362,25 @@ describe("local normalized scanner findings", () => {
   });
 
   test("upserts reordered and changed exports without deleting omitted records or mixing namespaces", async () => {
-    const { root, save, read, environment } = await fixture();
+    const { repository, root, environment } = await fixture();
+    // The preceding test covers the packaged helper. Use its SQLite dispatcher for the upsert matrix.
+    const dependencies: LocalExternalImportDependencies = {
+      environment,
+      runWorkbench: workbenchJsonInProcess,
+    };
+    const read = (path = repository, id?: string) =>
+      listLocalExternalFindings({ repository: path, id }, dependencies);
+    async function save(
+      data: ExternalFindings,
+      options: Partial<NormalizedLocalImportOptions> = {},
+    ) {
+      const prepared = await prepareNormalizedLocalImport(
+        data,
+        { repository, ...source, ...options },
+        dependencies,
+      );
+      return prepared.import();
+    }
     const initial = await save(input());
     const reordered = input();
     reordered.findings.reverse();
@@ -386,35 +396,30 @@ describe("local normalized scanner findings", () => {
     changed.findings[0]!.evidence.severity = "critical";
     const updated = await save(changed);
     expect(updated.counts).toEqual({ created: 0, updated: 1, unchanged: 0 });
-    expect(updated.findings[0]).toMatchObject({
-      id: initial.findings[0]!.id,
+    expect(updated.findings[0]).toEqual({
+      ...initial.findings[0]!,
+      evidence: changed.findings[0]!.evidence,
       version: 2,
-      createdAt: initial.findings[0]!.createdAt,
+      updatedAt: expect.any(String),
     });
-    expect(await read(initial.findings[1]!.id)).toEqual([initial.findings[1]!]);
-    const otherSource = await save(changed, {
-      sourceKey: "other-project/main",
-    });
-    const otherProvider = await save(changed, { provider: "endor" });
-    const otherRepository = join(root, "other-repository");
-    await mkdir(otherRepository);
-    const otherCheckout = await save(changed, {
-      repository: otherRepository,
-    });
-    expect(
-      new Set(
-        [updated, otherSource, otherProvider, otherCheckout].map(
-          (result) => result.findings[0]!.id,
-        ),
-      ).size,
-    ).toBe(4);
-    expect(
-      await listLocalExternalFindings(
-        { repository: otherRepository },
-        { environment },
-      ),
-    ).toEqual(otherCheckout.findings);
-    expect(await read()).toHaveLength(4);
+    const omitted = initial.findings[1]!;
+    expect(await read(repository, omitted.id)).toEqual([omitted]);
+    const other = join(root, "other-repository");
+    await mkdir(other);
+    const primary = [
+      omitted,
+      ...updated.findings,
+      ...(await save(changed, { sourceKey: "other-project/main" })).findings,
+      ...(await save(changed, { provider: "endor" })).findings,
+    ];
+    const secondary = (await save(changed, { repository: other })).findings;
+    expect(new Set([...primary, ...secondary].map(({ id }) => id)).size).toBe(
+      5,
+    );
+    expect(await read(other)).toEqual(secondary);
+    const rows = await read();
+    expect(rows).toHaveLength(4);
+    expect(new Set(rows)).toEqual(new Set(primary));
   });
 
   test("preparation and cancellation leave the database untouched", async () => {
@@ -586,7 +591,7 @@ describe("local normalized scanner findings", () => {
                 }),
               )
             : input(),
-          { repository, ...source, provider: snyk ? "snyk" : source.provider },
+          { repository, ...source },
           dependencies,
         );
       const prepared = operation === "import" ? await prepare() : undefined;

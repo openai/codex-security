@@ -1,3 +1,4 @@
+import * as activities from "../src/observed-activities.js";
 import {
   observedEventKey,
   saveLiveActivityPaths,
@@ -13,7 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { unlinkSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, toNamespacedPath } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
@@ -263,6 +264,29 @@ describe("saved scan logs", () => {
     expect(result.events.slice(1).map((e) => e["event"])).toEqual([a, b, b, c]);
   });
 
+  test("does not export a later turn from a replaced worker log", async () => {
+    const home = await temporaryHome();
+    const worker = "019f9e4d-b3ba-7000-8000-000000000002";
+    const later = "019f9e4d-b3ba-7000-8000-000000000009";
+    await writeSession(home, "parent");
+    const path = await writeSession(home, worker, [], { parent: "parent" });
+    const other = await writeSession(home, "foreign", [
+      taskEvent("task_started", later),
+      legacyMessage("Foreign message"),
+    ]);
+    // Replace the selected file after indexing, before replay reopens it.
+    const read = activities.readActivityPaths;
+    using _swap = spyOn(activities, "readActivityPaths").mockImplementationOnce(
+      async (...args) => {
+        await rename(other, path);
+        return read(...args);
+      },
+    );
+    await expect(readParentLogs(home)).rejects.toThrow(
+      "Saved log ownership changed",
+    );
+  });
+
   test("a prefix, equal copy or longer divergence cannot displace the first complete rollout", async () => {
     const a = legacyMessage("one");
     const b = legacyMessage("two");
@@ -399,7 +423,9 @@ describe("saved scan logs", () => {
     const artifacts = join(original, "artifacts");
     const deep = join(artifacts, "deep_discovery");
     const casing = (path: string) =>
-      process.platform === "win32" ? path.toUpperCase() : path;
+      process.platform === "win32"
+        ? toNamespacedPath(path.toUpperCase())
+        : path;
     const completedAt = "2026-08-11T12:03:00.124Z";
     await writeSession(home, "parent", [], { cwd: original, timestamp: start });
     await writeSession(home, "worker", [], {
