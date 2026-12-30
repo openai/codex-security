@@ -26,15 +26,13 @@ export async function* sessionLines(
   const file = createReadStream(path);
   const stream =
     decompressor !== null ? pipeline(file, decompressor, () => {}) : file;
-  const lines = jsonLines(stream);
   try {
-    yield* lines;
+    yield* jsonLines(stream);
   } catch (error) {
     const decodeError = decompressor?.decodeError;
     if (!damage || !decodeError || error !== decodeError) throw error;
     damage.error ??= decodeError;
   } finally {
-    lines.destroy();
     stream.destroy();
   }
 }

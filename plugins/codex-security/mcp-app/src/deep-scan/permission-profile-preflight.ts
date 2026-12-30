@@ -18,6 +18,7 @@ import { executablePathForSpawn } from "../executable-path.js";
 import {
   isPermissionProfileFallbackWarning,
   jsonLines,
+  jsonLineStream,
   profileConfigOverrides,
 } from "../../../scripts/codex_profile.mjs";
 
@@ -583,7 +584,7 @@ export async function withPreflightClient<T>(
 class AppServerPreflightClient {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly childClose: Promise<void>;
-  private readonly stdoutLines: ReturnType<typeof jsonLines>;
+  private readonly stdoutLines: ReturnType<typeof jsonLineStream>;
   private pending: PendingRequest | undefined;
   private nextId = 1;
   private readonly stderr: Buffer[] = [];
@@ -626,7 +627,8 @@ class AppServerPreflightClient {
       });
     });
     this.child.stderr.on("data", (chunk: Buffer) => this.stderr.push(chunk));
-    this.stdoutLines = jsonLines(this.child.stdout);
+    this.child.stdout.on("error", this.onStdioError);
+    this.stdoutLines = jsonLineStream(this.child.stdout);
     this.stdoutLines.on("data", (line: string) => this.consumeStdoutLine(line));
     this.stdoutLines.on("error", this.onStdioError);
     this.child.stdin.on("error", this.onStdioError);

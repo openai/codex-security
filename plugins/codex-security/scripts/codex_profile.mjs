@@ -203,7 +203,7 @@ function toml(value) {
 
 // readline also splits valid JSON strings at U+2028 and U+2029.
 // Pass the original text to JSON.parse, including any malformed escapes.
-export function jsonLines(input) {
+export function jsonLineStream(input) {
   const decoder = new StringDecoder("utf8");
   let pending = "";
   let afterCR = false;
@@ -222,15 +222,33 @@ export function jsonLines(input) {
       done();
     },
     flush(done) {
-      pending += decoder.end();
-      if (pending) this.push(pending);
+      if (input.readableEnded) {
+        pending += decoder.end();
+        if (pending) this.push(pending);
+      }
       done();
     },
   });
-  input.once("error", (error) => lines.destroy(error));
   // An early iterator return must not block a child still writing to stdout.
   lines.once("close", () => input.resume());
   return input.pipe(lines);
+}
+
+export function jsonLines(input) {
+  const lines = jsonLineStream(input);
+  let readError;
+  input.once("error", (error) => {
+    // Destroying the transform would discard complete buffered records.
+    readError = error;
+    lines.end();
+  });
+  return {
+    destroy: (error) => lines.destroy(error),
+    async *[Symbol.asyncIterator]() {
+      yield* lines;
+      if (readError) throw readError;
+    },
+  };
 }
 
 async function* execute(options, args, input, signal) {

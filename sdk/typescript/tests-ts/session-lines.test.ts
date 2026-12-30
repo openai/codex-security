@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
-import { sessionLines } from "../src/session-lines.js";
+import { type HeaderDamage, sessionLines } from "../src/session-lines.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "session-lines-");
@@ -14,6 +14,15 @@ test("the session reader returns lines from every concatenated frame", async () 
   const frame = zstdCompressSync(Buffer.from(`${line}\n`));
   await writeFile(path, Buffer.concat([frame, frame]));
   expect(await Array.fromAsync(sessionLines(path))).toEqual([line, line]);
+});
+
+test("a damaged rollout retains only newline-terminated events before the error", async () => {
+  const path = join(await temporaryDirectory(), "damaged.jsonl.zst");
+  const frame = zstdCompressSync(Buffer.from(`${line}\n{"incomplete":true}`));
+  await writeFile(path, Buffer.concat([frame, Buffer.from("bad frame")]));
+  const damage: HeaderDamage = {};
+  expect(await Array.fromAsync(sessionLines(path, damage))).toEqual([line]);
+  expect(damage.error).toBeInstanceOf(Error);
 });
 
 test.each(["rollout.jsonl", "rollout.jsonl.zst"])(

@@ -7,17 +7,30 @@ import assert from "node:assert/strict";
 import childProcess, { type SpawnOptions } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { parse as parseToml } from "smol-toml";
 import {
   createCodexProfileClient,
+  jsonLines,
   preflightProviderDefinitions,
   profileConfigOverrides,
 } from "../../scripts/codex_profile.mjs";
 import { syncBuiltinMocks } from "./import-module.ts";
 import { replaceEnvironment } from "./support/environment.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
+
+test("profile output delivers complete events before a read error", async () => {
+  const input = new PassThrough();
+  const lines = jsonLines(input)[Symbol.asyncIterator]();
+  const failure = new Error("read failed");
+  const first = lines.next();
+  input.write('{"done":true}\n{"incomplete":true}');
+  input.destroy(failure);
+  assert.deepEqual(await first, { value: '{"done":true}', done: false });
+  await assert.rejects(lines.next(), (error) => error === failure);
+});
 
 test("native startup provider metadata preserves identity and auth without private configuration", () => {
   const providers = {

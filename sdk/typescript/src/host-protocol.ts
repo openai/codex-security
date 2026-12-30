@@ -115,7 +115,7 @@ export async function runHostProtocol(
     stream?.destroy();
   };
   // Substituting U+FFFD can change request IDs and paths.
-  const lines = jsonLineStream(() => fail(-32700, "Invalid UTF-8."));
+  const lines = jsonLineStream(input, () => fail(-32700, "Invalid UTF-8."));
   let activeRun: Promise<void> | undefined;
   const send = async (message: object, onFlushed?: () => void) => {
     // Optional metadata rides the required write. It never opens another

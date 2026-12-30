@@ -2,7 +2,7 @@ import { Transform, type Readable } from "node:stream";
 
 // JSON strings may contain literal U+2028/U+2029. Frame on CR/LF only and
 // leave both valid and malformed escape sequences for JSON.parse.
-export function jsonLineStream(onInvalidUtf8?: () => void) {
+export function jsonLineStream(input: Readable, onInvalidUtf8?: () => void) {
   const decoder = new TextDecoder("utf-8", {
     fatal: !!onInvalidUtf8,
     ignoreBOM: true,
@@ -33,8 +33,11 @@ export function jsonLineStream(onInvalidUtf8?: () => void) {
       done();
     },
     flush(done) {
-      pending += decode();
-      if (pending) this.push(pending);
+      // Cancellation or a read error can end the transform mid-record.
+      if (input.readableEnded) {
+        pending += decode();
+        if (pending) this.push(pending);
+      }
       done();
     },
   });
@@ -50,9 +53,25 @@ export function jsonLineStream(onInvalidUtf8?: () => void) {
 }
 
 export function jsonLines(input: Readable) {
-  const lines = jsonLineStream();
-  input.once("error", (error) => lines.destroy(error));
+  const lines = jsonLineStream(input);
+  let readError: Error | undefined;
+  const close = () => {
+    input.unpipe(lines);
+    lines.end();
+  };
+  input.once("error", (error) => {
+    // Destroying the transform would discard complete buffered records.
+    readError = error;
+    close();
+  });
   // An early iterator return must not block a child still writing to stdout.
   lines.once("close", () => input.resume());
-  return input.pipe(lines);
+  input.pipe(lines);
+  return {
+    close,
+    async *[Symbol.asyncIterator](): AsyncGenerator<string> {
+      yield* lines;
+      if (readError) throw readError;
+    },
+  };
 }
