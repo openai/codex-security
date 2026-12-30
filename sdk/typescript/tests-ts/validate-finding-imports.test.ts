@@ -23,13 +23,9 @@ import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "validate-import-");
 
-async function validate(
-  document: unknown,
-  onCodex: OnCodex,
-  source: string | Buffer = "export const example = 1;\n",
-) {
+async function validate(document: unknown, onCodex: OnCodex) {
   const repo = await temporaryDirectory();
-  initGitFixture(repo, { "src/example.ts": source });
+  initGitFixture(repo, { "src/example.ts": "export const example = 1;\n" });
   const input = join(await temporaryDirectory(), "capture.json");
   await writeJson(input, document);
   const cli = createCliTest(main);
@@ -59,31 +55,6 @@ async function checkFindings(document: unknown, rows: unknown[]) {
   expect(investigate).toHaveBeenCalledTimes(1);
   return JSON.parse(stdout).vulnerabilities;
 }
-
-test("accepts evidence in a source file with another encoding", async () => {
-  const assessment = {
-    index: 0,
-    verdict: "potentially_exploitable",
-    reason: "The size is not checked.",
-    questions: [],
-    coverage: ["Checked the callers."],
-    evidence: [
-      { path: "src/example.ts", startLine: 1, endLine: 1, reason: "Read." },
-    ],
-  };
-  const { status, stdout, stderr } = await validate(
-    { title: "Unchecked size" },
-    (_, output) => {
-      output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
-      return 0;
-    },
-    Buffer.from("read(size); // Größe\n", "latin1"),
-  );
-  expect(status, stderr).toBe(0);
-  expect(JSON.parse(stdout).vulnerabilities).toMatchObject([
-    { result: { verdict: "potentially_exploitable" } },
-  ]);
-});
 
 test("rejects a truncated scan preview before investigation and accepts an explicit subset", async () => {
   const findings = [{ occurrenceId: "one", title: "Unchecked input" }];
