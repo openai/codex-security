@@ -242,8 +242,6 @@ describe("TypeScript package skeleton", () => {
       if (!step.run?.match(/^(node|bun) /)) continue;
       const result = await runCommand(bashCommand(), ["-e", "-c", step.run], {
         cwd: join(root, step["working-directory"] ?? "."),
-        // The fixture files only log their names. Run them in one process per suite.
-        env: { ...process.env, NODE_OPTIONS: "--test-isolation=none" },
       });
       expect(result.status, result.stdout + result.stderr).toBe(0);
       output += result.stdout;
