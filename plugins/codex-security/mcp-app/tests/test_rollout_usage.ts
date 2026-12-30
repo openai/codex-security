@@ -68,6 +68,29 @@ const receipt = (
     time,
   );
 
+async function readUsage(
+  lines: string[],
+  options: (typeof sessionCases)[number]["options"] & { isScanOwner?: boolean },
+) {
+  async function* source() {
+    for (const line of lines) yield Buffer.from(line);
+  }
+  const result = await readRolloutUsage(source(), {
+    ...options,
+    startedAt: timestamp(options.startedAt),
+    completedAt: timestamp(options.completedAt),
+  });
+  return {
+    tokens: result.tokens,
+    warnings: [...result.warnings].sort(),
+    updated:
+      result.tokensUpdatedAt === undefined
+        ? null
+        : isoformat(result.tokensUpdatedAt),
+    rates: Object.fromEntries(result.rateLimits),
+  };
+}
+
 test("rollout ownership, response receipts and late legacy classifications match saved usage records", async () => {
   const time = "2026-06-01T00:00:00.000001+00:00";
   function tokens(
@@ -113,26 +136,15 @@ test("rollout ownership, response receipts and late legacy classifications match
       completedTurnId?: string;
     } = {},
   ) {
-    async function* source() {
-      for (const line of lines) yield Buffer.from(line);
-    }
-    const result = await readRolloutUsage(source(), {
+    const result = await readUsage(lines, {
       threadId: owner,
-      startedAt: timestamp(start),
-      completedAt: timestamp(start),
+      startedAt: start,
+      completedAt: start,
       isScanOwner: true,
       resumeOwner: true,
       ...options,
     });
-    assert.deepEqual(result.tokens, expected);
-    assert.deepEqual([...result.warnings].sort(), warnings);
-    assert.deepEqual(Object.fromEntries(result.rateLimits), rates);
-    assert.equal(
-      result.tokensUpdatedAt === undefined
-        ? null
-        : isoformat(result.tokensUpdatedAt),
-      updated,
-    );
+    assert.deepEqual(result, { tokens: expected, warnings, updated, rates });
   }
   const turn = (id: string, events: string[], time = start) => [
     task(id, "task_started", time),
@@ -678,26 +690,8 @@ test("stored costs validate measured roles, coverage and completion", () => {
 // Reused records share a table so each case specifies only the event sequence.
 for (const { name, options, records, expected } of sessionCases) {
   test("session accounting " + name, async () => {
-    async function* source() {
-      for (const index of records) yield Buffer.from(sessions.records[index]);
-    }
-    const result = await readRolloutUsage(source(), {
-      ...options,
-      startedAt: timestamp(options.startedAt),
-      completedAt: timestamp(options.completedAt),
-    });
-    assert.deepEqual(
-      {
-        tokens: result.tokens,
-        warnings: [...result.warnings].sort(),
-        updated:
-          result.tokensUpdatedAt === undefined
-            ? null
-            : isoformat(result.tokensUpdatedAt),
-        rates: Object.fromEntries(result.rateLimits),
-      },
-      expected,
-    );
+    const lines = records.map((index) => sessions.records[index]);
+    assert.deepEqual(await readUsage(lines, options), expected);
   });
 }
 
