@@ -12,10 +12,9 @@ import {
   type Tokens,
 } from "./usage-values";
 
-export { usageCounts };
 type Payload = Record<string, unknown>;
 
-export function sessionParentThreadId(payload: Payload): string | undefined {
+function sessionParentThreadId(payload: Payload): string | undefined {
   const source = payload.source;
   const agent = isRecord(source) ? source.subagent : undefined;
   const spawn = isRecord(agent) ? agent.thread_spawn : undefined;

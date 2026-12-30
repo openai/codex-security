@@ -11,11 +11,11 @@ type LeadResult = {
   package?: string;
   versions?: string[];
   context?: SarifLeadContext;
+  match?: Pick<DependencyAlert, "ids" | "copies">;
 };
 
 export type LeadReport = { runs: LeadResult[][] } & (
-  | { sha256: string }
-  | { hasScores: boolean; matches: Pick<DependencyAlert, "ids" | "copies">[] }
+  { sha256: string } | { hasScores: boolean }
 );
 
 export const leadReference = z.strictObject({
@@ -37,14 +37,13 @@ function isAdvisoryId(id: string) {
 
 /** Resolve staged citations back to input results and known OSV issues. */
 export function indexLeadReports(reports: Map<string, LeadReport>) {
-  const inputs = [...reports.values()];
-  const matches = inputs.flatMap((input) =>
-    "matches" in input ? input.matches : [],
+  const results = [...reports.values()].flatMap((input) => input.runs.flat());
+  const dependencyIds = results.flatMap(({ match }) =>
+    match ? [match.ids] : [],
   );
-  const results = inputs.flatMap((input) => input.runs.flat());
-  const groups = matches
-    .map(({ ids }) => ids)
-    .concat(results.flatMap((row) => row.context?.aliasGroups ?? []));
+  const groups = dependencyIds.concat(
+    results.flatMap((row) => row.context?.aliasGroups ?? []),
+  );
   const roots = findingGroupRoots(groups.map((group) => group.map(normalize)));
   const aliases = Map.groupBy(roots.keys(), (id) => roots.get(id)!);
 
@@ -69,7 +68,7 @@ export function indexLeadReports(reports: Map<string, LeadReport>) {
       throw new Error(
         `Check the staged report name, zero-based result and original rule ID for ${report} runs[${run}].results[${result}].`,
       );
-    const { context, ...original } = alert;
+    const { context, match, ...original } = alert;
     const found = issues(alert);
     const imported = context?.findingLeadId !== undefined;
     const label = (imported ? context.findingLeadId : ruleId)?.toUpperCase();
@@ -92,8 +91,7 @@ export function indexLeadReports(reports: Map<string, LeadReport>) {
       cves,
       issues: found,
       sites: context?.sites,
-      copies:
-        "matches" in input ? (input.matches[result]?.copies ?? []) : undefined,
+      copies: "hasScores" in input ? (match?.copies ?? []) : undefined,
     };
   }
 
@@ -121,14 +119,14 @@ export function indexLeadReports(reports: Map<string, LeadReport>) {
   }
 
   // Start only if a dependency issue and a distinct second lead are citable.
-  const id = matches[0]?.ids[0];
+  const id = dependencyIds[0]?.[0];
   const first = id && roots.get(normalize(id));
   const canChain =
     first !== undefined && results.some((result) => !issues(result).has(first));
   return {
     reports,
     resolveChain,
-    hasDependencies: matches.length > 0,
+    hasDependencies: dependencyIds.length > 0,
     canChain,
   };
 }

@@ -1,8 +1,7 @@
-import { execFileSync } from "node:child_process";
+import { prepareReleasePackage } from "../../../docker/prepare-release-package.mjs";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 import { expect, test } from "bun:test";
 import { workflow } from "./support/workflow.js";
@@ -65,38 +64,19 @@ test("stages the verified scanner archive and retains its locked dependencies", 
       "node_modules/dependency": { version: "3.2.1", integrity: "unchanged" },
     };
     writeFileSync(archive, bytes);
-    writeFileSync(
-      runtimeLock,
+    const original = Buffer.from(
       JSON.stringify({ lockfileVersion: 3, packages }),
     );
-    const prepare = () =>
-      execFileSync(
-        process.execPath,
-        [
-          fileURLToPath(
-            new URL(
-              "../../../docker/prepare-release-package.mjs",
-              import.meta.url,
-            ),
-          ),
-          archive,
-          runtimeLock,
-          root,
-        ],
-        { stdio: "pipe" },
-      );
-    prepare();
+    writeFileSync(runtimeLock, original);
+    const prepare = () => prepareReleasePackage(archive, runtimeLock, root);
+    expect(prepare()).toEqual({ packages, original });
     expect(readFileSync(join(root, "scanner.tgz"))).toEqual(bytes);
+    const staged = { lockfileVersion: 3, packages: structuredClone(packages) };
+    staged.packages["node_modules/@openai/codex-security"].resolved =
+      "file:scanner.tgz";
     expect(
-      JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"))
-        .packages,
-    ).toEqual({
-      ...packages,
-      "node_modules/@openai/codex-security": {
-        ...scanner,
-        resolved: "file:scanner.tgz",
-      },
-    });
+      JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8")),
+    ).toEqual(staged);
     writeFileSync(archive, "changed scanner bytes");
     expect(prepare).toThrow(
       "Scanner archive differs from the release runtime lock",

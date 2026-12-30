@@ -2,12 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { runInNewContext } from "node:vm";
 import { renderDependencyCode } from "../src/validation/report/audit.js";
-import { prepareDependencyReport } from "../src/validation/report/model.js";
 import { renderDependencyReport } from "../src/validation/report/renderer.js";
 import { reportInteractions } from "../src/validation/report/ui.js";
 import {
   renderDependencyReportMarkdown,
-  summarizeDependencyReport,
+  renderDependencyReportSummary,
 } from "../src/validation/report/text.js";
 import {
   repositoryReport,
@@ -165,7 +164,7 @@ test("first-party results keep the supplied identity, verdict and cited evidence
   for (const output of [
     text(html),
     renderDependencyReportMarkdown(input),
-    summarizeDependencyReport(prepareDependencyReport(input)),
+    renderDependencyReportSummary(input),
   ]) {
     expect(output).toContain("F-7");
     expect(output).toContain("Profile update");
