@@ -12,6 +12,8 @@ import { join, parse, relative, sep, toNamespacedPath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+export const INVENTORY_FILENAME = "repositories.csv";
+
 function identity(dir: BigIntStats) {
   return `${dir.dev}:${dir.ino}`;
 }
@@ -103,7 +105,7 @@ function writeInventory() {
   };
   verify();
   if (process.platform === "win32") writeWindowsInventory(outputDir, csv);
-  else writeFileSync("repositories.csv", csv, { flag: "wx", mode: 0o600 });
+  else writeFileSync(INVENTORY_FILENAME, csv, { flag: "wx", mode: 0o600 });
   verify();
 }
 
@@ -113,7 +115,7 @@ function writeWindowsInventory(directory: string, csv: string) {
   const system = process.env["SystemRoot"]!;
   const shell = join(system, "System32", "WindowsPowerShell", "v1.0");
   const profile = userInfo().homedir;
-  const path = join(directory, "repositories.csv");
+  const path = join(directory, INVENTORY_FILENAME);
   const script = `
     $ErrorActionPreference = 'Stop'
     Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1"

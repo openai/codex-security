@@ -5,7 +5,6 @@ import {
   mkdir,
   readdir,
   readFile,
-  realpath,
   rename,
   symlink,
   writeFile,
@@ -21,6 +20,8 @@ import {
   type BulkScanDiscoveryDependencies,
   type BulkScanPrompt,
 } from "../src/bulk-scan-discovery.js";
+import { dependencies as cliDependencies } from "./cli-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(
@@ -541,6 +542,60 @@ describe("bulk scan repository discovery", () => {
     );
   });
 
+  test("recovers a wizard campaign through the confirmed path or its alias", async () => {
+    const root = await temporaryDirectory();
+    const store = await temporaryDirectory();
+    await symlink(store, join(root, "alias"), "junction");
+    const alias = join(root, "alias", "results");
+    const output = join(store, "results");
+    const { dependencies, messages } = wizard(root);
+    const cli = cliDependencies({
+      currentDirectory: root,
+      onConfig() {
+        throw new Error("Stop before checkout");
+      },
+    });
+    cli.bulkScan = dependencies;
+    const start = await expectCliExit(
+      2,
+      ["bulk-scan", "--output-dir", alias, "--no-chaining"],
+      cli,
+    );
+    expect(start.stderr).toContain("Stop before checkout");
+    const csv = join(output, "repositories.csv");
+    expect(messages.join("")).toContain(csv);
+    const recover = ["bulk-scan", csv, "--recover", "--json", "--output-dir"];
+    for (const path of [alias, output]) {
+      const { stdout } = await expectCliExit(
+        0,
+        [...recover, path, "--no-chaining"],
+        cli,
+      );
+      expect(JSON.parse(stdout)).toMatchObject({ total: 1, unstarted: 1 });
+    }
+    const changed = await expectCliExit(
+      2,
+      [...recover, output, "--chaining"],
+      cli,
+    );
+    expect(changed.stderr).toContain("manifest does not match");
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "creates the inventory without listing the parent directory",
+    async () => {
+      const parent = await temporaryDirectory();
+      const { dependencies } = wizard(parent);
+      await chmod(parent, 0o300);
+      try {
+        const result = await runBulkScanWizard(dependencies);
+        expect(await readFile(result!.inputPath, "utf8")).toContain(REVISION);
+      } finally {
+        await chmod(parent, 0o700);
+      }
+    },
+  );
+
   test.skipIf(process.platform === "win32").each(["parent", "sticky output"])(
     "rejects a %s made writable by others during confirmation",
     async (role) => {
@@ -565,7 +620,7 @@ describe("bulk scan repository discovery", () => {
   test.skipIf(process.platform === "win32")(
     "writes the inventory under the physical parent of an output alias",
     async () => {
-      const root = await realpath(await temporaryDirectory());
+      const root = await temporaryDirectory();
       const parent = join(root, "physical");
       await mkdir(join(parent, "child"), { recursive: true, mode: 0o755 });
       await symlink(join(parent, "child"), join(root, "alias"));

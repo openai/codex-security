@@ -6,7 +6,10 @@ import { stdin } from "node:process";
 import { Writable } from "node:stream";
 import type { Octokit } from "@octokit/core";
 import Papa from "papaparse";
-import { createInventory } from "./bulk-inventory-writer.js";
+import {
+  createInventory,
+  INVENTORY_FILENAME,
+} from "./bulk-inventory-writer.js";
 import { createAuthenticatedGitHub } from "./github.js";
 import {
   requireTrustedOutputAncestor,
@@ -173,7 +176,7 @@ export async function runBulkScanWizard(
     dependencies.currentDirectory(),
   );
   const outputDir = (await validateOutputDir(requested, true))!;
-  const inputPath = join(outputDir, "repositories.csv");
+  const inputPath = join(outputDir, INVENTORY_FILENAME);
   const reviewed = [];
   for (const path of [...pathAncestors(outputDir)].reverse()) {
     const entry = await lstat(path, { bigint: true }).catch(nullIfMissingFile);
@@ -183,16 +186,15 @@ export async function runBulkScanWizard(
     reviewed.push({ path, entry });
   }
   const anchor = reviewed.at(-1)!;
-  // Keep the reviewed directory alive across the prompt so its identity cannot be reused.
-  // Linux O_PATH also permits a parent with search but no read permission.
-  const held = await open(
-    anchor.path,
-    process.platform === "win32"
-      ? constants.O_RDONLY
-      : constants.O_DIRECTORY |
-          constants.O_NOFOLLOW |
-          (process.platform === "linux" ? 0x200000 : 0),
-  );
+  // Hold the directory through confirmation so its identity cannot be reused.
+  // Linux O_PATH and Darwin O_SEARCH need no permission to list its contents.
+  let flags = constants.O_RDONLY;
+  if (process.platform !== "win32") {
+    flags |= constants.O_DIRECTORY | constants.O_NOFOLLOW;
+    if (process.platform === "linux") flags |= 0x200000; // O_PATH
+    if (process.platform === "darwin") flags |= 0x40000000; // O_EXEC
+  }
+  const held = await open(anchor.path, flags);
   try {
     const info = await held.stat({ bigint: true });
     if (
@@ -372,7 +374,7 @@ async function validateWizardOutput(outputDir: string, metadata: BigIntStats) {
     throw new Error("Scan output must not be group- or world-writable.");
   }
 
-  for (const name of ["repositories.csv", "manifest.json", "results.jsonl"]) {
+  for (const name of [INVENTORY_FILENAME, "manifest.json", "results.jsonl"]) {
     if (!(await lstat(join(outputDir, name)).catch(nullIfMissingFile)))
       continue;
     throw new Error(
