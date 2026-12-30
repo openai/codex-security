@@ -3612,18 +3612,18 @@ export async function runCodexCommand(
   );
   const control = child.stdio[3] as Duplex | undefined;
   const output = captureCommandOutput(child, control);
-  control?.once("data", async () => {
+  const authorizeTransaction = async (channel: Duplex) => {
     // Keep cancellation active until the host authorizes the transaction.
-    try {
-      if (verifyImport) await verifyImport();
-    } catch (error) {
-      output.error = error instanceof Error ? error : new Error(String(error));
-      control.end("x");
-      return;
-    }
+    if (verifyImport) await verifyImport();
     signal?.removeEventListener("abort", abort);
     if (signal?.aborted) abort();
-    else control.end("!");
+    else channel.end("!");
+  };
+  control?.once("data", () => {
+    authorizeTransaction(control).catch((error: unknown) => {
+      output.error = error instanceof Error ? error : new Error(String(error));
+      control.end("x");
+    });
   });
   const completion = new Promise<CodexCommandResult>((resolve, reject) => {
     child.once("close", (exitCode) => {
