@@ -34,6 +34,27 @@ export function gitPathToHttpPath(bytes: string): string {
     );
 }
 
+/** Ignore the optional DNS root dot for provider classification only. */
+export function gitServiceHostname(hostname: string): string {
+  return hostname.replace(/\.$/u, "");
+}
+
+export function isPublicGitHost(host: string): boolean {
+  return (
+    host === "github.com" ||
+    host.endsWith(".ghe.com") ||
+    host === "gitlab.com" ||
+    host === "bitbucket.org"
+  );
+}
+
+// Never turn a repository name into an empty component or a dot segment.
+export function stripGitSuffix(path: string) {
+  return /(?:^|\/)\.{0,2}\.git$/u.test(path)
+    ? path
+    : path.replace(/\.git$/u, "");
+}
+
 // Compare repository paths without retaining user names or credentials. Keep
 // project names case-sensitive, including the portion after the host.
 export function repositoryOrigin(remote: string | null) {
@@ -57,9 +78,12 @@ export function repositoryOrigin(remote: string | null) {
   // URL.hostname encodes Unicode differently for HTTPS and SSH.
   const url = URL.parse(scp ? "ssh://" + authority : remote);
   if (!url?.hostname || authority.endsWith(":")) return;
-  let host = url.hostname.startsWith("[")
-    ? url.hostname
-    : authority.slice(authority.lastIndexOf("@") + 1).replace(/:\d+$/u, "");
+  const hostname = (
+    url.hostname.startsWith("[")
+      ? url.hostname
+      : authority.slice(authority.lastIndexOf("@") + 1).replace(/:\d+$/u, "")
+  ).toLowerCase();
+  let host = hostname;
   if (url.port && url.port !== (url.protocol === "ssh:" ? "22" : "443"))
     host += ":" + url.port;
   // Compare the paths sent to the server. HTTPS preserves escaped
@@ -72,10 +96,8 @@ export function repositoryOrigin(remote: string | null) {
   let end = rawPath.length;
   while (rawPath[start] === "/") start++;
   while (end > start && rawPath[end - 1] === "/") end--;
-  const trimmed = rawPath.slice(start, end);
-  // Removing a suffix must not turn a repository name into a dot segment.
-  const path = /(?:^|\/)\.{1,2}\.git$/u.test(trimmed)
-    ? trimmed
-    : trimmed.replace(/\.git$/u, "");
-  if (path) return JSON.stringify([host.toLowerCase(), path]);
+  let path = rawPath.slice(start, end);
+  if (isPublicGitHost(gitServiceHostname(hostname)))
+    path = stripGitSuffix(path);
+  if (path) return JSON.stringify([host, path]);
 }

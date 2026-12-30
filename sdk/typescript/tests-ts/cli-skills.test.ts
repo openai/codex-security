@@ -16,7 +16,6 @@ import { PassThrough, Readable, Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { parse as parseToml } from "smol-toml";
-import { estimateTokenCount, sliceByTokens } from "tokenx";
 import { parse as parseYaml } from "yaml";
 import {
   readSkillCommandOutput,
@@ -144,7 +143,8 @@ describe("CLI skill commands", () => {
         providerFamily: "openai",
       });
       expect(args[args.indexOf("--output-schema") + 1]).toBe(schemaPath);
-      expect(args[args.indexOf("--sandbox") + 1]).toBe("read-only");
+      expect(args).toContain('default_permissions="dependency_investigation"');
+      expect(args).not.toContain("--sandbox");
       expect(input).toMatch(/return only JSON/i);
       expect(input).not.toMatch(/assessment in prose/i);
       expect(input!.split("\n")).toContain(JSON.stringify(context));
@@ -354,6 +354,7 @@ describe("CLI skill commands", () => {
         for (const flag of [
           "--ignore-user-config",
           "--ephemeral",
+          'default_permissions="dependency_investigation"',
           "--json",
           'web_search="disabled"',
           "--skip-git-repo-check",
@@ -362,7 +363,6 @@ describe("CLI skill commands", () => {
         for (const [flag, value] of [
           ["--cd", directory],
           ["--thread-source", "security_validation"],
-          ["--sandbox", "read-only"],
         ] as const)
           expect(invocation[invocation.indexOf(flag) + 1]).toBe(value);
         expect(invocation.at(-1)).toBe("-");
@@ -1053,7 +1053,7 @@ describe("CLI skill commands", () => {
         model,
         model_reasoning_effort: effort,
         model_provider: "gateway",
-        model_providers: { gateway },
+        ...(command !== "validate" && { model_providers: { gateway } }),
         analytics: { enabled: analytics },
         daybreak,
         approval_policy: command === "verify-fix" ? "on-request" : "never",
@@ -1163,11 +1163,8 @@ describe("CLI skill commands", () => {
           currentDirectory: directory,
           onCodex: async (args, _output, _environment, input) => {
             expect(args.at(-1)).toBe("-");
-            const file = input!.match(/^".*finding\.json"$/m);
-            received =
-              file === null
-                ? input!.split("\n").at(-1)!
-                : await filesystem.readFile(JSON.parse(file[0]), "utf8");
+            const file = JSON.parse(input!.match(/^".+"$/m)![0]);
+            received = await filesystem.readFile(file, "utf8");
             return 0;
           },
         }),
@@ -1585,16 +1582,11 @@ process.stdout.write(JSON.stringify({
   });
 
   test("counts and pages the escaped TOON validation report", async () => {
-    const report = "\u007f".repeat(6);
-    const run = async (...flags: string[]) =>
-      (await filteredReport(report, [...toon, ...flags])).trimEnd();
-    const text = await run();
-    const total = estimateTokenCount(text);
-    expect(JSON.parse(text)).toBe(report);
-    expect(total).toBeGreaterThan(3);
-    expect(await run("--token-count")).toBe(String(total));
-    expect(await run("--token-limit", "3")).toBe(
-      `${sliceByTokens(text, 0, 3)}\n[truncated: showing tokens 0–3 of ${total}]`,
+    const run = (...flags: string[]) =>
+      filteredReport("\u007f\u007f", [...toon, ...flags]);
+    expect(await run("--token-count")).toBe("5\n");
+    expect(await run("--token-limit", "2")).toBe(
+      '"\\u007f\n[truncated: showing tokens 0–2 of 5]\n',
     );
   });
 

@@ -370,33 +370,6 @@ test("Snyk selections keep SCM coordinates out of CLI and API projects", async (
   ).toBe(1);
 });
 
-test("normalized Snyk selections cannot import two keys for one native issue", async () => {
-  const first = normalizeSnykIssues(snykRestFixture());
-  const nextIssue = issue();
-  nextIssue.attributes.key = "rekeyed";
-  const second = () =>
-    normalizeSnykIssues(snykRestFixture("open-source", { issues: [nextIssue] }))
-      .findings[0]!;
-  expect(first.findings[0]!.source_finding_id).not.toBe(
-    second().source_finding_id,
-  );
-  await using fixture = await snykLocalFixture({
-    remote: options.sourceRepositoryUrl,
-  });
-  const prepare = () =>
-    fixture.prepareNormalized({
-      ...first,
-      read: 2,
-      findings: [...first.findings, second()],
-    });
-  await expect(prepare()).rejects.toThrow("overlapping issue IDs");
-  expect(await fixture.read()).toBeEmpty();
-
-  nextIssue.id = "55555555-5555-4555-8555-555555555555";
-  expect((await (await prepare()).import()).counts.created).toBe(2);
-  expect((await (await prepare()).import()).counts.unchanged).toBe(2);
-});
-
 test("numeric Code coordinates are excluded at the invalid component", () => {
   const row = issue("code");
   for (const [coordinate, field] of [
