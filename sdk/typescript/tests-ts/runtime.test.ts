@@ -49,7 +49,7 @@ import {
   win32,
 } from "node:path";
 import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { strToU8, zipSync } from "fflate";
 import { build } from "esbuild";
@@ -1663,38 +1663,49 @@ describe("runtime directories and plugin execution", () => {
     },
   );
 
-  testPosix(
-    "preparation and lock release reject a replacement credential home",
-    async () => {
-      const { root, home } = await credentialHome();
-      const moved = join(root, "original-home");
-      const replacement = join(root, "replacement");
-      await mkdir(replacement, { mode: 0o700 });
-      const release = await acquireCodexSecurityCredentialHomeLock(home);
-      await expect(
-        prepareCodexSecurityCredentialHome(
-          { CODEX_SECURITY_STATE_DIR: dirname(home) },
-          (path) => {
-            expect(path).toBe(home);
-            renameSync(home, moved);
-            renameSync(replacement, home);
-          },
-        ),
-      ).rejects.toThrow("credential home was replaced");
-      await expect(release()).rejects.toThrow("credential home was replaced");
-      const owner = join(moved, ".codex-security-scan.lock", "owner.json");
-      const previous = await readFile(owner);
-      const releaseNext = await acquireCredentialHomeLockWithTimeout(moved);
-      // A different lease from the same process must not authorize release.
-      await writeFile(owner, previous);
-      await expect(releaseNext()).rejects.toThrow(
-        "no longer owned by this scan",
+  test("preparation and lock release reject a replacement credential home", async () => {
+    const { root, home } = await credentialHome();
+    const original = join(root, "original");
+    const moved = join(original, basename(home));
+    const replacement = join(root, "replacement");
+    await mkdir(original, { mode: 0o700 });
+    await mkdir(replacement, { mode: 0o700 });
+    let release =
+      process.platform === "win32"
+        ? undefined
+        : await acquireCodexSecurityCredentialHomeLock(home);
+    await expect(
+      prepareCodexSecurityCredentialHome(
+        { CODEX_SECURITY_STATE_DIR: dirname(home) },
+        (path) => {
+          expect(path).toBe(home);
+          renameSync(home, moved);
+          renameSync(replacement, home);
+        },
+      ),
+    ).rejects.toThrow("credential home was replaced");
+    if (!release) {
+      // An open SQLite guard can pin its directory on Windows. Retarget
+      // the parent link while the lease on the original home is held.
+      const state = join(root, "selected");
+      await symlink(original, state, "junction");
+      release = await acquireCodexSecurityCredentialHomeLock(
+        join(state, basename(home)),
       );
-      expect(await readFile(owner)).toEqual(previous);
-      const recover = await acquireCredentialHomeLockWithTimeout(moved);
-      await recover();
-    },
-  );
+      await fsPromises.unlink(state);
+      await symlink(dirname(home), state, "junction");
+    }
+    await expect(release()).rejects.toThrow("credential home was replaced");
+    const owner = join(moved, ".codex-security-scan.lock", "owner.json");
+    const previous = await readFile(owner);
+    const releaseNext = await acquireCredentialHomeLockWithTimeout(moved);
+    // A different lease from the same process must not authorize release.
+    await writeFile(owner, previous);
+    await expect(releaseNext()).rejects.toThrow("no longer owned by this scan");
+    expect(await readFile(owner)).toEqual(previous);
+    const recover = await acquireCredentialHomeLockWithTimeout(moved);
+    await recover();
+  });
 
   testPosix(
     "rejects world-writable or symlink stored authentication files",
@@ -2993,69 +3004,80 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
     );
   });
 
-  testPosix(
-    "configured and inherited lookups skip the repository and its aliases without probing any launcher",
-    async () => {
-      const root = await temporaryDirectory();
-      const repository = join(root, "repo");
-      const tools = join(repository, "node_modules", ".bin");
-      const linked = join(root, "linked");
-      const name = "python3";
-      const unsafe = join(tools, name);
-      const trusted = join(root, name);
-      const marker = join(root, "executed");
-      await mkdir(tools, { recursive: true });
-      await mkdir(linked);
-      const executable = join(root, "launcher");
+  test("configured and inherited lookups skip the repository and its aliases without probing any launcher", async () => {
+    const root = await temporaryDirectory();
+    const repository = join(root, "repo");
+    const tools = join(repository, "node_modules", ".bin");
+    const linked = join(root, "linked");
+    const windows = process.platform === "win32";
+    const name = windows ? "python3.exe" : "python3";
+    const unsafe = join(tools, name);
+    const trusted = join(root, name);
+    const marker = join(root, "executed");
+    await mkdir(tools, { recursive: true });
+    await mkdir(linked);
+    const executable = join(root, windows ? "launcher.exe" : "launcher");
+    const environment: NodeJS.ProcessEnv = {
+      PATH: [tools, linked, root].join(delimiter),
+    };
+    if (windows) {
+      const preload = join(root, "probe.mjs");
+      await writeFile(
+        preload,
+        `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, ""); process.exit(92);`,
+      );
+      environment["NODE_OPTIONS"] = `--import=${pathToFileURL(preload).href}`;
+      const node = nodeCommand().command;
+      for (const path of [unsafe, executable]) await copyFile(node, path);
+    } else {
       for (const path of [unsafe, executable])
         await writeFile(path, `#!/bin/sh\n: > "${marker}"\nexit 92\n`, {
           mode: 0o700,
         });
-      await symlink(executable, trusted);
-      await symlink(unsafe, join(linked, name));
-      await symlink(root, join(linked, "host"));
-      const environment = { PATH: [tools, linked, root].join(delimiter) };
-      const inherited = { ...environment, PYTHON: name };
-      const lookup = (settings: PluginPythonOptions) =>
-        resolvePluginPython({
-          protectedRoot: repository,
-          environment,
-          ...settings,
-        });
-      for (const selection of [
-        { configuredPath: name },
-        { environment: inherited },
-      ]) {
-        await expect(lookup(selection)).resolves.toBe(trusted);
-        await expect(
-          lookup({ ...selection, allowPathLookup: false }),
-        ).rejects.toBeInstanceOf(PluginPythonUnavailableError);
-      }
-      for (const selection of [
-        {}, // No implicit python3, even with a trusted one on PATH.
-        { configuredPath: unsafe, environment: inherited },
-        {
-          configuredPath: join(linked, name),
-          environment: { PYTHON: trusted },
-        },
-        { protectedRoot: root, configuredPath: trusted },
-        { environment: { PYTHON: name, PATH: tools } },
-      ])
-        await expect(lookup(selection)).rejects.toBeInstanceOf(
-          PluginPythonUnavailableError,
-        );
+    }
+    await symlink(executable, trusted, "file");
+    await symlink(unsafe, join(linked, name), "file");
+    await symlink(root, join(linked, "host"), "junction");
+    const inherited = { ...environment, PYTHON: name };
+    const lookup = (settings: PluginPythonOptions) =>
+      resolvePluginPython({
+        protectedRoot: repository,
+        environment,
+        ...settings,
+      });
+    for (const selection of [
+      { configuredPath: name },
+      { environment: inherited },
+    ]) {
+      await expect(lookup(selection)).resolves.toBe(trusted);
       await expect(
-        lookup({
-          configuredPath: join(linked, "host", name),
-          allowPathLookup: false,
-        }),
-      ).resolves.toBe(trusted);
-      await expect(
-        lookup({ configuredPath: trusted, signal: AbortSignal.abort() }),
-      ).rejects.toMatchObject({ name: "AbortError" });
-      expect(existsSync(marker)).toBe(false);
-    },
-  );
+        lookup({ ...selection, allowPathLookup: false }),
+      ).rejects.toBeInstanceOf(PluginPythonUnavailableError);
+    }
+    for (const selection of [
+      {}, // No implicit python3, even with a trusted one on PATH.
+      { configuredPath: unsafe, environment: inherited },
+      {
+        configuredPath: join(linked, name),
+        environment: { ...environment, PYTHON: trusted },
+      },
+      { protectedRoot: root, configuredPath: trusted },
+      { environment: { ...inherited, PATH: tools } },
+    ])
+      await expect(lookup(selection)).rejects.toBeInstanceOf(
+        PluginPythonUnavailableError,
+      );
+    await expect(
+      lookup({
+        configuredPath: join(linked, "host", name),
+        allowPathLookup: false,
+      }),
+    ).resolves.toBe(trusted);
+    await expect(
+      lookup({ configuredPath: trusted, signal: AbortSignal.abort() }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(existsSync(marker)).toBe(false);
+  });
 
   test.skipIf(process.platform !== "win32")(
     "uses a configured Windows Python path without the executable suffix",

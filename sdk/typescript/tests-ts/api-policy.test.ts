@@ -142,7 +142,7 @@ describe("CodexSecurity policy API", () => {
     expect(await runtime.codexExecutableReadPaths(selected)).toEqual([path]);
   });
 
-  test.skipIf(process.platform === "win32").each([
+  test.each([
     ["package", false, "bin"],
     ["package", true, "codex"],
     ["vendor", true, "bin"],
@@ -170,8 +170,15 @@ describe("CodexSecurity policy API", () => {
       const nativeRoot =
         layout === "vendor" ? launcher : join(dependency, platformPackage);
       const architecture = process.arch === "arm64" ? "aarch64" : "x86_64";
-      const target = `${architecture}-${process.platform === "darwin" ? "apple-darwin" : "unknown-linux-musl"}`;
-      const native = join(nativeRoot, "vendor", target, binary, "codex");
+      const windows = process.platform === "win32";
+      const target = `${architecture}-${process.platform === "darwin" ? "apple-darwin" : windows ? "pc-windows-msvc" : "unknown-linux-musl"}`;
+      const native = join(
+        nativeRoot,
+        "vendor",
+        target,
+        binary,
+        windows ? "codex.exe" : "codex",
+      );
       await mkdir(dirname(native), { recursive: true });
       await writeFile(native, "native");
       if (layout === "vendor")
@@ -189,12 +196,14 @@ describe("CodexSecurity policy API", () => {
         expected,
       );
       if (layout === "package" && !linked) {
+        // Windows requires an .exe or .com file for CODEX_CLI_PATH.
         await using f = createPolicyClient(files, {
-          environment: { CODEX_CLI_PATH: selected },
+          environment: { CODEX_CLI_PATH: windows ? native : selected },
         });
         await f.generate();
         const roots = policyFilesystem(f);
-        for (const path of expected) {
+        if (windows) expect(roots[expected[0]]).toBeUndefined();
+        for (const path of windows ? [expected[1]] : expected) {
           expect(roots[path]).toEqual({ ".": "read" });
           expect(roots[dirname(path)]).toBeUndefined();
           expect(f.threads[0]!.additionalDirectories).not.toContain(
