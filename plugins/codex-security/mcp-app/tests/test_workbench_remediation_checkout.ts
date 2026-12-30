@@ -757,6 +757,25 @@ test("reversal preserves only pre-existing parents of added files", async (t) =>
   await attempt.rejectDrift();
 });
 
+test(
+  "a patch can be recorded in a folder with an unreadable directory",
+  { skip: process.platform === "win32" || process.getuid?.() === 0 },
+  async (t) => {
+    const { db, scanId, targetPath } = await createDeepScan(t);
+    const locked = join(targetPath, "data", "locked");
+    await mkdir(locked, { recursive: true });
+    await writeFile(join(locked, "private"), "x");
+    await chmod(locked, 0);
+    try {
+      const attempt = await review(db, scanId, addedFile("data/added"));
+      await writeFile(join(targetPath, "data", "added"), "new\n");
+      await attempt.check();
+    } finally {
+      await chmod(locked, 0o700);
+    }
+  },
+);
+
 test("reverse verification accepts a linked temporary directory", async (t) => {
   const { db, scanId, targetPath } = await createDeepScan(t);
   // macOS reports TMPDIR below /var, a link to /private/var.

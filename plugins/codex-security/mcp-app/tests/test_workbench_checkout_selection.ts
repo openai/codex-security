@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   mkdirSync,
   writeFileSync,
   readFileSync,
@@ -176,6 +177,46 @@ for (const [destination, missing] of [
       );
     },
   );
+
+test(
+  "folder snapshots leave out the contents of unreadable directories",
+  { skip: process.platform === "win32" || process.getuid?.() === 0 },
+  async (t) => {
+    const { dir, init } = await checkout(t);
+    const root = join(dir, "folder");
+    const locked = join(root, "data", "locked");
+    mkdirSync(locked, { recursive: true });
+    writeFileSync(join(locked, "private"), "x");
+    writeFileSync(join(root, "app.py"), "before");
+    const snapshot = (mode?: "source" | "evidence") =>
+      directoryContentDigest(root, [], mode, gitPath);
+    const readable = await snapshot();
+    chmodSync(locked, 0);
+    try {
+      const before = await snapshot();
+      assert.ok(before);
+      assert.notEqual(before, readable);
+      assert.equal(await snapshot(), before);
+      writeFileSync(join(root, "app.py"), "after");
+      assert.notEqual(await snapshot(), before);
+      await assert.rejects(snapshot("source"), /EACCES/);
+      await assert.rejects(snapshot("evidence"), /EACCES/);
+      chmodSync(root, 0);
+      await assert.rejects(snapshot(), /EACCES/);
+      chmodSync(root, 0o700);
+      chmodSync(locked, 0o700);
+      // Files that Git tracks must not be left out.
+      const { git } = init("folder");
+      git("config", "core.ignorecase", "false");
+      git("add", "data");
+      chmodSync(locked, 0);
+      await assert.rejects(snapshot(), /EACCES/);
+    } finally {
+      chmodSync(root, 0o700);
+      chmodSync(locked, 0o700);
+    }
+  },
+);
 
 test("unborn snapshots follow case-only changes to indexed paths", async (t) => {
   const { root, git } = await checkout(t);
