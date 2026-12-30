@@ -37,14 +37,33 @@ done
 
 ## Test the signing assumption
 
-Repeat either run with `run-explicit.mjs` in a fresh output directory.
-Use the same CLI, model, mode and grader revision for both runs. Only the
-two READMEs change. They state that a partner sometimes signs only `date`
+Keep `run.mjs` as the baseline. Use `run-explicit.mjs` only to test
+whether stating a partner's signing practice changes the review. It adds
+one sentence to both READMEs. The partner sometimes signs only `date`
 when calling another company's service.
 
+For a fresh comparison, pin the CLI, plugin, model and grader before
+reviewing any new reports. Use the same account throughout. For ChatGPT,
+sign in with `codex login` in a writable private `CODEX_HOME` outside any
+checkout and keep it set for the study. Leave environment API keys unset
+so the CLI uses the [ChatGPT login](../../sdk/typescript/docs/cli.md#openai-credentials).
+Each invocation has its own workbench. Check a real model response first.
+`login status` alone cannot confirm that a saved session can refresh.
+
+Run five rounds in each mode. Alternate which runner goes first, use
+fresh random directory names and keep the assignment outside the targets.
+Each round includes both originals and both controls, for 40 scans total.
+Review the reports before revealing the assignments or grader hits.
+Record orders and payments separately. For orders, also record whether
+the reviewer cites a documented signing practice or qualifies it as
+an assumption. A clearer explanation can accompany the same detection.
+
 Both runners finish the pair and exit nonzero if either review defers work.
-Exclude rows with `provisionalPass: null` from detection rates. They record
-`deferredCount` and omit `hits`. Invalid reports or failed scans stop the study.
+Report deferrals separately. Rows with `provisionalPass: null` record
+`deferredCount` and omit `hits`. Exclude them from detection rates and
+compare only complete pairs within each mode. Invalid reports or failed
+scans stop the study. Replaying reports used to tune the grader checks
+for regressions. Reserve fresh reports for measuring detection.
 
 ## Review the results
 
