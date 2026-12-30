@@ -2840,16 +2840,6 @@ async function runCodexSkillProcess(
       const validation =
         output.investigationServers !== undefined ||
         output.command === "validate";
-      if (validation) {
-        // Validation ignores or replaces the user config. Preserve its Windows
-        // backend and default to the one that supports credential read denials.
-        normalizeLegacyWindowsSandboxOverride(resolved.config);
-        const { windows } = mergeCodexOverrides(
-          { windows: DEFAULT_CODEX_CONFIG["windows"]! },
-          { windows: resolved.config["windows"] ?? {} },
-        );
-        args = [...args, "--config", `windows=${inlineToml(windows!)}`];
-      }
       const validationProvider =
         validation &&
         typeof provider === "string" &&
@@ -2981,6 +2971,29 @@ async function runCodexSkillProcess(
           ];
         }
       }
+      const protectedShell =
+        output.appServer && !output.appServer.externalSandbox;
+      if (launchRoot || protectedShell) {
+        // Denying reads of private profiles requires the elevated Windows backend.
+        // Honor an explicit backend, including one in a stored login's home.
+        const saved: JsonObject = {};
+        if (credentialConfig && !validation) {
+          for (const key of ["windows", "features"]) {
+            const value = credentialConfig[key];
+            if (isConfigTable(value)) saved[key] = value;
+          }
+          normalizeLegacyWindowsSandboxOverride(saved);
+        }
+        normalizeLegacyWindowsSandboxOverride(resolved.config);
+        const { windows } = mergeCodexOverrides(
+          deepMerge(
+            { windows: DEFAULT_CODEX_CONFIG["windows"]! },
+            { windows: saved["windows"] ?? {} },
+          ),
+          { windows: resolved.config["windows"] ?? {} },
+        );
+        args = [...args, "--config", `windows=${inlineToml(windows!)}`];
+      }
       if (launchRoot) {
         const managedHome = await canonicalConfigPath(
           codexSecurityCredentialHome(processEnvironment),
@@ -3000,7 +3013,7 @@ async function runCodexSkillProcess(
         ];
         if (isolated)
           isolatedHome = await createIsolatedHome(launchRoot, checkHome);
-      } else if (output.appServer && !output.appServer.externalSandbox) {
+      } else if (protectedShell) {
         shellLaunchRoot = await preparePrivateLaunchRoot(protectedRoots);
       }
       // Native startup validates default_permissions, so supply the profile first.

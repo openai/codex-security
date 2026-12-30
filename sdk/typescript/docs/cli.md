@@ -216,8 +216,9 @@ must be writable and private. It holds Deep worker snapshots, validation
 homes, and the contents of profiles with literal credentials or other private
 settings. Native Codex looks up profiles by name, so the SDK links these files
 into the managed Codex home. On Windows those profiles require permission to
-create file symlinks, for example through Developer Mode. Validation defaults
-to the elevated Windows sandbox to enforce read restrictions.
+create file symlinks, for example through Developer Mode. Validation, patching,
+patch risk assessment, and fix verification default to the elevated Windows
+sandbox. An explicitly selected backend must support read restrictions.
 
 Temporary files are removed when validation exits or the SDK client closes.
 An abrupt exit can leave files behind. Saved private replay settings persist
@@ -4283,11 +4284,12 @@ directly or through its npm launcher. The CLI runs the native executable
 for each finding and for subsequent verification. Unset the override if
 you use a custom wrapper or a separate Codex installation.
 
-On Windows, patches require a configured sandbox backend. Standalone
-patches with stored logins read the private credential home's settings.
-Scans rewrite that configuration, so `scan --patch` with a stored login
-can lose a backend set only in that home. With
-`--external-sandbox`, the container must protect the installation,
+On Windows, patches use the elevated sandbox by default. Standalone patches
+with stored logins also honor a backend set only in the private credential
+home. Scans rewrite that configuration, so set the backend in your regular
+Codex configuration to apply it to `scan --patch` as well.
+
+With `--external-sandbox`, the container must protect the installation,
 configuration files and private launch directory and enforce write limits
 throughout the batch.
 
