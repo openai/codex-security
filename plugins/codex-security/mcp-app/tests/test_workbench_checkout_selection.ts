@@ -33,7 +33,7 @@ const { inspectTarget } = await importSource(
 const { targetBinding } = await importSource(
   "src/workbench/workspace-setup.ts",
 );
-const { repositoryScope } = await importSource(
+const { repositoryScope, setupTools } = await importSource(
   "src/workbench/repository-scope.ts",
 );
 const linux = { skip: process.platform !== "linux" };
@@ -546,6 +546,41 @@ test(
     symlinkSync(parent + "-moved", parent);
     delete process.env.CODEX_SECURITY_GIT;
     assert.deepEqual(list(root), ["first"]);
+  },
+);
+
+test(
+  "an unreadable checkout leaves other scans to the system Git",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { dir, root, init } = await checkout(t);
+    const { db, record, list, scope } = registration(t);
+    const parent = join(dir, "projects");
+    const peer = init("projects/peer").root;
+    record(root, "first");
+    record(peer, "second");
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    symlinkSync(gitPath, join(bin, "git"));
+    t.after(
+      replaceEnvironment({
+        PATH: bin + ":/usr/bin",
+        CODEX_SECURITY_GIT: undefined,
+      }),
+    );
+    assert.equal(scope(root)?.checkout?.git, join(bin, "git"));
+
+    // A link loop also stops the root user, unlike missing permissions.
+    renameSync(parent, parent + "-moved");
+    symlinkSync(parent, parent);
+    assert.deepEqual(list(root), ["first"]);
+    assert.equal(scope(root)?.checkout?.git, gitPath);
+    assert.deepEqual(list(peer), []);
+    assert.equal(setupTools(peer, db).git, "");
+    record(root, "third");
+    assert.deepEqual(list(root), ["first", "third"]);
+    process.env.PATH = bin;
+    assert.deepEqual(list(root), []);
   },
 );
 

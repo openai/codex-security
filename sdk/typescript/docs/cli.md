@@ -3540,6 +3540,11 @@ automatic discovery. When an older saved target lacks a recorded checkout
 directory, set `CODEX_SECURITY_GIT` to the absolute path of a trusted Git
 executable outside the checkouts.
 
+If permissions or a link loop prevent reading a saved checkout, automatic
+discovery accepts only a system Git on `PATH`: `/usr/bin/git`, `/bin/git`, or
+Git for Windows in Program Files. If there is none, set `CODEX_SECURITY_GIT`
+here too.
+
 Running scans omit turns that ended before registration. After completion,
 saved logs keep the full launching and finishing turns, including the final
 response, and omit later turns. Older completed scans without a recorded log
