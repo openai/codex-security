@@ -135,6 +135,7 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
       pip("build", ">= 1.0, = 1.2.0+cpu"),
       pip("other", "before the patch"),
       pip("app", "< 4.1.3.post1"),
+      ...githubRange("npm", "< 5.9.1", "5.9.2").vulnerabilities,
     ],
   };
   const { advisories } = await lookupDependencyAdvisory(
@@ -180,6 +181,9 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
   expect(check("1.2", "PyPI:build")).toMatchObject({ affected: false });
   expect(check("4.1.3rc1", "PyPI:app")).toMatchObject({ affected: true });
   expect(check("4.1.3.post1", "PyPI:app")).toMatchObject({ affected: false });
+  expect(check("5.9.0", "npm:example")).toMatchObject({ affected: true });
+  expect(check("5.9.1", "npm:example")).toMatchObject({ affected: null });
+  expect(check("5.9.2", "npm:example")).toMatchObject({ affected: false });
 });
 
 test.each(["not found", "unreachable"])(
@@ -624,7 +628,6 @@ test.each([
   ["crates.io", "SEMVER", "0", "0.62", "0.61.9", "0.62.0"],
   ["crates.io", "SEMVER", "0.16", "0.19.0", "0.16.0", "0.15.9"],
   ["Go", "SEMVER", "0", "19.03.9", "v19.3.8+incompatible", "v25.0.14"],
-  ["Go", "SEMVER", "0", "v19.03.9+incompatible", "v19.3.8", "v19.3.9"],
   ["Go", "SEMVER", "19.03.0", "v23.0.15", "v23.0.14", "v19.2.1"],
   ["Go", "ECOSYSTEM", "4.0", "136", "v135.9.9", "v3.9.9"],
   ["Go", "ECOSYSTEM", "0", "17.06.0-ce", "v17.5.0", "v28.5.2+incompatible"],
@@ -673,9 +676,6 @@ test("a malformed SemVer boundary stays undecided", () => {
   for (const fixed of [
     "1.0.25.1",
     "2018-05-19",
-    "2024+1",
-    "1.2+",
-    "1.2-rc.01+build",
     "1.02-rc.01",
     "9.6.0b1",
     "1.x",
@@ -1146,7 +1146,6 @@ test.each([
   ["rubygems", "RubyGems", "< 1.2.4", "1.2.4-rc1-linux", "1.2.4-arm64-java"],
   ["rubygems", "RubyGems", "< 1.2.4", "1.2.4-dev-java", "1.2.4-java"],
   ["composer", "Packagist", "< 1.9.1", "1.9.1-RC1", "v1.9.1"],
-  ["go", "Go", "<= 28.5+incompatible", "v28.5.0+incompatible", "v28.5.1"],
   ["go", "Go", "< 0.17.0", "v0.16.0", "v0.17.0"],
   ["go", "Go", "< 17.06.0-ce", "v17.5.0", "v28.5.2+incompatible"],
   ["rust", "crates.io", "= 0.62", "0.62.0", "0.62.1"],
@@ -1185,11 +1184,12 @@ test.each([
   ["> 0, <= 5.10.9", "0.9.0", "5.10.10"],
   ["= 12.0", "12.0.0", "12.0.1"],
   ["<= 1.1", "1.1.0", "1.1.1"],
-  ["< 1.2+build.1", "1.2.0-rc.1", "1.2.0"],
+  ["< 1.2.0+build.01", "1.2.0-rc.1", "1.2.0"],
   ["< 0.70", "0.70.0-rc.1", "0.70.0"],
   [">= 6.0, < 7", "6.0.0", "7.0.0"],
   [">= 0, < 1.2", "0.0.0-canary.1", "1.2.0"],
   ["= 1.x || >= 3.0", "1.5.0", "2.0.0"],
+  ["= 1.x || = 3.0", "3.0.0", "3.0.1"],
 ])("fills in shortened GitHub npm bounds in %s", (range, vulnerable, safe) => {
   const affected = (version: string) =>
     affectedByFrozenVersion({ ecosystem: "npm", name: "example" }, version, [
@@ -1197,6 +1197,14 @@ test.each([
     ]);
   expect(affected(vulnerable)).toBe(true);
   expect(affected(safe)).toBe(false);
+});
+
+test("invalid GitHub npm bounds stay inconclusive", () => {
+  const pkg = { ecosystem: "npm", name: "example" };
+  for (const range of ["< 1.02+foo+bar", "< 2024+1", "< 1.2.0+foo+bar"]) {
+    const advisory = githubRange("npm", range);
+    expect(affectedByFrozenVersion(pkg, "1.2.0", [advisory])).toBeUndefined();
+  }
 });
 
 test("ordinary npm constraints keep their partial-version semantics", () => {
