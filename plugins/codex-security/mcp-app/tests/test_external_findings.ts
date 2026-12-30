@@ -90,38 +90,6 @@ test("storing an empty selection validates its envelope without opening a write 
   );
 });
 
-test("external imports preserve incomplete evidence without creating assessed findings or scans", (t) => {
-  const database = open(t);
-  const input = batch();
-  const result = storeExternalFindings(database, input, created);
-  assert.deepEqual(result.counts, { created: 2, updated: 0, unchanged: 0 });
-  for (const [index, finding] of result.findings.entries()) {
-    const identity = [
-      repository,
-      input.provider,
-      input.sourceKey,
-      input.findings[index].source_finding_id,
-    ];
-    assert.deepEqual(finding, {
-      id: `ext_${hash("sha256", JSON.stringify(identity))}`,
-      repository,
-      provider: input.provider,
-      sourceKey: input.sourceKey,
-      sourceFindingId: input.findings[index].source_finding_id,
-      evidence: input.findings[index].evidence,
-      assessment: { state: "not_assessed" },
-      version: 1,
-      createdAt: created,
-      updatedAt: created,
-    });
-  }
-  for (const table of ["scans", "findings", "finding_occurrences"])
-    assert.equal(
-      database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()!.count,
-      0,
-    );
-});
-
 test("Tenzai key lookup stays within a source and rejects ambiguous stored UUIDs", (t) => {
   const database = open(t);
   const uuid = "a0000000-0000-4000-8000-000000000002";
@@ -323,11 +291,37 @@ test("reordering a scope's repository bindings keeps the same revision", (t) => 
   });
 });
 
-test("invalid batches and failed writes preserve all previously stored evidence", (t) => {
+test("external imports preserve unassessed and incomplete evidence even after failed writes", (t) => {
   const database = open(t);
   const input = batch();
-  storeExternalFindings(database, input, created);
+  const { provider, sourceKey } = input;
+  const expected = input.findings.map(
+    ({ source_finding_id: sourceFindingId, evidence }) => {
+      const identity = [repository, provider, sourceKey, sourceFindingId];
+      return {
+        id: `ext_${hash("sha256", JSON.stringify(identity))}`,
+        repository,
+        provider,
+        sourceKey,
+        sourceFindingId,
+        evidence,
+        assessment: { state: "not_assessed" },
+        version: 1,
+        createdAt: created,
+        updatedAt: created,
+      };
+    },
+  );
+  const result = storeExternalFindings(database, input, created);
+  assert.deepEqual(result.counts, { created: 2, updated: 0, unchanged: 0 });
+  assert.deepEqual(result.findings, expected);
+  for (const table of ["scans", "findings", "finding_occurrences"])
+    assert.equal(
+      database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()!.count,
+      0,
+    );
   const before = listExternalFindings(database, { repository });
+  assert.deepEqual(new Set(before.findings), new Set(expected));
   const beforeImports = listExternalImports(database, { repository });
   const duplicate = {
     ...input,
