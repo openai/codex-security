@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { parseProject, projectDependencies } from "../src/maven-project.js";
 import { installedPackages } from "../src/installed-packages.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -109,6 +110,94 @@ test("modules inherit versions from parents inside the checkout", async () => {
     "org.example:data@4.2",
   ]);
   expect(warnings).toEqual([]);
+});
+
+test("resolves every spelling of a project's coordinates", async () => {
+  const own = pom("codec", "").replace("com.acme", "org.example");
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom("root", "<packaging>pom</packaging>").replace("1.0", "2.0"),
+    "codec/pom.xml": own.replace(
+      "</project>",
+      parent(undefined, "2.0") +
+        dependencies(
+          dependency("version", "${version}"),
+          dependency("parent-version", "${parent.version}"),
+          dependency("${artifactId}-api", "3.0"),
+          dependency("${project.parent.artifactId}-api", "4.0"),
+          "<dependency><groupId>${groupId}</groupId><artifactId>group</artifactId><version>5.0</version></dependency>",
+        ) +
+        "</project>",
+    ),
+    // A property named version overrides the form without a prefix.
+    "other/pom.xml": pom(
+      "other",
+      "<properties><version>6.0</version></properties>" +
+        dependencies(
+          dependency("property", "${version}"),
+          dependency("project", "${project.version}"),
+        ),
+    ),
+  });
+  expect(pins).toEqual([
+    "org.example:codec-api@3.0",
+    "org.example:group@5.0",
+    "org.example:parent-version@2.0",
+    "org.example:project@1.0",
+    "org.example:property@6.0",
+    "org.example:root-api@4.0",
+    "org.example:version@1.0",
+  ]);
+  expect(warnings).toEqual([]);
+});
+
+test("does not guess bare coordinates when a parent POM is missing", async () => {
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom(
+      "root",
+      parent("").replace("root", "remote") +
+        "<packaging>pom</packaging>" +
+        "<properties><parent.version>3.0</parent.version></properties>",
+    ),
+    "api/pom.xml": pom(
+      "api",
+      parent() +
+        dependencies(
+          dependency("unknown", "${version}"),
+          dependency("inherited", "${parent.version}"),
+          dependency("project", "${project.version}"),
+          dependency("${pom.parent.artifactId}-api", "${pom.parent.version}"),
+        ),
+    ),
+  });
+  expect(pins).toEqual([
+    "org.example:inherited@3.0",
+    "org.example:project@1.0",
+    "org.example:root-api@1.0",
+  ]);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("org.example:unknown");
+});
+
+test("does not substitute a bare coordinate that a profile may override", async () => {
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom(
+      "root",
+      "<packaging>pom</packaging><profiles><profile><id>default</id>" +
+        "<activation><activeByDefault>true</activeByDefault></activation>" +
+        "<properties><version>6.0</version></properties></profile></profiles>",
+    ),
+    "api/pom.xml": pom(
+      "api",
+      parent() +
+        dependencies(
+          dependency("unknown", "${version}"),
+          dependency("${artifactId}-helper", "${project.version}"),
+        ),
+    ),
+  });
+  expect(pins).toEqual(["org.example:api-helper@1.0"]);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("org.example:unknown");
 });
 
 test("resolves inherited dependencies in each child's context", async () => {
@@ -387,4 +476,112 @@ test("a malformed pom.xml does not hide its siblings", async () => {
   expect(warnings).toEqual([
     "Could not parse 1 dependency lockfile: broken/pom.xml.",
   ]);
+});
+
+test("bounds Maven substitutions without losing sibling dependencies", () => {
+  const half = "1".repeat(128);
+  const root = pom(
+    "root",
+    `<properties><p>${half}</p><pair>\${p}\${p}</pair><long>\${pair}\${p}</long></properties>` +
+      dependencies(
+        dependency("prefix", half + half + "${p}"),
+        dependency("amplified", "${pair}".repeat(8)),
+        dependency("nested", "${long}"),
+        dependency("exact", "${pair}"),
+        dependency("middle", "${p}.${p}"),
+        dependency("suffix", "${pair}0"),
+      ),
+  );
+  const { packages, unresolved } = projectDependencies(
+    new Map([["pom.xml", parseProject("pom.xml", root)]]),
+  );
+  expect(unresolved).toEqual(
+    ["amplified", "middle", "nested", "prefix", "suffix"].map(
+      (name) => "org.example:" + name,
+    ),
+  );
+  expect(packages.get("pom.xml")).toEqual([
+    { ecosystem: "Maven", name: "org.example:exact", version: half + half },
+  ]);
+});
+
+test("long literal and interpolated module paths keep reactor dependencies local", () => {
+  const segment = "nested/".repeat(24);
+  const prefix = segment + segment;
+  const deepRoot = "sub/".repeat(16) + "pom.xml";
+  const up = "../".repeat(16);
+  const lib = parseProject(
+    prefix + "lib/pom.xml",
+    "<project><groupId>org.example</groupId><artifactId>lib</artifactId><version>1.0</version></project>",
+  );
+  for (const [rootPath, path] of [
+    ["pom.xml", prefix + "lib"],
+    ["pom.xml", prefix + "${module}"],
+    ["pom.xml", "${segment}${segment}${module}"],
+    ["pom.xml", "${fullPath}"],
+    ["pom.xml", "${file}"],
+    ["a/b/c/d/pom.xml", "${relative}"],
+    [deepRoot, up + prefix + "lib"],
+    [deepRoot, up + prefix + "${module}"],
+    [deepRoot, "${first}${segment}${module}"],
+    [deepRoot, "${deepPath}"],
+    [deepRoot, "${deepFile}"],
+    [deepRoot, "./${deepFile}"],
+  ] as const) {
+    const root = pom(
+      "root",
+      modules(path) +
+        `<properties><segment>${segment}</segment><module>lib</module>` +
+        `<first>${up}${segment}</first><deepPath>${up}${prefix}lib</deepPath>` +
+        "<fullPath>${segment}${segment}${module}</fullPath>" +
+        "<file>./${fullPath}/pom.xml</file>" +
+        "<deepFile>./${deepPath}/pom.xml</deepFile>" +
+        "<relative>../../../../${fullPath}</relative></properties>" +
+        dependencies(dependency("lib", "1.0")),
+    );
+    const { packages, unresolved, unresolvedModules } = projectDependencies(
+      new Map([
+        [rootPath, parseProject(rootPath, root)],
+        [lib.path, lib],
+      ]),
+    );
+    expect(unresolved).toEqual([]);
+    expect(unresolvedModules).toEqual([]);
+    expect(packages.get(rootPath)).toEqual([]);
+  }
+});
+
+test("warns about oversized, cyclic and unknown module paths and keeps valid siblings", async () => {
+  const doubling = Array.from(
+    { length: 40 },
+    (_, i) => `<p${i + 1}>\${p${i}}\${p${i}}</p${i + 1}>`,
+  ).join("");
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom(
+      "root",
+      `<properties><p0>x</p0>${doubling}<a>\${b}</a><b>\${a}</b><library>lib</library></properties>` +
+        modules("${p40}", "${a}", "${missing}", "${library}", "app"),
+    ),
+    "lib/pom.xml": pom("lib", "").replace("com.acme", "org.example"),
+    "app/pom.xml": pom(
+      "app",
+      dependencies(dependency("lib", "1.0"), dependency("external", "2.0")),
+    ),
+  });
+  expect(pins).toEqual(["org.example:external@2.0"]);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("3 Maven module paths");
+  for (const path of ["${p40}", "${a}", "${missing}"])
+    expect(warnings[0]).toContain("pom.xml: " + path);
+});
+
+test("reports a missing module POM without guessing from matching coordinates elsewhere", async () => {
+  const { pins, warnings } = await inventory({
+    "build/pom.xml": pom("root", modules("lib", "app")),
+    "build/app/pom.xml": pom("app", dependencies(dependency("lib", "1.0"))),
+    "other/lib/pom.xml": pom("lib", "").replace("com.acme", "org.example"),
+  });
+  expect(pins).toEqual(["org.example:lib@1.0"]);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("build/pom.xml: lib");
 });

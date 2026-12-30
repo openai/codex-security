@@ -2,6 +2,8 @@
 
 Judge the attacker's actual starting access, the security boundary crossed, and the additional unauthorized harm. Keep confidence separate from severity and identify the missing fact that could change the assessment. Missing proof alone does not establish that a broader attack is impossible; do not invent an attack path or downgrade merely because exploitation was not demonstrated.
 
+For a dependency finding, trace attacker-controlled input through the application's checks to the affected operation. A reachable crash or overwrite alone does not establish process control, sensitive data disclosure, or significant shared-service disruption. Evidence of such harm through the application can support High for the tested build. For Critical on a service, show that an eligible external actor can cause the compromise on a reachable deployment. Check that the route, build, and runtime settings support the same outcome. Source, configuration, and representative tests can establish this without a live exploit.
+
 ## Critical
 
 Reserve Critical for consequential, strongly supported compromise meeting all three conditions:

@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import { parse as parseToml } from "smol-toml";
-import type { PackagePin } from "./dependency-leads.js";
+import type { PackagePin } from "./validation/package.js";
 import { goModule, packageRelease } from "./installed-metadata.js";
 import { npmPackages, pnpmPackages } from "./locked-node.js";
 import { asRecord } from "./record.js";
@@ -43,8 +43,10 @@ export function lockfileParser(
 ): Parser | undefined {
   const parser = parsers.get(posix.basename(path));
   const shard = /(?:^|\/)pnpm-lock\/shards\/packages\/[^/]+\.yaml$/u.test(path);
-  if (!shard && parser !== pnpmPackages) return parser;
+  if (!shard && parser !== pnpmPackages && parser !== goRequirements)
+    return parser;
   const report = warn && ((message: string) => warn(`${path}: ${message}`));
+  if (parser === goRequirements) return (text) => goRequirements(text, report);
   return (text) => pnpmPackages(text, shard, report);
 }
 
@@ -146,7 +148,7 @@ function goArgument(word: string) {
 
 // Resolve directives after parsing the whole module. A replacement may follow
 // its requirement, and an exact replacement takes precedence over a wildcard.
-function goRequirements(text: string) {
+function goRequirements(text: string, warn?: (message: string) => void) {
   const required: string[] = [];
   const excluded = new Set<string>();
   const exact = new Map<string, string[]>();
@@ -188,14 +190,29 @@ function goRequirements(text: string) {
   if (block) throw new Error("Unclosed go.mod directive.");
 
   const pins: PackagePin[] = [];
+  let skipped = 0;
   for (const pair of required) {
     if (excluded.has(pair)) continue;
     const replacement = exact.get(pair) ?? wildcard.get(pair.split(" ", 1)[0]!);
     // A single replacement operand is a local directory. Never follow it.
     if (replacement?.length === 1) continue;
+    // Validate the path and version even without a downloadable domain.
+    // A go.work replacement could point to a different published release.
+    if (
+      !replacement &&
+      /^[^\s./]+[\s/]/u.test(pair) &&
+      goModule("example.org/" + pair)
+    ) {
+      skipped++;
+      continue;
+    }
     const pin = goModule(replacement?.join(" ") ?? pair);
     if (!pin) throw new Error("Invalid go.mod module release.");
     pins.push(pin);
   }
+  if (skipped)
+    warn?.(
+      `Skipped ${skipped} requirement${skipped === 1 ? "" : "s"} without a downloadable module path. Check go.work for replacements.`,
+    );
   return pins;
 }
