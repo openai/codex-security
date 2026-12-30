@@ -563,6 +563,14 @@ jobs:
           --test-reporter=./.github/scripts/require_native_report.mts
           --test-name-pattern="^plugin adapter resolves a second AWS launcher"
           plugins/codex-security/mcp-app/tests/test_validation_provider.ts
+      - name: Test saved draft recovery on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="legacy candidate task collisions|^an unchanged sibling batch"
+          plugins/codex-security/mcp-app/tests/test_artifact_scan_draft_recovery.ts
       - name: Test MCP helper paths on Windows
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app
