@@ -173,6 +173,7 @@ type SavedAttempt = Pick<
   | "cleanupPending"
   | "deferredCount"
 > & {
+  outputDir?: string;
   warnings: string[];
   completed: boolean;
   matches: boolean;
@@ -592,12 +593,10 @@ async function runCampaign(
       continue;
     }
     const { attempt } = receipt;
-    const artifactOutput = join(
-      await ensureOutputDirectory(root),
-      `attempt-${attempt}`,
-    );
-    if (!receipt.matches) rejectedCompleted.add(artifactOutput);
+    const name = `attempt-${attempt}`;
+    const artifactOutput = join(await ensureOutputDirectory(root), name);
     if (!receipt.matches || !receipt.completed) {
+      if (!receipt.matches) rejectedCompleted.add(artifactOutput);
       pending.push(task);
       continue;
     }
@@ -1626,6 +1625,7 @@ function historyEntry(
         (!saved["repository"] && operationId === previous?.scan?.operationId))
         ? operationId
         : undefined,
+    outputDir: typeof outputDir === "string" ? outputDir : undefined,
     cleanupPending,
     warnings: messages,
     deferredCount: isSafeNonNegativeInteger(deferredCount)
@@ -1773,6 +1773,14 @@ function matchesRegisteredRequest(
   { recipe, target_path: checkout }: RegisteredScanAuthority,
   { options, task, scanDir, knowledgeBaseSnapshot, receipt }: CampaignAttempt,
 ): boolean {
+  // A moved campaign may land on the registration of a different scan.
+  if (
+    receipt?.completed &&
+    receipt.outputDir !== scanDir &&
+    receipt.outputDir !==
+      join(options.outputDir, "artifacts", task.id, basename(scanDir))
+  )
+    return false;
   const operationId = receipt?.operationId;
   const saved = recipe["scanRequestDigest"];
   if (typeof saved !== "string") return false;

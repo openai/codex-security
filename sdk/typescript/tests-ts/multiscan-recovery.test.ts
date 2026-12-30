@@ -617,26 +617,38 @@ describe("multiscan", () => {
     expect(await readFile(ledger)).toEqual(original);
   });
 
-  test("a moved campaign requires authorization to repeat completed scans", async () => {
-    const { paths } = await repositoryFixture("moved");
-    const { configured, ledger, run } = await sealed(paths);
-    const original = await readFile(ledger);
-    const outputDir = join(paths.root, "moved-output");
-    await rename(paths.output, outputDir);
-    const moved = { ...configured, outputDir };
-    await expect(runMultiscan(moved)).rejects.toThrow("--recover");
-    expect(run).toHaveBeenCalledTimes(1);
-    expect(await readFile(join(outputDir, basename(ledger)))).toEqual(original);
+  test.each([false, true])(
+    "a moved campaign requires authorization (stale registration=%p)",
+    async (stale) => {
+      const { paths } = await repositoryFixture("first");
+      const second = await repository(paths.root, "second");
+      await appendFile(
+        paths.input,
+        `second,${second.path},${second.revision}\n`,
+      );
+      const run = mock(completeRun);
+      const config = options(paths, client(run));
+      const { resultsPath } = await runMultiscan(config);
+      const ledger = await readFile(resultsPath);
+      const moved = { ...config, outputDir: join(paths.root, "moved") };
+      if (stale) {
+        await runMultiscan(moved);
+        await rename(moved.outputDir, join(paths.root, "previous"));
+      }
+      run.mockClear();
+      await rename(paths.output, moved.outputDir);
 
-    const recoverScan = mock(async () => undefined);
-    expect(await runMultiscan({ ...moved, recoverScan })).toMatchObject({
-      completed: 1,
-      failed: 0,
-    });
-    expect(run).toHaveBeenCalledTimes(2);
-    expect(await runMultiscan(moved)).toMatchObject({ skipped: 1 });
-    expect(run).toHaveBeenCalledTimes(2);
-  });
+      await expect(runMultiscan(moved)).rejects.toThrow("--recover");
+      expect(run).not.toHaveBeenCalled();
+      expect(
+        await readFile(join(moved.outputDir, basename(resultsPath))),
+      ).toEqual(ledger);
+      const recoverScan = async () => undefined;
+      expect((await runMultiscan({ ...moved, recoverScan })).completed).toBe(2);
+      expect((await runMultiscan(moved)).skipped).toBe(2);
+      expect(run).toHaveBeenCalledTimes(2);
+    },
+  );
 
   test("rescans corrupt, modified, and mismatched sealed repository artifacts", async () => {
     const paths = await fixture();
