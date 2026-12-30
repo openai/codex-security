@@ -7090,7 +7090,12 @@ await import(pathToFileURL(process.argv[1]));
         expect(name).toBe(matching.nativeProfile!.name);
         expect(
           parseToml(await readFile(matching.nativeProfile!.path, "utf8")),
-        ).toEqual({ model_providers: providers });
+        ).toEqual({
+          model_providers: providers,
+          shell_environment_policy: {
+            set: { OPENAI_API_KEY: "", CODEX_API_KEY: "", GATEWAY_TOKEN: "" },
+          },
+        });
         expect(
           JSON.stringify([worker.config, worker.configOverrides]),
         ).not.toMatch(/literal header|managed-secret|gateway\.example\.test/);

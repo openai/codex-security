@@ -1,3 +1,4 @@
+import { windowsCredentialDenials } from "./support/windows-acl.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
@@ -229,6 +230,7 @@ describe("CodexSecurity policy API", () => {
           ":workspace_roots": "write",
           [await realpath(f.runtime.codexHome)]: { ".": "deny" },
           [await runtime.preparePrivateLaunchRoot([])]: { ".": "deny" },
+          ...windowsCredentialDenials(),
           [f.runtime.deepScanConfigPath!]: { ".": "deny" },
         },
       },
@@ -247,6 +249,7 @@ describe("CodexSecurity policy API", () => {
           [executable]: { ".": "read" },
           [await realpath(f.runtime.codexHome)]: { ".": "deny" },
           [await runtime.preparePrivateLaunchRoot([])]: { ".": "deny" },
+          ...windowsCredentialDenials(),
           ...(process.platform === "win32"
             ? { [f.ambientCredentialsGlob]: "deny" }
             : {}),

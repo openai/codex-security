@@ -10,13 +10,15 @@ function osAccountHome(): string {
   if (!process.versions["bun"]) return userInfo().homedir;
   // Bun caches HOME at startup, even for userInfo(). Ask the same runtime
   // without home overrides, outside the checkout and without loading .env.
+  // On Windows libuv restores USERPROFILE when spawning the child, so
+  // remove it inside the child before Bun asks libuv for the home directory.
   return (accountHome ??= JSON.parse(
     execFileSync(
       process.execPath,
       [
         "--no-env-file",
         "-p",
-        'JSON.stringify(require("node:os").userInfo().homedir)',
+        'delete process.env.USERPROFILE; JSON.stringify(require("node:os").userInfo().homedir)',
       ],
       {
         cwd: parse(process.execPath).root,

@@ -1,3 +1,4 @@
+import { windowsCredentialDenials } from "./support/windows-acl.js";
 import { shouldScheduleNativeSandboxTests } from "./support/native-sandbox.js";
 import { expect, mock, test, afterEach } from "bun:test";
 import { spawn } from "node:child_process";
@@ -719,12 +720,7 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
       [join(server.root, "state", "codex-home")]: literalDeny,
       ...(process.platform === "win32"
         ? {
-            [join(
-              privateLaunchRoot().replace(/[*?[\]{}]/gu, "[$&]"),
-              "windows-denials",
-              "*",
-              "*",
-            )]: "deny",
+            ...windowsCredentialDenials(),
             [join(
               (await canonicalConfigPath(tmpdir())).replace(
                 /[*?[\]{}]/gu,
