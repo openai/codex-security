@@ -1412,6 +1412,8 @@ importers:
       "  specs:\n    fixture-parser (4.0.7)\n    helper (1.0.0)\n      fixture-parser (>= 1.0.0, < 5)\n",
     "native/Gemfile.lock":
       "  specs:\n    fixture-parser (4.2.0-x86_64-linux-gnu)\n    helper (1.0.0)\n",
+    "universal/Gemfile.lock":
+      "  specs:\n    fixture-parser (4.2.0-universal.x86_64-darwin-15)\n",
     "gradle.lockfile":
       "test:fixture-parser:4.0.8=compileClasspath\ntest:helper:1.0.0=runtimeClasspath\n",
     // Build reports also print versions that were requested but not selected.
@@ -1503,6 +1505,7 @@ dependencies:
     ["requirements.txt", 2, "PyPI", "4.0.9"],
     ["Gemfile.lock", 4, "RubyGems", "4.0.7"],
     ["native/Gemfile.lock", 3, "RubyGems", "4.2.0"],
+    ["universal/Gemfile.lock", 2, "RubyGems", "4.2.0"],
     ["gradle.lockfile", 2, "Maven", "4.0.8", "test:fixture-parser"],
     ["gradle-dependencies.txt", 2, "Maven", "4.2.1", "test:fixture-parser"],
     ["gradle-dependencies.txt", 6, "Maven", "4.2.1", "test:fixture-parser"],

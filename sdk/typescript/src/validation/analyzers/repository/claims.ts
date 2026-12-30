@@ -61,7 +61,7 @@ import {
   type DependencyReceiptSelection,
 } from "../../evidence.js";
 import { nameSeparator } from "../../package.js";
-import { gemPlatform } from "../../ruby-version.js";
+import { stripGemPlatform } from "../../ruby-version.js";
 import { isRecord } from "../../../record.js";
 import { CodexSecurityError } from "../../../errors.js";
 
@@ -342,8 +342,7 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
       (m) => m[1] ?? m[2]!.replace(/[.:]$/u, ""),
     );
     // Bundler appends the platform of a native gem to its version.
-    if (pkg.ecosystem === "RubyGems")
-      pins.push(...pins.map((pin) => pin.replace(gemPlatform, "")));
+    if (pkg.ecosystem === "RubyGems") pins.push(...pins.map(stripGemPlatform));
     return pins.length ? pins : declarations;
   };
 }

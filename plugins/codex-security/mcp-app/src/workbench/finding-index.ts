@@ -143,9 +143,14 @@ export async function listGlobalFindings(
 
     // Load display fields only for the selected occurrence of each component.
     // Queries match the original text before applying preview byte limits.
-    const filter = query
-      ? ` AND (${findingSearch(database, decoder, query)} OR finding_matches(CAST(t.current_path AS BLOB)))`
-      : "";
+    let filter = "";
+    if (query) {
+      let match = findingSearch(database, decoder, query);
+      // Only global and targetId searches include the checkout path.
+      if (request.repository === undefined)
+        match += " OR finding_matches(CAST(t.current_path AS BLOB))";
+      filter = ` AND (${match})`;
+    }
     const description = database.prepare(`
       SELECT json_object('title',o.title,'summary',o.summary,'severity',o.severity,
         'scope',s.scope,'targetId',s.target_id,'targetPath',t.current_path,

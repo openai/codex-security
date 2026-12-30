@@ -325,7 +325,7 @@ describe("Codex configuration", () => {
     expect(await readCodexAuthConfig(home)).toEqual({
       cli_auth_credentials_store: "file",
     });
-    await prepareLoginConfig(home, { forced_login_method: "chatgpt" });
+    await prepareLoginConfig(home, { forced_login_method: "chatgpt" }, home);
     const raw = await readNativeCodexHomeConfig({ CODEX_HOME: home });
     expect(raw).toEqual({
       ...parseCodexSettings(original),
