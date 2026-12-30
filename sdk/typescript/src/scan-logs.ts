@@ -130,26 +130,33 @@ export function readSavedScanLogs(
 
 type SessionLog = NonNullable<Awaited<ReturnType<typeof findScanSession>>>;
 
+function sessionIdentity(
+  path: string,
+  first: Record<string, unknown> | undefined,
+) {
+  if (first?.["type"] !== "session_meta" || !isRecord(first["payload"])) return;
+  const metadata = first["payload"];
+  const threadId = metadata["id"];
+  if (typeof threadId !== "string") return;
+  return {
+    threadId,
+    parentThreadId: sessionParentThreadId(metadata),
+    startedAt: sessionStartedAt(metadata["timestamp"]),
+    timestamp:
+      typeof metadata["timestamp"] === "string" ? metadata["timestamp"] : null,
+    workingDirectory:
+      typeof metadata["cwd"] === "string" ? metadata["cwd"] : null,
+    path,
+  };
+}
+
 async function* scanSessions(directory: string, damage: HeaderDamage) {
   for await (const path of sessionFiles(directory)) {
-    const first = await firstSessionEvent(path, damage);
-    if (first?.["type"] !== "session_meta" || !isRecord(first["payload"]))
-      continue;
-    const metadata = first["payload"];
-    const threadId = metadata["id"];
-    if (typeof threadId !== "string") continue;
-    yield {
-      threadId,
-      parentThreadId: sessionParentThreadId(metadata),
-      startedAt: sessionStartedAt(metadata["timestamp"]),
-      timestamp:
-        typeof metadata["timestamp"] === "string"
-          ? metadata["timestamp"]
-          : null,
-      workingDirectory:
-        typeof metadata["cwd"] === "string" ? metadata["cwd"] : null,
+    const identity = sessionIdentity(
       path,
-    };
+      await firstSessionEvent(path, damage),
+    );
+    if (identity) yield identity;
   }
 }
 
@@ -312,7 +319,9 @@ export async function readScanLogs(options: ScanLogOptions) {
     if (copies === undefined) continue;
     let session = copies[0];
     for (const copy of copies.slice(1)) {
-      if (await extendsSessionLog(session.path, copy.path)) session = copy;
+      // Keep the identity used to select this thread even if a copy takes over.
+      if (await extendsSessionLog(session.path, copy.path))
+        session = { ...session, path: copy.path };
     }
     sessions.push(session);
   }
@@ -337,7 +346,15 @@ export async function readScanLogs(options: ScanLogOptions) {
       { index: number; start: number; beforeScan: boolean } | undefined;
     let replaying = false;
     let inTurn = false;
+    let first = true;
     for await (const event of sessionEvents(session.path)) {
+      if (first) {
+        first = false;
+        if (!isDeepStrictEqual(sessionIdentity(session.path, event), session))
+          throw new CodexSecurityError(
+            "Saved log ownership changed during export.",
+          );
+      }
       const payload = asRecord(event["payload"]);
       if (event["type"] === "session_meta" && payload)
         replaying = payload["id"] !== threadId;
