@@ -315,6 +315,37 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
+test.skipIf(process.platform !== "linux")(
+  "missing workbench state under a raw alias stays distinct from a U+FFFD checkout",
+  async () => {
+    await using f = await localReportFixture("report", selection, {
+      repositoryName: "\ufffd",
+    });
+    await f.writeJson([packageRecord]);
+    const raw = (parent: string) =>
+      Buffer.concat([Buffer.from(parent + "/"), Buffer.from([0xff])]);
+    await fs.mkdir(raw(f.root), { mode: 0o700 });
+    await fs.mkdir(raw(f.repository), { mode: 0o700 });
+    const alias = join(f.root, "alias");
+    await symlink(raw(f.root), alias);
+    f.environment.CODEX_SECURITY_STATE_DIR = join(alias, "état");
+    const prepared = await f.prepare();
+    await absent(f.environment.CODEX_SECURITY_STATE_DIR);
+    await unlink(alias);
+    await symlink(raw(f.repository), alias);
+    await expect(f.prepare()).rejects.toThrow(
+      "outside the protected scan root",
+    );
+    await expect(prepared.import()).rejects.toThrow("state directory changed");
+    expect(await fs.readdir(raw(f.repository))).toEqual([]);
+    await unlink(alias);
+    await symlink(raw(f.root), alias);
+    expect((await prepared.import()).counts.created).toBe(1);
+    expect(await f.read()).toHaveLength(1);
+    await absent(join(f.repository, "état"));
+  },
+);
+
 test("rejects a repository link that changes after the scanner findings are read", async () => {
   await using fixture = await localFindingsFixture();
   const link = join(fixture.root, "selected");

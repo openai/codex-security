@@ -875,7 +875,15 @@ async function localContext<Mode extends "read" | "import">(
   const state = await resolveState();
   function protect(paths: readonly string[]) {
     const roots = [...new Set(paths)];
-    requireOutputOutsideRepositories(roots, state.canonical, "runtime");
+    // Compare POSIX bytes on both sides so a literal U+FFFD checkout
+    // cannot be confused with a different directory under a state alias.
+    requireOutputOutsideRepositories(
+      state.raw === undefined
+        ? roots
+        : roots.map((root) => Buffer.from(root).toString("latin1")),
+      state.raw ?? state.canonical,
+      "runtime",
+    );
     return roots;
   }
   const gitRoots = await abortable(

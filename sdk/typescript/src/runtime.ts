@@ -1842,7 +1842,7 @@ async function nearestRealpath(
   const missing: string[] = [];
   for (;;) {
     try {
-      return { canonical: await realpath(path), existing: path, missing };
+      return { canonical: await realpath(path), missing };
     } catch (error) {
       const parent = dirname(path);
       if (nodeErrorCode(error) !== "ENOENT" || parent === path)
@@ -1864,25 +1864,39 @@ export async function resolveWorkbenchStateDirectory(input: string): Promise<{
   stateDirectory: string;
   raw?: string;
 }> {
-  const canonical = await canonicalizeModelSafePath(input);
-  if (process.platform !== "win32" && canonical.includes("\ufffd")) {
-    // A POSIX alias may be the only Unicode spelling SQLite can open. Keep
-    // its exact target for comparison, including any not-yet-created suffix.
-    const { existing, missing } = await nearestRealpath(input);
-    const bytes = await realpath(existing, { encoding: "buffer" });
-    if (!isUtf8(bytes))
-      return {
-        canonical,
-        stateDirectory: input,
-        raw: join(
-          bytes.toString("latin1"),
-          ...missing
-            .reverse()
-            .map((name) => Buffer.from(name).toString("latin1")),
-        ),
-      };
+  if (process.platform === "win32") {
+    const canonical = await canonicalizeModelSafePath(input);
+    return { canonical, stateDirectory: canonical };
   }
-  return { canonical, stateDirectory: canonical };
+  if (!input.isWellFormed())
+    throw new OutputDirectoryError(
+      `Output paths must use valid UTF-8: ${input}`,
+    );
+  const alias = resolve(expandHome(input));
+  requireModelSafeOutputDir(alias);
+  // SQLite can use a Unicode alias for a POSIX directory whose name is not
+  // UTF-8. Resolve its bytes before decoding, including any missing suffix.
+  for (const prefix of pathAncestors(alias)) {
+    const bytes = await realpath(prefix, { encoding: "buffer" }).catch(
+      nullIfMissingFile,
+    );
+    if (!bytes) continue;
+    const suffix = relative(prefix, alias);
+    const canonical = join(bytes.toString(), suffix);
+    requireModelSafeOutputDir(canonical);
+    if (isUtf8(bytes)) return { canonical, stateDirectory: canonical };
+    return {
+      canonical,
+      stateDirectory: alias,
+      raw: join(
+        bytes.toString("latin1"),
+        Buffer.from(suffix).toString("latin1"),
+      ),
+    };
+  }
+  throw new OutputDirectoryError(
+    `Cannot resolve workbench state directory: ${alias}`,
+  );
 }
 
 export async function prepareOutputDir(
