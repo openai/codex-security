@@ -840,12 +840,16 @@ async function testCancellationDropsUnvalidatedDiscoveryResult() {
   assert.deepEqual(await readJson(checkpointDir, checkpoint), saved);
 }
 
-async function testDiscoveryAcceptanceFailureFinishesWorkerAsFailed() {
+async function testFailedAcceptance(
+  fault: "write failure" | "missing sequence",
+) {
   const { fixture, store } = await coordinatorFixture();
   const updateWorker = store.updateWorker.bind(store);
   store.updateWorker = async (update) => {
     if (update.kind === "discovery" && update.status === "succeeded") {
-      throw new Error("Synthetic acceptance write failed");
+      if (fault === "write failure")
+        throw new Error("Synthetic acceptance write failed");
+      return { ...(await updateWorker(update)), completionSequence: undefined };
     }
     return updateWorker(update);
   };
@@ -854,6 +858,12 @@ async function testDiscoveryAcceptanceFailureFinishesWorkerAsFailed() {
     log: (event) => events.push(event),
   });
   assert.equal(terminal?.status, "failed");
+  assert.match(
+    terminal.error ?? "",
+    fault === "write failure"
+      ? /acceptance write failed/
+      : /did not receive a completion sequence/,
+  );
   const finished = events.filter((event) => event.event === "worker_finished");
   assert.equal(finished.length, 1);
   assert.equal(finished[0].outcome, "failed");
@@ -1914,7 +1924,9 @@ test(testCancellationAfterCommittedAggregateRemainsCanceled);
 test(testRejectedFinishDoesNotOverwriteReplacementManifest);
 test(testWaiterDetachAndCancellation);
 test(testCancellationDropsUnvalidatedDiscoveryResult);
-test(testDiscoveryAcceptanceFailureFinishesWorkerAsFailed);
+for (const fault of ["write failure", "missing sequence"] as const)
+  test(`discovery acceptance ${fault} finishes the worker as failed`, () =>
+    testFailedAcceptance(fault));
 test(testCancellationDuringDiscoveryAcceptanceRejectsLateSuccess);
 test(testTerminalReadFailureIsNotRecordedAsPublicationFailure);
 test(testCoordinatorHeartbeatsStopAfterOwnershipChanges);
