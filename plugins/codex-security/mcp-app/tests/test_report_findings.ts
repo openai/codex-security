@@ -214,8 +214,10 @@ test("grouped findings link each instance and preserve evidence and source remed
   for (const text of [inline, linked]) {
     const fix = section(text, "Remediation");
     assert.ok(fix.includes(base.remediation));
-    assert.ok(fix.includes("worker:0: Alternative"));
-    assert.ok(fix.includes("Historical"));
+    assert.deepEqual(
+      fix.split("\n").filter((line) => line.startsWith("Source ")),
+      ["Source worker:0: Alternative", "Source finding: Historical"],
+    );
     assert.match(fix, /Tests:\n- A\n- B(?:\n\n|$)/);
     assert.ok(fix.includes("Preventive controls:\n- Check the source."));
   }

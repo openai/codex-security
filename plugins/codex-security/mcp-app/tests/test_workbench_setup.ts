@@ -64,7 +64,7 @@ test(
     git("init", "-q", unborn);
     const metadata = (path: string) =>
       inspectTarget(path).target.targetMetadata;
-    assert.equal(metadata(plain).isGit, false);
+    assert.equal(metadata(plain).reviewChangesSupported, false);
     const empty = metadata(unborn);
     assert.equal(empty.isWorktree, true);
     assert.equal(empty.hasHead, false);
@@ -226,8 +226,6 @@ test(
       before.map((row) => row.current_path),
       [targetPath, linked],
     );
-    for (const row of before)
-      assert.equal(row.git_checkout_root, row.current_path);
     assert.ok(before[0].repository_identity);
     assert.equal(before[0].repository_identity, before[1].repository_identity);
 
@@ -242,6 +240,16 @@ test(
     db.exec("DROP TRIGGER reject_setup");
     const rebound = await save({ ...basic, targetPath: plain });
     assert.equal(rebound.targetPath, plain);
+    // A plain sibling shares any enclosing checkout that contains TMPDIR.
+    const outer = targets.all().find((row) => row.current_path === plain)!;
+    const root = outer.git_checkout_root;
+    assert.ok(root);
+    for (const row of before) {
+      assert.equal(
+        row.git_checkout_root,
+        root === plain ? row.current_path : root,
+      );
+    }
     const config = join(state, "config.toml");
     t.after(
       replaceEnvironment({ CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: config }),
@@ -286,10 +294,15 @@ test(
 
     await rename(join(targetPath, ".git"), join(targetPath, "old.git"));
     // An unscanned checkout can be rebound when its Git metadata is removed.
-    assert.equal((await save(basic)).targetMetadata.isGit, false);
+    assert.equal(
+      (await save(basic)).targetMetadata.isGit,
+      rebound.targetMetadata.isGit,
+    );
     const [main, sibling] = targets.all();
     assert.equal(main.id, before[0].id);
-    assert.equal(main.repository_identity, null);
+    assert.notEqual(main.repository_identity, before[0].repository_identity);
+    if (rebound.targetMetadata.isGit) assert.ok(main.repository_identity);
+    else assert.equal(main.repository_identity, null);
     assert.deepEqual(sibling, before[1]);
   },
 );
