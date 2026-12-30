@@ -6311,13 +6311,21 @@ export async function readFindingPage(
   query: FindingQuery,
   lookup: boolean,
 ) {
-  const { scanId, offset = 0 } = query;
-  const response = await workbench(
-    workbenchArgs(
-      scanId === undefined ? "list-global-findings" : "list-findings",
-      query,
-    ),
+  const command =
+    query.scanId === undefined ? "list-global-findings" : "list-findings";
+  return parseFindingPage(
+    await workbench(workbenchArgs(command, query)),
+    query,
+    lookup,
   );
+}
+
+function parseFindingPage(
+  response: JsonObject,
+  query: FindingQuery,
+  lookup: boolean,
+) {
+  const { scanId, offset = 0 } = query;
   const page = scanId === undefined ? response : response["findingsPage"];
   if (!isRecord(page) || page["projectionAvailable"] === false) return;
   const { findings, nextOffset: next } = page;
@@ -6364,11 +6372,19 @@ export async function listRepositoryFindings(
   target: string | { repository: string },
   status: "open" | "all" = "open",
 ): Promise<JsonObject[] | undefined> {
-  const findings: JsonObject[] = [];
   const selector = typeof target === "string" ? { targetId: target } : target;
+  const query = { ...selector, status: status === "open" ? status : undefined };
+  const first = parseFindingPage(
+    await workbench(workbenchArgs("list-repository-findings", query)),
+    query,
+    false,
+  );
+  if (first?.next == null) return first?.findings;
+  // Older plugins only expose independent pages. Concurrent edits may move rows.
+  const findings = [...first.findings];
   for await (const page of findingPages(workbench, {
-    ...selector,
-    status: status === "open" ? status : undefined,
+    ...query,
+    offset: first.next,
   })) {
     if (!page) return undefined;
     findings.push(...page);

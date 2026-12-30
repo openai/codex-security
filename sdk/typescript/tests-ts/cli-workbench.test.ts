@@ -360,16 +360,10 @@ describe("CLI workbench", () => {
     const { stdout: tty } = await expectCliExit(0, ["findings"], deps, {
       stdout: true,
     });
-    const args = [
-      "list-global-findings",
-      "--repository",
-      alias,
-      "--status",
-      "open",
-    ];
+    const args = ["--repository", alias, "--status", "open"];
     expect(onWorkbench.mock.calls.map(([command]) => command)).toEqual([
-      args,
-      [...args, "--offset", "7"],
+      ["list-repository-findings", ...args],
+      ["list-global-findings", ...args, "--offset", "7"],
     ]);
     for (const value of [
       "requested-alias",

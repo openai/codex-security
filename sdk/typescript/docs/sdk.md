@@ -1255,6 +1255,11 @@ registration. This command must succeed and print `workbench-cli` to stdout.
 A matching plugin version alone does not establish compatibility.
 Upgrade incompatible plugins or omit `pluginPath` to use the bundled plugin.
 
+The bundled plugin declares `codexSecurity.repositoryFindingsSnapshot` version 1.
+Each complete repository finding list uses one database snapshot. Older plugins
+still return independent pages. Concurrent scans or triage changes can cause
+findings to be omitted or repeated across those pages.
+
 New and resumed Deep Scans require a plugin with `directDeepScanEngine: 1`,
 `workerProviderSnapshot: 4`, and isolated worker configuration support. Older
 custom plugins fail before scan execution; update the plugin or omit `pluginPath`

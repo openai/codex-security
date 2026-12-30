@@ -88,11 +88,11 @@ async function setTriage(
     if (reason === "already_fixed" && !revision) {
       const retry = database
         .prepare(
-          `UPDATE finding_triage SET updated_at=? WHERE occurrence_id=? AND status='closed'
+          `SELECT 1 FROM finding_triage WHERE occurrence_id=? AND status='closed'
           AND close_reason='already_fixed' AND fixed_revision IS NOT NULL AND (? IS NULL OR note=?)`,
         )
-        .run(time, id, note, note);
-      if (retry.changes) return;
+        .get(id, note, note);
+      if (retry) return;
       if (current?.state === "verified") {
         const proof = await remediationCheckoutSnapshot(
           database,
@@ -107,7 +107,7 @@ async function setTriage(
     }
   }
   const decision = { id, status, reason, note, revision, time };
-  database
+  const recorded = database
     .prepare(
       `
     INSERT INTO finding_decisions(id,occurrence_id,status,close_reason,note,fixed_revision,created_at)
@@ -118,6 +118,8 @@ async function setTriage(
   `,
     )
     .run({ ...decision, decisionId: randomUUID() });
+  // Changing the effective decision time could override a later rediscovery.
+  if (!recorded.changes) return;
   database
     .prepare(
       `

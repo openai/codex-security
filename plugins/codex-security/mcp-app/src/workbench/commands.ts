@@ -39,7 +39,11 @@ import {
 } from "./external-finding-publications";
 
 import { readSeverityClassification, severityCheckpoint } from "./severity";
-import { listGlobalFindings, listRepositories } from "./finding-index";
+import {
+  listGlobalFindings,
+  listRepositoryFindings,
+  listRepositories,
+} from "./finding-index";
 import { getFinding, listFindings } from "./finding-page";
 import { getScan, scanContextRequest } from "./scan-context";
 import {
@@ -177,6 +181,7 @@ export async function dispatchWorkbench(
     "compare-scans": () => withPath(compareScans),
     "export-findings": () => withPath(savedExport),
     "list-global-findings": () => withPath(listGlobalFindings),
+    "list-repository-findings": () => withPath(listRepositoryFindings),
     "get-finding": () => withPath(getFinding),
     "list-repositories": () => withPath(listRepositories),
     "list-scans": () => withPath(listScans),

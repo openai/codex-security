@@ -77,9 +77,26 @@ type Description = {
   locationPath: string | null;
 };
 
-export async function listGlobalFindings(
+export function listGlobalFindings(path: string, request: GlobalFindings) {
+  return readFindings(path, request, Math.min(20, request.limit ?? 20));
+}
+
+// Complete SDK reads and interactive pages share ownership checks and grouping.
+export async function listRepositoryFindings(
+  path: string,
+  request: Pick<GlobalFindings, "repository" | "targetId" | "status">,
+) {
+  if (!lists.repositoryFindings.validate(request))
+    throw new Error(
+      "Expected one repository or target ID and an optional status.",
+    );
+  return readFindings(path, request);
+}
+
+async function readFindings(
   path: string,
   request: GlobalFindings,
+  limit?: number,
 ) {
   if (
     !lists.pagination.validate(request) ||
@@ -89,7 +106,6 @@ export async function listGlobalFindings(
       (request.targetId !== undefined || !isAbsolute(request.repository)))
   )
     throw new Error("Invalid finding filters or pagination.");
-  const limit = Math.min(20, request.limit ?? 20);
   const offset = request.offset ?? 0;
   const empty = {
     findings: [],
@@ -174,9 +190,10 @@ export async function listGlobalFindings(
         index.compare(b.group.latest.created, a.group.latest.created) ||
         compareCodePoints(a.group.latest.id, b.group.latest.id),
     );
-    const findings = selected
-      .slice(offset, offset + limit)
-      .map(({ group, item = details(group.latest.id)!, status }) => {
+    const end = limit === undefined ? selected.length : offset + limit;
+    const page = limit === undefined ? selected : selected.slice(offset, end);
+    const findings = page.map(
+      ({ group, item = details(group.latest.id)!, status }) => {
         const { latest, decision } = group;
         const last = latestScan.get(scope ? "" : latest.generation);
         const scans = [...group.scans].sort(
@@ -207,11 +224,12 @@ export async function listGlobalFindings(
           status,
           updatedAt,
         };
-      });
+      },
+    );
     return {
       ...empty,
       findings,
-      nextOffset: offset + limit < selected.length ? offset + limit : null,
+      nextOffset: end < selected.length ? end : null,
     };
   });
 }

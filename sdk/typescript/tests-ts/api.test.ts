@@ -6595,7 +6595,7 @@ await import(pathToFileURL(process.argv[1]));
     } satisfies RepositoryFinding;
   }
 
-  test("gives validation more than fifty reviewed findings as an artifact and returns paginated open history", async () => {
+  test("gives validation more than fifty reviewed findings as an artifact and returns complete open history", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
     const context = join(scanDir, "artifacts", "01_context");
     const reason =
@@ -6619,17 +6619,14 @@ await import(pathToFileURL(process.argv[1]));
           return { scanId, targetId, falsePositives };
         }
         if (args[0] === "complete-scan") sealed = true;
-        if (args[0] === "list-global-findings") {
+        if (args[0] === "list-repository-findings") {
           expect(sealed).toBe(true);
           expect(args).toContain(targetId);
           if (!args.includes("open"))
             return {
               findings: [{ findingId: "closed", title: "Closed route" }],
             };
-          if (!args.includes("--offset"))
-            return { findings: [current[0]], nextOffset: 3 };
-          expect(args[args.indexOf("--offset") + 1]).toBe("3");
-          return { findings: [current[1]] };
+          return { findings: [...current] };
         }
         return mockWorkbench(args, input);
       },
@@ -6769,7 +6766,7 @@ await import(pathToFileURL(process.argv[1]));
                 },
               ],
             };
-          case "list-global-findings":
+          case "list-repository-findings":
             expect(progressSignal?.aborted).toBe(true);
             if (!args.includes("open"))
               return { findings: [...previous, current] };
@@ -6810,7 +6807,7 @@ await import(pathToFileURL(process.argv[1]));
         ...f.dependencies,
         matchFindings,
         runWorkbench: async (options, args, input) => {
-          if (args[0] === "list-global-findings") {
+          if (args[0] === "list-repository-findings") {
             if (failure === "index unavailable") throw new Error(failure);
             if (failure === "projection unavailable")
               return { findings: [], projectionAvailable: false };
@@ -6840,7 +6837,10 @@ await import(pathToFileURL(process.argv[1]));
         await using client = TestClient.withDependencies({
           ...f.dependencies,
           runWorkbench: async (options, args, input): Promise<JsonObject> => {
-            if (args[0] !== "list-global-findings")
+            if (
+              args[0] !== "list-repository-findings" &&
+              args[0] !== "list-global-findings"
+            )
               return f.dependencies.runWorkbench(options, args, input);
             if (args.includes("--offset"))
               return {
