@@ -321,7 +321,6 @@ import {
   createBulkScanDiscoveryDependencies,
   createTerminalPrompt,
   runBulkScanWizard,
-  type BulkScanDiscoveryDependencies,
   type BulkScanPrompt,
 } from "./bulk-scan-discovery.js";
 import {
@@ -641,7 +640,7 @@ import {
   type ValidationItemRecord,
   type ValidationProviderAssessment,
 } from "./validation-provider.js";
-import { resolveConfigPath, type AbsolutePath } from "./config-path.js";
+import { resolveConfigPath as resolveCliPath } from "./config-path.js";
 import { deepScanOptions, resolveDeepScanConfig } from "./deep-config.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import { SCAN_MODES } from "./scan-modes.js";
@@ -1660,10 +1659,6 @@ const DEEP_SCAN_OPTION_SCHEMAS = Object.fromEntries(
   ),
 ) as Pick<typeof DeepScanSettingsSchema.shape, DeepCliOptionName>;
 
-export function resolveCliPath(directory: string, value: string): AbsolutePath {
-  return resolveConfigPath(directory, value);
-}
-
 interface ScanArguments extends ResolvedScanSettings {
   rubricPath?: string;
   severityRubric?: ScanOptions["severityRubric"];
@@ -2050,7 +2045,6 @@ interface CliDependencies {
       lfsOptions?: readonly string[];
     },
   ): Promise<string>;
-  bulkScan?: BulkScanDiscoveryDependencies;
   planComponents?: typeof planComponents;
   linearClient?: LinearClientFactory;
   importGitHubAlerts?: typeof importGitHubCodeScanningAlerts;
@@ -3871,10 +3865,6 @@ export async function main(
         includeFailureResults(format),
       ),
     );
-  const runImport = (options: ImportScanOptions) =>
-    withTerminalErrorsHandled(errorOutput, () =>
-      runScanImport(options, errorOutput, dependencies),
-    );
   function writeCommandError(error: unknown, hint = "") {
     writeOptionalDiagnostic(
       errorOutput,
@@ -3894,25 +3884,60 @@ export async function main(
       removeSignals();
     }
   }
+  const withTerminalSignal: typeof withSignal = (run) =>
+    withTerminalErrorsHandled(errorOutput, () => withSignal(run));
+  const runImport = (options: ImportScanOptions) =>
+    withTerminalSignal(async (signal): Promise<ScanOutcome> => {
+      try {
+        const result = await (dependencies.importScan ?? importScan)(
+          { ...options, signal },
+          {
+            environment: dependencies.environment,
+            onWarning: (warning) => {
+              errorOutput.write(
+                `${CLI_NAME}: warning: ${diagnosticValue(warning)}\n`,
+              );
+            },
+          },
+        );
+        if ("dryRun" in result) return { exitCode: 0, data: { ...result } };
+        try {
+          errorOutput.write(
+            `Imported ${formatItemCount(result.findings.findings.length, "finding")} as scan ${result.manifest.scan.id}.\n` +
+              `Artifacts: ${result.scanDir}\n`,
+          );
+        } catch {}
+        return { exitCode: 0, data: result.toJSON() };
+      } catch (error) {
+        const message = interruptedExitCode(signal)
+          ? "Scan import canceled."
+          : errorMessage(error);
+        errorOutput.write(`${CLI_NAME}: ${diagnosticValue(message)}\n`);
+        return {
+          exitCode: interruptedExitCode(signal) ?? 2,
+          error: message,
+        };
+      }
+    });
+
   let findingResult: unknown;
-  async function runFindingCommand<T>(
+  function runFindingCommand<T>(
     canceled: string,
     run: (signal: AbortSignal) => Promise<T>,
   ): Promise<T> {
-    const { signal, removeSignals } = commandSignal(dependencies);
-    try {
-      const result = await run(signal);
-      if (frameworkFlags.filters.length) findingResult = result;
-      return result;
-    } catch (error) {
-      errorOutput.write(
-        `${CLI_NAME}: ${interruptedExitCode(signal) ? canceled : diagnosticValue(error)}\n`,
-      );
-      exitCode = interruptedExitCode(signal) ?? 2;
-      throw error;
-    } finally {
-      removeSignals();
-    }
+    return withSignal(async (signal) => {
+      try {
+        const result = await run(signal);
+        if (frameworkFlags.filters.length) findingResult = result;
+        return result;
+      } catch (error) {
+        errorOutput.write(
+          `${CLI_NAME}: ${interruptedExitCode(signal) ? canceled : diagnosticValue(error)}\n`,
+        );
+        exitCode = interruptedExitCode(signal) ?? 2;
+        throw error;
+      }
+    });
   }
   function unsupportedScanFormat(): never {
     failCommand(
@@ -4318,45 +4343,44 @@ export async function main(
     hint: "Use publish findings FILE --to local to save a vendor report. See publish findings --help for its required selectors.",
     args: repositoryArgs("Local repository to inspect"),
     output: jsonDocument.optional(),
-    async run({ args, format, error: incurError }) {
-      const { signal, removeSignals } = commandSignal(dependencies);
-      try {
-        const repository = resolveInputPath(
-          args.repository ?? ".",
-          dependencies.currentDirectory(),
-        );
-        signal.throwIfAborted();
-        const result = await (
-          dependencies.readLocalExternalFindings ?? readLocalExternalFindings
-        )(
-          { repository },
-          {
-            environment: dependencies.environment,
-            signal,
-          },
-        );
-        if (useInteractiveHistory(format))
-          renderedOutput = renderImportedFindings(
-            result.repository,
-            result.findings,
-            output.columns || 96,
+    run({ args, format, error: incurError }) {
+      return withSignal(async (signal) => {
+        try {
+          const repository = resolveInputPath(
+            args.repository ?? ".",
+            dependencies.currentDirectory(),
           );
-        return result;
-      } catch (error) {
-        if (signal.aborted) {
-          exitCode = signal.reason === "SIGINT" ? 130 : 143;
-          if (fullOutput && isJsonFormat(format)) {
-            structuredError = true;
-            return incurError(
-              commandFailure("FINDINGS_READ_FAILED", diagnosticValue(error)),
+          signal.throwIfAborted();
+          const result = await (
+            dependencies.readLocalExternalFindings ?? readLocalExternalFindings
+          )(
+            { repository },
+            {
+              environment: dependencies.environment,
+              signal,
+            },
+          );
+          if (useInteractiveHistory(format))
+            renderedOutput = renderImportedFindings(
+              result.repository,
+              result.findings,
+              output.columns || 96,
             );
+          return result;
+        } catch (error) {
+          if (signal.aborted) {
+            exitCode = signal.reason === "SIGINT" ? 130 : 143;
+            if (fullOutput && isJsonFormat(format)) {
+              structuredError = true;
+              return incurError(
+                commandFailure("FINDINGS_READ_FAILED", diagnosticValue(error)),
+              );
+            }
+            return;
           }
-          return;
+          throw error;
         }
-        throw error;
-      } finally {
-        removeSignals();
-      }
+      });
     },
   });
 
@@ -4375,35 +4399,34 @@ export async function main(
     }),
     options: z.object({}),
     output: jsonDocument,
-    async run({ args }) {
-      const { signal, removeSignals } = commandSignal(dependencies);
-      try {
-        const repository = await normalizeRepository(
-          resolveRepositoryPath(
-            args.repository ?? ".",
-            dependencies.currentDirectory(),
-          ),
-          signal,
-        );
-        const { exportDependencyAlerts } =
-          await import("./dependency-tools.js");
-        return await exportDependencyAlerts(
-          repository,
-          signal,
-          (warning) =>
-            writeOptionalDiagnostic(
-              errorOutput,
-              `${CLI_NAME}: ${diagnosticValue(warning)}\n`,
+    run({ args }) {
+      return withSignal(async (signal) => {
+        try {
+          const repository = await normalizeRepository(
+            resolveRepositoryPath(
+              args.repository ?? ".",
+              dependencies.currentDirectory(),
             ),
-          dependencies.requestLeadData,
-        );
-      } catch (error) {
-        exitCode = interruptedExitCode(signal) ?? 2;
-        errorOutput.write(`${CLI_NAME}: ${diagnosticValue(error)}\n`);
-        throw error;
-      } finally {
-        removeSignals();
-      }
+            signal,
+          );
+          const { exportDependencyAlerts } =
+            await import("./dependency-tools.js");
+          return await exportDependencyAlerts(
+            repository,
+            signal,
+            (warning) =>
+              writeOptionalDiagnostic(
+                errorOutput,
+                `${CLI_NAME}: ${diagnosticValue(warning)}\n`,
+              ),
+            dependencies.requestLeadData,
+          );
+        } catch (error) {
+          exitCode = interruptedExitCode(signal) ?? 2;
+          errorOutput.write(`${CLI_NAME}: ${diagnosticValue(error)}\n`);
+          throw error;
+        }
+      });
     },
   });
 
@@ -6012,9 +6035,8 @@ export async function main(
       }),
       options: PUBLICATION_DESTINATION_OPTIONS,
       output: jsonDocument.optional(),
-      async run({ args, options }) {
-        return await withTerminalErrorsHandled(errorOutput, async () => {
-          const { signal, removeSignals } = commandSignal(dependencies);
+      run({ args, options }) {
+        return withTerminalSignal(async (signal) => {
           try {
             const input = resolveInputPath(
               args.scanDir,
@@ -6035,8 +6057,6 @@ export async function main(
           } catch (error) {
             reportPublicationError(error, signal.reason);
             throw error;
-          } finally {
-            removeSignals();
           }
         });
       },
@@ -6102,7 +6122,7 @@ export async function main(
         ),
       ),
   });
-  async function collectHostedFindings<T>(
+  function collectHostedFindings<T>(
     provider:
       | "Continuum"
       | "GitHub"
@@ -6113,34 +6133,33 @@ export async function main(
     fail: ReportError,
     run: (signal: AbortSignal) => Promise<T>,
   ) {
-    const { signal, removeSignals } = commandSignal(dependencies);
-    try {
-      return await run(signal);
-    } catch (error) {
-      const interrupted = interruptedExitCode(signal);
-      exitCode = interrupted ?? 2;
-      const message = diagnosticValue(error);
-      const diagnostic = interrupted
-        ? `${provider} import ${interrupted === 130 ? "canceled" : "terminated"}.`
-        : message;
-      const github = provider === "GitHub" || provider === "GitHub advisory";
-      errorOutput.write(
-        `${CLI_NAME}: ${github ? diagnostic : escapeTerminalText(diagnostic)}\n`,
-      );
-      // GitHub code scanning reports an Incur error even without --full-output.
-      if (provider !== "GitHub") {
-        if (!fullOutput) return;
-        structuredError = true;
+    return withSignal(async (signal) => {
+      try {
+        return await run(signal);
+      } catch (error) {
+        const interrupted = interruptedExitCode(signal);
+        exitCode = interrupted ?? 2;
+        const message = diagnosticValue(error);
+        const diagnostic = interrupted
+          ? `${provider} import ${interrupted === 130 ? "canceled" : "terminated"}.`
+          : message;
+        const github = provider === "GitHub" || provider === "GitHub advisory";
+        errorOutput.write(
+          `${CLI_NAME}: ${github ? diagnostic : escapeTerminalText(diagnostic)}\n`,
+        );
+        // GitHub code scanning reports an Incur error even without --full-output.
+        if (provider !== "GitHub") {
+          if (!fullOutput) return;
+          structuredError = true;
+        }
+        return fail(
+          commandFailure(
+            github ? "GITHUB_IMPORT_FAILED" : "HOSTED_IMPORT_FAILED",
+            provider === "GitHub advisory" ? message : errorMessage(error),
+          ),
+        );
       }
-      return fail(
-        commandFailure(
-          github ? "GITHUB_IMPORT_FAILED" : "HOSTED_IMPORT_FAILED",
-          provider === "GitHub advisory" ? message : errorMessage(error),
-        ),
-      );
-    } finally {
-      removeSignals();
-    }
+    });
   }
   const hostedScannerDependencies = {
     environment: dependencies.environment,
@@ -6480,10 +6499,9 @@ export async function main(
         yes: optInFlag("Confirm import of the reviewed selection."),
       }),
       output: jsonDocument.optional(),
-      async run({ args, options, format, formatExplicit, error: incurError }) {
-        return await withTerminalErrorsHandled(errorOutput, async () => {
+      run({ args, options, format, formatExplicit, error: incurError }) {
+        return withTerminalSignal(async (signal) => {
           const humanSummary = !formatExplicit && useDefaultOutput(format);
-          const { signal, removeSignals } = commandSignal(dependencies);
           const note = (line: string) =>
             notify(() => errorOutput.write(line + "\n"));
           const cloudFailure = (message: string) => {
@@ -6636,8 +6654,6 @@ export async function main(
             return incurError(
               commandFailure("SONAR_IMPORT_FAILED", diagnosticValue(error)),
             );
-          } finally {
-            removeSignals();
           }
         });
       },
@@ -7982,12 +7998,11 @@ export async function main(
           let githubHost: string | undefined;
           if (args.input === undefined) {
             const wizard = await runBulkScanWizard(
-              dependencies.bulkScan ??
-                createBulkScanDiscoveryDependencies({
-                  output: errorOutput,
-                  now: dependencies.now,
-                  currentDirectory: dependencies.currentDirectory,
-                }),
+              createBulkScanDiscoveryDependencies({
+                output: errorOutput,
+                now: dependencies.now,
+                currentDirectory: dependencies.currentDirectory,
+              }),
               signal,
               settings.outputDir,
             );
@@ -8494,8 +8509,7 @@ export async function main(
               dependencies,
               "validation",
             );
-            const { signal, removeSignals } = commandSignal(dependencies);
-            try {
+            return await withSignal(async (signal) => {
               const checkTarget = (
                 signal?: AbortSignal,
                 occurrenceId?: string,
@@ -8561,10 +8575,7 @@ export async function main(
                   ),
                 ].join("\n\n") + "\n",
               );
-              return;
-            } finally {
-              removeSignals();
-            }
+            });
           }
           if (options.history || options.provider)
             throw new CodexSecurityError(
@@ -9672,24 +9683,23 @@ export async function main(
             ? undefined
             : (await getHistoryScan(id, args.scanId !== undefined)).scan;
         });
-        const { signal, removeSignals } = commandSignal(dependencies);
-        try {
-          return await (dependencies.sendFeedback ?? sendFeedback)({
-            ...options,
-            scan,
-            environment: dependencies.environment,
-            workingDirectory: dependencies.currentDirectory(),
-            signal,
-          });
-        } catch (error) {
-          if (signal.aborted) {
-            exitCode = signal.reason === "SIGINT" ? 130 : 143;
-            errorOutput.write(`${CLI_NAME}: Feedback upload canceled.\n`);
+        return withSignal(async (signal) => {
+          try {
+            return await (dependencies.sendFeedback ?? sendFeedback)({
+              ...options,
+              scan,
+              environment: dependencies.environment,
+              workingDirectory: dependencies.currentDirectory(),
+              signal,
+            });
+          } catch (error) {
+            if (signal.aborted) {
+              exitCode = signal.reason === "SIGINT" ? 130 : 143;
+              errorOutput.write(`${CLI_NAME}: Feedback upload canceled.\n`);
+            }
+            throw error;
           }
-          throw error;
-        } finally {
-          removeSignals();
-        }
+        });
       },
     })
     .command("info", {
@@ -10628,46 +10638,6 @@ export async function main(
       }
       writeUpdateNotice();
     }
-  }
-}
-
-async function runScanImport(
-  options: ImportScanOptions,
-  errorOutput: Writable,
-  dependencies: CliDependencies,
-): Promise<ScanOutcome> {
-  const { signal, removeSignals } = commandSignal(dependencies);
-  try {
-    const result = await (dependencies.importScan ?? importScan)(
-      { ...options, signal },
-      {
-        environment: dependencies.environment,
-        onWarning: (warning) => {
-          errorOutput.write(
-            `${CLI_NAME}: warning: ${diagnosticValue(warning)}\n`,
-          );
-        },
-      },
-    );
-    if ("dryRun" in result) return { exitCode: 0, data: { ...result } };
-    try {
-      errorOutput.write(
-        `Imported ${formatItemCount(result.findings.findings.length, "finding")} as scan ${result.manifest.scan.id}.\n` +
-          `Artifacts: ${result.scanDir}\n`,
-      );
-    } catch {}
-    return { exitCode: 0, data: result.toJSON() };
-  } catch (error) {
-    const message = interruptedExitCode(signal)
-      ? "Scan import canceled."
-      : errorMessage(error);
-    errorOutput.write(`${CLI_NAME}: ${diagnosticValue(message)}\n`);
-    return {
-      exitCode: interruptedExitCode(signal) ?? 2,
-      error: message,
-    };
-  } finally {
-    removeSignals();
   }
 }
 
