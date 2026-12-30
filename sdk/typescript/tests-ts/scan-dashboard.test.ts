@@ -577,6 +577,30 @@ test.each([
   },
 );
 
+test("unpriced usage keeps the budget and coverage visible in details", () => {
+  const model = "openai/gpt-oss-120b-maas";
+  const pricingContext = { provider: "gcp", managedEndpoint: false } as const;
+  using t = terminal({
+    model: { model, reasoningEffort: "xhigh" },
+    pricingContext,
+    maxCostUsd: 20,
+  });
+  expect(t.frame()).toMatch(/COST\s+— \/ \$20\.00/);
+  const usage = { input_tokens: 100, output_tokens: 1 };
+  t.stream.rows = 8;
+  t.dashboard.setMeasurement({
+    ...measurementFromUsage(usage, model, pricingContext),
+    coverage: "partial",
+    missingThreadCount: 1,
+  });
+  expect(t.frame()).toMatch(/TOKENS\s+\(partial\)/);
+  expect(t.frame()).toContain("Full readings in details");
+  t.send("d");
+  expect(t.frame()).toMatch(/COST\s+\(partial\) — \/ \$20\.00/);
+  t.dashboard.setMeasurement(measurementFromUsage(null, model, pricingContext));
+  expect(t.frame()).toMatch(/COST\s+— \/ \$20\.00 \(usage unavailable\)/);
+});
+
 test("narrow cost ranges show why the estimate is uncertain", () => {
   using t = terminal({ showCost: true }, 60);
   t.dashboard.setCost({

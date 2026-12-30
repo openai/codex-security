@@ -101,7 +101,7 @@ export function resolvePatchReviewPublisher(
     throw new Error(
       "Set GH_HOST to the origin push host and HTTPS port to use an enterprise token. On retry, leave GH_REPO unchanged.",
     );
-  return createGitHubPatchPublisher(run, review.qualified, upstream && push);
+  return createPatchPublisher(run, "gh", review.qualified, upstream && push);
 }
 
 type GitHubRepository = ReturnType<typeof githubRepository>;
@@ -264,49 +264,48 @@ function existingReview(
   return "";
 }
 
-function createGitHubPatchPublisher(
+function createPatchPublisher(
   run: RunPatchReviewCommand,
+  command: "gh" | "glab",
   repository: string,
   fork?: GitHubRepository,
 ): PatchReviewPublisher {
+  const gitlab = command === "glab";
+  const review = (...args: string[]) =>
+    run(command, [gitlab ? "mr" : "pr", ...args, "--repo", repository]);
+
+  const limit = String(reviewPageSize);
+  const fields = fork
+    ? "url,headRefOid,headRepositoryOwner,headRepository,state"
+    : "url,headRefOid,isCrossRepository,state";
+  const listOptions = gitlab
+    ? ["--per-page", limit, "--output", "json"]
+    : ["--state", "all", "--limit", limit, "--json", fields];
+
   return {
-    label: "Pull request",
-    findExisting: async (branch, commit) =>
-      existingReview(
-        await run("gh", [
-          "pr",
-          "list",
-          "--head",
-          branch,
-          "--state",
-          "all",
-          "--limit",
-          String(reviewPageSize),
-          "--json",
-          fork
-            ? "url,headRefOid,headRepositoryOwner,headRepository,state"
-            : "url,headRefOid,isCrossRepository,state",
-          "--repo",
-          repository,
-        ]),
-        commit,
-        false,
-        fork,
-      ),
-    createDraft: ({ branch, title, body }) =>
-      run("gh", [
-        "pr",
+    label: gitlab ? "Merge request" : "Pull request",
+    async findExisting(branch, commit) {
+      const filter = gitlab ? ["--all", "--source-branch"] : ["--head"];
+      const raw = await review("list", ...filter, branch, ...listOptions);
+      return existingReview(raw, commit, gitlab, fork);
+    },
+    createDraft({ branch, title, body }) {
+      const head = gitlab
+        ? [repository, "--source-branch", branch]
+        : [fork ? fork.owner + ":" + branch : branch];
+      const description = gitlab
+        ? ["--description", gitlabPatchDescription(body), "--yes"]
+        : ["--body", body];
+      return review(
         "create",
         "--draft",
         "--head",
-        fork ? fork.owner + ":" + branch : branch,
+        ...head,
         "--title",
         title,
-        "--body",
-        body,
-        "--repo",
-        repository,
-      ]),
+        ...description,
+      );
+    },
   };
 }
 
@@ -320,44 +319,7 @@ function createGitLabPatchPublisher(
       ? url.origin + url.pathname
       : url.href;
   const repository = scpStyle ? `${project}/${path}` : project;
-  return {
-    label: "Merge request",
-    findExisting: async (branch, commit) =>
-      existingReview(
-        await run("glab", [
-          "mr",
-          "list",
-          "--all",
-          "--source-branch",
-          branch,
-          "--per-page",
-          String(reviewPageSize),
-          "--output",
-          "json",
-          "--repo",
-          repository,
-        ]),
-        commit,
-        true,
-      ),
-    createDraft: ({ branch, title, body }) =>
-      run("glab", [
-        "mr",
-        "create",
-        "--draft",
-        "--head",
-        repository,
-        "--source-branch",
-        branch,
-        "--title",
-        title,
-        "--description",
-        gitlabPatchDescription(body),
-        "--yes",
-        "--repo",
-        repository,
-      ]),
-  };
+  return createPatchPublisher(run, "glab", repository);
 }
 
 function gitlabPatchDescription(body: string): string {

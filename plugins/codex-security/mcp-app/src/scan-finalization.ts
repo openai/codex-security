@@ -50,7 +50,6 @@ import {
 import { requireDependencyChainReview } from "./workbench/dependency-chain-review";
 import { stripScanText } from "./workbench/scan-text";
 import { renderThreatModel } from "./threat-model-render";
-export { contractJson, canonicalManifestBytes } from "./contract-json";
 
 export class RecoverableContractError extends SealedContractError {}
 

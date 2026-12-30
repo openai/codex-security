@@ -54,9 +54,7 @@ import { rejecting, throwing } from "./support/errors.js";
 import type { PublicationTelemetry } from "../src/publication-telemetry.js";
 
 const copyPublishedIssues: PublishScanDependencies["recordPublishedIssues"] =
-  async (_prepared, issues) => {
-    return [...issues];
-  };
+  async (_prepared, issues) => [...issues];
 
 test.each(["failed", "canceled", "timeout"] as const)(
   "observes publication %s before preparation and preserves the original error",
@@ -226,9 +224,7 @@ test("preserves replaced handoff diagnostics when every connector outcome failed
         }),
       );
     },
-    writeReceipt: async (receipt) => {
-      receipts.push(structuredClone(receipt));
-    },
+    writeReceipt: recordReceipts(receipts),
   });
   await expect(publishScanInternal("scan", OPTIONS, injected)).rejects.toThrow(
     "handoff was replaced or removed.",
@@ -368,7 +364,7 @@ function dependencies(
       ...invocation,
     }),
     preparePublicationStore: async () => undefined,
-    recordPublishedIssues: async (_publication, issues) => [...issues],
+    recordPublishedIssues: copyPublishedIssues,
     writeReceipt: async () => undefined,
     ...overrides,
   };
@@ -492,12 +488,20 @@ async function writeHandoff(
   );
 }
 
-function publicationHandoffRoot(injected: PublishScanDependencies): string {
+function linearDirectory(state: string) {
+  return join(state, "publications", "linear");
+}
+
+function publicationHandoffRoot(injected: PublishScanDependencies) {
   return join(
-    injected.environment!["CODEX_SECURITY_STATE_DIR"]!,
-    "publications",
-    "linear",
+    linearDirectory(injected.environment!["CODEX_SECURITY_STATE_DIR"]!),
     "handoffs",
+  );
+}
+
+function readReceipt(state: string, scanId: string) {
+  return readJson<PublishScanResult>(
+    join(linearDirectory(state), sha256(scanId) + ".json"),
   );
 }
 
@@ -2155,6 +2159,7 @@ describe("connected Linear publication", () => {
     expect(options.onTelemetry.mock.lastCall?.[0]).toMatchObject({
       attempted: false,
       outcome: "canceled",
+      counts: { submitted: 0, failed: 0 },
     });
   });
 
@@ -2202,10 +2207,44 @@ describe("connected Linear publication", () => {
     expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
     expect(persisted).not.toHaveBeenCalled();
     expect(options.onTelemetry.mock.lastCall?.[0]).toMatchObject({
+      attempted: false,
       outcome: "failed",
-      counts: { created: 0, acknowledged: 0, failed: 1 },
+      counts: { submitted: 0, created: 0, acknowledged: 0, failed: 1 },
     });
   });
+
+  test.skipIf(process.platform === "win32")(
+    "preserves the launch error and removes the handoff even if closing it fails",
+    async () => {
+      const publication = preparedPublication();
+      const executable = join(await temporaryDirectory(), "missing-codex");
+      const injected = dependencies(publication, {
+        resolveCodex: () => ({ command: executable }),
+        runCodex: undefined,
+      });
+      const open = filesystem.open;
+      let closed = false;
+      using _open = spyOn(filesystem, "open").mockImplementation(
+        async (...args) => {
+          const file = await open(...args);
+          if (basename(String(args[0])) === "issues.jsonl") {
+            const close = file.close.bind(file);
+            file.close = async () => {
+              await close();
+              closed = true;
+              throw new Error("Synthetic close failure");
+            };
+          }
+          return file;
+        },
+      );
+      await expect(
+        publishScanInternal(publication.scanDirectory, OPTIONS, injected),
+      ).rejects.toMatchObject({ cause: { code: "ENOENT" } });
+      expect(closed).toBe(true);
+      expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
+    },
+  );
 
   test.each([
     ["initial handoff-only read", 1, false, false],
@@ -2360,7 +2399,11 @@ describe("connected Linear publication", () => {
       publishScanInternal(publication.scanDirectory, options, injected),
     ).rejects.toThrow("The publisher failed after a possible mutation.");
     const event = options.onTelemetry.mock.lastCall?.[0];
-    expect(event.outcome).toBe("indeterminate");
+    expect(event).toMatchObject({
+      attempted: true,
+      outcome: "indeterminate",
+      counts: { submitted: 1 },
+    });
 
     expect(await readFile(handoffFile!, "utf8")).toContain("SEC-101");
     expect(
@@ -2480,19 +2523,16 @@ describe("connected Linear publication", () => {
             expect(posixKill).toEqual([-parent, "SIGKILL"]);
         }
         await worker.ensureExited();
-        const receipt = join(
-          directory,
-          "state",
-          "publications",
-          "linear",
-          `${sha256(publication.scanId)}.json`,
+        const persisted = await readReceipt(
+          join(directory, "state"),
+          publication.scanId,
         );
-        const persisted = JSON.parse(await readFile(receipt, "utf8")) as {
-          created: Array<{ issueIdentifier: string }>;
-          counts: { findings: number; created: number; failed: number };
-        };
         expect(persisted).toMatchObject({
-          telemetry: { outcome: "canceled" },
+          telemetry: {
+            attempted: true,
+            outcome: "canceled",
+            counts: { submitted: 2 },
+          },
         });
         expect(persisted.created.map((issue) => issue.issueIdentifier)).toEqual(
           ["SEC-1"],
@@ -2621,14 +2661,9 @@ describe("connected Linear publication", () => {
       failed: 2,
       total: 4,
     });
-    const receipt = join(
-      directory,
-      "state",
-      "publications",
-      "linear",
-      `${sha256(publication.scanId)}.json`,
-    );
-    expect(JSON.parse(await readFile(receipt, "utf8"))).toEqual(result);
+    expect(
+      await readReceipt(join(directory, "state"), publication.scanId),
+    ).toEqual(result);
   });
 
   test("never reports an issue for unknown finding IDs or repeated tool events", async () => {
@@ -2802,7 +2837,7 @@ describe("connected Linear publication", () => {
 
   async function receiptFixture(publication = preparedPublication()) {
     const state = await temporaryDirectory("codex-security-atomic-receipt-");
-    const directory = join(state, "publications", "linear");
+    const directory = linearDirectory(state);
     const digest = sha256(publication.scanId);
     const latest = join(directory, `${digest}.json`);
     await mkdir(directory, { recursive: true });

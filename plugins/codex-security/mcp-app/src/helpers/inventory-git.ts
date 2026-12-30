@@ -1,6 +1,6 @@
 import { unicodeEscape } from "./json.ts";
 import { isWithin } from "../trusted-executable.ts";
-import { sameFileMetadata, sameVersion } from "../scan-read-root.ts";
+import { sameVersion } from "../scan-read-root.ts";
 import { worktreeConfig } from "../git-worktree.ts";
 import {
   environmentValue,
@@ -191,7 +191,7 @@ function interpreterCheck(
   cwd: string,
   allowsPath: (path: string) => boolean,
   shared: boolean,
-  scripts?: Map<string, string[]>,
+  scripts?: Map<string, string>,
 ) {
   const checked = new Map<string, boolean>();
   function allows(path: string, loader = false): boolean {
@@ -214,7 +214,8 @@ function interpreterCheck(
       // XNU redirects once; Linux can chain interpreter scripts.
       return allowsPath(file) && (macShebang || allows(file, true));
     });
-    if (safe && header.every(isAbsolute)) scripts?.set(path, header);
+    if (safe && header.length === 1 && isAbsolute(header[0]!))
+      scripts?.set(path, header[0]!);
     checked.set(path, safe);
     return safe;
   }
@@ -353,7 +354,7 @@ function scriptPathDirectory(
   directory: string,
   isProtected: (path: string) => boolean,
   temporary: string[],
-  scripts: ReadonlyMap<string, string[]>,
+  scripts: ReadonlyMap<string, string>,
   allows: (path: string, link: boolean) => boolean,
   containsGrant = false,
 ): string {
@@ -402,8 +403,7 @@ function scriptPathDirectory(
   const retained = allowed.map((entry) => {
     const name = nameOf(entry);
     const path = append(directory, name);
-    const loaders = scripts.get(path);
-    const loader = loaders?.length === 1 ? loaders[0] : undefined;
+    const loader = scripts.get(path);
     // A forwarder would hide execvp's fallthrough for a missing kernel loader.
     // Forward only scripts with a system interpreter whose launch we can prove.
     if (loader && !systems.has(loader)) {
@@ -438,19 +438,19 @@ function scriptPathDirectory(
 // ancestor without assuming how the filesystem compares names.
 function patchGrantAliases(roots: readonly string[]) {
   const identities = new Map<string, string | null>();
-  const linked = new Map<
-    string,
-    { info: BigIntStats; path?: string; strict?: boolean }
-  >();
-  const stat = (path: string) =>
-    lstatSync(fsPath(path), { bigint: true, throwIfNoEntry: false });
+  // An external tool may also have a name *inside* a directory grant.
+  // Watch each multiply linked inode once, including resolved interpreters.
+  const linked = new Map<string, { path: string; info: BigIntStats }>();
   function identity(path: string) {
     const cached = identities.get(path);
     if (cached !== undefined) return cached;
-    const info = stat(path);
+    const info = lstatSync(fsPath(path), {
+      bigint: true,
+      throwIfNoEntry: false,
+    });
     const id = info ? `${info.dev}:${info.ino}` : null;
     if (id && info?.isFile() && info.nlink > 1n && !linked.has(id))
-      linked.set(id, { info });
+      linked.set(id, { path, info });
     identities.set(path, id);
     return id;
   }
@@ -474,32 +474,17 @@ function patchGrantAliases(roots: readonly string[]) {
       const parent = identity(dirname(path));
       return parent !== null && missingUnder.has(parent);
     },
-    retain(path: string, role: "search" | "helper") {
-      const id = identity(path);
-      const file = id && linked.get(id);
-      if (!file) return;
-      file.path ??= path;
-      // The same inode may also be an interpreter or a Git helper.
-      if (role === "helper") file.strict = true;
-    },
     verifyLinkedTools() {
-      for (const { path, info, strict } of linked.values()) {
-        if (!path) continue;
-        const now = stat(path);
-        if (sameVersion(info, now)) continue;
-        // Unlinking another name changes ctime and nlink. On POSIX an
-        // unchanged non-executable still cannot be launched by PATH lookup.
-        if (
-          !strict &&
-          !(info.mode & 0o111n) &&
-          now &&
-          now.nlink < info.nlink &&
-          sameFileMetadata(info, now)
-        )
-          continue;
-        throw new Error(
-          `Hard-linked host tool changed during patching: ${path}`,
-        );
+      for (const [id, { path, info }] of linked) {
+        if (existing.has(id)) continue; // Direct file grants were excluded.
+        const now = lstatSync(fsPath(path), {
+          bigint: true,
+          throwIfNoEntry: false,
+        });
+        if (!sameVersion(info, now))
+          throw new Error(
+            `Hard-linked host tool changed during patching: ${path}`,
+          );
       }
     },
     containsGrant(path: string) {
@@ -545,7 +530,7 @@ export function inventoryToolPath(
   // or interpreter. Reject even traversal back out of a patch grant.
   const checked = campaignPathResolver(isProtected, cwd, patch);
   const pathAllowed = (path: string) => checked(path) !== null;
-  const scripts = new Map<string, string[]>();
+  const scripts = new Map<string, string>();
   const interpreterAllowed = interpreterCheck(
     cwd,
     pathAllowed,
@@ -555,21 +540,6 @@ export function inventoryToolPath(
   const allows = (file: string) =>
     pathAllowed(file) && (windows || interpreterAllowed(file));
 
-  // Walking aliases also inspects rejected files. Only monitor tools
-  // exposed to Git and the interpreters reachable through their shebangs.
-  function retain(files: string[], role: "search" | "helper") {
-    if (!aliases) return;
-    const loaders = new Set<string>();
-    const track = (file: string, kind: typeof role) => {
-      const path = checked(file);
-      if (path === null) throw new Error("Cannot resolve retained tool.");
-      aliases.retain(path, kind);
-      for (const loader of scripts.get(file) ?? []) loaders.add(loader);
-    };
-    for (const file of files) track(file, role);
-    for (const loader of loaders) track(loader, "helper");
-  }
-
   // Git's exec path and Windows PATH expose whole directories. Check
   // missing file grants as well as each current helper and interpreter.
   async function safeHelpers(path: string) {
@@ -578,10 +548,9 @@ export function inventoryToolPath(
       return false;
     try {
       const names = await readdir(fsPath(path), { encoding: "buffer" });
-      const files = names.map((name) => append(path, decodePosixBytes(name)));
-      if (!files.every(allows)) return false;
-      retain(files, "helper");
-      return true;
+      return names.every((name) =>
+        allows(append(path, decodePosixBytes(name))),
+      );
     } catch (error) {
       if (isMissingPathError(error)) return false;
       throw error;
@@ -602,33 +571,25 @@ export function inventoryToolPath(
       let directory = canonical(lookup);
       if (isProtected(directory) || (patch && !directory.isWellFormed()))
         return [];
-      const files: string[] = [];
       if (mode !== "native")
         directory = scriptPathDirectory(
           directory,
           isProtected,
           temporary,
           scripts,
-          (file, link) => {
-            const safe = link
+          (file, link) =>
+            link
               ? allows(file)
-              : !aliases?.protects(file) && interpreterAllowed(file);
-            if (patch && safe) files.push(file);
-            return safe;
-          },
+              : !aliases?.protects(file) && interpreterAllowed(file),
           aliases?.containsGrant(directory),
         );
       // A directory containing ":" can be on PATH through an external alias.
-      if (directory.includes(delimiter)) {
-        if (
-          lookup.includes(delimiter) ||
+      if (directory.includes(delimiter))
+        return lookup.includes(delimiter) ||
           isProtected(resolve(lookup)) ||
           !pathAllowed(lookup)
-        )
-          return [];
-        directory = lookup;
-      }
-      retain(files, "search");
+          ? []
+          : [lookup];
       return [directory];
     } catch {
       return [];
@@ -1590,12 +1551,13 @@ export async function blobPreviews(
   child.stdin.on("error", () => {});
   child.stdin.end(encodeGitPath(names.join(separator) + separator));
   const result: (BlobPreview | undefined)[] = [];
-  let pending = Buffer.alloc(0),
+  let pending: Buffer = Buffer.alloc(0),
     remaining: number | undefined,
     previewBytes = 0,
     sampler = createSourceSampler();
   try {
-    for await (const chunk of child.stdout) {
+    const stdout: AsyncIterable<Buffer> = child.stdout;
+    for await (const chunk of stdout) {
       pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
       while (pending.length) {
         if (remaining === undefined) {

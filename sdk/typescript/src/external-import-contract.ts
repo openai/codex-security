@@ -11,7 +11,7 @@ import type {
   FindingImportRequest,
 } from "./external-import-models.js";
 import { checkEmittedJsonNumber, isRecord } from "./record.js";
-export { canonicalNumber, checkEmittedJsonNumber } from "./record.js";
+export { checkEmittedJsonNumber } from "./record.js";
 
 const SCANNER_IMPORT_MEDIA_TYPE =
   "application/vnd.openai.codex-security.scanner-imports.v1+json";
@@ -220,7 +220,8 @@ function validator<K extends keyof ImportModels>(
         normalizeEvidenceDetails(input.evidence, target);
       if (model === "request" && "items" in input && Array.isArray(input.items))
         for (const item of input.items)
-          normalizeEvidenceDetails(item?.evidence, target);
+          if (isRecord(item))
+            normalizeEvidenceDetails(item["evidence"], target);
     }
     if (!check(input))
       throw new Error(
@@ -264,7 +265,7 @@ export function validateExternalReport(
   serializeImportJson(report, checkReportNumber);
 }
 
-export function validateCodeLineRange(
+function validateCodeLineRange(
   firstLine: number | null | undefined,
   endLine: number | null | undefined,
 ) {
@@ -398,7 +399,7 @@ export function checkReportNumber(value: unknown): void {
   checkEmittedJsonNumber(value, reportNumber);
 }
 
-export class CloudEvidenceDepthError extends Error {
+class CloudEvidenceDepthError extends Error {
   constructor() {
     super("Evidence exceeds the Cloud JSON depth limit of 20.");
   }
@@ -456,7 +457,7 @@ function validateRawEvidence(
     ancestors.length = depth;
     if (ancestors.includes(value)) continue;
     ancestors[depth] = value;
-    for (const child of Object.values(value)) {
+    for (const child of Object.values(value) as unknown[]) {
       if (target === "cloud" && depth >= 20)
         throw new CloudEvidenceDepthError();
       if (typeof child === "number") evidenceNumber(child);

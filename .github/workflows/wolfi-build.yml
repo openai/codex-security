@@ -103,8 +103,10 @@ jobs:
           version=$(jq -er '.packages["node_modules/@openai/codex-security"].version' "$lock")
           integrity=$(jq -er '.packages["node_modules/@openai/codex-security"].integrity' "$lock")
           sha=$(git rev-parse HEAD)
-          [[ $version == "$(node -p 'require("./sdk/typescript/package.json").version')" ]]
-          [[ $integrity == "sha512-$(openssl dgst -sha512 -binary "$fixture/scanner.tgz" | openssl base64 -A)" ]]
+          package_version=$(node -p 'require("./sdk/typescript/package.json").version')
+          [[ $version == "$package_version" ]]
+          archive_hash=$(openssl dgst -sha512 -binary "$fixture/scanner.tgz" | openssl base64 -A)
+          [[ $integrity == "sha512-$archive_hash" ]]
           printf 'version=%s\nsha=%s\nintegrity=%s\n' "$version" "$sha" "$integrity" >> "$GITHUB_OUTPUT"
       - name: Share the verified scanner fixture
         id: fixture

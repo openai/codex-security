@@ -3,47 +3,15 @@
 // with their own host adapter. Nothing here is needed at installation time.
 import { cp, copyFile, mkdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { pluginModuleName, stagedModules } from "./package-dist-files.mjs";
 
 const sdk = resolve(import.meta.dirname, "..");
 const plugin = resolve(sdk, "../../plugins/codex-security");
-for (const module of [
-  "checkmarx-encoding",
-  "executable-path",
-  "finding-csv-rows",
-  "finding-store",
-  "git-worktree",
-  "repository-origin",
-  "scan-cost-schema",
-  "scan-time-budget",
-  "sqlite",
-  "token-usage",
-  "workbench-arguments",
-  "xml-encoding",
-  "cli-daybreak",
-  "codex-prompt",
-  "deep-scan/session-schema",
-  "deduplication/refusal",
-  "exclusion-alias",
-  "finding-prompt",
-  "finding-update-schema",
-  "json-keys",
-  "multi-pass/contracts",
-  "multi-pass/controller",
-  "multi-pass/environment",
-  "multi-pass/finding",
-  "multi-pass/prompts",
-  "multi-pass/snapshot",
-  "multi-pass/turn",
-  "multi-pass/workers",
-  "multi-pass/workspace",
-  "workbench/comparison-schema",
-  "workbench/completion-time",
-  "workbench/progress-phases",
-]) {
-  const file = module + ".ts";
-  const destination = join(sdk, "src", file);
+for (const module of stagedModules) {
+  const source = pluginModuleName(module);
+  const destination = join(sdk, "src", module + ".ts");
   await mkdir(dirname(destination), { recursive: true });
-  await copyFile(join(plugin, "mcp-app/src", file), destination);
+  await copyFile(join(plugin, "mcp-app/src", source + ".ts"), destination);
 }
 await cp(join(plugin, "multi-pass"), join(sdk, "multi-pass"), {
   recursive: true,

@@ -1592,7 +1592,9 @@ uses the coordinate only if it can read every parent and no profile in those
 POMs defines that property.
 
 Codex reads each top-level build's explicit `modules` and skips
-matching POMs and main artifacts they supply. A module shared by multiple
+matching POMs and main artifacts they supply. If Codex cannot resolve a
+module path to a POM in the checkout, it warns that local dependencies
+may appear as external releases. A module shared by multiple
 builds skips an artifact only when all of them supply it. This assumes the
 build starts at the top-level POM. Codex still checks dependencies with a
 classifier or system path and dependencies from independent projects.
@@ -2380,6 +2382,11 @@ Run `gh auth login`, then `codex-security bulk-scan` for interactive GitHub
 selection. It lists repositories pushed in the last 90 days, excluding forks
 and archives, asks where to save results, and saves the selection as `repositories.csv`.
 Pass `--output-dir DIR` to set the initial answer in the wizard.
+Use a directory you control. The wizard shows the resolved destination and
+stops if the directory changes during confirmation. On Windows, saving the
+inventory requires Windows PowerShell and a volume that supports private file
+permissions. The first scan uses your confirmed selection. Keep the CSV for
+subsequent runs and recovery.
 Private checkouts use your GitHub CLI login.
 
 For CI, provide a UTF-8 CSV with `id`, `repository`, and a full commit `revision`.
@@ -2718,6 +2725,7 @@ Check the source repository and destination for each scanner.
 
 - **Tenable One Code Repository.** Use `--provider tenable` and set `--source-repository-url` to the verified HTTPS remote of the checkout or connected Cloud repository. See the [Tenable export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenable.md).
 - **Tenzai Test (local only).** Run `codex-security import tenzai TEST_ID --format json` with `TENZAI_SERVICE_ACCOUNT_TOKEN` to collect all findings from a Test. Save the array outside the checkout. Verify each finding belongs to this repository before importing with `--provider tenzai --to local` and a `--source-repository-url` matching a Git fetch remote. The import retains native code references and runtime evidence without guessing checkout locations. See the [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md).
+- **Apiiro risks (local only).** Save the SAST, OSS or secrets risk pages of one repository, then use `--provider apiiro --to local` and `--source-repository-url` for that repository. The URL must match the export and a Git fetch remote of the selected checkout. AI-triaged false-positive SAST risks are imported with `FalsePositive` as the scanner verdict, OSS license risks are left out and counted under `report.skipped` in JSON output, and secret previews are not stored. See the [Apiiro export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/apiiro.md).
 - **ModelScan (local only).** Import a saved JSON report with a checkout-relative input path. Use `--provider modelscan --to local` and set `--source-repository-url` to a Git fetch remote of the checkout containing the models. See the [ModelScan import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/modelscan.md).
 
 For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. For Cloud, run from the scanned Git checkout, use `--to cloud --repository CONNECTED_REPOSITORY --source-repository-url CLONE_URL`, and preview with `--dry-run`. Each detection must still match the checked-out file, and the checkout and Cloud destination must identify the same repository. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)

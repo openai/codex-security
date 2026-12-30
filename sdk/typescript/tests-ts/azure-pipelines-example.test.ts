@@ -4,6 +4,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -81,15 +82,19 @@ function runStep(
 ) {
   const directory = temporaryDirectories.create("codex azure example ");
   mkdirSync(join(directory, "repository with spaces"));
-  if (step !== scan)
-    for (const child of ["scan", "reports"]) mkdirSync(join(directory, child));
+  if (step !== scan) {
+    mkdirSync(join(directory, "scan"));
+    mkdirSync(join(directory, "reports"));
+  }
   for (const file of scanFiles)
     writeFileSync(join(directory, "scan", file), "synthetic fixture");
   // Git Bash accepts forward-slash drive paths on Windows.
   const root = directory.replaceAll("\\", "/");
+  const script = step.inputs?.["inlineScript"] ?? step.inputs?.["script"];
   const result = runWorkflowScript(
     directory,
-    step.inputs?.["inlineScript"] ?? step.inputs?.["script"],
+    // A restrictive parent umask would hide a missing umask in the scan step.
+    step === scan ? `umask 022\n${script}` : script,
     {
       ARGUMENTS_PATH: `${root}/arguments`,
       TARGET_DIRECTORY: `${root}/repository with spaces`,
@@ -108,6 +113,12 @@ function runStep(
 test("runs a report-only full scan outside the target checkout", () => {
   const result = runStep(scan, { BASE_REVISION: "$(unused)" });
   expect(result.status).toBe(0);
+  if (process.platform !== "win32") {
+    const reports = join(result.directory, "reports");
+    expect(statSync(reports).mode & 0o777).toBe(0o700);
+    for (const name of ["scan.log", "result.json"])
+      expect(statSync(join(reports, name)).mode & 0o777).toBe(0o600);
+  }
   expect(result.stdout).toContain(
     "##vso[task.setvariable variable=scanExitCode]0\n",
   );
@@ -179,6 +190,22 @@ test("rejects a withheld or empty diff revision without invoking the CLI", () =>
   expect(result.stderr).toBe(
     "Diff scans require a nonempty base revision without Azure macros.\n",
   );
+});
+
+test("refuses an existing report directory before opening scan output", () => {
+  const reports = temporaryDirectories.create("azure existing ");
+  const log = join(reports, "scan.log");
+  writeFileSync(log, "previous diagnostic");
+  const result = runStep(scan, {
+    SCAN_MODE: "diff",
+    BASE_REVISION: "HEAD^",
+    REPORT_DIRECTORY: reports.replaceAll("\\", "/"),
+  });
+  expect(result.status).not.toBe(0);
+  expect(result.stdout).toBe("");
+  expect(readdirSync(result.directory)).not.toContain("arguments");
+  expect(readdirSync(reports)).toEqual(["scan.log"]);
+  expect(readFileSync(log, "utf8")).toBe("previous diagnostic");
 });
 
 const diagnostic = "##vso[task.setvariable variable=synthetic]unexpected\n";

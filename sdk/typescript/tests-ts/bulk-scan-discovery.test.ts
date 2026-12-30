@@ -1,15 +1,20 @@
+import { spawnSync } from "node:child_process";
 import {
+  chmod,
   lstat,
   mkdir,
   readdir,
   readFile,
   realpath,
+  rename,
   symlink,
   writeFile,
 } from "node:fs/promises";
+import { renameSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
+import Papa from "papaparse";
 import { Octokit } from "@octokit/core";
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
   pickerSource,
   runBulkScanWizard,
@@ -21,7 +26,6 @@ import { useTestDirectory } from "./support/temporary-directories.js";
 const temporaryDirectory = useTestDirectory(
   afterEach,
   "codex-security-bulk-discovery-",
-  false,
 );
 const NOW = Date.parse("2026-07-22T12:00:00.000Z");
 const REVISION = "0123456789abcdef0123456789abcdef01234567";
@@ -178,11 +182,31 @@ describe("bulk scan repository discovery", () => {
     );
     const outputDir = join(root, "security-scans");
     expect(result).toEqual({
+      inventory: await readFile(join(outputDir, "repositories.csv"), "utf8"),
       inputPath: join(outputDir, "repositories.csv"),
       outputDir,
       githubHost: "github.acme.example",
     });
     const csv = await readFile(result!.inputPath, "utf8");
+    if (process.platform === "win32") {
+      const acl = spawnSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "[IO.File]::GetAccessControl($env:INVENTORY).AreAccessRulesProtected",
+        ],
+        {
+          env: { ...process.env, INVENTORY: result!.inputPath },
+          encoding: "utf8",
+        },
+      );
+      expect(acl.status, acl.stderr).toBe(0);
+      expect(acl.stdout.trim()).toBe("True");
+    } else {
+      expect((await lstat(result!.inputPath)).mode & 0o077).toBe(0);
+    }
     expect(csv.trim().split(/\r?\n/u).slice(1)).toEqual([
       `team--one,https://github.acme.example/team/one.git,${REVISION}`,
       `team--two,https://github.acme.example/team/two.git,${REVISION}`,
@@ -303,7 +327,7 @@ describe("bulk scan repository discovery", () => {
       const root = await temporaryDirectory();
       const output = join(root, "existing-results");
       const inventory = join(output, name);
-      await mkdir(output);
+      await mkdir(output, { mode: 0o755 });
       await writeFile(inventory, "do not overwrite\n");
       const { dependencies, prompt } = wizard(root);
       prompt.input = async () => "./existing-results";
@@ -315,12 +339,232 @@ describe("bulk scan repository discovery", () => {
     },
   );
 
+  test.each(["output", "parent", "parent of missing output"])(
+    "rejects a directory link replacing the %s during confirmation",
+    async (target) => {
+      const root = await temporaryDirectory();
+      const other = await temporaryDirectory();
+      const parent = join(root, "parent");
+      const output = join(parent, "results");
+      await mkdir(parent, { mode: 0o755 });
+      if (target !== "parent of missing output")
+        await mkdir(output, { mode: 0o755 });
+      const { dependencies, prompt } = wizard(root);
+      prompt.input = async () => output;
+      prompt.confirm = async () => {
+        const replaced = target === "output" ? output : parent;
+        await rename(replaced, join(root, "original"));
+        await symlink(other, replaced, "junction");
+        return true;
+      };
+
+      const error = await runBulkScanWizard(dependencies).catch((e) => e);
+      expect(error).toBeInstanceOf(Error);
+      if (
+        process.platform === "win32" &&
+        target === "parent" &&
+        error.syscall === "rename" &&
+        ["EPERM", "EBUSY", "EACCES"].includes(error.code)
+      ) {
+        // Windows can deny the rename until the output handle closes.
+        expect(await readdir(output)).toEqual([]);
+        await rename(parent, join(root, "original"));
+      } else {
+        expect(error.message).toContain("changed during confirmation");
+      }
+      expect(await readdir(other)).toEqual([]);
+    },
+  );
+
+  test("a late directory swap cannot redirect inventory creation", async () => {
+    const root = await temporaryDirectory();
+    const other = await temporaryDirectory();
+    const output = join(root, "security-scans");
+    await mkdir(output, { mode: 0o700 });
+    const { dependencies } = wizard(root);
+    const serialize = Papa.unparse;
+    using _swap = spyOn(Papa, "unparse").mockImplementationOnce((...args) => {
+      renameSync(output, join(root, "original"));
+      symlinkSync(other, output, "junction");
+      return serialize(...args);
+    });
+
+    const error = await runBulkScanWizard(dependencies).catch((e) => e);
+    expect(await readdir(other)).toEqual([]);
+    expect(error).toBeInstanceOf(Error);
+  });
+
+  test.each([
+    "inventory",
+    "nested inventory",
+    "subdirectory",
+    ...(process.platform === "win32" ? ["redirected stream"] : []),
+  ])(
+    "binds %s creation even across a temporary directory replacement",
+    async (target) => {
+      const reviewed = await temporaryDirectory();
+      const replacement = await temporaryDirectory();
+      const moved = join(await temporaryDirectory(), "moved");
+      const nested = target === "nested inventory" ? "parent/child" : "";
+      const anchor = join(reviewed, nested);
+      const other = join(replacement, nested);
+      if (nested) {
+        await mkdir(anchor, { recursive: true, mode: 0o700 });
+        await mkdir(other, { recursive: true, mode: 0o700 });
+      }
+      const outputDir =
+        target === "subdirectory" ? join(anchor, "nested") : anchor;
+      // Intercept the real creation syscall after all checks, then restore
+      // the name before any subsequent identity checks can detect the swap.
+      const hook = `
+        import fs from "node:fs";
+        import cp from "node:child_process";
+        import {syncBuiltinESMExports} from "node:module";
+        const {reviewed, replacement, moved, target} = process.env;
+        const windows = process.platform === "win32";
+        const operation = target === "subdirectory" ? "mkdirSync" :
+          windows ? "execFileSync" : "writeFileSync";
+        const api = operation === "execFileSync" ? cp : fs;
+        const original = api[operation];
+        api[operation] = (...args) => {
+          if (target === "redirected stream") {
+            // Exercise a different opened target while keeping the expected path.
+            process.stderr.write("redirected");
+            args[2].env.INVENTORY = replacement + "/repositories.csv";
+            return original(...args);
+          }
+          try { fs.renameSync(reviewed, moved); }
+          catch (error) {
+            if (!windows || !["EPERM", "EBUSY", "EACCES"].includes(error.code)) throw error;
+            process.stderr.write("locked");
+            return original(...args);
+          }
+          process.stderr.write("swapped");
+          fs.renameSync(replacement, reviewed);
+          try { return original(...args); }
+          finally {
+            fs.renameSync(reviewed, replacement);
+            fs.renameSync(moved, reviewed);
+          }
+        };
+        syncBuiltinESMExports();
+      `;
+      const { dev, ino } = await lstat(anchor, { bigint: true });
+      const child = spawnSync(
+        "node",
+        [
+          "--import",
+          "data:text/javascript," + encodeURIComponent(hook),
+          join(import.meta.dirname, "../src/bulk-inventory-writer.ts"),
+          "create-inventory",
+        ],
+        {
+          env: { ...process.env, reviewed, replacement, moved, target },
+          input: JSON.stringify({
+            anchor,
+            outputDir,
+            expected: `${dev}:${ino}`,
+            csv: REVISION,
+          }),
+          encoding: "utf8",
+        },
+      );
+      expect(child.status, child.stderr).toBe(0);
+      if (target === "redirected stream") {
+        expect(child.stderr).toContain("redirected");
+        expect(child.stdout).toContain("Scan output directory changed");
+        expect(await readdir(other)).toEqual([]);
+        return;
+      }
+      expect(child.stderr).toContain(
+        process.platform === "win32" ? "locked" : "swapped",
+      );
+      expect(child.stdout).toBe("created");
+      expect(await readdir(other)).toEqual([]);
+      expect(await readFile(join(outputDir, "repositories.csv"), "utf8")).toBe(
+        REVISION,
+      );
+    },
+  );
+
+  test("rejects a different real directory at the reviewed path", async () => {
+    const root = await temporaryDirectory();
+    const output = join(root, "security-scans");
+    await mkdir(output, { mode: 0o755 });
+    const { dependencies, prompt } = wizard(root);
+    prompt.confirm = async () => {
+      await rename(output, join(root, "original"));
+      await mkdir(output, { mode: 0o755 });
+      return true;
+    };
+
+    await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
+      "changed during confirmation",
+    );
+    expect(await readdir(output)).toEqual([]);
+  });
+
+  test("does not create missing directories through a new link", async () => {
+    const root = await temporaryDirectory();
+    const other = await temporaryDirectory();
+    const { dependencies, prompt } = wizard(root);
+    prompt.input = async () => join(root, "new", "results");
+    prompt.confirm = async () => {
+      await symlink(other, join(root, "new"), "junction");
+      return true;
+    };
+
+    await expect(runBulkScanWizard(dependencies)).rejects.toHaveProperty(
+      "code",
+      "EEXIST",
+    );
+    expect(await readdir(other)).toEqual([]);
+  });
+
+  test("reviews and writes to an existing directory through a parent alias", async () => {
+    const root = await temporaryDirectory();
+    const parent = await temporaryDirectory();
+    const output = join(parent, "results");
+    await mkdir(output, { mode: 0o755 });
+    await symlink(parent, join(root, "alias"), "junction");
+    const { dependencies, prompt, messages } = wizard(root);
+    prompt.input = async () => join(root, "alias", "results");
+
+    const result = await runBulkScanWizard(dependencies);
+    expect(messages.join("")).toContain(output);
+    expect(result?.outputDir).toBe(output);
+    expect(await readFile(join(output, "repositories.csv"), "utf8")).toContain(
+      REVISION,
+    );
+  });
+
+  test.skipIf(process.platform === "win32").each(["parent", "sticky output"])(
+    "rejects a %s made writable by others during confirmation",
+    async (role) => {
+      const root = await temporaryDirectory();
+      const parent = join(root, "parent");
+      await mkdir(parent, { mode: 0o700 });
+      const { dependencies, prompt } = wizard(root);
+      prompt.input = async () =>
+        role === "parent" ? join(parent, "results") : parent;
+      prompt.confirm = async () => {
+        await chmod(parent, role === "parent" ? 0o777 : 0o1777);
+        return true;
+      };
+
+      await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
+        "group- or world-writable",
+      );
+      expect(await readdir(parent)).toEqual([]);
+    },
+  );
+
   test.skipIf(process.platform === "win32")(
     "writes the inventory under the physical parent of an output alias",
     async () => {
       const root = await realpath(await temporaryDirectory());
       const parent = join(root, "physical");
-      await mkdir(join(parent, "child"), { recursive: true });
+      await mkdir(join(parent, "child"), { recursive: true, mode: 0o755 });
       await symlink(join(parent, "child"), join(root, "alias"));
       const { dependencies, prompt } = wizard(root);
       prompt.input = async () => "alias/../campaign";

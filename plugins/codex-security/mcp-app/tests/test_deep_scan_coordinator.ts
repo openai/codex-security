@@ -840,12 +840,16 @@ async function testCancellationDropsUnvalidatedDiscoveryResult() {
   assert.deepEqual(await readJson(checkpointDir, checkpoint), saved);
 }
 
-async function testDiscoveryAcceptanceFailureFinishesWorkerAsFailed() {
+async function testFailedAcceptance(
+  fault: "write failure" | "missing sequence",
+) {
   const { fixture, store } = await coordinatorFixture();
   const updateWorker = store.updateWorker.bind(store);
   store.updateWorker = async (update) => {
     if (update.kind === "discovery" && update.status === "succeeded") {
-      throw new Error("Synthetic acceptance write failed");
+      if (fault === "write failure")
+        throw new Error("Synthetic acceptance write failed");
+      return { ...(await updateWorker(update)), completionSequence: undefined };
     }
     return updateWorker(update);
   };
@@ -854,6 +858,12 @@ async function testDiscoveryAcceptanceFailureFinishesWorkerAsFailed() {
     log: (event) => events.push(event),
   });
   assert.equal(terminal?.status, "failed");
+  assert.match(
+    terminal.error ?? "",
+    fault === "write failure"
+      ? /acceptance write failed/
+      : /did not receive a completion sequence/,
+  );
   const finished = events.filter((event) => event.event === "worker_finished");
   assert.equal(finished.length, 1);
   assert.equal(finished[0].outcome, "failed");
@@ -1768,6 +1778,40 @@ test("a sub-millisecond limit can expire before the first dispatch", async () =>
   assert.equal(store.workers.size, 0);
 });
 
+test("worker_finished follows the terminal failure write even if executor cleanup finishes first", async () => {
+  for (const cleanupThrows of [false, true]) {
+    const { fixture, store } = await coordinatorFixture({ workers: 1 });
+    // Without usage-file I/O, a finish event can overtake the store write.
+    delete fixture.run.workerUsageDirectory;
+    const update = store.updateWorker.bind(store);
+    store.updateWorker = async (input) => {
+      if (input.terminalFailure) await setImmediate();
+      return update(input);
+    };
+    const message = "Request blocked by cyberPolicy.";
+    const savedAtFinish: (string | undefined)[] = [];
+    const terminal = await runCoordinator(
+      fixture,
+      store,
+      {
+        async run(request) {
+          request.onNonRetryableError?.(codexWorkerTurnError(message));
+          if (cleanupThrows) throw new Error("later cleanup failure");
+          return {};
+        },
+      },
+      {
+        log(event) {
+          if (event.event === "worker_finished")
+            savedAtFinish.push(store.run.error);
+        },
+      },
+    );
+    assert.equal(terminal?.error, message);
+    assert.deepEqual(savedAtFinish, [message]);
+  }
+});
+
 async function testTerminalFailureStopsDispatchBeforeWorkerShutdown() {
   const { fixture, store } = await coordinatorFixture({
     workers: 2,
@@ -1880,7 +1924,9 @@ test(testCancellationAfterCommittedAggregateRemainsCanceled);
 test(testRejectedFinishDoesNotOverwriteReplacementManifest);
 test(testWaiterDetachAndCancellation);
 test(testCancellationDropsUnvalidatedDiscoveryResult);
-test(testDiscoveryAcceptanceFailureFinishesWorkerAsFailed);
+for (const fault of ["write failure", "missing sequence"] as const)
+  test(`discovery acceptance ${fault} finishes the worker as failed`, () =>
+    testFailedAcceptance(fault));
 test(testCancellationDuringDiscoveryAcceptanceRejectsLateSuccess);
 test(testTerminalReadFailureIsNotRecordedAsPublicationFailure);
 test(testCoordinatorHeartbeatsStopAfterOwnershipChanges);

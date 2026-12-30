@@ -204,6 +204,8 @@ export type { DeepScanOptions, ScanAuthMode } from "./scan-settings.js";
 import {
   expectedCoverageMode,
   loadContract,
+  draftObject,
+  parseDraftObject,
   readScanFile,
   requireScanFile,
   snapshotHostedSources,
@@ -301,6 +303,7 @@ import {
 import {
   scanProgressFromEvent,
   scanPhaseSchema,
+  type ScanPhase,
   type ScanProgress,
   type ScanWorkerStatus,
 } from "./worker-progress.js";
@@ -2738,24 +2741,20 @@ export class CodexSecurity {
       const { model, reasoningEffort } =
         scanModelConfiguration(effectiveConfig);
       validateScanCostLimit(options.maxCostUsd, model, pricingContext);
+      const localStandard = standard && !hosted;
       const trackStoppedPhase =
-        standard &&
-        !hosted &&
+        localStandard &&
         options.validationPrompt === undefined &&
         standardCapabilities?.["stoppedScanPhaseObservation"] === 1;
       const trackScopedInventory =
+        localStandard &&
         options.resumeScanId === undefined &&
-        !hosted &&
         normalized.kind === "paths" &&
-        standard &&
         standardCapabilities?.["scopedInventoryReceipt"] === 1;
-      let scopeFileCount: number | null = null;
-      let reviewedFileCount = 0;
-      let latestPhase: ScanProgress["phase"] = "preflight";
+      let lastProgress: ScanProgress | undefined;
+      // Worker dispatches and saved reviews can arrive without a file count.
+      let latestPhase: ScanPhase = "preflight";
       let reviewItems: ScanProgress["reviewItems"];
-      let lastProgress: string | null = null;
-      const progressKey = (progress: ScanProgress): string =>
-        `${progress.phase}:${progress.filesCompleted}:${progress.filesTotal}:${progress.reviewItems?.completed}:${progress.reviewItems?.total}`;
       const reportProgress = (
         progress: ScanProgress,
         source?: ParentProgressSource,
@@ -2767,14 +2766,20 @@ export class CodexSecurity {
         const accepted =
           liveEvent === undefined ||
           tracker.recordParentProgress(progress, liveEvent);
+        const previous = lastProgress;
+        const reviewedFileCount = previous?.filesCompleted ?? 0;
         const inventory =
+          // Registration or saved coverage can initialize an unknown scope.
+          (source === undefined && previous === undefined) ||
           source?.inventory === true ||
           (phase === "discovery" &&
             reviewedFileCount === 0 &&
             progress.filesCompleted === 0);
-        const filesTotal = inventory ? progress.filesTotal : scopeFileCount;
+        const filesTotal = inventory
+          ? progress.filesTotal
+          : previous?.filesTotal;
         if (
-          filesTotal === null ||
+          filesTotal === undefined ||
           progress.filesTotal > filesTotal ||
           (source?.inventory !== true &&
             progress.filesCompleted < reviewedFileCount)
@@ -2799,11 +2804,7 @@ export class CodexSecurity {
           };
         }
         if (!accepted) return;
-        if (inventory) {
-          scopeFileCount = filesTotal;
-          tracker.setExpectedFilesTotal(filesTotal);
-        }
-        reviewedFileCount = progress.filesCompleted;
+        if (inventory) tracker.setExpectedFilesTotal(filesTotal);
         if (liveEvent !== undefined)
           tracker.acceptParentProgress(progress, liveEvent);
         if (
@@ -2814,19 +2815,25 @@ export class CodexSecurity {
         ) {
           latestPhase = phase;
         }
-        const update = {
+        const update: ScanProgress = {
           ...progress,
           phase:
-            customValidation.status === "running"
-              ? ("validation" as const)
-              : latestPhase,
+            customValidation.status === "running" ? "validation" : latestPhase,
           filesTotal,
           ...(reviewItems === undefined ? {} : { reviewItems }),
         };
-        const key = progressKey(update);
-        if (lastProgress === key) return;
-        lastProgress = key;
+        if (isDeepStrictEqual(previous, update)) return;
+        lastProgress = update;
         notifyObserver(options, "onProgress")(update);
+      };
+      const reportPhase = (phase: ScanPhase, estimate?: number | null) => {
+        const filesTotal = lastProgress?.filesTotal ?? estimate;
+        if (filesTotal != null)
+          reportProgress({
+            phase,
+            filesCompleted: lastProgress?.filesCompleted ?? 0,
+            filesTotal,
+          });
       };
       const reportWorkerStatus = (status: ScanWorkerStatus): void => {
         if (mode !== "deep") {
@@ -3513,7 +3520,6 @@ export class CodexSecurity {
         exclusionInput ??= exclusionReference(exclusionFile, contents);
         promptExclusions = `the paths in the excludePaths array of ${jsonForPrompt(exclusionFile)}. Consult the list as needed and pass this file reference to reviewers`;
       } else promptExclusions = jsonForPrompt(excludePaths);
-      const localStandard = standard && !hosted;
       if (!hosted) {
         findingUpdateTracker = await findingUpdatesForScan(
           activeScan,
@@ -3527,17 +3533,8 @@ export class CodexSecurity {
       latestPhase =
         scanPhaseSchema.safeParse(registration["phase"]).data ?? latestPhase;
       const registeredFileCount = registration["scopeFileCount"];
-      scopeFileCount = safeInteger(registeredFileCount)
-        ? registeredFileCount
-        : null;
-      if (scopeFileCount !== null) {
-        tracker.setExpectedFilesTotal(scopeFileCount);
-        reportProgress({
-          phase: latestPhase,
-          filesCompleted: 0,
-          filesTotal: scopeFileCount,
-        });
-      }
+      if (safeInteger(registeredFileCount))
+        reportPhase(latestPhase, registeredFileCount);
       throwIfAborted(signal, scanDir);
       if (
         options.onWarning !== undefined &&
@@ -3607,16 +3604,7 @@ export class CodexSecurity {
               ? undefined
               : (progress) => {
                   reviewItems = progress.reviewItems;
-                  if (scopeFileCount === null && progress.filesTotal !== null) {
-                    scopeFileCount = progress.filesTotal;
-                    tracker.setExpectedFilesTotal(scopeFileCount);
-                  }
-                  if (scopeFileCount === null) return;
-                  reportProgress({
-                    phase: progress.phase,
-                    filesCompleted: reviewedFileCount,
-                    filesTotal: scopeFileCount,
-                  });
+                  reportPhase(progress.phase, progress.filesTotal);
                 },
           onDeepProgress:
             mode === "deep"
@@ -4011,9 +3999,9 @@ export class CodexSecurity {
         );
         checkOpen();
         prompt =
-          scopeFileCount === null
+          lastProgress === undefined
             ? basePrompt
-            : `${basePrompt}\nThe SDK's current in-scope file-count estimate is ${scopeFileCount}; use it for scan progress unless exact scoped-source enumeration establishes a different total before review begins.`;
+            : `${basePrompt}\nThe SDK's current in-scope file-count estimate is ${lastProgress.filesTotal}; use it for scan progress unless exact scoped-source enumeration establishes a different total before review begins.`;
         if (hosted && skillName === "security-scan")
           prompt +=
             "\nFinish in this turn. Wait for outstanding reviews and draft saves, then submit the full record_codex_security_scan_draft with complete:true, even with zero findings. Before returning, verify scan-manifest.json and findings.json exist and scan.complete is not false (omitted is valid). If a later save reopened the draft, review the new work and save again. Preserve unresolved items and leave blocked reviews incomplete.";
@@ -4201,7 +4189,7 @@ export class CodexSecurity {
             );
           }
           scanThreadId = threadId;
-          void leadTeam?.start?.();
+          leadTeam?.start?.();
           if (resumeThreadId !== undefined) {
             return;
           }
@@ -4258,12 +4246,7 @@ export class CodexSecurity {
                 scanProgressTracker?.stop();
                 latestPhase = "validation";
                 customValidation.status = "running";
-                if (scopeFileCount !== null)
-                  reportProgress({
-                    phase: "validation",
-                    filesCompleted: reviewedFileCount,
-                    filesTotal: scopeFileCount,
-                  });
+                reportPhase("validation");
                 const validationThread = codex.startThread({
                   threadSource: CODEX_SECURITY_THREAD_SOURCES.scan,
                   workingDirectory: join(scanDir, "artifacts"),
@@ -4542,7 +4525,7 @@ export class CodexSecurity {
       const priorTurnFailure = callerCancellation
         ? nativeTurnFailure
         : undefined;
-      let failure =
+      let failure: unknown =
         aborted && callerCancellation === undefined ? signal.reason : error;
       const failureStatus =
         priorTurnFailure === undefined
@@ -5269,7 +5252,11 @@ export class CodexSecurity {
                       modelUpdate: true,
                     }),
                   ).catch(() => {});
-                  result = await execution.finally(() => dispatched);
+                  try {
+                    result = await execution;
+                  } finally {
+                    await dispatched;
+                  }
                 } catch (error) {
                   // Transport failure does not prove non-acceptance. Never resubmit.
                   throw new ScanExecutionError({
@@ -6596,26 +6583,9 @@ export async function runScanEvents(
     signal.throwIfAborted();
     const documents = ["scan-manifest.json", "findings.json"] as const;
     await requireScanArtifacts(scanDir, documents, signal);
-    function draftObject(value: unknown, context: string) {
-      if (!isRecord(value))
-        throw new IncompleteScanError(
-          `Expected a scan draft object at ${context}.`,
-        );
-      return value;
-    }
     const readDraft = async (name: string, context = name) => {
       const bytes = await readScanFile(scanDir, name, context, signal);
-      let value: unknown;
-      try {
-        value = JSON.parse(
-          new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-        );
-      } catch (cause) {
-        throw new IncompleteScanError(`Invalid JSON in scan draft ${name}.`, {
-          cause,
-        });
-      }
-      return draftObject(value, context);
+      return parseDraftObject(bytes, name, context);
     };
     const [manifest, findings] = await Promise.all([
       readDraft(documents[0]),
@@ -6701,12 +6671,11 @@ async function readCodexTurn(options: {
   onEvent: (event: ScanEvent) => Promise<void> | void;
   onReconnect?: (message: string, attempts: [number, number]) => void;
 }) {
-  const { readCodexSessionTurn, isPolicyRefusal }: typeof CodexSession =
-    await import(
-      pathToFileURL(
-        join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
-      ).href
-    );
+  const { readCodexSessionTurn, isPolicyRefusal } = (await import(
+    pathToFileURL(
+      join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
+    ).href
+  )) as typeof CodexSession;
   async function* transportEvents() {
     try {
       yield* options.events;

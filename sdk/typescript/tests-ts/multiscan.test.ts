@@ -72,6 +72,18 @@ afterEach(cleanup);
 const testPosix = test.skipIf(process.platform === "win32");
 
 describe("multiscan", () => {
+  test("an interactive campaign uses the approved inventory even if the saved CSV changes", async () => {
+    const { paths } = await repositoryFixture("source", "repo");
+    const inventory = await readFile(paths.input, "utf8");
+    const inputPath = join(paths.root, "saved.csv");
+    await writeFile(inputPath, "not a repository inventory");
+    const config = { ...options(paths, client(completeRun)), inputPath };
+    expect((await runMultiscan({ ...config, inventory })).completed).toBe(1);
+    await expect(runMultiscan(config)).rejects.toThrow();
+    await writeFile(inputPath, inventory);
+    expect((await runMultiscan(config)).skipped).toBe(1);
+  });
+
   test("an incompatible budget leaves the campaign free to retry", async () => {
     const { paths } = await repositoryFixture("source", "repo");
     const run = mock(completeRun);

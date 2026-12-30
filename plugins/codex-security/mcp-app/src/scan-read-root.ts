@@ -46,8 +46,7 @@ export function unsafeSourceLocation(path: string) {
 // Darwin's O_NOFOLLOW_ANY rejects links in every component of the lookup.
 const noFollow =
   process.platform === "darwin" ? 0x20000000 : (constants.O_NOFOLLOW ?? 0);
-export const fileFlags =
-  constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0);
+const fileFlags = constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0);
 // Linux O_PATH permits traversal through search-only directories.
 const searchDirectoryFlags =
   (linux ? 0x200000 | noFollow : fileFlags) | constants.O_DIRECTORY;
@@ -234,7 +233,8 @@ function heldFile(descriptor: number) {
     },
     async readAndClose() {
       const chunks: Buffer[] = [];
-      for await (const chunk of this.takeReadStream()) chunks.push(chunk);
+      const stream: AsyncIterable<Buffer> = this.takeReadStream();
+      for await (const chunk of stream) chunks.push(chunk);
       return Buffer.concat(chunks);
     },
   };
@@ -440,7 +440,7 @@ function versionKey(info?: BigIntStats) {
   return info ? versionFields.map((key) => info[key]).join(":") : "";
 }
 
-export function sameFileMetadata(a?: BigIntStats, b?: BigIntStats) {
+function sameFileMetadata(a?: BigIntStats, b?: BigIntStats) {
   return metadataFields.every((key) => a?.[key] === b?.[key]);
 }
 

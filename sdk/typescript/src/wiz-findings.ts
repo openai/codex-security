@@ -5,7 +5,7 @@ import {
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import type { ImportedRepositoryReference } from "./external-import-models.js";
-import { asRecord, canonicalJson } from "./record.js";
+import { asRecord, canonicalJson, isArray } from "./record.js";
 import {
   calendarTimestampSeconds,
   exclusionReason,
@@ -140,19 +140,24 @@ type InputRecord = {
 
 type RepositoryMetadata = Required<ImportedRepositoryReference>;
 
+type InventoryRepository = RepositoryMetadata & { platform: string | null };
 type FindingInput = {
   records: InputRecord[];
-  repositories: Map<string, RepositoryMetadata & { platform: string | null }>;
+  repositories: Map<string, InventoryRepository>;
 };
 
 // Wiz's documented inventory platform establishes custom GitHub host semantics.
 // Keep this context separate from the repository metadata published as evidence.
-function inventoryRepositoryUrlKey(
-  value: string,
-  platform: string | null | undefined,
-): string {
-  const key = repositoryUrlKey(value);
-  return platform === "GITHUB" ? key.toLowerCase() : key;
+function matchesInventory(
+  url: string,
+  inventory: InventoryRepository,
+): boolean {
+  const key = repositoryUrlKey(url);
+  if (url === inventory.url) return true;
+  const other = repositoryUrlKey(inventory.url);
+  return inventory.platform === "GITHUB"
+    ? key.toLowerCase() === other.toLowerCase()
+    : key === other;
 }
 
 function sourceRepository(
@@ -162,12 +167,7 @@ function sourceRepository(
   const id = text(repository?.["id"]);
   const inventory = id ? repositories.get(id) : undefined;
   const suppliedUrl = text(repository?.["url"]);
-  if (
-    suppliedUrl &&
-    inventory &&
-    inventoryRepositoryUrlKey(suppliedUrl, inventory.platform) !==
-      inventoryRepositoryUrlKey(inventory.url, inventory.platform)
-  )
+  if (suppliedUrl && inventory && !matchesInventory(suppliedUrl, inventory))
     throw new Error(
       "The finding and repository inventory have conflicting repository URLs.",
     );
@@ -311,7 +311,7 @@ function repositoryFinding(
 
 function records(payload: unknown): FindingInput {
   const repositories: FindingInput["repositories"] = new Map();
-  if (Array.isArray(payload))
+  if (isArray(payload))
     return { records: payload.map((value) => ({ value })), repositories };
   const envelope = asRecord(payload);
   if (!envelope)
@@ -383,10 +383,7 @@ function records(payload: unknown): FindingInput {
     }
     for (const entry of entries) {
       const resolved = repositories.get(entry.id)!;
-      if (
-        inventoryRepositoryUrlKey(entry.url, resolved.platform) !==
-        inventoryRepositoryUrlKey(resolved.url, resolved.platform)
-      )
+      if (!matchesInventory(entry.url, resolved))
         throw new Error(
           `Repository inventory contains conflicting URLs for ${JSON.stringify(entry.id)}.`,
         );
@@ -431,7 +428,7 @@ function records(payload: unknown): FindingInput {
 /** The source repository retained by a Wiz package finding or CSV row. */
 export function wizFindingRepository(
   evidence: VendorFinding["evidence"],
-  target: ExternalImportTarget = "local",
+  target: ExternalImportTarget,
 ): ExternalSourceRepository | undefined {
   const csvUrl = wizCsvRepositoryUrl(evidence);
   if (csvUrl) return { url: csvUrl, platform: "github" };
@@ -461,13 +458,6 @@ export function wizFindingRepository(
   return { url: `${origin}/${owner}/${repository}`, platform: "github" };
 }
 
-export async function readVendorFindings(
-  path: string,
-  target: ExternalImportTarget = "cloud",
-): Promise<VendorFindings> {
-  return normalizeFindings(await readFindingInput(path), target);
-}
-
 /** @internal Reopen a native JSON selection with the same rules as a Wiz file. */
 export function normalizeWizJson(
   payload: unknown,
@@ -476,28 +466,29 @@ export function normalizeWizJson(
   return normalizeFindings(records(payload), target);
 }
 
-function inventorySources(input: FindingInput, current: VendorFindings) {
-  return current.findings.flatMap(({ evidence }) => {
-    const repository = evidence.details?.repository;
-    const inventory = input.repositories.get(repository?.id ?? "");
-    // Forward provenance only for selected findings that match the inventory.
-    // Use the emitted spelling so typed evidence and reader hints share it.
-    return repository &&
-      inventory?.platform === "GITHUB" &&
-      inventoryRepositoryUrlKey(repository.url, inventory.platform) ===
-        inventoryRepositoryUrlKey(inventory.url, inventory.platform)
-      ? [{ url: repository.url, platform: "github" as const }]
-      : [];
-  });
-}
-
 export async function readWizSelection(
   path: string,
   target: ExternalImportTarget,
 ) {
   const input = await readFindingInput(path);
-  const findings = normalizeFindings(input, target);
-  return { findings, sourceRepositories: inventorySources(input, findings) };
+  const selection = normalizeFindings(input, target);
+  const sourceRepositories: ExternalSourceRepository[] = [];
+  // Keep matching inventory hints first, using the spelling in the selected evidence.
+  for (const { evidence } of selection.findings) {
+    const repository = evidence.details?.repository;
+    if (!repository) continue;
+    const inventory = input.repositories.get(repository.id ?? "");
+    if (
+      inventory?.platform === "GITHUB" &&
+      matchesInventory(repository.url, inventory)
+    )
+      sourceRepositories.push({ url: repository.url, platform: "github" });
+  }
+  for (const { evidence } of selection.findings) {
+    const source = wizFindingRepository(evidence, target);
+    if (source) sourceRepositories.push(source);
+  }
+  return { findings: selection, sourceRepositories };
 }
 
 async function readFindingInput(path: string): Promise<FindingInput> {

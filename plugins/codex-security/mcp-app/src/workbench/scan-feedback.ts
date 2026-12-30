@@ -91,7 +91,7 @@ export function reviewedFeedback(
     (value) => times.get(String(value)) ?? null,
   );
   database.function("feedback_group", { deterministic: true }, (id) =>
-    root(JSON.parse(String(id))),
+    root(JSON.parse(String(id)) as string),
   );
   const falsePositives = [];
   const scans = indexedScans(scope);

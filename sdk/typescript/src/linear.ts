@@ -175,7 +175,7 @@ export function isLinearIssueIdentifier(input: string): boolean {
   return /^[A-Za-z][A-Za-z0-9_-]*-\d+$/u.test(input);
 }
 
-export function linearIssueReference(input: string): {
+function linearIssueReference(input: string): {
   id: string;
   workspace?: string;
 } {

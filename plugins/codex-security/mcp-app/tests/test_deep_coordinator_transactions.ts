@@ -11,6 +11,7 @@ import {
   createWorkerFixture,
   createWorkbenchFixture,
   writePrivateFile,
+  holdWriterUntilLaunch,
 } from "./workbench-command-fixture.ts";
 
 const { deepScanCommand } = await importPluginSource(
@@ -552,32 +553,10 @@ for (const pending of [false, true]) {
       const { launchDeepScan } = await importSource(
         "src/workbench/deep-launch.ts",
       );
-      const reader = new DatabaseSync(join(fixture.state, "workbench.sqlite3"));
+      const reader = new DatabaseSync(fixture.dbPath);
       t.after(() => reader.close());
-      db.exec("BEGIN IMMEDIATE");
-      let locked = true;
-      const { exec } = DatabaseSync.prototype;
-      t.mock.method(
-        DatabaseSync.prototype,
-        "exec",
-        function (this: DatabaseSync, sql: string) {
-          if (sql === "BEGIN IMMEDIATE" && locked) {
-            fixture.git(
-              "-c",
-              "user.name=Fixture",
-              "-c",
-              "user.email=fixture@example.invalid",
-              "commit",
-              "--no-gpg-sign",
-              "--allow-empty",
-              "-qm",
-              "new revision",
-            );
-            exec.call(db, "COMMIT");
-            locked = false;
-          }
-          return exec.call(this, sql);
-        },
+      holdWriterUntilLaunch(t, db, () =>
+        fixture.commit("--allow-empty", "-qm", "new revision"),
       );
       await assert.rejects(
         launchDeepScan(reader, new TextDecoder(), input, () => {}),
