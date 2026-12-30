@@ -1,6 +1,8 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { hash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { appendFile, realpath, writeFile, mkdir, symlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { parseInputs } from '../src/inputs.ts';
@@ -33,6 +35,69 @@ async function fixture(t: TestContext, name = '') {
   const inputs = (values: Record<string,string>={scope:'diff'}) => parseInputs(key=>values[key]??'',path);
   return {path,run,base,change,event,inputs};
 }
+test('repository and diff targets require a full checkout', async t => {
+  const f = await fixture(t);
+  const head = await f.change();
+  f.run('sparse-checkout', 'set', '--cone', 'other');
+  assert.equal(f.run('status', '--porcelain'), '');
+  await assert.rejects(resolveTarget(f.inputs({scope:'repository'}), f.event(head, 'schedule')), /full checkout/);
+  await assert.rejects(resolveTarget(f.inputs(), f.event(head)), /full checkout/);
+});
+
+test('verify assumed-unchanged files without changing the checkout index', async t => {
+  const f = await fixture(t);
+  const head = await f.change();
+  f.run('update-index', '--assume-unchanged', 'src/app.ts');
+  const target = () => resolveTarget(f.inputs(), f.event(head));
+  assert.equal((await target()).diffBase, f.base);
+  await writeFile(join(f.path, 'src/app.ts'), 'export const n = 3;\n');
+  assert.equal(f.run('status', '--porcelain'), '');
+  await assert.rejects(target(), /local changes/);
+  f.run('update-index', '--skip-worktree', 'src/app.ts');
+  await assert.rejects(target(), /full checkout/);
+  assert.equal(f.run('ls-files', '-v', 'src/app.ts'), 's src/app.ts');
+});
+
+test('private checkout verification does not execute configured filters or hooks', async t => {
+  const f = await fixture(t);
+  f.run('update-index', '--assume-unchanged', 'src/app.ts');
+  f.run('config', 'filter.local.clean', 'echo ran > .git/filter-ran; git show HEAD:src/app.ts');
+  await writeFile(join(f.path, '.git/info/attributes'), '*.ts filter=local\n');
+  await writeFile(join(f.path, '.git/hooks/post-index-change'), '#!/bin/sh\necho ran > .git/hook-ran\n', {mode:0o755});
+  await writeFile(join(f.path, 'src/app.ts'), 'changed\n');
+  await assert.rejects(resolveTarget(f.inputs(), f.event(f.base)));
+  assert.equal(existsSync(join(f.path, '.git/filter-ran')), false);
+  assert.equal(existsSync(join(f.path, '.git/hook-ran')), false);
+});
+
+test('private checkout verification compares materialized Git LFS files', async t => {
+  const f = await fixture(t);
+  const data = Buffer.from([0, 1, 2]);
+  const head = await f.change('asset', `version https://git-lfs.github.com/spec/v1\noid sha256:${hash('sha256', data)}\nsize 3\n`);
+  f.run('update-index', '--assume-unchanged', 'asset');
+  f.run('config', 'filter.lfs.clean', 'git-lfs clean -- %f');
+  await writeFile(join(f.path, '.git/info/attributes'), 'asset filter=lfs\n');
+  await writeFile(join(f.path, 'asset'), data);
+  assert.equal((await resolveTarget(f.inputs(), f.event(head))).scannedSha, head);
+  await writeFile(join(f.path, 'asset'), Buffer.from([0, 1, 3]));
+  await assert.rejects(resolveTarget(f.inputs(), f.event(head)), /local changes/);
+});
+
+test('populated submodules require a full checkout without hidden edits', async t => {
+  const f = await fixture(t);
+  f.run('clone', '--quiet', '--local', '--no-hardlinks', '.', 'lib');
+  f.run('update-index', '--add', '--cacheinfo', `160000,${f.base},lib`);
+  f.run('commit', '-m', 'Add submodule');
+  const event = f.event(f.run('rev-parse', 'HEAD'));
+  const target = () => resolveTarget(f.inputs(), event);
+  f.run('-C', 'lib', 'update-index', '--assume-unchanged', 'src/app.ts');
+  assert.equal((await target()).diffBase, f.base);
+  await writeFile(join(f.path, 'lib/src/app.ts'), 'changed\n');
+  await assert.rejects(target(), /local changes/);
+  f.run('-C', 'lib', 'update-index', '--skip-worktree', 'src/app.ts');
+  await assert.rejects(target(), /full checkout/);
+});
+
 test('an ambiguous diff base requires an explicit ref or commit', async t => {
   const f = await fixture(t);
   f.run('branch', 'release');

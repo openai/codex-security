@@ -712,6 +712,60 @@ async function appendUntracked(
   }
 }
 
+// Replays use the original index with a copied working tree. In both cases
+// keep staged paths but discard flags and cached stats that can hide changes.
+function inspectWorktree(
+  git: string,
+  root: string,
+  pathspec: string,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+  output?: number,
+) {
+  const tracked = checkoutGit(
+    git,
+    root,
+    ["ls-files", "-v", "-z", "--", pathspec],
+    env,
+  );
+  if (tracked.status !== 0) return tracked;
+  if (!/(?:^|\0)[hSs] /u.test(tracked.stdout.toString("latin1")))
+    return checkoutGit(git, root, args, env, undefined, output);
+
+  const staged = checkoutGit(git, root, ["ls-files", "--stage", "-z"], env);
+  if (staged.status !== 0) return staged;
+  const directory = mkdtempSync(
+    join(resolve(tmpdir()), "codex-security-git-index-"),
+  );
+  try {
+    const index = { ...env, GIT_INDEX_FILE: join(directory, "index") };
+    const config = [
+      "-c",
+      "core.splitIndex=false",
+      "-c",
+      "core.ignoreStat=false",
+    ];
+    const seeded = checkoutGit(
+      git,
+      root,
+      [...config, "update-index", "-z", "--index-info"],
+      index,
+      staged.stdout,
+    );
+    if (seeded.status !== 0) return seeded;
+    return checkoutGit(
+      git,
+      root,
+      [...config, ...args],
+      index,
+      undefined,
+      output,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 export function checkSubmodules(git: string, root: string, pathspec: string) {
   const query = gitlinkQuery(
     root,
@@ -739,7 +793,7 @@ export function checkSubmodules(git: string, root: string, pathspec: string) {
         "Initialized Git submodules must be checked out at the revision recorded by the parent repository: " +
           name,
       );
-    const status = checkoutGit(git, child, [
+    const status = inspectWorktree(git, child, ".", [
       "status",
       "--porcelain=v1",
       "-z",
@@ -768,13 +822,13 @@ export async function worktreeContentDigest(
 ) {
   const replay = copy?.repositories.get(root);
   if (copy && !replay) return;
-  const run = (args: string[], env?: NodeJS.ProcessEnv, output?: number) =>
-    checkoutGit(git, root, args, { ...replay, ...env }, undefined, output);
   // A replay contains only files already checked in the original worktree.
   if (!replay) checkSubmodules(git, root, pathspec);
-  const drivers = run(
+  const drivers = checkoutGit(
+    git,
+    root,
     ["config", "--name-only", "--null", "--get-regexp", "^diff\\..+\\.binary$"],
-    { LC_ALL: "C" },
+    { ...replay, LC_ALL: "C" },
   );
   if (drivers.status !== 1 && drivers.status !== 0)
     throw new Error("Could not inspect Git diff-driver configuration.");
@@ -839,7 +893,10 @@ export async function worktreeContentDigest(
         config.push("-c", "include.path=" + file);
       }
       output = openSync(join(temporary, "patch"), "wx+", 0o600);
-      const diff = run(
+      const diff = inspectWorktree(
+        git,
+        root,
+        pathspec,
         [
           ...config,
           "--no-literal-pathspecs",
@@ -854,7 +911,7 @@ export async function worktreeContentDigest(
           "--",
           ...paths,
         ],
-        stable ? { GIT_DIFF_OPTS: "" } : undefined,
+        stable ? { ...replay, GIT_DIFF_OPTS: "" } : replay,
         output,
       );
       if (diff.status === 0) return trackedHash(output, stable, hash);

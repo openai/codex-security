@@ -503,6 +503,7 @@ linuxTest("snapshots include stale and modified Git LFS files", async (t) => {
   parentGit("config", "user.email", "test@example.com");
   parentGit("update-index", "--add", "--cacheinfo", "160000", revision, "sub");
   parentGit("commit", "--no-gpg-sign", "-qm", "submodule");
+  git("update-index", "--assume-unchanged", "asset.bin");
   await rename(targetPath, join(parent, "sub"));
   const nested = () => worktreeContentDigest("/usr/bin/git", parent, ".");
   await assert.rejects(nested(), /Dirty Git submodules/);
@@ -554,6 +555,21 @@ async function review(db: DatabaseSync, scanId: string, patch: string) {
   };
   return attempt;
 }
+
+linuxTest(
+  "patch replay verifies edits hidden by the live Git index",
+  async (t) => {
+    const { git, targetPath, scanId, db } = await scannedRepo(t);
+    const file = join(targetPath, "fixture.py");
+    git("update-index", "--assume-unchanged", "fixture.py");
+    const clean = await review(db, scanId, addedFile("added"));
+    await writeFile(file, "already edited\n");
+    const dirty = await review(db, scanId, addedFile("added"));
+    await writeFile(join(targetPath, "added"), "new\n");
+    await dirty.check();
+    await clean.rejectDrift();
+  },
+);
 
 linuxTest(
   "reverse verification keeps a dirty base and untracked additions isolated from the checkout",

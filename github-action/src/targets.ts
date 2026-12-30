@@ -1,10 +1,12 @@
 import { isUtf8 } from 'node:buffer';
-import { lstat, realpath } from 'node:fs/promises';
-import { resolve, relative, sep, isAbsolute } from 'node:path';
+import { lstat, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve, relative, sep, isAbsolute } from 'node:path';
 import { runProcess, safeLogLines, type ProcessResult } from './process.ts';
 import { isRecord } from './json.ts';
 import type { Inputs } from './inputs.ts';
 import { parseGitRemote } from '../../sdk/typescript/src/git-remote.ts';
+import { worktreeConfig } from '../../plugins/codex-security/mcp-app/src/git-worktree.ts';
 
 export interface EventContext {
   eventName: string;
@@ -50,11 +52,18 @@ export function gitEnvironment(): NodeJS.ProcessEnv {
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
   };
 }
-async function gitResult(repository: string, args: string[], acceptedExitCodes = [0]): Promise<ProcessResult> {
+async function gitResult(repository: string, args: string[], acceptedExitCodes = [0], index?: string, stdoutEncoding: BufferEncoding = 'utf8'): Promise<ProcessResult> {
+  const env = gitEnvironment();
+  if (index) env.GIT_INDEX_FILE = index;
+  // Preserve raw Git configuration bytes when disabling hooks and content filters.
+  const config = worktreeConfig(args);
+  const command = config
+    ? config.command(Buffer.from((await gitResult(repository, config.query, [0], index, 'latin1')).stdout, 'latin1'))
+    : args;
   const result = await runProcess('/usr/bin/git', [
     '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.warnAmbiguousRefs=true',
-    '-c', 'credential.helper=', '-c', 'core.askPass=/bin/false', ...args,
-  ], { cwd: repository, env: gitEnvironment(), timeoutMs: 30_000 });
+    '-c', 'credential.helper=', '-c', 'core.askPass=/bin/false', ...command,
+  ], { cwd: repository, env, stdoutEncoding, timeoutMs: 30_000 });
   if (!acceptedExitCodes.includes(result.exitCode) || result.timedOut || result.interrupted || result.signal)
     throw new Error(`Git ${args[0]} failed. Check the checkout and fetch-depth: 0 for PR/diff scans. ${safeLogLines(result.stderr || result.stdout).join("\n")}`);
   return result;
@@ -125,11 +134,46 @@ async function checkoutOriginsMatch(repository: string, event: EventContext): Pr
   return reset < 0 || await git(repository, ['remote', 'get-url', '--all', 'origin']) === active.join('\n') + '\n';
 }
 
-export async function resolveTarget(inputs: Inputs, event: EventContext): Promise<Target> {
-  const pr = validateEvent(event);
-  const path = await realpath(inputs.repository, {encoding: 'buffer'});
-  if (!isUtf8(path)) throw new Error('The resolved repository path must be UTF-8.');
-  const repository = path.toString();
+async function requireCleanCheckout(repository: string, head: string): Promise<void> {
+  const dirty = 'The checkout has local changes. Scan a clean checkout.';
+  // Check each populated submodule with its own hook and filter settings.
+  const status = await git(repository, ['status', '--porcelain=v1', '-z', '--untracked-files=normal', '--ignore-submodules=dirty']);
+  if (status) throw new Error(dirty);
+  const {stdout: tracked} = await gitResult(repository, ['ls-files', '--stage', '-v', '-z'], [0], undefined, 'latin1');
+  if (/(?:^|\0)[Ss] /u.test(tracked))
+    throw new Error('Scans require a full checkout. Materialize skipped tracked files and retry.');
+  for (const entry of tracked.split('\0')) {
+    if (!/^\S 160000 /u.test(entry)) continue;
+    const name = Buffer.from(entry.slice(entry.indexOf('\t') + 1), 'latin1');
+    if (!isUtf8(name)) throw new Error('Cannot inspect a non-UTF-8 submodule path.');
+    let marker: string;
+    try { marker = await containedPath(repository, join(name.toString(), '.git')); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
+    const child = dirname(marker);
+    await requireCheckoutRoot(child);
+    const revision = await commit(child, 'HEAD');
+    if (revision !== entry.split(' ')[2]) throw new Error(dirty);
+    await requireCleanCheckout(child, revision);
+  }
+  if (!/(?:^|\0)h /u.test(tracked)) return;
+
+  // Verify assumed-unchanged files without trusting the index's cached file stats.
+  const directory = await mkdtemp(join(resolve(tmpdir()), 'codex-security-git-index-'));
+  try {
+    const run = (args: string[], codes = [0]) => gitResult(repository, [
+      '--no-replace-objects', '-c', 'core.splitIndex=false', '-c', 'core.ignoreStat=false', ...args,
+    ], codes, join(directory, 'index'));
+    await run(['read-tree', '--no-sparse-checkout', head]);
+    if ((await run(['update-index', '--really-refresh'], [0, 1])).exitCode) throw new Error(dirty);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+async function requireCheckoutRoot(repository: string) {
   // Git reports an empty prefix at the root. Avoid decoding its raw worktree path.
   if (await git(repository, ['rev-parse', '--is-inside-work-tree', '--show-prefix']) !== 'true\n\n')
     throw new Error('repository must point to the checkout root. Use paths for folders within it.');
@@ -137,13 +181,20 @@ export async function resolveTarget(inputs: Inputs, event: EventContext): Promis
     .toLowerCase().split('\n').filter(key => /^(?:local|worktree)\t/.test(key)).map(key => key.slice(key.indexOf('\t') + 1));
   if (configKeys.some(key => /^credential\.|^http\..*extraheader$|^include\.path$|^includeif\..*\.path$|^core\.sshcommand$|^url\..*\.insteadof$/.test(key)))
     throw new Error('The checkout retains Git authentication or external configuration. Use actions/checkout with persist-credentials: false and a dedicated clean job. Credential values have not been printed.');
+}
+
+export async function resolveTarget(inputs: Inputs, event: EventContext): Promise<Target> {
+  const pr = validateEvent(event);
+  const path = await realpath(inputs.repository, {encoding: 'buffer'});
+  if (!isUtf8(path)) throw new Error('The resolved repository path must be UTF-8.');
+  const repository = path.toString();
+  await requireCheckoutRoot(repository);
   if (!await checkoutOriginsMatch(repository, event))
     throw new Error('The checkout origin does not match GITHUB_SERVER_URL and GITHUB_REPOSITORY. Cross-repository checkouts are not supported.');
   const scannedSha = await commit(repository, 'HEAD');
   if (pr && scannedSha !== pr.head) throw new Error('PR scans must check out github.event.pull_request.head.sha, not the merge commit.');
   if (!pr && scannedSha !== event.sha) throw new Error('Checkout HEAD must match GITHUB_SHA. Select the intended branch when dispatching; do not silently check out a different revision.');
-  const status = await git(repository, ['status', '--porcelain=v1', '-z', '--untracked-files=normal']);
-  if (status) throw new Error('The checkout has local changes. Scan a clean checkout.');
+  await requireCleanCheckout(repository, scannedSha);
 
   for (const path of inputs.paths) await containedPath(repository, path);
   let diffBase: string | undefined;

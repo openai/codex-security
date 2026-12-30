@@ -91,6 +91,7 @@ Choose the target kind based on the reviewed content, not the scan invocation:
 For a workbench-backed scan, use the recorded target contract instead of inferring the kind from the checkout.
 A clean Git checkout has `allowedKinds: ["git_revision"]`: use its recorded revision and omit `snapshotDigest`.
 A dirty checkout has `allowedKinds: ["git_worktree"]`: copy `requiredSnapshotDigest` exactly.
+This includes missing files in a sparse checkout and edits hidden by `assume-unchanged` or `skip-worktree`.
 
 | Kind                 | Required snapshot fields                                                   |
 | -------------------- | -------------------------------------------------------------------------- |

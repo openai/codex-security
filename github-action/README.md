@@ -89,6 +89,12 @@ names are case-insensitive. A `.git` suffix and trailing slash are optional.
 When `origin` has several active fetch URLs, each must identify the triggering repository.
 The Action reads the `repository` input as a literal checkout path, including spaces.
 
+Use a clean, full checkout for both repository and diff scans. Disable sparse
+checkout and clear `skip-worktree` flags. The Action checks files marked
+`assume-unchanged` for local edits, including in initialized submodules.
+It compares Git LFS files locally and stops if a comparison requires a
+custom Git filter.
+
 On GitHub.com, `ssh://git@ssh.github.com:443/OWNER/REPO.git` is also supported.
 GitHub does not offer this SSH-over-443 endpoint for enterprises on `ghe.com`;
 see [GitHub's SSH-over-HTTPS guidance](https://docs.github.com/en/authentication/troubleshooting-ssh/using-ssh-over-the-https-port).

@@ -6,6 +6,7 @@ import { asRecord } from './json.ts';
 export interface ProcessOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
+  stdoutEncoding?: BufferEncoding;
   log?: (line: string) => void;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -96,7 +97,7 @@ export async function runProcess(executable: string, args: readonly string[], op
     child.once('error', (error) => { finish(); reject(error); });
     child.once('exit', finish);
     child.once('close', (code, signal) => {
-      const stdout = Buffer.concat(buffers.stdout).toString('utf8');
+      const stdout = Buffer.concat(buffers.stdout).toString(options.stdoutEncoding);
       const stderr = Buffer.concat(buffers.stderr).toString('utf8');
       if (options.log) {
         log(pendingStderr + stderrDecoder.end());

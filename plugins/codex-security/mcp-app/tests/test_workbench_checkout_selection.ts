@@ -20,9 +20,10 @@ import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { gitPath } from "./workbench-repository-fixture.ts";
 
-const { diffPaths } = await importSource(
+const { captureTarget, diffPaths } = await importSource(
   "src/workbench/registration-target.ts",
 );
+const { scanContract } = await importSource("src/workbench/scan-contract.ts");
 const { directoryContentDigest, worktreeContentDigest } = await importSource(
   "src/workbench/checkout-digest.ts",
 );
@@ -68,6 +69,78 @@ async function checkout(t: TestContext) {
     return { root, git };
   }
   return { dir, init, ...init("repo") };
+}
+
+for (const flag of [
+  "assume-unchanged",
+  "skip-worktree",
+  "sparse-checkout",
+  "sparse-index",
+]) {
+  test(`repository scans bind changes hidden by ${flag} to the worktree`, async (t) => {
+    const { root, git, dir } = await checkout(t);
+    mkdirSync(join(root, "src"));
+    git("mv", "README.md", "src/file");
+    git("commit", "--no-gpg-sign", "-qm", "move into src");
+    const capture = async () => {
+      const result = await captureTarget(inspectTarget(root), []);
+      assert.ok(result?.snapshot);
+      const { target } = scanContract({
+        scope: ".",
+        target_path: root,
+        target_revision: result.revision,
+        target_snapshot_digest: result.snapshot,
+        recipe_json: null,
+      });
+      return { ...result, target };
+    };
+    const clean = await capture();
+    assert.deepEqual(clean.target.allowedKinds, ["git_revision"]);
+    assert.ok(clean.scopes.targetTree);
+    const path = join(root, "src/file");
+    const sparse = flag.startsWith("sparse-");
+    if (sparse)
+      git(
+        "sparse-checkout",
+        "set",
+        "--cone",
+        ...(flag === "sparse-index" ? ["--sparse-index"] : []),
+        "other",
+      );
+    else {
+      git("update-index", "--" + flag, "src/file");
+      assert.deepEqual(await capture(), clean);
+      writeFileSync(path, "modified\n");
+    }
+    assert.equal(git("status", "--porcelain"), "");
+    const index = readFileSync(join(root, ".git/index"));
+    const hidden = await capture();
+    assert.deepEqual(hidden.target.allowedKinds, ["git_worktree"]);
+    assert.equal(hidden.target.requiredSnapshotDigest, hidden.snapshot);
+    assert.deepEqual(hidden.scopes.scopes, []);
+    const copy = join(dir, "copy");
+    mkdirSync(copy);
+    if (!sparse)
+      cpSync(join(root, "src"), join(copy, "src"), { recursive: true });
+    const replay = { GIT_DIR: join(root, ".git"), GIT_WORK_TREE: copy };
+    assert.equal(
+      await worktreeContentDigest(gitPath, copy, ".", hidden.snapshot, {
+        modes: new Map(),
+        repositories: new Map([[copy, replay]]),
+      }),
+      hidden.snapshot,
+    );
+    assert.deepEqual(readFileSync(join(root, ".git/index")), index);
+    writeFileSync(join(root, "added"), "staged\n");
+    git("add", "added");
+    const staged = await capture();
+    assert.notEqual(staged.snapshot, hidden.snapshot);
+    if (sparse) {
+      git("sparse-checkout", "disable");
+      unlinkSync(path);
+    } else git("update-index", "--no-" + flag, "src/file");
+    assert.deepEqual(await capture(), staged);
+  });
 }
 
 test("large patches keep their v1 digest without a patch-sized string", async (t) => {
