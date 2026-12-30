@@ -3,10 +3,15 @@ import { loadGitHubSdk } from "./integration-clients.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import type { Octokit } from "@octokit/core";
-import { githubRepositoryParts } from "./github-identifiers.js";
+import {
+  checkCodeScanningApiUrl,
+  codeScanningLink,
+  githubApiBase,
+  githubRepositoryParts,
+} from "./github-identifiers.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { resolveTrustedExecutable } from "./trusted-executable.js";
-import { isGitHubCloudHost, qualifiedBranch } from "./git-remote.js";
+import { qualifiedBranch } from "./git-remote.js";
 
 const execFile = promisify(execFileCallback);
 type GitHubAlert = Awaited<ReturnType<typeof fetchGitHubAlert>>;
@@ -98,9 +103,7 @@ export async function createAuthenticatedGitHub(
   const { Octokit } = await loadGitHubSdk();
   return new Octokit({
     auth: token,
-    baseUrl: isGitHubCloudHost(host)
-      ? `https://api.${host}`
-      : `https://${host}/api/v3`,
+    baseUrl: githubApiBase(host),
   });
 }
 
@@ -219,7 +222,10 @@ export async function importGitHubCodeScanningAlerts(
         options.signal?.throwIfAborted();
         // Octokit's list route omits GitHub's "closed" state.
         const response = await github.request<
-          Pick<GitHubAlert, "number" | "most_recent_instance">[]
+          Pick<
+            GitHubAlert,
+            "number" | "url" | "html_url" | "most_recent_instance"
+          >[]
         >({
           method: "GET",
           url: "/repos/{owner}/{repo}/code-scanning/alerts",
@@ -240,6 +246,10 @@ export async function importGitHubCodeScanningAlerts(
             );
           if (numbers.size && !numbers.has(alert.number)) continue;
           const instance = alert.most_recent_instance;
+          // Check the list URL before retaining only its instance for the detail request.
+          checkCodeScanningApiUrl(alert.url, host, repository, alert.number);
+          if (alert.html_url !== undefined)
+            codeScanningLink(alert.html_url, host, repository, alert.number);
           if (ref && instance?.ref !== ref && instance?.ref !== fullRef)
             throw new CodexSecurityError(
               "GitHub returned an alert without a matching instance on the requested reference.",
@@ -265,6 +275,10 @@ export async function importGitHubCodeScanningAlerts(
       const alert = await fetchGitHubAlert(github, requestParams(), number);
       // Detail requests use the default branch; retain the listed ref's evidence.
       const instance = selected.get(number);
+      if (instance !== undefined) {
+        codeScanningLink(alert.html_url, host, repository, number);
+        checkCodeScanningApiUrl(alert.url, host, repository, number);
+      }
       alerts.push({
         source: "github-code-scanning",
         githubHost: host,

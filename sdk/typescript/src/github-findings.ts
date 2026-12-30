@@ -2,7 +2,13 @@ import type { ExternalImportTarget } from "./external-import-contract.js";
 import { hash } from "node:crypto";
 import { isProxy } from "node:util/types";
 import validSemver from "semver/functions/valid.js";
-import { githubRepositoryParts, isGhsaId } from "./github-identifiers.js";
+import {
+  checkCodeScanningApiUrl,
+  codeScanningLink,
+  githubRepositoryParts,
+  githubSourceUrl,
+  isGhsaId,
+} from "./github-identifiers.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   cloudRepositoryUrlKey,
@@ -33,36 +39,12 @@ function repositoryName(value: unknown): string {
   return repository;
 }
 
-function sourceUrl(value: string): {
-  parsed: URL;
-  host: string;
-  origin: string;
-} {
-  const parsed = new URL(value);
-  const origin = /^(https?:\/\/([^/?#]+))/iu.exec(value);
-  if (!origin) throw new Error("GitHub evidence URL must be an HTTP(S) link.");
-  // URL.origin/host remove explicit default ports; Cloud keeps those distinct.
-  return { parsed, host: origin[2]!.toLowerCase(), origin: origin[1]! };
-}
-
 function sourceTimestamp(value: unknown): number | null {
   if (value == null) return null;
   const seconds = calendarTimestampSeconds(value);
   if (!Number.isFinite(seconds) || seconds < 0)
     throw new Error("GitHub updated_at is not a valid timestamp.");
   return Math.floor(seconds);
-}
-
-function codeScanningPrefix(
-  { parsed, host }: ReturnType<typeof sourceUrl>,
-  repository: string,
-  number: number,
-): string | undefined {
-  const name = repository.toLowerCase();
-  const path = parsed.pathname.toLowerCase();
-  const alert = `code-scanning/${number}`;
-  if (path === `/${name}/${alert}` || path === `/${name}/security/${alert}`)
-    return `${host}/${name}/${alert}/`;
 }
 
 function codeScanningSource(
@@ -85,21 +67,15 @@ function codeScanningSource(
   const url = text(record["url"]);
   if (!url || url !== alert["html_url"])
     throw new Error("GitHub alert URL must match the original alert.");
-  const link = sourceUrl(url);
-  if (record["githubHost"] === undefined) {
-    if (target === "cloud")
-      throw new Error(
-        "GitHub alert is missing the selected host. Collect it again with import github before publishing to Cloud.",
-      );
-  } else if (text(record["githubHost"])?.toLowerCase() !== link.host) {
-    throw new Error("GitHub alert URL does not match the selected host.");
-  }
-  const prefix = codeScanningPrefix(link, name, number);
-  if (!prefix)
+  const host = record["githubHost"];
+  if (host === undefined && target === "cloud")
     throw new Error(
-      "GitHub alert URL does not match the selected repository and alert.",
+      "GitHub alert is missing the selected host. Collect it again with import github before publishing to Cloud.",
     );
-  const repository = { url: `${link.origin}/${name}`, name };
+  const { origin, prefix } = codeScanningLink(url, host, name, number);
+  if (typeof host === "string")
+    checkCodeScanningApiUrl(alert["url"], host, name, number);
+  const repository = { url: `${origin}/${name}`, name };
   return { alert, number, prefix, url, repository };
 }
 
@@ -198,7 +174,7 @@ function advisorySource(record: Record<string, unknown>) {
   const url = text(record["url"]);
   if (!url || url !== advisory["html_url"])
     throw new Error("GitHub advisory URL must match the original advisory.");
-  const { parsed: parsedUrl, host: linkHost, origin } = sourceUrl(url);
+  const { parsed: parsedUrl, host: linkHost, origin } = githubSourceUrl(url);
   const host = text(record["githubHost"])?.toLowerCase();
   // Enterprise APIs may return the public advisory database's canonical link.
   const canonicalGlobalLink =
@@ -294,6 +270,37 @@ function advisoryFinding(record: Record<string, unknown>): {
   };
 }
 
+export function checkGitHubCodeScanningProvider(
+  provider: string | undefined,
+  { evidence }: ExternalFinding,
+) {
+  if (
+    provider !== "github" &&
+    evidence.source_data?.["source"] === "github-code-scanning"
+  )
+    throw new CodexSecurityError(
+      "GitHub code-scanning evidence requires the github provider.",
+    );
+}
+
+/** A repository rename can keep a checkpoint valid. A different GitHub origin cannot. */
+export function checkGitHubCodeScanningRetry(
+  finding: ExternalFinding,
+  destination: string,
+) {
+  if (finding.evidence.source_data?.["source"] !== "github-code-scanning")
+    return;
+  const native = retainedGitHubRepository(finding, "cloud");
+  if (
+    !native ||
+    githubSourceUrl(native).origin.toLowerCase() !==
+      githubSourceUrl(destination).origin.toLowerCase()
+  )
+    throw new CodexSecurityError(
+      "The saved GitHub alert host does not match the selected Cloud repository. Review the destination again.",
+    );
+}
+
 /** Keep the repository from a retained collector export when SDK callers supply their own projection. */
 export function retainedGitHubRepository(
   { evidence }: ExternalFinding,
@@ -331,18 +338,6 @@ export function retainedGitHubRepository(
   return native;
 }
 
-function mapRecord(input: unknown, target: ExternalImportTarget) {
-  const record = asRecord(input);
-  if (!record) throw new Error("GitHub finding must be an object.");
-  if (record["source"] === "github-code-scanning")
-    return codeScanningFinding(record, target);
-  if (record["source"] === "github-security-advisory")
-    return advisoryFinding(record);
-  throw new Error(
-    "Expected saved output from import github or import github-advisories; raw or incomplete API responses need an explicit mapping.",
-  );
-}
-
 function ownData(value: unknown, key: string): unknown {
   if (value && typeof value === "object" && !isProxy(value))
     return Object.getOwnPropertyDescriptor(value, key)?.value;
@@ -354,6 +349,18 @@ export function normalizeGitHubRecords(
   target: ExternalImportTarget,
   snapshot = false,
 ): ExternalFindings {
+  function mapRecord(input: unknown) {
+    const record = asRecord(input);
+    if (!record) throw new Error("GitHub finding must be an object.");
+    if (record["source"] === "github-code-scanning")
+      return codeScanningFinding(record, target);
+    if (record["source"] === "github-security-advisory")
+      return advisoryFinding(record);
+    throw new Error(
+      "Expected saved output from import github or import github-advisories; raw or incomplete API responses need an explicit mapping.",
+    );
+  }
+
   const result: ExternalFindings = {
     read: records.length,
     findings: [],
@@ -368,10 +375,7 @@ export function normalizeGitHubRecords(
         exported = capture.record;
         if (capture.invalid) throw capture.invalid;
       }
-      const { source_finding_id: id, evidence: mapped } = mapRecord(
-        exported,
-        target,
-      );
+      const { source_finding_id: id, evidence: mapped } = mapRecord(exported);
       const evidence = validateExternalEvidence(mapped, target);
       if (identities.has(id))
         throw new CodexSecurityError(

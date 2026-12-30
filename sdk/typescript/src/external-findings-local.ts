@@ -103,7 +103,10 @@ import { armorCodeRepositoryUrls } from "./armorcode-findings.js";
 import { sonarRepositoryUrls } from "./sonar-findings.js";
 import { isRecord } from "./record.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
-import { retainedGitHubRepository } from "./github-findings.js";
+import {
+  checkGitHubCodeScanningProvider,
+  retainedGitHubRepository,
+} from "./github-findings.js";
 import {
   type SnykIssuesFindings,
   snykRestImportRepository,
@@ -290,6 +293,7 @@ function validateLocalFindings(current: ExternalFindings, selected?: string) {
       throw new CodexSecurityError(
         "Imported evidence requires a title and severity.",
       );
+    checkGitHubCodeScanningProvider(selected, finding);
     checkNativeProvider(
       finding.evidence.source_data?.["format"],
       selected,

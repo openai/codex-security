@@ -33,8 +33,9 @@ The command below selects open alerts on the default branch. For a different
 branch, add `--github-ref refs/heads/BRANCH` to the collector command. To
 include fixed and dismissed alerts, add `--github-state all`. For exact
 alerts across states, repeat `--github-alert NUMBER` and omit `--github-state`.
-The collector stops if alert details have a different number or a listed
-instance does not match the requested ref.
+Before combining a listed instance with the alert details, the collector
+checks that the supplied web and API links identify the selected GitHub
+host, repository and alert. It also checks the requested ref.
 
 Save the complete array without output filters, token limits or `--full-output`.
 Use a private temporary directory outside the checkout.
@@ -59,6 +60,11 @@ Check the repository, ref and alert numbers against your selection. The alert
 repository must match a comparable local Git remote when available, or the
 selected Cloud repository. If the preview matches,
 [save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
+
+Keep the `github` provider when importing normalized code-scanning evidence.
+If a Cloud upload is interrupted, a retry can follow a rename of the same
+connected repository on the same GitHub host. A change of host, explicit
+port or protocol stops the retry and leaves the saved request in place.
 
 ## Identity and evidence
 

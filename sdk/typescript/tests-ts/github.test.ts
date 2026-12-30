@@ -1,7 +1,7 @@
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { expect, test, mock } from "bun:test";
+import { expect, test, mock, spyOn } from "bun:test";
 import {
   createAuthenticatedGitHub,
   importGitHubCodeScanningAlerts,
@@ -110,6 +110,99 @@ test("an exact alert must match the returned detail", async () => {
     collect(() => Response.json(alert(9)), { alertNumbers: [7] }),
   ).rejects.toThrow("alert number");
 });
+
+test("the same alert number on two GitHub hosts uses each host's own credential", async () => {
+  using request = spyOn(globalThis, "fetch").mockRejectedValue(
+    new Error("Unexpected request"),
+  );
+  for (const host of ["a.example.test", "b.example.test"]) {
+    const token = `synthetic-${host}`;
+    request.mockResolvedValueOnce(
+      Response.json(importedAlert(review, host).alert),
+    );
+    const [result] = await importGitHubCodeScanningAlerts({
+      repository,
+      githubHost: host,
+      githubToken: token,
+      alertNumbers: [12],
+    });
+    const [url, init] = request.mock.calls.at(-1)!;
+    expect(String(url)).toBe(`https://${host}/api/v3${path}/12`);
+    expect(init?.redirect).toBe("error");
+    expect(new Headers(init?.headers).get("authorization")).toBe(
+      `bearer ${token}`,
+    );
+    expect(result?.githubHost).toBe(host);
+    expect(JSON.stringify(result)).not.toContain(token);
+  }
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+test("checks the listed instance and detail against the selected GitHub alert before combining them", async () => {
+  const githubHost = "git.example.test:443";
+  const detail = importedAlert(undefined, githubHost).alert;
+  const listed = importedAlert(review, githubHost).alert;
+  const select = (listUrl: string, detailUrl = detail.html_url) =>
+    collect(
+      (url) =>
+        Response.json(
+          url.pathname === path
+            ? [{ ...listed, html_url: listUrl }]
+            : { ...detail, html_url: detailUrl },
+        ),
+      { githubHost, ref: review, alertNumbers: [12] },
+    );
+  const other = importedAlert(review, "other.example.test:443").url;
+  for (const url of [
+    other,
+    listed.html_url.replace(":443", ""),
+    listed.html_url.replace(":443", ":8443"),
+    listed.html_url.replace("project", "other"),
+    listed.html_url.replace("/12", "/13"),
+  ])
+    await expect(select(url)).rejects.toThrow("GitHub alert URL");
+  await expect(select(listed.html_url, other)).rejects.toThrow("selected host");
+  const [row] = await select(
+    "https://Git.Example.Test:443/Example/Project/code-scanning/12",
+  );
+  expect(row?.alert.html_url).toBe(detail.html_url);
+  expect(row?.alert.most_recent_instance?.ref).toBe(review);
+});
+
+test.each([
+  ["github.com", "https://api.github.com"],
+  ["git.example.test:443", "https://git.example.test:443/api/v3"],
+] as const)(
+  "checks the GitHub REST URL when combining alerts from %s",
+  async (githubHost, api) => {
+    const correct = api + path + "/12";
+    const other = "https://other.example.test/api/v3" + path + "/12";
+    const detail = importedAlert(review, githubHost).alert;
+    const select = (listUrl: string, detailUrl: string) =>
+      collect(
+        (url) =>
+          Response.json(
+            url.pathname === path
+              ? [
+                  {
+                    number: 12,
+                    url: listUrl,
+                    most_recent_instance: detail.most_recent_instance,
+                  },
+                ]
+              : { ...detail, url: detailUrl },
+          ),
+        { githubHost, ref: review },
+      );
+    await expect(select(other, correct)).rejects.toThrow(
+      "GitHub alert API URL",
+    );
+    await expect(select(correct, other)).rejects.toThrow(
+      "GitHub alert API URL",
+    );
+    expect(await select(correct, correct)).toHaveLength(1);
+  },
+);
 
 test("a selected ref requires a matching listed instance and accepts short branch names", async () => {
   const list = (ref: string, instance?: { ref: string }) =>

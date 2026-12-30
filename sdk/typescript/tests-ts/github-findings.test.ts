@@ -461,6 +461,16 @@ test("code scanning binds the returned URL to the selected GitHub host and port"
   }
 });
 
+test("a retained API URL cannot claim a different host than the alert's web link", () => {
+  const row = importedAlert();
+  row.alert.url =
+    "https://other.example.test/api/v3/repos/example/project/code-scanning/alerts/12";
+  for (const target of ["local", "cloud"] as const)
+    expect(alerts([row], target).excluded[0]?.reason).toContain(
+      "GitHub alert API URL",
+    );
+});
+
 test("older code-scanning exports keep their local identity but require recollection for Cloud", () => {
   const row = importedAlert();
   row.githubHost = "GitHub.Com";
