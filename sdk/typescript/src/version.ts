@@ -78,9 +78,8 @@ function resolveUpdate(
     ? realpathSync(process.execPath)
     : undefined,
 ) {
-  // Since pnpm 11, global packages run from a store that projects can also use:
-  // @openai/<name>/<version>/<hash>/node_modules. Only the launch path tells
-  // these installations apart.
+  // pnpm 11 projects and global installs can resolve to the same store.
+  // Use the launcher to find the installation that owns this invocation.
   const pnpmStore =
     /[\\/]@openai(?:[\\/][^\\/]+){2}[\\/][\da-f]{64}[\\/]node_modules[\\/]/u.test(
       entrypoint,
@@ -90,11 +89,10 @@ function resolveUpdate(
     entrypoint = launched;
   const windowsPath =
     !entrypoint.startsWith("/") && win32.isAbsolute(entrypoint);
-  const normalize = (value: string) =>
+  const path =
     process.platform === "linux" && !windowsPath
-      ? value
-      : value.replaceAll("\\", "/").toLowerCase();
-  const path = normalize(entrypoint);
+      ? entrypoint
+      : entrypoint.replaceAll("\\", "/").toLowerCase();
 
   if (invokedWithNpx(environment, path)) {
     return { command: `npx ${LATEST_PACKAGE}` } as const;
@@ -139,15 +137,13 @@ function resolveUpdate(
     ["/yarn/global/", "yarn"],
     ["/yarn/data/global/", "yarn"],
   ] as const;
-  const pnpmHome = environment["PNPM_HOME"];
-  const globalManager =
-    pnpmStore &&
-    pnpmHome &&
-    installRoot.startsWith(normalize(join(pnpmHome, "global")) + "/")
-      ? "pnpm"
-      : globalLayouts.find(([part]) => installRoot.includes(part))?.[1];
+  const globalManager = globalLayouts.find(([part]) =>
+    installRoot.includes(part),
+  )?.[1];
   const global =
     Boolean(globalManager) ||
+    // Global pnpm shims use a versioned hash link, even with a custom globalDir.
+    (pnpmStore && /\/v\d+\/[\da-f]{64}\/$/u.test(installRoot)) ||
     (installRoot.endsWith("/lib/") && manifest === undefined) ||
     installRoot.endsWith("/appdata/roaming/npm/") ||
     (nodeModulesDirectory !== undefined &&
@@ -162,9 +158,9 @@ function resolveUpdate(
   // A manager-specific store takes precedence over manifests, lockfiles, and
   // the shell's user agent. Global installs are independent of the caller.
   const managers = ["pnpm", "yarn", "bun"];
-  let manager =
-    globalManager ??
-    (pnpmStore ? "pnpm" : managers.find((name) => path.includes(`/.${name}/`)));
+  let manager = pnpmStore
+    ? "pnpm"
+    : (globalManager ?? managers.find((name) => path.includes(`/.${name}/`)));
   if (!manager && !global) {
     const packageManager = manifest?.["packageManager"];
     const locks = [

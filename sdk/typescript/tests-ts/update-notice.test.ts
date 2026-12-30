@@ -9,7 +9,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { expect, test, mock } from "bun:test";
 import {
   checkForUpdate,
@@ -194,27 +194,27 @@ test("updates from a shared pnpm store follow the launched installation", async 
     join(dir.path, "package.json"),
     JSON.stringify({ devDependencies: { [name]: "0.9.0" } }),
   );
-  const modules = join("node_modules", name);
-  const store = join("/pnpm/store/v11/links", name, "0.9.0", "a1".repeat(32));
-  const entrypoint = join(store, modules, "dist/version.js");
-  const env = { PNPM_HOME: join(dir.path, "custom home") };
-  const launched = process.argv[1]!;
+  writeFileSync(join(dir.path, "pnpm-workspace.yaml"), "packages: ['apps/*']");
+  const bin = join("node_modules", name, "bin/codex-security.mjs");
+  const store = join(dir.path, "v11/links", name, "0.9.0", "a1".repeat(32));
+  const entrypoint = join(store, "node_modules", name, "dist/version.js");
+  const globalLink = join("v11", "b2".repeat(32), bin);
+  const argv = process.argv;
   try {
-    for (const [root, command] of [
-      ["/pnpm/global/v11/1f-2e", "pnpm add -g"],
-      [join(env.PNPM_HOME, "global/v11/1f-2e"), "pnpm add -g"],
-      [join(env.PNPM_HOME, "global-project"), "pnpm add"],
-      [dir.path, "pnpm add --save-dev"],
+    for (const [path, command] of [
+      [win32.join("D:/custom home/global", globalLink), "pnpm add -g"],
+      [join(dir.path, "custom globalDir", globalLink), "pnpm add -g"],
+      [join(dir.path, "v11/global-project", bin), "pnpm add"],
+      [join(dir.path, bin), "pnpm add --workspace-root --save-dev"],
       // Project launchers from pnpm 11 can name the store too.
-      [store, "pnpm add"],
+      [join(store, bin), "pnpm add"],
+      [join(dir.path, "launcher.mjs"), "pnpm add"],
     ] as const) {
-      process.argv[1] = join(root, modules, "bin/codex-security.mjs");
-      expect(updateCommand(env, entrypoint), root).toBe(command + " " + latest);
+      process.argv = [process.execPath, path];
+      expect(updateCommand({}, entrypoint), path).toBe(command + " " + latest);
     }
-    process.argv[1] = "/usr/local/bin/launcher.mjs";
-    expect(updateCommand({}, entrypoint)).toBe("pnpm add " + latest);
   } finally {
-    process.argv[1] = launched;
+    process.argv = argv;
   }
 });
 
