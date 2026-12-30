@@ -72,20 +72,11 @@ const osvAffected = affected
     database_specific: z.unknown().optional(),
   })
   .transform(({ ecosystem_specific, database_specific, ...entry }) => {
-    // GitHub can supply an upper bound without naming a fix. Keep it as
-    // an OSV limit on the affected interval when freezing the advisory.
     if (entry.package?.ecosystem === "GitHub Actions") {
       const upper =
         asRecord(database_specific)?.["last_known_affected_version_range"];
-      const limit =
-        typeof upper === "string" && /^<\s*([^=\s*]+)$/u.exec(upper)?.[1];
-      if (limit)
-        for (const { type, events } of entry.ranges ?? [])
-          if (
-            type === "ECOSYSTEM" &&
-            events.every((e) => Object.hasOwn(e, "introduced"))
-          )
-            events.push({ limit });
+      if (typeof upper === "string")
+        return { ...entry, last_known_affected_version_range: upper };
     }
     const schema =
       entry.package?.ecosystem === "crates.io"
@@ -170,6 +161,7 @@ const advisoryFields = {
   affected: z.array(
     affected.extend({
       ecosystem_specific: z.union([goImports, rustAffects]).optional(),
+      last_known_affected_version_range: z.string().optional(),
     }),
   ),
 };
@@ -690,8 +682,30 @@ function inRange(
   version: string,
   range: Range,
   ecosystem: string,
+  upper?: string,
 ): boolean | undefined {
   if (range.type !== "SEMVER" && range.type !== "ECOSYSTEM") return;
+  if (ecosystem === "GitHub Actions" && range.type === "ECOSYSTEM") {
+    // GitHub can report an upper bound before the first fix.
+    if (upper !== undefined) {
+      const start = range.events.find((event) => "introduced" in event);
+      const fix = range.events.find((event) => "fixed" in event);
+      if (
+        !start ||
+        range.events.length !== (fix ? 2 : 1) ||
+        !upper.trimStart().startsWith("<")
+      )
+        return;
+      return githubRange(
+        ecosystem,
+        version,
+        `>= ${start.introduced}, ${upper}`,
+        fix?.fixed,
+      );
+    }
+    // Older records may have discarded the only upper bound.
+    if (range.events.every((event) => "introduced" in event)) return;
+  }
   const semver = range.type === "SEMVER" || semverEcosystems.has(ecosystem);
   const compare = releaseComparator(ecosystem, semver);
   if (!compare || compare(version, version) === undefined) return;
@@ -767,10 +781,6 @@ function inRange(
   }
   if (
     !kinds.has("introduced") ||
-    // Older frozen Actions records may have discarded an upper bound.
-    (ecosystem === "GitHub Actions" &&
-      range.type === "ECOSYSTEM" &&
-      kinds.size === 1) ||
     (kinds.has("fixed") && kinds.has("last_affected"))
   )
     return;
@@ -831,16 +841,31 @@ export function githubPackages(advisory: Pick<Advisory, "vulnerabilities">) {
 export function affectedByOsvEntry(
   ecosystem: string,
   version: string,
-  entry: Pick<Affected, "ranges" | "versions">,
+  entry: Pick<
+    Affected,
+    "ranges" | "versions" | "last_known_affected_version_range"
+  >,
   query: "release" | "source" = "source",
 ) {
   const versions = entry.versions ?? [];
   if (versions.includes(version)) return true;
-  if (ecosystem === "SwiftURL" && /^v?\d/u.test(version)) {
+  if (
+    (ecosystem === "SwiftURL" && /^v?\d/u.test(version)) ||
+    (ecosystem === "GitHub Actions" && semverValid(version))
+  ) {
     const tag = version.startsWith("v") ? version.slice(1) : `v${version}`;
     if (versions.includes(tag)) return true;
   }
   const ranges = entry.ranges ?? [];
+  const upper = entry.last_known_affected_version_range;
+  // A Git advisory can affect a single tag even if the fix came later.
+  if (
+    ecosystem === "GitHub Actions" &&
+    upper === undefined &&
+    versions.length &&
+    ranges.some((range) => range.type === "GIT")
+  )
+    return;
   const publicRange =
     ecosystem === "PyPI" &&
     !version.includes("+") &&
@@ -864,7 +889,7 @@ export function affectedByOsvEntry(
   const skipGit = query === "release" && publicRange && versions.length > 0;
   for (const range of ranges) {
     if (skipGit && range.type === "GIT") continue;
-    matches.push(inRange(version, range, ecosystem));
+    matches.push(inRange(version, range, ecosystem, upper));
   }
   return matches.length ? anyAffected(matches) : undefined;
 }

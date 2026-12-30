@@ -524,12 +524,37 @@ test("GitHub Actions keeps a fix separate from an older affected major", async (
   );
   const frozen = frozenDependencyAdvisorySchema.array().parse(advisories);
   const check = (tag: string) => affectedByFrozenVersion(pkg, tag, frozen);
-  for (const tag of ["2.26.11", "v3.28.2", "v3.28.3-rc.1"])
-    expect(check(tag)).toBe(true);
+  for (const tag of ["2.26.11", "v3.28.2"]) expect(check(tag)).toBe(true);
   for (const tag of ["v2.26.10", "v3.0.0", "v3.28.3", "4.0.0"])
     expect(check(tag)).toBe(false);
-  for (const ref of ["v3", "main", "0d103c3126aa41d772a8362f6aa67afac040f80c"])
+  for (const ref of ["v3.28.3-rc.1", "v3", "main", "a".repeat(40)])
     expect(check(ref)).toBeUndefined();
+});
+
+test("Actions leaves the gap before a fix inconclusive", () => {
+  const entry = {
+    ...ecosystemRange([{ fixed: "46.0.1" }, { introduced: "0" }]),
+    last_known_affected_version_range: "<= 45.0.7",
+  };
+  const check = (tag: string) =>
+    affectedByOsvEntry("GitHub Actions", tag, entry);
+  expect(check("45.0.7")).toBe(true);
+  expect(check("v46.0.0")).toBeUndefined();
+  expect(check("v46.0.1")).toBe(false);
+});
+
+test("an unlisted Git tag may fall between a single affected release and a fix", () => {
+  const entry = {
+    versions: ["v0.32.0"],
+    ranges: [
+      ...ecosystemRange([{ introduced: "0.32.0" }, { fixed: "0.33.0" }]).ranges,
+      { type: "GIT", events: [{ introduced: "0" }, { fixed: "a".repeat(40) }] },
+    ],
+  };
+  expect(affectedByOsvEntry("GitHub Actions", "0.32.0", entry)).toBe(true);
+  expect(
+    affectedByOsvEntry("GitHub Actions", "v0.32.1", entry),
+  ).toBeUndefined();
 });
 
 test("an older Actions record without its upper bound still identifies listed versions", () => {
