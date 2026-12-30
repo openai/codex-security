@@ -4,6 +4,7 @@ import {
   mkdirSync,
   readlinkSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -81,6 +82,21 @@ function createStateDirectory(path: string): void {
   }
 }
 
+function createDatabaseIfMissing(path: string): void {
+  if (statSync(path, { throwIfNoEntry: false })) return;
+  // Closing another descriptor for an existing database can release SQLite's
+  // POSIX locks. Only open a file we create exclusively.
+  try {
+    writeFileSync(path, "", { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if (
+      (error as NodeJS.ErrnoException).code !== "EEXIST" ||
+      !lstatSync(path, { throwIfNoEntry: false })?.isFile()
+    )
+      throw error;
+  }
+}
+
 export function waitForBusyDatabase(error: unknown, attempt: number) {
   if (attempt === 4 || !sqliteBusy(error, true)) throw error;
   return setTimeout(50 * 2 ** attempt);
@@ -101,13 +117,15 @@ export async function openWorkbenchDatabase(
     const filename = empty ? ":memory:" : sqliteFilename(databasePath);
     if (!empty) createStateDirectory(dirname(databasePath));
     for (let attempt = 0; ; attempt++) {
+      if (!empty && process.platform !== "win32")
+        createDatabaseIfMissing(databasePath);
       const database = new DatabaseSync(filename);
       try {
         database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
         applyMigrations(database, undefined, !deferred || attempt > 0);
         if (empty) return database;
-        database.exec("PRAGMA journal_mode = WAL");
         chmodSync(databasePath, 0o600);
+        database.exec("PRAGMA journal_mode = WAL");
         return database;
       } catch (error) {
         database.close();
@@ -115,7 +133,10 @@ export async function openWorkbenchDatabase(
       }
     }
   } catch (error) {
-    if (error instanceof Error && "errcode" in error)
+    if (
+      error instanceof Error &&
+      ("errcode" in error || ("path" in error && error.path === databasePath))
+    )
       error.message += `\nWorkbench database: ${databasePath}. Ensure the state directory and SQLite journal files are writable, or set CODEX_SECURITY_STATE_DIR to a writable directory outside the scanned repository.`;
     throw error;
   }

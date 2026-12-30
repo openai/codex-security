@@ -17,3 +17,4 @@ export {
 export { z } from "zod";
 export type RuntimeHelpers =
   typeof import("../.eval-types/evals/secret-discovery/runtime-helpers.d.mts");
+export { openCodexStdio } from "../.eval-types/sdk/typescript/src/runtime.js";
