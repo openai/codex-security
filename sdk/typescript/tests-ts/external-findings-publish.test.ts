@@ -4223,7 +4223,7 @@ test("malformed JSON and JSONL keep Node parser diagnostics terminal-safe", asyn
     });
     expect(stdout).not.toContain("\u001b");
     expect(stderr).toContain(
-      "Could not read vendor findings as UTF-8 JSON, JSONL, or Wiz CSV:",
+      "Could not read vendor findings as JSON, JSONL, or Wiz CSV (UTF-8 or BOM-marked UTF-16):",
     );
     expect(stderr).toContain("malformed");
     expect(stderr).not.toContain("\u001b");
