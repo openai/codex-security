@@ -52,7 +52,7 @@ export class CodexSecurityStdioTransport extends StdioServerTransport {
       !("result" in message || "error" in message) ||
       message.id === undefined
     ) {
-      return super.send(message);
+      return this.writeLine(serializeMessage(message));
     }
 
     const receipt = this.resultReceipts.get(message.id);
@@ -60,12 +60,12 @@ export class CodexSecurityStdioTransport extends StdioServerTransport {
     const line = serializeMessage(message);
     const bytes = Buffer.byteLength(line, "utf8");
     if (bytes <= NATIVE_STDIO_LINE_LIMIT_BYTES) {
-      await this.writeResult(line);
+      await this.writeLine(line);
       if ("result" in message) await receipt?.();
       return;
     }
 
-    return this.writeResult(
+    return this.writeLine(
       serializeMessage({
         jsonrpc: "2.0",
         id: message.id,
@@ -83,15 +83,16 @@ export class CodexSecurityStdioTransport extends StdioServerTransport {
   private readonly pending = new Set<(error: Error) => void>();
   private unwatch?: () => void;
 
-  private writeResult(line: string): Promise<void> {
+  private writeLine(line: string): Promise<void> {
     return new Promise((resolve, reject) => {
       // stdout can close without firing a write callback. Share one watcher
-      // across concurrent requests, removing it once all responses finish.
+      // across concurrent requests, removing it once all writes finish.
       this.unwatch ??= finished(this.stdout, { readable: false }, (error) => {
         this.unwatch?.();
         this.unwatch = undefined;
         const failure =
-          error ?? new Error("stdout closed before the MCP result was written");
+          error ??
+          new Error("stdout closed before the MCP message was written");
         for (const fail of this.pending) fail(failure);
         this.pending.clear();
       });

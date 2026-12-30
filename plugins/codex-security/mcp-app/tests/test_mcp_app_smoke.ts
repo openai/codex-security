@@ -758,12 +758,28 @@ test("form elicitation returns the caller's answers and logs failures without th
     server.sendResponse(prompt.id, reply);
     assert.deepEqual(await result(), { status });
   }
-  const failed = await ask();
-  assert.ok(failed.prompt.params.message.startsWith(choice.question));
+  const { params: invalid } = await server.waitForMessage(
+    (m) =>
+      m.method === "notifications/message" &&
+      m.params.data.event === "elicitation_failed" &&
+      m.params.data.error?.name === "Error",
+  );
+  assert.match(
+    invalid.data.error.message,
+    /did not contain structured answers/,
+  );
+
+  const question = 'Review "sample"\nnow?';
+  const failed = await ask([{ ...choice, question }]);
+  assert.ok(failed.prompt.params.message.startsWith(question));
   server.sendError(
     failed.prompt.id,
     -32098,
-    "Cannot answer " + choice.question,
+    "Cancelled by host. Cannot answer " +
+      question +
+      " or " +
+      JSON.stringify(question) +
+      " with Continue",
   );
   assert.deepEqual(await failed.result(), { status: "unavailable" });
   const { params: log } = await server.waitForMessage(
@@ -775,8 +791,10 @@ test("form elicitation returns the caller's answers and logs failures without th
   assert.equal(log.level, "warning");
   assert.equal(log.logger, "codex-security.user-input");
   assert.equal(log.data.error.name, "McpError");
+  assert.match(log.data.error.message, /Cancelled by host\. Cannot answer/);
+  assert.ok(!log.data.error.message.includes("Continue"));
   assert.equal(log.data.error.stack, undefined);
-  assert.ok(!JSON.stringify(log.data).includes(choice.question));
+  assert.ok(!JSON.stringify(log.data).includes("sample"));
 });
 test("the packaged launcher starts with only its managed Node runtime", async (t) => {
   const { root: emptyPath, connect } = await fixture(t);
