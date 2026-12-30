@@ -278,6 +278,7 @@ export async function installedPackages({
   const {
     packages: declared,
     unresolved,
+    unresolvedModules,
     unresolvedParents,
   } = projectDependencies(projects);
   for (const { path } of files) {
@@ -291,6 +292,10 @@ export async function installedPackages({
   if (unresolvedParents.length)
     warn?.(
       `Could not resolve ${unresolvedParents.length} Maven parent POM${unresolvedParents.length === 1 ? "" : "s"} with version ranges in the checkout: ${unresolvedParents.slice(0, 3).join(", ")}. Inherited dependencies may be missing.`,
+    );
+  if (unresolvedModules.length)
+    warn?.(
+      `Could not resolve ${unresolvedModules.length} Maven module path${unresolvedModules.length === 1 ? "" : "s"} in the checkout: ${unresolvedModules.slice(0, 3).join(", ")}. Local dependencies may be reported as external.`,
     );
   if (malformed.size) {
     incomplete(
