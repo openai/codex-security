@@ -9,7 +9,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   classifySeverity,
   classifySeverityInternal,
-  type SeverityClassificationCheckpoint,
+  type BeginSeverityClassification,
   type SeverityAssessment,
   validateSeverityClassification,
   type SeverityClassificationFinding,
@@ -237,15 +237,13 @@ test("a review and its checkpoint use the original finding even if its caller mu
   const original = { ...finding, evidence: { source: "original" } };
   const mutable = structuredClone(original);
   const saved: SeverityAssessment[] = [];
-  const checkpoint: SeverityClassificationCheckpoint = {
-    async load() {
-      return saved;
-    },
+  const checkpoint: BeginSeverityClassification = async () => ({
+    assessments: saved,
     async save(input, assessment) {
       expect(input).toEqual(original);
       saved.push(assessment);
     },
-  };
+  });
   const { codex, calls } = recordingCodex(() => {
     mutable.occurrenceId = "changed";
     mutable.evidence.source = "changed";
