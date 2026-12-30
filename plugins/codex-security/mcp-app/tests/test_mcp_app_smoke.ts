@@ -326,6 +326,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
   const description = (name: string) => tool(name).description;
   const roles = {
     model: [
+      continuationQuestion.name,
       daybreak,
       startPromptOnly,
       startStandard,
@@ -368,10 +369,13 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     for (const name of names)
       assert.deepEqual(tool(name)._meta.ui.visibility, [role], name);
   }
-  assert.deepEqual(tool("inspect_codex_security_setup")._meta.ui.visibility, [
-    "app",
-    "model",
-  ]);
+  for (const name of [
+    "inspect_codex_security_setup",
+    "list_codex_security_finding_updates",
+  ]) {
+    assert.deepEqual(tool(name)._meta.ui.visibility, ["app", "model"], name);
+    assert.equal(tool(name).annotations.readOnlyHint, true, name);
+  }
   assert.ok(tool(getContext)._meta.ui.visibility.includes("model"));
   const retiredTools = [
     "await_codex_security_scan_start",
@@ -479,6 +483,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     listScans,
     listGlobalFindings,
     listRepositories,
+    continuationQuestion.name,
     daybreak,
   ])
     assert.equal(tool(name).annotations.readOnlyHint, true, name);
@@ -486,7 +491,12 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     assert.equal(tool(name).annotations.readOnlyHint, false, name);
   for (const name of [recover, startDeep, cancelScan])
     assert.equal(tool(name).annotations.idempotentHint, true, name);
-  for (const name of [openWorkspace, startScan, setRemediation])
+  for (const name of [
+    openWorkspace,
+    startScan,
+    setRemediation,
+    continuationQuestion.name,
+  ])
     assert.equal(tool(name).annotations.idempotentHint, false, name);
   for (const name of [recover, cancelScan, failScan])
     assert.equal(tool(name).annotations.destructiveHint, true, name);
@@ -631,6 +641,10 @@ test("Daybreak access is derived only from the current host request", async (t) 
     assert.equal(structuredContent.status, "unknown");
     assert.deepEqual(structuredContent.programs, []);
   }
+
+  const inconsistent = await access({ status: "not_granted" });
+  assert.equal(inconsistent.structuredContent.status, "unknown");
+  assert.doesNotMatch(inconsistent.content[0].text, /may not be displayable/);
 
   const stale = await access({ stale: true });
   assert.deepEqual(stale.structuredContent, {

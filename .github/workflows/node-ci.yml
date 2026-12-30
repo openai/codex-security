@@ -102,6 +102,12 @@ jobs:
         run: node --test .github/scripts/test-ci-selection.mjs .github/scripts/test-verify-pr-source.mjs .github/scripts/test-release-guide.mjs
       - name: Typecheck
         run: pnpm --dir sdk/typescript run types
+      - name: Lint SDK and MCP sources
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run lint
+      - name: Check unused files and exports with Knip
+        run: pnpm run knip
       - name: Check formatting
         run: pnpm --dir sdk/typescript run format
       - name: Check MCP formatting
@@ -222,6 +228,65 @@ jobs:
             sdk/typescript/coverage/lcov.info
             plugins/codex-security/mcp-app/reports/junit.xml
           if-no-files-found: warn
+          retention-days: 14
+
+  sdk-reports:
+    name: SDK review reports (advisory)
+    needs: [classify-changes, test]
+    if: github.event_name == 'pull_request' && needs.test.result == 'success'
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Download Linux shard reports
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bun-Linux-*
+          path: ${{ runner.temp }}/sdk-shards
+      - name: Report changed SDK line coverage
+        id: coverage
+        continue-on-error: true
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/diff-cover"
+          source "$RUNNER_TEMP/diff-cover/bin/activate"
+          python -m pip install --require-hashes --only-binary=:all: -r sdk/reports/requirements.txt
+          node --test sdk/reports/coverage.test.mjs
+          node sdk/reports/coverage.mjs "$RUNNER_TEMP/sdk-shards" "$RUNNER_TEMP/sdk-reports"
+      - uses: ./.github/actions/setup-tools
+        with:
+          cache-dependency-path: |
+            sdk/typescript/pnpm-lock.yaml
+            sdk/reports/pnpm-lock.yaml
+            plugins/codex-security/mcp-app/pnpm-lock.yaml
+      - name: Compare public SDK declarations
+        id: api
+        run: |
+          pnpm --dir sdk/reports install --frozen-lockfile --ignore-scripts
+          node --test sdk/reports/api.test.mjs
+          git worktree add --detach "$RUNNER_TEMP/sdk-base" HEAD^1
+          for root in . "$RUNNER_TEMP/sdk-base"; do
+            # The SDK typechecks the plugin's Codex profile adapter.
+            pnpm --dir "$root/plugins/codex-security/mcp-app" install --frozen-lockfile --ignore-scripts
+            pnpm --dir "$root/sdk/typescript" install --frozen-lockfile --ignore-scripts
+            node "$root/sdk/typescript/scripts/sync-patchflow.mjs"
+            pnpm --dir "$root/sdk/typescript" exec tsc -p tsconfig.build.json --emitDeclarationOnly --declarationMap false
+          done
+          node sdk/reports/api.mjs "$RUNNER_TEMP/sdk-base" "$RUNNER_TEMP/sdk-reports"
+      - name: Flag unavailable reports
+        if: ${{ !cancelled() && (steps.coverage.outcome != 'success' || steps.api.outcome != 'success') }}
+        run: echo 'Some SDK review reports are unavailable. Check the job log.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload SDK review reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-review-reports
+          path: ${{ runner.temp }}/sdk-reports/
+          overwrite: true
           retention-days: 14
 
   compatibility:
@@ -539,6 +604,14 @@ jobs:
           TMPDIR: ${{ steps.windows-temp.outputs.path }}
           CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST: "false"
         run: node --experimental-strip-types sdk/typescript/scripts/run-ci-tests.mts ${{ matrix.shard }}/14 --seed=${{ github.run_number }}
+      - name: Test native profiles and draft fixtures on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          plugins/codex-security/mcp-app/tests/test_codex_profile.ts
+          plugins/codex-security/mcp-app/tests/test_threat_model_document.ts
       - name: Test Deep Scan worker cleanup and discovery deadlines on Windows
         if: matrix.shard == 2
         working-directory: plugins/codex-security/mcp-app
@@ -547,6 +620,15 @@ jobs:
           node --experimental-strip-types --test --test-reporter=tap
           --test-name-pattern="reaps .*worker|deadline"
           tests/test_deep_scan_permission_profile_preflight.ts tests/test_deep_scan_coordinator.ts
+      - name: Test saved drafts and usage records on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(saved draft digest|rollout ownership|session accounting)"
+          plugins/codex-security/mcp-app/tests/test_artifact_scan_draft_recovery.ts
+          plugins/codex-security/mcp-app/tests/test_rollout_usage.ts
       - name: Test Deep Scan worker settings and executable selection on Windows
         if: matrix.shard == 3
         working-directory: plugins/codex-security/mcp-app
@@ -555,6 +637,23 @@ jobs:
           node --experimental-strip-types --test --test-reporter=tap
           --test-name-pattern="^Deep worker (runtime settings|executable selection)$"
           tests/test_deep_scan_executor.ts
+      - name: Test coordinator failure and heartbeat recovery on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(a classified terminal failure|heartbeat retries)"
+          plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
+      - name: Test Git inventory paths and diff selection on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(root and scoped inventories|deep gitlink scopes|scoped inventories include|inventory keeps a competing|Git returns only requested|diff selection and normalization)"
+          plugins/codex-security/mcp-app/tests/test_inventory_paths.ts
+          plugins/codex-security/mcp-app/tests/test_artifact_discovery.ts
       - name: Test MCP transport disconnects on Windows
         if: matrix.shard == 1
         env: *windows-shard-env
@@ -568,6 +667,13 @@ jobs:
         working-directory: plugins/codex-security/mcp-app
         env: *windows-shard-env
         run: node --experimental-strip-types --test --test-reporter=tap tests/test_helper_files.ts tests/test_normalize_candidates.ts
+      - name: Test scan projections and SARIF source paths on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          plugins/codex-security/mcp-app/tests/test_scan_projections.ts
       - name: Test MCP app with long saved patch paths on Windows
         if: matrix.shard == 4
         working-directory: plugins/codex-security/mcp-app
@@ -587,6 +693,11 @@ jobs:
           New-Item -ItemType Directory -Path $deepTemp -Force | Out-Null
           $env:TEMP = $env:TMP = $env:TMPDIR = $deepTemp
           node --experimental-strip-types --test --test-reporter=tap tests/test_mcp_app_smoke.ts
+      - name: Test Apiiro export and credentials on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        working-directory: examples/apiiro
+        run: python -m unittest -v test_export
       - name: Upload Windows test reports
         if: always()
         continue-on-error: true
@@ -597,6 +708,15 @@ jobs:
           path: sdk/typescript/reports/junit-*.xml
           if-no-files-found: warn
           retention-days: 14
+      - name: Test coverage and progress records on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(registered targets determine|model progress preserves)"
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_metadata.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_progress.ts
       - name: Test machine-wide PowerShell policy
         if: matrix.shard == 3 && runner.environment == 'github-hosted'
         timeout-minutes: 7
@@ -607,12 +727,30 @@ jobs:
           TMPDIR: ${{ steps.windows-temp.outputs.path }}
           CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST: "true"
         run: bun test --timeout 360000 ./tests-ts/windows-machine-policy.test.ts
+      - name: Test discovery failure handling on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(discovery acceptance|a saved scan keeps|native dependency review|concurrent scan registrations)"
+          plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_start.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_workflow_state.ts
       - name: Set up Node 26 for the Windows UNC helper test
         if: matrix.shard == 3
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26"
           package-manager-cache: false
+      - name: Test worker failure ordering on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(worker_finished follows|Deep Scan lifecycle$)"
+          plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
       - name: Run the PowerShell scope helper over UNC on Node 26
         if: matrix.shard == 3
         working-directory: sdk/typescript

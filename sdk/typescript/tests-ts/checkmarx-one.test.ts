@@ -45,6 +45,7 @@ test("retains native SAST flow and vendor triage from mixed-engine CLI JSON", ()
     locations: [],
     details: {
       repository: { url: repository },
+      scanner_origin: "Checkmarx One SAST",
       source_status: "RECURRENT",
       scanner_verdict: "TO_VERIFY",
       rule: { id: "9007199254740993" },

@@ -85,6 +85,13 @@ test(
           v && ["updatedAt", "actionClaimedAt"].includes(key) ? "clock" : v,
         );
       }
+      function attempt(db: DatabaseSync) {
+        const query = `
+          SELECT state, version, patch_digest, applied_content_digest,
+                 pending_action_claim_token, summary
+          FROM finding_remediation_attempts`;
+        return db.prepare(query).get()!;
+      }
       async function compare(name: string, fields: Fields, bytes?: Buffer) {
         const result = run(name, fields, bytes);
         const expected = await command(name, fields, bytes);
@@ -92,24 +99,7 @@ test(
           JSON.parse(withoutClock(result)),
           JSON.parse(withoutClock(expected)),
         );
-        for (const column of [
-          "state",
-          "version",
-          "patch_digest",
-          "applied_content_digest",
-          "pending_action_claim_token",
-        ]) {
-          const query = `SELECT ${column} FROM finding_remediation_attempts`;
-          assert.deepEqual(
-            native.prepare(query).get(),
-            cliDb.prepare(query).get(),
-          );
-        }
-      }
-      function version() {
-        return native
-          .prepare("SELECT version FROM finding_remediation_attempts")
-          .get()!.version;
+        assert.deepEqual(attempt(native), attempt(cliDb));
       }
       assert.throws(
         () => run(update, { ...generate, actionToken: randomUUID() }, patch),
@@ -137,13 +127,21 @@ test(
       native.exec("UPDATE scans SET seal_manifest_digest=NULL");
       assert.throws(() => run(update, generate, patch), /Could not save/);
       native.prepare("UPDATE scans SET seal_manifest_digest=?").run(seal);
-      assert.equal(version(), 1);
+      assert.equal(attempt(native).version, 1);
       assert.equal(existsSync(patchPath), false);
 
+      const extra = join(targetPath, "extra");
+      writeFileSync(extra, "untracked");
+      assert.throws(() => run(update, generate, patch), /contents changed/);
+      unlinkSync(extra);
       await compare(update, generate, patch);
       assert.deepEqual(readFileSync(patchPath), patch);
       assert.equal(statSync(patchPath).mode & 0o777, 0o600);
-      await compare(action, { ...grant, action: "apply", expectedVersion: 2 });
+      const requestApply = { ...grant, action: "apply", expectedVersion: 2 };
+      writeFileSync(extra, "untracked");
+      assert.throws(() => run(action, requestApply), /contents changed/);
+      unlinkSync(extra);
+      await compare(action, requestApply);
       const apply = {
         ...grant,
         assignedFinding: true,
@@ -156,16 +154,16 @@ test(
       writeFileSync(file, "console.log('different');\n");
       assert.throws(() => run(update, apply), /does not contain the reviewed/);
       writeFileSync(file, "console.log('fixed');\n");
-      writeFileSync(join(targetPath, "extra"), "untracked");
+      writeFileSync(extra, "untracked");
       assert.throws(
         () => run(update, apply),
         /changes outside the reviewed patch/,
       );
-      unlinkSync(join(targetPath, "extra"));
+      unlinkSync(extra);
       writeFileSync(patchPath, "tampered");
       assert.throws(() => run(update, apply), /Patch digest/);
       writeFileSync(patchPath, patch);
-      assert.equal(version(), 3);
+      assert.equal(attempt(native).version, 3);
       await compare(update, apply);
       await compare(action, { ...grant, action: "verify", expectedVersion: 4 });
       await compare(update, {
@@ -190,12 +188,7 @@ test(
         verificationSummary: "Checked",
         expectedVersion: 7,
       });
-      assert.equal(
-        native
-          .prepare("SELECT summary FROM finding_remediation_attempts")
-          .get()!.summary,
-        null,
-      );
+      assert.equal(attempt(native).summary, null);
     } finally {
       native.close();
     }

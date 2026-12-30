@@ -492,6 +492,7 @@ describe("saved scan logs", () => {
   test("omits messages outside the scan when turn starts are missing", async () => {
     const home = await temporaryHome();
     const scan = [
+      commandEvent("orphan", "first", start),
       taskEvent("task_started", "scan", during),
       commandEvent("scan", "in-scope", during),
       { ...legacyMessage("final report"), timestamp: later },
@@ -500,6 +501,9 @@ describe("saved scan logs", () => {
     await writeSession(home, "parent", [
       commandEvent("earlier", "previous", before),
       taskEvent("task_complete", "previous", before),
+      taskEvent("task_started", "aborted", before),
+      taskEvent("turn_aborted", "aborted", before),
+      commandEvent("earlier", "after-abort", before),
       ...scan,
       { ...legacyMessage("follow-up"), timestamp: later },
       taskEvent("task_complete", "next", later),

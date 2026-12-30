@@ -20,14 +20,16 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 root=$(cd "$(dirname "$0")" && pwd -P)
 out=${1:-"$root/build"}
 apko=${APKO:-apko}; melange=${MELANGE:-melange}
-"$apko" version | grep -Eq '^GitVersion:[[:space:]]+v1\.5\.15$' || die 'Expected apko 1.5.15'
-"$melange" version | grep -Eq '^GitVersion:[[:space:]]+v0\.66\.3$' || die 'Expected melange 0.66.3'
+# Drain version output so pipefail also checks the tool's exit status.
+"$apko" version | grep -E '^GitVersion:[[:space:]]+v1\.5\.15$' >/dev/null || die 'Expected apko 1.5.15'
+"$melange" version | grep -E '^GitVersion:[[:space:]]+v0\.66\.3$' >/dev/null || die 'Expected melange 0.66.3'
 node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 24 || (major === 24 && minor < 15)) throw Error("Node 24.15+ required")'
 if [[ -n ${STAGED_PAYLOAD:-} ]]; then
   : "${SCANNER_TARBALL:?Missing scanner release for OS update}"
   [[ $STAGED_PAYLOAD == /* && -f $STAGED_PAYLOAD ]] || die 'STAGED_PAYLOAD must be an existing absolute file path'
 else
-  [[ $(npm --version) == 11.* ]] || die 'Expected npm 11'
+  npm_version=$(npm --version)
+  [[ $npm_version == 11.* ]] || die 'Expected npm 11'
 fi
 mkdir -p "$(dirname "$out")"
 (umask go-w; mkdir "$out") || die 'Use a new output directory for each build'
