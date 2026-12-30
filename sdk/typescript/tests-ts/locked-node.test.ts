@@ -3,6 +3,21 @@ import type { PackagePin } from "../src/validation/package.js";
 import { pnpmPackages, pnpmVersions } from "../src/locked-node.js";
 import { lockfileParser } from "../src/locked-packages.js";
 
+function expectTarball(name: string, resolved: string, matches: boolean) {
+  const version = "1.0.0";
+  const expected: PackagePin[] = matches
+    ? [{ ecosystem: "npm", name, version }]
+    : [];
+  const npm = JSON.stringify({
+    lockfileVersion: 3,
+    packages: { [`node_modules/${name}`]: { version, resolved } },
+  });
+  const pnpm = `packages:\n  '${name}@${version}': {resolution: {tarball: '${resolved}'}}`;
+  expect(lockfileParser("package-lock.json")!(npm), resolved).toEqual(expected);
+  expect(pnpmPackages(pnpm), resolved).toEqual(expected);
+  expect(pnpmVersions(name, pnpm), resolved).toEqual(matches ? [version] : []);
+}
+
 test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
   const lock = JSON.stringify({
     lockfileVersion: version,
@@ -61,21 +76,6 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
     { ecosystem: "npm", name: "@lib/decoder", version: "3.1.0" },
   ]);
 });
-
-function expectTarball(name: string, resolved: string, matches: boolean) {
-  const version = "1.0.0";
-  const expected: PackagePin[] = matches
-    ? [{ ecosystem: "npm", name, version }]
-    : [];
-  const npm = JSON.stringify({
-    lockfileVersion: 3,
-    packages: { [`node_modules/${name}`]: { version, resolved } },
-  });
-  const pnpm = `packages:\n  '${name}@${version}': {resolution: {tarball: '${resolved}'}}`;
-  expect(lockfileParser("package-lock.json")!(npm), resolved).toEqual(expected);
-  expect(pnpmPackages(pnpm), resolved).toEqual(expected);
-  expect(pnpmVersions(name, pnpm), resolved).toEqual(matches ? [version] : []);
-}
 
 test("npm and pnpm require the npmmirror CDN host and the locked release", () => {
   const cdn = "https://cdn.npmmirror.com/packages";
