@@ -1538,7 +1538,11 @@ test("Repeated upgrades migrate repository previews without losing receipts or h
     }
     const originalReports =
       fixture === "main53"
-        ? database.prepare("SELECT * FROM external_source_reports").all()
+        ? database
+            .prepare(
+              "SELECT *, NULL AS checked_import_id FROM external_source_reports",
+            )
+            .all()
         : [];
     const originalHistory = database
       .prepare(
