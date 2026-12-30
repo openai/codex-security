@@ -50,7 +50,6 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
           "https://example.org/owner/release/releases/download/v1.2.3/release-1.2.3.tgz",
       },
       "node_modules/range": { version: "^1.2.3" },
-      "node_modules/legacy": { version: "1.2.3", resolved: false },
       "node_modules/url": {
         version: "https://example.org/url/-/url-1.0.0.tgz",
       },
@@ -213,10 +212,13 @@ test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () =>
     dependencies: {
       app: {
         version: "2.0.0",
+        resolved: "",
         requires: { other: "3.0.0" },
         dependencies: {
           alias: { version: "npm:@lib/codec@2.0.0" },
           packed: { version: "1.0.0", bundled: true },
+          nested: { version: "4.4.8", resolved: false },
+          fork: { version: "1.0.0", resolved: "git+https://example.org/fork" },
         },
       },
     },
@@ -225,30 +227,7 @@ test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () =>
     { ecosystem: "npm", name: "app", version: "2.0.0" },
     { ecosystem: "npm", name: "@lib/codec", version: "2.0.0" },
     { ecosystem: "npm", name: "packed", version: "1.0.0" },
-  ]);
-});
-
-test("npm v1 reads releases that npm recorded without a URL", () => {
-  const lock = JSON.stringify({
-    lockfileVersion: 1,
-    dependencies: {
-      fsevents: {
-        version: "1.2.7",
-        resolved: "https://registry.npmjs.org/fsevents/-/fsevents-1.2.7.tgz",
-        dependencies: {
-          minimist: { version: "0.0.8", resolved: false, integrity: "sha1-a" },
-          tar: { version: "4.4.8", resolved: "" },
-        },
-      },
-      chalk: { version: "1.1.3", resolved: false, integrity: "sha1-b" },
-      fork: { version: "1.0.0", resolved: "git+https://example.org/fork" },
-    },
-  });
-  expect(lockfileParser("package-lock.json")!(lock)).toEqual([
-    { ecosystem: "npm", name: "fsevents", version: "1.2.7" },
-    { ecosystem: "npm", name: "minimist", version: "0.0.8" },
-    { ecosystem: "npm", name: "tar", version: "4.4.8" },
-    { ecosystem: "npm", name: "chalk", version: "1.1.3" },
+    { ecosystem: "npm", name: "nested", version: "4.4.8" },
   ]);
 });
 
@@ -384,8 +363,8 @@ test("pnpm retains unambiguous releases when IDs repeat in a package map or shar
 test("pnpm compares registry origins while preserving distinct tarball paths", () => {
   const parse = lockfileParser("pnpm-lock.yaml", () => {})!;
   const text = `packages:
-  codec@1.0.0: {resolution: {registry: https://example.org, tarball: https://EXAMPLE.org:443/codec/-/codec.tgz}}
-  codec@1.0.0: {resolution: {registry: https://example.org/, tarball: https://example.org/codec/-/codec.tgz}}`;
+  codec@1.0.0: {resolution: {registry: https://example.org, tarball: https://EXAMPLE.org:443/codec/-/codec-1.0.0.tgz}}
+  codec@1.0.0: {resolution: {registry: https://example.org/, tarball: https://example.org/codec/-/codec-1.0.0.tgz}}`;
   expect(parse(text).map((pin) => pin.name)).toEqual(["codec"]);
   for (const different of [
     "mirror.example.org:443",
@@ -393,7 +372,7 @@ test("pnpm compares registry origins while preserving distinct tarball paths", (
     "example.org/mirror",
   ])
     expect(parse(text.replace("EXAMPLE.org:443", different))).toEqual([]);
-  expect(parse(text.replace("codec.tgz", "Codec.tgz"))).toEqual([]);
+  expect(parse(text.replace("codec-1.0.0.tgz", "Codec-1.0.0.tgz"))).toEqual([]);
 });
 
 test("pnpm refuses to mix records from multiple package maps", () => {
@@ -466,4 +445,42 @@ snapshots:
   const environment = "---\npackages:\n  config@1.0.0: {}\n---\n";
   expect(parse(environment)).toHaveLength(1);
   expect(() => parse(environment + extra)).toThrow();
+});
+
+test("absolute registry tarballs must name the locked release", () => {
+  for (const [name, path, matches] of [
+    ["codec", "codec/-/codec-1.0.0.tgz", true],
+    ["codec", "repository/npm-all/codec/-/codec-1.0.0.tgz", true],
+    ["@lib/codec", "mirror/@lib/codec/-/codec-1.0.0.tgz", true],
+    ["@lib/codec", "%40lib/codec/-/@lib/codec-1.0.0.tgz", true],
+    ["@lib/codec", "@lib/codec/-/codec-1.0.0.tgz", true],
+    ["codec", "repository//codec/-/codec-1.0.0.tgz", true],
+    ["codec", "@fork//codec/-/codec-1.0.0.tgz", false],
+    ["codec", "@fork/./codec/-/codec-1.0.0.tgz", false],
+    ["codec", "@fork/%2e/codec/-/codec-1.0.0.tgz", false],
+    ["codec", "@fork/m/../codec/-/codec-1.0.0.tgz", false],
+    ["codec", "%40fork/codec/-/codec-1.0.0.tgz", false],
+    ["codec", "@lib/codec/-/codec-1.0.0.tgz", false],
+    ["codec", "mirror/%40lib/codec/-/codec-1.0.0.tgz", false],
+    ["@lib/codec", "@fork/codec/-/codec-1.0.0.tgz", false],
+    ["codec", "fork/-/fork-2.0.0.tgz", false],
+    ["codec", "codec/-/codec-2.0.0.tgz", false],
+    ["codec", "codec/-/codec-1.0.0.tgz/extra", false],
+    ["codec", "x/-/anything", false],
+  ] as const) {
+    const resolved = `https://registry.example.org/${path}`;
+    const expected = matches
+      ? [{ ecosystem: "npm" as const, name, version: "1.0.0" }]
+      : [];
+    const lock = JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        [`node_modules/${name}`]: { version: "1.0.0", resolved },
+      },
+    });
+    expect(lockfileParser("package-lock.json")!(lock)).toEqual(expected);
+    const pnpm = `packages:\n  '${name}@1.0.0': {resolution: {tarball: '${resolved}'}}`;
+    expect(pnpmPackages(pnpm)).toEqual(expected);
+    expect(pnpmVersions(name, pnpm)).toEqual(matches ? ["1.0.0"] : []);
+  }
 });

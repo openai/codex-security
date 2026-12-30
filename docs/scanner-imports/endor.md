@@ -72,6 +72,10 @@ and dismissals come from Endor.
 
 ## SARIF and repeat imports
 
+The importer checks the calendar day in `meta.update_time` before applying the
+UTC offset. An impossible date excludes that finding. A missing update time
+leaves the finding's update time unknown.
+
 Native JSON keeps vulnerability and malware advisory IDs and aliases. When
 Endor supplies only the fully qualified dependency name, the import preserves
 that name, including its ecosystem and version. A branch scan uses its REF

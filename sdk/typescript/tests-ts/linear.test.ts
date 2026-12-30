@@ -66,7 +66,7 @@ describe("Linear issue intake", () => {
     const first = issue("SEC-1", "selected", ["alpha", "beta", "gamma"]);
     const second = issue("SEC-2", "selected", ["delta"]);
     const third = issue("SEC-3");
-    const state = { type: { eq: "completed" } };
+    const state = { type: { in: ["completed", "duplicate"] } };
     const issues = await importLinearIssues({
       project: "Security backlog",
       issues: [],
@@ -131,7 +131,7 @@ describe("Linear issue intake", () => {
     for (const [count, message] of [
       [0, 'Linear project "Security backlog" was not found'],
       [2, 'Linear project "Security backlog" is ambiguous.'],
-      [1, 'No open Linear issues matched project "Security backlog"'],
+      [1, 'No Linear issues matched project "Security backlog"'],
     ] as const) {
       await expect(
         importLinearIssues({
