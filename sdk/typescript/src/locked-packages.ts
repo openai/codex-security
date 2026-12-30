@@ -45,12 +45,13 @@ export function nodeLockVersions(
   name: string,
   excerpt: string,
   file?: Buffer,
+  startLine?: number,
 ) {
   const parser = parsers.get(posix.basename(path));
   const shard = pnpmShard.exec(path)?.[1];
   try {
     if (parser === pnpmPackages || shard)
-      return pnpmVersions(name, excerpt, shard);
+      return pnpmVersions(name, excerpt, shard, file, startLine);
     if (parser !== npmPackages) return;
     return npmPackages(excerpt, true, file)
       .filter((pin) => pin.name === name)

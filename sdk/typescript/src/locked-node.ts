@@ -222,9 +222,14 @@ function parsePnpm(text: string) {
 }
 
 // A citation can include package keys, importer versions, or just one entry.
-export function pnpmVersions(name: string, excerpt: string, shard?: string) {
-  const versions = new Set<string>();
-  for (const text of pnpmDocuments(excerpt, !!shard)) {
+export function pnpmVersions(
+  name: string,
+  excerpt: string,
+  shard?: string,
+  file?: Buffer,
+  startLine = 1,
+) {
+  function releases(text: string) {
     const packages = new Map<string, PnpmGroup>();
     const direct = new Map<string, unknown[]>();
     visit(parsePnpm(text), {
@@ -310,8 +315,28 @@ export function pnpmVersions(name: string, excerpt: string, shard?: string) {
       if (pin)
         packages.set(id, { pin, sources: rows.map(resolution), repeated: 0 });
     }
-    for (const { pin, sources } of packages.values())
-      if (mergedRegistrySource(sources, pin)) versions.add(pin.version);
+    const valid = new Map<string, string>();
+    for (const [id, { pin, sources }] of packages)
+      if (mergedRegistrySource(sources, pin)) valid.set(id, pin.version);
+    return valid;
+  }
+
+  const versions = new Set<string>();
+  const documents = pnpmDocuments(file?.toString("utf8") ?? excerpt, !!shard);
+  // The environment and project can lock different copies of the same release.
+  let index =
+    documents.length === 2 && startLine >= documents[0]!.split("\n").length
+      ? 1
+      : 0;
+  for (const text of pnpmDocuments(excerpt, !!shard)) {
+    const cited = releases(text);
+    const document = documents[index++];
+    if (!cited.size || document === undefined) continue;
+    // Check uncited resolutions before discarding registry and peer identity.
+    // A different registry's copy of the same version cannot prove this pin.
+    const locked = text === document ? cited : releases(document);
+    for (const [id, version] of cited)
+      if (locked.get(id) === version) versions.add(version);
   }
   return [...versions];
 }

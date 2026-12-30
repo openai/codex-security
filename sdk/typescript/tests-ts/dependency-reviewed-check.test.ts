@@ -1434,6 +1434,26 @@ importers:
 dependencies:
   fixture-parser: example.org/fixture-parser/1.0.0
 `,
+    "local/pnpm-lock.yaml": `importers:
+  .:
+    dependencies:
+      alias: {specifier: npm:fixture-parser@1.0.0, version: fixture-parser@1.0.0}
+packages:
+  fixture-parser@1.0.0: {resolution: {directory: ../local}}
+`,
+    "peers/pnpm-lock.yaml": `importers:
+  .:
+    dependencies:
+      alias: {specifier: npm:fixture-parser@1.0.0, version: fixture-parser@1.0.0(peer@1.0.0)}
+packages:
+  fixture-parser@1.0.0(peer@1.0.0): {resolution: {integrity: first}}
+  fixture-parser@1.0.0(peer@2.0.0): {resolution: {integrity: second}}
+`,
+    "alias/pnpm-lock.yaml": `dependencies:
+  alias: {specifier: npm:fixture-parser@1.0.0, version: fixture-parser@1.0.0}
+packages:
+  fixture-parser@1.0.0: {resolution: {integrity: consistent}}
+`,
     "yarn.lock":
       'fixture-parser@^4.0.0:\n  version "4.0.2"\nhelper@^1:\n  version "1.0.0"\n',
     "Cargo.lock":
@@ -1498,6 +1518,7 @@ dependencies:
   for (const [path, line, version] of [
     ["legacy/npm-shrinkwrap.json", 2, "1.0.0"],
     ["workspace/package-lock.json", 5, "4.0.0"],
+    ["alias/pnpm-lock.yaml", 2, "1.0.0"],
   ] as const) {
     await verify(deployed, {
       version,
@@ -1518,6 +1539,10 @@ dependencies:
     ["custom/pnpm-lock.yaml", 1, 5, "1.1.0"],
     ["custom/pnpm-lock.yaml", 2, 2, "1.0.0"],
     ["custom/pnpm-lock.yaml", 3, 3, "1.1.0"],
+    ["local/pnpm-lock.yaml", 1, 6, "1.0.0"],
+    ["local/pnpm-lock.yaml", 4, 4, "1.0.0"],
+    ["peers/pnpm-lock.yaml", 1, 7, "1.0.0"],
+    ["peers/pnpm-lock.yaml", 4, 4, "1.0.0"],
   ] as const)
     await expect(
       verify(deployed, {

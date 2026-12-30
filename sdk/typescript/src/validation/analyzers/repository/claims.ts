@@ -234,6 +234,7 @@ async function readFindingSources(
           scope.component,
           ref.excerpt,
           file.bytes,
+          ref.startLine,
         );
         if (pins) nodePins.set(ref, pins);
       }
