@@ -563,12 +563,18 @@ test("resumes skipped matching from saved findings without repeating scans", asy
   expect(saved).toEqual(await readFindings(summary.findingsPath!));
 });
 
-test("resumed matches keep input order and severity ties without changing the saved groups", async () => {
+test("resumed transitive matches preserve input order and favor the earliest severity tie", async () => {
   const paths = await fixture();
   const batches = {
-    "apps/api": [finding("a"), finding("unmatched"), finding("b")],
-    "apps/web": [finding("c", "critical"), finding("d")],
-    shared: [finding("e", "critical"), finding("f")],
+    "apps/api": [
+      finding("a"),
+      finding("unmatched"),
+      finding("early", "critical"),
+      finding("b"),
+      finding("z"),
+    ],
+    "apps/web": [finding("c", "critical"), finding("d", "critical")],
+    shared: [finding("e", "critical"), finding("f"), finding("h")],
   };
   const summary = await scanBatches(paths, batches, { maxTotalCostUsd: 9 });
   const saved = await readFindings(summary.findingsPath!);
@@ -578,19 +584,25 @@ test("resumed matches keep input order and severity ties without changing the sa
       matches:
         after[0]!.occurrenceId === "c"
           ? [match(["b"], ["c"]), match(["a"], ["d"])]
-          : [match(["c"], ["e"]), match(["d"], ["f"])],
+          : [
+              match(["c"], ["e"]),
+              match(["early", "d"], ["f"]),
+              match(["z"], ["h"]),
+            ],
       uncertain: [],
     })),
   });
   expect(groups(result)).toEqual([
-    ["a", "d", "f"],
+    ["a", "early", "d", "f"],
     ["unmatched"],
     ["b", "c", "e"],
+    ["z", "h"],
   ]);
   expect(result.findings.map(({ finding }) => finding.occurrenceId)).toEqual([
-    "a",
+    "early",
     "unmatched",
     "c",
+    "z",
   ]);
   expect(saved).toEqual(await readFindings(summary.findingsPath!));
 });
@@ -611,30 +623,6 @@ test("resumed component and finding IDs cannot alias across separators", async (
     matchFindings: matcher(() => noMatches),
   });
   expect(groups(result)).toEqual([["apps/api"], ["apps/web"]]);
-});
-
-test("a transitive join keeps the earliest finding tied for highest severity", async () => {
-  const paths = await fixture();
-  const batches = {
-    "apps/api": [finding("a"), finding("b", "critical")],
-    "apps/web": [finding("c", "critical")],
-    shared: [finding("d")],
-  };
-  const summary = await scanBatches(paths, batches, { maxTotalCostUsd: 9 });
-  const saved = await readFindings(summary.findingsPath!);
-  const result = await resumeComponentMatching(saved, {
-    repository: paths.repository,
-    matchFindings: matcher(({ after }) => ({
-      matches: [
-        after[0]!.occurrenceId === "c"
-          ? match(["a"], ["c"])
-          : match(["b", "c"], ["d"]),
-      ],
-      uncertain: [],
-    })),
-  });
-  expect(groups(result)).toEqual([["a", "b", "c", "d"]]);
-  expect(result.findings[0]!.finding.occurrenceId).toBe("b");
 });
 
 test("rejects already matched or inconsistent component results before matching", async () => {
@@ -1928,7 +1916,7 @@ test.each(["Git", "plain directory"])(
   async (kind) => {
     const repository = join(await temporaryDirectory(), "repository");
     await mkdir(repository);
-    if (kind === "Git") execFileSync("git", ["-C", repository, "init", "-q"]);
+    if (kind === "Git") git(repository, "init", "-q");
     const paths = ["name-\uFFFD.ts", "\uFEFF来源.ts", "résumé.ts", "🙂.ts"];
     for (const path of paths)
       await writeFile(join(repository, path), "export {};\n");
@@ -2247,28 +2235,12 @@ test("keeps scoped inventories and plans aligned after a case-only Git rename", 
   const source = "src";
   const uppercase = source.toUpperCase();
   const runGit = (...args: string[]) =>
-    execFileSync(
-      "git",
-      [
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.invalid",
-        "-c",
-        "core.hooksPath=" + join(paths.root, "hooks"),
-        ...args,
-      ],
-      {
-        cwd: paths.repository,
-        encoding: "utf8",
-        stdio: "pipe",
-        env: {
-          ...process.env,
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: join(paths.root, "gitconfig"),
-        },
-      },
-    ).trim();
+    git(
+      paths.repository,
+      "-c",
+      "core.hooksPath=" + join(paths.root, "hooks"),
+      ...args,
+    );
   await writeIgnoredBuildTree(paths.repository, source);
   runGit("init", "-q", "-b", "main");
   runGit("add", "--force", ".");

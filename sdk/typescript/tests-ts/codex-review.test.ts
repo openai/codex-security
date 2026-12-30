@@ -205,7 +205,7 @@ function thread(messages: Message[]) {
   return messages.find((m) => m.method === "thread/start")?.params;
 }
 function login(messages: Message[]) {
-  return messages.find((m) => m.method === "account/login/start")?.params;
+  return messages.find((m) => m.method === "account/login/start");
 }
 const literalDeny = { ".": "deny" };
 const policyReason = "The model refused the deduplication review.";
@@ -680,7 +680,6 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
   expect(session.cwd).not.toBe(server.root);
   expect(existsSync(session.cwd)).toBe(false);
   expect(session.args).toContain('cli_auth_credentials_store="ephemeral"');
-  expect(session.args.join(" ")).not.toContain(apiKey);
   expect(session.env["CODEX_SECURITY_EMBEDDINGS_API_KEY"]).toBeUndefined();
   expect(configArg(session.args, "windows")).toEqual({
     sandbox: "elevated",
@@ -702,7 +701,10 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
   expect(messages.find((m) => m.method === "initialize")?.params).toMatchObject(
     { capabilities: { experimentalApi: true } },
   );
-  expect(login(messages)).toEqual({ type: "apiKey", apiKey });
+  const auth = login(messages);
+  expect(auth?.params).toEqual({ type: "apiKey", apiKey });
+  const otherRequests = messages.filter((m) => m !== auth);
+  expect(JSON.stringify([session.args, otherRequests])).not.toContain(apiKey);
   expect(thread(messages)).toMatchObject({
     cwd: server.root,
     ephemeral: true,
@@ -710,6 +712,16 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
     permissions: "codex_security_review",
     config: {
       mcp_servers: { synthetic: { enabled: false } },
+      shell_environment_policy: {
+        inherit: "core",
+        ignore_default_excludes: false,
+        exclude: expect.arrayContaining([
+          "CODEX_HOME",
+          "*KEY*",
+          "*SECRET*",
+          "*TOKEN*",
+        ]),
+      },
       features: {
         code_mode: { direct_only_tool_namespaces: ["review_validator"] },
       },
@@ -836,7 +848,10 @@ test.skipIf(process.platform !== "win32")(
     });
     expect(await server.run()).toEqual(distinct);
     const session = server.sessions[0]!;
-    expect(login(session.messages())?.["apiKey"]).toBe(apiKey);
+    expect(login(session.messages())?.params).toEqual({
+      type: "apiKey",
+      apiKey,
+    });
     expect(
       configArg(session.args, "permissions.codex_security_review"),
     ).toMatchObject({

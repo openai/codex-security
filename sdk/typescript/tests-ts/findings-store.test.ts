@@ -106,20 +106,6 @@ function group(groupId: string, ...findingIds: string[]) {
   return { groupId, findingIds, createdAt: "now" };
 }
 
-test.each([
-  { name: "missing", groups: [] },
-  { name: "unrelated", groups: [group("1", "c", "d")] },
-  { name: "repeated member", groups: [group("1", "a", "b", "a")] },
-  { name: "extra", groups: [group("1", "a", "b"), group("2", "c", "d")] },
-])("rejects $name dedupe group acknowledgments", async ({ groups }) => {
-  const { store } = await fixture();
-  using reply = spyOn(runtime, "runWorkbench");
-  reply.mockResolvedValueOnce({ groups: [...groups] });
-  await expect(store.storeDedupeGroups([["a", "b"]])).rejects.toThrow(
-    /Invalid findings database reply/,
-  );
-});
-
 test("dedupe group acknowledgments preserve group boundaries and the submitted members", async () => {
   const { store } = await fixture();
   using reply = spyOn(runtime, "runWorkbench");
@@ -135,6 +121,11 @@ test("dedupe group acknowledgments preserve group boundaries and the submitted m
   requested[0]!.push("changed");
   expect(await pending).toEqual([second, first]);
   for (const groups of [
+    [],
+    [first],
+    [first, group("2", "x", "y")],
+    [first, group("2", "c", "d", "c")],
+    [first, second, group("3", "x", "y")],
     [first, first],
     [group("1", "a", "c"), group("2", "b", "d")],
   ]) {
