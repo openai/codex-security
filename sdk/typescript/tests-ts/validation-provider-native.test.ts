@@ -4,7 +4,7 @@ import { mkdir, readdir, symlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { stringify } from "smol-toml";
 import { DEFAULT_DEPENDENCIES } from "../src/api.js";
-import { inlineToml } from "../src/config.js";
+import { inlineToml, type JsonObject } from "../src/config.js";
 import { main, runCodexSkillCommand } from "../src/cli.js";
 import { probeCodexSandbox, resolveCodexCommand } from "../src/runtime.js";
 import { dependencies } from "./cli-fixtures.js";
@@ -96,6 +96,8 @@ async function check(name: string, providers: string[]) {
     const token = "synthetic-credential-" + provider;
     const literal =
       scan && provider === "blue" ? "synthetic-credential-literal" : null;
+    const header = "synthetic-credential-custom";
+    const account = "synthetic-credential-account";
     const auth: (string | null)[][] = [];
     let reply = "";
     let profile = "";
@@ -188,7 +190,7 @@ async function check(name: string, providers: string[]) {
         );
       return responseStream(2, answer);
     });
-    const definition = {
+    const definition: JsonObject = {
       name: provider,
       wire_api: "responses",
       base_url: new URL("/v1", server.url).href,
@@ -197,6 +199,12 @@ async function check(name: string, providers: string[]) {
       ...(scan
         ? { env_http_headers: { "X-API-Key": "OPENAI_API_KEY" } }
         : { experimental_bearer_token: token }),
+      ...(name === custom && {
+        env_http_headers: {
+          "X-API-Key": "GATEWAY_ID",
+          "X-Private": "CODEX_API_KEY",
+        },
+      }),
     };
     const settings = {
       model_provider: provider,
@@ -263,9 +271,23 @@ async function check(name: string, providers: string[]) {
         ["validate", "Check decode", "--model", "gpt-5.4-mini", ...flags],
         dependencies({
           currentDirectory: repo.path,
-          environment,
-          onCodex: (args, output, env, prompt) =>
-            runCodexSkillCommand(args, output, undefined, env, prompt),
+          environment:
+            name === custom
+              ? { ...environment, GATEWAY_ID: header, CODEX_API_KEY: account }
+              : environment,
+          onCodex: (args, output, env, prompt) => {
+            // Exercise the credential override independently of the default
+            // validation shell's restrictive inheritance policy.
+            if (name === custom)
+              args = [
+                ...args,
+                "--config",
+                'shell_environment_policy.inherit="all"',
+                "--config",
+                "shell_environment_policy.ignore_default_excludes=true",
+              ];
+            return runCodexSkillCommand(args, output, undefined, env, prompt);
+          },
         }),
       );
       expect(status, cli.stderr.text() + cli.stdout.text()).toBe(0);
@@ -273,7 +295,9 @@ async function check(name: string, providers: string[]) {
     }
     const expected = scan
       ? [null, token, literal]
-      : ["Bearer " + token, null, null];
+      : name === custom
+        ? ["Bearer " + token, header, account]
+        : ["Bearer " + token, null, null];
     expect(auth).toEqual([expected, expected]);
     expect(await Bun.file(profile).exists()).toBe(false);
     expect(reply).toContain("export const decode");

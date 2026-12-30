@@ -8,6 +8,10 @@ import {
   environmentEntry,
   OPENAI_KEY_VARIABLES,
 } from "./auth.js";
+import {
+  providerShellAssignments,
+  providerShellOverrides,
+} from "./scan-environment.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { CodexSecurityError } from "./errors.js";
 import {
@@ -22,7 +26,10 @@ import {
   writePrivateConfig,
   type JsonObject,
 } from "./config.js";
-import { linkPrivateProfile } from "./launch-profile-files.js";
+import {
+  linkPrivateProfile,
+  providerEnvironmentNames,
+} from "./launch-profile-files.js";
 import { readUtf8File } from "./utf8.js";
 import { isRecord } from "./record.js";
 import { nullIfMissingFile } from "./targets.js";
@@ -163,6 +170,37 @@ export function hasPrivateSettings(settings: unknown): boolean {
   });
 }
 
+/** Give native header inputs distinct names so they cannot select workspace auth. */
+export function aliasProviderHeaders(
+  provider: unknown,
+  environment: ProcessEnvironment | undefined,
+  name = `codex_security_${randomUUID()}`,
+): Record<string, string> {
+  const headers = isRecord(provider) ? provider["env_http_headers"] : undefined;
+  const headerEnvironment: Record<string, string> = {};
+  if (environment && isRecord(provider) && isRecord(headers)) {
+    for (const [header, key] of Object.entries(headers)) {
+      if (
+        typeof key !== "string" ||
+        !OPENAI_KEY_VARIABLES.includes(key.toUpperCase())
+      )
+        continue;
+      const value = environmentEntry(environment, key);
+      if (!value?.trim()) continue;
+      const httpHeaders = (provider["http_headers"] ??= {});
+      if (!isRecord(httpHeaders)) continue;
+      // Environment headers take precedence, regardless of casing.
+      for (const existing of Object.keys(httpHeaders))
+        if (existing.toLowerCase() === header.toLowerCase())
+          delete httpHeaders[existing];
+      const alias = `${name.replaceAll("-", "_")}_${key}`;
+      headers[header] = alias;
+      headerEnvironment[alias] = value;
+    }
+  }
+  return headerEnvironment;
+}
+
 /** Provider definitions use a native file layer, never process arguments. */
 export async function createProviderProfile(
   codexHome: string,
@@ -204,47 +242,29 @@ export async function createProviderProfile(
     isRecord(definitions) && typeof selected === "string"
       ? definitions[selected]
       : undefined;
-  const headers = isRecord(provider) ? provider["env_http_headers"] : undefined;
-  const headerEnvironment: Record<string, string> = {};
-  // Native exec needs the header but its original name selects workspace
-  // API-key auth. Keep values out of the profile and clear just the aliases
-  // in tool shells, including those that explicitly inherit everything.
-  if (options.headerEnvironment && isRecord(provider) && isRecord(headers)) {
-    for (const [header, key] of Object.entries(headers)) {
-      if (
-        typeof key !== "string" ||
-        !OPENAI_KEY_VARIABLES.includes(key.toUpperCase())
-      )
-        continue;
-      const value = environmentEntry(options.headerEnvironment, key);
-      if (!value?.trim()) continue;
-      const httpHeaders = (provider["http_headers"] ??= {});
-      if (!isRecord(httpHeaders)) continue;
-      // Environment headers take precedence, regardless of casing.
-      for (const existing of Object.keys(httpHeaders))
-        if (existing.toLowerCase() === header.toLowerCase())
-          delete httpHeaders[existing];
-      const alias = `${name.replaceAll("-", "_")}_${key}`;
-      headers[header] = alias;
-      headerEnvironment[alias] = value;
-    }
-  }
-  const shell: JsonObject = {};
-  const keys = Object.keys(headerEnvironment);
-  if (keys.length)
-    shell["shell_environment_policy"] = {
-      set: Object.fromEntries(keys.map((key) => [key, ""])),
-    };
+  const headerEnvironment = aliasProviderHeaders(
+    provider,
+    options.headerEnvironment,
+    name,
+  );
+  const aliases = Object.keys(headerEnvironment);
+  const shell = { set: providerShellAssignments(settings, aliases) };
   const adapter = await startXaiAdapter(settings, options.environment);
   try {
     const config = {
-      ...shell,
+      ...(providerEnvironmentNames(definitions).length && {
+        shell_environment_policy: shell,
+      }),
       model_providers: isRecord(definitions) ? definitions : {},
     };
     const merged = deepMerge(config, adapter?.config ?? {});
-    const configOverrides = sdkConfigFlags(
-      deepMerge(shell, adapter?.overrides ?? {}),
-    );
+    const configOverrides = [
+      ...sdkConfigFlags(adapter?.overrides ?? {}),
+      ...providerShellOverrides(settings, [
+        ...aliases,
+        ...Object.keys(adapter?.overrides.shell_environment_policy.set ?? {}),
+      ]),
+    ];
     const cleanup = await write(
       merged,
       hasPrivateSettings(merged["model_providers"]),

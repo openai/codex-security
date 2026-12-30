@@ -7,6 +7,7 @@ import {
 import { definedEnvironment } from "./codex-sdk-environment.js";
 import {
   EXTERNAL_CODEX_PROVIDERS,
+  inlineToml,
   isBedrockProvider,
   isExternalModelProvider,
   resolveCodexProfile,
@@ -14,6 +15,7 @@ import {
   type JsonObject,
 } from "./config.js";
 import { AuthenticationRequiredError, ConfigurationError } from "./errors.js";
+import { providerEnvironmentNames } from "./launch-profile-files.js";
 import { asRecord } from "./record.js";
 import type { ProcessEnvironment } from "./runtime.js";
 import {
@@ -42,6 +44,18 @@ export type ScanAuthentication = { verified: false } & (
     }
 );
 
+// A header-only provider authenticates natively. Even an explicit key
+// requirement must not turn a header input into a workspace API key.
+export function usesHostAuth(
+  provider: ReturnType<typeof scanProviderAuth>,
+  auth: ScanAuthMode = DEFAULT_SCAN_AUTH,
+) {
+  return (
+    provider.providerManaged &&
+    (auth === "auto" || (auth === "api-key" && provider.headerKeys.length > 0))
+  );
+}
+
 /** @internal */
 export function scanAuthentication(
   environment: ProcessEnvironment,
@@ -50,6 +64,7 @@ export function scanAuthentication(
     modelProvider,
     commandAuth,
     providerManaged,
+    headerKeys,
     providerEnvKey,
   }: Partial<ReturnType<typeof scanProviderAuth>> = {},
   preflight = false,
@@ -62,6 +77,11 @@ export function scanAuthentication(
   if (commandAuth) return { method: "command", verified: false };
   if (providerManaged && auth === "auto")
     return { method: "host", verified: false };
+  if (providerManaged && auth === "api-key" && headerKeys?.length) {
+    providerEnvKey =
+      headerKeys.find((key) => environmentEntry(environment, key)?.trim()) ??
+      headerKeys[0];
+  }
   if (isBedrockProvider(modelProvider)) {
     const source = AWS_SOURCES.find((name) =>
       environmentValue(environment, name),
@@ -111,10 +131,14 @@ export function scanHelperEnvironment(
   const resolved = resolveCodexProfile(config);
   const provider = scanProviderAuth(config, resolved);
   const authentication = scanAuthentication(environment, auth, provider);
+  const providers = resolved["model_providers"];
+  const filtered = filterProviderEnvironment(
+    environment,
+    providers,
+    provider.modelProvider,
+  );
   const selected = selectedScanEnvironment(
-    authentication.method === "host"
-      ? withoutProviderKeys(environment)
-      : environment,
+    usesHostAuth(provider, auth) ? withoutProviderKeys(filtered) : filtered,
     auth,
     provider.modelProvider,
     provider.providerEnvKey,
@@ -126,7 +150,11 @@ export function scanHelperEnvironment(
   ) {
     Object.assign(
       selected,
-      declaredProviderEnvironment(resolved["model_providers"], environment),
+      selectedProviderEnvironment(
+        providers,
+        provider.modelProvider,
+        environment,
+      ),
     );
   }
   return selected;
@@ -196,6 +224,67 @@ function environmentApiKeyEntry(
   return null;
 }
 
+function selectedDefinition(providers: unknown, selected: unknown) {
+  return typeof selected === "string"
+    ? { selected: asRecord(providers)?.[selected] }
+    : {};
+}
+
+/** Remove credentials used only by inactive routes. Account auth is selected separately. */
+export function filterProviderEnvironment<V extends string | undefined>(
+  environment: Record<string, V>,
+  providers: unknown,
+  selected: unknown,
+): Record<string, V> {
+  const spelling = (key: string) =>
+    process.platform === "win32" ? key.toUpperCase() : key;
+  const inactive = new Set(providerEnvironmentNames(providers).map(spelling));
+  for (const key of providerEnvironmentNames(
+    selectedDefinition(providers, selected),
+  ))
+    inactive.delete(spelling(key));
+  for (const key of OPENAI_KEY_VARIABLES) inactive.delete(key);
+  return Object.fromEntries(
+    Object.entries(environment).filter(([key]) => !inactive.has(spelling(key))),
+  );
+}
+
+export function selectedProviderEnvironment(
+  providers: unknown,
+  selected: unknown,
+  environment: ProcessEnvironment,
+) {
+  return declaredProviderEnvironment(
+    selectedDefinition(providers, selected),
+    environment,
+  );
+}
+
+// Native authentication still needs these values. A final shell assignment
+// also wins over explicit inheritance and user-provided shell assignments.
+export function providerShellAssignments(
+  config: JsonObject,
+  aliases: string[] = [],
+) {
+  return Object.fromEntries(
+    [
+      ...OPENAI_KEY_VARIABLES,
+      ...providerEnvironmentNames(config["model_providers"]),
+      ...aliases,
+    ].map((key) => [key, ""]),
+  );
+}
+
+export function providerShellOverrides(
+  config: JsonObject,
+  aliases?: string[],
+): string[] {
+  // A single inline table preserves literal names containing dots.
+  return [
+    `shell_environment_policy.set=${inlineToml(providerShellAssignments(config, aliases))}`,
+  ];
+}
+
 export function declaredProviderEnvironment(
   providers: unknown,
   environment: ProcessEnvironment,
@@ -203,18 +292,12 @@ export function declaredProviderEnvironment(
   const keys =
     process.platform === "win32" ? Object.keys(environment).sort() : undefined;
   const entries: [string, string][] = [];
-  for (const value of Object.values(asRecord(providers) ?? {})) {
-    const provider = asRecord(value);
-    if (!provider) continue;
-    const headers = asRecord(provider["env_http_headers"]);
-    for (const name of [provider["env_key"], ...Object.values(headers ?? {})]) {
-      if (typeof name !== "string") continue;
-      const key = keys
-        ? keys.find((key) => key.toUpperCase() === name.toUpperCase())
-        : name;
-      const value = key === undefined ? undefined : environment[key];
-      if (value !== undefined) entries.push([name, value]);
-    }
+  for (const name of providerEnvironmentNames(providers)) {
+    const key = keys
+      ? keys.find((key) => key.toUpperCase() === name.toUpperCase())
+      : name;
+    const value = key === undefined ? undefined : environment[key];
+    if (value !== undefined) entries.push([name, value]);
   }
   return Object.fromEntries(entries);
 }

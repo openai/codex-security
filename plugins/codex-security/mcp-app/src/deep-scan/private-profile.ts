@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { stringify } from "smol-toml";
 import {
@@ -96,8 +95,11 @@ export function takePrivateProfile(
 export async function sdkWorkerProfileDirectory(snapshot: string) {
   const directory = dirname(await realpath(snapshot));
   if (!basename(directory).startsWith("worker-")) return;
-  const root = privateLaunchRoot(await realpath(userInfo().homedir));
-  if (dirname(directory) === root) return directory;
+  const root = privateLaunchRoot();
+  if (
+    dirname(directory) === join(await realpath(dirname(root)), basename(root))
+  )
+    return directory;
 }
 
 export async function createTemporaryProfile(

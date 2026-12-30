@@ -1163,7 +1163,11 @@ for individual CLI stages in containers.
 
 Codex Security runs with your operating-system permissions. Scan subprocesses
 can inherit your environment, so start them with only the credentials they need.
-Local tools running under the same account are trusted.
+Local tools running under the same account are trusted. Scan and validation
+tool shells clear provider variables declared in `env_key` and
+`env_http_headers`. Supply current values when resuming a scan. See
+[credential isolation and filesystem access](cli.md#authentication) for the
+limits of these protections.
 
 If the installed security plugin is inside the protected Codex credential home,
 scans disable its cached skills and load the workflows from a readable copy.

@@ -90,7 +90,10 @@ import {
   type AccountStatus,
 } from "./auth.js";
 import {
-  declaredProviderEnvironment,
+  filterProviderEnvironment,
+  usesHostAuth,
+  providerShellOverrides,
+  selectedProviderEnvironment,
   environmentApiKey,
   environmentValue,
   scanAuthentication,
@@ -464,6 +467,7 @@ interface PreparedSession {
   credentialPaths: string[];
   modelProvider: unknown;
   providerEnvKey?: string;
+  hostAuth?: boolean;
   nativeProviderEnvironment?: Record<string, string>;
   apiKey: string | null;
   scanEnvironment: ProcessEnvironment;
@@ -2556,10 +2560,14 @@ export class CodexSecurity {
         const { model_providers, ...workerSnapshot } = workerRuntimeConfig;
         const environment = {
           ...(session.nativeProviderEnvironment ??
-            declaredProviderEnvironment(
+            selectedProviderEnvironment(
               model_providers,
+              session.modelProvider,
               workerProviderEnvironment,
             )),
+          ...(runtime.providerProfile &&
+            session.providerEnvKey === undefined &&
+            session.apiKey !== null && { CODEX_API_KEY: session.apiKey }),
           ...runtime.providerProfile?.environment,
         };
         await writeDeepScanConfig(
@@ -2569,15 +2577,20 @@ export class CodexSecurity {
             nativeProfile: runtime.providerProfile?.name,
             environment: Object.keys(environment).length
               ? environment
-              : z
-                  .record(z.string(), z.string())
-                  .optional()
-                  .parse(configuredEnvironment),
+              : configuredEnvironment === undefined
+                ? undefined
+                : filterProviderEnvironment(
+                    z
+                      .record(z.string(), z.string())
+                      .parse(configuredEnvironment),
+                    model_providers,
+                    session.modelProvider,
+                  ),
             config: workspacePolicyConfig(
               workerSnapshot,
               session.apiKey,
               "inference",
-              !hosted && session.authentication.method === "host",
+              session.hostAuth,
             ),
           },
         );
@@ -5304,7 +5317,7 @@ export class CodexSecurity {
     const execution = pluginExecutionEnvironment(
       withoutCodexHome(
         selectedScanEnvironment(
-          method === "command" || method === "host"
+          method === "command" || session.hostAuth
             ? withoutProviderKeys(runtime.environment)
             : runtime.environment,
           auth,
@@ -5336,7 +5349,7 @@ export class CodexSecurity {
       structuredCodexConfig(config ?? sessionConfig),
       apiKey,
       "inference",
-      method === "host",
+      session.hostAuth,
     );
     // Windows configures sandbox ACL access for named roots, including private sources.
     const sourceReadRoot =
@@ -5415,7 +5428,8 @@ export class CodexSecurity {
       configOverrides: [
         ...configOverrides,
         requestContext.configOverride,
-        ...(runtime.providerProfile?.configOverrides ?? []),
+        ...(runtime.providerProfile?.configOverrides ??
+          providerShellOverrides(session.effectiveConfig)),
       ],
       env: { ...sdkEnvironment, ...runtime.providerProfile?.environment },
       config: sdkCodexConfig as NonNullable<CodexOptions["config"]>,
@@ -5511,7 +5525,8 @@ export class CodexSecurity {
         ),
         ambientHome,
       );
-      const providerAuth = scanProviderAuth(requestedConfig);
+      const requested = resolveCodexProfile(requestedConfig);
+      const providerAuth = scanProviderAuth(requestedConfig, requested);
       const { modelProvider, commandAuth } = providerAuth;
       validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
       const providerEnvKey = commandAuth
@@ -5522,14 +5537,20 @@ export class CodexSecurity {
         options.auth,
         providerAuth,
       );
+      const hostAuth = usesHostAuth(providerAuth, options.auth);
       const apiKey =
-        authentication.method === "api_key"
+        authentication.method === "api_key" && !hostAuth
           ? environmentApiKey(environment, modelProvider, providerEnvKey)
           : null;
+      const filtered = filterProviderEnvironment(
+        environment,
+        requested["model_providers"],
+        modelProvider,
+      );
       const scanEnvironment = selectedScanEnvironment(
-        authentication.method === "command" || authentication.method === "host"
-          ? withoutProviderKeys(environment)
-          : environment,
+        authentication.method === "command" || hostAuth
+          ? withoutProviderKeys(filtered)
+          : filtered,
         options.auth,
         modelProvider,
         providerEnvKey,
@@ -5623,8 +5644,7 @@ export class CodexSecurity {
           {
             environment: runtime.environment,
             launchRoot,
-            headerEnvironment:
-              authentication.method === "host" ? environment : undefined,
+            headerEnvironment: hostAuth ? environment : undefined,
           },
         );
       } else {
@@ -5715,12 +5735,13 @@ export class CodexSecurity {
           runtime.environment,
         ),
         providerEnvKey,
+        hostAuth,
         nativeProviderEnvironment:
           providerEnvKey !== undefined &&
           apiKey !== null &&
           !isExternalModelProvider(modelProvider)
             ? {
-                ...declaredProviderEnvironment(providers, {
+                ...selectedProviderEnvironment(providers, modelProvider, {
                   ...(options.auth === "chatgpt"
                     ? withoutProviderKeys(environment)
                     : environment),

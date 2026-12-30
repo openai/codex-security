@@ -38,6 +38,7 @@ import {
   type SpawnOptionsWithoutStdio,
 } from "node:child_process";
 import { isUtf8 } from "node:buffer";
+import { readPathUtf8 } from "./utf8.js";
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import { shortArchivePrefix } from "./scan-archive-path.js";
 import {
@@ -304,7 +305,7 @@ export async function prepareCodexSecurityCredentialHome(
         `Codex Security credential home is not a directory: ${path}`,
       );
     }
-    const canonical = await realpath(path);
+    const canonical = await realOutputPath(path);
     requireModelSafeOutputDir(canonical);
     validateLocation?.(canonical);
     await requireSecureCredentialHome(canonical, {
@@ -349,7 +350,7 @@ export async function requireSecureCredentialHome(
       `Codex Security credential home is not a directory: ${path}`,
     );
   }
-  const canonical = await realpath(path);
+  const canonical = await realOutputPath(path);
   requireModelSafeOutputDir(canonical);
   const canonicalMetadata = await lstat(canonical, { bigint: true });
   if (!sameInode(canonicalMetadata, metadata)) {
@@ -699,7 +700,7 @@ async function matchingLogin(
   if (
     login &&
     login[match] === (await readRenewableLogin(second))?.[match] &&
-    (await realpath(first)) !== (await realpath(second))
+    (await realCredentialPath(first)) !== (await realCredentialPath(second))
   )
     return login;
 }
@@ -707,7 +708,7 @@ async function matchingLogin(
 /** Return the verified path Codex can replace when renewing a login. */
 async function renewableTarget(path: string, links = 1) {
   try {
-    const file = await realpath(path);
+    const file = await realCredentialPath(path);
     const [metadata, directory] = await Promise.all([
       stat(file),
       stat(dirname(file)),
@@ -808,7 +809,7 @@ export async function shareAmbientLogin(
   const temporary = join(home, `.auth-${randomUUID()}.tmp`);
   // A relative link still works when a container mounts the Codex home elsewhere.
   try {
-    await symlink(relative(await realpath(home), target), temporary);
+    await symlink(relative(await realCredentialPath(home), target), temporary);
   } catch (error) {
     // Windows needs extra rights to create a link. Keep the copy there.
     if (["EPERM", "ENOTSUP", "EOPNOTSUPP"].includes(nodeErrorCode(error) ?? ""))
@@ -1796,7 +1797,16 @@ function outputArchiveSuffix(id = randomUUID().slice(0, 8)): string {
     .replace(/\.\d{3}Z$/, "")}-${id}`;
 }
 
+function invalidOutputPath(path: string) {
+  return new OutputDirectoryError(`Output paths must use valid UTF-8: ${path}`);
+}
+
+function realOutputPath(path: string) {
+  return readPathUtf8(path, invalidOutputPath);
+}
+
 export function requireModelSafeOutputDir(path: string): void {
+  if (!path.isWellFormed()) throw invalidOutputPath(path);
   if (MODEL_UNSAFE_PATH.test(path)) {
     throw new OutputDirectoryError(
       "Scan output directory must not contain control or line-separator characters.",
@@ -1828,7 +1838,7 @@ async function nearestRealpath(
   const missing: string[] = [];
   for (;;) {
     try {
-      return { canonical: await realpath(path), missing };
+      return { canonical: await realOutputPath(path), missing };
     } catch (error) {
       const parent = dirname(path);
       if (nodeErrorCode(error) !== "ENOENT" || parent === path)
@@ -1840,6 +1850,7 @@ async function nearestRealpath(
 }
 
 export async function canonicalConfigPath(path: string): Promise<string> {
+  if (!path.isWellFormed()) throw invalidOutputPath(path);
   const { canonical, missing } = await nearestRealpath(resolve(path));
   return join(canonical, ...missing.reverse());
 }
@@ -2117,6 +2128,14 @@ async function removeEmptyDirectories(
   }
 }
 
+export function realCredentialPath(path: string) {
+  return readPathUtf8(
+    path,
+    () =>
+      new ConfigurationError(`Credential paths must use valid UTF-8: ${path}`),
+  );
+}
+
 /** Mask real targets too when an operator links a credential file into the home.
  * Missing exact deny paths can become directories in the Windows sandbox. */
 async function credentialFilePaths(
@@ -2128,7 +2147,7 @@ async function credentialFilePaths(
     files.push(`${profile}.config.toml`);
   const paths = await Promise.all(
     files.map((name) =>
-      realpath(join(home, name)).catch((error: unknown) => {
+      realCredentialPath(join(home, name)).catch((error: unknown) => {
         // API-key runs need not be able to traverse the operator's home.
         // Deny the directory itself if we cannot resolve individual files.
         if (process.platform !== "win32" && nodeErrorCode(error) === "EACCES")

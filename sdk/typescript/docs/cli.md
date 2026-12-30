@@ -204,10 +204,15 @@ can still use the saved workspace login and its endpoint for workspace policy.
 The SDK reports this as `authentication.method = "host"`.
 
 In host mode, `env_http_headers` can use `CODEX_API_KEY` or
-`OPENAI_API_KEY`. The SDK passes these values to native Codex under
-per-launch variable names and clears them in tool shells. The provider
-profile and saved recipe contain variable names. Set the original variables
-again to use their current values when resuming.
+`OPENAI_API_KEY`. Scans and validation pass those values to native Codex
+under per-launch variable names so they cannot select workspace authentication.
+
+Scans and Deep Scan workers use the selected provider’s `env_key` and
+`env_http_headers` values. Tool shells clear the declared variables for all
+configured providers, including per-launch aliases, even with
+`shell_environment_policy.inherit = "all"`. Reserve those variable names
+for authentication. The saved recipe keeps the mappings private. Set the
+original variables again to use their current values when resuming.
 
 Local scans, validation, deduplication reviews, patching, patch risk assessments
 and fix verification block sandboxed shell access to `.codex-security-launches`
@@ -226,13 +231,14 @@ for resume. When removing a saved profile, remove both its link and the
 matching `codex_security_<id>.config.json` in `.codex-security-launches`.
 Deleting only the state directory leaves the private copy behind.
 
-Shells retain read access outside the checkout. Each run protects its own
-credential files, including the targets of `auth.json` and `config.toml`
-symlinks resolved at launch in the original and managed Codex homes. A run
-using another home can still read persistent credentials stored outside the
-shared directory. Prefer environment-backed
-credentials. Use separate OS accounts or containers to isolate unrelated
-configurations.
+Each run protects its own credential files, including the targets of
+`auth.json` and `config.toml` symlinks resolved at launch in the original
+and managed Codex homes. Linked credential paths must be valid UTF-8.
+On Unix, deduplication reviewers can read the checkout, the Codex executable
+and the sandbox’s minimal system paths. Tools installed elsewhere may be
+unavailable during review. Scan shells and Windows’ elevated sandbox have
+broader filesystem read access. Use separate OS accounts or containers to
+isolate unrelated persistent credentials outside the protected directories.
 
 Automatic component planning and finding comparison follow the same provider
 selection. With `auto`, they use the selected provider's `env_key` or its native

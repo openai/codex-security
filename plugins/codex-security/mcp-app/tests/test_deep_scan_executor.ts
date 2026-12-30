@@ -1414,6 +1414,7 @@ async function configureScan(
     env_http_headers: {
       "X-Test": "SYNTHETIC_HEADER_VALUE",
       "X-Api-Key": headerKey,
+      "X-Missing": "FIREWORKS_API_KEY",
     },
     aws: { region: "us-east-2", profile: mode },
     experimental_bearer_token: "private-input-bearer",
@@ -1451,7 +1452,7 @@ async function configureScan(
     SYNTHETIC_GATEWAY_KEY: undefined,
     SYNTHETIC_HEADER_VALUE: explicit ? "ambient-header" : undefined,
     OPENROUTER_API_KEY: undefined,
-    FIREWORKS_API_KEY: undefined,
+    FIREWORKS_API_KEY: explicit ? "private-input-stale" : undefined,
     CODEX_SECURITY_PLUGIN_ROOT: path.join(root, "host plugin"),
     CODEX_MCP_NODE_PATH: node,
     _CODEX_SECURITY_SDK_NODE_SEARCH_PATH: tools,
@@ -1528,7 +1529,10 @@ async function configureScan(
       inherit: "none",
       include_only: ["PATH"],
       exclude: ["EXCLUDED"],
-      set: { SHELL_MARKER: `private-input-shell-${mode}` },
+      set: {
+        SHELL_MARKER: `private-input-shell-${mode}`,
+        SYNTHETIC_HEADER_VALUE: "private-input-overridden",
+      },
     },
     features: {
       goals: true,
@@ -1733,6 +1737,17 @@ async function configureScan(
             }
           : {},
       );
+      if (explicit)
+        assertConfigOverrides(child.argv, {
+          "shell_environment_policy.set.SYNTHETIC_GATEWAY_KEY": "",
+          "shell_environment_policy.set.SYNTHETIC_HEADER_VALUE": "",
+          "shell_environment_policy.set.FIREWORKS_API_KEY": "",
+          "shell_environment_policy.set.OPENROUTER_API_KEY": "",
+        });
+      assertConfigOverrides(child.argv, {
+        "shell_environment_policy.set.OPENAI_API_KEY": "",
+        "shell_environment_policy.set.CODEX_API_KEY": "",
+      });
       assert.doesNotMatch(JSON.stringify(child.argv), /private-input-/);
     }
     assert.equal(preflight.stateDirectory, ambient.CODEX_SECURITY_STATE_DIR);
@@ -1929,17 +1944,24 @@ async function configureScan(
       assert.ok(launch);
       const invocation = await readJson(launch.markerPath);
       const overrides = nativeConfigOverrides(invocation.argv);
+      const overlay = plainToml(invocation.profileContents);
       const selected = {
-        ...plainToml(invocation.profileContents),
+        ...overlay,
         ...plainToml(overrides.join("\n")),
       };
+      assert.deepEqual(
+        overlay.shell_environment_policy,
+        sdk.shell_environment_policy,
+      );
+      assertConfigOverrides(invocation.argv, {
+        "shell_environment_policy.set.SYNTHETIC_HEADER_VALUE": "",
+      });
       for (const name of [
         "analytics",
         "cli_auth_credentials_store",
         "forced_login_method",
         "forced_chatgpt_workspace_id",
         "openai_base_url",
-        "shell_environment_policy",
         "otel",
         "skills",
         "model_catalog_json",

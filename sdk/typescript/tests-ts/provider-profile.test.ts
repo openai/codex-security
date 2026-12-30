@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import {
   chmod,
   copyFile,
@@ -52,6 +53,30 @@ const config = {
   model_provider: "synthetic.gateway",
   model_providers: { "synthetic.gateway": provider },
 };
+
+test("Bun and Node protect the same launch directory with a different HOME", async () => {
+  const home = await temporaryDirectory();
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  const options = { cwd: home, env, encoding: "utf8" as const };
+  const accountHome = JSON.parse(
+    execFileSync(
+      "node",
+      ["-p", 'JSON.stringify(require("node:os").userInfo().homedir)'],
+      options,
+    ),
+  );
+  const module = new URL("../src/launch-profile-files.ts", import.meta.url)
+    .href;
+  const root = execFileSync(
+    process.execPath,
+    [
+      "-e",
+      `import { privateLaunchRoot } from ${JSON.stringify(module)}; process.stdout.write(privateLaunchRoot());`,
+    ],
+    options,
+  );
+  expect(root).toBe(join(accountHome, ".codex-security-launches"));
+});
 
 test("private replay retains omitted nested settings and explicit resets", () => {
   const omitted = ["lookup"];

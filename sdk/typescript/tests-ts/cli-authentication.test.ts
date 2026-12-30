@@ -1601,6 +1601,51 @@ describe("skill authentication", () => {
     },
   );
 
+  test.each([
+    ["validate", "auto"],
+    ["verify-fix", "auto"],
+    ["verify-fix", "api-key"],
+  ] as const)(
+    "%s isolates a header-only provider from inactive keys with %s auth",
+    async (command, auth) => {
+      const result = await runProviderSkill(stateDirectory, {
+        command,
+        auth,
+        overrides: [],
+        ambientConfig: [
+          'model_provider="gateway"',
+          ...GATEWAY_TABLE,
+          "requires_openai_auth=false",
+          'env_http_headers={X-Selected="CODEX_API_KEY"}',
+          "[model_providers.other]",
+          'env_key="GATEWAY_API_KEY"',
+          'env_http_headers={X-Other="OPENAI_API_KEY"}',
+        ].join("\n"),
+        environment: {
+          OPENAI_API_KEY: "synthetic-other-header",
+          GATEWAY_API_KEY: "synthetic-other-key",
+          CODEX_API_KEY: "synthetic-selected-header",
+          SYNTHETIC_REJECT_REQUEST: "thread/start",
+        },
+      });
+      expect(result.launch.environment).toEqual({});
+      expect(result.launch.args.join(" ")).not.toContain(
+        "synthetic-selected-header",
+      );
+      if (command === "validate") {
+        expect(result.status, result.stderr).toBe(0);
+      } else {
+        expect(result.status, result.stderr).toBe(2);
+        expect(result.stderr).toContain("HTTP 401");
+        expect(result.stderr).toContain("selected provider");
+        if (auth === "api-key")
+          expect(result.stderr).toContain("CODEX_API_KEY");
+        expect(result.stderr).not.toContain("OPENAI_API_KEY");
+        expect(result.stderr).not.toContain("--auth chatgpt");
+      }
+    },
+  );
+
   test("validate forwards a custom provider's OpenAI-named key through a null auth override", async () => {
     const result = await runProviderSkill(stateDirectory, {
       command: "validate",
@@ -2213,6 +2258,8 @@ describe("skill authentication", () => {
         'windows={"sandbox"="elevated"}',
         "--config",
         expect.stringMatching(/^permissions\.dependency_investigation=/u),
+        "--config",
+        expect.stringMatching(/^shell_environment_policy\.set=/u),
       ]);
       expect(
         parseToml(await readFile(join(runtimeHome, "config.toml"), "utf8")),

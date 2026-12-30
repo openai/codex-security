@@ -25,7 +25,7 @@ import {
   resolveCodexCommand,
   runCodexCommand,
 } from "../src/runtime.js";
-import { type JsonObject } from "../src/config.js";
+import { deepMerge, jsonCodexConfig, type JsonObject } from "../src/config.js";
 import * as providerProfiles from "../src/provider-profile.js";
 import {
   comparisonsForScans,
@@ -186,12 +186,11 @@ function captureModel(home: string, ...responses: unknown[]) {
       args,
       env,
       profile,
-      config: parse(
-        Array.from(
-          new Map(
-            overrides(args).map((entry) => [entry.split("=", 1)[0], entry]),
-          ).values(),
-        ).join("\n"),
+      // Codex applies each -c in order. A later shell assignment can
+      // override a field in an earlier inline table.
+      config: overrides(args).reduce<JsonObject>(
+        (config, entry) => deepMerge(config, jsonCodexConfig(parse(entry))),
+        {},
       ),
       privateConfig: contents ? parse(contents) : undefined,
     };
@@ -462,6 +461,11 @@ describe("semantic scan comparison", () => {
         const turn = await model.turn();
         expect(turn.privateConfig).toEqual({
           model_providers: settings.model_providers,
+          ...(id === "fireworks" && {
+            shell_environment_policy: {
+              set: { OPENAI_API_KEY: "", CODEX_API_KEY: "", GATEWAY_KEY: "" },
+            },
+          }),
         });
         expect(turn.config).toMatchObject({
           model_provider: id,
@@ -878,7 +882,16 @@ describe("semantic scan comparison", () => {
       CODEX_HOME: home,
       CODEX_SECURITY_SCAN_ID: "command",
     });
-    expect(b.privateConfig).toEqual({ model_providers: keyed.model_providers });
+    expect(b.privateConfig).toEqual({
+      model_providers: keyed.model_providers,
+      shell_environment_policy: {
+        set: { OPENAI_API_KEY: "", CODEX_API_KEY: "", GATEWAY_KEY: "" },
+      },
+    });
+    expect(b.config["shell_environment_policy"]).toMatchObject({
+      inherit: "core",
+      set: { GATEWAY_KEY: "" },
+    });
     expect(b.env).toEqual({
       CODEX_HOME: home,
       CODEX_SECURITY_SCAN_ID: "keyed",
@@ -971,6 +984,35 @@ describe("semantic scan comparison", () => {
       codex_security_provider: "openai",
     });
   });
+
+  test.each([
+    "env_key='CUSTOM_ACCESS'",
+    "env_http_headers={route='CUSTOM_ACCESS'}",
+  ])(
+    "review keeps a native provider home with %s even if a managed login exists",
+    async (mapping) => {
+      const home = await temporaryDirectory();
+      const state = join(home, "state");
+      await mkdir(join(state, "codex-home"), { recursive: true, mode: 0o700 });
+      await writeFile(
+        join(home, "config.toml"),
+        `model_provider="gateway"\n[model_providers.gateway]\nrequires_openai_auth=false\n${mapping}\n`,
+      );
+      const environment = {
+        CODEX_HOME: home,
+        CODEX_SECURITY_STATE_DIR: state,
+        CUSTOM_ACCESS: "synthetic",
+      };
+      const probe = mock(async () => ({
+        authenticated: true,
+        details: "signed in",
+      }));
+      expect(await comparisonEnvironment(environment, probe)).toEqual(
+        environment,
+      );
+      expect(probe).not.toHaveBeenCalled();
+    },
+  );
 
   test("does not substitute managed login for an explicitly configured command provider", async () => {
     const home = await temporaryDirectory("codex-security-command-login-");
@@ -2103,7 +2145,7 @@ test("the planning catalog uses the selected model identity and excludes the che
   const metadata = overrides(workspace!.args).find((value) =>
     value.startsWith("responses_api_metadata="),
   );
-  expect(parse(metadata!)["responses_api_metadata"]).toEqual(
+  expect(jsonCodexConfig(parse(metadata!))["responses_api_metadata"]).toEqual(
     turn.config["responses_api_metadata"],
   );
   for (const { env } of probes) {

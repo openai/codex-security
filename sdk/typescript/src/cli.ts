@@ -150,6 +150,7 @@ import {
   formatCoverageScope,
   formatScopePath,
 } from "./coverage-presentation.js";
+import { providerShellOverrides } from "./scan-environment.js";
 import { resolveSkillAuthentication } from "./skill-authentication.js";
 import { scanLogsJson } from "./cli-scan-logs-json.js";
 import {
@@ -2765,7 +2766,7 @@ async function runCodexSkillProcess(
   try {
     let apiKey: string | undefined;
     let authentication: ScanAuthentication | null = null;
-    let modelProvider: string | undefined;
+    let authenticationProvider: string | undefined;
     let checkPatchAccount = false;
     let checkPatchInstall:
       Awaited<ReturnType<typeof patchInstallCheck>> | undefined;
@@ -2833,7 +2834,7 @@ async function runCodexSkillProcess(
       );
       const { provider, providerConfiguration, requiresOpenAiAuth } = resolved;
       authentication = resolved.authentication;
-      modelProvider = output.modelProvider;
+      if (typeof provider === "string") authenticationProvider = provider;
       // Native exec ignores even a named profile with --ignore-user-config.
       // Load just the selected provider in a private home, keeping inherited
       // headers and credentials out of the process arguments.
@@ -3182,6 +3183,14 @@ async function runCodexSkillProcess(
         ];
         selected = { ...selected, ...adapter.environment };
       }
+      args = [
+        ...args,
+        ...providerShellOverrides(
+          resolved.config,
+          adapter &&
+            Object.keys(adapter.overrides.shell_environment_policy.set),
+        ).flatMap((value) => ["--config", value]),
+      ];
       processEnvironment = selected;
       if (checkPatchInstall) patchHomes.add(configuredCodexHome(selected));
     }
@@ -3329,7 +3338,7 @@ async function runCodexSkillProcess(
                       apiKey,
                       checkPatchAccount,
                       checkPatchInstall,
-                      modelProvider,
+                      modelProvider: output.modelProvider,
                       coordinatorProvider,
                       shellLaunchRoot,
                       onThreadStarted: releaseCredentialHome,
@@ -3408,6 +3417,7 @@ async function runCodexSkillProcess(
               status,
               events?.error ?? diagnostic,
               authentication,
+              authenticationProvider,
             ),
           );
         }
@@ -15229,6 +15239,7 @@ export function skillCommandFailure(
   status: number,
   detail: string,
   authentication: ScanAuthentication | null = null,
+  provider?: string,
 ): string {
   // Exclude paths and parser locations from advice, but keep the original diagnostic for display.
   const containsParserError =
@@ -15262,7 +15273,7 @@ export function skillCommandFailure(
     classification === "unauthorized" ||
     /\bauthorizationrequired\b/iu.test(classificationDetail)
   ) {
-    advice = authenticationFailureMessage(authentication);
+    advice = authenticationFailureMessage(authentication, provider);
   } else if (
     /\bpermissions? to use (?:this |the )?model\b/iu.test(
       classificationDetail,

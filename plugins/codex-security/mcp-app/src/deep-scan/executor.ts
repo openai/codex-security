@@ -36,6 +36,7 @@ import {
   preflightProviderDefinitions,
   profileConfigOverrides,
 } from "../../../scripts/codex_profile.mjs";
+import { providerEnvironmentNames } from "../launch-profile-files.js";
 import { DEEP_SCAN_SETTINGS } from "../deep-scan-settings.js";
 import {
   configuredExecutableValue,
@@ -101,7 +102,10 @@ interface BoundCodexExecutable {
   readonly sha256?: string;
 }
 
+const accountKeys = ["OPENAI_API_KEY", "CODEX_API_KEY"];
+
 interface CodexSdkWorkerRuntimeSettings {
+  providerKeys?: string[];
   hasProviderEnvKey?: boolean;
   environment?: Record<string, string>;
   config: Record<string, unknown>;
@@ -141,6 +145,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         this.runtimeSettings = undefined;
         throw error;
       }));
+    // In an SDK snapshot even an absent credential is intentional. A
+    // coordinator can still have a peer's key or a value from a prior turn.
+    if (runtimeSettings.profileDirectory && runtimeSettings.providerKeys) {
+      const normalize = (name: string) =>
+        process.platform === "win32" ? name.toUpperCase() : name;
+      const keys = new Set(runtimeSettings.providerKeys.map(normalize));
+      for (const name of Object.keys(childEnv))
+        if (keys.has(normalize(name))) delete childEnv[name];
+    }
     for (const [name, value] of Object.entries(
       runtimeSettings.environment ?? {},
     )) {
@@ -349,6 +362,19 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       }
       const configOverrides = profileConfigOverrides({
         ...inherited,
+        // Codex needs credentials for inference. Its shell must not inherit
+        // them, including through explicit shell assignments in an overlay.
+        shell_environment_policy: {
+          ...(isRecord(inherited.shell_environment_policy)
+            ? inherited.shell_environment_policy
+            : {}),
+          set: Object.fromEntries(
+            (runtimeSettings.providerKeys ?? accountKeys).map((name) => [
+              name,
+              "",
+            ]),
+          ),
+        },
         responses_api_metadata: {
           codex_security_surface: "plugin",
           codex_security_command: "scan",
@@ -1208,6 +1234,10 @@ export async function workerRuntimeSettings(
       );
     }
     if (isRecord(nativeProfileConfig.model_providers)) {
+      settings.providerKeys = [
+        ...accountKeys,
+        ...providerEnvironmentNames(nativeProfileConfig.model_providers),
+      ];
       const providerId = workerConfig.model_provider ?? selected.model_provider;
       const provider =
         typeof providerId === "string"
@@ -1276,7 +1306,7 @@ export async function workerRuntimeSettings(
     settings.config,
     nativeProfileConfig,
   );
-  if (settings.profileOverlay && workerConfigPath)
+  if ((settings.profileOverlay || settings.providerKeys) && workerConfigPath)
     settings.profileDirectory =
       await sdkWorkerProfileDirectory(workerConfigPath);
   const parentScanDirectory = environmentVariable(

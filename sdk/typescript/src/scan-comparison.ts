@@ -19,7 +19,11 @@ import { z } from "zod";
 import { characterCount, MAX_CODEX_INPUT_CHARACTERS } from "./codex-prompt.js";
 import type { CodexSecuritySurface, ScanAuthMode } from "./api.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
-import { scanHelperEnvironment, withoutCodexHome } from "./scan-environment.js";
+import {
+  scanHelperEnvironment,
+  withoutCodexHome,
+  usesHostAuth,
+} from "./scan-environment.js";
 import {
   accountStatus,
   configuredCodexHome,
@@ -662,9 +666,9 @@ export async function withReadOnlyCodex<T>(
     resolveCodexProfile(overrides ?? {})["windows"] === undefined
       ? (homeExecutionConfig["windows"] ?? DEFAULT_CODEX_CONFIG["windows"])
       : resolved["windows"];
-  const { modelProvider, commandAuth, providerEnvKey, providerManaged } =
-    scanProviderAuth(providerConfig);
-  const hostAuth = providerManaged && (options.auth ?? "auto") === "auto";
+  const route = scanProviderAuth(providerConfig);
+  const { modelProvider, commandAuth, providerEnvKey } = route;
+  const hostAuth = usesHostAuth(route, options.auth);
   if (commandAuth && options.auth !== undefined && options.auth !== "auto") {
     const requested = scanProviderAuth(config ?? {}, resolved);
     if (!requested.commandAuth || requested.modelProvider !== modelProvider)
@@ -1420,8 +1424,13 @@ export async function comparisonEnvironment(
   }
   const effectiveConfig =
     config ?? (await readCodexHomeConfig(environment, signal));
-  const { commandAuth, modelProvider } = scanProviderAuth(effectiveConfig);
+  const { commandAuth, modelProvider, providerManaged, providerEnvKey } =
+    scanProviderAuth(effectiveConfig);
   if (commandAuth) return withoutProviderKeys(environment);
+  // Standalone reviewers load their native provider from this home. Do not
+  // switch them to a managed account before selecting the provider inputs.
+  if (config === undefined && (providerManaged || providerEnvKey !== undefined))
+    return environment;
   const provider = modelProvider ?? "openai";
   if (
     isBedrockProvider(provider) ||
