@@ -78,13 +78,13 @@ function patchRiskAssessment(text: string, suffix: string) {
 
 function withAssessment(
   patch: OnCodex,
-  assess: (identity: Record<string, unknown>) => string,
+  assess: (identity: Record<string, unknown>, diff: string) => string,
 ): OnCodex {
   return async (...args) => {
     const output = args[1];
     if (output?.telemetryCommand !== "assess-patch-risk") return patch(...args);
-    const { identity } = await readRiskArtifact(output.appServer!.prompt);
-    output.stdout.write(assess(identity));
+    const artifact = await readRiskArtifact(output.appServer!.prompt);
+    output.stdout.write(assess(artifact.identity, artifact.patch));
     return 0;
   };
 }
@@ -1002,34 +1002,30 @@ describe("scan and patch workflow", () => {
   });
 
   test("assesses both sides of a rename from a repository subdirectory", async () => {
-    const { currentDirectory: repository } = await publicationFixtures({
+    const { currentDirectory: root } = await publicationFixtures({
       "app/old.ts": "original\n",
     });
-    const currentDirectory = join(repository, "app");
+    const app = join(root, "app");
     const outcome = await runWorkflow(
       ["patch", "Synthetic issue", "--assess-patch-risk"],
       {
-        currentDirectory,
-        onCodex: async (_args, output) => {
-          const prompt = output!.appServer!.prompt;
-          if (prompt.includes("$codex-security:assess-patch-risk")) {
-            const { patch, receipt } = await readRiskArtifact(prompt);
-            expect(patch).toContain("app/old.ts");
-            expect(patch).toContain("app/new.ts");
-            output!.stdout.write(patchRiskAssessment(summary, receipt));
-          } else {
-            await rename(
-              join(currentDirectory, "old.ts"),
-              join(currentDirectory, "new.ts"),
-            );
-            output!.stdout.write("Patch complete.");
-          }
-          return 0;
-        },
+        currentDirectory: app,
         onRepositoryCommand: runGitRepositoryCommand,
+        onCodex: withAssessment(
+          async () => {
+            await rename(join(app, "old.ts"), join(app, "new.ts"));
+            return 0;
+          },
+          (identity, diff) => {
+            expect(diff).toContain("app/old.ts");
+            expect(diff).toContain("app/new.ts");
+            return patchRiskAssessment(summary, receipt(identity));
+          },
+        ),
       },
     );
     expect(outcome.exitCode, outcome.stderr).toBe(0);
+    expect(outcome.stderr).toContain(summary);
   });
 
   const invalidRisk = "Invalid patch risk assessment";

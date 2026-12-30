@@ -9364,16 +9364,12 @@ export async function main(
 
           let patchRisk: PatchRiskAssessment | undefined;
           if (riskReview && git) {
-            // Published trees and supplied issues contain just the patch.
-            // For local saved scans, assess only files verified per finding.
-            const scope =
+            // Only local saved findings need a verified-file filter.
+            const verified =
               selected && !publication
                 ? verifiedPatchFiles(selected, patches)
                 : undefined;
-            if (
-              !selected ||
-              (publication ? publication.hasChanges : scope?.length)
-            ) {
+            if (!selected || publication?.hasChanges || verified?.length) {
               patchRisk = await runPatchRiskAssessment(
                 {
                   review: riskReview,
@@ -9381,7 +9377,7 @@ export async function main(
                   environment: snapshots.assessmentEnvironment(environment),
                   base: publication?.parent ?? git.base,
                   head: publication?.tree ?? git.head,
-                  files: scope,
+                  files: verified,
                   observedFiles: selected ? files : undefined,
                   configuration: patchConfiguration,
                   auth: options.auth,
