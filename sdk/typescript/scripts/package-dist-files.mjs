@@ -16,6 +16,7 @@ export const stagedModules = [
   "finding-update-schema",
   "git-worktree",
   "json-keys",
+  "launch-profile-files",
   "models",
   "multi-pass/contracts",
   "multi-pass/controller",
@@ -27,6 +28,7 @@ export const stagedModules = [
   "multi-pass/workers",
   "multi-pass/workspace",
   "repository-origin",
+  "scan-archive-path",
   "scan-cost-schema",
   "scan-time-budget",
   "sqlite",
@@ -283,7 +285,6 @@ const distModules = [
   "retry-windows-rename",
   "runtime",
   "scan-activity",
-  "scan-archive-path",
   "scan-comparison",
   "scan-dashboard",
   "scan-environment",
@@ -345,6 +346,8 @@ const distModules = [
   "utf8",
   "value",
   "version",
+  "windows-executor",
+  "windows-sandbox",
   "worker-progress",
 ];
 
