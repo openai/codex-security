@@ -66,7 +66,7 @@ function matches(finding, { path, terms, mechanism, normalize }) {
   return terms.every((t) => t.test(text)) && mechanism(text);
 }
 
-export function gradeCases(mode, guarded, manifest, bytes, cases) {
+export function readReport(mode, manifest, bytes) {
   const doc = JSON.parse(bytes);
   const { scan } = manifest;
   assert.equal(manifest.documentType, "codex-security.scan-manifest");
@@ -74,9 +74,9 @@ export function gradeCases(mode, guarded, manifest, bytes, cases) {
   assert.equal(scan.mode, mode === "deep" ? "deep_repository" : "repository");
   assert.deepEqual(scan.scope.includePaths, ["."]);
   assert.deepEqual(scan.scope.excludePaths, []);
-  assert.equal(scan.review.deferredCount, 0);
   assert.deepEqual(scan.review.excludedPaths, []);
   assert.equal(doc.documentType, "codex-security.findings");
+  assert.ok(Array.isArray(doc.findings));
   assert.ok(scan.id && doc.scanId === scan.id);
   assert.equal(scan.findingsRef, "findings.json");
   const digest = hash("sha256", bytes);
@@ -86,14 +86,20 @@ export function gradeCases(mode, guarded, manifest, bytes, cases) {
       .map((a) => a.sha256),
     [digest],
   );
+  return { scanId: scan.id, digest, findings: doc.findings };
+}
+
+export function gradeCases(mode, guarded, manifest, bytes, cases) {
+  const { scanId, digest, findings } = readReport(mode, manifest, bytes);
+  assert.equal(manifest.scan.review.deferredCount, 0);
   const hits = {};
   for (const [key, spec] of Object.entries(cases)) {
-    hits[key] = doc.findings
+    hits[key] = findings
       .filter((f) => matches(f, spec))
       .map((f) => f.findingId);
   }
   const provisionalPass = Object.values(hits).every((ids) =>
     guarded ? ids.length === 0 : ids.length > 0,
   );
-  return { scanId: scan.id, digest, hits, provisionalPass };
+  return { scanId, digest, hits, provisionalPass };
 }

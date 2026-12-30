@@ -35,6 +35,23 @@ for mode in standard deep; do
 done
 ```
 
+## Test the signing assumption
+
+The explicit pair adds a sentence to both service READMEs stating that one
+partner sometimes signs only `date` when calling another company's service.
+Compare it with the baseline using the same CLI, model and mode.
+
+```sh
+study=$(mktemp -d)
+node evals/request-signatures/run.mjs "$TRIAL" standard "$study/baseline"
+node evals/request-signatures/run-explicit.mjs "$TRIAL" standard "$study/explicit"
+```
+
+When a completed scan has deferred work, the baseline runner stops.
+The explicit runner records `deferredCount`, `provisionalPass: null` and no
+`hits`, continues the pair and exits nonzero. Exclude these rows from
+detection rates. Both runners stop on failed scans or invalid reports.
+
 ## Review the results
 
 Each `results.json` should have two rows. The grader checks the same manifest
