@@ -32,6 +32,20 @@ export interface DependencyPackage {
   name: string;
 }
 
+export const packagePin = z.object({
+  ecosystem: z.enum(["npm", "PyPI", "Go", "crates.io", "Maven", "Packagist"]),
+  name: z.string().trim().min(1),
+  version: z.string().trim().min(1),
+});
+export type PackagePin = z.infer<typeof packagePin> & {
+  unverifiedPnpmRegistry?: true;
+};
+export type InstalledPackage = PackagePin & {
+  locations: string[];
+  roots?: string[];
+  lockfiles?: string[];
+};
+
 // PyPI folds separator runs. crates.io substitutes one hyphen per underscore.
 const nameSeparators = new Map([
   ["PyPI", /[-_.]+/gu],
@@ -54,6 +68,16 @@ export function advisoryKey({ ecosystem, name }: DependencyPackage) {
 
 export function pythonName(name: string) {
   return canonicalName(name, "PyPI");
+}
+
+export function packageKey({ ecosystem, name }: DependencyPackage) {
+  return ecosystem + ":" + (ecosystem === "PyPI" ? pythonName(name) : name);
+}
+
+export function releaseKey(pin: PackagePin) {
+  const version =
+    pin.ecosystem === "npm" ? pin.version.replace(/^v/u, "") : pin.version;
+  return JSON.stringify([packageKey(pin), version]);
 }
 
 type PackageName = { name: string; ecosystem?: string };
