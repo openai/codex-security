@@ -532,8 +532,10 @@ test("GitHub Actions keeps a fix separate from an older affected major", async (
 });
 
 test("Actions leaves the gap before a fix inconclusive", () => {
+  const old = ecosystemRange([{ fixed: "46.0.1" }, { introduced: "0" }]);
+  expect(affectedByOsvEntry("GitHub Actions", "v46.0.0", old)).toBeUndefined();
   const entry = {
-    ...ecosystemRange([{ fixed: "46.0.1" }, { introduced: "0" }]),
+    ...old,
     last_known_affected_version_range: "<= 45.0.7",
   };
   const check = (tag: string) =>
@@ -545,6 +547,7 @@ test("Actions leaves the gap before a fix inconclusive", () => {
 
 test("an unlisted Git tag may fall between a single affected release and a fix", () => {
   const entry = {
+    last_known_affected_version_range: null,
     versions: ["v0.32.0"],
     ranges: [
       ...ecosystemRange([{ introduced: "0.32.0" }, { fixed: "0.33.0" }]).ranges,
@@ -555,6 +558,21 @@ test("an unlisted Git tag may fall between a single affected release and a fix",
   expect(
     affectedByOsvEntry("GitHub Actions", "v0.32.1", entry),
   ).toBeUndefined();
+});
+
+test("Actions can use the fix alone when lookup found no separate bound", async () => {
+  const pkg = { ecosystem: "GitHub Actions", name: "tj-actions/changed-files" };
+  const entry = {
+    package: pkg,
+    ...ecosystemRange([{ introduced: "0" }, { fixed: "41" }]),
+  };
+  const { advisories } = await lookupDependencyAdvisory(
+    cve,
+    undefined,
+    async () => Response.json({ id: cve, affected: [entry] }),
+  );
+  expect(affectedByFrozenVersion(pkg, "v40.2.3", advisories)).toBe(true);
+  expect(affectedByFrozenVersion(pkg, "v41.0.0", advisories)).toBe(false);
 });
 
 test("an older Actions record without its upper bound still identifies listed versions", () => {
@@ -595,7 +613,6 @@ test.each([
   ["npm", "SEMVER", "00", "v001.002.003", "0.0.0", "0.0.0-rc.1"],
   ["Hex", "ECOSYSTEM", "1.2", "1.3", "1.3.0-rc.1", "1.3.0"],
   ["SwiftURL", "ECOSYSTEM", "v1", "1.02", "v1.1.0", "v1.2.0"],
-  ["GitHub Actions", "ECOSYSTEM", "0", "41", "v40.7.0", "v41.0.0"],
 ] as const)(
   "%s %s range from %s to %s includes %s but not %s",
   (ecosystem, type, introduced, fixed, inside, outside) => {

@@ -75,8 +75,9 @@ const osvAffected = affected
     if (entry.package?.ecosystem === "GitHub Actions") {
       const upper =
         asRecord(database_specific)?.["last_known_affected_version_range"];
-      if (typeof upper === "string")
-        return { ...entry, last_known_affected_version_range: upper };
+      // Null means OSV supplied no bound. Older snapshots dropped this field.
+      if (upper === undefined || typeof upper === "string")
+        return { ...entry, last_known_affected_version_range: upper ?? null };
     }
     const schema =
       entry.package?.ecosystem === "crates.io"
@@ -161,7 +162,7 @@ const advisoryFields = {
   affected: z.array(
     affected.extend({
       ecosystem_specific: z.union([goImports, rustAffects]).optional(),
-      last_known_affected_version_range: z.string().optional(),
+      last_known_affected_version_range: z.string().nullish(),
     }),
   ),
 };
@@ -682,12 +683,13 @@ function inRange(
   version: string,
   range: Range,
   ecosystem: string,
-  upper?: string,
+  upper?: string | null,
 ): boolean | undefined {
   if (range.type !== "SEMVER" && range.type !== "ECOSYSTEM") return;
   if (ecosystem === "GitHub Actions" && range.type === "ECOSYSTEM") {
     // GitHub can report an upper bound before the first fix.
-    if (upper !== undefined) {
+    if (upper === undefined) return;
+    if (upper !== null) {
       const start = range.events.find((event) => "introduced" in event);
       const fix = range.events.find((event) => "fixed" in event);
       if (
@@ -703,7 +705,6 @@ function inRange(
         fix?.fixed,
       );
     }
-    // Older records may have discarded the only upper bound.
     if (range.events.every((event) => "introduced" in event)) return;
   }
   const semver = range.type === "SEMVER" || semverEcosystems.has(ecosystem);
@@ -861,7 +862,7 @@ export function affectedByOsvEntry(
   // A Git advisory can affect a single tag even if the fix came later.
   if (
     ecosystem === "GitHub Actions" &&
-    upper === undefined &&
+    upper == null &&
     versions.length &&
     ranges.some((range) => range.type === "GIT")
   )
