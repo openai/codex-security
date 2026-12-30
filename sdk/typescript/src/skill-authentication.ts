@@ -1,17 +1,19 @@
 import { stringify as stringifyToml } from "smol-toml";
+import type { ScanAuthMode } from "./scan-settings.js";
 import {
+  declaredProviderEnvironment,
   scanAuthentication,
   selectedScanEnvironment,
-  type ScanAuthMode,
   type ScanAuthentication,
-} from "./api.js";
-import { environmentEntry } from "./auth.js";
+} from "./scan-environment.js";
+import { environmentEntry, withoutProviderKeys } from "./auth.js";
 import {
   deepMerge,
   parseCodexSettings,
   jsonCodexConfig,
   isConfigTable,
   EXTERNAL_CODEX_PROVIDERS,
+  isBedrockProvider,
   isExternalModelProvider,
   modelProviderConfigOverride,
   scanModelProvider,
@@ -53,22 +55,35 @@ export function resolveSkillAuthentication(
       ? providerConfiguration["env_key"]
       : undefined;
   const commandAuth = providerConfiguration?.["auth"] != null;
-  const explicitChatgpt =
-    options.auth === "chatgpt" && !isExternalModelProvider(provider);
-  const providerBearer =
+  const external = isExternalModelProvider(provider);
+  const providerKeyConfigured =
+    providerEnvKey !== undefined ||
     typeof providerConfiguration?.["experimental_bearer_token"] === "string";
-  const providerKeyConfigured = providerEnvKey !== undefined || providerBearer;
-  const requiresOpenAiAuth =
+  const useStored =
+    options.auth === "chatgpt" &&
+    !external &&
     !commandAuth &&
-    (explicitChatgpt || !providerKeyConfigured) &&
-    (provider === undefined ||
-      provider === "openai" ||
-      providerConfiguration?.["requires_openai_auth"] === true ||
-      (explicitChatgpt && providerKeyConfigured));
+    providerKeyConfigured;
+  const requiresOpenAiAuth =
+    useStored ||
+    (!commandAuth &&
+      !providerKeyConfigured &&
+      (provider === undefined ||
+        provider === "openai" ||
+        providerConfiguration?.["requires_openai_auth"] === true));
   let authentication: ScanAuthentication;
+  const keyed = providerEnvKey !== undefined && !commandAuth && !useStored;
+  const custom = keyed && !external && !isBedrockProvider(provider);
+  let selected = selectedScanEnvironment(
+    processEnvironment,
+    commandAuth ? "chatgpt" : options.auth,
+    provider,
+    custom ? providerEnvKey : undefined,
+  );
   let configOverrides: string[] = [];
-  if (providerEnvKey !== undefined && !commandAuth && !explicitChatgpt) {
-    const key = environmentEntry(processEnvironment, providerEnvKey)?.trim();
+  if (keyed) {
+    const value = environmentEntry(processEnvironment, providerEnvKey);
+    const key = value?.trim();
     if (!key && options.auth === "api-key") {
       throw new AuthenticationRequiredError(
         `API-key authentication requires ${providerEnvKey}. Set a valid API key for the selected provider.`,
@@ -77,40 +92,38 @@ export function resolveSkillAuthentication(
     authentication = key
       ? { method: "api_key", source: providerEnvKey, verified: false }
       : { method: "stored_credentials", verified: false };
+    if (custom) {
+      // Restore only the selected provider's declared spellings and headers.
+      selected = {
+        ...withoutProviderKeys(selected, providerEnvKey),
+        ...declaredProviderEnvironment(
+          { selected: providerConfiguration },
+          processEnvironment,
+        ),
+      };
+    }
+    // Provider selection returned a copy. Keep the credential consistent
+    // with the authentication method even if a declared key is blank.
+    if (key) selected[providerEnvKey] = value;
+    else if (custom) delete selected[providerEnvKey];
   } else {
     authentication = scanAuthentication(processEnvironment, options.auth, {
       modelProvider: provider,
       commandAuth,
     });
   }
-  if (
-    authentication.method === "stored_credentials" &&
-    isExternalModelProvider(provider)
-  ) {
+  if (authentication.method === "stored_credentials" && external) {
     const externalProvider = EXTERNAL_CODEX_PROVIDERS[provider];
     throw new AuthenticationRequiredError(
       `Set ${providerEnvKey ?? externalProvider.env_key} to run ${options.command} through ${externalProvider.name}.`,
     );
   }
-  let selected = selectedScanEnvironment(
-    processEnvironment,
-    authentication.method === "command" ? "chatgpt" : options.auth,
-    provider,
-  );
-  if (
-    explicitChatgpt &&
-    !commandAuth &&
-    providerConfiguration !== undefined &&
-    providerKeyConfigured
-  ) {
+  if (useStored) {
     if (providerEnvKey !== undefined) {
-      selected = Object.fromEntries(
-        Object.entries(selected).filter(([name]) =>
-          process.platform === "win32"
-            ? name.toUpperCase() !== providerEnvKey.toUpperCase()
-            : name !== providerEnvKey,
-        ),
-      );
+      // ChatGPT selection already copied the environment without OpenAI keys.
+      if (process.platform === "win32")
+        selected = withoutProviderKeys(selected, providerEnvKey);
+      else delete selected[providerEnvKey];
     }
     // Native provider keys take precedence over stored authentication.
     // Apply explicit ChatGPT selection to the home and CLI configuration.
@@ -131,7 +144,6 @@ export function resolveSkillAuthentication(
     authentication,
     provider,
     providerConfiguration,
-    providerEnvKey,
     requiresOpenAiAuth,
     environment: selected,
     configOverrides,
