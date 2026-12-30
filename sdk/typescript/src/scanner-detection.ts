@@ -151,6 +151,12 @@ function detectJson(input: unknown): ExternalFindingsReader | undefined {
         (text(row["appId"]) || text(row["leadId"]) || text(row["displayId"]))
       )
         candidates.add("tenzai");
+      if (
+        text(row["id"]) &&
+        text(row["riskCategory"]) &&
+        text(row["apiiroRiskUrl"])
+      )
+        candidates.add("apiiro");
       if (isArmorCodeFinding(row)) candidates.add("armorcode");
     }
   }
@@ -169,8 +175,7 @@ export async function detectScannerProvider(
   signal?.throwIfAborted();
   const bytes = await readScannerBytes(file);
   signal?.throwIfAborted();
-  const encoding = reportEncoding(bytes);
-  const contents = new TextDecoder(encoding, { fatal: true })
+  const contents = new TextDecoder(reportEncoding(bytes), { fatal: true })
     .decode(bytes)
     .trimStart();
   // Skip one declaration, processing instruction or comment at a time so
@@ -179,21 +184,19 @@ export async function detectScannerProvider(
   let root = 0;
   while (prolog.test(contents)) root = prolog.lastIndex;
   if (/^<CxXMLResults(?:\s|>)/u.test(contents.slice(root))) return "checkmarx";
-  if (encoding === "utf-8") {
-    if (contents.startsWith("{") || contents.startsWith("[")) {
-      let input: unknown;
-      try {
-        input = parseJsonOrJsonl(contents);
-      } catch (cause) {
-        throw new CodexSecurityError(
-          `Could not parse the scanner report as JSON or JSONL. Check the file or specify --provider. ${errorMessage(cause)}`,
-          { cause },
-        );
-      }
-      const provider = detectJson(input);
-      if (provider) return provider;
-    } else if (readWizCsv(contents)) return "wiz";
-  }
+  if (contents.startsWith("{") || contents.startsWith("[")) {
+    let input: unknown;
+    try {
+      input = parseJsonOrJsonl(contents);
+    } catch (cause) {
+      throw new CodexSecurityError(
+        `Could not parse the scanner report as JSON or JSONL. Check the file or specify --provider. ${errorMessage(cause)}`,
+        { cause },
+      );
+    }
+    const provider = detectJson(input);
+    if (provider) return provider;
+  } else if (readWizCsv(contents)) return "wiz";
   throw new CodexSecurityError(
     "Could not identify the scanner from this report. Specify --provider.",
   );

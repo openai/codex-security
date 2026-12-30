@@ -1,7 +1,7 @@
 import { hash } from "node:crypto";
 import { canonicalManifestBytes, contractJson } from "../contract-json";
 import type { FindingsDocument } from "../models";
-import { isRecord } from "../record";
+import { asRecord, isRecord } from "../record";
 import { draftReviewState } from "../sealed-contract";
 import { openScanReadRoot, type FileVersions } from "../scan-read-root";
 import {
@@ -53,7 +53,7 @@ export function budgetStopRecord(
 
 export function budgetStop(scan: CompletionScan) {
   if (scan.mode !== "deep" || !scan.finalized_review_json) return;
-  const review = JSON.parse(String(scan.finalized_review_json));
+  const review = asRecord(JSON.parse(String(scan.finalized_review_json)));
   if (review?.budgetStop)
     return review.budgetStop as ReturnType<typeof budgetStopRecord>;
 }
@@ -173,7 +173,7 @@ export function committedBudgetStop(scan: CompletionScan) {
   return (
     scan.status === "failed" &&
     scan.mode === "deep" &&
-    typeof JSON.parse(String(scan.finalized_review_json))
+    typeof asRecord(JSON.parse(String(scan.finalized_review_json)))
       ?.costStopCheckpoint === "string"
   );
 }

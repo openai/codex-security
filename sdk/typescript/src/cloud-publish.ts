@@ -23,10 +23,11 @@ import {
   codexSecurityCredentialHome,
   codexSecurityHasStoredFileCredentials,
   credentialHomeUsesFileStorage,
+  refreshSharedLogin,
   withCredentialHomeLock,
   expandHome,
 } from "./runtime.js";
-import { canonicalJson } from "./record.js";
+import { canonicalDigest } from "./record.js";
 import { notify } from "./value.js";
 import { CLI_NAME, VERSION } from "./version.js";
 import { cloudPublishUrl } from "./cloud-endpoint.js";
@@ -38,11 +39,16 @@ const cloudTokens = z.object({
 });
 export type CloudCredentials = z.infer<typeof cloudTokens>;
 
-const credentialsSchema = z.object({
-  auth_mode: z.literal("chatgpt").optional(),
-  OPENAI_API_KEY: z.null().optional(),
-  tokens: cloudTokens,
-});
+const credentialsSchema = z
+  .object({
+    auth_mode: z.literal("chatgpt").optional(),
+    OPENAI_API_KEY: z.string().nullish(),
+    tokens: cloudTokens,
+  })
+  // A saved key selects API-key login only when Codex omitted the mode.
+  .refine(
+    (auth) => auth.auth_mode === "chatgpt" || auth.OPENAI_API_KEY == null,
+  );
 
 const receiptSchema = z.object({
   status: z.literal("accepted"),
@@ -196,7 +202,7 @@ async function publishCloudPayload(
   // Different directories can contain copies of the same sealed report.
   // A lost response is still an attempt, so record it before sending.
   if (dependencies.attemptedPayloads) {
-    const digest = sha256(canonicalJson(payload));
+    const digest = canonicalDigest(payload);
     if (dependencies.attemptedPayloads.has(digest)) {
       throw new CodexSecurityError(
         `Skipped a duplicate upload for scan ${scan.id}. Check the earlier attempt in this batch before retrying.`,
@@ -300,6 +306,7 @@ export async function readCloudCredentials(
         ) {
           throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
         }
+        await refreshSharedLogin(dedicatedHome);
         if (await codexSecurityHasStoredFileCredentials(dedicatedHome)) {
           if (await credentialHomeUsesFileStorage(dedicatedHome))
             return readCloudLoginFile(dedicatedHome);
