@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import * as os from "node:os";
 import { join, toNamespacedPath } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   inspectPublicationStore,
@@ -29,7 +30,9 @@ import {
   seedPublicationScan,
 } from "./support/publication-history.js";
 import { reseal } from "./support/sealed-scan.js";
+import { nodeCommand, runCommand } from "./support/shell.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
+import { buildNodeModule } from "./support/test-subprocess.js";
 
 const scanId = "22222222-2222-4222-8222-222222222222";
 const options = {
@@ -80,6 +83,30 @@ async function fixture(settings?: Parameters<typeof publicationHistory>[2]) {
     },
   };
 }
+
+test("the bundled Node SDK records and reads a Linear receipt with an empty PATH", async () => {
+  const f = await fixture({ count: 1 });
+  const module = await buildNodeModule("src/publication-store.ts");
+  const script = `
+    import assert from "node:assert/strict";
+    import { readFileSync } from "node:fs";
+    const { recordPublishedIssues, inspectPublicationStore } = await import(process.argv[1]);
+    const { publication, issue } = JSON.parse(readFileSync(0, "utf8"));
+    assert.equal(process.env.PATH, "");
+    assert.deepEqual(await recordPublishedIssues(publication, [issue], process.env), [issue]);
+    assert.deepEqual(await inspectPublicationStore(publication, process.env), [issue]);
+  `;
+  const result = await runCommand(
+    nodeCommand().command,
+    ["--input-type=module", "-e", script, pathToFileURL(module).href],
+    {
+      input: JSON.stringify({ publication: f.publication, issue: f.issue(0) }),
+      env: { ...f.environment, PATH: "" },
+      timeout: 30_000,
+    },
+  );
+  expect(result.status, result.stderr).toBe(0);
+});
 
 test("inspection reads uncheckpointed receipts from native paths without temporary files", async () => {
   const f = await fixture({ stateDirectoryName: "state #% data" });
