@@ -14,6 +14,7 @@ import { csvReport, csvRow } from "./support/wiz-csv-fixture.js";
 import { expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import type { ExternalFindingEvidence } from "../src/external-import-models.js";
+import { wizCsvRepositoryUrl } from "../src/wiz-csv.js";
 import { readVendorFindings, normalizeWizJson } from "../src/wiz-findings.js";
 import { capture } from "./cli-fixtures.js";
 import { expectCliExit } from "./support/cli-expect.js";
@@ -634,6 +635,27 @@ test("CSV reports malformed row positions and retains an independent occurrence"
     { Severity: "bad" },
     { CloudPlatform: "AWS" },
     { CloudProviderURL: repositoryUrl },
+    { CloudProviderURL: "https://github.com\\example/project/tree/main" },
+    { CloudProviderURL: "https://github.com/example\\project/tree/main" },
+    { CloudProviderURL: "https://@github.com/example/project/tree/main" },
+    { CloudProviderURL: "https://github.com/example/%2e%2e/tree/main" },
+    { CloudProviderURL: "https://github.com/example/..%2fother/tree/main" },
+    {
+      CloudProviderURL: "https://github.com/example/project/../other/tree/main",
+    },
+    {
+      CloudProviderURL:
+        "https://github.com/example/project/%2e%2e/other/tree/main",
+    },
+    { CloudProviderURL: "https://github.com/org/./repo/tree/main" },
+    { CloudProviderURL: "https://github.com/org/repo/tree/../tree/main" },
+    { CloudProviderURL: "https://github.com/org/repo/sub/../tree/main" },
+    { CloudProviderURL: "https://github.com/org/repo/tree/main/.." },
+    { CloudProviderURL: "https://github.com/org/repo/tree/main/%2e%2e" },
+    { CloudProviderURL: "https://github.com/org/repo/tree/." },
+    { CloudProviderURL: "https://github.com/org/repo/tree/" },
+    { CloudProviderURL: "https://github.com/org/repo/TREE/main" },
+    { CloudProviderURL: "not-a-url" },
     { LocationPath: "/../outside/package.json" },
     { LocationPath: "C:\\outside\\package.json" },
   ];
@@ -645,7 +667,41 @@ test("CSV reports malformed row positions and retains an independent occurrence"
   rows.splice(2, 0, { ...csvRow, ID: "valid" });
   const { findings, excluded } = await read(csvReport(rows));
   expect(findings).toMatchObject([{ source_finding_id: "valid" }]);
-  expect(excluded.map((row) => row.position)).toEqual([1, 2, 4, 5, 6, 7, 8, 9]);
+  expect(excluded.map((row) => row.position)).toEqual([
+    1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+    23, 24, 25,
+  ]);
+});
+
+test("Wiz CSV preserves legitimate GHE, port, uppercase, trailing-slash, and dotted-branch URLs", async () => {
+  const cases = [
+    [
+      "https://github.com/example/project/tree/main",
+      "https://github.com/example/project",
+    ],
+    [
+      "https://github.example.test:443/example/project/tree/release/v1",
+      "https://github.example.test:443/example/project",
+    ],
+    [
+      "HTTPS://GHE.Example.Test:8443/Org/Repo/tree/release/v1.2.3/",
+      "HTTPS://GHE.Example.Test:8443/Org/Repo",
+    ],
+    [
+      "https://github.com/example/project/tree/v2.0-rc.1?ref=1#top",
+      "https://github.com/example/project",
+    ],
+  ] as const;
+  const rows = cases.map(([url], i) => ({
+    ...csvRow,
+    ID: `valid-${i}`,
+    CloudProviderURL: url,
+  }));
+  const { findings, excluded } = await read(csvReport(rows));
+  expect(excluded).toEqual([]);
+  expect(findings.map((f) => wizCsvRepositoryUrl(f.evidence))).toEqual(
+    cases.map(([, expected]) => expected),
+  );
 });
 
 test("Wiz CSV accepts an empty report and rejects duplicate occurrence IDs", async () => {

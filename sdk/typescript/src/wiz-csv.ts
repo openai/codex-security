@@ -1,6 +1,7 @@
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import Papa from "papaparse";
 import { scannerPrimaryUrl, text } from "./scanner-import.js";
+import { validScannerRepositoryUrl } from "./scanner-repository-url.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
 import type { ExternalFinding } from "./external-findings.js";
@@ -46,20 +47,40 @@ function repositoryUrl(row: Record<string, unknown>): string {
       "Wiz CSV imports require GitHub repository-branch findings. Workload and other provider CSV reports need an explicit normalized JSONL mapping.",
     );
   const value = text(row["CloudProviderURL"]);
-  const url = value ? new URL(value) : undefined;
-  const origin = value?.match(/^(https?:\/\/[^/?#]+)/iu)?.[1];
-  const path = url?.pathname.match(/^\/([^/]+)\/([^/]+)\/tree\/(.+)$/u);
+  const url = value ? URL.parse(value) : null;
+  const raw = value?.match(
+    /^([Hh][Tt][Tt][Pp][Ss]?:\/\/[^/?#\\]+)\/([^/?#\\]+)\/([^/?#\\]+)\/tree\/([^?#\\]+)(?:[?#].*)?$/u,
+  );
+  const repository = raw ? `${raw[1]}/${raw[2]}/${raw[3]}` : null;
+  const validBranch = raw
+    ? raw[4]!.split("/").every((segment, index, all) => {
+        if (segment === "" && index === all.length - 1) return true;
+        try {
+          const decoded = decodeURIComponent(segment);
+          return (
+            Boolean(decoded) &&
+            decoded !== "." &&
+            decoded !== ".." &&
+            !/[/\\\p{Cc}]/u.test(decoded)
+          );
+        } catch {
+          return false;
+        }
+      })
+    : false;
   if (
     !url ||
-    !origin ||
+    !repository ||
+    !validBranch ||
     !["http:", "https:"].includes(url.protocol) ||
     url.username ||
     url.password ||
-    !path
+    /[\s\p{Cc}]/u.test(value!) ||
+    !validScannerRepositoryUrl(repository, "cloud")
   )
     throw new Error("Wiz CSV finding requires a GitHub repository-branch URL.");
   // URL.origin removes explicit default ports, which the Cloud contract keeps.
-  return `${origin}/${path[1]}/${path[2]}`;
+  return repository;
 }
 
 /** Keep repository binding available after a normalized JSONL round trip. */
