@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import {
-  chmod,
   mkdir,
+  readdir,
   readFile,
   rm,
   symlink,
@@ -13,7 +12,8 @@ import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { bundledMcpDefine, importSource as bundle } from "./import-module.ts";
 import { installedPlugin, viaCli } from "./support/commands.ts";
-import { finding as draftFinding } from "./scan-draft-fixture.ts";
+import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { asRecord } from "../src/record.ts";
@@ -704,33 +704,23 @@ test("batch transport failure is supplemental, not a scan completion failure", a
 });
 
 test(
-  "plugin adapter resumes a receipt-backed scan with a fake AWS process",
+  "plugin completion resubmits only when the submission receipt is lost",
   { skip: process.platform === "win32" },
-  async () => {
-    const root = await temporaryDirectory("plugin-aws-process-");
-    const oldState = process.env.CODEX_SECURITY_STATE_DIR;
-    const oldPath = process.env.PATH;
-    process.env.CODEX_SECURITY_STATE_DIR = join(root, "state");
-    try {
-      const repository = join(root, "repository");
-      const bin = join(root, "bin");
-      execFileSync("git", ["init", "-q", repository]);
-      execFileSync(
-        "git",
-        ["remote", "add", "origin", "https://github.com/example/project"],
-        { cwd: repository },
-      );
-      await mkdir(bin);
-      const aws = join(bin, "aws");
-      await writeFile(
-        aws,
-        `#!/bin/sh
+  async (t) => {
+    const { targetPath, state, git, registerTypedDraft, command } =
+      await createRepositoryHistory(t);
+    git("remote", "add", "origin", "https://github.com/example/project");
+    const bin = join(state, "bin");
+    await mkdir(bin, { recursive: true });
+    const aws = join(bin, "aws");
+    await writeFile(
+      aws,
+      `#!/bin/sh
 case "$2" in
 get-environment) printf '{"environmentArn":"arn:aws:continuum:us-east-1:123456789012:environments/example","configuration":{"codeConfiguration":{"sourceConfiguration":{"repositorySources":[{"integrationId":"demo","repository":"example/project"}]}}}}' ;;
 get-integration) printf '{"integrationType":"GITHUB"}' ;;
 create-code-finding)
-  [ ! -f "$0.created" ] || exit 1
-  touch "$0.created"
+  echo create >> "$0.created"
   printf '{"findingId":"fixture","findingArn":"arn:aws:continuum:us-east-1:123456789012:environments/example/code-findings/fixture"}' ;;
 get-code-finding)
   [ -f "$0.ready" ] || exit 1
@@ -738,111 +728,63 @@ get-code-finding)
 *) exit 1 ;;
 esac
 `,
-      );
-      await chmod(aws, 0o755);
-      process.env.PATH = bin + delimiter + oldPath;
-      const { runWorkbench } = await importSource("src/workbench-client.ts");
-      const { createScanArtifactContext } = await importSource(
-        "src/artifact-context.ts",
-      );
-      const { recordCodexSecurityScanDraftViaWorkbench } = await importSource(
-        "src/artifact-scan-draft.ts",
-      );
-      const source = join(repository, "app.ts");
-      await writeFile(source, "// synthetic source\n");
-      execFileSync("git", ["add", "app.ts"], { cwd: repository });
-      execFileSync(
-        "git",
-        [
-          "-c",
-          "user.name=Example",
-          "-c",
-          "user.email=example@example.invalid",
-          "commit",
-          "-qm",
-          "fixture",
-        ],
-        { cwd: repository },
-      );
-      const scanDir = join(root, "scan");
-      await mkdir(scanDir, { mode: 0o700 });
-      const { scanId } = await runWorkbench([
-        "register-cli-scan",
-        "--repository",
-        repository,
-        "--scan-dir",
-        scanDir,
-        "--recipe-json",
-        JSON.stringify({
-          config: {},
-          mode: "standard",
-          repository,
-          target: { kind: "repository", paths: [] },
-        }),
-      ]);
-      const context = await createScanArtifactContext(scanId, runWorkbench, {
-        requireRunning: true,
-      });
-      await recordCodexSecurityScanDraftViaWorkbench(
-        context,
-        {
-          scanId,
-          complete: true,
-          findings: [draftFinding("example", "app.ts")],
-          reviewState: {
-            completeness: "complete",
-            surfaces: [],
-            explicitExclusions: [],
-            deferred: [],
-          },
-        },
-        runWorkbench,
-      );
-      const { scan } = await runWorkbench([
-        "complete-scan",
-        "--scan-id",
-        scanId,
-      ]);
-      await bindValidationProviderConfiguration(scanId, configuration, true);
-      await writeFile(source, "// edited source\n");
-      const changed = await validateCompletedScan(scan);
-      assert.equal(changed?.status, "incomplete", JSON.stringify(changed));
-      await assert.rejects(readFile(aws + ".created"), { code: "ENOENT" });
-      await writeFile(source, "// synthetic source\n");
-      const pending = await validateCompletedScan(scan);
-      assert.equal(pending?.retryable, true, JSON.stringify(pending));
-      await assert.doesNotReject(
-        readFile(aws + ".created"),
-        String(pending?.report),
-      );
-      // Reproduce the previous aggregate cache format on plugin upgrade.
-      const cachePath = join(
-        root,
-        "state",
-        "validation-providers",
-        scanId + ".json.result",
-      );
-      const cache = await readJson(cachePath);
-      delete cache.schemaVersion;
-      delete cache.retry;
-      delete cache.result.retryable;
-      cache.result.status = "complete";
-      await writeJson(cachePath, cache);
-      await writeFile(aws + ".ready", "");
-      await writeFile(source, "// edited source\n");
-      assert.equal((await readCompletedValidation(scan))?.status, "outdated");
-      const result = await validateCompletedScan(scan);
-      assert.equal(result?.status, "complete", String(result?.report));
-      assert.equal(result?.retryable, undefined);
-      assert.match(String(result?.report), /DISCARDED/);
-      assert.match(String(result?.report), /fixture rejection/);
-      assert.match(validationCompletionText(result), /fixture rejection/);
-    } finally {
-      if (oldState === undefined) delete process.env.CODEX_SECURITY_STATE_DIR;
-      else process.env.CODEX_SECURITY_STATE_DIR = oldState;
-      if (oldPath === undefined) delete process.env.PATH;
-      else process.env.PATH = oldPath;
-      await rm(root, { recursive: true, force: true });
-    }
+      { mode: 0o755 },
+    );
+    t.after(
+      replaceEnvironment({
+        CODEX_SECURITY_STATE_DIR: state,
+        PATH: bin + delimiter + process.env.PATH,
+      }),
+    );
+    const { scanId } = await registerTypedDraft("scan", {
+      scope: ".",
+      complete: true,
+    });
+    const { scan } = await command("complete-scan", { scanId });
+    const source = join(targetPath, "fixture.py");
+    const original = await readFile(source);
+    await bindValidationProviderConfiguration(scanId, configuration, true);
+    await writeFile(source, "# edited source\n");
+    const changed = await validateCompletedScan(scan);
+    assert.equal(changed?.status, "incomplete", JSON.stringify(changed));
+    await assert.rejects(readFile(aws + ".created"), { code: "ENOENT" });
+    await writeFile(source, original);
+    const pending = await validateCompletedScan(scan);
+    assert.equal(pending?.retryable, true, JSON.stringify(pending));
+    const submissions = () => readFile(aws + ".created", "utf8");
+    assert.equal(await submissions(), "create\n", String(pending?.report));
+
+    // Lose the host receipt while retaining the retryable assessment.
+    const directory = join(state, "continuum-submissions");
+    const receipts = (await readdir(directory)).filter((name) =>
+      name.endsWith(".receipt.json"),
+    );
+    assert.equal(receipts.length, 1);
+    await rm(join(directory, receipts[0]));
+    assert.equal((await validateCompletedScan(scan))?.retryable, true);
+    assert.equal(await submissions(), "create\ncreate\n");
+
+    // Reproduce the previous aggregate cache format on plugin upgrade.
+    const cachePath = join(
+      state,
+      "validation-providers",
+      scanId + ".json.result",
+    );
+    const cache = await readJson(cachePath);
+    delete cache.schemaVersion;
+    delete cache.retry;
+    delete cache.result.retryable;
+    cache.result.status = "complete";
+    await writeJson(cachePath, cache);
+    await writeFile(aws + ".ready", "");
+    await writeFile(source, "# edited source\n");
+    assert.equal((await readCompletedValidation(scan))?.status, "outdated");
+    const result = await validateCompletedScan(scan);
+    assert.equal(result?.status, "complete", String(result?.report));
+    assert.equal(result?.retryable, undefined);
+    assert.match(String(result?.report), /DISCARDED/);
+    assert.match(String(result?.report), /fixture rejection/);
+    assert.equal(await submissions(), "create\ncreate\n");
+    assert.match(validationCompletionText(result), /fixture rejection/);
   },
 );

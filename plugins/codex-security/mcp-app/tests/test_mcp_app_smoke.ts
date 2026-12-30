@@ -489,15 +489,29 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     assert.equal(tool(name).annotations.readOnlyHint, true, name);
   for (const name of [getScan, getContext, listFindings, recover])
     assert.equal(tool(name).annotations.readOnlyHint, false, name);
-  for (const name of [recover, startDeep, cancelScan])
+  for (const name of [recover, cancelScan])
     assert.equal(tool(name).annotations.idempotentHint, true, name);
-  for (const name of [
-    openWorkspace,
-    startScan,
-    setRemediation,
-    continuationQuestion.name,
-  ])
+  for (const name of [openWorkspace, setRemediation, continuationQuestion.name])
     assert.equal(tool(name).annotations.idempotentHint, false, name);
+  for (const name of [completeScan, startDeep, startScan]) {
+    assert.deepEqual(
+      tool(name).annotations,
+      {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint:
+          name !== startScan || "includeDependencies" in fields(name),
+      },
+      name,
+    );
+  }
+  for (const name of [
+    startStandard,
+    startPromptOnly,
+    "get_codex_security_completed_scan",
+  ])
+    assert.equal(tool(name).annotations.openWorldHint, false, name);
   for (const name of [recover, cancelScan, failScan])
     assert.equal(tool(name).annotations.destructiveHint, true, name);
   for (const name of [startStandard, startPromptOnly, getContext])
