@@ -3,21 +3,25 @@ import { parse as parseToml } from "smol-toml";
 import type { PackagePin } from "./validation/package.js";
 import { goModule, packageRelease } from "./installed-metadata.js";
 import { npmPackages, pnpmPackages, yarnPackages } from "./locked-node.js";
-import { asRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 
 type Parser = (text: string) => PackagePin[];
 type Skip = (pin: PackagePin, host: string) => void;
 
-export const uvPackages = (text: string, skip?: Skip) =>
-  tomlPackages(text, "PyPI", skip);
+type PythonParser = (text: string, skip?: Skip) => PackagePin[];
+export const pythonParsers = new Map<string, PythonParser>([
+  ["uv.lock", (text, skip) => tomlPackages(text, "uv", skip)],
+  ["poetry.lock", (text, skip) => tomlPackages(text, "poetry", skip)],
+  ["Pipfile.lock", pipenvPackages],
+]);
 
 const parsers = new Map<string, Parser>([
   ["package-lock.json", npmPackages],
   ["npm-shrinkwrap.json", npmPackages],
   ["pnpm-lock.yaml", pnpmPackages],
   ["yarn.lock", yarnPackages],
-  ["uv.lock", uvPackages],
-  ["Cargo.lock", (text) => tomlPackages(text, "crates.io")],
+  ...pythonParsers,
+  ["Cargo.lock", (text) => tomlPackages(text, "cargo")],
   ["go.mod", goRequirements],
 ]);
 
@@ -27,8 +31,6 @@ export const lockfileNames = new Set([
   ...parsers.keys(),
   "bun.lock",
   "bun.lockb",
-  "poetry.lock",
-  "Pipfile.lock",
   "pdm.lock",
   "pylock.toml",
   "gradle.lockfile",
@@ -60,7 +62,7 @@ export function isLockfile(path: string): boolean {
 // A workspace member, fork or private registry can reuse a public package name.
 function tomlPackages(
   text: string,
-  ecosystem: "PyPI" | "crates.io",
+  format: "uv" | "poetry" | "cargo",
   skip?: Skip,
 ) {
   const rows = parseToml(text)["package"];
@@ -71,24 +73,72 @@ function tomlPackages(
     const pkg = asRecord(row);
     if (!pkg) throw new Error("Expected a lockfile package table.");
     const source = pkg["source"];
-    let index;
-    if (ecosystem === "PyPI") {
+    if (format === "cargo") {
+      if (
+        source !== "registry+https://github.com/rust-lang/crates.io-index" &&
+        source !== "sparse+https://index.crates.io/"
+      )
+        continue;
+      const [pin] = packageRelease("crates.io", pkg);
+      if (!pin) throw new Error("Expected an exact registry package release.");
+      pins.push(pin);
+    } else if (format === "uv") {
       const registry = asRecord(source)?.["registry"];
-      if (registry === undefined) continue;
-      if (typeof registry !== "string")
-        throw new Error("Expected a registry URL.");
-      // A mirror and a private Python index look identical in a lockfile.
-      if (!/^https:\/\/pypi\.(?:python\.)?org\/simple\/?$/u.test(registry))
-        index = registry;
-    } else if (
-      source !== "registry+https://github.com/rust-lang/crates.io-index" &&
-      source !== "sparse+https://index.crates.io/"
-    )
-      continue;
-    const [pin] = packageRelease(ecosystem, pkg);
-    if (!pin) throw new Error("Expected an exact registry package release.");
-    if (index === undefined) pins.push(pin);
-    else skip?.(pin, URL.parse(index)?.host || "unknown");
+      if (registry !== undefined)
+        pins.push(...pythonRelease(pkg, registry, skip));
+    } else if (source === undefined) {
+      // Only Poetry omits the source for PyPI. Other indexes are "legacy".
+      pins.push(...pythonRelease(pkg, "https://pypi.org/simple", skip));
+    } else if (isRecord(source) && source["type"] === "legacy") {
+      pins.push(...pythonRelease(pkg, source["url"], skip));
+    }
+  }
+  return pins;
+}
+
+function pythonRelease(pkg: unknown, registry: unknown, skip?: Skip) {
+  if (typeof registry !== "string") throw new Error("Expected a registry URL.");
+  const [pin] = packageRelease("PyPI", pkg);
+  if (!pin) throw new Error("Expected an exact registry package release.");
+  // A mirror and a private Python index look identical in a lockfile.
+  if (/^https:\/\/pypi\.(?:python\.)?org\/simple\/?$/u.test(registry))
+    return [pin];
+  skip?.(pin, URL.parse(registry)?.host || "unknown");
+  return [];
+}
+
+function pipenvPackages(text: string, skip?: Skip) {
+  const { _meta, ...categories } = JSON.parse(text);
+  const sources = _meta?.sources;
+  if (!Array.isArray(sources)) throw new Error("Expected Pipenv sources.");
+  const indexes = new Map<string, string>();
+  for (const { name, url } of sources) {
+    if (typeof name !== "string" || typeof url !== "string")
+      throw new Error("Expected a named Pipenv source.");
+    indexes.set(name, indexes.has(name) ? "" : url);
+  }
+  const defaultIndex = sources.length === 1 ? sources[0].name : undefined;
+  const pins: PackagePin[] = [];
+  for (const category of Object.values(categories)) {
+    if (!isRecord(category)) throw new Error("Expected a Pipenv category.");
+    for (const [name, pkg] of Object.entries(category)) {
+      if (!isRecord(pkg)) throw new Error("Expected a Pipenv package.");
+      if (
+        ["git", "hg", "svn", "bzr", "path", "file", "url"].some(
+          (key) => key in pkg,
+        )
+      )
+        continue;
+      const version = pkg["version"];
+      if (typeof version !== "string" || !version.startsWith("=="))
+        throw new Error("Expected an exact Pipenv version.");
+      // Never fall back to the first source for an unresolved index name.
+      const index = "index" in pkg ? pkg["index"] : defaultIndex;
+      const registry =
+        typeof index === "string" ? indexes.get(index) : undefined;
+      const pin = { name, version: version.slice(2) };
+      pins.push(...pythonRelease(pin, registry ?? "", skip));
+    }
   }
   return pins;
 }

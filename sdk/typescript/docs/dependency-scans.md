@@ -33,7 +33,7 @@ it saves the version and advisory together so you can check that comparison.
 ## Export matches for review
 
 If the checkout contains a recognized but unsupported lockfile such as
-`poetry.lock` or `bun.lock`, `cs dependency alerts` warns on stderr. An
+`pdm.lock` or `bun.lock`, `cs dependency alerts` warns on stderr. An
 empty SARIF report does not rule out vulnerabilities in releases listed only
 in those files.
 
@@ -85,14 +85,17 @@ The alert flags the version if any copy with a relative tarball lacks this
 evidence. Check the project's registry and confirm the installed package
 matches the public release before acting on the advisory.
 
-`uv.lock` records the index that each release came from. Only releases from PyPI
-are checked, because a private index can reuse a public package name. If your
-project locks through a mirror or a company index, a warning counts the skipped
-releases and names the index. With `--on-lead-resolution-failure=fail`, the
-scan stops if any of these releases remain unchecked. For a trusted project,
-run `uv sync` inside the project. An installed copy counts toward the nearest
-`uv.lock` above it. Matching names and versions in other projects do not
-show which release this project installed.
+For `uv.lock`, `poetry.lock` and `Pipfile.lock`, Codex checks only PyPI
+releases. A private index can reuse a public package name. Poetry omits
+the source for PyPI releases. For Pipenv, a package must name a unique
+index or omit the index when the lockfile has just one source.
+
+A warning counts releases skipped because the index is private, mirrored
+or unknown. With `--on-lead-resolution-failure=fail`, the scan stops if any
+remain unchecked. For a trusted project, install its dependencies inside
+the project and scan again. An installed copy counts toward the nearest
+supported Python lockfile above it. Matching names and versions in other
+projects do not show which release this project installed.
 
 To supply your own advisories, [pass a SARIF report with `--leads`](lead-scans.md#use-a-sarif-report).
 

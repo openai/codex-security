@@ -163,3 +163,54 @@ ${directive}`;
     ]);
   }
 });
+
+test("only Poetry implies PyPI when the package has no source", () => {
+  const lock = `[[package]]
+name = "codec"
+version = "1.2.3"
+
+[[package]]
+name = "fork"
+version = "2.0"
+[package.source]
+type = "git"
+url = "https://example.org/fork.git"
+
+[[package]]
+name = "private"
+version = "3.0"
+[package.source]
+type = "legacy"
+url = "https://private.example/simple"
+`;
+  expect(lockfileParser("api/poetry.lock")!(lock)).toEqual([
+    { ecosystem: "PyPI", name: "codec", version: "1.2.3" },
+  ]);
+  expect(lockfileParser("uv.lock")!(lock)).toEqual([]);
+});
+
+test("Pipenv requires an unambiguous index and an exact registry pin", () => {
+  const parse = lockfileParser("api/Pipfile.lock")!;
+  const pypi = { name: "public", url: "https://pypi.org/simple" };
+  const mirror = { name: "internal", url: "https://private.example/simple" };
+  const pin = { version: "==1.2.3" };
+  const lock = (sources: (typeof pypi)[]) =>
+    JSON.stringify({
+      _meta: { sources },
+      default: { codec: pin, unknown: { ...pin, index: "missing" } },
+      develop: {
+        tool: { ...pin, index: "public" },
+        fork: { ...pin, git: "https://example.org/fork.git" },
+        local: { path: "../codec" },
+      },
+      docs: { private: { ...pin, index: "internal" } },
+    });
+  const tool = { ecosystem: "PyPI", name: "tool", version: "1.2.3" } as const;
+  expect(parse(lock([pypi]))).toEqual([{ ...tool, name: "codec" }, tool]);
+  expect(parse(lock([pypi, mirror]))).toEqual([tool]);
+  expect(parse(lock([mirror, pypi]))).toEqual([tool]);
+  expect(parse(lock([]))).toEqual([]);
+  expect(parse(lock([pypi, { ...mirror, name: "public" }]))).toEqual([]);
+  expect(() => parse(lock([pypi]).replace("==1.2.3", ">=1"))).toThrow();
+  expect(() => parse("{}")).toThrow();
+});
