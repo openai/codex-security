@@ -479,7 +479,7 @@ test("a malformed pom.xml does not hide its siblings", async () => {
 
 test("reads POMs whose names contain HTML entities", async () => {
   const developers =
-    "<developers><developer><name>Jos&eacute; Example</name></developer></developers>";
+    "<developers><developer><name>Jos&eacute; &amp; S&oslash;ren</name></developer></developers>";
   const { pins, warnings } = await inventory({
     "pom.xml": pom(
       "app",
@@ -489,4 +489,35 @@ test("reads POMs whose names contain HTML entities", async () => {
   });
   expect(pins).toEqual(["com.acme:lib@1.0", "org.example:codec@1.0"]);
   expect(warnings).toEqual([]);
+});
+
+test("decodes Maven entities when locating a parent POM", async () => {
+  const { pins, warnings } = await inventory({
+    "café/pom.xml": pom("root", managed(dependency("codec", "1.2"))),
+    "child/pom.xml": pom(
+      "child",
+      parent("../caf&eacute;/pom.xml") + dependencies(dependency("codec")),
+    ),
+  });
+  expect(pins).toEqual(["org.example:codec@1.2"]);
+  expect(warnings).toEqual([]);
+});
+
+test("an unknown entity invalidates project and vendored POMs", async () => {
+  const bad = "<name>&bogusEntity;</name>";
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom("app", bad + dependencies(dependency("codec", "1.0"))),
+    "vendor/lib/pom.xml": pom("lib", bad),
+  });
+  expect(pins).toEqual([]);
+  expect(warnings).toEqual(["Could not parse 1 dependency lockfile: pom.xml."]);
+});
+
+test("nonbreaking spaces cannot turn a version into an exact release", async () => {
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom("app", dependencies(dependency("codec", "&nbsp;1.0"))),
+    "vendor/lib/pom.xml": pom("lib", "").replace("1.0", "&nbsp;1.0"),
+  });
+  expect(pins).toEqual([]);
+  expect(warnings.join(" ")).toContain("org.example:codec");
 });

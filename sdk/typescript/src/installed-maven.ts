@@ -5,6 +5,7 @@ import { crc32 } from "node:zlib";
 import { SaxesParser } from "saxes";
 import { fromBufferPromise, fromFdPromise } from "yauzl";
 import type { PackagePin } from "./dependency-leads.js";
+import { mavenEntities, trimPom } from "./maven-xml.js";
 import { MAX_ZIP_ENTRY_SIZE, MAX_ZIP_EXPANDED_SIZE } from "./runtime.js";
 
 export function mavenRelease(
@@ -47,15 +48,9 @@ export function isMavenPom(path: string) {
   );
 }
 
-// Maven also accepts HTML entities, as in Jos&eacute;. Coordinates cannot
-// contain them, so leave them as text.
-export function allowHtmlEntities(error: Error) {
-  if (!error.message.endsWith("undefined entity.")) throw error;
-}
-
 function pomXml(pathname: string, bytes: Buffer) {
   const parser = new SaxesParser({ xmlns: true });
-  parser.on("error", allowHtmlEntities);
+  Object.assign(parser.ENTITIES, mavenEntities);
   const path: string[] = [];
   const fields = new Map<string, string>();
   let value: string | undefined;
@@ -69,7 +64,7 @@ function pomXml(pathname: string, bytes: Buffer) {
   parser.on("text", append);
   parser.on("cdata", append);
   parser.on("closetag", () => {
-    if (value !== undefined) fields.set(path.join("/"), value.trim());
+    if (value !== undefined) fields.set(path.join("/"), trimPom(value));
     path.pop();
     value = undefined;
   });

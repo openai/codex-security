@@ -1571,6 +1571,10 @@ Codex also reads Maven descriptors in WAR, EAR, and Jenkins plugin archives
 (`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`. In an EAR, it
 reads JARs under `lib` and the WAR and JAR modules at the root of the archive.
 
+Project and vendored POMs can use Maven's built-in named entities, such as
+`&eacute;` and `&oslash;`. Codex rejects unknown entity references and never
+loads an external DTD.
+
 For a project's own `pom.xml`, Codex resolves properties, `dependencyManagement`
 and parent POMs that are in the checkout. It checks inherited direct
 dependencies using each child's overrides. It supports exact parent versions
