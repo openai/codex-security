@@ -7,6 +7,7 @@ updates:
       - /github-action
       - /sdk/typescript
       - /sdk/mutation
+      - /sdk/reports
       - /plugins/codex-security/mcp-app
       - /evals/triage-finding
     schedule:
@@ -40,6 +41,20 @@ updates:
         update-types:
           - minor
           - patch
+    commit-message:
+      prefix: chore
+      include: scope
+
+  - package-ecosystem: pip
+    directory: /sdk/reports
+    labels: [dependencies]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      diff-cover:
+        patterns: ["*"]
     commit-message:
       prefix: chore
       include: scope
