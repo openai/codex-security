@@ -22,7 +22,9 @@ import {
 } from "../src/bulk-scan-discovery.js";
 import { dependencies as cliDependencies } from "./cli-fixtures.js";
 import { expectCliExit } from "./support/cli-expect.js";
+import { nodeCommand } from "./support/shell.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
+import { buildNodeModule } from "./support/test-subprocess.js";
 
 const temporaryDirectory = useTestDirectory(
   afterEach,
@@ -585,11 +587,44 @@ describe("bulk scan repository discovery", () => {
     "creates the inventory without listing the parent directory",
     async () => {
       const parent = await temporaryDirectory();
-      const { dependencies } = wizard(parent);
+      // Use the CLI's runtime. Bun's realpath requires read access on macOS.
+      // Keep the writer's import.meta.main branch in the bundle.
+      const module = await buildNodeModule([
+        "src/bulk-scan-discovery.ts",
+        "src/bulk-inventory-writer.ts",
+      ]);
+      const script = `
+        const [module, parent] = process.argv.slice(1);
+        const { runBulkScanWizard } = await import(module);
+        const repositories = ${JSON.stringify(page(["personal/one"]))};
+        await runBulkScanWizard({
+          currentDirectory: () => parent,
+          now: () => ${NOW},
+          prompt: {
+            isInteractive: () => true,
+            write() {},
+            input: (_, fallback) => fallback,
+            select: () => "",
+            confirm: () => true,
+          },
+          createGitHub: () => ({
+            request: route => route === "GET /user"
+              ? { data: { login: "personal" } }
+              : { data: [], headers: {} },
+            graphql: () => ({ repositoryOwner: { repositories } }),
+          }),
+        });
+      `;
       await chmod(parent, 0o300);
       try {
-        const result = await runBulkScanWizard(dependencies);
-        expect(await readFile(result!.inputPath, "utf8")).toContain(REVISION);
+        const result = spawnSync(
+          nodeCommand().command,
+          ["--input-type=module", "-e", script, module, parent],
+          { encoding: "utf8" },
+        );
+        expect(result.status, result.stderr || result.error?.message).toBe(0);
+        const csv = join(parent, "security-scans", "repositories.csv");
+        expect(await readFile(csv, "utf8")).toContain(REVISION);
       } finally {
         await chmod(parent, 0o700);
       }
