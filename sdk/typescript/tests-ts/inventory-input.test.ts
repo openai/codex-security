@@ -1451,6 +1451,7 @@ test("local diff retains the historical text when a rename destination cannot be
 for (const mode of ["revisions", "local-patch"]) {
   test(mode + " reviews replaced files from the base", () => {
     const f = fixture();
+    git(f.repo, "config", "--local", "core.symlinks", "true");
     const file = join(f.repo, "to-file");
     const undone = join(f.repo, "undone");
     const link = (path: string) => symlinkSync("README.md", path, "file");
