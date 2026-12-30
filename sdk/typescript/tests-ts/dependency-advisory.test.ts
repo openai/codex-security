@@ -545,19 +545,47 @@ test("Actions leaves the gap before a fix inconclusive", () => {
   expect(check("v46.0.1")).toBe(false);
 });
 
-test("an unlisted Git tag may fall between a single affected release and a fix", () => {
+test("Actions matches a moving tag only when explicitly named", () => {
+  // GHSA-qmg3-hpqr-gqvc names reviewdog/action-setup@v1 as 1.
+  const pkg = { ecosystem: "GitHub Actions", name: "example" };
+  const listed = { versions: ["1"] };
+  const exact = githubRange("actions", "= 1");
+  for (const tag of ["1", "v1"]) {
+    expect(affectedByOsvEntry(pkg.ecosystem, tag, listed)).toBe(true);
+    expect(affectedByFrozenVersion(pkg, tag, [exact])).toBe(true);
+  }
+  for (const ref of ["v2", "main", "a".repeat(40)])
+    expect(affectedByOsvEntry(pkg.ecosystem, ref, listed)).toBeUndefined();
+  expect(affectedByOsvEntry(pkg.ecosystem, "v1.0.0", listed)).toBe(false);
+  expect(affectedByFrozenVersion(pkg, "v1.0.1", [exact])).toBe(false);
+  expect(
+    affectedByFrozenVersion(pkg, "v1", [githubRange("actions", "< 2")]),
+  ).toBeUndefined();
+});
+
+test("Actions checks full releases against a range alongside enumerated Git tags", () => {
+  const git = {
+    type: "GIT",
+    events: [{ introduced: "0" }, { fixed: "a".repeat(40) }],
+  };
   const entry = {
     last_known_affected_version_range: null,
     versions: ["v0.32.0"],
     ranges: [
       ...ecosystemRange([{ introduced: "0.32.0" }, { fixed: "0.33.0" }]).ranges,
-      { type: "GIT", events: [{ introduced: "0" }, { fixed: "a".repeat(40) }] },
+      git,
     ],
   };
-  expect(affectedByOsvEntry("GitHub Actions", "0.32.0", entry)).toBe(true);
-  expect(
-    affectedByOsvEntry("GitHub Actions", "v0.32.1", entry),
-  ).toBeUndefined();
+  const check = (tag: string, data = entry) =>
+    affectedByOsvEntry("GitHub Actions", tag, data);
+  expect(check("0.32.0")).toBe(true);
+  // GHSA-rm8w-w798-g545 names only 0.32.0 despite the later fix.
+  expect(check("v0.32.1")).toBeUndefined();
+  expect(check("v0.31.0")).toBe(false);
+  expect(check("v0.33.0")).toBe(false);
+  expect(check("a".repeat(40))).toBeUndefined();
+  expect(check("v0.33.0", { ...entry, ranges: [git] })).toBeUndefined();
+  expect(check("v0.33.0", { ...entry, versions: [] })).toBeUndefined();
 });
 
 test("Actions can use the fix alone when lookup found no separate bound", async () => {

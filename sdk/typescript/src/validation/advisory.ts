@@ -839,6 +839,11 @@ export function githubPackages(advisory: Pick<Advisory, "vulnerabilities">) {
   });
 }
 
+// Only explicit tag matches can resolve moving Actions refs such as v1.
+function movingTag(version: string) {
+  return /^v?(\d+(?:\.\d+)?)$/u.exec(version)?.[1];
+}
+
 export function affectedByOsvEntry(
   ecosystem: string,
   version: string,
@@ -850,23 +855,26 @@ export function affectedByOsvEntry(
 ) {
   const versions = entry.versions ?? [];
   if (versions.includes(version)) return true;
-  if (
-    (ecosystem === "SwiftURL" && /^v?\d/u.test(version)) ||
-    (ecosystem === "GitHub Actions" && semverValid(version))
-  ) {
+  const actions = ecosystem === "GitHub Actions";
+  const moving = actions && movingTag(version);
+  if (actions && !moving && !semverValid(version)) return;
+  if (actions || (ecosystem === "SwiftURL" && /^v?\d/u.test(version))) {
     const tag = version.startsWith("v") ? version.slice(1) : `v${version}`;
     if (versions.includes(tag)) return true;
+    if (moving) return;
   }
   const ranges = entry.ranges ?? [];
   const upper = entry.last_known_affected_version_range;
-  // A Git advisory can affect a single tag even if the fix came later.
-  if (
-    ecosystem === "GitHub Actions" &&
-    upper == null &&
-    versions.length &&
-    ranges.some((range) => range.type === "GIT")
-  )
-    return;
+  if (actions && versions.length && ranges.some((r) => r.type === "GIT")) {
+    // OSV enumerates Git tags alongside the release range. A missing tag
+    // inside that range can still fall between a single affected tag and its fix.
+    const releases = ranges.filter((r) => r.type !== "GIT");
+    if (!releases.length) return;
+    const match = anyAffected(
+      releases.map((r) => inRange(version, r, ecosystem, upper)),
+    );
+    return match && upper == null ? undefined : match;
+  }
   const publicRange =
     ecosystem === "PyPI" &&
     !version.includes("+") &&
@@ -914,10 +922,6 @@ function githubRange(
   range: string,
   patched?: string | null,
 ) {
-  const semver = semverEcosystems.has(ecosystem);
-  const compare = releaseComparator(ecosystem, semver);
-  if (!compare || compare(version, version) === undefined) return;
-  const boundary = (v: string) => (semver ? semverBoundary(v) : v);
   const bounds = new Map<string, string>();
   for (const term of range.split(",")) {
     const [, op, value] =
@@ -929,6 +933,14 @@ function githubRange(
   const lower = bounds.get(">") ?? bounds.get(">=");
   const upper = bounds.get("<") ?? bounds.get("<=");
   if (bounds.size > 1 && (bounds.size !== 2 || !lower || !upper)) return;
+  if (ecosystem === "GitHub Actions" && exact && !patched) {
+    const tag = movingTag(version);
+    if (tag && tag === movingTag(exact)) return true;
+  }
+  const semver = semverEcosystems.has(ecosystem);
+  const compare = releaseComparator(ecosystem, semver);
+  if (!compare || compare(version, version) === undefined) return;
+  const boundary = (v: string) => (semver ? semverBoundary(v) : v);
   // GitHub uses >= 0 for all versions, including Go pseudo-versions.
   const first = exact ?? lower;
   const start = first && bounds.get(">=") !== "0" ? boundary(first) : undefined;
