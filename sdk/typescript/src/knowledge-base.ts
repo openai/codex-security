@@ -1,10 +1,9 @@
+import { isUtf8 } from "node:buffer";
 import { constants } from "node:fs";
 import {
   lstat,
   mkdtemp,
   open,
-  readFile,
-  readdir,
   realpath,
   rm,
   stat,
@@ -22,7 +21,11 @@ import {
   ConfigurationError,
   errorMessage,
 } from "./errors.js";
-import { checkDocumentPath, type DocumentRootSource } from "./prompt-files.js";
+import {
+  checkDocumentPath,
+  readCheckedFileBytes,
+  type DocumentRootSource,
+} from "./prompt-files.js";
 import { expandHome } from "./runtime.js";
 import type { bindPolicyOutput } from "./security-policy.js";
 import {
@@ -30,17 +33,13 @@ import {
   gitMarkerRoot,
   isGitMetadataDirectory,
   nullIfMissingFile,
+  readTargetDirectory,
+  targetNameBytes,
 } from "./targets.js";
 import { isWindowsUnsafePathComponent } from "./windows-path.js";
 import { xmlEncoding } from "./xml-encoding.js";
 
-const DOCUMENT_EXTENSIONS = new Set([
-  ".md",
-  ".markdown",
-  ".txt",
-  ".pdf",
-  ".docx",
-]);
+const TEXT_EXTENSIONS = new Set([".md", ".markdown", ".txt"]);
 
 export interface PreparedKnowledgeBase {
   path: string;
@@ -69,6 +68,12 @@ export async function knowledgeBaseProtectedRoots(
     : [...snapshot.protectedRoots];
 }
 
+function knowledgePath(bytes: Buffer, path: string): string {
+  if (!isUtf8(bytes))
+    throw new Error(`Knowledge base paths must be valid UTF-8: ${path}`);
+  return bytes.toString();
+}
+
 /** @internal Extract once so campaign identity and workers use identical inputs. */
 export async function readKnowledgeBaseSnapshot(
   paths: readonly string[],
@@ -78,12 +83,18 @@ export async function readKnowledgeBaseSnapshot(
   try {
     const sources = new Set<string>();
     const documents = new Set<string>();
+    const extracted: Record<string, string> = {};
     for (const requested of paths) {
       signal?.throwIfAborted();
       if (!requested.trim())
         throw new Error("Knowledge base paths cannot be empty.");
+      if (!requested.isWellFormed())
+        throw new Error(
+          `Knowledge base paths must be valid UTF-8: ${requested}`,
+        );
+      // Collapse parent segments before following any directory links.
       const path = resolve(expandHome(requested));
-      const metadata = await lstat(path);
+      const metadata = await lstat(path, { bigint: true });
       if (metadata.isSymbolicLink()) {
         throw new Error(
           `Knowledge base paths cannot be symbolic links: ${path}`,
@@ -95,55 +106,63 @@ export async function readKnowledgeBaseSnapshot(
         );
       }
 
-      const source = await realpath(path);
+      const source = knowledgePath(
+        await realpath(path, { encoding: "buffer" }),
+        path,
+      );
       if (path !== source) {
         if (typeof roots === "string")
           roots = [await documentSourceRoot(roots, signal)];
         await checkDocumentPath(path, source, roots, signal);
       }
-      const selected = metadata.isDirectory()
+      const directory = metadata.isDirectory();
+      const selected = directory
         ? (await discover(source, signal)).sort()
         : [source];
-      if (selected.length === 0) {
+      for (const document of selected) {
+        signal?.throwIfAborted();
+        if (documents.has(document)) continue;
+        const file = directory
+          ? await lstat(document, { bigint: true })
+          : metadata;
+        if (process.platform !== "win32" && (file.mode & 0o444n) === 0n)
+          throw new Error(
+            `Knowledge base document is not readable: ${document}`,
+          );
+        const bytes = await readCheckedFileBytes(
+          document,
+          file,
+          `Knowledge base document changed: ${document}`,
+          signal,
+        );
+        const extension = extname(document).toLowerCase();
+        let text: string;
+        if (extension === ".pdf" || extension === ".docx") {
+          const extract = extension === ".pdf" ? extractPdf : extractDocx;
+          text = await extract(document, bytes, signal);
+          if (!text.trim())
+            throw new Error(
+              `Knowledge base document contains no extractable text: ${document}`,
+            );
+        } else {
+          try {
+            text = decodeText(document, bytes);
+          } catch (error) {
+            if (directory && !TEXT_EXTENSIONS.has(extension)) continue;
+            throw error;
+          }
+        }
+        const index = documents.size;
+        const name = `${index}-${basename(document)}.txt`;
+        // The prefix and suffix can exceed the filesystem's 255-byte name limit.
+        extracted[Buffer.byteLength(name) > 255 ? `${index}.txt` : name] = text;
+        documents.add(document);
+      }
+      if (!selected.some((path) => documents.has(path)))
         throw new Error(
           `Knowledge base directory contains no supported documents: ${path}`,
         );
-      }
-      for (const document of selected) {
-        documents.add(document);
-      }
       sources.add(source);
-    }
-
-    const extracted: Record<string, string> = {};
-    let index = 0;
-    for (const document of documents) {
-      signal?.throwIfAborted();
-      const metadata = await lstat(document);
-      if (process.platform !== "win32" && (metadata.mode & 0o444) === 0) {
-        throw new Error(`Knowledge base document is not readable: ${document}`);
-      }
-      const bytes = await readFile(document, {
-        flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
-        signal,
-      });
-      const extension = extname(document).toLowerCase();
-      const text =
-        extension === ".pdf"
-          ? await extractPdf(document, bytes, signal)
-          : extension === ".docx"
-            ? await extractDocx(document, bytes, signal)
-            : decodeText(document, bytes);
-      if ((extension === ".pdf" || extension === ".docx") && !text.trim()) {
-        throw new Error(
-          `Knowledge base document contains no extractable text: ${document}`,
-        );
-      }
-      const name = `${index}-${basename(document)}.txt`;
-      // The prefix and suffix can exceed the filesystem's 255-byte name limit.
-      const filename = Buffer.byteLength(name) > 255 ? `${index}.txt` : name;
-      extracted[filename] = text;
-      index++;
     }
     const snapshot = {
       sources: [...sources],
@@ -231,20 +250,19 @@ export async function prepareKnowledgeBase(
 async function discover(
   directory: string,
   signal?: AbortSignal,
+  documents: string[] = [],
 ): Promise<string[]> {
   signal?.throwIfAborted();
-  const documents: string[] = [];
-  const entries = await readdir(directory, { withFileTypes: true });
+  const entries = await readTargetDirectory(directory);
   signal?.throwIfAborted();
   for (const entry of entries) {
     signal?.throwIfAborted();
-    if (
-      (process.platform === "win32" ? entry.name.toLowerCase() : entry.name) ===
-      ".git"
-    )
+    if (!entry.isDirectory() && !entry.isFile()) continue;
+    const name = knowledgePath(targetNameBytes(entry.name), directory);
+    if ((process.platform === "win32" ? name.toLowerCase() : name) === ".git")
       continue;
-    const path = join(directory, entry.name);
-    if (entry.name.toLowerCase() === ".git") {
+    const path = join(directory, name);
+    if (name.toLowerCase() === ".git") {
       const marker = await stat(join(directory, ".git"), {
         bigint: true,
       }).catch(nullIfMissingFile);
@@ -259,26 +277,13 @@ async function discover(
       }
     }
     if (entry.isDirectory()) {
-      for (const document of await discover(path, signal)) {
-        documents.push(document);
-      }
-    } else if (entry.isFile()) {
+      await discover(path, signal, documents);
+    } else {
       // Office keeps a "~$" owner file next to each open document.
-      if (entry.name.startsWith("~$")) continue;
-      if (entry.name.startsWith("._") && (await isAppleDouble(path))) continue;
+      if (name.startsWith("~$")) continue;
+      if (name.startsWith("._") && (await isAppleDouble(path))) continue;
       // LibreOffice keeps a ".~lock.<name>#" file next to each open document.
-      if (/^\.~lock\..+#$/s.test(entry.name)) continue;
-      if (!DOCUMENT_EXTENSIONS.has(extname(path).toLowerCase())) {
-        const bytes = await readFile(path, {
-          flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
-          signal,
-        });
-        try {
-          decodeText(path, bytes);
-        } catch {
-          continue;
-        }
-      }
+      if (/^\.~lock\..+#$/s.test(name)) continue;
       documents.push(path);
     }
   }
