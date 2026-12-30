@@ -525,6 +525,8 @@ test("long literal and interpolated module paths keep reactor dependencies local
     [deepRoot, up + prefix + "${module}"],
     [deepRoot, "${first}${segment}${module}"],
     [deepRoot, "${deepPath}"],
+    [deepRoot, "${deepFile}"],
+    [deepRoot, "./${deepFile}"],
   ] as const) {
     const root = pom(
       "root",
@@ -533,6 +535,7 @@ test("long literal and interpolated module paths keep reactor dependencies local
         `<first>${up}${segment}</first><deepPath>${up}${prefix}lib</deepPath>` +
         "<fullPath>${segment}${segment}${module}</fullPath>" +
         "<file>./${fullPath}/pom.xml</file>" +
+        "<deepFile>./${deepPath}/pom.xml</deepFile>" +
         "<relative>../../../../${fullPath}</relative></properties>" +
         dependencies(dependency("lib", "1.0")),
     );

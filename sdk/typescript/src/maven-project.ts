@@ -243,15 +243,15 @@ function localArtifacts(
     // A property can hold the whole path, with an explicit "./" and one
     // "../" per directory back to the root. Cache it apart from coordinates.
     const depth = project.path.split("/").length - 1;
-    const prefixLength = "./".length + depth * "../".length;
-    const pathLimit = Math.max(propertyLimit, longestPath + prefixLength);
+    const relativeLimit = "../".length * depth + longestPath;
+    const pathLimit = Math.max(propertyLimit, "./".length + relativeLimit);
     const expandPath = interpolator(chain, pathLimit);
     const members: Project[] = [];
     for (const path of project.modules) {
       const member = relativeProject(
         projects,
         project.path,
-        expandPath(path, Math.max(pathLimit, path.length + longestPath)),
+        expandPath(path, Math.max(pathLimit, path.length + relativeLimit)),
       );
       if (member) {
         members.push(member);
