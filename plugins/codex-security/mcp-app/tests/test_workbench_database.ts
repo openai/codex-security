@@ -1618,7 +1618,11 @@ test("Node repository migration-label collisions roll back without changing stor
 });
 
 test("database-info upgrades a linked repository's stored43 history without losing scan visibility", async (t) => {
-  t.after(replaceEnvironment({ CODEX_SECURITY_GIT: "/usr/bin/git" }));
+  const git =
+    process.platform === "win32"
+      ? join(process.env.ProgramFiles!, "Git", "cmd", "git.exe")
+      : "/usr/bin/git";
+  t.after(replaceEnvironment({ CODEX_SECURITY_GIT: git }));
   const directory = await temporary.create("workbench-linked-upgrade-");
   const databasePath = join(directory, "workbench.sqlite3");
   const repository = join(directory, "repository");
@@ -1654,7 +1658,11 @@ test("database-info upgrades a linked repository's stored43 history without losi
     .prepare("INSERT INTO schema_migrations VALUES (?,?,?)")
     .run(migration.version, migration.name, "original");
   backfillTargets(database);
-  const details = gitGeneration(repository, "/usr/bin/git", "/usr/bin/stat");
+  const details = gitGeneration(
+    repository,
+    git,
+    process.platform === "linux" ? "/usr/bin/stat" : undefined,
+  );
   assert.ok(details);
   database
     .prepare("UPDATE security_targets SET repository_identity=?")

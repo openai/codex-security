@@ -197,74 +197,69 @@ describe("offline artifact export", () => {
     ).rejects.toThrow("source root: expected an existing directory");
   });
 
-  test.skipIf(process.platform !== "linux")(
-    "publishes private AVIT bytes and diagnostics and requires explicit replacement",
-    async () => {
-      const root = await fixtures.temporaryDirectory();
-      const output = join(root, "export");
-      const args = { ...projection(scanDir, "servicenow-avit"), output };
-      const diagnostics = new PassThrough();
-      await runArtifactExport(
-        { ...args, noClobber: true },
-        undefined,
-        diagnostics,
-      );
-      const report = await readFile(output);
-      expect(report.toString()).toContain("src/extract.py");
-      const warnings = diagnostics.read().toString();
-      expect(warnings).toContain("Deferred review items: 3");
-      expect(warnings).toContain("Review Steps to reproduce");
+  test("publishes private AVIT bytes and diagnostics and requires explicit replacement", async () => {
+    const root = await realpath(await fixtures.temporaryDirectory());
+    const output = join(root, "export");
+    const args = { ...projection(scanDir, "servicenow-avit"), output };
+    const diagnostics = new PassThrough();
+    await runArtifactExport(
+      { ...args, noClobber: true },
+      undefined,
+      diagnostics,
+    );
+    const report = await readFile(output);
+    expect(report.toString()).toContain("src/extract.py");
+    const warnings = diagnostics.read().toString();
+    expect(warnings).toContain("Deferred review items: 3");
+    expect(warnings).toContain("Review Steps to reproduce");
+    if (process.platform !== "win32")
       expect((await stat(output)).mode & 0o777).toBe(0o600);
-      await writeFile(output, "previous");
-      await expect(
-        runArtifactExport({ ...args, noClobber: true }),
-      ).rejects.toThrow(`${output} already exists`);
-      expect(await readFile(output, "utf8")).toBe("previous");
-      await runArtifactExport(args, undefined, diagnostics);
-      expect(await readFile(output)).toEqual(report);
-      expect(await readdir(root)).toEqual(["export"]);
-    },
-  );
+    await writeFile(output, "previous");
+    await expect(
+      runArtifactExport({ ...args, noClobber: true }),
+    ).rejects.toThrow(`${output} already exists`);
+    expect(await readFile(output, "utf8")).toBe("previous");
+    await runArtifactExport(args, undefined, diagnostics);
+    expect(await readFile(output)).toEqual(report);
+    expect(await readdir(root)).toEqual(["export"]);
+  });
 
-  test.skipIf(process.platform !== "linux")(
-    "preserves sealed files and AVIT templates even through aliases",
-    async () => {
-      const root = await fixtures.temporaryDirectory();
-      const dir = await copyCompletedScan(root);
-      const csv = join(dir, "exports", "findings.csv");
-      await runArtifactExport({ scanDir: dir, format: "csv", output: csv });
-      expect(await readFile(csv, "utf8")).toStartWith(
-        "occurrence_id,finding_id,",
-      );
-      const output = join(dir, "exports", "findings.json");
-      const args = { scanDir: dir, ...json, output };
-      await runArtifactExport(args);
-      const findings = join(dir, "findings.json");
-      expect(await readFile(output)).toEqual(await readFile(findings));
-      await rm(output);
-      await filesystem.link(findings, output);
-      await expect(runArtifactExport(args)).rejects.toThrow(
-        "cannot overwrite a sealed scan artifact",
-      );
-      await rm(output);
-      await symlink(findings, output);
-      await expect(runArtifactExport(args)).rejects.toThrow(
-        "expected a regular non-symlink file",
-      );
-      const alias = join(root, "export.csv");
-      const avitTemplate = join(root, "template.csv");
-      await cp(template, avitTemplate);
-      await filesystem.link(avitTemplate, alias);
-      await expect(
-        runArtifactExport({
-          ...args,
-          avitTemplate,
-          output: alias,
-          format: "servicenow-avit",
-        }),
-      ).rejects.toThrow("cannot overwrite the reusable template");
-    },
-  );
+  test("preserves sealed files and AVIT templates even through aliases", async () => {
+    const root = await realpath(await fixtures.temporaryDirectory());
+    const dir = await copyCompletedScan(root);
+    const csv = join(dir, "exports", "findings.csv");
+    await runArtifactExport({ scanDir: dir, format: "csv", output: csv });
+    expect(await readFile(csv, "utf8")).toStartWith(
+      "occurrence_id,finding_id,",
+    );
+    const output = join(dir, "exports", "findings.json");
+    const args = { scanDir: dir, ...json, output };
+    await runArtifactExport(args);
+    const findings = join(dir, "findings.json");
+    expect(await readFile(output)).toEqual(await readFile(findings));
+    await rm(output);
+    await filesystem.link(findings, output);
+    await expect(runArtifactExport(args)).rejects.toThrow(
+      "cannot overwrite a sealed scan artifact",
+    );
+    await rm(output);
+    await symlink(findings, output, "file");
+    await expect(runArtifactExport(args)).rejects.toThrow(
+      "expected a regular non-symlink file",
+    );
+    const alias = join(root, "export.csv");
+    const avitTemplate = join(root, "template.csv");
+    await cp(template, avitTemplate);
+    await filesystem.link(avitTemplate, alias);
+    await expect(
+      runArtifactExport({
+        ...args,
+        avitTemplate,
+        output: alias,
+        format: "servicenow-avit",
+      }),
+    ).rejects.toThrow("cannot overwrite the reusable template");
+  });
 
   test.skipIf(process.platform !== "linux")(
     "preserves undecodable source paths and never redirects output to a replacement character",

@@ -46,9 +46,10 @@ function match(db: DatabaseSync, before: number, after: number, scans = ids) {
 
 async function history(t: TestContext, shared: boolean | "all" = false) {
   const root = await temporaryDirectory("history-queries-", true);
-  t.after(() => rm(root, { recursive: true, force: true }));
   const path = join(root, "workbench.sqlite3");
   const db = open(t, path);
+  // The SQLite handle must close before Windows can remove the directory.
+  t.after(() => rm(root, { recursive: true, force: true }));
   const targets = ["needle-first", "needle-early", "unrelated"].map((name) =>
     join(root, name),
   );
