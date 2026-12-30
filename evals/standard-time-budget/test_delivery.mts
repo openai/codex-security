@@ -172,6 +172,11 @@ test("verified partial deliveries count once by the deadline, including new conf
     ],
   };
   const { baseline, candidate } = summarizeDelivery([input], 10);
+  // Confirmation at the deadline still counts even when completion is late.
+  assert.equal(baseline.withConfirmation, 1);
+  assert.equal(baseline.meanWaitForFirstConfirmedMs, 10);
+  assert.equal(baseline.meanWaitForCompletionMs, 10);
+  assert.equal(baseline.meanCompletionMs, 11);
   assert.equal(baseline.confirmed, 4);
   assert.equal(baseline.attempts, 1);
   assert.equal(baseline.knownCostUsd, 4);
@@ -232,23 +237,15 @@ test("frequent fast repeats can hide a slower revision", () => {
   failed.repository = "other";
   failed.revision = "a";
   failed.candidate.reviews = [review("a", 0)];
-  const partial = summarizeDelivery(runs, 14).equalRevisionWait;
+  const { equalRevisionWait: partial, byRepository } = summarizeDelivery(
+    runs,
+    14,
+  );
+  assert.equal(byRepository.other.candidate.meanWaitForFirstConfirmedMs, 0);
+  assert.equal(byRepository.other.candidate.meanWaitForCompletionMs, 14);
   assert.equal(partial.revisions, 2);
   assert.equal(partial.candidate.meanWaitForFirstConfirmedMs, 4);
   assert.equal(partial.candidate.meanWaitForCompletionMs, 11.5);
-});
-
-test("partial delivery and late completion use independent clocks", () => {
-  const input = pair();
-  input.candidate.completedMs = null;
-  input.candidate.reviews = [review("a", 0)];
-  const { baseline, candidate } = summarizeDelivery([input], 10);
-  assert.equal(candidate.meanWaitForFirstConfirmedMs, 0);
-  assert.equal(candidate.meanWaitForCompletionMs, 10);
-  assert.equal(baseline.meanWaitForFirstConfirmedMs, 10);
-  assert.equal(baseline.withConfirmation, 1);
-  assert.equal(baseline.meanWaitForCompletionMs, 10);
-  assert.equal(baseline.meanCompletionMs, 11);
 });
 
 test("separate repositories retain empty controls and unknown ratios", () => {
@@ -443,22 +440,14 @@ test("a single free control has no relative change or sensitivity estimate", () 
   assert.equal(costs.omissions[0].changeWithoutRevision, null);
 });
 
-test("a padded revision cannot split a repeated workload", () => {
-  const pairs = [pair(), pair("2"), pair("3")];
-  pairs[2].revision = "b";
-  pairs[2].candidate.costsUsd = [4];
-  assert.equal(
-    summarizeDelivery(pairs, 10).equalRevisionCost.changeFraction,
-    1.5,
-  );
-  pairs[1].revision = "a ";
-  assert.throws(() => summarizeDelivery(pairs, 10), /trimmed identifier/);
-});
-
 test("reject duplicate pairs and cases, conflicting verdicts and invalid measurements", () => {
   assert.throws(
     () => summarizeDelivery([pair(), pair()], 10),
     /Duplicate delivery pair/,
+  );
+  assert.throws(
+    () => summarizeDelivery([pair(), { ...pair("2"), revision: "a " }], 10),
+    /trimmed identifier/,
   );
   const known = pair();
   known.known[0].issueId = " a";
@@ -491,19 +480,6 @@ function plan(...ids: string[]) {
   );
 }
 
-test("planned scoring requires failed pairs even when they delivered nothing", () => {
-  const phase = plan("1", "2");
-  const failed = pair("2");
-  failed.candidate = { completedMs: null, costsUsd: [null], reviews: [] };
-  assert.throws(
-    () => summarizePlannedDelivery(phase, [pair()], 12),
-    /Missing result for planned pair: 2/,
-  );
-  const { candidate } = summarizePlannedDelivery(phase, [failed, pair()], 12);
-  assert.equal(candidate.critical.recall, 0.5);
-  assert.equal(candidate.missingCosts, 1);
-});
-
 test("planned scoring rejects substitutions and incomplete schedules", () => {
   const phase = plan("1");
   for (const change of [{ repository: "other" }, { revision: "b" }]) {
@@ -530,11 +506,15 @@ test("planned scoring rejects substitutions and incomplete schedules", () => {
   );
 });
 
-test("a failed pair cannot silently drop a critical case from the frozen list", () => {
+test("planned delivery cannot omit a failed pair or drop a frozen critical case", () => {
   const phase = plan("1", "2");
   const frozen = [pair(), pair("2")];
   const failed = pair("2");
   failed.candidate = { completedMs: null, costsUsd: [null], reviews: [] };
+  assert.throws(
+    () => summarizePlannedDelivery(phase, [pair()], 12),
+    /Missing result for planned pair: 2/,
+  );
   failed.known.shift();
   const results = [failed, pair()];
   assert.equal(
@@ -546,11 +526,10 @@ test("a failed pair cannot silently drop a critical case from the frozen list", 
   failed.known.push({ issueId: "a", severity: "low" });
   assert.throws(score, /Changed case list/);
   failed.known = pair().known.reverse();
-  assert.equal(score().candidate.critical.recall, 0.5);
-  assert.equal(
-    score().losses.filter((x) => x.severity === "critical").length,
-    1,
-  );
+  const { candidate, losses } = score();
+  assert.equal(candidate.critical.recall, 0.5);
+  assert.equal(candidate.missingCosts, 1);
+  assert.equal(losses.filter((x) => x.severity === "critical").length, 1);
 });
 
 test("frozen lists distinguish an empty scope from a missing list", () => {
