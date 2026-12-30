@@ -1,3 +1,4 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import fs from "node:fs";
@@ -18,11 +19,16 @@ import {
 } from "./import-module.ts";
 
 const define = bundledMcpDefine("helpers");
-const { blobPreviews, runTool } = await importSource(
-  "src/helpers/inventory-git.ts",
-  {
-    define,
-  },
+const {
+  blobPreviews,
+  directoryPaths,
+  gitlinkQuery,
+  runTool,
+  scopedGitListing,
+} = await importSource("src/helpers/inventory-git.ts", { define });
+const { generateInventory } = await importSource(
+  "src/helpers/generate-inventory.ts",
+  { define },
 );
 
 const posix = { skip: process.platform === "win32" };
@@ -33,42 +39,45 @@ function directory(t: TestContext) {
   return dir;
 }
 
+function scopedRepo(t: TestContext) {
+  const root = directory(t);
+  const repo = join(root, "repo");
+  const scopesFile = join(root, "scopes.json");
+  const out = join(root, "files.jsonl");
+  const git = (...args: string[]) => fixtureGit(repo, args);
+  fs.mkdirSync(repo);
+  git("init", "-q");
+  git("config", "core.ignorecase", "true");
+
+  async function inventory(
+    scope: string,
+    excludePaths: string[] = [],
+    hosted = false,
+  ) {
+    fs.writeFileSync(scopesFile, JSON.stringify([scope]));
+    fs.writeFileSync(out, '{"path":"stale.ts"}');
+    await generateInventory(
+      hosted ? "make-hosted-repo-scope-input" : "make-repo-scope-input",
+      { repo, scopesFile, out, excludePaths },
+    );
+    return JSON.parse(fs.readFileSync(out, "utf8"));
+  }
+
+  return { repo, git, inventory };
+}
+
 test(
   "scoped Git inventories reject ambiguous case changes only inside the selection",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { generateInventory } = await importSource(
-      "src/helpers/generate-inventory.ts",
-      { define },
-    );
-    const root = directory(t);
-    const repo = join(root, "repo");
-    const scopesFile = join(root, "scopes.json");
-    const out = join(root, "files.jsonl");
-    const git = (...args: string[]) =>
-      childProcess.execFileSync("git", args, { cwd: repo });
+    const { repo, git, inventory } = scopedRepo(t);
     fs.mkdirSync(join(repo, "src"), { recursive: true });
     fs.mkdirSync(join(repo, "Équipe"));
     fs.writeFileSync(join(repo, "Équipe/normal.ts"), "selected");
     fs.writeFileSync(join(repo, "src/Routes.ts"), "original");
-    git("init", "-q");
-    git("config", "core.ignorecase", "true");
     git("add", ".");
     fs.renameSync(join(repo, "src/Routes.ts"), join(repo, "src/routes.ts"));
     fs.writeFileSync(join(repo, "src/ROUTES.ts"), "other");
-
-    async function inventory(
-      scope: string,
-      excludePaths: string[] = [],
-      hosted = false,
-    ) {
-      fs.writeFileSync(scopesFile, JSON.stringify([scope]));
-      await generateInventory(
-        hosted ? "make-hosted-repo-scope-input" : "make-repo-scope-input",
-        { repo, scopesFile, out, excludePaths },
-      );
-      return JSON.parse(fs.readFileSync(out, "utf8"));
-    }
 
     const expected = { path: "Équipe/normal.ts" };
     assert.deepEqual(await inventory("Équipe"), expected);
@@ -104,10 +113,6 @@ test(
   "a Unicode scope skips unreadable unrelated index paths",
   posix,
   async (t) => {
-    const { scopedGitListing } = await importSource(
-      "src/helpers/inventory-git.ts",
-      { define },
-    );
     const root = directory(t);
     const scope = "Équipe/src";
     const target = join(root, scope);
@@ -131,13 +136,8 @@ test(
 );
 
 test("root and scoped inventories preserve a Unicode gitlink renamed to ASCII", async (t) => {
-  const { directoryPaths } = await importSource(
-    "src/helpers/inventory-git.ts",
-    { define },
-  );
   const root = directory(t);
-  const git = (...args: string[]) =>
-    childProcess.execFileSync("git", args, { cwd: root });
+  const git = (...args: string[]) => fixtureGit(root, args);
   git("init", "-q");
   git("config", "core.ignorecase", "true");
   git(
@@ -156,12 +156,8 @@ test("root and scoped inventories preserve a Unicode gitlink renamed to ASCII", 
 });
 
 test("deep gitlink scopes fit the Windows command line", async (t) => {
-  const { gitlinkQuery } = await importSource("src/helpers/inventory-git.ts", {
-    define,
-  });
   const root = directory(t);
-  const git = (...args: string[]) =>
-    childProcess.execFileSync("git", args, { cwd: root });
+  const git = (...args: string[]) => fixtureGit(root, args);
   const name = "d/".repeat(200) + "dep";
   git("init", "-q");
   git("config", "core.longpaths", "true");
@@ -173,27 +169,12 @@ test("deep gitlink scopes fit the Windows command line", async (t) => {
   );
   const query = gitlinkQuery(root, name + "/src", () => Buffer.from("true"));
   assert.ok(query.args.join(" ").length < 32_767);
-  assert.ok(
-    git(...query.args)
-      .toString()
-      .includes("\t" + name + "\0"),
-  );
+  assert.ok(git(...query.args).includes("\t" + name + "\0"));
 });
 
 test("scoped inventories include admitted gitlink descendants", async (t) => {
-  const { generateInventory } = await importSource(
-    "src/helpers/generate-inventory.ts",
-    { define },
-  );
-  const root = directory(t);
-  const repo = join(root, "repo");
-  const scopesFile = join(root, "scopes.json");
-  const out = join(root, "files.jsonl");
-  const git = (...args: string[]) =>
-    childProcess.execFileSync("git", args, { cwd: repo });
+  const { repo, git, inventory } = scopedRepo(t);
   fs.mkdirSync(join(repo, "nested/src"), { recursive: true });
-  git("init", "-q");
-  git("config", "core.ignorecase", "true");
   git(
     "update-index",
     "--add",
@@ -205,9 +186,7 @@ test("scoped inventories include admitted gitlink descendants", async (t) => {
   fs.mkdirSync(join(repo, "nested/src/.git"));
   fs.writeFileSync(join(repo, ".git/info/exclude"), "nested/\n");
   for (const scope of ["nested/src", "nested"]) {
-    fs.writeFileSync(scopesFile, JSON.stringify([scope]));
-    await generateInventory("make-repo-scope-input", { repo, scopesFile, out });
-    assert.equal(fs.readFileSync(out, "utf8").trim(), JSON.stringify({ path }));
+    assert.deepEqual(await inventory(scope), { path });
   }
   git("init", "-q", "nested/src");
   fs.writeFileSync(join(repo, "nested/src/.git/info/exclude"), "ignored\n");
@@ -222,20 +201,13 @@ test("scoped inventories include admitted gitlink descendants", async (t) => {
   const omitted = join(repo, "nested/omitted");
   fs.mkdirSync(omitted);
   fs.writeFileSync(join(omitted, "file"), "");
-  for (const scope of ["nested", "."]) {
-    fs.writeFileSync(scopesFile, JSON.stringify([scope]));
-    fs.chmodSync(omitted, 0o400);
-    try {
-      await generateInventory("make-repo-scope-input", {
-        repo,
-        scopesFile,
-        out,
-        excludePaths: ["nested/omitted"],
-      });
-    } finally {
-      fs.chmodSync(omitted, 0o700);
+  fs.chmodSync(omitted, 0o400);
+  try {
+    for (const scope of ["nested", "."]) {
+      assert.deepEqual(await inventory(scope, ["nested/omitted"]), { path });
     }
-    assert.equal(fs.readFileSync(out, "utf8").trim(), JSON.stringify({ path }));
+  } finally {
+    fs.chmodSync(omitted, 0o700);
   }
   const { checkoutSnapshot } = await importSource(
     "src/workbench/registration-target.ts",
@@ -248,18 +220,10 @@ test("scoped inventories include admitted gitlink descendants", async (t) => {
   assert.ok(await snapshot.digest());
   fs.unlinkSync(join(repo, "nested/src/.git/HEAD"));
   await assert.rejects(snapshot.digest(), /nested Git working tree/iu);
-  fs.writeFileSync(scopesFile, JSON.stringify(["nested/src"]));
-  await assert.rejects(
-    generateInventory("make-repo-scope-input", { repo, scopesFile, out }),
-    /nested Git working tree/iu,
-  );
+  await assert.rejects(inventory("nested/src"), /nested Git working tree/iu);
 });
 
 test("inventory keeps a competing writer's temporary file", async (t) => {
-  const { generateInventory } = await importSource(
-    "src/helpers/generate-inventory.ts",
-    { define },
-  );
   const repo = directory(t);
   const options = { repo, scope: ".git", out: join(repo, "inventory") };
   fs.mkdirSync(join(repo, options.scope));
@@ -563,15 +527,9 @@ test("binary-only sampling retains just the BOM prefix and checks late NULs", ()
 
 test("Git returns only requested preview text and checks the whole blob for binary data", async (t) => {
   const cwd = directory(t);
-  childProcess.execFileSync("git", ["init", "-q"], { cwd });
+  fixtureGit(cwd, ["init", "-q"]);
   const blob = (contents: string) =>
-    childProcess
-      .execFileSync("git", ["hash-object", "-w", "--stdin"], {
-        cwd,
-        input: contents,
-        encoding: "utf8",
-      })
-      .trim();
+    fixtureGit(cwd, ["hash-object", "-w", "--stdin"], contents);
   const text = blob("résumé\n");
   const binary = blob("x".repeat(70_000) + "\0");
   assert.deepEqual(
