@@ -68,10 +68,13 @@ test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () =>
     dependencies: {
       app: {
         version: "2.0.0",
+        resolved: "",
         requires: { other: "3.0.0" },
         dependencies: {
           alias: { version: "npm:@lib/codec@2.0.0" },
           packed: { version: "1.0.0", bundled: true },
+          nested: { version: "4.4.8", resolved: false },
+          fork: { version: "1.0.0", resolved: "git+https://example.org/fork" },
         },
       },
     },
@@ -80,30 +83,7 @@ test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () =>
     { ecosystem: "npm", name: "app", version: "2.0.0" },
     { ecosystem: "npm", name: "@lib/codec", version: "2.0.0" },
     { ecosystem: "npm", name: "packed", version: "1.0.0" },
-  ]);
-});
-
-test("npm v1 reads releases that npm recorded without a URL", () => {
-  const lock = JSON.stringify({
-    lockfileVersion: 1,
-    dependencies: {
-      fsevents: {
-        version: "1.2.7",
-        resolved: "https://registry.npmjs.org/fsevents/-/fsevents-1.2.7.tgz",
-        dependencies: {
-          minimist: { version: "0.0.8", resolved: false, integrity: "sha1-a" },
-          tar: { version: "4.4.8", resolved: "" },
-        },
-      },
-      chalk: { version: "1.1.3", resolved: false, integrity: "sha1-b" },
-      fork: { version: "1.0.0", resolved: "git+https://example.org/fork" },
-    },
-  });
-  expect(lockfileParser("package-lock.json")!(lock)).toEqual([
-    { ecosystem: "npm", name: "fsevents", version: "1.2.7" },
-    { ecosystem: "npm", name: "minimist", version: "0.0.8" },
-    { ecosystem: "npm", name: "tar", version: "4.4.8" },
-    { ecosystem: "npm", name: "chalk", version: "1.1.3" },
+    { ecosystem: "npm", name: "nested", version: "4.4.8" },
   ]);
 });
 
