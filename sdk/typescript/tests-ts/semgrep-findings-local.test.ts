@@ -256,6 +256,14 @@ test.each([
     await fixture.writeJson(input);
     await expect(fixture.prepare(wrong)).rejects.toThrow(mismatch);
     await expect(prepare(conflict, mapping(other))).rejects.toThrow(mismatch);
+    const projection = "https://ssh.dev.azure.com/v3/example/project/";
+    const repository = conflict.findings[0]!.evidence.details!.repository!;
+    repository.url = projection + name;
+    await expect(prepare(conflict, mapping(other))).rejects.toThrow(mismatch);
+    repository.url = projection + other;
+    expect(
+      (await prepare(conflict, mapping(other))).matchesRepositoryRemote,
+    ).toBe(true);
   },
 );
 

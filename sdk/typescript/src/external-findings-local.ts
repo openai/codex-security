@@ -688,6 +688,14 @@ function azureSourcePath(url = "") {
   return /^https:\/\/dev\.azure\.com(?::443)?(\/.+?)\/?$/iu.exec(url)?.[1];
 }
 
+// Readers can project SSH paths as HTTPS. Leave native report URLs alone.
+function projectedRepositoryUrl(url: string) {
+  return url.replace(
+    /^https:\/\/ssh\.dev\.azure\.com(?::443)?\//iu,
+    "ssh://git@ssh.dev.azure.com/",
+  );
+}
+
 type AzureClaim = [urls: string[], declared?: string];
 
 const sourceMismatch =
@@ -796,9 +804,11 @@ export async function requireMatchingRepository(
   // The checkout must still account for every independent source.
   if (aliasKeys?.size) {
     for (const [urls, declared] of options.azureClaims ?? []) {
+      const expected =
+        declared && checkoutKey(projectedRepositoryUrl(declared));
       const matches = urls.some((url) => {
         const key = checkoutKey(url);
-        return key && (declared ? key === declared : aliasKeys.has(key));
+        return key && aliasKeys.has(key) && (!declared || key === expected);
       });
       if (!matches) throw new CodexSecurityError(sourceMismatch);
     }
@@ -1251,7 +1261,7 @@ export async function prepareLocalImport(
     mixed ||
     normalizedSource ||
     snykSource ||
-    (!parsedInput && readerSources.some(({ url }) => azureSourcePath(url))) ||
+    references.some(({ url }) => azureSourcePath(url)) ||
     current.findings.some(({ evidence }) =>
       azureSourcePath(evidence.details?.repository?.url),
     );
@@ -1361,17 +1371,15 @@ export async function prepareLocalImport(
       bound.get(finding.source_finding_id) ?? checkmarxRepository(finding);
     const native = nativeSources.get(finding) ?? [];
     const url = finding.evidence.details?.repository?.url;
-    const projectedPath = azureSourcePath(url);
-    if (projectedPath && native.length)
-      azureClaims.push([native.map(({ url }) => url), projectedPath]);
+    if (url && native.length)
+      azureClaims.push([native.map(({ url }) => url), url]);
     const sarif =
       hasPlatformEvidence || (provider === "semgrep" && !parsedInput)
         ? semgrepSarifRepositories(finding)
         : [];
     for (const source of sarif) {
       if (normalizedSource) known.add(source.url);
-      else if (source.url !== url)
-        azureClaims.push([[source.url], projectedPath]);
+      else if (source.url !== url) azureClaims.push([[source.url], url]);
     }
     const semgrep = semgrepPlatformFindingBinding(
       finding,
@@ -1703,18 +1711,14 @@ export async function prepareLocalImport(
   const azure = ordinarySources.find(({ url }) => azureSourcePath(url));
   if (azure) {
     const singleSource = provider === "armorcode" ? azure.url : snykSource;
-    const declared = azureSourcePath(sourceRepositoryUrl ?? singleSource);
+    const declared = sourceRepositoryUrl ?? singleSource;
     if (provider === "snyk" && !parsedInput && !current.findings.length) {
       const collection = asRecord(current.report?.["collection"]);
       const url = snykTargetRepository(asRecord(collection?.["target"]));
       if (url) known.add(url);
     }
-    // Readers can project SSH paths as HTTPS. Keep the original
-    // transport of URLs retained in the report.
-    const projectedSsh = /^https:\/\/ssh\.dev\.azure\.com(?::443)?\//iu;
     for (const url of sources.keys())
-      if (!known.has(url))
-        known.add(url.replace(projectedSsh, "ssh://git@ssh.dev.azure.com/"));
+      if (!known.has(url)) known.add(projectedRepositoryUrl(url));
     for (const url of known)
       if (url !== sourceRepositoryUrl) azureClaims.push([[url], declared]);
   }

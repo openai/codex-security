@@ -132,7 +132,8 @@ function wizFinding(
   };
 }
 
-type RepositoryFindingKind = "sast" | "secret" | "iac";
+const repositoryFindingKinds = ["sast", "secret", "iac"] as const;
+type RepositoryFindingKind = (typeof repositoryFindingKinds)[number];
 
 type InputRecord = {
   value: unknown;
@@ -154,6 +155,9 @@ function matchesInventory(
   inventory: InventoryRepository,
 ): boolean {
   if (url === inventory.url) return true;
+  // Azure clone paths include the literal repository name, even a final .git.
+  const azure = /^https:\/\/(?:ssh\.)?dev\.azure\.com(?::443)?(\/.+?)\/?$/iu;
+  if (azure.exec(url)?.[1] !== azure.exec(inventory.url)?.[1]) return false;
   const key =
     inventory.platform === "GITHUB" ? cloudRepositoryUrlKey : repositoryUrlKey;
   return key(url) === key(inventory.url);
@@ -196,6 +200,37 @@ function content(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
 
+function wizCodeRepository(
+  kind: string | undefined,
+  record?: Record<string, unknown>,
+) {
+  if (kind === "secret") {
+    const resource = asRecord(record?.["resource"]);
+    return asRecord(asRecord(resource?.["typedProperties"])?.["repository"]);
+  }
+  if (kind === "sast" || kind === "iac")
+    return asRecord(record?.["repository"]);
+}
+
+/** @internal Recheck original Wiz claims when replaying projected findings. */
+export function localWizRepositories(finding: VendorFinding) {
+  const { evidence, source_finding_id } = finding;
+  const branch = wizFindingRepository(evidence);
+  const sources = branch ? [branch] : [];
+  // A reader may omit or replace the projection while retaining the native ID.
+  const id = text(evidence.source_data?.["id"]);
+  const kind = repositoryFindingKinds.find(
+    (kind) => id && source_finding_id === `${kind}:${id}`,
+  );
+  const code = wizCodeRepository(
+    kind ?? evidence.details?.kind,
+    evidence.source_data,
+  );
+  const url = text(code?.["url"]);
+  if (url) sources.push({ url });
+  return sources;
+}
+
 /** Map only explicitly identified repository finding collections. */
 function repositoryFinding(
   kind: RepositoryFindingKind,
@@ -209,10 +244,7 @@ function repositoryFinding(
     throw new Error(
       "Only repository-branch secret findings can be published to a repository. Workload secrets require a resource-scoped import and are not supported.",
     );
-  const suppliedRepository =
-    kind === "secret"
-      ? asRecord(asRecord(resource?.["typedProperties"])?.["repository"])
-      : asRecord(record["repository"]);
+  const suppliedRepository = wizCodeRepository(kind, record);
   const repository = sourceRepository(suppliedRepository, repositories);
   const branch =
     kind === "secret"

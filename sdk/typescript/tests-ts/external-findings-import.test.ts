@@ -352,6 +352,39 @@ test.each(["endor", "wiz"] as const)(
   },
 );
 
+test("Wiz inventory and replay keep the literal Azure repository name", async () => {
+  const url = "https://dev.azure.com/example/project/_git/repo";
+  const remote = "git@ssh.dev.azure.com:v3/example/project/repo";
+  await using f = await report(remote);
+  const id = "repository";
+  const finding = { id: "sast", name: "Example", severity: "HIGH" };
+  for (const platform of ["AZURE_DEVOPS", "GITHUB"]) {
+    const nodes = [url, url + ".git"].map((url) => ({
+      platform,
+      repository: { id, url },
+    }));
+    await f.writeJson({
+      sastFindings: { nodes: [{ ...finding, repository: { id } }] },
+      versionControlResources: { nodes },
+    });
+    await expect(f.prepare()).rejects.toThrow("conflicting URLs");
+  }
+
+  const repository = { id, url: url + ".git" };
+  await f.writeJson({
+    sastFindings: { nodes: [{ ...finding, repository }] },
+  });
+  const { findings } = await readWizSelection(f.file, "local");
+  const row = findings.findings[0]!;
+  row.evidence.details!.repository!.url = url;
+  await f.writeJson(row);
+  await expect(f.prepare()).rejects.toThrow("does not match");
+  delete row.evidence.details;
+  await expect(
+    f.prepareNormalized(findings, { sourceRepositories: [{ url }] }),
+  ).rejects.toThrow("does not match");
+});
+
 test("unbound vendor files honor the declared source checkout", async () => {
   await using f = await report("https://github.com/example/project.git");
   for (const [provider, data] of [
