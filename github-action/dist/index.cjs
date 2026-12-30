@@ -99679,7 +99679,7 @@ async function runProcess(executable, args, options) {
       env: { ...options.env },
       shell: false,
       detached: process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"]
+      stdio: [options.input ? "pipe" : "ignore", "pipe", "pipe"]
     });
     const buffers = { stdout: [], stderr: [] };
     let timedOut = false;
@@ -99747,6 +99747,7 @@ async function runProcess(executable, args, options) {
       finish();
       reject(error2);
     });
+    child.stdin?.on("error", reject).end(options.input);
     child.once("exit", finish);
     child.once("close", (code, signal) => {
       const stdout = Buffer.concat(buffers.stdout).toString(options.stdoutEncoding);
@@ -99783,6 +99784,21 @@ function parseGitRemote(remote) {
 
 // ../plugins/codex-security/mcp-app/src/git-worktree.ts
 var import_node_buffer = require("node:buffer");
+var trackedEntries = ["ls-files", "-v", "--stage", "-z"];
+var updateIndex = [
+  "-c",
+  "index.sparse=false",
+  "-c",
+  "core.splitIndex=false",
+  "-c",
+  "core.ignoreStat=false",
+  "update-index"
+];
+var refreshIndex = [...updateIndex, "--really-refresh"];
+var replaceEntries = [...updateIndex, "-z", "--index-info"];
+function flaggedEntries(records) {
+  return records.filter((record) => /^[hSs] /u.test(record)).map((record) => record.slice(2) + "\0").join("");
+}
 var worktreeCommands = /* @__PURE__ */ new Set([
   "add",
   "apply",
@@ -99819,15 +99835,6 @@ function configQuery(pattern) {
   return ["config", "--null", "--get-regexp", keys];
 }
 var lfsPointer = /^[ \t\r\n]*version (?:https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\/v1|http:\/\/git-media\.io\/v\/2)(?:\r?\n)+((?:ext-[ -~]+(?:\r?\n)+)*)oid sha256:([0-9a-f]{64})(?:\r?\n)+size \+?[0-9]+[ \t\r\n]*$/;
-var lfsSnapshot = {
-  pointer: lfsPointer,
-  query: [
-    "-c",
-    "core.fsmonitor=false",
-    ...configQuery("filter\\.lfs\\.(clean|process)$")
-  ],
-  options: (config) => configOptions(Buffer.from(config), "snapshot")
-};
 function overrideKey(key, kind) {
   const bytes = Buffer.from(key, "latin1");
   if (key.includes("=") || !(0, import_node_buffer.isUtf8)(bytes))
@@ -99958,12 +99965,16 @@ function gitEnvironment() {
     GIT_OPTIONAL_LOCKS: "0"
   };
 }
-async function gitResult(repository, args, acceptedExitCodes = [0], index, stdoutEncoding = "utf8") {
+async function gitResult(repository, args, { index, acceptedExitCodes = [0], ...options } = {}) {
   const env = gitEnvironment();
   if (index) env.GIT_INDEX_FILE = index;
   const config = worktreeConfig(args);
-  const command = config ? config.command(Buffer.from((await gitResult(repository, config.query, [0], index, "latin1")).stdout, "latin1")) : args;
+  if (config) {
+    const raw = await gitResult(repository, config.query, { index, stdoutEncoding: "latin1" });
+    args = config.command(Buffer.from(raw.stdout, "latin1"));
+  }
   const result = await runProcess("/usr/bin/git", [
+    "--no-replace-objects",
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
@@ -99976,8 +99987,8 @@ async function gitResult(repository, args, acceptedExitCodes = [0], index, stdou
     "credential.helper=",
     "-c",
     "core.askPass=/bin/false",
-    ...command
-  ], { cwd: repository, env, stdoutEncoding, timeoutMs: 3e4 });
+    ...args
+  ], { cwd: repository, env, ...options, timeoutMs: 3e4 });
   if (!acceptedExitCodes.includes(result.exitCode) || result.timedOut || result.interrupted || result.signal)
     throw new Error(`Git ${args[0]} failed. Check the checkout and fetch-depth: 0 for PR/diff scans. ${safeLogLines(result.stderr || result.stdout).join("\n")}`);
   return result;
@@ -100036,43 +100047,38 @@ async function checkoutOriginsMatch(repository, event) {
   if (!active.length || !active.every((url2) => originMatches(url2, event.repository, event.serverUrl))) return false;
   return reset < 0 || await git(repository, ["remote", "get-url", "--all", "origin"]) === active.join("\n") + "\n";
 }
-async function requireCleanCheckout(repository, head) {
+async function requireCleanCheckout(repository) {
   const dirty = "The checkout has local changes. Scan a clean checkout.";
   const status = await git(repository, ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=dirty"]);
   if (status) throw new Error(dirty);
-  const { stdout: tracked } = await gitResult(repository, ["ls-files", "--stage", "-v", "-z"], [0], void 0, "latin1");
-  if (/(?:^|\0)[Ss] /u.test(tracked))
-    throw new Error("Scans require a full checkout. Materialize skipped tracked files and retry.");
-  for (const entry of tracked.split("\0")) {
+  const tracked = (await gitResult(repository, trackedEntries, { stdoutEncoding: "latin1" })).stdout.split("\0");
+  for (const entry of tracked) {
+    if (/^[Ss] /u.test(entry))
+      throw new Error("Scans require a full checkout. Materialize skipped tracked files and retry.");
     if (!/^\S 160000 /u.test(entry)) continue;
     const name = Buffer.from(entry.slice(entry.indexOf("	") + 1), "latin1");
     if (!(0, import_node_buffer2.isUtf8)(name)) throw new Error("Cannot inspect a non-UTF-8 submodule path.");
-    let marker2;
+    let child;
     try {
-      marker2 = await containedPath(repository, (0, import_node_path2.join)(name.toString(), ".git"));
+      child = await containedPath(repository, name.toString());
     } catch (error2) {
       if (error2.code === "ENOENT") continue;
       throw error2;
     }
-    const child = (0, import_node_path2.dirname)(marker2);
+    const files = await (0, import_promises.readdir)(child, { withFileTypes: true });
+    if (!files.length) continue;
+    if (!files.some((file) => file.name === ".git" && (file.isFile() || file.isDirectory()))) throw new Error(dirty);
     await requireCheckoutRoot(child);
-    const revision = await commit(child, "HEAD");
-    if (revision !== entry.split(" ")[2]) throw new Error(dirty);
-    await requireCleanCheckout(child, revision);
+    if (await commit(child, "HEAD") !== entry.split(" ")[2]) throw new Error(dirty);
+    await requireCleanCheckout(child);
   }
-  if (!/(?:^|\0)h /u.test(tracked)) return;
+  const flagged = flaggedEntries(tracked);
+  if (!flagged) return;
   const directory = await (0, import_promises.mkdtemp)((0, import_node_path2.join)((0, import_node_path2.resolve)((0, import_node_os.tmpdir)()), "codex-security-git-index-"));
   try {
-    const run = (args, codes = [0]) => gitResult(repository, [
-      "--no-replace-objects",
-      "-c",
-      "core.splitIndex=false",
-      "-c",
-      "core.ignoreStat=false",
-      ...args
-    ], codes, (0, import_node_path2.join)(directory, "index"));
-    await run(["read-tree", "--no-sparse-checkout", head]);
-    if ((await run(["update-index", "--really-refresh"], [0, 1])).exitCode) throw new Error(dirty);
+    const index = (0, import_node_path2.join)(directory, "index");
+    await gitResult(repository, replaceEntries, { index, input: Buffer.from(flagged, "latin1") });
+    if ((await gitResult(repository, refreshIndex, { index, acceptedExitCodes: [0, 1] })).exitCode) throw new Error(dirty);
   } finally {
     await (0, import_promises.rm)(directory, { recursive: true, force: true });
   }
@@ -100095,7 +100101,7 @@ async function resolveTarget(inputs, event) {
   const scannedSha = await commit(repository, "HEAD");
   if (pr && scannedSha !== pr.head) throw new Error("PR scans must check out github.event.pull_request.head.sha, not the merge commit.");
   if (!pr && scannedSha !== event.sha) throw new Error("Checkout HEAD must match GITHUB_SHA. Select the intended branch when dispatching; do not silently check out a different revision.");
-  await requireCleanCheckout(repository, scannedSha);
+  await requireCleanCheckout(repository);
   for (const path7 of inputs.paths) await containedPath(repository, path7);
   let diffBase;
   let emptyDiff = false;
@@ -100104,7 +100110,7 @@ async function resolveTarget(inputs, event) {
     else if (pr) diffBase = (await git(repository, ["merge-base", pr.base, scannedSha])).trim();
     else throw new Error("diff-base is required for diff scans outside pull_request events.");
     if (!SHA.test(diffBase)) throw new Error("Could not resolve the diff base. Fetch full history.");
-    emptyDiff = (await gitResult(repository, ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--quiet", diffBase, scannedSha, "--"], [0, 1])).exitCode === 0;
+    emptyDiff = (await gitResult(repository, ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--quiet", diffBase, scannedSha, "--"], { acceptedExitCodes: [0, 1] })).exitCode === 0;
   }
   const analysisRef = pr ? `refs/pull/${pr.number}/head` : event.ref;
   const publishable = /^refs\/(heads|tags|pull)\//.test(analysisRef);

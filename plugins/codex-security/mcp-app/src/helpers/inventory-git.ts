@@ -5,7 +5,12 @@ import {
   sameFileMetadata,
   sameVersion,
 } from "../scan-read-root.ts";
-import { worktreeConfig } from "../git-worktree.ts";
+import {
+  flaggedEntries,
+  replaceEntries,
+  trackedEntries,
+  worktreeConfig,
+} from "../git-worktree.ts";
 import {
   environmentValue,
   isMissingPathError,
@@ -24,8 +29,10 @@ import { once } from "node:events";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   type BigIntStats,
+  copyFileSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readlinkSync,
   rmSync,
@@ -972,11 +979,18 @@ export function offlineGitEnvironment() {
   return env;
 }
 
-function gitProcess(repo: string, args: string[]) {
+function gitProcess(
+  repo: string,
+  args: string[],
+  index?: string,
+  executable?: string,
+) {
   const root = protectedToolRoot(repo);
-  const command = trustedTools("git", repo, root).next().value;
+  const command = executable ?? trustedTools("git", repo, root).next().value;
   if (!command) return undefined;
   const env = offlineGitEnvironment();
+  if (index) env.GIT_INDEX_FILE = index;
+  env.GIT_OPTIONAL_LOCKS = "0";
   const inherited = inheritedToolPaths();
   return spawnInventoryTool(
     command,
@@ -1091,17 +1105,25 @@ const unavailableGit: ToolResult = {
   stderr: "",
 };
 
-export async function git(repo: string, args: string[]): Promise<ToolResult> {
+export const git = runGit.bind(null, undefined);
+
+async function runGit(
+  executable: string | undefined,
+  repo: string,
+  args: string[],
+  index?: string,
+  input?: Buffer,
+): Promise<ToolResult> {
   try {
     const config = worktreeConfig(args);
     if (config) {
-      const cfg = await git(repo, config.query);
+      const cfg = await runGit(executable, repo, config.query, index);
       if (cfg.status !== 0) return cfg;
       args = config.command(cfg.stdout);
     }
-    const execution = gitProcess(repo, args);
+    const execution = gitProcess(repo, args, index, executable);
     if (execution) {
-      execution.child.stdin!.end();
+      execution.child.stdin!.on("error", () => {}).end(input);
       return await collect(execution);
     }
   } catch (error) {
@@ -1117,7 +1139,9 @@ export function gitLine(data: Buffer): string {
 }
 
 function paths(data: Buffer): string[] {
-  return decodeGitPath(data).split("\0").filter(Boolean);
+  return (windows ? decodeUtf8(data) : decodeGitPath(data))
+    .split("\0")
+    .filter(Boolean);
 }
 export function requireSuccess(result: ToolResult): Buffer {
   if (result.status !== 0)
@@ -1230,6 +1254,7 @@ export function scopedGitListing(
 export async function directoryPaths(
   target: string,
   excluded?: (path: string, literalOnly?: boolean) => boolean,
+  run = git,
 ): Promise<string[] | undefined> {
   const found = new Set<string>();
   async function visitGitlink(directory: string) {
@@ -1243,7 +1268,7 @@ export async function directoryPaths(
     }
   }
   async function visitCheckout(directory: string): Promise<boolean> {
-    const root = await git(directory, ["rev-parse", "--show-toplevel"]);
+    const root = await run(directory, ["rev-parse", "--show-toplevel"]);
     if (root.status !== 0 || !root.stdout.length) {
       // Only the initial scope may fall back to a non-Git inventory.
       if (directory === target) return false;
@@ -1251,7 +1276,7 @@ export async function directoryPaths(
     }
     const repository = canonical(gitLine(root.stdout));
     const prefix = decodeGitPath(
-      requireSuccess(await git(directory, ["rev-parse", "--show-prefix"])),
+      requireSuccess(await run(directory, ["rev-parse", "--show-prefix"])),
     )
       .replace(/\n$/u, "")
       .replace(/\/$/u, "");
@@ -1260,7 +1285,7 @@ export async function directoryPaths(
     if (!sameFile(scope, directory))
       throw new Error("Scan target must stay inside its Git working tree.");
     const ignoreCase = (
-      await git(repository, ["config", "--bool", "core.ignorecase"])
+      await run(repository, ["config", "--bool", "core.ignorecase"])
     ).stdout;
     const { args, selected } = scopedGitListing(
       repository,
@@ -1271,14 +1296,14 @@ export async function directoryPaths(
     );
     async function inGitlink(scope: string) {
       const query = gitlinkQuery(repository, scope, () => ignoreCase);
-      const entries = paths(requireSuccess(await git(repository, query.args)));
+      const entries = paths(requireSuccess(await run(repository, query.args)));
       return !query.entries(entries).next().done;
     }
     if (prefix && selected(prefix) !== undefined && (await inGitlink(prefix))) {
       await visitGitlink(directory);
       return true;
     }
-    const listing = paths(requireSuccess(await git(repository, args)));
+    const listing = paths(requireSuccess(await run(repository, args)));
     for (const name of listing) {
       const parts = selected(name);
       if (!parts?.length) continue;
@@ -1397,14 +1422,7 @@ export function gitlinkQuery(
   }
   if (descendants || paths.length < scope.length)
     paths.push(paths.length ? pattern + "**" : ".");
-  const args = [
-    "--no-literal-pathspecs",
-    "ls-files",
-    "--stage",
-    "-z",
-    "--",
-    ...paths,
-  ];
+  const args = ["--no-literal-pathspecs", ...trackedEntries, "--", ...paths];
   function* entries(records: string[] | undefined) {
     const invalid =
       "Could not inspect Git submodules in the selected working tree.";
@@ -1416,8 +1434,9 @@ export function gitlinkQuery(
       );
     }
     let resolveIndexed: ReturnType<typeof gitPathResolver> | undefined;
-    for (const record of records) {
-      if (!record.startsWith("160000 ")) continue;
+    for (const entry of records) {
+      if (!entry.startsWith("160000 ", 2)) continue;
+      const record = entry.slice(2);
       const tab = record.indexOf("\t");
       const id = record.split(" ")[1];
       const indexed = record.slice(tab + 1);
@@ -1455,30 +1474,47 @@ export function gitlinkQuery(
   return { args, entries };
 }
 
-type Change = [path: string, status: string];
+export const indexPath = [
+  "rev-parse",
+  "--path-format=absolute",
+  "--git-path",
+  "index",
+];
 
-export function diffArgs(args: string[]) {
-  return [
-    "diff",
-    "--ignore-submodules=all",
-    "--raw",
-    "-z",
-    // Rename detection reads base blobs, which a partial clone can omit.
-    "--no-renames",
-    "--diff-filter=AMDT",
-    ...args,
-    "--",
-  ];
+// Preserve staged paths and stats for ordinary files. Check for a concurrent
+// git add after using the copy, since the live index may have been replaced.
+export function comparisonIndex(records: string[] | undefined) {
+  if (!records) throw new Error("Could not inspect the Git index.");
+  const input = encodeGitPath(flaggedEntries(records));
+  if (!input.length) return;
+  const directory = mkdtempSync(resolve(tmpdir(), "codex-security-git-index-"));
+  const file = join(directory, "index");
+  return {
+    file,
+    input,
+    copy(location: Buffer) {
+      const path = fsPath(gitLine(location));
+      const version = () =>
+        lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      const before = version();
+      copyFileSync(path, file);
+      return () => sameVersion(before, version());
+    },
+    [Symbol.dispose]: () => rmSync(directory, { recursive: true, force: true }),
+  };
 }
 
-export function diffEntries(fields: string[]) {
+type Change = [path: string, status: string];
+
+function diffEntries(fields: string[]) {
   const entries: Change[] = [];
   for (let index = 0; index < fields.length;) {
     const [before, after, , , operation] = fields[index++].split(" ");
     const status = operation[0];
     const regular = before.startsWith(":100");
     const path = fields[index++];
-    if (!path) throw new Error("Missing path in Git diff");
+    if (!path || path.split("/").some(invalidComponent))
+      throw new Error("Invalid path in Git diff");
     if (after.startsWith("100")) entries.push([path, status]);
     else if (regular && (status === "D" || status === "T"))
       entries.push([path, "D"]);
@@ -1486,35 +1522,43 @@ export function diffEntries(fields: string[]) {
   return entries;
 }
 
-export function worktreeDiff(staged: Change[], current: Change[]) {
-  // A staged removal may have been undone. Keep removals from the worktree.
-  const files = new Map<string, string>();
-  for (const [path, status] of staged)
-    if (status !== "D") files.set(path, status);
-  for (const [path, status] of current) files.set(path, status);
-  return files;
-}
-
-async function changed(repo: string, args: string[]) {
-  const result = await git(repo, diffArgs(args));
-  if (result.status !== 0 && result.stderr.trim()) {
-    const detail = result.stderr
-      .trim()
-      .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu, unicodeEscape);
-    throw new Error(
-      `Git diff failed with ${result.signal ?? `exit code ${result.status}`}: ${detail}`,
-    );
-  }
-  return diffEntries(paths(requireSuccess(result)));
-}
-
 export async function changedPaths(
   repo: string,
   base: string,
   head: string,
   mode: string,
+  executable?: string,
 ): Promise<Change[]> {
-  if (mode === "revisions") return changed(repo, [`${base}..${head}`]);
+  // Registration has already selected Git outside all protected checkouts.
+  const run = runGit.bind(null, executable);
+  async function changed(args: string[], index?: string) {
+    const result = await run(
+      repo,
+      [
+        "diff",
+        "--ignore-submodules=all",
+        "--raw",
+        "-z",
+        // Rename detection reads base blobs, which a partial clone can omit.
+        "--no-renames",
+        "--diff-filter=AMDT",
+        ...args,
+        "--",
+      ],
+      index,
+    );
+    if (result.status !== 0 && result.stderr.trim()) {
+      const detail = result.stderr
+        .trim()
+        .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu, unicodeEscape);
+      throw new Error(
+        `Git diff failed with ${result.signal ?? `exit code ${result.status}`}: ${detail}`,
+      );
+    }
+    return diffEntries(paths(requireSuccess(result)));
+  }
+
+  if (mode === "revisions") return changed([`${base}..${head}`]);
   function localStatus(path: string, status: string): string | undefined {
     if (isSourceMetadata(path)) return;
     if (status === "D") return status;
@@ -1527,20 +1571,29 @@ export async function changedPaths(
     }
   }
 
-  const selected = worktreeDiff(
-    await changed(repo, ["--cached", base]),
-    await changed(repo, [base]),
-  );
+  const staged = await changed(["--cached", base]);
+  const args = [...trackedEntries, "--others", "--exclude-standard"];
+  const listing = paths(requireSuccess(await run(repo, args)));
+  using index = comparisonIndex(listing);
+  const unchanged = index?.copy(requireSuccess(await run(repo, indexPath)));
+  if (index)
+    requireSuccess(await run(repo, replaceEntries, index.file, index.input));
+  // A staged removal may have been undone. Keep removals from the worktree.
+  const selected = new Map(staged.filter(([, status]) => status !== "D"));
+  for (const change of await changed([base], index?.file))
+    selected.set(...change);
+  if (unchanged && !unchanged())
+    throw new Error("The Git index changed while reading the diff.");
   for (const [path, status] of selected) {
     const chosen = localStatus(path, status);
     if (chosen) selected.set(path, chosen);
     else selected.delete(path);
   }
-  for (const path of paths(
-    requireSuccess(
-      await git(repo, ["ls-files", "--others", "--exclude-standard", "-z"]),
-    ),
-  )) {
+  for (const record of listing) {
+    if (!record.startsWith("? ")) continue;
+    const path = record.slice(2);
+    if (path.replace(/\/$/u, "").split("/").some(invalidComponent))
+      throw new Error("Invalid untracked path.");
     if (!path.endsWith("/")) {
       if (localStatus(path, "A")) selected.set(path, "A");
       continue;
@@ -1551,7 +1604,7 @@ export async function changedPaths(
     const directory = append(repo, path.slice(0, -1));
     if (linkedParent(repo, directory) || !lstat(directory).isDirectory())
       continue;
-    const files = await directoryPaths(directory);
+    const files = await directoryPaths(directory, undefined, run);
     if (!files)
       throw new Error("Could not inspect untracked directory: " + path);
     for (const child of files) {

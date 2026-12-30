@@ -275,6 +275,8 @@ test('a changed submodule commit is nonempty even when Git ignores the submodule
   const event = f.event(f.run('rev-parse', 'HEAD'));
   event.payload.pull_request!.base.sha = base;
   assert.equal((await resolveTarget(f.inputs(), event)).emptyDiff, false);
+  await writeFile(join(f.path, 'lib/stray'), 'untracked');
+  await assert.rejects(resolveTarget(f.inputs(), event), /local changes/);
 });
 test('scan paths must stay inside the checkout without traversing symlinks', async t => {
   const f=await fixture(t);

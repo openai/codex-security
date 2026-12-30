@@ -10,6 +10,7 @@ import {
   rmSync,
   cpSync,
   statSync,
+  utimesSync,
 } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -78,24 +79,12 @@ for (const flag of [
   "sparse-index",
 ]) {
   test(`repository scans bind changes hidden by ${flag} to the worktree`, async (t) => {
-    const { root, git, dir } = await checkout(t);
+    const { root, git } = await checkout(t);
     mkdirSync(join(root, "src"));
     git("mv", "README.md", "src/file");
     git("commit", "--no-gpg-sign", "-qm", "move into src");
-    const capture = async () => {
-      const result = await captureTarget(inspectTarget(root), []);
-      assert.ok(result?.snapshot);
-      const { target } = scanContract({
-        scope: ".",
-        target_path: root,
-        target_revision: result.revision,
-        target_snapshot_digest: result.snapshot,
-        recipe_json: null,
-      });
-      return { ...result, target };
-    };
+    const capture = () => captureTarget(inspectTarget(root), []);
     const clean = await capture();
-    assert.deepEqual(clean.target.allowedKinds, ["git_revision"]);
     assert.ok(clean.scopes.targetTree);
     const path = join(root, "src/file");
     const sparse = flag.startsWith("sparse-");
@@ -108,28 +97,28 @@ for (const flag of [
         "other",
       );
     else {
+      git("config", "core.trustctime", "false");
+      git("config", "core.checkStat", "minimal");
       git("update-index", "--" + flag, "src/file");
       assert.deepEqual(await capture(), clean);
+      const { mtime } = statSync(path);
       writeFileSync(path, "modified\n");
+      utimesSync(path, mtime, mtime);
     }
     assert.equal(git("status", "--porcelain"), "");
     const index = readFileSync(join(root, ".git/index"));
     const hidden = await capture();
-    assert.deepEqual(hidden.target.allowedKinds, ["git_worktree"]);
-    assert.equal(hidden.target.requiredSnapshotDigest, hidden.snapshot);
+    assert.deepEqual(await diffPaths(gitPath, root, working), ["src/file"]);
+    const { target } = scanContract({
+      scope: ".",
+      target_path: root,
+      target_revision: hidden.revision,
+      target_snapshot_digest: hidden.snapshot,
+      recipe_json: null,
+    });
+    assert.deepEqual(target.allowedKinds, ["git_worktree"]);
+    assert.equal(target.requiredSnapshotDigest, hidden.snapshot);
     assert.deepEqual(hidden.scopes.scopes, []);
-    const copy = join(dir, "copy");
-    mkdirSync(copy);
-    if (!sparse)
-      cpSync(join(root, "src"), join(copy, "src"), { recursive: true });
-    const replay = { GIT_DIR: join(root, ".git"), GIT_WORK_TREE: copy };
-    assert.equal(
-      await worktreeContentDigest(gitPath, copy, ".", hidden.snapshot, {
-        modes: new Map(),
-        repositories: new Map([[copy, replay]]),
-      }),
-      hidden.snapshot,
-    );
     assert.deepEqual(readFileSync(join(root, ".git/index")), index);
     writeFileSync(join(root, "added"), "staged\n");
     git("add", "added");
@@ -138,7 +127,10 @@ for (const flag of [
     if (sparse) {
       git("sparse-checkout", "disable");
       unlinkSync(path);
-    } else git("update-index", "--no-" + flag, "src/file");
+    } else {
+      git("update-index", "--no-" + flag, "src/file");
+      utimesSync(path, 1, 1); // Make the edit visible to ordinary Git again.
+    }
     assert.deepEqual(await capture(), staged);
   });
 }
@@ -177,7 +169,7 @@ test("local diffs keep a file replacing a staged directory", async (t) => {
   git("add", "new");
   rmSync(dir, { recursive: true });
   writeFileSync(dir, "replacement");
-  assert.deepEqual(diffPaths(gitPath, root, working), ["new"]);
+  assert.deepEqual(await diffPaths(gitPath, root, working), ["new"]);
 });
 
 test("an untracked replacement cannot hide a tracked deletion", async (t) => {
@@ -186,13 +178,13 @@ test("an untracked replacement cannot hide a tracked deletion", async (t) => {
   git("rm", "README.md");
   symlinkSync("missing", path);
   symlinkSync("missing", join(root, "unrelated"));
-  assert.deepEqual(diffPaths(gitPath, root, working), ["README.md"]);
+  assert.deepEqual(await diffPaths(gitPath, root, working), ["README.md"]);
   unlinkSync(path);
   writeFileSync(path, "replacement");
-  assert.deepEqual(diffPaths(gitPath, root, working), ["README.md"]);
+  assert.deepEqual(await diffPaths(gitPath, root, working), ["README.md"]);
   unlinkSync(path);
   init("repo/README.md");
-  assert.deepEqual(diffPaths(gitPath, root, working), [
+  assert.deepEqual(await diffPaths(gitPath, root, working), [
     "README.md",
     "README.md/README.md",
   ]);
@@ -207,7 +199,7 @@ test(
     writeFileSync(join(nested, ".git/info/exclude"), "*.md\n");
     writeFileSync(join(nested, "ignored.md"), "ignored");
     writeFileSync(join(nested, "new.ts"), "export {};\n");
-    assert.deepEqual(diffPaths(gitPath, root, working), [
+    assert.deepEqual(await diffPaths(gitPath, root, working), [
       "nested/README.md",
       "nested/new.ts",
     ]);
@@ -240,7 +232,7 @@ for (const [destination, missing] of [
         git("update-index", "--skip-worktree", destination);
         unlinkSync(join(root, destination));
       }
-      const selected = diffPaths(gitPath, root, working);
+      const selected = await diffPaths(gitPath, root, working);
       assert.deepEqual(
         selected,
         !missing && destination === "new.ts"

@@ -1,4 +1,9 @@
-import { worktreeConfig } from "../git-worktree";
+import {
+  replaceEntries,
+  refreshIndex,
+  trackedEntries,
+  worktreeConfig,
+} from "../git-worktree";
 import { isUtf8 } from "node:buffer";
 import { spawnSync } from "node:child_process";
 import { createHash, type Hash } from "node:crypto";
@@ -21,6 +26,8 @@ import { setImmediate } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import {
   checkoutGitFlags,
+  comparisonIndex,
+  indexPath,
   decodeGitPath,
   encodeGitPath,
   gitLine,
@@ -712,58 +719,20 @@ async function appendUntracked(
   }
 }
 
-// Replays use the original index with a copied working tree. In both cases
-// keep staged paths but discard flags and cached stats that can hide changes.
-function inspectWorktree(
+function prepareIndex(
   git: string,
   root: string,
-  pathspec: string,
-  args: string[],
-  env?: NodeJS.ProcessEnv,
-  output?: number,
+  index: ReturnType<typeof comparisonIndex>,
+  replay?: NodeJS.ProcessEnv,
 ) {
-  const tracked = checkoutGit(
-    git,
-    root,
-    ["ls-files", "-v", "-z", "--", pathspec],
-    env,
-  );
-  if (tracked.status !== 0) return tracked;
-  if (!/(?:^|\0)[hSs] /u.test(tracked.stdout.toString("latin1")))
-    return checkoutGit(git, root, args, env, undefined, output);
-
-  const staged = checkoutGit(git, root, ["ls-files", "--stage", "-z"], env);
-  if (staged.status !== 0) return staged;
-  const directory = mkdtempSync(
-    join(resolve(tmpdir()), "codex-security-git-index-"),
-  );
-  try {
-    const index = { ...env, GIT_INDEX_FILE: join(directory, "index") };
-    const config = [
-      "-c",
-      "core.splitIndex=false",
-      "-c",
-      "core.ignoreStat=false",
-    ];
-    const seeded = checkoutGit(
-      git,
-      root,
-      [...config, "update-index", "-z", "--index-info"],
-      index,
-      staged.stdout,
-    );
-    if (seeded.status !== 0) return seeded;
-    return checkoutGit(
-      git,
-      root,
-      [...config, ...args],
-      index,
-      undefined,
-      output,
-    );
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+  if (!index) return;
+  const location = checkoutGit(git, root, indexPath, replay);
+  if (location.status !== 0) throw new Error("Could not locate the Git index.");
+  const unchanged = index.copy(location.stdout);
+  const env = { ...replay, GIT_INDEX_FILE: index.file };
+  if (checkoutGit(git, root, replaceEntries, env, index.input).status !== 0)
+    throw new Error("Could not prepare the comparison index.");
+  return { env, unchanged };
 }
 
 export function checkSubmodules(git: string, root: string, pathspec: string) {
@@ -774,9 +743,8 @@ export function checkSubmodules(git: string, root: string, pathspec: string) {
       checkoutGit(git, root, ["config", "--bool", "core.ignorecase"]).stdout,
     true,
   );
-  for (const { id, child } of query.entries(
-    gitRecords(git, root, query.args),
-  )) {
+  const records = gitRecords(git, root, query.args);
+  for (const { id, child } of query.entries(records)) {
     if (!readdirSync(fsPath(child)).length) continue;
     const name = relative(join(root, pathspec), child);
     const gitInfo = (field: string) => {
@@ -793,13 +761,19 @@ export function checkSubmodules(git: string, root: string, pathspec: string) {
         "Initialized Git submodules must be checked out at the revision recorded by the parent repository: " +
           name,
       );
-    const status = inspectWorktree(git, child, ".", [
-      "status",
-      "--porcelain=v1",
-      "-z",
-      "--untracked-files=all",
-      "--ignore-submodules=dirty",
-    ]);
+    using index = comparisonIndex(checkSubmodules(git, child, "."));
+    const status = checkoutGit(
+      git,
+      child,
+      [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=dirty",
+      ],
+      prepareIndex(git, child, index)?.env,
+    );
     if (status.status !== 0)
       throw new Error("Could not inspect Git submodule contents: " + name);
     if (status.stdout.length)
@@ -807,8 +781,8 @@ export function checkSubmodules(git: string, root: string, pathspec: string) {
         "Dirty Git submodules are not supported for remediation integrity checks: " +
           name,
       );
-    checkSubmodules(git, child, ".");
   }
+  return records;
 }
 
 /** Git must already have been selected outside every protected checkout. */
@@ -817,13 +791,19 @@ export async function worktreeContentDigest(
   root: string,
   pathspec: string,
   expected?: ExpectedDigest,
-  copy?: CheckoutReplay,
-  order?: "component",
+  options: {
+    replay?: CheckoutReplay;
+    order?: "component";
+    fullCheckout?: boolean;
+  } = {},
 ) {
+  const { replay: copy, order, fullCheckout } = options;
   const replay = copy?.repositories.get(root);
   if (copy && !replay) return;
   // A replay contains only files already checked in the original worktree.
-  if (!replay) checkSubmodules(git, root, pathspec);
+  const records = replay
+    ? gitRecords(git, root, [...trackedEntries, "--", pathspec], replay)
+    : checkSubmodules(git, root, pathspec);
   const drivers = checkoutGit(
     git,
     root,
@@ -893,12 +873,14 @@ export async function worktreeContentDigest(
         config.push("-c", "include.path=" + file);
       }
       output = openSync(join(temporary, "patch"), "wx+", 0o600);
-      const diff = inspectWorktree(
+      const diff = checkoutGit(
         git,
         root,
-        pathspec,
         [
           ...config,
+          // Keep cleared stats clear for the second comparison.
+          "-c",
+          "diff.autoRefreshIndex=false",
           "--no-literal-pathspecs",
           "diff",
           ...display,
@@ -911,7 +893,8 @@ export async function worktreeContentDigest(
           "--",
           ...paths,
         ],
-        stable ? { ...replay, GIT_DIFF_OPTS: "" } : replay,
+        stable ? { ...env, GIT_DIFF_OPTS: "" } : env,
+        undefined,
         output,
       );
       if (diff.status === 0) return trackedHash(output, stable, hash);
@@ -934,6 +917,7 @@ export async function worktreeContentDigest(
     // HEAD can stay put while reading untracked files yields to other writers.
     if (
       trackedDiff(stable) !== diff ||
+      (index && !index.unchanged()) ||
       !isDeepStrictEqual(untrackedNames(git, root, paths, replay), names)
     )
       return;
@@ -942,12 +926,31 @@ export async function worktreeContentDigest(
       ? matchSnapshot(current, expected, () => calculate(stable, "component"))
       : current;
   }
+  if (fullCheckout && records?.some((record) => /^[Ss] /u.test(record)))
+    throw new Error(
+      "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
+    );
+  using temporary = comparisonIndex(records);
+  const index = prepareIndex(git, root, temporary, replay);
+  const env = index?.env ?? replay;
   // A component-ordered launch snapshot can differ only inside a nested Git inventory.
   if (order) {
     if (untrackedNames(git, root, paths, replay)?.some((p) => p.endsWith("/")))
-      return calculate(true, order);
+      return await calculate(true, order);
     return;
   }
   // Older snapshots included display settings and hunk labels.
-  return matchSnapshot(await calculate(true), expected, () => calculate(false));
+  const digest = await matchSnapshot(await calculate(true), expected, () =>
+    calculate(false),
+  );
+  if (fullCheckout && index) {
+    const refreshed = checkoutGit(git, root, refreshIndex, env);
+    if (refreshed.status === 1)
+      throw new Error(
+        "A tracked file marked assume-unchanged changed since the scan. Run a new scan before validating its findings.",
+      );
+    if (refreshed.status !== 0)
+      throw new Error("Could not refresh the scan target's Git index.");
+  }
+  return digest;
 }
