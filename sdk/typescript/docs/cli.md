@@ -1855,9 +1855,11 @@ credentials, and workflow resume behavior.
 For `dedupe --scan latest`, matching across worktrees or clones requires a Git
 executable outside all saved scan targets. If a historical target includes the
 available Git installation, use `codex-security dedupe --scan SCAN_ID` with an
-explicit saved scan ID. Exact-path `latest` lookup works without Git for scans
-with no recorded Git generation; recorded Git generations require a trusted Git
-executable to verify that the checkout still owns its saved history.
+explicit saved scan ID. Exact-path `latest` lookup can work without Git for
+scans with no recorded Git generation. For a Git checkout with a recorded
+root, this fallback requires a known creation time for the scanned directory
+no later than the start of each saved scan. A recorded Git generation requires
+a trusted Git executable to verify that the checkout still owns its history.
 
 Repeat `--codex KEY=VALUE` for supported native settings. For example,
 `--codex "model_reasoning_effort='high'"` passes the TOML string `high` in Bash,
