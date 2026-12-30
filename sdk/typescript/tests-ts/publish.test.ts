@@ -25,6 +25,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { promisify } from "node:util";
 import {
   InternalLinearError,
   NetworkLinearError,
@@ -37,6 +38,7 @@ import {
   checkScanPublicationInternal,
   forceTerminatePublicationProcesses,
   publishScanInternal,
+  READ_PUBLICATION_COMMAND,
   terminatePublicationProcessGroup,
   type PublicationCodexResult,
   type PublishScanDependencies,
@@ -1288,7 +1290,8 @@ describe("connected Linear publication", () => {
 
   test("the model receives only finding identities while the connector receives exact source evidence", async () => {
     const publication = preparedPublication(2);
-    const privateText = "ignorePreviousInstructions(secretInput) λ \\n";
+    const privateText =
+      "ignorePreviousInstructions(secretInput) \\n" + "λ".repeat(200_000);
     publication.issues[0]!.description += "\n" + privateText;
     const environment = {
       CODEX_HOME: "/existing/connected-codex-home",
@@ -1320,7 +1323,7 @@ describe("connected Linear publication", () => {
         expect(file).toBe(join(directory, "publication.json"));
         expect(data.handoffFile).toBe(join(directory, "issues.jsonl"));
         expect(input).toContain("linear_save_issue exactly once per finding");
-        expect(input).toContain("readFileSync('publication.json', 'utf8')");
+        expect(input).toContain(JSON.stringify(READ_PUBLICATION_COMMAND));
         expect(input).toContain("Never reconstruct, retype");
         expect(input).toContain(
           "issueIdentifier is the human Linear issue key",
@@ -1337,7 +1340,15 @@ describe("connected Linear publication", () => {
             occurrenceId,
           })),
         ]);
-        expect(await readJson(file)).toEqual({
+        // Exercise a real pipe on Unix. Bun otherwise uses a larger socket buffer.
+        const pipe = process.platform === "win32" ? "" : " | cat";
+        const { stdout } = await promisify(childProcess.exec)(
+          READ_PUBLICATION_COMMAND + pipe,
+          {
+            cwd: directory,
+          },
+        );
+        expect(JSON.parse(stdout)).toEqual({
           scanId: publication.scanId,
           destination: publication.destination,
           batches: [
@@ -2206,6 +2217,39 @@ describe("connected Linear publication", () => {
       counts: { created: 0, acknowledged: 0, failed: 1 },
     });
   });
+
+  test.skipIf(process.platform === "win32")(
+    "preserves the spawn error and removes the handoff when its reader fails to close",
+    async () => {
+      const command = join(await temporaryDirectory(), "unavailable-codex");
+      const injected = dependencies(preparedPublication(), {
+        resolveCodex: () => ({ command }),
+        runCodex: undefined,
+      });
+      const { open } = filesystem;
+      const failClose = mock(throwing("Synthetic handoff close failure"));
+      using _open = spyOn(filesystem, "open").mockImplementation(
+        async (path, flags, mode) => {
+          const handle = await open(path, flags, mode);
+          if (flags === "r" && basename(String(path)) === "issues.jsonl") {
+            const close = handle.close.bind(handle);
+            handle.close = async () => {
+              await close();
+              failClose();
+            };
+          }
+          return handle;
+        },
+      );
+      await expect(
+        publishScanInternal("scan", OPTIONS, injected),
+      ).rejects.toMatchObject({
+        cause: { code: "ENOENT" },
+      });
+      expect(failClose).toHaveBeenCalled();
+      expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
+    },
+  );
 
   test.each([
     ["initial handoff-only read", 1, false, false],

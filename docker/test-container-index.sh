@@ -18,7 +18,8 @@ done
 export IMAGE_METADATA='{"labels":{"org.opencontainers.image.version":"1.2.3"}}'
 digest=$(bash "$prepare" amd64.tar arm64.tar release)
 skopeo copy --all --preserve-digests --digestfile copied.digest oci:release:scanner oci:copied:scanner
-[[ $(cat copied.digest) == "$digest" ]]
+copied_digest=$(cat copied.digest)
+[[ $copied_digest == "$digest" ]]
 skopeo inspect --raw oci:copied:scanner > copied.json
 jq -es --argjson metadata "$IMAGE_METADATA" '
   .[2].annotations == $metadata.labels and
