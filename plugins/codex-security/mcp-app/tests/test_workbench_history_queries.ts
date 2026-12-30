@@ -776,6 +776,32 @@ test("only an explained dismissal newer than rediscovery survives until reopenin
   assert.deepEqual(await read(), []);
 });
 
+test("feedback uses decisions on findings from a stopped scan and ignores its unreviewed ones", async (t) => {
+  const { db, path, occurrence } = await history(t, "all");
+  db.prepare(
+    "UPDATE scans SET status='failed',completed_at='2026-01-03T00:00:00Z' WHERE id=?",
+  ).run(ids[1]);
+  occurrence(ids[1], "repeated", "finding-0");
+  const dismiss = db.prepare(
+    "INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at) VALUES(?,'closed','false_positive',?,?)",
+  );
+  const reasons = async () =>
+    (await scanFeedback(path, ids[2])).falsePositives.map(
+      (row: { findingId: string; reason: string }) => [
+        row.findingId,
+        row.reason,
+      ],
+    );
+  dismiss.run("occurrence-0", "Before the stop", "2026-01-02T00:00:00Z");
+  assert.deepEqual(await reasons(), [["finding-0", "Before the stop"]]);
+  dismiss.run("repeated", "After the stop", "2026-01-04T00:00:00Z");
+  dismiss.run("occurrence-1", "Only in the stopped scan", now);
+  assert.deepEqual(await reasons(), [
+    ["finding-0", "After the stop"],
+    ["finding-1", "Only in the stopped scan"],
+  ]);
+});
+
 test("same-target feedback retains the omitted issue with or without a recorded generation", async (t) => {
   const { db, occurrence } = await history(t, "all");
   db.exec("UPDATE scans SET repository_generation='current'");
