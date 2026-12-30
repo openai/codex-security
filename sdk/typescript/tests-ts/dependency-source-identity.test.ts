@@ -1,14 +1,49 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { hash } from "node:crypto";
 import { copyFile, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
+import * as targets from "../src/targets.js";
 import {
+  createDependencyCitationReader,
   readDependencySourceCitation,
   readDependencyTarget,
 } from "../src/validation/source-identity.js";
-import { git } from "./git-fixture.js";
+import { git, initGitFixture } from "./git-fixture.js";
 import { writeSource } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+
+test("citation batches read each commit and path independently", async () => {
+  await using directory = await scopedTemporaryDirectory("source-identity-");
+  const repo = directory.path;
+  const path = "app.js";
+  initGitFixture(repo, { [path]: "before\n", "other.js": "other\n" });
+  const before = git(repo, "rev-parse", "HEAD");
+  writeSource(repo, path, "after\nsecond\n");
+  git(repo, "-c", "core.autocrlf=false", "commit", "-qam", "update");
+  const after = git(repo, "rev-parse", "HEAD");
+  const controller = new AbortController();
+  const cite = createDependencyCitationReader(repo, controller.signal);
+  const range = { path, startLine: 1, endLine: 1 };
+  using calls = spyOn(targets, "gitOutput");
+  const citations = await Promise.all([
+    cite(after, range),
+    cite(before, range),
+    cite(after, { path: "./app.js", startLine: 2, endLine: 2 }),
+    cite(after, { ...range, path: "other.js" }),
+  ]);
+  expect(citations.map((s) => s.excerpt)).toEqual([
+    "after\n",
+    "before\n",
+    "second\n",
+    "other\n",
+  ]);
+  controller.abort(new Error("stop reading"));
+  await expect(cite(after, range)).rejects.toThrow("stop reading");
+  for (const command of ["rev-parse", "ls-tree", "cat-file"])
+    expect(
+      calls.mock.calls.filter(([, args]) => args[0] === command),
+    ).toHaveLength(3);
+});
 
 test("a nested checkout citation hashes the whole selected blob but decodes only the requested lines", async () => {
   await using directory = await scopedTemporaryDirectory("source-identity-");

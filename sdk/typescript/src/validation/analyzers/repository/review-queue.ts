@@ -8,7 +8,7 @@ import {
 import { z } from "zod";
 import type { LedgerEntry, Premise } from "./claim-schemas.js";
 import type { DependencyAttemptStore } from "../../attempt-store.js";
-import { readDependencySourceCitation } from "../../source-identity.js";
+import { createDependencyCitationReader } from "../../source-identity.js";
 import { CodexSecurityError, errorMessage } from "../../../errors.js";
 import type { Claim } from "./claims.js";
 import type { DependencyEvidenceRecord } from "../../evidence-sources.js";
@@ -266,6 +266,7 @@ export async function preparePremises(
   signal: AbortSignal,
   records: ReadonlyMap<string, DependencyEvidenceRecord>,
 ) {
+  const cite = createDependencyCitationReader(directory, signal);
   return Promise.all(
     claims.map(async (c) => {
       const { sources, receiptIds, receiptSelections, dependencies } = c;
@@ -290,11 +291,7 @@ export async function preparePremises(
         receiptSelections ?? [],
         (id) => records.get(id),
       );
-      const verified = await Promise.all(
-        sources.map((s) =>
-          readDependencySourceCitation(directory, revision, s, signal),
-        ),
-      );
+      const verified = await Promise.all(sources.map((s) => cite(revision, s)));
       return {
         id: "premise:" + c.id.replace(/^premise:/u, ""),
         expectedRevision: c.expectedRevision,

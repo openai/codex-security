@@ -160,24 +160,55 @@ function sourceLines(bytes: Buffer, range: SourceRange) {
   return { startLine: range.startLine, endLine, excerpt };
 }
 
+async function readCitationFile(
+  repository: string,
+  commit: string,
+  relativePath: string,
+  signal?: AbortSignal,
+) {
+  const { bytes, path, blob } = await readDependencyGitSource(
+    repository,
+    commit,
+    relativePath,
+    signal,
+  );
+  const contentSha256 = hash("sha256", bytes);
+  return (range: SourceRange) => ({
+    path,
+    commit,
+    blob,
+    contentSha256,
+    ...sourceLines(bytes, range),
+  });
+}
+
 export async function readDependencySourceCitation(
   repository: string,
   commit: string,
   range: SourceRange,
   signal?: AbortSignal,
 ) {
-  const { bytes, path, blob } = await readDependencyGitSource(
-    repository,
-    commit,
-    range.path,
-    signal,
-  );
-  return {
-    path,
-    commit,
-    blob,
-    contentSha256: hash("sha256", bytes),
-    ...sourceLines(bytes, range),
+  const cite = await readCitationFile(repository, commit, range.path, signal);
+  return cite(range);
+}
+
+/** Share in-flight Git reads within one batch, keeping each range check independent. */
+export function createDependencyCitationReader(
+  repository: string,
+  signal?: AbortSignal,
+) {
+  const files = new Map<string, ReturnType<typeof readCitationFile>>();
+  return async (commit: string, range: SourceRange) => {
+    const path = portableRelativePath(range.path, "Git source path");
+    const key = JSON.stringify([commit, path]);
+    let file = files.get(key);
+    if (!file) {
+      file = readCitationFile(repository, commit, path, signal);
+      files.set(key, file);
+    }
+    const cite = await file;
+    signal?.throwIfAborted();
+    return cite(range);
   };
 }
 
