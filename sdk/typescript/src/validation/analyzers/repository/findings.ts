@@ -7,7 +7,12 @@ import type { ScanTokenUsage } from "../../../cost-model.js";
 import { CodexSecurityError } from "../../../errors.js";
 import { prepareFindingPrompt } from "../../../finding-prompt.js";
 import { normalizeGitHubRecords } from "../../../github-findings.js";
-import { asRecord, isRecord } from "../../../record.js";
+import {
+  asRecord,
+  canonicalNumber,
+  isRecord,
+  wireJson,
+} from "../../../record.js";
 import {
   dependencyExclusions,
   type dependencyScopeSchema,
@@ -25,17 +30,11 @@ import {
   readDependencyTarget,
 } from "../../source-identity.js";
 
-// Exports from other tools can leave optional fields null or empty.
-const optionalText = z
-  .string()
-  .nullish()
-  .transform((value) => value?.trim() || undefined);
-// JSON.parse can round IDs outside the safe integer range.
-const optionalId = optionalText.or(z.int().transform(String));
-const finding = z.looseObject({
-  occurrenceId: optionalId,
-  findingId: optionalId,
-  id: optionalId,
+const optionalText = z.string().trim().nullish();
+const idField = optionalText.or(z.int().transform(String));
+const idFields = { occurrenceId: idField, findingId: idField, id: idField };
+const finding = z.object({
+  ...idFields,
   title: optionalText,
   summary: optionalText,
   description: optionalText,
@@ -47,7 +46,17 @@ function findingRows({ contents, json }: FindingInput): unknown[] {
   if (!json) return [{ description: contents }];
   let document: unknown;
   try {
-    document = JSON.parse(contents.replace(/^\uFEFF/u, ""));
+    document = JSON.parse(
+      contents.replace(/^\uFEFF/u, ""),
+      // Keep a rounded fraction as raw JSON so it can't pass as an integer ID.
+      (key, value: unknown, context?: { source?: string }) =>
+        typeof value === "number" &&
+        (key === "source_finding_id" || Object.hasOwn(idFields, key)) &&
+        context?.source &&
+        canonicalNumber(context.source) !== String(value)
+          ? wireJson.rawJSON(context.source)
+          : value,
+    );
   } catch {
     throw new CodexSecurityError("Expected valid JSON in the findings file.");
   }
@@ -100,13 +109,13 @@ function readFindings(inputs: FindingInput[]) {
         `Invalid finding at index ${index}. Expected an object with text fields and IDs that are strings or safe integers.`,
       );
     const data = parsed.data;
-    const title = data.title ?? data.summary ?? data.description;
+    const title = data.title || data.summary || data.description;
     if (!title)
       throw new CodexSecurityError(
         `Finding at index ${index} needs a title, summary or description.`,
       );
     const id =
-      data.occurrenceId ?? data.findingId ?? data.id ?? `finding-${index + 1}`;
+      data.occurrenceId || data.findingId || data.id || `finding-${index + 1}`;
     if (ids.has(id))
       throw new CodexSecurityError(`Duplicate finding ID: ${id}`);
     ids.add(id);
