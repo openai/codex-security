@@ -3,7 +3,14 @@ import type { CodexOptions, ThreadOptions } from "@openai/codex-sdk";
 import { preparedRuntime } from "./support/api-events.js";
 import { policyGit, policyPlugin } from "./support/security-policy.js";
 import { nodeCommand } from "./support/shell.js";
-import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rmdir,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { parse } from "smol-toml";
@@ -1315,6 +1322,17 @@ ca-certificate = "~/certificates/ca.pem"
       );
     },
   );
+
+  test("discards private settings after a failed replacement and permits retry", async () => {
+    const home = await temporaryDirectory();
+    const path = join(home, "config.toml");
+    await mkdir(path);
+    await expect(writeCodexConfig(path, { model: "first" })).rejects.toThrow();
+    expect(await readdir(home)).toEqual(["config.toml"]);
+    await rmdir(path);
+    await writeCodexConfig(path, { model: "second" });
+    expect(parse(await readFile(path, "utf8"))).toEqual({ model: "second" });
+  });
 
   test("writes nested hook tables and numeric overrides as private TOML", async () => {
     const path = join(await temporaryDirectory(), "home", "config.toml");

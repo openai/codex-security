@@ -3,8 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { test, TestContext } from "node:test";
 
-export function testDirectories(context: TestContext | typeof test) {
-  const directories = createTemporaryDirectories(true);
+export function testDirectories(
+  context: TestContext | typeof test,
+  canonicalize = true,
+) {
+  const directories = createTemporaryDirectories(canonicalize);
   context.after(directories.cleanup);
   return directories;
 }
