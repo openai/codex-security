@@ -4267,11 +4267,7 @@ test("receipt client IDs must match exactly once before checkpointing, in any or
 
   reply = "reordered";
   await f.failReadback(await f.prepareFile());
-  f.state.brokenReadback = false;
-  const retry = await f.prepareFile();
-  expect(retry.preview.resumed).toBe(true);
-  const result = await retry.publish();
-  expect(result.verified).toBe(2);
+  const result = await f.verifyAcknowledged(await f.prepareFile(), 2, 4);
   expect(result.counts.created).toBe(2);
   expect(result.receipts[0]!.results.map((item) => item.client_id)).toEqual([
     "item-2",

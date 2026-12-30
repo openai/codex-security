@@ -156,8 +156,12 @@ describe("publish scan to Cloud", () => {
       );
       if (path === invalid) expect(cause).toBeInstanceOf(TypeError);
       else expect(cause).toMatchObject({ code: "ENOENT" });
-      const detail = cause!.message;
-      expect(detail).toContain(path === invalid ? "utf-8" : "ENOENT");
+      const detail = await readFile(path)
+        .then((bytes) =>
+          new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+        )
+        .catch((error: Error) => error.message);
+      expect(cause!.message).toBe(detail);
       const { stdout, stderr } = await expectCliExit(
         2,
         cloud("--csv", path, "--dry-run"),
