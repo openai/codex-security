@@ -649,6 +649,7 @@ async function ensurePullRequest(
   headSha,
   previousSha,
   waitForHead,
+  releaseAppSlug,
 ) {
   if (pull) {
     pull = await github.request("GET", `pulls/${pull.number}`);
@@ -696,11 +697,19 @@ async function ensurePullRequest(
   const marker = `<!-- release-pr-head: ${headSha} -->`;
   const proposalMarker = `<!-- release-pr-proposal: ${hash("sha256", JSON.stringify(plan.files))} -->`;
   const suggestionsMarker = `<!-- release-pr-suggestions: ${hash("sha256", JSON.stringify(plan.generated))} -->`;
-  const previous = comments.findLast((comment) =>
+  const releaseComments = comments.filter(({ user }) => {
+    if (user?.type !== "Bot") return false;
+    // REST appends [bot] to the app slug. GraphQL returns the bare login.
+    const slug = user.login?.replace(/\[bot\]$/u, "");
+    return (
+      slug === "github-actions" || (releaseAppSlug && slug === releaseAppSlug)
+    );
+  });
+  const previous = releaseComments.findLast((comment) =>
     comment.body?.startsWith("<!-- release-pr-head: "),
   );
   const requestReview = !previous?.body.includes(proposalMarker);
-  const reviewRequested = comments.some(
+  const reviewRequested = releaseComments.some(
     (comment) =>
       comment.body?.includes(marker) &&
       comment.body.includes(`@codex review the current head ${headSha}.`),
@@ -725,6 +734,7 @@ async function ensurePullRequest(
 export async function reconcileReleasePullRequest({
   repo,
   github,
+  releaseAppSlug = "",
   dryRun = true,
   waitForHead = delay,
 }) {
@@ -850,6 +860,7 @@ export async function reconcileReleasePullRequest({
           commitSha,
           updatedPullBranch ? headSha : null,
           waitForHead,
+          releaseAppSlug,
         );
     return {
       action: !pull ? "created" : changed ? "updated" : "unchanged",
@@ -872,7 +883,7 @@ const releaseReviewQuery = `query ReleaseReviewPage($owner: String!, $name: Stri
     pullRequest(number: $number) {
       state baseRefName headRefName headRefOid headRepository { nameWithOwner }
       comments(first: 100, after: $after) {
-        nodes { body id: fullDatabaseId }
+        nodes { body id: fullDatabaseId user: author { type: __typename login } }
         pageInfo { hasNextPage endCursor }
       }
     }
@@ -995,6 +1006,7 @@ if (isMain(import.meta.url)) {
   const result = await reconcileReleasePullRequest({
     repo: createGitRepository(directory),
     github: createGitHubClient(repository, token),
+    releaseAppSlug: process.env.RELEASE_APP_SLUG,
     dryRun: process.env.RELEASE_PR_DRY_RUN !== "false",
   });
   console.log(JSON.stringify(result, null, 2));

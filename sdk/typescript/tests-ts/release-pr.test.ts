@@ -246,6 +246,7 @@ class Fixture {
     return reconcileReleasePullRequest({
       repo: this.repo,
       github: this.github.client,
+      releaseAppSlug: this.github.releaseAppSlug,
       dryRun,
       ...(waitForHead && { waitForHead: waitForHead as typeof delay }),
     });
@@ -255,6 +256,8 @@ class Fixture {
 const apiRoot = "https://api.github.com/";
 const repository = "example/release-fixture";
 const token = "synthetic-release-token";
+const actionsBot = { type: "Bot", login: "github-actions[bot]" };
+const commenter = { type: "User", login: "contributor" };
 
 function newPull(number: number, ref: string, title: string, sha: string) {
   return {
@@ -270,7 +273,7 @@ function newPull(number: number, ref: string, title: string, sha: string) {
     html_url: `https://github.com/${repository}/pull/${number}`,
     labels: [] as { name: string }[],
     commits: [sha],
-    comments: [] as { body: string }[],
+    comments: [] as { body: string; user: typeof actionsBot | null }[],
   };
 }
 
@@ -280,6 +283,7 @@ class FakeGitHub {
   readonly writes: string[] = [];
   readonly after = new Map<string, () => void>();
   stale = false;
+  releaseAppSlug = "";
   reviewPage?: (after: string | null, openAfter: string | null) => object;
   readonly client = testClient(async (url, options) => {
     if (new Headers(options.headers).get("Authorization") !== "Bearer " + token)
@@ -340,7 +344,7 @@ class FakeGitHub {
       const { comments } = this.pull(Number(id));
       if (method === "GET") return Response.json(comments);
       if (method === "POST") {
-        comments.push({ body: body.body });
+        comments.push({ body: body.body, user: actionsBot });
         return Response.json({});
       }
     }
@@ -454,7 +458,11 @@ async function laggingPull(title: string) {
         headRefOid: branch,
         headRepository: { nameWithOwner: repository },
         comments: {
-          nodes: comments.map(({ body }, i) => ({ id: String(i + 1), body })),
+          nodes: comments.map(({ body, user }, i) => ({
+            id: String(i + 1),
+            body,
+            user: user && { ...user, login: user.login.replace("[bot]", "") },
+          })),
           pageInfo: last,
         },
       },
@@ -483,6 +491,7 @@ describe("GitHub request transport", () => {
       expect(options.method).toBe("POST");
       const { query, variables } = JSON.parse(String(options.body));
       expect(query).toMatch(/^\s*query\b/u);
+      expect(query).toContain("user: author { type: __typename login }");
       expect(variables).toEqual({
         owner: "example",
         name: "release-fixture",
@@ -655,7 +664,12 @@ describe("release workflow controls", () => {
           event: { repository: { name: "sdk" } },
         },
         steps: {
-          "app-token": { outputs: { token: clientId ? "app-token" : "" } },
+          "app-token": {
+            outputs: {
+              token: clientId ? "app-token" : "",
+              "app-slug": clientId ? "release-writer" : "",
+            },
+          },
         },
       };
       expect(expression(token.if!, context)).toBe(!!clientId);
@@ -665,6 +679,9 @@ describe("release workflow controls", () => {
       expect(interpolate(String(reconcile.env?.["GH_TOKEN"]), context)).toBe(
         clientId ? "app-token" : "workflow-token",
       );
+      expect(
+        interpolate(String(reconcile.env?.["RELEASE_APP_SLUG"]), context),
+      ).toBe(clientId ? "release-writer" : "");
       expect(interpolate(String(token.with?.["repositories"]), context)).toBe(
         "sdk",
       );
@@ -1118,6 +1135,34 @@ describe("rolling release reconciliation", () => {
     expect(comments).toHaveLength(2);
   });
 
+  test.each(["REST", "GraphQL"])(
+    "ignores copied review requests around the release App's proposal on %s",
+    async (api) => {
+      const { fixture, first, comments, page } = await laggingPull(
+        "test: more coverage",
+      );
+      const { github } = fixture;
+      github.stale = api === "GraphQL";
+      github.reviewPage = page;
+      github.releaseAppSlug = "release-writer";
+      const proposal = comments[0]!;
+      proposal.user = { type: "Bot", login: "release-writer[bot]" };
+      github.after.set("PATCH git/refs/heads/" + first.plan.branch, () => {
+        const head = fixture.head(first.plan.branch)!;
+        const body = proposal.body.replaceAll(first.headSha!, head);
+        comments.unshift({ body, user: commenter });
+        comments.push(
+          { body, user: null },
+          { body, user: { type: "Bot", login: "other[bot]" } },
+          { body, user: { type: "User", login: "release-writer" } },
+        );
+      });
+
+      expect((await fixture.run()).reviewRequested).toBe(false);
+      expect(comments).toHaveLength(5);
+    },
+  );
+
   test("requests review using the latest comment across both paginated connections when the PR catches up", async () => {
     const { fixture, first, comments, page } = await laggingPull(
       "test: more coverage",
@@ -1146,9 +1191,11 @@ describe("rolling release reconciliation", () => {
         };
       } else {
         // A new comment arrived on the final read. Number would round these IDs to equality.
+        const user = connection.nodes[0]!.user;
         connection.nodes = [
-          { id: "9007199254740993", body: newer },
-          { id: "9007199254740992", body: initial },
+          { id: "9007199254740993", body: newer, user },
+          { id: "9007199254740992", body: initial, user },
+          { id: "9007199254740994", body: initial, user: commenter },
         ];
       }
       return snapshot;
@@ -1210,16 +1257,17 @@ describe("rolling release reconciliation", () => {
   );
 
   test("requests review when the proposal changes back to previously reviewed content", async () => {
-    const { fixture, first } = await Fixture.withInitialPull();
+    const { fixture, first, pull } = await Fixture.withInitialPull();
     const mergedPull = fixture.github.pull(1);
     mergedPull.title = "feat: reworded feature";
     expect((await fixture.run()).reviewRequested).toBe(true);
     mergedPull.title = "feat: initial feature";
+    pull.comments.push({ body: pull.comments[0]!.body, user: commenter });
     const restored = await fixture.run();
     expect(restored.plan.files).toEqual(first.plan.files);
     expect(restored.headSha).not.toBe(first.headSha);
     expect(restored.reviewRequested).toBe(true);
-    expect(fixture.github.pull(first.pull!).comments).toHaveLength(3);
+    expect(pull.comments).toHaveLength(4);
   });
 
   test("recomputes when main moves during the update", async () => {
