@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import {
   affectedByFrozenVersion,
   affectedByOsvEntry,
@@ -500,6 +500,23 @@ test("Pub ranges follow pub_semver order", () => {
   const listed = { versions: ["0.3.5"] };
   expect(affectedByOsvEntry("Pub", "0.3.5", listed)).toBe(true);
   expect(affectedByOsvEntry("Pub", "0.3.5+1", listed)).toBe(false);
+});
+
+test("Pub bounds integer conversion without losing padding on text labels", () => {
+  const padding = "0".repeat(1000);
+  const overflow = "9".repeat(1000);
+  const listed = (version: string, other: string) =>
+    affectedByOsvEntry("Pub", version, { versions: [other] });
+  using integers = spyOn(globalThis, "BigInt");
+  expect(listed(`${padding}1.0.0+${padding}`, "1.0.0+0")).toBe(true);
+  expect(listed(`${overflow}.0.0`, "1.0.0")).toBeUndefined();
+  for (const sep of ["-", "+"]) {
+    expect(listed(`1.0.0${sep}0${overflow}`, `1.0.0${sep}${overflow}`)).toBe(
+      false,
+    );
+  }
+  // Signed 64-bit integers have at most 19 decimal digits.
+  expect(integers.mock.calls.every(([n]) => String(n).length <= 19)).toBe(true);
 });
 
 const action = { ecosystem: "GitHub Actions", name: "example" };

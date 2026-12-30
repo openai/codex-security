@@ -434,9 +434,10 @@ function remoteRepository(
           scpStyle ? name.replace(/%2520/gu, "%20") : name,
         )
       : undefined;
+  // Keep the separator inside the path during normalization. A .git before
+  // a literal ? or # is still part of the name Git sends to upload-pack.
   const repository = suffix
-    ? key(origin + name + "?") +
-      "\0" +
+    ? key(origin + name + "\0") +
       suffix[0].replace(/\/$/u, "").replace(/\.git$/u, "")
     : key(azure ?? origin + name);
   return {

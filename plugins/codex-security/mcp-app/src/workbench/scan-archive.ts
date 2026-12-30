@@ -1,4 +1,4 @@
-import { hash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   lstatSync,
@@ -9,11 +9,19 @@ import {
   rmdirSync,
 } from "node:fs";
 import { expandHome } from "../helpers/resolve-security-md";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  join,
+  resolve,
+  sep,
+  toNamespacedPath,
+} from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { isWithin } from "../trusted-executable";
-import { resolvedPathText } from "../helpers/helper-files";
-import { ancestors } from "../helpers/inventory-paths";
+import { isWithin, windowsUnsafePathComponent } from "../windows-path";
+import { previousSibling, shortArchivePrefix } from "../scan-archive-path";
+import { normalizePath, resolvedPathText } from "../helpers/helper-files";
+import { ancestors, windows } from "../helpers/inventory-paths";
 import { openScanReadRoot, requireScanParents } from "../scan-read-root";
 import { recordedCheckoutRoots } from "./repository-scope";
 import {
@@ -23,7 +31,7 @@ import {
 import { confirmTransaction, transaction, type SyncValue } from "./transaction";
 
 export function requireScanDirectory(dir: string) {
-  if (process.platform === "win32") {
+  if (windows) {
     const root = openScanReadRoot(dir);
     try {
       root.verify();
@@ -58,20 +66,32 @@ export type RestoreArchive = {
 const invalid =
   "The archived scan must be a previous sibling of the scan directory.";
 
-function shortPrefix(path: string) {
-  return `.previous-${hash("sha256", basename(path))}-`;
-}
-
-export function previousSibling(dir: string, sibling: string) {
-  return (
-    dirname(sibling) === dirname(dir) &&
-    (sibling.startsWith(dir + ".previous-") ||
-      basename(sibling).startsWith(shortPrefix(dir)))
-  );
+// Older Windows scans could store the extended spelling of a canonical directory.
+function spellings(path: string) {
+  return [path, toNamespacedPath(path)] as const;
 }
 
 function owner(db: DatabaseSync, dir: string) {
-  return db.prepare("SELECT id,status FROM scans WHERE scan_dir=?").get(dir);
+  const rows = db
+    .prepare("SELECT id,status FROM scans WHERE scan_dir IN (?,?)")
+    .all(...spellings(dir));
+  if (rows.length > 1)
+    throw new Error("Multiple scans claim the same output directory.");
+  return rows[0];
+}
+
+export function rebaseArchivePath(dir: string, archive: string, path: string) {
+  const key = (p: string) => (windows ? p.toLowerCase() : p);
+  const root = spellings(dir).find(
+    (base) => key(path.slice(0, base.length)) === key(base),
+  );
+  if (!root) return;
+  const suffix = path.slice(root.length);
+  if (suffix && !suffix.startsWith(sep)) return;
+  // A verbatim filename ending in a dot or space can have an ordinary sibling.
+  return root !== dir && windowsUnsafePathComponent(suffix)
+    ? toNamespacedPath(archive) + suffix
+    : archive + suffix;
 }
 
 function relocate(
@@ -88,28 +108,21 @@ function relocate(
   );
   db.prepare(
     `UPDATE finding_workflows SET scan_dir=?,
-    results_json=CASE WHEN json_extract(results_json,'$.scan.sarifPath')=?
+    results_json=CASE WHEN json_extract(results_json,'$.scan.sarifPath') IN (?,?)
       THEN json_set(results_json,'$.scan.sarifPath',?) ELSE results_json END
-    WHERE scan_id=? AND scan_dir=?`,
+    WHERE scan_id=? AND scan_dir IN (?,?)`,
   ).run(
     archive,
-    join(dir, "exports/results.sarif"),
+    ...spellings(join(dir, "exports/results.sarif")),
     join(archive, "exports/results.sarif"),
     id,
-    dir,
+    ...spellings(dir),
   );
-  // Preserve lexical '..' components as pathlib does. Unrelated paths must
-  // stay untouched, even for files that no longer exist in the archive.
+  // Preserve '..' and match only the old root, even for missing files.
   db.function("archive_path", (input) => {
-    if (typeof input !== "string" || input === "" || input.startsWith("//"))
+    if (typeof input !== "string" || (!windows && input.startsWith("//")))
       return input;
-    const path =
-      process.platform === "win32"
-        ? input.replaceAll("/", sep)
-        : input.replace(/\/+(?:\.\/+)*/gu, "/").replace(/\/\.?$/u, "");
-    return path === dir || path.startsWith(dir + sep)
-      ? archive + path.slice(dir.length)
-      : input;
+    return rebaseArchivePath(dir, archive, normalizePath(input)) ?? input;
   });
   const tables = {
     scan_artifacts: ["path"],
@@ -141,6 +154,8 @@ function protectArchivePaths(
   freshOutput = false,
 ) {
   const endpoints = sibling ? [dir, sibling] : [dir];
+  const contains = (path: string) =>
+    endpoints.some((base) => isWithin(base, path));
   const paths = db
     .prepare("PRAGMA database_list")
     .all()
@@ -153,11 +168,8 @@ function protectArchivePaths(
     for (const path of ancestors(configured))
       paths.push(resolvedPathText(path, false));
   if (
-    endpoints.some(
-      (base) =>
-        (locks && isWithin(locks, base)) ||
-        paths.some((path) => isWithin(base, path)),
-    )
+    paths.some(contains) ||
+    (locks && endpoints.some((base) => isWithin(locks, base)))
   )
     throw new Error(
       "Cannot archive or restore output overlapping the workbench state or active database.",
@@ -166,9 +178,10 @@ function protectArchivePaths(
   const nested = db.prepare(
     "SELECT 1 FROM scans WHERE instr(scan_dir, ?) = 1 LIMIT 1",
   );
+  const names = windows ? endpoints.flatMap(spellings) : endpoints;
   if (
     (sibling && owner(db, sibling)) ||
-    endpoints.some((base) => nested.get(base + sep))
+    names.some((base) => nested.get(base + sep))
   )
     throw new Error(
       "Cannot archive or restore output containing another registered scan.",
@@ -182,20 +195,28 @@ function protectArchivePaths(
       "Cannot archive or restore output without verifying the saved checkout boundaries.",
     );
   for (const checkout of checkouts) {
-    if (endpoints.some((base) => isWithin(base, checkout)))
+    if (contains(checkout))
       throw new Error(
         "Cannot archive or restore output containing a saved checkout.",
       );
   }
 }
 
+function confirmChange(dir: string) {
+  const before = lstatSync(dir, { bigint: true });
+  confirmTransaction("Scan registration canceled before changing the output.");
+  const after = lstatSync(dir, { bigint: true });
+  if (before.dev !== after.dev || before.ino !== after.ino)
+    throw new Error("Scan output changed before it could be archived.");
+}
+
 function archiveDestination(dir: string) {
   // Reserve eight suffix bytes to keep legacy archive names compatible.
   const short = Buffer.byteLength(basename(dir) + ".previous-") + 8 > 255;
   const prefix = short
-    ? join(dirname(dir), shortPrefix(dir))
+    ? join(dirname(dir), shortArchivePrefix(basename(dir)))
     : dir + ".previous-";
-  if (process.platform !== "win32") return mkdtempSync(prefix);
+  if (!windows) return mkdtempSync(prefix);
   // Windows mkdtemp fails beyond MAX_PATH and Windows directory renames
   // require an absent destination. The rename itself rejects a racing directory.
   const candidate = prefix + randomBytes(6).toString("base64url");
@@ -216,18 +237,6 @@ export function archiveTransaction<T extends SyncValue>(
   const { scanDir: dir, archiveExisting } = args;
   let moved: string | undefined;
   let undoResume: (() => void) | undefined;
-  let confirmed = false;
-  function confirmChange() {
-    if (!args.confirmOutput || confirmed) return;
-    const before = lstatSync(dir, { bigint: true });
-    confirmTransaction(
-      "Scan registration canceled before changing the output.",
-    );
-    const after = lstatSync(dir, { bigint: true });
-    if (before.dev !== after.dev || before.ino !== after.ino)
-      throw new Error("Scan output changed before it could be archived.");
-    confirmed = true;
-  }
   function archive() {
     let sibling = args.archivedScanDir;
     if (sibling !== undefined) {
@@ -262,19 +271,19 @@ export function archiveTransaction<T extends SyncValue>(
         throw new Error(
           "The archived scan directory is required to preserve existing scan artifacts.",
         );
-      confirmChange();
+      if (args.confirmOutput) confirmChange(dir);
       requireScanDirectory(dir);
       sibling = archiveDestination(dir);
       try {
         renameSync(dir, sibling);
       } catch (error) {
         // Only POSIX owns an empty reservation at this path.
-        if (process.platform !== "win32") rmdirSync(sibling);
+        if (!windows) rmdirSync(sibling);
         throw error;
       }
       moved = sibling;
       mkdirSync(dir, { mode: 0o700 });
-      if (process.platform !== "win32") chmodSync(dir, 0o700);
+      if (!windows) chmodSync(dir, 0o700);
     }
     if (previous) relocate(db, String(previous.id), dir, sibling, now);
     return sibling;
@@ -289,7 +298,7 @@ export function archiveTransaction<T extends SyncValue>(
   function submit() {
     const result = register(archive);
     if (resume) {
-      confirmChange();
+      if (args.confirmOutput && !moved) confirmChange(dir);
       undoResume = registerResumeIdentity(db, dir, resume);
     }
     return result;
@@ -323,7 +332,7 @@ export function restoreArchive(db: DatabaseSync, args: RestoreArchive) {
     if (lstatSync(scanDir, { throwIfNoEntry: false })) {
       requireScanDirectory(scanDir);
       // Both rmdir and a POSIX directory rename reject nonempty destinations.
-      if (process.platform === "win32") rmdirSync(scanDir);
+      if (windows) rmdirSync(scanDir);
     }
     renameSync(archivedScanDir, scanDir);
     return { ...result, disposition: "restored" };
