@@ -408,7 +408,7 @@ export function completeCli(
   shell: z.infer<typeof completionShell>,
   argv: readonly string[],
 ) {
-  const words = argv[0] === "--" ? argv.slice(1) : [...argv];
+  const words = argv[0] === "--" ? argv.slice(1) : argv;
   if (words.length === 0)
     return [CLI_NAME, ...(cliOptions.aliases ?? [])]
       .map((name) => registerShell(shell, name))
@@ -416,26 +416,27 @@ export function completeCli(
   const index = Number(process.env["_COMPLETE_INDEX"] ?? words.length - 1);
   if (!Number.isSafeInteger(index) || index < 0 || index > words.length)
     return "";
-  // Keep completed option values out of Incur's command walk. A field
-  // like "findings" can also name a command. Leave the cursor word alone.
+  // Join completed options on each side of the cursor so Incur cannot
+  // mistake a value like "findings" for a command.
   function context(start: number, end: number) {
-    const args = words.slice(start, end);
-    for (let i = 0; i + 1 < args.length; i++) {
-      const flag = args[i]!;
-      const value = args[i + 1]!;
-      if (flag === "--") break;
-      if (shell === "bash" && flag.startsWith("--") && value === "=") {
-        // Bash splits --name=value in COMP_WORDS.
-        if (i + 2 === args.length) break;
-        args.splice(i, 3, `${flag}=${args[i + 2]}`);
-      } else if (FRAMEWORK_VALUE_OPTIONS.has(flag) && !value.startsWith("-")) {
-        args.splice(i, 2, `${flag}=${value}`);
-      }
+    const args: string[] = [];
+    for (let i = start; i < end; i++) {
+      const flag = words[i]!;
+      if (flag === "--" || i + 1 === end) return args.concat(flag);
+      const next = words[i + 1]!;
+      if (shell === "bash" && flag.startsWith("--") && next === "=") {
+        if (i + 2 === end) return args.concat(flag, "=");
+        args.push(`${flag}=${words[i + 2]}`);
+        i += 2;
+      } else if (FRAMEWORK_VALUE_OPTIONS.has(flag) && !next.startsWith("-")) {
+        args.push(`${flag}=${next}`);
+        i++;
+      } else args.push(flag);
     }
     return args;
   }
   const before = context(0, index);
-  if (before.includes("--")) return Completions.format(shell, []);
+  if (before.at(-1) === "--") return Completions.format(shell, []);
   let current = words[index] ?? "";
   // Replace the entire word unless Bash split off the equals sign.
   let prefix = current.match(/^--[\w-]+=/u)?.[0];
@@ -458,8 +459,6 @@ export function completeCli(
     // The command or its options can follow the cursor. Leave out the
     // format being edited and any literal arguments after the terminator.
     const args = [...before.slice(1, -1), ...context(index + 1, words.length)];
-    const end = args.indexOf("--");
-    if (end !== -1) args.length = end;
     const commandIndex = firstNonGlobal(args, 0, true);
     const command = args[commandIndex];
     const { commandPath, dependencyReport } = selectCommand(
