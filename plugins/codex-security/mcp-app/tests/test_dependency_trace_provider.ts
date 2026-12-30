@@ -474,6 +474,7 @@ test("discovery distinguishes text leads from files with structural analyzers", 
     "prod.Dockerfile": recipe,
   };
   const manifests = [
+    ".github/requirements/lint.txt",
     "dart/pubspec.lock",
     "dart/pubspec.yaml",
     "dotnet/App.csproj",
@@ -488,8 +489,11 @@ test("discovery distinguishes text leads from files with structural analyzers", 
     "gradle/libs.versions.toml",
     "php/composer.json",
     "php/composer.lock",
+    "python/dev-requirements.txt",
     "python/pdm.lock",
     "python/pylock.toml",
+    "python/requirements/base.txt",
+    "python/requirements/extras/video.txt",
     "ruby/example.gemspec",
     "swift/Package.resolved",
     "swift/Package.swift",
@@ -499,6 +503,8 @@ test("discovery distinguishes text leads from files with structural analyzers", 
     ...Object.fromEntries(manifests.map((file) => [file, '"ffmpeg"\n'])),
     "dotnet/App.csproj.user": "ffmpeg\n",
     "docs/guide.md": "image_lib decode ffmpeg\n",
+    "docs/notes.txt": "image_lib ffmpeg\n",
+    "python/requirements/README.md": "ffmpeg\n",
     "batch/consumer.js": "decoder.decode(input);\n",
     "preview/consumer.js": "decoder.decode(input);\n",
     "batch/package.json": '{"dependencies":{"image_lib":"1"}}\n',
@@ -556,12 +562,14 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
     ".gitignore": "vendor/\n",
     "vendor/lib.py": "before",
     "vendor/package.json": "before",
+    "vendor/requirements/base.txt": "before",
     "vendor/old/untrusted.py": "before",
   });
   await git("add", "-f", "vendor");
   await writeSources(root, {
     "vendor/lib.py": "image_lib",
     "vendor/package.json": "image_lib",
+    "vendor/requirements/base.txt": "image_lib",
     "vendor/ignored.py": "image_lib",
     "vendor/catalog-info.yaml": "kind: Component\n",
     "new.txt": "image_lib",
@@ -580,10 +588,10 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
       signal,
     );
     assert.equal(result.complete, true, result.reason ?? "incomplete");
-    const manifest = "vendor/package.json";
+    const manifests = ["vendor/package.json", "vendor/requirements/base.txt"];
     assert.deepEqual(
       result.textMatches?.map(({ source }) => source).sort(),
-      kind === "search" ? ["vendor/lib.py", manifest] : [manifest],
+      kind === "search" ? ["vendor/lib.py", ...manifests] : manifests,
     );
     return result.next.map(({ kind, path }) => [kind, path]).sort();
   };

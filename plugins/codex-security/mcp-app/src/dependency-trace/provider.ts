@@ -65,7 +65,7 @@ const PROJECT_CONFIG_GLOB = `{*.yaml,*.yml,*.json,*.toml,*.tf,*.hcl,BUILD,BUILD.
 const MANIFEST_GLOB = `{${[
   "package.json,package-lock.json,npm-shrinkwrap.json,pnpm-lock.yaml,yarn.lock,bun.lock",
   "Cargo.toml,Cargo.lock,go.mod,go.sum",
-  "pyproject.toml,uv.lock,poetry.lock,pdm.lock,pylock.toml,Pipfile,Pipfile.lock,requirements*.txt,setup.cfg,setup.py",
+  "pyproject.toml,uv.lock,poetry.lock,pdm.lock,pylock.toml,Pipfile,Pipfile.lock,*requirements*.txt,setup.cfg,setup.py",
   CONTAINER_CONFIG_PATTERNS,
   "*.Containerfile",
   "BUILD,BUILD.bazel,MODULE.bazel,MODULE.bazel.lock,WORKSPACE,WORKSPACE.bazel,*.bzl",
@@ -75,6 +75,8 @@ const MANIFEST_GLOB = `{${[
   "composer.json,composer.lock,mix.exs,mix.lock",
   "pubspec.yaml,pubspec.lock,Package.swift,Package.resolved",
 ].join(",")}}`;
+// Python projects also split requirements into a folder, as requirements/base.txt.
+const REQUIREMENTS_FILE = /(?:^|\/)requirements\/.+\.txt$/u;
 const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const languages: Record<string, string> = {
   ".go": "go",
@@ -92,6 +94,12 @@ const languages: Record<string, string> = {
 const sourceGlob = `{${Object.keys(languages)
   .map((ext) => "*" + ext)
   .join(",")}}`;
+
+function isManifestLead(path: string): boolean {
+  return (
+    matchesGlob(basename(path), MANIFEST_GLOB) || REQUIREMENTS_FILE.test(path)
+  );
+}
 
 function isTraceSourceFile(path: string): boolean {
   return Object.hasOwn(languages, extname(path));
@@ -142,7 +150,7 @@ function nativeDiagnostics(stdout: string): string {
 
 // Git and rg write raw POSIX bytes in NUL-delimited lists. A replacement
 // character from lossy decoding could refer to a different worktree file.
-function decodePaths(bytes: Buffer, include?: (filename: string) => boolean) {
+function decodePaths(bytes: Buffer, include?: (path: string) => boolean) {
   const paths = new Set<string>();
   let reason: string | undefined;
   let start = 0;
@@ -155,7 +163,7 @@ function decodePaths(bytes: Buffer, include?: (filename: string) => boolean) {
     const entry = bytes.subarray(start, end);
     start = end + 1;
     const path = entry.toString();
-    if (include && !include(basename(path))) continue;
+    if (include && !include(path)) continue;
     if (isUtf8(entry)) paths.add(path);
     else reason = "A discovered path was not UTF-8.";
   }
@@ -725,7 +733,7 @@ export function localProvider(
   async function findTrackedIgnored(
     list: ReturnType<typeof listGitFiles>,
     dir: string,
-    include: (filename: string) => boolean,
+    include: (path: string) => boolean,
     searchArgs: string[],
     files: Set<string>,
     signal: AbortSignal,
@@ -1234,12 +1242,18 @@ export function localProvider(
             ? isTraceSourceFile
             : isDependencyManifest;
           const leadGlobs = manifests
-            ? [MANIFEST_GLOB]
-            : [MANIFEST_GLOB, sourceGlob];
+            ? [MANIFEST_GLOB, "*.txt"]
+            : [MANIFEST_GLOB, "*.txt", sourceGlob];
           let ignoredFiles: ReturnType<typeof listGitFiles> | undefined;
           async function matchingFiles(structural: boolean) {
             if (!structural && symbolSearch)
               return { files: new Set<string>() };
+            // ripgrep types match filenames only, so check the folder here.
+            const include = (name: string) =>
+              isStructural(name) === structural &&
+              (structural ||
+                isManifestLead(name) ||
+                (!manifests && isTraceSourceFile(name)));
             const globs = structural ? [structuralGlob] : leadGlobs;
             const types = globs.flatMap((glob) => [
               "--type-add",
@@ -1274,7 +1288,10 @@ export function localProvider(
                   "files",
                 );
             verify();
-            const { paths: matched, reason: invalidPath } = decodePaths(stdout);
+            const { paths: matched, reason: invalidPath } = decodePaths(
+              stdout,
+              (name) => include(toRelative(name)),
+            );
             let reason = truncated ? "File discovery did not finish." : gitGap;
             if (git && !reason) {
               ignoredFiles ??= listGitFiles(
@@ -1286,11 +1303,7 @@ export function localProvider(
               reason = await findTrackedIgnored(
                 ignoredFiles,
                 path,
-                (name) =>
-                  isStructural(name) === structural &&
-                  (structural ||
-                    matchesGlob(name, MANIFEST_GLOB) ||
-                    (!manifests && isTraceSourceFile(name))),
+                include,
                 searchArgs,
                 matched,
                 signal,

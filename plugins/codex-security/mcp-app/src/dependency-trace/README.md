@@ -12,7 +12,7 @@ File and directory lists have no count cutoff. Collection does not cap the total
 
 A session binds its reads to the original checkout. If the checkout or search directory is replaced during discovery, start a new session. An incomplete filename list leaves coverage incomplete even when some files matched.
 
-Manifest searches return text matches in package declarations and lockfiles, including .NET, PHP, Elixir, Dart, Swift and Gradle version catalogs. Only `package.json`, `Dockerfile` and `Containerfile` have analyzers that can turn a match into a cited dependency.
+Manifest searches return text matches in package declarations and lockfiles, including .NET, PHP, Elixir, Dart, Swift and Gradle version catalogs. Python requirements are read from `*requirements*.txt` and from `.txt` files under a `requirements` folder. Only `package.json`, `Dockerfile` and `Containerfile` have analyzers that can turn a match into a cited dependency.
 
 The host graph and candidate registry receive the full collected results before the model's view is limited to pages of 128 items and 32 KiB.
 Paging does not discard candidates or mark completed collection incomplete.
