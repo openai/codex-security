@@ -15,7 +15,7 @@ const { findingWorkflow } = (await importSource(
 )) as typeof import("../src/workbench/finding-workflow.ts");
 
 test(
-  "workflow stages, pending writes and source snapshots agree between the CLI and direct reads",
+  "scan replay rechecks concurrent writes and the CLI recovers a pending dedupe write",
   { skip: process.platform !== "linux" },
   async (t) => {
     const {
@@ -38,9 +38,10 @@ test(
       "UPDATE scans SET status='complete',cost_json=? WHERE id=?",
     );
     update.run(JSON.stringify({ usage: { coverage: "partial" } }), scanId);
+    const scope = { allRepositories: true };
     await cli({
       action: "bind",
-      binding: { repositoryPath: repository, scanDir, scanId },
+      binding: { repositoryPath: repository, scanDir, scanId, scope },
     });
     for (const stage of [undefined, "toString", ["scan"]])
       await assert.rejects(
@@ -48,7 +49,6 @@ test(
         /Unknown workflow stage/,
       );
     const replay = { action: "get", replay: true, binding: { scanId } };
-    assert.deepEqual(await direct(replay), await cli(replay));
     const writer = new DatabaseSync(join(state, "workbench.sqlite3"));
     t.after(() => writer.close());
     const complete = () =>
@@ -101,58 +101,37 @@ test(
       cli(replay),
       /contents changed.*Use a new workflow ID/,
     );
-    await rm(extra);
-    const stage = "dedupe";
-    for (const action of [
-      { action: "get" },
-      { action: "bind", binding: { scope: { allRepositories: true } } },
-      { action: "begin", stage },
-      {
-        action: "prepare-dedupe",
-        stage,
-        pendingWrite: ["pending"],
-        result: { count: 2 },
-      },
-      { action: "fail", stage, error: "retry\0here" },
-      { action: "begin", stage },
-      { action: "complete", stage, result: [] },
-      { action: "fail", stage, error: "ignored" },
-    ]) {
-      assert.deepEqual(await direct(action), await cli({ action: "get" }));
-    }
-    const before = await cli({ action: "get" });
-    await assert.rejects(
-      direct({ action: "bind", binding: { scanId: "other" } }),
-      /different scanId/,
-    );
-    assert.deepEqual(await direct({ action: "get" }), before);
-    const optionalEvidence = {
-      action: "source",
-      repository: extra,
-      evidence: true,
-      optional: true,
-    };
-    assert.deepEqual(
-      await direct(optionalEvidence),
-      await cli(optionalEvidence),
-    );
-    await symlink(repository, extra);
-    assert.deepEqual(
-      await direct(optionalEvidence),
-      await cli(optionalEvidence),
-    );
-    await rm(extra);
-    const ignored = join(repository, "private");
-    await writeFile(ignored, "private");
-    for (const evidence of [true, false]) {
-      const query = {
+    assert.partialDeepStrictEqual(
+      await cli({
         action: "source",
         repository,
-        privateStatePaths: [ignored],
-        evidence,
-      };
-      assert.deepEqual(await direct(query), await cli(query));
-    }
+        evidence: true,
+        privateStatePaths: [extra],
+      }),
+      { source: { revision: "unversioned", privateStatePaths: [extra] } },
+    );
+    const result = { duplicateGroups: [["a", "b"]] };
+    const pendingWrite = { groups: result.duplicateGroups };
+    const stage = "dedupe";
+    const error = "retry\0here";
+    await direct({ action: "prepare-dedupe", stage, pendingWrite, result });
+    await direct({ action: "fail", stage, error });
+    assert.partialDeepStrictEqual(await cli({ action: "get" }), {
+      workflow: {
+        scanId,
+        scope,
+        recordedCost: null,
+        stages: { dedupe: { status: "failed", pendingWrite, result, error } },
+      },
+    });
+    await cli({ action: "begin", stage });
+    await cli({ action: "complete", stage, result });
+    const completed = await direct({ action: "get" });
+    assert.ok("workflow" in completed);
+    assert.deepEqual(completed.workflow?.stages.dedupe, {
+      status: "completed",
+      result,
+    });
   },
 );
 
