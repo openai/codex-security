@@ -781,20 +781,22 @@ test.each([
   },
 );
 
-test("Maven ranges clear fixed releases despite named versions in the list", () => {
-  const entry = {
-    ...ecosystemRange([{ introduced: "0" }, { fixed: "32.0.0-android" }]),
-    versions: ["r03", "r09", "31.1-jre"],
-  };
-  const affected = (version: string) =>
-    affectedByOsvEntry("Maven", version, entry);
-  for (const version of ["32.0.0-android", "33.4.0-jre"])
-    expect(affected(version)).toBe(false);
-  for (const version of ["r09", "31.1-jre", "30.0-jre"])
-    expect(affected(version)).toBe(true);
-  // An unsupported version that starts with a number could still match.
-  entry.versions.push("33.4.0_1");
-  expect(affected("33.4.0-jre")).toBeUndefined();
+test("named Maven releases do not obscure a fix in an OSV range", () => {
+  const fixed = "32.0.0-android";
+  const range = ecosystemRange([{ introduced: "0" }, { fixed }]);
+  const affected = (version: string, ...versions: string[]) =>
+    affectedByOsvEntry("Maven", version, { ...range, versions });
+  expect(affected(fixed, "r09")).toBe(false);
+  expect(affected("33.4.0-jre", "r03", "r09", "31.1-jre")).toBe(false);
+  expect(affected("33.4.0-jre", "r09", "33.4-jre")).toBe(true);
+  expect(affected("r09", "r09")).toBe(true);
+  expect(affected("30.0-jre", "r09")).toBe(true);
+  expect(affected("33.4.0-jre", "r09", "33.4.0_1")).toBeUndefined();
+
+  // Maven normalizes both ga and 0.0 to the empty version.
+  const ga = { ...ecosystemRange([{ introduced: "1" }]), versions: ["ga"] };
+  expect(affectedByOsvEntry("Maven", "0.0", ga)).toBeUndefined();
+  expect(affectedByOsvEntry("Maven", "0.1", ga)).toBe(false);
 });
 
 test("NuGet release lists distinguish adjacent oversized prerelease labels", () => {

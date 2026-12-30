@@ -808,6 +808,9 @@ export function affectedByOsvEntry(
     ecosystem === "PyPI" &&
     !version.includes("+") &&
     ranges.some((range) => range.type === "ECOSYSTEM");
+  // A Maven name like r09 cannot match a nonzero numeric core. Let the range decide.
+  const skipMavenNames =
+    ecosystem === "Maven" && ranges.length > 0 && /^[0.]*[1-9]/u.test(version);
   const matches =
     ecosystem === "PyPI" && versions.length
       ? [pythonListMatches(version, versions, publicRange)]
@@ -816,20 +819,11 @@ export function affectedByOsvEntry(
             return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
           if (ecosystem === "NuGet")
             return nugetVersionMatches(version, listed);
+          if (skipMavenNames && /^[A-Za-z]/u.test(listed)) return false;
           const compare = releaseOrder.get(ecosystem);
           if (!compare) return false;
           const order = compare(version, listed);
-          if (order !== undefined) return order === 0;
-          // Maven never equates a name such as r09 with a nonzero number.
-          // Leave a list of names alone inconclusive without a range.
-          if (
-            ecosystem === "Maven" &&
-            ranges.length &&
-            /^[A-Za-z]/u.test(listed) &&
-            /^[\d.]*[1-9]/u.test(version)
-          )
-            return false;
-          return undefined;
+          return order === undefined ? undefined : order === 0;
         });
   // OSV requires Git ranges to enumerate affected releases. A mixed PyPI
   // entry with both that list and a release range can answer a public version
