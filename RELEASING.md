@@ -303,8 +303,13 @@ for that exact commit:
 1. `node-release-cut` verifies that the version increased, checks the reviewed
    summary, and creates the exact `npm-vX.Y.Z` tag.
 2. For a new npm version, `node-release` packs the SDK and plugin from the tagged source.
-   An arm64 macOS runner extracts the packed npm archive and prepares a
-   diff inventory with a released desktop Node that enforces library validation.
+   It inspects each archive, records its SHA-256 checksum and uploads it before
+   a separate job runs smoke tests on downloaded copies. The publisher downloads
+   the same artifact IDs, checks the original checksums and reinspects each
+   archive before publishing either package.
+   An arm64 macOS runner checks the SDK archive checksum before extraction and
+   after preparing a diff inventory with a released desktop Node that enforces
+   library validation.
    Three TypeScript test shards and the MCP tests also run before publication.
    After every shard and package check passes, approve the **npm** deployment
    for **Publish npm and container images**. This authorizes the npm archive
