@@ -20,13 +20,16 @@ function registryTarball(url: unknown, pin: PackagePin) {
   if (url === undefined) return true;
   if (typeof url !== "string" || !/^https?:\/\//u.test(url)) return false;
   // URL parsing resolves dot segments (including %2e) before checking the scope.
-  // Some registries encode the slash after a scope: @lib%2fcodec/-/codec-1.0.0.tgz.
-  const path = URL.parse(url)
-    ?.pathname.replaceAll("%40", "@")
-    .replace(/(\/@[^/%]+)%2f/giu, "$1/");
+  let path = URL.parse(url)?.pathname.replaceAll("%40", "@");
   if (!path) return false;
   if (path.startsWith("/packages/") && matchesNpmmirror(url, pin)) return true;
   const { name, version } = pin;
+  // Decode only the locked scope separator. Splitting a mirror prefix
+  // can hide a conflicting scope in front of an unscoped package.
+  if (name.startsWith("@"))
+    path = path
+      .replaceAll(name.replace("/", "%2f"), name)
+      .replaceAll(name.replace("/", "%2F"), name);
   const start = path.lastIndexOf(`/${name}/-/`);
   if (start < 0) return matchesCnpmTarball(path.slice(1), pin);
   // Strip mirror prefixes, but never strip a scope from a package name.

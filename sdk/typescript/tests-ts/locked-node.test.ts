@@ -389,6 +389,7 @@ test("absolute registry tarballs must name the locked release", () => {
     ["codec", "codec/-/1.0.0/fork-1.0.0.tgz", false],
     ["@lib/codec", "@fork%2fcodec/-/codec-1.0.0.tgz", false],
     ["codec", "@lib%2fcodec/-/codec-1.0.0.tgz", false],
+    ["codec", "@fork%2f%2e/codec/-/codec-1.0.0.tgz", false],
     ["codec", "repository//codec/-/codec-1.0.0.tgz", true],
     ["codec", "@fork//codec/-/codec-1.0.0.tgz", false],
     ["codec", "@fork/./codec/-/codec-1.0.0.tgz", false],
