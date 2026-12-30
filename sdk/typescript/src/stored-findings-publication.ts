@@ -27,10 +27,12 @@ import {
 import {
   NoPublishableFindingsError,
   externalImportDisposition,
+  snapshotSourceRepositories,
   sourcePositionCounter,
   type ExternalFindings,
   type ExternalSourceRepository,
 } from "./external-findings.js";
+import { workbenchEnvironment } from "./runtime.js";
 import { projectStoredFinding } from "./stored-finding-projection.js";
 
 type Dependencies = ExternalPublicationDependencies &
@@ -249,10 +251,24 @@ export async function prepareStoredImportPublication(
 async function prepareGroups(
   selection: LocalExternalFindingSelection,
   options: { repository: string },
-  dependencies: Dependencies,
+  supplied: Dependencies,
   requirePublishable = false,
 ) {
   const { importId } = selection;
+  const { environment, signal } = supplied;
+  signal?.throwIfAborted();
+  // Keep selection, submission checkpoints and receipts in the same state
+  // even if the caller reuses its environment while the read is pending.
+  const dependencies: Dependencies = {
+    environment: workbenchEnvironment(environment ?? process.env),
+    runWorkbench: supplied.runWorkbench,
+    signal,
+    sourceRepositories: snapshotSourceRepositories(supplied.sourceRepositories),
+    sourceCheckout: supplied.sourceCheckout,
+    credentials: supplied.credentials,
+    fetch: supplied.fetch,
+    onProgress: supplied.onProgress,
+  };
   const stored = await selectLocalExternalFindings(selection, dependencies);
   const groups: StoredFindingsPublicationGroup[] = [];
   const excluded: StoredFindingsPublication["excluded"] = [];
@@ -279,7 +295,8 @@ async function prepareGroups(
       prepared = await prepareSource(
         rows,
         { ...options, provider, sourceKey },
-        dependencies,
+        // Keep the recorder's environment private from onProgress methods.
+        { ...dependencies, environment: { ...dependencies.environment } },
         {
           checkout: repository,
           findings,

@@ -550,6 +550,67 @@ test("stored Trivy and Guardian findings survive source deletion and independent
   expect(await listLocalExternalFindings({ repository }, deps)).toEqual(rows);
 });
 
+test("stored publication records the receipt in the state that supplied the reviewed evidence", async () => {
+  const cloud = await fixture();
+  await using local = await storedPublicationFixture(cloud);
+  const { environment } = local.deps;
+  const other = join(local.root, "other");
+  const store = (title: string) => {
+    const row = localFinding("shared");
+    row.evidence.title = title;
+    return local.store("wiz", selectedRows(row));
+  };
+  const first = await store("Evidence A");
+  environment.CODEX_SECURITY_STATE_DIR = other;
+  const second = await store("Evidence B");
+  const { id, version } = first.findings[0]!;
+  expect(second.findings[0]).toMatchObject({ id, version });
+
+  environment.CODEX_SECURITY_STATE_DIR = local.stateDirectory;
+  const group = await local.group(first.importId!);
+  expect(group.preview.findings[0]!.evidence.title).toBe("Evidence A");
+  environment.CODEX_SECURITY_STATE_DIR = other;
+  await expect(group.publish("wrong")).rejects.toThrow(/changed/);
+  expect(cloud.posts).toHaveLength(0);
+  const result = await group.publish(group.reviewId);
+  expect(result.verified).toBe(1);
+  expect(cloud.posts).toHaveLength(1);
+  expect(cloud.reports.get("shared")?.evidence.title).toBe("Evidence A");
+  expect(await local.history()).toEqual([]);
+  environment.CODEX_SECURITY_STATE_DIR = local.stateDirectory;
+  expect(await local.history()).toMatchObject([
+    { id, version, receiptId: result.receipts[0]!.id },
+  ]);
+});
+
+test("stored publication pins its checkpoint and receipts before awaiting selection", async () => {
+  const cloud = await fixture();
+  await using local = await storedPublicationFixture(cloud);
+  const first = await local.store("wiz", selectedRows(localFinding()));
+  const { environment } = local.deps;
+  const other = join(local.root, "unused");
+  const preparing = local.group(first.importId!);
+  environment.CODEX_SECURITY_STATE_DIR = other;
+  const group = await preparing;
+  cloud.state.brokenReadback = true;
+  await expect(group.publish(group.reviewId)).rejects.toThrow(
+    /Readback unavailable/,
+  );
+
+  environment.CODEX_SECURITY_STATE_DIR = local.stateDirectory;
+  const receipts = await local.history();
+  expect(receipts).toHaveLength(1);
+  cloud.state.brokenReadback = false;
+  const retry = await local.group(group.selection);
+  expect(retry.preview.resumed).toBe(true);
+  environment.CODEX_SECURITY_STATE_DIR = other;
+  expect((await retry.publish(group.reviewId)).verified).toBe(1);
+  expect(cloud.posts).toHaveLength(1);
+  await expect(readdir(other)).rejects.toMatchObject({ code: "ENOENT" });
+  environment.CODEX_SECURITY_STATE_DIR = local.stateDirectory;
+  expect(await local.history()).toEqual(receipts);
+});
+
 function blockReceiptWrites(directory: string) {
   const database = new Database(join(directory, "workbench.sqlite3"));
   database.exec(`CREATE TRIGGER reject_receipts BEFORE INSERT ON external_finding_publications
