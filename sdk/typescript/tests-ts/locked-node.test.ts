@@ -153,6 +153,44 @@ test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () =>
   ]);
 });
 
+test("pnpm importer aliases identify the resolved release with or without a section header", () => {
+  const name = "@lib/codec";
+  for (const id of [
+    "@lib/codec@1.2.3(peer@2.0.0)",
+    "/@lib/codec@1.2.3(peer@2.0.0)",
+    "/@lib/codec/1.2.3_peer@2.0.0",
+    "registry.example.org/@lib/codec/1.2.3",
+  ]) {
+    const entry = `  alias:\n    specifier: npm:@lib/codec@^1.2.0\n    version: '${id}'`;
+    expect(pnpmVersions(name, entry)).toEqual(["1.2.3"]);
+    expect(pnpmVersions(name, "dependencies:\n" + entry)).toEqual(["1.2.3"]);
+    expect(pnpmVersions(name, `dependencies: {alias: '${id}'}`)).toEqual([
+      "1.2.3",
+    ]);
+    expect(pnpmVersions("alias", entry)).toEqual([]);
+  }
+  expect(
+    pnpmVersions(name, "workspace: {version: '@lib/codec@1.2.3'}"),
+  ).toEqual([]);
+  expect(
+    pnpmVersions(
+      name,
+      "alias: {specifier: npm:@lib/codec@1.2.3, version: 'link:../codec'}",
+    ),
+  ).toEqual([]);
+});
+
+test("conflicting peer resolutions cannot prove a release through an importer alias", () => {
+  const lock = `dependencies:
+  alias: {specifier: npm:codec@1.2.3, version: codec@1.2.3(peer@1.0.0)}
+packages:
+  codec@1.2.3(peer@1.0.0): {resolution: {integrity: first}}
+  codec@1.2.3(peer@2.0.0): {resolution: {integrity: second}}
+`;
+  expect(pnpmPackages(lock, false, () => {})).toEqual([]);
+  expect(pnpmVersions("codec", lock)).toEqual([]);
+});
+
 test("pnpm reads package releases once across peers, excluding local and Git sources", () => {
   const packages = `'@lib/codec@1.2.3': {resolution: {integrity: sha512-test}}
 decoder@2.0.0: {resolution: {tarball: 'https://registry.example.org/decoder/download/decoder-3.0.0.tgz'}}

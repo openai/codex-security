@@ -44,7 +44,8 @@ import {
 } from "../../reachability.js";
 import {
   containsLine,
-  readDependencySourceCitation,
+  citeDependencySource,
+  readDependencyGitSource,
 } from "../../source-identity.js";
 import {
   investigationServer,
@@ -205,19 +206,39 @@ function coversReference(
 }
 
 async function readFindingSources(
-  { directory, scope: { revision }, signal }: FindingContext,
+  { directory, scope, signal }: FindingContext,
   use: FindingInput,
 ) {
+  const { revision } = scope;
+  const checkNodePins =
+    scope.ecosystem === "npm" &&
+    "version" in use &&
+    use.version &&
+    use.embeddedComponent === undefined &&
+    use.observations.some((ref) => ref.supports.includes("running"));
+  const nodePins = new Map<SourceRange, string[]>();
   const evidence = await Promise.all(
-    use.evidence.map(async ({ supports, commit, ...range }) => ({
-      ...(await readDependencySourceCitation(
+    use.evidence.map(async ({ supports, commit, ...range }) => {
+      const file = await readDependencyGitSource(
         directory,
         commit ?? revision,
-        range,
+        range.path,
         signal,
-      )),
-      supports,
-    })),
+      );
+      const ref = { ...citeDependencySource(file, range), supports };
+      // Interpret the excerpt while the pinned bytes are available. Keep only
+      // the cited pins, separate from the evidence recorded in the ledger.
+      if (checkNodePins && supports.includes("affected_copy")) {
+        const pins = nodeLockVersions(
+          ref.path,
+          scope.component,
+          ref.excerpt,
+          file.bytes,
+        );
+        if (pins) nodePins.set(ref, pins);
+      }
+      return ref;
+    }),
   );
   if (
     evidence.some(
@@ -229,7 +250,7 @@ async function readFindingSources(
     fail(
       "Historical citations can explain a change. Cite the selected checkout for facts about its affected copy, use, or exclusion.",
     );
-  return evidence;
+  return { evidence, nodePins };
 }
 
 type FindingContext = {
@@ -271,11 +292,7 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
     String.raw`^"?${name.source}@.*:\r?\n[ \t]+version:?[ \t]+["']?([^\s"']+)`,
     name.flags + "gm",
   );
-  return (quote: string, path?: string) => {
-    if (pkg.ecosystem === "npm" && path) {
-      const versions = nodeLockVersions(path, pkg.name, quote);
-      if (versions) return versions;
-    }
+  return (quote: string) => {
     const resolved = Array.from(quote.matchAll(yarn), (m) => m[1]!);
     const declarations: string[] = [];
     function collect(value: unknown, key = ""): void {
@@ -330,7 +347,7 @@ async function bindFindingEvidence<T extends FindingInput>(
     decidingPremiseEvidence,
   } = context;
   const use = structuredClone(raw);
-  const evidence = await readFindingSources(context, use);
+  const { evidence, nodePins } = await readFindingSources(context, use);
   // Match Git paths on the copy, leaving the claim and receipt selectors intact.
   function normalize(site: { path: string }) {
     site.path = portableRelativePath(site.path, "Git source path");
@@ -537,6 +554,7 @@ async function bindFindingEvidence<T extends FindingInput>(
   return {
     use,
     evidence,
+    nodePins,
     observations: linkedObservations,
     boundReceipts,
     findingEvidence,
@@ -645,6 +663,7 @@ export async function validateDraftFinding(
   const {
     use,
     evidence,
+    nodePins,
     observations,
     boundReceipts,
     findingEvidence,
@@ -676,7 +695,7 @@ export async function validateDraftFinding(
           if (!ref.supports.includes("affected_copy")) return [];
           return "quote" in ref
             ? versions(ref.quote)
-            : versions(ref.excerpt, ref.path);
+            : (nodePins.get(ref) ?? versions(ref.excerpt));
         });
     const selected = use.version;
     if (

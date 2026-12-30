@@ -1392,6 +1392,15 @@ test("deployment and caller access must cover this workload and selected build",
         "node_modules/fixture-parser": { version: "1.0.0" },
       },
     }),
+    "workspace/package-lock.json": `{"lockfileVersion":3,"packages":{
+  "node_modules/fixture-parser":{"link":true,"resolved":"local"},
+  "local":{"name":"fixture-parser","version":"1.0.0"},
+  "fixture-parser":{"version":"1.0.0"},
+  "node_modules/alias":{"name":"fixture-parser","version":"4.0.0"}
+}}`,
+    "legacy/npm-shrinkwrap.json": `{"lockfileVersion":1,"dependencies":{
+  "fixture-parser":{"version":"1.0.0"}
+}}`,
     // Peers, workspace paths and linked directories cannot prove a version.
     "pnpm-lock.yaml": `packages:
   fixture-parser@4.0.0:
@@ -1486,10 +1495,25 @@ dependencies:
       "version",
     );
   }
+  for (const [path, line, version] of [
+    ["legacy/npm-shrinkwrap.json", 2, "1.0.0"],
+    ["workspace/package-lock.json", 5, "4.0.0"],
+  ] as const) {
+    await verify(deployed, {
+      version,
+      evidence: [
+        positive.evidence[0]!,
+        { ...positive.evidence[1]!, path, startLine: line, endLine: line },
+      ],
+    });
+  }
   // Workspace paths and non-registry resolutions cannot establish a release,
   // with or without their section headers.
   for (const [path, startLine, endLine, version] of [
     ["pnpm-lock.yaml", 5, 5, "1.0.0"],
+    ["workspace/package-lock.json", 1, 6, "1.0.0"],
+    ["workspace/package-lock.json", 3, 3, "1.0.0"],
+    ["workspace/package-lock.json", 4, 4, "1.0.0"],
     ["custom/pnpm-lock.yaml", 1, 5, "1.0.0"],
     ["custom/pnpm-lock.yaml", 1, 5, "1.1.0"],
     ["custom/pnpm-lock.yaml", 2, 2, "1.0.0"],

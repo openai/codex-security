@@ -40,14 +40,19 @@ export const lockfileNames = new Set([
 const pnpmShard =
   /(?:^|\/)pnpm-lock\/shards\/(packages|snapshots)\/[^/]+\.yaml$/u;
 
-export function nodeLockVersions(path: string, name: string, excerpt: string) {
+export function nodeLockVersions(
+  path: string,
+  name: string,
+  excerpt: string,
+  file?: Buffer,
+) {
   const parser = parsers.get(posix.basename(path));
   const shard = pnpmShard.exec(path)?.[1];
   try {
     if (parser === pnpmPackages || shard)
       return pnpmVersions(name, excerpt, shard);
     if (parser !== npmPackages) return;
-    return npmPackages(excerpt, true)
+    return npmPackages(excerpt, true, file)
       .filter((pin) => pin.name === name)
       .map((pin) => pin.version);
   } catch {

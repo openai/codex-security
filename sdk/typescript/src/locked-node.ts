@@ -43,18 +43,29 @@ function registryTarball(url: unknown, pin: PackagePin) {
   );
 }
 
-export function npmPackages(text: string, excerpt = false) {
+export function npmPackages(text: string, excerpt = false, file?: Buffer) {
   if (excerpt) {
     text = text.trim().replace(/,$/u, "");
     if (text.startsWith('"')) text = `{${text}}`;
   }
   let lock = asRecord(parseUniqueJson(text.replace(/^\uFEFF/u, "")));
   if (!lock) throw new Error("Expected an npm lockfile.");
-  // A citation can contain just the installed entries, without their map.
-  if (excerpt && !("packages" in lock || "dependencies" in lock))
-    lock = Object.keys(lock).some((path) => path.includes("node_modules/"))
-      ? { packages: lock }
-      : { dependencies: lock };
+  if (excerpt && !("packages" in lock)) {
+    // Workspace keys can look exactly like v1 dependency names. Only a
+    // dependency graph without a modern packages map can prove a legacy pin.
+    if (Object.keys(lock).some((path) => path.includes("node_modules/")))
+      lock = { packages: lock };
+    else {
+      const document = file
+        ? asRecord(
+            parseUniqueJson(file.toString("utf8").replace(/^\uFEFF/u, "")),
+          )
+        : lock;
+      if (!document || "packages" in document || !("dependencies" in document))
+        return [];
+      if (!("dependencies" in lock)) lock = { dependencies: lock };
+    }
+  }
   const pins: PackagePin[] = [];
   const legacy = !("packages" in lock);
   function read(entries: unknown) {
@@ -222,11 +233,16 @@ export function pnpmVersions(name: string, excerpt: string, shard?: string) {
         const parent = path.at(-2);
         const section = isPair(parent) ? String(parent.key) : undefined;
         const fragment = path.length === 1;
+        const specifier =
+          fragment && isMap(value) ? value.get("specifier") : undefined;
         let release;
         const dependency =
           !shard &&
           (fragment
-            ? key.value === name
+            ? key.value === name ||
+              specifier === "npm:" + name ||
+              (typeof specifier === "string" &&
+                specifier.startsWith("npm:" + name + "@"))
             : [
                 "dependencies",
                 "devDependencies",
@@ -236,14 +252,20 @@ export function pnpmVersions(name: string, excerpt: string, shard?: string) {
           if (!isMap(value) && !isScalar(value)) return;
           const id = isMap(value) ? value.get("version") : value.value;
           if (typeof id !== "string") return;
-          if (key.value !== name && !id.startsWith(name + "@")) return;
-          const importer = path.at(-1);
-          if (isMap(importer) && repeatedField(importer, key.value)) return;
-          if (isMap(value) && repeatedField(value, "version")) return;
+          if (key.value !== name && !id.includes(name)) return;
           release =
             key.value === name
               ? (pnpmRelease(name + "@" + id) ?? pnpmRelease(id))
               : pnpmRelease(id);
+          if (release?.pin.name !== name) return;
+          const importer = path.at(-1);
+          if (isMap(importer) && repeatedField(importer, key.value)) return;
+          if (
+            isMap(value) &&
+            (repeatedField(value, "version") ||
+              repeatedField(value, "specifier"))
+          )
+            return;
         } else {
           if (fragment) {
             // Without a section header, a registry ID could be a workspace path.
