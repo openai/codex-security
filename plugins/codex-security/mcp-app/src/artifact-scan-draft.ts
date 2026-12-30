@@ -360,7 +360,8 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
     // Coordinator publication also carries retained historical payloads.
     if (finalDeepDraft && publication === undefined)
       requireFiniteNumbers({ ...parsed, findings: scopedFindings });
-    const findings = buildFindings(scopedFindings, context.mode);
+    const conflicts: string[] = [];
+    const findings = buildFindings(scopedFindings, context.mode, conflicts);
     const reviewState = buildCoverage(
       context,
       mode,
@@ -473,7 +474,7 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
           .catch(() => {}),
       ]);
     }
-    const references =
+    const findingWarnings =
       context.mode === "standard"
         ? await sourceReferenceWarnings(
             context.repoRoot,
@@ -481,6 +482,10 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
             findingScope,
           )
         : [];
+    if (conflicts.length)
+      findingWarnings.push(
+        `findings.json: Cannot complete while these rows share a ruleId and identity (${conflicts.join(", ")}). ${splitFindingAdvice}`,
+      );
     const result = draftResult(
       reconciled.scanId,
       findings.length,
@@ -488,8 +493,7 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
       [
         ...(preserved.warnings ?? []),
         ...(documentWarnings ?? []),
-        ...references,
-        ...repeatedIdentityWarnings(findings),
+        ...findingWarnings,
       ],
     );
     // A late progress save may leave an accepted final intact or reopen it.
@@ -3517,21 +3521,6 @@ export function scanFindingIdentity(finding: JsonObject): string {
   return locationIdentity(finding);
 }
 
-export const SPLIT_SIBLINGS =
-  "To split distinct findings, resubmit one unchanged. Give each other finding a distinct identity.instance and put full copies of all its saved versions directly in provenance.previousFindings, omitting nested previousFindings. If the old and corrected identities were already saved together, report the conflict instead.";
-
-function repeatedIdentityWarnings(findings: JsonObject[]) {
-  return Map.groupBy(findings.keys(), (index) =>
-    scanFindingIdentity(findings[index]),
-  )
-    .values()
-    .filter((rows) => rows.length > 1)
-    .map(
-      (rows) =>
-        `findings.json: ${rows.map((index) => `findings[${index}]`).join(" and ")} share a ruleId and identity, so the scan cannot complete. ${SPLIT_SIBLINGS}`,
-    );
-}
-
 function locationIdentity(finding: JsonObject): string {
   const location = (finding.locations as JsonObject[])[0];
   return JSON.stringify([
@@ -3889,9 +3878,13 @@ function buildScope(
   };
 }
 
+export const splitFindingAdvice =
+  "Keep one finding unchanged per group. On the first correction, give each distinct sibling a new identity.instance and put full copies of all its saved versions directly in provenance.previousFindings, omitting nested previousFindings. If a checkpoint already saved that sibling under both identities, report the conflict instead.";
+
 export function buildFindings<Row extends JsonObject>(
   findings: Row[],
   mode?: string,
+  conflicts?: string[],
 ) {
   const counts = new Map<string, number>();
   const anchors = findings.map((finding, index) => {
@@ -3936,11 +3929,12 @@ export function buildFindings<Row extends JsonObject>(
   });
   const suffixes = new Map<string, number>();
   return identified.map((finding, index) => {
-    if (
-      owners.get(keys[index]) === index ||
-      (mode !== "deep" && authored(index))
-    )
+    const owner = owners.get(keys[index]);
+    if (owner === index) return finding;
+    if (mode !== "deep" && authored(index)) {
+      conflicts?.push(`findings[${owner}] and findings[${index}]`);
       return finding;
+    }
     const { identity } = finding;
     const base = `${identity.instance ?? "saved"}`;
     const distinct = { ...finding, identity: { ...identity, instance: base } };

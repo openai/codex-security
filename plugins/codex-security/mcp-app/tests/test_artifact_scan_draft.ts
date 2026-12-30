@@ -555,39 +555,30 @@ test("no checkpoint or canonical artifact becomes visible before the workbench a
 });
 
 for (const mode of ["standard", "diff"] as const) {
-  test(`${mode}: the receipt says how to split findings that share an identity`, async (t) => {
+  test(`${mode}: splitting saved findings preserves both revisions of the sibling`, async (t) => {
     const f = await fixture(t, mode);
-    const identity = { anchor: "extract-entry" };
-    const first = { ...finding, identity };
-    const second = {
-      ...independent,
-      identity,
-      locations: [{ path: "src/restore.py", startLine: 12, endLine: 14 }],
-    };
-    const revised = { ...second, summary: "The restore path is affected too." };
-    await f.writeFindings([first, second]);
+    const first = { ...finding, identity: independent.identity };
+    const revised = { ...independent, summary: "Updated evidence." };
+    await f.writeFindings([first, independent]);
     const receipt = await f.writeFindings([first, revised]);
     assert.match(
       receipt.warnings.join(),
-      /findings\[0\] and findings\[1\] share a ruleId and identity.*identity\.instance.*provenance\.previousFindings/,
+      /findings\[0\] and findings\[1\].*identity\.instance.*provenance\.previousFindings/,
     );
 
     const split = {
       ...revised,
-      identity: { ...identity, instance: "restore" },
+      identity: { ...revised.identity, instance: "restore" },
       provenance: {
-        ...second.provenance,
-        previousFindings: [second, revised],
+        ...revised.provenance,
+        previousFindings: [independent, revised],
       },
     };
     const repaired = await f.writeFindings([first, split], { complete: true });
-    assert.doesNotMatch((repaired.warnings ?? []).join(), /share a ruleId/);
-    assert.deepEqual(
-      (await readJson(f.findingsPath)).findings.map(
-        (row: { identity: unknown }) => row.identity,
-      ),
-      [identity, split.identity],
-    );
+    assert.doesNotMatch((repaired.warnings ?? []).join(), /identity\.instance/);
+    const { findings } = await readJson(f.findingsPath);
+    assert.equal(findings.length, 2);
+    assert.partialDeepStrictEqual(findings, [first, split]);
   });
 }
 
@@ -1135,7 +1126,12 @@ for (const layout of ["standard", "deep"] as const) {
             undefined,
           ]
         : Array(8).fill(undefined);
-    await f.writeFindings(findings, { complete: true });
+    const receipt = await f.writeFindings(findings, { complete: true });
+    const warnings = (receipt.warnings ?? []).join();
+    assert.equal(
+      warnings.match(/identity\.instance/g)?.length ?? 0,
+      layout === "deep" ? 0 : 1,
+    );
     const rows = (await readJson(f.findingsPath)).findings;
     assert.deepEqual(
       rows.map((r: { identity: unknown }) => r.identity),
