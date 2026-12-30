@@ -74,7 +74,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { openSqliteDatabase, sqliteBusy } from "./sqlite.js";
+import { openSqliteDatabase, openSqliteLock, sqliteBusy } from "./sqlite.js";
 import {
   unsupportedWorkbenchResponse,
   workbenchArgs,
@@ -387,7 +387,12 @@ export async function acquireScanExecutionLock(
 ): Promise<() => void> {
   const directory = join(stateDirectory, "scan-locks");
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  requirePrivateOutputDirectory(await stat(directory), directory);
+  const metadata = await lstat(directory);
+  if (!metadata.isDirectory())
+    throw new OutputDirectoryError(
+      "Expected a non-symlink scan lock directory.",
+    );
+  requirePrivateOutputDirectory(metadata, directory);
   const identity = createHash("sha256").update(scanDirectory).digest("hex");
   return acquireSqliteExecutionLock(
     join(directory, `${identity}.sqlite3`),
@@ -399,10 +404,8 @@ export async function acquireSqliteExecutionLock(
   path: string,
   busyMessage: string,
 ): Promise<() => void> {
-  const database = openSqliteDatabase(path);
+  const database = openSqliteLock(path);
   try {
-    if (process.platform !== "win32") await chmod(path, 0o600);
-    database.exec("PRAGMA busy_timeout = 0");
     // The lock stores no data. Avoid leaving a journal after a crash.
     database.exec("PRAGMA journal_mode = MEMORY");
     database.exec("BEGIN EXCLUSIVE");
