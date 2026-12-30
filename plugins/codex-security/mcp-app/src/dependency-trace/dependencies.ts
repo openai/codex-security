@@ -4,7 +4,6 @@ import { isRecord } from "../record.ts";
 import type { TraceEntity, TraceEvidence } from "./types.ts";
 
 const manifestNames = ["package.json", "Dockerfile", "Containerfile"];
-export const dependencyManifestGlob = `{${manifestNames.join(",")}}`;
 const dependencyMaps = [
   "dependencies",
   "optionalDependencies",

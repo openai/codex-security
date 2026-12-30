@@ -467,6 +467,7 @@ test("discovery distinguishes text leads from files with structural analyzers", 
   const root = await testDirectories(t).create("trace-discovery-");
   const recipe = "FROM debian:stable\nRUN apt-get install -y ffmpeg\n";
   const containers = {
+    ".ci.Dockerfile": recipe,
     Dockerfile: recipe,
     "ci.Containerfile": recipe,
     "deploy/Containerfile.ci": recipe,
@@ -477,6 +478,7 @@ test("discovery distinguishes text leads from files with structural analyzers", 
     ".github/requirements/lint.txt",
     "dart/pubspec.lock",
     "dart/pubspec.yaml",
+    "dotnet/.tools.csproj",
     "dotnet/App.csproj",
     "dotnet/Directory.Build.props",
     "dotnet/Directory.Packages.props",
@@ -489,6 +491,7 @@ test("discovery distinguishes text leads from files with structural analyzers", 
     "gradle/libs.versions.toml",
     "php/composer.json",
     "php/composer.lock",
+    "python/.requirements.txt",
     "python/dev-requirements.txt",
     "python/pdm.lock",
     "python/pylock.toml",
@@ -532,6 +535,69 @@ test("discovery distinguishes text leads from files with structural analyzers", 
   );
 });
 
+test("requirements directories are relative to the checkout, even for nested scopes", async (t) => {
+  if (!rg) return t.skip("rg required");
+  const root = join(
+    await testDirectories(t).create("trace-nested-"),
+    "requirements",
+  );
+  const manifest = "app/requirements/extras/base.txt";
+  await writeSources(root, {
+    [manifest]: "image_lib==1\n",
+    "app/requirements/extras/other.txt": "different\n",
+    "app/requirements-old/notes.txt": "image_lib\n",
+    "notes.txt": "image_lib\n",
+  });
+  const provider = localProvider(root);
+  for (const path of [".", "app/requirements/extras"]) {
+    const result = await provider.run(
+      { kind: "manifests", package: "image_lib", path },
+      signal,
+    );
+    assert.equal(result.complete, true, result.reason);
+    assert.deepEqual(result.textMatches, [
+      { source: manifest, text: "image_lib" },
+    ]);
+    assert.deepEqual(result.next, []);
+  }
+});
+
+test("unreadable text files affect coverage only for eligible manifests", async (t) => {
+  if (!rg || process.platform === "win32" || process.geteuid?.() === 0)
+    return t.skip("requires ripgrep and non-root POSIX permissions");
+  const root = await testDirectories(t).create("trace-unreadable-");
+  await writeSources(root, {
+    "package.json": '{"dependencies":{"image_lib":"1"}}\n',
+    "requirements/base.txt": "image_lib==1\n",
+  });
+  await writeFile(join(root, "notes.txt"), "image_lib\n", { mode: 0o000 });
+  const provider = localProvider(root);
+  async function check(kind: "search" | "manifests", unreadable?: string) {
+    const result = await provider.run(
+      { kind, package: "image_lib", path: "." },
+      signal,
+    );
+    assert.equal(result.complete, !unreadable, result.reason);
+    if (unreadable)
+      assert.ok(result.reason?.includes(unreadable), result.reason);
+    assert.deepEqual(result.textMatches?.map(({ source }) => source).sort(), [
+      "package.json",
+      "requirements/base.txt",
+    ]);
+    assert.deepEqual(
+      result.next.map(({ path }) => path),
+      ["package.json"],
+    );
+  }
+  await check("search");
+  await check("manifests");
+  for (const name of ["dev-requirements.txt", "requirements/extra.txt"]) {
+    await writeFile(join(root, name), "image_lib\n", { mode: 0o000 });
+    await check("manifests", name);
+    await rm(join(root, name));
+  }
+});
+
 test("an unsupported symbol returns source leads and incomplete call coverage", async (t) => {
   if (!rg) return t.skip("rg required");
   const dirs = testDirectories(t);
@@ -560,6 +626,8 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
 
   await writeSources(root, {
     ".gitignore": "vendor/\n",
+    "vendor/.ci.Dockerfile": "before",
+    "vendor/.requirements.txt": "before",
     "vendor/lib.py": "before",
     "vendor/package.json": "before",
     "vendor/requirements/base.txt": "before",
@@ -567,9 +635,13 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
   });
   await git("add", "-f", "vendor");
   await writeSources(root, {
+    "vendor/.ci.Dockerfile": "image_lib",
+    "vendor/.requirements.txt": "image_lib",
     "vendor/lib.py": "image_lib",
     "vendor/package.json": "image_lib",
     "vendor/requirements/base.txt": "image_lib",
+    "vendor/requirements/untracked.txt": "image_lib",
+    "vendor/dev-requirements.txt": "image_lib",
     "vendor/ignored.py": "image_lib",
     "vendor/catalog-info.yaml": "kind: Component\n",
     "new.txt": "image_lib",
@@ -588,10 +660,15 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
       signal,
     );
     assert.equal(result.complete, true, result.reason ?? "incomplete");
-    const manifests = ["vendor/package.json", "vendor/requirements/base.txt"];
+    const manifests = [
+      "vendor/.ci.Dockerfile",
+      "vendor/.requirements.txt",
+      "vendor/package.json",
+      "vendor/requirements/base.txt",
+    ];
     assert.deepEqual(
       result.textMatches?.map(({ source }) => source).sort(),
-      kind === "search" ? ["vendor/lib.py", ...manifests] : manifests,
+      kind === "search" ? ["vendor/lib.py", ...manifests].sort() : manifests,
     );
     return result.next.map(({ kind, path }) => [kind, path]).sort();
   };

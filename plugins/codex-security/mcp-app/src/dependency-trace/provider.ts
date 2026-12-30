@@ -13,7 +13,6 @@ import {
   extname,
   isAbsolute,
   join,
-  matchesGlob,
   normalize,
   relative,
   resolve,
@@ -30,11 +29,7 @@ import {
 import { catalogEvidence, catalogNames, maxCatalogBytes } from "./catalog.ts";
 import { configIdentity } from "./rule-config.ts";
 import type { DiscoveryScope } from "./discovery-scope.ts";
-import {
-  dependencyEvidence,
-  dependencyManifestGlob,
-  isDependencyManifest,
-} from "./dependencies.ts";
+import { dependencyEvidence, isDependencyManifest } from "./dependencies.ts";
 import type {
   TextMatch,
   TraceEvidence,
@@ -62,7 +57,7 @@ const CONTAINER_CONFIG_PATTERNS =
   "Dockerfile,Dockerfile.*,*.Dockerfile,Containerfile,Containerfile.*";
 const PROJECT_CONFIG_GLOB = `{*.yaml,*.yml,*.json,*.toml,*.tf,*.hcl,BUILD,BUILD.bazel,*.bzl,${CONTAINER_CONFIG_PATTERNS}}`;
 // Discovery yields text leads. isDependencyManifest selects files for structural analysis.
-const MANIFEST_GLOB = `{${[
+const manifestPatterns = [
   "package.json,package-lock.json,npm-shrinkwrap.json,pnpm-lock.yaml,yarn.lock,bun.lock",
   "Cargo.toml,Cargo.lock,go.mod,go.sum",
   "pyproject.toml,uv.lock,poetry.lock,pdm.lock,pylock.toml,Pipfile,Pipfile.lock,*requirements*.txt,setup.cfg,setup.py",
@@ -74,9 +69,18 @@ const MANIFEST_GLOB = `{${[
   "*.csproj,*.fsproj,*.vbproj,Directory.Packages.props,Directory.Build.props,packages.config,packages.lock.json",
   "composer.json,composer.lock,mix.exs,mix.lock",
   "pubspec.yaml,pubspec.lock,Package.swift,Package.resolved",
-].join(",")}}`;
-// Python projects also split requirements into a folder, as requirements/base.txt.
-const REQUIREMENTS_FILE = /(?:^|\/)requirements\/.+\.txt$/u;
+].flatMap((group) => group.split(","));
+const MANIFEST_GLOB = `{${manifestPatterns.join(",")}}`;
+// Git lists tracked, ignored files without applying ripgrep's types. These
+// basename patterns contain only literals and '*' (which also matches dots).
+const manifestBasename = new RegExp(
+  "^(?:" +
+    manifestPatterns
+      .map((pattern) => pattern.split("*").map(escapeRegExp).join(".*"))
+      .join("|") +
+    ")$",
+  "su",
+);
 const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const languages: Record<string, string> = {
   ".go": "go",
@@ -95,10 +99,8 @@ const sourceGlob = `{${Object.keys(languages)
   .map((ext) => "*" + ext)
   .join(",")}}`;
 
-function isManifestLead(path: string): boolean {
-  return (
-    matchesGlob(basename(path), MANIFEST_GLOB) || REQUIREMENTS_FILE.test(path)
-  );
+function inRequirementsDirectory(path: string): boolean {
+  return path.endsWith(".txt") && path.split("/").includes("requirements");
 }
 
 function isTraceSourceFile(path: string): boolean {
@@ -170,12 +172,14 @@ function decodePaths(bytes: Buffer, include?: (path: string) => boolean) {
   return { paths, reason };
 }
 
+type GrepMode = "grep" | "files" | "discovery";
+
 async function invoke(
   tool: TrustedExecutable,
   args: string[],
   cwd: string,
   signal: AbortSignal,
-  mode?: "grep" | "list" | "files",
+  mode?: GrepMode | "list",
   input?: number | number[] | ScanFile,
 ): Promise<{ stdout: Buffer; truncated: boolean; stderr?: string }> {
   signal.throwIfAborted();
@@ -215,7 +219,7 @@ async function invoke(
     if (truncated) return;
     // Filename discovery feeds bounded source batches, not a model response.
     // Applying the diagnostic budget here would lose the rest of the files.
-    if (chunks === output && (mode === "list" || mode === "files")) {
+    if (chunks === output && mode && mode !== "grep") {
       chunks.push(chunk);
       return;
     }
@@ -256,11 +260,17 @@ async function invoke(
       throw new OpenGrepOutputLimitError(
         "OpenGrep response exceeded the byte limit.",
       );
-    if (
-      !truncated &&
-      code !== 0 &&
-      !((mode === "grep" || mode === "files") && code === 1)
-    )
+    // With a directory search, rg can emit valid matches alongside a read
+    // error. Keep them and mark coverage incomplete. Descriptor errors still
+    // throw so the caller can retry launchers that close inherited handles.
+    if (mode === "discovery" && code === 2)
+      return {
+        stdout: Buffer.concat(output),
+        truncated,
+        stderr:
+          Buffer.concat(errors).toString().trim() || "File discovery failed.",
+      };
+    if (!truncated && code !== 0 && !(mode && mode !== "list" && code === 1))
       throw new Error(
         [
           Buffer.concat(errors).toString().trim(),
@@ -624,7 +634,7 @@ export function localProvider(
   async function grep(
     args: string[],
     signal: AbortSignal,
-    mode: "grep" | "files",
+    mode: GrepMode,
     input?: number | number[] | ScanFile,
   ) {
     const rg = await tool("rg");
@@ -730,36 +740,40 @@ export function localProvider(
     );
   }
 
-  async function findTrackedIgnored(
-    list: ReturnType<typeof listGitFiles>,
+  // Search explicit candidates via verified worktree handles, never by
+  // passing repository-controlled filenames back to ripgrep.
+  async function searchListedFiles(
+    paths: { path: string; fromIndex: boolean }[],
     dir: string,
-    include: (path: string) => boolean,
     searchArgs: string[],
     files: Set<string>,
     signal: AbortSignal,
   ) {
-    const { stdout, truncated } = await list;
-    const listing = decodePaths(stdout, include);
-    const paths = [...listing.paths];
-    let reason = truncated
-      ? "Tracked ignored file listing did not finish."
-      : listing.reason;
+    let reason: string | undefined;
     for (let offset = 0; offset < paths.length; offset += SOURCE_BATCH_SIZE) {
       const inputs: { path: string; handle: ScanFile }[] = [];
       try {
-        for (const name of paths.slice(offset, offset + SOURCE_BATCH_SIZE)) {
+        for (const { path, fromIndex } of paths.slice(
+          offset,
+          offset + SOURCE_BATCH_SIZE,
+        )) {
           signal.throwIfAborted();
-          const path = resolve(root, name);
           if (files.has(path) || !isWithin(dir, path)) continue;
           try {
-            if ((await checkoutRealpath(path)) !== path) continue;
-            const handle = readRoot.openFile(toRelative(path));
+            const handle =
+              (await checkoutRealpath(path)) === path &&
+              readRoot.openFile(toRelative(path));
             if (handle) inputs.push({ path, handle });
+            else if (!fromIndex)
+              reason ??= `File changed during discovery: ${toRelative(path)}`;
           } catch (error) {
             signal.throwIfAborted();
             // Tracked files can be deleted locally before the index is updated.
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-              reason = "Could not check every tracked ignored file.";
+            if (
+              !fromIndex ||
+              (error as NodeJS.ErrnoException).code !== "ENOENT"
+            )
+              reason ??= `Could not check ${toRelative(path)}: ${errorMessage(error)}`;
           }
         }
         if (!inputs.length) continue;
@@ -772,8 +786,7 @@ export function localProvider(
               "grep",
               fromStart ? handle : handle.descriptor,
             );
-            if (match.truncated)
-              reason ??= "Tracked ignored file search did not finish.";
+            if (match.truncated) reason ??= "File search did not finish.";
             if (Number(match.stdout.toString()) > 0) files.add(path);
           }
         }
@@ -788,8 +801,7 @@ export function localProvider(
               "files",
               inputs.map(({ handle }) => handle.descriptor),
             );
-            if (match.truncated)
-              reason ??= "Tracked ignored file search did not finish.";
+            if (match.truncated) reason ??= "File search did not finish.";
             const { paths: found, reason: gap } = decodePaths(match.stdout);
             reason ??= gap;
             for (const [index, { path }] of inputs.entries())
@@ -1185,6 +1197,7 @@ export function localProvider(
           if (!directory) return empty("Search scope must be a directory.");
           let gitGap: string | undefined;
           function noteGitGap(error: Error) {
+            signal.throwIfAborted();
             gitGap = error.message;
             return undefined;
           }
@@ -1209,24 +1222,19 @@ export function localProvider(
               tmpdir(),
               signal,
               "grep",
-            ).catch((error: Error) => {
-              signal.throwIfAborted();
-              return noteGitGap(error);
-            });
+            ).catch(noteGitGap);
             ignoredRoot = Boolean(ignored?.stdout.length);
           }
           // A symbol search only scans supported source. Dependency discovery
           // reads known manifests and can point to imports in source files.
-          const manifests = scope.kind === "manifests";
-          const symbolSearch = !manifests && !!scope.symbol;
+          const searchSources = scope.kind === "search";
+          const symbolSearch = searchSources && !!scope.symbol;
           const supported =
             !symbolSearch ||
             scope.rules !== undefined ||
             identifier.test(needle);
           const terms =
-            scope.kind === "search" && supported
-              ? scope.source_terms
-              : undefined;
+            searchSources && supported ? scope.source_terms : undefined;
           const searchArgs = terms
             ? [
                 "--no-fixed-strings",
@@ -1235,125 +1243,130 @@ export function localProvider(
                 sourceSearchPattern(needle, terms),
               ]
             : ["-e", needle];
-          const structuralGlob = symbolSearch
-            ? sourceGlob
-            : dependencyManifestGlob;
-          const isStructural = symbolSearch
-            ? isTraceSourceFile
-            : isDependencyManifest;
-          const leadGlobs = manifests
-            ? [MANIFEST_GLOB, "*.txt"]
-            : [MANIFEST_GLOB, "*.txt", sourceGlob];
-          let ignoredFiles: ReturnType<typeof listGitFiles> | undefined;
-          async function matchingFiles(structural: boolean) {
-            if (!structural && symbolSearch)
-              return { files: new Set<string>() };
-            // ripgrep types match filenames only, so check the folder here.
-            const include = (name: string) =>
-              isStructural(name) === structural &&
-              (structural ||
-                isManifestLead(name) ||
-                (!manifests && isTraceSourceFile(name)));
-            const globs = structural ? [structuralGlob] : leadGlobs;
-            const types = globs.flatMap((glob) => [
-              "--type-add",
-              `included:${glob}`,
-            ]);
-            types.push("--type", "included");
-            if (!structural)
-              types.push(
-                "--type-add",
-                `parsed:${structuralGlob}`,
-                "--type-not",
-                "parsed",
-              );
-            verify();
-            const { stdout, truncated } = ignoredRoot
-              ? { stdout: Buffer.alloc(0), truncated: false }
-              : await grep(
-                  [
-                    "--files-with-matches",
-                    "--null",
-                    "--hidden",
-                    ...(git ? ["--no-ignore-dot"] : []),
-                    ...types,
-                    "--glob",
-                    "!.git",
-                    ...(terms ? ["--sort", "path"] : []),
-                    ...searchArgs,
-                    "--",
-                    path,
-                  ],
-                  signal,
-                  "files",
-                );
-            verify();
-            const { paths: matched, reason: invalidPath } = decodePaths(
-              stdout,
-              (name) => include(toRelative(name)),
-            );
-            let reason = truncated ? "File discovery did not finish." : gitGap;
-            if (git && !reason) {
-              ignoredFiles ??= listGitFiles(
-                git,
-                "--ignored",
-                [relative(root, path) || "."],
-                signal,
-              );
-              reason = await findTrackedIgnored(
-                ignoredFiles,
+          const globs = [
+            ...(symbolSearch ? [] : [MANIFEST_GLOB]),
+            ...(searchSources ? [sourceGlob] : []),
+          ];
+          async function discover(
+            args: string[],
+            include?: (name: string) => boolean,
+          ) {
+            if (ignoredRoot) return;
+            const { stdout, truncated, stderr } = await grep(
+              [
+                "--null",
+                "--hidden",
+                ...(git ? ["--no-ignore-dot"] : []),
+                "--glob",
+                "!.git",
+                ...args,
+                "--",
                 path,
-                include,
-                searchArgs,
-                matched,
-                signal,
-              ).catch((error: Error) => {
-                signal.throwIfAborted();
-                return (
-                  "Tracked ignored file lookup failed: " +
-                  error.message.slice(0, 500)
-                );
-              });
-            }
-            verify();
-            return { files: matched, reason: reason ?? invalidPath };
+              ],
+              signal,
+              "discovery",
+            );
+            const listing = decodePaths(stdout, include);
+            if (truncated) listing.reason = "File discovery did not finish.";
+            else if (stderr) listing.reason = stderr.slice(0, 1500);
+            return listing;
           }
-          const [scan, leads] = await Promise.all([
-            matchingFiles(true),
-            matchingFiles(false),
+
+          verify();
+          const [direct, requirements, tracked] = await Promise.all([
+            discover([
+              "--files-with-matches",
+              ...globs.map((glob) => `--type-add=included:${glob}`),
+              "--type",
+              "included",
+              ...(terms ? ["--sort", "path"] : []),
+              ...searchArgs,
+            ]),
+            // Types only match basenames. List other text files without reading
+            // their contents. A positive --glob would override Git ignores.
+            symbolSearch
+              ? undefined
+              : discover(
+                  [
+                    "--files",
+                    "--type-add=textfile:*.txt",
+                    "--type=textfile",
+                    `--type-add=known:${MANIFEST_GLOB}`,
+                    "--type-not=known",
+                  ],
+                  (name) => inRequirementsDirectory(toRelative(name)),
+                ),
+            git && !gitGap
+              ? listGitFiles(
+                  git,
+                  "--ignored",
+                  [relative(root, path) || "."],
+                  signal,
+                ).catch(noteGitGap)
+              : undefined,
           ]);
-          const files = scan.files;
+          verify();
+          const matches = direct?.paths ?? new Set<string>();
+          const ignored =
+            tracked &&
+            decodePaths(
+              tracked.stdout,
+              (name) =>
+                (searchSources && isTraceSourceFile(name)) ||
+                (!symbolSearch &&
+                  (manifestBasename.test(basename(name)) ||
+                    inRequirementsDirectory(name))),
+            );
+          const candidates = [];
+          for (const path of requirements?.paths ?? [])
+            candidates.push({ path, fromIndex: false });
+          for (const name of ignored?.paths ?? [])
+            candidates.push({ path: resolve(root, name), fromIndex: true });
+          const searchGap = await searchListedFiles(
+            candidates,
+            path,
+            searchArgs,
+            matches,
+            signal,
+          ).catch((error: Error) => {
+            signal.throwIfAborted();
+            return "Listed file lookup failed: " + error.message.slice(0, 500);
+          });
+          verify();
           const reason = [
             !supported &&
               "OpenGrep call matching requires a supported identifier.",
-            scan.reason,
-            leads.reason,
+            gitGap,
+            direct?.reason,
+            requirements?.reason,
+            tracked?.truncated &&
+              "Tracked ignored file listing did not finish.",
+            ignored?.reason,
+            searchGap,
           ]
             .filter(Boolean)
             .join(" ");
           const omissions =
             supported && discoveryScope
-              ? discoveryScope.omit(
-                  [...new Set([...files, ...leads.files])].map(toRelative),
-                  symbolSearch,
-                )
+              ? discoveryScope.omit([...matches].map(toRelative), symbolSearch)
               : [];
-          if (omissions.length) {
-            const skipped = new Set(omissions.map((entry) => entry.path));
-            for (const matches of [files, leads.files]) {
-              for (const file of matches) {
-                if (skipped.has(toRelative(file))) matches.delete(file);
-              }
-            }
-          }
+          for (const omitted of omissions)
+            matches.delete(resolve(root, omitted.path));
           const coverage = {
             complete: !reason,
             ...(omissions.length && { omissions }),
             ...(reason && { reason }),
           };
           if (terms) {
-            const next = sourceBatches(scope, [...files].map(toRelative));
+            const next = sourceBatches(scope, [...matches].map(toRelative));
             return { evidence: [], next, ...coverage };
+          }
+          // Only structural matches schedule follow-ups or adjacent catalogs.
+          const files = new Set<string>();
+          const leads: string[] = [];
+          for (const match of matches) {
+            if (symbolSearch || isDependencyManifest(match)) files.add(match);
+            else leads.push(match);
           }
           const next = (supported ? [...files] : []).map(
             (file): TraceScope => ({
@@ -1385,7 +1398,7 @@ export function localProvider(
           }
           return {
             evidence: [],
-            textMatches: [...leads.files, ...files].map((file) => ({
+            textMatches: [...leads, ...files].map((file) => ({
               source: toRelative(file),
               text: needle,
             })),
