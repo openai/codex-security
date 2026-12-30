@@ -1353,9 +1353,13 @@ describe("local normalized scanner findings", () => {
     "ssh://git@ssh.dev.azure.com/v3/example/project/repo?other",
     "git@ssh.dev.azure.com:v3/example/project/repo#other",
   ])("rejects %s as an Azure Repos SSH alias", async (remote) => {
-    const { match } = await fixture({ remote });
     await expect(
-      match("https://dev.azure.com/example/project/_git/repo"),
+      requireMatchingRepository(".", source.provider, {
+        environment: {},
+        protectedRoot: [],
+        sources: [{ url: "https://dev.azure.com/example/project/_git/repo" }],
+        fetchRemotes: [{ name: "origin", url: remote }],
+      }),
     ).rejects.toThrow(mismatch);
   });
 
