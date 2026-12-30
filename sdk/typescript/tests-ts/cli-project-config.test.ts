@@ -611,6 +611,23 @@ test("info ignores an external provider in an unselected profile", async () => {
   });
 });
 
+test.each(["--config", "-c"])(
+  "local info %s overrides CODEX_SECURITY_PROJECT_CONFIG",
+  async (flag) => {
+    const input = await fixture({});
+    const { stdout } = await expectCliExit(
+      0,
+      ["info", flag, input.config, "--json"],
+      input.dependencies({
+        environment: {
+          CODEX_SECURITY_PROJECT_CONFIG: join(input.root, "missing.yaml"),
+        },
+      }),
+    );
+    expect(JSON.parse(stdout).configuration.path).toBe(input.config);
+  },
+);
+
 test("info ignores unselected malformed files and labels default sources", async () => {
   const input = await fixture({});
   await writeFile(join(input.root, "codex-security.yaml"), "scan: [");

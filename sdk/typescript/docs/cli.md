@@ -4600,12 +4600,9 @@ it as a JSON string. When an omitted command or subcommand displays help, `--jso
 returns the menu text, or puts it in `data` with `--full-output`.
 
 `skills add` syncs generated CLI command guidance; it does not install the full
-Codex Security plugin. `mcp add` registers the CLI as an MCP server, exposing
-only read-only `info` because the transport cannot cancel scans. The MCP tool
-takes no arguments. To select a project config, set `CODEX_SECURITY_PROJECT_CONFIG`
-in the server's environment. On the command line, `cs info --config FILE`
-(or `-c FILE`) still overrides that setting. For the plugin's
-scan, triage, patch, and verification workflows, see the
+Codex Security plugin. `mcp add` registers the CLI as an MCP server. It exposes
+only the read-only `info` tool because the transport cannot cancel scans.
+For the plugin's scan, triage, patch, and verification workflows, see the
 [agent workflow guide](https://github.com/openai/codex-security/blob/main/docs/agent-workflows.md).
 
 Both installers default to `--scope user`. Use `--scope project` for the current
@@ -4631,6 +4628,14 @@ every compatible client with `--all`. For example, `mcp add --scope project
 paths must be valid UTF-8. Project links must resolve inside the project.
 In user scope, Codex detection and registration use `CODEX_HOME` when set.
 Amp supports user registration only.
+
+Call `info` over MCP with `"arguments": {}`. Remove `config` and `c` from existing
+calls. The server ignores both keys. To select a project file, set
+`CODEX_SECURITY_PROJECT_CONFIG` to the file's absolute path in the server's
+environment and restart the server. Check `result.structuredContent.configuration.path`
+in the response to confirm the selection. Without that variable, the server
+loads no project file. On the command line, `cs info --config FILE` and
+`cs info -c FILE` still override the environment setting.
 
 By default, `mcp add` stores absolute paths to the current runtime and CLI
 with the argument `--mcp`. Clients use that installation regardless of their
