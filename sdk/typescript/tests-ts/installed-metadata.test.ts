@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { installedMetadata } from "../src/installed-metadata.js";
+import {
+  directUrlOrigin,
+  installedMetadata,
+} from "../src/installed-metadata.js";
 
 test("reads a package's own release even when npm installs it under an alias", () => {
   const manifest = JSON.stringify({
@@ -132,4 +135,48 @@ test("skips project manifests, lockfiles and package subpath helpers", () => {
     "modules.txt",
   ])
     expect(installedMetadata(path)).toBeUndefined();
+});
+
+test("a direct URL origin names only VCS and editable installs", () => {
+  for (const [text, expected] of [
+    [
+      JSON.stringify({
+        url: "https://example.org/codec.git",
+        vcs_info: { vcs: "git", commit_id: "abc123" },
+      }),
+      "VCS checkout",
+    ],
+    [
+      JSON.stringify({
+        url: "file:///home/dev/codec",
+        dir_info: { editable: true },
+      }),
+      "editable install",
+    ],
+    // Conda packages can ship a build-directory dir_info.
+    [
+      JSON.stringify({
+        url: "file:///opt/conda/conda-bld/codec/work/codec",
+        dir_info: {},
+      }),
+      undefined,
+    ],
+    [
+      JSON.stringify({
+        url: "file:///wheels/codec-1.0.0-py3-none-any.whl",
+        archive_info: {},
+      }),
+      undefined,
+    ],
+    [
+      JSON.stringify({
+        url: "https://example.org/v1.0.0.tar.gz",
+        archive_info: {},
+        subdirectory: "sub",
+      }),
+      undefined,
+    ],
+    ["{malformed", undefined],
+  ] as const)
+    expect(directUrlOrigin(text)).toBe(expected);
 });

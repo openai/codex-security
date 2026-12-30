@@ -40,6 +40,27 @@ function distribution(text: string): PackagePin[] {
   return packageRelease("PyPI", { name, version });
 }
 
+// PEP 610: installers record direct_url.json only for direct URL installs,
+// never for an index install. A VCS checkout or editable install that kept
+// the upstream name and version is not the PyPI release. Other origins stay:
+// conda packages can ship a build-directory dir_info, and a local release
+// wheel records file://, so neither proves a fork.
+export function directUrlOrigin(
+  text: string,
+): "VCS checkout" | "editable install" | undefined {
+  let origin;
+  try {
+    origin = asRecord(JSON.parse(text));
+  } catch {
+    return undefined;
+  }
+  if (!origin) return undefined;
+  if (origin["vcs_info"] !== undefined) return "VCS checkout";
+  if (asRecord(origin["dir_info"])?.["editable"] === true)
+    return "editable install";
+  return undefined;
+}
+
 export function goModule(pair: string): PackagePin | undefined {
   const match = /^([a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[\w.~-]+)*)\s+(v\S+)$/u.exec(
     pair,

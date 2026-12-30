@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
+import { zipSync } from "fflate";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { main } from "../src/cli.js";
 import { installedPackages } from "../src/installed-packages.js";
+import { MAX_ZIP_ENTRY_SIZE } from "../src/runtime.js";
 import { dependencies } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
@@ -56,6 +58,7 @@ test("dependency alerts exports locked releases without inference or source gran
   );
   const report = JSON.parse(stdout.text());
   expect(report.version).toBe("2.1.0");
+  expect(report.runs[0]).not.toHaveProperty("invocations");
   const [alert] = report.runs[0].results;
   expect(alert.ruleId).toBe("CVE-2099-1000");
   expect(alert.locations[0].physicalLocation.artifactLocation.uri).toBe(
@@ -266,6 +269,38 @@ test("dependency alerts emits an empty SARIF run offline for an empty repository
   expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
 });
 
+test("dependency alerts reports a skipped oversized Maven library in SARIF and on stderr", async () => {
+  await using tmp = await scopedTemporaryDirectory("maven-limit-");
+  const archive = Buffer.from(
+    zipSync({ "APP-INF/lib/codec.jar": zipSync({}) }),
+  );
+  // Declare an oversized entry in the central directory without allocating it.
+  const entry = archive.indexOf("PK\x01\x02");
+  archive.writeUInt32LE(MAX_ZIP_ENTRY_SIZE + 1, entry + 24);
+  await writeFile(join(tmp.path, "app.ear"), archive);
+
+  const deps = dependencies({ currentDirectory: tmp.path });
+  deps.requestLeadData = throwing("Unexpected OSV request");
+  const { runCli, stdout, stderr } = createCliTest(main);
+  expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
+  const { results, invocations } = JSON.parse(stdout.text()).runs[0];
+  expect(results).toEqual([]);
+  expect(invocations).toEqual([
+    {
+      executionSuccessful: true,
+      toolExecutionNotifications: [
+        {
+          level: "warning",
+          message: { text: expect.stringContaining("app.ear") },
+        },
+      ],
+    },
+  ]);
+  expect(stderr.text()).toContain(
+    invocations[0].toolExecutionNotifications[0].message.text,
+  );
+});
+
 test("dependency alerts summarizes unsupported lockfiles without changing SARIF", async () => {
   await using tmp = await scopedTemporaryDirectory("unsupported-lockfiles-");
   for (const lockfile of [
@@ -309,4 +344,57 @@ test("dependency alerts reports an OSV outage instead of an empty report", async
   expect(await runCli(["dependency", "alerts"], deps)).toBe(2);
   expect(stdout.text()).toBe("");
   expect(stderr.text()).toContain("OSV advisories for npm (HTTP 503)");
+});
+
+test("installed Python copies from a direct URL are not PyPI releases", async () => {
+  await using tmp = await scopedTemporaryDirectory("direct-url-");
+  async function install(name: string, directUrl?: object) {
+    const dir = join(
+      tmp.path,
+      ".venv/lib/site-packages",
+      `${name}-1.0.0.dist-info`,
+    );
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "METADATA"), `Name: ${name}\nVersion: 1.0.0\n`);
+    if (directUrl)
+      await writeFile(join(dir, "direct_url.json"), JSON.stringify(directUrl));
+  }
+  // A Git fork and an editable checkout kept the upstream name and version.
+  await install("codec", {
+    url: "https://example.org/fork/codec.git",
+    vcs_info: { vcs: "git", commit_id: "abc123" },
+  });
+  await install("decoder", {
+    url: "file:///home/dev/decoder",
+    dir_info: { editable: true },
+  });
+  await install("encoder", {
+    url: "https://example.org/encoder-1.0.0-py3-none-any.whl",
+    archive_info: {},
+  });
+  await install("parser");
+  // A conda build-directory origin and a local release wheel stay.
+  await install("certifi", {
+    url: "file:///opt/conda/conda-bld/certifi/work/certifi",
+    dir_info: {},
+  });
+  await install("requests", {
+    url: "file:///wheels/requests-1.0.0-py3-none-any.whl",
+    archive_info: {},
+  });
+  const warnings: string[] = [];
+  const packages = await installedPackages({
+    repository: tmp.path,
+    excludePaths: [],
+    signal: new AbortController().signal,
+    warn: (message) => warnings.push(message),
+  });
+  expect(packages.map(({ name }) => name).sort()).toEqual([
+    "certifi",
+    "encoder",
+    "parser",
+    "requests",
+  ]);
+  expect(warnings.join("\n")).toContain("codec@1.0.0");
+  expect(warnings.join("\n")).toContain("decoder@1.0.0");
 });

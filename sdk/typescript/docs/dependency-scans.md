@@ -82,6 +82,12 @@ run `uv sync` inside the project. An installed copy counts toward the nearest
 `uv.lock` above it. Matching names and versions in other projects do not
 show which release this project installed.
 
+An installed Python package whose `direct_url.json` records a VCS checkout
+or an editable install is not checked as the PyPI release its metadata
+declares, because a fork can keep the upstream name and version; the scan
+warns instead. Other direct URL origins, such as a local release wheel,
+still count.
+
 To supply your own advisories, [pass a SARIF report with `--leads`](lead-scans.md#use-a-sarif-report).
 
 [`cs validate CVE-2019-10744`](validation.md#check-a-dependency) runs an
