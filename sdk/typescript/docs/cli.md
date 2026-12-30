@@ -203,6 +203,85 @@ configuration. Model requests need no OpenAI key or saved sign-in. Codex
 can still use the saved workspace login and its endpoint for workspace policy.
 The SDK reports this as `authentication.method = "host"`.
 
+In host mode, `env_http_headers` can use `CODEX_API_KEY` or
+`OPENAI_API_KEY`. Scans and validation pass those values to native Codex
+under per-launch variable names so they cannot select workspace authentication.
+
+Scans and Deep Scan workers use the selected provider’s `env_key` and
+`env_http_headers` values. Tool shells clear the declared variables for all
+configured providers, including per-launch aliases, even with
+`shell_environment_policy.inherit = "all"`. Reserve those variable names
+for authentication. The saved recipe keeps the mappings private. Set the
+original variables again to use their current values when resuming.
+
+On Windows, use one spelling per provider variable in the SDK environment.
+If the environment contains both `GATEWAY_KEY` and `gateway_key`, a custom
+provider that declares `env_key = "gateway_key"` uses the lowercase entry,
+even when it is blank. The same rule applies to `env_http_headers`.
+
+Local scans, validation, deduplication reviews, patching, patch risk assessments
+and fix verification block sandboxed shell access to `.codex-security-launches`
+in the OS account's home directory. The directory
+must be writable and private. It holds Deep worker snapshots, validation
+homes, and the contents of profiles with literal credentials or other private
+settings. Native Codex looks up profiles by name, so the SDK links these files
+into the managed Codex home. Validation, patching, patch risk assessment, and
+fix verification default to the elevated Windows sandbox. An explicitly
+selected backend must support read restrictions.
+
+On Windows, the bundled CLI can run scans and provider validation concurrently
+in elevated sandboxes. Each client keeps its own credentials and session
+history. Local tool executors use `.codex-security-windows-sandbox` in the OS
+account's home directory for native setup. Keep that directory private and
+writable. The SDK temporarily installs `environments.toml` in its managed
+homes to start the executors over standard input and output. It preserves
+existing custom environments.
+
+Moving a Windows file into a protected directory can preserve its old
+permissions. The SDK registers login files, configuration files, provider
+profiles and saved replay settings individually so the elevated sandbox can
+deny reads when tools start. This requires permission to create file symlinks
+even for profiles that only reference environment variables. If the SDK
+cannot create a required link, it stops the launch. Enable Developer Mode or
+ask your administrator for the symlink permission.
+
+Windows sandbox accounts are shared across installations. If another Codex
+home resets their passwords during a scan, the SDK lets one executor repair
+the login before its peers try to start. This coordinates shell startup and
+sandboxed filesystem requests. The shells can run concurrently, and the SDK
+does not replay commands or provider requests.
+
+If another installation resets the password again during recovery, Windows
+can reject the new login with `CreateProcessWithLogonW failed: 1326`. The SDK
+can retry the initial login check, a shell launch rejected before the command
+started, or a read-only filesystem request up to twice. It uses noninteractive
+Windows PowerShell to check for sandbox setup activity. It waits for six
+seconds without activity before the first retry and eight before the second.
+Each wait times out after 15 seconds.
+
+If setup keeps running or PowerShell cannot check it, the SDK returns the
+login error. Let other setup processes finish before retrying. Error 1909
+means the sandbox account is locked. Wait for the Windows lockout period to
+expire before retrying.
+
+Temporary files are removed when validation exits or the SDK client closes.
+An abrupt exit can leave files behind. Saved private replay settings persist
+for resume. When removing a saved profile, remove both its link and the
+matching `codex_security_<id>.config.json` in `.codex-security-launches`.
+Deleting only the state directory leaves the private copy behind.
+
+Each run protects its own credential files, including the targets of
+`auth.json` and `config.toml` symlinks resolved at launch in the original
+and managed Codex homes. Linked credential paths must be valid UTF-8.
+On Unix, deduplication reviewers can read the checkout, the Codex executable
+and the sandbox’s minimal system paths. Tools installed elsewhere may be
+unavailable during review. Scan shells and Windows’ elevated sandbox have
+broader filesystem read access. Windows reviewers also deny reads of
+`auth.json`, `config.toml`, `*.config.toml` and `*.config.json` under the
+shared temporary directory. Windows resolves these patterns when a sandboxed
+command starts. Use separate OS accounts or containers to
+isolate unrelated persistent credentials outside the protected directories.
+
 Automatic component planning and finding comparison follow the same provider
 selection. With `auto`, they use the selected provider's `env_key` or its native
 authentication settings, including `env_http_headers` mappings.
@@ -1857,9 +1936,11 @@ credentials, and workflow resume behavior.
 For `dedupe --scan latest`, matching across worktrees or clones requires a Git
 executable outside all saved scan targets. If a historical target includes the
 available Git installation, use `codex-security dedupe --scan SCAN_ID` with an
-explicit saved scan ID. Exact-path `latest` lookup works without Git for scans
-with no recorded Git generation; recorded Git generations require a trusted Git
-executable to verify that the checkout still owns its saved history.
+explicit saved scan ID. Exact-path `latest` lookup can work without Git for
+scans with no recorded Git generation. For a Git checkout with a recorded
+root, this fallback requires a known creation time for the scanned directory
+no later than the start of each saved scan. A recorded Git generation requires
+a trusted Git executable to verify that the checkout still owns its history.
 
 Repeat `--codex KEY=VALUE` for supported native settings. For example,
 `--codex "model_reasoning_effort='high'"` passes the TOML string `high` in Bash,
@@ -2382,6 +2463,11 @@ Run `gh auth login`, then `codex-security bulk-scan` for interactive GitHub
 selection. It lists repositories pushed in the last 90 days, excluding forks
 and archives, asks where to save results, and saves the selection as `repositories.csv`.
 Pass `--output-dir DIR` to set the initial answer in the wizard.
+Use a directory you control. The wizard shows the resolved destination and
+stops if the directory changes during confirmation. On Windows, saving the
+inventory requires Windows PowerShell and a volume that supports private file
+permissions. The first scan uses your confirmed selection. Keep the CSV for
+subsequent runs and recovery.
 Private checkouts use your GitHub CLI login.
 
 For CI, provide a UTF-8 CSV with `id`, `repository`, and a full commit `revision`.
@@ -4271,12 +4357,14 @@ directly or through its npm launcher. The CLI runs the native executable
 for each finding and for subsequent verification. Unset the override if
 you use a custom wrapper or a separate Codex installation.
 
-On Windows, patches require a configured sandbox backend. Standalone
-patches with stored logins read the private credential home's settings.
-Scans rewrite that configuration, so `scan --patch` with a stored login
-can lose a backend set only in that home. With
-`--external-sandbox`, the container must protect the installation and
-configuration files and enforce write limits throughout the batch.
+On Windows, patches use the elevated sandbox by default. Standalone patches
+with stored logins also honor a backend set only in the private credential
+home. Scans rewrite that configuration, so set the backend in your regular
+Codex configuration to apply it to `scan --patch` as well.
+
+With `--external-sandbox`, the container must protect the installation,
+configuration files and private launch directory and enforce write limits
+throughout the batch.
 
 `--validation-prompt-file PATH` supplies setup, authorized targets, expected
 results, and cleanup for dynamic validation. It works with saved findings,

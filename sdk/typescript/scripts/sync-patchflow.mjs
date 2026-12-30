@@ -7,8 +7,8 @@ import { pluginFiles } from "./shared-plugin-modules.mjs";
 
 const sdk = resolve(import.meta.dirname, "..");
 const plugin = resolve(sdk, "../../plugins/codex-security");
-for (const file of pluginFiles)
-  await cp(join(plugin, "mcp-app", file), join(sdk, file), {
+for (const { source, destination } of pluginFiles)
+  await cp(join(plugin, "mcp-app", source), join(sdk, destination), {
     dereference: true,
   });
 await cp(join(plugin, "multi-pass"), join(sdk, "multi-pass"), {

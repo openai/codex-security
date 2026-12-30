@@ -385,26 +385,38 @@ describe("database-backed Linear publication integration", () => {
     });
     expect(storedPublications(completed)).toHaveLength(1);
 
-    const localEnvironment = completed.environment;
     const checkCli = dependencies({
-      environment: localEnvironment,
+      environment: completed.environment,
       currentDirectory,
     });
+    const remote = mock(throwing("Connected-app preflight must stay local."));
     checkCli.checkScanPublication = (directory, options) =>
       checkScanPublicationInternal(directory, options, {
-        environment: localEnvironment,
+        environment: completed.environment,
+        linearClient: remote,
       });
-    const database = join(completed.stateDirectory, "workbench.sqlite3");
+    const database = completed.databasePath;
     const before = sha256(await readFile(database));
     const { stdout: checkOutput } = await expectCliExit(
       0,
       ["publish", "check", "scan", "--linear-team", OPTIONS.teamId, "--json"],
       checkCli,
     );
-    const checked = JSON.parse(checkOutput);
-    expect(checked.counts).toEqual({ findings: 2, recorded: 1, pending: 1 });
-    expect(checked.access.issueCreation).toBe("not-tested");
-    expect(checked.recorded).toEqual(initial.result.created);
+    expect(remote).not.toHaveBeenCalled();
+    expect(JSON.parse(checkOutput)).toEqual({
+      scanId: SCAN_ID,
+      destination: { type: "linear", teamId: OPTIONS.teamId },
+      counts: { findings: 2, recorded: 1, pending: 1 },
+      recorded: initial.result.created,
+      access: {
+        transport: "connected-app",
+        authentication: "not-checked",
+        team: "not-checked",
+        project: "not-requested",
+        assignee: "not-requested",
+        issueCreation: "not-tested",
+      },
+    });
     expect(sha256(await readFile(database))).toBe(before);
 
     failSecond = false;
