@@ -193,7 +193,8 @@ const bothHits = { coverage: ["coverage"], missing: ["missing"] };
 const noHits = { coverage: [], missing: [] };
 function checkHit(target, summary) {
   const { hits } = grade("standard", false, ...seal([{ ...target, summary }]));
-  assert.deepEqual(hits[target.findingId], [target.findingId], summary);
+  const id = target.findingId;
+  assert.deepEqual(hits, { ...noHits, [id]: [id] }, summary);
 }
 
 test("each defect must be found on the original and absent from the control", () => {
@@ -212,6 +213,9 @@ test("every finding needs a nonblank string ID", () => {
     const report = seal([coverage, { ...missing, findingId }]);
     for (const guarded of variants)
       assert.throws(() => grade("standard", guarded, ...report), /findingId/);
+    const [manifest] = report;
+    manifest.scan.review.deferredCount = 1;
+    assert.throws(() => gradeStudy("standard", false, ...report), /findingId/);
   }
 });
 
