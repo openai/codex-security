@@ -1,11 +1,22 @@
 import { text, parseModelJson } from "../../schemas.js";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { createWriteStream } from "node:fs";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { CodexSecurityError } from "../../../errors.js";
+import { withRegularInputFile } from "../../../prompt-files.js";
 import { requireOutputOutsideRepository } from "../../../runtime.js";
+import { nullIfMissingFile } from "../../../targets.js";
 import { SHORT_CLI_NAME } from "../../../version.js";
 import { investigationSubject } from "../../package.js";
 import { emitReviewed } from "../../check-output.js";
@@ -91,7 +102,6 @@ export async function prepareStackAnalyzer(options: {
       const directory = join(scratch, "work");
       const reviewDirectory = join(scratch, "review");
       await mkdir(directory, { mode: 0o700 });
-      await mkdir(reviewDirectory, { mode: 0o700 });
       const reportFile = join(reviewDirectory, "draft.json");
       const state = join(directory, "run.sqlite");
       const session = { command, state, repo: repository };
@@ -107,6 +117,7 @@ export async function prepareStackAnalyzer(options: {
         subject,
         input: { callerScope },
       });
+      const original = await lstat(state, { bigint: true });
       emit("stage", options.subject, { stage: "investigate" });
       let followUps: {
         assessmentId: string;
@@ -125,7 +136,33 @@ export async function prepareStackAnalyzer(options: {
           ].join("\n\n"),
         });
         signal.throwIfAborted();
-        const draft = await executeInvestigationRun("draft", { state, signal });
+        // Review and finalize one stable copy. Keep SQLite sidecars separate
+        // from the investigator's working directory on every attempt.
+        await mkdir(reviewDirectory, { mode: 0o700 });
+        const snapshot = join(reviewDirectory, `run-${attempt}.sqlite`);
+        // Session commands close their connections. Don't silently discard
+        // uncommitted changes or a WAL that still needs checkpointing.
+        for (const suffix of ["-journal", "-wal", "-shm"]) {
+          if (await lstat(state + suffix).catch(nullIfMissingFile))
+            throw new CodexSecurityError(
+              "Investigation state has a SQLite sidecar. Close all session commands before review.",
+            );
+        }
+        await withRegularInputFile(
+          state,
+          directory,
+          (file) =>
+            pipeline(
+              file.createReadStream(),
+              createWriteStream(snapshot, { flags: "wx", mode: 0o600 }),
+              { signal },
+            ),
+          original,
+        );
+        const draft = await executeInvestigationRun("draft", {
+          state: snapshot,
+          signal,
+        });
         const issue = draft.report.vulnerabilities[0];
         const rows = [
           ...issue.findings,
@@ -156,7 +193,12 @@ export async function prepareStackAnalyzer(options: {
             investigationSkill("Review"),
             "Return one decision per assessmentId. Give the reason and set followUp to null when supported. Otherwise specify the concrete checks needed. Return only JSON matching the schema.",
             JSON.stringify(z.toJSONSchema(reviewSchema)),
-            JSON.stringify({ ...session, reportFile, assessmentIds }),
+            JSON.stringify({
+              ...session,
+              state: snapshot,
+              reportFile,
+              assessmentIds,
+            }),
           ].join("\n\n"),
         });
         signal.throwIfAborted();
@@ -171,7 +213,7 @@ export async function prepareStackAnalyzer(options: {
             });
         if (!followUps.length) {
           const final = await executeInvestigationRun("finalize", {
-            state,
+            state: snapshot,
             signal,
             reviewedDraft: draft.report,
           });
@@ -202,6 +244,8 @@ export async function prepareStackAnalyzer(options: {
                 )
                 .join("\n"),
           );
+        // Keep only the working state and requested corrections between turns.
+        await rm(reviewDirectory, { recursive: true });
         emit("stage", options.subject, { stage: "review_follow_up" });
       }
     } finally {

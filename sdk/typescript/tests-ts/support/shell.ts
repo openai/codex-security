@@ -19,14 +19,9 @@ export function bashCommand(
   return "bash";
 }
 
-export function workflowBashCommand(): string {
-  return process.platform === "win32"
-    ? join(
-        process.env["ProgramFiles"] ?? "C:/Program Files",
-        "Git/bin/bash.exe",
-      )
-    : "bash";
-}
+// Native Windows jq otherwise writes CRLF into shell substitutions.
+export const jqSetup =
+  process.platform === "win32" ? 'jq() { command jq --binary "$@"; }' : "";
 
 export function runCommand(
   command: string,

@@ -5,7 +5,7 @@ import fs, { existsSync } from "node:fs";
 import { readFile, readdir, writeFile, utimes } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { readJson } from "./support/json.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import { importPluginSource, syncBuiltinMocks } from "./import-module.ts";
 import { finding, apiSurface } from "./scan-draft-fixture.ts";
 import {
@@ -57,12 +57,9 @@ for (const stage of [
         },
       });
       await writeFile(manifestPath, parent);
-      await writeFile(
-        findingsPath,
-        JSON.stringify({
-          findings: reduced ? [finding("reduced", "fixture.py")] : [],
-        }),
-      );
+      await writeJson(findingsPath, {
+        findings: reduced ? [finding("reduced", "fixture.py")] : [],
+      });
       for (const path of [manifestPath, findingsPath])
         await utimes(path, 1234567890, 1234567890);
       const worker = await createWorkerFixture(
@@ -71,21 +68,18 @@ for (const stage of [
         "discovery",
       );
       if (stage !== "without worker drafts")
-        await writeFile(
-          worker.resultPath,
-          JSON.stringify({
-            scanId,
-            complete: false,
-            findings: [finding("pending", "fixture.py")],
-            reviewState: {
-              surfaces: [apiSurface("needs_follow_up", [])],
-              deferred: [
-                { id: "todo", reason: "more work", surfaceIds: ["api"] },
-              ],
-              explicitExclusions: [],
-            },
-          }),
-        );
+        await writeJson(worker.resultPath, {
+          scanId,
+          complete: false,
+          findings: [finding("pending", "fixture.py")],
+          reviewState: {
+            surfaces: [apiSurface("needs_follow_up", [])],
+            deferred: [
+              { id: "todo", reason: "more work", surfaceIds: ["api"] },
+            ],
+            explicitExclusions: [],
+          },
+        });
       insertWorker(db, worker, "canceled");
       if (reduced) {
         const dedup = await createWorkerFixture(deepScan, "reduced", "dedup");
@@ -93,14 +87,11 @@ for (const stage of [
       }
       if (setupOnly) {
         const setup = await createWorkerFixture(deepScan, "setup", "setup");
-        await writeFile(
-          setup.resultPath,
-          JSON.stringify({
-            scanId,
-            findings: [finding("ignored", "fixture.py")],
-            reviewState: {},
-          }),
-        );
+        await writeJson(setup.resultPath, {
+          scanId,
+          findings: [finding("ignored", "fixture.py")],
+          reviewState: {},
+        });
         insertWorker(db, setup, "succeeded");
       }
       db.prepare(
@@ -199,7 +190,7 @@ for (const stage of [
       db.exec("DROP TRIGGER reject_deadline");
       const finished = await finish();
       assert.equal(finished.deepScan.status, "succeeded");
-      const actual = JSON.parse(await readFile(manifestPath, "utf8"));
+      const actual = await readJson(manifestPath);
       const pending = stage !== "without worker drafts";
       assert.equal(actual.scan.id, scanId);
       assert.equal(actual.scan.status, "completed");
@@ -217,7 +208,7 @@ for (const stage of [
           reduced ? "scan-deadline" : "scan-stopped",
         ],
       );
-      const findings = JSON.parse(await readFile(findingsPath, "utf8"));
+      const findings = await readJson(findingsPath);
       const labels = [
         ...(reduced ? ["reduced"] : []),
         ...(pending ? ["pending"] : []),
@@ -226,9 +217,7 @@ for (const stage of [
         findings.findings.map((f: { title: string }) => f.title),
         labels.map((label) => "Unsafe request output " + label),
       );
-      const head = JSON.parse(
-        await readFile(join(scanDir, "checkpoint-head.json"), "utf8"),
-      );
+      const head = await readJson(scanDir, "checkpoint-head.json");
       assert.equal(
         Object.keys(actual.scan.preservedSources).length > 0,
         pending,
@@ -310,15 +299,12 @@ test(
     const { state, command, openDatabase, deepScan, worker } =
       await createRunningWorker(t, "pending");
     const { scanId, scanDir } = deepScan;
-    await writeFile(
-      worker.resultPath,
-      JSON.stringify({
-        scanId,
-        complete: false,
-        findings: [finding("one", "fixture.py")],
-        reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
-      }),
-    );
+    await writeJson(worker.resultPath, {
+      scanId,
+      complete: false,
+      findings: [finding("one", "fixture.py")],
+      reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
+    });
     const args = {
       scanId,
       deepStatus: "interrupted",

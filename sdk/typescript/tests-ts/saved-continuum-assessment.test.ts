@@ -220,9 +220,10 @@ async function pollPlugin(item: Item | Error, occurrences = ["occ_a"]) {
     () => ({
       name: "continuum",
       version: "1",
-      async validate({ occurrenceId }: Record<string, unknown>) {
+      async validate(input) {
         if (item instanceof Error) throw item;
-        if (occurrenceId !== item.itemId) throw Error("Submission failed");
+        if (typeof input === "string" || input["occurrenceId"] !== item.itemId)
+          throw Error("Submission failed");
         return {
           disposition:
             item.unavailable || item.scoringPending ? "deferred" : "reportable",

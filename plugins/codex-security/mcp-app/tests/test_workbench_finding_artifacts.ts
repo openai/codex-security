@@ -8,16 +8,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { importSource } from "./import-module.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const { patchPreview, artifactPaths, scanLocalRegularFile } =
   (await importSource(
     "src/workbench/finding-artifacts.ts",
   )) as typeof import("../src/workbench/finding-artifacts.ts");
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 const linux = { skip: process.platform !== "linux" };
 
 test(

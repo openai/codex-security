@@ -15,6 +15,38 @@ import {
   migrationsThrough,
 } from "./workbench-database-fixture.ts";
 
+test("model progress preserves saved warnings and rolls back if they are malformed", async (t) => {
+  const { command, openDatabase, request } = await createWorkbenchFixture(t);
+  const {
+    scan: { scanId },
+  } = await command("start-headless-standard-scan", request);
+  const db = openDatabase();
+  const save = db.prepare(`UPDATE scans SET handoff_claim_token=NULL,
+    continuation_thread_id='owner', completion_warnings_json=? WHERE id=?`);
+  const read = () =>
+    db.prepare("SELECT * FROM scan_progress WHERE scan_id=?").get(scanId);
+  const update = () =>
+    command("update-progress", {
+      scanId,
+      modelUpdate: true,
+      modelThreadId: "owner",
+      phase: "discovery",
+    });
+  save.run('["partial",null]', scanId);
+  const before = read();
+  await assert.rejects(
+    update(),
+    /completion warnings must be a list of strings/u,
+  );
+  assert.deepEqual(read(), before);
+  save.run('["partial","other","partial"]', scanId);
+  assert.deepEqual((await update()).scan.warnings, [
+    "partial",
+    "other",
+    "partial",
+  ]);
+});
+
 test("Standard model progress enforces ownership and monotonic counters", async (t) => {
   const { state, request, command, openDatabase } =
     await createWorkbenchFixture(t);
@@ -173,19 +205,30 @@ test("progress-only never returns scan context when combined with other get-scan
   );
 });
 
-test("read-only progress polls can still observe a pre-receipt scan", async (t) => {
+test("read-only progress polls tolerate missing file receipts and phase history", async (t) => {
   const { state, registerStandard, openDatabase } =
     await createWorkbenchFixture(t);
   const { scanId } = await registerStandard("legacy");
   const read = () => native(state, "get-scan-progress", { scanId });
   const before = read();
   const db = openDatabase();
+  db.prepare(
+    "INSERT INTO standard_reviewed_files(scan_id, relative_path, content_sha256, closed_at) VALUES(?,?,?,?)",
+  ).run(scanId, "file.ts", "a".repeat(64), before.scan.progress.updatedAt);
+  const withReceipt = read();
+  assert.equal(withReceipt.scan.progress.coverage.filesReviewed, 1);
+  db.exec(
+    "ALTER TABLE scan_progress DROP COLUMN last_observed_phase_json; DELETE FROM schema_migrations WHERE version = 93",
+  );
+  assert.deepEqual(read(), withReceipt);
   db.exec(
     "DROP TABLE standard_reviewed_files; DELETE FROM schema_migrations WHERE version = 78",
   );
   assert.deepEqual(read(), before);
   assert.equal(
-    db.prepare("SELECT 1 FROM schema_migrations WHERE version = 78").get(),
+    db
+      .prepare("SELECT 1 FROM schema_migrations WHERE version IN (78, 93)")
+      .get(),
     undefined,
   );
 });
@@ -349,8 +392,10 @@ test(
     }
     assert.deepEqual(refresh(), { scopeFileCount: 2 });
     assert.deepEqual(refresh(), await command("update-progress", args));
-    await writeFile(receipt, report.replace('"count":2', '"count":3.0'));
-    assert.deepEqual(refresh(), { scopeFileCount: null });
+    for (const count of ["3.0", "3e0", "9007199254740993", "-1", '"3"']) {
+      await writeFile(receipt, report.replace('"count":2', '"count":' + count));
+      assert.deepEqual(refresh(), { scopeFileCount: null });
+    }
     assert.equal(
       db.prepare("SELECT scope_file_count FROM scan_progress").get()!
         .scope_file_count,

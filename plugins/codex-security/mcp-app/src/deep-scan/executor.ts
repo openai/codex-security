@@ -1,4 +1,6 @@
 import {
+  InvalidWorkerDraft,
+  toolMessages,
   WORKER_DRAFT_TOOL,
   writerSettings,
   unavailableWriterError,
@@ -40,7 +42,9 @@ import {
   executablePathForSpawn,
   isExecutableFile,
 } from "../executable-path.js";
-import { writePrivateFile } from "./artifacts.js";
+import { finishWorkerDrafts, writePrivateFile } from "./artifacts.js";
+import { exclusionReference, inlineExclusions } from "../exclusion-alias.js";
+import { jsonForPrompt } from "../codex-prompt.js";
 import {
   mergeConfigTables,
   takePrivateProfile,
@@ -51,6 +55,7 @@ import {
   classifyCodexWorkerError,
   codexWorkerStartupError,
   codexWorkerTurnError,
+  deepScanErrorMessage,
   DeepScanNonRetryableError,
 } from "./errors.js";
 import {
@@ -276,14 +281,28 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         childEnv.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = deepConfigFile;
       }
       const excludePaths = artifactContext?.excludePaths ?? [];
-      if (promptDir && includePaths !== undefined) {
+      let exclusionInput = inlineExclusions(excludePaths);
+      const largeExclusions = exclusionInput === undefined;
+      if (
+        (promptDir && includePaths !== undefined) ||
+        exclusionInput === undefined
+      ) {
         const filePaths = artifactContext?.filePaths ?? [];
+        const contents = JSON.stringify({
+          paths: includePaths,
+          filePaths,
+          excludePaths,
+        });
         includePathsFile = await writePrivateFile(
-          join(promptDir, `scope-${randomUUID()}.json`),
-          JSON.stringify({ paths: includePaths, filePaths, excludePaths }),
+          join(
+            promptDir ?? workerCodexHome(childEnv),
+            `scope-${randomUUID()}.json`,
+          ),
+          contents,
         );
+        exclusionInput ??= exclusionReference(includePathsFile, contents);
       }
-      childEnv.CODEX_SECURITY_EXCLUDE_PATHS = JSON.stringify(excludePaths);
+      childEnv.CODEX_SECURITY_EXCLUDE_PATHS = exclusionInput;
       // Resolve worker approvals separately so each launch has one policy.
       const {
         approval_policy: _policy,
@@ -446,7 +465,12 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       const verifyExecutable = () =>
         verifyBoundCodexExecutable(executable, request.signal);
       const artifactServer =
-        discovery && this.compactArtifactServer(discovery, includePathsFile);
+        discovery &&
+        this.compactArtifactServer(
+          discovery,
+          includePaths && includePathsFile,
+          deepConfigFile,
+        );
       const preflight = await preflightDeepScanWorkerPermissionProfile({
         ...launchOptions(),
         worker: { model: this.modelSettings.model },
@@ -523,17 +547,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         nativeProfile = profile.name;
         overlayPath = profile.path;
       }
-      const codex =
-        nativeProfile === undefined
-          ? new Codex(codexOptions)
-          : createCodexProfileClient({
-              ...codexOptions,
-              profileName: nativeProfile,
-            });
-      // The pinned SDK defaults missing cache writes to zero; native profiles
-      // preserve field presence before defaulting in our profile adapter.
-      const readUsage = (value: unknown) =>
-        workerTokenUsage(value, nativeProfile === undefined);
+      const limit = artifactServer && config?.stopAfterConsecutiveErrors;
+      // The SDK iterator sends SIGTERM without waiting. A capped worker must
+      // exit before another attempt can resume its thread and reuse its output.
+      const useSdk = nativeProfile === undefined && !limit;
+      const codex = useSdk
+        ? new Codex(codexOptions)
+        : createCodexProfileClient({
+            ...codexOptions,
+            profileName: nativeProfile,
+          });
+      // Only the SDK defaults missing cache writes to zero without marking them.
+      const readUsage = (value: unknown) => workerTokenUsage(value, useSdk);
       const threadOptions = {
         ...(this.modelSettings.model
           ? { model: this.modelSettings.model }
@@ -545,9 +570,13 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       const thread = discovery?.resumeThreadId
         ? codex.resumeThread(discovery.resumeThreadId, threadOptions)
         : codex.startThread(threadOptions);
-      const workerPrompt = discovery?.resumeThreadId
+      let workerPrompt = discovery?.resumeThreadId
         ? (discovery.continuationPrompt ?? prompt)
         : prompt;
+      // Each attempt replaces the previous temporary file. A worker's shell
+      // policy may also hide the process environment reference.
+      if (discovery && largeExclusions && includePathsFile)
+        workerPrompt = `Use the scope file ${jsonForPrompt(includePathsFile)} for this turn. Its excludePaths are excluded from review along with all descendants.${includePaths ? " Its paths array is the authorized includePaths list." : ""} Consult the lists as needed and pass this reference to delegated reviewers.\n\n${workerPrompt}`;
       const input =
         discovery && pluginRoot
           ? `${workerPrompt}\n\nFor a Codex Security skill invoked by the assigned workflow, remove any codex-security: prefix from its name and read <skill-name>/SKILL.md beneath ${JSON.stringify(join(pluginRoot, "skills"))}. Follow that file and resolve its relative references from its directory. Give delegated workers the same readable skill paths. Load only skills required by the assigned workflow; this does not expand the worker's assigned role.`
@@ -576,6 +605,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         let draftCall: CodexWorkerResult["draftCall"] = artifactServer
           ? "unobserved"
           : undefined;
+        let failures = 0;
+        let draftSubmissionFailure: CodexWorkerResult["draftSubmissionFailure"];
         let turnId: string | undefined;
         const turn = await readCodexSessionTurn({
           thread,
@@ -591,6 +622,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               event.item.tool === WORKER_DRAFT_TOOL
             ) {
               draftCall = event.item.status;
+              if (event.type === "item.completed" && limit) {
+                if (draftCall === "completed") failures = 0;
+                if (draftCall === "failed" && ++failures === limit) {
+                  draftSubmissionFailure = InvalidWorkerDraft.classify(
+                    event.item,
+                  );
+                  await events.return(undefined);
+                }
+              }
             }
             if (
               (event.type === "turn.started" ||
@@ -651,7 +691,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             }
           },
         });
-        if (turn.status !== "completed") {
+        if (turn.status !== "completed" && !draftSubmissionFailure) {
           const detail = turn.lastStreamError
             ? `: ${turn.lastStreamError}`
             : "";
@@ -664,7 +704,10 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           ...(draftCall && { draftCall }),
           threadId: turn.threadId ?? thread.id ?? undefined,
           turnId,
-          usage: readUsage(turn.usage),
+          // A stopped turn has no final usage. Preserve any usage already observed.
+          ...(draftSubmissionFailure
+            ? { draftSubmissionFailure }
+            : { usage: readUsage(turn.usage) }),
           ...(diagnostics.length > 0 && { diagnostics }),
         };
       } catch (error) {
@@ -684,15 +727,21 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         throw error;
       throw classifyCodexWorkerError(error);
     } finally {
-      for (const path of [overlayPath, includePathsFile, deepConfigFile]) {
-        if (path !== undefined) await fs.rm(path, { force: true });
-      }
+      // A failed revocation must not leave provider credentials behind.
+      // Wait for every cleanup before the coordinator can reuse this output.
+      const cleanup = await Promise.allSettled([
+        overlayPath && fs.rm(overlayPath, { force: true }),
+        deepConfigFile && finishWorkerDrafts(deepConfigFile),
+        includePathsFile && fs.rm(includePathsFile, { force: true }),
+      ]);
+      checkWorkerCleanup(cleanup);
     }
   }
 
   private compactArtifactServer(
     request: CodexWorkerRequest,
     includePathsFile?: string,
+    attemptFile?: string,
   ) {
     const scan = this.modelSettings.artifactContext;
     if (!scan) return;
@@ -714,6 +763,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         ],
         env: {
           CODEX_SECURITY_ARTIFACT_ROOT: assigned.root,
+          ...(attemptFile && { CODEX_SECURITY_DRAFT_ATTEMPT: attemptFile }),
           CODEX_SECURITY_REPO_ROOT: scan.repoRoot,
           CODEX_SECURITY_ARTIFACT_LAYOUT: assigned.layout,
           CODEX_SECURITY_SCAN_ID: scan.scanId,
@@ -734,6 +784,17 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         tool_timeout_sec: 86_400,
       },
     };
+  }
+}
+
+// A cleanup failure must prevent a retry with unsafe state.
+function checkWorkerCleanup(cleanup: PromiseSettledResult<unknown>[]) {
+  for (const result of cleanup) {
+    if (result.status === "rejected")
+      throw new DeepScanNonRetryableError(
+        `Worker cleanup failed. ${deepScanErrorMessage(result.reason)}`,
+        { cause: result.reason },
+      );
   }
 }
 
@@ -758,7 +819,7 @@ function workerSubagentConfig(
   };
 }
 
-function workerPermissionProfile(
+export function workerPermissionProfile(
   sandbox: DeepWorkerParentSandbox,
   workerUsageDirectory?: string,
 ) {
@@ -817,7 +878,7 @@ function workerPermissionProfile(
 }
 
 /** Retain SDK failure messages for a later deterministic artifact check. */
-function appendItemDiagnostic(
+export function appendItemDiagnostic(
   diagnostics: CodexWorkerDiagnostic[],
   item: unknown,
 ): void {
@@ -862,17 +923,7 @@ function appendItemDiagnostic(
       item.server === "codex_security_artifacts") &&
     typeof item.tool === "string"
   ) {
-    const messages = [
-      ...(isRecord(item.error) ? [item.error.message] : []),
-      ...(isRecord(item.result) && Array.isArray(item.result.content)
-        ? item.result.content.flatMap((content) =>
-            isRecord(content) && content.type === "text" ? [content.text] : [],
-          )
-        : []),
-    ].filter(
-      (message): message is string =>
-        typeof message === "string" && message.length > 0,
-    );
+    const messages = toolMessages(item.result, item.error);
     const reason = isRecord(item.result)
       ? "returned an error"
       : isRecord(item.error)
@@ -934,7 +985,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-async function bindCodexExecutable(
+export async function bindCodexExecutable(
   env: NodeJS.ProcessEnv,
   originalCwd: string,
   signal?: AbortSignal,
@@ -960,7 +1011,7 @@ async function bindCodexExecutable(
   return { path, identity, sha256 };
 }
 
-async function verifyBoundCodexExecutable(
+export async function verifyBoundCodexExecutable(
   executable: BoundCodexExecutable,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -1003,7 +1054,7 @@ async function verifyBoundCodexExecutable(
   }
 }
 
-async function codexExecutableDigest(
+export async function codexExecutableDigest(
   path: string,
   signal?: AbortSignal,
 ): Promise<string> {
@@ -1013,7 +1064,9 @@ async function codexExecutableDigest(
     pipeline(createReadStream(path), digest, { signal }),
     signal,
   );
-  return digest.read().toString("hex");
+  // The hash stream emits a single Buffer when the pipeline finishes.
+  const bytes = digest.read() as Buffer;
+  return bytes.toString("hex");
 }
 
 // Neither stat nor a closing stream can interrupt an outstanding filesystem read.
@@ -1254,12 +1307,14 @@ export async function workerRuntimeSettings(
   return settings;
 }
 
-async function snapshotWorkerEnvironment(): Promise<Record<string, string>> {
+export async function snapshotWorkerEnvironment(): Promise<
+  Record<string, string>
+> {
   const environment = Object.fromEntries(
     Object.entries(process.env).filter(
       (entry): entry is [string, string] => entry[1] !== undefined,
     ),
-  ) as Record<string, string>;
+  );
   if (process.platform === "win32") {
     // process.env is case-insensitive on Windows; a plain object is not.
     // Keep its selected values while giving the child one spelling per key.

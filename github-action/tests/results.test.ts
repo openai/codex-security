@@ -1,6 +1,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, readFile, writeFile, rm, symlink, link, rename } from 'node:fs/promises';
+import fs, { chmod, readFile, writeFile, rm, symlink, link, rename } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join, relative } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { analyzeResults, readReportFile, type ResultOptions } from '../src/results.ts';
@@ -190,6 +191,11 @@ test('non-publishable checkouts retain reports without enabling upload', async t
 test('unusable CLI output cannot publish counts from leftover reports', async t => {
   const {value, analyze} = await fixture(t);
   const {findings, coverage, manifest: {scan}} = value;
+  const [first] = findings.findings;
+  const invalidFindings = [
+    {severity: null}, {severity: {level: 'urgent'}}, {severity: {level: 'constructor'}},
+    {title: 1}, {summary: {}}, {locations: [null]},
+  ];
   for (const output of [
     '', null,
     {...value, status: 'failed'},
@@ -197,8 +203,9 @@ test('unusable CLI output cannot publish counts from leftover reports', async t 
     {...value, findings: {...findings, scanId: 'different'}},
     {...value, coverage: {...coverage, scanId: 'different'}},
     {...value, manifest: {scan: {...scan, id: ''}}, findings: {...findings, scanId: ''}, coverage: {...coverage, scanId: ''}},
-    {...value, findings: {findings: null}},
-    {...value, findings: {...findings, findings: [{locations: [], severity: null}]}},
+    {...value, findings: {...findings, findings: null}},
+    ...invalidFindings.map(change => ({...value, findings: {...findings, findings: [first, {...first, ...change}]}})),
+    ...[{}, [false], 'warning'].map(warnings => ({...value, warnings})),
     {...value, coverage: null},
     {...value, manifest: {scan: null}},
     {...value, scanDir: join(value.scanDir, '..')},
@@ -207,6 +214,7 @@ test('unusable CLI output cannot publish counts from leftover reports', async t 
     assert.equal(result.scanStatus, 'failed');
     assert.equal(result.policyStatus, 'not-evaluated');
     assert.equal(result.sarifUploadReady, false);
+    assert.deepEqual(result.findings, []);
     assert.equal(result.counts, undefined);
     assert.ok(result.errors.length > 0);
   }
@@ -232,26 +240,26 @@ test('unsafe source locations cannot reach annotations or published results', as
 });
 
 test('safe reader rejects linked and special files and traversal to existing reports', async t => {
-  const {root} = await fixture(t);
-  const outside = await fixture(t);
+  const root = await testDirectory(t);
+  const outside = await testDirectory(t);
   const path = join(root, 'findings.json');
-  const target = join(outside.root, 'findings.json');
-  await assert.rejects(readReportFile(root, relative(root, target)));
+  const target = join(outside, 'results.sarif');
+  await writeFile(target, 'outside');
+  // @ts-expect-error Unrecognized filenames must also be rejected at runtime.
+  await assert.rejects(readReportFile(root, relative(root, target)), /Unsupported report filename/);
   for (const create of [symlink, link]) {
-    await rm(path);
     await create(target, path);
-    await assert.rejects(readReportFile(root, 'findings.json'));
+    await assert.rejects(readReportFile(root, 'findings.json'), /regular file without links/);
+    await rm(path);
   }
-  await rm(path);
   execFileSync('mkfifo', [path]);
-  await assert.rejects(readReportFile(root, 'findings.json'));
-  await rm(join(root, 'exports'), {recursive: true});
-  await symlink(join(outside.root, 'exports'), join(root, 'exports'));
-  await assert.rejects(readReportFile(root, 'exports/results.sarif'));
+  await assert.rejects(readReportFile(root, 'findings.json'), /regular file without links/);
+  await symlink(outside, join(root, 'exports'));
+  await assert.rejects(readReportFile(root, 'exports/results.sarif'), /directory contains a symlink/);
 });
 
 test('safe reader accepts regular reports larger than the removed Action-only limit', async t => {
-  const {root} = await fixture(t);
+  const root = await testDirectory(t);
   const bytes = Buffer.alloc(16 * 1024 * 1024 + 1, ' ');
   await writeFile(join(root, 'findings.json'), bytes);
   assert.equal((await readReportFile(root, 'findings.json')).length, bytes.length);
@@ -322,7 +330,7 @@ test('accepted relative path spellings preserve findings and SARIF', async t => 
   }
 });
 
-test('SARIF preparation migrates legacy scan IDs and preserves current exports', async t => {
+test('SARIF preparation stages migrated bytes and preserves current exports', async t => {
   const {value, analyze} = await fixture(t);
   const expected = JSON.parse(await readFile(value.sarifPath, 'utf8'));
   assert.ok(expected.runs[0].automationDetails.id);
@@ -333,6 +341,7 @@ test('SARIF preparation migrates legacy scan IDs and preserves current exports',
   const result = await analyze();
   const bytes = await readFile(result.paths.sarifPath);
   assert.deepEqual(JSON.parse(bytes.toString()), expected);
+  await writeFile(value.sarifPath, 'replacement from a different scan');
   assert.deepEqual((await collectReports(result)).get('exports/results.sarif'), bytes);
   const current = JSON.stringify({...expected, properties: {note: String.raw`"one": "two": \\ \"`}}, null, 2);
   // Reprocessing a categorized export must preserve the original scan ID.
@@ -346,12 +355,34 @@ test('SARIF preparation migrates legacy scan IDs and preserves current exports',
   assert.equal(await readFile(value.sarifPath, 'utf8'), current);
 });
 
-test('artifact staging uses the validated SARIF bytes even when the file is replaced', async t => {
-  const {value, analyze} = await fixture(t);
-  const result = await analyze();
-  const validated = await readFile(value.sarifPath);
-  await writeFile(value.sarifPath, 'replacement from a different scan');
-  assert.deepEqual((await collectReports(result)).get('exports/results.sarif'), validated);
+test('read-only fallback accepts only write permission errors and cannot migrate SARIF', async t => {
+  const {root, value, analyze} = await fixture(t);
+  const legacy = await readFile(value.sarifPath);
+  const {sarifBytes} = await analyze();
+  assert.ok(sarifBytes);
+
+  const {mock} = t.mock.method(fs, 'open');
+  syncBuiltinESMExports();
+  t.after(() => { mock.restore(); syncBuiltinESMExports(); });
+  const deny = (error: unknown) => mock.mockImplementationOnce(async () => { throw error; });
+
+  const errno = (code: string) => Object.assign(new Error(), {code});
+  for (const error of [null, {code: 'EACCES'}, errno('EIO')]) {
+    deny(error);
+    assert.equal((await analyze()).sarifUploadReady, false);
+  }
+  for (const code of ['EACCES', 'EPERM', 'EROFS']) {
+    const error = errno(code);
+    deny(error);
+    await assert.rejects(readReportFile(root, 'exports/results.sarif'), reason => reason === error);
+    deny(error);
+    assert.deepEqual((await analyze()).sarifBytes, sarifBytes);
+    assert.equal(mock.calls.at(-1)?.arguments[1], fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK | fs.constants.O_RDONLY);
+  }
+  await writeFile(value.sarifPath, legacy);
+  deny(errno('EROFS'));
+  assert.equal((await analyze()).sarifUploadReady, false);
+  assert.deepEqual(await readFile(value.sarifPath), legacy);
 });
 
 test('SARIF preparation never rewrites linked report files', async t => {
@@ -396,23 +427,5 @@ test('invalid deferred counts stay unavailable without changing the severity pol
     assert.equal(result.deferredCount, undefined);
     assert.equal(result.policyStatus, 'failed');
     assert.equal(result.scanStatus, 'completed');
-  }
-});
-
-test('malformed findings and warnings never produce a passing policy or partial counts', async t => {
-  const {value, analyze} = await fixture(t);
-  const first = value.findings.findings[0];
-  for (const fields of [
-    ...[{severity: {level: 'urgent'}}, {severity: {level: 'constructor'}}, {title: 1}, {summary: {}}, {locations: [null]}]
-      .map(change => ({findings: {...value.findings, findings: [first, {...first, ...change}]}})),
-    {warnings: {}}, {warnings: [false]}, {warnings: 'warning'},
-  ]) {
-    const result = await analyze({stdout: JSON.stringify({...value, ...fields})});
-    assert.equal(result.scanStatus, 'failed');
-    assert.equal(result.policyStatus, 'not-evaluated');
-    assert.equal(result.sarifUploadReady, false);
-    assert.equal(result.counts, undefined);
-    assert.deepEqual(result.findings, []);
-    assert.ok(result.errors.length);
   }
 });

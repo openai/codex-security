@@ -4,15 +4,14 @@ import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const { instructionDigest } = await importSource(
   "src/workbench/instruction-digest.ts",
 );
 
 test("bundle measurement uses sorted relative names and exact Markdown bytes", async (t) => {
-  const temporary = createTemporaryDirectories(true);
-  t.after(() => temporary.cleanup());
+  const temporary = testDirectories(t);
   const root = await temporary.create("instructions-");
   const skill = "skills/scan/SKILL.md";
   const reference = "references/rules.MD";

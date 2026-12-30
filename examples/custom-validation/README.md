@@ -37,8 +37,10 @@ pnpm --dir sdk/typescript run build
 node examples/custom-validation/run.mjs
 ```
 
-The runner copies and compiles the API in a temporary directory, then starts a
-model-backed scan in vulnerable mode. Open `report.md` in the output directory
+The runner stages the two regular source files in a temporary directory and
+uses Node.js to strip types from those same bytes for validation. To type-check
+the example, use `build:examples` above. The runner starts a model-backed scan
+in vulnerable mode. Open `report.md` in the output directory
 it prints. The `artifacts/custom-validation/` directory holds the candidate
 findings (`candidates.json`), HTTP observations (`http-proof.json`), and
 decisions (`results.json`). A confirmed cross-account read is reportable. The

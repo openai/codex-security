@@ -172,6 +172,17 @@ function terminal(action: Action | undefined) {
   return action === "reassess" || action === "select";
 }
 
+// A parallel round can have ratings even when the judge selected no patch.
+function bestProposal(record: Round) {
+  return record.attempts.reduce((a, b) => {
+    if (!a.rating) return b;
+    if (!b.rating) return a;
+    if (a.rating.score !== b.rating.score)
+      return a.rating.score > b.rating.score ? a : b;
+    return a.candidate!.patch_id! < b.candidate!.patch_id! ? a : b;
+  });
+}
+
 function bestResult(rounds: Round[]): MultiPassPatchResult {
   if (rounds[0] && alreadyFixed(rounds[0])) {
     const reports = fixedReports(rounds[0]);
@@ -179,7 +190,7 @@ function bestResult(rounds: Round[]): MultiPassPatchResult {
       status: "already_fixed",
       rounds: 1,
       report: {
-        summary: rounds[0]!.aggregator_justification!,
+        summary: rounds[0].aggregator_justification!,
         checks: reports.flatMap((r) => r.checks),
         limitations: [...new Set(reports.flatMap((r) => r.limitations))],
       },
@@ -187,15 +198,14 @@ function bestResult(rounds: Round[]): MultiPassPatchResult {
   }
   let best: MultiPassPatchResult = { status: "failed", rounds: rounds.length };
   for (const record of rounds) {
-    const proposal = proposalFor(record);
-    const rating = record.reassessment ?? proposal?.rating;
+    const proposal = bestProposal(record);
+    const rating = record.reassessment ?? proposal.rating;
     if (
       !rating ||
-      rating.score < flow.acceptThreshold ||
       (best.status === "accepted" && best.rating.score >= rating.score)
     )
       continue;
-    const candidate = proposal?.candidate;
+    const candidate = proposal.candidate;
     if (!candidate?.patch_id)
       throw new CodexSecurityError("Missing accepted patch.");
     best = {
@@ -280,7 +290,7 @@ function verifyCheckpoint(
   state: RunState,
   input: RunInput,
   used: Set<string>,
-  actions: readonly (Action | undefined)[],
+  actionFor: (r: Round | undefined) => Action | undefined,
 ) {
   const invalid = new CodexSecurityError("Inconsistent multi-pass checkpoint.");
   if (state.fingerprint !== input.fingerprint)
@@ -289,7 +299,7 @@ function verifyCheckpoint(
     );
   const { rounds, status } = state;
   const last = rounds.at(-1);
-  const finalAction = actions.at(-1);
+  const finalAction = actionFor(last);
   if (status !== "running" && !terminal(finalAction)) throw invalid;
 
   for (const [index, r] of rounds.entries()) {
@@ -308,7 +318,7 @@ function verifyCheckpoint(
               Object.keys(a.reviews).length)),
       ) ||
       (r.no_patch_needed !== undefined && !r.aggregator_container_calls) ||
-      (r !== last && terminal(actions[index]))
+      (r !== last && terminal(actionFor(r)))
     )
       throw invalid;
 
@@ -419,8 +429,8 @@ export async function runController(
   const routes =
     input.routes ?? (serial ? flow.graph.serial : flow.graph.parallel);
   const reviewers = input.reviewers ?? flow.reviewers;
-  const actionFor = (r: Round) => afterJudgment(r, routes, maxRounds);
-  const actions = state.rounds.map(actionFor);
+  const actionFor = (r: Round | undefined) =>
+    r && afterJudgment(r, routes, maxRounds);
   const used = new Set<string>();
   // Only validated, checkpointable work counts toward progress. A failed turn
   // or an empty first solver response must never advance a completion count.
@@ -441,17 +451,10 @@ export async function runController(
       if (attempt.candidate) generated++;
       for (const role of reviewers) if (attempt.reviews[role]) reviews[role]++;
     }
-    let score =
-      record.reassessment?.score ?? proposalFor(record)?.rating?.score;
-    if (record.aggregator_container_calls) {
-      // A parallel round with no qualifying candidate has no aggregate.
-      if (attempts.length)
-        score ??= record.attempts.reduce(
-          (best, attempt) => Math.max(best, attempt.rating?.score ?? 0),
-          0,
-        );
+    const score =
+      record.reassessment?.score ?? bestProposal(record).rating?.score;
+    if (record.aggregator_container_calls)
       stage ??= record.reassessment ? "reassessed" : "scored";
-    }
     const event: MultiPassProgress = {
       round: record.round,
       maxRounds,
@@ -459,14 +462,14 @@ export async function runController(
       generated,
       reviews,
       stage: stage ?? (generated ? "reviewing" : "generating"),
-      score,
-      revise: stage === "scored" && !terminal(actions[record.round - 1]),
+      ...(score !== undefined && { score }),
+      revise: stage === "scored" && !terminal(actionFor(record)),
       resumed,
     };
     notify(() => onProgress(event));
   }
 
-  const completed = verifyCheckpoint(state, input, used, actions);
+  const completed = verifyCheckpoint(state, input, used, actionFor);
   for (const record of state.rounds) progress(record, undefined, true);
   if (completed) return completed;
 
@@ -533,7 +536,7 @@ export async function runController(
       .map((r) => roundHistory(r, !serial && r.round === 1));
     const prior = history.at(-1);
     const previous =
-      actions[record.round - 2] === "refine"
+      actionFor(state.rounds.at(-2)) === "refine"
         ? (prior?.candidate ?? undefined)
         : undefined;
     const targets = record.attempts;
@@ -580,7 +583,6 @@ export async function runController(
     assignIds(record, used);
     await save();
     recordDecision(record, await judge(record, history, false));
-    actions[record.round - 1] = actionFor(record);
     progress(record);
     retain(state, bestResult(state.rounds));
     await save();
@@ -590,11 +592,11 @@ export async function runController(
   try {
     state.error = null;
     let current = rounds.at(-1);
-    if (current && !actions.at(-1)) {
+    if (current && !actionFor(current)) {
       await save();
       await repair(current);
     }
-    while (!terminal(actions.at(-1))) {
+    while (!terminal(actionFor(current))) {
       signal.throwIfAborted();
       current = createRound(rounds.length + 1, rounds.length ? 1 : candidates);
       rounds.push(current);
@@ -603,7 +605,7 @@ export async function runController(
       await repair(current);
     }
 
-    if (actions.at(-1) === "reassess" && rounds.length > 1) {
+    if (actionFor(current) === "reassess" && rounds.length > 1) {
       // Every reassessment sees the same initial evidence, including on resume.
       const history = rounds.map((r) => ({
         ...roundHistory(r),

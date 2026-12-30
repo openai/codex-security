@@ -2,7 +2,16 @@ import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { writeCompactJson } from "./support/json.js";
-import { readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { join, sep } from "node:path";
 import { flow } from "../src/multi-pass/prompts.js";
 import { main } from "../src/cli.js";
@@ -120,7 +129,14 @@ test("resume parallel roles out of order, verify all trees and export without ap
       return [id, git(candidate.repository_root, "write-tree")];
     }),
   );
-  const file = context.candidates[ids[1]!].patch_path;
+  const { repository_root: second, patch_path: file } =
+    context.candidates[ids[1]!];
+  await rename(second, second + "-saved");
+  await mkdir(second);
+  await expect(cli("next")).rejects.toThrow(/Invalid patch workspace/);
+  await rm(second, { recursive: true });
+  await rename(second + "-saved", second);
+  expect((await cli("next")).requests).toEqual([request]);
   const original = await readFile(file);
   await writeFile(file, "tamper");
   await expect(submit(request, decision)).rejects.toThrow(/patch file changed/);
@@ -257,18 +273,19 @@ test("a changed pin blocks both replay and submission", async () => {
   await expect(submit(solver, {})).rejects.toThrow(/pinned Git checkout/);
 });
 
-test("a rejected patch exports evidence without a winner", async () => {
+test("finalize exports the reviewed patch even at 0/10", async () => {
   const { cli, judge, submit, repository } = await fixture();
-  const { request, decision } = await judge(5);
+  const { request, decision } = await judge(0);
   expect(await submit(request, decision)).toMatchObject({ status: "ready" });
   expect(await cli("next")).toMatchObject({ status: "ready", requests: [] });
   const outcome = await cli("finalize");
   expect(outcome).toMatchObject({
-    status: "failed",
-    reason: decision.justification,
+    status: "accepted",
+    rating: { score: 0, feedback: "Reviewed the diff." },
   });
-  expect(outcome).not.toHaveProperty("candidate");
-  expect(outcome.evidence[0].attempts[0].rating.score).toBe(5);
+  expect(outcome.evidence[0].selected_patch_id).toBeNull();
+  expect(outcome.candidate.output.patch).toContain("+fix 1");
+  expect(await cli("finalize")).toEqual(outcome);
   expect(git(repository, "status", "--porcelain")).toBe("");
 });
 
@@ -383,4 +400,39 @@ test("a hosted reviewer exercises SW-002 and the exported patch reproduces the t
   git(replay, "apply", "--index", patch);
   expect(git(replay, "write-tree")).toBe(testedTree);
   execFileSync(node, args, { cwd: replay });
+});
+
+test("resuming rejects changed workspaces, roles, permissions and duplicate IDs", async () => {
+  const { root, next } = await fixture({ candidates: 2 });
+  await next();
+  const file = join(root, "state", "run.json");
+  const saved = JSON.parse(await readFile(file, "utf8"));
+  const first = saved.pending["solver-1"];
+  const original = first.request;
+  const duplicateId = saved.pending["solver-2"].request.requestId;
+  const invalidRequest = /Invalid pending patch request/;
+  for (const [change, error] of [
+    [{ requestId: duplicateId }, invalidRequest],
+    [{ workspace: root }, /Invalid patch workspace/],
+    [{ sandbox: "read-only" }, invalidRequest],
+    [{ role: "judge", sandbox: "read-only" }, invalidRequest],
+  ] as const) {
+    first.request = { ...original, ...change };
+    await writeCompactJson(file, saved);
+    await expect(next()).rejects.toThrow(error);
+  }
+});
+
+test("next cannot redispatch a redirected workspace or a replacement checkout", async () => {
+  const { next } = await fixture({ candidates: 1 });
+  const [{ workspace, directory }] = await next();
+  const moved = workspace + "-moved";
+  await rename(workspace, moved);
+  await symlink(moved, workspace, "junction");
+  await expect(next()).rejects.toThrow(/Invalid patch workspace/);
+  await unlink(workspace);
+  await rename(moved, workspace);
+  await rename(directory, directory + "-moved");
+  await mkdir(join(directory, ".git"), { recursive: true });
+  await expect(next()).rejects.toThrow(/Invalid patch workspace/);
 });

@@ -34,7 +34,6 @@ const GITHUB_REPOSITORIES_QUERY = `
 
 interface GitHubRepository {
   fullName: string;
-  url: string;
   revision: string;
 }
 
@@ -52,6 +51,7 @@ interface GitHubRepositoriesResponse {
 }
 
 type PromptOption<Value> = { label: string; value: Value; short?: string };
+type SearchOption<Value> = PromptOption<Value> & { searchText?: string };
 
 export interface BulkScanPrompt {
   isInteractive(): boolean;
@@ -68,7 +68,7 @@ export interface BulkScanPrompt {
   ): Promise<string>;
   select<Value extends string>(
     question: string,
-    options: readonly (PromptOption<Value> & { searchText?: string })[],
+    options: readonly SearchOption<Value>[],
     presentation?: { header?: string },
     signal?: AbortSignal,
   ): Promise<Value>;
@@ -140,7 +140,6 @@ export async function runBulkScanWizard(
   prompt.write("\nFinding active repositories...\n");
   const discovered = await discoverGitHubRepositories(
     github,
-    githubHost,
     owner,
     dependencies.now() - 90 * 86_400_000,
     signal,
@@ -183,9 +182,9 @@ export async function runBulkScanWizard(
   await writeFile(
     inputPath,
     `${Papa.unparse(
-      repositories.map(({ fullName, url, revision }) => ({
+      repositories.map(({ fullName, revision }) => ({
         id: repositoryId(fullName),
-        repository: url,
+        repository: `https://${githubHost}/${fullName}.git`,
         revision,
       })),
     )}\n`,
@@ -237,7 +236,7 @@ async function selectGitHubRepositories(
   repositories: GitHubRepository[],
   prompt: BulkScanPrompt,
   signal?: AbortSignal,
-): Promise<GitHubRepository[]> {
+) {
   const allLabel =
     repositories.length === 1
       ? "All repositories"
@@ -268,13 +267,11 @@ async function selectGitHubRepositories(
 
 async function discoverGitHubRepositories(
   github: Octokit,
-  host: string,
   owner: string,
   cutoff: number,
   signal?: AbortSignal,
 ): Promise<GitHubRepository[]> {
-  const repositories: GitHubRepository[] = [];
-  const seen = new Set<string>();
+  const repositories = new Map<string, GitHubRepository>();
   const cursors = new Set<string>();
   let cursor: string | null = null;
 
@@ -291,18 +288,17 @@ async function discoverGitHubRepositories(
 
     for (const repository of connection.nodes) {
       if (!repository?.pushedAt) continue;
-      if (Date.parse(repository.pushedAt) < cutoff) return repositories;
+      if (Date.parse(repository.pushedAt) < cutoff)
+        return [...repositories.values()];
       if (!repository.defaultBranchRef?.target) continue;
       const key = repository.nameWithOwner.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      repositories.push({
+      if (repositories.has(key)) continue;
+      repositories.set(key, {
         fullName: repository.nameWithOwner,
-        url: `https://${host}/${repository.nameWithOwner}.git`,
         revision: repository.defaultBranchRef.target.oid.toLowerCase(),
       });
     }
-    if (!connection.pageInfo.hasNextPage) return repositories;
+    if (!connection.pageInfo.hasNextPage) return [...repositories.values()];
     cursor = connection.pageInfo.endCursor;
     if (!cursor || cursors.has(cursor))
       throw new Error("GitHub returned invalid repository pagination.");
@@ -343,6 +339,30 @@ async function validateWizardOutput(outputDir: string): Promise<void> {
 
 function promptChoice<Value>({ label, value, short }: PromptOption<Value>) {
   return { name: label, value, short };
+}
+
+function folded(value: string) {
+  return value.normalize("NFD").toLowerCase().normalize("NFC");
+}
+
+export function pickerSource<Value>(options: readonly SearchOption<Value>[]) {
+  const entries = options.map((option) => ({
+    choice: promptChoice(option),
+    label: folded(option.label),
+    searchText:
+      option.searchText && option.searchText !== option.label
+        ? folded(option.searchText)
+        : undefined,
+  }));
+  return (term = "") => {
+    const query = folded(term);
+    const matches = [];
+    for (const { label, searchText, choice } of entries) {
+      if (label.includes(query) || searchText?.includes(query))
+        matches.push(choice);
+    }
+    return matches;
+  };
 }
 
 export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
@@ -404,16 +424,7 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
                     searchTerm: (term: string) => `${term}\n  ${header}`,
                   },
                 },
-          source: (term) => {
-            const query = term?.toLowerCase() ?? "";
-            return options
-              .filter(
-                ({ label, searchText }) =>
-                  label.toLowerCase().includes(query) ||
-                  searchText?.toLowerCase().includes(query),
-              )
-              .map(promptChoice);
-          },
+          source: pickerSource(options),
         },
         context(signal),
       );

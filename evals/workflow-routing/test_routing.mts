@@ -95,6 +95,7 @@ test("stages every production skill without the harness and grades its actual co
 test("cases have valid labels and prompts without the expected route", () => {
   for (const scenario of cases) {
     const prompt = routingPrompt(scenario);
+    assert.ok(prompt.includes(scenario.request), scenario.id);
     if (scenario.skill !== null) {
       assert.ok(skill(scenario.skill), scenario.id);
       assert.ok(!prompt.includes(scenario.skill), scenario.id);
@@ -145,35 +146,28 @@ test("requires exactly the intended workflow, including no workflow for ordinary
   const fix = skill("fix-finding");
   assert.equal(finish(null).passed, true);
   assert.equal(finish(scan.name).passed, false);
-  assert.equal(
-    finish(scan.name, read(skill("deep-security-scan"))).passed,
-    false,
-  );
-  assert.equal(
-    finish(fix.name, read(fix), read(skill("verify-fix"))).passed,
-    false,
-  );
+  const deep = read(skill("deep-security-scan"));
+  const verify = read(skill("verify-fix"));
+  assert.equal(finish(scan.name, deep).passed, false);
+  assert.equal(finish(fix.name, read(fix), verify).passed, false);
 });
 
 test("failed or incomplete turns cannot pass even with the correct skill", () => {
-  const observed = [read(skill("security-scan")), message];
-  assert.equal(grade("security-scan", observed).passed, false);
+  const observed = read(scan);
+  const failed: ThreadEvent = {
+    type: "turn.failed",
+    error: { message: "fixture failure" },
+  };
+  assert.equal(grade(scan.name, [observed, message]).passed, false);
+  assert.equal(grade(scan.name, [observed, completed]).passed, false);
   assert.equal(
-    grade("security-scan", [
-      ...observed,
-      { type: "turn.failed", error: { message: "fixture failure" } },
-      completed,
-    ]).passed,
-    false,
-  );
-  assert.equal(
-    grade("security-scan", [read(skill("security-scan")), completed]).passed,
+    grade(scan.name, [observed, message, failed, completed]).passed,
     false,
   );
 });
 
 test("records repeated reads and failed commands without pretending to measure completion", () => {
-  const observed = read(skill("security-scan"));
+  const observed = read(scan);
   const failure = read(scan, { exit_code: 1 });
   const result = finish(scan.name, failure, observed, observed);
   assert.equal(result.passed, true);
@@ -192,10 +186,8 @@ test("rejects workflow execution visible in non-shell tool traces", () => {
       changes: [{ path: "app.js", kind: "update" }],
     },
   };
-  assert.equal(
-    finish("fix-finding", read(skill("fix-finding")), event).passed,
-    false,
-  );
+  const fix = skill("fix-finding");
+  assert.equal(finish(fix.name, read(fix), event).passed, false);
 });
 
 test("uses an isolated home for Codex config and ambient skill discovery", () => {
@@ -265,10 +257,18 @@ test("cohort reports distinguish partial, interrupted, failed, and complete resu
   assert.equal(partial.passed, false);
   assert.equal(partial.status, "incomplete");
   assert.deepEqual(partial.missingCases, [cases[0].id]);
+  assert.equal(
+    summarizeRoutingCases([...results, results[0]!]).status,
+    "incomplete",
+  );
   assert.equal(summarizeRoutingCases(results).passed, true);
   const interrupted = summarizeRoutingCases(results, { interrupted: true });
   assert.equal(interrupted.status, "interrupted");
   assert.equal(interrupted.passed, false);
+  results[0]!.passed = false;
+  const failed = summarizeRoutingCases(results);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.passed, false);
   assert.equal(
     summarizeRoutingCases([], { error: "preflight failed" }).status,
     "failed",

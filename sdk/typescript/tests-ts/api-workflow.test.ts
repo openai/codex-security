@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { Database } from "bun:sqlite";
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
@@ -297,10 +297,15 @@ test("only uses an exact legacy workflow binding and protects inputs before tool
   }
 });
 
-async function registeredWorkflow(differentDirectory = false) {
+async function registeredWorkflow(
+  differentDirectory = false,
+  scope?: { excludePaths: string[]; linked?: boolean },
+) {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
   await mkdir(repository);
+  if (scope?.linked)
+    await symlink(repository, join(repository, "self"), "junction");
   const scanDir = join(root, "scan");
   const localDir = differentDirectory ? join(root, "local") : scanDir;
   await mkdir(localDir, { mode: 0o700 });
@@ -311,7 +316,13 @@ async function registeredWorkflow(differentDirectory = false) {
   };
   const workbench = workbenchCommand(environment);
   const registration = await workbench(
-    scanRegistrationArguments(repository, localDir),
+    scanRegistrationArguments(
+      repository,
+      localDir,
+      "standard",
+      scope?.linked ? ["."] : [],
+      scope?.excludePaths,
+    ),
   );
   const scanId = registration["scanId"] as string;
 
@@ -328,6 +339,62 @@ async function registeredWorkflow(differentDirectory = false) {
     workbench,
   };
 }
+
+test("workflow retry and replay reject a repository spelling that drops projected exclusions", async () => {
+  const excludePaths = ["self/private"];
+  const registered = [...excludePaths, "private"];
+  const {
+    root,
+    repository,
+    scanDir,
+    scanId,
+    environment,
+    workflow,
+    workbench,
+  } = await registeredWorkflow(false, {
+    excludePaths: registered,
+    linked: true,
+  });
+  const self = join(repository, "self");
+  const options = { workflowId: workflow.id, target: [self], excludePaths };
+  await using client = TestClient.withDependencies({
+    environment,
+    runWorkbench,
+  });
+  await expect(client.run(self, options)).rejects.toThrow("new workflow ID");
+  await copyCompletedScan(root);
+  const manifestPath = join(scanDir, "scan-manifest.json");
+  const { scan } = await readJson<{
+    scan: { scope: unknown; coverageRef: string };
+  }>(manifestPath);
+  await writeJson(manifestPath, {
+    scan: { scope: scan.scope, coverageRef: scan.coverageRef },
+  });
+  await workbench(["complete-scan", "--scan-id", scanId]);
+  expect(
+    (await client.run(repository, options)).manifest.scan.scope.excludePaths,
+  ).toEqual(registered);
+  await expect(client.run(self, options)).rejects.toThrow("new workflow ID");
+});
+
+test("a repository workflow cannot drop a previously registered case alias", async () => {
+  const { repository, environment, workflow } = await registeredWorkflow(
+    false,
+    {
+      excludePaths: ["generated", "Generated"],
+    },
+  );
+  await using client = TestClient.withDependencies({
+    environment,
+    runWorkbench,
+  });
+  await expect(
+    client.run(repository, {
+      workflowId: workflow.id,
+      excludePaths: ["generated"],
+    }),
+  ).rejects.toThrow("new workflow ID");
+});
 
 test("reuses the stored workflow digest for prepared documents and relative output", async () => {
   const { root, repository, scanDir, workflow } = await registeredWorkflow();

@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import { importPluginSource, importSource } from "./import-module.ts";
 import { apiSurface, finding } from "./scan-draft-fixture.ts";
 import { scanCommand } from "./support/commands.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import {
   createDeepScan,
   createRunningWorker,
@@ -23,9 +24,9 @@ async function setup(t: TestContext, diff?: "working_tree" | "refs") {
   if (diff === "refs") fixture.commit("-qam", "update");
   const scan = await fixture.registerDraft(diff ?? "standard", diff);
   if (diff) {
-    const draft = JSON.parse(await readFile(scan.manifest, "utf8"));
+    const draft = await readJson(scan.manifest);
     draft.scan.reviewState.explicitExclusions = [];
-    await writeFile(scan.manifest, JSON.stringify(draft));
+    await writeJson(scan.manifest, draft);
   }
   return {
     ...scan,
@@ -62,15 +63,12 @@ for (const kind of ["working_tree", "refs", "standard"] as const) {
         const path = join(scanDir, "findings.json");
         const rows = explicit ? [malformed, valid] : [valid, malformed];
         if (explicit) {
-          await writeFile(
-            path,
-            JSON.stringify({ scanId: "other", findings: rows }),
-          );
+          await writeJson(path, { scanId: "other", findings: rows });
           const stopped = invoke("fail-scan", { message: "stopped" });
           assert.equal(stopped.scan.sealManifestDigest, null);
           assert.match(stopped.scan.warnings.join("\n"), /different scan/);
         }
-        await writeFile(path, JSON.stringify({ scanId, findings: rows }));
+        await writeJson(path, { scanId, findings: rows });
         if (explicit && kind !== "working_tree") {
           db.exec(
             "CREATE TRIGGER block_publication BEFORE INSERT ON scan_artifacts BEGIN SELECT RAISE(ABORT,'fixture'); END",
@@ -87,16 +85,14 @@ for (const kind of ["working_tree", "refs", "standard"] as const) {
           JSON.stringify(result.scan.warnings),
         );
         assert.equal(result.scan.resultsRecoveryNeeded, false);
-        const sealed = JSON.parse(
-          await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
-        );
+        const sealed = await readJson(scanDir, "scan-manifest.json");
         assert.equal(sealed.scan.review.deferredCount, 2);
         assert.equal(result.scan.findings.length, 1);
         assert.match(
           result.scan.warnings.join("\n"),
           /Skipped malformed finding \d: .*severity/,
         );
-        const [saved] = JSON.parse(await readFile(path, "utf8")).findings;
+        const [saved] = (await readJson(path)).findings;
         assert.equal(saved.summary, valid.summary);
         assert.deepEqual(saved.severity, valid.severity);
         assert.deepEqual(saved.provenance, valid.provenance);
@@ -116,18 +112,15 @@ test(
   async (t) => {
     const { scanId, scanDir, manifest, findings, invoke } = await setup(t);
     findings[0].provenance.candidateId = "validated-1";
-    await writeFile(
-      join(scanDir, "findings.json"),
-      JSON.stringify({ scanId, findings }),
-    );
-    const draft = JSON.parse(await readFile(manifest, "utf8"));
+    await writeJson(join(scanDir, "findings.json"), { scanId, findings });
+    const draft = await readJson(manifest);
     draft.scan.reviewState = { explicitExclusions: null };
-    await writeFile(manifest, JSON.stringify(draft));
+    await writeJson(manifest, draft);
     const stopped = invoke("fail-scan", { message: "stopped" });
     assert.equal(stopped.scan.sealManifestDigest, null);
     assert.match(stopped.scan.warnings.join("\n"), /explicitExclusions/);
     draft.scan.reviewState = {};
-    await writeFile(manifest, JSON.stringify(draft));
+    await writeJson(manifest, draft);
     const { scan } = invoke("recover-scan-results");
     assert.ok(scan.sealManifestDigest);
     assert.equal(scan.findings.length, 1);
@@ -167,10 +160,9 @@ for (const kind of ["working_tree", "refs"] as const) {
       );
       await writeFile(join(repository, "new.py"), "late change");
       const withSibling = (sibling: unknown) =>
-        writeFile(
-          join(scanDir, "findings.json"),
-          JSON.stringify({ findings: [...findings, sibling] }),
-        );
+        writeJson(join(scanDir, "findings.json"), {
+          findings: [...findings, sibling],
+        });
       const outside = finding("late", "new.py");
       for (const sibling of [
         { ...findings[0], locations: outside.locations },
@@ -203,7 +195,7 @@ for (const kind of ["working_tree", "refs"] as const) {
         result.scan.warnings.join("\n"),
         /Skipped malformed finding 2: .*title/,
       );
-      const body = JSON.parse(await readFile(manifest, "utf8")).scan;
+      const body = (await readJson(manifest)).scan;
       assert.equal(body.target.kind, "git_diff");
       assert.ok(body.target.snapshotDigest);
       assert.deepEqual(
@@ -223,10 +215,10 @@ test(
       "src/workbench/retained-coverage.ts",
     );
     const { scanId, scanDir, manifest, findings } = await setup(t, "refs");
-    const draft = JSON.parse(await readFile(manifest, "utf8"));
+    const draft = await readJson(manifest);
     draft.scan.target.targetId = "fixture";
     draft.scan.reviewState.surfaces = [apiSurface("reported", [])];
-    await writeFile(manifest, JSON.stringify(draft));
+    await writeJson(manifest, draft);
     const candidate = {
       ...findings[0],
       provenance: { ...findings[0].provenance, candidateId: "validated-1" },
@@ -234,17 +226,14 @@ test(
       taxonomy: { category: "xss" },
       writeup: "malformed",
     };
-    await writeFile(
-      join(scanDir, "findings.json"),
-      JSON.stringify({
-        findings: [
-          candidate,
-          { ...candidate, severity: "high" },
-          { ...candidate, summary: "" },
-          candidate,
-        ],
-      }),
-    );
+    await writeJson(join(scanDir, "findings.json"), {
+      findings: [
+        candidate,
+        { ...candidate, severity: "high" },
+        { ...candidate, summary: "" },
+        candidate,
+      ],
+    });
     const recover = (warnings: string[], frozen = {}) =>
       captureSavedResults(
         scanDir,
@@ -296,7 +285,7 @@ test(
       locations: [{ path: "fixture.py", startLine: 3 }],
     };
     const path = join(scanDir, "findings.json");
-    await writeFile(path, JSON.stringify({ findings: [row, row, sibling] }));
+    await writeJson(path, { findings: [row, row, sibling] });
     const { scan } = invoke("fail-scan", { message: "stopped" });
     assert.ok(scan.sealManifestDigest, JSON.stringify(scan.warnings));
     assert.equal(scan.findings.length, 2);
@@ -305,7 +294,7 @@ test(
       scan.warnings.join("\n"),
       /finding 2: duplicate logical finding/,
     );
-    const [first, second] = JSON.parse(await readFile(path, "utf8")).findings;
+    const [first, second] = (await readJson(path)).findings;
     assert.deepEqual(first.locations, row.locations);
     assert.deepEqual(second.locations, sibling.locations);
     assert.notEqual(first.findingId, second.findingId);
@@ -327,11 +316,11 @@ for (const mode of ["working_tree", undefined] as const)
       const path = join(scanDir, "findings.json");
       const rows = [original, stronger];
       if (!mode) rows.push({ ...original, identity: { anchor: [] } });
-      await writeFile(path, JSON.stringify({ findings: rows }));
+      await writeJson(path, { findings: rows });
       const { scan } = invoke("fail-scan", { message: "stopped" });
       assert.ok(scan.sealManifestDigest, JSON.stringify(scan.warnings));
       assert.equal(scan.findings.length, 1);
-      const [saved] = JSON.parse(await readFile(path, "utf8")).findings;
+      const [saved] = (await readJson(path)).findings;
       assert.equal(saved.summary, stronger.summary);
       assert.equal(saved.provenance.previousFindings.length, 1);
       assert.equal(
@@ -398,9 +387,7 @@ test(
     assert.equal(results.findings.length, 1);
     assert.equal(results.findings[0].title, row.title);
     assert.equal(results.progress.candidates.reportable, 0);
-    const { scan } = JSON.parse(
-      await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
-    );
+    const { scan } = await readJson(scanDir, "scan-manifest.json");
     assert.equal(scan.threatModel.summary, "Selected draft.");
     assert.ok(
       !Object.keys(scan.preservedSources).some((path) =>
@@ -510,7 +497,7 @@ test(
   async (t) => {
     const { manifest, invoke, findings } = await setup(t);
     invoke("prepare-scan-completion");
-    const before = JSON.parse(await readFile(manifest, "utf8")).scan;
+    const before = (await readJson(manifest)).scan;
     assert.equal(before.status, "completed");
     const stopped = invoke("fail-scan", { message: "stopped" });
     assert.ok(
@@ -523,7 +510,7 @@ test(
       stopped.scan.findings.map((row: { title: string }) => row.title),
       [findings[0].title],
     );
-    const after = JSON.parse(await readFile(manifest, "utf8")).scan;
+    const after = (await readJson(manifest)).scan;
     assert.equal(after.status, "failed");
     assert.deepEqual(after.preservedSources, before.preservedSources);
     assert.deepEqual(
@@ -542,26 +529,20 @@ async function inlineDeep(t: TestContext) {
   db.prepare(
     "UPDATE deep_scan_runs SET status='succeeded', terminal_reason='saturated', manifest_path=? WHERE scan_id=?",
   ).run(manifest, scanId);
-  await writeFile(
-    manifest,
-    JSON.stringify({
-      scan: {
-        mode: "deep_repository",
-        scope: { includePaths: ["."], excludePaths: [] },
-        reviewState: {
-          surfaces: [],
-          explicitExclusions: [],
-          deferred: [{ id: "open", reason: "Review remains open." }],
-        },
+  await writeJson(manifest, {
+    scan: {
+      mode: "deep_repository",
+      scope: { includePaths: ["."], excludePaths: [] },
+      reviewState: {
+        surfaces: [],
+        explicitExclusions: [],
+        deferred: [{ id: "open", reason: "Review remains open." }],
       },
-    }),
-  );
-  await writeFile(
-    join(scanDir, "findings.json"),
-    JSON.stringify({
-      findings: [finding("deep", "fixture.py")],
-    }),
-  );
+    },
+  });
+  await writeJson(join(scanDir, "findings.json"), {
+    findings: [finding("deep", "fixture.py")],
+  });
   return { db, scanId, invoke, manifest, scanDir };
 }
 
@@ -575,10 +556,7 @@ test(
       BEGIN SELECT RAISE(ABORT, 'interrupted write'); END;`);
     assert.throws(() => invoke("prepare-scan-completion"), /interrupted write/);
     db.exec("DROP TRIGGER interrupt_review");
-    assert.equal(
-      JSON.parse(await readFile(manifest, "utf8")).scan.artifacts,
-      undefined,
-    );
+    assert.equal((await readJson(manifest)).scan.artifacts, undefined);
     invoke("fail-scan", { message: "stopped" });
     const restored = invoke("recover-scan-results");
     assert.equal(restored.scan.findings.length, 1);
@@ -604,8 +582,7 @@ test(
     assert.ok(saved.finalized_review_json);
     assert.equal(
       JSON.parse(String(saved.finalized_review_json)).checkpoint,
-      JSON.parse(await readFile(join(scanDir, "checkpoint-head.json"), "utf8"))
-        .checkpoint,
+      (await readJson(scanDir, "checkpoint-head.json")).checkpoint,
     );
     const setReview = db.prepare(
       "UPDATE scans SET finalized_review_json=? WHERE id=?",
@@ -631,7 +608,7 @@ test(
     const restored = invoke("preserve-scan-results");
     assert.equal(restored.scan.findings.length, 1);
     assert.equal(restored.scan.resultsRecoveryNeeded, false);
-    const after = JSON.parse(await readFile(manifest, "utf8")).scan;
+    const after = (await readJson(manifest)).scan;
     assert.equal(after.status, "failed");
     assert.equal(after.review.deferredCount, 2);
     assert.ok(after.preservedSources);
@@ -767,10 +744,7 @@ test(
     assert.equal(retry.scan.progress.status, "canceled");
     assert.equal(retry.scan.findings.length, 1);
     assert.equal(retry.scan.resultsRecoveryNeeded, false);
-    assert.equal(
-      JSON.parse(await readFile(manifest, "utf8")).scan.status,
-      "canceled",
-    );
+    assert.equal((await readJson(manifest)).scan.status, "canceled");
     assert.equal(
       db
         .prepare(

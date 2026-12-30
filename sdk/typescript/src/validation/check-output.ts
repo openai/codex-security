@@ -1,18 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 import { closeSync, fstatSync, openSync, writeFileSync } from "node:fs";
-import { link, lstat, open, stat, unlink } from "node:fs/promises";
+import { lstat, open, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Formatter } from "incur";
 import * as reachability from "./reachability.js";
 import * as schema from "./report/schema.js";
 import { parseSubject } from "./package.js";
+import { publishExclusive } from "../runtime.js";
 import { formatSecurityPolicyText } from "../security-policy.js";
 import { asRecord } from "../record.js";
 import { CodexSecurityError, errorMessage } from "../errors.js";
 import type { DependencyTarget } from "./source-identity.js";
 
-export type BlockedCheck = {
+type BlockedCheck = {
   target?: DependencyTarget;
   status: "blocked";
   code: "INVESTIGATION_BLOCKED";
@@ -58,19 +59,34 @@ export interface PreparedAnalyzer {
   run: (emit: DependencyProgressSink) => Promise<AnalyzerBatch>;
 }
 
-export function blockedVulnerability(
+export function blockedCheckFromError(error: unknown): BlockedCheck {
+  return error instanceof DependencyInvestigationBlockedError
+    ? error.outcome
+    : {
+        status: "blocked",
+        code: "INVESTIGATION_BLOCKED",
+        reason: errorMessage(error),
+      };
+}
+
+export function incompleteVulnerability(
   identity: VulnerabilityIdentity,
   analyzer: AnalyzerName,
-  block: BlockedCheck,
-  status: "blocked" | "pending" = "blocked",
+  outcome: { block: BlockedCheck } | { pending: string },
 ): VulnerabilityDraft {
-  const analysis: schema.ExploitabilityAnalysis =
-    status === "blocked"
-      ? { analyzer, status, reason: block.reason, audit: { block } }
-      : { analyzer, status, reason: block.reason };
+  const analysis = (
+    "block" in outcome
+      ? {
+          analyzer,
+          status: "blocked",
+          reason: outcome.block.reason,
+          audit: outcome,
+        }
+      : { analyzer, status: "pending", reason: outcome.pending }
+  ) satisfies schema.ExploitabilityAnalysis;
   return {
     ...identity,
-    status,
+    status: analysis.status,
     result: null,
     analyses: [analysis],
     findings: [],
@@ -199,14 +215,7 @@ export async function runPreparedAnalyzers(
       );
     } catch (error) {
       signal.throwIfAborted();
-      const block: BlockedCheck =
-        error instanceof DependencyInvestigationBlockedError
-          ? error.outcome
-          : {
-              status: "blocked",
-              code: "INVESTIGATION_BLOCKED",
-              reason: errorMessage(error),
-            };
+      const block = blockedCheckFromError(error);
       const identity = parseSubject(subject);
       const vulnerability: VulnerabilityIdentity | undefined =
         identity.kind === "advisory"
@@ -219,7 +228,7 @@ export async function runPreparedAnalyzers(
         reason: block.reason,
         halt: true,
         vulnerabilities: vulnerability
-          ? [blockedVulnerability(vulnerability, name, block)]
+          ? [incompleteVulnerability(vulnerability, name, { block })]
           : [],
       };
     }
@@ -356,8 +365,8 @@ export async function writeDependencyReportFile(
   try {
     await file.writeFile(body).finally(() => file.close());
     signal.throwIfAborted();
-    // Publish the complete file without replacing a concurrent writer.
-    await link(temporary, reportFile);
+    // The exclusive copy fallback can expose the path before the save finishes.
+    await publishExclusive(temporary, reportFile);
   } finally {
     await unlink(temporary).catch(() => {});
   }

@@ -218,11 +218,17 @@ output directories outside the target and every enclosing Git worktree,
 including when scanning a nested repository. This private home also serves
 providers with `requires_openai_auth = true`.
 
-If you manually hard-linked the two homes’ `auth.json` files, keep both homes
-accessible when running `codex-security logout`. When the CLI verifies the
-two hard links, it removes the private link before invoking native logout.
-If the ambient home is unavailable, the configured credential store handles
-logout normally.
+For a renewable ChatGPT login, Codex Security links the private `auth.json`
+to the original so both clients can save renewals. A scan or status check
+can also replace an exact copy or hard link with a symbolic link. Scans deny
+shell access to both the private home and the resolved login file. An explicit
+keyring setting takes precedence.
+
+Codex Security restores its last private copy if the original disappears,
+becomes read-only or no longer matches the same user and workspace. Sign in
+again if the saved token is spent or revoked. To start a separate session,
+run `codex-security login`. Both login and logout leave Codex signed in
+when the clients share a login.
 
 Codex carries credential-storage, forced-login, and workspace settings from the
 ambient configuration into this home. Managed-device policies still apply;
@@ -252,11 +258,11 @@ session before using the CLI or SDK.
 $env:CODEX_SECURITY_STATE_DIR = (Resolve-Path -LiteralPath 'D:\Private\MyAccount\codex-security' -ErrorAction Stop).ProviderPath
 ```
 
-If you use file-based ChatGPT credentials with both Codex and Codex Security,
-run `codex-security login` before your first scan or status check to give Codex
-Security its own session. An imported sign-in shares a single-use refresh token.
-When either client renews it, the other client's next refresh can fail even
-while its login status reports that it is signed in.
+If Codex cannot update the login file or symbolic links are unavailable
+(for example, on Windows without Developer Mode), run `codex-security login`
+before your first scan or status check. Otherwise the clients copy a single-use
+refresh token. Renewal by either client can leave the other unable to renew,
+even when it still appears signed in.
 
 If Codex Security reports that the refresh token was already used, run
 `codex-security logout`, then `codex-security login`. If your Codex CLI or app
@@ -445,7 +451,9 @@ See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents
 ### xAI Responses API
 
 For streaming requests to `https://api.x.ai/v1`, the SDK starts a temporary
-adapter on `127.0.0.1`. It exposes the collaboration and Codex Security MCP
+adapter on `127.0.0.1`. Codex sends a per-adapter token from its process
+environment in a header that the adapter removes before forwarding to xAI.
+The adapter exposes the collaboration and Codex Security MCP
 tools as functions and replays plaintext subagent messages with their sender
 and recipient. The adapter sets `features.incremental_tools=false` so each
 request includes the current tool catalog, including when a worker resumes.
@@ -850,6 +858,14 @@ default to none. For persistent exclusions, set `scan.exclude_paths` in a select
 project config. CLI exclusions replace that configured list. Excluded files remain
 readable as context, but findings whose locations are all excluded are removed
 from scan results.
+
+New local repository and path scans also record the spelling on disk when names
+differ in case or Unicode normalization and identify the same entry.
+If `alias` links to `src`, then
+`--path alias --exclude-path alias/skip` also excludes `src/skip`.
+With `--path src`, the same exclusion leaves `src/skip` in scope.
+Hosted and resumed scans use their registered exclusions unchanged.
+
 The scan summary and saved scan details
 show requested paths and exclusions. `coverage.deferred` records unfinished
 requested work separately from optional `coverage.openQuestions` follow-up.
@@ -869,7 +885,11 @@ Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
 With a cost limit, `scan --dry-run` reports `maxCostUsd` and a `costLimitNote`
 explaining how usage is measured and why in-flight requests can exceed
-the limit. For Deep Scan it also shows where to check for deferred work.
+the limit. A Standard scan stopped before its first checkpoint may leave
+no report. After a checkpoint, `report.md` and `findings.json` may contain
+partial results. Run `codex-security scans show SCAN_ID` with the ID from
+the failure summary to inspect the saved scan. For Deep Scan the preview
+shows where to check for deferred work.
 
 Whole-codebase and path scans also accept ordinary directories, including SVN
 working copies. Their source inventories exclude `.git` and `.svn` metadata.
@@ -1370,6 +1390,11 @@ codex-security scan-components . \
   --output-dir /path/outside/project/results
 ```
 
+Automatic planning skips `scan.exclude_paths` when building the inventory.
+A component such as `Other files` can still name a parent directory that
+contains excluded paths. Use the same configuration when scanning a saved plan
+to keep those exclusions in effect.
+
 Automatic planning and finding matching use the scan's provider and proxy
 settings. With an OpenAI API key, they check the dedicated Codex Security
 home for workspace policy, including on the first run.
@@ -1395,8 +1420,10 @@ Existing absolute paths inside the repository are also accepted.
 ```
 
 Automatic planning respects Git ignore rules and includes omitted inventory
-files in `Other files` components. Large inventories require multiple planning
-calls and may produce more components. Planning leaves source unchanged.
+files in `Other files` components. Files in initialized submodules and nested Git
+repositories are included, using each repository's own ignore rules. Large
+inventories require multiple planning calls and may produce more components.
+Planning leaves source unchanged.
 
 Each component saves artifacts under `component-N/`. Combined `findings.json`
 groups high-confidence root-cause matches, keeping original IDs and the highest
@@ -1544,20 +1571,57 @@ ignores directory symlinks.
 | PyPI      | `METADATA` in `*.dist-info` or `*.egg-info`, or `PKG-INFO` in `*.egg-info`                                                                                  | PyPI releases in `uv.lock`                                                  |
 | Go        | Vendored packages in `vendor/modules.txt`                                                                                                                   | `go.mod` requirements, accounting for exclusions and versioned replacements |
 | crates.io | `Cargo.toml` in vendored crates or a local `registry/src` tree                                                                                              | crates.io releases in `Cargo.lock`                                          |
-| Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | None                                                                        |
+| Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | Direct dependencies in the project’s `pom.xml` files                        |
 
 Codex also reads Maven descriptors in WAR, EAR, and Jenkins plugin archives
-(`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`.
+(`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`. In an EAR, it
+reads JARs directly under `lib` and WAR and JAR modules at the root. It
+scans those modules and their nested libraries before reading JARs directly
+under WebLogic's `APP-INF/lib`.
+
+For a project's own `pom.xml`, Codex resolves properties, `dependencyManagement`
+and parent POMs that are in the checkout. It checks inherited direct
+dependencies using each child's overrides. It supports exact parent versions
+and common parent version ranges, and warns when a ranged parent is unresolved.
+It never downloads a remote parent or an imported BOM. If a dependency's version
+comes from one, or from a version range, the CLI warns that it did not check
+that dependency. Codex accepts project and parent coordinates such as
+`${project.version}` and `${pom.parent.artifactId}`. For a bare name like
+`${version}`, a POM property takes precedence. Without a known property, Codex
+uses the coordinate only if it can read every parent and no profile in those
+POMs defines that property.
+
+Codex reads each top-level build's explicit `modules` and skips
+matching POMs and main artifacts they supply. If Codex cannot resolve a
+module path to a POM in the checkout, it warns that local dependencies
+may appear as external releases. A module shared by multiple
+builds skips an artifact only when all of them supply it. This assumes the
+build starts at the top-level POM. Codex still checks dependencies with a
+classifier or system path and dependencies from independent projects.
+Dependencies declared in profiles, dependencies of plugins and transitive
+dependencies are not read.
+
+For npm and pnpm, Codex recognizes the `/packages/` tarball layout on
+`cdn.npmmirror.com` when the path names the locked package and version.
+For a pnpm direct install keyed by `name@https://…`, the `packages` entry
+must include that version and repeat the same URL in `resolution.tarball`.
+An importer or snapshot URL alone is insufficient. The same `/packages/`
+layout on a private server does not establish a public npm release.
 
 A lockfile can include versions for other platforms or development tools.
-A Go build can select a higher version than a `go.mod` requirement. The
-reviewer checks how the application uses the affected code before reporting a finding.
+A Go build can select a higher version than a `go.mod` requirement. Codex
+does not read `go.work`. If the first part of a module path has no dot and
+`go.mod` supplies no replacement, Codex warns and checks the remaining
+requirements by default. With `--on-lead-resolution-failure=fail`, the scan
+stops because `go.work` could replace that requirement with a published module.
+The reviewer checks how the application uses the affected code before reporting a finding.
 
 Codex downloads ecosystem archives from `osv-vulnerabilities.storage.googleapis.com`
 and matches versions locally. It sends no package names or versions to OSV
 and never installs or downloads packages. It checks active advisories at
-every severity, including unrated entries, and skips malware records
-(`MAL-*`). If an archive is unavailable, setup stops. To use a saved report
+every severity, including unrated entries. It skips malware records
+(`MAL-*`) except for the seven Nx records for CVE-2025-10894.
+If an archive is unavailable, setup stops. To use a saved report
 instead, disable automatic matching with `--include-dependencies=false`
 and [pass the report as leads](lead-scans.md#use-a-sarif-report).
 
@@ -1629,6 +1693,8 @@ Standard discovery, threat modeling and OSV and EPSS downloads. It stops
 before model work if no active results remain. Codex accepts active `fail` (default) and `review`
 results at any severity. It ignores absent results and accepted suppressions.
 Unreadable reports, malformed JSON and unsupported versions stop setup.
+Include rules and results in the report. Codex ignores links to external
+taxonomies such as CWE and rejects references to other external property files.
 
 If a project sets
 [`scan.inputs`](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#settings),
@@ -1721,7 +1787,9 @@ hours. Explicit settings override lower-priority configuration across units.
 At the winning source, conflicting minute/hour durations are errors; equivalent
 durations are accepted.
 Set `stopAfterConsecutiveErrors` in the SDK or
-`scan.deep.stop_after_consecutive_errors` in a project file; it has no CLI flag.
+`scan.deep.stop_after_consecutive_errors` in a project file. It limits consecutive
+failed workers and consecutive failed draft calls within each worker attempt.
+There is no CLI flag for this setting.
 `--codex` does not configure deep-scan settings. `--stop-after-no-new` counts
 consecutive runs without new issues. See
 [Deep settings and limits](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#deep-settings-and-limits).
@@ -1789,9 +1857,9 @@ credentials, and workflow resume behavior.
 For `dedupe --scan latest`, matching across worktrees or clones requires a Git
 executable outside all saved scan targets. If a historical target includes the
 available Git installation, use `codex-security dedupe --scan SCAN_ID` with an
-explicit saved scan ID. Exact-path `latest` lookup works without Git for non-Git
-scan targets; recorded Git generations require a trusted Git executable to verify
-that the checkout still owns its saved history.
+explicit saved scan ID. Exact-path `latest` lookup works without Git for scans
+with no recorded Git generation; recorded Git generations require a trusted Git
+executable to verify that the checkout still owns its saved history.
 
 Repeat `--codex KEY=VALUE` for supported native settings. For example,
 `--codex "model_reasoning_effort='high'"` passes the TOML string `high` in Bash,
@@ -1952,7 +2020,7 @@ For filesystem and approval behavior, see the
 | `CODEX_SECURITY_EMBEDDINGS_URL`                                             | Final embeddings URL. Required for models other than `text-embedding-3-small` and `text-embedding-3-large`.          |
 | `CODEX_SECURITY_EMBEDDINGS_API_KEY`                                         | Dedicated bearer token. A custom URL with a model override never inherits OpenAI or Codex keys.                      |
 | `CODEX_SECURITY_EMBEDDINGS_MODEL`, `CODEX_SECURITY_EMBEDDINGS_DIMENSIONS`   | Custom local dedupe embedding model and its vector length. Set both together.                                        |
-| `GH_HOST`                                                                   | GitHub Enterprise host for bulk discovery.                                                                           |
+| `GH_HOST`                                                                   | GitHub host for bulk discovery and draft patch reviews.                                                              |
 | `CODEX_SECURITY_NO_UPDATE_NOTICE`, `NO_UPDATE_NOTIFIER`                     | Disable interactive update notices.                                                                                  |
 | `CODEX_SECURITY_NPM_REGISTRY`, `npm_config_registry`, `NPM_CONFIG_REGISTRY` | Update registry, in precedence order.                                                                                |
 | `CI`                                                                        | Disable interactive update notices.                                                                                  |
@@ -2052,6 +2120,40 @@ to a directory, `DC` (`0x2`, `FILE_ADD_FILE`) grants file creation and
 Entries flagged `IO` (inherit only) apply to descendants. Restrict deletion
 rights on credential paths to trusted accounts.
 
+#### Rescan a checkout with unverified history
+
+If the workbench says a checkout “no longer matches its recorded security
+scan history,” first verify that the path contains the repository you intend
+to scan. On macOS, remounting a volume can change its device number. When
+older scans lack a verified repository identity and volume UUID, the path
+and inode alone cannot establish that this is the original checkout.
+
+Leave the old database and scan directories in place. To inspect the original
+findings from a trusted, intact scan directory, use its path. The CLI checks
+the saved artifacts and prints the findings without opening the history
+database.
+
+```sh
+codex-security export /path/to/old-scan --export-format json --output -
+```
+
+This requires a supported sealed scan. It cannot establish ownership by the
+current checkout or show later triage decisions. Looking up a scan by ID can
+upgrade the database and refresh reports at their saved paths.
+
+To start a separate CLI history, choose a new private directory outside the
+old state directory, the checkout, and any enclosing repository. From the
+repository root, run the following with an unused directory name.
+
+```sh
+mkdir -m 700 "$HOME/codex-security-fresh" &&
+  CODEX_SECURITY_STATE_DIR="$HOME/codex-security-fresh" codex-security scan .
+```
+
+Use the same setting for subsequent scans and history commands. You may
+need to sign in again. The new history does not inherit the old findings
+or triage decisions. This shell command leaves Desktop's settings unchanged.
+
 ### Progress and cost
 
 Interactive scans show full-screen progress. The dashboard title uses the resolved
@@ -2115,7 +2217,11 @@ models on Bedrock use [AWS pricing for the model, inference route, and region](h
 For managed OpenAI models on Vertex AI, see [Google Cloud Vertex AI cost estimates](#google-cloud-vertex-ai-cost-estimates).
 The short/long-context range estimates usage at published rates. Other service
 tiers, account discounts, and ChatGPT subscription allowance are outside that
-estimate. Models without known prices have no estimate.
+estimate. Models without known prices have no estimate. For direct OpenAI
+requests to GPT-6.2 Astra, GPT-6.3 Astra, GPT-6.1 Terra and GPT-6.2 Cyber,
+the cost range and `--max-cost` use the 30-minute cache write rate.
+A 12-hour write costs twice as much. Actual charges can exceed the
+displayed range and your spending limit.
 The component dashboard marks the subtotal as partial if any component lacks
 a price or complete usage. If no component has an estimate, it shows
 `unavailable` once a measurement arrives or a component finishes.
@@ -2196,9 +2302,16 @@ cs dependency alerts ./project > alerts.sarif
 ```
 
 The command writes SARIF 2.1.0 to standard output and warnings to standard
-error. It counts repeated pnpm releases once and skips conflicting IDs.
+error. Maven archive scans share a 512 MiB expansion limit across each outer
+archive and its nested contents, with a 128 MiB limit per entry. When either
+limit prevents a complete inventory, the command keeps the results it found
+and warns on standard error and in the SARIF tool execution notifications.
+It counts repeated pnpm releases once and skips conflicting IDs.
 Each result points to the files that establish the affected version. Review
-the match to determine whether the vulnerable code is reachable.
+the match to determine whether the vulnerable code is reachable. For
+[relative pnpm tarballs](dependency-scans.md#check-coverage), the SARIF
+message lists versions whose lockfile does not establish that they came
+from the public npm registry.
 
 ## Review one system across repositories
 
@@ -2306,6 +2419,28 @@ are identical. That command requires two completed scans of the same repository
 target. Recreating a checkout at the same path does not restore its identity.
 
 Bulk scans use clean shallow checkouts and support repository/path scopes.
+Rewritten paths and URLs must be valid UTF-8. Local paths must resolve to the
+same path after Git URL rewrites. Remote repositories must use HTTPS or SSH
+after rewrites. Git's transport restrictions still apply. Bulk checkout commands
+omit the model API key variables recognized by the CLI. The Git fetch process
+receives `GH_TOKEN`, `GITHUB_TOKEN`,
+`GH_ENTERPRISE_TOKEN`, and `GITHUB_ENTERPRISE_TOKEN` only when Git resolves the
+repository to HTTPS on the selected GitHub host. For CSV input this host defaults
+to `github.com`. Set `GH_HOST` for GitHub Enterprise or `CODEX_SECURITY_GIT_HOST`
+for a containerized scan.
+
+For the AWS CLI CodeCommit credential helper, bulk checkout scopes
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
+`AWS_SECURITY_TOKEN`, `AWS_SHARED_CREDENTIALS_FILE`,
+`AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`,
+`AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, and
+`AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` to HTTPS fetches on port 443 at
+regional CodeCommit hosts under `amazonaws.com`, `amazonaws.com.cn`, or
+`amazonaws.eu`. This includes FIPS and VPC endpoints. Other settings, including
+`AWS_CONFIG_FILE`, remain available to Git. Git HTTP redirects are disabled for
+fetches receiving any of these GitHub or AWS variables. Use the final repository
+URL for those fetches.
+
 Bulk checkout, scan, and recovery processes select host tools outside every local
 source and campaign checkout. If Git resolves a CSV entry `project` to
 `project.git`, the campaign excludes tools in `project.git`. For linked
@@ -2585,6 +2720,7 @@ Check the source repository and destination for each scanner.
 
 - **Tenable One Code Repository.** Use `--provider tenable` and set `--source-repository-url` to the verified HTTPS remote of the checkout or connected Cloud repository. See the [Tenable export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenable.md).
 - **Tenzai Test (local only).** Run `codex-security import tenzai TEST_ID --format json` with `TENZAI_SERVICE_ACCOUNT_TOKEN` to collect all findings from a Test. Save the array outside the checkout. Verify each finding belongs to this repository before importing with `--provider tenzai --to local` and a `--source-repository-url` matching a Git fetch remote. The import retains native code references and runtime evidence without guessing checkout locations. See the [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md).
+- **Apiiro risks (local only).** Save the SAST, OSS or secrets risk pages of one repository, then use `--provider apiiro --to local` and `--source-repository-url` for that repository. The URL must match the export and a Git fetch remote of the selected checkout. AI-triaged false-positive SAST risks are imported with `FalsePositive` as the scanner verdict, OSS license risks are left out and counted under `report.skipped` in JSON output, and secret previews are not stored. See the [Apiiro export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/apiiro.md).
 - **ModelScan (local only).** Import a saved JSON report with a checkout-relative input path. Use `--provider modelscan --to local` and set `--source-repository-url` to a Git fetch remote of the checkout containing the models. See the [ModelScan import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/modelscan.md).
 
 For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. For Cloud, run from the scanned Git checkout, use `--to cloud --repository CONNECTED_REPOSITORY --source-repository-url CLONE_URL`, and preview with `--dry-run`. Each detection must still match the checked-out file, and the checkout and Cloud destination must identify the same repository. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
@@ -3241,7 +3377,8 @@ least eight characters. Reading empty history leaves the workbench database unin
 
 Linked Git worktrees share scans, findings, and reviewer decisions when their
 scans record the same repository generation in the selected state database.
-Older scans without this evidence remain target-local. Removed worktrees retain
+Scans without this evidence, such as older scans and scans of checkouts that Git
+could not identify, remain target-local. Removed worktrees retain
 their recorded history; a reused checkout path does not inherit its previous
 owner's history. Separately verified clones can still be compared explicitly,
 but their finding histories remain separate. When comparing clone origins,
@@ -3271,14 +3408,20 @@ By default, `findings list` returns all open findings for the repository.
 Use `--all-repositories` for all saved repositories or `--scan` with an ID
 or unique prefix for one run. Omit the repository argument with either option.
 Narrow results with `--query TEXT`, `--severity LEVEL` or `--status open|closed`.
-Search matches every recorded source path on the displayed occurrence, even
-when the list shows a different path.
+`--query` searches the displayed occurrence's title, summary and every recorded
+source path, including paths omitted from the list. To search saved checkout
+paths as well, use `--all-repositories`.
 Filtered lists and explicit scan or all-repository views return a page of 20
 by default. Use `--limit` for a smaller page and pass `nextOffset` to
 `--offset` to continue. Repository views return at most 20 groups per page.
 The per-scan view shows individual occurrences, including those outside the
 `scans show` preview. Read the saved decision directly with
 `findings show OCCURRENCE_ID --json` in `finding.triage.note`.
+
+In an interactive terminal, `findings show OCCURRENCE_ID` previews the saved
+validation method, outcome, evidence and limitations for that occurrence.
+The preview can omit or shorten details. Check the scan's `report.md` when
+available. A confirmed finding can be based on source review alone.
 
 In the terminal, `findings list` shows the occurrence ID for each open finding.
 Copy that ID into `findings false-positive` with your reason. Subsequent scans can
@@ -3300,6 +3443,18 @@ distinct last update. Use the full scan ID for both commands.
 codex-security scans show SCAN_ID
 codex-security scans logs SCAN_ID
 ```
+
+`scans show SCAN_ID --json` includes `rolloutSessions`. Each entry has a
+`threadId` and a `parentThreadId` that is `null` when the parent is unknown.
+History includes registered threads, scan-specific usage receipts and verified
+descendants of dedicated scan sessions. A shared Desktop conversation can
+contain other tasks, so its children need their own scan association.
+
+When a scan completes, fails, or is canceled, local history retains the observed
+IDs and links even if you replace the output directory or remove the receipts.
+Older scans depend on the registrations and receipts still available.
+To keep events, export `scans logs SCAN_ID --json` before the native logs expire.
+Keep exports private because they can include prompts and source code.
 
 For a completed local scan, `scans show` labels the source file inventory as
 `SOURCE FILES` and the closed worklist items as `SOURCE REVIEW TASKS` when those
@@ -3675,6 +3830,9 @@ codex-security export /path/to/scan-results --source-root . --output results.sar
 
 The `.` selects the current directory as the source root. Its source files must
 be unchanged since the scan. `--source-root` is supported only for SARIF.
+Locations inside Git or Subversion metadata remain in the report without a
+source-line fingerprint. On Windows this also applies to unsafe components such
+as stream or reserved device names.
 
 In SARIF, read the scan ID from `runs[].properties.codexSecurityScanId`.
 For older, unmodified exports, fall back to `runs[].automationDetails.id`.
@@ -3954,7 +4112,10 @@ evidence and skip findings closed in triage. See [model selection](#choose-a-pat
 #### Choose a patch mode
 
 `patch` defaults to `--mode standard`. `scan --patch` always uses standard
-mode. For [multi-pass patching](../../../docs/multi-pass.md), run from a Git
+mode. Standard mode supports subdirectories of Git checkouts and linked
+worktrees. Before staging a snapshot, it checks that Git uses the enclosing
+checkout's `.git` metadata. It refuses paths inside Git metadata.
+For [multi-pass patching](../../../docs/multi-pass.md), run from a Git
 checkout root or select a saved finding targeting one.
 
 ```bash
@@ -3994,11 +4155,14 @@ remain available as diffs.
 
 With `--json`, each entry in `patches` reports one outcome.
 
-- `accepted` applies the patch and permits risk assessment and publication.
+- `accepted` applies the best reviewed patch regardless of score and permits
+  risk assessment and publication. See the [scoring rubric](../../../plugins/codex-security/multi-pass/prompt/scoring/latest.txt)
+  to interpret `score` and `feedback`.
 - `already_fixed` gives the judge’s explanation and solver checks without a
   score or edits. If every finding is already fixed, the CLI exits 0 with
   `applied: false` and skips assessment and publication.
-- `failed` leaves that finding unpatched. The CLI continues and exits nonzero.
+- `failed` means no solver proposed a patch and the judge could not confirm
+  an existing fix. The CLI continues and exits nonzero.
 
 Each entry lists that step’s files. The total counts net changes. After
 the last accepted patch, the CLI rechecks each earlier `accepted` and
@@ -4016,6 +4180,103 @@ If you supply the agents, run `cs patch run skill` for the
 applying it. To pass `run` as the first literal issue, use `cs patch -- run`.
 
 #### Standard patch
+
+Run standard patches (including `scan --patch`) from a Codex Security
+installation outside the checkout, for example a global npm installation.
+Keep Codex and the CLI runtime outside any other worker-writable roots,
+including temporary directories when enabled. Use independent copies of
+installed files if the checkout shares dependencies through hardlinks.
+The CLI loads the requested publication verifier and patch-risk helpers
+before the first patch turn, but a write through a hardlink still changes
+the installation on disk.
+
+For a Git checkout, keep Git and its helper directory outside every
+directory the patch worker can write to. If the CLI reports that Git
+is unavailable on a trusted `PATH`, add the directory containing a
+separate Git installation to `PATH`. Check that links along the path
+are also outside the worker's writable directories.
+
+If the CLI rejects the helper directory, unset `GIT_EXEC_PATH` and
+run `git --exec-path` with that installation to locate its helpers.
+If you need the override, set it to a single absolute directory. Both
+the installed helper directory and the override must pass the check.
+
+Standard patches request Codex's built-in workspace-write policy. The
+CLI stops if the thread has a different active permission profile,
+because the patch policy cannot preserve that profile's restrictions.
+
+Before each turn, the CLI checks the writable directories and passes the
+same policy to sandbox preflight and the patch worker. The first finding
+sets the maximum write access for the batch. Later findings can use fewer
+roots. If a later turn would gain a new root or enable shared `/tmp`
+writes, the CLI stops before that turn. Review your settings and start a
+new batch if you need more access.
+
+Keep the launching and credential homes and operator configuration files
+outside all writable roots, including shared `/tmp` when enabled. This
+also applies to links and their targets. Use separate
+directories with direct paths. The CLI rejects symlink redirects and
+nested workspace grants. Keep paths stable and check mount aliases
+separately. When enabled, Unix `/tmp` retains Codex's shared-directory
+protections. The CLI omits a temporary grant that contains another
+writable directory, such as `/tmp` when patching `/tmp/project`.
+
+Temporary environment variables do not grant additional write access.
+On Windows, the patch can write only in its workspace and configured
+writable directories. If a tool needs writable temporary storage, create
+a dedicated directory and include its absolute path in
+`sandbox_workspace_write.writable_roots` in your Codex user configuration.
+Even a trusted repository cannot add writable roots or enable shared
+`/tmp` writes in its project configuration.
+Set `TEMP` and `TMP` on Windows or `TMPDIR` on Unix to that directory.
+Managed policies can restrict additional grants.
+
+With a stored login, the worker uses the private credential home's
+writable roots. An extra root listed only in the launching user's
+`CODEX_HOME/config.toml` is not forwarded. For standalone patches,
+configure extra roots in the private home. Scans can rewrite that
+configuration.
+
+For `scan --patch`, keep the CLI's temporary directory outside the checkout.
+The scan rejects a host temporary directory inside the checkout. If a
+validation command needs writable temporary storage, the CLI instructs
+the patch worker to create a unique workspace subdirectory, use it only
+for the command and clean it up afterward. This requires no extra grant.
+For example, the worker can run an authorized Go test on Unix with
+
+```sh
+(
+  scratch=$(mktemp -d "$PWD/.patch-XXXXXXXX") || exit 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  TMPDIR="$scratch" go test ./...
+)
+```
+
+On Windows the worker can use a fresh PowerShell process for the check.
+
+```powershell
+$scratch = New-Item -ItemType Directory -Name ([guid]::NewGuid().ToString()) -ErrorAction Stop
+try {
+  $env:TEMP = $env:TMP = $scratch.FullName
+  go test ./...
+  exit $LASTEXITCODE
+} finally {
+  Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
+}
+```
+
+Standard patches require the native Codex distribution bundled with Codex
+Security. A `CODEX_CLI_PATH` override must resolve to that executable,
+directly or through its npm launcher. The CLI runs the native executable
+for each finding and for subsequent verification. Unset the override if
+you use a custom wrapper or a separate Codex installation.
+
+On Windows, patches require a configured sandbox backend. Standalone
+patches with stored logins read the private credential home's settings.
+Scans rewrite that configuration, so `scan --patch` with a stored login
+can lose a backend set only in that home. With
+`--external-sandbox`, the container must protect the installation and
+configuration files and enforce write limits throughout the batch.
 
 `--validation-prompt-file PATH` supplies setup, authorized targets, expected
 results, and cleanup for dynamic validation. It works with saved findings,
@@ -4041,6 +4302,8 @@ codex-security verify-fix finding.md --verification-mode static
 
 `--assess-patch-risk` runs an advisory assessment after patching. Human-readable
 output prints its report and saved-finding JSON includes `patchRisk.report`.
+For supplied issues in standard mode, the assessment and file list cover
+changes under the current directory and use paths relative to the Git root.
 For saved findings the assessment covers verified patch files. The report
 notes how many other changed files need separate review.
 With `--create-pr`, the draft description includes the concise Markdown summary.
@@ -4194,14 +4457,38 @@ have their own model settings.
 
 `--create-pr` commits generated patch files and opens a draft GitHub PR with `gh`
 or a GitLab merge request with `glab`. Authenticate the appropriate CLI first.
-Use a single push URL for `origin`. GitHub lookup and draft creation both
-use its host and repository. The GitHub API host, including any custom HTTPS
+Use a single push URL for `origin`. Publication rejects ambiguous remote URLs
+before review lookup. This includes SSH URLs with encoded slashes in the
+authority, bracketed logins in SSH and SCP remotes, and HTTPS URLs with
+backslashes or multiple literal `@` signs in the authority. SCP paths must
+be literal project paths without URL escapes, query strings, fragments, or
+dot segments. Bracketed IPv6 hosts are supported. HTTP credentials in the
+Git remote stay out of the project arguments passed to `gh` and `glab`.
+
+GitHub lookup and draft creation both use the push host and repository.
+The GitHub API host, including any custom HTTPS
 port, must match the fetch URL or be explicitly selected with `GH_HOST` or a
-host-qualified `GH_REPO`. To send a draft from a fork to an upstream
-repository, configure `origin` to fetch from the upstream and push to the fork
+host-qualified `GH_REPO`. If you set `GH_HOST`, it must match the push host
+and HTTPS port even if `GH_REPO` also specifies a host. Use `github.com` as
+the API host for GitHub's `ssh.github.com` SSH endpoint. Push hosts starting
+with `www.` are rejected because `gh` removes that prefix.
+
+For GitHub Enterprise Server, if `GH_ENTERPRISE_TOKEN` or
+`GITHUB_ENTERPRISE_TOKEN` is set, explicitly select the host with `GH_HOST`
+or `GH_REPO=HOST/OWNER/REPO`. This is required even when the fetch and push
+hosts match. This token check does not apply to `github.com` or `*.ghe.com`
+on the default HTTPS port.
+
+To send a draft from a fork to an upstream repository, configure `origin`
+to fetch from the upstream and push to the fork
 on the same host. Set `GH_REPO` to the upstream repository. An unrelated
 `GH_REPO` stops publication before a push. An open review for the same source
 branch at another commit also stops publication.
+
+If GitHub or GitLab returns a full page of 100 reviews for the branch, an
+older open review may be missing. The CLI can recover a review for the exact
+commit on that page. Otherwise it stops before pushing. Check the remaining
+reviews before publishing the saved commit manually.
 
 The `origin` push URL selects GitLab.com, including SSH and subgroup projects.
 For self-hosted GitLab, set `GITLAB_HOST` to that host and authenticate with
@@ -4219,6 +4506,17 @@ Both providers return `pullRequest: { branch, url }` and reuse existing
 reviews only for the same project and commit. Supplied issues, including
 Linear imports, require a clean working tree and index.
 
+Standard mode honors Git commit signing settings. During patch publication,
+local Git commands omit named credential environment variables, including
+`GOOGLE_APPLICATION_CREDENTIALS` and AWS session credentials. If your signer
+needs them, `--create-pr` can stop on the patch branch with the edits available.
+Review the working tree, staging, Git configuration, hooks, and filters before
+using a trusted environment with signing credentials. Stage any new patch
+files, then run
+`git commit --only -S -- PATH...` with the reviewed paths. Push the signed commit
+and open the draft manually. A failed signing attempt leaves no `--resume-pr`
+receipt.
+
 Standard mode publishes only changes verified in the same turn as the saved
 finding. If the tree to publish differs from a finding's reviewed tree, the
 CLI checks that finding again in an isolated checkout. It rechecks every
@@ -4232,8 +4530,15 @@ unrelated to the fix. Submodules remain uninitialized in the checkout.
 If the verifier cannot confirm every fix, the CLI keeps the local edits and
 stops before creating the commit.
 
-Multi-pass commits only accepted changes with `git commit-tree`, which skips
-local commit hooks. Run required checks separately before publishing.
+Both patch modes skip Git hooks and filesystem monitors during local snapshots
+and commits. Run required checks separately. If Git needs a custom clean
+filter, the local operation can fail. Snapshots compare hydrated Git LFS files
+without running LFS filters or extensions. If the patch adds or modifies an LFS
+file, `--create-pr` stops before creating a branch or commit and keeps the
+edits. Review and stage the patch with Git LFS, then commit and push it
+manually. Automatic pushes retain normal authentication and pre-push hooks.
+
+Multi-pass commits only accepted changes with `git commit-tree`.
 
 Assessment and publication use the same Git tree. If selected files have
 prior edits or change during assessment, the CLI leaves the patch for review.
@@ -4252,13 +4557,18 @@ After cancellation or failure, run the printed `patch --resume-pr BRANCH` in
 the same repository if a receipt was saved. It reuses the commit and rejects
 changed branches. New commits save a digest of the checkout and publication
 settings in the local branch configuration. Restore those settings before
-retrying. Older commits without a digest use the current settings.
+retrying. If a GitHub receipt was saved without `GH_HOST`, you can add
+`GH_HOST` with the original push host and HTTPS port to confirm the destination.
+Leave `GH_REPO` and all other publication settings unchanged. Older commits
+without a digest use the current settings.
 
 ### Patch Linear issues
 
-Repeat `--linear-issue ISSUE` (ID or URL), or select `--linear-project "PROJECT"`
-with optional native JSON `--linear-filter`. Completed/canceled issues are
-excluded unless the filter sets `state`.
+Repeat `--linear-issue ISSUE` for specific IDs or URLs. By default,
+`--linear-project "PROJECT"` skips completed, canceled and duplicate issues.
+Set a top-level `state` in the native JSON filter to replace that default.
+For example, `--linear-filter '{"state":{"type":{"eq":"duplicate"}}}'`
+selects only duplicates.
 
 Use `CODEX_SECURITY_LINEAR_API_KEY` or `LINEAR_API_KEY` for an API key, or
 `LINEAR_ACCESS_TOKEN` for OAuth. Prefer environment variables over
@@ -4358,9 +4668,10 @@ the old per-command skills when it creates the combined skill.
 `mcp add` registers detected compatible clients. If it finds none in the
 selected scope, choose a client with `--agent NAME` (repeatable), or register
 every compatible client with `--all`. For example, `mcp add --scope project
---agent cursor` writes Cursor's project configuration. In user scope, Codex
-detection and registration use `CODEX_HOME` when set. Amp supports user
-registration only.
+--agent cursor` writes Cursor's project configuration. Resolved configuration
+paths must be valid UTF-8. Project links must resolve inside the project.
+In user scope, Codex detection and registration use `CODEX_HOME` when set.
+Amp supports user registration only.
 
 By default, `mcp add` stores absolute paths to the current runtime and CLI
 with the argument `--mcp`. Clients use that installation regardless of their
@@ -4513,13 +4824,17 @@ Reports distinguish `compatible` from `selected`. Default selection requires a s
 
 By default the CLI estimates one update from the last nonempty layer. To measure it, rebuild the original and every app with the same representative change. Set `updatedSource` and each `updatedApp` to full local image IDs. Measured plans require one `updateValidation` workload per service, for example `"updateValidation": {"probe":"sha256:…","checks":["weekend_schedule"]}`. The workload accepts the same fields as a `validation` entry. Choose a check that fails on the old release. A passing generic health check cannot establish the intended change.
 
-The CLI runs the rebuilt original and production apps fresh and on replacement. On stateful workloads it also seeds volumes with each previous build and the main probe, then runs that build's update with the release probe. Check both data continuity and intended migrations. Unchanged IDs fail. Review `source.updateValidation.verified`, each candidate's `updateValidation`, `updateMode` and `layerCosts.update`. The CLI reuses successful tests of identical images in the same role and workload within a service. The `reused` list identifies shared evidence. Early exits can include a bounded tail of service output in `startupLogs`. Review diagnostics before sharing.
+The CLI runs the rebuilt original and production apps fresh and on replacement. On stateful workloads it also seeds volumes with each previous build and the main probe, then runs that build's update with the release probe. Check both data continuity and intended migrations. Unchanged IDs fail. Review `source.updateValidation.verified`, each candidate's `updateValidation`, `updateMode` and `layerCosts.update`. For a verified rebuild, `sourceUpdateBytes` gives the local update cost of keeping the original even if every candidate is rejected. A null value means the cost is unknown. The CLI reuses successful tests of identical images in the same role and workload within a service. The `reused` list identifies shared evidence. Early exits can include a bounded tail of service output in `startupLogs`. Review diagnostics before sharing.
+
+To test how much the choice depends on the release, run separate measured plans for an ordinary edit and a dependency refresh. Start each from the same original and app/dev pairs. Keep the candidate order, validation workloads and placement fixed. Change only the rebuilt IDs and `updateValidation`. Compare the top-level selection and update bytes in each report. A change in the winner means the release mix matters. The [benchmark runner](../../../evals/optimize-container/README.md#compare-representative-releases) in the source checkout automates this comparison.
 
 When host placement is known, use top-level `"hosts": {"app": 10, "dev": 1, "shared": 2}`. Each nonnegative integer counts hosts installing only apps, only dev images or both. Omitted counts default to zero and at least one host is required. Each host has its own cache. Production updates run on app and shared hosts. Review `layerCosts.fleet`. This policy requires a smaller compatible production build and no increase in fleet storage or total cost after one update. It maximizes fleet savings after that update, then initial fleet savings.
 
-Local costs use uncompressed layer chains. Add top-level `"transfer": "gzip"` to estimate compressed bytes from local Docker image exports. Each distinct layer blob is counted once per cache, even under different parents. This can be expensive. Unsupported exports yield a warning. See `transfer` for the gzip level 6 estimates. They exclude registry metadata and do not affect selection.
+Local costs use uncompressed layer chains. When Docker history cannot distinguish a zero-byte filesystem layer from image metadata, the CLI streams a local `docker image save` for the affected images. It checks the configuration digest, ordered layer IDs and history against Docker's measurements. An export can require temporary disk space even without a transfer estimate. If the cost remains unknown, check `layerCosts.warnings` and `savings.blockers`.
 
-To compare storage on a host that already has other images, set the optional plan field `coInstalled` to their full local image IDs (default `[]`). These images are inspected only. Layers they already supply are excluded from both sides of the storage comparison. Production update estimates still assume a cold install.
+Add top-level `"transfer": "gzip"` to estimate compressed bytes from local Docker image exports. Each distinct layer blob is counted once per cache, even under different parents. This can be expensive. Unsupported exports yield a warning. See `transfer` for the gzip level 6 estimates. They exclude registry metadata and do not affect selection.
+
+To compare storage on a host that already has other images, set the optional plan field `coInstalled` to their full local image IDs (default `[]`). The CLI reads their image data without running them. Layers they already supply are excluded from both sides of the storage comparison. Production update estimates still assume a cold install.
 
 For services deployed together, put the plans in a top-level `services` array. List combinations to compare in `configurations` with one zero-based candidate index per service or `null` to keep that original. For two services, `"configurations": [[0,0],[1,1],[0,null]]` compares three choices. Supply `coInstalled`, `hosts` and `transfer` only at the top level and rebuilds for all services or none. Review the top-level `selected.indexes`, shared `pairBytes` and `rollbackBytes` including the originals. The CLI executes workloads separately and ranks the requested combinations by their total costs. Test interactions between services separately.
 

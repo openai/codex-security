@@ -146,7 +146,10 @@ export function normalizeArmorCodeFindings(
         );
       const ruleIds = stringValues(finding["ruleId"]);
       const weaknessIds = [
-        ...stringValues(finding["cwe"]),
+        // ArmorCode repeats each CWE as a bare number and with its prefix.
+        ...stringValues(finding["cwe"]).map((cwe) =>
+          /^[1-9]\d*$/u.test(cwe) ? `CWE-${cwe}` : cwe,
+        ),
         ...stringValues(finding["cwesStrings"]),
       ];
       const repositoryUrl =
@@ -157,9 +160,11 @@ export function normalizeArmorCodeFindings(
         );
       const { url, findingUrl } = finding;
       const primary = scannerPrimaryUrl(url ?? findingUrl, "ArmorCode");
+      const severity = text(finding["severity"])?.toLowerCase();
       const base = {
         title: requiredText(findingTitle(finding), "ArmorCode finding title"),
-        severity: scannerSeverity(text(finding["severity"])?.toLowerCase()),
+        severity:
+          severity === "info" ? "informational" : scannerSeverity(severity),
         description: isSast
           ? description
           : description && mitigation

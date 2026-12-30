@@ -156,6 +156,30 @@ test(
   },
 );
 
+test("workflow binding keys round-trip through SQLite or fail before writing", async (t) => {
+  const db = open(t);
+  const id = "test-\ufffd";
+  await assert.rejects(
+    findingWorkflow(db, { id: "test-\ud800", action: "bind" }),
+    /valid Unicode/,
+  );
+  for (const binding of [
+    { scope: { repositoryId: "x", allRepositories: true } },
+    { scanId: 123 },
+    { scanId: "a\ud800" },
+  ])
+    await assert.rejects(findingWorkflow(db, { id, action: "bind", binding }));
+  assert.deepEqual(await findingWorkflow(db, { id, action: "get" }), {
+    workflow: null,
+  });
+  const binding = { scope: { repositoryId: "test" } };
+  const result = await findingWorkflow(db, { id, action: "bind", binding });
+  assert.deepEqual(
+    await findingWorkflow(db, { id, action: "bind", binding }),
+    result,
+  );
+});
+
 test("stage replay preserves completed results, pending writes and workflow ownership", async (t) => {
   const db = open(t);
   const id = "workflow";
@@ -317,7 +341,7 @@ test("workflow review checkpoints belong to one workflow and require explicit va
 test("concurrent scan registrations cannot replace the workflow severity rubric", async (t) => {
   const {
     command,
-    scanRoot,
+    registerScan,
     targetPath: repository,
     openDatabase,
   } = await createWorkbenchFixture(t);
@@ -336,22 +360,14 @@ test("concurrent scan registrations cannot replace the workflow severity rubric"
       )
     ).workflow;
   await workflow("begin");
-  async function register(name: string, revision = 1, workflowId = id) {
-    const scanDir = join(scanRoot, name);
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+  function register(name: string, revision = 1, workflowId = id) {
     const markdown = "Policy";
-    const recipe = {
-      repository,
-      target: { kind: "repository", paths: [] },
-      mode: "standard",
-      config: {},
-      severityRubric: { markdown, revision, sha256: hash("sha256", markdown) },
+    const severityRubric = {
+      markdown,
+      revision,
+      sha256: hash("sha256", markdown),
     };
-    return command(
-      "register-cli-scan",
-      { repository, scanDir, registrationJsonStdin: true },
-      JSON.stringify({ workflowId, recipe }),
-    );
+    return registerScan(name, { workflowId, recipe: { severityRubric } });
   }
   const first = await register("first");
   await assert.rejects(register("stale", 2), /different severity rubric/);

@@ -53,7 +53,12 @@ test(
       await createLinkedHistory(t);
     async function compareFindings(filters: Filters = {}) {
       const page = (await compareRead("list-global-findings", filters)) as {
-        findings: { occurrenceId: string; targetId: string }[];
+        findings: {
+          occurrenceId: string;
+          targetId: string;
+          title: string;
+          summary: string;
+        }[];
       };
       return page.findings;
     }
@@ -145,6 +150,8 @@ test(
       page.map((row) => row.occurrenceId),
       ["c", "d", "clone", "e"],
     );
+    assert.equal(page[0].title, "界".repeat(170));
+    assert.equal(page[0].summary, "test\0" + "界".repeat(665));
     const targetId = page[0].targetId;
     await compareFindings({
       repository: linked,
@@ -154,7 +161,16 @@ test(
     });
     await compareFindings({ targetId, offset: 1, limit: 1 });
     await compareFindings({ query: "\u0085STRASSE\u3000" });
-    await compareFindings({ query: "%" });
+    // The literal percent sign is beyond the title preview.
+    const matches = await compareFindings({
+      repository: targetPath,
+      query: "%",
+    });
+    assert.deepEqual(
+      matches.map((row) => row.occurrenceId),
+      ["c"],
+    );
+    assert.equal(matches[0].title, page[0].title);
 
     await compareRepositories();
     await compareRepositories({ status: "not_scanned" });
@@ -176,6 +192,25 @@ test(
     assert.equal(filtered[0].duplicateName, true);
     assert.equal(filtered[0].latestScan?.scanId, last);
 
+    // Swap composed and decomposed text on both sides of each search.
+    const name = "Café " + "설정".normalize("NFD");
+    const query = "CAFÉ".normalize("NFD") + " 설정";
+    db.prepare(
+      "UPDATE finding_locations SET relative_path=? WHERE occurrence_id='c' AND sort_order=0",
+    ).run(`src/${name}.py`);
+    assert.deepEqual(
+      (await compareFindings({ query })).map((row) => row.occurrenceId),
+      ["c"],
+    );
+    db.prepare(
+      "UPDATE security_targets SET display_name=? WHERE current_path=?",
+    ).run(name, targetPath);
+    assert.deepEqual(
+      (await compareRepositories({ query })).map(
+        (row) => row.latestScan?.scanId,
+      ),
+      [last],
+    );
     assert.deepEqual(await compareFindings({ query: "\u1c89" }), []);
     assert.deepEqual(await compareRepositories({ query: "\u1c89" }), []);
     db.prepare("UPDATE scans SET repository_generation=NULL WHERE id=?").run(

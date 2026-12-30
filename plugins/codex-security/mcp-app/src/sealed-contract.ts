@@ -660,6 +660,8 @@ const inventoryStrategies = {
 // Interrupted drafts may lack an ID or scope paths. Leave defaults to the
 // recovery path and keep the original review evidence for final validation.
 const paths = z.array(z.string()).optional();
+type RawReview = NonNullable<Scan["reviewState"]> &
+  Partial<Record<"surfaces" | "deferred" | "explicitExclusions", unknown>>;
 const reviewInput = z.object({
   id: z.string().nullish(),
   mode: z
@@ -670,7 +672,7 @@ const reviewInput = z.object({
     .optional(),
   scope: z.object({ includePaths: paths, excludePaths: paths }),
   review: z.object({ excludedPaths: paths }).optional(),
-  reviewState: z.custom<NonNullable<Scan["reviewState"]>>(isRecord).optional(),
+  reviewState: z.custom<RawReview>(isRecord).optional(),
 });
 
 export function reviewSummary(
@@ -1576,15 +1578,17 @@ function schemaError(
   errors: readonly ErrorObject[],
 ): ContractValidationError {
   const first = errors[0];
+  const passingSchemas: unknown = first?.params["passingSchemas"];
   if (
     filename === "coverage.json" &&
     first?.keyword === "oneOf" &&
     Array.isArray(first.schema) &&
+    Array.isArray(passingSchemas) &&
     first.schema.some(
       (rule, index) =>
         isRecord(rule) &&
         rule["$comment"] === SEALED_DEFERRED_PATH_RULE &&
-        first.params["passingSchemas"]?.includes(index),
+        passingSchemas.includes(index),
     )
   ) {
     const match = DEFERRED_PATH_LOCATION.exec(first.instancePath);

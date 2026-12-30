@@ -12,9 +12,13 @@ import {
 import {
   comparePythonVersions,
   pythonRangeMatches,
-  pythonVersionMatches,
+  pythonListMatches,
 } from "./python-version.js";
-import { compareMavenVersions } from "./maven-version.js";
+import { compareComposerVersions } from "./composer-version.js";
+import { compareMavenVersions, mavenVersionParts } from "./maven-version.js";
+import { compareNugetVersions, nugetVersionMatches } from "./nuget-version.js";
+import { comparePubVersions } from "./pub-version.js";
+import { compareRubyVersions } from "./ruby-version.js";
 import { dependencyRecordHash } from "./record-hash.js";
 import { evidenceJsonValue } from "./evidence.js";
 import { findingGroupRoots } from "../finding-catalogue.js";
@@ -63,8 +67,18 @@ const affected = z.object({
   versions: z.array(z.string()).optional(),
 });
 const osvAffected = affected
-  .extend({ ecosystem_specific: z.unknown().optional() })
-  .transform(({ ecosystem_specific, ...entry }) => {
+  .extend({
+    ecosystem_specific: z.unknown().optional(),
+    database_specific: z.unknown().optional(),
+  })
+  .transform(({ ecosystem_specific, database_specific, ...entry }) => {
+    if (entry.package?.ecosystem === "GitHub Actions") {
+      const upper =
+        asRecord(database_specific)?.["last_known_affected_version_range"];
+      // Null means OSV supplied no bound. Older snapshots dropped this field.
+      if (upper === undefined || typeof upper === "string")
+        return { ...entry, last_known_affected_version_range: upper ?? null };
+    }
     const schema =
       entry.package?.ecosystem === "crates.io"
         ? rustAffects
@@ -148,6 +162,7 @@ const advisoryFields = {
   affected: z.array(
     affected.extend({
       ecosystem_specific: z.union([goImports, rustAffects]).optional(),
+      last_known_affected_version_range: z.string().nullish(),
     }),
   ),
 };
@@ -626,6 +641,42 @@ export function compareVersions(scheme: string, left: string, right: string) {
     return semverCompare(left, right);
 }
 
+const semverEcosystems = new Set([
+  "npm",
+  "Go",
+  "crates.io",
+  "Hex",
+  "SwiftURL",
+  "GitHub Actions",
+]);
+
+// Ecosystem release order. Some ecosystems have separate equality rules for lists.
+const releaseOrder = new Map([
+  ["Maven", compareMavenVersions],
+  ["NuGet", compareNugetVersions],
+  ["Packagist", compareComposerVersions],
+  ["Pub", comparePubVersions],
+  ["RubyGems", compareRubyVersions],
+]);
+
+// GitHub advisories can shorten or zero-pad a boundary, such as 0.62, 19.03.9
+// or 2.10-rc2. Like OSV, fill missing parts with zero and drop the padding.
+function semverBoundary(boundary: string) {
+  // Require at least major.minor before a prerelease to avoid coercing dates.
+  const parts = /^v?(\d+)(?:\.(\d+)(?:\.(\d+))?(-.+)?)?$/u.exec(boundary);
+  if (!parts) return boundary;
+  const [, major, minor = "0", patch = "0", suffix = ""] = parts;
+  // Strip zero padding from release numbers only. A suffix like rc.01 stays invalid.
+  const release = `${major}.${minor}.${patch}`.replace(/\b0+(?=\d)/gu, "");
+  return release + suffix;
+}
+
+function releaseComparator(ecosystem: string, semver: boolean) {
+  if (semver) return (a: string, b: string) => compareVersions("semver", a, b);
+  if (ecosystem === "PyPI") return comparePythonVersions;
+  return releaseOrder.get(ecosystem);
+}
+
 // OSV events may arrive in any order. The latest transition reached by this
 // release decides its status. Limits apply to the entire timeline.
 function inRange(
@@ -633,43 +684,79 @@ function inRange(
   range: Range,
   ecosystem: string,
 ): boolean | undefined {
-  function compare(left: string, right: string) {
-    if (range.type === "SEMVER") return compareVersions("semver", left, right);
-    if (range.type !== "ECOSYSTEM") return;
-    if (ecosystem === "Maven") return compareMavenVersions(left, right);
-    if (ecosystem === "PyPI") return comparePythonVersions(left, right);
-    if (["npm", "Go", "crates.io"].includes(ecosystem))
-      return compareVersions("semver", left, right);
+  if (range.type !== "SEMVER" && range.type !== "ECOSYSTEM") return;
+  const semver = range.type === "SEMVER" || semverEcosystems.has(ecosystem);
+  const compare = releaseComparator(ecosystem, semver);
+  if (!compare || compare(version, version) === undefined) return;
+  // A public PyPI last_affected endpoint follows every local build of
+  // that release, both when testing a query and when ordering transitions.
+  const pyRange = ecosystem === "PyPI" && range.type === "ECOSYSTEM";
+  const compareBound = (left: string, right: string, inclusive: boolean) =>
+    inclusive && pyRange && !right.includes("+")
+      ? compare(left.split("+", 1)[0]!, right)
+      : compare(left, right);
+  function later(current: string | undefined, next: string, inclusive = false) {
+    if (current === undefined) return next;
+    // Between inclusive ends, a public endpoint outranks a local one.
+    if (inclusive && pyRange && !next.includes("+"))
+      return compareBound(current, next, inclusive)! <= 0 ? next : current;
+    return compareBound(next, current, inclusive)! > 0 ? next : current;
   }
-  if (compare(version, version) === undefined) return;
-  const later = (current: string | undefined, next: string) =>
-    current === undefined || compare(next, current)! > 0 ? next : current;
   const kinds = new Set<string>();
   let start: string | undefined;
   let end: string | undefined;
+  let latestNumbers: string | undefined;
+  const unranked =
+    ecosystem === "Maven" && !semver
+      ? new Map<string, boolean | undefined>()
+      : undefined;
   let affectedFromBeginning = false;
   let beforeAnyLimit = false;
   for (const event of range.events) {
-    const [name, boundary] = Object.entries(event)[0]!;
+    const [name, value] = Object.entries(event)[0]!;
     kinds.add(name);
-    if (name === "introduced" && boundary === "0") {
+    if (name === "introduced" && value === "0") {
       affectedFromBeginning = true;
       continue;
     }
+    const boundary = semver ? semverBoundary(value) : value;
     if (name === "limit" && boundary.includes("*")) {
       beforeAnyLimit = true;
       continue;
     }
-    const order = compare(version, boundary);
+    const inclusive = name === "last_affected";
+    const order = compareBound(version, boundary, inclusive);
     if (order === undefined) return;
     if (name === "limit") {
       beforeAnyLimit ||= order < 0;
       continue;
     }
     // last_affected ends coverage just *after* the boundary release.
-    if (order < 0 || (order === 0 && name === "last_affected")) continue;
+    if (order < 0 || (order === 0 && inclusive)) continue;
+    if (unranked) {
+      const { numeric, qualifier } = mavenVersionParts(boundary)!;
+      const numericOrder =
+        latestNumbers === undefined
+          ? 1
+          : comparePythonVersions(numeric, latestNumbers)!;
+      if (numericOrder < 0) continue;
+      if (numericOrder > 0) {
+        latestNumbers = numeric;
+        start = end = undefined;
+        unranked.clear();
+      }
+      // Distinct unsupported qualifiers cannot be ordered within this group.
+      // An inclusive end at the same release follows its introduction.
+      if (!qualifier) {
+        let affected: boolean | undefined = name === "introduced";
+        if (unranked.has(boundary) && unranked.get(boundary) !== affected)
+          affected = kinds.has("last_affected") ? false : undefined;
+        unranked.set(boundary, affected);
+        continue;
+      }
+    }
     if (name === "introduced") start = later(start, boundary);
-    else end = later(end, boundary);
+    else end = later(end, boundary, inclusive);
   }
   if (
     !kinds.has("introduced") ||
@@ -677,12 +764,20 @@ function inRange(
   )
     return;
   if (kinds.has("limit") && !beforeAnyLimit) return false;
-  if (end === undefined) return start !== undefined || affectedFromBeginning;
-  if (start === undefined) return false;
-  const order = compare(start, end)!;
-  // OSV doesn't define the order of a fix and introduction at the same release.
-  if (order === 0 && kinds.has("fixed")) return;
-  return order > 0;
+  let affected: boolean | undefined;
+  if (end === undefined)
+    affected = start !== undefined || affectedFromBeginning;
+  else if (start === undefined) affected = false;
+  else {
+    const order = compareBound(start, end, kinds.has("last_affected"))!;
+    // OSV doesn't define the order of a fix and introduction at the same release.
+    if (order !== 0 || !kinds.has("fixed")) affected = order > 0;
+  }
+  if (!unranked?.size) return affected;
+  // Any unranked release or the latest ranked release could come last.
+  const outcomes = new Set(unranked.values());
+  if (start !== undefined || end !== undefined) outcomes.add(affected);
+  if (outcomes.size === 1) return outcomes.values().next().value;
 }
 
 // A single positive range is decisive. Exclusion needs every range to be understood.
@@ -693,6 +788,7 @@ export function anyAffected(values: (boolean | undefined)[]) {
 
 // GitHub and OSV use different ecosystem labels. Keep the original records intact.
 const githubEcosystems = new Map([
+  ["actions", "GitHub Actions"],
   ["pip", "PyPI"],
   ["go", "Go"],
   ["maven", "Maven"],
@@ -721,34 +817,166 @@ export function githubPackages(advisory: Pick<Advisory, "vulnerabilities">) {
   });
 }
 
+// Only explicit tag matches can resolve moving Actions refs such as v1.
+function movingTag(version: string) {
+  return /^v?(\d+(?:\.\d+)?)$/u.exec(version)?.[1];
+}
+
+function affectedActionVersion(version: string, entry: Affected) {
+  const { versions = [], ranges = [] } = entry;
+  const moving = movingTag(version);
+  if (!moving && !semverValid(version)) return;
+  const alias = version.startsWith("v") ? version.slice(1) : `v${version}`;
+  if (versions.includes(alias)) return true;
+  if (moving) return;
+  if (!ranges.length) return versions.length ? false : undefined;
+
+  // OSV enumerates the tags covered by a Git range alongside the releases.
+  const releases = ranges.filter((r) => r.type !== "GIT" || !versions.length);
+  if (!releases.length) return;
+  const upper = entry.last_known_affected_version_range;
+  const hasGitTags = releases.length < ranges.length;
+  function match(range: Range) {
+    if (range.type !== "ECOSYSTEM")
+      return inRange(version, range, "GitHub Actions");
+    if (upper === undefined) return;
+    const { events } = range;
+    if (upper === null) {
+      if (events.every((e) => "introduced" in e)) return;
+      const hit = inRange(version, range, "GitHub Actions");
+      // An unlisted tag may fall between a single affected tag and its fix.
+      return hit && hasGitTags ? undefined : hit;
+    }
+    // GitHub may report an upper bound before the first fix.
+    const start = events.find((e) => "introduced" in e);
+    const fix = events.find((e) => "fixed" in e);
+    if (
+      !start ||
+      events.length !== (fix ? 2 : 1) ||
+      !upper.trimStart().startsWith("<")
+    )
+      return;
+    const bounds = `>= ${start.introduced}, ${upper}`;
+    return githubRange("GitHub Actions", version, bounds, fix?.fixed);
+  }
+  return anyAffected(releases.map(match));
+}
+
 export function affectedByOsvEntry(
   ecosystem: string,
   version: string,
-  entry: Pick<Affected, "ranges" | "versions">,
+  entry: Affected,
   query: "release" | "source" = "source",
 ) {
-  if (entry.versions?.includes(version)) return true;
-  const matches = (entry.versions ?? []).map((listed) => {
-    if (ecosystem === "Go" || ecosystem === "npm")
-      return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
-    if (ecosystem !== "PyPI") return false;
-    return pythonVersionMatches(version, listed);
-  });
-  const ranges = entry.ranges ?? [];
+  const { versions = [], ranges = [] } = entry;
+  if (versions.includes(version)) return true;
+  if (ecosystem === "GitHub Actions")
+    return affectedActionVersion(version, entry);
+  if (ecosystem === "SwiftURL" && /^v?\d/u.test(version)) {
+    const tag = version.startsWith("v") ? version.slice(1) : `v${version}`;
+    if (versions.includes(tag)) return true;
+  }
+  const publicRange =
+    ecosystem === "PyPI" &&
+    !version.includes("+") &&
+    ranges.some((range) => range.type === "ECOSYSTEM");
+  // A Maven name like r09 cannot match a nonzero numeric core. Let the range decide.
+  const skipMavenNames =
+    ecosystem === "Maven" && ranges.length > 0 && /^[0.]*[1-9]/u.test(version);
+  const matches =
+    ecosystem === "PyPI" && versions.length
+      ? [pythonListMatches(version, versions, publicRange)]
+      : versions.map((listed) => {
+          if (ecosystem === "Go" || ecosystem === "npm")
+            return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
+          if (ecosystem === "NuGet")
+            return nugetVersionMatches(version, listed);
+          if (skipMavenNames && /^[A-Za-z]/u.test(listed)) return false;
+          const compare = releaseOrder.get(ecosystem);
+          if (!compare) return false;
+          const order = compare(version, listed);
+          return order === undefined ? undefined : order === 0;
+        });
   // OSV requires Git ranges to enumerate affected releases. A mixed PyPI
   // entry with both that list and a release range can answer a public version
   // query. It cannot establish the commit ancestry of a fork or local build.
-  const skipGit =
-    query === "release" &&
-    ecosystem === "PyPI" &&
-    !version.includes("+") &&
-    matches.length > 0 &&
-    ranges.some((range) => range.type === "ECOSYSTEM");
+  const skipGit = query === "release" && publicRange && versions.length > 0;
   for (const range of ranges) {
     if (skipGit && range.type === "GIT") continue;
     matches.push(inRange(version, range, ecosystem));
   }
   return matches.length ? anyAffected(matches) : undefined;
+}
+
+// GitHub's `= 12.0` names one release. Ordinary npm ranges keep their
+// wildcard semantics. Leave `>= 0` alone to include 0.0.0 prereleases.
+function githubNpmRange(range: string) {
+  return range
+    .replaceAll(",", " ")
+    .replace(
+      /([<>]=?|=)\s*([^\s<>=|]+)/gu,
+      (term, op: string, bound: string) =>
+        op === ">=" && bound === "0" ? term : op + semverBoundary(bound),
+    );
+}
+
+// GitHub bounds describe one interval. A reversed pair cannot reopen it.
+function githubRange(
+  ecosystem: string,
+  version: string,
+  range: string,
+  patched?: string | null,
+) {
+  const bounds = new Map<string, string>();
+  for (const term of range.split(",")) {
+    const [, op, value] =
+      /^(>=?|<=?|=)\s*([^\s<>=|*]+)$/u.exec(term.trim()) ?? [];
+    if (!op || !value || bounds.has(op)) return;
+    bounds.set(op, value);
+  }
+  const exact = bounds.get("=");
+  const lower = bounds.get(">") ?? bounds.get(">=");
+  const upper = bounds.get("<") ?? bounds.get("<=");
+  if (bounds.size > 1 && (bounds.size !== 2 || !lower || !upper)) return;
+  const tag = ecosystem === "GitHub Actions" && exact && movingTag(exact);
+  if (tag) {
+    if (!patched && tag === movingTag(version)) return true;
+    return semverValid(version) ? false : undefined;
+  }
+  const semver = semverEcosystems.has(ecosystem);
+  const compare = releaseComparator(ecosystem, semver);
+  if (!compare || compare(version, version) === undefined) return;
+  const boundary = (v: string) => (semver ? semverBoundary(v) : v);
+  // GitHub uses >= 0 for all versions, including Go pseudo-versions.
+  const first = exact ?? lower;
+  const start = first && bounds.get(">=") !== "0" ? boundary(first) : undefined;
+  const end = exact ? start : upper && boundary(upper);
+  if (start && end) {
+    const order = compare(start, end);
+    if (
+      order === undefined ||
+      order > 0 ||
+      (order === 0 && (bounds.has(">") || bounds.has("<")))
+    )
+      return;
+  }
+  if (start) {
+    const order = compare(version, start);
+    if (order === undefined) return;
+    if (order < 0 || (order === 0 && bounds.has(">"))) return false;
+  }
+  const order = end ? compare(version, end) : -1;
+  if (order === undefined) return;
+  const affected = order < 0 || (order === 0 && !bounds.has("<"));
+  if (patched) {
+    // Do not clear a release in the gap between a reported upper bound
+    // and the first fix, or assert that a reported fix is vulnerable.
+    const release = /^(?:>=\s*)?([^\s,<>=|*]+)$/u.exec(patched.trim())?.[1];
+    if (!release) return;
+    const fix = compare(version, boundary(release));
+    if (fix === undefined || (affected ? fix >= 0 : fix < 0)) return;
+  }
+  return affected;
 }
 
 export function affectedByFrozenVersion(
@@ -771,12 +999,18 @@ export function affectedByFrozenVersion(
     else if (pkg.ecosystem === "PyPI") {
       // GitHub writes equality as `= 1.2.0`; PEP 440 spells it `==`.
       const spec = range.replace(/(^|,\s*)=(?!=)/gu, "$1==");
-      matches.push(versionInRange("pep440", version, spec));
+      matches.push(pythonRangeMatches(version, spec, "advisory"));
     } else if (pkg.ecosystem === "npm")
+      matches.push(versionInRange("semver", version, githubNpmRange(range)));
+    else
       matches.push(
-        versionInRange("semver", version, range.replaceAll(",", " ")),
+        githubRange(
+          pkg.ecosystem,
+          version,
+          range,
+          entry.first_patched_version ?? entry.patched_versions,
+        ),
       );
-    else matches.push(undefined);
   }
   return matches.length ? anyAffected(matches) : undefined;
 }

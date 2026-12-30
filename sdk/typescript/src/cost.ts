@@ -17,7 +17,7 @@ import { asRecord, isRecord } from "./record.js";
 import { errorMessage } from "./errors.js";
 import type { ActivityObservations } from "./observed-activities.js";
 import { writeAtomicJson } from "./publication-state.js";
-import { sessionLines } from "./session-lines.js";
+import { sessionFiles, sessionLines } from "./session-lines.js";
 import {
   addTokenUsage,
   estimateScanCost,
@@ -67,6 +67,7 @@ export type {
   ScanAccountRateLimit,
 } from "./session-usage.js";
 
+export { sessionFiles };
 export {
   addTokenUsage,
   estimateScanCost,
@@ -152,11 +153,6 @@ export interface ScanSessionEvent {
   worker?: number;
   event: Record<string, unknown>;
 }
-
-type ProgressOccurrenceQueues = Map<
-  string,
-  { indexes: number[]; next: number }
->;
 
 export type ParentProgressSource =
   | {
@@ -307,16 +303,20 @@ export class ScanCostTracker {
   #parentCompletionCursor = 0;
   #indexedParentCompletions = 0;
   #indexedParentItems = 0;
-  readonly #parentCompletionKeys: ProgressOccurrenceQueues = new Map();
-  readonly #parentItemKeys: ProgressOccurrenceQueues = new Map();
-  readonly #pendingParentMatches = new Set<number>();
+  readonly #parentCompletionKeys = new Map<
+    string,
+    { indexes: number[]; next: number }
+  >();
+  readonly #lastParentItem = new Map<string, number>();
+  readonly #matchingParentKeys = new Set<string>();
   #parentSession: SessionUsage | null = null;
   #parentTurnStartKnown = true;
   #parentFrontier = { position: 0, markerIndex: -1 };
   #threadId: string | null = null;
   #observingWorkers = true;
   #timer: NodeJS.Timeout | null = null;
-  #pending: Promise<void> = Promise.resolve();
+  #pendingUsage: Promise<void> = Promise.resolve();
+  #observation?: Promise<void>;
   #measurement: ObservedMeasurement = {
     usage: null,
     cost: null,
@@ -382,8 +382,8 @@ export class ScanCostTracker {
     this.#indexedParentCompletions = 0;
     this.#indexedParentItems = 0;
     this.#parentCompletionKeys.clear();
-    this.#parentItemKeys.clear();
-    this.#pendingParentMatches.clear();
+    this.#lastParentItem.clear();
+    this.#matchingParentKeys.clear();
     this.#liveParentProgress.clear();
   }
 
@@ -1191,43 +1191,35 @@ export class ScanCostTracker {
     // Match ordered signatures, not list indexes. Identical output signatures
     // remain ambiguous; use the earliest compatible occurrence after our anchor.
     const items = this.#liveParentItems;
-    // Keep unmatched candidates across polls if a partial replay fails.
-    const pending = this.#pendingParentMatches;
+    // Walk live items in order only while a saved match exists. For each
+    // signature the last live index tells us when we've consumed every copy.
     const recorded = this.#parentCompletionKeys;
-    const streamed = this.#parentItemKeys;
-    function refresh(key: string) {
-      const queue = streamed.get(key);
-      if (!queue) return;
-      const index = queue.indexes[queue.next]!;
-      if (recorded.has(key)) pending.add(index);
-      else if (pending.has(index)) {
-        // A skipped signature may leave the full or truncated copy available.
-        const keys = progressItemKeys(items[index]!.item!);
-        if (!keys.some((other) => recorded.has(other))) pending.delete(index);
-      }
-    }
-    function add(index: number, key: string, queues: ProgressOccurrenceQueues) {
-      const queue = queues.get(key);
-      if (queue) queue.indexes.push(index);
-      else queues.set(key, { indexes: [index], next: 0 });
-      refresh(key);
-    }
+    const streamed = this.#lastParentItem;
+    const matching = this.#matchingParentKeys;
     while (this.#indexedParentCompletions < completions.length) {
       const index = this.#indexedParentCompletions++;
       const item = completions[index]!.item;
-      if (item !== null) add(index, progressItemKey(item), recorded);
+      if (item === null) continue;
+      const key = progressItemKey(item);
+      const queue = recorded.get(key);
+      if (queue) queue.indexes.push(index);
+      else recorded.set(key, { indexes: [index], next: 0 });
+      if (streamed.has(key)) matching.add(key);
     }
     while (this.#indexedParentItems < items.length) {
       const index = this.#indexedParentItems++;
       const item = items[index]!.item;
-      if (item !== null)
-        for (const key of progressItemKeys(item)) add(index, key, streamed);
+      if (item === null) continue;
+      for (const key of progressItemKeys(item)) {
+        streamed.set(key, index);
+        if (recorded.has(key)) matching.add(key);
+      }
     }
-    // Each pending index is the earliest live occurrence of a saved key.
-    // A match consumes every preceding item, so none are scanned twice.
-    const first = this.#matchedParentItems;
-    for (let index = first; pending.size && index < items.length; index++) {
-      if (!pending.delete(index)) continue;
+    for (
+      let index = this.#matchedParentItems;
+      matching.size && index < items.length;
+      index++
+    ) {
       const live = items[index]!;
       if (live.item === null) continue;
       let matched = Infinity;
@@ -1246,32 +1238,34 @@ export class ScanCostTracker {
         index + 1,
         this.#parentCompletionCursor,
       );
-      const changed = new Set<string>();
-      const remove = (key: string, queues: ProgressOccurrenceQueues) => {
-        const queue = queues.get(key)!;
-        if (++queue.next === queue.indexes.length) queues.delete(key);
-        changed.add(key);
-      };
       // A compatible later anchor lets both prefixes advance. Without an
       // anchor, retain compact unmatched signatures: reads can precede writes
       // or native persistence can fail and later retry. Neither blocks other
       // compatible signatures, and each occurrence is indexed/consumed once.
       while (this.#matchedParentItems <= index) {
-        const previous = items[this.#matchedParentItems++]!;
+        const consumed = this.#matchedParentItems++;
+        const previous = items[consumed]!;
         if (previous.position === null && previous.item?.kind !== "command")
           previous.after = Math.min(previous.after ?? Infinity, live.position);
         if (previous.item === null) continue;
-        for (const key of progressItemKeys(previous.item))
-          remove(key, streamed);
+        for (const key of progressItemKeys(previous.item)) {
+          if (streamed.get(key) !== consumed) continue;
+          streamed.delete(key);
+          matching.delete(key);
+        }
         if (previous.position !== null) previous.item = null;
       }
       while (this.#parentCompletionCursor <= matched) {
         const saved = completions[this.#parentCompletionCursor++]!;
         if (saved.item === null) continue;
-        remove(progressItemKey(saved.item), recorded);
+        const key = progressItemKey(saved.item);
+        const queue = recorded.get(key)!;
+        if (++queue.next === queue.indexes.length) {
+          recorded.delete(key);
+          matching.delete(key);
+        }
         if (saved.position === live.position) saved.item = null;
       }
-      for (const key of changed) refresh(key);
     }
   }
 
@@ -1857,7 +1851,7 @@ export class ScanCostTracker {
     this.#receipts.set(threadId, receipt);
     const store = this.#options.workerReceipts;
     if (store)
-      this.#pending = this.#pending
+      this.#pendingUsage = this.#pendingUsage
         .then(() => writeSessionReceipt(store, receipt))
         .catch((error) => this.#options.onError?.(error));
   }
@@ -1869,13 +1863,13 @@ export class ScanCostTracker {
     if (this.#timer !== null) return;
     let polling = false;
     let rerun = false;
-    const poll = () => {
+    const pollUsage = () => {
       if (polling) {
         rerun = true;
         return;
       }
       polling = true;
-      void this.refresh(true)
+      void this.#queueUsage(true)
         .catch((error: unknown) => {
           this.#options.onError?.(error);
         })
@@ -1883,35 +1877,78 @@ export class ScanCostTracker {
           polling = false;
           if (rerun && this.#timer !== null) {
             rerun = false;
-            poll();
+            pollUsage();
           }
         });
+    };
+    const poll = () => {
+      // Budget catch-up reads must not trigger extra archive walks.
+      if (!this.#observation) void this.#observeSessions();
+      pollUsage();
     };
     this.#timer = setInterval(poll, COST_POLL_INTERVAL_MS);
     this.#timer.unref();
     poll();
   }
 
-  public async refresh(polling = false): Promise<ScanCostSnapshot> {
-    const update = this.#pending.then(async () => {
+  public async refresh(): Promise<ScanCostSnapshot> {
+    const update = this.#queueUsage(false);
+    // Resume needs current session history and stop must drain observers,
+    // even if the budget read fails. Neither wait belongs in the usage queue.
+    const observation = this.#observeSessions();
+    try {
+      await update;
+    } finally {
+      await observation;
+    }
+    return this.#snapshot;
+  }
+
+  #queueUsage(polling: boolean): Promise<void> {
+    const update = this.#pendingUsage.then(async () => {
       try {
         await this.#refreshUsage(polling);
       } catch (error) {
         const previous = this.#measurement;
-        this.#setSnapshot(
+        this.#updateCost(
           {
             ...previous,
             complete: false,
             missingThreadCount: Math.max(1, previous.missingThreadCount),
           },
-          previous.cost,
+          false,
         );
         throw error;
       }
     });
-    this.#pending = update.catch(() => {});
-    await update;
-    return this.#snapshot;
+    this.#pendingUsage = update.catch(() => {});
+    return update;
+  }
+
+  #observeSessions(): Promise<void> | undefined {
+    // Without an index the session logs themselves supply the measured cost.
+    if (
+      !this.#options.readBudgetUsage ||
+      !(
+        this.#options.onActivity ||
+        this.#options.activityObservations?.verifyDirectory ||
+        this.#options.onProgress ||
+        this.#options.onWorkerEvent ||
+        this.#options.onSessionEvent ||
+        this.#options.onUsageObservation
+      )
+    )
+      return;
+    const observation = (this.#observation ?? Promise.resolve())
+      .then(() => this.#readSessions())
+      .catch((error) => this.#options.onObservationError?.(error))
+      // A failing warning callback must not reject a detached poll.
+      .catch(() => {})
+      .finally(() => {
+        if (this.#observation === observation) this.#observation = undefined;
+      });
+    this.#observation = observation;
+    return observation;
   }
 
   async #refreshUsage(polling: boolean): Promise<void> {
@@ -1919,18 +1956,6 @@ export class ScanCostTracker {
     if (readBudgetUsage === undefined) return this.#readSessions();
     const root = this.#threadId ?? this.#receipts.keys().next().value;
     if (root === undefined) return;
-    if (
-      this.#options.onActivity ||
-      this.#options.activityObservations?.verifyDirectory ||
-      this.#options.onProgress ||
-      this.#options.onWorkerEvent ||
-      this.#options.onSessionEvent ||
-      this.#options.onUsageObservation
-    ) {
-      await this.#readSessions().catch((error) =>
-        this.#options.onObservationError?.(error),
-      );
-    }
     // Reading the indexed graph is more expensive than tailing session activity.
     // Always get fresh usage when stopping, even after a recent live poll.
     if (polling && performance.now() - this.#lastBudgetPoll < 1_000) return;
@@ -1942,7 +1967,7 @@ export class ScanCostTracker {
     // The workbench reconciles individual threads. An older workbench or
     // an in-flight index read may still return less than the SDK alone saw.
     // A subtotal can stop a scan, but cannot prove complete worker coverage.
-    let subtotal: ScanTokenUsage | null = null;
+    let subtotal: ScanTokenUsage | null | undefined;
     let threadCount = 0;
     const scope = new Set(measured.coverageScope);
     for (const { usage, threadId } of this.#receipts.values()) {
@@ -1953,27 +1978,27 @@ export class ScanCostTracker {
     }
     // Either more tokens or more spending exposes a stale index. The two
     // snapshots can overlap, so use the higher price without adding them.
-    const receiptUsd = this.#estimateCost(subtotal)?.estimatedUsd ?? 0;
-    const indexedUsd = this.#estimateCost(measured.usage)?.estimatedUsd ?? 0;
+    const indexed = { ...measured, ...this.#price(measured.usage) };
+    if (subtotal === undefined) return this.#updateCost(indexed);
+    const receipt = { ...this.#price(subtotal), threadCount };
+    const receiptUsd = receipt.cost?.estimatedUsd ?? 0;
+    const indexedUsd = indexed.cost?.estimatedUsd ?? 0;
     if (
-      subtotal &&
-      (subtotal.total_tokens > (measured.usage?.total_tokens ?? 0) ||
-        receiptUsd > indexedUsd)
-    ) {
-      const useIndex = indexedUsd > receiptUsd;
-      this.#updateCost({
-        usage: useIndex ? measured.usage : subtotal,
-        complete: false,
-        threadCount: useIndex ? measured.threadCount : threadCount,
-        missingThreadCount: measured.missingThreadCount,
-        warnings: [
-          ...new Set([...(measured.warnings ?? []), "usage_scope_incomplete"]),
-        ],
-        coverageScope: [...scope].sort(),
-      });
-      return;
-    }
-    this.#updateCost(measured);
+      subtotal !== null &&
+      subtotal.total_tokens <= (indexed.usage?.total_tokens ?? 0) &&
+      receiptUsd <= indexedUsd
+    )
+      return this.#updateCost(indexed);
+
+    this.#updateCost({
+      ...(subtotal === null || indexedUsd > receiptUsd ? indexed : receipt),
+      complete: false,
+      missingThreadCount: measured.missingThreadCount,
+      warnings: [
+        ...new Set([...(measured.warnings ?? []), "usage_scope_incomplete"]),
+      ],
+      coverageScope: [...scope].sort(),
+    });
   }
 
   public async stop(fallbackUsage?: unknown): Promise<ScanCostSnapshot> {
@@ -1988,13 +2013,13 @@ export class ScanCostTracker {
     if (
       this.#options.readBudgetUsage ||
       this.#receipts.size > 0 ||
-      this.#measurement.usage !== null ||
+      this.#measurement.threadCount > 0 ||
       this.#measurement.missingThreadCount > 0
     )
       return this.#snapshot;
     const usage = tokenUsage(fallbackUsage);
     this.#updateCost({
-      usage,
+      ...this.#price(usage),
       complete: usage !== null,
       missingThreadCount: 0,
     });
@@ -2127,6 +2152,7 @@ export class ScanCostTracker {
 
     // SDK totals retain measured usage when a rollout is unavailable.
     // Native rollouts also establish descendant coverage.
+    const overflowed = new Set<string>();
     let interrupted = false;
     for (const [path, tracked] of this.#sessions) {
       const threadId = tracked.threadId;
@@ -2177,6 +2203,8 @@ export class ScanCostTracker {
         }
       }
       interrupted ||= session.interrupted;
+      // A shorter copy or fallback receipt cannot cover an overflowed thread.
+      if (session.responseUsage === null) overflowed.add(threadId);
       if (
         session.usage !== null &&
         session.usage.total_tokens >=
@@ -2321,7 +2349,7 @@ export class ScanCostTracker {
       }
       this.#reportedSessionPositions.set(eventStream, reported);
     }
-    let usage: ScanTokenUsage | null = null;
+    let usage: ScanTokenUsage | null | undefined;
     let threadCount = 0;
     for (const [threadId, value] of usages) {
       if (value === null) {
@@ -2329,17 +2357,18 @@ export class ScanCostTracker {
         continue;
       }
       threadCount += 1;
-      if (pendingWorkers.has(threadId)) missingThreadCount += 1;
+      if (pendingWorkers.has(threadId) || overflowed.has(threadId))
+        missingThreadCount += 1;
       usage = addTokenUsage(usage, value);
     }
     if (collectionErrors.length > 0)
       missingThreadCount = Math.max(1, missingThreadCount);
-    const complete = missingThreadCount === 0 && usage !== null && !interrupted;
+    const complete = missingThreadCount === 0 && usage != null && !interrupted;
     if (observeUsage) this.#reportUsageObservation(usages, complete);
     if (this.#options.readBudgetUsage === undefined)
       this.#updateCost(
         {
-          usage,
+          ...this.#price(usage ?? null),
           complete,
           threadCount,
           missingThreadCount,
@@ -2369,36 +2398,16 @@ export class ScanCostTracker {
       );
   }
 
-  #estimateCost(usage: ScanTokenUsage | null): ScanCost | null {
-    return estimateScanCost(
-      this.#options.model,
-      usage,
-      this.#options.pricingContext,
-    );
+  #price(usage: ScanTokenUsage | null) {
+    const { model, pricingContext } = this.#options;
+    return { usage, cost: estimateScanCost(model, usage, pricingContext) };
   }
 
-  #updateCost(measured: MeasuredUsage, reportCost = true): void {
-    const { usage, complete } = measured;
-    const cost = this.#estimateCost(usage);
-    this.#setSnapshot(measured, cost);
-    if (complete && usage !== null) {
-      const signature = JSON.stringify(usage);
-      if (signature !== this.#lastUsage) {
-        this.#lastUsage = signature;
-        this.#options.onUsage?.(usage);
-      }
-    }
-    if (reportCost && cost !== null) {
-      const signature = JSON.stringify([cost, complete]);
-      if (signature !== this.#lastCost) {
-        this.#lastCost = signature;
-        this.#options.onCost?.(cost, complete);
-      }
-    }
-  }
-
-  #setSnapshot(measured: MeasuredUsage, cost: ScanCost | null): void {
-    const { usage, complete, coverageScope, warnings } = measured;
+  #updateCost(
+    measured: MeasuredUsage & { cost: ScanCost | null },
+    reportCost = true,
+  ): void {
+    const { usage, cost, complete, coverageScope, warnings } = measured;
     const tokens: MeasuredTokens =
       usage === null
         ? { usage, cost: null, coverage: "unavailable" }
@@ -2414,9 +2423,24 @@ export class ScanCostTracker {
     const measurement = { ...data, observedAt: new Date().toISOString() };
     this.#measurement = measurement;
     const signature = JSON.stringify(data);
-    if (signature === this.#lastMeasurement) return;
-    this.#lastMeasurement = signature;
-    this.#options.onMeasurement?.(measurement);
+    if (signature !== this.#lastMeasurement) {
+      this.#lastMeasurement = signature;
+      this.#options.onMeasurement?.(measurement);
+    }
+    if (complete && usage !== null) {
+      const signature = JSON.stringify(usage);
+      if (signature !== this.#lastUsage) {
+        this.#lastUsage = signature;
+        this.#options.onUsage?.(usage);
+      }
+    }
+    if (reportCost && cost !== null) {
+      const signature = JSON.stringify([cost, complete]);
+      if (signature !== this.#lastCost) {
+        this.#lastCost = signature;
+        this.#options.onCost?.(cost, complete);
+      }
+    }
   }
 
   #reportUsageObservation(
@@ -2826,27 +2850,6 @@ async function readWorkerReceipts(
     }
   } catch (error) {
     if (!isMissingFile(error)) errors.push(error);
-  }
-}
-
-export async function* sessionFiles(directory: string): AsyncGenerator<string> {
-  let entries;
-  try {
-    entries = await readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if (isMissingFile(error)) return;
-    throw error;
-  }
-  for (const entry of entries) {
-    const path = join(directory, entry.name);
-    if (entry.isDirectory()) {
-      yield* sessionFiles(path);
-    } else if (
-      entry.isFile() &&
-      (entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.zst"))
-    ) {
-      yield path;
-    }
   }
 }
 

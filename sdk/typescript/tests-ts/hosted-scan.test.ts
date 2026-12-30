@@ -1,3 +1,4 @@
+import { expectCliExit } from "./support/cli-expect.js";
 import { runHostCli } from "./support/host-cli.mjs";
 import { ok } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -12,7 +13,6 @@ import {
   symlink,
   unlink,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
@@ -624,8 +624,10 @@ test("the protocol rejects the entire selection with a typed reason before execu
   const syntax = ["C:part.ts", "tab\tname.ts", "line\nname.ts"];
   const posix = process.platform !== "win32";
   const input = await fixture(posix ? syntax : []);
+  const external = await temporaryDirectory();
+  await appendFile(join(external, "index.ts"), "external");
   for (const [name, target] of [
-    ["escape", tmpdir()],
+    ["service-a/escape", external],
     ["alias", join(input.repository, "service-a")],
     ["root-alias", input.repository],
   ] as const)
@@ -641,20 +643,32 @@ test("the protocol rejects the entire selection with a typed reason before execu
       scope: { paths: ["missing"] },
     }),
   ).toMatchObject({ code: -32602, data: { reason: "revision_mismatch" } });
+  const selectionError = (path: string) =>
+    protocolError({ ...input, scope: { paths: ["service-b", path] } });
+  const links = ["service-a/escape", "service-a/escape/index.ts"];
+  const linkErrors = () => Promise.all(links.map(selectionError));
+  const existing = await linkErrors();
+  await removeTemporaryDirectory(external);
+  expect(await linkErrors()).toEqual(existing);
+  for (const [index, error] of existing.entries()) {
+    expect(error).toMatchObject({
+      code: -32602,
+      data: { reason: "scope_alias" },
+    });
+    expect(error.message).toContain(links[index]!);
+    expect(error.message).not.toContain(external);
+  }
   for (const [reason, paths] of [
     ["scope_syntax", [...syntax, "../escape"]],
-    ["scope_outside_repository", ["escape"]],
     ["scope_alias", ["alias", "root-alias"]],
     ["scope_missing", ["service-a/index.ts/child"]],
     ["scope_missing", posix ? ["missing", " ", " service-a "] : ["missing"]],
   ] as const) {
     for (const path of paths)
-      expect(
-        await protocolError({
-          ...input,
-          scope: { paths: ["service-b", path] },
-        }),
-      ).toMatchObject({ code: -32602, data: { reason } });
+      expect(await selectionError(path)).toMatchObject({
+        code: -32602,
+        data: { reason },
+      });
   }
   // Naming the parent must not admit a child outside the frozen revision.
   const local = "service-a/local.ts";
@@ -1037,12 +1051,21 @@ test("hosted receipts preserve the session and hash MCP checkpoints as written",
 });
 
 test("hosted exclusions are normalized, sealed, and checked before dispatch", async () => {
-  const input = await fixture(["service-a/generated.ts"]);
+  // A case-insensitive checkout must not expand the host's frozen scope.
+  const input = await fixture(["service-a/Generated.ts"]);
+  const missing = Array.from(
+    { length: 500 },
+    (_, i) => `missing${i.toString().padStart(6, "0")}`,
+  );
+  const expected = ["missing", ...missing, "service-a/generated.ts"];
   const executor = draftExecutor((request) => {
-    expect(request.scope.excludePaths).toEqual([
-      "missing",
-      "service-a/generated.ts",
-    ]);
+    expect(
+      request.runtime.environment["CODEX_SECURITY_LITERAL_EXCLUSIONS"],
+    ).toBe("1");
+    expect(request.scope.excludePaths).toEqual(expected);
+    expect(
+      JSON.parse(request.runtime.environment["CODEX_SECURITY_EXCLUDE_PATHS"]!),
+    ).toEqual(expected);
     expect(request.prompt).toContain("service-a/generated.ts");
   });
   const result = await runHostedScan(
@@ -1050,16 +1073,18 @@ test("hosted exclusions are normalized, sealed, and checked before dispatch", as
       ...input,
       scope: {
         paths: ["service-a"],
-        excludePaths: ["service-a/generated.ts", "missing", "./missing"],
+        excludePaths: [
+          "service-a/generated.ts",
+          ...missing,
+          "missing",
+          "./missing",
+        ],
       },
     },
     { executor },
   );
   expect(result.status, JSON.stringify(result)).toBe("completed");
-  expect(result.scope.excludePaths).toEqual([
-    "missing",
-    "service-a/generated.ts",
-  ]);
+  expect(result.scope.excludePaths).toEqual(expected);
   const manifest = await readJson<ScanManifest>(
     join(result.outputDirectory, "scan-manifest.json"),
   );
@@ -1215,28 +1240,23 @@ test.each([
   { args: ["scan", "--host", "--exclude-path", "generated"] },
   { args: ["scan", ".", "--host"] },
   { args: ["scan", "--host", "--diff"] },
+  { args: ["scan", "--host", "--diff=main", "--diff=other"] },
   { args: ["scan", "--host", "--diff", "main", "--head", "other"] },
-])("host mode rejects unsupported combinations %p", async ({ args }) => {
-  const stdout = capture();
-  const stderr = capture();
-  expect(await main(args, stdout.stream, stderr.stream, dependencies())).toBe(
-    2,
-  );
-  expect(stdout.text()).toBe("");
-  expect(stderr.text()).toContain("--host must be used alone");
+  { args: ["patch", "--host", "--create-pr"] },
+  { args: ["verify-fix", "finding.md", "--host"] },
+])("host mode rejects unsupported combinations $args", async ({ args }) => {
+  const { stdout, stderr } = await expectCliExit(2, args, dependencies());
+  expect(stdout).toBe("");
+  expect(stderr).toContain("--host must be used alone");
 });
 
 test("--host=false leaves a scan preview in CLI mode", async () => {
-  const stdout = capture();
-  expect(
-    await main(
-      ["scan", ".", "--host=false", "--dry-run", "--json"],
-      stdout.stream,
-      capture().stream,
-      dependencies(),
-    ),
-  ).toBe(0);
-  expect(JSON.parse(stdout.text()).dryRun).toBe(true);
+  const { stdout } = await expectCliExit(
+    0,
+    ["scan", ".", "--host=false", "--dry-run", "--json"],
+    dependencies(),
+  );
+  expect(JSON.parse(stdout).dryRun).toBe(true);
 });
 
 test.each(["paths", "diff", "cancel"])(

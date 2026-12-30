@@ -10,6 +10,8 @@ import { deepScanCommand, isDeepScanCommand } from "./deep-state";
 import { findingIssues } from "./finding-issues";
 import { parseJson } from "../helpers/json";
 import {
+  type DatabaseOptions,
+  historyLookup,
   withWorkbenchDatabase,
   readHistory,
   withReadOnlyDatabase,
@@ -63,10 +65,10 @@ import {
   checkFindingScope,
   completionCommand,
   isCompletionCommand,
+  stopScan,
 } from "./scan-completion";
 import { readScanUsage } from "./scan-usage";
 import { finalizeScanUsage } from "./usage-completion";
-import { stopScan } from "./scan-stop";
 import { recoverResults } from "./scan-recovery";
 
 export async function workbenchCommand(
@@ -149,7 +151,7 @@ export async function dispatchWorkbench(
 
   function run<T, R>(
     action: (db: DatabaseSync, request: T) => R,
-    options: { deferred?: boolean } = {},
+    options: DatabaseOptions = {},
   ) {
     return withWorkbenchDatabase(path, options, (db) =>
       action(db, payload as T),
@@ -179,10 +181,10 @@ export async function dispatchWorkbench(
     "list-finding-updates": () => run(listFindingUpdates, deferred),
     "check-finding-scope": () => run(checkFindingScope, deferred),
     "finding-workflow-state": () => run(findingWorkflow, deferred),
-    "read-external-findings": () => run(listExternalFindings, deferred),
-    "list-external-imports": () => run(listExternalImports, deferred),
+    "read-external-findings": () => run(listExternalFindings, historyLookup),
+    "list-external-imports": () => run(listExternalImports, historyLookup),
     "list-external-finding-publications": () =>
-      run(listExternalFindingPublications, deferred),
+      run(listExternalFindingPublications, historyLookup),
     "restore-cli-scan-archive": () => run(restoreArchive, deferred),
     "local-dedupe": () => runTimestamped(localDedupe),
     "store-external-findings": () => runTimestamped(storeExternalFindings),
@@ -235,12 +237,12 @@ export async function dispatchWorkbench(
       const id = requireScanId();
       return run(
         (db) => resumeCliScan(db, id, metadata.allowUnavailable),
-        deferred,
+        historyLookup,
       );
     }
     case "get-scan-recipe": {
       const id = requireScanId();
-      return run((db) => readScanRecipe(db, id), deferred);
+      return run((db) => readScanRecipe(db, id), historyLookup);
     }
     case "rename-scan": {
       const id = requireScanId();

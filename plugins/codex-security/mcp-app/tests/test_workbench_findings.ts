@@ -3,11 +3,11 @@ import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { parseJson, stringifyJson } from "../src/helpers/json.ts";
 import { bundledMcpUrl, importSource } from "./import-module.ts";
 import { open } from "./workbench-database-fixture.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import type * as Findings from "../src/workbench/findings.ts";
 
 const { indexFindings, storeFindings, listStoredFindings } =
@@ -15,8 +15,7 @@ const { indexFindings, storeFindings, listStoredFindings } =
 const { findPotentialDuplicates, listDedupeGroups } = (await importSource(
   "src/workbench/duplicates.ts",
 )) as typeof import("../src/workbench/duplicates.ts");
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 
 function entry(id: string): Findings.EmbeddedFinding {
   return {
@@ -121,6 +120,34 @@ test("finding helper help exits without reading stdin", async () => {
   const usage = spawnSync(process.execPath, [helper], { encoding: "utf8" });
   assert.equal(usage.status, 2);
   for (const command of commands) assert.ok(usage.stderr.includes(command));
+});
+
+test("finding helpers ignore only leading UTF-8 BOMs on stdin", async () => {
+  const helper = fileURLToPath(bundledMcpUrl("helpers"));
+  const stateDirectory = await temporary.create("finding-helper-bom-");
+  const run = (command: string, input: string | Buffer) =>
+    spawnSync(process.execPath, [helper, command], {
+      input,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+  const saved = entry("bom-finding");
+  const title = "Synthetic\uFEFFfinding";
+  saved.finding.title = title;
+  const request = (payload: object) =>
+    JSON.stringify({ stateDirectory, payload });
+  const store = request({ entries: [saved] });
+  const list = request({ limit: 1, offset: 0 });
+  const stored = run("store-findings", "\uFEFF" + store);
+  assert.equal(stored.status, 0, stored.stderr);
+  // Invalid UTF-8 inside a JSON string must fail before it can overwrite the finding.
+  const malformed = Buffer.from("\uFEFF" + store);
+  malformed[malformed.indexOf(title)] = 0xff;
+  assert.equal(run("store-findings", malformed).status, 1);
+  const listed = run("list-stored-findings", "\uFEFF\uFEFF" + list);
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.deepEqual(JSON.parse(listed.stdout).findings, [saved.finding]);
+  assert.equal(run("list-stored-findings", list + "\uFEFF").status, 1);
 });
 
 test("import batches preserve identity, repository memberships and stable pages", (t) => {

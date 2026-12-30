@@ -33,13 +33,14 @@ const readMessage =
 export interface LinkedDependencyEvidence extends DependencyEvidenceRecord {
   linkedFrom: string;
   contentSha256: string[];
-  originThreadId?: string;
-  originCallId?: string;
+  originThreadId: string;
+  originCallId: string;
 }
 
-interface ResourceInvocation {
+export interface ResourceInvocation {
   threadId: string;
   callId: string;
+  read: (server: string, uri: string) => Promise<unknown>;
 }
 
 type Link = Record<string, unknown> & { uri: string };
@@ -193,8 +194,6 @@ interface CaptureOptions {
   onDiagnostic: (message: string) => void;
 }
 
-type ReadResource = (server: string, uri: string) => Promise<unknown>;
-
 /** Follow only resource links returned by authorized tools on their own MCP server.
  * Original MCP structured and JSON text responses may also advertise a checksum-pinned
  * graph evidence document. A captured JSON page can advertise the same kinds of links. */
@@ -208,8 +207,7 @@ export function createDependencyLinkedResourceCapture({
 
   async function follow(
     origin: DependencyEvidenceRecord,
-    read: ReadResource,
-    invocation?: ResourceInvocation,
+    { threadId, callId, read }: ResourceInvocation,
   ) {
     const { server, tool, arguments: args, result } = origin;
     const settings = Object.hasOwn(servers, server)
@@ -331,9 +329,8 @@ export function createDependencyLinkedResourceCapture({
         failedMcpResult(response) ||
         (response["server"] !== undefined && response["server"] !== server) ||
         (response["uri"] !== undefined && response["uri"] !== uri) ||
-        (invocation &&
-          response["originCallId"] != null &&
-          response["originCallId"] !== invocation.callId) ||
+        (response["originCallId"] != null &&
+          response["originCallId"] !== callId) ||
         !Array.isArray(response["contents"]) ||
         !response["contents"].length
       )
@@ -353,10 +350,8 @@ export function createDependencyLinkedResourceCapture({
         arguments: { server, uri },
         result: response,
         contentSha256,
-        ...(invocation && {
-          originThreadId: invocation.threadId,
-          originCallId: invocation.callId,
-        }),
+        originThreadId: threadId,
+        originCallId: callId,
       };
     }
 
@@ -397,17 +392,15 @@ export function createDependencyLinkedResourceCapture({
 
   return async (
     origin: DependencyEvidenceRecord,
-    read: ReadResource,
-    invocation?: ResourceInvocation,
+    invocation: ResourceInvocation,
   ) => {
     // Identical tool output can advertise a URI whose bytes are scoped to a native call.
-    const key = invocation
-      ? JSON.stringify([origin.sha256, invocation.threadId, invocation.callId])
-      : origin.sha256;
+    const { threadId, callId } = invocation;
+    const key = JSON.stringify([origin.sha256, threadId, callId]);
     if (complete.has(key)) return;
     const inFlight = pending.get(key);
     if (inFlight) return inFlight;
-    const task = follow(origin, read, invocation).then((captured) => {
+    const task = follow(origin, invocation).then((captured) => {
       if (captured) complete.add(key);
     });
     pending.set(key, task);

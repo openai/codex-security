@@ -1,3 +1,4 @@
+import { storedCompletionWarnings } from "./scan-summary";
 import { hash } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -5,7 +6,7 @@ import * as z from "zod/v4";
 import { recordSealedFindingUpdates } from "./finding-updates";
 import { canonicalManifestBytes } from "../contract-json";
 import { SealedContractError } from "../contract-values";
-import { isRecord } from "../record";
+import { isArray, isRecord } from "../record";
 import {
   bindFinalizationInputs,
   prepareScanFinalization,
@@ -28,6 +29,7 @@ import {
 } from "./completion-binding";
 import { budgetDraft } from "./completion-budget";
 import {
+  budgetStop,
   budgetStopRecord,
   budgetStopSources,
   pendingBudgetStop,
@@ -59,9 +61,14 @@ import {
   requireUuid,
   scanOwner,
 } from "./scan-owner";
-import { failScanLocked } from "./scan-stop";
+import { authorizeStop, parseStopRequest, recordStopLocked } from "./scan-stop";
+import { stoppedContext } from "./scan-retention";
 import { collectScanUsage } from "./scan-usage";
-import { resolveScanId } from "./scan-thread";
+import {
+  resolveScanId,
+  saveScanSessions,
+  type SessionLinks,
+} from "./scan-thread";
 import { unlinkedFollowUp, verifiedReviewUpdate } from "./scan-manifest";
 import { scopeCount } from "./scope-count";
 import { transaction } from "./transaction";
@@ -78,8 +85,11 @@ export function checkFindingScope(
 ) {
   const scan = completionScan(db, resolveScanId(db, request.scanId));
   const findings = request.locations.map((locations) => ({
-    locations: Array.isArray(locations)
-      ? locations.filter((location) => typeof location?.path === "string")
+    locations: isArray(locations)
+      ? locations.filter(
+          (location): location is { path: string } =>
+            isRecord(location) && typeof location.path === "string",
+        )
       : [],
   }));
   const included = new Set(registeredFindings(scan, findings));
@@ -143,7 +153,12 @@ function requireDiscovery(db: DatabaseSync, scan: CompletionScan) {
     );
   if (run.terminal_reason === "capped")
     requireDeepScanWorkersFinished(db, String(scan.id), "capped");
-  return { ...run, manifest_path: JSON.parse(String(run.path)) as string };
+  return {
+    status: run.status,
+    terminal_reason: run.terminal_reason,
+    terminal_reviewed_surface_count: run.terminal_reviewed_surface_count,
+    manifest_path: JSON.parse(String(run.path)) as string,
+  };
 }
 
 async function measuredCost(
@@ -153,6 +168,7 @@ async function measuredCost(
   req: Request,
   receipt: ReturnType<typeof parseScanCost>,
   time: string,
+  sessionLinks: SessionLinks,
 ) {
   const completed = scan.status === "complete";
   const value =
@@ -175,7 +191,7 @@ async function measuredCost(
   const measured = await collectScanUsage(
     db,
     state,
-    { scanId: req.scanId, threadId },
+    { scanId: req.scanId, threadId, sessionLinks },
     process.env,
     BigInt(Date.parse(time)) * 1000n,
     completed ? String(scan.completed_at) : undefined,
@@ -189,7 +205,7 @@ async function measuredCost(
       if (usage.coverage === "complete") usage.coverage = "partial";
       usage.warnings = [
         ...new Set([
-          ...(Array.isArray(usage.warnings) ? usage.warnings : []),
+          ...(isArray(usage.warnings) ? usage.warnings : []),
           "turn_in_progress",
         ]),
       ].sort();
@@ -198,17 +214,17 @@ async function measuredCost(
   return encodeScanCost(fields);
 }
 
-export async function completeLocked(
+async function sealScanLocked(
   db: DatabaseSync,
   state: string,
   command: CompletionCommand,
   req: Request,
+  scan = completionScan(db, req.scanId),
 ) {
   const id = req.scanId;
-  const prepare = command === "prepare-scan-completion",
-    exhausted = command === "complete-budget-exhausted-scan";
-  const scan = completionScan(db, id),
-    dir = String(scan.scan_dir);
+  const dir = String(scan.scan_dir);
+  const prepare = command === "prepare-scan-completion";
+  const exhausted = command === "complete-budget-exhausted-scan";
   if (exhausted && committedBudgetStop(scan)) {
     requireClaim(
       scanOwner(db, id),
@@ -218,7 +234,7 @@ export async function completeLocked(
     return completionContext(
       db,
       id,
-      JSON.parse(String(scan.completion_warnings_json)),
+      storedCompletionWarnings(scan.completion_warnings_json),
     );
   }
   authorize(db, req);
@@ -245,20 +261,20 @@ export async function completeLocked(
         "Expected a sealed manifest for the completed scan.",
       );
   }
-  const warnings = JSON.parse(
-    String(scan.completion_warnings_json),
-  ) as string[];
+  const warnings = storedCompletionWarnings(scan.completion_warnings_json);
   const warn = (message: string | null | undefined) => {
     if (message && !warnings.includes(message)) warnings.push(message);
   };
   let cost: string | null = null;
+  const links: SessionLinks = new Map();
   const receipt = parseScanCost(req.costJson);
   const budget =
     exhausted && !pending
       ? budgetDraft(scan, run, receipt.cost, req.message, manifest)
       : undefined;
-  const stop = pending?.warning ?? budget?.warning;
-  if (stop) warn(stop);
+  // A saved stop owns both the evidence and the outcome on every retry.
+  const stop = pending ?? budget;
+  if (stop) warn(stop.warning);
   if (!completed) warn(await targetWarning(db, scan));
   if (!stop && !completed && scan.recipe_json !== null) {
     const missing = [];
@@ -298,8 +314,7 @@ export async function completeLocked(
       scanMode: String(scan.mode),
       findingScope,
     });
-  const draftDocuments =
-    pending?.documents ?? budget?.documents ?? captured?.documents;
+  const draftDocuments = stop?.documents ?? captured?.documents;
   const selected = draftDocuments?.[0].scan ?? body;
   if (!completed && isRecord(selected) && selected.complete === false)
     throw new RecoverableContractError(
@@ -307,12 +322,13 @@ export async function completeLocked(
     );
   function fail(error: unknown) {
     draft.verify();
-    return failScanLocked(db, state, {
+    const failure = authorizeStop(db, {
       scanId: id,
       claimToken: req.claimToken,
       costJson: req.costJson,
       message: error instanceof Error ? error.message : String(error),
     });
+    return recordStopLocked(db, state, failure);
   }
   let prepared;
   try {
@@ -372,7 +388,10 @@ export async function completeLocked(
   } else if (run && !stop) {
     selection = verifiedReviewUpdate(scan, "sha256:" + draftDigest);
     if (external && scan.finalized_review_json === null) {
-      verifyLegacySurfaceCount(run, surfaces.length);
+      verifyLegacySurfaceCount(
+        run.terminal_reviewed_surface_count,
+        surfaces.length,
+      );
       selection = {};
     }
   }
@@ -417,7 +436,7 @@ export async function completeLocked(
     !prepare &&
     (!completed || (scan.recipe_json !== null && req.costJson !== undefined))
   ) {
-    cost = await measuredCost(db, state, scan, req, receipt, time);
+    cost = await measuredCost(db, state, scan, req, receipt, time, links);
   }
   const current = () => {
     authorize(db, req);
@@ -501,7 +520,7 @@ export async function completeLocked(
           name,
           prepared.findings,
           cost!,
-          stop,
+          stop.warning,
         );
         transaction(db, "BEGIN IMMEDIATE", () => {
           current();
@@ -511,6 +530,8 @@ export async function completeLocked(
             id,
           );
         });
+        // A retry reuses this cost receipt without measuring the sessions again.
+        saveScanSessions(db, id, links);
         checkpoint = name;
       }
     : undefined;
@@ -593,7 +614,7 @@ export async function completeLocked(
         completed_scope_file_count=? WHERE id=?`,
       ).run(
         stop ? "failed" : "complete",
-        stop ?? null,
+        stop?.warning ?? null,
         when,
         when,
         timestamp(),
@@ -607,6 +628,7 @@ export async function completeLocked(
     }
     draft.verify();
   });
+  if (!stop) saveScanSessions(db, id, links);
   return completionContext(db, id, warnings);
 }
 
@@ -639,6 +661,36 @@ export function completionCommand(
   const req = schemas[command].parse(payload);
   req.scanId = requireUuid(req.scanId, "scan-id");
   return withScanCompletionLock(state, req.scanId, () =>
-    completeLocked(database, state, command, req),
+    sealScanLocked(database, state, command, req),
   );
+}
+
+export async function stopScan(
+  db: DatabaseSync,
+  state: string,
+  command: "cancel-scan" | "fail-scan",
+  payload: unknown,
+) {
+  const request = parseStopRequest(command, payload);
+  return withScanCompletionLock(state, request.scanId, async () => {
+    const stop = authorizeStop(db, request);
+    const scan = completionScan(db, request.scanId);
+    // Once pinned, only the saved checkpoint and original failure can be
+    // published. A late worker failure must never start ordinary retention.
+    if (budgetStop(scan)) {
+      if (!("message" in request))
+        throw new Error("This scan already stopped at its cost limit.");
+      const { scanId, claimToken, modelThreadId } = request;
+      return sealScanLocked(
+        db,
+        state,
+        "complete-scan",
+        { scanId, claimToken, modelThreadId },
+        scan,
+      );
+    }
+    if ("message" in request && committedBudgetStop(scan))
+      return stoppedContext(db, request.scanId);
+    return recordStopLocked(db, state, stop);
+  });
 }

@@ -207,8 +207,8 @@ class Fixture {
     branch: string,
     files: Record<string, string | null>,
     message: string,
-    from = this.head(branch),
   ) {
+    const from = this.head(branch);
     const tree = this.tree(from, files);
     const sha = this.commitTree(tree, from ? [from] : [], message);
     this.git("update-ref", `refs/heads/${branch}`, sha);
@@ -228,10 +228,9 @@ class Fixture {
   merge(
     title: string,
     files: Record<string, string | null> = {},
-    body = "",
     labels: string[] = [],
   ) {
-    const sha = this.commit("main", files, `${title}\n\n${body}`);
+    const sha = this.commit("main", files, title);
     const pull = this.github.addPull(
       `change/${this.github.pulls.length + 1}`,
       title,
@@ -239,7 +238,6 @@ class Fixture {
     );
     pull.state = "closed";
     pull.merged_at = "2026-01-01T00:00:00Z";
-    pull.body = body;
     pull.labels = labels.map((name) => ({ name }));
     return sha;
   }
@@ -920,10 +918,16 @@ describe("rolling release reconciliation", () => {
   test("opens a ready PR and refreshes its pins from main while preserving the maintainer's description and draft", async () => {
     const fixture = new Fixture();
     fixture.merge("feat: initial feature");
-    fixture.git("branch", "maintenance", "main");
+    const maintenance = fixture.github.addPull(
+      "maintenance-release",
+      "release: prepare a maintenance release",
+      fixture.head()!,
+    );
+    maintenance.base.ref = "maintenance";
     const first = await fixture.run();
-    const pull = fixture.github.pull(first.pull);
     expect(first).toMatchObject({ action: "created", reviewRequested: true });
+    expect(first.pull).not.toBe(maintenance.number);
+    const pull = fixture.github.pull(first.pull);
     expect(pull).toMatchObject({
       draft: false,
       title: "chore(release): 0.1.24",
@@ -943,7 +947,6 @@ describe("rolling release reconciliation", () => {
     fixture.merge(
       "fix: internal change",
       releaseMetadata("0.1.23", "0.1.23", "Daily scan"),
-      "",
       ["breaking-change", "skip-release-notes"],
     );
     const updated = await fixture.run();
@@ -952,7 +955,11 @@ describe("rolling release reconciliation", () => {
       pull: first.pull,
       plan: { version: "0.2.0" },
     });
-    expect(fixture.github.open).toHaveLength(1);
+    expect(fixture.github.open).toHaveLength(2);
+    expect(maintenance).toMatchObject({
+      state: "open",
+      base: { ref: "maintenance" },
+    });
     expect(pull).toMatchObject({
       title: "chore(release): 0.2.0",
       body: "Reviewed by a maintainer.",
@@ -1219,7 +1226,9 @@ describe("rolling release reconciliation", () => {
     const fixture = new Fixture();
     fixture.merge("feat: initial feature");
     fixture.github.after.set("POST git/commits", () => {
-      fixture.merge("fix!: concurrent breaking change");
+      fixture.merge("fix: concurrent change");
+      fixture.github.pull(2).body =
+        "Details.\n\nBREAKING CHANGE: config changes";
     });
     const result = await fixture.run();
     expect(result.plan.version).toBe("0.2.0");
@@ -1432,21 +1441,6 @@ describe("release proposal pauses", () => {
       action: "updated",
       pull: first.pull,
     });
-  });
-
-  test("does not pause for an unrelated release targeting another base", async () => {
-    const fixture = new Fixture();
-    fixture.merge("feat: initial feature");
-    const maintenance = fixture.github.addPull(
-      "maintenance-release",
-      "release: prepare a maintenance release",
-      fixture.head()!,
-    );
-    maintenance.base.ref = "maintenance";
-    const result = await fixture.run();
-    expect(result.action).toBe("created");
-    expect(result.pull).not.toBe(maintenance.number);
-    expect(maintenance.base.ref).toBe("maintenance");
   });
 
   test("pauses recovery when the orphan branch gains a PR targeting another base", async () => {

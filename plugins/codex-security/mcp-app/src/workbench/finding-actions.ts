@@ -14,10 +14,10 @@ import {
   readHistory,
   requireSqliteText,
 } from "./database";
-import { remediationCheckoutSnapshot } from "./remediation-checkout";
 import {
   action,
   activeClaim,
+  attemptCheckout,
   credential,
   latestAttempt,
   prepareRequest,
@@ -94,14 +94,7 @@ async function setTriage(
         .run(time, id, note, note);
       if (retry.changes) return;
       if (current?.state === "verified") {
-        const proof = await remediationCheckoutSnapshot(
-          database,
-          scanId,
-          current.base_revision,
-          current.applied_content_digest,
-          current.replay_paths_json,
-        );
-        if (!proof)
+        if (!(await attemptCheckout(database, scanId, current, "verify")))
           throw new Error("Could not verify the remediation checkout.");
       }
     }
@@ -238,6 +231,7 @@ export async function findingAction(
         "actionToken" in request
           ? { ...context, actionToken: request.actionToken }
           : context;
+      worker?.verifyPatch();
       database.exec("COMMIT");
       active = false;
       return result;
@@ -286,7 +280,7 @@ function assignedRow(
   const row = database
     .prepare(
       `
-      SELECT json_object(${occurrenceColumns}) AS occurrence, a.pending_action AS action,
+      SELECT json_object(${occurrenceColumns}) AS occurrence, a.pending_action AS action, s.seal_manifest_digest,
         json_object('scanId',s.id,'targetPath',s.target_path,'targetRevision',s.target_revision,
                     'scanDir',s.scan_dir) AS scan
       FROM finding_remediation_attempts a
@@ -352,5 +346,10 @@ function renderAssigned(
     targetPath: string;
     targetRevision: string;
   };
-  return { scan: { ...scan, findings } };
+  return {
+    ...(writtenVersion === undefined
+      ? { sealManifestDigest: row.seal_manifest_digest }
+      : {}),
+    scan: { ...scan, findings },
+  };
 }

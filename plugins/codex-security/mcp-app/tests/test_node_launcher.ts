@@ -3,13 +3,12 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { installedPlugin as pluginRoot } from "./support/commands.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const launcherTest = process.platform === "win32" ? test.skip : test;
-const directories = createTemporaryDirectories(true);
-after(() => directories.cleanup());
+const directories = testDirectories(test);
 const sourcePluginRoot = path.resolve(import.meta.dirname, "../..");
 const systemPaths = "/usr/local/bin/node /usr/bin/node /bin/node";
 

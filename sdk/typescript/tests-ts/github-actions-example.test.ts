@@ -3,12 +3,15 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import {
+  bindValues,
   stepEnabled,
   parseWorkflow,
   expression,
+  interpolate,
   type WorkflowStep,
 } from "./support/workflow.js";
 import {
+  argumentsFor,
   runCliInstallation,
   runWorkflowScript,
 } from "./support/workflow-script.js";
@@ -43,10 +46,7 @@ test("example sets up Python only for a legacy CLI", () => {
       legacy,
     );
     expect(result.status, result.stderr).toBe(0);
-    const outputs = Object.fromEntries(
-      new URLSearchParams(result.output.trim()),
-    );
-    expect(stepEnabled(setup, { install: { outputs } })).toBe(legacy);
+    expect(stepEnabled(setup, { install: result })).toBe(legacy);
   }
 });
 
@@ -54,25 +54,17 @@ function runStep(step: WorkflowStep, overrides: Record<string, string> = {}) {
   const directory = temporaryDirectories.create("codex actions example ");
   // Git Bash accepts forward-slash drive paths on Windows.
   const root = directory.replaceAll("\\", "/");
-  const result = runWorkflowScript(
-    directory,
-    step.run,
-    {
-      RUNNER_TEMP: root,
-      GITHUB_WORKSPACE: `${root}/repository with spaces`,
-      GITHUB_OUTPUT: `${root}/outputs`,
-      EVENT_NAME: "workflow_dispatch",
-      BASE_SHA: "",
-      FAIL_ON_SEVERITY: "",
-      ...overrides,
-    },
-    ["-e", "-o", "pipefail"],
-    "$RUNNER_TEMP/arguments",
-  );
-  const args = readFileSync(join(directory, "arguments"), "utf8")
-    .split("\0")
-    .slice(0, -1);
-  return { ...result, directory, root, args };
+  const result = runWorkflowScript(directory, step.run, {
+    RUNNER_TEMP: root,
+    ARGUMENTS_PATH: `${root}/arguments`,
+    GITHUB_WORKSPACE: `${root}/repository with spaces`,
+    GITHUB_OUTPUT: `${root}/outputs`,
+    EVENT_NAME: "workflow_dispatch",
+    BASE_SHA: "",
+    FAIL_ON_SEVERITY: "",
+    ...overrides,
+  });
+  return { ...result, directory, root, args: argumentsFor(directory) };
 }
 
 test("scans PR changes at the default merge checkout with literal arguments", () => {
@@ -98,6 +90,7 @@ test("scans PR changes at the default merge checkout with literal arguments", ()
 test("manual scans have no default severity or diff gate", () => {
   const result = runStep(scan);
   expect(result.status).toBe(0);
+  expect(result.args[0]).toBe("scan");
   expect(result.args).not.toContain("--diff");
   expect(result.args).not.toContain("--fail-on-severity");
   expect(job.env!["FAIL_ON_SEVERITY"]).toBe("");
@@ -183,5 +176,40 @@ test("the credentialed job excludes fork, draft, and Dependabot pull requests", 
     expect(step.env ?? {}).not.toHaveProperty("GH_TOKEN");
     expect(step.env ?? {}).not.toHaveProperty("GITHUB_TOKEN");
     if (step.uses) expect(step.uses).toMatch(/@[a-f0-9]{40}$/);
+  }
+});
+
+test("the required completion check runs even if the scan is skipped and passes only on success", () => {
+  const completion = workflow.jobs["scan-completion"]!;
+  const name = (event_name: string) =>
+    interpolate(completion.name!, { github: { event_name } });
+  expect(name("pull_request")).toBe("Codex Security scan completion");
+  for (const event of ["workflow_dispatch", "schedule"])
+    expect(name(event)).toBe("Codex Security full scan completion");
+  expect(completion["timeout-minutes"]).toBe(5);
+  expect(completion.needs).toBe("scan");
+  expect(completion.if).toBe("always()");
+  expect(completion.permissions).toEqual({});
+  expect(completion.secrets).toBeUndefined();
+  expect(completion["continue-on-error"]).toBeFalsy();
+  expect(completion.steps).toHaveLength(1);
+  const check = completion.steps![0]!;
+  expect(check.uses).toBeUndefined();
+  expect(check.if).toBeUndefined();
+  expect(check["continue-on-error"]).toBeFalsy();
+
+  const directory = temporaryDirectories.create("scan completion ");
+  for (const code of ["", "0", "1", "2"]) {
+    const outputs = bindValues(job.outputs, {
+      steps: { scan: { outputs: { "exit-code": code } } },
+    });
+    for (const result of ["skipped", "failure", "cancelled", "success"]) {
+      const env = bindValues(check.env, {
+        needs: { scan: { result, outputs } },
+      });
+      const { status, stdout } = runWorkflowScript(directory, check.run, env);
+      expect(status, stdout).toBe(result === "success" && code === "0" ? 0 : 1);
+      if (!code) expect(stdout).toContain("missing");
+    }
   }
 });

@@ -423,9 +423,13 @@ test.each([3, undefined])(
   },
 );
 
-test.each([undefined, 6])(
-  "SDK registration records the same complete request identity used by campaign reuse (budget: %s)",
-  async (maxCostUsd) => {
+test.each([
+  [undefined, false],
+  [6, false],
+  [6, true],
+] as const)(
+  "SDK registration records the same complete request identity used by campaign reuse (budget: %s, alias: %s)",
+  async (maxCostUsd, alias) => {
     const root = await temporaryDirectory();
     const repository = join(root, "repository"),
       home = join(root, "home"),
@@ -447,6 +451,13 @@ test.each([undefined, 6])(
       validationPrompt: "Supplied verification instructions.",
       postScanPrompt: "Supplied reporting instructions.",
     };
+    if (alias) {
+      const src = join(repository, "src");
+      await mkdir(src);
+      await symlink(src, join(repository, "alias"), "junction");
+      options.target = ["alias"];
+      options.excludePaths = ["alias/skip"];
+    }
     let recipe: Record<string, unknown> | undefined;
     const client = new TestClient(config, {
       environment: {
@@ -469,11 +480,15 @@ test.each([undefined, 6])(
       await expect(client.run(repository, options)).rejects.toThrow(
         "synthetic stop after registration",
       );
+      if (alias)
+        expect(recipe?.["excludePaths"]).toEqual(["alias/skip", "src/skip"]);
       expect(recipe?.["scanRequestDigest"]).toBe(
-        workflowDigest({
-          config,
-          options: { ...options, target: "repository" },
-        }),
+        alias
+          ? scanRequestDigest(config, options, repository)
+          : workflowDigest({
+              config,
+              options: { ...options, target: "repository" },
+            }),
       );
       expect(recipe?.["maxCostUsd"]).toBe(maxCostUsd);
       if (maxCostUsd === undefined)

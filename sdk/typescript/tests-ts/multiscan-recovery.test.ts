@@ -45,6 +45,7 @@ import {
   commit,
   git,
   repository,
+  writeRepositoryTask,
   customPlugin,
   client,
   results,
@@ -63,7 +64,23 @@ const {
   fixtureRequests,
 } = createMultiscanFixtures();
 
-const testPosix = test.skipIf(process.platform === "win32");
+// Git for Windows can check out a symlink as a plain file. Keep the
+// override local to the test process that clones the fixture.
+function runWithGitSymlinks(name: string) {
+  const count = Number(process.env["GIT_CONFIG_COUNT"] ?? "0");
+  return runTestInSubprocess(fileURLToPath(import.meta.url), name, {
+    GIT_CONFIG_COUNT: String(count + 1),
+    [`GIT_CONFIG_KEY_${count}`]: "core.symlinks",
+    [`GIT_CONFIG_VALUE_${count}`]: "true",
+  });
+}
+
+function testWithGitSymlinks(name: string, run: () => Promise<void>) {
+  test(name, async () => {
+    if (!runWithGitSymlinks(name)) await run();
+  });
+}
+
 afterEach(cleanup);
 
 type Paths = Awaited<ReturnType<typeof fixture>>;
@@ -225,16 +242,13 @@ describe("multiscan", () => {
     await expectCleanup(paths.output);
   });
 
-  testPosix(
+  testWithGitSymlinks(
     "keeps aliased checkout until the scoped receipt is durable",
     async () => {
       const { paths, source } = await repositoryFixture("scoped");
-      await symlink("src", join(source.path, "alias"));
-      const revision = commit(source.path);
-      await writeFile(
-        paths.input,
-        `id,repository,revision,scope\nscoped,${source.path},${revision},alias\n`,
-      );
+      await symlink("src", join(source.path, "alias"), "dir");
+      source.revision = commit(source.path);
+      await writeRepositoryTask(paths.input, "scoped", source, "alias");
       const ledger = join(paths.output, "results.jsonl");
       const run = mock(completeRun).mockImplementationOnce(async (...args) => {
         const result = await completeRun(...args);
@@ -263,10 +277,10 @@ describe("multiscan", () => {
   );
 
   test("reuses completed scoped output after checkout cleanup partially succeeds", async () => {
-    const { paths, source } = await repositoryFixture("partial-cleanup");
-    await writeFile(
-      paths.input,
-      `id,repository,revision,scope\npartial-cleanup,${source.path},${source.revision},src\n`,
+    const { paths } = await repositoryFixture(
+      "partial-cleanup",
+      undefined,
+      "src",
     );
     const run = mock(completeRun);
     const configured = options(paths, client(run), { maxAttempts: 1 });
@@ -618,30 +632,13 @@ describe("multiscan", () => {
   });
 
   test("rescans corrupt, modified, and mismatched sealed repository artifacts", async () => {
-    const paths = await fixture();
-    const source = await repository(paths.root, "resume-integrity");
-    await writeFile(
-      paths.input,
-      `id,repository,revision\nresume-integrity,${source.path},${source.revision}\n`,
-    );
-    let attempts = 0;
-    const security = client(async (_repository, scanOptions = {}) => {
-      attempts += 1;
-      return await completedScan(scanOptions.outputDir!);
-    });
+    const { paths, source } = await repositoryFixture("resume-integrity");
+    const security = client(mock(completeRun));
     const first = await runMultiscan(options(paths, security));
     const foreignPaths = await fixture();
-    await writeFile(
-      foreignPaths.input,
-      `id,repository,revision\nresume-integrity,${source.path},${source.revision}\n`,
-    );
+    await writeRepositoryTask(foreignPaths.input, "resume-integrity", source);
     const foreign = await runMultiscan(
-      options(
-        foreignPaths,
-        client(async (_repository, scanOptions = {}) =>
-          completedScan(scanOptions.outputDir!),
-        ),
-      ),
+      options(foreignPaths, client(completeRun)),
     );
     const [foreignReceipt] = await results(foreign.resultsPath);
     const [firstReceipt] = await results(first.resultsPath);
@@ -770,7 +767,7 @@ describe("multiscan", () => {
         paths.output,
         "artifacts",
         "resume-integrity",
-        `attempt-${attempts}`,
+        `attempt-${security.run.mock.calls.length}`,
       );
       await corrupt(previous);
       expect(await runMultiscan(options(paths, security))).toMatchObject({
@@ -781,7 +778,7 @@ describe("multiscan", () => {
       await access(previous);
     }
 
-    expect(attempts).toBe(corruptions.length + 1);
+    expect(security.run).toHaveBeenCalledTimes(corruptions.length + 1);
     expect(await results(join(paths.output, "results.jsonl"))).toHaveLength(
       corruptions.length + 1,
     );
@@ -799,52 +796,21 @@ describe("multiscan", () => {
     "reversed finding line range",
     "duplicate evidence identifiers",
   ] as const)("checks sealed artifacts with %s", async (corruption) => {
-    if (corruption === "forged lexical symlink scope") {
-      const count = Number(process.env["GIT_CONFIG_COUNT"] ?? "0");
-      if (
-        runTestInSubprocess(
-          fileURLToPath(import.meta.url),
-          `checks sealed artifacts with ${corruption}`,
-          {
-            ...process.env,
-            GIT_CONFIG_COUNT: String(count + 1),
-            [`GIT_CONFIG_KEY_${count}`]: "core.symlinks",
-            [`GIT_CONFIG_VALUE_${count}`]: "true",
-          },
-        )
-      )
-        return;
-    }
+    if (
+      corruption === "forged lexical symlink scope" &&
+      runWithGitSymlinks(`checks sealed artifacts with ${corruption}`)
+    )
+      return;
     const paths = await fixture();
     const source = await repository(paths.root, "sealed-resume-integrity");
-    let revision = source.revision;
+    let scope: string | undefined;
     if (corruption === "forged lexical symlink scope") {
-      await symlink("src", join(source.path, "alias"), "dir");
-      git(source.path, "add", "alias");
-      git(
-        source.path,
-        "-c",
-        "user.name=Multiscan Test",
-        "-c",
-        "user.email=multiscan@example.test",
-        "commit",
-        "-qm",
-        "add scoped directory alias",
-      );
-      revision = git(source.path, "rev-parse", "HEAD");
-    }
-    const inventory =
-      corruption === "forged resolved repository scope"
-        ? `id,repository,revision,scope\nsealed-resume,${source.path},${revision},src\n`
-        : corruption === "forged lexical symlink scope"
-          ? `id,repository,revision,scope\nsealed-resume,${source.path},${revision},alias\n`
-          : `id,repository,revision\nsealed-resume,${source.path},${revision}\n`;
-    await writeFile(paths.input, inventory);
-    let attempts = 0;
-    const security = client(async (_repository, scanOptions = {}) => {
-      attempts += 1;
-      return await completedScan(scanOptions.outputDir!);
-    });
+      scope = "alias";
+      await symlink("src", join(source.path, scope), "dir");
+      source.revision = commit(source.path);
+    } else if (corruption === "forged resolved repository scope") scope = "src";
+    await writeRepositoryTask(paths.input, "sealed-resume", source, scope);
+    const security = client(mock(completeRun));
     let pluginRoot = PLUGIN_ROOT;
     if (
       corruption === "unsealed canonical findings" ||
@@ -882,14 +848,14 @@ describe("multiscan", () => {
 
     if (corruption === "forged campaign target identity") {
       const foreignPaths = await fixture();
-      await writeFile(foreignPaths.input, inventory);
+      await writeRepositoryTask(
+        foreignPaths.input,
+        "sealed-resume",
+        source,
+        scope,
+      );
       const foreign = await runMultiscan(
-        options(
-          foreignPaths,
-          client(async (_repository, scanOptions = {}) =>
-            completedScan(scanOptions.outputDir!),
-          ),
-        ),
+        options(foreignPaths, client(completeRun)),
       );
       const [foreignReceipt] = await results(foreign.resultsPath);
       await cp(foreignReceipt!["outputDir"] as string, outputDir, {
@@ -990,7 +956,7 @@ describe("multiscan", () => {
       failed: 0,
       skipped: 0,
     });
-    expect(attempts).toBe(2);
+    expect(security.run).toHaveBeenCalledTimes(2);
   });
 
   test.each([
@@ -1007,11 +973,7 @@ describe("multiscan", () => {
         paths.input,
         `id,repository,revision,scope,mode\n${id},${source.path},${source.revision},${scope},${mode}\n`,
       );
-      let attempts = 0;
-      const security = client(async (_repository, scanOptions = {}) => {
-        attempts += 1;
-        return await completedScan(scanOptions.outputDir!);
-      });
+      const security = client(mock(completeRun));
 
       const first = await runMultiscan(options(paths, security));
       expect(await runMultiscan(options(paths, security))).toMatchObject({
@@ -1029,37 +991,67 @@ describe("multiscan", () => {
         skipped: 1,
       });
       expect(await readFile(first.resultsPath, "utf8")).toBe(ledger);
-      expect(attempts).toBe(1);
+      expect(security.run).toHaveBeenCalledTimes(1);
     },
   );
 
-  testPosix(
+  test.each([false, true])(
+    "reuses the registered scope when its spelling differs from checkout preflight (interrupted=%p)",
+    async (interrupted) => {
+      const { paths } = await repositoryFixture(
+        "scope-spelling",
+        undefined,
+        "src",
+      );
+      const run = mock<SecurityClient["run"]>(async (_checkout, scan = {}) => {
+        // Simulate a casefolded mount whose realpath echoes the input name.
+        const request = fixtureRequests.get(scan.outputDir!)!;
+        request.target = {
+          kind: "paths",
+          paths: ["SRC"],
+        };
+        if (interrupted) {
+          scan.onScanRegistrationStart?.(request.target.paths);
+          await recordFixtureAuthority(scan.outputDir!);
+          throw new Error("Interrupted after registration");
+        }
+        return completedScan(scan.outputDir!);
+      });
+      const configured = options(paths, client(run), { maxAttempts: 1 });
+      const first = await runMultiscan(configured);
+      expect(await results(first.resultsPath)).toMatchObject([
+        {
+          status: interrupted ? "failed" : "completed",
+          scope: "src",
+          resolvedScope: "SRC",
+        },
+      ]);
+      if (interrupted) {
+        const recoverScan = mock(async (scanDir: string) =>
+          completedScan(scanDir),
+        );
+        expect(
+          await runMultiscan({ ...configured, recoverScan }),
+        ).toMatchObject({ completed: 1, failed: 0 });
+        expect(recoverScan).toHaveBeenCalledTimes(1);
+      }
+      expect(await runMultiscan(configured)).toMatchObject({
+        completed: 1,
+        skipped: 1,
+      });
+      expect(run).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  testWithGitSymlinks(
     "resumes a sealed scope reached through an in-repository symlink",
     async () => {
       const paths = await fixture();
       const source = await repository(paths.root, "symlink-scope");
       await symlink("src", join(source.path, "alias"), "dir");
-      git(source.path, "add", "alias");
-      git(
-        source.path,
-        "-c",
-        "user.name=Multiscan Test",
-        "-c",
-        "user.email=multiscan@example.test",
-        "commit",
-        "-qm",
-        "add scoped directory alias",
-      );
-      const revision = git(source.path, "rev-parse", "HEAD");
-      await writeFile(
-        paths.input,
-        `id,repository,revision,scope\nsymlink-scope,${source.path},${revision},alias\n`,
-      );
-      let attempts = 0;
-      const security = client(async (_repository, scanOptions = {}) => {
-        attempts += 1;
-        return await completedScan(scanOptions.outputDir!);
-      });
+      source.revision = commit(source.path);
+      await writeRepositoryTask(paths.input, "symlink-scope", source, "alias");
+      const security = client(mock(completeRun));
 
       const first = await runMultiscan(options(paths, security));
       expect(await results(first.resultsPath)).toMatchObject([
@@ -1073,7 +1065,7 @@ describe("multiscan", () => {
         completed: 1,
         skipped: 1,
       });
-      expect(attempts).toBe(1);
+      expect(security.run).toHaveBeenCalledTimes(1);
 
       const [legacy] = await results(first.resultsPath);
       delete legacy!["resolvedScope"];
@@ -1103,17 +1095,12 @@ describe("multiscan", () => {
         completed: 1,
         skipped: 1,
       });
-      expect(attempts).toBe(2);
+      expect(security.run).toHaveBeenCalledTimes(2);
     },
   );
 
   test("validates resumed artifacts with a configured plugin archive", async () => {
-    const paths = await fixture();
-    const source = await repository(paths.root, "custom-plugin");
-    await writeFile(
-      paths.input,
-      `id,repository,revision\ncustom,${source.path},${source.revision}\n`,
-    );
+    const { paths } = await repositoryFixture("custom-plugin", "custom");
     const pluginPath = join(paths.root, "plugin.zip");
     const entries: Record<string, Uint8Array> = {};
     for (const path of [
@@ -1125,11 +1112,7 @@ describe("multiscan", () => {
       entries[`release/${path}`] = await readFile(join(PLUGIN_ROOT, path));
     }
     await writeFile(pluginPath, zipSync(entries));
-    let attempts = 0;
-    const security = client(async (_repository, scanOptions = {}) => {
-      attempts += 1;
-      return await completedScan(scanOptions.outputDir!);
-    });
+    const security = client(mock(completeRun));
     const campaign = options(paths, security, { config: { pluginPath } });
 
     await runMultiscan(campaign);
@@ -1137,7 +1120,7 @@ describe("multiscan", () => {
       completed: 1,
       skipped: 1,
     });
-    expect(attempts).toBe(1);
+    expect(security.run).toHaveBeenCalledTimes(1);
     expect(
       (await readdir(paths.output)).some((name) =>
         name.startsWith(".resume-plugin-"),
@@ -2514,7 +2497,6 @@ describe("multiscan", () => {
     await writeFile(document, "Synthetic architecture.");
     const knowledgeBasePaths = [document];
 
-    let attempts = 0;
     const operationIds: string[] = [];
     const summary = await runMultiscan(
       options(
@@ -2523,8 +2505,7 @@ describe("multiscan", () => {
           expect(scanOptions.knowledgeBasePaths).toEqual(knowledgeBasePaths);
           expect(scanOptions.telemetryContext?.operationId).toBeString();
           operationIds.push(scanOptions.telemetryContext!.operationId);
-          attempts += 1;
-          if (attempts === 1) {
+          if (operationIds.length === 1) {
             scanOptions.onWarning?.("Warning from the failed attempt.");
             throw new Error(failure);
           }
@@ -2534,7 +2515,7 @@ describe("multiscan", () => {
       ),
     );
 
-    expect(attempts).toBe(2);
+    expect(operationIds).toHaveLength(2);
     expect(new Set(operationIds).size).toBe(1);
     expect(summary).toMatchObject({ completed: 1, failed: 0 });
     expect(summary).not.toHaveProperty("warnings");

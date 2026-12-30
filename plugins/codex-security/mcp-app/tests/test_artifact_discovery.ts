@@ -15,7 +15,7 @@ import { gitText } from "../scripts/git.mjs";
 import type { CompactDiscoveryCandidate } from "../src/artifact-discovery.js";
 import type { ArtifactContext } from "../src/artifact-io.js";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { readJsonLines } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
@@ -327,6 +327,7 @@ test("diff selection and normalization use the same inventory snapshot", async (
     ...candidate,
     get locations() {
       // Simulate a refresh after diff selection has read the inventory.
+      assert.equal(fs.readFileSync(inventory, "utf8").trim(), "selected.ts");
       fs.writeFileSync(inventory, "other.ts\n");
       return [{ path: "selected.ts", start_line: 1, role: "sink" }];
     },

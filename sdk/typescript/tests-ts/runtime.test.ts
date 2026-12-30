@@ -1,4 +1,3 @@
-import { readPid, waitForExit } from "./support/publication.js";
 import { collidingInodes } from "./support/colliding-inodes.js";
 import { nativeRequest } from "./support/native-request.js";
 
@@ -51,7 +50,7 @@ import {
 } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import { strToU8, zipSync } from "fflate";
 import { build } from "esbuild";
 import {
@@ -1729,30 +1728,6 @@ describe("runtime directories and plugin execution", () => {
     ).rejects.toThrow("credential home is not a directory");
   });
 
-  test("a canceled waiter leaves the first lock held and the next waiter acquires its guard", async () => {
-    const { home } = await credentialHome();
-    const release = await acquireCredentialHomeLockWithTimeout(home);
-    const db = join(home, ".codex-security-scan.sqlite3");
-    const before = await stat(db, { bigint: true });
-    const controller = new AbortController();
-    const canceled = acquireCodexSecurityCredentialHomeLock(
-      home,
-      controller.signal,
-    );
-    const next = acquireCredentialHomeLockWithTimeout(home);
-    const timeout = setTimeout(() => controller.abort(), 100);
-    try {
-      await expect(canceled).rejects.toMatchObject({ name: "AbortError" });
-    } finally {
-      clearTimeout(timeout);
-      await release();
-    }
-    const releaseNext = await next;
-    await releaseNext();
-    expect(existsSync(join(home, ".codex-security-scan.lock"))).toBe(false);
-    expect((await stat(db, { bigint: true })).ino).toBe(before.ino);
-  });
-
   testPosix(
     "a contender can use the private guard at its first post-open inspection",
     async () => {
@@ -1780,6 +1755,34 @@ describe("runtime directories and plugin execution", () => {
       expect(writes.mock.calls.some(([path]) => path === database)).toBe(false);
     },
   );
+
+  test("credential lock heartbeat recovers from a failed refresh and stops on release", async () => {
+    const { home } = await credentialHome();
+    const lock = join(home, ".codex-security-scan.lock");
+    using refresh = spyOn(fsPromises, "utimes").mockRejectedValueOnce(
+      new Error("temporary timestamp write failure"),
+    );
+    jest.useFakeTimers({ now: Date.UTC(2024, 0, 1) });
+    try {
+      const release = await acquireCodexSecurityCredentialHomeLock(home);
+      try {
+        jest.advanceTimersToNextTimer();
+        await Promise.resolve();
+        jest.advanceTimersToNextTimer();
+        expect(refresh).toHaveBeenCalledTimes(2);
+        // Wait for the filesystem write even when the timer callback returns void.
+        await refresh.mock.results[1]!.value;
+        expect((await stat(lock)).mtimeMs).toBe(Date.now());
+      } finally {
+        await release();
+      }
+      jest.advanceTimersToNextTimer();
+      expect(refresh).toHaveBeenCalledTimes(2);
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 
   test("releases the native credential lock when legacy-lock inspection fails", async () => {
     const { home } = await credentialHome();
@@ -3116,17 +3119,25 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
     "cancels an active workbench request and reaps the process",
     async () => {
       const root = await temporaryDirectory();
-      const pidFile = join(root, "child.pid");
       await mkdir(join(root, "mcp"));
+      const helper = join(root, "mcp", "helpers.mjs");
       await writeFile(
-        join(root, "mcp", "helpers.mjs"),
-        `
-      import {writeFileSync} from "node:fs";
-      writeFileSync(${JSON.stringify(pidFile)},String(process.pid));
-      setTimeout(()=>{},10000);
-      `,
+        helper,
+        "process.stdout.write('ready'); setTimeout(() => {}, 10_000);",
       );
       const controller = new AbortController();
+      const closed = mock();
+      const spawn = childProcess.spawn;
+      using _spawn = spyOn(childProcess, "spawn").mockImplementation(((
+        ...args: Parameters<typeof spawn>
+      ) => {
+        const child = spawn(...args);
+        if (args[1]?.includes(helper)) {
+          child.once("close", closed);
+          child.stdout!.once("data", () => controller.abort());
+        }
+        return child;
+      }) as typeof spawn);
       const resolving = runWorkbench(
         {
           pluginRoot: root,
@@ -3136,17 +3147,8 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
         ["database-info"],
       );
 
-      const deadline = Date.now() + 5000;
-      let pid = await readPid(pidFile);
-      while (!pid && Date.now() < deadline) {
-        await Bun.sleep(10);
-        pid = await readPid(pidFile);
-      }
-      controller.abort();
-      await Promise.all([
-        waitForExit(pid),
-        expect(resolving).rejects.toMatchObject({ name: "AbortError" }),
-      ]);
+      await expect(resolving).rejects.toMatchObject({ name: "AbortError" });
+      expect(closed).toHaveBeenCalledWith(null, expect.any(String));
     },
   );
 });

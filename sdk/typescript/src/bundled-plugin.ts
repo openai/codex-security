@@ -45,6 +45,7 @@ export async function bundledPluginRoot(): Promise<string> {
   );
 }
 
+/** @internal */
 export async function contractHelper(): Promise<
   ContractHelpers & InvestigationHelpers
 > {

@@ -1,7 +1,4 @@
 import { mergeSavedResults } from "./support/saved-results.ts";
-const { prepareScanFinalization } = await importPluginSource(
-  "src/scan-finalization.ts",
-);
 import assert from "node:assert/strict";
 import { readdir, stat, utimes } from "node:fs/promises";
 import path from "node:path";
@@ -11,6 +8,10 @@ import type { TestContext } from "node:test";
 import type { Finding } from "../src/models.ts";
 import type { ScanDocuments } from "../src/workbench/completion-parent.ts";
 import { fixture, type draftFixture } from "./scan-draft-recovery-fixture.ts";
+
+const { prepareScanFinalization } = await importPluginSource(
+  "src/scan-finalization.ts",
+);
 
 export type FixtureFinding = Record<string, unknown> & {
   title: string;

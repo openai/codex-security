@@ -27,6 +27,7 @@ export function scanRegistrationArguments(
   scanDirectory: string,
   mode: "standard" | "deep" = "standard",
   paths: string[] = [],
+  excludePaths?: string[],
 ): string[] {
   return [
     "register-cli-scan",
@@ -39,6 +40,7 @@ export function scanRegistrationArguments(
       config: {},
       mode,
       repository,
+      excludePaths,
       target: { kind: paths.length ? "paths" : "repository", paths },
     }),
   ];

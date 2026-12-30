@@ -1,3 +1,4 @@
+import { asRecord } from "../record";
 import { basename, dirname, join, sep, win32 } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { openSqliteDatabase } from "../sqlite";
@@ -21,6 +22,7 @@ export type UsageScan = ReturnType<typeof usageScan>;
 
 export interface Session {
   parentThreadId?: string;
+  root?: true;
   path: string;
 }
 
@@ -98,8 +100,8 @@ export function usageScan(
     typeof row.recipe_json === "string" &&
     row.recipe_json.includes('"leadSources"')
   ) {
-    const recipe = JSON.parse(row.recipe_json);
-    if (Array.isArray(recipe.leadSources) && recipe.leadSources.length) {
+    const recipe = asRecord(JSON.parse(row.recipe_json));
+    if (Array.isArray(recipe?.leadSources) && recipe.leadSources.length) {
       // Independent review and validation attempts have no spawn edges.
       if (recipe.leadSources.includes("dependencies"))
         addDirectory(join(state, "lead-review-" + id));
@@ -114,6 +116,8 @@ export function usageScan(
     owner,
     continuation,
     dedicated,
+    owners,
+    workers,
     parents,
     roots,
     directories,
@@ -305,7 +309,8 @@ export async function discoverRollouts(
       }
       if (cwd !== undefined)
         for (const source of sources.get(cwd) ?? []) unmatched.delete(source);
-      sessions.set(id, { path });
+      // Usage roots remain independently measurable even with a spawn edge.
+      sessions.set(id, { ...sessions.get(id), path, root: true });
       for (const row of iterateRows(children, [id])) {
         const parent = read(row.parentId);
         const child = read(row.childId);
@@ -313,8 +318,10 @@ export async function discoverRollouts(
           warnings.add("thread_lineage_incomplete");
           continue;
         }
+        const known = sessions.get(child);
         if (row.cycle) unavailable(child, "thread_lineage_cycle");
-        else if (!sessions.has(child)) {
+        else if (known) known.parentThreadId ??= parent;
+        else {
           const path = rolloutPath(read(row.path));
           if (!path) unavailable(child, "rollout_unavailable");
           else sessions.set(child, { parentThreadId: parent, path });

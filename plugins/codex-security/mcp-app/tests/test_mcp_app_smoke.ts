@@ -273,6 +273,7 @@ test("the packaged stdio configuration forwards credentials, runtime paths and s
       "CODEX_SECURITY_GIT",
       "CODEX_SECURITY_KNOWLEDGE_BASE",
       "CODEX_SECURITY_EXCLUDE_PATHS",
+      "CODEX_SECURITY_LITERAL_EXCLUSIONS",
       "CODEX_SECURITY_CONFIG_PATH",
       "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
       "CODEX_SECURITY_SCAN_DIR",
@@ -325,6 +326,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
   const description = (name: string) => tool(name).description;
   const roles = {
     model: [
+      continuationQuestion.name,
       daybreak,
       startPromptOnly,
       startStandard,
@@ -367,10 +369,13 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     for (const name of names)
       assert.deepEqual(tool(name)._meta.ui.visibility, [role], name);
   }
-  assert.deepEqual(tool("inspect_codex_security_setup")._meta.ui.visibility, [
-    "app",
-    "model",
-  ]);
+  for (const name of [
+    "inspect_codex_security_setup",
+    "list_codex_security_finding_updates",
+  ]) {
+    assert.deepEqual(tool(name)._meta.ui.visibility, ["app", "model"], name);
+    assert.equal(tool(name).annotations.readOnlyHint, true, name);
+  }
   assert.ok(tool(getContext)._meta.ui.visibility.includes("model"));
   const retiredTools = [
     "await_codex_security_scan_start",
@@ -478,6 +483,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     listScans,
     listGlobalFindings,
     listRepositories,
+    continuationQuestion.name,
     daybreak,
   ])
     assert.equal(tool(name).annotations.readOnlyHint, true, name);
@@ -485,7 +491,12 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     assert.equal(tool(name).annotations.readOnlyHint, false, name);
   for (const name of [recover, startDeep, cancelScan])
     assert.equal(tool(name).annotations.idempotentHint, true, name);
-  for (const name of [openWorkspace, startScan, setRemediation])
+  for (const name of [
+    openWorkspace,
+    startScan,
+    setRemediation,
+    continuationQuestion.name,
+  ])
     assert.equal(tool(name).annotations.idempotentHint, false, name);
   for (const name of [recover, cancelScan, failScan])
     assert.equal(tool(name).annotations.destructiveHint, true, name);
@@ -630,6 +641,10 @@ test("Daybreak access is derived only from the current host request", async (t) 
     assert.equal(structuredContent.status, "unknown");
     assert.deepEqual(structuredContent.programs, []);
   }
+
+  const inconsistent = await access({ status: "not_granted" });
+  assert.equal(inconsistent.structuredContent.status, "unknown");
+  assert.doesNotMatch(inconsistent.content[0].text, /may not be displayable/);
 
   const stale = await access({ stale: true });
   assert.deepEqual(stale.structuredContent, {
@@ -2043,9 +2058,14 @@ test("remediation grants one finding, exposes trusted assessment only for genera
   const projection = path.join(scanDir, "validation.json");
   const writePrivate = (file: string, value: object) =>
     writeFile(file, JSON.stringify(value), { mode: 0o600 });
-  const save = (record: object) =>
+  assert.equal(typeof results.sealManifestDigest, "string");
+  const save = (
+    record: object,
+    sealManifestDigest = results.sealManifestDigest,
+  ) =>
     writePrivate(configFile + ".result", {
       schemaVersion: continuumAssessmentVersion,
+      sealManifestDigest,
       configuration,
       repositoryPath: results.targetPath,
       result: { provider: "continuum" },
@@ -2084,6 +2104,11 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     claimMatch: "unknown",
     freshness: { stale: false },
   };
+  await save(assessment, "another-seal");
+  assert.equal(
+    (await context(generationClaim)).scan.findings[0].validationAssessments,
+    undefined,
+  );
   await save(assessment);
 
   const unauthorized =
@@ -2205,6 +2230,11 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     statusMessage: "Synthetic validation failed during setup.",
     freshness: { stale: true, reasons: ["Synthetic stale evidence"] },
   };
+  await save(revised, "another-seal");
+  assert.equal(
+    (await context(verify)).scan.findings[0].validationAssessments,
+    undefined,
+  );
   await save(revised);
 
   const refreshed = (await context(verify)).scan.findings[0];

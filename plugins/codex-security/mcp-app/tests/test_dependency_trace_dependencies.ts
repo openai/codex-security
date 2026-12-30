@@ -63,6 +63,18 @@ test("line citations follow effective JSON keys, including escaped and duplicate
   assert.deepEqual(npmFacts("\uFEFF" + contents), facts);
 });
 
+test("workspace ranges keep the declared package name", () => {
+  for (const range of ["*", "^", "~", "^1.2.0-beta.1", ">=1 <3"]) {
+    const request = `workspace:${range}`;
+    const facts = npmFacts(`{"dependencies":{\n"codec":"${request}"}}`);
+    assert.deepEqual(
+      facts.map(({ line, step }) => [line, step.to?.name]),
+      [[2, "codec"]],
+      request,
+    );
+  }
+});
+
 test("npm evidence requires a direct dependency key and a strict manifest", () => {
   for (const contents of [
     '{"name":"codec","description":"depends on codec","scripts":{"codec":"codec"}}',
@@ -71,6 +83,9 @@ test("npm evidence requires a direct dependency key and a strict manifest", () =
     '{"dependencies":{"codec":"npm:other@1"}}',
     '{"dependencies":{"codec":"file:../other"}}',
     '{"dependencies":{"codec":"other.tgz"}}',
+    '{"dependencies":{"codec":"workspace:other@*"}}',
+    '{"dependencies":{"codec":"workspace:3d-codec@^1"}}',
+    '{"dependencies":{"codec":"workspace:../other"}}',
     '{"dependencies":{"codec":{"version":"1"}}}',
     '{"dependencies":{"codec":"1"},}',
     '\uFEFF{"dependencies":{"codec":"1"},}',
@@ -98,11 +113,13 @@ function installLines(recipe: string, name = "ffmpeg") {
 test("a build cites the first install of a package in each stage and consuming file", () => {
   const recipe = [
     "# syntax = docker/dockerfile:1.7",
-    "FROM debian:stable AS build",
+    "FROM --platform=$BUILDPLATFORM debian:stable AS build",
     "RUN apt-get -y install xz-utils g++ libstdc++6 ffmpeg",
     "RUN apt-get install -y ffmpeg",
-    "FROM alpine",
+    'from  --platform="linux/arm64/v8"  alpine',
     "RUN apk --no-cache add R libstdc++ ffmpeg",
+    "FrOm\tregistry.example:5000/team/debian:stable\tAs\tpackage",
+    "RUN apt-get install ffmpeg",
     "FROM scratch AS final",
     "COPY --from=build /work/output /app",
     "COPY <<EOF /example",
@@ -115,6 +132,7 @@ test("a build cites the first install of a package in each stage and consuming f
       [
         [3, "stage build", `${file}#FROM line 2`],
         [6, "stage at line 5", `${file}#FROM line 5`],
+        [8, "stage package", `${file}#FROM line 7`],
       ].map(([line, name, scope]) => ({
         source: file,
         line,
@@ -205,6 +223,14 @@ test("only complete literal RUN instructions in a known stage yield build facts"
     "RUN cat <<'EOF'\nRUN apt-get install ffmpeg\nEOF",
     "LABEL example=\\\nRUN apt-get install ffmpeg",
     'SHELL ["/bin/echo"]\nRUN apt-get install ffmpeg',
+    "FROM --platform=${TARGETPLATFORM} ${BASE}\nRUN apt-get install ffmpeg",
+    "FROM --platform= debian\nRUN apt-get install ffmpeg",
+    "FROM --platform linux/amd64 debian\nRUN apt-get install ffmpeg",
+    "FROM --platform=linux/amd64\nRUN apt-get install ffmpeg",
+    'FROM --platform="linux/amd64 debian\nRUN apt-get install ffmpeg',
+    "FROM --platform=linux/amd64\\ debian\nRUN apt-get install ffmpeg",
+    "FROM --PLATFORM=linux/amd64 debian\nRUN apt-get install ffmpeg",
+    "FROM --unknown=1 debian\nRUN apt-get install ffmpeg",
     "FROM ${BASE}\nRUN apt-get install ffmpeg",
     "An example:\n```dockerfile\nFROM debian\nRUN apt-get install ffmpeg\n```",
   ]) {

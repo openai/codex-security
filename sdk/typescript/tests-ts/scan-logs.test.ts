@@ -468,6 +468,7 @@ describe("saved scan logs", () => {
   test("omits messages outside the scan when turn starts are missing", async () => {
     const home = await temporaryHome();
     const scan = [
+      commandEvent("orphan", "first", start),
       taskEvent("task_started", "scan", during),
       commandEvent("scan", "in-scope", during),
       { ...legacyMessage("final report"), timestamp: later },
@@ -476,6 +477,9 @@ describe("saved scan logs", () => {
     await writeSession(home, "parent", [
       commandEvent("earlier", "previous", before),
       taskEvent("task_complete", "previous", before),
+      taskEvent("task_started", "aborted", before),
+      taskEvent("turn_aborted", "aborted", before),
+      commandEvent("earlier", "after-abort", before),
       ...scan,
       { ...legacyMessage("follow-up"), timestamp: later },
       taskEvent("task_complete", "next", later),
@@ -684,6 +688,67 @@ describe("saved scan logs", () => {
         .slice(1)
         .map((e) => e["event"]),
     ).toEqual(owned);
+  });
+
+  test("legacy links recover worker turns after a pause without shared or later private work", async () => {
+    const home = await temporaryHome();
+    const audit = taskEvent("task_started", "audit", during);
+    const followup = taskEvent("task_started", "private", finish);
+    const write = (parent = "expired", timestamp = during) =>
+      writeSession(home, "child", [audit, followup], { parent, timestamp });
+    await write();
+    await writeSession(home, "owner", [legacyMessage("private")], {
+      timestamp: start,
+    });
+    await writeSession(home, "unrelated", [], {
+      parent: "owner",
+      timestamp: during,
+    });
+    const scan = {
+      ...desktop,
+      continuationThreadId: "owner",
+      quotaPausedAt: during,
+      lifecycle: { startedAt: start, finishedAt: finish },
+      progress: completion,
+      rolloutSessions: [
+        { threadId: "child", parentThreadId: "expired" },
+        { threadId: "expired", parentThreadId: "worker" },
+        { threadId: "owner", parentThreadId: null },
+        { threadId: "unrelated", parentThreadId: "owner" },
+      ],
+    };
+    // Feedback does not recover indexed sessions, even for a paused scan.
+    expect(ids(await readSavedScanLogs(scan, home, allowMissingRoot))).toEqual(
+      [],
+    );
+    const read = () =>
+      readSavedScanLogs(scan, home, {
+        ...allowMissingRoot,
+        includeSavedSessions: true,
+      });
+    const logs = await read();
+    expect(ids(logs)).toEqual(["child"]);
+    expect(logs.events.slice(1)).toEqual([{ threadId: "child", event: audit }]);
+    // Restoring a native parent must not expose work that was out of scope
+    // when the child could only be found through the saved index.
+    const restored = await writeSession(home, "expired", [], {
+      parent: "worker",
+      timestamp: during,
+    });
+    await writeSession(home, "post-scan", [], {
+      parent: "child",
+      timestamp: later,
+    });
+    const withParent = await read();
+    expect(ids(withParent)).toEqual(["child", "expired"]);
+    expect(withParent.events.map(({ event }) => event)).not.toContainEqual(
+      followup,
+    );
+    unlinkSync(restored);
+    await write("other");
+    expect(ids(await read())).toEqual([]);
+    await write("expired", before);
+    expect(ids(await read())).toEqual([]);
   });
 
   test("keeps worker events if the parent disappears after discovery", async () => {

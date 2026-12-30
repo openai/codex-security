@@ -107,10 +107,34 @@ test.each(["index", "receipt"])(
     expect(observed.at(-1)).toEqual([0.065, false]);
     expect(measurement).toMatchObject({
       usage: mixed,
+      cost: { estimatedUsd: 0.065 },
       coverage: "partial",
       coverageScope: ["thread:leads", "thread:standard"],
       warnings: ["usage_scope_incomplete"],
     });
+  },
+);
+
+test.each([false, true])(
+  "receipts past the safe integer range leave the total unmeasured (index=%p)",
+  async (indexed) => {
+    const usage = basicUsage(100, 10);
+    const tracker = costTracker(await codexHome(), {
+      model: "synthetic-unpriced-model",
+      readBudgetUsage: indexed
+        ? async () => ({ usage: tokenUsage(usage), complete: true })
+        : undefined,
+    });
+    tracker.start("standard");
+    tracker.recordUsage(basicUsage(Number.MAX_SAFE_INTEGER, 0), "standard");
+    tracker.recordUsage(basicUsage(2, 0), "leads");
+    tracker.recordUsage(basicUsage(3, 0), "validation");
+    const { measurement } = await tracker.stop();
+    expect(measurement).toMatchObject(
+      indexed
+        ? { usage, coverage: "partial", warnings: ["usage_scope_incomplete"] }
+        : { usage: null, coverage: "unavailable", threadCount: 3 },
+    );
   },
 );
 
@@ -611,27 +635,30 @@ test.each([true, false])(
   },
 );
 
-test("holds the latest repeated scope until its occurrence is located", async () => {
-  const { parent, worker, updates, accept, poll } = await parentReplay();
-  const small = scanProgress("discovery", 0, 5);
-  const large = scanProgress("discovery", 0, 10);
-  accept("first", small);
-  accept("middle displayed", large);
-  accept("latest", small);
-  await poll(parent, nativeCommand("first", progressText(small)));
-  await appendRecord(parent, nativeCommand("middle", progressText(large)));
-  // The worker outruns the visible scope. A replayed lower count cannot
-  // displace its highest pending coverage when the larger inventory returns.
-  for (const completed of [3, 6, 4])
-    await poll(worker, progressMessage(completed, 10, "attack_path"));
-  expect(updates.at(-1)).toEqual(small);
-  await poll(
-    parent,
-    nativeCommand("latest", progressText(small)),
-    nativeCommand("newer", progressText(large)),
-  );
-  expect(updates.at(-1)).toEqual(scanProgress("attack_path", 6, 10));
-});
+test.each(["first", "latest"])(
+  "holds the latest repeated scope until its occurrence is located (command=%s)",
+  async (command) => {
+    const { parent, worker, updates, accept, poll } = await parentReplay();
+    const small = scanProgress("discovery", 0, 5);
+    const large = scanProgress("discovery", 0, 10);
+    accept("first", small);
+    accept("middle displayed", large);
+    accept(command, small);
+    await poll(parent, nativeCommand("first", progressText(small)));
+    await appendRecord(parent, nativeCommand("middle", progressText(large)));
+    // The worker outruns the visible scope. A replayed lower count cannot
+    // displace its highest pending coverage when the larger inventory returns.
+    for (const completed of [3, 6, 4])
+      await poll(worker, progressMessage(completed, 10, "attack_path"));
+    expect(updates.at(-1)).toEqual(small);
+    await poll(
+      parent,
+      nativeCommand(command, progressText(small)),
+      nativeCommand("newer", progressText(large)),
+    );
+    expect(updates.at(-1)).toEqual(scanProgress("attack_path", 6, 10));
+  },
+);
 
 test("recovers a worker when a single saved completion shrinks and restores its scope", async () => {
   const { parent, worker, accept, updates, poll } = await parentReplay();
@@ -816,12 +843,9 @@ test.each([
 describe("scan cost", () => {
   test("ignores token-count events without a usage snapshot in both readers", async () => {
     const home = await codexHome();
-    const rollout = ownershipRollout([]);
-    rollout.splice(
-      2,
-      0,
-      rateLimitOnly("2026-07-26T12:04:00Z", { limit_id: "replayed" }),
-    );
+    const rollout = ownershipRollout([], {
+      replay: [rateLimitOnly("2026-07-26T12:04:00Z", { limit_id: "replayed" })],
+    });
     rollout.push(
       rateLimitOnly("2026-07-26T12:03:00Z", { primary: { used_percent: 5 } }),
     );
@@ -1346,20 +1370,17 @@ describe("live scan cost tracking", () => {
       const home = await codexHome();
       const parent = { ...basicUsage(1000, 100), cache_write_input_tokens: 12 };
       await writeSession(home, scanThreadId, parent);
-      const rollout = ownershipRollout([lowerUuid7Turn]);
-      // After the 1,100-token parent snapshot, replay a smaller total
-      // immediately before the worker's first turn.
-      rollout.splice(
-        -4,
-        1,
-        legacyUsageRecord(parent),
-        ...(newReplay
-          ? [{ type: "session_meta", payload: { id: "other" } }]
-          : []),
-        legacyUsageRecord(basicUsage(500, 50)),
-      );
-      // The worker omits writes from its cumulative snapshot.
-      rollout.splice(-2, 1, legacyUsageRecord(basicUsage(1100, 110)));
+      const rollout = ownershipRollout([lowerUuid7Turn], {
+        replay: [
+          legacyUsageRecord(parent),
+          ...(newReplay
+            ? [{ type: "session_meta", payload: { id: "other" } }]
+            : []),
+        ],
+        inherited: basicUsage(500, 50),
+        // The worker omits writes from its cumulative snapshot.
+        owned: basicUsage(1100, 110),
+      });
       await writeRollout(home, childUuid7Thread, rollout);
       const tracker = startCostTracker(home);
       expect((await tracker.stop()).usage).toMatchObject({
@@ -1379,21 +1400,11 @@ describe("live scan cost tracking", () => {
         cache_write_input_tokens: writes,
       };
       await writeSession(home, scanThreadId, parent);
-      const rollout = ownershipRollout([lowerUuid7Turn]);
-      rollout.splice(
-        -4,
-        1,
-        legacyUsageRecord(parent),
-        legacyUsageRecord(basicUsage(1000, 100)),
-      );
-      rollout.splice(
-        -2,
-        1,
-        legacyUsageRecord({
-          ...basicUsage(1100, 110),
-          cache_write_input_tokens: 20,
-        }),
-      );
+      const rollout = ownershipRollout([lowerUuid7Turn], {
+        replay: [legacyUsageRecord(parent)],
+        inherited: basicUsage(1000, 100),
+        owned: { ...basicUsage(1100, 110), cache_write_input_tokens: 20 },
+      });
       await writeRollout(home, childUuid7Thread, rollout);
       const tracker = startCostTracker(home);
       const snapshot = await tracker.stop();
@@ -1405,16 +1416,59 @@ describe("live scan cost tracking", () => {
     },
   );
 
+  test("an overflowed rollout total retains the measured thread scope on stop", async () => {
+    const home = await codexHome();
+    const maximum = basicUsage(Number.MAX_SAFE_INTEGER, 0);
+    await writeSession(home, scanThreadId, maximum);
+    await writeScanWorker(home, "worker", basicUsage(1, 0));
+    const { measurement } = await startCostTracker(home).stop();
+    expect(measurement).toMatchObject({
+      usage: null,
+      threadCount: 2,
+      coverageScope: ["thread:scan-thread", "thread:worker"],
+    });
+  });
+
+  test("leaves a thread unmeasured when its responses pass the safe integer range", async () => {
+    const home = await codexHome();
+    const rollout = await writeSession(home, scanThreadId, basicUsage(100, 10));
+    const responses = [Number.MAX_SAFE_INTEGER, 2, 3].map((input, index) =>
+      nativeUsageRecord(
+        scanThreadId,
+        `response-${index}`,
+        basicUsage(input, 0),
+      ),
+    );
+    const stale = basicUsage(101, 20);
+    await appendRecords(rollout, [...responses, legacyUsageRecord(stale)]);
+    const { measurement } = await startCostTracker(home).stop();
+    expect(measurement).toMatchObject({
+      usage: null,
+      coverage: "unavailable",
+      missingThreadCount: 1,
+    });
+    const fallback = await startCostTracker(home).stop(stale);
+    expect(fallback.measurement).toMatchObject({
+      usage: stale,
+      coverage: "partial",
+      missingThreadCount: 1,
+    });
+  });
+
   test("bills a fork's receipts across compaction and resume, excluding parent receipts", async () => {
     const home = await codexHome();
     const inherited = basicUsage(1000, 100);
     const receipt = nativeUsageRecord(scanThreadId, "parent", inherited);
     const parent = await writeSession(home, scanThreadId, inherited);
     await appendRecord(parent, receipt);
-    const rollout = ownershipRollout([lowerUuid7Turn]);
-    rollout.splice(3, 0, receipt, {
-      type: "event_msg",
-      payload: { type: "turn_aborted", turn_id: lowerUuid7Turn },
+    const rollout = ownershipRollout([lowerUuid7Turn], {
+      replay: [
+        receipt,
+        {
+          type: "event_msg",
+          payload: { type: "turn_aborted", turn_id: lowerUuid7Turn },
+        },
+      ],
     });
     rollout.push(
       nativeUsageRecord(childUuid7Thread, "first", ownedSdkUsage),
@@ -1613,14 +1667,93 @@ describe("live scan cost tracking", () => {
     expect(updates[0]).toHaveProperty("cacheWriteInputTokensReported", false);
     expect(updates[1]).not.toHaveProperty("cacheWriteInputTokensReported");
   });
+  test("checks spending during a blocked session refresh and reconciles final usage once", async () => {
+    const home = await codexHome();
+    const path = await writeSession(home, scanThreadId, basicUsage(1_000, 0));
+    const reading = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const open = filesystem.open;
+    using blocked = spyOn(filesystem, "open").mockImplementation(
+      async (...args: Parameters<typeof open>) => {
+        if (args[0] === path) {
+          reading.resolve();
+          await release.promise;
+        }
+        return open(...args);
+      },
+    );
+    let indexed = basicUsage(1_000, 0);
+    const costs: number[] = [];
+    async function expectCost(amount: number) {
+      await setImmediate();
+      expect(costs.splice(0)).toEqual([amount]);
+    }
+    const tracker = costTracker(home, {
+      maxCostUsd: 0.01,
+      onProgress: () => {},
+      onCost: (cost) => costs.push(cost.estimatedUsd),
+      readBudgetUsage: async () => ({
+        usage: tokenUsage(indexed),
+        complete: true,
+        threadCount: 1,
+        coverageScope: [`thread:${scanThreadId}`],
+      }),
+    });
+    let final: ReturnType<typeof tracker.stop> | undefined;
+    jest.useFakeTimers();
+    try {
+      tracker.start(scanThreadId);
+      await reading.promise;
+      await expectCost(0.005);
+
+      // An explicit refresh must report a newer receipt immediately, even
+      // though it waits for session history before the next paid turn.
+      tracker.recordUsage(basicUsage(2_000, 0));
+      const refresh = tracker.refresh();
+      await expectCost(0.01);
+
+      indexed = basicUsage(3_000, 0);
+      jest.advanceTimersByTime(1_000);
+      await expectCost(0.015);
+
+      // Stop must bypass the throttle. The index and final receipt cover
+      // the same thread, so the final cost is the cumulative total once.
+      indexed = basicUsage(4_000, 0);
+      final = tracker.stop(indexed);
+      await expectCost(0.02);
+      expect(Bun.peek.status(refresh)).toBe("pending");
+      expect(Bun.peek.status(final)).toBe("pending");
+      expect(blocked.mock.calls.filter(([p]) => p === path)).toHaveLength(1);
+      release.resolve();
+      const [snapshot] = await Promise.all([final, refresh]);
+      expect(snapshot.measurement).toMatchObject({
+        coverage: "complete",
+        threadCount: 1,
+        usage: { total_tokens: 4_000 },
+        cost: { estimatedUsd: 0.02 },
+      });
+      expect(costs).toBeEmpty();
+    } finally {
+      release.resolve();
+      jest.useRealTimers();
+      await (final ?? tracker.stop());
+    }
+  });
+
   test("retries a blocked budget read once and stops polling after a failed final read", async () => {
     const first = Promise.withResolvers<never>();
     const retry = Promise.withResolvers<never>();
     const failure = new Error("budget unavailable");
     const errors: unknown[] = [];
     let reads = 0;
-    const tracker = costTracker(await codexHome(), {
+    const home = await codexHome();
+    const archive = join(home, "archived_sessions");
+    using directories = spyOn(filesystem, "readdir").mockResolvedValue([]);
+    const walks = () =>
+      directories.mock.calls.filter(([path]) => path === archive).length;
+    const tracker = costTracker(home, {
       maxCostUsd: 1,
+      onProgress: () => {},
       async readBudgetUsage() {
         if (++reads === 1) return first.promise;
         if (reads === 2) return retry.promise;
@@ -1631,10 +1764,16 @@ describe("live scan cost tracking", () => {
     jest.useFakeTimers();
     try {
       tracker.start(scanThreadId);
+      await setImmediate();
       jest.advanceTimersByTime(1000);
+      await setImmediate();
+      // Progress continues during a slow indexed read. Catching up on that
+      // read must not add another archive walk between ticks.
+      expect(walks()).toBe(2);
       first.reject(failure);
       await setImmediate();
       expect(reads).toBe(2);
+      expect(walks()).toBe(2);
       jest.advanceTimersByTime(1000);
       const final = tracker.stop();
       retry.reject(failure);
@@ -2973,6 +3112,23 @@ describe("live scan cost tracking", () => {
       "validation",
       "discovery",
     ]);
+  });
+
+  test("rejects a delayed live message after its saved response and native copies", async () => {
+    const { parent, tracker, poll, updates } = await parentReplay();
+    const earlier = scanProgress("validation", 8, 8);
+    const later = scanProgress("reporting", 8, 8);
+    const text = progressText(earlier);
+    await poll(
+      parent,
+      responseMessage(text),
+      customToolOutput(progressText(later)),
+      nativeMessage(text),
+    );
+    expect(updates).toEqual([earlier, later]);
+    expect(
+      tracker.recordParentProgress(earlier, completedMessage("late", text)),
+    ).toBe(false);
   });
 
   test("a repeated multipart response advances before its matching native copy", async () => {

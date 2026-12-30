@@ -3,7 +3,6 @@ import {
   type WorkflowSource,
   type WorkflowReviewBinding,
 } from "./finding-store.js";
-import { sha256Text } from "./contract-values.js";
 import {
   workflowReceipt,
   type WorkflowBinding,
@@ -24,7 +23,7 @@ import { CodexSecurityError, errorMessage } from "./errors.js";
 import { findingsBaseUrl } from "./findings-client.js";
 import { savedScanSource, scanLogSource } from "./scan-logs.js";
 import { requireSelectedScan } from "./saved-scan.js";
-import { canonicalJson, isRecord } from "./record.js";
+import { canonicalDigest as workflowDigest, isRecord } from "./record.js";
 import {
   bundledPluginRoot,
   expandHome,
@@ -35,6 +34,7 @@ import {
   type WorkbenchCommandOptions,
 } from "./runtime.js";
 
+export { workflowDigest };
 export type { DedupePendingWrite } from "./workflow-receipts.js";
 export type WorkflowStage = keyof WorkflowReceipts;
 export type { WorkflowState, WorkflowBinding } from "./workflow-receipts.js";
@@ -48,10 +48,6 @@ interface SourceSnapshotOptions {
   gitDisabled?: boolean;
   privateStatePaths?: readonly string[];
   evidence?: boolean;
-}
-
-export function workflowDigest(value: unknown): string {
-  return sha256Text(canonicalJson(value));
 }
 
 type ScanArtifacts = Pick<LoadedContract, "manifest" | "findings" | "review">;
@@ -70,6 +66,7 @@ function workflowOptions(options: ScanOptions) {
     ...options,
     target: options.target ?? "repository",
     mode: options.mode ?? DEFAULT_SCAN_MODE,
+    repositorySpelling: undefined,
     workflowId: undefined,
     severityRubric: undefined,
     rubricPath: undefined,

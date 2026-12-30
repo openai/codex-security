@@ -358,12 +358,21 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
     const home = homedir();
     const { expectCliExit } = await import("./support/cli-expect.js");
     const executable = String.raw`C:\Program Files\tool's "server".exe`;
-    const filename = "server with spaces.exe";
+    const filename = "server with 'spaces'.exe";
     await mkdir("server");
     await writeFile(filename, "", { mode: 0o700 });
     const args = ["--mcp", "", "two words", "--json", "one=two"];
     const httpUrl = "HTTP://mcp.example.invalid/MCP?mode=ReadOnly";
     const nonAsciiScheme = "httpſ://mcp.example.invalid";
+    for (const command of ['./"Demo Tools/node --version', '"" --version'])
+      await expectCliExit(2, [
+        "mcp",
+        "add",
+        "--agent=cursor",
+        "--command",
+        command,
+      ]);
+    expect(await readdir(home)).toEqual([]);
     for (const [launcher, expected] of [
       // Re-register the command entry produced by older versions for this URL.
       [[`--exec=${httpUrl}`], { command: httpUrl, args: [] }],
@@ -397,10 +406,20 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
         [`--command=.\\"${filename}" --mcp`],
         { command: `.\\${filename}`, args: ["--mcp"] },
       ],
+      [['--command=./"Tools"/node'], { command: "./Tools/node", args: [] }],
+      [
+        ['--command="./Demo Tools/node" --version'],
+        { command: "./Demo Tools/node", args: ["--version"] },
+      ],
+      [
+        ['--command=./"Demo Tools"/node --version'],
+        { command: "./Demo Tools/node", args: ["--version"] },
+      ],
       [
         ['--command=/usr/bin/node "server entry.js" --mcp'],
         { command: "/usr/bin/node", args: ["server entry.js", "--mcp"] },
       ],
+      [["-c", "server --mcp"], { command: "server", args: ["--mcp"] }],
     ] as const) {
       await expectCliExit(
         0,
@@ -434,6 +453,59 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
     expect((await register()).status).toBe(2);
     expect(await readFile(external, "utf8")).toBe("{}");
   });
+
+  test.skipIf(process.platform !== "linux")(
+    "project registration rejects a non-UTF-8 filename without changing either file",
+    async () => {
+      await using temp = await scopedTemporaryDirectory("cli-mcp-file-");
+      const { project, run } = await isolatedCli(temp.path);
+      const dir = join(project, ".cursor");
+      await mkdir(dir);
+      const name = Buffer.from([0xff]);
+      const raw = Buffer.concat([Buffer.from(dir + "/"), name]);
+      const sibling = join(dir, "\ufffd");
+      const original = '{"mcpServers":{}}';
+      await writeFile(raw, original);
+      await writeFile(sibling, "{}");
+      await symlink(name, join(dir, "mcp.json"));
+
+      const result = await run(
+        "mcp",
+        "add",
+        "--scope",
+        "project",
+        "--agent",
+        "cursor",
+      );
+      expect(await readFile(sibling, "utf8")).toBe("{}");
+      expect(await readFile(raw, "utf8")).toBe(original);
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stderr).toContain("UTF-8");
+    },
+  );
+
+  test.skipIf(process.platform !== "linux").each(["project", "user"])(
+    "%s registration checks linked directories before creating a missing file",
+    async (scope) => {
+      await using temp = await scopedTemporaryDirectory("cli-mcp-dir-");
+      const { project, home, run } = await isolatedCli(temp.path);
+      const root = scope === "project" ? project : home;
+      const name = Buffer.from([0xff]);
+      const raw = Buffer.concat([Buffer.from(root + "/"), name]);
+      await mkdir(raw);
+      await symlink(name, join(root, ".cursor"));
+
+      const result = await run(
+        "mcp",
+        "add",
+        `--scope=${scope}`,
+        "--agent=cursor",
+      );
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stderr).toContain("UTF-8");
+      expect(await readdir(raw)).toEqual([]);
+    },
+  );
 
   test.each([
     ["amp", '{"label":"café"}', "UTF-8"],
@@ -602,16 +674,17 @@ command = "other"
   });
 });
 
-test("registration combines project edits through a directory alias", async () => {
+test("registration combines project edits through valid UTF-8 directory aliases", async () => {
   await using tmp = await scopedTemporaryDirectory("cli-mcp-alias-");
   const { project, run } = await isolatedCli(tmp.path);
-  const dir = join(project, ".cursor");
+  const dir = join(project, "\ufffd");
   await mkdir(dir);
-  await symlink(
-    dir,
-    join(project, ".vscode"),
-    process.platform === "win32" ? "junction" : "dir",
-  );
+  for (const name of [".cursor", ".vscode"])
+    await symlink(
+      dir,
+      join(project, name),
+      process.platform === "win32" ? "junction" : "dir",
+    );
   const path = join(dir, "mcp.json");
   await writeFile(path, "{}");
   const result = await run(

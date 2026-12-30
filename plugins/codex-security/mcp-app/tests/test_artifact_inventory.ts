@@ -1,6 +1,7 @@
 import { gitText } from "../scripts/git.mjs";
+import { replaceEnvironment } from "./support/environment.ts";
 import { readJsonLines } from "./support/json.ts";
-import { after, test, type TestContext } from "node:test";
+import { after, test } from "node:test";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import assert from "node:assert/strict";
 import { execFile as nodeExecFile } from "node:child_process";
@@ -149,8 +150,8 @@ test("literal inventory includes ignored tracked files and preserves them on an 
     await writeRepositoryFile("-generated/" + name, "source\n");
   const paths = ["-generated/a.ts", "-generated/b.ts"];
   git("add", "--force", "--", ...paths);
-  setEnvironment(t, "GIT_GLOB_PATHSPECS", "1");
-  setEnvironment(t, "GIT_ICASE_PATHSPECS", "1");
+  t.after(replaceEnvironment({ GIT_GLOB_PATHSPECS: "1" }));
+  t.after(replaceEnvironment({ GIT_ICASE_PATHSPECS: "1" }));
   const scoped = { ...scan, scope: "-generated" };
   assert.deepEqual(await prepare(scoped), { reviewItemsTotal: paths.length });
   const first = await list(scoped, { limit: 1 });
@@ -164,7 +165,7 @@ test("literal inventory includes ignored tracked files and preserves them on an 
   await writeRepositoryFile(".git/index", "invalid");
   await assert.rejects(prepare(scan), /git ls-files.*fatal:.*index/isu);
   assert.deepEqual(await readFile(scanInventory), previous);
-  setEnvironment(t, "CODEX_SECURITY_GIT", "");
+  t.after(replaceEnvironment({ CODEX_SECURITY_GIT: "" }));
   await checkInventory(scan, ["./.gitignore"]);
 });
 test("inventory skips Git directories and pointers at every depth", async () => {
@@ -214,10 +215,10 @@ test("a revision diff includes changed text in alternate encodings and applies c
     "src/legacy.cgi",
     "tests/example.t",
   ]);
-  setEnvironment(
-    t,
-    "CODEX_SECURITY_EXCLUDE_PATHS",
-    JSON.stringify(["tests", "src/deleted.pm"]),
+  t.after(
+    replaceEnvironment({
+      CODEX_SECURITY_EXCLUDE_PATHS: JSON.stringify(["tests", "src/deleted.pm"]),
+    }),
   );
   await checkInventory(context, ["src/entrypoint", "src/legacy.cgi"]);
 });
@@ -229,7 +230,7 @@ test("renaming a control into an excluded directory still inventories the remova
   await fixture.writeRepositoryFile("archive/strict.conf", "strict\n");
   await unlink(path.join(fixture.repoRoot, "strict.conf"));
   const head = fixture.commit();
-  setEnvironment(t, "CODEX_SECURITY_EXCLUDE_PATHS", '["archive"]');
+  t.after(replaceEnvironment({ CODEX_SECURITY_EXCLUDE_PATHS: '["archive"]' }));
   await checkInventory(diff(fixture.scan, "range", base, head), [
     "strict.conf",
   ]);
@@ -534,14 +535,6 @@ function diff(
     mode: "diff",
     targetContract: { diffTarget: { kind, baseRevision, headRevision } },
   };
-}
-function setEnvironment(t: TestContext, name: string, value: string) {
-  const saved = process.env[name];
-  process.env[name] = value;
-  t.after(() => {
-    if (saved === undefined) delete process.env[name];
-    else process.env[name] = saved;
-  });
 }
 async function checkInventory(scan: Scan, paths: string[]) {
   assert.deepEqual(await prepare(scan), { reviewItemsTotal: paths.length });

@@ -1,7 +1,7 @@
 import { writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, expectTypeOf, test } from "bun:test";
 import { codexSecurityRequestContext } from "../src/request-metadata.js";
 import { VERSION } from "../src/version.js";
 import { resolveCodexCommand } from "../src/runtime.js";
@@ -29,6 +29,17 @@ test.each([
     { surface: "sdk", command: "scan" },
   );
   expect(context.metadata["codex_security_provider"]).toBe(expected);
+});
+
+test("native metadata keeps structured extensions separate from SDK attribution", () => {
+  const extension = { count: 4 };
+  const { metadata, attribution } = codexSecurityRequestContext(
+    { responses_api_metadata: { "custom.key": extension } },
+    { surface: "sdk", command: "scan" },
+  );
+  expectTypeOf(metadata["custom.key"]).not.toExtend<string | undefined>();
+  expect(metadata["custom.key"]).toEqual(extension);
+  expect(attribution).not.toHaveProperty("custom.key");
 });
 
 test("leaves provider attribution to native configuration when unresolved", () => {

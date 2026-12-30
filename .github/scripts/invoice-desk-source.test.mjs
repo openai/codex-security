@@ -35,7 +35,7 @@ function fixture(t) {
     "Sample metadata\n",
   );
   git("add", ".");
-  return { root, repository, app, git, destination: join(root, "source") };
+  return { repository, app, git, destination: join(root, "source") };
 }
 
 test("extracts exact blobs despite archive attributes and dirty checkout files", (t) => {

@@ -96,6 +96,8 @@ test("The helper and CLI list the same unscoped scan history and pages", async (
   folder.run(join(targetPath, "\u1c89"), "stopped");
   await compare({ query: "\u1c89" }, ["stopped"]);
   await compare({ sort: "name_desc", limit: 1 }, ["stopped"]);
+  folder.run(join(targetPath, "レポート".normalize("NFD")), "stopped");
+  await compare({ query: "レポート" }, ["stopped"]);
   await compare({ query: "unmatched" }, []);
 
   db.exec(

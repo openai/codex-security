@@ -47,6 +47,7 @@ import {
   scanDraftInputSchema,
   scanDraftToolResponse,
 } from "../artifact-scan-draft.js";
+import { InvalidWorkerDraft } from "../deep-scan/worker-writer.js";
 
 import {
   readArtifactInputSchema,
@@ -78,7 +79,7 @@ const draftTool = [
 ] as const;
 
 const semanticFindingGuidance =
-  " Findings require severity:{level}, confidence:{level,rationale}, taxonomy:{category,cwe:[]}, locations:[{path,startLine,endLine?}], and provenance:{source}, alongside ruleId,title,summary,remediation. Use repository-relative paths. Each codeEvidence entry needs id,label,path,startLine,code,explanation. Omit host-owned findingId,occurrenceId,fingerprints and scope.includePaths/excludePaths.";
+  " Findings require severity:{level}, confidence:{level,rationale}, taxonomy:{category,cwe:[]}, locations:[{path,startLine,endLine?}], and provenance:{source}, alongside title,summary,remediation and a lowercase ruleId (e.g. path-traversal). Use attackPath.dataflow:{summary:text}. On input validation errors, resubmit the same draft changing only invalid fields. Use repository-relative paths. Each codeEvidence entry needs id,label,path,startLine,code,explanation. Omit host-owned findingId,occurrenceId,fingerprints and scope.includePaths/excludePaths.";
 
 const reviewStateGuidance =
   " reviewState shape: {surfaces:[{label,disposition}],explicitExclusions:[{pattern,reason}],deferred:[{id?,reason}]}. Surface dispositions: reported,no_issue_found,rejected,not_applicable,needs_follow_up. Arrays may be empty. Standard parent drafts can also list fully reviewed paths in reviewState.reviewedFiles. Exclusions and unresolved review questions do not prevent a terminal result. Omit host-owned reviewState documentType,schemaVersion,scanId,mode,inventoryStrategy,includePaths,excludePaths,receiptRefs. Reuse saved IDs. assignedSurfaces and assignedDeferred return {index,id} only when the host assigns an ID, using the zero-based index in the submitted array. retainedSurfaces returns omitted needs_follow_up surfaces and retainedDeferred returns omitted deferred tasks, both with saved IDs and evidence. Omit resolvedDeferred from complete:false checkpoints; on a terminal draft use it only for finished generic tasks, and resolve candidates with a finding carrying the saved candidate ID in provenance.candidateId or a rejected/not_applicable surface carrying candidateId.";
@@ -212,6 +213,7 @@ export function registerCompactArtifactTools(
         scanId: input.scanId,
         scanDir: context.root,
         targetPath: context.repoRoot,
+        sealManifestDigest: context.sealManifestDigest,
       });
       return validation ? { ...completed, validation } : completed;
     }),
@@ -311,7 +313,17 @@ function compact<Input>(
   handler: (input: Input, extra: ToolExtra) => Promise<object>,
 ): ToolCallback<ZodType<Input>> {
   return async (input, extra) => {
-    const value = await handler(input, extra);
+    let value: object;
+    try {
+      value = await handler(input, extra);
+    } catch (error) {
+      if (!(error instanceof InvalidWorkerDraft)) throw error;
+      return {
+        isError: true,
+        structuredContent: { code: InvalidWorkerDraft.code },
+        content: [{ type: "text" as const, text: error.message }],
+      };
+    }
     let structured = true;
     const text = JSON.stringify(value, (key, item: unknown) => {
       if (

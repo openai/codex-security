@@ -22,7 +22,7 @@ import {
   registerResumeIdentity,
   type ResumeRegistration,
 } from "./scan-resume-identity";
-import { transaction } from "./transaction";
+import { transaction, type SyncValue } from "./transaction";
 
 export function requireScanDirectory(dir: string) {
   if (process.platform === "win32") {
@@ -215,7 +215,7 @@ function archiveDestination(dir: string) {
 
 // Keep the writer lock through relocation and rollback. A supplied archive
 // belongs to the caller, so undo only moves performed by this invocation.
-export function archiveTransaction<T>(
+export function archiveTransaction<T extends SyncValue>(
   db: DatabaseSync,
   args: ArchiveOptions,
   now: string,

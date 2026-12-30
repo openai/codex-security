@@ -4,6 +4,7 @@ import {
   mkdirSync,
   readlinkSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -13,7 +14,7 @@ import { decodePosixBytes } from "../helpers/posix-path";
 import { openSqliteDatabase, requireSqlite, sqliteBusy } from "../sqlite";
 import { sqliteFilename } from "../windows-path";
 import { applyMigrations } from "./migrations";
-import { transaction } from "./transaction";
+import { transaction, type SyncValue } from "./transaction";
 
 export function databaseEncoding(database: DatabaseSync): string {
   // CAST(TEXT AS BLOB) returns bytes in SQLite's database encoding.
@@ -81,26 +82,50 @@ function createStateDirectory(path: string): void {
   }
 }
 
+function createDatabaseIfMissing(path: string): void {
+  if (statSync(path, { throwIfNoEntry: false })) return;
+  // Closing another descriptor for an existing database can release SQLite's
+  // POSIX locks. Only open a file we create exclusively.
+  try {
+    writeFileSync(path, "", { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if (
+      (error as NodeJS.ErrnoException).code !== "EEXIST" ||
+      !lstatSync(path, { throwIfNoEntry: false })?.isFile()
+    )
+      throw error;
+  }
+}
+
 export function waitForBusyDatabase(error: unknown, attempt: number) {
   if (attempt === 4 || !sqliteBusy(error, true)) throw error;
   return setTimeout(50 * 2 ** attempt);
 }
 
+export type DatabaseOptions = { deferred?: boolean; emptyIfMissing?: boolean };
+// Lookups can repair existing history but must not create a new profile.
+export const historyLookup = { deferred: true, emptyIfMissing: true } as const;
+
 export async function openWorkbenchDatabase(
   databasePath: string,
-  { deferred = false }: { deferred?: boolean } = {},
+  { deferred = false, emptyIfMissing }: DatabaseOptions = {},
 ): Promise<DatabaseSync> {
   try {
     const { DatabaseSync } = requireSqlite();
-    const filename = sqliteFilename(databasePath);
-    createStateDirectory(dirname(databasePath));
+    const empty =
+      emptyIfMissing && !lstatSync(databasePath, { throwIfNoEntry: false });
+    const filename = empty ? ":memory:" : sqliteFilename(databasePath);
+    if (!empty) createStateDirectory(dirname(databasePath));
     for (let attempt = 0; ; attempt++) {
+      if (!empty && process.platform !== "win32")
+        createDatabaseIfMissing(databasePath);
       const database = new DatabaseSync(filename);
       try {
         database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
         applyMigrations(database, undefined, !deferred || attempt > 0);
-        database.exec("PRAGMA journal_mode = WAL");
+        if (empty) return database;
         chmodSync(databasePath, 0o600);
+        database.exec("PRAGMA journal_mode = WAL");
         return database;
       } catch (error) {
         database.close();
@@ -108,7 +133,10 @@ export async function openWorkbenchDatabase(
       }
     }
   } catch (error) {
-    if (error instanceof Error && "errcode" in error)
+    if (
+      error instanceof Error &&
+      ("errcode" in error || ("path" in error && error.path === databasePath))
+    )
       error.message += `\nWorkbench database: ${databasePath}. Ensure the state directory and SQLite journal files are writable, or set CODEX_SECURITY_STATE_DIR to a writable directory outside the scanned repository.`;
     throw error;
   }
@@ -117,7 +145,7 @@ export async function openWorkbenchDatabase(
 // Await the entire action, including deferred file work, before closing.
 export async function withWorkbenchDatabase<T>(
   path: string,
-  options: { deferred?: boolean },
+  options: DatabaseOptions,
   action: (db: DatabaseSync) => T,
 ) {
   const db = await openWorkbenchDatabase(path, options);
@@ -128,7 +156,7 @@ export async function withWorkbenchDatabase<T>(
   }
 }
 
-export function workbenchDatabasePath(state: string): string {
+function databaseLocation(state: unknown) {
   if (
     typeof state !== "string" ||
     !isAbsolute(state) ||
@@ -138,10 +166,14 @@ export function workbenchDatabasePath(state: string): string {
       "database-info requires an absolute Unicode state-directory string.",
     );
   }
-  return `${state}${sep}workbench.sqlite3`;
+  return { state, path: `${state}${sep}workbench.sqlite3` };
 }
 
-export function withReadOnlyDatabase<T>(
+export function workbenchDatabasePath(state: string): string {
+  return databaseLocation(state).path;
+}
+
+export function withReadOnlyDatabase<T extends SyncValue>(
   databasePath: string,
   read: (database: DatabaseSync) => T,
 ): T {
@@ -157,17 +189,18 @@ export function withReadOnlyDatabase<T>(
 }
 
 export async function databaseInfo(
-  state: string,
+  input: unknown,
 ): Promise<{ databasePath: string }> {
+  const { state, path } = databaseLocation(input);
   // Keep an ASCII alias usable even when its destination has raw POSIX bytes.
-  const database = await openWorkbenchDatabase(workbenchDatabasePath(state), {
+  const database = await openWorkbenchDatabase(path, {
     deferred: true,
   });
   database.close();
   return { databasePath: join(resolvedPathText(state), "workbench.sqlite3") };
 }
 
-export async function readHistory<T>(
+export async function readHistory<T extends SyncValue>(
   path: string,
   read: (database: DatabaseSync) => T,
   prepare?: (database: DatabaseSync) => Promise<unknown>,

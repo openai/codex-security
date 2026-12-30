@@ -134,6 +134,8 @@ export function snapshotEvaluator(directory = import.meta.dirname) {
     "usage.mts",
     "../secret-discovery/fixtures.mts",
     "../secret-discovery/runtime.mts",
+    "../secret-discovery/runtime-helpers.mts",
+    "../../sdk/typescript/scripts/eval-sdk.mjs",
   ]);
 }
 

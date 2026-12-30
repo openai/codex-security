@@ -60,6 +60,8 @@ You can also pass captured GitHub code scanning alerts and Continuum findings, i
 
 ### Pass text or files
 
+Select external finding, context and output schema files directly. Even when you run `cs validate` from a subdirectory, a directory link in an enclosing checkout cannot supply a file from outside that checkout.
+
 Use an existing local path or a file URL such as `file:///home/reviewer/finding.md` or `file:///C:/reviews/finding.md`. In Node, use `pathToFileURL(absolutePath).href` to encode spaces and special characters. For file URLs, absolute paths and paths starting with `~/`, `./` or `../`, a missing file stops the command before the model runs. When reading finding inputs, `validate`, `patch` and `verify-fix` also reject missing `.json` files, even without a path prefix. Use `text:finding.json` to pass the name as literal text.
 
 Prefix literal text with `text:` to prevent file or CVE lookup. For example, `cs validate text:CVE-2019-10744` treats the ID as a claim. Use `text:/path is exposed` for path-shaped prose and `text:text:example` for a claim that starts with `text:`.
@@ -104,7 +106,9 @@ cs validate --package npm:lodash --report-file review.json
 
 With `--report-file PATH` the default file format is JSON, regardless of the extension. Specify `--format md` or `--format html` to save a human-readable report and print a summary and path. Without a path, HTML creates `validation_report_<timestamp>.html` in the working directory. For JSON on stdout, use `--format json` or `--json`.
 
-Use a new filename on a filesystem that supports hard links. The CLI stages the report in the destination directory and links the complete file into place. Keep reports and progress logs in a trusted directory outside the checkout. The CLI follows directory links in the paths you choose.
+Use a new filename in a trusted directory outside the checkout. Keep progress logs there too. The CLI follows directory links in the paths you choose.
+
+The CLI stages the report in the destination directory and publishes it with a hard link when possible. If it must copy the report, the file can appear before the copy finishes. Wait for the command to succeed or for a `report_ready` event with the report path before reading the file.
 
 ### Interpret a verdict
 
@@ -256,6 +260,8 @@ cs validate CVE-2019-10744 --config stacks-only.yaml --format md
 
 Add `repository: {}` alongside `stacks` to run both. The configured input is relative to the project file. A project file in a Git worktree can select captures inside the checkout. For external captures, use a trusted project file outside Git worktrees or pass `--analyzer-input stacks=./other-capture` directly. The flag overrides the configured input and resolves relative to your working directory. Without a capture, the CLI skips stacks. If that leaves no analyzer, the command asks for input.
 
+For dependency stacks, the CLI reviews and finalizes a private copy of the completed investigation. If a SQLite journal or another sidecar remains when the investigator returns, the check stops before review. Retry the check with a fresh investigation.
+
 ### Identify the loaded dependency
 
 A frame named `defaultsDeep` does not identify its package. If the debugger resolved the loaded module path and manifest, replace the first frame (`{"name":"defaultsDeep"}`) in `capture/stacks.json` with this object. If you only have a list of installed packages, leave `package` out. An inventory alone cannot identify the loaded copy.
@@ -303,9 +309,9 @@ Use `sources.json` to define entry points and `sinks.json` to supply affected fu
 Save the report as JSON and read `vulnerabilities[]`. Use a new path for each output. The same query works for first-party findings, CVEs, packages and supplied descriptions.
 
 ```sh
-cs validate CVE-2019-10744 --report-file check.json --progress-events events.jsonl
-jq '.vulnerabilities[] |
-    {vulnerability: (.id // .description), status, verdict: .result.verdict, questions: .result.questions}' check.json
+cs validate CVE-2019-10744 --report-file check.json --progress-events events.jsonl &&
+  jq '.vulnerabilities[] |
+      {vulnerability: (.id // .description), status, verdict: .result.verdict, questions: .result.questions}' check.json
 ```
 
 Each completed vulnerability has a result, even if the analyzers recorded no findings. An `unknown` verdict lists the missing evidence as questions. Both `blocked` and `pending` vulnerabilities have `result: null`.
@@ -508,9 +514,9 @@ A matching name or version identifies a candidate. The investigator still needs 
 
 The CLI pins a Git commit and creates one investigation scope per package in the advisory. Within each scope, the investigator follows imports, build targets, and artifact records to identify the copy each caller uses. A wrapper and its bundled native library, for example, can have different versions. The investigator cites the selected copy and call site and explains any package left unassessed.
 
-For npm, the investigator can follow the requesting project’s installed path in a v2 or v3 lockfile. For Python, it can cite a literal, unconditional version pin in a requirements file. Both are build inputs. A deployment needs a separate observation that connects the running package to its source revision. Imports and OpenGrep call locations identify candidates for review.
+For npm, the investigator can follow the requesting project’s installed path in a v2 or v3 lockfile. For pnpm, cite the importer’s version or the package entry. If a package ID starts with a registry host, include the section header or the entry’s resolution to distinguish it from a workspace path. A registry-relative tarball must name the locked release. A directory, Git checkout or arbitrary tarball cannot establish a registry release or rule out a separate copy from another registry. For Python, the investigator can cite a literal, unconditional version pin in a requirements file. These are build inputs. A deployment needs a separate observation that connects the running package to its source revision. Imports and OpenGrep call locations identify candidates for review.
 
-The investigator and reviewer can use `compare-versions` to order two versions, `version-in-range` to test a range, and `is-version-affected` to check a version against the frozen advisory. A `null` result is inconclusive. These tools compare supplied versions. The investigation must establish which version ran.
+The investigator and reviewer can use `compare-versions` to order two versions, `version-in-range` to test a range, and `is-version-affected` to check a version against the frozen advisory. For OSV ecosystem ranges and GitHub advisory ranges, `is-version-affected` uses SemVer for npm, Go, crates.io, Hex, Swift (`SwiftURL`) and GitHub Actions. It also understands PyPI, Maven, NuGet, RubyGems, Packagist and Pub release ordering. A `null` result is inconclusive. For GitHub Actions, use a full release tag such as `v3.28.3`. A moving tag such as `v1` matches an explicit `1` or `v1`. Other moving tags, commit hashes and unlisted tags between the last known affected release and the fix can be inconclusive. For GitHub ranges outside npm and PyPI, this includes conflicting bounds and releases in the gap between the affected range and the reported fix. These tools compare supplied versions. The investigation must establish which version ran.
 
 With `--analyzer-input stacks=PATH`, the stack analyzer also assesses captured calls against the advisory. A matching frame name identifies a lead. Ruling out an affected version requires evidence identifying the copy that supplied the frame. The host exports a draft for independent review. The investigator can correct an assessment in the same state before the host finalizes it. Queries with no matching frames contribute to search coverage.
 

@@ -34,6 +34,7 @@ import {
   gitProtectionRoots,
   validateCommittedDiffCheckout,
   normalizeExcludedPaths,
+  normalizeScanScope,
 } from "../src/targets.js";
 import { git, trackLfsPointers } from "./git-fixture.js";
 import { readJsonLines } from "./support/json.js";
@@ -63,12 +64,46 @@ test("excluded paths normalize literal directories without requiring them to exi
       "missing",
     ]),
   ).toEqual(["examples", "src/demo app", "missing"]);
-  expect(() => normalizeExcludedPaths(["../elsewhere"])).toThrow(
-    InvalidTargetError,
+  for (const path of ["../x", "/x", "K:x", "./C:/x", "a/../b"])
+    expect(() => normalizeExcludedPaths([path])).toThrow(InvalidTargetError);
+});
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "missing exclusions and explicit selections do not require listing searchable parents",
+  async () => {
+    const root = await temporaryDirectory();
+    const directory = join(root, "ignored");
+    await mkdir(join(directory, "sub"), { recursive: true });
+    await writeFile(join(directory, "file.ts"), "");
+    await writeFile(join(directory, "sub/generated.ts"), "");
+    await writeFile(join(root, "visible.ts"), "");
+    await chmod(directory, 0o111);
+    try {
+      const names = ["ignored/sub/missing.ts"];
+      const scope = await normalizeScanScope(root, "repository", names);
+      expect(scope.excludePaths).toEqual(names);
+      const exclusions = ["ignored/file.ts", "ignored/sub/generated.ts"];
+      const targets = ["visible.ts", "ignored/file.ts", "ignored/sub"];
+      const selected = await normalizeScanScope(root, targets, exclusions);
+      expect(selected.excludePaths).toEqual(exclusions);
+      await expect(
+        normalizeScanScope(root, [...targets, "."], exclusions),
+      ).rejects.toMatchObject({ code: "EACCES" });
+    } finally {
+      await chmod(directory, 0o700);
+    }
+  },
+);
+
+test("a denied listing can reuse a verified selection with different case", async () => {
+  const root = await temporaryDirectory();
+  await writeFile(join(root, "File.ts"), "");
+  if (!existsSync(join(root, "file.ts"))) return;
+  using _listing = spyOn(fsPromises, "readdir").mockRejectedValue(
+    Object.assign(new Error("permission denied"), { code: "EACCES" }),
   );
-  expect(() => normalizeExcludedPaths(["/elsewhere"])).toThrow(
-    InvalidTargetError,
-  );
+  const scope = await normalizeScanScope(root, ["File.ts"], ["file.ts"]);
+  expect(scope.excludePaths).toEqual(["file.ts", "File.ts"]);
 });
 
 describe("abortable", () => {
@@ -674,10 +709,12 @@ describe("scan target normalization", () => {
     git(repo, "config", "filter.capture.clean", command);
     await writeFile(join(repo, "src", "app.ts"), "patched\n");
     const { runRepositoryCommand } = await import("../src/cli.js");
-    await runRepositoryCommand("git", ["add", "--all"], repo, {
-      environment: { ...environment, FILTER_API_KEY: "fixture-patch" },
-    });
-    expect(await readFile(filterKey, "utf8")).toBe("fixture-patch");
+    await expect(
+      runRepositoryCommand("git", ["add", "--all"], repo, {
+        environment: { ...environment, FILTER_API_KEY: "fixture-patch" },
+      }),
+    ).rejects.toThrow();
+    expect(existsSync(filterKey)).toBe(false);
     expect(existsSync(leaked)).toBe(false);
   });
 
@@ -860,20 +897,18 @@ describe("scan target normalization", () => {
   });
 
   test("rejects invalid public DiffTarget states", () => {
-    expect(
-      () =>
-        new DiffTarget({
-          kind: "typo" as "refs",
-          base: "HEAD",
-        }),
-    ).toThrow(InvalidTargetError);
-    expect(() => new DiffTarget({ kind: "refs", base: "HEAD" })).toThrow(
-      "head ref",
+    const base = "HEAD";
+    const head = "HEAD";
+    // @ts-expect-error Invalid kind
+    expect(() => new DiffTarget({ kind: "typo", base, head })).toThrow(
+      InvalidTargetError,
     );
-    expect(
-      () =>
-        new DiffTarget({ kind: "working_tree", base: "HEAD", head: "HEAD" }),
-    ).toThrow("cannot specify a head");
+    // @ts-expect-error Missing head
+    expect(() => new DiffTarget({ kind: "refs", base })).toThrow("head ref");
+    // @ts-expect-error Working trees have no head
+    expect(() => new DiffTarget({ kind: "working_tree", base, head })).toThrow(
+      "cannot specify a head",
+    );
   });
 
   test("keeps DiffTarget immutable and revalidates forged states", async () => {

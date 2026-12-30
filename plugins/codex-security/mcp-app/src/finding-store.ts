@@ -13,6 +13,22 @@ export type FindingSearchScope =
   | { repositoryId: string; allRepositories?: never }
   | { allRepositories: true; repositoryId?: never };
 
+const text = z.string().optional();
+const scope: z.ZodType<FindingSearchScope> = z.union([
+  z.strictObject({ repositoryId: z.string().min(1) }),
+  z.strictObject({ allRepositories: z.literal(true) }),
+]);
+export const workflowBinding = z.strictObject({
+  repositoryPath: text,
+  scanRequestDigest: text,
+  scanId: text,
+  scanDir: text,
+  artifactDigest: text,
+  destination: text,
+  scope: scope.optional(),
+});
+export type WorkflowBinding = z.output<typeof workflowBinding>;
+
 export const workflowSourceSchema = z.looseObject({
   repository: z.string(),
   revision: z.string(),

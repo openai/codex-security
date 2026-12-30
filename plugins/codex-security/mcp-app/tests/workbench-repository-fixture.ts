@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { chmod } from "node:fs/promises";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import {
   createWorkbenchFixture,
   writePrivateFile,

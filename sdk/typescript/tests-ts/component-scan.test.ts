@@ -1,10 +1,10 @@
 import { Thread } from "@openai/codex-sdk";
 import * as cyberAccess from "../src/scan-cyber-access.js";
 import { requestMetadata } from "./support/request-metadata.js";
-import { codexWithRun } from "./support/codex.js";
+import { codexWithRun, recordingCodex } from "./support/codex.js";
 import { createCliTest } from "./support/cli-run.js";
 import { nodeCommand } from "./support/shell.js";
-import { git } from "./support/multiscan.js";
+import { commit, git } from "./support/multiscan.js";
 import { resolving } from "./support/promises.js";
 import { ok } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -52,7 +52,11 @@ import type {
 import { ScanResult } from "../src/result.js";
 import { measurementFromUsage } from "../src/scan-measurement.js";
 import * as runtime from "../src/runtime.js";
-import { normalizeTarget, nullIfMissingFile } from "../src/targets.js";
+import {
+  normalizeScanScope,
+  normalizeTarget,
+  nullIfMissingFile,
+} from "../src/targets.js";
 import {
   matchScanFindings,
   type ScanComparisonInput,
@@ -84,6 +88,7 @@ const components: ComponentPlan["components"] = [
 ];
 const noMatches: ScanComparisonResult = { matches: [], uncertain: [] };
 type Fixture = Awaited<ReturnType<typeof fixture>>;
+type CliDependencies = ReturnType<typeof dependencies>;
 
 const repositoryFiles = [
   "package.json",
@@ -193,12 +198,11 @@ function client(
     options: ScanOptions,
   ) => Promise<ScanResult> = completed,
   close = async () => {},
-) {
+): CliDependencies["createSecurity"] {
   return () => ({
-    ...dependencies().createSecurity({}),
-    run: async (repository: string, options: ScanOptions = {}) =>
-      run(repository, options),
-    preflight: async (repository: string) => fakePreflight(repository),
+    run: (repository, options = {}) => run(repository, options),
+    preflight: async (repository) => fakePreflight(repository),
+    validate: rejecting("unexpected validation"),
     close,
   });
 }
@@ -214,14 +218,37 @@ function scan(paths: Fixture, options: Partial<ComponentScanOptions> = {}) {
   });
 }
 
+async function scanBatches(
+  paths: Fixture,
+  batches: Record<"apps/api" | "apps/web" | "shared", Finding[]>,
+  options: Partial<ComponentScanOptions>,
+) {
+  const requested: string[] = [];
+  const byScope = new Map(Object.entries(batches));
+  const summary = await scan(paths, {
+    ...options,
+    createSecurity: client((repository, options) => {
+      const target = scope(repository, options);
+      requested.push(target);
+      const findings = byScope.get(target);
+      ok(findings);
+      return completed(repository, options, findings);
+    }),
+  });
+  expect(requested.sort()).toEqual(Object.keys(batches).sort());
+  return summary;
+}
+
 async function cli(
   paths: Fixture,
   args: string[],
-  overrides: Partial<ReturnType<typeof dependencies>> = {},
+  options: Partial<CliDependencies> & { signals?: FakeSignals } = {},
   tty = false,
 ) {
   const { stdout, stderr, runCli } = createCliTest(main, { stderr: tty });
 
+  const { signals, ...overrides } = options;
+  const defaults = dependencies({ currentDirectory: paths.root, signals });
   const code = await runCli(
     [
       "scan-components",
@@ -231,7 +258,7 @@ async function cli(
       ...args,
       "--json",
     ],
-    { ...dependencies({ currentDirectory: paths.root }), ...overrides },
+    { ...defaults, ...overrides },
   );
   return { code, stdout: stdout.text(), stderr: stderr.text() };
 }
@@ -244,20 +271,37 @@ function fakeCodex(
   }));
 }
 
-async function scopedInventory(paths: Fixture, scope: string) {
+function planFromProposal(repository: string, proposal: unknown) {
+  return planComponents(repository, { codex: fakeCodex(() => proposal) });
+}
+
+async function scopedInventory(
+  paths: Fixture,
+  scopes: string | readonly string[],
+  excludePaths: readonly string[] = [],
+) {
   const scopesFile = join(paths.root, "scopes.json");
   const output = join(paths.root, "scoped-source-input.jsonl");
-  await writeFile(scopesFile, JSON.stringify([scope]));
-  execFileSync(nodeCommand().command, [
-    join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
-    "make-repo-scope-input",
-    "--repo",
-    paths.repository,
-    "--scopes-file",
-    scopesFile,
-    "--out",
-    output,
-  ]);
+  await writeJson(scopesFile, typeof scopes === "string" ? [scopes] : scopes);
+  execFileSync(
+    nodeCommand().command,
+    [
+      join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
+      "make-repo-scope-input",
+      "--repo",
+      paths.repository,
+      "--scopes-file",
+      scopesFile,
+      "--out",
+      output,
+    ],
+    {
+      env: {
+        ...process.env,
+        CODEX_SECURITY_EXCLUDE_PATHS: JSON.stringify(excludePaths),
+      },
+    },
+  );
   const rows = await readJsonLines<{ path: string }>(output);
   return rows.map(({ path }) => path);
 }
@@ -527,18 +571,12 @@ test("resumes skipped matching from saved findings without repeating scans", asy
 
 test("resumed matches keep input order and severity ties without changing the saved groups", async () => {
   const paths = await fixture();
-  const batches = [
-    [finding("a"), finding("unmatched"), finding("b")],
-    [finding("c", "critical"), finding("d")],
-    [finding("e", "critical"), finding("f")],
-  ];
-  let batch = 0;
-  const summary = await scan(paths, {
-    maxTotalCostUsd: 9,
-    createSecurity: client(async (repository, options) =>
-      completed(repository, options, batches[batch++]),
-    ),
-  });
+  const batches = {
+    "apps/api": [finding("a"), finding("unmatched"), finding("b")],
+    "apps/web": [finding("c", "critical"), finding("d")],
+    shared: [finding("e", "critical"), finding("f")],
+  };
+  const summary = await scanBatches(paths, batches, { maxTotalCostUsd: 9 });
   const saved = await readFindings(summary.findingsPath!);
   const result = await resumeComponentMatching(saved, {
     repository: paths.repository,
@@ -583,17 +621,12 @@ test("resumed component and finding IDs cannot alias across separators", async (
 
 test("a transitive join keeps the earliest finding tied for highest severity", async () => {
   const paths = await fixture();
-  const batches = [
-    [finding("a"), finding("b", "critical")],
-    [finding("c", "critical")],
-    [finding("d")],
-  ];
-  const summary = await scan(paths, {
-    maxTotalCostUsd: 9,
-    createSecurity: client(async (repository, options) =>
-      completed(repository, options, batches.shift()),
-    ),
-  });
+  const batches = {
+    "apps/api": [finding("a"), finding("b", "critical")],
+    "apps/web": [finding("c", "critical")],
+    shared: [finding("d")],
+  };
+  const summary = await scanBatches(paths, batches, { maxTotalCostUsd: 9 });
   const saved = await readFindings(summary.findingsPath!);
   const result = await resumeComponentMatching(saved, {
     repository: paths.repository,
@@ -1069,11 +1102,7 @@ test.each([
         ...costFlags,
       ],
       {
-        ...dependencies({
-          currentDirectory: paths.root,
-          environment:
-            presentation === "ci" ? { CI: "true" } : { NO_COLOR: "1" },
-        }),
+        environment: presentation === "ci" ? { CI: "true" } : { NO_COLOR: "1" },
         createSecurity: client(async (repository, options) => {
           expect(options.mode).toBe("deep");
           options.onAuthentication?.({
@@ -1102,11 +1131,20 @@ test.each([
             filesCompleted: 2,
             filesTotal: 2,
           });
-          if (presentation !== "unpriced") options.onCost?.(progressCost);
-          options.onUsage?.({
+          const cost = presentation === "unpriced" ? null : progressCost;
+          const usage = {
             ...measurement.usage,
             cache_write_input_tokens_reported: true,
+          };
+          options.onMeasurement?.({
+            ...measurement,
+            coverage: "complete",
+            missingThreadCount: 0,
+            cost,
+            usage,
           });
+          options.onUsage?.(usage);
+          if (cost) options.onCost?.(cost);
           options.onUsageObservation?.({
             tokensUpdatedAt: "2026-01-01T07:08:09Z",
             accountRateLimits: [],
@@ -1123,7 +1161,9 @@ test.each([
     expect(stderr.includes("\u001b[?1049h")).toBe(presentation === "dashboard");
     const priced = costFlags.length > 0 && presentation !== "unpriced";
     expect(stderr.includes("$0.00123")).toBe(priced);
-    if (!priced) expect(stderr).not.toMatch(/\bCOST\b|\bCost:/u);
+    if (presentation === "unpriced")
+      expect(stderr).toContain("apps/api | Cost: unavailable");
+    if (!costFlags.length) expect(stderr).not.toMatch(/\bCOST\b|\bCost:/u);
     if (presentation === "dashboard") {
       expect(stderr).toContain("3 done, 2 active");
       expect(stderr).toContain("validating findings");
@@ -1239,7 +1279,7 @@ test("CLI restores the dashboard and reports saved partial results on cancellati
     paths,
     ["--component", "apps/api", "--component", "apps/web", "--workers", "1"],
     {
-      ...dependencies({ currentDirectory: paths.root, signals }),
+      signals,
       createSecurity: client(async (repository, options) => {
         const result = await completed(repository, options);
         signals.emit("SIGINT");
@@ -1275,19 +1315,15 @@ test("merges confirmed root causes with complete evidence and the highest severi
     },
   };
   const inputs: ScanComparisonInput[] = [];
-  const batches = [
-    [finding("a1"), finding("a2"), finding("u1")],
-    [finding("b1"), finding("b2", "critical"), finding("u2")],
-    [finding("c1"), finding("c2")],
-  ] satisfies [Finding[], ...Finding[][]];
-  let batch = 0;
+  const batches = {
+    "apps/api": [finding("a1"), finding("a2"), finding("u1")],
+    "apps/web": [finding("b1"), finding("b2", "critical"), finding("u2")],
+    shared: [finding("c1"), finding("c2")],
+  };
   const onDeduplicationStarted = mock(throwing("optional observer"));
-  const summary = await scan(paths, {
+  const summary = await scanBatches(paths, batches, {
     config,
     onDeduplicationStarted,
-    createSecurity: client(async (repository, options) =>
-      completed(repository, options, batches[batch++]),
-    ),
     matchFindings: matcher((input, options) => {
       inputs.push(input);
       expect(options).toMatchObject({
@@ -1343,20 +1379,17 @@ test("merges confirmed root causes with complete evidence and the highest severi
         join(paths.outputDir, "component-1", "findings.json"),
       )
     ).findings,
-  ).toEqual(batches[0]);
+  ).toEqual(batches["apps/api"]);
 });
 
 test("rejects separate matches against two members of one confirmed group", async () => {
   const paths = await fixture();
-  const batches = [
-    [finding("a")],
-    [finding("b")],
-    [finding("c"), finding("d")],
-  ];
-  const summary = await scan(paths, {
-    createSecurity: client(async (repository, options) =>
-      completed(repository, options, batches.shift()),
-    ),
+  const batches = {
+    "apps/api": [finding("a")],
+    "apps/web": [finding("b")],
+    shared: [finding("c"), finding("d")],
+  };
+  const summary = await scanBatches(paths, batches, {
     matchFindings: matcher(({ after }) => ({
       matches:
         after.length === 1
@@ -1415,16 +1448,13 @@ test("keeps related and uncertain findings separate even when fingerprints agree
 
 test("filters only related pairs joined by a later component", async () => {
   const paths = await fixture();
-  const batches = [
-    [finding("a")],
-    [finding("b"), finding("c")],
-    [finding("d")],
-  ];
+  const batches = {
+    "apps/api": [finding("a")],
+    "apps/web": [finding("b"), finding("c")],
+    shared: [finding("d")],
+  };
   const separate = uncertain("a", "c");
-  const summary = await scan(paths, {
-    createSecurity: client(async (repository, options) =>
-      completed(repository, options, batches.shift()),
-    ),
+  const summary = await scanBatches(paths, batches, {
     matchFindings: matcher(({ after }) =>
       after.length === 2
         ? {
@@ -1535,32 +1565,34 @@ test("rejects escaped component paths and output inside the enclosing worktree",
   await rejectOutput();
 });
 
-test.skipIf(process.platform === "win32")(
-  "follows symlink parent traversal through component planning and execution",
-  async () => {
-    const paths = await fixture();
-    await mkdir(join(paths.repository, "api"));
-    await writeFile(join(paths.repository, "api", "decoy.ts"), "export {};\n");
-    await symlink("apps/web", join(paths.repository, "link"));
-    const proposed = { components: [{ name: "API", paths: ["link/../api"] }] };
-    const planned = await planComponents(paths.repository, {
-      codex: fakeCodex(() => proposed),
-    });
-    const run = mock(completed);
-    const summary = await scan(paths, {
-      ...proposed,
-      createSecurity: client(run),
-    });
-    const expected = { name: "API", paths: ["apps/api"] };
-    expect(planned.components[0]).toEqual(expected);
-    expect(await readJson(summary.planPath)).toEqual({
-      components: [expected],
-    });
-    expect(run.mock.calls.map(([, options]) => options.target)).toEqual([
-      [join(paths.repository, "apps/api")],
-    ]);
-  },
-);
+test("resolves directory links through component planning and execution", async () => {
+  const paths = await fixture();
+  await mkdir(join(paths.repository, "api"));
+  await writeFile(join(paths.repository, "api", "decoy.ts"), "export {};\n");
+  const windows = process.platform === "win32";
+  await symlink(
+    windows ? join(paths.repository, "apps/api") : "apps/web",
+    join(paths.repository, "link"),
+    windows ? "junction" : "dir",
+  );
+  const proposed = {
+    components: [{ name: "API", paths: [windows ? "link" : "link/../api"] }],
+  };
+  const planned = await planFromProposal(paths.repository, proposed);
+  const run = mock(completed);
+  const summary = await scan(paths, {
+    ...proposed,
+    createSecurity: client(run),
+  });
+  const expected = { name: "API", paths: ["apps/api"] };
+  expect(planned.components[0]).toEqual(expected);
+  expect(await readJson(summary.planPath)).toEqual({
+    components: [expected],
+  });
+  expect(run.mock.calls.map(([, options]) => options.target)).toEqual([
+    [join(paths.repository, "apps/api")],
+  ]);
+});
 
 test("keeps literal component paths through planning and execution", async () => {
   const paths = await fixture();
@@ -1576,9 +1608,7 @@ test("keeps literal component paths through planning and execution", async () =>
   const plan = await normalizeComponentPlan(paths.repository, proposed);
   expect(plan.components[0]!.paths).toEqual(["~/src"]);
   git(paths.repository, "init", "-q");
-  const automatic = await planComponents(paths.repository, {
-    codex: fakeCodex(() => proposed),
-  });
+  const automatic = await planFromProposal(paths.repository, proposed);
   expect(automatic.components.slice(0, literals.length)).toEqual(
     plan.components,
   );
@@ -1611,10 +1641,8 @@ test("component inventory uses the shared Git runner without fsmonitor callbacks
     { mode: 0o700 },
   );
   git(paths.repository, "config", "core.fsmonitor", hook);
-  const plan = await planComponents(paths.repository, {
-    codex: fakeCodex(() => ({
-      components: [{ name: "Source", paths: ["."] }],
-    })),
+  const plan = await planFromProposal(paths.repository, {
+    components: [{ name: "Source", paths: ["."] }],
   });
   expect(plan.components).toHaveLength(1);
   expect(await stat(marker).catch(() => null)).toBeNull();
@@ -1720,13 +1748,179 @@ test("plans from a Git inventory without tools or ignored files", async () => {
   ]);
   for (const path of ["ignored", "ignored/secret.txt"]) {
     const proposed = { components: [{ name: "Ignored", paths: [path] }] };
-    await expect(
-      planComponents(paths.repository, { codex: fakeCodex(() => proposed) }),
-    ).rejects.toThrow("file inventory");
+    await expect(planFromProposal(paths.repository, proposed)).rejects.toThrow(
+      "file inventory",
+    );
     expect(await normalizeComponentPlan(paths.repository, proposed)).toEqual(
       proposed,
     );
   }
+});
+
+test.each(["submodule", "untracked repository"])(
+  "includes files from a nested %s in the component inventory",
+  async (kind) => {
+    const { root, repository } = await fixture();
+    const source = join(root, "payments");
+    await mkdir(join(source, "src"), { recursive: true });
+    await writeFile(join(source, ".gitignore"), "ignored.ts\n");
+    await writeFile(join(source, "src", "refund.ts"), "export {};\n");
+    for (const directory of [source, repository]) {
+      git(directory, "init", "-q");
+      commit(directory);
+    }
+    const nested = join(repository, "libs", "payments");
+    await mkdir(dirname(nested));
+    if (kind === "submodule")
+      git(
+        repository,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+        source,
+        "libs/payments",
+      );
+    else await rename(source, nested);
+    await writeFile(join(nested, "ignored.ts"), "export {};\n");
+
+    const plan = await planComponents(repository, {
+      codex: codexWithRun(async (prompt) => {
+        const { directories } = JSON.parse(prompt.split("\n").at(-1)!);
+        expect(directories).toContainEqual({
+          path: "libs/payments",
+          fileCount: 2,
+        });
+        return { finalResponse: JSON.stringify({ components: pair }) };
+      }),
+    });
+    expect(plan.components.at(-1)).toMatchObject({ name: "Other files" });
+    expect(plan.components.at(-1)!.paths).toContain("libs");
+  },
+);
+
+test.each(["selected", "omitted"])(
+  "auto skips an excluded submodule index and scans its %s sibling once",
+  async (selection) => {
+    const paths = await fixture();
+    const { repository, root } = paths;
+    const source = join(root, "source");
+    await mkdir(join(source, "private"), { recursive: true });
+    await writeFile(join(source, "private", "package.json"), "{}");
+    await writeFile(join(source, "package.json"), "{}");
+    await writeFile(join(source, ".gitignore"), "go.mod\n");
+    for (const directory of [source, repository]) {
+      git(directory, "init", "-q");
+      commit(directory);
+    }
+    const skip = "libs/skip";
+    const keep = "libs/skip-public";
+    for (const path of [skip, keep])
+      git(
+        repository,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+        source,
+        path,
+      );
+    commit(repository);
+    await writeFile(join(repository, keep, "go.mod"), "module ignored\n");
+    await writeFile(join(repository, keep, "untracked.ts"), "export {};\n");
+    const gitDir = git(
+      join(repository, skip),
+      "rev-parse",
+      "--absolute-git-dir",
+    );
+    // Enumerating this submodule would fail even if its files were filtered later.
+    await writeFile(join(gitDir, "index"), "broken index");
+    const config = join(root, "config.json");
+    await writeJson(config, {
+      scan: { exclude_paths: [`./${skip}/`, `${keep}/private`] },
+    });
+
+    const proposed = [{ name: "Apps", paths: ["apps"] }];
+    if (selection === "selected")
+      proposed.push({ name: "Library", paths: [keep] });
+    const { codex, calls } = recordingCodex({ components: proposed });
+    const inventories: string[][] = [];
+    const { code, stderr } = await cli(
+      paths,
+      ["--auto", "--config", config, "--workers", "1"],
+      {
+        planComponents: (repo, options) =>
+          planComponents(repo, { ...options, codex }),
+        matchFindings: async () => noMatches,
+        createSecurity: client(async (repo, options) => {
+          const { normalized, excludePaths } = await normalizeScanScope(
+            repo,
+            options.target!,
+            options.excludePaths,
+          );
+          inventories.push(
+            await scopedInventory(paths, normalized.paths, excludePaths),
+          );
+          return completed(repo, options, []);
+        }),
+      },
+    );
+    expect(code, stderr).toBe(0);
+    expect(calls).toHaveLength(1);
+    const { prompt } = calls[0]!;
+    const { directories, manifests } = JSON.parse(prompt.split("\n").at(-1)!);
+    expect(directories).toContainEqual({ path: "libs", fileCount: 3 });
+    expect(manifests).toContain(`${keep}/package.json`);
+    expect(prompt).not.toContain(JSON.stringify(skip));
+    expect(prompt).not.toContain(`${skip}/`);
+    expect(prompt).not.toContain(`${keep}/private`);
+    expect(prompt).not.toContain(`${keep}/go.mod`);
+    const plan = await readJson<ComponentPlan>(
+      join(paths.outputDir, "components.json"),
+    );
+    const other = [".gitmodules", "package.json", "shared"];
+    if (selection === "omitted") other.push("libs");
+    expect(plan.components).toEqual([
+      ...proposed,
+      { name: "Other files", paths: other.sort() },
+    ]);
+    const nested = inventories
+      .map((files) => files.filter((path) => path.startsWith("libs/")).sort())
+      .filter((files) => files.length);
+    expect(nested).toEqual([
+      [`${keep}/.gitignore`, `${keep}/package.json`, `${keep}/untracked.ts`],
+    ]);
+  },
+);
+
+test("rejects a linked parent before reading a nested Git index", async () => {
+  const { root, repository } = await fixture();
+  git(repository, "init", "-q");
+  const revision = commit(repository);
+  git(
+    repository,
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    `160000,${revision},libs/payments`,
+  );
+  const outside = join(root, "outside", "payments");
+  await mkdir(outside, { recursive: true });
+  git(outside, "init", "-q");
+  // Reading this index would fail with a Git error instead of rejecting the link.
+  await writeFile(join(outside, ".git", "index"), "broken index");
+  await symlink(
+    dirname(outside),
+    join(repository, "libs"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  await expect(
+    planComponents(repository, {
+      codex: fakeCodex(() => ({ components: pair })),
+    }),
+  ).rejects.toThrow("submodule path is linked");
 });
 
 test.each(["Git", "plain directory"])(
@@ -1758,6 +1952,80 @@ test.each(["Git", "plain directory"])(
     }
     expect(await planComponents(repository, options)).toEqual(proposed);
     expect(response).toHaveBeenCalledTimes(1);
+  },
+);
+
+test("leaves configured exclusions out of automatic components", async () => {
+  const paths = await fixture();
+  git(paths.repository, "init", "-q");
+  await runComponentScans({
+    repository: paths.repository,
+    outputDir: paths.outputDir,
+    auto: true,
+    planOnly: true,
+    scanOptions: { excludePaths: ["apps/web/", "shared"] },
+    planComponents: (repository, options) =>
+      planComponents(repository, {
+        ...options,
+        codex: codexWithRun(async (prompt) => {
+          expect(prompt).toContain("apps/api");
+          expect(prompt).not.toContain("apps/web");
+          return {
+            finalResponse: JSON.stringify({ components: [components[0]] }),
+          };
+        }),
+      }),
+  });
+  const plan = JSON.parse(
+    await readFile(join(paths.outputDir, "components.json"), "utf8"),
+  );
+  expect(plan.components).toEqual([
+    components[0]!,
+    { name: "Other files", paths: ["package.json"] },
+  ]);
+});
+
+test.each(["Git", "plain directory"])(
+  "prunes excluded trees before inspecting descendants in a %s inventory",
+  async (kind) => {
+    const repository = await temporaryDirectory();
+    if (kind === "Git") git(repository, "init", "-q");
+    const skip = "来源-src";
+    const keep = skip + "-public";
+    for (const path of [skip, keep]) {
+      await mkdir(join(repository, path));
+      await writeFile(join(repository, path, "package.json"), "{}");
+    }
+    // A valid excluded ancestor may contain names that cannot be decoded.
+    if (!["darwin", "win32"].includes(process.platform))
+      await writeFile(
+        Buffer.concat([
+          Buffer.from(join(repository, skip, "bad-")),
+          Buffer.from([0xff]),
+        ]),
+        "",
+      );
+
+    // On case-insensitive volumes the configured spelling may differ.
+    const upper = skip.toUpperCase();
+    const alias = await stat(join(repository, upper)).catch(nullIfMissingFile);
+    const proposed = { components: [{ name: "Public", paths: [keep] }] };
+    const options = {
+      codex: codexWithRun(async (prompt: string) => {
+        const { manifests } = JSON.parse(prompt.split("\n").at(-1)!);
+        expect(manifests).toEqual([keep + "/package.json"]);
+        return { finalResponse: JSON.stringify(proposed) };
+      }),
+    };
+    expect(
+      await planComponents(repository, {
+        ...options,
+        excludePaths: [`./${alias ? upper : skip}/`],
+      }),
+    ).toEqual(proposed);
+    await expect(
+      planComponents(repository, { ...options, excludePaths: ["."] }),
+    ).rejects.toThrow("No files found");
   },
 );
 
@@ -1949,9 +2217,9 @@ test("plans and fills gaps within each batch, enforcing its scope and cancellati
   const propose = (path: string) => ({
     components: [{ name: "Selected", paths: [path] }],
   });
-  await expect(
-    planComponents(repository, { codex: fakeCodex(() => propose("apps")) }),
-  ).rejects.toThrow("outside its planning batch");
+  await expect(planFromProposal(repository, propose("apps"))).rejects.toThrow(
+    "outside its planning batch",
+  );
   const controller = new AbortController();
   const reason = new Error("planning canceled");
   const run = mock(() => {
@@ -2044,11 +2312,7 @@ test("keeps scoped inventories and plans aligned after a case-only Git rename", 
     name: "Other files",
     paths: [".gitignore", "apps", "package.json", "shared"],
   };
-  expect(
-    await planComponents(paths.repository, {
-      codex: fakeCodex(() => proposed),
-    }),
-  ).toEqual({
+  expect(await planFromProposal(paths.repository, proposed)).toEqual({
     components: [{ name: "Source", paths: [scope] }, other],
   });
 
@@ -2063,10 +2327,8 @@ test("keeps scoped inventories and plans aligned after a case-only Git rename", 
     ]);
     const separate = { name: "Separate source", paths: [uppercase] };
     expect(
-      await planComponents(paths.repository, {
-        codex: fakeCodex(() => ({
-          components: [...proposed.components, separate],
-        })),
+      await planFromProposal(paths.repository, {
+        components: [...proposed.components, separate],
       }),
     ).toEqual({ components: [...proposed.components, separate, other] });
   }
@@ -2133,9 +2395,9 @@ test("rejects unsafe or overlapping proposed model scopes", async () => {
       "overlapping paths",
     ],
   ] as const) {
-    await expect(
-      planComponents(paths.repository, { codex: fakeCodex(() => plan) }),
-    ).rejects.toThrow(error);
+    await expect(planFromProposal(paths.repository, plan)).rejects.toThrow(
+      error,
+    );
   }
 });
 
@@ -2212,7 +2474,7 @@ test.each([
         ...(auth === "auto" ? [] : ["--auth", auth]),
       ],
       {
-        ...dependencies({ currentDirectory: paths.root, environment }),
+        environment,
         planComponents: async (_repository, options) => {
           expect(options?.surface).toBe("cli");
           expect(options?.auth).toBe(auth);
@@ -2434,7 +2696,7 @@ test("CLI requires an explicitly selected API key before automatic planning", as
     paths,
     ["--auto", "--plan-only", "--auth", "api-key"],
     {
-      ...dependencies({ currentDirectory: paths.root, environment: {} }),
+      environment: {},
       planComponents: planComponentsMock,
     },
   );
@@ -2450,10 +2712,10 @@ test("CLI forwards scan settings and accepts legacy scope notes", async () => {
     planFile,
     `\uFEFF${JSON.stringify({ components: [components[0]] })}`,
   );
-  const run = mock(async (repository: string, options: ScanOptions) => {
-    return completed(repository, options, [], "partial");
-  });
-  const createSecurity = mock((_config: unknown) => client(run)());
+  const run = mock((repository: string, options: ScanOptions) =>
+    completed(repository, options, [], "partial"),
+  );
+  const createSecurity = mock(client(run));
   const result = await cli(
     paths,
     [
@@ -2569,11 +2831,10 @@ test("requires exactly one component source before opening files or planning", a
     const previous = process.env["PATH"];
     process.env["PATH"] = bin + delimiter + previous;
     try {
-      const plan = await planComponents(join(paths.repository, "apps", "api"), {
-        codex: fakeCodex(() => ({
-          components: [{ name: "Source", paths: ["."] }],
-        })),
-      });
+      const plan = await planFromProposal(
+        join(paths.repository, "apps", "api"),
+        { components: [{ name: "Source", paths: ["."] }] },
+      );
       expect(plan.components).toHaveLength(1);
       expect(await stat(marker).catch(() => null)).toBeNull();
     } finally {

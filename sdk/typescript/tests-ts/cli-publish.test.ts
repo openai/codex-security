@@ -858,7 +858,7 @@ describe("publish scan", () => {
               scanDir: first,
               targetPath: join(root, "project"),
               findingCount: 1,
-              completedAt: "2026-08-15T01:05:00Z",
+              completedAt: "20260815T030500+0200",
               progress: complete,
             },
             {
@@ -866,7 +866,15 @@ describe("publish scan", () => {
               scanDir: "selected",
               targetSummary: "payments\u001b[2J-api\u0007\nservice\u0008",
               findingCount: 3,
-              updatedAt: "2026-08-15T02:15:00Z",
+              // One microsecond short of three minutes at the picker clock.
+              updatedAt: "2026-08-15T02:14:00.000001Z",
+              progress: complete,
+            },
+            // A stale history row must not relabel the selected directory.
+            {
+              scanId: "stale",
+              scanDir: second,
+              targetSummary: "stale",
               progress: complete,
             },
           ],
@@ -881,11 +889,12 @@ describe("publish scan", () => {
         expect<string[]>(choices.map(({ value }) => value)).toEqual([
           firstId,
           selectedId,
+          "stale",
         ]);
         const labels = choices.map(({ label }) =>
           stripVTControlCharacters(label).replace(/ +/gu, " "),
         );
-        expect(labels).toEqual([
+        expect(labels.slice(0, 2)).toEqual([
           "project 1 finding 1 hour ago ...abc123",
           "payments-api service 3 findings 2 minutes ago ...def456",
         ]);

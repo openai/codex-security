@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { sha256Text } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
+import { duplicateJsonKey } from "../json-keys.js";
 import type { JsonObject } from "./host.js";
 import { runPatchTurn, type PatchRole, type RunPatchTurn } from "./turn.js";
 import { flow } from "./prompts.js";
@@ -28,18 +29,8 @@ import {
 // JSON syntax, check the decoded property names within each individual object.
 export function parseJudgment(message: string, hasReports = false) {
   const value: unknown = JSON.parse(message);
-  const objects: Set<string>[] = [];
-  for (const [token] of message.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/gu)) {
-    if (token === "{") objects.push(new Set());
-    else if (token === "}") objects.pop();
-    else if (token.endsWith(":")) {
-      const key = JSON.parse(token.slice(0, -1));
-      const fields = objects.at(-1)!;
-      if (fields.has(key))
-        throw new CodexSecurityError("Duplicate key in patch rating response.");
-      fields.add(key);
-    }
-  }
+  if (duplicateJsonKey(message) !== undefined)
+    throw new CodexSecurityError("Duplicate key in patch rating response.");
   return (hasReports ? initialJudgmentSchema : judgmentSchema).parse(value);
 }
 
@@ -84,8 +75,8 @@ export function createBackend(
       context: { ...input, ...context },
       inline: !!dispatch,
       outputSchema,
-      instructions,
-      onCommandOutput,
+      ...(instructions !== undefined && { instructions }),
+      ...(onCommandOutput && { onCommandOutput }),
     });
   }
   return {

@@ -9,9 +9,9 @@ import fs, {
 } from "node:fs";
 import { basename, join, resolve, win32 } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { importSource, syncBuiltinMocks } from "./import-module.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import { open } from "./workbench-database-fixture.ts";
 
 // Exercise the Windows branches even on POSIX test hosts. Keep the native
@@ -35,8 +35,7 @@ const { scanWriteCommand } = await importSource(
   "src/workbench/scan-draft.ts",
   options,
 );
-const tmp = createTemporaryDirectories(true);
-after(() => tmp.cleanup());
+const tmp = testDirectories(test);
 
 test("Windows archives and restores only into vacant destinations", async (t) => {
   const dir = await tmp.create("windows-archive-");

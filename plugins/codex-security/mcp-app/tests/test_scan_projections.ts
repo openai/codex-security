@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
+import fs from "node:fs";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importPluginSource, importSource } from "./import-module.ts";
+import {
+  importPluginSource,
+  importSource,
+  syncBuiltinMocks,
+} from "./import-module.ts";
 import { finding, scanId } from "./scan-draft-fixture.ts";
 import { readJson } from "./support/json.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const { scanReport } = await importSource("src/scan-report.ts");
 const { renderFindingsHtml } = await importSource("src/findings-html.ts");
@@ -95,6 +100,20 @@ test("retained worker findings without candidate IDs stay distinct", () => {
   ).toString();
   assert.ok(text.includes("| Reportable DSS findings | 2 |"));
   assert.ok(text.includes("| Report instances | 2 |"));
+});
+
+test("reports prefer nonblank authored Markdown to legacy structured fields", () => {
+  const authored = "# Authored\r\n\r\n    exact  spacing";
+  const render = (content: string) =>
+    report(
+      {},
+      { threatModel: { ...threatModel, format: "markdown", content } },
+    );
+  assert.ok(render(authored).includes(authored));
+  assert.ok(render("\u0085").includes("\n\u0085\n"));
+  assert.ok(
+    render("\ufeff").includes("Text: # Queue boundaries Threat details"),
+  );
 });
 
 test("reports keep structured content inside its section and preserve authored Markdown", () => {
@@ -351,11 +370,10 @@ test("SARIF keeps each source rule with its occurrence when JSON imports share a
     );
     assert.equal(output.tool.driver.rules[0].id, "import.json");
     assert.equal(output.results.length, input.length);
-    for (const { properties } of output.results) {
-      assert.equal(
-        properties.sourceRuleId,
-        sourceRules[properties.occurrenceId],
-      );
+    for (const [index, { properties }] of output.results.entries()) {
+      const { occurrenceId } = rows[index];
+      assert.equal(properties.occurrenceId, occurrenceId);
+      assert.equal(properties.sourceRuleId, sourceRules[occurrenceId]);
       delete properties.sourceRuleId;
     }
     assert.deepEqual(output, control);
@@ -441,8 +459,7 @@ test("SARIF keeps original evidence while only JSON export retains the sealed by
   const { loadSealedContract } = await importPluginSource(
     "src/sealed-contract.ts",
   );
-  const temporary = createTemporaryDirectories(true);
-  t.after(() => temporary.cleanup());
+  const temporary = testDirectories(t);
   const root = await temporary.create("sealed-legacy-");
   const fixture = join(import.meta.dirname, "../../examples/completed-scan");
   const manifest = await readJson(fixture, "scan-manifest.json");
@@ -498,23 +515,71 @@ test("SARIF keeps original evidence while only JSON export retains the sealed by
 });
 
 test("SARIF line hashes tolerate invalid UTF-8 and skip missing files, directories and links", async (t) => {
-  const temporary = createTemporaryDirectories(true);
-  t.after(() => temporary.cleanup());
-  const root = await temporary.create("sarif-source-");
+  const root = await testDirectories(t).create("sarif-source-");
   const source = join(root, "src");
   await mkdir(source);
   await writeFile(join(source, "control.ts"), "root control\n");
   await writeFile(join(source, "legacy.ts"), Buffer.from([0xff, 0x0a]));
-  const paths = ["src/control.ts", "src/legacy.ts", "missing.ts", "src"];
-  if (process.platform !== "win32") {
-    await symlink(join(source, "control.ts"), join(root, "alias.ts"));
-    paths.push("alias.ts");
-  }
+  await writeFile(join(source, ".git"), "gitdir: ../private\n");
+  await symlink(join(source, "control.ts"), join(root, "alias.ts"), "file");
+  const paths = [
+    "src/control.ts",
+    "src/legacy.ts",
+    "none",
+    "src",
+    "src/.git",
+    "alias.ts",
+  ];
   const locations = paths.map((path) => ({ path, startLine: 1 }));
   const hashes = await sarifSourceHashes(Buffer.from(root), locations);
   assert.equal(hashes.get(locations[0]), "41499a4b14756ba2:1");
   assert.ok(hashes.has(locations[1]));
   assert.equal(hashes.size, 2);
+});
+
+test("Windows SARIF export keeps stream and device locations without reading them for line hashes", async (t) => {
+  let windowsSarif = findingsSarif;
+  const root = await testDirectories(t).create("sarif-stream-");
+  const source = Buffer.from(root);
+  const streamPath = "source.ts:notes";
+  await writeFile(join(root, "source.ts"), "root control\n");
+  if (process.platform !== "win32") {
+    ({ findingsSarif: windowsSarif } = await importSource(
+      "src/findings-sarif.ts",
+      { define: { "process.platform": '"win32"' } },
+    ));
+    const location = { path: streamPath, startLine: 1 };
+    await writeFile(join(root, location.path), "fixture notes\n");
+    assert.ok((await sarifSourceHashes(source, [location])).has(location));
+  }
+  const lookup = t.mock.method(fs, "lstatSync");
+  syncBuiltinMocks(t);
+  const paths = ["source.ts", streamPath, "NUL/source.ts"];
+  const findings = paths.map((path, i) => ({
+    ...issue,
+    occurrenceId: `occ_${i}`,
+    locations: [{ path, startLine: 1 }],
+  }));
+  const output = await windowsSarif(
+    { contract: { manifest: { scan }, findings: { findings } }, coverage },
+    undefined,
+    source,
+  );
+  const results = JSON.parse(output).runs[0].results;
+  for (const call of lookup.mock.calls) {
+    const parts = String(call.arguments[0]).split(/[\\/]/u);
+    assert.ok(!parts.includes(streamPath) && !parts.includes("NUL"));
+  }
+  assert.equal(
+    results[0].partialFingerprints.primaryLocationLineHash,
+    "41499a4b14756ba2:1",
+  );
+  for (const index of [1, 2]) {
+    const { locations, partialFingerprints } = results[index];
+    const { uri } = locations[0].physicalLocation.artifactLocation;
+    assert.equal(decodeURIComponent(uri), paths[index]);
+    assert.deepEqual(partialFingerprints, { "codexSecurity/v1": "source" });
+  }
 });
 
 test("lead review distinguishes missing inventory, lockfile metadata and readable dependency sources", () => {

@@ -123,7 +123,12 @@ function terminal(options: DashboardOptions = {}, columns = 80, rows = 24) {
   };
 }
 
-function toolOutput(dashboard: ScanDashboard, output: string, worker?: number) {
+function toolOutput(
+  dashboard: ScanDashboard,
+  output: string,
+  worker?: number,
+  timestamp?: string,
+) {
   dashboard.recordDetails({
     threadId: "synthetic-thread",
     parentThreadId: null,
@@ -131,6 +136,7 @@ function toolOutput(dashboard: ScanDashboard, output: string, worker?: number) {
     event: {
       type: "response_item",
       payload: { type: "function_call_output", output },
+      timestamp,
     },
   });
 }
@@ -551,6 +557,11 @@ test.each([
   ],
   ["gpt-6-astra", { provider: "gcp" }, false],
   ["openai/gpt-oss-120b-maas", { provider: "gcp" }, true],
+  [
+    "openai/gpt-oss-120b-maas",
+    { provider: "gcp", managedEndpoint: false },
+    false,
+  ],
 ] as const)(
   "shows cost for %s only where %j provides a rate",
   (model, pricingContext, priced) => {
@@ -559,11 +570,36 @@ test.each([
       pricingContext,
       showCost: true,
     });
-    expect(/^\s*COST\b/m.test(t.frame())).toBe(priced);
+    const cost = () => /^\s*COST\b(.*)/m.exec(t.frame())?.[1]?.trim();
+    expect(cost()).toBe(priced ? "waiting for usage" : undefined);
     t.dashboard.setMeasurement(measurementFromUsage(null, model));
-    expect(/COST\s+unavailable/.test(t.frame())).toBe(priced);
+    expect(cost()).toBe(priced ? "unavailable" : undefined);
   },
 );
+
+test("unpriced usage keeps the budget and coverage visible in details", () => {
+  const model = "openai/gpt-oss-120b-maas";
+  const pricingContext = { provider: "gcp", managedEndpoint: false } as const;
+  using t = terminal({
+    model: { model, reasoningEffort: "xhigh" },
+    pricingContext,
+    maxCostUsd: 20,
+  });
+  expect(t.frame()).toMatch(/COST\s+— \/ \$20\.00/);
+  const usage = { input_tokens: 100, output_tokens: 1 };
+  t.stream.rows = 8;
+  t.dashboard.setMeasurement({
+    ...measurementFromUsage(usage, model, pricingContext),
+    coverage: "partial",
+    missingThreadCount: 1,
+  });
+  expect(t.frame()).toMatch(/TOKENS\s+\(partial\)/);
+  expect(t.frame()).toContain("Full readings in details");
+  t.send("d");
+  expect(t.frame()).toMatch(/COST\s+\(partial\) — \/ \$20\.00/);
+  t.dashboard.setMeasurement(measurementFromUsage(null, model, pricingContext));
+  expect(t.frame()).toMatch(/COST\s+— \/ \$20\.00 \(usage unavailable\)/);
+});
 
 test("narrow cost ranges show why the estimate is uncertain", () => {
   using t = terminal({ showCost: true }, 60);
@@ -653,6 +689,12 @@ test("large allowance readings move to scrollable details without hiding the clo
   t.send("\r");
   await expect(budget).resolves.toBeUndefined();
   t.send("d");
+  t.dashboard.scroll(1);
+  const reading = t.frame();
+  expect(reading).toContain("pool-1");
+  toolOutput(t.dashboard, "Background event");
+  expect(t.frame()).toEqual(reading);
+  t.send("\u001B[F");
   const pages = new Set<string>();
   while (!pages.has(t.frame())) {
     pages.add(t.frame());
@@ -1449,6 +1491,25 @@ test("session details merge duplicate descriptions in timestamp order and keep o
   expect(t.raw()).not.toContain("never-display-encrypted-reasoning");
 });
 
+test("session details order late worker replies within a millisecond and keep ties stable", () => {
+  using t = terminal({}, 120, 18);
+  t.send("d");
+  toolOutput(t.dashboard, "later reply", 1, "2026-01-01T00:00:00.0000101Z");
+  expect(t.frame()).toContain("later reply");
+  toolOutput(
+    t.dashboard,
+    "earlier reply",
+    2,
+    "2026-01-01T01:00:00.000010+01:00",
+  );
+  toolOutput(t.dashboard, "tied reply", 1, "2026-01-01T00:00:00.000010000000Z");
+  expect(t.frame().match(/(?:earlier|tied|later) reply/gu)).toEqual([
+    "earlier reply",
+    "tied reply",
+    "later reply",
+  ]);
+});
+
 test("unrenderable tool arguments leave later session details visible", () => {
   using t = terminal({}, 120, 14);
   const call = (args: unknown) =>
@@ -1662,6 +1723,64 @@ test("only safe Markdown links outside inline code and commands become clickable
   expect(t.raw()).not.toContain(pathToFileURL("/tmp/example.md").href);
 });
 
+test.each([false, true])(
+  "a wrapped link stays clickable only on its own text (color=%s)",
+  (color) => {
+    using t = terminal({ color }, 32);
+    record(
+      t.dashboard,
+      "links",
+      "See [artifact reference](https://example.test/a) and [next](https://example.test/b)",
+    );
+    const links = () =>
+      Array.from(
+        t
+          .raw()
+          .matchAll(
+            /\u001B\]8;;([^\u0007]+)\u0007([^\u001B]+)\u001B\]8;;\u0007/gu,
+          ),
+        (match) => [match[1], match[2]],
+      );
+    expect(links()).toEqual([
+      ["https://example.test/a", "artifact"],
+      ["https://example.test/a", "reference"],
+      ["https://example.test/b", "next"],
+    ]);
+    fits(t.frame(), 32, 24);
+
+    const repeated = "X".repeat(17);
+    record(
+      t.dashboard,
+      "links",
+      `\u001B[31m[Long label ${repeated}](https://example.test/a)\u001B[0m X ` +
+        "[unsafe](https://example.test/\u001B[31mblocked)",
+    );
+    expect(links()).toEqual([
+      ["https://example.test/a", "Long label"],
+      ["https://example.test/a", repeated],
+    ]);
+    expect(t.frame()).toContain("X unsafe");
+    fits(t.frame(), 32, 24);
+
+    record(
+      t.dashboard,
+      "links",
+      "\u001B]2;title [hidden](https://example.test/hidden)\u0007ordinary",
+    );
+    expect(links()).toEqual([]);
+    expect(t.frame()).toContain("ordinary");
+    expect(t.raw()).not.toContain("hidden");
+
+    record(
+      t.dashboard,
+      "links",
+      "\u001B]!!!before\u001B[31mafter\u001B[0m\u0007\u0085 [link](https://example.test/a)",
+    );
+    expect(links()).toEqual([["https://example.test/a", "link"]]);
+    expect(t.frame()).toContain("beforeafter");
+  },
+);
+
 test("link labels cannot select text inside an earlier hyperlink target", () => {
   using t = terminal({ color: true });
   record(
@@ -1744,3 +1863,57 @@ test.each(["complete", "partial", "missing"] as const)(
     expect(cost?.includes("(partial)")).toBe(coverage !== "complete");
   },
 );
+
+test("a late earlier worker event does not move the scrolled Details viewport", () => {
+  using t = terminal({}, 100, 10);
+  const event = (second: number, label: string, worker = 1) =>
+    toolOutput(
+      t.dashboard,
+      label,
+      worker,
+      new Date(STARTED_AT + second * 1_000).toISOString(),
+    );
+  for (let i = 0; i < 12; i++) event(i * 2, "row " + i);
+  t.send("d");
+  t.dashboard.scroll(3);
+  const visible = () => t.frame().match(/row \d+/gu);
+  const before = visible();
+  expect(before).toContain("row 6");
+  // A worker's older output arrives after the user has scrolled back.
+  event(1, "late earlier worker output\nsecond line", 2);
+  expect(visible()).toEqual(before);
+  // An out-of-order event below the viewport also keeps the same anchor.
+  event(19, "late later worker output", 2);
+  expect(visible()).toEqual(before);
+  // So does a normal append at the end.
+  event(23, "late newest worker output", 2);
+  expect(visible()).toEqual(before);
+  t.send("\u001B[F");
+  expect(t.frame()).toContain("late newest worker output");
+  t.send("1");
+  t.dashboard.scroll(3);
+  const filtered = visible();
+  event(3, "hidden worker output", 2);
+  expect(visible()).toEqual(filtered);
+  event(5, "visible worker output", 1);
+  expect(visible()).toEqual(filtered);
+
+  event(24, "wrapped ".repeat(100));
+  t.stream.columns = 64;
+  t.send("\u001B[F");
+  t.dashboard.scroll(2);
+  const wrapped = t.frame();
+  expect(wrapped).toContain("wrapped");
+  event(7, "earlier after resize");
+  expect(t.frame()).toEqual(wrapped);
+
+  // A terminal layout callback can return to live during row measurement.
+  const width = mock(() => 64).mockImplementationOnce(() => {
+    t.send("\u001B[F");
+    return 64;
+  });
+  Object.defineProperty(t.stream, "columns", { get: width });
+  event(25, "live output");
+  expect(t.frame()).toContain("live output");
+  expect(t.frame()).not.toContain("above live");
+});

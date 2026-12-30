@@ -8,7 +8,7 @@ if you prefer a scan step with managed CLI installation and sandbox setup.
 
 ## Setup
 
-1. Configure [GitHub OIDC in AWS](https://github.com/aws-actions/configure-aws-credentials#oidc-recommended)
+1. Configure [GitHub OIDC in AWS](https://github.com/aws-actions/configure-aws-credentials#oidc-configuration-details)
    and create a role that can invoke your approved Bedrock model or inference
    profile, including streaming invocation when required. Restrict its trust
    policy to your repository and the `sts.amazonaws.com` audience. Without a
@@ -46,8 +46,8 @@ if you prefer a scan step with managed CLI installation and sandbox setup.
 ## Configuration
 
 PR scans compare GitHub's default PR merge checkout against the event's immutable
-base SHA. The workflow skips draft, fork, and Dependabot-triggered PRs; newer
-runs cancel older ones. Uncomment the schedule to enable weekly full scans.
+base SHA. The credentialed `scan` job skips draft, fork, and Dependabot-triggered
+PRs. Newer runs cancel older ones. Uncomment the schedule to enable weekly full scans.
 Scans consume Bedrock inference usage.
 
 The workflow uses standard mode with high reasoning effort. See
@@ -66,9 +66,18 @@ session duration, and IAM role session limit together.
 
 ## Results
 
-Findings are report-only by default. Set `FAIL_ON_SEVERITY: "high"` to fail on
-high or critical findings, then make the check required in your repository rules
-if it should block merging.
+Findings are report-only by default. Set `FAIL_ON_SEVERITY: "high"` to fail the
+scan job on high or critical findings.
+
+To block merges, require **Codex Security scan completion** and enable
+**Require branches to be up to date before merging**. GitHub accepts skipped
+jobs as required checks. The completion job has no token permissions and
+requires both a successful `scan` job and CLI exit code `0`. Manual and
+scheduled runs use **Codex Security full scan completion** instead.
+
+Draft, fork, and Dependabot-triggered PRs fail this check. Marking a draft
+ready triggers a new run. Plan for excluded PRs before requiring the check.
+After changing the base branch, close and reopen the PR to scan the new comparison.
 
 | CLI exit code | Workflow result                                                           |
 | ------------- | ------------------------------------------------------------------------- |

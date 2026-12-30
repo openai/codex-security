@@ -297,29 +297,23 @@ test("reports an independent Action rebuild failure or running state before a sk
 test("observer follows protected approval through completion without workflow events", async () => {
   const f = fixture();
   f.setRun(2, "node-release").path += "@npm-v99.1.2";
-  let waits = 0;
+  const polls = [];
   await f.watch(2, async (milliseconds) => {
     assert.equal(milliseconds, 30_000);
-    waits += 1;
-    if (waits === 2) f.approval(2, "npm");
-    if (waits === 4) f.complete(2, "success");
+    polls.push(f.writes.length);
+    if (polls.length === 2) f.approval(2, "npm");
+    if (polls.length === 4) f.complete(2, "success");
   });
-  assert.equal(waits, 4);
-  assert.equal(f.writes.length, 3);
-  // An observer starting after completion must dispatch once without polling.
-  await f.watch(2);
-  assert.equal(f.writes.length, 4);
-  for (const request of f.writes) {
-    assert.equal(
-      request.path,
-      "actions/workflows/release-progress.yml/dispatches",
-    );
-    assert.deepEqual(request.body, {
-      ref: "main",
-      inputs: { "run-id": "2" },
-    });
-  }
-  assert.equal(f.comments.length, 0);
+  assert.deepEqual(polls, [1, 1, 2, 2]);
+  const dispatch = {
+    method: "POST",
+    path: "actions/workflows/release-progress.yml/dispatches",
+    body: { ref: "main", inputs: { "run-id": "2" } },
+  };
+  assert.deepEqual(f.writes, [dispatch, dispatch, dispatch]);
+  f.writes.length = 0;
+  await f.watch(2); // A new observer dispatches even if already complete.
+  assert.deepEqual(f.writes, [dispatch]);
 });
 
 test("tracks protected container approval and failed reusable workflow jobs", async () => {
