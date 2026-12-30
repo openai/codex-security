@@ -1,4 +1,4 @@
-import { mkdir, readdir, rename, symlink } from "node:fs/promises";
+import { mkdir, readdir, rename, symlink, unlink } from "node:fs/promises";
 import { writeJson } from "./support/json.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
 import { join, sep } from "node:path";
@@ -10,6 +10,7 @@ import {
   prepareNormalizedLocalImport,
   readLocalExternalFindings,
 } from "../src/external-findings-local.js";
+import { runWorkbench } from "../src/runtime.js";
 import { rejecting } from "./support/errors.js";
 import {
   dependencies,
@@ -513,36 +514,52 @@ test("the terminal summarizes only known package fields while machine output pre
   expect((await f.run(readback)).stdout).toContain("vendorField");
 });
 
-test.skipIf(process.platform === "win32")(
-  "imported readback labels the repository used for an empty query after an alias changes",
-  async () => {
-    await using f = await fixture();
-    const other = join(f.root, "other");
-    for (const repo of [f.repository, other])
-      await mkdir(join(repo, "child"), { recursive: true });
-    const entry = join(f.root, "entry");
-    await mkdir(entry);
-    const link = join(entry, "link");
-    const replacement = join(entry, "replacement");
-    await symlink(join(f.repository, "child"), link);
-    await symlink(join(other, "child"), replacement);
-    const cli = await expectCliExit(
-      0,
-      ["findings", "imported", `${link}${sep}..`, "--json"],
-      {
-        ...f.deps,
-        readLocalExternalFindings: async (selection, settings) => {
-          await rename(replacement, link);
-          return readLocalExternalFindings(selection, settings);
-        },
-      },
+test("imported readback labels the repository used for an empty query after an alias changes", async () => {
+  await using f = await fixture();
+  const other = join(f.root, "other");
+  for (const repo of [f.repository, other])
+    await mkdir(join(repo, "child"), { recursive: true });
+  const entry = join(f.root, "entry");
+  await mkdir(entry);
+  const link = join(entry, "link");
+  const replacement = join(entry, "replacement");
+  const windows = process.platform === "win32";
+  const pointTo = (repo: string, path: string) =>
+    symlink(
+      windows ? repo : join(repo, "child"),
+      path,
+      windows ? "junction" : "dir",
     );
-    expect(JSON.parse(cli.stdout)).toEqual({
-      repository: other,
-      findings: [],
-    });
-  },
-);
+  await pointTo(f.repository, link);
+  await pointTo(other, replacement);
+  const query = mock(runWorkbench);
+  const cli = await expectCliExit(
+    0,
+    ["findings", "imported", windows ? link : `${link}${sep}..`, "--json"],
+    {
+      ...f.deps,
+      readLocalExternalFindings: async (selection, settings) => {
+        if (windows) await unlink(link);
+        await rename(replacement, link);
+        return readLocalExternalFindings(selection, {
+          ...settings,
+          runWorkbench: query,
+        });
+      },
+    },
+  );
+  // Windows keeps the selected alias for display. Check the actual query too.
+  expect(query).toHaveBeenCalledTimes(1);
+  expect(query).toHaveBeenCalledWith(
+    expect.anything(),
+    ["read-external-findings"],
+    JSON.stringify({ repository: other }),
+  );
+  expect(JSON.parse(cli.stdout)).toEqual({
+    repository: windows ? link : other,
+    findings: [],
+  });
+});
 
 test.each([
   ["SIGINT", "json", 130],
