@@ -728,6 +728,10 @@ describe("pre-1.0 release policy", () => {
       body: 'BREAKING CHANGE: migrate to this configuration.\n```json\n{"newOption": true}\n```',
     },
     {
+      title: "fix: replace the flag",
+      body: "BREAKING CHANGE:\n```text\nReplace --old with --new.\n```",
+    },
+    {
       title: "fix: change defaults",
       body: "Details.\n\nBREAKING CHANGE: remove the old flag\n\nSigned-off-by: Example",
     },
@@ -744,6 +748,8 @@ describe("pre-1.0 release policy", () => {
   test.each([
     "Example:\n\n```text\nBREAKING CHANGE: sample\n```\n\nNo behavior changed.",
     "~~~text\n\nBREAKING-CHANGE: sample\n~~~",
+    "Refs #42\n```text\nBREAKING CHANGE: example\n```",
+    "BREAKING CHANGE:\n~~~text\n  \n~~~",
     "> BREAKING CHANGE: quoted example",
     "Example:\nBREAKING CHANGE: sample",
     "BREAKING CHANGE: sample\n\nNo behavior changed.",

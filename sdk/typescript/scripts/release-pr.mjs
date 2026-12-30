@@ -76,6 +76,8 @@ function hasBreakingFooter(body) {
     const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
     if (fence) {
       if (delimiter?.[1].startsWith(fence) && !delimiter[2].trim()) fence = "";
+      // Indent literal content so it can supply a value but never a new marker.
+      else if (inTrailers) trailers.push(" " + line);
       continue;
     }
     if (delimiter && (delimiter[1][0] === "~" || !delimiter[2].includes("`"))) {
