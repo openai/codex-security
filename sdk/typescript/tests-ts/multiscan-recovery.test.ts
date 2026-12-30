@@ -1189,15 +1189,8 @@ describe("multiscan", () => {
     },
   );
 
-  test.each([
-    "success",
-    "open failure",
-    "write failure",
-    "sync failure",
-    "close failure",
-  ])(
-    "settles the first receipt before starting a queued append (%s)",
-    async (outcome) => {
+  describe("concurrent receipts", () => {
+    async function checkQueuedAppend(outcome: string, signal?: AbortSignal) {
       const { paths, source } = await repositoryFixture("first");
       await appendFile(
         paths.input,
@@ -1262,9 +1255,16 @@ describe("multiscan", () => {
           }
         },
       );
-      const operation = runMultiscan(options(paths, security, { workers: 2 }));
+      const operation = runMultiscan(
+        options(paths, security, { workers: 2, signal }),
+      );
       try {
-        await closing.promise;
+        await Promise.race([
+          closing.promise,
+          operation.then(
+            throwing("Multiscan finished before both workers closed"),
+          ),
+        ]);
         expect(opensBeforeRelease).toBe(1);
         await expect(
           runMultiscan(options(paths, client(completeRun))),
@@ -1293,11 +1293,35 @@ describe("multiscan", () => {
         }
         await expectCleanup(paths.output);
       } finally {
+        firstPaused.resolve();
+        secondSerialized.resolve();
         release.resolve();
         await operation.catch(() => {});
       }
-    },
-  );
+    }
+
+    test.each([
+      "success",
+      "open failure",
+      "write failure",
+      "sync failure",
+      "close failure",
+    ])(
+      "settles the first receipt before starting a queued append (%s)",
+      (outcome) => checkQueuedAppend(outcome),
+    );
+
+    test("restores open when a queued append run aborts before worker startup", async () => {
+      const open = filesystem.open;
+      const failure = new Error("Stopped before startup");
+      await expect(
+        checkQueuedAppend("success", AbortSignal.abort(failure)),
+      ).rejects.toBe(failure);
+      expect(filesystem.open).toBe(open);
+      const file = await filesystem.open(fileURLToPath(import.meta.url), "r");
+      await file.close();
+    });
+  });
 
   test.each(["ordinary", "recovery"])(
     "records the current model of a failed %s scan only when it matches the draft",
