@@ -1,6 +1,6 @@
 import { statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
-import { historicalTime } from "./completion-time.ts";
+import { historicalTime, predatesHistory } from "./completion-time.ts";
 import { filesystemId, type gitGeneration } from "./git-generation.ts";
 
 type Identity = NonNullable<ReturnType<typeof gitGeneration>>;
@@ -86,19 +86,13 @@ export function macOwner(
       (digest !== null && !known(digest))
     )
       return;
-    if (!verified && !stored && row.target_revision !== "unversioned") {
-      for (const timestamp of [row.started_at, row.created_at]) {
-        const time = historicalTime(timestamp);
-        if (
-          !time ||
-          !live.predates(
-            BigInt(time.second) * 1_000_000_000n +
-              BigInt(time.fraction.slice(0, 9).padEnd(9, "0")),
-          )
-        )
-          return;
-      }
-    }
+    if (
+      !verified &&
+      !stored &&
+      row.target_revision !== "unversioned" &&
+      !predatesHistory(live.predates, [row.started_at, row.created_at])
+    )
+      return;
     if (
       (row.target_volume_uuid !== null &&
         row.target_volume_uuid !== volumes.target.uuid) ||
