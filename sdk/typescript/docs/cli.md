@@ -1288,7 +1288,9 @@ codex-security scan import /path/to/report --input-format csv --dry-run
 Supply exactly one input. CSV follows the
 [findings template](https://github.com/openai/codex-security/blob/main/examples/findings.csv).
 JSON accepts a complete `codex-security.findings` document or
-`{ "findings": [...] }` matching the findings schema. The CLI infers the format from a `.csv` or `.json` suffix.
+`{ "findings": [...] }` matching the findings schema. Both can be UTF-8, or
+UTF-16 with a byte order mark as saved by `>` in Windows PowerShell 5.1.
+The CLI infers the format from a `.csv` or `.json` suffix.
 Use `--input-format csv|json` to override it. Put `--json` after the filename
 to request JSON output. Existing scripts using `--csv FILE` or `--json FILE`
 can continue to select the input that way. The input must be a
@@ -1693,6 +1695,8 @@ Standard discovery, threat modeling and OSV and EPSS downloads. It stops
 before model work if no active results remain. Codex accepts active `fail` (default) and `review`
 results at any severity. It ignores absent results and accepted suppressions.
 Unreadable reports, malformed JSON and unsupported versions stop setup.
+Reports can be UTF-8, or UTF-16 with a byte order mark as saved by `>` in
+Windows PowerShell 5.1.
 Include rules and results in the report. Codex ignores links to external
 taxonomies such as CWE and rejects references to other external property files.
 

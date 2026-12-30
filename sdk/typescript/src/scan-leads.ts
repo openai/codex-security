@@ -22,6 +22,7 @@ import {
 import {
   acceptedSarifSuppression,
   array,
+  decodeScannerReport,
   optionalArray,
   record,
   requiredText,
@@ -218,7 +219,7 @@ function inputDigest(inputs: LeadSourcePreview[]) {
 // Keep complete runs together. Rules, artifacts and flow locations are referenced by index.
 function activeReport(bytes: Buffer) {
   try {
-    const input = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const input = decodeScannerReport(bytes);
     const report = record(JSON.parse(input), "SARIF report");
     if (report["version"] !== "2.1.0")
       throw new Error("Expected version 2.1.0.");
@@ -264,7 +265,8 @@ function activeReport(bytes: Buffer) {
     return {
       alerts,
       runs,
-      content: inactive ? Buffer.from(JSON.stringify(report)) : bytes,
+      // Reviewers read every report as UTF-8.
+      content: Buffer.from(inactive ? JSON.stringify(report) : input),
     };
   } catch (cause) {
     throw new ConfigurationError(

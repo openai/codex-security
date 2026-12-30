@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { prepareScanLeads } from "../src/scan-leads.js";
 import { reviewLeads } from "../src/lead-review.js";
@@ -140,6 +140,32 @@ test("a Flawfinder report that links to the CWE taxonomy supplies its inline res
 
   const results = [{ location: { uri: "results.sarif" } }];
   await expect(read({ taxonomies, results })).rejects.toThrow("self-contained");
+});
+
+test("a report saved by Windows PowerShell reaches the reviewer as UTF-8", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
+  const file = join(tmp.path, "alerts.sarif");
+  await writeJson(file, {
+    version: "2.1.0",
+    runs: [
+      {
+        tool: { driver: { name: "example" } },
+        results: [{ ruleId: "active", message: { text: "café" } }],
+      },
+    ],
+  });
+  const utf8 = await readFile(file);
+  const little = Buffer.from("\uFEFF" + utf8, "utf16le");
+  for (const bytes of [little, Buffer.from(little).swap16()]) {
+    await writeFile(file, bytes);
+    const leads = await prepareScanLeads({ leadSources: [file] }, tmp.path);
+    const [report] = leads!.supplied.values();
+    expect(report!.content).toEqual(utf8);
+  }
+  await writeFile(file, little.subarray(0, -1));
+  await expect(
+    prepareScanLeads({ leadSources: [file] }, tmp.path),
+  ).rejects.toThrow("Invalid SARIF 2.1.0 leads file");
 });
 
 test("a link from another run preserves result positions without exposing suppressed alerts", async () => {

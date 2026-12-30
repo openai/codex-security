@@ -24,6 +24,7 @@ import {
   recoverScanRegistration,
   type RegisteredScan,
 } from "./saved-scan-bootstrap.js";
+import { decodeScannerReport } from "./scanner-import.js";
 import {
   cleanupSdkDirectory,
   codexSecurityStateDirectory,
@@ -128,7 +129,7 @@ export async function importScan(
       signal,
     );
     const findings = await parseImportedFindings(
-      new TextDecoder("utf-8", { fatal: true }).decode(source),
+      decodeScannerReport(source),
       options.format,
       pluginRoot,
     );

@@ -385,7 +385,7 @@ export async function readScannerBytes(
 }
 
 /** Windows PowerShell redirection saves reports as UTF-16 with a BOM. */
-function decodeScannerReport(bytes: Buffer): string {
+export function decodeScannerReport(bytes: Buffer): string {
   return new TextDecoder(xmlEncoding(bytes), { fatal: true }).decode(bytes);
 }
 
