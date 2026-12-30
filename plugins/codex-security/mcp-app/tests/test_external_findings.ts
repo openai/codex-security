@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { constants, DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { migrationsThrough } from "./workbench-database-fixture.ts";
-import { importSource } from "./import-module.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
 import type * as External from "../src/workbench/external-findings.ts";
 import type * as Publications from "../src/workbench/external-finding-publications.ts";
@@ -375,6 +375,115 @@ test("restoring a gitfile restores its history without sharing it with a differe
   writeFileSync(marker, original);
   assert.deepEqual(read(), history);
   assert.equal(storeExternalFindings(db, input, updated).counts.unchanged, 2);
+});
+
+// Report the same files as if their volume had been mounted again.
+function remount(t: TestContext, repository: string) {
+  const next = { device: 0n, birth: (time: bigint) => time };
+  for (const name of ["statSync", "lstatSync"] as const) {
+    const read = fs[name] as (
+      ...args: unknown[]
+    ) => fs.Stats | fs.BigIntStats | undefined;
+    t.mock.method(fs, name, (...args: unknown[]) => {
+      const info = read(...args);
+      if (
+        info &&
+        "birthtimeNs" in info &&
+        String(args[0]).startsWith(repository)
+      ) {
+        info.dev += next.device;
+        info.birthtimeNs = next.birth(info.birthtimeNs);
+      }
+      return info;
+    });
+  }
+  syncBuiltinMocks(t);
+  return next;
+}
+
+for (const interrupted of [false, true]) {
+  test(`${interrupted ? "an interrupted import" : "imported history"} survives a new device number for the same checkout`, async (t) => {
+    const db = open(t);
+    const { repository, swap } = await checkoutPair(".", true);
+    const volume = remount(t, repository);
+    const input = { ...batch(), repository };
+    // A checkout swap after COMMIT leaves the import's config pin in place.
+    if (interrupted) swapAtCommit(t, db, "after", swap);
+    const { importId, findings } = storeExternalFindings(db, input, created);
+    if (interrupted) swap();
+    const { id, version } = findings[0];
+    const publish = (receiptId: string) =>
+      recordExternalFindingPublications(
+        db,
+        {
+          repository,
+          cloudApiUrl: "https://service.example",
+          accountId: "account",
+          destinationId: "project",
+          entries: [{ id, version, receiptId, outcome: "created" }],
+        },
+        created,
+      ).recorded;
+    assert.equal(publish("original"), 1);
+    const { publications } = listExternalFindingPublications(db, {
+      repository,
+    });
+
+    volume.device = 1n;
+    assert.deepEqual(
+      listExternalFindings(db, { repository, importId }).findings,
+      findings,
+    );
+    assert.equal(listExternalImports(db, { repository }).imports.length, 1);
+    assert.deepEqual(
+      listExternalFindingPublications(db, { repository }).publications,
+      publications,
+    );
+    const again = storeExternalFindings(db, input, updated);
+    assert.equal(again.counts.unchanged, 2);
+    assert.deepEqual(
+      again.findings.map((finding) => finding.id),
+      findings.map((finding) => finding.id),
+    );
+  });
+}
+
+for (const [name, first, second] of [
+  ["has another creation time", 1n, 2n],
+  ["has no creation time", 0n, 0n],
+] as const) {
+  test(`a checkout on another volume stays separate when it reuses the inode and ${name}`, async (t) => {
+    const db = open(t);
+    const { repository } = await checkoutPair(".", true);
+    const volume = remount(t, repository);
+    const input = { ...batch(), repository };
+    volume.birth = () => first;
+    const { importId } = storeExternalFindings(db, input, created);
+    volume.device = 1n;
+    volume.birth = () => second;
+    assert.deepEqual(listExternalFindings(db, { repository }).findings, []);
+    assert.deepEqual(listExternalImports(db, { repository }).imports, []);
+    assert.throws(
+      () => listExternalFindings(db, { repository, importId }),
+      /selected repository/iu,
+    );
+    assert.equal(storeExternalFindings(db, input, updated).counts.created, 2);
+  });
+}
+
+test("a new device number while confirming an import rolls it back", async (t) => {
+  const db = open(t);
+  const { repository } = await checkoutPair(".", true);
+  const volume = remount(t, repository);
+  assert.throws(
+    () =>
+      storeExternalFindings(db, { ...batch(), repository }, created, () => {
+        volume.device = 1n;
+      }),
+    /checkout changed/iu,
+  );
+  volume.device = 0n;
+  assert.deepEqual(listExternalFindings(db, { repository }).findings, []);
 });
 
 test("offline history cannot authorize a pinned selection or receipt write during a checkout swap", async (t) => {

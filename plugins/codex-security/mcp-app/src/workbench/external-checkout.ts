@@ -13,10 +13,12 @@ import { requireSqlite } from "../sqlite";
 import { enclosingCheckouts } from "./git-generation";
 import { transaction, type SyncValue } from "./transaction";
 
+// A restart or remount can give the same volume a new device number. Save the
+// number only when no creation time can tell a replacement checkout apart.
 function stamp(info?: BigIntStats, detail: string | bigint = "") {
   if (!info) return;
   const { dev, ino, birthtimeNs } = info;
-  return [dev, ino, birthtimeNs, detail].join(":");
+  return [birthtimeNs ? "" : dev, ino, birthtimeNs, detail].join(":");
 }
 
 function checkout(path: string) {
@@ -53,18 +55,12 @@ function checkout(path: string) {
       "sha256",
       JSON.stringify([path, stamp(directory), stamp(git, pointer)]),
     ),
+    // Device numbers are stable while an import is being confirmed.
+    devices: [directory.dev, git?.dev, config?.dev],
     gitfileCtime: git?.isFile() ? git.ctimeNs : undefined,
     config: stamp(config, config?.ctimeNs),
     // A rename changes ctime even when restoring the original file.
-    configKey: config
-      ? [
-          config.dev,
-          config.ino,
-          config.birthtimeNs,
-          config.mtimeNs,
-          config.size,
-        ].join(":")
-      : "",
+    configKey: stamp(config, `${config?.mtimeNs}:${config?.size}`) ?? "",
   };
 }
 

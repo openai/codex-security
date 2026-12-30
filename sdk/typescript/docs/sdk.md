@@ -1019,7 +1019,9 @@ it rolls back the batch. Prepare a new preview before saving.
 The workbench associates imported findings, versions and publication
 receipts with the checkout directory and its Git metadata at the selected
 path. A replacement checkout has separate history, even with the same
-remote. Restore the original checkout at that path to resume the original
+remote. Restarting or remounting the volume keeps the history if the filesystem
+records creation times. Otherwise, a new device number starts separate history.
+Restore the original checkout at that path to resume the original
 import. If the checkout has been removed, local readback by path is available
 when the history identifies a single checkout. Selecting pinned versions for
 publication and recording receipts require the checkout to be present.
