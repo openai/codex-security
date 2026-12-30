@@ -65,7 +65,7 @@ export async function finalizeScanUsage(
       db,
       state,
       scanId,
-      JSON.parse(String(row.ended)),
+      JSON.parse(String(row.ended)) as string,
       { threadId, turnId },
     );
     const context = await readContext();

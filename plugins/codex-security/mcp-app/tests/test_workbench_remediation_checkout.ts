@@ -560,6 +560,10 @@ linuxTest(
   async (t) => {
     const { git, targetPath, scanId, db } = await scannedRepo(t);
     const slot = join(targetPath, "slot");
+    await assert.rejects(
+      snapshot(db, scanId, undefined, undefined, '"slot"'),
+      /Invalid saved remediation replay paths/u,
+    );
     await writeFile(slot, "staged");
     git("add", "slot");
     await rm(slot);

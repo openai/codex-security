@@ -167,7 +167,7 @@ function sourceLine(value: unknown, coerceStrings: boolean): number | null {
   return position(value, "Semgrep source line");
 }
 
-export function parseSemgrepResponse(json: string): Record<string, unknown> {
+function parseSemgrepResponse(json: string): Record<string, unknown> {
   return responseRecord(
     parseHostedScannerJson(json.replace(/^\uFEFF/u, "")),
     "Semgrep API response",
