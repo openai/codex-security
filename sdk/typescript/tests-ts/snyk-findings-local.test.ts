@@ -198,6 +198,22 @@ test("Snyk checks clean reports and every project against the local checkout", a
   expect((await fixture.prepare()).preview.findings).toHaveLength(1);
 });
 
+test("a reader URL cannot hide a different Azure repository in Snyk SARIF", async () => {
+  const url = "https://dev.azure.com/example/project/_git/repo";
+  await using fixture = await checkout(
+    "git@ssh.dev.azure.com:v3/example/project/repo",
+  );
+  const input = snykSarif();
+  const run = {
+    ...input.runs[0],
+    versionControlProvenance: [{ repositoryUri: url + ".git" }],
+  };
+  const selected = normalizeSnykSarif({ ...input, runs: [run] });
+  await expect(
+    fixture.prepareNormalized(selected, { sourceRepositories: [{ url }] }),
+  ).rejects.toThrow("does not match the normalized finding source");
+});
+
 test("a Snyk plugin export requires its original SSH port", async () => {
   const remote = (port: number) =>
     `ssh://git@github.example.test:${port}/example/project.git`;

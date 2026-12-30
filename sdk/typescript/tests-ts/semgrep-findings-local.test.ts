@@ -224,6 +224,38 @@ function sarifWithRepositories(urls: string[]) {
   };
 }
 
+test.each([
+  ["repo", "repo.git"],
+  ["repo.git", "repo"],
+] as const)(
+  "checks the declaration and retained SARIF provenance for Azure SSH repository %s",
+  async (name, other) => {
+    const base = "https://dev.azure.com/example/project/_git/";
+    await using fixture = await localReportFixture(
+      "report.sarif",
+      { provider: "semgrep", sourceKey: "project" },
+      { remote: "git@ssh.dev.azure.com:v3/example/project/" + name },
+    );
+    const options = { sourceRepositoryUrl: base + name };
+    const normalize = (repo: string) =>
+      normalizeSemgrepSarif(sarifWithRepositories([base + repo]), options);
+    const exact = normalize(name);
+    expect(
+      (await fixture.prepareNormalized(exact, options)).matchesRepositoryRemote,
+    ).toBe(true);
+    await expect(
+      fixture.prepareNormalized(exact, { sourceRepositoryUrl: base + other }),
+    ).rejects.toThrow("does not match");
+    const conflict = normalize(other);
+    await expect(fixture.prepareNormalized(conflict, options)).rejects.toThrow(
+      "does not match",
+    );
+    await expect(fixture.prepareNormalized(conflict)).rejects.toThrow(
+      "does not match",
+    );
+  },
+);
+
 test("a private SARIF capture needs independent provenance for the second case-distinct reference", async () => {
   const sourceRepositoryUrl = "https://git.example.test/team/project";
   const original = "https://git.example.test/Team/Project";

@@ -685,6 +685,11 @@ async function inspectHostedCheckout(
   return { hasMetadata: true, remotes };
 }
 
+// Keep the raw path, including any literal .git in the Azure repository name.
+function azureSourcePath(url: string) {
+  return /^https:\/\/dev\.azure\.com(?::443)?(\/.+?)\/?$/iu.exec(url)?.[1];
+}
+
 /** @internal Check imported source claims against the selected checkout. */
 export async function requireMatchingRepository(
   repository: string,
@@ -701,6 +706,7 @@ export async function requireMatchingRepository(
     possibleSshHost?: string;
     fetchRemotes?: readonly ConfiguredFetchRemote[];
     isCheckmarxSource?: (url: string) => boolean;
+    checkAzureSources?: () => void;
   },
 ): Promise<boolean> {
   const { sources, snyk, isCheckmarxSource } = options;
@@ -749,6 +755,7 @@ export async function requireMatchingRepository(
     if (verified) comparable.push(verified);
     else if (!/[\s\\\p{Cc}?#]/u.test(remote)) unverified.push(remote);
   }
+  let usedAzureAlias = false;
   for (const source of sources) {
     const strict = options.strictSources?.get(source.url);
     const bound = boundProvider || strict !== undefined;
@@ -760,14 +767,15 @@ export async function requireMatchingRepository(
     const target = identity(source.url);
     if (target && targets.some((remote) => matchingRemote(remote, target)))
       continue;
-    // Keep the raw path, including any literal .git in the Azure repository name.
-    const azurePath =
-      !bound &&
-      /^https:\/\/dev\.azure\.com(?::443)?(\/.+?)\/?$/iu.exec(source.url)?.[1];
+    const azurePath = !bound && azureSourcePath(source.url);
     if (azurePath) {
       const url = `https://dev.azure.com${azurePath}`;
-      if (comparable.some((remote) => verifiedGitUrl(remote, "azure") === url))
+      if (
+        comparable.some((remote) => verifiedGitUrl(remote, "azure") === url)
+      ) {
+        usedAzureAlias = true;
         continue;
+      }
     }
     allSourcesMatched = false;
     // A custom SSH upstream can agree with a manual mapping even when a
@@ -779,6 +787,7 @@ export async function requireMatchingRepository(
       continue;
     if (targets.length || configured.length) throw mismatch(source.url);
   }
+  if (usedAzureAlias) options.checkAzureSources?.();
   return allSourcesMatched;
 }
 
@@ -1650,6 +1659,10 @@ export async function prepareLocalImport(
         "The normalized repository does not match the Snyk reader's repository.",
       );
   }
+  const sourceMismatch = () =>
+    new CodexSecurityError(
+      "The declared repository does not match the normalized finding source.",
+    );
   if (normalizedSource && !snyk) {
     if (
       !sameRepositories([normalizedSource, ...sources.keys(), ...known]) ||
@@ -1657,11 +1670,31 @@ export async function prepareLocalImport(
         (source) => !semgrepReferenceMatches(source, normalizedSource),
       )
     )
-      throw new CodexSecurityError(
-        "The declared repository does not match the normalized finding source.",
-      );
+      throw sourceMismatch();
     if (!hosted.length && !sources.size)
       sources.set(normalizedSource, { url: normalizedSource });
+  }
+  // Ordinary Git identity folds a trailing .git. When relying on the Azure
+  // SSH alias, also check claims folded into a reader's repository URL.
+  function checkAzureSources() {
+    const paths = new Set(Array.from(sources.keys(), azureSourcePath));
+    if (normalizedSource) {
+      paths.add(azureSourcePath(normalizedSource));
+      for (const url of known) paths.add(azureSourcePath(url));
+      if (paths.size > 1) throw sourceMismatch();
+      return;
+    }
+    if (parsedInput || (provider !== "semgrep" && provider !== "snyk")) return;
+    for (const finding of current.findings) {
+      const claims =
+        provider === "semgrep"
+          ? semgrepSarifRepositories(finding)
+          : localFindingRepositories(provider, finding);
+      for (const claim of claims) {
+        const path = azureSourcePath(claim.url);
+        if (path && !paths.has(path)) throw sourceMismatch();
+      }
+    }
   }
   const ordinarySources = [...sources.values()];
   // A reader can identify the VCS for both a hosted project and an ordinary row.
@@ -1683,6 +1716,7 @@ export async function prepareLocalImport(
           ...workbenchOptions,
           signal: dependencies.signal,
           sources: ordinarySources,
+          checkAzureSources,
           strictSources,
           hosted,
           snyk,
