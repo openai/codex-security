@@ -204,11 +204,12 @@ export function renderServiceNowAvit(
         : level[0]!.toUpperCase() + level.slice(1),
     );
     values.set("CWE CATEGORY", cwe?.toUpperCase() ?? "");
-    values.set("VULNERABILITY ID", cwe ? "" : finding.findingId);
+    values.set("VULNERABILITY ID", cwe ? "" : csvCell(finding.findingId));
     values.set("STEPS TO REPRODUCE", narrative(csvCell(steps)));
-    const capped = narrative(details);
+    const safeDetails = csvCell(details);
+    const capped = narrative(safeDetails);
     values.set("TECHNICAL DETAILS", capped);
-    if (capped !== details && chains.length) {
+    if (capped !== safeDetails && chains.length) {
       warning =
         "ServiceNow’s 1,000-character limit shortened Technical details for a finding with an attack chain. See the full scan report for the complete finding." +
         EOL;
