@@ -519,7 +519,11 @@ function addIssueWeaknesses(
   );
   return validateEnrichedExternalEvidence({ ...evidence }, target, {
     ...(evidence.details && {
-      details: { ...evidence.details, weakness_ids: weaknesses },
+      details: {
+        ...evidence.details,
+        weakness_ids:
+          target === "cloud" ? weaknesses.slice(0, 100) : weaknesses,
+      },
     }),
     source_data: { ...source, findings },
   });

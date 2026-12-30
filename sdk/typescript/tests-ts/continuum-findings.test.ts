@@ -534,6 +534,26 @@ test("a Continuum issue lists the weaknesses of its linked findings", async () =
   expect(weaknesses(published)).toEqual(expected);
 });
 
+test("Cloud limits the issue's unique CWEs but retains each finding's IDs", () => {
+  const ids = Array.from({ length: 101 }, (_, i) => `CWE-${i + 1}`);
+  const [second, first] = issueRow.findings;
+  const report = withIssue({
+    findings: [
+      { ...second, cweIds: ids.slice(50) },
+      { ...first, cweIds: ids.slice(0, 51) },
+    ],
+  });
+  const stored = local(report).findings[0]!;
+  expect(stored.evidence.details?.weakness_ids).toEqual(ids);
+  const cloud = normalize(report).findings[0]!.evidence;
+  expect(cloud.details?.weakness_ids).toEqual(ids.slice(0, 100));
+  expect(cloud.source_data?.["findings"]).toMatchObject([
+    { cweIds: ids.slice(0, 51) },
+    { cweIds: ids.slice(50) },
+  ]);
+  expect(publishStoredCapture(stored).findings[0]!.evidence).toEqual(cloud);
+});
+
 test("linked CWEs cannot displace validation at the Cloud issue limit", () => {
   const finding = continuumDetail();
   const ids = finding.cweIds;
