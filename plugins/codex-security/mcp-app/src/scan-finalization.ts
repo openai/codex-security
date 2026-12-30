@@ -5,6 +5,7 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import {
   findingsWithinScope,
   parseCurrentFindings,
+  SPLIT_SIBLINGS,
 } from "./artifact-scan-draft";
 import {
   canonicalManifestBytes,
@@ -16,7 +17,6 @@ import {
   deriveFindingIdentity,
   portableRelativePath,
   SealedContractError,
-  SPLIT_SIBLINGS,
 } from "./contract-values";
 import { exportScanArtifact } from "./artifact-export";
 import { findingsSarif } from "./findings-sarif";

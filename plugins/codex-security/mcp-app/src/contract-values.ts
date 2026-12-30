@@ -18,10 +18,6 @@ export interface LoadedContract {
   review: ScanReview;
 }
 
-/** A split without every saved version leaves the old finding active as well. */
-export const SPLIT_SIBLINGS =
-  "To split siblings, resubmit one unchanged. Give every other one a distinct identity.instance and a provenance.previousFindings array with complete copies of all its saved versions.";
-
 export class SealedContractError extends Error {
   readonly #rejection?: { reason: string; location?: string };
   get rejection() {

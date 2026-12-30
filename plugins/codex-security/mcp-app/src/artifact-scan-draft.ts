@@ -20,7 +20,6 @@ import {
   safeRelativePath,
   SEALED_DEFERRED_PATH_RULE,
   sha256Text,
-  SPLIT_SIBLINGS,
 } from "./contract-values.js";
 import {
   coverageReceiptComponents,
@@ -3518,9 +3517,13 @@ export function scanFindingIdentity(finding: JsonObject): string {
   return locationIdentity(finding);
 }
 
+export const SPLIT_SIBLINGS =
+  "To split distinct findings, resubmit one unchanged. Give each other finding a distinct identity.instance and put full copies of all its saved versions directly in provenance.previousFindings, omitting nested previousFindings. If the old and corrected identities were already saved together, report the conflict instead.";
+
 function repeatedIdentityWarnings(findings: JsonObject[]) {
-  const named = findings.keys().filter((index) => findings[index].identity);
-  return Map.groupBy(named, (index) => scanFindingIdentity(findings[index]))
+  return Map.groupBy(findings.keys(), (index) =>
+    scanFindingIdentity(findings[index]),
+  )
     .values()
     .filter((rows) => rows.length > 1)
     .map(
