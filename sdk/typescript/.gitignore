@@ -25,6 +25,7 @@
 /src/launch-profile-files.ts
 /src/models.ts
 /src/repository-origin.ts
+/src/scan-archive-path.ts
 /src/scan-cost-schema.ts
 /src/scan-time-budget.ts
 /src/sqlite.ts
