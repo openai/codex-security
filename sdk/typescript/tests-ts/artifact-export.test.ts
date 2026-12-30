@@ -25,6 +25,7 @@ import {
   writeThreatModel,
 } from "../src/artifact-export.js";
 import { reseal } from "./support/sealed-scan.js";
+import { trackingFixture } from "./support/tracking-fixture.js";
 import { writeCompactJson } from "./support/json.js";
 import {
   copyCompletedScan,
@@ -151,6 +152,20 @@ describe("offline artifact export", () => {
       }
     },
   );
+
+  test("AVIT rejects a formula ID before writing even the first valid finding", async () => {
+    const scan = await trackingFixture(await fixtures.temporaryDirectory(), 2);
+    const second = scan.findings.findings[1]!;
+    second.taxonomy.cwe = [];
+    second.findingId = "=1+1";
+    await scan.save();
+
+    const output = new PassThrough();
+    await expect(
+      runArtifactExport(projection(scan.scanDir, "servicenow-avit"), output),
+    ).rejects.toThrow("findingId");
+    expect(output.read()).toBeNull();
+  });
 
   test("matches GitHub line hashes across chunk and newline boundaries", async () => {
     const sourceRoot = await fixtures.temporaryDirectory();

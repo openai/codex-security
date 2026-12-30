@@ -29,7 +29,7 @@ Use one agent for the Dockerfile and proposed tests. Keep the acceptance decisio
 
 Use full sha256 IDs for immutable local Docker images. Supply only synthetic, non-secret env and args shared by both deployments.
 
-List up to 32 distinct paths in `state`. Include every `VOLUME` declared by `source`, `app` or `dev`. Use `[]` for a stateless workload without volumes. Both targets must run the workload with the shared arguments. Use the same architecture and variant as the source.
+List up to 32 distinct absolute paths in `state`. Include every `VOLUME` declared by `source`, `app` or `dev`. Omit trailing slashes. For example, use `/data` for `VOLUME /data/`. Use `[]` for a stateless workload without volumes. Both targets must run the workload with the shared arguments. Use the same architecture and variant as the source.
 
 ```json
 {

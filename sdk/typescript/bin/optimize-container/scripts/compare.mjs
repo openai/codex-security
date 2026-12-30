@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { realpathSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, posix, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
@@ -447,9 +447,12 @@ async function exercise(plan, result, reference, identity, seedFrom) {
   );
 }
 
-function checkVolumes(image, state) {
+export function checkVolumes(image, state) {
+  // Docker cleans each declared path before looking for an existing mount.
   requireThat(
-    Object.keys(image.Config.Volumes ?? {}).every((v) => state.includes(v)),
+    Object.keys(image.Config.Volumes ?? {}).every((path) =>
+      state.includes(posix.normalize(path).replace(/\/$/, "")),
+    ),
     "Include every declared VOLUME in state",
   );
 }
