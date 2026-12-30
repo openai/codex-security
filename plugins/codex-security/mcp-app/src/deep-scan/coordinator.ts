@@ -20,6 +20,7 @@ import {
   parseScanUnion,
   addScanCoverage,
   parseStoredScanDraft,
+  readUnfinishedDraft,
   scanUnionToDraft,
   validateDiscoveryArtifacts,
   type ScanUnion,
@@ -695,6 +696,9 @@ export class DeepScanCoordinator {
       persisted.filter((w) => w.mergeState === "merged").map((w) => w.id),
     );
     let batch = accepted.filter((w) => !merged.has(w.id));
+    const unfinished = persisted
+      .filter((w) => w.kind === "discovery" && w.status === "canceled")
+      .map((w) => w.artifactDir);
     const checkpointNumber = (resultPath: string) =>
       workerLabelSequence(
         relative(this.artifacts.dedupRoot, resultPath).split(sep)[0]!,
@@ -835,6 +839,9 @@ export class DeepScanCoordinator {
           !deadline.aborted && streak >= config.stopAfterNoNew
             ? "saturated"
             : "capped";
+        // At the time limit the workbench keeps these findings itself.
+        if (!deadline.aborted)
+          await this.noteUnmergedFindings(result, unfinished);
         return { reason, result: resultPath ? result : undefined, resultPath };
       }
 
@@ -858,6 +865,7 @@ export class DeepScanCoordinator {
           acceptedCount++;
         } else if (outcome.status === "failed") {
           recordOutcome({ kind: outcome.kind, message: outcome.error.message });
+          unfinished.push(outcome.artifactDir);
           this.log({
             event: "discovery_worker_replaced",
             scanId,
@@ -871,6 +879,39 @@ export class DeepScanCoordinator {
         }
       }
     }
+  }
+
+  // A completed scan reports only merged findings. Say where a worker that
+  // never finished left others so the user can still review them.
+  private async noteUnmergedFindings(result: ScanUnion, outputs: string[]) {
+    const { scanDir } = this.artifacts;
+    const notes: string[] = [];
+    for (const output of outputs) {
+      const worker = `Discovery worker ${basename(dirname(output))} stopped before finishing its review.`;
+      try {
+        const saved = await readUnfinishedDraft(
+          this.artifacts,
+          output,
+          this.state.scanId,
+        );
+        const count = saved ? this.scopedFindings(saved.draft).length : 0;
+        if (!saved || !count) continue;
+        const path = relative(scanDir, saved.path).split(sep).join("/");
+        notes.push(
+          count === 1
+            ? `${worker} Its 1 saved finding was not merged into this report. Review it in ${path}.`
+            : `${worker} Its ${count} saved findings were not merged into this report. Review them in ${path}.`,
+        );
+      } catch (error) {
+        this.logFailure("unfinished_worker_unreadable", error);
+        notes.push(`${worker} Its saved results could not be read.`);
+      }
+    }
+    if (notes.length)
+      result.scope = {
+        ...result.scope,
+        limitations: [...(result.scope?.limitations ?? []), ...notes],
+      };
   }
 
   private async mergeAcceptedBatch(

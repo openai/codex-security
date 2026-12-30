@@ -54,6 +54,7 @@ export type DiscoveryOutcome =
   | {
       status: "failed";
       workerId: string;
+      artifactDir: string;
       kind: DeepScanReplaceableFailureKind;
       error: Error;
     };
@@ -168,7 +169,7 @@ export class DeepScanWorkerRunner {
         return { status: "canceled", workerId };
       const { kind, error } = outcome;
       if (!kind) throw error;
-      return { status: "failed", workerId, kind, error };
+      return { status: "failed", workerId, artifactDir, kind, error };
     }
 
     this.options.log({

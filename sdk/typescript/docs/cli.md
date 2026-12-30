@@ -1847,6 +1847,9 @@ completed scans that added no findings. `--max-discovery-runs` includes failed
 runs. On resume, a scan capped at three can start a fourth run to replace
 one interrupted by coordinator shutdown.
 `--max-time` stops discovery and returns the findings from completed scans.
+If a worker fails or is interrupted after saving findings, a completed Deep Scan
+does not add them to its results. The report's limitations name the saved file
+so you can review them.
 
 For TypeScript, see the [SDK Deep Scan example](sdk.md#configure-deep-scans).
 
