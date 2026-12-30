@@ -425,7 +425,10 @@ test(
       ],
       { cwd: root },
     );
-    assert.deepEqual(list(join(dir, "moved")), ["main"]);
+    const moved = join(dir, "moved");
+    assert.deepEqual(list(moved), ["main"]);
+    record(moved, "moved");
+    assert.deepEqual(list(root), ["main", "moved"]);
   },
 );
 
