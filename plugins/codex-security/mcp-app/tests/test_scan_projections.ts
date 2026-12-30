@@ -507,11 +507,15 @@ test("SARIF line hashes tolerate invalid UTF-8 and skip missing files, directori
   await writeFile(join(source, "control.ts"), "root control\n");
   await writeFile(join(source, "legacy.ts"), Buffer.from([0xff, 0x0a]));
   await writeFile(join(source, ".git"), "gitdir: ../private\n");
-  const paths = ["src/control.ts", "src/legacy.ts", "none", "src", "src/.git"];
-  if (process.platform !== "win32") {
-    await symlink(join(source, "control.ts"), join(root, "alias.ts"));
-    paths.push("alias.ts");
-  }
+  await symlink(join(source, "control.ts"), join(root, "alias.ts"), "file");
+  const paths = [
+    "src/control.ts",
+    "src/legacy.ts",
+    "none",
+    "src",
+    "src/.git",
+    "alias.ts",
+  ];
   const locations = paths.map((path) => ({ path, startLine: 1 }));
   const hashes = await sarifSourceHashes(Buffer.from(root), locations);
   assert.equal(hashes.get(locations[0]), "41499a4b14756ba2:1");
@@ -520,15 +524,16 @@ test("SARIF line hashes tolerate invalid UTF-8 and skip missing files, directori
 });
 
 test("Windows SARIF export keeps stream and device locations without reading them for line hashes", async (t) => {
-  const { findingsSarif: windowsSarif } = await importSource(
-    "src/findings-sarif.ts",
-    { define: { "process.platform": '"win32"' } },
-  );
+  let windowsSarif = findingsSarif;
   const root = await testDirectories(t).create("sarif-stream-");
   const source = Buffer.from(root);
   const streamPath = "source.ts:notes";
   await writeFile(join(root, "source.ts"), "root control\n");
   if (process.platform !== "win32") {
+    ({ findingsSarif: windowsSarif } = await importSource(
+      "src/findings-sarif.ts",
+      { define: { "process.platform": '"win32"' } },
+    ));
     const location = { path: streamPath, startLine: 1 };
     await writeFile(join(root, location.path), "fixture notes\n");
     assert.ok((await sarifSourceHashes(source, [location])).has(location));
