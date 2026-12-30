@@ -54,11 +54,7 @@ type PatchGit = (
 /** Do not record files that a sparse checkout leaves out as deleted. */
 export async function skipSparseFiles(worktree: PatchGit, sparse: Set<string>) {
   if (!sparse.size) return;
-  const missing = await worktree(
-    ["-c", "core.quotePath=true", "ls-files", "--full-name", "--deleted"],
-    undefined,
-    false,
-  );
+  const missing = await worktree(["ls-files", "--deleted"], undefined, false);
   const skipped = missing.split("\n").filter((path) => sparse.has(path));
   if (skipped.length)
     await worktree(
@@ -258,11 +254,19 @@ export async function applyMultiPassWinner(
   );
   const after = await worktree(["write-tree"]);
   const paths = await checkPatchDirectories(repository, numstat);
-  const absent = paths.find((path) => sparse.has(path));
-  if (absent)
-    throw new CodexSecurityError(
-      `The patch changes ${absent}, which is not in the sparse checkout. No patch was applied.`,
+  if (sparse.size) {
+    // Compare Git-quoted names, including deletions hidden by a rename.
+    const changed = await worktree(
+      ["diff-tree", "-r", "--name-only", "--no-renames", before, after],
+      undefined,
+      false,
     );
+    const absent = changed.split("\n").find((path) => sparse.has(path));
+    if (absent)
+      throw new CodexSecurityError(
+        `The patch changes ${absent}, which is not in the sparse checkout. No patch was applied.`,
+      );
+  }
   if (!snapshot && !(await matchesPatchPaths(worktree, paths, before)))
     throw new CodexSecurityError(
       "The checkout changed on a reviewed path. No patch was applied.",

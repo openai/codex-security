@@ -12389,6 +12389,40 @@ async function runPatchRiskAssessment(
   }
 }
 
+// Read the caller's index before any edits. Enabling sparse checkout clears
+// skip-worktree in memory for present files, so subsequent deletions count.
+async function sparseFiles(
+  git: (args: string[], trim?: boolean) => Promise<string>,
+) {
+  const config = [
+    "-c",
+    "core.quotePath=true",
+    "-c",
+    "core.sparseCheckout=true",
+  ];
+  const entries = await git([...config, "ls-files", "-t"], false);
+  const sparse = new Set<string>();
+  for (const entry of entries.split("\n"))
+    if (entry.startsWith("S ")) sparse.add(entry.slice(2));
+  if (sparse.size && (await hasGitHead(git))) {
+    // Roles start from HEAD even when the index has a newer version.
+    // --missing=print prevents lazy fetching. --quiet emits only missing IDs.
+    const missing = await git([
+      "--no-replace-objects",
+      "rev-list",
+      "--objects",
+      "--missing=print",
+      "--quiet",
+      "HEAD^{tree}",
+    ]);
+    if (missing)
+      throw new CodexSecurityError(
+        "Multi-pass patch needs files missing from the sparse checkout's object store. Download the omitted files or use a full clone.",
+      );
+  }
+  return sparse;
+}
+
 interface PrivateGit {
   environment: NodeJS.ProcessEnv;
   /** Tracked files that a sparse checkout leaves out, in Git's quoted format. */
@@ -12451,10 +12485,7 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
       capturePatchTarget(repository, dependencies, false),
     // A private index alone still consults checkout filters, even during
     // write-tree. Only share the object store with the caller's repository.
-    async privateGit(
-      repository: string,
-      autocrlf: string,
-    ): Promise<PrivateGit> {
+    async privateGit(repository: string, autocrlf: string) {
       const format = await dependencies.runRepositoryCommand(
         "git",
         ["rev-parse", "--show-object-format"],
@@ -12492,13 +12523,9 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
         { environment },
       );
       // For local-only patches the snapshot wrapper redirects writes to its private store.
-      const git = {
+      return {
         ...environment,
         GIT_OBJECT_DIRECTORY: await sourceObjects(repository),
-      };
-      return {
-        environment: git,
-        sparse: await sparseFiles(repository, dependencies, git),
       };
     },
     get directory() {
@@ -12520,63 +12547,6 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
       }
     },
   };
-}
-
-// Only the checkout's own index knows which files are left out. Read it before
-// patching, because a patch can also delete files outside the sparse area.
-async function sparseFiles(
-  repository: string,
-  dependencies: CliDependencies,
-  environment: NodeJS.ProcessEnv,
-) {
-  const git = (args: string[]) =>
-    dependencies.runRepositoryCommand(
-      "git",
-      ["-c", "core.quotePath=true", ...args],
-      repository,
-      { trim: false },
-    );
-  const entries = await git([
-    // Git then ignores the flag of files that are present.
-    ...["-c", "core.sparseCheckout=true"],
-    ...["ls-files", "-t", "--stage", "--full-name"],
-  ]);
-  const files = new Map(
-    [...entries.matchAll(/^S (\d+) (\w+) 0\t(.+)$/gmu)].map(
-      ([, mode, oid, path]) => [path!, { mode: mode!, oid: oid! }],
-    ),
-  );
-  if (!files.size) return new Set<string>();
-  // Snapshots start from HEAD, so use its version of files with staged changes.
-  if (await hasGitHead(git)) {
-    const staged = await git([
-      "diff-index",
-      "--cached",
-      "--no-abbrev",
-      "--no-renames",
-      "HEAD",
-    ]);
-    for (const [, mode, oid, path] of staged.matchAll(
-      /^:(\d+) \d+ (\w+) \w+ \w\t(.+)$/gmu,
-    ))
-      if (files.has(path!)) files.set(path!, { mode: mode!, oid: oid! });
-  }
-  // A partial clone may lack their contents, so the models cannot get them.
-  const objects = await dependencies.runRepositoryCommand(
-    "git",
-    ["cat-file", "--batch-check=%(objectname)"],
-    repository,
-    {
-      environment,
-      input: [...files.values()].map(({ oid }) => oid + "\n").join(""),
-    },
-  );
-  const available = new Set(objects.split("\n"));
-  return new Set(
-    [...files]
-      .filter(([, { mode, oid }]) => mode === "160000" || available.has(oid))
-      .map(([path]) => path),
-  );
 }
 
 type PatchIndexGit = (
@@ -13834,7 +13804,10 @@ async function runMultiPassPatches(
     "--default=false",
     "core.autocrlf",
   ]);
-  const privateGit = await snapshots.privateGit(repository, newline);
+  const privateGit = {
+    environment: await snapshots.privateGit(repository, newline),
+    sparse: await sparseFiles(config),
+  };
   const autocrlf = newline === "false" ? undefined : newline;
   // Local batches keep full LFS assets. Compare pointers only against HEAD.
   const snapshotOptions =

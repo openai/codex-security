@@ -3,11 +3,13 @@ import { assessment } from "./support/patch-risk.js";
 import { afterEach, expect, test } from "bun:test";
 import { git, initGitFixture, trackLfsPointers } from "./git-fixture.js";
 import { once } from "node:events";
+import { pathToFileURL } from "node:url";
 import { existsSync } from "node:fs";
 import {
   mkdir,
   readFile,
   readdir,
+  rename,
   rm,
   stat,
   symlink,
@@ -1458,7 +1460,7 @@ test("multi-pass keeps files left out of a sparse checkout", async () => {
   const repo = f.repository;
   await mkdir(join(repo, "docs/module"), { recursive: true });
   await mkdir(join(repo, "src"));
-  for (const path of ["docs/file", "docs/edited", "docs/old", "src/file"])
+  for (const path of ["docs/é.txt", "docs/edited", "docs/old", "src/file"])
     await writeFile(join(repo, path), "same\n");
   git(repo, "add", ".");
   const module = `160000,${git(repo, "rev-parse", "HEAD")},docs/module`;
@@ -1479,7 +1481,7 @@ test("multi-pass keeps files left out of a sparse checkout", async () => {
   await writeFile(join(repo, "docs/old"), "same\n");
   const apply = f.script.apply.bind(f.script);
   f.script.apply = async (directory) => {
-    expect(existsSync(join(directory, "docs/file"))).toBe(true);
+    expect(existsSync(join(directory, "docs/é.txt"))).toBe(true);
     const edited = await readFile(join(directory, "docs/edited"), "utf8");
     expect(edited).toBe("local edit\n");
     await apply(directory);
@@ -1491,7 +1493,7 @@ test("multi-pass keeps files left out of a sparse checkout", async () => {
     async runCodex(args, output) {
       if (output!.command !== "verify-fix") return f.codex(args, output);
       const { directory } = output!.appServer!;
-      expect(existsSync(join(directory, "docs/file"))).toBe(true);
+      expect(existsSync(join(directory, "docs/é.txt"))).toBe(true);
       return reportVerification(output!, "fixed");
     },
   });
@@ -1507,46 +1509,49 @@ test("multi-pass keeps files left out of a sparse checkout", async () => {
   expect(git(repo, "show", "--name-only", "--format=", "HEAD")).toBe("value");
 
   f.script.apply = (directory) =>
-    writeFile(join(directory, "docs/file"), "changed\n");
-  const refused = await runPatch(f, false);
+    writeFile(join(directory, "docs/é.txt"), "changed\n");
+  const refused = await f.cli([finding, "Other path"]);
   expect(refused.exitCode).toBe(2);
-  expect(refused.stderr).toContain("docs/file, which is not in the sparse");
+  expect(refused.stderr).toContain("not in the sparse checkout");
   expect(git(repo, "status", "--porcelain")).toBe("");
 });
 
-test.each([
-  ["", "M value"],
-  // The contents of the staged version are there, but not those at HEAD.
-  [" after a soft reset", "M  docs/file\n M value"],
-])(
-  "a multi-pass batch works without left out files%s",
-  async (reset, status) => {
-    const f = await fixture();
-    const repo = f.repository;
-    await mkdir(join(repo, "docs"));
-    await writeFile(join(repo, "docs/file"), "not downloaded\n");
-    git(repo, "add", ".");
-    git(repo, "commit", "-qm", "Add docs");
-    if (reset) {
-      await writeFile(join(repo, "docs/file"), "newer\n");
-      git(repo, "commit", "-qam", "Edit docs");
-    }
-    git(repo, "sparse-checkout", "set", "src");
-    if (reset) git(repo, "reset", "--soft", "HEAD~1");
-    // A partial clone does not have this object.
-    const oid = git(repo, "rev-parse", "HEAD:docs/file");
-    await rm(join(repo, ".git/objects", oid.slice(0, 2), oid.slice(2)));
-
-    const batch = await f.cli([finding, "Other path"], {
-      async runCodex(args, output) {
-        if (output!.command !== "verify-fix") return f.codex(args, output);
-        return reportVerification(output!, "fixed");
-      },
-    });
-    expect(batch.exitCode, batch.stderr).toBe(0);
-    expect(git(repo, "status", "--porcelain")).toBe(status);
-  },
-);
+test("a sparse partial clone requires the omitted HEAD blobs before multi-pass", async () => {
+  const f = await fixture();
+  const repo = f.repository;
+  const source = repo + "-origin";
+  await rename(repo, source);
+  await mkdir(join(source, "docs"));
+  await writeFile(join(source, "docs/file"), "not downloaded\n");
+  git(source, "add", ".");
+  git(source, "commit", "-qm", "Add docs");
+  const blob = git(source, "rev-parse", "HEAD:docs/file");
+  await writeFile(join(source, "docs/file"), "staged\n");
+  git(source, "commit", "-qam", "Edit docs");
+  git(source, "config", "uploadpack.allowFilter", "true");
+  git(
+    source,
+    "clone",
+    "--filter=blob:none",
+    "--sparse",
+    pathToFileURL(source).href,
+    repo,
+  );
+  async function refused(args: string[]) {
+    const result = await f.cli(args);
+    expect(f.turns).toHaveLength(0);
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain("full clone");
+  }
+  await refused([finding]);
+  // Download only the staged version, leaving the previous blob missing.
+  git(repo, "show", "HEAD:docs/file");
+  git(repo, "reset", "--soft", "HEAD~1");
+  await refused([finding, "Other path"]);
+  const tree = git(repo, "rev-list", "--objects", "--missing=print", "HEAD");
+  expect(tree).toContain("?" + blob);
+  expect(git(repo, "status", "--porcelain")).toBe("M  docs/file");
+});
 
 test.each([
   ["tracked", "value"],
