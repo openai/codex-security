@@ -44,7 +44,7 @@ function repositoryFixture(report, packageCheck = false) {
         id,
         status: "complete",
         result: {
-          verdict: report.uses[0].verdict,
+          verdict: report.verdict,
           reason: "Fixture evidence",
           questions: [],
           findingRefs: report.uses.map((_, index) => index),
@@ -233,6 +233,7 @@ test("each service must cite its own installed version even when the wrong lock 
     repositoryFixture(
       {
         cve: reviewedCve,
+        verdict: "potentially_exploitable",
         target: { repository: basename(fixture.repo), sha: fixture.sha },
         ...assessed(...rows),
       },
@@ -529,6 +530,7 @@ test("the optional suite grades a caller's actual route and config in the same a
     repositoryFixture({
       ...assessed(...uses),
       cve: scenario.cve,
+      verdict: uses[0].verdict,
       searches: audit,
       target: { repository: basename(repo), sha: commit },
     });

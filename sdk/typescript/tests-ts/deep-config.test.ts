@@ -109,7 +109,9 @@ test("writes merged settings to the runtime snapshot even after the legacy file 
   });
   const destination = join(input.root, "runtime", "config.toml");
   await writeFile(input.source, "not valid TOML [");
-  await writeDeepScanConfig(destination, result, workerRuntime);
+  await writeDeepScanConfig(destination, result, {
+    config: { ...workerRuntime.config, artifact_environment_id: "stale" },
+  });
   expect(parseToml(await readFile(destination, "utf8"))).toEqual({
     deep_scan: {
       workers: 4,
@@ -123,6 +125,16 @@ test("writes merged settings to the runtime snapshot even after the legacy file 
     worker_runtime: workerRuntime.config,
   });
   expect(await readFile(input.source, "utf8")).toBe("not valid TOML [");
+  await writeDeepScanConfig(destination, result, {
+    ...workerRuntime,
+    artifactEnvironmentId: "windows",
+  });
+  expect(
+    parseToml(await readFile(destination, "utf8"))["worker_runtime"],
+  ).toEqual({
+    ...workerRuntime.config,
+    artifact_environment_id: "windows",
+  });
 });
 
 test("rejects malformed UTF-8 in unrelated ambient settings", async () => {
