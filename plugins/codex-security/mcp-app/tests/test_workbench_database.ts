@@ -137,6 +137,34 @@ function insertScan(
     .run(id, workspace, target, id);
 }
 
+test("the reviewed-write preview frees checkout migration 96 and retains its receipts", (t) => {
+  const db = memory(t, 95);
+  for (const migration of migrationsThrough(99).filter(
+    (m) => m.version >= 97,
+  )) {
+    db.exec(migration.statements.join("\n"));
+    db.prepare("INSERT INTO schema_migrations VALUES (?, ?, 'preview')").run(
+      migration.version - 1,
+      migration.name,
+    );
+  }
+  db.exec("DROP TRIGGER require_dedupe_writer");
+  applyMigrations(db);
+  applyMigrations(db);
+  assertMigrationNames(db);
+  assert.notEqual(
+    migrationRecord(db, 96)?.name,
+    "guard deduplication workflow writes",
+  );
+  for (const version of [97, 98, 99])
+    assert.equal(migrationRecord(db, version)?.applied_at, "preview");
+  assert.ok(
+    db
+      .prepare("SELECT 1 FROM sqlite_master WHERE name='require_dedupe_writer'")
+      .get(),
+  );
+});
+
 test("preview fix decisions keep their original migration receipts across upgrades", (t) => {
   const db = memory(t, 90);
   const history = [89, 90].map((v) => migrationRecord(db, v));

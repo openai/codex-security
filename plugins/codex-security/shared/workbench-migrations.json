@@ -695,14 +695,14 @@
     ]
   },
   {
-    "version": 96,
+    "version": 97,
     "name": "guard deduplication workflow writes",
     "statements": [
       "CREATE TRIGGER require_dedupe_writer\nBEFORE UPDATE OF results_json ON finding_workflows\nWHEN json_extract(OLD.results_json, '$.dedupeWriterVersion') = 1\n    AND json_extract(NEW.results_json, '$.dedupeWriterVersion') IS NOT 1\nBEGIN\n    SELECT RAISE(ABORT, 'Update Codex Security to resume this deduplication workflow.');\nEND;"
     ]
   },
   {
-    "version": 97,
+    "version": 98,
     "name": "require reviewed imports after adoption",
     "statements": [
       "ALTER TABLE external_finding_imports ADD COLUMN checked_writer INTEGER NOT NULL DEFAULT 0 CHECK (checked_writer IN (0, 1));",
@@ -711,7 +711,7 @@
     ]
   },
   {
-    "version": 98,
+    "version": 99,
     "name": "require checked writes to adopted scanner evidence",
     "statements": [
       "ALTER TABLE external_source_reports ADD COLUMN checked_import_id TEXT;",

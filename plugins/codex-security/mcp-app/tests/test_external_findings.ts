@@ -539,7 +539,7 @@ test("adopted sources reject direct evidence writes across upgrades", async (t) 
   );
   const db = new DatabaseSync(path);
   t.after(() => db.close());
-  applyMigrations(db, migrationsThrough(97));
+  applyMigrations(db, migrationsThrough(98));
   const input = batch();
   const { provider, sourceKey } = input;
   const sourceIds = input.findings.map((f) => f.source_finding_id);

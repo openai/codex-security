@@ -31,7 +31,7 @@ export const migrations: readonly Migration[] = history.filter(
     version <= 72 ||
     version === 78 ||
     (version >= 81 && version <= 87) ||
-    (version >= 89 && version <= 98),
+    (version >= 89 && version <= 99),
 );
 const migration = (version: number) =>
   migrations.find((item) => item.version === version)!;
@@ -289,7 +289,7 @@ export function applyMigrations(
           upgradeMacVolumes(database);
       } else if (
         [
-          69, 70, 71, 81, 82, 83, 85, 86, 87, 92, 93, 94, 95, 96, 97, 98,
+          69, 70, 71, 81, 82, 83, 85, 86, 87, 92, 93, 94, 95, 96, 97, 98, 99,
         ].includes(item.version)
       ) {
         // These migrations are additive. Keep partially recorded previews.
