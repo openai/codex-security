@@ -44,7 +44,7 @@ function match(before = "standard-0") {
 
 async function standardDraft(
   path: string,
-  { customValidation = false, scope = "", ruleId = "" } = {},
+  { customValidation = false, scope = "", ruleId = "", exclude = "" } = {},
 ) {
   const repo = join(path, "repo");
   const scanDir = join(path, "scan");
@@ -53,7 +53,13 @@ async function standardDraft(
   const workbench = workbenchCommand(join(path, "state"));
   if (scope) await mkdir(join(repo, scope));
   const registration = await workbench(
-    scanRegistrationArguments(repo, scanDir, "standard", scope ? [scope] : []),
+    scanRegistrationArguments(
+      repo,
+      scanDir,
+      "standard",
+      scope ? [scope] : [],
+      exclude ? [exclude] : undefined,
+    ),
   );
   const scanId = String(registration["scanId"]);
   const example = await readJson<FindingsDocument>(
@@ -477,6 +483,24 @@ test("an incomplete review with no submissions is distinguishable in saved resul
       },
     ]),
   });
+});
+
+test("a malformed or stale draft cannot send excluded findings to lead comparison", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-scope-");
+  const review = await standardDraft(tmp.path, { exclude: "src" });
+  const path = join(review.scanDir, "scan-manifest.json");
+  const manifest = await readJson<{
+    scan: { scope: { excludePaths: unknown } };
+  }>(path);
+  const compare = mock(async () => match());
+  for (const exclusions of ["src", []]) {
+    manifest.scan.scope.excludePaths = exclusions;
+    await writeJson(path, manifest);
+    expect(await appendLeadFindings(review, [review.distinct], compare)).toBe(
+      false,
+    );
+  }
+  expect(compare).not.toHaveBeenCalled();
 });
 
 test("a scoped caller survives when the original draft only cited an excluded library", async () => {

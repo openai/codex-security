@@ -1,3 +1,5 @@
+import type { DeepSession } from "./deep-scan/session-schema.js";
+
 type Settings = Record<string, unknown>;
 
 interface PreflightOptions {
@@ -14,20 +16,20 @@ interface PreflightOptions {
 // package to include the other's implementation in its build.
 export interface PreflightHelpers {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID: string;
-  takePrivateProfile(config: Settings): Settings | undefined;
-  createTemporaryProfile(
+  takePrivateProfile: (config: Settings) => Settings | undefined;
+  createTemporaryProfile: (
     home: string,
     settings: Settings,
     role: "parent",
-  ): Promise<{ name: string; path: string }>;
-  preflightDeepScanWorkerPermissionProfile(
+  ) => Promise<{ name: string; path: string }>;
+  preflightDeepScanWorkerPermissionProfile: (
     options: PreflightOptions & {
       context: "helper";
       providerConfigOverrides: string[];
       expectedProfile: Settings;
     },
-  ): Promise<unknown>;
-  readDeepScanRuntimeConfig(
+  ) => Promise<unknown>;
+  readDeepScanRuntimeConfig: (
     options: PreflightOptions & {
       configCwd?: string;
       plugin?: { marketplacePath: string; pluginName: string };
@@ -36,22 +38,17 @@ export interface PreflightHelpers {
       config: Settings,
       hasEmptyCatalog: (server: string) => Promise<boolean>,
     ) => Promise<Settings>,
-  ): Promise<Settings | undefined>;
-  readDeepScanRuntimeConfigWithOrigins(
+  ) => Promise<Settings | undefined>;
+  readDeepScanRuntimeConfigWithOrigins: (
     options: PreflightOptions & { appServerArgs: readonly string[] },
-  ): Promise<Settings>;
-  prepareCliDeepScanSession(
+  ) => Promise<Settings>;
+  prepareCliDeepScanSession: (
     options: PreflightOptions & { prompt: string },
-  ): Promise<{
-    threadId: string;
-    model: string;
-    reasoningEffort?: string;
-    permissionProfile: unknown;
-  }>;
-  withPreflightClient<T>(
+  ) => Promise<DeepSession>;
+  withPreflightClient: <T>(
     options: PreflightOptions,
     operation: (client: {
-      request(method: string, params: Settings): Promise<Settings>;
+      request: (method: string, params: Settings) => Promise<Settings>;
     }) => Promise<T>,
-  ): Promise<T>;
+  ) => Promise<T>;
 }

@@ -18,6 +18,7 @@ import {
   spawnSync,
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
+import { once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFile,
@@ -1517,7 +1518,7 @@ async function runPublicationCodex(
     const onAbort = (): void => {
       if (cancellationRequested) return;
       cancellationRequested = true;
-      termination = terminatePublicationProcess(child, signal).catch(reject);
+      termination = terminatePublicationProcess(child, signal);
       forcedTermination = setTimeout(() => {
         terminatePublicationProcessGroup(child, "SIGKILL");
       }, 1_000);
@@ -1583,7 +1584,7 @@ async function runPublicationCodex(
   });
 }
 
-function terminatePublicationProcess(
+async function terminatePublicationProcess(
   child: ChildProcessWithoutNullStreams,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -1592,14 +1593,11 @@ function terminatePublicationProcess(
       child,
       signal?.reason === "SIGINT" ? "SIGINT" : "SIGTERM",
     );
-    return Promise.resolve();
+    return;
   }
-  if (child.pid === undefined) {
-    terminatePublicationProcessGroup(child, "SIGKILL");
-    return Promise.resolve();
-  }
+  if (child.pid === undefined) return;
 
-  return new Promise((resolve) => {
+  try {
     const command = win32.join(
       process.env["SystemRoot"] ?? "C:\\Windows",
       "System32",
@@ -1610,15 +1608,12 @@ function terminatePublicationProcess(
       stdio: "ignore",
       windowsHide: true,
     });
-    taskkill.once("error", () => {
-      terminatePublicationProcessGroup(child, "SIGKILL");
-      resolve();
-    });
-    taskkill.once("close", (code) => {
-      if (code !== 0) terminatePublicationProcessGroup(child, "SIGKILL");
-      resolve();
-    });
-  });
+    const [code]: unknown[] = await once(taskkill, "close");
+    if (code === 0) return;
+  } catch {
+    // Even if taskkill cannot start, drain connector events on child close.
+  }
+  terminatePublicationProcessGroup(child, "SIGKILL");
 }
 
 function forceTerminatePublicationProcess(

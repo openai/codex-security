@@ -2359,6 +2359,58 @@ describe("connected Linear publication", () => {
     expect(runCodex).not.toHaveBeenCalled();
   });
 
+  test("reconciles confirmed Linear issues when taskkill throws during cancellation", async () => {
+    const processes = await import("node:child_process");
+    const directory = await temporaryDirectory();
+    const publication = preparedPublication(2);
+    const worker = publisherProcess(directory);
+    const controller = new AbortController();
+    const failTaskkill = mock(throwing("spawn EINVAL"));
+    const receipt = mock(async (_result: PublishScanResult) => {});
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    try {
+      await expect(
+        publish(
+          publication,
+          {
+            ...OPTIONS,
+            signal: controller.signal,
+            onProgress(event) {
+              if (event.type !== "codex_event") return;
+              using _taskkill = spyOn(processes, "spawn").mockImplementation(
+                failTaskkill,
+              );
+              try {
+                Object.defineProperty(process, "platform", { value: "win32" });
+                controller.abort("SIGTERM");
+              } finally {
+                Object.defineProperty(process, "platform", platform);
+              }
+            },
+          },
+          {
+            environment: {
+              ...worker.environment,
+              CODEX_SECURITY_STATE_DIR: join(directory, "state"),
+              CODEX_PUBLICATION_EVENT: issueEvent(publication.issues[0]!),
+            },
+            resolveCodex: nodeCommand,
+            runCodex: undefined,
+            writeReceipt: receipt,
+          },
+        ),
+      ).rejects.toThrow(/recover it before retrying/u);
+      await worker.ensureExited();
+      expect(failTaskkill).toHaveBeenCalledTimes(1);
+      expect(receipt.mock.lastCall?.[0]).toMatchObject({
+        created: [{ issueIdentifier: "SEC-1" }],
+        telemetry: { outcome: "canceled" },
+      });
+    } finally {
+      await worker.terminate();
+    }
+  });
+
   test.skipIf(process.platform === "win32")(
     "signals the direct publication child when it has no process group of its own",
     async () => {

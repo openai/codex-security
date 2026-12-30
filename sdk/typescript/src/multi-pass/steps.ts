@@ -72,19 +72,29 @@ const requestSchema = z.discriminatedUnion("sandbox", [
     role: roles.exclude(["solver"]),
   }),
 ]);
+
+// z.record omits __proto__. Losing a pending request could reset a live checkout.
+function savedRecord<T extends z.ZodType>(key: z.ZodString, value: T) {
+  return z.preprocess(
+    (raw) =>
+      isRecord(raw) && Object.hasOwn(raw, "__proto__") ? undefined : raw,
+    z.record(key, value),
+  );
+}
+
 const savedRun = z.object({
   controller: z.unknown().transform(readState).optional(),
   input: inputSchema,
   fingerprint: z.string(),
-  pending: z.record(
+  pending: savedRecord(
     z.string(),
     z.object({
       request: requestSchema,
       correction: z.custom<object>(isRecord).optional(),
     }),
   ),
-  slots: z.record(z.string().regex(/^[1-9]\d*$/u), savedCheckout),
-  entries: z.record(
+  slots: savedRecord(z.string().regex(/^[1-9]\d*$/u), savedCheckout),
+  entries: savedRecord(
     patchId,
     z.object({
       path: z.string(),
@@ -93,7 +103,7 @@ const savedRun = z.object({
       inspection_command: z.string(),
     }),
   ),
-  trees: z.record(patchId, savedCheckout.shape.tree),
+  trees: savedRecord(patchId, savedCheckout.shape.tree),
   executions: z.array(
     submission.omit({ finalResponse: true }).extend({ role: roles }),
   ),

@@ -200,19 +200,17 @@ function validateDraft(
   scanId: string,
   draft: Draft,
 ): asserts draft is Draft & {
+  manifest: { scan: Record<string, unknown> };
   findings: { findings: ParsedFinding[] };
   reviewState: { surfaces: unknown[] };
 } {
   helper.parseCanonicalScanDraft({ scanId, ...draft });
 }
 
-async function readDraft({
-  scanDir,
-  signal,
-  standalone,
-}: LeadDraft): Promise<
-  { draft: Draft; expectedDraftDigest?: string } | undefined
-> {
+async function readDraft(
+  { scanDir, signal, standalone }: LeadDraft,
+  helper: ContractHelpers,
+): Promise<{ draft: Draft; expectedDraftDigest?: string } | undefined> {
   // A standalone review writes the first draft. The workbench fills in the
   // registered target and scope, just as it does for a Standard draft.
   if (standalone)
@@ -224,7 +222,7 @@ async function readDraft({
       },
     };
   // write-scan-draft checks these original bytes under the completion lock.
-  const digest = (await contractHelper()).createDraftDigest();
+  const digest = helper.createDraftDigest();
   async function read(name: string) {
     const bytes = await readScanFile(scanDir, name, name, signal);
     digest.update(name, bytes);
@@ -314,7 +312,8 @@ export async function appendLeadFindings(
   compare?: CompareLeads,
 ) {
   const { scanId, signal, workbench, warn, customValidation } = options;
-  const savedDraft = await readDraft(options);
+  const helper = await contractHelper();
+  const savedDraft = await readDraft(options, helper);
   if (!savedDraft) {
     warn?.(
       "Could not append lead findings to an incomplete or sealed Standard report.",
@@ -322,19 +321,14 @@ export async function appendLeadFindings(
     return false;
   }
   const { draft, expectedDraftDigest } = savedDraft;
-  const scan = draftObject(draft.manifest["scan"], "manifest.scan");
-  const helper = await contractHelper();
   validateDraft(helper, scanId, draft);
+  const { scan } = draft.manifest;
   const standard = draft.findings.findings;
-  const excluded = asRecord(scan["scope"])?.["excludePaths"];
 
   let standardInScope = standard;
-  if (
-    (leads.length || (options.forChainReview && standard.length)) &&
-    (scan["mode"] !== "repository" || (isArray(excluded) && excluded.length))
-  ) {
-    // Compare only in-scope findings. Keep the full Standard draft for
-    // custom validation and let the workbench apply its final filter.
+  if (leads.length || (options.forChainReview && standard.length)) {
+    // Use the registered scope for comparison. The draft can have stale exclusions.
+    // Preserve the full Standard draft for custom validation and final filtering.
     const locations = [...standard, ...leads].map((row) => row.locations);
     const { included } = await workbench(
       workbenchArgs("check-finding-scope", { scanId }),

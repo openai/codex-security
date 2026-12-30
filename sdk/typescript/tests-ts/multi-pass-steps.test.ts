@@ -460,7 +460,10 @@ test("resume rejects malformed saved runs and reuse of finished request IDs with
   const original = await readFile(file, "utf8");
   const saved = JSON.parse(original);
   const [finished] = saved.executions;
+  const work = join(second.directory, "value");
+  await writeFile(work, "in progress\n");
   for (const change of [
+    { pending: { ["__proto__"]: Object.values(saved.pending)[0] } },
     { executions: [{ ...finished, requestId: second.requestId }] },
     { executions: [finished, finished] },
     { slots: { ...saved.slots, extra: saved.slots[1] } },
@@ -477,7 +480,8 @@ test("resume rejects malformed saved runs and reuse of finished request IDs with
         },
       },
     },
-    { trees: { "not-a-patch": "tree" } },
+    { trees: { "not-a-patch": saved.slots[1].tree } },
+    { trees: { "0001": "bad" } },
   ]) {
     const bytes = JSON.stringify({ ...saved, ...change });
     await writeFile(file, bytes);
@@ -490,6 +494,7 @@ test("resume rejects malformed saved runs and reuse of finished request IDs with
   const resumed = await next();
   expect(resumed).toContainEqual(second);
   expect(resumed).not.toContainEqual(first);
+  expect(await readFile(work, "utf8")).toBe("in progress\n");
 });
 
 test("next cannot redispatch a redirected workspace or a replacement checkout", async () => {
