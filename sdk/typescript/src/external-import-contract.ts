@@ -11,7 +11,7 @@ import type {
   FindingImportRequest,
 } from "./external-import-models.js";
 import { checkEmittedJsonNumber, isRecord } from "./record.js";
-export { canonicalNumber, checkEmittedJsonNumber } from "./record.js";
+export { checkEmittedJsonNumber } from "./record.js";
 
 const SCANNER_IMPORT_MEDIA_TYPE =
   "application/vnd.openai.codex-security.scanner-imports.v1+json";
