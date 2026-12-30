@@ -10357,7 +10357,13 @@ export async function main(
       frameworkArgv[0] === "--mcp" &&
       cliOptions.mcp
     ) {
-      await Mcp.serve(MCP_SERVER_NAME, VERSION, commands, {
+      // Only the server environment may select a project config over MCP.
+      const info = {
+        ...commands.get("info")!,
+        options: z.object({}),
+        alias: {},
+      };
+      await Mcp.serve(MCP_SERVER_NAME, VERSION, new Map([["info", info]]), {
         ...cliOptions.mcp,
         version: VERSION,
       });

@@ -1197,65 +1197,89 @@ CodexSecurity.prototype.run = async (repository, options) => {
     }
   });
 
-  test("exposes only typed, read-only SDK metadata over MCP", async () => {
-    const child = await runCommand(
-      process.execPath,
-      [join(import.meta.dir, "../src/cli.ts"), "--mcp"],
-      {
-        env: { ...process.env, COMPLETE: "0" },
-        // Closing stdin disconnects the MCP client and cancels active requests.
-        responseLines: 4,
-        input: [
-          '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex-security-test","version":"1.0.0"}}}',
-          '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',
-          '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
-          '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"info","arguments":{}}}',
-          '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"scans_list","arguments":{}}}',
-          "",
-        ].join("\n"),
-        timeout: 30_000,
-      },
-    );
-    expect(child.status).toBe(0);
-    const responses = parseJsonLines(child.stdout);
-    const tools = responses.find((response) => response.id === 2).result.tools;
-    expect(tools).toHaveLength(1);
-    expect(tools[0]).toMatchObject({
-      name: "info",
-      annotations: {
-        readOnlyHint: true,
-        idempotentHint: true,
-        destructiveHint: false,
-        openWorldHint: false,
-      },
-      outputSchema: {
-        properties: {
-          sdkVersion: { type: "string" },
-          bundledPluginVersion: { type: "string" },
-          scanMcp: { const: false },
-          cancellationNote: { type: "string" },
+  test.each([false, true])(
+    "MCP info (server config: %p)",
+    async (configured) => {
+      await using dir = await scopedTemporaryDirectory("mcp-info-");
+      const config = configured ? join(dir.path, "server.json") : undefined;
+      if (config)
+        await writeFile(config, '{"codex":{"model":"gpt-5.6-terra"}}');
+      await writeFile(join(dir.path, "client.yaml"), "invalid: [");
+      const child = await runCommand(
+        process.execPath,
+        [join(import.meta.dir, "../src/cli.ts"), "--mcp"],
+        {
+          cwd: dir.path,
+          env: {
+            ...process.env,
+            COMPLETE: "0",
+            CODEX_HOME: dir.path,
+            CODEX_SECURITY_PROJECT_CONFIG: config,
+          },
+          // Closing stdin disconnects the MCP client and cancels active requests.
+          responseLines: 6,
+          input: [
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex-security-test","version":"1.0.0"}}}',
+            '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"info","arguments":{}}}',
+            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"scans_list","arguments":{}}}',
+            '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"info","arguments":{"config":"client.yaml"}}}',
+            '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"info","arguments":{"c":"client.yaml"}}}',
+            "",
+          ].join("\n"),
+          timeout: 30_000,
         },
-      },
-    });
-    expect(responses.find((response) => response.id === 4).error).toMatchObject(
-      {
+      );
+      expect(child.status).toBe(0);
+      const responses = new Map(
+        parseJsonLines(child.stdout).map((response) => [response.id, response]),
+      );
+      expect(responses.size).toBe(6);
+      const tools = responses.get(2).result.tools;
+      expect(tools).toHaveLength(1);
+      expect(tools[0].inputSchema.properties ?? {}).toEqual({});
+      expect(tools[0]).toMatchObject({
+        name: "info",
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+        outputSchema: {
+          properties: {
+            sdkVersion: { type: "string" },
+            bundledPluginVersion: { type: "string" },
+            scanMcp: { const: false },
+            cancellationNote: { type: "string" },
+          },
+        },
+      });
+      expect(responses.get(4).error).toMatchObject({
         code: -32602,
         message: "Tool scans_list not found",
-      },
-    );
-    const metadata = responses.find((response) => response.id === 3).result;
-    expect(metadata.structuredContent).toMatchObject({
-      sdkVersion: VERSION,
-      bundledPluginVersion: BUNDLED_PLUGIN_VERSION,
-      scanMcp: false,
-      cliVersion: VERSION,
-      codexVersion: CODEX_EXECUTABLE_VERSION,
-      codexSdkVersion: CODEX_SDK_VERSION,
-      model: "gpt-5.6-sol",
-      reasoningEffort: "xhigh",
-      nextStep: "codex-security scan . --dry-run",
-    });
-  }, 30_000);
+      });
+      const metadata = responses.get(3).result.structuredContent;
+      for (const id of [5, 6])
+        expect(responses.get(id).result.structuredContent).toEqual(metadata);
+      expect(metadata).toMatchObject({
+        sdkVersion: VERSION,
+        bundledPluginVersion: BUNDLED_PLUGIN_VERSION,
+        scanMcp: false,
+        cliVersion: VERSION,
+        codexVersion: CODEX_EXECUTABLE_VERSION,
+        codexSdkVersion: CODEX_SDK_VERSION,
+        model: configured ? "gpt-5.6-terra" : "gpt-5.6-sol",
+        ...(configured && { configuration: { path: config } }),
+        reasoningEffort: "xhigh",
+        nextStep: configured
+          ? "codex-security scan . -c server.json --dry-run"
+          : "codex-security scan . --dry-run",
+      });
+    },
+    30_000,
+  );
 
   test("inactive runs show their last activity and offer resume only with a delivered thread and recipe", async () => {
     const cutoff = "2026-07-23T12:00:00.000Z";

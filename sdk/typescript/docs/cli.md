@@ -4666,7 +4666,10 @@ returns the menu text, or puts it in `data` with `--full-output`.
 
 `skills add` syncs generated CLI command guidance; it does not install the full
 Codex Security plugin. `mcp add` registers the CLI as an MCP server, exposing
-only read-only `info` because the transport cannot cancel scans. For the plugin's
+only read-only `info` because the transport cannot cancel scans. The MCP tool
+takes no arguments. To select a project config, set `CODEX_SECURITY_PROJECT_CONFIG`
+in the server's environment. On the command line, `cs info --config FILE`
+(or `-c FILE`) still overrides that setting. For the plugin's
 scan, triage, patch, and verification workflows, see the
 [agent workflow guide](https://github.com/openai/codex-security/blob/main/docs/agent-workflows.md).
 
