@@ -448,12 +448,11 @@ async function exercise(plan, result, reference, identity, seedFrom) {
 }
 
 export function checkVolumes(image, state) {
-  // An image keeps VOLUME /data/ as written, but Docker mounts it at /data.
-  const mounts = Object.keys(image.Config.Volumes ?? {}).map((path) =>
-    posix.normalize(path).replace(/\/$/, ""),
-  );
+  // Docker cleans each declared path before looking for an existing mount.
   requireThat(
-    mounts.every((path) => state.includes(path)),
+    Object.keys(image.Config.Volumes ?? {}).every((path) =>
+      state.includes(posix.normalize(path).replace(/\/$/, "")),
+    ),
     "Include every declared VOLUME in state",
   );
 }

@@ -74,23 +74,21 @@ test("rejects ignored options, invalid paths and excessive volume creation", () 
   rejectPlan({ coInstalled: "image" }, /coInstalled/);
   for (const state of [
     ["/data,source=/"],
+    ["/data/"],
+    ["/srv/../data"],
     ["/a", "/a"],
     Array.from({ length: 33 }, (_, i) => `/v${i}`),
   ])
     rejectPlan({ state }, /volume path/);
 });
 
-test("declared volumes match the state paths that Docker mounts over", () => {
-  const declared = (...paths: string[]) => ({
-    Config: { Volumes: Object.fromEntries(paths.map((path) => [path, {}])) },
-  });
-  checkVolumes({ Config: {} }, []);
-  // Docker cleans a declared path before looking for an existing mount.
-  for (const path of ["/data", "/data/", "//data", "/srv/../data"])
-    checkVolumes(declared(path), ["/data"]);
+test("every declared volume must match a state mount after normalization", () => {
+  const check = (volumes: object) =>
+    checkVolumes({ Config: { Volumes: volumes } }, ["/data"]);
+  check({ "/data/": {}, "//data": {}, "/srv/../data": {} });
   for (const path of ["/cache/", "/data/cache", "/", "data"])
     assert.throws(
-      () => checkVolumes(declared("/data", path), ["/data"]),
+      () => check({ "/data": {}, [path]: {} }),
       /every declared VOLUME/,
     );
 });
@@ -410,6 +408,7 @@ test.skipIf(process.env["CODEX_SECURITY_DOCKER_TEST"] !== "1")(
 RUN mkdir /data && chown 1000:1000 /data
 USER 1000:1000
 FROM base AS app
+VOLUME /data/
 CMD ["sh", "-c", "echo x >> /data/count && echo ok && echo detail >&2 && exit 7"]
 FROM app AS source
 COPY probe.sh /unused
