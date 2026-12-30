@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
+import { zipSync } from "fflate";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { main } from "../src/cli.js";
 import { installedPackages } from "../src/installed-packages.js";
+import { MAX_ZIP_ENTRY_SIZE } from "../src/runtime.js";
 import { dependencies } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
@@ -32,6 +34,13 @@ test("dependency alerts exports locked releases without inference or source gran
   decoder@1.0.0: {resolution: {integrity: sha512-test}}
   decoder@1.0.0: {resolution: {integrity: sha512-test}, dev: true}`,
   );
+  await writeFile(
+    join(repository, "sub project", "yarn.lock"),
+    `"alias@npm:decoder":
+  version "1.0.0"
+  resolved "https://registry.yarnpkg.com/decoder/-/decoder-1.0.0.tgz"
+`,
+  );
   const deps = dependencies({ currentDirectory: tmp.path });
   deps.createSecurity = throwing("Unexpected inference");
   deps.requestLeadData = async (url) => {
@@ -56,6 +65,7 @@ test("dependency alerts exports locked releases without inference or source gran
   );
   const report = JSON.parse(stdout.text());
   expect(report.version).toBe("2.1.0");
+  expect(report.runs[0]).not.toHaveProperty("invocations");
   const [alert] = report.runs[0].results;
   expect(alert.ruleId).toBe("CVE-2099-1000");
   expect(alert.locations[0].physicalLocation.artifactLocation.uri).toBe(
@@ -68,6 +78,7 @@ test("dependency alerts exports locked releases without inference or source gran
       lockfiles: [
         "sub project/package-lock.json",
         "sub project/pnpm-lock.yaml",
+        "sub project/yarn.lock",
       ],
     },
   ]);
@@ -266,10 +277,48 @@ test("dependency alerts emits an empty SARIF run offline for an empty repository
   expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
 });
 
+test("dependency alerts reports a skipped oversized Maven library in SARIF and on stderr", async () => {
+  await using tmp = await scopedTemporaryDirectory("maven-limit-");
+  const archive = Buffer.from(
+    zipSync({ "APP-INF/lib/codec.jar": zipSync({}) }),
+  );
+  // Declare an oversized entry in the central directory without allocating it.
+  const entry = archive.indexOf("PK\x01\x02");
+  archive.writeUInt32LE(MAX_ZIP_ENTRY_SIZE + 1, entry + 24);
+  await writeFile(join(tmp.path, "app.ear"), archive);
+
+  const deps = dependencies({ currentDirectory: tmp.path });
+  deps.requestLeadData = throwing("Unexpected OSV request");
+  const { runCli, stdout, stderr } = createCliTest(main);
+  expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
+  const { results, invocations } = JSON.parse(stdout.text()).runs[0];
+  expect(results).toEqual([]);
+  expect(invocations).toEqual([
+    {
+      executionSuccessful: true,
+      toolExecutionNotifications: [
+        {
+          level: "warning",
+          message: { text: expect.stringContaining("app.ear") },
+        },
+      ],
+    },
+  ]);
+  expect(stderr.text()).toContain(
+    invocations[0].toolExecutionNotifications[0].message.text,
+  );
+});
+
 test("dependency alerts summarizes unsupported lockfiles without changing SARIF", async () => {
   await using tmp = await scopedTemporaryDirectory("unsupported-lockfiles-");
   for (const lockfile of [
+    "bun.lock",
     "bun.lockb",
+    "poetry.lock",
+    "Pipfile.lock",
+    "pdm.lock",
+    "pylock.toml",
+    "gradle.lockfile",
     "Gemfile.lock",
     "composer.lock",
     "packages.lock.json",
@@ -281,7 +330,7 @@ test("dependency alerts summarizes unsupported lockfiles without changing SARIF"
   expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
   expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
   expect(stderr.text()).toContain(
-    "4 unsupported dependency lockfiles: Gemfile.lock, bun.lockb, composer.lock.",
+    "10 unsupported dependency lockfiles: Gemfile.lock, Pipfile.lock, bun.lock.",
   );
   expect(stderr.text()).toContain(
     "Versions listed only there were not checked",

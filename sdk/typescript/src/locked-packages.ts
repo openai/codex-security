@@ -1,51 +1,37 @@
 import { posix } from "node:path";
 import { parse as parseToml } from "smol-toml";
-import type { PackagePin } from "./dependency-leads.js";
-import { mavenRelease } from "./installed-maven.js";
+import type { PackagePin } from "./validation/package.js";
 import { goModule, packageRelease } from "./installed-metadata.js";
-import {
-  bunPackages,
-  npmPackages,
-  pnpmPackages,
-  yarnPackages,
-} from "./locked-node.js";
+import { npmPackages, pnpmPackages, yarnPackages } from "./locked-node.js";
 import { asRecord } from "./record.js";
 
 type Parser = (text: string) => PackagePin[];
 type Skip = (pin: PackagePin, host: string) => void;
 
-export function pythonPackages(text: string, skip?: Skip) {
-  // Pipfile.lock is JSON. The others are TOML, and pylock.toml uses "packages".
-  if (text.startsWith("{"))
-    return registryPackages(pipenvRows(text), "PyPI", skip);
-  const lock = parseToml(text);
-  return registryPackages(lock["package"] ?? lock["packages"], "PyPI", skip);
-}
+export const uvPackages = (text: string, skip?: Skip) =>
+  tomlPackages(text, "PyPI", skip);
 
 const parsers = new Map<string, Parser>([
   ["package-lock.json", npmPackages],
   ["npm-shrinkwrap.json", npmPackages],
   ["pnpm-lock.yaml", pnpmPackages],
   ["yarn.lock", yarnPackages],
-  ["bun.lock", bunPackages],
-  ["uv.lock", pythonPackages],
-  ["poetry.lock", pythonPackages],
-  ["pdm.lock", pythonPackages],
-  ["pylock.toml", pythonPackages],
-  ["Pipfile.lock", pythonPackages],
-  [
-    "Cargo.lock",
-    (text) => registryPackages(parseToml(text)["package"], "crates.io"),
-  ],
+  ["uv.lock", uvPackages],
+  ["Cargo.lock", (text) => tomlPackages(text, "crates.io")],
   ["go.mod", goRequirements],
-  ["gradle.lockfile", gradlePackages],
 ]);
 
 // Recognize these names even when no parser is available so an empty result
 // can report which lockfiles it skipped.
 export const lockfileNames = new Set([
   ...parsers.keys(),
+  "bun.lock",
   "bun.lockb",
+  "poetry.lock",
+  "Pipfile.lock",
+  "pdm.lock",
+  "pylock.toml",
+  "gradle.lockfile",
   "Gemfile.lock",
   "composer.lock",
   "packages.lock.json",
@@ -57,11 +43,12 @@ export function lockfileParser(
 ): Parser | undefined {
   const parser = parsers.get(posix.basename(path));
   const shard = /(?:^|\/)pnpm-lock\/shards\/packages\/[^/]+\.yaml$/u.test(path);
-  if (!shard && parser !== pnpmPackages && parser !== goRequirements)
-    return parser;
   const report = warn && ((message: string) => warn(`${path}: ${message}`));
+  if (shard || parser === pnpmPackages)
+    return (text) => pnpmPackages(text, shard, report);
   if (parser === goRequirements) return (text) => goRequirements(text, report);
-  return (text) => pnpmPackages(text, shard, report);
+  if (parser === yarnPackages) return (text) => yarnPackages(text, report);
+  return parser;
 }
 
 export function isLockfile(path: string): boolean {
@@ -70,42 +57,13 @@ export function isLockfile(path: string): boolean {
   );
 }
 
-// Give Pipenv's entries the same fields as the other Python lockfiles.
-function pipenvRows(text: string) {
-  const { _meta: meta, ...categories } = JSON.parse(text);
-  const sources: { name: string; url: string }[] = meta.sources;
-  return Object.values<Record<string, Record<string, string>>>(
-    categories,
-  ).flatMap((category) =>
-    Object.entries(category).map(([name, pkg]) => ({
-      ...pkg,
-      name,
-      version: pkg["version"]?.replace(/^==/u, ""),
-      // Packages that don't name an index come from the first source.
-      index: (sources.find((s) => s.name === pkg["index"]) ?? sources[0])?.url,
-    })),
-  );
-}
-
-function pythonIndex(pkg: Record<string, unknown>) {
-  // uv always records a source. Poetry leaves it out for PyPI and calls any
-  // other index "legacy".
-  if ("source" in pkg) {
-    const source = asRecord(pkg["source"]);
-    return source?.["type"] === "legacy" ? source["url"] : source?.["registry"];
-  }
-  // The others add one of these fields when a package isn't from an index.
-  const direct = /^(?:git|hg|svn|bzr|vcs|path|file|directory|url|archive)$/u;
-  if (!Object.keys(pkg).some((key) => direct.test(key)))
-    return pkg["index"] ?? "https://pypi.org/simple";
-}
-
 // A workspace member, fork or private registry can reuse a public package name.
-function registryPackages(
-  rows: unknown,
+function tomlPackages(
+  text: string,
   ecosystem: "PyPI" | "crates.io",
   skip?: Skip,
 ) {
+  const rows = parseToml(text)["package"];
   if (!Array.isArray(rows))
     throw new Error("Expected lockfile package tables.");
   const pins: PackagePin[] = [];
@@ -115,7 +73,7 @@ function registryPackages(
     const source = pkg["source"];
     let index;
     if (ecosystem === "PyPI") {
-      const registry = pythonIndex(pkg);
+      const registry = asRecord(source)?.["registry"];
       if (registry === undefined) continue;
       if (typeof registry !== "string")
         throw new Error("Expected a registry URL.");
@@ -131,18 +89,6 @@ function registryPackages(
     if (!pin) throw new Error("Expected an exact registry package release.");
     if (index === undefined) pins.push(pin);
     else skip?.(pin, URL.parse(index)?.host || "unknown");
-  }
-  return pins;
-}
-
-function gradlePackages(text: string) {
-  const pins: PackagePin[] = [];
-  for (const line of text.split(/\r?\n/u)) {
-    // The last line lists configurations without dependencies.
-    if (!line || line.startsWith("#") || line.startsWith("empty=")) continue;
-    const match = /^([^:]+):([^:]+):([^=]+)=/u.exec(line);
-    if (!match) throw new Error("Expected a locked Gradle module.");
-    pins.push(...mavenRelease(match[1], match[2], match[3]));
   }
   return pins;
 }

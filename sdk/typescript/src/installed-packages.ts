@@ -6,14 +6,14 @@ import {
   releaseKey,
   type InstalledPackage,
   type PackagePin,
-} from "./dependency-leads.js";
+} from "./validation/package.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";
 import {
   lockfileNames,
   lockfileParser,
-  pythonPackages,
+  uvPackages,
 } from "./locked-packages.js";
 import { parseProject, projectDependencies } from "./maven-project.js";
 import { withRegularInputFile } from "./prompt-files.js";
@@ -88,12 +88,14 @@ export async function installedPackages({
   excludePaths,
   signal,
   warn,
+  onArchiveLimit = warn,
   external = false,
 }: {
   repository: string;
   excludePaths: readonly string[];
   signal: AbortSignal;
   warn?: (message: string) => void;
+  onArchiveLimit?: (message: string) => void;
   external?: boolean;
 }) {
   function unreadable(error: NodeJS.ErrnoException) {
@@ -202,7 +204,7 @@ export async function installedPackages({
     if (!warn) throw new ConfigurationError(message);
     warn(message);
   }
-  const skipped: SkippedPythonRelease[] = [];
+  const skipped: SkippedUvRelease[] = [];
   const malformed = new Set<string>();
   const projects = new Map<string, ReturnType<typeof parseProject>>();
   async function read({ path, parse, locked, project }: MetadataFile) {
@@ -211,7 +213,7 @@ export async function installedPackages({
       repository,
       async (file): Promise<Omit<InstalledPackage, "locations">[]> => {
         if (mavenArchive.test(path))
-          return mavenPackages(path, file.fd, signal);
+          return mavenPackages(path, file.fd, signal, onArchiveLimit);
         const bytes = await file.readFile({ signal });
         if (!parse && !project) return mavenPackages(path, bytes, signal);
         try {
@@ -220,9 +222,9 @@ export async function installedPackages({
             projects.set(path, parseProject(path, text));
             return [];
           }
-          if (parse !== pythonPackages) return parse(text);
-          return pythonPackages(text, (pin, host) =>
-            skipped.push({ key: pythonKey(pin), path, host }),
+          if (parse !== uvPackages) return parse(text);
+          return uvPackages(text, (pin, host) =>
+            skipped.push({ key: uvKey(pin), path, host }),
           );
         } catch (error) {
           // Strict inventory can reject a valid file with unresolved releases.
@@ -276,6 +278,7 @@ export async function installedPackages({
   const {
     packages: declared,
     unresolved,
+    unresolvedModules,
     unresolvedParents,
   } = projectDependencies(projects);
   for (const { path } of files) {
@@ -290,6 +293,10 @@ export async function installedPackages({
     warn?.(
       `Could not resolve ${unresolvedParents.length} Maven parent POM${unresolvedParents.length === 1 ? "" : "s"} with version ranges in the checkout: ${unresolvedParents.slice(0, 3).join(", ")}. Inherited dependencies may be missing.`,
     );
+  if (unresolvedModules.length)
+    warn?.(
+      `Could not resolve ${unresolvedModules.length} Maven module path${unresolvedModules.length === 1 ? "" : "s"} in the checkout: ${unresolvedModules.slice(0, 3).join(", ")}. Local dependencies may be reported as external.`,
+    );
   if (malformed.size) {
     incomplete(
       `Could not parse ${malformed.size} dependency lockfile${malformed.size === 1 ? "" : "s"}: ${examples(malformed)}.`,
@@ -302,7 +309,7 @@ export async function installedPackages({
     );
   const packages = [...releases.values()];
   if (skipped.length) {
-    const message = pythonCoverageWarning(
+    const message = uvCoverageWarning(
       files,
       packages,
       skipped.filter(({ path }) => !malformed.has(path)),
@@ -313,26 +320,25 @@ export async function installedPackages({
   return packages;
 }
 
-type SkippedPythonRelease = { key: string; path: string; host: string };
+type SkippedUvRelease = { key: string; path: string; host: string };
 
-function pythonKey(pin: PackagePin) {
+function uvKey(pin: PackagePin) {
   return packageKey(pin) + "@" + pythonVersionKey(pin.version);
 }
 
-function pythonCoverageWarning(
+function uvCoverageWarning(
   files: MetadataFile[],
   packages: InstalledPackage[],
-  skipped: SkippedPythonRelease[],
+  skipped: SkippedUvRelease[],
 ) {
-  // Every Python lockfile bounds its own project, even if it lists no private
-  // releases.
+  // Every uv.lock bounds its own project, even if it lists no private releases.
   const projects = new Map<string, Set<string>>();
   for (const file of files)
-    if (file.parse === pythonPackages)
+    if (file.parse === uvPackages)
       projects.set(posix.dirname(file.path), new Set());
   for (const pin of packages) {
     if (pin.ecosystem !== "PyPI" || !pin.locations.length) continue;
-    const key = pythonKey(pin);
+    const key = uvKey(pin);
     for (const location of pin.locations) {
       let dir = posix.dirname(location);
       while (dir !== "." && !projects.has(dir)) dir = posix.dirname(dir);
@@ -350,7 +356,7 @@ function pythonCoverageWarning(
   }
   const count = keys.size;
   if (count)
-    return `Skipped ${count} Python release${count === 1 ? "" : "s"} in ${examples(paths)} because the index (${examples(hosts)}) is not PyPI. If you trust the project, install its dependencies inside it and scan again.`;
+    return `Skipped ${count} Python release${count === 1 ? "" : "s"} in ${examples(paths)} because the index (${examples(hosts)}) is not PyPI. If you trust the project, run uv sync in its directory and scan again.`;
 }
 
 function examples(values: Set<string>) {

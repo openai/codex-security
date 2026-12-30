@@ -11,6 +11,7 @@ import {
   parseProbe,
   checkIdentity,
   checkShutdown,
+  checkVolumes,
   compare,
   differences,
   remove,
@@ -73,10 +74,23 @@ test("rejects ignored options, invalid paths and excessive volume creation", () 
   rejectPlan({ coInstalled: "image" }, /coInstalled/);
   for (const state of [
     ["/data,source=/"],
+    ["/data/"],
+    ["/srv/../data"],
     ["/a", "/a"],
     Array.from({ length: 33 }, (_, i) => `/v${i}`),
   ])
     rejectPlan({ state }, /volume path/);
+});
+
+test("every declared volume must match a state mount after normalization", () => {
+  const check = (volumes: object) =>
+    checkVolumes({ Config: { Volumes: volumes } }, ["/data"]);
+  check({ "/data/": {}, "//data": {}, "/srv/../data": {} });
+  for (const path of ["/cache/", "/data/cache", "/", "data"])
+    assert.throws(
+      () => check({ "/data": {}, [path]: {} }),
+      /every declared VOLUME/,
+    );
 });
 
 test("cleanup failures identify the operation and generated resources", async () => {
@@ -394,6 +408,7 @@ test.skipIf(process.env["CODEX_SECURITY_DOCKER_TEST"] !== "1")(
 RUN mkdir /data && chown 1000:1000 /data
 USER 1000:1000
 FROM base AS app
+VOLUME /data/
 CMD ["sh", "-c", "echo x >> /data/count && echo ok && echo detail >&2 && exit 7"]
 FROM app AS source
 COPY probe.sh /unused

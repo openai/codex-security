@@ -25,6 +25,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { prepareReleasePackage } from "../../prepare-release-package.mjs";
 import { archive } from "./archive.mts";
 import {
   CANVAS,
@@ -79,7 +80,7 @@ const writeJson = (file: string, data: unknown) =>
 function selectScannerPayload(app: string) {
   const vendor = join(app, VENDOR);
   rmSync(join(vendor, "codex-resources/voice"), { recursive: true });
-  // Keep only the Linux addon in the pinned legacy provenance fixture.
+  // Older releases include a native addon. Keep only the Linux target.
   const native = join(app, SCANNER, "_bundled_plugin/mcp/native");
   if (existsSync(native)) {
     assert.deepEqual(
@@ -133,7 +134,11 @@ function selectScannerPayload(app: string) {
   }
 }
 
-export async function writeAttributions(root: string, wanted: Packages) {
+export async function writeAttributions(
+  root: string,
+  wanted: Packages,
+  scannerSha: string,
+) {
   const app = join(root, INSTALL);
   const licenseDir = join(root, LICENSE_DIR);
   const sources: Record<string, { source: string; ripgrep?: string }> =
@@ -174,8 +179,7 @@ export async function writeAttributions(root: string, wanted: Packages) {
     readJson(join(app, path, "package.json")),
   );
   const scannerSource =
-    "https://github.com/openai/codex-security/tree/" +
-    (process.env["SCANNER_SHA"] || "f2de46bd277e7e055d4588a728c998acabc00f3e");
+    "https://github.com/openai/codex-security/tree/" + scannerSha;
   const native: Record<string, string> = {
     [VENDOR + "/bin/codex"]: codexSource + "/codex-rs/cli",
     [VENDOR + "/bin/codex-code-mode-host"]:
@@ -213,19 +217,12 @@ export async function writeAttributions(root: string, wanted: Packages) {
 async function stageRoot(root: string) {
   const app = join(root, INSTALL);
   mkdirSync(app, { recursive: true });
-  const pinned = join(here, "package-lock.json");
-  const lockPath = process.env["SCANNER_RUNTIME_LOCK"] || pinned;
-  const archive = process.env["SCANNER_TARBALL"];
-  if (archive)
-    execFileSync(
-      process.execPath,
-      [join(docker, "prepare-release-package.mjs"), archive, lockPath, app],
-      { stdio: "inherit" },
-    );
-  else
-    for (const name of ["package.json", "package-lock.json"])
-      copyFileSync(join(here, name), join(app, name));
-  const wanted = targetPackages(readJson(lockPath).packages);
+  const lockPath = process.env["SCANNER_RUNTIME_LOCK"];
+  const tarball = process.env["SCANNER_TARBALL"];
+  const sha = process.env["SCANNER_SHA"];
+  assert(tarball && lockPath && sha, "Missing scanner archive, lock or source");
+  const lock = prepareReleasePackage(tarball, lockPath, app);
+  const wanted = targetPackages(lock.packages);
   const config = join(dirname(root), "empty-npmrc");
   writeFileSync(config, "");
   execFileSync(
@@ -249,21 +246,20 @@ async function stageRoot(root: string) {
   // npm tolerates failed optional installs. Check the entire target graph.
   const cache = join(app, "node_modules/.package-lock.json");
   const installed: Packages = readJson(cache).packages;
-  const integrities = (packages: Packages) =>
-    new Map(
-      Object.entries(packages).map(([path, pkg]) => [path, pkg.integrity]),
+  const entries = Object.entries(wanted);
+  for (const [path, { integrity }] of entries)
+    assert.equal(
+      installed[path]?.integrity,
+      integrity,
+      `Lock mismatch: ${path}`,
     );
-  assert.deepEqual(
-    integrities(installed),
-    integrities(wanted),
-    "Installed graph or integrity differs from lock",
+  assert.equal(
+    Object.keys(installed).length,
+    entries.length,
+    "Unexpected installed packages",
   );
-  if (archive) {
-    unlinkSync(join(app, "scanner.tgz"));
-    copyFileSync(lockPath, join(app, "package-lock.json"));
-    if (readFileSync(lockPath).equals(readFileSync(pinned)))
-      copyFileSync(join(here, "package.json"), join(app, "package.json"));
-  }
+  unlinkSync(join(app, "scanner.tgz"));
+  writeFileSync(join(app, "package-lock.json"), lock.original);
   unlinkSync(cache);
   selectScannerPayload(app);
   mkdirSync(join(root, "usr/bin"));
@@ -284,8 +280,8 @@ async function stageRoot(root: string) {
     writeFileSync(path, data);
     chmodSync(path, name.endsWith(".sh") ? 0o755 : 0o644);
   }
-  await writeAttributions(root, wanted);
-  return Object.keys(wanted).length;
+  await writeAttributions(root, wanted, sha);
+  return entries.length;
 }
 
 export async function stage(output: string) {

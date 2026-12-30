@@ -18,7 +18,7 @@ import type {
   FindingStoreCommands,
 } from "../finding-store.js";
 import { CodexSecurityError } from "../errors.js";
-import { workflowDigest } from "../finding-workflow.js";
+import { canonicalDigest } from "../record.js";
 import {
   bundledPluginRoot,
   workbenchEnvironment,
@@ -152,7 +152,7 @@ export class LocalDeduplication {
     // Keep later vector checks bound to the same settings as the cache digest,
     // even if the caller updates its binding during an asynchronous batch.
     this.embedding = { model, dimensions, cacheNamespace, embedder };
-    this.space = workflowDigest({
+    this.space = canonicalDigest({
       version: 1,
       model,
       dimensions,
@@ -162,7 +162,7 @@ export class LocalDeduplication {
   }
 
   get inputDigest(): string {
-    return workflowDigest(this.cacheKeys);
+    return canonicalDigest(this.cacheKeys);
   }
 
   async prepare(

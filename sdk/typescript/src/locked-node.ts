@@ -1,6 +1,6 @@
 import { posix } from "node:path";
-import { isMap, isPair, isScalar, parse, parseDocument, visit } from "yaml";
-import type { PackagePin } from "./dependency-leads.js";
+import { isMap, isPair, isScalar, parseDocument, visit } from "yaml";
+import type { PackagePin } from "./validation/package.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
 
@@ -18,12 +18,20 @@ function matchesNpmmirror(url: string, { name, version }: PackagePin) {
 // can declare the same package name and version in its manifest.
 function registryTarball(url: unknown, pin: PackagePin) {
   if (url === undefined) return true;
-  if (typeof url !== "string") return false;
-  const path = /^https?:\/\/[^/?#]+\/([^?#]+)/u.exec(url)?.[1];
-  if (path?.startsWith("packages/") && matchesNpmmirror(url, pin)) return true;
-  return (
-    path?.includes("/-/", 1) ||
-    (path !== undefined && matchesCnpmTarball(path, pin))
+  if (typeof url !== "string" || !/^https?:\/\//u.test(url)) return false;
+  // URL parsing resolves dot segments (including %2e) before checking the scope.
+  const path = URL.parse(url)?.pathname.replaceAll("%40", "@");
+  if (!path) return false;
+  if (path.startsWith("/packages/") && matchesNpmmirror(url, pin)) return true;
+  const { name, version } = pin;
+  const start = path.lastIndexOf(`/${name}/-/`);
+  if (start < 0) return matchesCnpmTarball(path.slice(1), pin);
+  // Strip mirror prefixes, but never strip a scope from a package name.
+  const prefix = posix.basename(path.slice(0, start));
+  if (prefix.startsWith("@") && !name.startsWith("@")) return false;
+  const tarball = path.slice(start + 1);
+  return [version, version.split("+", 1)[0]!].some((release) =>
+    matchesNpmTarball(tarball, name, release),
   );
 }
 
@@ -51,7 +59,9 @@ export function npmPackages(text: string) {
           name: alias?.[1] ?? pkg["name"] ?? name,
           version: alias?.[2] ?? version,
         });
-        if (pin && registryTarball(pkg["resolved"], pin)) pins.push(pin);
+        // npm 6 can write false when there is no tarball URL.
+        const url = pkg["resolved"];
+        if (pin && (!url || registryTarball(url, pin))) pins.push(pin);
       }
       if (legacy && pkg["dependencies"]) read(pkg["dependencies"]);
     }
@@ -171,54 +181,55 @@ export function pnpmVersions(name: string, excerpt: string) {
   return [...versions];
 }
 
-export function yarnPackages(text: string) {
-  // Yarn 2 and later write YAML. As for pnpm, skip its quadratic key check.
+type Warn = (message: string) => void;
+
+export function yarnPackages(text: string, warn?: Warn) {
+  // Yarn 2+ uses the project's configured registry for npm: resolutions.
   if (/^__metadata:/mu.test(text)) {
-    const { __metadata: _, ...entries } = parse(text, { uniqueKeys: false });
-    return resolvedReleases(
-      Object.values<{ resolution: string }>(entries).map(
-        (entry) => entry.resolution,
-      ),
+    warn?.(
+      "Skipped unsupported Yarn 2+ lockfile. Versions listed only there were not checked.",
     );
+    return [];
   }
   const pins: PackagePin[] = [];
-  for (const entry of text.split(/\n(?=\S)/u)) {
+  let skipped = 0;
+  for (const entry of text.trimStart().split(/\n(?=\S)/u)) {
     if (entry.startsWith("#")) continue;
-    // An alias is written as alias@npm:name@range.
-    const key = /^"?(?:.+@npm:)?(@?[^@"\n]+)(?:@.*)?:$/mu.exec(entry)?.[1];
-    // Early npm 7 releases quote the field names when they update this file.
-    const version = /^ {2}"?version"? "(.+)"$/mu.exec(entry)?.[1];
-    if (!key || !version) throw new Error("Expected a Yarn package entry.");
-    // Unlike npm, Yarn records a local directory by leaving out its URL.
-    const url = /^ {2}"?resolved"? "(.+)"$/mu.exec(entry)?.[1];
-    // An alias without a range or a resolution leaves the package's real name
-    // out of the key. A registry URL has it: name/-/name-version.tgz.
-    const name =
-      url && /\/((?:@[^/]+\/)?[^/]+)\/-\//u.exec(decodeURIComponent(url))?.[1];
-    const [pin] = packageRelease("npm", { name: name ?? key, version });
-    if (pin && url && registryTarball(url, pin)) pins.push(pin);
+    // npm 7 can quote the field names when it updates a Yarn Classic lock.
+    const version = /^  (?:"version"|version) "([^"]+)"$/mu.exec(entry)?.[1];
+    if (!/^[^\r\n]+:(?:\r?\n|$)/u.test(entry) || !version)
+      throw new Error("Expected a Yarn Classic package entry.");
+    const url = /^  (?:"resolved"|resolved) "([^"]+)"$/mu.exec(entry)?.[1];
+    if (!url) continue; // Local directories have no tarball.
+    const pin = yarnRelease(url, version);
+    if (pin) pins.push(pin);
+    else skipped++;
   }
-  return pins;
+  if (skipped)
+    warn?.(
+      `Skipped ${skipped} Yarn resolution${skipped === 1 ? "" : "s"} without a matching public npm tarball.`,
+    );
+  return distinctReleases(pins);
 }
 
-export function bunPackages(text: string) {
-  // Bun writes JSON with trailing commas, which YAML accepts.
-  const { packages } = parse(text, { uniqueKeys: false });
-  return resolvedReleases(Object.values<[string]>(packages).map(([id]) => id));
+// An alias or resolution can change the package named in the key. Only
+// trust the tarball path on Yarn Classic's public registries.
+function yarnRelease(url: string, version: string) {
+  const tarball = URL.parse(url);
+  if (
+    !tarball ||
+    (tarball.origin !== "https://registry.npmjs.org" &&
+      tarball.origin !== "https://registry.yarnpkg.com")
+  )
+    return;
+  const path = tarball.pathname
+    .slice(1)
+    .replaceAll("%40", "@")
+    .replace(/%2f/giu, "/");
+  const name = path.split("/-/", 1)[0]!;
+  if (matchesNpmTarball(path, name, version))
+    return packageRelease("npm", { name, version })[0];
 }
-
-// Yarn writes name@npm:version and Bun writes name@version. Local, Git and
-// tarball packages have a path or URL there, which isn't a valid version.
-function resolvedReleases(ids: string[]) {
-  return distinctReleases(
-    ids.flatMap((id) => {
-      const [, name, version] = id.match(/^(.+)@(?:npm:)?([^:]+)/u) ?? [];
-      return packageRelease("npm", { name, version });
-    }),
-  );
-}
-
-type Warn = (message: string) => void;
 
 export function pnpmPackages(text: string, shard = false, warn?: Warn) {
   // pnpm 11 can prepend an environment lockfile for config dependencies.
@@ -334,10 +345,20 @@ function registryResolution(source: unknown, pin: PackagePin) {
   );
 }
 
+// Registries may repeat the scope in the tarball filename.
+function matchesNpmTarball(path: string, name: string, release: string) {
+  return (
+    path === `${name}/-/${posix.basename(name)}-${release}.tgz` ||
+    path === `${name}/-/${name}-${release}.tgz`
+  );
+}
+
 // A scoped name occurs twice and either @ can be URL-encoded.
 function matchesCnpmTarball(path: string, { name, version }: PackagePin) {
-  return (
-    path.replaceAll("%40", "@") === `${name}/download/${name}-${version}.tgz`
+  const published = version.split("+", 1)[0];
+  return [published, version].some(
+    (release) =>
+      path.replaceAll("%40", "@") === `${name}/download/${name}-${release}.tgz`,
   );
 }
 
@@ -346,13 +367,9 @@ function matchesCnpmTarball(path: string, { name, version }: PackagePin) {
 function registryRelativeTarball(url: unknown, pin: PackagePin) {
   if (typeof url !== "string") return false;
   const path = url.split("?", 1)[0]!;
-  const { name, version } = pin;
-  const basename = posix.basename(name);
-  // pnpm can omit build metadata and can repeat the scope in the filename.
-  const published = version.split("+", 1)[0];
+  const published = pin.version.split("+", 1)[0]!;
   return (
-    path === `${name}/-/${basename}-${published}.tgz` ||
-    path === `${name}/-/${name}-${published}.tgz` ||
+    matchesNpmTarball(path, pin.name, published) ||
     matchesCnpmTarball(path, pin)
   );
 }

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { lockfileParser, pythonPackages } from "../src/locked-packages.js";
+import { lockfileParser } from "../src/locked-packages.js";
 
 test.each(["pypi.org", "pypi.python.org"])("uv reads pins from %s", (host) => {
   const lock = `
@@ -25,105 +25,6 @@ source = { registry = "https://${host}.example/simple" }
   expect(lockfileParser("tools/uv.lock")!(lock)).toEqual([
     { ecosystem: "PyPI", name: "codec", version: "1.0rc1" },
     { ecosystem: "PyPI", name: "codec", version: "2.0" },
-  ]);
-});
-
-test.each([
-  [
-    "poetry.lock",
-    ["private"],
-    `
-[[package]]
-name = "codec"
-version = "1.0"
-[[package]]
-name = "private"
-version = "2.0"
-source = { type = "legacy", url = "https://pypi.example.org/simple" }
-[[package]]
-name = "fork"
-version = "3.0"
-source = { type = "git", url = "https://example.org/fork.git" }
-`,
-  ],
-  [
-    "pdm.lock",
-    [],
-    `
-[[package]]
-name = "codec"
-version = "1.0"
-[[package]]
-name = "fork"
-version = "3.0"
-git = "https://example.org/fork.git"
-[[package]]
-name = "local"
-version = "4.0"
-path = "./local"
-`,
-  ],
-  [
-    "pylock.toml",
-    ["private"],
-    `
-[[packages]]
-name = "codec"
-version = "1.0"
-[[packages]]
-name = "private"
-version = "2.0"
-index = "https://pypi.example.org/simple"
-[[packages]]
-name = "fork"
-version = "3.0"
-vcs = { type = "git", url = "https://example.org/fork.git" }
-[[packages]]
-name = "local"
-directory = { path = "./local" }
-`,
-  ],
-  [
-    "Pipfile.lock",
-    ["private"],
-    JSON.stringify({
-      _meta: {
-        sources: [
-          { name: "pypi", url: "https://pypi.org/simple" },
-          { name: "internal", url: "https://pypi.example.org/simple" },
-        ],
-      },
-      default: { codec: { version: "==1.0" } },
-      develop: {
-        private: { index: "internal", version: "==2.0" },
-        fork: { git: "https://example.org/fork.git", ref: "abc" },
-        local: { path: "./local" },
-      },
-    }),
-  ],
-])(
-  "%s lists PyPI releases and reports private ones",
-  (path, reported, lock) => {
-    const skipped: string[] = [];
-    expect(lockfileParser(path)).toBe(pythonPackages);
-    expect(pythonPackages(lock, (pin) => skipped.push(pin.name))).toEqual([
-      { ecosystem: "PyPI", name: "codec", version: "1.0" },
-    ]);
-    expect(skipped).toEqual(reported);
-  },
-);
-
-test("Gradle lists the releases locked for any configuration", () => {
-  const lock = `# This is a Gradle generated file for dependency locking.
-com.example:codec_2.13:1.2.3-jre=compileClasspath,runtimeClasspath
-empty=annotationProcessor
-`;
-  expect(lockfileParser("gradle.lockfile")!(lock)).toEqual([
-    {
-      ecosystem: "Maven",
-      name: "com.example:codec_2.13",
-      version: "1.2.3-jre",
-    },
   ]);
 });
 
@@ -230,12 +131,6 @@ source = {registry = "https://pypi.org/simple"}`,
       '[[package]]\nname = "private"\nsource = { registry = "https://private.example" }',
     ],
     ["Cargo.lock", "package = 1"],
-    ["yarn.lock", "<<<<<<< HEAD"],
-    ["yarn.lock", "__metadata:\n  version: 8\n<<<<<<< HEAD"],
-    ["bun.lock", '{ "packages": {'],
-    ["poetry.lock", ""],
-    ["Pipfile.lock", "{}"],
-    ["gradle.lockfile", "<<<<<<< HEAD"],
     ["go.mod", "require (\nexample.org/lib v1.0.0"],
     ["go.mod", "require example.org/lib latest"],
     ["go.mod", "require shared latest"],
