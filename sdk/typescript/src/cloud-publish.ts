@@ -44,10 +44,9 @@ const credentialsSchema = z
     OPENAI_API_KEY: z.string().nullish(),
     tokens: cloudTokens,
   })
-  // Codex can save an API key with a ChatGPT login. Like Codex, let auth_mode
-  // decide. Without it, a saved key means an API-key login.
+  // A saved key selects API-key login only when Codex omitted the mode.
   .refine(
-    (saved) => saved.auth_mode !== undefined || saved.OPENAI_API_KEY == null,
+    (auth) => auth.auth_mode === "chatgpt" || auth.OPENAI_API_KEY == null,
   );
 
 const receiptSchema = z.object({
