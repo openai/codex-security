@@ -467,6 +467,16 @@ test("resume rejects malformed saved runs and reuse of finished request IDs with
     { slots: { ...saved.slots, 3: { ...saved.slots[1], ino: "bad" } } },
     { slots: { ...saved.slots, 3: { ...saved.slots[1], location: ".." } } },
     { entries: { "0001": { tree: null } } },
+    {
+      entries: {
+        "0001": {
+          path: "stale",
+          patch_path: "stale",
+          tree: saved.slots[1].tree,
+          inspection_command: "stale",
+        },
+      },
+    },
     { trees: { "not-a-patch": "tree" } },
   ]) {
     const bytes = JSON.stringify({ ...saved, ...change });

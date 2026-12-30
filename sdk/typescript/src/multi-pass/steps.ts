@@ -137,6 +137,10 @@ async function validatePending(run: Run, root: string) {
   const ids = new Set(run.executions.map(({ requestId }) => requestId));
   if (ids.size !== run.executions.length)
     throw new Error("Invalid saved patch run. Duplicate completed request ID.");
+  if (!run.pending["judge"] && Object.keys(run.entries).length)
+    throw new Error(
+      "Invalid saved patch run. Judge entries without a pending judge.",
+    );
   const pending = Object.entries(run.pending);
   if (!pending.length) return;
   await directory(root);
