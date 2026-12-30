@@ -3,9 +3,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import {
+  bindValues,
   stepEnabled,
   parseWorkflow,
   expression,
+  interpolate,
   type WorkflowStep,
 } from "./support/workflow.js";
 import {
@@ -174,5 +176,40 @@ test("the credentialed job excludes fork, draft, and Dependabot pull requests", 
     expect(step.env ?? {}).not.toHaveProperty("GH_TOKEN");
     expect(step.env ?? {}).not.toHaveProperty("GITHUB_TOKEN");
     if (step.uses) expect(step.uses).toMatch(/@[a-f0-9]{40}$/);
+  }
+});
+
+test("the required completion check runs even if the scan is skipped and passes only on success", () => {
+  const completion = workflow.jobs["scan-completion"]!;
+  const name = (event_name: string) =>
+    interpolate(completion.name!, { github: { event_name } });
+  expect(name("pull_request")).toBe("Codex Security scan completion");
+  for (const event of ["workflow_dispatch", "schedule"])
+    expect(name(event)).toBe("Codex Security full scan completion");
+  expect(completion["timeout-minutes"]).toBe(5);
+  expect(completion.needs).toBe("scan");
+  expect(completion.if).toBe("always()");
+  expect(completion.permissions).toEqual({});
+  expect(completion.secrets).toBeUndefined();
+  expect(completion["continue-on-error"]).toBeFalsy();
+  expect(completion.steps).toHaveLength(1);
+  const check = completion.steps![0]!;
+  expect(check.uses).toBeUndefined();
+  expect(check.if).toBeUndefined();
+  expect(check["continue-on-error"]).toBeFalsy();
+
+  const directory = temporaryDirectories.create("scan completion ");
+  for (const code of ["", "0", "1", "2"]) {
+    const outputs = bindValues(job.outputs, {
+      steps: { scan: { outputs: { "exit-code": code } } },
+    });
+    for (const result of ["skipped", "failure", "cancelled", "success"]) {
+      const env = bindValues(check.env, {
+        needs: { scan: { result, outputs } },
+      });
+      const { status, stdout } = runWorkflowScript(directory, check.run, env);
+      expect(status, stdout).toBe(result === "success" && code === "0" ? 0 : 1);
+      if (!code) expect(stdout).toContain("missing");
+    }
   }
 });
