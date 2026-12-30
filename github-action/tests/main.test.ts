@@ -1,9 +1,9 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import * as core from '@actions/core';
 import { DefaultArtifactClient } from '@actions/artifact';
 import { BlobClient } from '@azure/storage-blob';
@@ -13,7 +13,7 @@ import { parse } from 'yaml';
 import { SUPPORTED_CLI_VERSION, type Runtime } from '../src/runtime.ts';
 import type { ProcessResult } from '../src/process.ts';
 import type { ScanResults } from '../src/results.ts';
-import { type ScanFixture, initGitFixture, outputValues, testDirectory, preserveEnvironment, copyCompletedScan } from './fixtures.ts';
+import { type ScanFixture, initGitFixture, outputValues, testDirectory, preserveEnvironment, completedScan, sampleSarif } from './fixtures.ts';
 
 const enterprise = 'https://example-enterprise.ghe.com';
 
@@ -72,7 +72,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
   const payload = scenario === 'schedule' ? {} : { number: 4, pull_request: { number: 4,
     head: { sha, repo: { full_name: 'example/repo' } }, base: { sha: base, repo: { full_name: 'example/repo' } } } };
   await writeFile(eventPath, JSON.stringify(payload));
-  await writeFile(outputPath, ''); await writeFile(statePath, '');
+  await writeFile(statePath, '');
   Object.assign(process.env, {
     GITHUB_EVENT_PATH: eventPath, GITHUB_EVENT_NAME: scenario === 'schedule' ? 'schedule' : 'pull_request',
     GITHUB_REPOSITORY: 'example/repo', GITHUB_WORKSPACE: repository, GITHUB_SHA: sha,
@@ -102,10 +102,10 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
   let capturedEnvironment: NodeJS.ProcessEnv = {};
   async function reports(): Promise<string> {
     const scanSha = git('rev-parse', 'HEAD');
-    const fixture = await copyCompletedScan(runtime.resultsDirectory, scanSha);
+    const fixture = completedScan(runtime.resultsDirectory, scanSha);
     const {manifest, coverage, sarifPath} = fixture;
     assert.ok(coverage);
-    const sarif = JSON.parse(await readFile(sarifPath, 'utf8'));
+    const sarif = JSON.parse(await readFile(sampleSarif, 'utf8'));
     if (scenario !== 'schedule') {
       Object.assign(manifest.scan.target, { kind: 'git_diff', baseRevision: base, headRevision: scanSha });
       coverage.mode = 'branch_diff';
@@ -114,12 +114,12 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     if (process.env.INPUT_MODE === 'deep') coverage.mode = 'deep_repository';
     sarif.runs[0].versionControlProvenance[0].revisionId = scanSha;
     sarif.runs[0].versionControlProvenance[0].repositoryUri = `${serverUrl}/example/repo`;
-    await writeFile(sarifPath, JSON.stringify(sarif));
-    if (configuration.missingSarif) await rm(sarifPath);
+    await mkdir(dirname(sarifPath), {recursive: true});
+    if (!configuration.missingSarif) await writeFile(sarifPath, JSON.stringify(sarif));
     const value = {...fixture, sarifPath: configuration.missingSarif ? null : sarifPath, cost: {estimatedUsd: 0.125}};
     configuration.scanResult?.(value);
     await writeFile(join(runtime.resultsDirectory, 'findings.json'), JSON.stringify(value.findings));
-    await writeFile(join(runtime.resultsDirectory, 'coverage.json'), JSON.stringify(coverage));
+    if (value.coverage) await writeFile(join(runtime.resultsDirectory, 'coverage.json'), JSON.stringify(value.coverage));
     await writeFile(join(runtime.resultsDirectory, 'scan-manifest.json'), JSON.stringify(manifest));
     if (configuration.missingReport) await rm(join(runtime.resultsDirectory, configuration.missingReport));
     return JSON.stringify(value);
@@ -129,6 +129,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     setInput: (name: string, value: string) => { process.env[inputKey(name)] = value; },
     configure: (options: typeof configuration) => Object.assign(configuration, options),
     run: async () => {
+      await writeFile(outputPath, '');
       const logs: string[] = [];
       const originalWrite = process.stdout.write;
       const previousExitCode = process.exitCode;
@@ -147,7 +148,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
           runProcess: async (_executable, args, options): Promise<ProcessResult> => {
             processes++; capturedArgs = args; capturedEnvironment = options.env;
             options.log?.('[codex-security] Synthetic live CLI progress.');
-            const scanOutput = await reports();
+            const scanOutput = args.includes('--dry-run') ? '' : await reports();
             if (configuration.mutateCheckout) await writeFile(join(repository, 'app.txt'), 'modified while scanning\n');
             return { exitCode: configuration.exitCode ?? 0, signal: null,
               stdout: configuration.cliFailure ? JSON.stringify({status: 'failed', code: 'SCAN_FAILED', message: 'Synthetic API authentication failure.'}) : scanOutput,
@@ -208,7 +209,7 @@ test('enterprise Bedrock PR forwards the captured session and threshold and reta
   assert.match(annotation[2], /filesystem write without containment validation/);
 });
 
-test('a Critical finding after 50 Low findings leads the PR summary and annotations', async (t) => {
+test('a locationless Critical finding after 50 Low findings leads the PR summary and annotations', async (t) => {
   const app = await harness(t, 'pr');
   app.setInput('fail-on-severity', 'high');
   app.setInput('annotations', 'true');
@@ -218,7 +219,7 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
     const lowFindings = Array.from({ length: 50 }, (_, i) => ({
       ...finding, title: `Low finding ${i + 1}`, severity: { level: 'low' },
     }));
-    value.findings.findings = [...lowFindings, { ...finding, title: 'Blocking finding', severity: { level: 'critical' } }];
+    value.findings.findings = [...lowFindings, { ...finding, locations: [], title: 'Blocking finding', severity: { level: 'critical' } }];
   }});
 
   const result = await app.run();
@@ -229,7 +230,7 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
   assert.equal(annotations.length, 50);
   assert.deepEqual(headings.slice(0, 2), ['CRITICAL: Blocking finding', 'LOW: Low finding 1']);
   assert.ok(annotations[0] && annotations[1]);
-  assert.match(annotations[0], /title=CRITICAL%3A Blocking finding/);
+  assert.match(annotations[0], /^::warning title=CRITICAL%3A Blocking finding::.+$/);
   assert.match(annotations[1], /title=LOW%3A Low finding 1/);
 });
 
@@ -258,6 +259,7 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   app.setInput('effort', 'medium');
   app.configure({scanResult: value => {
     value.turn = {usage: {input_tokens: 1200, cached_input_tokens: 0, output_tokens: 50}};
+    value.cost.estimatedUsdRange = {min: 0.125, max: 0.25};
   }});
   const result = await app.run();
   assert.equal(upload.mock.callCount(), 0);
@@ -276,31 +278,15 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   assert.ok(result.logs.includes(app.sha));
   assert.match(result.logs, /Security scan exited after \d+m \d+s; exit code: 0/);
   assert.match(result.logs, /Scan: completed; findings policy: passed; report: ready/);
-  assert.match(result.logs, /Estimated cost: \$0.1250/);
+  assert.ok(result.logs.includes('Estimated cost: $0.1250–$0.2500.'));
+  assert.ok(result.summary.includes('**Estimated cost:** $0.1250–$0.2500\n'));
+  assert.ok(result.summary.includes('**Deferred review items:** 0'));
+  assert.doesNotMatch(result.summary, /Scope limitations/);
   assert.equal(result.outputs['estimated-cost'], '0.125');
   assert.ok(result.summary.includes('1,200 input (0 cached) · 50 output'));
   assert.match(result.logs, /report-only/);
   assert.match(result.summary, /completed.*report-only/i);
 });
-
-for (const [max, expected] of [
-  [0.125001, '$0.1250'],
-  [undefined, '$0.1250'],
-  [0.25, '$0.1250–$0.2500'],
-  [null, '$0.1250 (upper estimate unavailable)'],
-] as const) {
-  test(`scan log and summary agree on estimated cost with max ${max}`, async (t) => {
-    const app = await harness(t);
-    app.configure({scanResult: value => {
-      value.cost.estimatedUsdRange = {min: 0.125, ...(max !== undefined && {max})};
-    }});
-    const result = await app.run();
-    assert.equal(result.exitCode, 0);
-    assert.ok(result.summary.includes(`**Estimated cost:** ${expected}\n`));
-    assert.ok(result.logs.includes(`Estimated cost: ${expected}.`));
-    assert.equal(result.outputs['estimated-cost'], '0.125');
-  });
-}
 
 test('Bedrock findings below the threshold pass with an explicit outcome', async (t) => {
   const app = await harness(t); app.setInput('fail-on-severity', 'critical');
@@ -409,19 +395,6 @@ for (const [threshold, exitCode, policy] of [['none', 0, 'passed'], ['high', 1, 
   });
 }
 
-test('a finding without a source location emits a title-only warning', async t => {
-  const app = await harness(t);
-  app.setInput('annotations', 'true');
-  app.configure({scanResult: value => {
-    const [finding] = value.findings.findings;
-    assert.ok(finding);
-    finding.locations = [];
-  }});
-  const result = await app.run();
-  assert.equal(result.exitCode, 0);
-  assert.match(result.logs, /^::warning title=HIGH%3A [^,\r\n]+::.+$/m);
-});
-
 test('configuration diagnostics preserve values and cannot inject runner commands', async (t) => {
   const app = await harness(t);
   app.setInput('model', 'synthetic-offline-test-key\u2028::error::injected');
@@ -495,28 +468,29 @@ test('exit 2 fails the step even when finalized reports were retained', async (t
   assert.doesNotMatch(result.logs, /Provisional/);
 });
 
-for (const [name, scanProcess] of [
-  ['timeout', {timedOut: true}], ['interruption', {interrupted: true}],
-  ['signal', {signal: 'SIGTERM' as const}],
-] as const) {
-  test(`retained reports cannot hide scan ${name}`, async (t) => {
-    const app = await harness(t); app.configure({scanProcess});
+test('retained reports cannot hide timeout, interruption or signal termination', async t => {
+  const app = await harness(t);
+  for (const scanProcess of [{timedOut: true}, {interrupted: true}, {signal: 'SIGTERM'}] as const) {
+    app.configure({scanProcess});
     const result = await app.run();
-    assert.equal(result.exitCode, 1); assert.equal(result.outputs['scan-status'], 'failed');
+    assert.equal(result.exitCode, 1, JSON.stringify(scanProcess));
+    assert.equal(result.outputs['scan-status'], 'failed');
     assert.equal(result.outputs['policy-status'], 'not-evaluated'); assert.equal(result.outputs['sarif-upload-ready'], 'false');
-  });
-}
+  }
+});
 
-for (const missingReport of ['scan-manifest.json', 'findings.json', 'coverage.json']) {
-  test(`completed scan fails when required ${missingReport} is missing without artifact upload`, async (t) => {
-    const app = await harness(t); app.configure({missingReport});
-    app.setInput('upload-artifacts', 'false');
+test('completed scans still require every declared report when artifact upload is disabled', async t => {
+  const app = await harness(t);
+  app.setInput('upload-artifacts', 'false');
+  for (const missingReport of ['scan-manifest.json', 'findings.json', 'coverage.json']) {
+    app.configure({missingReport});
     const result = await app.run();
-    assert.equal(result.exitCode, 1); assert.equal(result.outputs['report-status'], 'failed');
+    assert.equal(result.exitCode, 1, missingReport);
+    assert.equal(result.outputs['report-status'], 'failed');
     assert.equal(result.outputs['json-path'], ''); assert.equal(result.outputs['sarif-upload-ready'], 'false');
     assert.match(result.logs, /required reporting failed/);
-  });
-}
+  }
+});
 
 test('PR scans reject a revision target even when both diff commits match', async (t) => {
   const app = await harness(t, 'pr');
@@ -630,6 +604,9 @@ test('enterprise Deep scan forwards its budget and links all uploaded reports on
   app.setInput('upload-artifacts', 'true');
   app.setInput('artifact-name', 'review reports');
   app.setInput('retention-days', '14');
+  app.configure({scanResult: value => {
+    value.turn = {usage: {input_tokens: 1200, cached_input_tokens: 0}};
+  }});
   const upload = t.mock.method(DefaultArtifactClient.prototype, 'uploadArtifact', async (...[name, files, _root, options]: Parameters<DefaultArtifactClient['uploadArtifact']>) => {
     assert.equal(name, 'review reports');
     assert.equal(options?.retentionDays, 14);
@@ -648,6 +625,8 @@ test('enterprise Deep scan forwards its budget and links all uploaded reports on
   assert.ok(result.summary.includes(`<a href="${enterprise}/example/repo/actions/runs/123456/artifacts/2468">review reports</a>`));
   assert.match(result.summary, /14 days/);
   assert.match(result.summary, /Mode.*deep/);
+  assert.equal(result.outputs['high-count'], '1');
+  assert.ok(result.summary.includes('**Tokens:** unavailable · **Estimated cost:** $0.1250'));
 });
 
 test('disabled summary leaves requested artifact upload and scan outcome intact', async (t) => {
@@ -676,13 +655,15 @@ test('Action path input preserves leading and trailing filename spaces', async t
     requested.map(path => '--path=./' + path));
 });
 
-for (const path of ['slash\\name.txt', '\tname.txt\t']) test('Action rejects an unsupported scan path before setup: ' + JSON.stringify(path), async t => {
+test('Action rejects backslashes and tabs in paths before setup', async t => {
   const app = await harness(t);
-  app.setInput('paths', path);
-  const result = await app.run();
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.setups, 0);
-  assert.match(result.logs, /backslashes or control characters/u);
+  for (const path of ['slash\\name.txt', '\tname.txt\t']) {
+    app.setInput('paths', path);
+    const result = await app.run();
+    assert.equal(result.exitCode, 1, path);
+    assert.equal(result.setups, 0);
+    assert.match(result.logs, /backslashes or control characters/u);
+  }
 });
 
 test('scope conflict fails without runtime setup', async (t) => {
@@ -828,35 +809,14 @@ test('Bedrock CLI authentication failure leaves findings unavailable', async (t)
   assert.match(result.logs, /Findings: unavailable/);
 });
 
-for (const {review, manifest, expected} of [
-  {review: 0, manifest: 2, expected: 0},
-  {review: undefined, manifest: 2, expected: 2},
-  {review: undefined, manifest: undefined, expected: undefined},
-]) {
-  test(`the summary distinguishes ${expected ?? 'unknown'} deferred items from zero findings`, async t => {
-    const app = await harness(t);
-    app.configure({scanResult: value => {
-      value.findings.findings = [];
-      delete value.coverage;
-      delete value.manifest.scan.coverageRef;
-      value.review = {excludedPaths: [], ...(review !== undefined && {deferredCount: review})};
-      value.manifest.scan.review = {excludedPaths: [], ...(manifest !== undefined && {deferredCount: manifest})};
-    }});
-    const result = await app.run();
-    assert.equal(result.exitCode, 0);
-    assert.equal(result.outputs['policy-status'], 'passed');
-    assert.equal(result.outputs['sarif-upload-ready'], 'true');
-    assert.equal(result.outputs['deferred-count'], String(expected ?? ''));
-    assert.doesNotMatch(result.summary, /Scope limitations/);
-    assert.ok(result.summary.includes(`**Deferred review items:** ${expected ?? 'unavailable'}`));
-  });
-}
-
 test('the job summary shows scope limitations from a completed scan with zero findings', async t => {
   const app = await harness(t);
   app.setInput('fail-on-severity', 'high');
   app.configure({exitCode: 0, scanResult: value => {
     value.findings.findings = [];
+    delete value.coverage;
+    delete value.manifest.scan.coverageRef;
+    value.review = {excludedPaths: []};
     value.manifest.scan.scope.limitations = [
       'Discovery stopped before any review completed.',
       'Unreviewed directory: <example>.',
@@ -868,6 +828,8 @@ test('the job summary shows scope limitations from a completed scan with zero fi
   assert.equal(result.outputs['policy-status'], 'passed');
   assert.equal(result.outputs['sarif-upload-ready'], 'true');
   for (const level of ['critical', 'high', 'medium', 'low', 'informational']) assert.equal(result.outputs[`${level}-count`], '0');
+  assert.equal(result.outputs['deferred-count'], '');
+  assert.ok(result.summary.includes('**Deferred review items:** unavailable'));
   assert.ok(result.summary.includes('**Scope limitations**'));
   assert.ok(result.summary.includes('Discovery stopped before any review completed.'));
   assert.ok(result.summary.includes('Unreviewed directory: &lt;example&gt;.'));
@@ -881,16 +843,4 @@ test('changed checkout during a committed diff scan fails', async (t) => {
   assert.equal(result.outputs['scan-status'], 'failed');
   assert.equal(result.outputs['sarif-upload-ready'], 'false');
   assert.match(result.summary, /source checkout changed/);
-});
-
-test('missing output tokens leave findings and estimated cost available', async (t) => {
-  const app = await harness(t);
-  app.configure({scanResult: value => {
-    value.turn = {usage: {input_tokens: 1200, cached_input_tokens: 0}};
-  }});
-  const result = await app.run();
-  assert.equal(result.exitCode, 0);
-  assert.equal(result.outputs['sarif-upload-ready'], 'true');
-  assert.ok(result.summary.includes('**Tokens:** unavailable · **Estimated cost:** $0.1250'));
-  assert.equal(result.outputs['high-count'], '1');
 });

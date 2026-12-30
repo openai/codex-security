@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import {
+  bindValues,
   stepEnabled,
   parseWorkflow,
   expression,
@@ -67,10 +68,17 @@ function runStep(step: WorkflowStep, overrides: Record<string, string> = {}) {
 
 test("scans PR changes at the default merge checkout with literal arguments", () => {
   const base = "a".repeat(40);
-  const result = runStep(scan, {
-    EVENT_NAME: "pull_request",
-    BASE_SHA: base,
+  const env = bindValues(scan.env, {
+    github: {
+      event_name: "pull_request",
+      sha: "b".repeat(40),
+      event: { pull_request: { base: { sha: base } } },
+    },
+    steps: { aws: { outputs: { "aws-session-token": "fixture-token" } } },
+    vars: {},
   });
+  expect(env["AWS_SESSION_TOKEN"]).toBe("fixture-token");
+  const result = runStep(scan, env);
   expect(result.status).toBe(0);
   expect(result.args.slice(0, 2)).toEqual([
     "scan",
@@ -169,7 +177,6 @@ test("the credentialed job excludes fork, draft, and Dependabot pull requests", 
   const aws = steps.find((step) => step.id === "aws")!;
   expect(aws.with?.["output-env-credentials"]).toBe(false);
   expect(aws.with?.["output-credentials"]).toBe(true);
-  expect(scan.env).toHaveProperty("AWS_SESSION_TOKEN");
   for (const step of steps) {
     expect(step.env ?? {}).not.toHaveProperty("GH_TOKEN");
     expect(step.env ?? {}).not.toHaveProperty("GITHUB_TOKEN");

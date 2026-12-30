@@ -1,17 +1,22 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, readFile, writeFile, rm, symlink, link, rename } from 'node:fs/promises';
+import { cp, chmod, readFile, writeFile, rm, symlink, link, rename } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { analyzeResults, readReportFile, type ResultOptions } from '../src/results.ts';
+import { formatEstimatedCost } from '../src/reporting.ts';
 import { collectReports } from '../src/artifacts.ts';
-import { testDirectory, copyCompletedScan } from './fixtures.ts';
+import { testDirectory, completedScan, sampleSarif } from './fixtures.ts';
 
 const scannedSha = 'a'.repeat(40);
 
 async function fixture(t: TestContext) {
   const root = await testDirectory(t);
-  const value = await copyCompletedScan(root, scannedSha);
+  const value = completedScan(root, scannedSha);
+  await cp(sampleSarif, value.sarifPath);
+  await writeFile(join(root, 'scan-manifest.json'), JSON.stringify(value.manifest));
+  for (const name of ['findings.json', 'coverage.json'])
+    await cp(new URL(`../../plugins/codex-security/examples/legacy-completed-scan/${name}`, import.meta.url), join(root, name));
   const analyze = (overrides: Partial<ResultOptions> = {}) => analyzeResults({
     resultsDirectory: root, scannedSha, exitCode: 0, publishable: true,
     stdout: JSON.stringify(value), ...overrides,
@@ -28,6 +33,15 @@ test('usage and estimated cost are independent measurements', async t => {
   assert.deepEqual(priced.usage, usage);
   assert.equal(priced.estimatedCost, 0.125);
   assert.deepEqual(priced.estimatedCostRange, range);
+
+  for (const [max, expected] of [
+    [0.125001, '$0.1250'],
+    [undefined, '$0.1250'],
+    [null, '$0.1250 (upper estimate unavailable)'],
+  ] as const) {
+    Object.assign(range, {max});
+    assert.equal(formatEstimatedCost(await analyze()), expected);
+  }
 
   const zero = {input_tokens: 0, cached_input_tokens: 0, output_tokens: 0};
   for (const measurement of [usage, zero, null]) {
@@ -374,6 +388,10 @@ test('review-based reports preserve manifest status and findings without a cover
   delete value.coverage;
   delete value.manifest.scan.coverageRef;
   Object.assign(value, {review: {excludedPaths: []}});
+  value.manifest.scan.review = {excludedPaths: [], deferredCount: 2};
+  assert.equal((await analyze()).deferredCount, 2);
+  Object.assign(value, {review: {excludedPaths: [], deferredCount: 0}});
+  assert.equal((await analyze()).deferredCount, 0);
   for (const status of ['completed', 'failed', 'interrupted', 'canceled']) {
     value.manifest.scan.status = status;
     const result = await analyze();

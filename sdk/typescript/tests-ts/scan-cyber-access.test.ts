@@ -327,18 +327,16 @@ function workspacePolicyEndpoints(
       return { managed, saved };
     },
     checkAuthorization() {
-      for (const { path, headers } of requests) {
-        if (path === bundle) {
-          expect(headers.get("authorization")).toBe(
-            `Bearer ${chatGptTokens.access_token}`,
-          );
-          expect(headers.get("chatgpt-account-id")).toBe(account);
-        }
-        if (path.startsWith("/project/"))
-          expect(headers.get("authorization")).toBe(
-            "Bearer synthetic-scan-key",
-          );
-      }
+      // Optional requests must not change the CI shard comparison's assertion count.
+      const misrouted = requests.find(({ path, headers }) =>
+        path === bundle
+          ? headers.get("authorization") !==
+              `Bearer ${chatGptTokens.access_token}` ||
+            headers.get("chatgpt-account-id") !== account
+          : path.startsWith("/project/") &&
+            headers.get("authorization") !== "Bearer synthetic-scan-key",
+      );
+      expect(misrouted?.path).toBeUndefined();
     },
   };
 }
