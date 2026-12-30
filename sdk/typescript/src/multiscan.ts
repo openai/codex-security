@@ -575,8 +575,18 @@ async function runCampaign(
     const { attempt } = receipt;
     const name = `attempt-${attempt}`;
     const artifactOutput = join(await ensureOutputDirectory(root), name);
-    if (!receipt.matches || !receipt.completed) {
-      if (!receipt.matches) rejectedCompleted.add(artifactOutput);
+    // A registration at the new location may belong to another campaign.
+    const moved =
+      receipt.completed &&
+      receipt.outputDir !== artifactOutput &&
+      receipt.outputDir !== join(options.outputDir, "artifacts", task.id, name);
+    if (moved && !options.recoverScan)
+      throw new Error(
+        `The output directory for completed bulk scan ${task.id} has moved. Move it back to reuse the result or use --recover to authorize a new scan that may incur charges.`,
+      );
+    const rejected = moved || !receipt.matches;
+    if (rejected || !receipt.completed) {
+      if (rejected) rejectedCompleted.add(artifactOutput);
       pending.push(task);
       continue;
     }
@@ -1753,14 +1763,6 @@ function matchesRegisteredRequest(
   { recipe, target_path: checkout }: RegisteredScanAuthority,
   { options, task, scanDir, knowledgeBaseSnapshot, receipt }: CampaignAttempt,
 ): boolean {
-  // A moved campaign may land on the registration of a different scan.
-  if (
-    receipt?.completed &&
-    receipt.outputDir !== scanDir &&
-    receipt.outputDir !==
-      join(options.outputDir, "artifacts", task.id, basename(scanDir))
-  )
-    return false;
   const operationId = receipt?.operationId;
   const saved = recipe["scanRequestDigest"];
   if (typeof saved !== "string") return false;

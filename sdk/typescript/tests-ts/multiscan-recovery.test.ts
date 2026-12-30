@@ -632,34 +632,30 @@ describe("multiscan", () => {
   });
 
   test.each([false, true])(
-    "a moved campaign requires authorization (stale registration=%p)",
+    "a moved campaign requires --recover (stale registration=%p)",
     async (stale) => {
-      const { paths } = await repositoryFixture("first");
-      const second = await repository(paths.root, "second");
-      await appendFile(
-        paths.input,
-        `second,${second.path},${second.revision}\n`,
-      );
+      const { paths, source } = await repositoryFixture("one");
+      await appendFile(paths.input, `two,${source.path},${source.revision}\n`);
       const run = mock(completeRun);
-      const config = options(paths, client(run));
-      const { resultsPath } = await runMultiscan(config);
-      const ledger = await readFile(resultsPath);
-      const moved = { ...config, outputDir: join(paths.root, "moved") };
+      const bulk = bulkCli(paths, run);
+      const { summary } = await bulk();
+      expect(summary.completed).toBe(2);
+      const original = await readFile(summary.resultsPath);
+      const moved = { ...paths, output: join(paths.root, "moved") };
+      const resume = bulkCli(moved, run);
       if (stale) {
-        await runMultiscan(moved);
-        await rename(moved.outputDir, join(paths.root, "previous"));
+        expect((await resume()).summary.completed).toBe(2);
+        await rename(moved.output, join(paths.root, "previous"));
       }
+      await rename(paths.output, moved.output);
       run.mockClear();
-      await rename(paths.output, moved.outputDir);
 
-      await expect(runMultiscan(moved)).rejects.toThrow("--recover");
+      expect((await resume([], 2)).stderr).toContain("--recover");
       expect(run).not.toHaveBeenCalled();
-      expect(
-        await readFile(join(moved.outputDir, basename(resultsPath))),
-      ).toEqual(ledger);
-      const recoverScan = async () => undefined;
-      expect((await runMultiscan({ ...moved, recoverScan })).completed).toBe(2);
-      expect((await runMultiscan(moved)).skipped).toBe(2);
+      const ledger = join(moved.output, "results.jsonl");
+      expect(await readFile(ledger)).toEqual(original);
+      expect((await resume(["--recover"])).summary.completed).toBe(2);
+      expect((await resume()).summary.skipped).toBe(2);
       expect(run).toHaveBeenCalledTimes(2);
     },
   );
