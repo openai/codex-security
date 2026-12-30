@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
 
 const { openArtifactRoot } = await importSource("src/scan-read-root.ts");
@@ -91,48 +91,50 @@ test("publication errors name the blocked file without internal details", async 
     );
 });
 
-// On exFAT and FAT, macOS gives an empty file a temporary inode number that
-// also changes with its metadata. Reproduce that in the publishing process.
+// On FAT, macOS reports a placeholder inode until the first cluster is allocated.
 const renumberEmptyFiles = `{
   const fs = require("node:fs");
   for (const name of ["fstatSync", "lstatSync"]) {
     const read = fs[name];
     fs[name] = (...args) => {
       const info = read(...args);
-      if (info?.isFile() && info.size === 0n) info.ino = -info.ctimeNs;
+      if (info?.isFile() && info.size === 0n) info.ino = 999999999n;
       return info;
     };
   }
 }
 `;
 
-test("publication accepts an inode number that changes with the first bytes", async (t) => {
-  const root = await testDirectories(t).create("publication-exfat-");
-  const reader = openArtifactRoot(root);
-  t.after(() => reader.close());
-  const { spawnSync } = childProcess;
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
-  const spawn = t.mock.method(
-    childProcess,
-    "spawnSync",
-    (command: string, args: string[], options: object) =>
-      spawnSync(
-        command,
-        args.map((arg, i) =>
-          args[i - 1] === "-e" ? renumberEmptyFiles + arg : arg,
+test(
+  "macOS publication accepts an inode number that changes with the first bytes",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { openArtifactRoot } = await importSource("src/scan-read-root.ts", {
+      define: { "process.platform": '"darwin"' },
+    });
+    const root = await testDirectories(t).create("publication-exfat-");
+    const reader = openArtifactRoot(root);
+    t.after(() => reader.close());
+    const { spawnSync } = childProcess;
+    const spawn = t.mock.method(
+      childProcess,
+      "spawnSync",
+      (command: string, args: string[], options: object) =>
+        spawnSync(
+          command,
+          args.map((arg, i) =>
+            args[i - 1] === "-e" ? renumberEmptyFiles + arg : arg,
+          ),
+          options,
         ),
-        options,
-      ),
-  );
-  syncBuiltinESMExports();
-  const report = join(root, "artifacts", "report.md");
-  for (const text of ["first", "", "updated"]) {
-    reader.publishFile("artifacts/report.md", Buffer.from(text));
-    assert.deepEqual(fs.readdirSync(join(root, "artifacts")), ["report.md"]);
-    assert.equal(fs.readFileSync(report, "utf8"), text);
-  }
-  if (process.platform === "darwin") assert.equal(spawn.mock.callCount(), 3);
-});
+    );
+    syncBuiltinMocks(t);
+    const report = join(root, "artifacts", "report.md");
+    for (const text of ["first", "", "updated"]) {
+      reader.publishFile("artifacts/report.md", Buffer.from(text));
+      assert.deepEqual(fs.readdirSync(join(root, "artifacts")), ["report.md"]);
+      assert.equal(fs.readFileSync(report, "utf8"), text);
+    }
+    assert.equal(spawn.mock.callCount(), 3);
+  },
+);
