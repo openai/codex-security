@@ -118,18 +118,33 @@ type DeduplicateScanDependencies = Partial<SavedScanDependencies> & {
   waitForRetry?: typeof waitForRetry;
 };
 
+function snapshotOptions(options: DeduplicateScanOptions) {
+  return {
+    findingsUrl: options.findingsUrl,
+    workflowId: options.workflowId,
+    embedding: options.embedding,
+    allRepositories: options.allRepositories,
+    concurrency: options.concurrency,
+    onDiagnostic: options.onDiagnostic,
+    onEmbeddingUsage: options.onEmbeddingUsage,
+    signal: options.signal,
+  };
+}
+
 /** @internal */
 export async function deduplicateScanDirectoryInternal(
   scanDirectory: string,
-  options: DeduplicateScanDirectoryOptions,
+  selection: DeduplicateScanDirectoryOptions,
   dependencies: DeduplicateScanDependencies = {},
 ): Promise<DeduplicateScanResult> {
+  const { repository, expectedScanId } = selection;
+  const options = snapshotOptions(selection);
   options.signal?.throwIfAborted();
   deduplicationConcurrency(options.concurrency);
   return await deduplicateResolvedScan(
     scanDirectory,
-    await normalizeRepository(options.repository, options.signal),
-    options.expectedScanId,
+    await normalizeRepository(repository, options.signal),
+    expectedScanId,
     options,
     dependencies,
     await bundledPluginRoot(),
@@ -143,6 +158,7 @@ export async function deduplicateScanInternal(
   options: DeduplicateScanOptions,
   dependencies: DeduplicateScanDependencies = {},
 ): Promise<DeduplicateScanResult> {
+  options = snapshotOptions(options);
   options.signal?.throwIfAborted();
   deduplicationConcurrency(options.concurrency);
   const environment = dependencies.environment ?? process.env;
@@ -392,7 +408,7 @@ async function deduplicateResolvedScan(
           )
         : undefined;
     // Two queries can return different observations of the same finding ID.
-    const sources = new Map<StoredFinding, FindingSourceContext>();
+    const sources = new WeakMap<StoredFinding, FindingSourceContext>();
     const deduplicator = new FindingDeduplicator(
       {
         potentialDuplicates: async (findingId) => {
@@ -401,6 +417,7 @@ async function deduplicateResolvedScan(
             scope,
           );
 
+          if (reviewer) return neighborhood;
           const { finding, potentialDuplicates } = neighborhood;
           for (const item of [finding, ...potentialDuplicates]) {
             const id = item.findingId;

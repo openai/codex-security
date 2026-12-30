@@ -180,9 +180,6 @@ export async function runRecords(
     unresolved: [],
   };
   const observation = (id: string) => observations.get(id)!;
-  const sourceFindingIds = [...relationships.keys()].map(
-    (id) => observation(id).findingId,
-  );
 
   async function run<T>(request: CodexReview<T>): Promise<T> {
     const { validate, findingIds = [], ...review } = request;
@@ -235,7 +232,9 @@ export async function runRecords(
   );
   let groups: string[][];
   try {
-    const decisions = await algorithm.run(sourceFindingIds);
+    const decisions = await algorithm.run(
+      Array.from(relationships.keys(), (id) => observation(id).findingId),
+    );
     signal?.throwIfAborted();
     groups = decisions.duplicateGroups;
   } catch (error) {
@@ -249,16 +248,19 @@ export async function runRecords(
     }));
     return result;
   }
-  const grouped = new Set(groups.flat());
-  groups.push(
-    ...sourceFindingIds.filter((id) => !grouped.has(id)).map((id) => [id]),
-  );
   for (const group of groups) {
     const observationIds = group.map((id) => references.get(id)!);
+    for (const id of observationIds) relationships.delete(id);
     result.groups.push({
       representativeObservationId: observationIds[0]!,
       observationIds,
     });
   }
+  // Remaining anchors are singletons in input order.
+  for (const id of relationships.keys())
+    result.groups.push({
+      representativeObservationId: id,
+      observationIds: [id],
+    });
   return result;
 }
