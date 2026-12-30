@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { createInterface } from "node:readline";
+import { jsonLines } from "../src/json-lines.js";
 import { PassThrough } from "node:stream";
 import * as sandbox from "../src/windows-sandbox.js";
 import { relayWindowsExecutor } from "../src/windows-executor.js";
@@ -9,7 +9,7 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 function peer() {
   const input = new PassThrough();
   const output = new PassThrough();
-  const lines = createInterface({ input: output })[Symbol.asyncIterator]();
+  const lines = jsonLines(output)[Symbol.asyncIterator]();
   return {
     input,
     output,
@@ -42,10 +42,11 @@ test("Windows executors share native startup across clients without waiting for 
 
     // Neither a server callback with the same ID nor an unrelated reply
     // acknowledges the launch. Full-duplex traffic must still flow.
-    const callback = '{"id":1,"method":"networkPolicy/decide","params":{}}';
+    const callback =
+      '{"id":1,"method":"networkPolicy/decide","params":{"text":"one\u2028two"}}';
     first.send(callback);
     expect(await a.read()).toBe(callback);
-    const answer = '{"id":1,"result":{}}';
+    const answer = '{"id":1,"result":{"text":"one\u2029two"}}';
     a.send(answer);
     expect(await first.read()).toBe(answer);
     const read =

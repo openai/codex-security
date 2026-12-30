@@ -812,6 +812,7 @@ test(async function testParentTurnCyberAccessProgram() {
     type: "turn_context",
     payload: {
       turn_id: turnId,
+      cwd: "workspace\u2028directory",
       ...(program === undefined ? {} : { cyber_access_program: program }),
     },
   });

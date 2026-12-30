@@ -18,10 +18,16 @@ test("the session reader returns lines from every concatenated frame", async () 
 
 test("a damaged rollout retains only newline-terminated events before the error", async () => {
   const path = join(await temporaryDirectory(), "damaged.jsonl.zst");
-  const frame = zstdCompressSync(Buffer.from(`${line}\n{"incomplete":true}`));
+  // Queue several complete decompressor blocks before the bad frame.
+  const events = Array.from({ length: 512 }, (_, i) =>
+    JSON.stringify({ i, text: "a".repeat(2300) }),
+  );
+  const frame = zstdCompressSync(
+    Buffer.from(`${events.join("\n")}\n{"incomplete":true}`),
+  );
   await writeFile(path, Buffer.concat([frame, Buffer.from("bad frame")]));
   const damage: HeaderDamage = {};
-  expect(await Array.fromAsync(sessionLines(path, damage))).toEqual([line]);
+  expect(await Array.fromAsync(sessionLines(path, damage))).toEqual(events);
   expect(damage.error).toBeInstanceOf(Error);
 });
 

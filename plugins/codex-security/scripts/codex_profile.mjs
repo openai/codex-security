@@ -2,8 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Transform } from "node:stream";
-import { StringDecoder } from "node:string_decoder";
+import { jsonLines } from "./json-lines.mjs";
 
 // Native startup needs provider identity and auth selection, while exec reads
 // the full provider configuration from its private profile file.
@@ -201,56 +200,6 @@ function toml(value) {
   throw new Error("Codex config overrides must contain finite TOML values");
 }
 
-// readline also splits valid JSON strings at U+2028 and U+2029.
-// Pass the original text to JSON.parse, including any malformed escapes.
-export function jsonLineStream(input) {
-  const decoder = new StringDecoder("utf8");
-  let pending = "";
-  let afterCR = false;
-  const lines = new Transform({
-    readableObjectMode: true,
-    transform(chunk, _encoding, done) {
-      const text = decoder.write(chunk);
-      if (text) {
-        const parts = text.split(/\r\n|[\r\n]/u);
-        if (afterCR && text.startsWith("\n")) parts.shift();
-        afterCR = text.endsWith("\r");
-        parts[0] = pending + parts[0];
-        pending = parts.pop();
-        for (const line of parts) this.push(line);
-      }
-      done();
-    },
-    flush(done) {
-      if (input.readableEnded) {
-        pending += decoder.end();
-        if (pending) this.push(pending);
-      }
-      done();
-    },
-  });
-  // An early iterator return must not block a child still writing to stdout.
-  lines.once("close", () => input.resume());
-  return input.pipe(lines);
-}
-
-export function jsonLines(input) {
-  const lines = jsonLineStream(input);
-  let readError;
-  input.once("error", (error) => {
-    // Destroying the transform would discard complete buffered records.
-    readError = error;
-    lines.end();
-  });
-  return {
-    destroy: (error) => lines.destroy(error),
-    async *[Symbol.asyncIterator]() {
-      yield* lines;
-      if (readError) throw readError;
-    },
-  };
-}
-
 async function* execute(options, args, input, signal) {
   const env = { ...(options.env ?? process.env) };
   env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE ||= "codex_sdk_ts";
@@ -281,7 +230,7 @@ async function* execute(options, args, input, signal) {
     force ??= setTimeout(() => {
       if (running()) child.kill("SIGKILL");
       // Descendants can keep the pipes open after the worker exits.
-      lines.destroy(processError);
+      lines.close();
       child.stdin.destroy();
       child.stdout.destroy();
       child.stderr.destroy();
@@ -302,7 +251,7 @@ async function* execute(options, args, input, signal) {
     }
     if (inputError) throw inputError;
   } finally {
-    lines.destroy();
+    lines.close();
     signal?.removeEventListener("abort", scheduleKill);
     // An iterator return can stop a worker without aborting its signal.
     if (running() && !child.killed) child.kill();

@@ -13,10 +13,10 @@ import { pathToFileURL } from "node:url";
 import { parse as parseToml } from "smol-toml";
 import {
   createCodexProfileClient,
-  jsonLines,
   preflightProviderDefinitions,
   profileConfigOverrides,
 } from "../../scripts/codex_profile.mjs";
+import { jsonLines } from "../../scripts/json-lines.mjs";
 import { syncBuiltinMocks } from "./import-module.ts";
 import { replaceEnvironment } from "./support/environment.ts";
 import { testDirectories } from "./support/temporary-directories.ts";

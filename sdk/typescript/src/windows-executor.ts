@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { createInterface } from "node:readline";
+import { jsonLines } from "./json-lines.js";
 import type { Readable, Writable } from "node:stream";
 import { withCredentialHomeLock } from "./runtime.js";
 import { logonQuietPeriods, waitForWindowsSetup } from "./windows-sandbox.js";
@@ -127,7 +127,7 @@ export async function relayWindowsExecutor(
   }
 
   async function requests() {
-    for await (const line of createInterface({ input: client.input })) {
+    for await (const line of jsonLines(client.input)) {
       const request: Message = JSON.parse(line);
       observeProcess(request);
       const { id, method } = request;
@@ -156,7 +156,7 @@ export async function relayWindowsExecutor(
   }
 
   async function responses() {
-    for await (const line of createInterface({ input: server.input })) {
+    for await (const line of jsonLines(server.input)) {
       const response: Message = JSON.parse(line);
       observeProcess(response);
       if (

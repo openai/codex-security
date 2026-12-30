@@ -15,10 +15,9 @@ import { isDeepStrictEqual } from "node:util";
 import { version as MCP_APP_VERSION } from "../../package.json";
 import { DeepScanNonRetryableError, parentPolicyRefusal } from "./errors.js";
 import { executablePathForSpawn } from "../executable-path.js";
+import { jsonLines, jsonLineStream } from "../../../scripts/json-lines.mjs";
 import {
   isPermissionProfileFallbackWarning,
-  jsonLines,
-  jsonLineStream,
   profileConfigOverrides,
 } from "../../../scripts/codex_profile.mjs";
 
@@ -254,11 +253,13 @@ async function readParentRollout(
       let incomplete = false;
       let malformed: unknown;
       if (size > position)
-        for await (const line of file.readLines({
-          start: position,
-          end: size - 1,
-          autoClose: false,
-        })) {
+        for await (const line of jsonLines(
+          file.createReadStream({
+            start: position,
+            end: size - 1,
+            autoClose: false,
+          }),
+        )) {
           if (!line.trim()) continue;
           let entry;
           try {
@@ -345,9 +346,8 @@ export async function prepareCliDeepScanSession(
     });
     let permissionProfile: unknown;
     const input = createReadStream(thread.path);
-    const lines = jsonLines(input);
     try {
-      for await (const line of lines) {
+      for await (const line of jsonLines(input)) {
         if (!line.trim()) continue;
         const entry = record(JSON.parse(line));
         if (entry?.type === "turn_context") {
@@ -355,7 +355,6 @@ export async function prepareCliDeepScanSession(
         }
       }
     } finally {
-      lines.destroy();
       input.destroy();
     }
     if (permissionProfile === undefined) {
@@ -628,7 +627,9 @@ class AppServerPreflightClient {
     });
     this.child.stderr.on("data", (chunk: Buffer) => this.stderr.push(chunk));
     this.child.stdout.on("error", this.onStdioError);
-    this.stdoutLines = jsonLineStream(this.child.stdout);
+    this.stdoutLines = this.child.stdout.pipe(
+      jsonLineStream(this.child.stdout),
+    );
     this.stdoutLines.on("data", (line: string) => this.consumeStdoutLine(line));
     this.stdoutLines.on("error", this.onStdioError);
     this.child.stdin.on("error", this.onStdioError);
@@ -833,6 +834,7 @@ class AppServerPreflightClient {
 
   private stopChild(): void {
     this.stdoutLines.destroy();
+    this.child.stdout.resume();
     if (!this.child.stdin.destroyed) this.child.stdin.end();
     if (this.child.exitCode === null && this.child.signalCode === null) {
       this.child.kill("SIGTERM");

@@ -3,6 +3,7 @@
   "include": [
     "src/**/*.ts",
     "src/**/*.tsx",
+    "src/json-lines.js",
     "src/retry-windows-rename.js",
     "src/scan-policy-catalog.json"
   ],
