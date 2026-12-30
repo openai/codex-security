@@ -1194,52 +1194,6 @@ test("a grouped preview candidate keeps its distinct trigger through sealing", a
   );
 });
 
-test("an empty report explains deferred review without publishing raw evidence and exports retain the count", async (t) => {
-  const { tools, scanDir, claim, draft } = await standardDraft(t, {
-    "src/fixture.py":
-      'import paper_reader\ndef parse(header):\n    return paper_reader.read(header, language="text")\n',
-    "requirements.txt": "paper-reader==1.4.0\n",
-  });
-  const candidateId = "document-marker";
-  const reason =
-    "src/fixture.py passes raw headers to paper-reader 1.4.0. Inspect the locked source to check whether a header can select a script evaluator.";
-  const candidate = { evidence: "synthetic reviewer input" };
-  await tools.call(recordDraft, {
-    ...draft,
-    complete: false,
-    reviewState: {
-      ...draft.reviewState,
-      deferred: [{ candidateId, reason, candidate }],
-    },
-  });
-  const limitation = `Follow up on ${candidateId}. ${reason}`;
-  await tools.call(recordDraft, {
-    ...draft,
-    scope: { limitations: [limitation] },
-  });
-  await tools.call(complete, claim);
-  const result = await tools.call<CompletedResult>(getCompleted, claim);
-  assert.equal(result.review.deferredCount, 1);
-  assert.deepEqual(result.findings.findings, []);
-  assert.partialDeepStrictEqual(result.manifest.scan.scope, {
-    limitations: [limitation],
-  });
-  const report = await readFile(path.join(scanDir, "report.md"), "utf8");
-  assert.ok(report.includes(limitation));
-  assert.ok(!report.includes(candidate.evidence));
-  for (const format of ["csv", "json", "sarif"]) {
-    const { value, text } = await tools.reply<{
-      export: { deferredCount: number };
-    }>(
-      "export_codex_security_findings",
-      { scanId: claim.scanId, format },
-      null,
-    );
-    assert.equal(value.export.deferredCount, 1);
-    assert.match(text!, /Deferred review items: 1/);
-  }
-});
-
 test("standard checkpoints assign and retain task identities through phase changes and sealing", async (t) => {
   const { tools, scanDir, claim } = await standardDraft(t, {
     [fixtureFile]:

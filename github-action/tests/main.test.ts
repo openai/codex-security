@@ -809,30 +809,39 @@ test('Bedrock CLI authentication failure leaves findings unavailable', async (t)
   assert.match(result.logs, /Findings: unavailable/);
 });
 
-test('the job summary shows scope limitations from a completed scan with zero findings', async t => {
+test('a completed scan with zero findings reports known and missing deferred counts alongside scope limitations', async t => {
   const app = await harness(t);
   app.setInput('fail-on-severity', 'high');
-  app.configure({exitCode: 0, scanResult: value => {
-    value.findings.findings = [];
-    delete value.coverage;
-    delete value.manifest.scan.coverageRef;
-    value.review = {excludedPaths: []};
-    value.manifest.scan.scope.limitations = [
-      'Discovery stopped before any review completed.',
-      'Unreviewed directory: <example>.',
-    ];
-  }});
-  const result = await app.run();
-  assert.equal(result.exitCode, 0);
-  assert.equal(result.outputs['scan-status'], 'completed');
-  assert.equal(result.outputs['policy-status'], 'passed');
-  assert.equal(result.outputs['sarif-upload-ready'], 'true');
-  for (const level of ['critical', 'high', 'medium', 'low', 'informational']) assert.equal(result.outputs[`${level}-count`], '0');
-  assert.equal(result.outputs['deferred-count'], '');
-  assert.ok(result.summary.includes('**Deferred review items:** unavailable'));
-  assert.ok(result.summary.includes('**Scope limitations**'));
-  assert.ok(result.summary.includes('Discovery stopped before any review completed.'));
-  assert.ok(result.summary.includes('Unreviewed directory: &lt;example&gt;.'));
+  for (const [review, manifest, expected] of [
+    [{}, {}, ''],
+    [{}, {deferredCount: 2}, '2'],
+    [{deferredCount: 0}, {deferredCount: 2}, '0'],
+  ] as const) {
+    app.configure({exitCode: 0, scanResult: value => {
+      value.findings.findings = [];
+      delete value.coverage;
+      delete value.manifest.scan.coverageRef;
+      value.review = {excludedPaths: [], ...review};
+      value.manifest.scan.review = {excludedPaths: [], ...manifest};
+      value.manifest.scan.scope.limitations = [
+        'Discovery stopped before any review completed.',
+        'Unreviewed directory: <example>.',
+      ];
+    }});
+    const result = await app.run();
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.outputs['scan-status'], 'completed');
+    assert.equal(result.outputs['policy-status'], 'passed');
+    assert.equal(result.outputs['sarif-upload-ready'], 'true');
+    for (const level of ['critical', 'high', 'medium', 'low', 'informational']) assert.equal(result.outputs[`${level}-count`], '0');
+    assert.equal(result.outputs['deferred-count'], expected);
+    const displayed = expected || 'unavailable';
+    assert.ok(result.summary.includes(`**Deferred review items:** ${displayed}\n`));
+    assert.ok(result.logs.includes(`Deferred review items: ${displayed}.`));
+    assert.ok(result.summary.includes('**Scope limitations**'));
+    assert.ok(result.summary.includes('Discovery stopped before any review completed.'));
+    assert.ok(result.summary.includes('Unreviewed directory: &lt;example&gt;.'));
+  }
 });
 
 test('changed checkout during a committed diff scan fails', async (t) => {

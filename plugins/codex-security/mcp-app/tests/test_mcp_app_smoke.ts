@@ -1807,6 +1807,65 @@ test("an app handoff reaches the owning thread, tracks progress and completes fo
   assert.deepEqual(results.findings[0].triage, { status: "open" });
   assert.deepEqual(results.findings[0].remediationState, { state: "idle" });
 });
+
+test("an empty report explains deferred review without publishing raw evidence and exports retain the count", async (t) => {
+  const { server, target } = await workspaceServer(t);
+  await writeFile(
+    path.join(target, "src/fixture.py"),
+    'import paper_reader\ndef parse(header):\n    return paper_reader.read(header, language="text")\n',
+  );
+  await writeFile(
+    path.join(target, "requirements.txt"),
+    "paper-reader==1.4.0\n",
+  );
+  const { scanDir, scanId, handoffClaimToken } = await server.read(
+    startStandard,
+    { targetPath: target },
+    owner,
+  );
+  const claim = { scanId, handoffClaimToken };
+  const draft = { ...workerDraft([]), ...claim };
+  const candidateId = "document-marker";
+  const reason =
+    "src/fixture.py passes raw headers to paper-reader 1.4.0. Inspect the locked source to check whether a header can select a script evaluator.";
+  const candidate = { evidence: "synthetic reviewer input" };
+  await server.call("record_codex_security_scan_draft", {
+    ...draft,
+    complete: false,
+    reviewState: {
+      ...draft.reviewState,
+      deferred: [{ candidateId, reason, candidate }],
+    },
+  });
+  const limitation = `Follow up on ${candidateId}. ${reason}`;
+  await server.call("record_codex_security_scan_draft", {
+    ...draft,
+    scope: { limitations: [limitation] },
+  });
+  await server.read(completeScan, claim, owner);
+  const result = await server.read(
+    "get_codex_security_completed_scan",
+    claim,
+    owner,
+  );
+  assert.equal(result.review.deferredCount, 1);
+  assert.deepEqual(result.findings.findings, []);
+  assert.partialDeepStrictEqual(result.manifest.scan.scope, {
+    limitations: [limitation],
+  });
+  const report = await readFile(path.join(scanDir, "report.md"), "utf8");
+  assert.ok(report.includes(limitation));
+  assert.ok(!report.includes(candidate.evidence));
+  for (const format of ["csv", "json", "sarif"]) {
+    const result = await server.call("export_codex_security_findings", {
+      scanId,
+      format,
+    });
+    assert.equal(result.structuredContent.export.deferredCount, 1);
+    assert.match(result.content[0].text, /Deferred review items: 1/);
+  }
+});
+
 async function completedScan(t: TestContext) {
   const data = await workspaceServer(t);
   const { server, target } = data;
