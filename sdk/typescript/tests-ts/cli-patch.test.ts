@@ -2118,6 +2118,9 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
         const project = "review.example.test/example/subgroup/repository.git";
         const url = "https://review.example.test/review/16";
         const remote = repositoryGit(checkout.remote);
+        const ref = `refs/heads/${branch}`;
+        git("config", "push.followTags", "true");
+        git("tag", "--no-sign", "-a", "local-tag", "-m", "Local tag");
         if (gitlab)
           git(
             "remote",
@@ -2135,7 +2138,7 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
           ),
         );
         let firstAttempt = true;
-        let existing = "";
+        let created = false;
         let pushes = 0;
         const descriptions: string[] = [];
         const fixtures: Parameters<typeof dependencies>[0] = {
@@ -2166,25 +2169,18 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
                 "ssh://git@" + project,
               );
             if (args[1] === "list") {
-              const head = git("rev-parse", "HEAD");
-              return JSON.stringify(
-                existing
-                  ? [
-                      gitlab
-                        ? {
-                            web_url: existing,
-                            sha: head,
-                            source_project_id: 1,
-                            target_project_id: 1,
-                          }
-                        : {
-                            url: existing,
-                            headRefOid: head,
-                            isCrossRepository: false,
-                          },
-                    ]
-                  : [],
-              );
+              if (!created) return "[]";
+              const head = remote("rev-parse", ref);
+              return JSON.stringify([
+                gitlab
+                  ? {
+                      web_url: url,
+                      sha: head,
+                      source_project_id: 1,
+                      target_project_id: 1,
+                    }
+                  : { url, headRefOid: head, isCrossRepository: false },
+              ]);
             }
             expect(args[1]).toBe("create");
             descriptions.push(
@@ -2192,7 +2188,7 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
             );
             if (firstAttempt && failure === "create")
               throw new Error("Synthetic PR service failure");
-            existing = url;
+            created = true;
             return url;
           },
         };
@@ -2210,7 +2206,7 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
         expect(body).toEndWith(markdown);
         let resumedBody = body;
         if (failure === "create") {
-          expect(remote("rev-parse", branch)).toBe(commit);
+          expect(remote("rev-parse", ref)).toBe(commit);
           expect(descriptions).toEqual([">>>>>>\n" + body]);
           // Older Git versions preserve embedded CR when quoting a heading in the config.
           const oldBody = "## Saved report\r\n\r\n>\r>>\r\n/label ~saved";
@@ -2236,7 +2232,12 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
         expect(JSON.parse(retry.stdout)).toEqual({
           pullRequest: { branch, url },
         });
-        expect(remote("rev-parse", branch)).toBe(commit);
+        expect(remote("rev-parse", ref)).toBe(commit);
+        expect(git("config", `branch.${branch}.remote`)).toBe("origin");
+        expect(git("config", `branch.${branch}.merge`)).toBe(ref);
+        expect(remote("tag")).toBe("");
+        expect(git("config", "push.followTags")).toBe("true");
+        expect(git("cat-file", "-t", "refs/tags/local-tag")).toBe("tag");
         expect(git("diff", "--name-only")).toBe("unrelated.ts");
         expect(descriptions.at(-1)).toBe(resumedBody);
 
