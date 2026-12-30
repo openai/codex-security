@@ -2438,15 +2438,13 @@ describe("connected Linear publication", () => {
           : new DOMException("Publication deadline expired", "TimeoutError");
       let taskkill: [string, readonly string[]] | undefined;
       let posixKill: unknown;
+      const state = join(directory, "state");
       const injected = dependencies(publication, {
-        environment: {
-          ...worker.environment,
-          CODEX_SECURITY_STATE_DIR: join(directory, "state"),
-        },
+        environment: { ...worker.environment, CODEX_SECURITY_STATE_DIR: state },
         resolveCodex: nodeCommand,
+        runCodex: undefined,
+        writeReceipt: undefined,
       });
-      delete injected.runCodex;
-      delete injected.writeReceipt;
 
       try {
         await expect(
@@ -2491,10 +2489,7 @@ describe("connected Linear publication", () => {
             expect(posixKill).toEqual([-parent, "SIGKILL"]);
         }
         await worker.ensureExited();
-        const persisted = await readReceipt(
-          join(directory, "state"),
-          publication.scanId,
-        );
+        const persisted = await readReceipt(state, publication.scanId);
         expect(persisted).toMatchObject({
           telemetry: {
             attempted: true,
@@ -2566,10 +2561,11 @@ describe("connected Linear publication", () => {
     });
     failure.item.tool = "linear.save_issue";
     const updates: PublishScanProgress[] = [];
+    const state = join(directory, "state");
     const injected = dependencies(publication, {
       environment: {
-        ...process.env,
-        CODEX_SECURITY_STATE_DIR: join(directory, "state"),
+        SystemRoot: process.env["SystemRoot"],
+        CODEX_SECURITY_STATE_DIR: state,
         NODE_OPTIONS: `--require=${JSON.stringify(preload)}`,
         CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
         CODEX_PUBLICATION_TEST_EVENTS: JSON.stringify([
@@ -2579,9 +2575,9 @@ describe("connected Linear publication", () => {
         ]),
       },
       resolveCodex: nodeCommand,
+      runCodex: undefined,
+      writeReceipt: undefined,
     });
-    delete injected.runCodex;
-    delete injected.writeReceipt;
 
     const result = await publishScanInternal(
       publication.scanDirectory,
@@ -2629,9 +2625,7 @@ describe("connected Linear publication", () => {
       failed: 2,
       total: 4,
     });
-    expect(
-      await readReceipt(join(directory, "state"), publication.scanId),
-    ).toEqual(result);
+    expect(await readReceipt(state, publication.scanId)).toEqual(result);
   });
 
   test("never reports an issue for unknown finding IDs or repeated tool events", async () => {
@@ -2813,8 +2807,8 @@ describe("connected Linear publication", () => {
     await writeFile(latest, previous);
     const injected = dependencies(publication, {
       environment: { CODEX_SECURITY_STATE_DIR: state },
+      writeReceipt: undefined,
     });
-    delete injected.writeReceipt;
     return { publication, directory, digest, latest, previous, injected };
   }
 

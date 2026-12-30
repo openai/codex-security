@@ -387,14 +387,15 @@ test("wraps wide details and preserves controls after a narrow resize", async ()
     await resize(app, { columns, rows });
     const frame = app.lastFrame()!;
     expect(frame).toContain("q skip");
-    if (columns === 60) expect(frame).toContain("1–4 critical to low");
     expect(frame).toContain("r toggle");
     expect(frame.split("\n").length).toBeLessThan(rows);
     if (columns === 80) {
       expect(frame).toContain("TAIL");
       expect(frame).toContain("IMPORTANT-END");
-    } else if (columns === 60) expect(frame).toContain("DETAILS");
-    else {
+    } else if (columns === 60) {
+      expect(frame).toContain("DETAILS");
+      expect(frame).toContain("1–4 critical to low");
+    } else {
       await press(app, "\t");
       expect(app.lastFrame()).toContain("DETAILS");
       if (columns === 40)

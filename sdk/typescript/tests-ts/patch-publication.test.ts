@@ -13,15 +13,20 @@ const request = {
 
 function reviewRow(
   provider: "github" | "gitlab",
-  state: string,
+  state: "open" | "closed",
   commit: string,
   url: string,
   fork = false,
 ) {
   return provider === "github"
-    ? { state, headRefOid: commit, url, isCrossRepository: fork }
+    ? {
+        state: state.toUpperCase(),
+        headRefOid: commit,
+        url,
+        isCrossRepository: fork,
+      }
     : {
-        state,
+        state: state === "open" ? "opened" : "closed",
         sha: commit,
         web_url: url,
         source_project_id: fork ? 2 : 1,
@@ -96,11 +101,9 @@ test.each(["github", "gitlab"] as const)(
     const origin = `https://${provider}.com/example/project`;
     const url = "https://reviews.example.test/review/1";
     const closed = (commit: string) =>
-      reviewRow(provider, github ? "CLOSED" : "closed", commit, url);
+      reviewRow(provider, "closed", commit, url);
     const rows = Array.from({ length: 100 }, () => closed("previous"));
-    rows.push(
-      reviewRow(provider, github ? "OPEN" : "opened", "different", url),
-    );
+    rows.push(reviewRow(provider, "open", "different", url));
     const publisher = resolvePatchReviewPublisher(
       origin,
       {},
@@ -374,13 +377,13 @@ test.each([
 );
 
 test.each([
-  ["github", "CLOSED", false],
-  ["github", "OPEN", true],
-  ["gitlab", "closed", false],
-  ["gitlab", "opened", true],
+  ["github", "closed"],
+  ["github", "open"],
+  ["gitlab", "closed"],
+  ["gitlab", "open"],
 ] as const)(
   "does not reuse a %s %s review of another commit or a fork",
-  async (provider, state, open) => {
+  async (provider, state) => {
     const pushBranch = mock(async (_branch: string) => {});
     const url = "https://forge.example.test/new-review";
     const origin = `https://${provider}.com/example/project`;
@@ -395,13 +398,7 @@ test.each([
           );
         return JSON.stringify([
           reviewRow(provider, state, "b".repeat(40), "stale"),
-          reviewRow(
-            provider,
-            provider === "github" ? "OPEN" : "opened",
-            request.commit,
-            "fork",
-            true,
-          ),
+          reviewRow(provider, "open", request.commit, "fork", true),
         ]);
       },
       origin,
@@ -411,7 +408,7 @@ test.each([
       publisher,
       pushBranch,
     });
-    if (open) {
+    if (state === "open") {
       await expect(publication).rejects.toThrow("different commit");
       expect(pushBranch).not.toHaveBeenCalled();
     } else {

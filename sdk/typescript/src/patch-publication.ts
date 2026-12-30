@@ -58,7 +58,7 @@ export function resolvePatchReviewPublisher(
     throw new Error("Expected a single push URL for origin.");
   const destination = parsePublicationRemote(remote);
   if (isGitLabRepository(destination, environment))
-    return createGitLabPatchPublisher(run, destination);
+    return createPatchPublisher(run, "glab", gitlabProjectUrl(destination));
   const push = githubRepository(destination);
   if (push.host.startsWith("www."))
     throw new Error(
@@ -181,6 +181,15 @@ function githubRepository({ url, path }: GitRemote) {
   };
 }
 
+function gitlabProjectUrl({ url, path, scpStyle }: GitRemote) {
+  // glab authenticates separately. Never put HTTP userinfo in its argv.
+  const project =
+    url.protocol === "https:" || url.protocol === "http:"
+      ? url.origin + url.pathname
+      : url.href;
+  return scpStyle ? `${project}/${path}` : project;
+}
+
 function sameGitHubProject(
   review: Record<string, unknown>,
   fork?: GitHubRepository,
@@ -278,6 +287,7 @@ function createPatchPublisher(
   const fields = fork
     ? "url,headRefOid,headRepositoryOwner,headRepository,state"
     : "url,headRefOid,isCrossRepository,state";
+  const filter = gitlab ? ["--all", "--source-branch"] : ["--head"];
   const listOptions = gitlab
     ? ["--per-page", limit, "--output", "json"]
     : ["--state", "all", "--limit", limit, "--json", fields];
@@ -285,7 +295,6 @@ function createPatchPublisher(
   return {
     label: gitlab ? "Merge request" : "Pull request",
     async findExisting(branch, commit) {
-      const filter = gitlab ? ["--all", "--source-branch"] : ["--head"];
       const raw = await review("list", ...filter, branch, ...listOptions);
       return existingReview(raw, commit, gitlab, fork);
     },
@@ -307,19 +316,6 @@ function createPatchPublisher(
       );
     },
   };
-}
-
-function createGitLabPatchPublisher(
-  run: RunPatchReviewCommand,
-  { url, path, scpStyle }: GitRemote,
-): PatchReviewPublisher {
-  // glab authenticates separately. Never put HTTP userinfo in its argv.
-  const project =
-    url.protocol === "https:" || url.protocol === "http:"
-      ? url.origin + url.pathname
-      : url.href;
-  const repository = scpStyle ? `${project}/${path}` : project;
-  return createPatchPublisher(run, "glab", repository);
 }
 
 function gitlabPatchDescription(body: string): string {

@@ -165,17 +165,20 @@ test("resume a correction and a reassessment without trusting changed workspaces
   });
   const [solver] = await next();
   const original = await identity(solver.directory);
-  await submit(solver, {
+  const emptyPatch = {
     summary: "Empty",
     outcome: "patch",
     pr_desc_md: null,
     checks: [],
     limitations: [],
-  });
+  };
+  await submit(solver, emptyPatch);
   const [retry] = await next();
   expect(retry.requestId).not.toBe(solver.requestId);
   expect(retry.directory).toBe(solver.directory);
   expect(retry.prompt).toContain("deliverable_correction");
+  await expect(submit(solver, emptyPatch)).rejects.toThrow(/No pending/);
+  expect(await next()).toEqual([retry]);
   await dispatch();
   const requests = await next();
   expect(requests).toHaveLength(3);
