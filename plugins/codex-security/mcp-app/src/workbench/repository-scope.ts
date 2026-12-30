@@ -14,11 +14,8 @@ import {
   sameDevice,
 } from "./git-generation";
 import { macAliases, macOwner } from "./mac-history";
-import {
-  historyPredates,
-  legacyTargetPath,
-  stableTargetId,
-} from "./repository-migrations";
+import { predatesHistory } from "./completion-time";
+import { legacyTargetPath, stableTargetId } from "./repository-migrations";
 import { canonicalScanRoot } from "./state-path";
 
 type Target = {
@@ -113,24 +110,27 @@ function historyTools(
       if (target.root === null) savedRoots.add(target.path);
     }
   }
-  const paths = new Set([requested]);
+  // Resolve saved roots before checking missing paths beneath them.
+  const paths = new Set(configured === undefined ? savedRoots : []);
   const roots = new Set(savedRoots);
   // Explicit Git may still be used when historical boundaries are missing.
   // Never trust a tool inside a known checkout, even on a cached lookup
   // originally prepared for a different target.
-  if (configured === undefined) {
-    for (const root of savedRoots) paths.add(root);
-    for (const target of targets) paths.add(target.path);
-  } else {
-    for (const target of targets) {
+  for (const target of targets) {
+    if (configured === undefined) paths.add(target.path);
+    else {
       roots.add(target.path);
       if (target.root) roots.add(target.root);
     }
   }
+  paths.add(requested);
   for (const path of paths) {
     if (resolve(path) !== path) return;
     // A file may now block a saved path below a checkout root.
-    for (const spelling of new Set([path, canonicalScanRoot(path, true)])) {
+    const canonical = canonicalScanRoot(path, true);
+    if (configured === undefined && savedRoots.has(path))
+      savedRoots.add(canonical);
+    for (const spelling of new Set([path, canonical])) {
       if (!spelling.isWellFormed()) return;
       if (
         !statSync(spelling, { throwIfNoEntry: false })?.isDirectory() &&
@@ -328,9 +328,10 @@ export function repositoryOwner(
   path: string,
   stored: string | null,
   live: ReturnType<typeof gitGeneration>,
-  purpose: "history" | "register" | "local-only" = "history",
+  purpose: "history" | "register" | { localOnly: Target } = "history",
 ) {
-  if (live?.volumes && purpose !== "local-only")
+  const local = typeof purpose === "object" ? purpose.localOnly : undefined;
+  if (live?.volumes && !local)
     return macOwner(
       database,
       targetId,
@@ -365,21 +366,26 @@ export function repositoryOwner(
         return;
       generation = current;
     }
-    // A legacy directory which later gained Git metadata cannot use
-    // generation checks. Only its own fully verified, unversioned rows qualify.
+    // Without Git, only this directory’s own unversioned scans qualify.
+    // A replaced checkout can reuse the inode. Check each saved timestamp.
     if (
-      purpose === "local-only" &&
+      local &&
       (row.target_id !== targetId ||
         row.target_revision !== "unversioned" ||
         !sameDevice(row.target_device, device) ||
-        row.target_inode !== inode)
+        row.target_inode !== inode ||
+        (local.root !== null &&
+          !predatesHistory(
+            (time) => owner.birthtimeNs <= time,
+            [row.started_at],
+          )))
     )
       return;
     if (
       !stored &&
       live &&
       row.target_revision !== "unversioned" &&
-      !historyPredates(live, [row.started_at, row.created_at])
+      !predatesHistory(live.predates, [row.started_at, row.created_at])
     )
       predates = false;
     if (row.target_device === null && row.target_inode === null) {
@@ -396,7 +402,7 @@ export function repositoryOwner(
     )
       mismatch = true;
   }
-  if (!historical && purpose === "local-only") return;
+  if (!historical && local) return;
   if (historical || purpose !== "register") {
     if (stored !== null) {
       if (!live || (historical && !recorded)) return;
@@ -530,12 +536,11 @@ export function repositoryScopeReader(
               process.env.CODEX_SECURITY_GIT === undefined
             ? (recordedTools ??= historyTools(database, targets, canonical))
             : historyTools(database, targets, canonical);
-      if (!tools) {
-        if (
-          hasGit &&
-          (!target || target.identity !== null || target.root !== null)
-        )
-          return;
+      // Registration accepts a checkout that Git cannot identify if its
+      // directory still matches. Read those scans back the same way.
+      let live = tools && liveGeneration(database, target?.path ?? path, tools);
+      if (!tools || !live) {
+        if (hasGit && (!target || target.identity !== null)) return;
         if (!target) return { path, ...scanFilter() };
         if (
           !repositoryOwner(
@@ -544,16 +549,12 @@ export function repositoryScopeReader(
             target.path,
             null,
             undefined,
-            hasGit ? "local-only" : "history",
+            hasGit ? { localOnly: target } : "history",
           )
         )
           return hasGit ? undefined : noMatch();
         return { path, targetId: target.id, ...scanFilter(null, target.id) };
       }
-      const inspect = (selected: string) =>
-        liveGeneration(database, selected, tools);
-      let live = inspect(target?.path ?? path);
-      if (!live) return;
       // A component with its own history, even in a sibling worktree, wins
       // over the enclosing checkout.
       if (
@@ -563,7 +564,7 @@ export function repositoryScopeReader(
       ) {
         path = live.root;
         target = targetAt(path);
-        live = inspect(target?.path ?? path);
+        live = liveGeneration(database, target?.path ?? path, tools);
         if (!live) return;
       }
 

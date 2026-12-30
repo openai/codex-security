@@ -1,28 +1,31 @@
-// Prepare an npm ci consumer that reads the scanner from the verified archive.
-// Keep every dependency and integrity from the release runtime lock.
+// Prepare an npm ci consumer with a local scanner and the exact locked graph.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
+import { hash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-const [archive, runtimeLock, directory] = process.argv.slice(2);
-const lock = JSON.parse(readFileSync(runtimeLock, "utf8"));
-const scanner = lock.packages["node_modules/@openai/codex-security"];
-const integrity =
-  "sha512-" +
-  createHash("sha512").update(readFileSync(archive)).digest("base64");
-assert.equal(
-  scanner.integrity,
-  integrity,
-  "Scanner archive differs from the release runtime lock",
-);
+export function prepareReleasePackage(archive, runtimeLock, directory) {
+  const original = readFileSync(runtimeLock);
+  const lock = JSON.parse(original.toString("utf8"));
+  const packages = lock.packages;
+  const key = "node_modules/@openai/codex-security";
+  const bytes = readFileSync(archive);
+  assert.equal(
+    packages[key]?.integrity,
+    "sha512-" + hash("sha512", bytes, "base64"),
+    "Scanner archive differs from the release runtime lock",
+  );
 
-const localArchive = join(directory, "scanner.tgz");
-if (resolve(archive) !== resolve(localArchive))
-  copyFileSync(archive, localArchive);
-scanner.resolved = "file:scanner.tgz";
-writeFileSync(
-  join(directory, "package.json"),
-  JSON.stringify(lock.packages[""]),
-);
-writeFileSync(join(directory, "package-lock.json"), JSON.stringify(lock));
+  const local = join(directory, "scanner.tgz");
+  if (resolve(archive) !== resolve(local)) writeFileSync(local, bytes);
+  lock.packages = {
+    ...packages,
+    [key]: { ...packages[key], resolved: "file:scanner.tgz" },
+  };
+  writeFileSync(join(directory, "package.json"), JSON.stringify(packages[""]));
+  writeFileSync(join(directory, "package-lock.json"), JSON.stringify(lock));
+  return { original, packages };
+}
+
+if (import.meta.main ?? import.meta.filename === process.argv[1])
+  prepareReleasePackage(...process.argv.slice(2));

@@ -170,10 +170,7 @@ export class DeepScanCoordinator {
     this.log({ event: "coordinator_started", scanId: this.state.scanId });
     this.scheduleDiscoveryDeadline();
     this.scheduleHeartbeat();
-    void this.run().catch((error: unknown) => {
-      this.logFailure("coordinator_unhandled_error", error);
-      if (this.stopLocally()) this.terminalResult.reject(error);
-    });
+    void this.run().catch((error: unknown) => this.rejectTerminal(error));
   }
 
   settled(): Promise<DeepScanRunState> {
@@ -522,13 +519,19 @@ export class DeepScanCoordinator {
       if (this.cancellationPersistence)
         await this.cancellationPersistence.promise.catch(() => {});
       if (this.cancellationPersistence?.failure && !this.failurePersisted) {
-        throw this.cancellationPersistence.failure.error;
+        this.rejectTerminal(this.cancellationPersistence.failure.error);
+      } else {
+        if (this.canceled && !this.failurePersisted)
+          this.state = { ...this.state, status: "canceled" };
+        if (this.stopLocally())
+          this.terminalResult.resolve(cloneState(this.state));
       }
-      if (this.canceled && !this.failurePersisted)
-        this.state = { ...this.state, status: "canceled" };
-      if (this.stopLocally())
-        this.terminalResult.resolve(cloneState(this.state));
     }
+  }
+
+  private rejectTerminal(error: unknown): void {
+    this.logFailure("coordinator_unhandled_error", error);
+    if (this.stopLocally()) this.terminalResult.reject(error);
   }
 
   private stopLocally(): boolean {
@@ -585,7 +588,9 @@ export class DeepScanCoordinator {
       return;
     }
     this.heartbeatTimeout = setTimeout(() => {
-      void this.renewHeartbeat();
+      void this.renewHeartbeat().catch((error: unknown) => {
+        this.logFailure("coordinator_heartbeat_failed", error);
+      });
     }, this.options.heartbeatIntervalMs ?? COORDINATOR_HEARTBEAT_INTERVAL_MS);
     this.heartbeatTimeout.unref?.();
   }
@@ -612,13 +617,11 @@ export class DeepScanCoordinator {
     }
     this.scheduleHeartbeat();
     if (this.terminal || this.ownershipCheck) return;
-    const ownershipCheck = this.stopAfterOwnershipChange(threadId);
-    this.ownershipCheck = ownershipCheck;
+    this.ownershipCheck = this.stopAfterOwnershipChange(threadId);
     try {
-      if (!(await ownershipCheck)) await this.checkParentRefusal();
+      if (!(await this.ownershipCheck)) await this.checkParentRefusal();
     } finally {
-      if (this.ownershipCheck === ownershipCheck)
-        this.ownershipCheck = undefined;
+      this.ownershipCheck = undefined;
     }
   }
 

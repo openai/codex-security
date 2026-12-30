@@ -413,7 +413,7 @@ export async function readGitHubFindings(
     return normalizeGitHubRecords(rows, target);
   } catch (cause) {
     throw new CodexSecurityError(
-      `Could not read GitHub findings as UTF-8 JSON or JSONL: ${errorMessage(cause)}`,
+      `Could not read GitHub findings as JSON or JSONL (UTF-8 or BOM-marked UTF-16): ${errorMessage(cause)}`,
       { cause },
     );
   }

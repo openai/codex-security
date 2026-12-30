@@ -66,8 +66,8 @@ function docxBody(
   return zipSync({ "word/document.xml": bytes });
 }
 
-function pdfContent(stream: string, form: string): Uint8Array {
-  const font = "/Font << /F1 4 0 R >>";
+function pdfContent(stream: string, form: string, extraFont = ""): Uint8Array {
+  const font = `/Font << /F1 4 0 R ${extraFont} >>`;
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
     "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -316,6 +316,25 @@ test("preserves PDF line breaks and separates words in a form", async () => {
   ]);
 });
 
+test.each([
+  ["90ms-RKSJ-H", "Japan1", "8ac7979d8ed2", "管理者"],
+  ["UniJIS-UTF16-H", "Japan1", "7ba174068005", "管理者"],
+  ["GBK-EUC-H", "GB1", "b9dcc0edd4b1", "管理员"],
+  ["ETen-B5-H", "CNS1", "badeb27aadfb", "管理員"],
+  ["KSCms-UHC-H", "Korea1", "b0fcb8aec0da", "관리자"],
+])(
+  "reads PDF text in the predefined %s encoding",
+  async (encoding, ordering, code, expected) => {
+    const font = `/F2 << /Type /Font /Subtype /Type0 /BaseFont /Sample /Encoding /${encoding}
+      /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Sample
+        /CIDSystemInfo << /Registry (Adobe) /Ordering (${ordering}) /Supplement 2 >>
+        /FontDescriptor << /Type /FontDescriptor /FontName /Sample /Flags 4 >> >>] >>`;
+    const stream = `BT /F1 12 Tf 72 720 Td (Refund approval:) Tj /F2 12 Tf 0 -20 Td <${code}> Tj ET`;
+    const path = await document("guide.pdf", pdfContent(stream, "", font));
+    expect(await documents(path)).toEqual([`Refund approval:\n${expected}`]);
+  },
+);
+
 test.each(["LE", "BE"] as const)(
   "reads UTF-16%s DOCX document XML with and without a byte order mark",
   async (order) => {
@@ -394,6 +413,14 @@ test.each([
       "</w:txbxContent></v:textbox></v:rect></w:pict></w:r>" +
       '<w:r><w:fldChar w:fldCharType="end"/><w:instrText>Main-after</w:instrText></w:r></w:p>',
     "Main-before Text-box guidance.\nMain-after\n",
+  ],
+  [
+    "stray text-box field markers and a repeated outer separator",
+    '<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:t>Hidden</w:t>' +
+      '<w:txbxContent><w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/></w:txbxContent>' +
+      '<w:t>Also hidden</w:t><w:fldChar w:fldCharType="separate"/><w:t>Keep </w:t>' +
+      '<w:fldChar w:fldCharType="separate"/><w:t>both</w:t><w:fldChar w:fldCharType="end"/></w:r></w:p>',
+    "Keep both\n",
   ],
   [
     "independent fields in sibling text boxes",
@@ -569,57 +596,93 @@ test("reads only the DOCX document part and rejects ambiguous or corrupt text", 
   await expect(documents(path)).rejects.toThrow("Cannot extract text");
 });
 
-test.each([
-  ["a renamed part", "word/document2.xml", "word/document2.xml"],
-  ["an absolute target", "/word/document2.xml", "word/document2.xml"],
-  ["another folder", "./docs/../body/main.xml", "body/main.xml"],
-  ["the usual part", "word/document.xml", "word/document.xml"],
-  ["a missing part", "word/missing.xml", "word/document.xml"],
-])(
-  "finds the DOCX document through the package relationships: %s",
-  async (_, target, part) => {
-    const packages = [
-      "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
-      "http://purl.oclc.org/ooxml/officeDocument/relationships",
-    ];
-    for (const [index, type] of packages.entries()) {
-      const path = await document(
-        "guide.docx",
-        zipSync({
-          "_rels/.rels": strToU8(
-            '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-              '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>' +
-              `<Relationship Id="rId1" Type="${type}/officeDocument" Target="${target}"/></Relationships>`,
-          ),
-          "docProps/core.xml": strToU8("<document>properties</document>"),
-          [part]: strToU8(`<document>guide ${index}</document>`),
-        }),
-      );
-      expect(await documents(path)).toEqual([`guide ${index}`]);
-    }
-  },
-);
+function docxRelationship(target: string, mode = "Internal") {
+  return `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="${target}" TargetMode="${mode}"/>`;
+}
+const strictMain =
+  '<Relationship Id="rId2" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="/word/document2.xml"/>';
+const defaultPart = {
+  "word/document.xml": strToU8("<document>default</document>"),
+};
 
-test("rejects DOCX packages that name two documents or none", async () => {
-  const relationship =
-    '<Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>';
-  for (const [relationships, part] of [
-    [relationship + relationship, "word/document.xml"],
-    [relationship, "word/document2.xml"],
-    ["", "word/document2.xml"],
+function relatedDocx(children: string, extra: Record<string, Uint8Array>) {
+  const xml = `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${children}</Relationships>`;
+  return zipSync({
+    "word/document2.xml": strToU8("<document>guide</document>"),
+    "_rels/.rels": Buffer.from(xml, "utf16le"),
+    ...extra,
+  });
+}
+
+test("selects a renamed DOCX part over the default only when declared", async () => {
+  const other =
+    '<Relationship Id="rId3" Type="urn:other" TargetMode="External" Target="https://example.org/"/>';
+  for (const [child, expected] of [
+    [docxRelationship("./docs/../word/document&#50;.xml"), "guide"],
+    [strictMain, "guide"],
+    ["", "default"],
   ] as const) {
     const path = await document(
       "guide.docx",
-      zipSync({
-        "_rels/.rels": strToU8(
-          `<Relationships>${relationships}</Relationships>`,
-        ),
-        [part]: strToU8("<document>guide</document>"),
-      }),
+      relatedDocx(other + child, defaultPart),
     );
-    await expect(documents(path)).rejects.toThrow("Cannot extract text");
+    expect(await documents(path)).toEqual([expected]);
   }
 });
+
+const renamedMain = docxRelationship("word/document2.xml");
+test.each([
+  ["multiple documents", renamedMain + strictMain],
+  ["malformed XML", renamedMain + "<"],
+  ["nested declaration", `<other>${renamedMain}</other>`],
+  [
+    "wrong namespace",
+    `<other:Relationship xmlns:other="urn:other" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document2.xml"/>`,
+  ],
+  ["external mode", docxRelationship("word/document2.xml", "External")],
+  ["URL", docxRelationship("https://example.org/word/document2.xml")],
+  ["authority", docxRelationship("//example.org/word/document2.xml")],
+  ["root escape", docxRelationship("../word/document2.xml")],
+  ["encoded traversal", docxRelationship("%2e%2e/word/document2.xml")],
+  ["backslash", docxRelationship("word\\document2.xml")],
+  ["fragment", docxRelationship("word/document2.xml#other")],
+  ["missing part", docxRelationship("word/missing.xml")],
+  ["empty target", docxRelationship("")],
+])(
+  "rejects DOCX relationships with %s even with a default part",
+  async (_, child) => {
+    const path = await document("guide.docx", relatedDocx(child, defaultPart));
+    await expect(documents(path)).rejects.toThrow("Cannot extract text");
+  },
+);
+
+test.each(["_rels/.rels", "word/document2.xml"])(
+  "checks the DOCX part %s for corruption and duplicates",
+  async (name) => {
+    const alias = "x" + name.slice(1);
+    const archive = Buffer.from(
+      relatedDocx(renamedMain, { [alias]: strToU8("other") }),
+    );
+    const path = await document("guide.docx", archive);
+    expect(await documents(path)).toEqual(["guide"]);
+
+    // Change the checksum or declared size in the central directory.
+    const central = archive.lastIndexOf(name) - 46;
+    for (const [offset, value] of [
+      [16, 0],
+      [24, 25 * 1024 * 1024 + 1],
+    ] as const) {
+      const modified = Buffer.from(archive);
+      modified.writeUInt32LE(value, central + offset);
+      await writeFile(path, modified);
+      await expect(documents(path)).rejects.toThrow("Cannot extract text");
+    }
+    archive.write(name, archive.indexOf(alias));
+    archive.write(name, archive.lastIndexOf(alias));
+    await writeFile(path, archive);
+    await expect(documents(path)).rejects.toThrow("Cannot extract text");
+  },
+);
 
 test.each([
   ["load", false, ["load"]],

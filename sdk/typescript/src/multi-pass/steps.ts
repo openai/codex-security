@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { workflowDigest } from "../finding-workflow.js";
+import { canonicalDigest } from "../record.js";
 import { HostedRemediationInputSchema } from "../hosted-remediation.js";
 import { readRegularInputFile } from "../prompt-files.js";
 import { writeAtomicJson } from "../publication-state.js";
@@ -376,7 +376,7 @@ export async function runPatchStep(
   try {
     const path = join(state, "run.json");
     const root = join(state, "work");
-    const fingerprint = workflowDigest({
+    const fingerprint = canonicalDigest({
       version: VERSION,
       flow,
       input,
