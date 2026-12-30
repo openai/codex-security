@@ -758,8 +758,11 @@ export async function requireMatchingRepository(
       continue;
     // Azure's SSH clone URL has a second spelling on dev.azure.com.
     // Verify the original Git transport and path before accepting that alias.
-    if (!bound && /^https:\/\/dev\.azure\.com\//iu.test(source.url)) {
-      const key = repositoryUrlKey(source.url);
+    const azurePath =
+      !bound &&
+      /^https:\/\/dev\.azure\.com(?::443)?(\/.+)$/iu.exec(source.url)?.[1];
+    if (azurePath) {
+      const key = repositoryUrlKey(`https://dev.azure.com${azurePath}`);
       if (
         comparable.some((remote) => {
           const verified = sonarRepositoryForRemote(remote);
