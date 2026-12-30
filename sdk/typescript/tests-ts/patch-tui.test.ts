@@ -255,15 +255,6 @@ test("submits the current selection when keys arrive together", async () => {
         createPullRequest: true,
       },
     ],
-    [
-      "1iUse middleware" + enter + "r" + enter,
-      {
-        severity: "critical",
-        occurrenceIds: ["occ_1"],
-        instructions: { occ_1: "Use middleware" },
-        createPullRequest: true,
-      },
-    ],
     ["n" + down + enter, null],
     ["nj" + down + enter, null],
     ["n " + down + enter, { severity: "critical", occurrenceIds: ["occ_1"] }],
@@ -317,12 +308,38 @@ test("modified keys cannot submit a patch or enable publication", async () => {
   }
 });
 
+test.each([
+  { keys: ["1i", "👩‍💻p", "r\nq"], text: "👩‍💻pr\nq" },
+  { keys: ["1i", "Review\rr\r"], text: "Review\rr" },
+  { keys: ["1i\r", "p"], text: "p" },
+  { keys: ["1iReview\r\nr\r\n"], text: "Review\r\nr" },
+])(
+  "unbracketed paste stays in the editor until a separate Enter",
+  async ({ keys, text }) => {
+    const { app, selected } = renderSelection(findings(["critical", "high"]));
+    await press(app, ...keys);
+    expect(app.lastFrame()).toContain("Enter save");
+    await press(app, enter);
+    expect(selected).toEqual([]);
+    await press(app, enter);
+    expect(selected).toEqual([
+      {
+        severity: "critical",
+        occurrenceIds: ["occ_1"],
+        instructions: { occ_1: text },
+      },
+    ]);
+  },
+);
+
 test("bracketed paste is text only and cannot authorize a patch", async () => {
   const { app, selected } = renderSelection(findings(["high"]));
   const paste = (text: string) => "\u001b[200~" + text + "\u001b[201~";
   await press(app, paste("p"), paste("r"), paste("r" + enter));
   expect(selected).toEqual([]);
   await press(app, "i" + paste("p\nr\rp") + enter + enter);
+  expect(selected).toEqual([]);
+  await press(app, enter, enter);
   expect(selected).toEqual([
     {
       severity: "high",

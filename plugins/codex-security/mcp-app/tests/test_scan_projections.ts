@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
+import fs from "node:fs";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importPluginSource, importSource } from "./import-module.ts";
+import {
+  importPluginSource,
+  importSource,
+  syncBuiltinMocks,
+} from "./import-module.ts";
 import { finding, scanId } from "./scan-draft-fixture.ts";
 import { readJson } from "./support/json.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
@@ -496,22 +501,71 @@ test("SARIF keeps original evidence while only JSON export retains the sealed by
 });
 
 test("SARIF line hashes tolerate invalid UTF-8 and skip missing files, directories and links", async (t) => {
-  const temporary = testDirectories(t);
-  const root = await temporary.create("sarif-source-");
+  const root = await testDirectories(t).create("sarif-source-");
   const source = join(root, "src");
   await mkdir(source);
   await writeFile(join(source, "control.ts"), "root control\n");
   await writeFile(join(source, "legacy.ts"), Buffer.from([0xff, 0x0a]));
-  const paths = ["src/control.ts", "src/legacy.ts", "missing.ts", "src"];
-  if (process.platform !== "win32") {
-    await symlink(join(source, "control.ts"), join(root, "alias.ts"));
-    paths.push("alias.ts");
-  }
+  await writeFile(join(source, ".git"), "gitdir: ../private\n");
+  await symlink(join(source, "control.ts"), join(root, "alias.ts"), "file");
+  const paths = [
+    "src/control.ts",
+    "src/legacy.ts",
+    "none",
+    "src",
+    "src/.git",
+    "alias.ts",
+  ];
   const locations = paths.map((path) => ({ path, startLine: 1 }));
   const hashes = await sarifSourceHashes(Buffer.from(root), locations);
   assert.equal(hashes.get(locations[0]), "41499a4b14756ba2:1");
   assert.ok(hashes.has(locations[1]));
   assert.equal(hashes.size, 2);
+});
+
+test("Windows SARIF export keeps stream and device locations without reading them for line hashes", async (t) => {
+  let windowsSarif = findingsSarif;
+  const root = await testDirectories(t).create("sarif-stream-");
+  const source = Buffer.from(root);
+  const streamPath = "source.ts:notes";
+  await writeFile(join(root, "source.ts"), "root control\n");
+  if (process.platform !== "win32") {
+    ({ findingsSarif: windowsSarif } = await importSource(
+      "src/findings-sarif.ts",
+      { define: { "process.platform": '"win32"' } },
+    ));
+    const location = { path: streamPath, startLine: 1 };
+    await writeFile(join(root, location.path), "fixture notes\n");
+    assert.ok((await sarifSourceHashes(source, [location])).has(location));
+  }
+  const lookup = t.mock.method(fs, "lstatSync");
+  syncBuiltinMocks(t);
+  const paths = ["source.ts", streamPath, "NUL/source.ts"];
+  const findings = paths.map((path, i) => ({
+    ...issue,
+    occurrenceId: `occ_${i}`,
+    locations: [{ path, startLine: 1 }],
+  }));
+  const output = await windowsSarif(
+    { contract: { manifest: { scan }, findings: { findings } }, coverage },
+    undefined,
+    source,
+  );
+  const results = JSON.parse(output).runs[0].results;
+  for (const call of lookup.mock.calls) {
+    const parts = String(call.arguments[0]).split(/[\\/]/u);
+    assert.ok(!parts.includes(streamPath) && !parts.includes("NUL"));
+  }
+  assert.equal(
+    results[0].partialFingerprints.primaryLocationLineHash,
+    "41499a4b14756ba2:1",
+  );
+  for (const index of [1, 2]) {
+    const { locations, partialFingerprints } = results[index];
+    const { uri } = locations[0].physicalLocation.artifactLocation;
+    assert.equal(decodeURIComponent(uri), paths[index]);
+    assert.deepEqual(partialFingerprints, { "codexSecurity/v1": "source" });
+  }
 });
 
 test("lead review distinguishes missing inventory, lockfile metadata and readable dependency sources", () => {

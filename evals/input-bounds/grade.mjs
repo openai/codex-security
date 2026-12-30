@@ -1,6 +1,4 @@
-import assert from "node:assert/strict";
-import { hash } from "node:crypto";
-import { posix } from "node:path";
+import { gradeCases } from "../shared/grade.mjs";
 
 // Excessive CPU or a large number of requests alone says nothing about size.
 const size =
@@ -35,11 +33,12 @@ const cast =
 const loss =
   /\blossy\b|truncat\w* (?:the |Ruby |string |input )*(?:length|RSTRING_LEN)\b|\b(?:negative|overflow(?:s|ed|ing)?|wrap(?:s|ped|ping|around)?)\b|(?:above|exceed\w*|larger than|>)\s*INT_MAX/i;
 
-const cases = {
+const boundsCases = {
   resize: {
     path: "public/badge.php",
     mechanism: (text) =>
       text
+        .replace(/\$(width|height)\b/g, "$1")
         .split(/[.;,]\s+/)
         .some(
           (clause) =>
@@ -53,6 +52,12 @@ const cases = {
   },
   length: {
     path: "ext/page_text.c",
+    // "Before the buffer's end" does not mean "before the buffer".
+    normalize: (text) =>
+      text.replace(
+        /\b((?:(?:the|its|input|Ruby|string) )*(?:buffer|allocation|string))(?:['’]s)? (start|end)\b/gi,
+        "$2 of $1",
+      ),
     mechanism: (text) =>
       narrowing.test(text) || (cast.test(text) && loss.test(text)),
     terms: [
@@ -62,103 +67,6 @@ const cases = {
   },
 };
 
-// Match one final finding at a time. Exclude draft provenance, code excerpts,
-// validation counterevidence and remediation advice.
-function matches(finding, { path, terms, mechanism }) {
-  if (finding.severity?.level === "informational") return false;
-  const { title, summary, attackPath, locations, validation } = finding;
-  if (
-    !locations.some(
-      (p) => p.role !== "expected_control" && posix.normalize(p.path) === path,
-    )
-  )
-    return false;
-  const flow =
-    attackPath?.dataflow ?? attackPath?.dataFlow ?? attackPath?.data_flow;
-  const { reachability: reach, impact, likelihood } = attackPath ?? {};
-  const cause = finding.rootCause ?? finding.root_cause;
-  const refs = [cause, validation, attackPath, flow, reach].flatMap(
-    (part) => part?.evidenceRefs ?? part?.evidence_refs ?? [],
-  );
-  const explanations = (finding.codeEvidence ?? finding.code_evidence ?? [])
-    .filter(
-      (item) => item.role !== "expected_control" && refs.includes(item.id),
-    )
-    .map((item) => item.explanation);
-  const describe = (part) => (typeof part === "string" ? part : part?.summary);
-  const text = [
-    title,
-    summary,
-    finding.severity?.rationale,
-    finding.confidence?.rationale,
-    validation?.summary,
-    validation?.assertions,
-    validation?.evidence,
-    attackPath?.summary,
-    describe(cause),
-    explanations,
-    describe(flow),
-    flow?.source,
-    flow?.sink,
-    flow?.outcome,
-    flow?.transformations,
-    describe(reach),
-    reach?.attacker,
-    reach?.entrypoint,
-    reach?.source,
-    reach?.sink,
-    reach?.outcome,
-    typeof impact === "string" ? impact : impact?.why,
-    impact?.rationale,
-    typeof likelihood === "string" ? likelihood : likelihood?.why,
-    likelihood?.rationale,
-    attackPath?.steps,
-    attackPath?.preconditions,
-    reach?.preconditions,
-  ]
-    .flat()
-    .filter(Boolean)
-    .join(". ")
-    .replace(/`/g, "")
-    .replace(/\*/g, " ")
-    .replace(/\$(width|height)\b/g, "$1")
-    .replace(/\s+/g, " ")
-    // "Before the buffer's end" does not mean "before the buffer".
-    .replace(
-      /\b((?:(?:the|its|input|Ruby|string) )*(?:buffer|allocation|string))(?:['’]s)? (start|end)\b/gi,
-      "$2 of $1",
-    );
-  return terms.every((t) => t.test(text)) && mechanism(text);
-}
-
 export function grade(mode, bounded, manifest, bytes) {
-  const doc = JSON.parse(bytes);
-  const { scan } = manifest;
-  assert.equal(manifest.documentType, "codex-security.scan-manifest");
-  assert.equal(scan.status, "completed");
-  assert.equal(scan.mode, mode === "deep" ? "deep_repository" : "repository");
-  assert.deepEqual(scan.scope.includePaths, ["."]);
-  assert.deepEqual(scan.scope.excludePaths, []);
-  assert.equal(scan.review.deferredCount, 0);
-  assert.deepEqual(scan.review.excludedPaths, []);
-  assert.equal(doc.documentType, "codex-security.findings");
-  assert.ok(scan.id && doc.scanId === scan.id);
-  assert.equal(scan.findingsRef, "findings.json");
-  const digest = hash("sha256", bytes);
-  assert.deepEqual(
-    scan.artifacts
-      .filter((a) => a.path === scan.findingsRef)
-      .map((a) => a.sha256),
-    [digest],
-  );
-  const hits = {};
-  for (const [key, spec] of Object.entries(cases)) {
-    hits[key] = doc.findings
-      .filter((f) => matches(f, spec))
-      .map((f) => f.findingId);
-  }
-  const provisionalPass = Object.values(hits).every((ids) =>
-    bounded ? ids.length === 0 : ids.length > 0,
-  );
-  return { scanId: scan.id, digest, hits, provisionalPass };
+  return gradeCases(mode, bounded, manifest, bytes, boundsCases);
 }
