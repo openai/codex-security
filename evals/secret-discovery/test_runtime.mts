@@ -1,16 +1,20 @@
 import { testDirectories } from "../../plugins/codex-security/mcp-app/tests/support/temporary-directories.ts";
 import { readJson } from "../../plugins/codex-security/mcp-app/tests/support/json.ts";
+import { resolveCodexCommand } from "../../sdk/typescript/dist/runtime.js";
+import {
+  nativeLogin,
+  signIn,
+} from "../../sdk/typescript/tests-ts/support/native-login.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import childProcess, { spawn } from "node:child_process";
-import {
+import fs, {
   access,
   chmod,
   copyFile,
   mkdir,
   readFile,
   readdir,
-  rename,
   stat,
   symlink,
   writeFile,
@@ -19,7 +23,10 @@ import { syncBuiltinESMExports } from "node:module";
 import { delimiter, dirname, join, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
-import { Codex } from "../../sdk/typescript/scripts/eval-sdk.mjs";
+import {
+  Codex,
+  openCodexStdio,
+} from "../../sdk/typescript/scripts/eval-sdk.mjs";
 import { codexSettings, preflightEval, semanticDraft } from "./harness.mts";
 import {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
@@ -83,17 +90,55 @@ test(
   },
 );
 
-test("a concurrent replacement login survives a refresh of the old file", async (t) => {
+test("a refused login link stops the eval without consuming the saved token", async (t) => {
   const ambient = await temp(t);
   const auth = join(ambient, "auth.json");
-  await writeFile(auth, "original");
-  await withEvalState(ambient, async ({ home }) => {
-    await rename(auth, join(ambient, "old-auth.json"));
-    await writeFile(auth, "replacement");
-    await writeFile(join(home, "auth.json"), "refresh");
+  await writeFile(auth, "saved");
+  const refused = t.mock.method(fs, "symlink", async () => {
+    throw Object.assign(new Error("Synthetic refusal"), { code: "EPERM" });
   });
-  assert.equal(await readFile(auth, "utf8"), "replacement");
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      withEvalState(ambient, async () => assert.fail("eval started")),
+      /requires permission to create a symbolic link/u,
+    );
+    assert.deepEqual(await readdir(ambient), ["auth.json"]);
+    assert.equal(await readFile(auth, "utf8"), "saved");
+  } finally {
+    refused.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
+
+for (const replace of [false, true]) {
+  test(
+    replace
+      ? "native Codex preserves a replacement login"
+      : "native Codex saves a login renewed during an eval",
+    unixOnly,
+    async (t) => {
+      const ambient = await temp(t);
+      const auth = join(ambient, "auth.json");
+      await signIn(auth);
+      const native = await nativeLogin(
+        resolveCodexCommand({}).command,
+        openCodexStdio,
+      );
+      t.after(native.close);
+      const change = replace
+        ? () => signIn(auth, "replacement", 1, "two")
+        : undefined;
+      await withEvalState(ambient, ({ home }) => native.renew(home, change));
+      if (!replace) await native.renew(ambient);
+      assert.deepEqual(native.attempts, replace ? [] : ["token-1", "token-2"]);
+      assert.equal(
+        (await readJson(auth)).tokens.refresh_token,
+        replace ? "replacement" : "token-3",
+      );
+    },
+  );
+}
 
 async function asWindows<T>(action: () => T) {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
