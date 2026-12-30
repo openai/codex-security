@@ -2850,3 +2850,180 @@ test("requires exactly one component source before opening files or planning", a
     }
   },
 );
+test("a component cannot raise its own invocation limit", async () => {
+  const { TestClient, measuredScanUsage, mockWorkbench } =
+    await import("./support/api-client.js");
+  const { codexFactory, scanRuntimeDependencies } =
+    await import("./support/api-events.js");
+  const { setTimeout: delay } = await import("node:timers/promises");
+  const paths = await fixture();
+  const codexHome = join(paths.root, "home"),
+    dir = join(paths.outputDir, "component-1");
+  await mkdir(codexHome);
+  let measured = 900,
+    observed = false,
+    raised = 0,
+    continued = false;
+  // Structurally assignable even though the component type does not expose the callback.
+  const common: ScanOptions = {
+    maxCostUsd: 0.005,
+    onBudgetApproaching: () => 0.02,
+  };
+  const result = await scan(paths, {
+    components: pair.slice(0, 1),
+    maxTotalCostUsd: 0.005,
+    scanOptions: common,
+    createSecurity: () =>
+      TestClient.withDependencies({
+        ...scanRuntimeDependencies(codexHome, dir),
+        prepareOutputDir: async () => {
+          await mkdir(dir, { recursive: true });
+          return dir;
+        },
+        runWorkbench: async (_opts, args, input) => {
+          if (args[0] === "set-scan-cost-limit")
+            raised = Number(args[args.indexOf("--max-cost-usd") + 1]);
+          if (args[0] === "read-scan-usage") {
+            observed = true;
+            return measuredScanUsage(measured, 0, 0);
+          }
+          return mockWorkbench(args, input);
+        },
+        createCodex: codexFactory(async (_input, { signal }) => ({
+          events: (async function* () {
+            yield { type: "thread.started" as const, thread_id: "scan-thread" };
+            while (!observed) await delay(100, undefined, { signal });
+            await delay(100, undefined, { signal });
+            observed = false;
+            measured = 3_000;
+            while (!observed) await delay(100, undefined, { signal });
+            await delay(100, undefined, { signal });
+            continued = true;
+            throw new Error(
+              "Synthetic stream deliberately stopped after second budget poll",
+            );
+          })(),
+        })),
+      }),
+  });
+  const receipt = (await readSummary(result.summaryPath!)).components[0]!;
+  expect(receipt.measurement?.cost?.estimatedUsd).toBe(0.015);
+  expect(raised).toBe(0);
+  expect(continued).toBe(false);
+});
+test("post-scan work uses the policy selected before dispatch", async () => {
+  const paths = await fixture();
+  let matched = false;
+  const attached: (string | undefined)[] = [];
+  const opts: ComponentScanOptions = {
+    ...paths,
+    components: pair,
+    workers: 1,
+    maxTotalCostUsd: 1,
+    scanOptions: {},
+    createSecurity: client(async (repo, o) => {
+      attached.push(o.postScanPrompt);
+      return completed(repo, o);
+    }),
+    matchFindings: async () => {
+      matched = true;
+      return noMatches;
+    },
+  };
+  const pending = runComponentScans(opts);
+  // Caller reuses the object to prepare settings for a subsequent invocation.
+  delete opts.maxTotalCostUsd;
+  opts.scanOptions!.postScanPrompt = "Do unpriced work";
+  await pending;
+  expect(attached).toEqual([undefined, undefined]);
+  expect(matched).toBe(false);
+});
+
+test.each(["measurement", "event", "progress"] as const)(
+  "%s observer cannot change saved partial evidence",
+  async (source) => {
+    const paths = await fixture();
+    const priced = measurementFromUsage(
+      { input_tokens: 3_000, output_tokens: 0, cache_write_input_tokens: 0 },
+      "gpt-5.6-sol",
+    );
+    const partial = {
+      ...priced,
+      coverage: "partial" as const,
+      missingThreadCount: 1,
+    };
+    const mutate = (value: unknown) => {
+      const m = value as any;
+      m.coverage = "complete";
+      m.missingThreadCount = 0;
+      m.cost.estimatedUsd = 0;
+    };
+    let second = false;
+    const result = await scan(paths, {
+      components: pair,
+      workers: 1,
+      maxTotalCostUsd: 0.01,
+      createSecurity: client(async (repo, o) => {
+        if (scope(repo, o) === "apps/web") second = true;
+        o.onMeasurement?.(structuredClone(partial));
+        throw Error("Synthetic disconnect");
+      }),
+      scanOptions: source === "measurement" ? { onMeasurement: mutate } : {},
+      onScanEvent: (e) => {
+        if (source === "event" && e.type === "measurement") mutate(e.value);
+      },
+      onProgress: (r) => {
+        if (source === "progress" && r.measurement) mutate(r.measurement);
+      },
+    });
+    const saved = (await readSummary(result.summaryPath!)).components;
+    expect(second).toBe(false);
+    expect(saved[0]?.measurement).toEqual(partial);
+    expect(saved[0]?.cost).toBeUndefined();
+  },
+);
+test.each([1, 1.5, 2])(
+  "interim measurements immediately charge excess %p",
+  async (estimate) => {
+    const paths = await fixture();
+    const seen: number[] = [];
+    const third = Promise.withResolvers<void>();
+    const priced = measurementFromUsage(
+      {
+        input_tokens: 200_000 * estimate,
+        output_tokens: 0,
+        cache_write_input_tokens: 0,
+      },
+      "gpt-5.6-sol",
+    );
+    const partial = {
+      ...priced,
+      coverage: "partial" as const,
+      missingThreadCount: 1,
+    };
+    const result = await scan(paths, {
+      workers: 2,
+      maxTotalCostUsd: 3,
+      createSecurity: client(async (repo, o) => {
+        seen.push(o.maxCostUsd!);
+        if (scope(repo, o) === "apps/api") {
+          await Promise.resolve();
+          o.onMeasurement?.(partial);
+          o.onMeasurement?.(partial);
+          await third.promise;
+          o.onMeasurement?.(measurement); // missing price later must not refund the excess
+          throw Error("synthetic disconnect");
+        }
+        return completed(repo, o, []);
+      }),
+      onProgress(r) {
+        if (r.paths.includes("shared")) third.resolve();
+      },
+    });
+    const saved = (await readSummary(result.summaryPath!)).components;
+    const expected = estimate === 2 ? [1, 1] : [1, 1, 2 - estimate];
+    expect(seen).toEqual(expected);
+    expect(saved[0]?.cost).toBeUndefined();
+    expect(saved[2]?.notStarted).toBe(estimate === 2 ? true : undefined);
+  },
+);

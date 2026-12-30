@@ -165,6 +165,7 @@ export interface ComponentScanResult {
 export async function runComponentScans(
   options: ComponentScanOptions,
 ): Promise<ComponentScanResult> {
+  options = { ...options, scanOptions: { ...options.scanOptions } };
   const workers = options.workers ?? 4;
   if (!Number.isSafeInteger(workers) || workers < 1)
     throw new Error("Component workers must be a positive integer.");
@@ -242,7 +243,7 @@ export async function runComponentScans(
       status: "pending",
       outputDir: join(output, `component-${index + 1}`),
     }));
-  notify(() => options.onPlan?.(receipts.map(copyReceipt)));
+  notify(() => options.onPlan?.(structuredClone(receipts)));
   const results = new Map<string, ScanResult>();
   const parentAttemptId = randomUUID();
   let next = 0;
@@ -294,7 +295,7 @@ export async function runComponentScans(
             if (reservation !== undefined)
               receipt.maxCostUsd = reservation.maxCostUsd;
             receipt.status = "started";
-            notify(() => options.onProgress?.(copyReceipt(receipt)));
+            notify(() => options.onProgress?.(structuredClone(receipt)));
             const result = await security.run(repository, {
               ...options.scanOptions,
               ...budget,
@@ -324,8 +325,16 @@ export async function runComponentScans(
                 reservation?.record(measurement.cost);
                 receipt.measurement = measurement;
                 cost = measurement.cost;
-                notify(() => options.scanOptions?.onMeasurement?.(measurement));
-                emit({ type: "measurement", value: measurement });
+                notify(() =>
+                  options.scanOptions?.onMeasurement?.(
+                    structuredClone(measurement),
+                  ),
+                );
+                if (options.onScanEvent)
+                  emit({
+                    type: "measurement",
+                    value: structuredClone(measurement),
+                  });
               },
             });
             reservation?.record(result.cost);
@@ -362,7 +371,7 @@ export async function runComponentScans(
           const { measurement } = receipt;
           if (cost && (!measurement || measurement.coverage === "complete"))
             receipt.cost = cost;
-          notify(() => options.onProgress?.(copyReceipt(receipt)));
+          notify(() => options.onProgress?.(structuredClone(receipt)));
         }
       } finally {
         await security.close();
@@ -379,7 +388,7 @@ export async function runComponentScans(
       receipt.error = canceled
         ? "Scan canceled."
         : "Component scan did not finish.";
-      notify(() => options.onProgress?.(copyReceipt(receipt)));
+      notify(() => options.onProgress?.(structuredClone(receipt)));
     }
   }
   const unmatched = unmatchedFindings(receipts, results);
@@ -387,7 +396,7 @@ export async function runComponentScans(
     await matchComponents(
       unmatched,
       { ...options, repository, environment, onWarning },
-      options.maxTotalCostUsd !== undefined,
+      pool !== undefined,
     );
   const deduplication: ComponentDeduplicationSummary = {
     status: skipped ? "skipped" : error === undefined ? "completed" : "failed",
@@ -734,8 +743,4 @@ async function writeJson(path: string, value: unknown): Promise<void> {
     flag: "wx",
     mode: 0o600,
   });
-}
-
-function copyReceipt(receipt: ComponentReceipt): ComponentReceipt {
-  return { ...receipt, paths: [...receipt.paths] };
 }
