@@ -46,11 +46,22 @@ function snykIdentity(value: unknown, project: string | null): string {
   return stableId("snyk-sarif", fields);
 }
 
-function snykSarifProject(run: Record<string, unknown>): string | null {
+function snykRunId(run: Record<string, unknown>): string {
   const details = run["automationDetails"];
-  const id = isRecord(details) ? text(details["id"]) : null;
+  return (isRecord(details) && text(details["id"])) || "";
+}
+
+function snykSarifProject(run: Record<string, unknown>): string | null {
   // The formatter appends a run index and export timestamp after the project name.
-  return /^Snyk\/Open Source\/(.+)\/\d+\/[^/]+$/su.exec(id ?? "")?.[1] ?? null;
+  return (
+    /^Snyk\/Open Source\/(.+)\/\d+\/[^/]+$/su.exec(snykRunId(run))?.[1] ?? null
+  );
+}
+
+// Some Snyk versions omit the run index. A lone number is an unnamed run's index.
+function unindexedSnykProject(run: Record<string, unknown>): string | null {
+  const name = /^Snyk\/Open Source\/(.+)\/[^/]+$/su.exec(snykRunId(run))?.[1];
+  return name && !/^\d+$/u.test(name) ? name : null;
 }
 
 function pluginIdentity(value: unknown): string {
@@ -277,6 +288,23 @@ export function normalizeSnykSarif(
     },
     snykSarifProject,
   );
+  // IDs from runs without an index omit the project. Keep them stable, and add
+  // the project only when two projects in this report would share an ID.
+  const indexed = new Set<string>();
+  const projects = new Map<string, Set<string | null>>();
+  for (const { result, context } of entries) {
+    try {
+      const id = snykIdentity(result, context.project);
+      if (context.project !== null) {
+        indexed.add(id);
+        continue;
+      }
+      const names = projects.get(id) ?? new Set();
+      projects.set(id, names.add(unindexedSnykProject(context.runContext)));
+    } catch {
+      // The projection below reports results that have no valid identity.
+    }
+  }
   return normalizeScannerFindings(
     entries,
     ({ result: value, context }) => {
@@ -346,7 +374,16 @@ export function normalizeSnykSarif(
         source_data: sourceData(),
       };
     },
-    ({ result, context }) => snykIdentity(result, context.project),
+    ({ result, context }) => {
+      const id = snykIdentity(result, context.project);
+      if (context.project !== null || projects.get(id)!.size === 1) return id;
+      const named = snykIdentity(
+        result,
+        unindexedSnykProject(context.runContext),
+      );
+      // Never displace a finding from a run that has an index.
+      return indexed.has(named) ? id : named;
+    },
     target,
   );
 }
