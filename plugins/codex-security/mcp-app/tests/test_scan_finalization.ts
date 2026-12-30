@@ -774,30 +774,30 @@ test(
   },
 );
 
-test("only the first finding with a shared writeup links it", async (t) => {
+test("shared writeup warnings identify the JSON row before report sorting", async (t) => {
   const { directory } = await fixture(t);
   const reportPath = "findings/paths/paths.md";
   await mkdir(join(directory, "findings/paths"), { recursive: true });
   await writeFile(join(directory, reportPath), "# Both paths");
-  await draftFindings(
-    directory,
-    ["upload", "extract"].map((name) => ({
-      ...finding(name, `src/${name}.ts`),
-      writeup: { reportPath },
-    })),
-  );
+  const rows = ["informational", "low", "high"].map((level) => ({
+    ...finding(level, `src/${level}.ts`),
+    severity: { level },
+    writeup: { reportPath },
+  }));
+  await draftFindings(directory, rows);
+  await assert.rejects(prepareScanFinalization(directory), /duplicate writeup/);
   const { findings, warnings, reportMarkdownBytes } =
     await prepareScanFinalization(directory, { allowMissingWriteups: true });
   assert.deepEqual(
     findings.findings.map((row: Finding) => row.writeup?.reportPath),
-    [reportPath, undefined],
+    [reportPath, reportPath, undefined],
   );
   assert.deepEqual(warnings, [
-    `Skipped repeated writeup for finding 2: another finding already links ${reportPath}.`,
+    `Skipped repeated writeup for findings[2] in findings.json: ${reportPath}.`,
   ]);
   const report = reportMarkdownBytes.toString();
-  for (const cell of [`[Open report](${reportPath})`, "inline below"])
-    assert.equal(report.split(`| ${cell} |`).length, 2);
+  assert.match(report, /high\]\(#finding-1\).*inline below/);
+  assert.ok(report.includes(`[Open report](${reportPath})`));
 });
 
 test("rejects non-object draft documents without publishing a seal", async (t) => {
