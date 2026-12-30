@@ -1565,30 +1565,34 @@ test("rejects escaped component paths and output inside the enclosing worktree",
   await rejectOutput();
 });
 
-test.skipIf(process.platform === "win32")(
-  "follows symlink parent traversal through component planning and execution",
-  async () => {
-    const paths = await fixture();
-    await mkdir(join(paths.repository, "api"));
-    await writeFile(join(paths.repository, "api", "decoy.ts"), "export {};\n");
-    await symlink("apps/web", join(paths.repository, "link"));
-    const proposed = { components: [{ name: "API", paths: ["link/../api"] }] };
-    const planned = await planFromProposal(paths.repository, proposed);
-    const run = mock(completed);
-    const summary = await scan(paths, {
-      ...proposed,
-      createSecurity: client(run),
-    });
-    const expected = { name: "API", paths: ["apps/api"] };
-    expect(planned.components[0]).toEqual(expected);
-    expect(await readJson(summary.planPath)).toEqual({
-      components: [expected],
-    });
-    expect(run.mock.calls.map(([, options]) => options.target)).toEqual([
-      [join(paths.repository, "apps/api")],
-    ]);
-  },
-);
+test("resolves directory links through component planning and execution", async () => {
+  const paths = await fixture();
+  await mkdir(join(paths.repository, "api"));
+  await writeFile(join(paths.repository, "api", "decoy.ts"), "export {};\n");
+  const windows = process.platform === "win32";
+  await symlink(
+    windows ? join(paths.repository, "apps/api") : "apps/web",
+    join(paths.repository, "link"),
+    windows ? "junction" : "dir",
+  );
+  const proposed = {
+    components: [{ name: "API", paths: [windows ? "link" : "link/../api"] }],
+  };
+  const planned = await planFromProposal(paths.repository, proposed);
+  const run = mock(completed);
+  const summary = await scan(paths, {
+    ...proposed,
+    createSecurity: client(run),
+  });
+  const expected = { name: "API", paths: ["apps/api"] };
+  expect(planned.components[0]).toEqual(expected);
+  expect(await readJson(summary.planPath)).toEqual({
+    components: [expected],
+  });
+  expect(run.mock.calls.map(([, options]) => options.target)).toEqual([
+    [join(paths.repository, "apps/api")],
+  ]);
+});
 
 test("keeps literal component paths through planning and execution", async () => {
   const paths = await fixture();
