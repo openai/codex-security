@@ -72,25 +72,16 @@ import {
 } from "./support/temporary-directories.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { throwing } from "./support/errors.js";
-import {
-  createCliTest,
-  captureCli,
-  runCapturedCli,
-  delayedError,
-} from "./support/cli-run.js";
+import { createCliTest, delayedError } from "./support/cli-run.js";
 
 const temporaryDirectory = useTestDirectory(afterEach);
 
-async function launchScan(
+function launchScan(
   args: readonly string[],
   deps: Parameters<typeof main>[3] = dependencies(),
   { status = 0, tty = false } = {},
 ) {
-  const cli = createCliTest(main, { stderr: tty });
-  const actual = await cli.runCli(["scan", ...args], deps);
-  const stderr = cli.stderr.text();
-  expect(actual, stderr).toBe(status);
-  return { stdout: cli.stdout.text(), stderr };
+  return expectCliExit(status, ["scan", ...args], deps, { stderr: tty });
 }
 
 async function historyOutput(
@@ -98,13 +89,13 @@ async function historyOutput(
   deps: ReturnType<typeof dependencies>,
   tty = true,
 ) {
-  const { stdout, stderr, runCli } = createCliTest(main, { stdout: tty });
-  const status = await runCli(["scans", ...args], {
-    ...deps,
-    createSecurity: throwing("history cannot start Codex"),
-  });
-  expect(status, stderr.text()).toBe(0);
-  return stdout.text();
+  const { stdout } = await expectCliExit(
+    0,
+    ["scans", ...args],
+    { ...deps, createSecurity: throwing("history cannot start Codex") },
+    { stdout: tty },
+  );
+  return stdout;
 }
 
 function scanDependencies(run: Parameters<typeof fakeSecurity>[0]) {
@@ -112,14 +103,12 @@ function scanDependencies(run: Parameters<typeof fakeSecurity>[0]) {
 }
 
 async function cliSchema(...command: string[]): Promise<unknown> {
-  const stdout = captureCli(main, "stdout");
-  expect(
-    await stdout.run(
-      [...command, "--schema", "--format", "json"],
-      dependencies(),
-    ),
-  ).toBe(0);
-  return JSON.parse(stdout.text());
+  const { stdout } = await expectCliExit(
+    0,
+    [...command, "--schema", "--format", "json"],
+    dependencies(),
+  );
+  return JSON.parse(stdout);
 }
 
 async function validationFixture(
@@ -559,16 +548,14 @@ describe("CLI", () => {
 
   test("requires a reason before closing a false positive", async () => {
     const onWorkbench = mock(throwing("Unexpected triage"));
-    const { runCli, stdout, stderr } = createCliTest(main);
-    expect(
-      await runCli(
-        ["findings", "false-positive", "occurrence-1", "--json"],
-        dependencies({ onWorkbench }),
-      ),
-    ).toBe(2);
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["findings", "false-positive", "occurrence-1", "--json"],
+      dependencies({ onWorkbench }),
+    );
     expect(onWorkbench).not.toHaveBeenCalled();
-    expect(stderr.text()).toContain("reason");
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    expect(stderr).toContain("reason");
+    expect(JSON.parse(stdout)).toMatchObject({
       code: "VALIDATION_ERROR",
       fieldErrors: [{ path: "reason" }],
     });
@@ -1344,21 +1331,19 @@ CodexSecurity.prototype.run = async (repository, options) => {
   ] as const)("reports workbench failures for %j", async (args, fullOutput) => {
     const message = `Workbench failed ${SYNTHETIC_CREDENTIALS}`;
     const onRun = mock();
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        [...args, "--json", ...(fullOutput ? ["--full-output"] : [])],
-        dependencies({ onWorkbench: throwing(message), onRun }),
-      ),
-    ).toBe(2);
+    const cli = await expectCliExit(
+      2,
+      [...args, "--json", ...(fullOutput ? ["--full-output"] : [])],
+      dependencies({ onWorkbench: throwing(message), onRun }),
+    );
     expect(onRun).not.toHaveBeenCalled();
-    expect(cli.stderr.text()).toContain(message);
+    expect(cli.stderr).toContain(message);
     if (fullOutput)
-      expect(JSON.parse(cli.stdout.text())).toMatchObject({
+      expect(JSON.parse(cli.stdout)).toMatchObject({
         ok: false,
         error: { message },
       });
-    else expect(cli.stdout.text()).toBe("");
+    else expect(cli.stdout).toBe("");
   });
 
   test("terminal details preserve the identity range and expand links only when requested", async () => {
@@ -2275,19 +2260,9 @@ CodexSecurity.prototype.run = async (repository, options) => {
         DiffTarget.workingTree({ base: "origin/main" }),
       ],
     ] as const) {
-      let target: unknown;
-      expect(
-        await runCapturedCli(
-          main,
-          argv,
-          dependencies({
-            onTurn: (_repository, options) => {
-              target = (options as { target?: unknown }).target;
-            },
-          }),
-        ),
-      ).toBe(0);
-      expect(target).toEqual(expected);
+      const onTurn = mock<(_repo: string, options: ScanOptions) => void>();
+      await expectCliExit(0, argv, dependencies({ onTurn }));
+      expect(onTurn.mock.lastCall?.[1].target).toEqual(expected);
     }
   });
 
@@ -2428,9 +2403,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
       deps.classifyScanDirectorySeverity = unexpected;
       deps.deduplicateScan = unexpected;
       deps.runWorkbench = unexpected;
-      const stderr = captureCli(main, "stderr");
-      expect(await stderr.run(command.split(" "), deps)).toBe(2);
-      expect(stderr.text()).toContain(`Missing value for flag: ${flag}`);
+      const { stderr } = await expectCliExit(2, command.split(" "), deps);
+      expect(stderr).toContain(`Missing value for flag: ${flag}`);
       expect(unexpected).not.toHaveBeenCalled();
     },
   );
@@ -3287,16 +3261,16 @@ command="synthetic-auth"`,
   ] as const)(
     "shows a deferred review count of %i separately from findings",
     async (count, expected) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
       const result = fakeResult();
       result.review.deferredCount = count;
 
-      expect(await runCli(["scan", "--json"], dependencies({ result }))).toBe(
-        0,
+      const { stdout, stderr } = await launchScan(
+        ["--json"],
+        dependencies({ result }),
       );
-      expect(JSON.parse(stdout.text()).review.deferredCount).toBe(count);
-      expect(stderr.text()).toContain("FINDINGS  0\n");
-      expect(stderr.text()).toContain(`DEFERRED  ${expected}\n`);
+      expect(JSON.parse(stdout).review.deferredCount).toBe(count);
+      expect(stderr).toContain("FINDINGS  0\n");
+      expect(stderr).toContain(`DEFERRED  ${expected}\n`);
     },
   );
 
