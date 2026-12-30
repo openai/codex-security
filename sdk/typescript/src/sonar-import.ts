@@ -1,4 +1,4 @@
-import { hash, randomUUID } from "node:crypto";
+import { hash } from "node:crypto";
 import {
   lstat,
   open,
@@ -219,19 +219,24 @@ export async function prepareSonarImport(
   }
   const confirming = options.yes && !options.dryRun && !!input;
   const reviewAgain = `Sonar approval changed or is missing. Review this capture again with --to ${options.to} --dry-run.`;
-  const approvalRoot = join(state, "imports", "sonar-approvals");
-  requireOutputOutsideRepositories(
-    protectedRoots,
-    await canonicalConfigPath(approvalRoot),
-    "runtime",
-  );
-  await requireSecureOutputAncestry(approvalRoot);
-  const approvals = await preparePersistentOutputRoot(
-    state,
-    "imports",
-    "sonar-approvals",
-  );
-  requirePrivateOutputDirectory(await lstat(approvals), approvals);
+  let approvals: string;
+  try {
+    const approvalRoot = join(state, "imports", "sonar-approvals");
+    requireOutputOutsideRepositories(
+      protectedRoots,
+      await canonicalConfigPath(approvalRoot),
+      "runtime",
+    );
+    await requireSecureOutputAncestry(approvalRoot);
+    approvals = await preparePersistentOutputRoot(
+      state,
+      "imports",
+      "sonar-approvals",
+    );
+    requirePrivateOutputDirectory(await lstat(approvals), approvals);
+  } catch (error) {
+    return recoverLiveSelection(error);
+  }
   const principal = hash(
     "sha256",
     canonicalJson([state, process.geteuid?.() ?? null]),
@@ -368,7 +373,6 @@ export async function prepareSonarImport(
           evidence: evidenceDigest,
           proposal,
           versions: observed,
-          nonce: observed.some((v) => v.expected) ? randomUUID() : undefined,
         };
         binding = "r" + hash("sha256", JSON.stringify(descriptor));
         await writeAtomicJson(join(approvals, binding), descriptor);

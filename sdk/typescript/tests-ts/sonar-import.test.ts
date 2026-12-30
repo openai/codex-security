@@ -639,3 +639,61 @@ test("saved Sonar confirmation cannot replace a later local edit or submit it to
   const repeat = await f.confirm(fresh.info.capture);
   expect((await repeat.import()).local.counts.unchanged).toBe(1);
 });
+
+test.skipIf(process.platform === "win32")(
+  "an unsafe approvals directory preserves an unapproved live capture",
+  async () => {
+    await using f = await fixture();
+    const approvals = join(f.stateDirectory, "imports", "sonar-approvals");
+    await mkdir(approvals, { recursive: true, mode: 0o700 });
+    await chmod(approvals, 0o755);
+    const paths: string[] = [];
+    await expect(
+      f.prepare(
+        { capture: undefined },
+        {
+          collect: async () => parseSonarCapture(f.report),
+          onCapture: (path) => paths.push(path),
+        },
+      ),
+    ).rejects.toThrow(approvals);
+    expect(paths).toHaveLength(1);
+    const capture = paths[0]!;
+    expect(JSON.parse(await readFile(capture, "utf8"))).toEqual(f.report);
+    expect(await readdir(approvals)).toEqual([]);
+    await chmod(approvals, 0o700);
+    await expect(f.confirm(capture)).rejects.toThrow(unreviewed);
+    const preview = await f.prepare({ capture });
+    expect((await f.confirm(preview.info.capture)).local.read).toBe(1);
+  },
+);
+
+test("identical previews reuse a capture and replay a lost Cloud response after a local update", async () => {
+  await using f = await fixture();
+  await (await f.prepare()).import();
+  f.report.pages[0]!.issues[0]!.message = "Updated evidence";
+  await writeFile(f.capture, JSON.stringify(f.report));
+  const cloud = await cloudFixture(f.report);
+  const deps = {
+    ...cloud.deps,
+    environment: {
+      ...cloud.deps.environment,
+      CODEX_SECURITY_STATE_DIR: f.stateDirectory,
+    },
+  };
+  const preview = () => f.prepare({ to: "cloud" }, deps);
+  const { capture } = (await preview()).info;
+  expect((await preview()).info.capture).toBe(capture);
+  const confirm = () => f.confirm(capture, { to: "cloud" }, deps);
+  cloud.state.loseResponse = true;
+  const interrupted = await (await confirm()).import();
+  expect(interrupted.local.counts.updated).toBe(1);
+  expect(interrupted.cloudError).toBeDefined();
+  expect(cloud.posts).toHaveLength(1);
+  const replay = await confirm();
+  expect(replay.cloud?.resumed).toBe(true);
+  const result = await replay.import();
+  expect(result.local.counts.unchanged).toBe(1);
+  expect(result.cloud?.verified).toBe(1);
+  expect(cloud.posts).toEqual([cloud.posts[0]!, cloud.posts[0]!]);
+});
