@@ -42,9 +42,10 @@ export async function createInventory(
       signal: process.platform === "win32" ? undefined : signal,
     },
   );
-  // An early exit also rejects run. Don't let a closed input pipe crash the CLI.
-  run.child.stdin!.on("error", () => {});
-  run.child.stdin!.end(
+  // A failed launch can leave stdin unset. Await run for the original error
+  // even if the pipe is absent or the writer closes it early.
+  run.child.stdin?.on("error", () => {});
+  run.child.stdin?.end(
     JSON.stringify({ anchor, expected: identity(entry), outputDir, csv }),
   );
   const { stdout } = await run;
