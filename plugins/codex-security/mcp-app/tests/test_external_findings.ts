@@ -451,3 +451,80 @@ test("external evidence survives an upgrade from the preceding schema and a fres
     ]),
   );
 });
+
+test("version snapshots do not migrate old evidence and survive the write-side upgrade", async () => {
+  const { externalVersions, storeCheckedExternalFindings } =
+    (await importSource(
+      "src/workbench/external-findings.ts",
+    )) as typeof External;
+  const directory = await temporary.create("external-preview-");
+  const path = join(directory, "workbench.sqlite3");
+  const input = batch();
+  const src = input.findings.map((f) => f.source_finding_id);
+  const id =
+    "ext_" +
+    hash(
+      "sha256",
+      JSON.stringify([repository, input.provider, input.sourceKey, src[0]]),
+    );
+  const query = () =>
+    externalVersions(path, { ...input, sourceIds: src }).versions;
+  const db = new DatabaseSync(path);
+  try {
+    applyMigrations(db, migrationsThrough(52));
+    assert.deepEqual(
+      query().map((v) => v.expected),
+      [null, null],
+    );
+    applyMigrations(db, migrationsThrough(53));
+    db.prepare(
+      "INSERT INTO external_source_reports VALUES (?,?,?,?,?,?,?,?,?)",
+    ).run(
+      id,
+      repository,
+      input.provider,
+      input.sourceKey,
+      src[0]!,
+      '{"title":"old"}',
+      17,
+      created,
+      created,
+    );
+    const versions = query();
+    assert.equal(versions[0]!.expected!.version, 17);
+    assert.equal(versions[1]!.expected, null);
+    assert.equal(
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_schema WHERE name='external_finding_imports'",
+        )
+        .get(),
+      undefined,
+    );
+    applyMigrations(db);
+    assert.deepEqual(query(), versions);
+    const result = storeCheckedExternalFindings(
+      db,
+      { ...input, versions },
+      updated,
+    );
+    assert.deepEqual(
+      result.findings.map((row) => row.version),
+      [18, 1],
+    );
+    const legacy = batch();
+    legacy.findings[0]!.evidence = { title: "Held without a version check" };
+    assert.throws(
+      () => storeExternalFindings(db, legacy, updated),
+      /Update Codex Security and review/u,
+    );
+    assert.equal(listExternalImports(db, { repository }).imports.length, 1);
+    assert.deepEqual(
+      listExternalFindings(db, { repository, importId: result.importId })
+        .findings,
+      result.findings,
+    );
+  } finally {
+    db.close();
+  }
+});

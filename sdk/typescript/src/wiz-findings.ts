@@ -429,12 +429,15 @@ function records(payload: unknown): FindingInput {
 }
 
 /** The source repository retained by a Wiz package finding or CSV row. */
-export function wizFindingRepository(
+function wizFindingRepository(
   evidence: VendorFinding["evidence"],
   target: ExternalImportTarget = "local",
+  input: "native" | "normalized" = "native",
 ): ExternalSourceRepository | undefined {
   const csvUrl = wizCsvRepositoryUrl(evidence);
   if (csvUrl) return { url: csvUrl, platform: "github" };
+  if (input === "normalized" && !isWizPackageFinding(evidence.source_data))
+    return;
   const asset = asRecord(evidence.source_data?.["vulnerableAsset"]);
   if (!asset || typeof asset["cloudProviderURL"] !== "string") return;
   const url = URL.parse(asset["cloudProviderURL"]);
@@ -461,6 +464,23 @@ export function wizFindingRepository(
   return { url: `${origin}/${owner}/${repository}`, platform: "github" };
 }
 
+/** @internal Repository claims belonging to one occurrence on either destination. */
+export function wizRepositoryClaims(
+  finding: VendorFinding,
+  target: ExternalImportTarget,
+  input: "native" | "normalized",
+  githubInventoryIds?: ReadonlySet<string>,
+) {
+  const native = wizFindingRepository(finding.evidence, target, input);
+  const url = finding.evidence.details?.repository?.url;
+  const typed: ExternalSourceRepository | undefined = url
+    ? githubInventoryIds?.has(finding.source_finding_id)
+      ? { url, platform: "github" }
+      : { url }
+    : undefined;
+  return { native, typed };
+}
+
 export async function readVendorFindings(
   path: string,
   target: ExternalImportTarget = "cloud",
@@ -477,18 +497,26 @@ export function normalizeWizJson(
 }
 
 function inventorySources(input: FindingInput, current: VendorFindings) {
-  return current.findings.flatMap(({ evidence }) => {
-    const repository = evidence.details?.repository;
-    const inventory = input.repositories.get(repository?.id ?? "");
-    // Forward provenance only for selected findings that match the inventory.
-    // Use the emitted spelling so typed evidence and reader hints share it.
-    return repository &&
-      inventory?.platform === "GITHUB" &&
-      inventoryRepositoryUrlKey(repository.url, inventory.platform) ===
-        inventoryRepositoryUrlKey(inventory.url, inventory.platform)
-      ? [{ url: repository.url, platform: "github" as const }]
-      : [];
-  });
+  const githubInventoryIds = new Set<string>();
+  const sourceRepositories = current.findings.flatMap(
+    ({ evidence, source_finding_id }) => {
+      const repository = evidence.details?.repository;
+      const inventory = input.repositories.get(repository?.id ?? "");
+      // Forward provenance only for selected findings that match the inventory.
+      // Use the emitted spelling so typed evidence and reader hints share it.
+      if (
+        repository &&
+        inventory?.platform === "GITHUB" &&
+        inventoryRepositoryUrlKey(repository.url, inventory.platform) ===
+          inventoryRepositoryUrlKey(inventory.url, inventory.platform)
+      ) {
+        githubInventoryIds.add(source_finding_id);
+        return [{ url: repository.url, platform: "github" as const }];
+      }
+      return [];
+    },
+  );
+  return { sourceRepositories, githubInventoryIds };
 }
 
 export async function readWizSelection(
@@ -497,7 +525,7 @@ export async function readWizSelection(
 ) {
   const input = await readFindingInput(path);
   const findings = normalizeFindings(input, target);
-  return { findings, sourceRepositories: inventorySources(input, findings) };
+  return { findings, ...inventorySources(input, findings) };
 }
 
 async function readFindingInput(path: string): Promise<FindingInput> {

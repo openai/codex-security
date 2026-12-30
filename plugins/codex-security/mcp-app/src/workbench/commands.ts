@@ -30,6 +30,8 @@ import {
   listExternalFindings,
   listExternalImports,
   storeExternalFindings,
+  storeCheckedExternalFindings,
+  externalVersions,
 } from "./external-findings";
 import {
   listExternalFindingPublications,
@@ -187,6 +189,9 @@ export async function dispatchWorkbench(
       run(listExternalFindingPublications, historyLookup),
     "restore-cli-scan-archive": () => run(restoreArchive, deferred),
     "local-dedupe": () => runTimestamped(localDedupe),
+    "read-external-versions": () => withPath(externalVersions),
+    "store-checked-external-findings": () =>
+      runTimestamped(storeCheckedExternalFindings),
     "store-external-findings": () => runTimestamped(storeExternalFindings),
     "record-external-finding-publications": () =>
       runTimestamped(recordExternalFindingPublications),

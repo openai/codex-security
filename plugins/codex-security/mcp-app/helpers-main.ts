@@ -107,6 +107,8 @@ const directHelp: Record<string, string> = {
     "Usage: finding-workflow-state\nReads stateDirectory and a workflow request as payload from JSON on stdin.",
   "finding-workflow-review":
     "Usage: finding-workflow-review\nReads a JSON object from stdin with an absolute stateDirectory and a get-review or save-review payload.",
+  "read-external-versions": "Read a batch of current external source versions.",
+  "store-checked-external-findings": "Store a batch under reviewed versions.",
   "store-external-findings":
     "Usage: store-external-findings\nReads a JSON object from stdin with an absolute stateDirectory and payload containing repository, provider, sourceKey and findings with source_finding_id and evidence.",
   "read-external-findings":

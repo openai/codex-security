@@ -59,8 +59,7 @@ import {
 } from "./external-findings-read.js";
 import { asRecord, canonicalJson, isRecord } from "./record.js";
 import { notify } from "./value.js";
-import { wizCsvRepositoryUrl } from "./wiz-csv.js";
-import { isWizPackageFinding, wizFindingRepository } from "./wiz-findings.js";
+import { wizRepositoryClaims } from "./wiz-findings.js";
 import { getOpenGrepSourcePositions } from "./opengrep-findings.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import { retainedGitHubRepository } from "./github-findings.js";
@@ -1833,22 +1832,23 @@ async function preparePublicationInput(
       const hasProjection =
         !!blackDuckUrl || checkmarx.projections.has(finding);
       if (checkOnlyProjected && !hasProjection) continue;
+      const wiz =
+        provider === "wiz"
+          ? wizRepositoryClaims(
+              finding,
+              "cloud",
+              hasProjection ? "native" : "normalized",
+            )
+          : undefined;
       let urls = [
         blackDuckUrl,
         checkmarxRepository(finding)?.url,
-        evidence.details?.repository?.url,
+        wiz ? wiz.typed?.url : evidence.details?.repository?.url,
       ];
       if (provider === "armorcode") {
         urls.push(...armorCodeRepositoryUrls(evidence.source_data, "cloud"));
-      } else if (provider === "wiz") {
-        const native =
-          hasProjection ||
-          (!historical && isWizPackageFinding(evidence.source_data));
-        urls.push(
-          native
-            ? wizFindingRepository(evidence, "cloud")?.url
-            : wizCsvRepositoryUrl(evidence),
-        );
+      } else if (wiz) {
+        urls.push(wiz.native?.url);
       } else if (provider === "snyk") {
         urls = urls.concat(
           snykRepositoryUrls(evidence.source_data, {
