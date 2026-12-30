@@ -238,6 +238,47 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
   );
 });
 
+test("a capture displays only the frames selected by its own assessment", async () => {
+  await using dir = await scopedTemporaryDirectory("session-frames-");
+  const { repo, run } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo]);
+  await run(["record-observations"], document("anotherCaller"));
+  const {
+    observations: [{ id, receiptId }],
+  } = await run(["next"]);
+  await run(["record-assessments"], {
+    items: [
+      {
+        id: "request",
+        observationId: id,
+        use: { ...handler, receiptSelections: selectFrames(receiptId) },
+      },
+      {
+        id: "other",
+        use: { ...handler, receiptSelections: selectFrames(receiptId, [1]) },
+      },
+    ],
+  });
+  const { report } = await run(["finalize"]);
+  const summary =
+    report.vulnerabilities[0].analyses[0].evidence.receipts[receiptId];
+  function frames() {
+    return prepareDependencyReport(report)
+      .sections[0]!.prepared?.findings.find((f) => f.item.observationId === id)
+      ?.capture?.frames.map((f) => f.rawIndex);
+  }
+  expect(summary.originalPayloadSha256).toMatch(/^[0-9a-f]{64}$/u);
+  expect(frames()).toEqual([0]);
+  expect(
+    summarizeDependencyReport(prepareDependencyReport(report, "summary")),
+  ).toBe(summarizeDependencyReport(prepareDependencyReport(report)));
+  summary.originalPayloadSha256 = "f".repeat(64);
+  expect(frames()).toEqual([]);
+  // Reports saved before the summary included a digest still bind by selection.
+  delete summary.originalPayloadSha256;
+  expect(frames()).toEqual([0]);
+});
+
 test("validate session skill includes self-review but omits repository-only roles", async () => {
   const io = createCliTest(main);
   const code = await io.runCli(

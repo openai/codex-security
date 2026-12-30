@@ -334,7 +334,11 @@ type HostedClaim = Claim & {
   value: Extract<Claim["value"], { kind: "use" | "disposition" }>;
 };
 // Publish cited ranges and bounded projections. Full receipts stay local.
-function citedEvidence(claims: Claim[], records: ReceiptLookup) {
+function citedEvidence(
+  claims: Claim[],
+  records: ReceiptLookup,
+  observations: ReturnType<typeof summarizeObservation>[],
+) {
   const sources = new Map<string, unknown>();
   const receipts = new Map<string, unknown>();
   const { bind, payloadDigest } = receiptBindings();
@@ -390,6 +394,22 @@ function citedEvidence(claims: Claim[], records: ReceiptLookup) {
       });
     }
   }
+  for (const { query, ...summary } of observations) {
+    // Keep the original provider query on the receipt. Reports describe scope.
+    const { selectors, ...scope } = query ?? {};
+    const labels = selectors?.labels;
+    receipts.set(summary.receiptId, {
+      server: "stack-packet",
+      tool: "capture",
+      originalPayloadSha256: payloadDigest(read(summary.receiptId)),
+      ...(query && {
+        query: labels ? { ...scope, selectors: { labels } } : scope,
+      }),
+      ...Object.fromEntries(
+        Object.entries(summary).filter(([, value]) => value !== undefined),
+      ),
+    });
+  }
   return {
     sources: Object.fromEntries(sources),
     receipts: Object.fromEntries(receipts),
@@ -409,25 +429,6 @@ function finalize(
   const { metadata, advisoryDetails, target } = context;
   const uses = [];
   const dispositions = [];
-  for (const { query, ...summary } of observations) {
-    // Keep the original provider query on the receipt. Reports describe scope.
-    const { selectors, ...scope } = query ?? {};
-    const labels = selectors?.labels;
-    const cited = claimEvidence.receipts[summary.receiptId];
-    claimEvidence.receipts[summary.receiptId] = {
-      server: "stack-packet",
-      tool: "capture",
-      ...(isRecord(cited) && {
-        originalPayloadSha256: cited["originalPayloadSha256"],
-      }),
-      ...(query && {
-        query: labels ? { ...scope, selectors: { labels } } : scope,
-      }),
-      ...Object.fromEntries(
-        Object.entries(summary).filter(([, value]) => value !== undefined),
-      ),
-    };
-  }
   for (const claim of claims) {
     const { value } = claim;
     const supporting = selected(claimDependencies(claim));
@@ -703,7 +704,7 @@ async function executeHosted(
         claims,
         packet,
         observations,
-        citedEvidence([...claims, ...premises], records),
+        citedEvidence([...claims, ...premises], records, observations),
         gaps,
         store.values("search"),
         selected,

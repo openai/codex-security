@@ -184,19 +184,23 @@ export function prepareDependencyReport(value: unknown, view?: "summary") {
           item,
         });
       }
-      if (view !== "summary") prepareEvidence(analysis, rows);
       const captures = capturedObservations(analysis);
-      attachReceiptDetails(analysis, rows, captures);
       for (const observation of captures.values())
         observations.push(observation);
       for (const finding of rows) {
         const id = finding.item.conclusionClaim?.id;
         if (id) finding.reviewReason = reviews.get(id);
-        if (finding.item.observationId)
-          finding.capture = captures.get(finding.item.observationId);
+        const capture =
+          finding.item.observationId &&
+          captures.get(finding.item.observationId);
+        if (capture) finding.capture = { ...capture, frames: [] };
         if (finding.kind === "coverage" && finding.item.kind === "dismissed")
           prepared.dismissed.push(finding);
         else prepared.findings.push(finding);
+      }
+      if (view !== "summary") {
+        prepareEvidence(analysis, rows);
+        attachReceiptDetails(analysis, rows);
       }
     }
     // Stable sorting keeps findings with the same verdict in input order.
@@ -270,12 +274,14 @@ export function receiptReferenceKey(ref: ReceiptRef) {
 function attachReceiptDetails(
   repo: ExploitabilityAnalysis,
   findings: Finding[],
-  captures: ReadonlyMap<string, ReportObservation>,
 ) {
-  const refs = findings.flatMap((f) => f.receipts);
-  if (!refs.length || !repo.evidence) return;
-  const requested = new Set(refs.map((r) => r.receiptId));
-  const byKey = Map.groupBy(refs, receiptReferenceKey);
+  if (!repo.evidence) return;
+  const refs = findings.flatMap(({ receipts, capture }) =>
+    receipts.map((ref) => ({ ref, capture })),
+  );
+  if (!refs.length) return;
+  const requested = new Set(refs.map(({ ref }) => ref.receiptId));
+  const byKey = Map.groupBy(refs, ({ ref }) => receiptReferenceKey(ref));
   const text = (value: unknown) =>
     typeof value === "string" ? value : undefined;
   for (const [id, raw] of Object.entries(repo.evidence.receipts)) {
@@ -286,7 +292,7 @@ function attachReceiptDetails(
       const { sha256: _sha, ...record } = raw;
       if (dependencyRecordHash(record) !== id) continue;
       const key = receiptKey(id, dependencyRecordHash(raw["result"]));
-      for (const ref of byKey.get(key) ?? [])
+      for (const { ref } of byKey.get(key) ?? [])
         Object.assign(ref, { server, tool: text(raw["tool"]), outcome });
       continue;
     }
@@ -303,9 +309,10 @@ function attachReceiptDetails(
       tool: text(isRecord(tool) ? tool["name"] : tool),
       outcome,
     };
-    for (const ref of matches) Object.assign(ref, details);
+    for (const { ref } of matches) Object.assign(ref, details);
 
-    // A frame must match a deciding selection as well as its packet summary.
+    // Older summaries omit the digest. In either format the finding must
+    // select this exact frame from its own observation's receipt.
     if (
       server !== "stack-packet" ||
       raw["tool"] !== "capture" ||
@@ -319,13 +326,15 @@ function attachReceiptDetails(
         summary["originalPayloadSha256"] !== digest)
     )
       continue;
-    const capture = captures.get(String(summary["id"]));
     const rawIndex = packet.selectedFrameIndex(selection["record"]);
-    if (capture?.receiptId === receiptId && rawIndex !== undefined)
+    if (rawIndex === undefined) continue;
+    for (const { capture } of matches) {
+      if (capture?.receiptId !== receiptId) continue;
       capture.frames.push({
         rawIndex,
         frame: packet.stackFrameSchema.parse(raw["result"]),
       });
+    }
   }
 }
 
