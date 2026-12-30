@@ -5192,7 +5192,6 @@ export async function main(
               }
               const targetSummary = scan["targetSummary"];
               const targetPath = scan["targetPath"];
-              // Diff summaries can identify a commit. Keep them searchable.
               const summary = isNonEmptyString(targetSummary)
                 ? publicationPickerText(targetSummary).trim()
                 : "";
@@ -5228,9 +5227,10 @@ export async function main(
               return [
                 {
                   repository,
-                  searchText:
+                  summary,
+                  target:
                     summary && summary !== repository
-                      ? `${repository} ${summary}`
+                      ? `${repository} · ${summary}`
                       : repository,
                   findings,
                   age: publicationScanAge(timestamp, now),
@@ -5246,7 +5246,7 @@ export async function main(
             }
             const columnWidth = (
               heading: string,
-              field: "repository" | "findings" | "age",
+              field: "target" | "findings" | "age",
             ) =>
               Math.max(
                 stringWidth(heading),
@@ -5267,7 +5267,7 @@ export async function main(
             const remaining = width - findingsWidth - ageWidth - idWidth - 6;
             const stacked = remaining < "REPOSITORY".length;
             const repositoryWidth = Math.min(
-              columnWidth("REPOSITORY", "repository"),
+              columnWidth("REPOSITORY", "target"),
               stacked ? Math.max(1, width - idWidth - 2) : remaining,
             );
             const header = stacked
@@ -5279,26 +5279,38 @@ export async function main(
                   "SCAN ID",
                 ].join("  ");
             const choices = rows.map((row) => {
-              const fitted = fitLine(row.repository, repositoryWidth);
+              // Keep the commit visible even if the folder fills the column.
+              const continuation =
+                row.target !== row.repository &&
+                stringWidth(row.target) > repositoryWidth
+                  ? fitLine(row.summary, width)
+                  : "";
+              const fitted = fitLine(
+                continuation ? row.repository : row.target,
+                repositoryWidth,
+              );
               const repository = emphasizeRepository
                 ? `\u001B[1m${fitted}\u001B[22m`
                 : fitted;
 
+              const label = stacked
+                ? fitCell(repository, repositoryWidth) +
+                  "  " +
+                  row.scanId +
+                  "\n  " +
+                  fitLine(row.findings + " · " + row.age, width)
+                : [
+                    fitCell(repository, repositoryWidth),
+                    fitCell(row.findings, findingsWidth),
+                    fitCell(row.age, ageWidth),
+                    row.scanId,
+                  ].join("  ");
               return {
-                searchText: row.searchText,
-                label: stacked
-                  ? fitCell(repository, repositoryWidth) +
-                    "  " +
-                    row.scanId +
-                    "\n  " +
-                    fitLine(row.findings + " · " + row.age, width)
-                  : [
-                      fitCell(repository, repositoryWidth),
-                      fitCell(row.findings, findingsWidth),
-                      fitCell(row.age, ageWidth),
-                      row.scanId,
-                    ].join("  "),
-                short: `${repository} · ${row.scanId}`,
+                searchText: row.target,
+                label: continuation ? `${label}\n  ${continuation}` : label,
+                short: [repository, continuation, row.scanId]
+                  .filter(Boolean)
+                  .join(" · "),
                 value: row.value,
               };
             });

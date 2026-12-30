@@ -888,11 +888,11 @@ describe("publish scan", () => {
           stripVTControlCharacters(label).replace(/ +/gu, " "),
         );
         expect(labels).toEqual([
-          "project 1 finding 1 hour ago ...abc123",
+          "project · Commit 27409f8 1 finding 1 hour ago ...abc123",
           "payments-api service 3 findings 2 minutes ago ...def456",
         ]);
         expect(choices.map((choice) => choice.searchText)).toEqual([
-          "project Commit 27409f8",
+          "project · Commit 27409f8",
           "payments-api service",
         ]);
         expect(choices[1]!.label).not.toMatch(
@@ -1007,7 +1007,8 @@ describe("publish scan", () => {
             {
               scanId: "scan-abc123",
               scanDir: scanDir!,
-              targetSummary: repository,
+              targetPath: join("checkout", repository),
+              targetSummary: "Commit 27409f8",
               findingCount: 12,
               progress: { status: "complete" },
             },
@@ -1017,7 +1018,9 @@ describe("publish scan", () => {
       deps.publishPrompt = selectionPrompt(
         async (_question, choices, presentation) => {
           const choice = choices[0]!;
-          expect(choice.searchText).toBe(repository);
+          expect(choice.searchText).toBe(`${repository} · Commit 27409f8`);
+          expect(choice.label).toContain("Commit 27409f8");
+          expect(choice.short).toContain("Commit 27409f8");
           expect(choice.label).toContain("...abc123");
           expect(choice.label).toContain("12 findings");
           expect(choice.label).toContain("…");
