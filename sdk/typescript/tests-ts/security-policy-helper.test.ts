@@ -103,10 +103,13 @@ test("diff policy uses only regular pinned files for new, deleted and redirected
   write(root, "SECURITY.md", "Report standalone token exposures.\n");
   write(root, "old/SECURITY.md", "Established nested exception.\n");
   write(root, "old/deleted", "base source\n");
-  if (!windows) {
-    mkdirSync(join(root, "linked"));
-    symlinkSync("../../output/SECURITY.md", join(root, "linked/SECURITY.md"));
-  }
+  git(root, "config", "--local", "core.symlinks", "true");
+  mkdirSync(join(root, "linked"));
+  symlinkSync(
+    "../../output/SECURITY.md",
+    join(root, "linked/SECURITY.md"),
+    "file",
+  );
   git(root, "add", ".");
   git(root, "commit", "-qm", "base");
   const base = git(root, "rev-parse", "HEAD");
@@ -128,22 +131,22 @@ test("diff policy uses only regular pinned files for new, deleted and redirected
     ["SECURITY.md", "Report standalone token exposures."],
     ["old/SECURITY.md", "Established nested exception."],
   ]);
-  if (!windows) {
-    // Neither a symlink in the base tree nor a replacement directory in HEAD
-    // may supply policy from the checkout.
-    write(output, "SECURITY.md", "Outside the checkout.");
-    symlinkSync(output, join(root, "old"));
-    const pinned = ["--repo", root, "--revision", base, "--scope"];
-    expect(success(run([...pinned, "old/deleted"]))).toBe(deleted.stdout);
-    expect(success(run([...pinned, "linked"]))).toBe(added.stdout);
-    const alias = join(dirname(root), "alias");
-    symlinkSync(join(root, "new"), alias);
-    const fromAlias = (scope: string) =>
-      run(["--repo", alias + "/..", "--scope", scope], env);
-    for (const prefix of [root, alias + "/.."])
-      expect(success(fromAlias(prefix + "/old/deleted"))).toBe(deleted.stdout);
-    expect(fromAlias(dirname(root)).status).toBe(2);
-  }
+  // Neither a symlink in the base tree nor a replacement directory in HEAD
+  // may supply policy from the checkout.
+  write(output, "SECURITY.md", "Outside the checkout.");
+  symlinkSync(output, join(root, "old"), dirLink);
+  const pinned = ["--repo", root, "--revision", base, "--scope"];
+  expect(success(run([...pinned, "old/deleted"]))).toBe(deleted.stdout);
+  expect(success(run([...pinned, "linked"]))).toBe(added.stdout);
+  const alias = join(dirname(root), "alias");
+  // Windows collapses ".." before following the junction.
+  symlinkSync(windows ? root : join(root, "new"), alias, dirLink);
+  const aliasRoot = windows ? alias : alias + "/..";
+  const fromAlias = (scope: string) =>
+    run(["--repo", aliasRoot, "--scope", scope], env);
+  for (const prefix of [root, aliasRoot])
+    expect(success(fromAlias(prefix + "/old/deleted"))).toBe(deleted.stdout);
+  expect(fromAlias(dirname(root)).status).toBe(2);
   const list = (revision: string) =>
     run(["--repo", root, "--revision", revision, "--list"]);
   const branch = "7".repeat(base.length === 40 ? 64 : 40);

@@ -57,7 +57,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map(removeTemporaryDirectory));
 });
 
-test("binds exact scopes and preserves unrelated JSON, POSIX symlinks and modes", () => {
+test("binds exact scopes and preserves unrelated JSON, symlinks and POSIX modes", () => {
   const scopes = [
     "src",
     "src/runtime.py",
@@ -74,11 +74,9 @@ test("binds exact scopes and preserves unrelated JSON, POSIX symlinks and modes"
     '{"scan":{"scope":{"includePaths":["old"],"excludePaths":["excluded"]}},"integer":9007199254740993,"negativeInteger":-9007199254740993,"values":[-0.0,1e20,1e-7],"nested":{"9":{},"1":[]}}',
   );
   const target = join(f.root, "manifest-target.json");
-  if (process.platform !== "win32") {
-    renameSync(f.manifest, target);
-    chmodSync(target, 0o640);
-    symlinkSync(target, f.manifest);
-  }
+  renameSync(f.manifest, target);
+  if (process.platform !== "win32") chmodSync(target, 0o640);
+  symlinkSync(target, f.manifest, "file");
   const result = run(
     f,
     [
@@ -91,10 +89,9 @@ test("binds exact scopes and preserves unrelated JSON, POSIX symlinks and modes"
   expect(result.stdout).toBe(
     `Bound 8 requested scopes into the scan contract${newline}`,
   );
-  if (process.platform !== "win32") {
-    expect(realpathSync(f.manifest)).toBe(target);
+  expect(realpathSync(f.manifest)).toBe(target);
+  if (process.platform !== "win32")
     expect(statSync(target).mode & 0o777).toBe(0o640);
-  }
   const contents = readFileSync(f.manifest, "utf8");
   expect(contents).toMatch(/"integer":\s*9007199254740993/);
   expect(contents).toMatch(/"negativeInteger":\s*-9007199254740993/);

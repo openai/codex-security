@@ -596,6 +596,15 @@ jobs:
           --test-reporter=./.github/scripts/require_native_report.mts
           --test-name-pattern="^disconnect rejects queued responses"
           plugins/codex-security/mcp-app/tests/test_stdio_transport.ts
+      - name: Test Git inventory paths and validation output on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(root and scoped inventories|deep gitlink scopes|scoped inventories include|inventory keeps a competing|Git returns only requested|explicit completion retries|model-authored supplemental)"
+          plugins/codex-security/mcp-app/tests/test_inventory_paths.ts
+          plugins/codex-security/mcp-app/tests/test_validation_provider.ts
       - name: Test MCP helper paths on Windows
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app
