@@ -132,7 +132,7 @@ jobs:
           ${{ if and(eq(parameters.scanMode, 'diff'), not(contains(parameters.baseRevision, '$('))) }}:
             BASE_REVISION: ${{ parameters.baseRevision }}
           ${{ else }}:
-            BASE_REVISION: ''
+            BASE_REVISION: ""
           FAIL_ON_SEVERITY: ${{ parameters.failOnSeverity }}
 
       - task: Bash@3
