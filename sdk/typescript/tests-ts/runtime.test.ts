@@ -69,6 +69,7 @@ import {
   resolveCodexCommand,
   resolvePluginPath,
   resolvePluginPython,
+  type PluginPythonOptions,
   validateOutputDir,
 } from "../src/index.js";
 import {
@@ -1663,32 +1664,35 @@ describe("runtime directories and plugin execution", () => {
   );
 
   testPosix(
-    "pins credential-home identity for the duration of a lock session",
+    "preparation and lock release reject a replacement credential home",
     async () => {
       const { root, home } = await credentialHome();
+      const moved = join(root, "original-home");
+      const replacement = join(root, "replacement");
+      await mkdir(replacement, { mode: 0o700 });
       const release = await acquireCodexSecurityCredentialHomeLock(home);
-      const stolen = join(root, "stolen-home");
-      await rename(home, stolen);
-      await mkdir(home, { recursive: true, mode: 0o700 });
-      await chmod(home, 0o700);
-      await expect(release()).rejects.toThrow("credential home was replaced");
-      const releaseRecovered =
-        await acquireCredentialHomeLockWithTimeout(stolen);
-      await releaseRecovered();
-    },
-  );
-
-  testPosix(
-    "rejects stale credential-home metadata after canonical target replacement",
-    async () => {
-      const { root, home } = await credentialHome();
-      const stale = await lstat(home, { bigint: true });
-      await rename(home, join(root, "original-home"));
-      await mkdir(home, { mode: 0o700 });
-
       await expect(
-        requireSecureCredentialHome(home, { metadata: stale }),
+        prepareCodexSecurityCredentialHome(
+          { CODEX_SECURITY_STATE_DIR: dirname(home) },
+          (path) => {
+            expect(path).toBe(home);
+            renameSync(home, moved);
+            renameSync(replacement, home);
+          },
+        ),
       ).rejects.toThrow("credential home was replaced");
+      await expect(release()).rejects.toThrow("credential home was replaced");
+      const owner = join(moved, ".codex-security-scan.lock", "owner.json");
+      const previous = await readFile(owner);
+      const releaseNext = await acquireCredentialHomeLockWithTimeout(moved);
+      // A different lease from the same process must not authorize release.
+      await writeFile(owner, previous);
+      await expect(releaseNext()).rejects.toThrow(
+        "no longer owned by this scan",
+      );
+      expect(await readFile(owner)).toEqual(previous);
+      const recover = await acquireCredentialHomeLockWithTimeout(moved);
+      await recover();
     },
   );
 
@@ -2990,48 +2994,66 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
   });
 
   testPosix(
-    "configured and inherited interpreter lookup respects protected roots and never runs the executable",
+    "configured and inherited lookups skip the repository and its aliases without probing any launcher",
     async () => {
       const root = await temporaryDirectory();
-      const bin = join(root, "bin");
-      const alias = join(root, "alias");
-      await mkdir(bin);
-      const command = join(bin, "fixture");
+      const repository = join(root, "repo");
+      const tools = join(repository, "node_modules", ".bin");
+      const linked = join(root, "linked");
+      const name = "python3";
+      const unsafe = join(tools, name);
+      const trusted = join(root, name);
       const marker = join(root, "executed");
-      await writeFile(command, `#!/bin/sh\n: > "${marker}"\nexit 92\n`, {
-        mode: 0o700,
-      });
-      await symlink(bin, alias);
-      const environment = { PATH: alias };
-      const inherited = { PATH: bin, PYTHON: "fixture" };
-      for (const options of [
-        { environment },
-        { environment, configuredPath: "fixture", allowPathLookup: false },
-        { environment, configuredPath: command, protectedRoot: root },
-        { environment: inherited, protectedRoot: root },
-        { environment: inherited, allowPathLookup: false },
+      await mkdir(tools, { recursive: true });
+      await mkdir(linked);
+      const executable = join(root, "launcher");
+      for (const path of [unsafe, executable])
+        await writeFile(path, `#!/bin/sh\n: > "${marker}"\nexit 92\n`, {
+          mode: 0o700,
+        });
+      await symlink(executable, trusted);
+      await symlink(unsafe, join(linked, name));
+      await symlink(root, join(linked, "host"));
+      const environment = { PATH: [tools, linked, root].join(delimiter) };
+      const inherited = { ...environment, PYTHON: name };
+      const lookup = (settings: PluginPythonOptions) =>
+        resolvePluginPython({
+          protectedRoot: repository,
+          environment,
+          ...settings,
+        });
+      for (const selection of [
+        { configuredPath: name },
+        { environment: inherited },
       ]) {
-        await expect(resolvePluginPython(options)).rejects.toBeInstanceOf(
+        await expect(lookup(selection)).resolves.toBe(trusted);
+        await expect(
+          lookup({ ...selection, allowPathLookup: false }),
+        ).rejects.toBeInstanceOf(PluginPythonUnavailableError);
+      }
+      for (const selection of [
+        {}, // No implicit python3, even with a trusted one on PATH.
+        { configuredPath: unsafe, environment: inherited },
+        {
+          configuredPath: join(linked, name),
+          environment: { PYTHON: trusted },
+        },
+        { protectedRoot: root, configuredPath: trusted },
+        { environment: { PYTHON: name, PATH: tools } },
+      ])
+        await expect(lookup(selection)).rejects.toBeInstanceOf(
           PluginPythonUnavailableError,
         );
-      }
       await expect(
-        resolvePluginPython({ environment: inherited }),
-      ).resolves.toBe(command);
-      await expect(
-        resolvePluginPython({
-          configuredPath: join(alias, "fixture"),
-          environment,
+        lookup({
+          configuredPath: join(linked, "host", name),
+          allowPathLookup: false,
         }),
-      ).resolves.toBe(command);
+      ).resolves.toBe(trusted);
       await expect(
-        resolvePluginPython({
-          configuredPath: command,
-          environment,
-          signal: AbortSignal.abort(),
-        }),
+        lookup({ configuredPath: trusted, signal: AbortSignal.abort() }),
       ).rejects.toMatchObject({ name: "AbortError" });
-      await expect(stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(existsSync(marker)).toBe(false);
     },
   );
 
@@ -3053,37 +3075,6 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
           },
         }),
       ).resolves.toBe(python);
-    },
-  );
-
-  testPosix(
-    "exclude repository-local launchers and their aliases from configured lookup",
-    async () => {
-      const root = await temporaryDirectory();
-      const repository = join(root, "repository");
-      const tools = join(repository, "node_modules", ".bin");
-      const linked = join(root, "linked");
-      const trusted = join(root, "fixture");
-      const marker = join(root, "executed");
-      await mkdir(tools, { recursive: true });
-      await mkdir(linked);
-      const unsafe = join(tools, "fixture");
-      await writeFile(unsafe, `#!/bin/sh\n: > "${marker}"\nexit 1\n`, {
-        mode: 0o700,
-      });
-      await symlink(unsafe, join(linked, "fixture"));
-      await symlink(nodeCommand().command, trusted);
-      const options = {
-        protectedRoot: repository,
-        environment: { PATH: [tools, linked, root].join(delimiter) },
-      };
-      await expect(
-        resolvePluginPython({ ...options, configuredPath: "fixture" }),
-      ).resolves.toBe(trusted);
-      await expect(
-        resolvePluginPython({ ...options, configuredPath: unsafe }),
-      ).rejects.toThrow(PluginPythonUnavailableError);
-      expect(existsSync(marker)).toBe(false);
     },
   );
 

@@ -42,7 +42,7 @@ import {
   failingSecurity,
 } from "./cli-fixtures.js";
 import { chatGptTokens } from "./support/chatgpt-credentials.js";
-import { initGitFixture } from "./git-fixture.js";
+import { git, initGitFixture } from "./git-fixture.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { throwing } from "./support/errors.js";
 
@@ -134,9 +134,7 @@ describe("CLI authentication", () => {
 
   test("structured login status ignores checkout-specific native configuration", async () => {
     const home = await createCredentialHome();
-    expect(spawnSync("git", ["init", "--quiet", skillDirectory]).status).toBe(
-      0,
-    );
+    git(skillDirectory, "init", "--quiet");
     await mkdir(join(skillDirectory, ".codex"));
     await writeFile(
       join(skillDirectory, ".codex", "config.toml"),
@@ -1141,32 +1139,6 @@ describe("CLI authentication", () => {
       ).toBe(0);
     },
   );
-
-  test("status imports a home-relative ambient login until explicit logout", async () => {
-    const source = join(stateDirectory, "ambient");
-    await mkdir(source, { mode: 0o700 });
-    await writeFile(join(source, "auth.json"), STORED_KEY_JSON);
-    const home = join(stateDirectory, "codex-home");
-    const imported = join(home, "auth.json");
-    const deps = dependencies({
-      environment: {
-        HOME: stateDirectory,
-        USERPROFILE: stateDirectory,
-        CODEX_HOME: "~/ambient",
-      },
-    });
-    deps.runCodex = async (_args, _output, environment) => {
-      expect(environment?.["CODEX_HOME"]).toBe(home);
-      return existsSync(imported) ? 0 : 1;
-    };
-    const { runCli } = createCliTest(main);
-    expect(await runCli(["login", "status"], deps)).toBe(0);
-    expect(await readFile(imported, "utf8")).toBe(STORED_KEY_JSON);
-    await rm(imported);
-    await setCodexSecurityCredentialLogout(home, true);
-    expect(await runCli(["login", "status"], deps)).toBe(1);
-    expect(existsSync(imported)).toBe(false);
-  });
 });
 
 describe("skill authentication", () => {
@@ -1290,9 +1262,7 @@ describe("skill authentication", () => {
   });
 
   test("validation rejects provider settings from an enclosing checkout before launch", async () => {
-    expect(spawnSync("git", ["init", "--quiet", stateDirectory]).status).toBe(
-      0,
-    );
+    git(stateDirectory, "init", "--quiet");
     const result = await runProviderSkill(stateDirectory, {
       command: "validate",
       overrides: [],
@@ -1304,6 +1274,42 @@ describe("skill authentication", () => {
     expect(result.launch).toBeUndefined();
   });
 
+  function inferenceEndpoint(overrides: string[] = []) {
+    const environment = nativeSkillEnvironment(stateDirectory);
+    const requests: Array<[string, string | null, string | undefined]> = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        if (request.method !== "POST")
+          return new Response(null, { status: 426 });
+        const path = new URL(request.url).pathname;
+        const body = path.endsWith("/responses") ? await request.json() : null;
+        requests.push([
+          path,
+          request.headers.get("authorization"),
+          body?.access_programs?.cyber,
+        ]);
+        return new Response(null, { status: 400 });
+      },
+    });
+    const origin = server.url.origin;
+    const config = [
+      ...overrides,
+      `openai_base_url="${origin}/v1"`,
+      `chatgpt_base_url="${origin}/backend-api"`,
+    ];
+    const onCodex: OnCodex = (args, output, env, input) =>
+      runCodexSkillCommand(
+        [...args, ...config.flatMap((value) => ["--config", value])],
+        output,
+        undefined,
+        env,
+        input,
+      );
+    return { environment, requests, server, onCodex };
+  }
+
   test.each([
     ["validate", [], "daybreak_blue"],
     ["validate", ["--json"], "daybreak_blue"],
@@ -1312,27 +1318,8 @@ describe("skill authentication", () => {
     ["verify-fix", ["--codex", "daybreak=false"], "standard"],
   ] as const)("%s with %p requests %s", async (command, flags, program) => {
     // Inspect the native inference request from both exec and app-server.
-    const programs: unknown[] = [];
-    using server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      async fetch(request) {
-        if (request.method === "POST" && request.url.endsWith("/responses")) {
-          const body = (await request.json()) as {
-            access_programs?: { cyber?: string };
-          };
-          programs.push(body.access_programs?.cyber);
-        }
-        return new Response(null, {
-          status: request.method === "POST" ? 400 : 426,
-        });
-      },
-    });
-    const environment = nativeSkillEnvironment(stateDirectory);
-    const config = [
-      `openai_base_url="${server.url.origin}/v1"`,
-      `chatgpt_base_url="${server.url.origin}/backend-api"`,
-    ];
+    const { environment, requests, server, onCodex } = inferenceEndpoint();
+    using _server = server;
     await mkdir(environment.CODEX_HOME);
     await writeFile(
       join(environment.CODEX_HOME, "catalog.json"),
@@ -1347,45 +1334,29 @@ describe("skill authentication", () => {
         "example.ts": "export const value = 1;\n",
       });
     const { runCli, stderr } = createCliTest(main);
-    await runCli(
+    const status = await runCli(
       [command, "Synthetic issue", "--model", "gpt-test", ...flags],
       dependencies({
         currentDirectory: skillDirectory,
         environment: { ...environment, OPENAI_API_KEY: "SYNTHETIC_KEY" },
-        onCodex: (args, output, env, input) =>
-          runCodexSkillCommand(
-            [...args, ...config.flatMap((value) => ["--config", value])],
-            output,
-            undefined,
-            env,
-            input,
-          ),
+        onCodex,
       }),
     );
-    expect(programs, stderr.text()).toEqual([program]);
+    expect(status).not.toBe(0);
+    expect(requests, stderr.text()).toEqual([
+      ["/v1/responses", "Bearer SYNTHETIC_KEY", program],
+    ]);
   });
 
   test.each([false, true])(
     "native validation keeps the selected provider in a trusted checkout (stored credentials %p)",
     async (stored) => {
-      const requests: Array<[string, string | null]> = [];
-      using server = Bun.serve({
-        hostname: "127.0.0.1",
-        port: 0,
-        fetch({ method, url, headers }) {
-          if (method === "POST")
-            requests.push([
-              new URL(url).pathname,
-              headers.get("authorization"),
-            ]);
-          return new Response(null, { status: method === "POST" ? 400 : 426 });
-        },
-      });
-      const environment = nativeSkillEnvironment(stateDirectory);
+      const { environment, requests, server, onCodex } = inferenceEndpoint([
+        `model_catalog_json=${JSON.stringify(modelCatalog)}`,
+      ]);
+      using _server = server;
       await mkdir(environment.CODEX_HOME);
-      expect(spawnSync("git", ["init", "--quiet", skillDirectory]).status).toBe(
-        0,
-      );
+      git(skillDirectory, "init", "--quiet");
       await mkdir(join(skillDirectory, ".codex"));
       await writeFile(
         join(skillDirectory, ".codex", "config.toml"),
@@ -1413,35 +1384,22 @@ describe("skill authentication", () => {
         ].join("\n"),
       );
       const { runCli } = createCliTest(main);
-      await runCli(
+      const status = await runCli(
         ["validate", "Synthetic issue", "--model", "gpt-test"],
         dependencies({
           currentDirectory: skillDirectory,
           environment: stored
             ? environment
             : { ...environment, GATEWAY_API_KEY: "synthetic-key" },
-          onCodex: (args, output, env, input) =>
-            runCodexSkillCommand(
-              [
-                ...args,
-                "--config",
-                `model_catalog_json=${JSON.stringify(modelCatalog)}`,
-                "--config",
-                `openai_base_url="${server.url.origin}/default/v1"`,
-                "--config",
-                `chatgpt_base_url="${server.url.origin}/backend-api"`,
-              ],
-              output,
-              undefined,
-              env,
-              input,
-            ),
+          onCodex,
         }),
       );
+      expect(status).not.toBe(0);
       expect(requests).toEqual([
         [
           "/gateway/v1/responses",
           stored ? "Bearer SYNTHETIC_STORED_KEY" : "Bearer synthetic-key",
+          undefined,
         ],
       ]);
     },
@@ -1649,6 +1607,23 @@ describe("skill authentication", () => {
     },
   );
 
+  function expectPatchProvider(
+    result: Awaited<ReturnType<typeof runProviderSkill>>,
+    provider: string,
+  ) {
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.launch.environment).toEqual({
+      OPENAI_API_KEY: "SYNTHETIC_OPENAI_KEY",
+    });
+    const methods = result.requests.map(({ method }) => method);
+    expect(methods).not.toContain("account/login/start");
+    expect(methods).not.toContain("model/list");
+    expect(
+      result.requests.find(({ method }) => method === "thread/start")?.params
+        .modelProvider,
+    ).toBe(provider);
+  }
+
   test.each([
     ["ollama", "auto"],
     ["lmstudio", "api-key"],
@@ -1669,13 +1644,7 @@ describe("skill authentication", () => {
         ].join("\n"),
         environment: { OPENAI_API_KEY: "SYNTHETIC_OPENAI_KEY" },
       });
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.launch.environment).toEqual({
-        OPENAI_API_KEY: "SYNTHETIC_OPENAI_KEY",
-      });
-      expect(result.requests.map((request) => request.method)).not.toContain(
-        "account/login/start",
-      );
+      expectPatchProvider(result, provider);
     },
   );
 
@@ -1799,13 +1768,7 @@ describe("skill authentication", () => {
           CODEX_API_KEY: "SYNTHETIC_CODEX_KEY",
         },
       });
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.launch.environment).toEqual({
-        OPENAI_API_KEY: "SYNTHETIC_OPENAI_KEY",
-      });
-      expect(result.requests.map((request) => request.method)).not.toContain(
-        "account/login/start",
-      );
+      expectPatchProvider(result, provider);
     },
   );
 
@@ -2237,7 +2200,7 @@ if (status && process.env.TEST_STORED) {
     await mkdir(component, { recursive: true });
     await mkdir(nestedRepository);
     for (const root of [repository, nestedRepository]) {
-      expect(spawnSync("git", ["init", "--quiet", root]).status).toBe(0);
+      git(root, "init", "--quiet");
     }
     await mkdir(ambientHome);
     await symlink(

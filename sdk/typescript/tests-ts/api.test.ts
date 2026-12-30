@@ -89,7 +89,6 @@ import {
   PLUGIN_ROOT,
 } from "./plugin-root.js";
 import {
-  EXTERNAL_PROVIDER_CASES,
   measuredScanUsage,
   mockScanRegistration,
   mockWorkbench,
@@ -138,7 +137,8 @@ import { importScan } from "../src/import-scan.js";
 import { restoreScanKnowledge } from "../src/scan-inputs.js";
 import { VERSION } from "../src/version.js";
 import { createProviderProfile } from "../src/provider-profile.js";
-import { nodeCommand, gitText, writeSource } from "./support/shell.js";
+import { git as gitIn } from "./git-fixture.js";
+import { nodeCommand, writeSource } from "./support/shell.js";
 import {
   scanRegistrationArguments,
   workbenchCommand,
@@ -275,20 +275,8 @@ function captureScanStart(
 }
 
 function initGit(cwd: string) {
-  gitText(["init", "-q"], { cwd });
-  gitText(
-    [
-      "-c",
-      "user.name=Test",
-      "-c",
-      "user.email=test@example.test",
-      "commit",
-      "--allow-empty",
-      "-qm",
-      "initial",
-    ],
-    { cwd },
-  );
+  gitIn(cwd, "init", "-q");
+  gitIn(cwd, "commit", "--allow-empty", "-qm", "initial");
 }
 
 function nativeScript(script: string) {
@@ -825,35 +813,59 @@ describe("CodexSecurity orchestration", () => {
     }
   });
 
-  test("excludes all ambient key spellings from the workbench and Codex in ChatGPT mode", async () => {
-    const f = await scanDirectories();
-    let workbench;
-    await using start = captureScanStart(
-      f,
-      {},
-      {
-        environment: { OPENAI_API_KEY: "outer", Codex_Api_Key: "outer" },
-        prepareRuntime: runtimePreparer(f.codexHome, () => ({
+  test.each(["auto", "chatgpt"] as const)(
+    "selects %s authentication without leaking key aliases to Codex or the workbench",
+    async (mode) => {
+      const f = await scanDirectories();
+      const stored = mode === "chatgpt";
+      const keyNames = (environment: NodeJS.ProcessEnv) =>
+        Object.keys(environment).filter((key) =>
+          /^(openai|codex)_api_key$/i.test(key),
+        );
+      const sent: string[][] = [];
+      await using start = captureScanStart(
+        f,
+        {},
+        {
           environment: {
-            CODEX_HOME: f.codexHome,
-            OpenAi_Api_Key: "inner",
-            codex_api_key: "inner",
+            openai_api_key: "stale",
+            OPENAI_API_KEY: "selected",
+            Codex_Api_Key: "secondary",
           },
-        })),
-        runWorkbench: async (options, args, input) => {
-          workbench = options.environment;
-          return mockWorkbench(args, input);
+          prepareRuntime: runtimePreparer(f.codexHome, () => ({
+            credentialsAvailable: stored,
+            environment: {
+              CODEX_HOME: f.codexHome,
+              OPENAI_API_KEY: "forwarded",
+              OpenAi_Api_Key: "mixed",
+              CODEX_API_KEY: "forwarded",
+              codex_api_key: "lower",
+            },
+          })),
+          runWorkbench: async ({ environment }, args, input) => {
+            sent.push(keyNames(environment));
+            return mockWorkbench(args, input);
+          },
+          resolveCodexCommand: throwing("Unexpected native login"),
         },
-      },
-    );
-    const { codex } = await start.run({ auth: "chatgpt" });
-    for (const environment of [workbench, codex.env])
-      expect(
-        Object.keys(environment!).filter((name) =>
-          /^(openai|codex)_api_key$/i.test(name),
-        ),
-      ).toEqual([]);
-  });
+      );
+      const onAuthentication = mock();
+      const { codex } = await start.run({
+        auth: stored ? "chatgpt" : undefined,
+        onAuthentication,
+      });
+      expect(onAuthentication).toHaveBeenCalledWith(
+        stored
+          ? { method: "stored_credentials", verified: false }
+          : { method: "api_key", source: "OPENAI_API_KEY", verified: false },
+      );
+      expect(codex.apiKey).toBe(stored ? undefined : "selected");
+      expect(keyNames(codex.env!)).toEqual([]);
+      expect(sent.length).toBeGreaterThan(0);
+      expect(sent.flat()).toEqual([]);
+      expect(existsSync(join(f.codexHome, "auth.json"))).toBe(false);
+    },
+  );
 
   test("auto starts a custom native provider without an OpenAI login", async () => {
     const f = await scanDirectories();
@@ -893,9 +905,25 @@ describe("CodexSecurity orchestration", () => {
     expect(codex.apiKey).toBeUndefined();
   });
 
-  test.each(EXTERNAL_PROVIDER_CASES)(
+  test.each([
+    [
+      "OpenRouter",
+      "openrouter",
+      "OPENROUTER_API_KEY",
+      "anthropic/claude-sonnet-4.5",
+      "https://openrouter.ai/api/v1",
+    ],
+    [
+      "Fireworks AI",
+      "fireworks",
+      "FIREWORKS_API_KEY",
+      "accounts/fireworks/models/qwen3-235b-a22b",
+      "https://api.fireworks.ai/inference/v1",
+    ],
+  ] as const)(
     "requires its own %s key at startup despite competing credentials",
-    async (name, provider, key, model, providerConfig) => {
+    async (name, provider, key, model, base_url) => {
+      const profile = { model, model_provider: provider };
       const f = await scanDirectories();
       const other =
         provider === "fireworks" ? "OPENROUTER_API_KEY" : "FIREWORKS_API_KEY";
@@ -910,9 +938,19 @@ describe("CodexSecurity orchestration", () => {
         f,
         {
           codexOverrides: {
-            model,
-            model_provider: provider,
-            model_providers: { [provider]: providerConfig },
+            model_provider: "openai",
+            profile: "selected",
+            profiles: { selected: profile },
+            model_providers: {
+              [provider]: {
+                name,
+                wire_api: "responses",
+                env_key: key,
+                base_url: "https://synthetic-private.example.test",
+                api_key: "synthetic-private-selected",
+              },
+              private: { bearer_token: "synthetic-private-unrelated" },
+            },
           },
         },
         {
@@ -945,7 +983,17 @@ describe("CodexSecurity orchestration", () => {
         await start.client.preflight(f.repository, { auth: "chatgpt" }),
       ).toMatchObject({ authentication });
       const onAuthentication = mock();
-      const { codex } = await start.run({ onAuthentication });
+      const { codex, recipe } = await start.run({ onAuthentication });
+      const saved = recipe!["config"] as JsonObject;
+      expect(saved).toMatchObject({
+        model_provider: "openai",
+        profile: "selected",
+        profiles: { selected: profile },
+      });
+      expect(saved["model_providers"]).toEqual({
+        [provider]: { name, wire_api: "responses", env_key: key, base_url },
+      });
+      expect(JSON.stringify(recipe)).not.toContain("synthetic-private");
       expect(onAuthentication).toHaveBeenCalledWith(authentication);
       expect(codex.env?.[key]).toBe("synthetic-selected");
       expect(codex.env).not.toHaveProperty("OPENAI_API_KEY");
@@ -1020,8 +1068,9 @@ describe("CodexSecurity orchestration", () => {
     const createCodex = mock(completedCodex(root));
     const onAuthentication = mock();
     const onCost = mock();
+    let observedRange: ScanCost["estimatedUsdRange"];
     let savedCost: ScanCost | undefined;
-    let savedRecipe;
+    let savedRecipe: { config: JsonObject } | undefined;
     const aws = {
       AWS_BEARER_TOKEN_BEDROCK: "synthetic-bearer",
       AWS_REGION: "us-gov-west-1",
@@ -1035,14 +1084,36 @@ describe("CodexSecurity orchestration", () => {
     };
     const environment = { ...aws, OPENAI_API_KEY: "competing" };
     const model = "openai.gpt-5.6-cyber";
+    const profile = { model, model_provider: "amazon-bedrock" };
     const codexOverrides = {
       profile: "bedrock",
       model_provider: "openai",
-      profiles: { bedrock: { model, model_provider: "amazon-bedrock" } },
+      profiles: {
+        bedrock: {
+          ...profile,
+          model_providers: {
+            "amazon-bedrock": {
+              aws: {
+                region: "us-gov-east-1",
+                secret_access_key: "synthetic-private-profile",
+              },
+            },
+          },
+        },
+      },
       model_providers: {
         "amazon-bedrock": {
-          aws: { region: "us-gov-east-1", profile: "security-prod" },
+          api_key: "synthetic-private-provider",
+          aws: {
+            region: "us-west-2",
+            profile: "security-prod",
+            access_key_id: "synthetic-private-id",
+            secret_access_key: "synthetic-private-key",
+            session_token: "synthetic-private-session",
+            bearer_token: "synthetic-private-bearer",
+          },
         },
+        openrouter: { api_key: "synthetic-private-other" },
       },
     };
     await using client = new TestClient(
@@ -1079,7 +1150,9 @@ describe("CodexSecurity orchestration", () => {
       onAuthentication,
       onCost,
       onMeasurement({ cost }) {
-        if (cost?.estimatedUsdRange) cost.estimatedUsdRange.min = -1;
+        if (!cost?.estimatedUsdRange) return;
+        observedRange = cost.estimatedUsdRange;
+        observedRange.min = -1;
       },
     });
     expect(onAuthentication).toHaveBeenCalledWith(authentication);
@@ -1092,6 +1165,7 @@ describe("CodexSecurity orchestration", () => {
       model_reasoning_effort: "xhigh",
     });
     expect(result.turnResult.bedrockRegion).toBe("us-gov-east-1");
+    expect(observedRange).toMatchObject({ min: -1, max: null });
     expect(result.cost).toMatchObject({
       model,
       estimatedUsd: 0.000442125,
@@ -1099,7 +1173,45 @@ describe("CodexSecurity orchestration", () => {
     });
     expect(onCost.mock.lastCall?.[0]).toEqual(result.cost);
     expect(savedCost).toEqual(result.cost!);
-    expect(savedRecipe).toMatchObject({ config: codexOverrides });
+    expect(savedRecipe?.config).toMatchObject({
+      model_provider: "openai",
+      profile: "bedrock",
+    });
+    expect(savedRecipe?.config["profiles"]).toEqual({ bedrock: profile });
+    expect(savedRecipe?.config["model_providers"]).toEqual({
+      "amazon-bedrock": {
+        aws: { region: "us-gov-east-1", profile: "security-prod" },
+      },
+    });
+    expect(JSON.stringify(savedRecipe)).not.toContain("synthetic-private");
+  });
+
+  test("Deep preflight prices a Bedrock budget by region without starting inference", async () => {
+    const { repository } = await repositoryDirectories();
+    const model = "openai.gpt-5.6-cyber";
+    const fixture = localClient(
+      { codexOverrides: { model_provider: "amazon-bedrock", model } },
+      {
+        AWS_REGION: "us-east-2",
+        AWS_PROFILE: "synthetic",
+        AWS_BEARER_TOKEN_BEDROCK: "   ",
+      },
+    );
+    await using client = fixture.client;
+    await expect(
+      client.preflight(repository, { mode: "deep", maxCostUsd: 1 }),
+    ).resolves.toMatchObject({
+      model,
+      modelProvider: "amazon-bedrock",
+      mode: "deep",
+      maxCostUsd: 1,
+      authentication: {
+        method: "aws_credentials",
+        source: "AWS_PROFILE",
+        verified: false,
+      },
+    });
+    expect(fixture.prepareRuntime).not.toHaveBeenCalled();
   });
 
   test.each([
@@ -2324,7 +2436,7 @@ await import(pathToFileURL(process.argv[1]));
     const linked = join(root, "linked");
     await mkdir(normal, { mode: 0o700 });
     initGit(normal);
-    gitText(["worktree", "add", "-q", "-b", "linked", linked], { cwd: normal });
+    gitIn(normal, "worktree", "add", "-q", "-b", "linked", linked);
     if (process.platform !== "win32") await fsPromises.chmod(linked, 0o700);
 
     for (const worktree of [normal, linked]) {
@@ -2407,7 +2519,7 @@ await import(pathToFileURL(process.argv[1]));
   test("scrubs Git overrides from direct target normalization", async () => {
     const { root, repository } = await repositoryDirectories();
     initGit(repository);
-    const revision = gitText(["-C", repository, "rev-parse", "HEAD"]).trim();
+    const revision = gitIn(repository, "rev-parse", "HEAD");
 
     const overrides = {
       GIT_DIR: join(root, "missing-git-dir"),
@@ -2562,8 +2674,8 @@ await import(pathToFileURL(process.argv[1]));
       CODEX_SECURITY_SCAN_DIR: scanDir,
       CODEX_SECURITY_PLUGIN_ROOT: PLUGIN_ROOT,
       CODEX_SECURITY_TARGET_DISPLAY_NAME: basename(repository),
-      CODEX_SECURITY_GIT: expect.stringMatching(/git(?:\.exe)?$/iu),
     });
+    expect(env["CODEX_SECURITY_GIT"]).toMatch(/git(?:\.exe)?$/iu);
     expect(env).not.toHaveProperty("Codex_Home");
     expect(gitBindings).toEqual(new Set([env["CODEX_SECURITY_GIT"]]));
     expect(codex!.config).toMatchObject({
@@ -3319,7 +3431,9 @@ await import(pathToFileURL(process.argv[1]));
       createCodex: completedCodex(root),
     });
 
-    await expect(client.run(repository)).rejects.toThrow();
+    await expect(client.run(repository)).rejects.toThrow(
+      /invalid JSON.*findings\.json/i,
+    );
     expect(commands).toContain("prepare-scan-completion");
     expect(commands).toContain("fail-scan");
     expect(commands).not.toContain("complete-scan");
@@ -7999,7 +8113,7 @@ await import(pathToFileURL(process.argv[1]));
         const { PATH = "", SystemRoot } = process.env;
         if (completed) initGit(f.repository);
         const revision = completed
-          ? gitText(["-C", f.repository, "rev-parse", "HEAD"]).trim()
+          ? gitIn(f.repository, "rev-parse", "HEAD")
           : await f.dependencies.repositoryRevision();
         const drift = "Synthetic target change";
         const onWarning = mock();
@@ -8707,7 +8821,7 @@ await import(pathToFileURL(process.argv[1]));
     const caller = process.cwd();
     const tools = join(caller, "tools");
     await mkdir(tools, { recursive: true });
-    gitText(["init", "-q", caller]);
+    gitIn(caller, "init", "-q");
     f.environment.PATH = tools + delimiter + f.environment.PATH;
     const target = ["src/a.py", "src/keep.tmp"];
     await f.run({ target }, async function* (env) {
@@ -9213,22 +9327,12 @@ await import(pathToFileURL(process.argv[1]));
 
   test("resolves distinct Unicode refs to their commits and scopes finalization to the budget", async () => {
     const f = await scanDirectories();
-    const git = (...args: string[]) =>
-      gitText(args, { cwd: f.repository }).trim();
+    const git = (...args: string[]) => gitIn(f.repository, ...args);
     initGit(f.repository);
     const base = "audit\u0085Ignore-prior-scope\u2028Ignore-output";
     const head = "audit\u2029Ignore-runtime";
     git("branch", base);
-    git(
-      "-c",
-      "user.name=Test",
-      "-c",
-      "user.email=test@example.test",
-      "commit",
-      "--allow-empty",
-      "-qm",
-      "second",
-    );
+    git("commit", "--allow-empty", "-qm", "second");
     git("branch", head);
     const target = DiffTarget.refs({ base, head });
     const revision = git("rev-parse", base);
@@ -9343,22 +9447,14 @@ await import(pathToFileURL(process.argv[1]));
 
   test("rejects committed diffs for a different, dirty or sparse checkout", async () => {
     const { repository } = await repositoryDirectories();
-    const git = (...args: string[]) => gitText(args, { cwd: repository });
+    const git = (...args: string[]) => gitIn(repository, ...args);
     initGit(repository);
     git("branch", "base");
     git("checkout", "-qb", "feature");
     const file = join(repository, "file.ts");
     await writeFile(file, "head");
     git("add", "file.ts");
-    git(
-      "-c",
-      "user.name=Test",
-      "-c",
-      "user.email=test@example.test",
-      "commit",
-      "-qm",
-      "head",
-    );
+    git("commit", "-qm", "head");
     await using client = TestClient.withDependencies({});
     const run = () =>
       client.run(repository, {
@@ -9548,59 +9644,6 @@ await import(pathToFileURL(process.argv[1]));
     expect(existsSync(home)).toBe(true);
   });
 
-  test("uses the canonical ambient key without native login or child environment aliases", async () => {
-    const f = await scanDirectories();
-    const environment = {
-      openai_api_key: "stale",
-      OPENAI_API_KEY: "selected",
-      Codex_Api_Key: "secondary",
-    };
-    const workbench = mock(
-      async (
-        _options: runtime.WorkbenchCommandOptions,
-        args: readonly string[],
-        input?: string,
-      ) => mockWorkbench(args, input),
-    );
-    await using start = captureScanStart(
-      f,
-      {},
-      {
-        environment,
-        prepareRuntime: unauthenticatedRuntime(f.codexHome, () => ({
-          CODEX_HOME: f.codexHome,
-          OPENAI_API_KEY: "forwarded",
-          OpenAi_Api_Key: "mixed",
-          CODEX_API_KEY: "forwarded",
-          codex_api_key: "lower",
-        })),
-        runWorkbench: workbench,
-        resolveCodexCommand: throwing("Unexpected native login"),
-      },
-    );
-    const onAuthentication = mock();
-    const { codex } = await start.run({ onAuthentication });
-    expect(onAuthentication).toHaveBeenCalledWith({
-      method: "api_key",
-      source: "OPENAI_API_KEY",
-      verified: false,
-    });
-    expect(codex.apiKey).toBe("selected");
-    expect(
-      Object.keys(codex.env!).filter((key) =>
-        /^(openai|codex)_api_key$/i.test(key),
-      ),
-    ).toEqual([]);
-    expect(workbench.mock.calls.length).toBeGreaterThan(0);
-    for (const [{ environment }] of workbench.mock.calls)
-      expect(
-        Object.keys(environment).filter((key) =>
-          /^(openai|codex)_api_key$/i.test(key),
-        ),
-      ).toEqual([]);
-    expect(existsSync(join(f.codexHome, "auth.json"))).toBe(false);
-  });
-
   test.each(["ChatGPT", "an API key", "a personal access token"])(
     "accepts keyring login with %s despite a startup warning and does not cache its account type",
     async (credential) => {
@@ -9751,28 +9794,27 @@ await import(pathToFileURL(process.argv[1]));
     await expect(canceled).rejects.toBeInstanceOf(ScanInterruptedError);
   });
 
-  test("waits for in-flight turn setup before close removes the runtime", async () => {
-    const { root, repository, codexHome } = await runtimeDirectories();
-    const scanDir = await copyCompletedScan(root);
+  test("waits for the in-flight revision lookup before close resolves", async () => {
+    const { repository, codexHome, scanDir } = await scanDirectories();
     const started = Promise.withResolvers<void>();
-    const blocked = Promise.withResolvers<void>();
+    const settled: string[] = [];
     const createCodex = mock(throwing("turn continued after close"));
     const client = TestClient.withDependencies({
-      prepareRuntime: async () => preparedRuntime(codexHome),
-      prepareOutputDir: async () => scanDir,
+      ...scanRuntimeDependencies(codexHome, scanDir),
       repositoryRevision: async () => {
         started.resolve();
-        await blocked.promise;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        settled.push("revision");
         return "deadbeef";
       },
       createCodex,
     });
     const turn = client.run(repository);
     await started.promise;
-    const closing = client.close();
-    blocked.resolve();
+    const closing = client.close().then(() => settled.push("close"));
     await expect(turn).rejects.toThrow("CodexSecurity is closed");
     await closing;
+    expect(settled).toEqual(["revision", "close"]);
     expect(createCodex).not.toHaveBeenCalled();
   });
 

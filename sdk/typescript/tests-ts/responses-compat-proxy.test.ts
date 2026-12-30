@@ -356,6 +356,17 @@ test("only complete and consistent tool batches may dispatch", async () => {
       terminal,
     ]);
   }
+  async function reject(frames: Record<string, unknown>[], error?: RegExp) {
+    const dispatched: unknown[] = [];
+    const stream = adapter.events(Readable.from(frames));
+    await expect(
+      Array.fromAsync(stream, (event) => {
+        if (event?.["type"] === "response.output_item.done")
+          dispatched.push(event);
+      }),
+    ).rejects.toThrow(error);
+    expect(dispatched).toEqual([]);
+  }
   for (const tail of [
     [],
     [complete(flat)],
@@ -372,25 +383,24 @@ test("only complete and consistent tool batches may dispatch", async () => {
       { ...flat[1], call_id: "3", arguments: '{"input":9}' },
     ].map((item) => [done(item), complete([flat[1], item])]),
   ]) {
-    await expect(read(done(flat[1]), ...tail)).rejects.toThrow();
+    await reject([done(flat[1]), ...tail]);
   }
 
   // Parallel calls can finish in reverse order after a non-tool item.
   const other = { type: "message" };
-  const indexed = (output: unknown[]) =>
-    read(
-      { ...done(flat[1]), output_index: 2 },
-      { ...done(flat[0]), output_index: 1 },
-      complete(output),
-    );
-  expect(await indexed([other, ...flat])).toEqual([
+  const indexed = () => [
+    { ...done(flat[1]), output_index: 2 },
+    { ...done(flat[0]), output_index: 1 },
+  ];
+  expect(await read(...indexed(), complete([other, ...flat]))).toEqual([
     null,
     null,
     { ...done(edit), output_index: 2 },
     { ...done(call), output_index: 1 },
     complete([other, call, edit]),
   ]);
-  await expect(indexed([other, flat[1], flat[0]])).rejects.toThrow(
+  await reject(
+    [...indexed(), complete([other, flat[1], flat[0]])],
     /Conflicting/,
   );
 });
