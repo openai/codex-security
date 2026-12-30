@@ -35,9 +35,8 @@ import {
   type WorkbenchCommandOptions,
 } from "./runtime.js";
 
-export type { DedupePendingWrite } from "./workflow-receipts.js";
 export type WorkflowStage = keyof WorkflowReceipts;
-export type { WorkflowState, WorkflowBinding } from "./workflow-receipts.js";
+export type { WorkflowState } from "./workflow-receipts.js";
 
 const registeredScanSource = savedScanSource.extend({
   continuationThreadId: scanLogSource.shape.continuationThreadId,

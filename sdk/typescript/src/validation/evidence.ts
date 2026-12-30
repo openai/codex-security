@@ -298,14 +298,13 @@ export function queryDependencySourceNotes(
 ) {
   const { id, search } = dependencySourceNoteQuerySchema.parse(raw);
   const notes = store
-    .claims()
+    .claims(id === undefined ? undefined : [id])
     .filter(
       (row): row is LedgerEntry & { value: SourceNote } =>
         row.value.kind === "note" &&
         (search === undefined || JSON.stringify(row.value).includes(search)),
     );
-  if (id !== undefined)
-    return { note: notes.find((note) => note.id === id) ?? null };
+  if (id !== undefined) return { note: notes[0] ?? null };
   return {
     notes: notes.map(({ id, value: { question, scope, statement } }) => ({
       id,

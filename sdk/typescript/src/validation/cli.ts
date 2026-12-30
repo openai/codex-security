@@ -171,19 +171,18 @@ function presentDependencyResult<T>(
       report: renderDependencyReportMarkdown(result).trimEnd(),
     };
   if (context.outputFilters.length) return result;
-  if (
-    context.htmlReportRequested?.() ||
-    (format === "md" && options.savedPath)
-  ) {
-    const summary = summarizeDependencyReport(prepareDependencyReport(result));
+  const linkReport =
+    context.htmlReportRequested?.() || (format === "md" && options.savedPath);
+  if (linkReport || (options.summary && format === "toon")) {
+    const summary = summarizeDependencyReport(
+      prepareDependencyReport(result, "summary"),
+    );
     // A blocked investigation has no completed artifact to link.
-    return options.savedPath
+    return linkReport && options.savedPath
       ? summary + "\n\n" + formatSecurityPolicyText(options.savedPath)
       : summary;
   }
   if (format === "md") return renderDependencyReportMarkdown(result).trimEnd();
-  if (options.summary && format === "toon")
-    return summarizeDependencyReport(prepareDependencyReport(result));
   return result;
 }
 

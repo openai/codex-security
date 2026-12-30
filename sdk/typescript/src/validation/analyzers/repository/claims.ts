@@ -33,7 +33,7 @@ import {
   type VerifiedDisposition,
   type Claim,
 } from "./claim-schemas.js";
-export type { Claim, VerifiedUse, VerifiedDisposition };
+export type { Claim, VerifiedUse };
 import { z } from "zod";
 import { parse as parseToml } from "smol-toml";
 import type { DependencyAttemptStore } from "../../attempt-store.js";
@@ -50,6 +50,7 @@ import {
   investigationServer,
   isCommandEvidence,
   type DependencyEvidenceRecord,
+  type ReceiptLookup,
 } from "../../evidence-sources.js";
 import {
   assertResourceQuote,
@@ -236,7 +237,7 @@ type FindingContext = {
   directory: string;
   scope: Scope;
   signal: AbortSignal;
-  records: ReadonlyMap<string, DependencyEvidenceRecord>;
+  records: ReceiptLookup;
   callerScope?: string;
   decidingPremiseEvidence: DecidingPremiseEvidence;
 };
@@ -1029,21 +1030,21 @@ export function selectedPremises(
 
 export function premiseEvidence(
   rows: Claim[],
-  records: Receipts,
-  selected: (row: Claim) => ReadonlySet<string>,
+  records: ReceiptLookup,
+  selected?: (row: Claim) => ReadonlySet<string>,
 ) {
   const evidence: DependencyReviewReference[] = [];
   for (const row of rows) {
     if (row.value.kind !== "premise") continue;
-    const keys = selected(row);
+    const keys = selected?.(row);
     for (const ref of row.value.sources)
-      if (keys.has(dependencyRecordHash(ref)))
+      if (!keys || keys.has(dependencyRecordHash(ref)))
         evidence.push(sourceReference(ref));
     for (const projection of row.value.boundReceipts ?? [])
-      if (keys.has(selectedReceiptKey(projection)))
+      if (!keys || keys.has(selectedReceiptKey(projection)))
         evidence.push(selectedReceiptReference(projection));
     for (const id of new Set(row.value.receiptIds))
-      if (keys.has(id))
+      if (!keys || keys.has(id))
         evidence.push({
           kind: "receipt",
           receiptId: id,

@@ -42,7 +42,6 @@ import { repositoryScope } from "./repository-scope";
 import { iterateRows } from "./sqlite-rows";
 import { transaction } from "./transaction";
 
-export type { MatchingPlan };
 export type CompareRequest = {
   beforeScanId: string;
   afterScanId: string;

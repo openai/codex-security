@@ -22,7 +22,7 @@ import { canonicalJson, isRecord } from "../../record.js";
 import { dependencyRecordHash } from "../record-hash.js";
 import { dependencyVerdictLabels } from "../reachability.js";
 
-export type { DependencyReviewReference, DependencyVerdict };
+export type { DependencyReviewReference };
 type DependencyCoverageDisposition = NonNullable<
   ExploitabilityAnalysis["coverage"]
 >["dispositions"][number];
@@ -54,34 +54,18 @@ function capturedObservations(analysis: ExploitabilityAnalysis) {
   const captures = new Map<string, ReportObservation>();
   if (!ids.size) return captures;
   const receipts = analysis.evidence?.receipts ?? {};
-  const byReceipt = new Map<string, ReportObservation>();
   for (const [key, value] of Object.entries(receipts)) {
     if (
       !isRecord(value) ||
       value["server"] !== "stack-packet" ||
       value["tool"] !== "capture" ||
+      value["receiptId"] !== key ||
       !ids.has(String(value["id"]))
     )
       continue;
     const summary = captureSummary.parse(value);
     const item: ReportObservation = { ...summary, frames: [] };
-    byReceipt.set(key, item);
     captures.set(item.id, item);
-  }
-  for (const value of Object.values(receipts)) {
-    if (
-      !isRecord(value) ||
-      typeof value["receiptId"] !== "string" ||
-      !isRecord(value["selection"])
-    )
-      continue;
-    const observation = byReceipt.get(value["receiptId"]);
-    const rawIndex = packet.selectedFrameIndex(value["selection"]["record"]);
-    if (observation && rawIndex !== undefined)
-      observation.frames.push({
-        rawIndex,
-        frame: packet.stackFrameSchema.parse(value["result"]),
-      });
   }
   return captures;
 }
@@ -151,7 +135,7 @@ export const verdictOrder: DependencyVerdict[] = findingOrder.filter(
   (state) => state !== "unresolved",
 );
 
-export function prepareDependencyReport(value: unknown) {
+export function prepareDependencyReport(value: unknown, view?: "summary") {
   const report = checkReportSchema.parse(value);
   const reason = "reason" in report ? report.reason : undefined;
   const title =
@@ -177,8 +161,6 @@ export function prepareDependencyReport(value: unknown) {
     let dispositionIndex = 0;
     for (const analysis of analyses) {
       const { analyzer, coverage, audit } = analysis;
-      const captures = capturedObservations(analysis);
-      observations.push(...captures.values());
       const reviews = new Map(
         audit?.reviews?.map((r) => [r.assessmentId, r.reason]),
       );
@@ -202,7 +184,11 @@ export function prepareDependencyReport(value: unknown) {
           item,
         });
       }
-      prepareEvidence(analysis, rows);
+      if (view !== "summary") prepareEvidence(analysis, rows);
+      const captures = capturedObservations(analysis);
+      attachReceiptDetails(analysis, rows, captures);
+      for (const observation of captures.values())
+        observations.push(observation);
       for (const finding of rows) {
         const id = finding.item.conclusionClaim?.id;
         if (id) finding.reviewReason = reviews.get(id);
@@ -284,11 +270,12 @@ export function receiptReferenceKey(ref: ReceiptRef) {
 function attachReceiptDetails(
   repo: ExploitabilityAnalysis,
   findings: Finding[],
+  captures: ReadonlyMap<string, ReportObservation>,
 ) {
   const refs = findings.flatMap((f) => f.receipts);
   if (!refs.length || !repo.evidence) return;
   const requested = new Set(refs.map((r) => r.receiptId));
-  const index = new Map<string, ReceiptDetails>();
+  const byKey = Map.groupBy(refs, receiptReferenceKey);
   const text = (value: unknown) =>
     typeof value === "string" ? value : undefined;
   for (const [id, raw] of Object.entries(repo.evidence.receipts)) {
@@ -298,26 +285,48 @@ function attachReceiptDetails(
     if (raw["sha256"] === id && requested.has(id) && isRecord(raw["result"])) {
       const { sha256: _sha, ...record } = raw;
       if (dependencyRecordHash(record) !== id) continue;
-      index.set(receiptKey(id, dependencyRecordHash(raw["result"])), {
-        server,
-        tool: text(raw["tool"]),
-        outcome,
-      });
+      const key = receiptKey(id, dependencyRecordHash(raw["result"]));
+      for (const ref of byKey.get(key) ?? [])
+        Object.assign(ref, { server, tool: text(raw["tool"]), outcome });
       continue;
     }
     const receiptId = text(raw["receiptId"]);
     const digest = text(raw["originalPayloadSha256"]);
     if (!receiptId || !digest || !requested.has(receiptId)) continue;
+    const selection = raw["selection"];
+    const matches = byKey.get(receiptKey(receiptId, digest, selection));
+    if (!matches) continue;
     const origin = raw["origin"];
     const tool = isRecord(origin) ? origin["tool"] : raw["tool"];
-    index.set(receiptKey(receiptId, digest, raw["selection"]), {
+    const details = {
       server,
       tool: text(isRecord(tool) ? tool["name"] : tool),
       outcome,
-    });
+    };
+    for (const ref of matches) Object.assign(ref, details);
+
+    // A frame must match a deciding selection as well as its packet summary.
+    if (
+      server !== "stack-packet" ||
+      raw["tool"] !== "capture" ||
+      !isRecord(selection)
+    )
+      continue;
+    const summary = repo.evidence.receipts[receiptId];
+    if (
+      !isRecord(summary) ||
+      (summary["originalPayloadSha256"] !== undefined &&
+        summary["originalPayloadSha256"] !== digest)
+    )
+      continue;
+    const capture = captures.get(String(summary["id"]));
+    const rawIndex = packet.selectedFrameIndex(selection["record"]);
+    if (capture?.receiptId === receiptId && rawIndex !== undefined)
+      capture.frames.push({
+        rawIndex,
+        frame: packet.stackFrameSchema.parse(raw["result"]),
+      });
   }
-  for (const ref of refs)
-    Object.assign(ref, index.get(receiptReferenceKey(ref)));
 }
 
 function reviewedSource(item: Finding["item"], ref: SourceRef) {
@@ -582,37 +591,34 @@ function prepareEvidence(
   findings: Finding[],
 ) {
   if (!findings.length) return;
-  attachReceiptDetails(analysis, findings);
   const sources = analysis.evidence?.sources ?? {};
-  const claims = new Map(analysis.claims?.map((c) => [premiseKey(c), c]));
+  // Hosted reports cite source ranges directly without a review ledger.
+  if (!analysis.claims) return attachExcerpts(findings, Object.values(sources));
+  const claims = new Map(analysis.claims.map((c) => [premiseKey(c), c]));
   for (const finding of findings) {
     const sourceIds = new Set<string>();
-    const roots = [...(finding.item.supportingClaims ?? [])];
-    if (finding.item.conclusionClaim)
-      roots.unshift(finding.item.conclusionClaim);
-    const seen = new Set<string>();
-    for (const ref of roots) {
+    const refs = new Map<string, PremiseRef>();
+    function add(ref: PremiseRef) {
       const key = premiseKey(ref);
-      if (seen.has(key)) continue;
-      seen.add(key);
+      if (!refs.has(key)) refs.set(key, ref);
+    }
+    if (finding.item.conclusionClaim) add(finding.item.conclusionClaim);
+    finding.item.supportingClaims?.forEach(add);
+    for (const [key, ref] of refs) {
       const claim = claims.get(key);
-      if (claim) roots.push(...claim.dependencies);
       (finding.claimDecisions ??= []).push({
         ref,
         reason: claim?.decision.reason,
       });
       if (!claim) continue;
+      claim.dependencies.forEach(add);
       for (const id of claim.evidence.sourceIds) sourceIds.add(id);
     }
-    if (analysis.claims)
-      attachExcerpts(
-        [finding],
-        Array.from(sourceIds, (id) => sources[id]),
-      );
+    attachExcerpts(
+      [finding],
+      Array.from(sourceIds, (id) => sources[id]),
+    );
   }
-  // Hosted reports supply cited source ranges directly. A claim ledger
-  // limits each finding to sources behind its exact claim revisions.
-  if (!analysis.claims) attachExcerpts(findings, Object.values(sources));
 }
 
 // Bind a sink without a revision only when its cited revision is unique.

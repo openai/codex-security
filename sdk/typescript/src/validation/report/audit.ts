@@ -309,7 +309,12 @@ function claimLabel(ref: PremiseRef) {
   return `${code(ref.id)} · r${ref.revision} · ${code(ref.hash)}`;
 }
 function checkClaims(f: model.Finding) {
-  const entries = (f.claimDecisions ?? []).map(
+  if (!f.claimDecisions) {
+    const refs = [...(f.item.supportingClaims ?? [])];
+    if (f.item.conclusionClaim) refs.unshift(f.item.conclusionClaim);
+    return group("Claim references", list(refs.map(claimLabel)));
+  }
+  const entries = f.claimDecisions.map(
     ({ ref, reason }) =>
       (reason === undefined ? "Missing claim: " : "") +
       claimLabel(ref) +
