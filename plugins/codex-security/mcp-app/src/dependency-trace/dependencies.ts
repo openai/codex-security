@@ -117,7 +117,11 @@ function npmDeclaration(
       if (range.startsWith(packageName + "@"))
         range = range.slice(packageName.length + 1);
       range = range.trimStart();
-      if (/^(?:[*^~<>=]|v?\d+(?=$|[\s.|]))[^@]*$/u.test(range)) version = range;
+      // pnpm treats an omitted range as "*". Bare tags can be paths in Yarn.
+      if (range.includes("@")) continue;
+      if (range && !/^(?:[*^~<>=]|(?:v?\d+|[xX])(?=$|[\s.|]))/u.test(range))
+        continue;
+      version = range;
     }
     // Aliases, paths, tarballs and URLs can name a different package.
     if (/[:/\\]|^\.{1,2}$|\.(?:tgz|tar(?:\.gz)?)$/iu.test(version)) continue;

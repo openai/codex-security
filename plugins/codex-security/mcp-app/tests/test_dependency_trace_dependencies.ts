@@ -66,14 +66,18 @@ test("line citations follow effective JSON keys, including escaped and duplicate
 test("workspace ranges keep the declared package name", () => {
   for (const name of ["codec", "@example/codec"]) {
     for (const range of [
+      "",
       "*",
+      "X",
       "^",
       "~",
       "^1.2.0-beta.1",
       ">=1 <3",
       " ^1.2.0",
       "v1.2.3",
+      `${name}@`,
       `${name}@*`,
+      `${name}@x`,
       `${name}@^1.2.0`,
       `${name}@ *`,
       `${name}@v1.2.3`,
