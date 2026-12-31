@@ -2,9 +2,9 @@ import * as lists from "./collection-filters";
 import { lstatSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { expandHome } from "../helpers/resolve-security-md";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
-import { truncateUtf8 } from "../helpers/source-preview";
+import { findingSearch, previewText } from "./finding-text";
 import { decodedRows, iterateRows } from "./sqlite-rows";
 import {
   databaseDecoder,
@@ -31,9 +31,7 @@ export type GlobalFindings = lists.Fields<typeof lists.globalFindings> & {
 };
 export type RepositoryList = lists.Fields<typeof lists.repositories>;
 
-export const severityOrder: readonly string[] = lists.findingChoices.severity;
-const rank = (level: string) =>
-  severityOrder.includes(level) ? severityOrder.indexOf(level) : 5;
+const { severityRank, findingPreviewLimit } = lists;
 
 function readIndex<T extends import("./transaction").SyncValue>(
   path: string,
@@ -52,21 +50,6 @@ function matches(query: string, ...fields: (string | null)[]) {
   );
 }
 
-// Search every location, even when a different path is preferred for display.
-export function findingSearch(
-  database: DatabaseSync,
-  decoder: TextDecoder,
-  query: string,
-) {
-  database.function("finding_matches", { deterministic: true }, (value) => {
-    const text = folded(decoder.decode(value as Uint8Array));
-    return Number(text.includes(query));
-  });
-  return `(finding_matches(CAST(o.title AS BLOB)) OR finding_matches(CAST(o.summary AS BLOB))
-        OR EXISTS (SELECT 1 FROM finding_locations l WHERE l.occurrence_id = o.id
-          AND finding_matches(CAST(l.relative_path AS BLOB))))`;
-}
-
 type Description = {
   title: string;
   summary: string;
@@ -78,7 +61,11 @@ type Description = {
 };
 
 export function listGlobalFindings(path: string, request: GlobalFindings) {
-  return readFindings(path, request, Math.min(20, request.limit ?? 20));
+  return readFindings(
+    path,
+    request,
+    Math.min(findingPreviewLimit, request.limit ?? findingPreviewLimit),
+  );
 }
 
 // Complete SDK reads and interactive pages share ownership checks and grouping.
@@ -157,75 +144,76 @@ async function readFindings(
       latestScan.set(scope ? "" : generation, id);
     }
 
-    // Load display fields only for the selected occurrence of each component.
-    // Queries match the original text before applying preview byte limits.
-    const filter = query
-      ? ` AND (${findingSearch(database, decoder, query)} OR finding_matches(CAST(t.current_path AS BLOB)))`
-      : "";
+    // Search the full text but only load descriptions for the requested page.
+    const source = `FROM finding_occurrences o JOIN scans s ON s.id=o.scan_id
+      JOIN security_targets t ON t.id=s.target_id WHERE o.id=?`;
+    let search: StatementSync | undefined;
+    if (query) {
+      let match = findingSearch(database, decoder, query);
+      // Only global and targetId searches include the checkout path.
+      if (request.repository === undefined)
+        match += " OR finding_matches(CAST(t.current_path AS BLOB))";
+      search = database.prepare(`SELECT 1 ${source} AND (${match})`);
+    }
     const description = database.prepare(`
       SELECT json_object('title',o.title,'summary',o.summary,'severity',o.severity,
         'scope',s.scope,'targetId',s.target_id,'targetPath',t.current_path,
         'locationPath',(SELECT relative_path FROM finding_locations WHERE occurrence_id=o.id
           ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END,sort_order LIMIT 1)
-      ) AS details FROM finding_occurrences o JOIN scans s ON s.id=o.scan_id
-      JOIN security_targets t ON t.id=s.target_id WHERE o.id=?${filter}`);
-    const details = (id: string): Description | undefined => {
-      const row = description.get(id);
-      return row && JSON.parse(String(row.details));
-    };
+      ) AS details ${source}`);
     const selected = [];
     for (const group of index.groups.values()) {
       const status = index.status(group);
       if (request.status && request.status !== status) continue;
       if (request.severity && request.severity !== group.latest.severity)
         continue;
-      const item = query ? details(group.latest.id) : undefined;
-      if (query && !item) continue;
-      selected.push({ group, item, status });
+      if (search && !search.get(group.latest.id)) continue;
+      selected.push({ group, status });
     }
     selected.sort(
       (a, b) =>
         Number(b.status === "open") - Number(a.status === "open") ||
-        rank(a.group.latest.severity) - rank(b.group.latest.severity) ||
+        severityRank(a.group.latest.severity) -
+          severityRank(b.group.latest.severity) ||
         index.compare(b.group.latest.created, a.group.latest.created) ||
         compareCodePoints(a.group.latest.id, b.group.latest.id),
     );
     const end = limit === undefined ? selected.length : offset + limit;
     const page = limit === undefined ? selected : selected.slice(offset, end);
-    const findings = page.map(
-      ({ group, item = details(group.latest.id)!, status }) => {
-        const { latest, decision } = group;
-        const last = latestScan.get(scope ? "" : latest.generation);
-        const scans = [...group.scans].sort(
-          ([idA, a], [idB, b]) =>
-            index.compare(a, b) || compareCodePoints(idA, idB),
-        );
-        const decided = decision?.decided;
-        const updatedAt =
-          decided &&
-          (index.compare(decided, latest.updated) ||
-            compareCodePoints(decided, latest.updated)) > 0
-            ? decided
-            : latest.updated;
-        return {
-          ...item,
-          title: truncateUtf8(item.title, 512),
-          summary: truncateUtf8(item.summary, 2000),
-          severity: { level: item.severity },
-          confirmedInLatestScan: last !== undefined && group.scans.has(last),
-          createdAt: latest.created,
-          findingId: latest.finding,
-          knownSince: scans[0][1],
-          knownScanIds: scans.map(([id]) => id),
-          matchedFindingIds: [...group.findingIds].sort(compareCodePoints),
-          occurrenceCount: group.count,
-          occurrenceId: latest.id,
-          scanId: latest.scanId,
-          status,
-          updatedAt,
-        };
-      },
-    );
+    const findings = page.map(({ group, status }) => {
+      const { latest, decision } = group;
+      const item = JSON.parse(
+        String(description.get(latest.id)!.details),
+      ) as Description;
+      const last = latestScan.get(scope ? "" : latest.generation);
+      const scans = [...group.scans].sort(
+        ([idA, a], [idB, b]) =>
+          index.compare(a, b) || compareCodePoints(idA, idB),
+      );
+      const decided = decision?.decided;
+      const updatedAt =
+        decided &&
+        (index.compare(decided, latest.updated) ||
+          compareCodePoints(decided, latest.updated)) > 0
+          ? decided
+          : latest.updated;
+      return {
+        ...item,
+        ...previewText(item),
+        severity: { level: item.severity },
+        confirmedInLatestScan: last !== undefined && group.scans.has(last),
+        createdAt: latest.created,
+        findingId: latest.finding,
+        knownSince: scans[0][1],
+        knownScanIds: scans.map(([id]) => id),
+        matchedFindingIds: [...group.findingIds].sort(compareCodePoints),
+        occurrenceCount: group.count,
+        occurrenceId: latest.id,
+        scanId: latest.scanId,
+        status,
+        updatedAt,
+      };
+    });
     return {
       ...empty,
       findings,

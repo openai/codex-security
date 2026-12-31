@@ -99,7 +99,7 @@ for await (const raw of createInterface({ input: process.stdin })) {
   }
   if (method === "turn/start") {
     const prompt = params.input[0].text;
-    log({ method, prompt });
+    log({ method, prompt, program: params.cyberAccessProgram });
     turnCount++;
     if (scenario === "feedback") {
       activeTurn = "turn-" + turnCount;

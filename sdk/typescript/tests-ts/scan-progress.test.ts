@@ -21,24 +21,6 @@ function savedProgress(
   };
 }
 
-test("saved progress keeps review items distinct from files", () => {
-  expect(
-    scanProgressFromWorkbench(savedProgress("validation", 11, 13)),
-  ).toEqual({
-    phase: "validation",
-    filesTotal: 8,
-    reviewItems: { completed: 11, total: 13 },
-  });
-  expect(
-    scanProgressFromWorkbench(savedProgress("preflight", 0, 0, null)),
-  ).toEqual({
-    phase: "preflight",
-    filesTotal: null,
-    reviewItems: { completed: 0, total: 0 },
-  });
-  expect(scanProgressFromWorkbench({})).toBeNull();
-});
-
 test.each([
   ["unknown", 0, 13],
   ["discovery", -1, 13],
@@ -55,10 +37,11 @@ test.each([
 test("publishes saved phase and count changes without model progress markers", async () => {
   const snapshots = [
     {},
-    savedProgress("discovery", 1, 13),
-    savedProgress("discovery", 1, 13),
-    savedProgress("discovery", 2, 13),
-    savedProgress("validation", 2, 13),
+    savedProgress("preflight", 0, 0, null),
+    savedProgress("discovery", 10, 13),
+    savedProgress("discovery", 10, 13),
+    savedProgress("discovery", 11, 13),
+    savedProgress("validation", 11, 13),
   ];
   const updates: SavedScanProgress[] = [];
   const read = mock(async () => snapshots.shift());
@@ -66,17 +49,23 @@ test("publishes saved phase and count changes without model progress markers", a
     read,
     onProgress: (update) => updates.push(update),
   });
-  for (let index = 0; index < 5; index++) await tracker.refresh();
+  for (let index = 0; index < 6; index++) await tracker.refresh();
   expect(
-    updates.map(({ phase, reviewItems }) => [phase, reviewItems.completed]),
+    updates.map(({ phase, filesTotal, reviewItems }) => [
+      phase,
+      filesTotal,
+      reviewItems.completed,
+      reviewItems.total,
+    ]),
   ).toEqual([
-    ["discovery", 1],
-    ["discovery", 2],
-    ["validation", 2],
+    ["preflight", null, 0, 0],
+    ["discovery", 8, 10, 13],
+    ["discovery", 8, 11, 13],
+    ["validation", 8, 11, 13],
   ]);
   tracker.stop();
   await tracker.refresh();
-  expect(read).toHaveBeenCalledTimes(5);
+  expect(read).toHaveBeenCalledTimes(6);
 });
 
 test.each(["throw", "reject"])(

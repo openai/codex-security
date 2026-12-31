@@ -33,6 +33,7 @@ import {
   storeCheckedExternalFindings,
   externalVersions,
 } from "./external-findings";
+import { confirmTransaction } from "./transaction";
 import {
   listExternalFindingPublications,
   recordExternalFindingPublications,
@@ -85,7 +86,29 @@ export async function workbenchCommand(
   const request = parseJson(input) as {
     stateDirectory: string;
     payload: unknown;
+    checkedImport?: Parameters<typeof storeCheckedExternalFindings>[1];
   };
+  if (
+    (command === "store-checked-external-findings" ||
+      command === "store-external-findings") &&
+    request.checkedImport
+  ) {
+    const store =
+      command === "store-checked-external-findings"
+        ? storeCheckedExternalFindings
+        : storeExternalFindings;
+    const batch = request.checkedImport;
+    return withWorkbenchDatabase(
+      workbenchDatabasePath(request.stateDirectory),
+      {},
+      (db) =>
+        store(db, batch, new Date().toISOString(), () =>
+          confirmTransaction(
+            "Local import canceled before committing findings.",
+          ),
+        ),
+    );
+  }
   return dispatchWorkbench(
     command,
     request.stateDirectory,

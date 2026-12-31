@@ -1,10 +1,11 @@
 import { wizRepositoryClaims } from "./wiz-findings.js";
+import { hash } from "node:crypto";
+import { lstat, stat } from "node:fs/promises";
 import {
   tenableReportFormat,
   tenableSourceRepository,
 } from "./tenable-findings.js";
-import { lstat } from "node:fs/promises";
-import { relative, resolve, sep } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -25,13 +26,18 @@ import {
 import {
   checkRetainedTrivyProvider,
   checkTrivyReportProvider,
+  localTrivySources,
   matchTrivyCheckout,
 } from "./trivy-import.js";
 import {
   readGitRemoteNames,
   readHostedGitRemotes,
 } from "./hosted-git-remotes.js";
-import { CodexSecurityError, errorMessage } from "./errors.js";
+import {
+  CodexSecurityError,
+  InvalidTargetError,
+  errorMessage,
+} from "./errors.js";
 import {
   externalImportDisposition,
   requireIdentity,
@@ -82,7 +88,6 @@ import {
 } from "./semgrep-guardian-findings.js";
 import {
   hasGitMetadata,
-  localGitProtectionRoots,
   commandGitProtectionRoots,
 } from "./local-git-metadata.js";
 import {
@@ -102,6 +107,7 @@ import { veracodeReportRepositories } from "./veracode-findings.js";
 import { inspectorReportRepository } from "./inspector-findings.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 import { armorCodeRepositoryUrls } from "./armorcode-findings.js";
+import { hasNativeApiiroData } from "./apiiro-findings.js";
 import { sonarRepositoryUrls } from "./sonar-findings.js";
 import { isRecord } from "./record.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
@@ -114,11 +120,12 @@ import {
 import {
   bundledPluginRoot,
   canonicalConfigPath,
-  canonicalizeModelSafePath,
   resolveInputPath,
   resolveParentTraversal,
+  resolveWorkbenchStateDirectory,
   requireOutputOutsideRepositories,
   runWorkbench,
+  sameInode,
   workbenchEnvironment,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
@@ -126,8 +133,11 @@ import {
   abortable,
   nullIfMissingFile,
   enclosingGitWorktreeRoot,
+  gitMarkerRoot,
   gitOutput,
   normalizeRepository,
+  nullIfMissingPath,
+  readGitPointer,
 } from "./targets.js";
 
 const identity = z.string().min(1);
@@ -242,6 +252,8 @@ export interface LocalExternalImportDependencies {
   runWorkbench?: typeof runWorkbench;
   /** Repository references supplied by a reader outside its projected evidence. */
   sourceRepositories?: readonly ExternalSourceRepository[];
+  /** @internal Original checkout selection, shared across detection, preview and write. */
+  verifyRepository?: (repository: string) => Promise<void>;
 }
 
 export interface LocalExternalImportPreview extends ExternalFindings {
@@ -424,9 +436,10 @@ function remoteRepository(
           scpStyle ? name.replace(/%2520/gu, "%20") : name,
         )
       : undefined;
+  // Keep the separator inside the path during normalization. A .git before
+  // a literal ? or # is still part of the name Git sends to upload-pack.
   const repository = suffix
-    ? key(origin + name + "?") +
-      "\0" +
+    ? key(origin + name + "\0") +
       suffix[0].replace(/\/$/u, "").replace(/\.git$/u, "")
     : key(azure ?? origin + name);
   return {
@@ -775,13 +788,67 @@ export async function requireMatchingRepository(
   return allSourcesMatched;
 }
 
+/** @internal Bind previews and deferred writes to the selected checkout. */
+export async function selectLocalImportRepository(
+  requested: string,
+  signal?: AbortSignal,
+) {
+  const inspect = (path: string) =>
+    abortable(
+      () => stat(path, { bigint: true }).catch(nullIfMissingPath),
+      signal,
+    );
+  const selected = await inspect(requested);
+  if (!selected?.isDirectory())
+    throw new InvalidTargetError(`Repository is not a directory: ${requested}`);
+  // A different checkout can reuse the directory, or just replace its Git
+  // metadata. Linked worktrees point to their metadata through a regular file.
+  async function gitIdentity(path: string) {
+    const root = await gitMarkerRoot(path, signal, "nearest");
+    if (!root) return;
+    const marker = join(root, ".git");
+    const entry = await inspect(marker);
+    if (!entry) return;
+    const { dev, ino, birthtimeNs } = entry;
+    const pointer = entry.isFile()
+      ? await abortable(() => readGitPointer(marker, signal, "latin1"), signal)
+      : undefined;
+    return { dev, ino, birthtimeNs, pointer };
+  }
+  const git = await gitIdentity(requested);
+  const verifyRepository = async (repository: string) => {
+    const destination = await inspect(repository);
+    // Filesystems can immediately recycle a deleted directory's inode.
+    if (
+      !destination?.isDirectory() ||
+      !sameInode(selected, destination) ||
+      selected.birthtimeNs !== destination.birthtimeNs ||
+      !isDeepStrictEqual(git, await gitIdentity(repository))
+    )
+      throw new InvalidTargetError(
+        `Repository path changed while reading external findings: ${requested}`,
+      );
+  };
+  // A saved review must identify the same physical checkout across processes.
+  verifyRepository.identity = hash(
+    "sha256",
+    JSON.stringify(
+      [requested, selected.dev, selected.ino, selected.birthtimeNs, git],
+      (_, value: unknown) =>
+        typeof value === "bigint" ? String(value) : value,
+    ),
+  );
+  return verifyRepository;
+}
+
 /** @internal Resolve and protect the local checkout and workbench state directory. */
 async function localContext<Mode extends "read" | "import">(
   selectedRepository: string,
   dependencies: LocalExternalImportDependencies,
   mode: Mode,
 ) {
-  dependencies.signal?.throwIfAborted();
+  const { signal, runWorkbench: execute = runWorkbench } = dependencies;
+  signal?.throwIfAborted();
   const environment = workbenchEnvironment(
     dependencies.environment ?? process.env,
   );
@@ -790,48 +857,51 @@ async function localContext<Mode extends "read" | "import">(
     process.cwd(),
     environment,
   );
-  const path = await abortable(
-    () => resolveParentTraversal(requested),
-    dependencies.signal,
-  );
+  const path = await abortable(() => resolveParentTraversal(requested), signal);
   const repository =
     mode === "read"
-      ? await abortable(() => canonicalConfigPath(path), dependencies.signal)
-      : await normalizeRepository(path, dependencies.signal);
+      ? await abortable(() => canonicalConfigPath(path), signal)
+      : await normalizeRepository(path, signal);
+  const verify =
+    mode === "import"
+      ? (dependencies.verifyRepository ??
+        (await selectLocalImportRepository(repository, signal)))
+      : undefined;
   const lexicalPath = resolve(requested);
   const lexicalRepository =
     lexicalPath === resolve(path)
       ? repository
-      : await abortable(
-          () => canonicalConfigPath(lexicalPath),
-          dependencies.signal,
-        );
-  async function protect(paths: readonly string[]) {
-    const roots = [...new Set(paths)];
-    const state = await abortable(
-      () => canonicalizeModelSafePath(environment.CODEX_SECURITY_STATE_DIR),
-      dependencies.signal,
+      : await abortable(() => canonicalConfigPath(lexicalPath), signal);
+  const resolveState = () =>
+    abortable(
+      () =>
+        resolveWorkbenchStateDirectory(environment.CODEX_SECURITY_STATE_DIR),
+      signal,
     );
-    requireOutputOutsideRepositories(roots, state, "runtime");
+  const state = await resolveState();
+  function protect(paths: readonly string[]) {
+    const roots = [...new Set(paths)];
+    requireOutputOutsideRepositories(roots, state.canonical, "runtime");
     return roots;
   }
   const gitRoots = await abortable(
     () =>
-      commandGitProtectionRoots(path, environment, dependencies.signal, {
+      commandGitProtectionRoots(path, environment, signal, {
         requestedPaths: [lexicalPath, lexicalRepository],
       }),
-    dependencies.signal,
+    signal,
   );
-  const protectedRoot = await protect([
+  const protectedRoot = protect([
     repository,
     ...(mode === "read" ? [lexicalRepository] : []),
     ...gitRoots,
   ]);
   const options = {
-    pluginRoot: await abortable(() => bundledPluginRoot(), dependencies.signal),
+    pluginRoot: await abortable(() => bundledPluginRoot(), signal),
     environment,
+    stateDirectory: state.stateDirectory,
     protectedRoot,
-    signal: dependencies.signal,
+    signal,
     failureMessage: "Could not access imported local findings",
   };
   // Capture bytes now. Recheck the working directory when a deferred import actually runs.
@@ -839,27 +909,52 @@ async function localContext<Mode extends "read" | "import">(
     K extends (Mode extends "import"
       ? "store-checked-external-findings" | "read-external-versions"
       : Exclude<keyof LocalFindingCommands, "store-checked-external-findings">),
-  >(command: K, input: LocalFindingCommands[K]) {
+  >(
+    command: K,
+    input: LocalFindingCommands[K],
+    recheck?: (options: CheckoutOptions) => Promise<void>,
+  ) {
     const payload = JSON.stringify({ repository, ...input });
-    return async () => {
-      const { signal, runWorkbench: execute = runWorkbench } = dependencies;
+    async function verifyDestination() {
       signal?.throwIfAborted();
-      let roots = protectedRoot;
-      if (mode === "import") {
-        const current = await abortable(
-          () => localGitProtectionRoots(process.cwd(), environment, signal),
+      if (!verify) return protectedRoot;
+      await verify(repository);
+      const current = await abortable(
+        () => commandGitProtectionRoots(repository, environment, signal),
+        signal,
+      );
+      const roots = protect([...protectedRoot, ...current]);
+      await recheck?.({ environment, protectedRoot: roots, signal });
+      if (!isDeepStrictEqual(await resolveState(), state))
+        throw new InvalidTargetError(
+          "The workbench state directory changed after preview. Review the import again.",
+        );
+      await verify(repository);
+      return roots;
+    }
+    return async () => {
+      if (!verify)
+        return abortable(() => execute(options, [command], payload), signal);
+      const roots = await verifyDestination();
+      signal?.throwIfAborted();
+      if (command === "read-external-versions")
+        return abortable(
+          () =>
+            execute({ ...options, protectedRoot: roots }, [command], payload),
           signal,
         );
-        roots = await protect([...roots, ...current]);
-      }
-      return abortable(() => {
-        signal?.throwIfAborted();
-        return execute(
-          { ...options, protectedRoot: roots },
-          [command],
-          payload,
-        );
-      }, signal);
+      // After the helper receives commit approval, await its actual result.
+      return execute(
+        {
+          ...options,
+          protectedRoot: roots,
+          verifyImport: async () => {
+            await verifyDestination();
+          },
+        },
+        [command],
+        payload,
+      );
     };
   }
   return { repository, selectedPath: path, options, prepare };
@@ -892,6 +987,15 @@ export async function prepareNormalizedLocalImport(
   requireIdentity(settings.sourceKey, "Source key");
   const current = snapshotNormalizedFindings(input, checkStoredNumber);
   validateSourceEnvelope(current);
+  return prepareCustomLocalImport(current, settings, dependencies, references);
+}
+
+async function prepareCustomLocalImport(
+  current: ExternalFindings,
+  settings: NormalizedLocalImportOptions,
+  dependencies: LocalExternalImportDependencies,
+  references: readonly ExternalSourceRepository[],
+) {
   validateLocalFindings(current);
   validateSourceRecords(current, "custom");
 
@@ -914,8 +1018,8 @@ export async function prepareNormalizedLocalImport(
     dependencies,
     "import",
   );
-  let matched = false;
-  if (source) {
+  async function matches(options: CheckoutOptions) {
+    if (!source) return false;
     if (
       references.some((ref) => ref.platform && ref.platform !== platform) ||
       sources.some(({ url }) => !hostedRepositoryMatches(source, url))
@@ -925,9 +1029,9 @@ export async function prepareNormalizedLocalImport(
       );
     const { remotes } = await inspectHostedCheckout(
       context.repository,
-      context.options,
+      options,
     );
-    matched =
+    const matched =
       remotes?.some((remote) => hostedRepositoryMatches(source, remote)) ??
       false;
     if (
@@ -945,10 +1049,18 @@ export async function prepareNormalizedLocalImport(
       throw new CodexSecurityError(
         `Imported repository ${JSON.stringify(source.url)} does not match a configured fetch remote of ${context.repository}.`,
       );
+    return matched;
   }
-  return preparedLocalStorage(current, settings, context, matched, {
-    sourceRepositories: sources,
-  });
+  return preparedLocalStorage(
+    current,
+    settings,
+    context,
+    await matches(context.options),
+    {
+      sourceRepositories: sources,
+    },
+    matches,
+  );
 }
 
 // A scanner can repeat the same repository reference for every finding in a run.
@@ -1010,7 +1122,7 @@ export function checkNativeProvider(
 async function bindScannerCheckout(
   source: ExternalSourceRepository,
   name: string,
-  { repository, options }: Awaited<ReturnType<typeof localContext>>,
+  { repository, options }: { repository: string; options: CheckoutOptions },
   allowPlainDirectory = false,
 ) {
   const { hasMetadata, remotes } = await inspectHostedCheckout(
@@ -1051,7 +1163,7 @@ export async function prepareCrowdStrikeCloudReport(
     input,
     declared,
     references,
-    context.repository,
+    context,
     dependencies.signal,
     prefix,
   );
@@ -1134,12 +1246,7 @@ function captureLocalRepositories(
       if (intrinsic) for (const source of native) parsed.push(source);
       continue;
     }
-    const wiz = wizRepositoryClaims(
-      row,
-      "local",
-      mode,
-      file?.githubInventoryIds,
-    );
+    const wiz = wizRepositoryClaims(row, mode, file?.githubInventoryIds);
     const native = wiz.native ? [wiz.native] : [];
     if (wiz.native) {
       nativeSources.set(row, native);
@@ -1200,7 +1307,17 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
-  if (parsedInput === undefined) validateSourceEnvelope(current);
+  if (parsedInput === undefined) {
+    validateSourceEnvelope(current);
+    // Custom parsers used this name before the native reader existed.
+    if (provider === "apiiro" && !hasNativeApiiroData(current))
+      return prepareCustomLocalImport(
+        current,
+        options,
+        dependencies,
+        readerSources,
+      );
+  }
   validateLocalFindings(current, options.provider);
   checkTrivyReportProvider(options.provider, current.report);
   let dependabotSource: string | undefined;
@@ -1238,23 +1355,25 @@ export async function prepareLocalImport(
         ...readerSources,
         ...distinctSourceRepositories(parsedInput?.sourceRepositories ?? []),
       ],
-      context.repository,
+      { repository: context.repository, sourceKey: options.sourceKey },
       dependencies.signal,
     );
-    const bound = source
-      ? await bindScannerCheckout(
-          source,
-          local.name,
-          context,
-          provider === "crowdstrike",
-        )
-      : false;
+    const matches = (options: CheckoutOptions) =>
+      source
+        ? bindScannerCheckout(
+            source,
+            local.name,
+            { repository: context.repository, options },
+            provider === "crowdstrike",
+          )
+        : Promise.resolve(false);
     return preparedLocalStorage(
       current,
       options,
       context,
-      bound,
+      await matches(context.options),
       source ? { sourceRepositories: [source] } : {},
+      matches,
       chooseVersions,
     );
   }
@@ -1480,13 +1599,15 @@ export async function prepareLocalImport(
   }
   // Match references for native Platform rows using their hosted Git identity.
   const hosted = Array.from(hostedSources.values());
-  const hostedReferences = new Set(
-    references.filter((ref) =>
-      hosted.some((source) => semgrepReferenceMatches(source, ref.url)),
-    ),
-  );
-  const sharedReferences = new Set<ExternalSourceRepository>();
-  const ordinaryReferences = new Set<ExternalSourceRepository>();
+  // An ordinary row may share a hosted alias or require that particular
+  // spelling to prove its checkout identity.
+  const hostedReferences = new Map<
+    ExternalSourceRepository,
+    "hosted-only" | "shared" | "required"
+  >();
+  for (const ref of references)
+    if (hosted.some((source) => semgrepReferenceMatches(source, ref.url)))
+      hostedReferences.set(ref, "hosted-only");
   if (hostedReferences.size) {
     const { identify: ordinaryIdentity } = localRepositoryResolver(
       provider,
@@ -1525,12 +1646,10 @@ export async function prepareLocalImport(
       );
       for (const alias of hosted) {
         if (!shared(alias.fetch)) continue;
-        sharedReferences.add(alias.ref);
-        if (
+        const needed =
           required.get(undefined)?.(alias.fetch) ||
-          required.get(alias.ordinary)?.(alias.fetch)
-        )
-          ordinaryReferences.add(alias.ref);
+          required.get(alias.ordinary)?.(alias.fetch);
+        hostedReferences.set(alias.ref, needed ? "required" : "shared");
       }
     }
   }
@@ -1540,7 +1659,7 @@ export async function prepareLocalImport(
     const byKey = Map.groupBy(rows, (remote) => remote.key);
     const represented = new Set(rows.map((remote) => JSON.stringify(remote)));
     const aliases = readerSources
-      .filter((ref) => !hostedReferences.has(ref) || sharedReferences.has(ref))
+      .filter((ref) => hostedReferences.get(ref) !== "hosted-only")
       .map(({ url }) => identify(url))
       .filter((remote) => !represented.has(JSON.stringify(remote)));
     for (const [key, group] of Map.groupBy(aliases, (remote) => remote.key)) {
@@ -1561,7 +1680,8 @@ export async function prepareLocalImport(
         keys.has(identify(source.url).key)
       ) {
         strictSources.set(source.url, platformFor(source));
-        if (sharedReferences.has(source)) ordinaryReferences.add(source);
+        if (hostedReferences.get(source) === "shared")
+          hostedReferences.set(source, "required");
       }
   }
   if (inspector) {
@@ -1593,10 +1713,11 @@ export async function prepareLocalImport(
       "The reader's source repository does not match the selected Semgrep project.",
     );
   for (const source of [...(inspector ? [inspector] : []), ...references]) {
+    const role = hostedReferences.get(source);
     if (
       !ordinaryRowNeedsReferences &&
-      hostedReferences.has(source) &&
-      !ordinaryReferences.has(source)
+      role !== undefined &&
+      role !== "required"
     )
       continue;
     // A reader's platform must not loosen an operator-supplied Inspector map.
@@ -1721,21 +1842,26 @@ export async function prepareLocalImport(
   // A reader can identify the VCS for both a hosted project and an ordinary row.
   const { platformFor: loosePlatformFor } = localRepositoryResolver(
     provider,
-    [...ordinarySources, ...hostedReferences],
+    [...ordinarySources, ...hostedReferences.keys()],
     false,
   );
   const selected = manualSource ? new URL(manualSource) : undefined;
-  const matchesRepositoryRemote =
-    provider === "trivy"
-      ? await matchTrivyCheckout(
-          repository,
-          current,
-          references,
-          workbenchOptions,
-        )
-      : await requireMatchingRepository(repository, provider, {
-          ...workbenchOptions,
-          signal: dependencies.signal,
+  const trivySources =
+    provider === "trivy" ? localTrivySources(current, references) : undefined;
+  const checkmarxSource = checkmarx.projections.size
+    ? (url: string) => checkmarxKeys.has(identify(url).key)
+    : undefined;
+  // Recheck only the captured source claims. Neither preview mutations nor
+  // a previously cached list of fetch URLs can authorize the final write.
+  const matches = (
+    checkout: CheckoutOptions,
+    initial?: ExternalFindings,
+    cached?: readonly ConfiguredFetchRemote[],
+  ) =>
+    trivySources
+      ? matchTrivyCheckout(repository, trivySources, checkout, initial)
+      : requireMatchingRepository(repository, provider, {
+          ...checkout,
           sources: ordinarySources,
           independentUrls,
           strictSources,
@@ -1745,11 +1871,14 @@ export async function prepareLocalImport(
             bound ? platformFor(source) : loosePlatformFor(source),
           possibleSshHost:
             selected?.protocol === "https:" ? selected.hostname : undefined,
-          fetchRemotes,
-          isCheckmarxSource: checkmarx.projections.size
-            ? (url) => checkmarxKeys.has(identify(url).key)
-            : undefined,
+          fetchRemotes: cached,
+          isCheckmarxSource: checkmarxSource,
         });
+  const matchesRepositoryRemote = await matches(
+    workbenchOptions,
+    current,
+    fetchRemotes,
+  );
   let storedSources = [...references, ...ordinarySources, ...hosted];
   const [project] = hosted;
   if (
@@ -1805,6 +1934,7 @@ export async function prepareLocalImport(
             ]
           : undefined,
     },
+    matches,
     chooseVersions,
   );
 }
@@ -1826,11 +1956,20 @@ async function preparedLocalStorage(
   }: Awaited<ReturnType<typeof localContext<"import">>>,
   matchesRepositoryRemote: boolean,
   provenance: ExternalFindingProvenance,
+  matches: (options: CheckoutOptions) => Promise<boolean>,
   chooseVersions?: ChooseVersions,
 ): Promise<PreparedLocalExternalImport> {
   signal?.throwIfAborted();
+  // prepare captures the evidence as JSON. Give the preview the owned rows
+  // and keep only their keys and the summary inputs for later acknowledgments.
+  const disposition = externalImportDisposition(current);
+  const keys = current.findings.map(({ source_finding_id }) =>
+    findingKey(provider, source_finding_id),
+  );
+  const metadata = { ...current, findings: [] };
   const preview = {
-    ...cloneImportPreview(current),
+    ...cloneImportPreview(metadata),
+    findings: current.findings,
     repository,
     source: { provider, source_key: sourceKey },
   };
@@ -1876,21 +2015,28 @@ async function preparedLocalStorage(
     versions.some((row, index) => row.key !== sourceIds[index])
   )
     throw invalidSelection();
-  const store = prepare("store-checked-external-findings", {
-    ...proposal,
-    versions,
-  });
+  const store =
+    disposition === "ready" &&
+    prepare(
+      "store-checked-external-findings",
+      { ...proposal, versions },
+      async (options) => {
+        if ((await matches(options)) !== matchesRepositoryRemote)
+          throw new InvalidTargetError(
+            "The checkout's Git remotes changed after preview. Review the import again.",
+          );
+      },
+    );
   return {
     matchesRepositoryRemote,
     preview,
     async import() {
       signal?.throwIfAborted();
-      const disposition = externalImportDisposition(current);
       if (disposition === "failed")
-        throw new NoPublishableFindingsError(cloneImportPreview(current));
-      const { excluded, ...metadata } = importSummary(current);
-      const summary = { repository, ...metadata, excluded };
-      if (disposition !== "ready") {
+        throw new NoPublishableFindingsError(cloneImportPreview(metadata));
+      const { excluded, ...details } = importSummary(metadata);
+      const summary = { repository, ...details, ready: keys.length, excluded };
+      if (!store) {
         return {
           ...summary,
           findings: [],
@@ -1900,19 +2046,15 @@ async function preparedLocalStorage(
       const { importId, findings, counts } = storeReply.parse(await store());
       checkRows(findings, repository);
       if (
-        findings.length !== current.findings.length ||
+        findings.length !== keys.length ||
         counts.created + counts.updated + counts.unchanged !==
           findings.length ||
-        findings.some((row, index) => {
-          const id = current.findings[index]?.source_finding_id;
-          return (
-            id === undefined ||
+        findings.some(
+          (row, index) =>
             row.provider !== provider ||
             row.sourceKey !== sourceKey ||
-            findingKey(provider, row.sourceFindingId) !==
-              findingKey(provider, id)
-          );
-        })
+            findingKey(provider, row.sourceFindingId) !== keys[index],
+        )
       )
         throw new CodexSecurityError(
           "Workbench did not acknowledge the imported findings.",

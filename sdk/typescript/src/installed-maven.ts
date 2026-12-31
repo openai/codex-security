@@ -4,7 +4,7 @@ import { buffer } from "node:stream/consumers";
 import { crc32 } from "node:zlib";
 import { SaxesParser } from "saxes";
 import { fromBufferPromise, fromFdPromise } from "yauzl";
-import type { PackagePin } from "./dependency-leads.js";
+import type { PackagePin } from "./validation/package.js";
 import { MAX_ZIP_ENTRY_SIZE, MAX_ZIP_EXPANDED_SIZE } from "./runtime.js";
 
 export function mavenRelease(

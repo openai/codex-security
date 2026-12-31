@@ -13,7 +13,8 @@ import {
 } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
 import { requireSqliteText } from "./database";
-import { transaction } from "./transaction";
+import { findingRepository, importTransaction } from "./external-checkout";
+import { transaction, type SyncValue } from "./transaction";
 
 export interface ExternalFindingInput {
   source_finding_id: string;
@@ -65,14 +66,18 @@ function parseEvidence(json: string): ExternalFindingInput["evidence"] {
   return parseJson(json) as ExternalFindingInput["evidence"];
 }
 
-function fromRow(row: Record<string, unknown>) {
+function fromRow(
+  repository: string,
+  row: Record<string, unknown>,
+  evidence = parseEvidence(String(row.evidence_json)),
+) {
   return {
     id: String(row.id),
-    repository: String(row.repository),
+    repository,
     provider: String(row.provider),
     sourceKey: String(row.source_key),
     sourceFindingId: String(row.source_finding_id),
-    evidence: parseEvidence(String(row.evidence_json)),
+    evidence,
     assessment: { state: "not_assessed" as const },
     version: Number(row.version),
     createdAt: String(row.created_at),
@@ -177,28 +182,39 @@ export function externalVersions(
     requireText(id, "source ID");
     return input.provider === "tenzai" ? id.toLowerCase() : id;
   });
-  const read = (db?: DatabaseSync) => {
-    // Preview cannot migrate state. Before migration 53 there are no rows.
-    // Before 72 existing rows have no saved import membership or provenance.
-    const exists = db?.prepare(
-      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+  const absent = () => ({
+    versions: input.sourceIds.map((key) => ({ key, expected: null })),
+  });
+  const read = (db: DatabaseSync) => {
+    // A preview must not migrate the workbench or adopt path-only evidence.
+    if (
+      !db
+        .prepare(
+          "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='external_finding_checkouts'",
+        )
+        .get()
+    )
+      return absent();
+    const repository = findingRepository(db, input.repository, "publication");
+    if (!repository) return absent();
+    const group = { ...input, repository };
+    const storedIds = resolveAliases(db, group, new Set(keys));
+    const find = db.prepare(
+      findingWithProvenance + " WHERE f.id=? AND f.repository=?",
     );
-    if (!exists?.get("external_source_reports")) db = undefined;
-    const storedIds = db && resolveAliases(db, input, new Set(keys));
-    const select = exists?.get("external_finding_import_members")
-      ? findingWithProvenance
-      : "SELECT f.*, NULL AS provenance_json FROM external_source_reports f";
-    const find = db?.prepare(select + " WHERE f.id=?");
     return {
       versions: input.sourceIds.map((key, index) => ({
         key,
         expected: pin(
-          find?.get(storedIds?.get(keys[index]!) ?? sourceId(input, key)),
+          find.get(
+            storedIds.get(keys[index]!) ?? sourceId(group, key),
+            repository,
+          ),
         ),
       })),
     };
   };
-  if (!lstatSync(path, { throwIfNoEntry: false })) return read();
+  if (!lstatSync(path, { throwIfNoEntry: false })) return absent();
   return withReadOnlyDatabase(path, (db) =>
     transaction(db, "BEGIN", () => read(db)),
   );
@@ -209,6 +225,7 @@ export function storeCheckedExternalFindings(
   database: DatabaseSync,
   input: ExternalFindingsImport & { versions: Versions },
   timestamp: string,
+  beforeCommit?: () => SyncValue,
 ) {
   const { versions } = input;
   if (
@@ -226,13 +243,20 @@ export function storeCheckedExternalFindings(
     )
   )
     throw Error("A reviewed version or absence is required for each finding.");
-  return storeExternalFindings(database, input, timestamp, versions);
+  return storeExternalFindings(
+    database,
+    input,
+    timestamp,
+    beforeCommit,
+    versions,
+  );
 }
 
 export function storeExternalFindings(
   database: DatabaseSync,
   input: ExternalFindingsImport,
   timestamp: string,
+  beforeCommit?: () => SyncValue,
   versions?: Versions,
 ): {
   importId?: string;
@@ -274,86 +298,95 @@ export function storeExternalFindings(
     requireFiniteNumbers(finding.evidence);
     const evidenceJson = stringifyJson(finding.evidence, 0);
     return {
-      id: sourceId(input, finding.source_finding_id),
       key,
       sourceFindingId: finding.source_finding_id,
       evidenceJson,
     };
   });
 
-  return transaction(database, "BEGIN IMMEDIATE", () => {
-    const storedIds = resolveAliases(database, input, sourceIds);
-    const importId = randomUUID();
-    database
-      .prepare(
-        `INSERT INTO external_finding_imports
+  return importTransaction(
+    database,
+    input.repository,
+    (repository) => {
+      const group = { ...input, repository };
+      const storedIds = resolveAliases(database, group, sourceIds);
+      const importId = randomUUID();
+      database
+        .prepare(
+          `INSERT INTO external_finding_imports
        (id, repository, created_at, provider, source_key, provenance_json, selection_json, checked_writer)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        importId,
-        input.repository,
-        timestamp,
-        input.provider,
-        input.sourceKey,
-        provenanceJson,
-        selectionJson,
-        versions ? 1 : 0,
+        )
+        .run(
+          importId,
+          repository,
+          timestamp,
+          input.provider,
+          input.sourceKey,
+          provenanceJson,
+          selectionJson,
+          versions ? 1 : 0,
+        );
+      const stored = database.prepare(
+        `${findingWithProvenance} WHERE f.id = ?`,
       );
-    const stored = database.prepare(`${findingWithProvenance} WHERE f.id = ?`);
-    const write = database.prepare(
-      `INSERT INTO external_source_reports
+      const write = database.prepare(
+        `INSERT INTO external_source_reports
        (id, repository, provider, source_key, source_finding_id, evidence_json, version, created_at, updated_at, checked_import_id)
        VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET evidence_json = excluded.evidence_json,
          checked_import_id = excluded.checked_import_id,
          version = external_source_reports.version + 1, updated_at = excluded.updated_at
-       RETURNING *`,
-    );
-    const findings = entries.map((entry, index) => {
-      const id = storedIds.get(entry.key) ?? entry.id;
-      const previous = stored.get(id);
-      if (previous && previous.provenance_json === provenanceJson) {
-        const finding = fromRow(previous);
-        if (
-          previous.evidence_json === entry.evidenceJson ||
-          isDeepStrictEqual(finding.evidence, parseEvidence(entry.evidenceJson))
-        ) {
-          counts.unchanged++;
-          return finding;
+       RETURNING id, repository, provider, source_key, source_finding_id, version, created_at, updated_at`,
+      );
+      const findings = entries.map((entry, index) => {
+        const id =
+          storedIds.get(entry.key) ?? sourceId(group, entry.sourceFindingId);
+        const previous = stored.get(id);
+        const evidence = parseEvidence(entry.evidenceJson);
+        if (previous && previous.provenance_json === provenanceJson) {
+          const old =
+            previous.evidence_json === entry.evidenceJson
+              ? evidence
+              : parseEvidence(String(previous.evidence_json));
+          if (isDeepStrictEqual(old, evidence)) {
+            counts.unchanged++;
+            return fromRow(input.repository, previous, old);
+          }
         }
-      }
-      if (
-        versions &&
-        !isDeepStrictEqual(versions[index]!.expected, pin(previous))
-      )
-        throw Error(
-          "Stored finding changed since preview. Review the import again.",
-        );
-      const row = write.get(
-        id,
-        input.repository,
-        input.provider,
-        input.sourceKey,
-        entry.sourceFindingId,
-        entry.evidenceJson,
-        timestamp,
-        timestamp,
-        versions ? importId : null,
-      )!;
-      counts[previous ? "updated" : "created"]++;
-      return fromRow(row);
-    });
-    // The evidence guards accept this checked import ID only until its first
-    // member is recorded. Finish every evidence write before adding members.
-    const member = database.prepare(
-      "INSERT INTO external_finding_import_members (import_id, position, finding_id, version) VALUES (?, ?, ?, ?)",
-    );
-    findings.forEach(({ id, version }, position) =>
-      member.run(importId, position, id, version),
-    );
-    return { importId, findings, counts };
-  });
+        if (
+          versions &&
+          !isDeepStrictEqual(versions[index]!.expected, pin(previous))
+        )
+          throw Error(
+            "Stored finding changed since preview. Review the import again.",
+          );
+        const row = write.get(
+          id,
+          repository,
+          input.provider,
+          input.sourceKey,
+          entry.sourceFindingId,
+          entry.evidenceJson,
+          timestamp,
+          timestamp,
+          versions ? importId : null,
+        )!;
+        counts[previous ? "updated" : "created"]++;
+        return fromRow(input.repository, row, evidence);
+      });
+      // The evidence guards accept this checked import ID only until its first
+      // member is recorded. Finish every evidence write before adding members.
+      const member = database.prepare(
+        "INSERT INTO external_finding_import_members (import_id, position, finding_id, version) VALUES (?, ?, ?, ?)",
+      );
+      findings.forEach(({ id, version }, position) =>
+        member.run(importId, position, id, version),
+      );
+      return { importId, findings, counts };
+    },
+    beforeCommit,
+  );
 }
 
 export function listExternalImports(
@@ -369,7 +402,7 @@ export function listExternalImports(
      FROM external_finding_imports i WHERE i.repository = ?
      ORDER BY i.created_at DESC, i.rowid DESC`,
       )
-      .all(selection.repository),
+      .all(findingRepository(database, selection.repository, "history")),
   };
 }
 
@@ -378,21 +411,23 @@ export function listExternalFindings(
   selection: ExternalFindingSelection,
 ) {
   requireRepository(selection?.repository);
-  const { repository, id, importId, findings: versions } = selection;
+  const { repository: path, id, importId, findings: versions } = selection;
   if (importId === undefined && versions === undefined) {
     if (id !== undefined) requireText(id, "id");
+    const repository = findingRepository(database, path, "history");
     const lookup = "SELECT * FROM external_source_reports WHERE repository = ?";
     const rows =
       id === undefined
         ? database.prepare(`${lookup} ORDER BY created_at, id`).all(repository)
         : database.prepare(`${lookup} AND id = ?`).all(repository, id);
-    return { findings: rows.map(fromRow) };
+    return { findings: rows.map((row) => fromRow(path, row)) };
   }
   if (id !== undefined || (importId !== undefined && versions !== undefined))
     throw new TypeError(
       "Select either an import or a list of finding versions.",
     );
   return transaction(database, "BEGIN", () => {
+    const repository = findingRepository(database, path, "publication");
     let summary: Record<string, unknown> = {};
     let pins: string, input: string;
     if (importId !== undefined) {
@@ -448,7 +483,7 @@ export function listExternalFindings(
     }
     const findings = rows.map((row) => {
       return {
-        ...fromRow(row),
+        ...fromRow(path, row),
         ...(row.provenance_json != null && {
           provenance: parseJson(String(row.provenance_json)),
         }),

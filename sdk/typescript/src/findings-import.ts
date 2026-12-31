@@ -90,9 +90,11 @@ export async function parseImportedFindings(
         scanId: "import",
         ...payload,
       };
-  const schema = JSON.parse(
+  const schema: unknown = JSON.parse(
     await readFile(join(pluginRoot, "schemas", "findings.schema.json"), "utf8"),
   );
+  if (!isRecord(schema))
+    throw new CodexSecurityError("Expected a findings schema object.");
   const validate = new Ajv2020({ strict: false }).compile<FindingsDocument>(
     schema,
   );

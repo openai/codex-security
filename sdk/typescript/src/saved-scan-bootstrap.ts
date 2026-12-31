@@ -2,7 +2,7 @@ import { z } from "zod";
 import { repositoryOrigin } from "./repository-origin.js";
 import { openSqliteDatabase } from "./sqlite.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import { scanUuid } from "./workbench-arguments.js";
+import { scanLookup, shortScanPrefixMessage } from "./workbench-arguments.js";
 import { isRecord, nodeErrorCode } from "./record.js";
 import type { JsonValue } from "./config.js";
 import { environmentEntry } from "./auth.js";
@@ -350,7 +350,7 @@ export function readSavedScanLifecycle(
         "SELECT snapshot FROM scan_lifecycles WHERE scan_id = ?",
         scanId,
       );
-      return row && JSON.parse(row.snapshot);
+      return row && (JSON.parse(row.snapshot) as unknown);
     },
     0,
   );
@@ -400,11 +400,11 @@ function exactTargets(
   database: SnapshotDatabase,
   requestedId: string | { workflowId: string },
 ): ScanTarget[] {
-  function select(where: string, ...parameters: (string | number)[]) {
+  function select(where: string, parameter: string) {
     return readRows<{ target: string }>(
       database,
       `SELECT json_object(${scanIdentity}) AS target FROM scans ${where}`,
-      ...parameters,
+      parameter,
     ).map(({ target }) => JSON.parse(target) as ScanTarget);
   }
   if (typeof requestedId !== "string") {
@@ -416,18 +416,11 @@ function exactTargets(
       requestedId.workflowId,
     );
   }
-  const id = scanUuid(requestedId, "lookup");
-  if (id) return select("WHERE scans.id = ?", id);
-  const length = Array.from(requestedId).length;
-  if (length < 8)
-    throw new CodexSecurityError(
-      "Scan ID prefixes must be at least eight characters.",
-    );
-  return select(
-    "WHERE substr(scans.id, 1, ?) = ? LIMIT 2",
-    length,
-    requestedId.toLowerCase(),
-  );
+  const lookup = scanLookup(requestedId);
+  if (!lookup) throw new CodexSecurityError(shortScanPrefixMessage);
+  if (lookup.uuid !== undefined)
+    return select("WHERE scans.id = ?", lookup.uuid);
+  return select("WHERE instr(scans.id, ?) = 1 LIMIT 2", lookup.prefix);
 }
 
 function tableColumns(database: SnapshotDatabase, table: string): Set<string> {

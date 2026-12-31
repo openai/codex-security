@@ -1,5 +1,3 @@
-import { stat } from "node:fs/promises";
-import { InvalidTargetError } from "./errors.js";
 import {
   cloudRepositoryUrlKey,
   repositoryUrlKey,
@@ -12,6 +10,7 @@ import {
 import {
   distinctSourceRepositories,
   prepareLocalImport,
+  selectLocalImportRepository,
   type LocalExternalImportDependencies,
   type NormalizedLocalImportOptions,
 } from "./external-findings-local.js";
@@ -33,8 +32,9 @@ export async function prepareLocalExternalImport(
   options: LocalExternalImportOptions,
   dependencies: LocalExternalImportDependencies = {},
 ) {
-  const { environment, runWorkbench, signal } = dependencies;
+  const { runWorkbench, signal } = dependencies;
   signal?.throwIfAborted();
+  const environment = { ...(dependencies.environment ?? process.env) };
   const settings = snapshotImportOptions(options);
   const readerSources = distinctSourceRepositories(
     snapshotSourceRepositories(dependencies.sourceRepositories),
@@ -44,10 +44,9 @@ export async function prepareLocalExternalImport(
     process.cwd(),
     environment,
   );
-  const selected = await abortable(
-    () => stat(requested, { bigint: true }).catch(() => null),
-    signal,
-  );
+  const verifyRepository =
+    dependencies.verifyRepository ??
+    (await selectLocalImportRepository(requested, signal));
   const local = { repository: requested, references: readerSources, signal };
   const parsed = await abortable(
     () => readExternalFindings(path, settings, "local", local),
@@ -91,21 +90,10 @@ export async function prepareLocalExternalImport(
   const prepared = await prepareLocalImport(
     parsed.findings,
     normalizedOptions,
-    { environment, runWorkbench, signal },
+    { environment, runWorkbench, signal, verifyRepository },
     readerSources,
     { sourceRepositories, githubInventoryIds: parsed.githubInventoryIds },
   );
-  const destination = await abortable(
-    () => stat(prepared.preview.repository, { bigint: true }),
-    signal,
-  );
-  if (
-    !selected ||
-    selected.dev !== destination.dev ||
-    selected.ino !== destination.ino
-  )
-    throw new InvalidTargetError(
-      `Repository path changed while reading external findings: ${requested}`,
-    );
+  await verifyRepository(prepared.preview.repository);
   return prepared;
 }
