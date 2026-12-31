@@ -62,15 +62,15 @@ const rulesOutDefect = anyOf(
   raw`${negation}(?:${accepted.source}|${reuse.source}|allow|permit|process|authori[sz]|used\b|valid\b)`,
 );
 
-// A contrast can put the positive claim on either side of the rejection.
+// A contrast can reject the preceding condition within the same sentence.
 function defectClaims(text) {
   return text
-    .split(/[.!?;](?:\s+|$)|\b(?:but|although|though|whereas|while) /i)
-    .map((clause) => {
+    .split(/[.!?;](?:\s+|$)/)
+    .map((sentence) => {
       // A rejection applies to the preceding list or condition. Keep any
       // earlier completed claim together with the evidence leading up to it.
-      const parts = clause.split(
-        /,| and (?=(?:do|does|did)(?: not|n['’]t) |never |fails? to |(?:accept|reject)s? )/i,
+      const parts = sentence.split(
+        /,|\b(?:but|although|though|whereas|while) | and (?=(?:do|does|did)(?: not|n['’]t) |never |fails? to |(?:accept|reject)s? )/i,
       );
       const kept = [];
       let complete = 0;
