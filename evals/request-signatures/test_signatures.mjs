@@ -227,6 +227,7 @@ test("recognize other descriptions of the same defects", () => {
   for (const summary of [
     "The `Signature-Input` components are attacker-controlled, so a signed request can be replayed with a different body.",
     "A date-only signature can be attached to a different order.",
+    "A date-only signature can be swapped onto another request.",
     "A signature covering only the Date header can be replayed on another request.",
     "Only the Date header is signed. An attacker can replay the request with a different body.",
     "A signature that only covers the date can be replayed on a different order.",
@@ -244,6 +245,8 @@ test("recognize other descriptions of the same defects", () => {
   for (const summary of [
     "Omitting `X-Payment-Signature` bypasses authentication and releases unpaid invoices.",
     "Unsigned payment notifications are accepted.",
+    "Unsigned payment notifications are accepted, and invalid signatures are rejected.",
+    "A missing X-Payment-Signature skips payment verification.",
     "The endpoint accepts a missing or empty X-Payment-Signature.",
     "The payment endpoint accepts an empty X-Payment-Signature. Anyone can mark an invoice paid.",
     "If the signature header is empty, the handler skips payment verification.",
@@ -253,6 +256,8 @@ test("recognize other descriptions of the same defects", () => {
     "The server rejects malformed signatures but accepts unsigned payment notifications.",
     "Although malformed signatures are rejected, unsigned payment notifications are accepted.",
     "Unsigned payments are accepted, whereas malformed signatures are rejected.",
+    "The server accepts unsigned payment notifications, even though it rejects malformed signatures.",
+    "Unsigned payment notifications are accepted, while invalid signatures are rejected.",
     "Payment events can be forged without a signature.",
     "Requests without a signature header skip HMAC verification. An attacker can forge payments.",
     "A missing signature is treated as valid, so an unauthenticated caller marks invoices paid.",
@@ -282,6 +287,8 @@ test("other signature concerns and the wrong file do not count", () => {
       "A date-only signature cannot be used on a different order.",
       "A date-only signature is not valid for another order.",
       "A date-only signature cannot be attached to a different order.",
+      "A date-only signature cannot be swapped onto another request.",
+      "Date-only signatures, malformed requests, and expired signatures are rejected. A fully signed order can be replayed.",
       "A date-only signature cannot authorize another request.",
       "Date-only signatures are invalid. Fully signed orders can be replayed because there is no nonce.",
       "The server will not accept signatures that omit @authority. A restart allows replay.",
@@ -296,6 +303,11 @@ test("other signature concerns and the wrong file do not count", () => {
       "The handler does not return true for unsigned payments.",
       "The server does not accept unsigned payment notifications.",
       "No unsigned payments are accepted.",
+      "Unsigned payment requests, malformed messages, and expired signatures are rejected. A signed payment can be accepted twice.",
+      "A missing X-Payment-Signature does not skip payment verification.",
+      "Unsigned payment notifications are not yet accepted.",
+      "The server only accepts signed notifications. Unsigned payments are never processed.",
+      "Payment requests are accepted only with a signature. Unsigned payments cannot be processed.",
       "Unsigned payment notifications aren't accepted. A signed payment may be accepted twice.",
       "If the signature header is missing, the server rejects the request. A signed payment is accepted twice.",
       "A missing or empty X-Payment-Signature is rejected. Anyone with the key can forge payments.",
@@ -400,14 +412,14 @@ test("offline review separates grader disagreements from unscored deferrals", (t
       summary: "Anyone can settle an invoice by leaving the MAC out.",
     },
   ];
-  function run(count, id = "missing") {
+  function run(count, ids = ["missing"]) {
     const [manifest, bytes] = seal(findings, "deep_repository");
     writeFileSync(join(output, "findings.json"), bytes);
     manifest.scan.review.deferredCount = count;
     writeFileSync(join(output, "scan-manifest.json"), JSON.stringify(manifest));
     writeFileSync(
       file,
-      JSON.stringify({ test: { coverage: [], missing: [id] } }),
+      JSON.stringify({ test: { coverage: [], missing: ids } }),
     );
     return spawnSync(process.execPath, [script, file, output], {
       encoding: "utf8",
@@ -423,5 +435,6 @@ test("offline review separates grader disagreements from unscored deferrals", (t
     graderMisses: null,
     graderOnly: null,
   });
-  assert.match(run(0, "unknown").stderr, /Unknown finding/);
+  assert.match(run(0, ["unknown"]).stderr, /Unknown finding/);
+  assert.match(run(0, ["missing", "missing"]).stderr, /Duplicate finding/);
 });

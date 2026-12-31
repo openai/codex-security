@@ -96,7 +96,8 @@ node evals/request-signatures/review.mjs reviews.json "$study"/*/case-*/output
 
 This regrades every saved report with the same code, without model calls.
 Each reviewed scan must have one output directory. Finding IDs must be
-unique in that report, and every ID in the review must appear there.
+unique in that report. List each ID at most once per defect, and use only
+IDs from that report.
 For each defect, recheck `graderMisses` (IDs only you identified) and
 `graderOnly` (IDs only the grader identified). Both are `null` when work
 was deferred. Keep the manual observations from those reports, but

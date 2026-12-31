@@ -25,11 +25,14 @@ const rows = outputs.map((output) => {
   const ids = new Set(findings.map((f) => f.findingId));
   const row = { scanId, digest, mode, deferredCount };
   for (const key of ["coverage", "missing"]) {
-    assert.ok(
-      Array.isArray(review[key]),
-      `Missing ${key} review for ${scanId}`,
+    const manual = review[key];
+    assert.ok(Array.isArray(manual), `Missing ${key} review for ${scanId}`);
+    const selected = new Set(manual);
+    assert.equal(
+      selected.size,
+      manual.length,
+      `Duplicate finding in ${key} for ${scanId}`,
     );
-    const manual = [...new Set(review[key])];
     for (const id of manual)
       assert.ok(ids.has(id), `Unknown finding ${id} for ${scanId}`);
     row[key] = {
@@ -37,7 +40,7 @@ const rows = outputs.map((output) => {
       graderMisses: hits
         ? manual.filter((id) => !hits[key].includes(id))
         : null,
-      graderOnly: hits ? hits[key].filter((id) => !manual.includes(id)) : null,
+      graderOnly: hits ? hits[key].filter((id) => !selected.has(id)) : null,
     };
   }
   return row;

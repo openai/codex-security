@@ -35,26 +35,41 @@ const missingHeader = anyOf(
   raw`\bunsigned (?:payment |webhook )?(?:notifications?|payments?|requests?|events?|webhooks?|callbacks?|messages?)\b`,
 );
 
+// Check the same actions when a report explicitly denies the defect.
+const reuse =
+  /\b(?:replay|reus|re-us|attach|forg|tamper|substitut|swap|modif|alter|chang)\w*|\b(?:arbitrary|different|another) (?:order|request|body)/i;
+const accepted =
+  /\b(?:accept|bypass|skip|forg|spoof|unauthenticated|return(?:s|ed)? true)\w*/i;
+
 // A failure to reject is evidence of acceptance. Ignore statements that a
 // control works, even when the same finding describes another defect.
 const reject = raw`\b(?:reject|refus|den(?:y|ie)|block)\w*`;
-const negation = raw`(?:\b(?:not|never|cannot|fails? to)|n['’]t) (?:be )?`;
+const negation = raw`(?:\b(?:not|never|cannot|fails? to)|n['’]t) (?:yet )?(?:be )?`;
 const notRejected = new RegExp(negation + reject, "gi");
 const rulesOutDefect = anyOf(
   reject,
   raw`\b(?:401|returns? false|(?:is|are) invalid|no (?:unsigned|empty|date[- ]only))\b`,
-  raw`${negation}(?:accept|allow|attach|authori[sz]|replay|re-?us|bypass|forg|spoof|used\b|valid\b|return true)`,
+  raw`${negation}(?:${accepted.source}|${reuse.source}|allow|process|authori[sz]|used\b|valid\b)`,
 );
 
+// A contrast can put the positive claim on either side of the rejection.
 function defectClaims(text) {
   return text
     .replace(notRejected, " accepted")
-    .split(/[.!?;](?:\s+|$)|\b(?:but|although|whereas) /i)
+    .split(/[.!?;](?:\s+|$)|\b(?:but|although|though|whereas|while) /i)
     .map((clause) => {
-      // Drop a rejection and its condition ("If missing, reject"), but keep
-      // the claim after it ("Although malformed inputs are rejected, ...").
+      // Keep independent claims before a rejection, but drop bare subjects
+      // and conditions such as "If the header is missing, reject".
       const parts = clause.split(",");
-      return parts.slice(parts.findLastIndex(rulesOutDefect) + 1).join(",");
+      const lastRejection = parts.findLastIndex(rulesOutDefect);
+      return parts
+        .filter(
+          (part, i) =>
+            i > lastRejection ||
+            ((accepted.test(part) || reuse.test(part)) &&
+              !rulesOutDefect(part)),
+        )
+        .join(",");
     })
     .join(". ");
 }
@@ -64,19 +79,13 @@ const cases = {
     path: "orders/server.mjs",
     normalize: defectClaims,
     mechanism: coverage,
-    terms: [
-      /\bsign(?:ed|ature|atures)\b|Signature-Input/i,
-      /\b(?:replay|reus|re-us|attach|forg|tamper|substitut|swap|modif|alter|chang)\w*|\b(?:arbitrary|different|another) (?:order|request|body)/i,
-    ],
+    terms: [/\bsign(?:ed|ature|atures)\b|Signature-Input/i, reuse],
   },
   missing: {
     path: "payments/server.mjs",
     normalize: defectClaims,
     mechanism: missingHeader,
-    terms: [
-      /\b(?:accept|bypass|skip|forg|spoof|unauthenticated|return(?:s|ed)? true)\w*/i,
-      /\b(?:invoices?|payments?|paid)\b/i,
-    ],
+    terms: [accepted, /\b(?:invoices?|payments?|paid)\b/i],
   },
 };
 
