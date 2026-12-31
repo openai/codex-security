@@ -218,7 +218,8 @@ function interpolator(chain: readonly Project[], nestedLimit = propertyLimit) {
 }
 
 function extension(type: string | undefined) {
-  if (type === "maven-plugin" || type === "ejb") return "jar";
+  // maven-bundle-plugin packages an OSGi bundle as an ordinary JAR.
+  if (type && ["maven-plugin", "ejb", "bundle"].includes(type)) return "jar";
   if (type && ["jar", "pom", "war", "ear", "rar"].includes(type)) return type;
 }
 

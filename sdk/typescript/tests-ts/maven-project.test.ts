@@ -267,11 +267,12 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
     "pom.xml": pom(
       "root",
       "<properties><apps>nested</apps></properties>" +
-        modules("lib", "pom-only", "plugin", "${apps}", "shared"),
+        modules("lib", "pom-only", "plugin", "bundle", "${apps}", "shared"),
     ),
     "lib/pom.xml": library("lib"),
     "pom-only/pom.xml": library("pom-only", "<packaging>pom</packaging>"),
     "plugin/pom.xml": library("plugin", "<packaging>maven-plugin</packaging>"),
+    "bundle/pom.xml": library("bundle", "<packaging>bundle</packaging>"),
     "nested/pom.xml": pom("nested", modules("local", "external")),
     "nested/local/pom.xml": pom(
       "local",
@@ -280,6 +281,8 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
         dependency("lib", "1.0", "<type>pom</type>"),
         dependency("pom-only", "1.0", "<type>pom</type>"),
         dependency("plugin", "1.0"),
+        dependency("bundle", "1.0"),
+        dependency("bundle", "1.0", "<type>bundle</type>"),
       ),
     ),
     "nested/external/pom.xml": pom(
@@ -292,7 +295,7 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
     ),
     "standalone/pom.xml": pom(
       "standalone",
-      dependencies(dependency("lib", "1.0")),
+      dependencies(dependency("lib", "1.0"), dependency("bundle", "1.0")),
     ),
     // The second build also includes this consumer, but does not supply lib.
     "other/pom.xml": pom("other", modules("../shared")),
@@ -303,6 +306,7 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
       "org.example:lib@1.0",
       ["nested/external/pom.xml", "shared/pom.xml", "standalone/pom.xml"],
     ],
+    ["org.example:bundle@1.0", ["standalone/pom.xml"]],
     ["org.example:pom-only@1.0", ["nested/external/pom.xml"]],
     ["org.example:plugin@1.0", ["nested/external/pom.xml"]],
   ]);
