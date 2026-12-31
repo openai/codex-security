@@ -562,12 +562,8 @@ test(
     const bin = join(dir, "bin");
     mkdirSync(bin);
     symlinkSync(gitPath, join(bin, "git"));
-    t.after(
-      replaceEnvironment({
-        PATH: bin + ":/usr/bin",
-        CODEX_SECURITY_GIT: undefined,
-      }),
-    );
+    t.after(replaceEnvironment({ PATH: bin + ":/usr/bin" }));
+    delete process.env.CODEX_SECURITY_GIT;
     assert.equal(scope(root)?.checkout?.git, join(bin, "git"));
 
     // A link loop also stops the root user, unlike missing permissions.
