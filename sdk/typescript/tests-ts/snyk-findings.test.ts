@@ -67,6 +67,16 @@ test("SARIF identity follows the project across exports and reordered runs", () 
   );
   expect(new Set(original).size).toBe(2);
   const api = run("workspace/api/1/new");
+
+  // Older exports omit the run index. Removing a project from the report
+  // must not change the remaining project's ID.
+  const web = run("workspace/web/next");
+  const unindexed = run("workspace/api/next");
+  expect(ids(sarif(web, unindexed))).toEqual(original.toReversed());
+  expect(ids(sarif(unindexed))).toEqual([original[0]!]);
+  expect(ids(sarif(api, web))).toEqual(original);
+  expect(sarif(api, unindexed).excluded).toHaveLength(2);
+
   api.tool.driver.rules[0]!.shortDescription.text = "Updated (CVSS 9.8)";
   const report = sarif(run("workspace/web/0/new"), {
     ...api,
@@ -79,53 +89,16 @@ test("SARIF identity follows the project across exports and reordered runs", () 
     packages: [{ manifest_path: null }],
     source_data: { run: { properties: { path: "/another/checkout" } } },
   });
+  // Only the final numeric segment before the timestamp is an index.
+  expect(ids(sarif(run("team/2024/app/first")))).toEqual(
+    ids(sarif(run("team/2024/app/1/new"))),
+  );
+  expect(sarif(run("team/1/first"), run("team/2/new")).excluded).toHaveLength(
+    2,
+  );
   const duplicate = sarif(run("0/first"), run("1/new"));
   expect(duplicate.findings).toEqual([]);
   expect(duplicate.excluded.map(({ position }) => position)).toEqual([1, 2]);
-});
-
-test("imports SARIF from several projects when their run IDs have no index", () => {
-  const run = (id: string, rule = "SNYK-EXAMPLE-1") => {
-    const entry = snykSarif().runs[0]!;
-    entry.automationDetails.id = "Snyk/Open Source/" + id;
-    entry.tool.driver.rules[0]!.id = entry.results[0]!.ruleId = rule;
-    return entry;
-  };
-  const names = ["com.acme:api", "github.com/acme/app/v2", "team/2024/web"];
-  const report = sarif(...names.map((name) => run(name + "/first")));
-  expect(report.excluded).toEqual([]);
-  expect(new Set(ids(report)).size).toBe(names.length);
-  const next = sarif(...names.toReversed().map((name) => run(name + "/next")));
-  expect(ids(next)).toEqual(ids(report).toReversed());
-
-  // An ID that already imported does not change, even beside a shared advisory.
-  const [saved] = ids(sarif(run("export-time")));
-  expect(ids(sarif(run("com.acme:api/first")))).toEqual([saved!]);
-  const mixed = sarif(
-    run("com.acme:api/first"),
-    run("com.acme:web/first"),
-    run("com.acme:web/first", "SNYK-EXAMPLE-2"),
-  );
-  expect(ids(mixed)).toHaveLength(3);
-  expect(ids(mixed).slice(2)).toEqual(
-    ids(sarif(run("export-time", "SNYK-EXAMPLE-2"))),
-  );
-  const [withIndex] = ids(sarif(run("com.acme:api/0/first")));
-  const combined = sarif(
-    run("com.acme:api/0/first"),
-    run("com.acme:api/first"),
-    run("com.acme:web/first"),
-  );
-  expect(combined.excluded).toEqual([]);
-  expect(ids(combined)[0]).toBe(withIndex!);
-
-  // Repeated projects and names that end in a number remain ambiguous.
-  for (const pair of [
-    ["com.acme:api/first", "com.acme:api/next"],
-    ["acme/1/first", "acme/2/first"],
-    ["1/first", "2/first"],
-  ])
-    expect(sarif(...pair.map((id) => run(id))).excluded).toHaveLength(2);
 });
 
 test("retains literal manifest bytes in SARIF identity and evidence", () => {

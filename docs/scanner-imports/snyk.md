@@ -106,6 +106,18 @@ with direct URIs for any manifest locations. Indexed and base-relative
 manifest locations are unsupported.
 [Snyk Open Source SARIF formatter](https://github.com/snyk/cli/blob/main/src/lib/formatters/open-source-sarif-output.ts)
 
+The project name, advisory and set of manifest URIs identify a SARIF finding.
+The reader ignores the export timestamp and treats a final numeric path
+component before it as a run index. If a project name itself ends in a
+numeric component and the export omits the index, use separate reports
+and source keys for projects that would otherwise collide.
+
+Earlier imports of named runs without an index omitted the project from
+the source ID. Finish any pending Cloud publication of those files before
+upgrading. Reading the file again uses the new ID, so it can create a
+separate record and cannot resume the old request. Existing records and
+receipts remain stored.
+
 ## Existing issues from Snyk
 
 Set
