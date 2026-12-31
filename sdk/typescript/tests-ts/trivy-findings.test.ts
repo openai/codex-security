@@ -422,6 +422,27 @@ test("affected versions of a package in one lockfile share a finding that keeps 
   });
 });
 
+test("repeated Trivy matches preserve invalid positions, severity and per-result inventory", () => {
+  const report = trivyReport();
+  const result = report.Results[0]!;
+  const row = { ...result.Vulnerabilities[0]!, Custom: null };
+  const invalid = { ...row, Custom: Infinity };
+  const critical = { ...row, Severity: "CRITICAL" };
+  const other = structuredClone(result);
+  other.Packages[0]!.Locations = [{ StartLine: 40, EndLine: 45 }];
+  other.Vulnerabilities = [row];
+  result.Vulnerabilities = [row, invalid, critical, { ...row }, invalid];
+  report.Results.push(other);
+  const { read, findings, excluded } = normalizeAtRoot(report);
+  expect(read).toBe(6);
+  expect(excluded.map(({ position }) => position)).toEqual([2, 5]);
+  expect(findings).toHaveLength(1);
+  const { evidence } = findings[0]!;
+  expect(evidence.severity).toBe("critical");
+  expect(evidence.locations?.map(({ line }) => line)).toEqual([12, 40]);
+  expect(evidence.source_data?.["additional_matches"]).toHaveLength(2);
+});
+
 test("an invalid version is excluded alone and an oversized Cloud finding reports each source row", () => {
   const report = trivyReportWithTwoVersions();
   const [vuln, second] = report.Results[0]!.Vulnerabilities;

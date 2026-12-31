@@ -32,6 +32,7 @@ import {
   snykPluginExport,
   snykSarif,
 } from "./support/snyk-import-fixtures.js";
+import { trivyReport } from "./support/trivy-import-fixtures.js";
 import { csvReport, csvRow } from "./support/wiz-csv-fixture.js";
 
 const repositoryUrl = "https://github.com/example/project";
@@ -302,7 +303,7 @@ test("local reports and findings need only fit in separate JSON strings", () => 
   expect(observations).toEqual(["report", "findings"]);
 });
 
-test("local numeric evidence and GitHub batches fit in a 64 MiB Node heap", () => {
+test("local numeric evidence, repeated Trivy matches and GitHub batches fit in a 64 MiB Node heap", () => {
   const sdk = join(import.meta.dir, "..");
   function run(entrypoint: string, script: string) {
     const source = execFileSync(
@@ -336,6 +337,21 @@ test("local numeric evidence and GitHub batches fit in a 64 MiB Node heap", () =
   `,
   );
   expect(direct).toBe("400000");
+
+  const trivy = run(
+    "trivy-findings",
+    `
+    const report = ${JSON.stringify(trivyReport())};
+    const result = report.Results[0];
+    result.Packages[0].Locations = Array.from({length: 1024}, (_, i) => ({StartLine: i + 1}));
+    result.Vulnerabilities = Array.from({length: 512}, () => structuredClone(result.Vulnerabilities[0]));
+    const output = module.exports.normalizeTrivyFindings(report, "local", ".");
+    const [finding] = output.findings;
+    const positions = output.report.trivySourceIds.filter(id => id === finding.source_finding_id);
+    process.stdout.write(JSON.stringify([output.read, output.findings.length, positions.length, finding.evidence.locations.length]));
+  `,
+  );
+  expect(JSON.parse(trivy)).toEqual([512, 1, 512, 1024]);
 
   for (const kind of ["alert", "advisory"] as const) {
     const alert = kind === "alert";

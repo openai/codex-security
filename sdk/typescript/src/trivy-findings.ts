@@ -1,6 +1,7 @@
 import { posix, sep } from "node:path";
 import {
   validateExternalEvidence,
+  validateExternalEvidenceJson,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
@@ -10,7 +11,7 @@ import {
   hostedRepositoryUrlKey,
   normalizeHostedGitRepositoryUrl,
 } from "./hosted-git-repository.js";
-import { canonicalJson, isRecord } from "./record.js";
+import { canonicalDigest, canonicalJson, isRecord } from "./record.js";
 import {
   locationLine,
   exclusionReason,
@@ -436,18 +437,25 @@ function groupVersions(
     string,
     { rows: ExternalFindingEvidence[]; positions: number[] }
   >();
+  const projected = new Map<string, Entry["result"]>();
   for (const [index, entry] of entries.entries()) {
     let id: string | null = null;
     try {
       const row = occurrence(entry, root);
       id = row.id;
-      // Reject malformed rows individually. Enforce Cloud limits on the full
-      // occurrence so an oversized match cannot silently lower its severity.
-      const evidence = validateExternalEvidence(project(row), "local");
       const group = groups.get(id) ?? { rows: [], positions: [] };
-      group.rows.push(evidence);
+      // Validate before comparing JSON so malformed values such as Infinity
+      // cannot masquerade as a previously accepted null.
+      const native = structuredClone(row.vulnerability);
+      validateExternalEvidenceJson(native, "local");
+      const key = canonicalDigest(native);
+      // Only repeats in the same result share the package inventory.
+      if (projected.get(key) !== row.result) {
+        group.rows.push(validateExternalEvidence(project(row), "local"));
+        projected.set(key, row.result);
+        groups.set(id, group);
+      }
       group.positions.push(index + 1);
-      groups.set(id, group);
     } catch (error) {
       output.excluded.push({
         position: index + 1,
