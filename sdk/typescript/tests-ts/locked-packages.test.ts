@@ -118,6 +118,10 @@ replace "example.org/other v1.0.0" => ../local`;
 
 test("broken lockfiles report parse failures instead of partial inventories", () => {
   for (const [path, text] of [
+    ["package-lock.json", "{invalid"],
+    ["package-lock.json", '{"packages":[]}'],
+    ["pnpm-lock.yaml", "packages:\n  foo@1.0.0: {"],
+    ["pnpm-lock/shards/packages/c.yaml", "foo@1.0.0: *anchor"],
     ["uv.lock", "[[package"],
     [
       "uv.lock",

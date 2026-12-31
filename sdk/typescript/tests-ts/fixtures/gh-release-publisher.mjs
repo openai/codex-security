@@ -7,10 +7,10 @@ import { basename, join } from "node:path";
 const {
   GITHUB_REPOSITORY: repo,
   RELEASE_SHA: sha,
-  RELEASE_TAG: tag = "action-v0.1.2",
   RELEASE_ARCHIVE: archive,
 } = process.env;
 const {
+  expectedActionTag: tag = process.env.RELEASE_TAG,
   receipt,
   digest,
   existingStatus = 200,
@@ -82,6 +82,7 @@ childProcess.spawnSync = (command, args, options) => {
     command === "npm" &&
     args.slice(0, 3).join(" ") === "view @openai/codex-security versions" &&
     args.includes("--registry=https://registry.npmjs.org/") &&
+    args.includes("--prefer-online") &&
     args.includes("--json")
   )
     return data(registryVersions);

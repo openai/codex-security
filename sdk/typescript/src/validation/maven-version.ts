@@ -1,4 +1,4 @@
-import { comparePythonVersions } from "./python-version.js";
+import { compareDotted } from "./numeric-version.js";
 
 // One optional qualifier with a numeric suffix, as in Final, jre8 or Q1.13.
 const suffix = /^(?:([.-]?)([A-Za-z]+)(?:([.-]?)(\d+(?:\.\d+)*))?)?$/u;
@@ -62,10 +62,10 @@ export function compareMavenVersions(left: string, right: string) {
   const x = numbers(left);
   const y = numbers(right);
   if (!x || !y) return;
-  // Both ecosystems zero-pad dotted numeric release components. A different
+  // Maven zero-pads dotted numeric release components. A different
   // number settles the order before Maven reads the rest of either version,
   // as in the Jenkins releases 1183.v774b_0b_0a_a_451 and 1184.v85d16b_d851b_3.
-  const numeric = comparePythonVersions(x, y);
+  const numeric = compareDotted(x, y);
   if (numeric !== 0 || left === right) return numeric;
   const a = parseQualifier(left.slice(x.length));
   const b = parseQualifier(right.slice(y.length));
@@ -75,5 +75,5 @@ export function compareMavenVersions(left: string, right: string) {
   // Maven orders -rc-9 like -rc9, but -rc.1 sorts after both.
   if (a.dotted !== b.dotted) return a.dotted ? 1 : -1;
   // Zero-padded like the numeric core, so Q1.0 is Q1 and Q3 precedes Q3.5.
-  return comparePythonVersions(a.serial, b.serial);
+  return compareDotted(a.serial, b.serial);
 }
