@@ -27,7 +27,7 @@ const coverage = anyOf(
 
 // A missing length limit says nothing about whether a header is required.
 const header = raw`(?:X-Payment-Signature|signature)(?: headers?| values?)?\b`;
-const headerEnd = raw`(?=$|[.!?;,]| (?:is|are|was|at|on|and|can|to|as|returns?|makes?|causes?|lets?|bypass\w*|skips?|passes)\b)`;
+const headerEnd = raw`(?=$|[.!?;,]| (?:is|are|was|at|on|and|can|to|as|returns?|makes?|causes?|lets?|allows?|enables?|bypass\w*|skips?|passes)\b)`;
 const missingHeader = anyOf(
   raw`\b(?:missing|absent|empty|omitted|unsigned|without|lacks?|lacking|no) (?:(?:an?|the|any) )?${header}${headerEnd}`,
   raw`\b${header} (?:(?:is|was|are|as) )?(?:missing|absent|empty|omitted|optional|not (?:present|provided|supplied|sent|required))\b`,

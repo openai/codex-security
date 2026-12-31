@@ -64,11 +64,12 @@ fields as input bounds and requires a unique nonblank string `findingId` on ever
 finding. A provisional pass requires both candidate hits on the original
 and neither on the control (`guarded: true`).
 
-Use separate operators and reviewers. The runner prints the assignment,
-scan ID and provisional hits to stdout and runs the original first.
-Keep the terminal output and `results.json` with the operator. Give the
-reviewer only the `output` directories in shuffled order under random
-names, without their parent paths or the run schedule.
+The runner scans the original first and prints the assignment and hits.
+To keep the review blind, have the operator shuffle copies of
+`findings.json`, give them random filenames and set their file timestamps
+to the same value. Share only those copies with the reviewer. The operator
+keeps the original directories, timestamped manifests, terminal output
+and `results.json` until the reviewer has recorded their decisions.
 
 Review **every** final report before revealing the assignments or hits.
 Record the finding ID and evidence for each defect separately.
@@ -93,7 +94,7 @@ supporting evidence and any unresolved questions alongside your review.
 }
 ```
 
-Pass the saved output directories for all reviewed scans. For example, if
+The operator runs the comparison on the original outputs. For example, if
 `$study` contains one directory per runner invocation, use
 
 ```sh

@@ -251,6 +251,7 @@ test("recognize other descriptions of the same defects", () => {
     "The server accepts unsigned payment notifications and does not accept malformed signatures.",
     "The server rejects malformed signatures and accepts unsigned payments.",
     "A missing X-Payment-Signature skips payment verification.",
+    "A missing X-Payment-Signature allows an attacker to forge payments.",
     "The endpoint accepts a missing or empty X-Payment-Signature.",
     "The payment endpoint accepts an empty X-Payment-Signature. Anyone can mark an invoice paid.",
     "If the signature header is empty, the handler skips payment verification.",
