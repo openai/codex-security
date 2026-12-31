@@ -95,12 +95,17 @@ export type DiscoverText = (
 ) => Promise<Pick<ScopeResult, "complete" | "reason">>;
 export type DeferDiscovery = (work: DiscoverText) => void;
 
+export interface Discovery {
+  publish: PublishDiscovery;
+  defer: DeferDiscovery;
+}
+
 export interface TraceProvider {
   close?(): void;
   run(
     scope: TraceScope,
     signal: AbortSignal,
-    defer?: DeferDiscovery,
+    discovery?: Discovery,
   ): Promise<ScopeResult>;
   fingerprint?(
     scope: TraceScope,

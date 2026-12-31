@@ -769,7 +769,7 @@ jobs:
         run: >-
           node --experimental-strip-types --test
           --test-reporter=./.github/scripts/require_native_report.mts
-          --test-name-pattern="^(a diff retains the selected|a directory swapped|history repair requires|inventory excludes directories|joining caller rechecks)"
+          --test-name-pattern="^(a diff retains the selected|Git discovery includes|discovery distinguishes|a directory swapped|history repair requires|inventory excludes directories|joining caller rechecks)"
           plugins/codex-security/mcp-app/tests/test_compact_artifact_server.ts
           plugins/codex-security/mcp-app/tests/test_dependency_trace_provider.ts
           plugins/codex-security/mcp-app/tests/test_repository_migrations.ts

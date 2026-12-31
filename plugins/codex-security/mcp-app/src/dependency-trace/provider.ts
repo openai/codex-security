@@ -19,6 +19,7 @@ import {
   resolve,
   sep,
 } from "node:path";
+import { executablePathForSpawn } from "../executable-path.ts";
 import { killProcessTree } from "../helpers/kill-process-tree.ts";
 import { bomEncoding } from "../helpers/source-preview.ts";
 import { decodeUtf8 } from "../helpers/utf8.ts";
@@ -32,10 +33,10 @@ import {
 import { catalogEvidence, catalogNames, maxCatalogBytes } from "./catalog.ts";
 import { asRecord } from "../record.ts";
 import { configIdentity } from "./rule-config.ts";
-import type { DiscoveryOmission, DiscoveryScope } from "./discovery-scope.ts";
+import type { DiscoveryScope } from "./discovery-scope.ts";
 import { dependencyEvidence, isDependencyManifest } from "./dependencies.ts";
 import type {
-  DeferDiscovery,
+  Discovery,
   PublishDiscovery,
   TextMatch,
   TraceEvidence,
@@ -220,7 +221,7 @@ async function invoke(
   const windows = process.platform === "win32";
   const fromStart =
     typeof input === "object" && !Array.isArray(input) ? input : undefined;
-  const child = spawn(tool.executable, args, {
+  const child = spawn(executablePathForSpawn(tool.executable), args, {
     cwd,
     detached: !windows,
     stdio: Array.isArray(input)
@@ -846,7 +847,7 @@ export function localProvider(
 
       signal.throwIfAborted();
       verify();
-      onMatch(name);
+      onMatch(candidate);
     }
     verify();
     return gap;
@@ -856,9 +857,9 @@ export function localProvider(
   // passing repository-controlled filenames back to ripgrep.
   async function searchTrackedFiles(
     paths: string[],
-    dir: string,
+    { path: dir, verify }: Awaited<ReturnType<typeof target>>,
     searchArgs: string[],
-    files: Set<string>,
+    onMatch: (path: string) => void,
     signal: AbortSignal,
   ) {
     let reason: string | undefined;
@@ -867,7 +868,7 @@ export function localProvider(
       try {
         for (const path of paths.slice(offset, offset + SOURCE_BATCH_SIZE)) {
           signal.throwIfAborted();
-          if (files.has(path) || !isWithin(dir, path)) continue;
+          if (!isWithin(dir, path)) continue;
           try {
             const handle =
               (await checkoutRealpath(path)) === path &&
@@ -881,9 +882,11 @@ export function localProvider(
           }
         }
         if (!inputs.length) continue;
+        const names = inputs.map((_, index) => "/dev/fd/" + (index + 3));
         // Reuse the opened source: a launcher can consume its descriptor first.
-        async function searchStdin(fromStart: boolean) {
-          for (const { path, handle } of inputs) {
+        async function searchStdin(fromStart: boolean, found?: Set<string>) {
+          for (const [index, { path, handle }] of inputs.entries()) {
+            if (found?.has(names[index])) continue;
             try {
               const match = await grep(
                 [
@@ -899,7 +902,10 @@ export function localProvider(
                 fromStart ? handle : handle.descriptor,
               );
               if (match.truncated) reason ??= "File search did not finish.";
-              if (Number(match.stdout.toString()) > 0) files.add(path);
+              if (Number(match.stdout.toString()) > 0) {
+                verify();
+                onMatch(path);
+              }
             } catch (error) {
               signal.throwIfAborted();
               reason ??= `Could not search ${toRelative(path)}: ${errorMessage(error).slice(0, 500)}`;
@@ -910,7 +916,6 @@ export function localProvider(
           await searchStdin(process.platform !== "win32");
           continue;
         }
-        const names = inputs.map((_, index) => "/dev/fd/" + (index + 3));
         const match = await grep(
           ["--files-with-matches", "--null", ...searchArgs, "--", ...names],
           signal,
@@ -920,8 +925,9 @@ export function localProvider(
         if (match.truncated) reason ??= "File search did not finish.";
         const { paths: found, reason: gap } = decodePaths(match.stdout);
         reason ??= gap;
+        verify();
         for (const [index, { path }] of inputs.entries())
-          if (found.has(names[index])) files.add(path);
+          if (found.has(names[index])) onMatch(path);
         if (match.stderr) {
           const errors = match.stderr
             .split("\n")
@@ -935,7 +941,7 @@ export function localProvider(
           ) {
             // Some trusted launchers close additional inherited descriptors.
             inheritedDescriptors = false;
-            await searchStdin(true);
+            await searchStdin(true, found);
           } else {
             reason ??= match.stderr.slice(0, 500);
             // A tool failure unrelated to any input will affect every batch.
@@ -1233,7 +1239,7 @@ export function localProvider(
     async run(
       scope: TraceScope,
       signal: AbortSignal,
-      defer?: DeferDiscovery,
+      discovery?: Discovery,
     ): Promise<ScopeResult> {
       try {
         signal.throwIfAborted();
@@ -1396,6 +1402,24 @@ export function localProvider(
             return listing;
           }
 
+          const result = complete([]);
+          const publish =
+            discovery?.publish ?? discoveryPublisher(result, signal);
+          const omissionFor = supported
+            ? discoveryScope?.createFilter(symbolSearch)
+            : undefined;
+          const files = new Set<string>();
+          // Record verified hits before awaiting any other file. Only retained
+          // structural matches can launch an analyzer or a catalog lookup.
+          function record(file: string) {
+            const source = toRelative(file);
+            const omission = omissionFor?.(source);
+            if (omission) return publish(omission);
+            if (!terms) publish({ source, text: needle });
+            if (supported && (symbolSearch || isDependencyManifest(file)))
+              files.add(file);
+          }
+
           verify();
           const [direct, tracked] = await Promise.all([
             discover([
@@ -1405,8 +1429,12 @@ export function localProvider(
               "included",
               ...(terms ? ["--sort", "path"] : []),
               ...searchArgs,
-            ]),
-            git && !gitGap
+            ]).then((listing) => {
+              verify();
+              for (const file of listing?.paths ?? []) record(file);
+              return listing;
+            }),
+            git
               ? listGitFiles(
                   git,
                   "--ignored",
@@ -1416,7 +1444,6 @@ export function localProvider(
               : undefined,
           ]);
           verify();
-          const matches = direct?.paths ?? new Set<string>();
           const ignored =
             tracked &&
             decodePaths(tracked.stdout, (name) => {
@@ -1434,7 +1461,7 @@ export function localProvider(
           const trackedSplit = new Set<string>();
           for (const name of ignored?.paths ?? []) {
             const absolute = resolve(root, name);
-            if (matches.has(absolute)) continue;
+            if (direct?.paths.has(absolute)) continue;
             if (extname(name).toLowerCase() !== ".txt")
               candidates.push(absolute);
             else if (manifestWildcard.test(basename(name)))
@@ -1448,13 +1475,13 @@ export function localProvider(
             location,
             needle,
             signal,
-            (source) => matches.add(resolve(root, source)),
+            record,
           );
           const searchGap = await searchTrackedFiles(
             candidates,
-            path,
+            location,
             searchArgs,
-            matches,
+            record,
             signal,
           ).catch((error: Error) => {
             signal.throwIfAborted();
@@ -1474,77 +1501,46 @@ export function localProvider(
           ]
             .filter(Boolean)
             .join(" ");
-          const omissionFor = supported
-            ? discoveryScope?.createFilter(symbolSearch)
-            : undefined;
-          const omissions: DiscoveryOmission[] = [];
-          if (omissionFor) {
-            for (const file of matches) {
-              const excluded = omissionFor(toRelative(file));
-              if (excluded) {
-                omissions.push(excluded);
-                matches.delete(file);
-              }
-            }
+          if (reason) {
+            result.complete = false;
+            result.reason = reason;
           }
-          const coverage = {
-            complete: !reason,
-            ...(omissions.length && { omissions }),
-            ...(reason && { reason }),
-          };
           if (terms) {
-            const next = sourceBatches(scope, [...matches].map(toRelative));
-            return { evidence: [], next, ...coverage };
+            result.next = sourceBatches(scope, [...files].map(toRelative));
+            return result;
           }
-          // Only structural matches schedule follow-ups or adjacent catalogs.
-          const files = new Set<string>();
-          const leads: string[] = [];
-          for (const match of matches) {
-            if (symbolSearch || isDependencyManifest(match)) files.add(match);
-            else leads.push(match);
-          }
-          const next = (supported ? [...files] : []).map(
-            (file): TraceScope => ({
+          for (const file of files) {
+            result.next.push({
               ...scope,
               kind: "file",
               ...(scope.kind === "manifests"
                 ? { symbol: undefined, source_symbol: undefined }
                 : {}),
               path: toRelative(file),
-            }),
-          );
-          if (next.length && !gitGap) {
+            });
+          }
+          if (files.size && !gitGap) {
             const catalogs = await adjacentCatalogs(files, git, signal).catch(
               () => {
                 signal.throwIfAborted();
-                coverage.complete = false;
-                coverage.reason ??= "Catalog discovery did not finish.";
+                result.complete = false;
+                result.reason ??= "Catalog discovery did not finish.";
                 return [];
               },
             );
             verify();
             for (const catalog of catalogs) {
-              next.push({
+              result.next.push({
                 kind: "catalog",
                 package: scope.package,
                 path: catalog,
               });
             }
           }
-          const result: ScopeResult = {
-            evidence: [],
-            textMatches: [...leads, ...files].map((file) => ({
-              source: toRelative(file),
-              text: needle,
-            })),
-            next,
-            ...coverage,
-          };
-
           if (symbolSearch || (ignoredRoot && !trackedSplit.size))
             return result;
 
-          async function finish(publish: PublishDiscovery) {
+          async function finish() {
             verify();
             // A positive glob would override ignores. List filenames only,
             // then check the checkout-relative directory before opening files.
@@ -1566,21 +1562,16 @@ export function localProvider(
               location,
               needle,
               signal,
-              (source) =>
-                publish(omissionFor?.(source) ?? { source, text: needle }),
+              record,
               trackedSplit,
             );
-            const reason = [coverage.reason, listing?.reason, splitGap]
+            const reason = [result.reason, listing?.reason, splitGap]
               .filter(Boolean)
               .join(" ");
             return { complete: !reason, ...(reason && { reason }) };
           }
-          if (defer) defer(finish);
-          else
-            Object.assign(
-              result,
-              await finish(discoveryPublisher(result, signal)),
-            );
+          if (discovery) discovery.defer(finish);
+          else Object.assign(result, await finish());
           return result;
         }
         const analyzer = fileAnalyzer(scope, path);

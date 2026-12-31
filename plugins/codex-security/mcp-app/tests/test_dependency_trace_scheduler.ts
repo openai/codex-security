@@ -312,3 +312,36 @@ test("primary and deferred matches share policy reads only within one search", a
   );
   assert.deepEqual(second.omissions ?? [], []);
 });
+
+test("a waiting exact lookup gets the shared worker before a second discovery pass", async (t) => {
+  if (!(await available("rg"))) return t.skip("rg required");
+  const root = await testDirectories(t).create("trace-shared-");
+  const split = "app/requirements/base.txt";
+  await writeSources(root, {
+    [split]: "sample==1",
+    "package.json": '{"dependencies":{"sample":"1"}}',
+  });
+  const checkout = openTraceCheckout(root);
+  const tracer = createDependencyTracer(root, localProvider(checkout), 1);
+  t.after(() => tracer.close());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const openFile = checkout.readRoot.openFile.bind(checkout.readRoot);
+  t.mock.method(checkout.readRoot, "openFile", (name: string) => {
+    if (name === split) t.mock.timers.tick(1000);
+    return openFile(name);
+  });
+  const [directory, exact] = await Promise.all([
+    tracer.trace({ ...request, paths: ["app"] }),
+    tracer.trace({
+      package: "sample",
+      files: ["package.json"],
+      max_hops: 0,
+      time_budget_ms: 1000,
+    }),
+  ]);
+  assert.deepEqual(directory.scopes[0].textMatches, [
+    { source: split, text: "sample" },
+  ]);
+  assert.deepEqual(exact.limits, []);
+  assert.equal(exact.scopes[0].evidence[0]?.step.relation, "depends_on");
+});

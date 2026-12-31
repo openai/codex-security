@@ -9,6 +9,7 @@ import {
 import type {
   DeferDiscovery,
   DiscoverText,
+  PublishDiscovery,
   ScopeResult,
   TraceProvider,
   TraceRequest,
@@ -51,6 +52,7 @@ type Lookup = (
   scope: TraceScope,
   signal: AbortSignal,
   defer: DeferDiscovery,
+  publish: PublishDiscovery,
 ) => Promise<ScopeResult>;
 
 export async function processTrace(
@@ -58,6 +60,7 @@ export async function processTrace(
   lookup: Lookup,
   concurrency: number,
   signal?: AbortSignal,
+  active = new Set<Promise<void>>(),
 ): Promise<TraceResult> {
   signal?.throwIfAborted();
   const controller = new AbortController();
@@ -113,18 +116,24 @@ export async function processTrace(
   const running = new Set<Promise<void>>();
   async function run(entry: Scheduled, finish?: DiscoverText) {
     const { node } = entry;
+    const publish = discoveryPublisher(node, stopped);
     try {
       if (finish) {
-        const status = await finish(discoveryPublisher(node, stopped));
+        const status = await finish(publish);
         if (!stopped.aborted) {
           node.complete = status.complete;
           node.reason = status.reason;
         }
       } else {
         let additional: DiscoverText | undefined;
-        const result = await lookup(node.scope, stopped, (work) => {
-          additional = work;
-        });
+        const result = await lookup(
+          node.scope,
+          stopped,
+          (work) => {
+            additional = work;
+          },
+          publish,
+        );
         if (stopped.aborted) return;
         node.complete = result.complete && !additional;
         node.reason = result.reason;
@@ -144,8 +153,21 @@ export async function processTrace(
     }
   }
 
+  // Register a waiting lookup before another trace can reclaim its slot
+  // for supplemental work. Both phases share the same session limit.
+  async function acquire(entry: Scheduled, finish?: DiscoverText) {
+    while (active.size >= concurrency) {
+      if (stopped.aborted) return;
+      await Promise.race(active);
+    }
+    if (stopped.aborted) return;
+    const task = run(entry, finish).finally(() => active.delete(task));
+    active.add(task);
+    return task;
+  }
+
   function start(entry: Scheduled, finish?: DiscoverText) {
-    const task = run(entry, finish).finally(() => running.delete(task));
+    const task = acquire(entry, finish).finally(() => running.delete(task));
     running.add(task);
   }
 
@@ -231,15 +253,11 @@ export function createDependencyTracer(
   provider: TraceProvider = localProvider(root),
   concurrency = traceConcurrency(),
 ) {
-  const running = new Set<Promise<unknown>>();
+  const active = new Set<Promise<void>>();
   const cache = createTraceCache();
   const lifetime = new AbortController();
 
-  async function lookup(
-    scope: TraceScope,
-    signal: AbortSignal,
-    defer: DeferDiscovery,
-  ) {
+  const lookup: Lookup = async (scope, signal, defer, publish) => {
     signal.throwIfAborted();
     const fingerprint = () =>
       provider.fingerprint?.(scope, signal).catch(() => undefined);
@@ -251,9 +269,7 @@ export function createDependencyTracer(
       if (cached) return cached;
     }
     signal.throwIfAborted();
-    const result = await provider.run(scope, signal, (work) =>
-      defer((publish) => acquire(() => work(publish), signal)),
-    );
+    const result = await provider.run(scope, signal, { publish, defer });
     if (result.complete && result.fingerprint) {
       signal.throwIfAborted();
       if (result.fingerprint !== (await fingerprint())) {
@@ -266,39 +282,18 @@ export function createDependencyTracer(
       if (!signal.aborted) cache.store(key(result.fingerprint), result);
     }
     return result;
-  }
-
-  async function acquire<T>(work: () => Promise<T>, signal: AbortSignal) {
-    while (running.size >= concurrency) {
-      signal.throwIfAborted();
-      await Promise.race(running).catch(() => {});
-    }
-    signal.throwIfAborted();
-    const task = work();
-    running.add(task);
-    try {
-      return await task;
-    } finally {
-      running.delete(task);
-    }
-  }
+  };
 
   return {
     trace(request: TraceRequest, signal?: AbortSignal) {
       const stop = signal
         ? AbortSignal.any([lifetime.signal, signal])
         : lifetime.signal;
-      return processTrace(
-        request,
-        (scope, signal, defer) =>
-          acquire(() => lookup(scope, signal, defer), signal),
-        concurrency,
-        stop,
-      );
+      return processTrace(request, lookup, concurrency, stop, active);
     },
     async close() {
       lifetime.abort();
-      await Promise.allSettled(running);
+      await Promise.allSettled(active);
       cache.clear();
       provider.close?.();
     },

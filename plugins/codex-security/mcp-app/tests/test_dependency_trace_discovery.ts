@@ -1,16 +1,15 @@
 import assert from "node:assert/strict";
-import childProcess, { execFile } from "node:child_process";
-import { open, rm, symlink, writeFile } from "node:fs/promises";
+import childProcess from "node:child_process";
+import { open, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import test, { after } from "node:test";
-import { promisify } from "node:util";
+import { fixtureGit } from "./support/git-fixture.mjs";
 import { createDependencyTracer } from "../src/dependency-trace/trace.ts";
 import { traceResponse } from "../src/dependency-trace/response.ts";
 import {
   localProvider as createProvider,
   openTraceCheckout,
 } from "../src/dependency-trace/provider.ts";
-import type { TraceScope } from "../src/dependency-trace/types.ts";
 import { resolveTrustedExecutable } from "../src/trusted-executable.ts";
 import { importSource, syncBuiltinMocks } from "./import-module.ts";
 import { writeSources } from "./support/dependency-trace.ts";
@@ -29,85 +28,6 @@ function localProvider(root: string) {
   after(provider.close);
   return provider;
 }
-
-test("discovery distinguishes text leads from files with structural analyzers", async (t) => {
-  if (!rg) return t.skip("rg required");
-  const root = await testDirectories(t).create("trace-discovery-");
-  const recipe = "FROM debian:stable\nRUN apt-get install -y ffmpeg\n";
-  const containers = {
-    ".ci.Dockerfile": recipe,
-    Dockerfile: recipe,
-    "ci.Containerfile": recipe,
-    "deploy/Containerfile.ci": recipe,
-    "deploy/Dockerfile.prod": recipe,
-    "prod.Dockerfile": recipe,
-  };
-  const manifests = [
-    ".github/requirements/lint.txt",
-    "dart/pubspec.lock",
-    "dart/pubspec.yaml",
-    "dotnet/.tools.csproj",
-    "dotnet/App.csproj",
-    "dotnet/Directory.Build.props",
-    "dotnet/Directory.Packages.props",
-    "dotnet/Lib.fsproj",
-    "dotnet/Old.vbproj",
-    "dotnet/packages.config",
-    "dotnet/packages.lock.json",
-    "elixir/mix.exs",
-    "elixir/mix.lock",
-    "gradle/libs.versions.toml",
-    "php/composer.json",
-    "php/composer.lock",
-    "python/.requirements.txt",
-    "python/dev-requirements.txt",
-    "python/pdm.lock",
-    "python/pylock.toml",
-    "python/requirements/base.txt",
-    "python/requirements/extras/video.txt",
-    "ruby/example.gemspec",
-    "swift/Package.resolved",
-    "swift/Package.swift",
-  ];
-  await writeSources(root, {
-    ...containers,
-    ...Object.fromEntries(manifests.map((file) => [file, '"ffmpeg"\n'])),
-    "dotnet/App.csproj.user": "ffmpeg\n",
-    "docs/guide.md": "image_lib decode ffmpeg\n",
-    "docs/notes.txt": "image_lib ffmpeg\n",
-    "python/requirements/README.md": "ffmpeg\n",
-    "batch/consumer.js": "decoder.decode(input);\n",
-    "preview/consumer.js": "decoder.decode(input);\n",
-    "batch/package.json": '{"dependencies":{"image_lib":"1"}}\n',
-    "preview/package.json": '{"dependencies":{"image_lib":"1"}}\n',
-  });
-  const provider = localProvider(root);
-  async function check(scope: TraceScope, next: string[], matches = next) {
-    const result = await provider.run(scope, signal);
-    assert.equal(result.complete, true, result.reason ?? "incomplete search");
-    assert.deepEqual(result.next.map(({ path }) => path).sort(), next);
-    assert.deepEqual(
-      result.textMatches?.map(({ source }) => source).sort(),
-      matches,
-    );
-  }
-  const search: TraceScope = {
-    kind: "search",
-    path: ".",
-    package: "image_lib",
-    symbol: "decode",
-  };
-  await check(search, ["batch/consumer.js", "preview/consumer.js"]);
-  await check({ ...search, symbol: undefined }, [
-    "batch/package.json",
-    "preview/package.json",
-  ]);
-  await check(
-    { kind: "manifests", package: "ffmpeg", path: "." },
-    ["Dockerfile"],
-    [...Object.keys(containers), ...manifests].sort(),
-  );
-});
 
 test("requirements directories are relative to the checkout, even for nested scopes", async (t) => {
   if (!rg) return t.skip("rg required");
@@ -192,10 +112,8 @@ test("tracked requirements.txt survives a deadline during the first structural l
     "package.json": '{"dependencies":{"sample":"1"}}',
     "requirements/base.txt": "other==1",
   });
-  const git = (...args: string[]) =>
-    promisify(execFile)("git", ["-C", root, ...args]);
-  await git("init", "-q");
-  await git("add", "-f", "requirements.txt");
+  fixtureGit(root, ["init", "-q"]);
+  fixtureGit(root, ["add", "-f", "requirements.txt"]);
   const checkout = openTraceCheckout(root);
   const tracer = createDependencyTracer(root, createProvider(checkout), 1);
   t.after(() => tracer.close());
@@ -219,87 +137,78 @@ test("tracked requirements.txt survives a deadline during the first structural l
   ]);
 });
 
-test("Git discovery includes the worktree copy of force-tracked ignored files", async (t) => {
-  if (!rg || !(await available("git"))) return t.skip("rg and git required");
-  const dirs = testDirectories(t);
-  const root = await dirs.create("trace-git-");
-  const external = await dirs.create("outside-git-");
-  const git = (...args: string[]) =>
-    promisify(execFile)("git", ["-C", root, ...args]);
-  await git("init", "-q");
-
-  await writeSources(root, {
-    ".gitignore": "vendor/\n",
-    "vendor/.ci.Dockerfile": "before",
-    "vendor/.requirements.txt": "before",
-    "vendor/Requirements.txt": "before",
-    "vendor/lib.py": "before",
-    "vendor/package.json": "before",
-    "vendor/requirements/base.txt": "before",
-    "vendor/old/untrusted.py": "before",
-    "vendor/old/requirements.txt": "before",
-  });
-  await git("add", "-f", "vendor");
-  await writeSources(root, {
-    "vendor/.ci.Dockerfile": "image_lib",
-    "vendor/.requirements.txt": "image_lib",
-    "vendor/Requirements.txt": "image_lib",
-    "vendor/lib.py": "image_lib",
-    "vendor/package.json": "image_lib",
-    "vendor/requirements/base.txt": "image_lib",
-    "vendor/requirements/untracked.txt": "image_lib",
-    "vendor/dev-requirements.txt": "image_lib",
-    "vendor/ignored.py": "image_lib",
-    "vendor/catalog-info.yaml": "kind: Component\n",
-    "new.txt": "image_lib",
-  });
-  await writeFile(join(external, "untrusted.py"), "image_lib");
-  await writeFile(join(external, "requirements.txt"), "image_lib");
-  await rm(join(root, "vendor", "old"), { force: true, recursive: true });
-  await symlink(
-    external,
-    join(root, "vendor", "old"),
-    process.platform === "win32" ? "junction" : "dir",
-  );
-  const provider = localProvider(root);
-  const lookup = async (path: string, kind: "search" | "manifests") => {
-    const result = await provider.run(
-      { kind, package: "image_lib", path },
-      signal,
+for (const production of [false, true]) {
+  test(`primary deadline retains verified ${production ? "omissions" : "matches"} from tracked requirements`, async (t) => {
+    if (!rg || !(await available("git"))) return t.skip("rg and git required");
+    const root = await testDirectories(t).create("trace-primary-");
+    const prefix = production ? "docs/" : "";
+    const a = prefix + "dev-requirements-a.txt";
+    const b = prefix + "dev-requirements-b.txt";
+    await writeSources(root, {
+      ".gitignore": "dev-requirements-*.txt\n",
+      "SECURITY.md": "root",
+      "package.json": '{"dependencies":{"sample":"1"}}',
+      [a]: "sample==1",
+      [b]: "sample==2",
+    });
+    fixtureGit(root, ["init", "-q"]);
+    fixtureGit(root, ["add", "-f", a, b]);
+    const checkout = openTraceCheckout(root);
+    const scope = await createDiscoveryScope(
+      root,
+      checkout.readRoot,
+      [],
+      production,
     );
-    assert.equal(result.complete, true, result.reason ?? "incomplete");
-    const manifests = [
-      "vendor/.ci.Dockerfile",
-      "vendor/.requirements.txt",
-      ...(["darwin", "win32"].includes(process.platform)
-        ? ["vendor/Requirements.txt"]
-        : []),
-      "vendor/package.json",
-      "vendor/requirements/base.txt",
-    ];
+    const tracer = createDependencyTracer(
+      root,
+      createProvider(checkout, scope),
+      1,
+    );
+    t.after(() => tracer.close());
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const openFile = checkout.readRoot.openFile.bind(checkout.readRoot);
+    t.mock.method(checkout.readRoot, "openFile", (name: string) => {
+      const handle = openFile(name);
+      if (name === b && handle) {
+        const read = handle.read.bind(handle);
+        t.mock.method(handle, "read", (buffer: Buffer) => {
+          const chunk = read(buffer);
+          t.mock.timers.tick(5000);
+          return chunk;
+        });
+      }
+      return handle;
+    });
+    const result = traceResponse(
+      await tracer.trace({
+        package: "sample",
+        max_hops: 1,
+        time_budget_ms: 5000,
+      }),
+    );
+    assert.deepEqual(result.coverage.limits, ["time budget"]);
+    assert.equal(result.coverage.complete, false);
+    assert.deepEqual(result.coverage.searched_paths, []);
     assert.deepEqual(
-      result.textMatches?.map(({ source }) => source).sort(),
-      kind === "search" ? ["vendor/lib.py", ...manifests].sort() : manifests,
+      result.textMatches.map(({ source }) => source).sort(),
+      production ? ["package.json"] : [a, "package.json"],
     );
-    return result.next.map(({ kind, path }) => [kind, path]).sort();
-  };
-  const file = ["file", "vendor/package.json"];
-  assert.deepEqual(await lookup(".", "search"), [file]);
-  assert.deepEqual(await lookup("vendor", "search"), [file]);
-  assert.deepEqual(await lookup("vendor", "manifests"), [file]);
-  await git("add", "-f", "vendor/catalog-info.yaml");
-  assert.deepEqual(await lookup("vendor", "manifests"), [
-    ["catalog", "vendor/catalog-info.yaml"],
-    file,
-  ]);
-});
+    assert.deepEqual(
+      result.coverage.discovery_omissions ?? [],
+      production
+        ? [{ path: a, excludedBy: "docs", basis: "production_default" }]
+        : [],
+    );
+  });
+}
 
 test("bundled ripgrep cannot bypass an ignored directory when Git is unavailable", async (t) => {
   if (!rg || !(await available("git"))) return t.skip("rg and git required");
   const root = await testDirectories(t).create("trace-bundled-git-");
   const tool = await resolveTrustedExecutable("rg", process.env, root);
   assert.ok(tool);
-  await promisify(execFile)("git", ["-C", root, "init", "-q"]);
+  fixtureGit(root, ["init", "-q"]);
   await writeSources(root, {
     ".gitignore": "vendor/\n",
     "vendor/package.json": '{"dependencies":{"image_lib":"1"}}',
