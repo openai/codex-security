@@ -25,13 +25,13 @@ const coverage = anyOf(
   raw`\bempty ${words(2)}(?:components?|coverage)\b`,
 );
 
-// A bare "signature" may modify an unrelated noun such as "expiry".
-const header = raw`(?:X-Payment-Signature|signature (?:headers?|values?))\b`;
-const bareSignature = raw`signature(?=$|[.!?;,]| (?:is|are|was|at|and|can|to|as|returns?|makes?|causes?|bypass\w*|skips?|passes)\b)`;
+// A missing length limit says nothing about whether a header is required.
+const header = raw`(?:X-Payment-Signature|signature)(?: headers?| values?)?\b`;
+const headerEnd = raw`(?=$|[.!?;,]| (?:is|are|was|at|on|and|can|to|as|returns?|makes?|causes?|lets?|bypass\w*|skips?|passes)\b)`;
 const missingHeader = anyOf(
-  raw`\b(?:missing|absent|empty|omitted|unsigned|without|lacks?|lacking|no) (?:(?:an?|the|any) )?(?:${header}|${bareSignature})`,
-  raw`\b(?:${header}|signature) (?:(?:is|was|are|as) )?(?:missing|absent|empty|omitted|optional|not (?:present|provided|supplied|sent|required))\b`,
-  raw`\b(?:omit|leav)\w* (?:out )?(?:(?:the|this|its) )?(?:${header}|signature\b)`,
+  raw`\b(?:missing|absent|empty|omitted|unsigned|without|lacks?|lacking|no) (?:(?:an?|the|any) )?${header}${headerEnd}`,
+  raw`\b${header} (?:(?:is|was|are|as) )?(?:missing|absent|empty|omitted|optional|not (?:present|provided|supplied|sent|required))\b`,
+  raw`\b(?:omit|leav)\w* (?:out )?(?:(?:the|this|its) )?${header}${headerEnd}`,
   raw`\bunsigned (?:payment |webhook )?(?:notifications?|payments?|requests?|events?|webhooks?|callbacks?|messages?)\b`,
 );
 
@@ -45,11 +45,14 @@ const accepted =
 // control works, even when the same finding describes another defect.
 const reject = raw`\b(?:reject|refus|den(?:y|ie)|block)\w*`;
 const negation = raw`(?:\b(?:not|never|cannot|fails? to)|n['’]t) (?:yet )?(?:be )?`;
-const notRejected = new RegExp(negation + reject, "gi");
+const notRejected = new RegExp(
+  raw`(?:${negation}|\bwithout (?:(?:being|triggering a) )?)${reject}`,
+  "gi",
+);
 const rulesOutDefect = anyOf(
   reject,
   raw`\b(?:401|returns? false|(?:is|are) invalid|no (?:unsigned|empty|date[- ]only))\b`,
-  raw`${negation}(?:${accepted.source}|${reuse.source}|allow|process|authori[sz]|used\b|valid\b)`,
+  raw`${negation}(?:${accepted.source}|${reuse.source}|allow|permit|process|authori[sz]|used\b|valid\b)`,
 );
 
 // A contrast can put the positive claim on either side of the rejection.
