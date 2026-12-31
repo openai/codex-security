@@ -1,5 +1,4 @@
 import {
-  canonicalNumber,
   validateExternalEvidence,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
@@ -36,10 +35,10 @@ import {
   hostedRepositoryUrl,
   type HostedScannerHttpOptions,
 } from "./hosted-scanner-http.js";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord, canonicalNumber, isRecord } from "./record.js";
 import { isSafeNonNegativeInteger } from "./value.js";
 import { checkSnykTokenOrigin, snykApiToken } from "./snyk-token-origin.js";
-import { regexes } from "zod/v4/core";
+import { z } from "zod";
 import {
   array,
   isGuid,
@@ -60,10 +59,10 @@ export interface SnykIssuesFindings extends ExternalFindings {
 }
 export { isSnykRestFormat, SNYK_REST_ISSUES_FORMAT };
 const issueTimestamp = new RegExp(
-  regexes.datetime({ offset: true }).source,
+  z.regexes.datetime({ offset: true }).source,
   "i",
 );
-export const snykRestApiVersion = "2026-03-25";
+const snykRestApiVersion = "2026-03-25";
 const formatVersion = {
   format: SNYK_REST_ISSUES_FORMAT,
   apiVersion: snykRestApiVersion,
@@ -122,20 +121,25 @@ const openSourceProjects = new Set([
   "yarn",
   "yarn-workspace",
 ]);
+const scopeSchema = z.object({
+  apiOrigin: z.string(),
+  organizationId: z.string(),
+  projectId: z.string(),
+  product: z.enum(["open-source", "code"]),
+  sourceRepositoryUrl: z.string(),
+});
+type Scope = z.infer<typeof scopeSchema>;
+export type SnykIssuesProduct = Scope["product"];
+
 const issueTypes = {
   "open-source": "package_vulnerability",
   code: "code",
-} as const;
-export type SnykIssuesProduct = keyof typeof issueTypes;
+} as const satisfies Record<SnykIssuesProduct, string>;
 
-interface SnykScope {
-  organizationId: string;
-  projectId: string;
-  product: SnykIssuesProduct;
-  sourceRepositoryUrl: string;
-}
-
-export interface CollectSnykIssuesOptions extends Omit<SnykScope, "product"> {
+export interface CollectSnykIssuesOptions extends Omit<
+  Scope,
+  "apiOrigin" | "product"
+> {
   product?: SnykIssuesProduct;
   token?: string;
   apiOrigin?: string;
@@ -144,13 +148,23 @@ export interface CollectSnykIssuesOptions extends Omit<SnykScope, "product"> {
 
 type Resource = Record<string, unknown>;
 
-export interface SnykIssuesExport extends SnykScope {
-  format: typeof SNYK_REST_ISSUES_FORMAT;
-  apiVersion: typeof snykRestApiVersion;
-  apiOrigin: string;
-  complete: true;
-  projectJson: string;
-  targetJson: string;
+export const snykIssuesExportSchema = z.object({
+  format: z.literal(SNYK_REST_ISSUES_FORMAT),
+  apiVersion: z.literal(snykRestApiVersion),
+  ...scopeSchema.shape,
+  complete: z.literal(true),
+  projectJson: z.string(),
+  targetJson: z.string(),
+  pages: z.array(
+    z.object({
+      startingAfter: z.string().nullable(),
+      responseJson: z.string(),
+    }),
+  ),
+});
+type IssuesExport = z.infer<typeof snykIssuesExportSchema>;
+export interface SnykIssuesExport extends IssuesExport {
+  // Keep the cursor required and nullable in declarations emitted without strictNullChecks.
   pages: { startingAfter: string | null; responseJson: string }[];
 }
 
@@ -158,8 +172,6 @@ function uuid(value: unknown, label: string): string {
   if (!isGuid(value)) throw new Error(`${label} must be a UUID.`);
   return value.toLowerCase();
 }
-
-type Scope = SnykScope & { apiOrigin: string };
 
 function scope(
   input: Resource | CollectSnykIssuesOptions,
@@ -169,7 +181,7 @@ function scope(
   const apiOrigin = requiredText(origin, "Snyk API origin").replace(/\/$/u, "");
   if (!origins.has(apiOrigin))
     throw new Error("Select a documented Snyk regional HTTPS API origin.");
-  if (product !== "open-source" && product !== "code")
+  if (!scopeSchema.shape.product.validate(product))
     throw new Error("Snyk product must be open-source or code.");
   return {
     apiOrigin,

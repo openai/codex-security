@@ -15,7 +15,7 @@ import {
   runWorkbench,
   type WorkbenchCommandOptions,
 } from "../runtime.js";
-import { checkEmittedJsonNumber } from "../external-import-contract.js";
+import { checkEmittedJsonNumber } from "../record.js";
 import { FindingsError } from "./errors.js";
 import {
   embeddingNorm,

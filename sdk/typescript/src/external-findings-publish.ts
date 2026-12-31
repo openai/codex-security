@@ -59,7 +59,13 @@ import {
   snykFileRepositories,
   type CloudFindingsReader,
 } from "./external-findings-read.js";
-import { asRecord, canonicalJson, isRecord } from "./record.js";
+import {
+  asRecord,
+  canonicalDigest,
+  canonicalJson,
+  canonicalNumber,
+  isRecord,
+} from "./record.js";
 import { notify } from "./value.js";
 import { isWizPackageFinding } from "./wiz-findings.js";
 import { wizCsvRepositoryUrl, wizFindingRepository } from "./wiz-repository.js";
@@ -133,7 +139,6 @@ import {
   type ExternalImportSummary,
 } from "./external-findings.js";
 import {
-  canonicalNumber,
   isCloudImportProvider,
   cloudRepositoryUrlKey,
   validateImportRequest,
@@ -267,29 +272,26 @@ export function cloudReviewDigest(
   checkout: string,
   findings?: readonly StoredFindingVersion[],
 ) {
-  return hash(
-    "sha256",
-    canonicalJson({
-      checkout,
-      api: preview.cloudApiUrl,
-      account: preview.accountId,
-      repository: preview.destination.id,
-      connector: preview.destination.repo_connector_id,
-      url: preview.destination.url,
-      reset: preview.destination.reset_marker,
-      source: preview.source,
-      privateImport: preview.privateImport,
-      ...(findings && { findings, excluded: preview.excluded }),
-      items: preview.requests.flatMap((request) =>
-        request.items.map((item) => [
-          item.source_finding_id,
-          item.expected_version,
-          request.repository.environment_id,
-          item.evidence,
-        ]),
-      ),
-    }),
-  );
+  return canonicalDigest({
+    checkout,
+    api: preview.cloudApiUrl,
+    account: preview.accountId,
+    repository: preview.destination.id,
+    connector: preview.destination.repo_connector_id,
+    url: preview.destination.url,
+    reset: preview.destination.reset_marker,
+    source: preview.source,
+    privateImport: preview.privateImport,
+    ...(findings && { findings, excluded: preview.excluded }),
+    items: preview.requests.flatMap((request) =>
+      request.items.map((item) => [
+        item.source_finding_id,
+        item.expected_version,
+        request.repository.environment_id,
+        item.evidence,
+      ]),
+    ),
+  });
 }
 
 /** A split CLI approval must refer to the revision shown by the dry run. */
@@ -1486,23 +1488,20 @@ async function preparePublicationInput(
     destination,
     readerSources,
   );
-  const key = hash(
-    "sha256",
-    canonicalJson([
-      "external-findings/2",
-      apiBaseUrl,
-      credentials.account_id,
-      destination.id,
-      destination.repo_connector_id,
-      source,
-      publicationIdentity(parsed, provider),
-      ...(workbench === "preview"
-        ? ["preview"]
-        : workbench
-          ? [workbench.checkout, workbench.findings]
-          : []),
-    ]),
-  );
+  const key = canonicalDigest([
+    "external-findings/2",
+    apiBaseUrl,
+    credentials.account_id,
+    destination.id,
+    destination.repo_connector_id,
+    source,
+    publicationIdentity(parsed, provider),
+    ...(workbench === "preview"
+      ? ["preview"]
+      : workbench
+        ? [workbench.checkout, workbench.findings]
+        : []),
+  ]);
   let selectedDigests: Set<string> | undefined;
   async function checkPendingUpload() {
     if (!context.unattended) return;
@@ -1561,13 +1560,18 @@ async function preparePublicationInput(
     );
     await withImportLock(state, lock, signal, async () => {
       await checkPendingUpload();
+      await verifyState();
       await writeAtomicJson(path, value);
     });
   }
   const pendingPath = join(state, key + ".pending.json");
   const underPublishLock = async <T>(operation: () => Promise<T>) => {
     await verifyState();
-    return withImportLock(state, key, signal, operation);
+    // Either lock can outlive the checkout or state directory we reviewed.
+    return withImportLock(state, key, signal, async () => {
+      await verifyState();
+      return operation();
+    });
   };
   const removePending = () => rm(pendingPath, { force: true });
   const privateClient = privateImportClient(
@@ -1604,18 +1608,15 @@ async function preparePublicationInput(
   }
   function suppliedSemgrepScopeDigest() {
     const scope = semgrepPlatformReportScope(report, provider);
-    return hash(
-      "sha256",
-      canonicalJson(
-        scope?.format
-          ? [
-              scope.deployment,
-              canonicalNumber(scope.projectId),
-              scope.ref,
-              scope.product,
-            ]
-          : null,
-      ),
+    return canonicalDigest(
+      scope?.format
+        ? [
+            scope.deployment,
+            canonicalNumber(scope.projectId),
+            scope.ref,
+            scope.product,
+          ]
+        : null,
     );
   }
   function readSaved(input: unknown): SavedSubmission {

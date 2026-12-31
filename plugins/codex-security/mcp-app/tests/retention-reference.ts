@@ -28,6 +28,7 @@ export function insertRetainedWorker(
   db: DatabaseSync,
   worker: Awaited<ReturnType<typeof createWorkerFixture>>,
   status: "succeeded" | "running" | "canceled",
+  created = Date.now(),
 ) {
   db.prepare(
     `INSERT INTO deep_scan_workers(id,scan_id,kind,status,prompt_path,artifact_dir,result_manifest_path,attempt,created_at,updated_at)
@@ -41,7 +42,7 @@ export function insertRetainedWorker(
     worker.artifactDir,
     status === "succeeded" ? worker.resultPath : null,
     worker.attempt,
-    new Date().toISOString(),
+    new Date(created).toISOString(),
     new Date().toISOString(),
   );
 }

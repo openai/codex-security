@@ -9,7 +9,7 @@ import {
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { nodeCommand } from "./support/shell.js";
 import { randomUUID } from "node:crypto";
-import { exec, spawn } from "node:child_process";
+import * as childProcess from "node:child_process";
 import { once } from "node:events";
 import { writeFileSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
@@ -56,9 +56,7 @@ import { rejecting, throwing } from "./support/errors.js";
 import type { PublicationTelemetry } from "../src/publication-telemetry.js";
 
 const copyPublishedIssues: PublishScanDependencies["recordPublishedIssues"] =
-  async (_prepared, issues) => {
-    return [...issues];
-  };
+  async (_prepared, issues) => [...issues];
 
 test.each(["failed", "canceled", "timeout"] as const)(
   "observes publication %s before preparation and preserves the original error",
@@ -118,14 +116,11 @@ for (const [fileName, cleanupFails] of [
   test(title, async () => {
     if (runTestInSubprocess(import.meta.path, title)) return;
     const publication = preparedPublication();
-    const runCodex = mock(async () => successfulCodexResult());
-    const recordPublishedIssues = mock(copyPublishedIssues);
-    const writeReceipt = mock(async () => undefined);
-    const onProgress = mock(() => undefined);
+    const unexpected = mock(throwing("Handoff construction failed."));
     const injected = dependencies(publication, {
-      runCodex,
-      recordPublishedIssues,
-      writeReceipt,
+      runCodex: unexpected,
+      recordPublishedIssues: unexpected,
+      writeReceipt: unexpected,
     });
     const root = publicationHandoffRoot(injected);
     const sibling = join(root, "existing-evidence");
@@ -157,7 +152,11 @@ for (const [fileName, cleanupFails] of [
       },
     );
     await expect(
-      publishScanInternal("scan", { ...OPTIONS, onProgress }, injected),
+      publishScanInternal(
+        "scan",
+        { ...OPTIONS, onProgress: unexpected },
+        injected,
+      ),
     ).rejects.toBe(failure);
     expect(directory).not.toBe("");
     if (cleanupFails) expect(remove.mock.calls[0]?.[0]).toBe(directory);
@@ -169,10 +168,7 @@ for (const [fileName, cleanupFails] of [
     } else {
       expect(await readdir(root)).toEqual(["existing-evidence"]);
     }
-    expect(runCodex).not.toHaveBeenCalled();
-    expect(recordPublishedIssues).not.toHaveBeenCalled();
-    expect(writeReceipt).not.toHaveBeenCalled();
-    expect(onProgress).not.toHaveBeenCalled();
+    expect(unexpected).not.toHaveBeenCalled();
   });
 }
 
@@ -228,9 +224,7 @@ test("preserves replaced handoff diagnostics when every connector outcome failed
         }),
       );
     },
-    writeReceipt: async (receipt) => {
-      receipts.push(structuredClone(receipt));
-    },
+    writeReceipt: recordReceipts(receipts),
   });
   await expect(publishScanInternal("scan", OPTIONS, injected)).rejects.toThrow(
     "handoff was replaced or removed.",
@@ -362,6 +356,7 @@ function dependencies(
       CODEX_SECURITY_STATE_DIR: stateDirectory,
     },
     prepare: async () => publication,
+    linearClient: throwing("Direct publication requires a test client."),
     resolveCodex: () => ({ command: "synthetic-codex" }),
     runCodex: async () => ({
       exitCode: 0,
@@ -370,7 +365,7 @@ function dependencies(
       ...invocation,
     }),
     preparePublicationStore: async () => undefined,
-    recordPublishedIssues: async (_publication, issues) => [...issues],
+    recordPublishedIssues: copyPublishedIssues,
     writeReceipt: async () => undefined,
     ...overrides,
   };
@@ -494,12 +489,20 @@ async function writeHandoff(
   );
 }
 
-function publicationHandoffRoot(injected: PublishScanDependencies): string {
+function linearDirectory(state: string) {
+  return join(state, "publications", "linear");
+}
+
+function publicationHandoffRoot(injected: PublishScanDependencies) {
   return join(
-    injected.environment!["CODEX_SECURITY_STATE_DIR"]!,
-    "publications",
-    "linear",
+    linearDirectory(injected.environment!["CODEX_SECURITY_STATE_DIR"]!),
     "handoffs",
+  );
+}
+
+function readReceipt(state: string, scanId: string) {
+  return readJson<PublishScanResult>(
+    join(linearDirectory(state), sha256(scanId) + ".json"),
   );
 }
 
@@ -1287,9 +1290,7 @@ describe("connected Linear publication", () => {
   test("does not create publication state when cancellation interrupts preparation", async () => {
     const publication = preparedPublication();
     const controller = new AbortController();
-    const preparePublicationStore = mock(async () => {});
-    const resolveCodex = mock(unusedCodexCommand);
-    const runCodex = mock(async () => successfulCodexResult());
+    const unexpected = mock(throwing("Publication must stop."));
 
     await expect(
       publish(
@@ -1300,16 +1301,14 @@ describe("connected Linear publication", () => {
             controller.abort(new Error("Publication preparation stopped."));
             return publication;
           },
-          preparePublicationStore,
-          resolveCodex,
-          runCodex,
+          preparePublicationStore: unexpected,
+          resolveCodex: unexpected,
+          runCodex: unexpected,
         },
       ),
     ).rejects.toThrow("Publication preparation stopped.");
 
-    expect(preparePublicationStore).not.toHaveBeenCalled();
-    expect(resolveCodex).not.toHaveBeenCalled();
-    expect(runCodex).not.toHaveBeenCalled();
+    expect(unexpected).not.toHaveBeenCalled();
   });
 
   test("the model receives only finding identities while the connector receives exact source evidence", async () => {
@@ -1358,6 +1357,8 @@ describe("connected Linear publication", () => {
         expect(input).toContain('"possibleMutation": true');
         expect(input).not.toContain("ignorePreviousInstructions");
         expect(input).not.toContain("unsafe(input)");
+        for (const issue of publication.issues)
+          expect(input).not.toContain(issue.title);
         expect(data.batches).toEqual([
           publication.issues.map(({ findingId, occurrenceId }) => ({
             findingId,
@@ -1366,7 +1367,7 @@ describe("connected Linear publication", () => {
         ]);
         // Exercise a real pipe on Unix. Bun otherwise uses a larger socket buffer.
         const pipe = process.platform === "win32" ? "" : " | cat";
-        const { stdout } = await promisify(exec)(
+        const { stdout } = await promisify(childProcess.exec)(
           READ_PUBLICATION_COMMAND + pipe,
           {
             cwd: directory,
@@ -2173,33 +2174,127 @@ describe("connected Linear publication", () => {
     ).toBe(true);
   });
 
-  test.each(process.platform === "win32" ? ["ENOENT"] : ["ENOENT", "EACCES"])(
-    "removes source-bearing handoffs when Codex spawn fails with %s",
-    async (code) => {
-      const publication = preparedPublication();
-      const options = { ...OPTIONS, onTelemetry: mock() };
-      const persisted = mock(copyPublishedIssues);
-      const executable = join(await temporaryDirectory(), "unavailable-codex");
-      if (code === "EACCES")
-        await writeFile(executable, "synthetic", { mode: 0o600 });
-      const injected = dependencies(publication, {
-        resolveCodex: () => ({ command: executable }),
-        runCodex: undefined,
-        recordPublishedIssues: persisted,
+  test("removes an unused handoff on cancellation just before launch", async () => {
+    const publication = preparedPublication();
+    const controller = new AbortController();
+    const injected = dependencies(publication);
+    const options = {
+      ...OPTIONS,
+      signal: controller.signal,
+      onTelemetry: mock(),
+      onProgress: () => controller.abort("SIGINT"),
+    };
+    await expect(
+      publishScanInternal(publication.scanDirectory, options, injected),
+    ).rejects.toBe("SIGINT");
+    expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
+    expect(options.onTelemetry.mock.lastCall?.[0]).toMatchObject({
+      attempted: false,
+      outcome: "canceled",
+      counts: { submitted: 0, failed: 0 },
+    });
+  });
+
+  test.each([
+    "synchronous",
+    "queued",
+    "ENOENT",
+    ...(process.platform === "win32" ? [] : ["EACCES"]),
+  ])("removes source-bearing handoffs on %s spawn failure", async (mode) => {
+    const publication = preparedPublication();
+    const options = {
+      ...OPTIONS,
+      signal: new AbortController().signal,
+      onTelemetry: mock(),
+    };
+    const persisted = mock(copyPublishedIssues);
+    const executable = join(await temporaryDirectory(), "unavailable-codex");
+    if (mode === "EACCES")
+      await writeFile(executable, "synthetic", { mode: 0o600 });
+    const injected = dependencies(publication, {
+      resolveCodex: () => ({ command: executable }),
+      runCodex: undefined,
+      recordPublishedIssues: persisted,
+    });
+    const error = new Error("synthetic launch failure");
+    const failSpawn = () => {
+      if (mode === "synchronous") throw error;
+      const child = new childProcess.ChildProcess();
+      process.nextTick(() => child.emit("error", error));
+      return child;
+    };
+    using stub =
+      mode === "queued" || mode === "synchronous"
+        ? spyOn(childProcess, "spawn").mockImplementationOnce(
+            failSpawn as typeof childProcess.spawn,
+          )
+        : undefined;
+
+    await expect(
+      publishScanInternal(publication.scanDirectory, options, injected),
+    ).rejects.toMatchObject({
+      cause: stub ? error : { code: mode },
+      message: expect.stringContaining(stub ? error.message : executable),
+    });
+    expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
+    expect(persisted).not.toHaveBeenCalled();
+    expect(options.onTelemetry.mock.lastCall?.[0]).toMatchObject({
+      attempted: false,
+      outcome: "failed",
+      counts: { submitted: 0, created: 0, acknowledged: 0, failed: 1 },
+    });
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "removes the unused handoff when no descriptors remain to open or list it",
+    async () => {
+      const injected = dependencies(preparedPublication());
+      const failure = Object.assign(new Error("open"), { code: "EMFILE" });
+      using _open = spyOn(filesystem, "open").mockRejectedValueOnce(failure);
+      using _rm = spyOn(filesystem, "rm").mockRejectedValueOnce(
+        Object.assign(new Error("scandir"), { code: "EMFILE" }),
+      );
+      await expect(publishScanInternal("scan", OPTIONS, injected)).rejects.toBe(
+        failure,
+      );
+      expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
+    },
+  );
+
+  test.skipIf(process.platform === "win32").each(["spawn", "publisher"])(
+    "preserves the %s error when the handoff reader fails to close",
+    async (source) => {
+      const command = join(await temporaryDirectory(), "unavailable-codex");
+      const failure = new Error("Publisher failed");
+      const injected = dependencies(preparedPublication(), {
+        resolveCodex: () => ({ command }),
+        runCodex:
+          source === "spawn" ? undefined : () => Promise.reject(failure),
       });
-      await expect(
-        publishScanInternal(publication.scanDirectory, options, injected),
-      ).rejects.toMatchObject({
-        cause: { code },
-        message: expect.stringContaining(executable),
-      });
-      const handoffRoot = publicationHandoffRoot(injected);
-      expect(await readdir(handoffRoot)).toEqual([]);
-      expect(persisted).not.toHaveBeenCalled();
-      expect(options.onTelemetry.mock.lastCall?.[0]).toMatchObject({
-        outcome: "failed",
-        counts: { created: 0, acknowledged: 0, failed: 1 },
-      });
+      const { open } = filesystem;
+      const failClose = mock(throwing("Synthetic handoff close failure"));
+      using _open = spyOn(filesystem, "open").mockImplementation(
+        async (path, flags, mode) => {
+          const handle = await open(path, flags, mode);
+          if (flags === "r" && basename(String(path)) === "issues.jsonl") {
+            const close = handle.close.bind(handle);
+            handle.close = async () => {
+              await close();
+              failClose();
+            };
+          }
+          return handle;
+        },
+      );
+      const result = publishScanInternal("scan", OPTIONS, injected);
+      if (source === "spawn")
+        await expect(result).rejects.toMatchObject({
+          cause: { code: "ENOENT" },
+        });
+      else await expect(result).rejects.toBe(failure);
+      expect(failClose).toHaveBeenCalled();
+      const retained = await readdir(publicationHandoffRoot(injected));
+      expect(retained).toHaveLength(source === "spawn" ? 0 : 1);
     },
   );
 
@@ -2356,7 +2451,11 @@ describe("connected Linear publication", () => {
       publishScanInternal(publication.scanDirectory, options, injected),
     ).rejects.toThrow("The publisher failed after a possible mutation.");
     const event = options.onTelemetry.mock.lastCall?.[0];
-    expect(event.outcome).toBe("indeterminate");
+    expect(event).toMatchObject({
+      attempted: true,
+      outcome: "indeterminate",
+      counts: { submitted: 1 },
+    });
 
     expect(await readFile(handoffFile!, "utf8")).toContain("SEC-101");
     expect(
@@ -2366,27 +2465,79 @@ describe("connected Linear publication", () => {
 
   test("verifies the existing publication database before starting Codex or creating issues", async () => {
     const publication = preparedPublication();
-    const resolveCodex = mock(unusedCodexCommand);
-    const runCodex = mock(async () => successfulCodexResult());
+    const unexpected = mock(throwing("Publication must stop."));
 
     await expect(
       publish(publication, OPTIONS, {
         preparePublicationStore: rejecting(
           "The local scan history does not contain this finding.",
         ),
-        resolveCodex,
-        runCodex,
+        resolveCodex: unexpected,
+        runCodex: unexpected,
       }),
     ).rejects.toThrow("local scan history does not contain this finding");
 
-    expect(resolveCodex).not.toHaveBeenCalled();
-    expect(runCodex).not.toHaveBeenCalled();
+    expect(unexpected).not.toHaveBeenCalled();
+  });
+
+  test("reconciles confirmed Linear issues when taskkill throws during cancellation", async () => {
+    const directory = await temporaryDirectory();
+    const publication = preparedPublication(2);
+    const worker = publisherProcess(directory);
+    const controller = new AbortController();
+    const failTaskkill = mock(throwing("spawn EINVAL"));
+    const receipt = mock(async (_result: PublishScanResult) => {});
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    try {
+      await expect(
+        publish(
+          publication,
+          {
+            ...OPTIONS,
+            signal: controller.signal,
+            onProgress(event) {
+              if (event.type !== "codex_event") return;
+              using _taskkill = spyOn(childProcess, "spawn").mockImplementation(
+                failTaskkill,
+              );
+              try {
+                Object.defineProperty(process, "platform", { value: "win32" });
+                controller.abort("SIGTERM");
+              } finally {
+                Object.defineProperty(process, "platform", platform);
+              }
+            },
+          },
+          {
+            environment: {
+              ...worker.environment,
+              CODEX_SECURITY_STATE_DIR: join(directory, "state"),
+              CODEX_PUBLICATION_EVENT: issueEvent(publication.issues[0]!),
+            },
+            resolveCodex: nodeCommand,
+            runCodex: undefined,
+            writeReceipt: receipt,
+          },
+        ),
+      ).rejects.toThrow(/recover it before retrying/u);
+      await worker.ensureExited();
+      expect(failTaskkill).toHaveBeenCalledTimes(1);
+      expect(receipt.mock.lastCall?.[0]).toMatchObject({
+        created: [{ issueIdentifier: "SEC-1" }],
+        telemetry: { outcome: "canceled" },
+      });
+    } finally {
+      await worker.terminate();
+    }
   });
 
   test.skipIf(process.platform === "win32")(
     "signals the direct publication child when it has no process group of its own",
     async () => {
-      const child = spawn(process.execPath, ["-e", "process.stdin.resume()"]);
+      const child = childProcess.spawn(process.execPath, [
+        "-e",
+        "process.stdin.resume()",
+      ]);
       const closed = once(child, "close");
       try {
         terminatePublicationProcessGroup(child, "SIGTERM");
@@ -2420,15 +2571,13 @@ describe("connected Linear publication", () => {
           : new DOMException("Publication deadline expired", "TimeoutError");
       let taskkill: [string, readonly string[]] | undefined;
       let posixKill: unknown;
+      const state = join(directory, "state");
       const injected = dependencies(publication, {
-        environment: {
-          ...worker.environment,
-          CODEX_SECURITY_STATE_DIR: join(directory, "state"),
-        },
+        environment: { ...worker.environment, CODEX_SECURITY_STATE_DIR: state },
         resolveCodex: nodeCommand,
+        runCodex: undefined,
+        writeReceipt: undefined,
       });
-      delete injected.runCodex;
-      delete injected.writeReceipt;
 
       try {
         await expect(
@@ -2473,19 +2622,13 @@ describe("connected Linear publication", () => {
             expect(posixKill).toEqual([-parent, "SIGKILL"]);
         }
         await worker.ensureExited();
-        const receipt = join(
-          directory,
-          "state",
-          "publications",
-          "linear",
-          `${sha256(publication.scanId)}.json`,
-        );
-        const persisted = JSON.parse(await readFile(receipt, "utf8")) as {
-          created: Array<{ issueIdentifier: string }>;
-          counts: { findings: number; created: number; failed: number };
-        };
+        const persisted = await readReceipt(state, publication.scanId);
         expect(persisted).toMatchObject({
-          telemetry: { outcome: "canceled" },
+          telemetry: {
+            attempted: true,
+            outcome: "canceled",
+            counts: { submitted: 2 },
+          },
         });
         expect(persisted.created.map((issue) => issue.issueIdentifier)).toEqual(
           ["SEC-1"],
@@ -2551,10 +2694,11 @@ describe("connected Linear publication", () => {
     });
     failure.item.tool = "linear.save_issue";
     const updates: PublishScanProgress[] = [];
+    const state = join(directory, "state");
     const injected = dependencies(publication, {
       environment: {
-        ...process.env,
-        CODEX_SECURITY_STATE_DIR: join(directory, "state"),
+        SystemRoot: process.env["SystemRoot"],
+        CODEX_SECURITY_STATE_DIR: state,
         NODE_OPTIONS: `--require=${JSON.stringify(preload)}`,
         CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
         CODEX_PUBLICATION_TEST_EVENTS: JSON.stringify([
@@ -2564,9 +2708,9 @@ describe("connected Linear publication", () => {
         ]),
       },
       resolveCodex: nodeCommand,
+      runCodex: undefined,
+      writeReceipt: undefined,
     });
-    delete injected.runCodex;
-    delete injected.writeReceipt;
 
     const result = await publishScanInternal(
       publication.scanDirectory,
@@ -2614,64 +2758,28 @@ describe("connected Linear publication", () => {
       failed: 2,
       total: 4,
     });
-    const receipt = join(
-      directory,
-      "state",
-      "publications",
-      "linear",
-      `${sha256(publication.scanId)}.json`,
-    );
-    expect(JSON.parse(await readFile(receipt, "utf8"))).toEqual(result);
+    expect(await readReceipt(state, publication.scanId)).toEqual(result);
   });
 
-  test("never reports an issue for unknown finding IDs or repeated tool events", async () => {
-    const publication = preparedPublication();
-    const updates: PublishScanProgress[] = [];
-    const unexpected = toolEvent(publication.issues[0]!);
-    unexpected.item.arguments.description =
-      "**Finding ID:** unknown\n**Occurrence ID:** unknown";
-    const valid = toolEvent(publication.issues[0]!);
-
-    await publish(
-      publication,
-      { ...OPTIONS, onProgress: (event) => updates.push(event) },
-      {
-        runCodex: async (_codex, _args, _input, _environment, onEvent) => {
-          onEvent!(unexpected);
-          expect(updates.at(-1)).toEqual({
-            type: "codex_event",
-            event: unexpected,
-          });
-          onEvent!(valid);
-          onEvent!(valid);
-          return successfulCodexResult(JSON.stringify(valid));
-        },
-      },
-    );
-
-    expect(updates.filter((event) => event.type === "issue_completed")).toEqual(
-      [
-        {
-          type: "issue_completed",
-          findingId: "finding-1",
-          issueIdentifier: "SEC-1",
-          completed: 1,
-          total: 1,
-        },
-      ],
-    );
-  });
-
-  test("reports final failures when the evidence ledger invalidates streamed successes", async () => {
-    const publication = preparedPublication(2);
+  test("settles each finding once from final evidence despite unknown, repeated and conflicting streamed successes", async () => {
+    const publication = preparedPublication(3);
     const sharedUrl = "https://linear.app/example/issue/SYNTH-SHARED";
-    const rawEvents = publication.issues.map((issue, index) =>
+    const collisions = publication.issues.slice(0, 2).map((issue, index) =>
       issueEvent(issue, {
         identifier: `SYNTH-STREAM-${index + 1}`,
         url: sharedUrl,
       }),
     );
-    const events = rawEvents.map((event) => JSON.parse(event) as unknown);
+    const valid = toolEvent(publication.issues[2]!);
+    const unknown = toolEvent(publication.issues[2]!);
+    unknown.item.arguments.description =
+      "**Finding ID:** unknown\n**Occurrence ID:** unknown";
+    const events = [
+      unknown,
+      ...collisions.map((line) => JSON.parse(line) as unknown),
+      valid,
+      valid,
+    ];
     const updates: PublishScanProgress[] = [];
 
     await expect(
@@ -2681,7 +2789,12 @@ describe("connected Linear publication", () => {
         {
           runCodex: async (_command, _args, _input, _environment, onEvent) => {
             for (const event of events) onEvent!(event);
-            return successfulCodexResult(rawEvents.join("\n"));
+            expect(updates.some((u) => u.type === "issue_completed")).toBe(
+              false,
+            );
+            return successfulCodexResult(
+              [...collisions, JSON.stringify(valid)].join("\n"),
+            );
           },
         },
       ),
@@ -2696,20 +2809,25 @@ describe("connected Linear publication", () => {
       publication.issues.map((issue, index) => ({
         type: "issue_completed",
         findingId: issue.findingId,
-        error: CLAIM_COLLISION_ERROR,
+        ...(index === 2
+          ? { issueIdentifier: "SEC-3" }
+          : { error: CLAIM_COLLISION_ERROR }),
         completed: index + 1,
-        total: 2,
+        total: 3,
       })),
     );
   });
 
   test("does not start Codex or write a receipt when the scan has no findings", async () => {
-    const publication = preparedPublication(0);
-    const result = await publish(publication, OPTIONS, {
-      resolveCodex: throwing("empty scans must not resolve Codex"),
-      writeReceipt: rejecting("empty scans must not write receipts"),
+    const unexpected = mock(throwing("Empty scans must stay read-only."));
+    const result = await publish(preparedPublication(0), OPTIONS, {
+      preparePublicationStore: unexpected,
+      resolveCodex: unexpected,
+      runCodex: unexpected,
+      recordPublishedIssues: unexpected,
+      writeReceipt: unexpected,
     });
-
+    expect(unexpected).not.toHaveBeenCalled();
     expect(result.counts).toEqual({ findings: 0, created: 0, failed: 0 });
   });
 
@@ -2795,7 +2913,7 @@ describe("connected Linear publication", () => {
 
   async function receiptFixture(publication = preparedPublication()) {
     const state = await temporaryDirectory("codex-security-atomic-receipt-");
-    const directory = join(state, "publications", "linear");
+    const directory = linearDirectory(state);
     const digest = sha256(publication.scanId);
     const latest = join(directory, `${digest}.json`);
     await mkdir(directory, { recursive: true });
@@ -2803,8 +2921,8 @@ describe("connected Linear publication", () => {
     await writeFile(latest, previous);
     const injected = dependencies(publication, {
       environment: { CODEX_SECURITY_STATE_DIR: state },
+      writeReceipt: undefined,
     });
-    delete injected.writeReceipt;
     return { publication, directory, digest, latest, previous, injected };
   }
 
@@ -2973,12 +3091,8 @@ describe("connected Linear publication", () => {
   });
 });
 
-function successfulCodexResult(stdout = "") {
+function successfulCodexResult(stdout: string) {
   return { exitCode: 0, stdout, stderr: "" };
-}
-
-function unusedCodexCommand() {
-  return { command: "must-not-run" };
 }
 
 const recordReceipts =

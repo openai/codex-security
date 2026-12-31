@@ -115,14 +115,9 @@ async function publishScanToCustomAttempt(
       dependencies.fetch,
     );
     options.signal?.throwIfAborted();
-    telemetry.attempted = true;
-    telemetry.counts.submitted = findingCount;
+    telemetry.beginSubmission(findingCount);
     // The bulk API acknowledges IDs; it does not distinguish inserts from upserts.
-    telemetry.counts.created = null;
     telemetry.counts.reused = null;
-    telemetry.counts.acknowledged = null;
-    telemetry.counts.failed = null;
-    telemetry.outcome = "indeterminate";
     const findingIds = await client.publish(findings, repositoryId);
     telemetry.outcome = "completed";
     telemetry.counts.acknowledged = findingIds.length;

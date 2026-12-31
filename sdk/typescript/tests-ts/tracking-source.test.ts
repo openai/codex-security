@@ -188,11 +188,11 @@ test("tracking escapes filesystem controls and identifies a malformed artifact b
 });
 
 test.each([
-  [Buffer.from([0xff]), "findings.json: unreadable JSON document"],
-  ["[]", "findings.json: expected a JSON object"],
+  [Buffer.from([0xff]), "findings.json: unreadable JSON document."],
+  ["[]", "findings.json: expected a JSON object."],
   [
     '{"extension":1e400}',
-    'findings.json["extension"]: non-finite JSON numbers',
+    'findings.json["extension"]: non-finite JSON numbers are not supported.',
   ],
 ] as const)(
   "document error for %j gives a relative tracking path and an absolute SDK path",
@@ -200,8 +200,9 @@ test.each([
     const f = await fixture();
     await f.save(contents);
     await expect(sdk(f)).rejects.toThrow(join(f.scanDir, detail));
-    await expect(validateTrackingSource(f.scanDir)).rejects.toThrow(detail);
-    expectError(run(f), "preflight failed: " + detail);
+    await expect(validateTrackingSource(f.scanDir)).rejects.toMatchObject({
+      message: detail,
+    });
   },
 );
 

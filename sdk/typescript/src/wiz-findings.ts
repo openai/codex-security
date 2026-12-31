@@ -6,7 +6,7 @@ import {
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import type { ImportedRepositoryReference } from "./external-import-models.js";
-import { asRecord, canonicalJson } from "./record.js";
+import { asRecord, canonicalJson, isArray } from "./record.js";
 import {
   sourceFindingId,
   sourceUpdatedAt,
@@ -287,7 +287,7 @@ function repositoryFinding(
 
 function records(payload: unknown): FindingInput {
   const repositories: FindingInput["repositories"] = new Map();
-  if (Array.isArray(payload))
+  if (isArray(payload))
     return { records: payload.map((value) => ({ value })), repositories };
   const envelope = asRecord(payload);
   if (!envelope)
@@ -386,13 +386,6 @@ function records(payload: unknown): FindingInput {
   throw new Error(
     "Unsupported Wiz export. Supply repository vulnerability CSV, vulnerability finding objects, named sastFindings/secretInstances/iacFindings collections, or normalized JSONL. Other CSV reports need an explicit normalized JSONL mapping.",
   );
-}
-
-export async function readVendorFindings(
-  path: string,
-  target: ExternalImportTarget = "cloud",
-): Promise<VendorFindings> {
-  return (await readWizSelection(path, target)).findings;
 }
 
 /** @internal Reopen a native JSON selection with the same rules as a Wiz file. */

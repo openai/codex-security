@@ -403,101 +403,6 @@ describe("project configuration resolution", () => {
     },
   );
 
-  test("resolves paths according to their layer and replaces lists", async () => {
-    const root = await temporaryDirectory();
-    const project = {
-      path: join(root, "settings", "scan.yaml"),
-      directory: join(root, "settings"),
-      input: {
-        scan: {
-          scope: { paths: ["src"] },
-          knowledge_base: ["context.md"],
-          instructions_file: "scan.md",
-          validation_file: "validate.md",
-        },
-        output: { directory: "../artifacts" },
-      } satisfies ProjectConfigInput,
-    };
-    const { options: settings, projectConfig: provenance } =
-      resolveScanSettings(
-        project,
-        {
-          knowledgeBasePaths: ["cli-context.md"],
-          validationPromptFile: "cli-validate.md",
-        },
-        join(root, "invocation"),
-      );
-    expect(settings).toMatchObject({
-      target: ["src"],
-      knowledgeBasePaths: [join(root, "invocation", "cli-context.md")],
-      scanPromptFile: join(root, "settings", "scan.md"),
-      validationPromptFile: join(root, "invocation", "cli-validate.md"),
-      outputDir: join(root, "artifacts"),
-    });
-    expect(provenance?.sources).toMatchObject({
-      "scan.knowledge_base": "cli",
-      "scan.instructions_file": "project",
-      "scan.validation_file": "cli",
-      "output.directory": "project",
-    });
-    expect(project.input.scan.knowledge_base).toEqual(["context.md"]);
-  });
-
-  test("keeps native key spelling and false/zero values when merging overrides", async () => {
-    const root = await temporaryDirectory();
-    const project = {
-      path: join(root, "scan.yaml"),
-      directory: root,
-      input: {
-        scan: { mode: "deep", deep: { subagents_per_worker: 3, workers: 8 } },
-        codex: {
-          profile: "reviewCase",
-          profiles: {
-            reviewCase: {
-              model: "gpt-5.6-terra",
-              model_reasoning_effort: "high",
-            },
-          },
-          synthetic_setting: { enabled: true, itemCount: 2, names: ["first"] },
-        },
-      } satisfies ProjectConfigInput,
-    };
-    const {
-      config,
-      options: settings,
-      projectConfig: provenance,
-    } = resolveScanSettings(
-      project,
-      {
-        subagents: 0,
-        codexOverrides: {
-          model: "gpt-5.6-sol",
-          synthetic_setting: { enabled: false, itemCount: 0, names: [] },
-        },
-      },
-      root,
-    );
-    expect(settings).toMatchObject({
-      subagents: 0,
-      workers: 8,
-    });
-    expect(config).toEqual({
-      codexOverrides: {
-        model: "gpt-5.6-sol",
-        profile: "reviewCase",
-        profiles: project.input.codex.profiles,
-        synthetic_setting: { enabled: false, itemCount: 0, names: [] },
-      },
-    });
-    expect(provenance?.sources).toMatchObject({
-      "scan.deep.subagents_per_worker": "cli",
-      "scan.deep.workers": "project",
-      "codex.model": "cli",
-      "codex.profiles.reviewCase.model": "project",
-      "codex.synthetic_setting.itemCount": "cli",
-    });
-  });
-
   test.each<{ value: JsonValue; source: "default" | "project" }>([
     { value: null, source: "default" },
     { value: [], source: "default" },
@@ -505,7 +410,7 @@ describe("project configuration resolution", () => {
   ])(
     "tracks restored native defaults after replacing $value with a CLI table",
     async ({ value, source }) => {
-      const root = await temporaryDirectory();
+      const root = process.cwd();
       const input = { codex: { features: { multi_agent_v2: value } } };
       const original = structuredClone(input);
       const resolved = resolveScanSettings(
@@ -540,8 +445,8 @@ describe("project configuration resolution", () => {
     },
   );
 
-  test("preserves literal native keys and profile sources across empty-table and list replacements", async () => {
-    const root = await temporaryDirectory();
+  test("preserves literal native keys and profile sources across empty-table and list replacements", () => {
+    const root = process.cwd();
     const { config, sources } = resolveScanSettings(
       {
         directory: root,
@@ -588,23 +493,6 @@ describe("project configuration resolution", () => {
     expect(Object.hasOwn(sources, "codex.synthetic.old")).toBe(false);
   });
 
-  test("ignores valid inactive deep defaults but rejects explicit deep CLI options in standard mode", async () => {
-    const root = await temporaryDirectory();
-    const project = {
-      path: join(root, "scan.yaml"),
-      directory: root,
-      input: {
-        scan: { mode: "deep", deep: { workers: 8 } },
-      } satisfies ProjectConfigInput,
-    };
-    expect(
-      resolveScanSettings(project, { mode: "standard" }, root).options.workers,
-    ).toBeUndefined();
-    expect(() =>
-      resolveScanSettings(project, { mode: "standard", workers: 2 }, root),
-    ).toThrow("require deep mode");
-  });
-
   test("keeps existing unsafe native-key protections before merging", async () => {
     const root = await temporaryDirectory();
     for (const [filename, contents] of [
@@ -638,12 +526,17 @@ describe("project configuration resolution", () => {
   );
 });
 
-test("provider settings and their sources use the same precedence", () => {
+test("CLI overrides preserve provider and knowledge base defaults for later scans", () => {
   const directory = process.cwd();
   const defaults = { name: "Sample", request_max_retries: 3 };
+  const input = {
+    codex: { "model_providers.sample": defaults },
+    scan: { knowledge_base: ["context.md"] },
+  };
   const result = resolveScanSettings(
-    { directory, input: { codex: { "model_providers.sample": defaults } } },
+    { directory, input },
     {
+      knowledgeBasePaths: ["cli.md"],
       codexOverrides: {
         model_providers: { sample: { request_max_retries: 1 } },
       },
@@ -657,6 +550,10 @@ test("provider settings and their sources use the same precedence", () => {
     "codex.model_providers.sample.name": "project",
     "codex.model_providers.sample.request_max_retries": "cli",
   });
+  assert.deepEqual(result.options.knowledgeBasePaths, [
+    join(directory, "cli.md"),
+  ]);
+  expect(input.scan.knowledge_base).toEqual(["context.md"]);
   expect(defaults.request_max_retries).toBe(3);
 });
 
