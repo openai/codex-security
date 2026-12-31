@@ -217,10 +217,9 @@ function interpolator(chain: readonly Project[], nestedLimit = propertyLimit) {
   };
 }
 
-function artifactType(type: string | undefined) {
+function extension(type: string | undefined) {
   if (type === "maven-plugin" || type === "ejb") return "jar";
-  if (type && ["jar", "pom", "war", "ear", "rar", "bundle"].includes(type))
-    return type;
+  if (type && ["jar", "pom", "war", "ear", "rar"].includes(type)) return type;
 }
 
 function localArtifacts(
@@ -279,10 +278,11 @@ function localArtifacts(
       if (!module) continue;
       const release = `${module.name}@${module.version}`;
       artifacts.add(release + ":pom");
-      const type = artifactType(expand(project.packaging));
+      // Felix produces a JAR. Explicit bundle requests can resolve externally
+      // before the package phase.
+      const packaging = expand(project.packaging);
+      const type = packaging === "bundle" ? "jar" : extension(packaging);
       if (type) artifacts.add(release + ":" + type);
-      // Felix bundles produce JARs. Plain Maven resolves type bundle as .bundle.
-      if (type === "bundle") artifacts.add(release + ":jar");
     }
     for (const member of reactor)
       local.set(
@@ -356,7 +356,7 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
       const [release] = mavenRelease(group, artifact, exact);
       if (!release) unresolved.add(dependencyName);
       else {
-        const type = artifactType(expand(field(dependency, "type") || "jar"));
+        const type = extension(expand(field(dependency, "type") || "jar"));
         if (
           field(dependency, "classifier") ||
           value("systemPath") ||

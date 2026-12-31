@@ -274,7 +274,7 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
     "pom-only/pom.xml": library("pom-only", "<packaging>pom</packaging>"),
     "plugin/pom.xml": library("plugin", "<packaging>maven-plugin</packaging>"),
     "bundle/pom.xml": library("bundle", "<packaging>bundle</packaging>"),
-    "nested/pom.xml": pom("nested", modules("local", "external")),
+    "nested/pom.xml": pom("nested", modules("local", "jar", "external")),
     "nested/local/pom.xml": pom(
       "local",
       dependencies(
@@ -283,8 +283,11 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
         dependency("pom-only", "1.0", "<type>pom</type>"),
         dependency("plugin", "1.0"),
         dependency("bundle", "1.0"),
-        explicitBundle,
       ),
+    ),
+    "nested/jar/pom.xml": pom(
+      "jar",
+      dependencies(dependency("bundle", "1.0", "<type>jar</type>")),
     ),
     "nested/external/pom.xml": pom(
       "external",
@@ -292,6 +295,7 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
         dependency("lib", "1.0", "<classifier>linux</classifier>"),
         dependency("pom-only", "1.0"),
         dependency("plugin", "1.0", "<type>test-jar</type>"),
+        explicitBundle,
       ),
     ),
     "standalone/pom.xml": pom(
@@ -311,7 +315,10 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
       "org.example:lib@1.0",
       ["nested/external/pom.xml", "shared/pom.xml", "standalone/pom.xml"],
     ],
-    ["org.example:bundle@1.0", ["shared/pom.xml", "standalone/pom.xml"]],
+    [
+      "org.example:bundle@1.0",
+      ["nested/external/pom.xml", "shared/pom.xml", "standalone/pom.xml"],
+    ],
     ["org.example:pom-only@1.0", ["nested/external/pom.xml"]],
     ["org.example:plugin@1.0", ["nested/external/pom.xml"]],
   ]);
