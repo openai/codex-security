@@ -409,6 +409,8 @@ async function* scanRecords(
   let reachedScan = false;
   let beforeScan = false;
   let turn: { id?: string } | undefined;
+  // Child and fork logs can copy parent turns without a second header.
+  let awaitingChild = !!exporting && session.parentThreadId !== null;
   let replaying = false;
   let first = true;
   for await (const record of sessionEvents(session.path)) {
@@ -433,11 +435,15 @@ async function* scanRecords(
     const timestamp = event["timestamp"];
     const starting = message?.["type"] === "task_started";
     if (starting) {
-      if (replaying) {
+      if (replaying || awaitingChild) {
         const owned = exporting
-          ? sessionOwnsTurn(session, message, timestamp, session.timestamp)
+          ? sessionOwnsTurn(session, message, timestamp, {
+              createdAt: session.timestamp,
+              copiedHeader: replaying,
+            })
           : sessionOwnsTurn(session, message);
         if (!owned) continue;
+        awaitingChild = false;
         replaying = false;
       }
       if (timeOrder(timestamp, end) >= 0) break;
@@ -448,7 +454,7 @@ async function* scanRecords(
       beforeScan = false;
       turnStart = pending.length;
     }
-    if (replaying) continue;
+    if (replaying || awaitingChild) continue;
     // A context may supply the first ID. A different ID interrupts the turn
     // even if both the previous completion and the next start are missing.
     const id = payload?.["turn_id"];
@@ -479,7 +485,8 @@ async function* scanRecords(
       yield* pending;
       pending.length = 0;
       beforeScan = false;
-    } else if (order < 0) {
+    } else if (order < 0 || (exporting && taskEnded)) {
+      // A later orphan cannot place an already closed turn inside the scan.
       if (taskEnded) pending.length = 0;
       else if (!beforeScan) pending.splice(0, turnStart);
       beforeScan = !taskEnded;

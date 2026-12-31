@@ -24,7 +24,11 @@ import { exportScanSessions } from "../src/index.js";
 import { readSavedScanLogs, scanLogSource } from "../src/scan-logs.js";
 import {
   appendRecords,
+  childUuid7Thread,
+  higherUuid7Turn,
+  legacyMessage,
   legacyUsageRecord,
+  lowerUuid7Turn,
   writeSessionEvents,
 } from "./support/usage-rollout.js";
 import {
@@ -176,7 +180,7 @@ function indexRollouts(
   for (const [parent, child] of edges) link.run(parent, child);
 }
 
-async function interruptedScan() {
+async function interruptedScan(verifier = "verifier", turnId = "turn") {
   const { command, env, native, scanId, open } = await setup("owner");
   const args = ["--scan-id", scanId];
   await command(["set-scan-thread", ...args, "--thread-id", "owner"]);
@@ -184,11 +188,11 @@ async function interruptedScan() {
   const task = {
     type: "event_msg",
     timestamp: "2026-01-01T00:00:02Z",
-    payload: { type: "task_started", turn_id: "turn" },
+    payload: { type: "task_started", turn_id: turnId },
   };
   const edges: [string, string][] = [
     ["owner", "worker"],
-    ["worker", "verifier"],
+    ["worker", verifier],
   ];
   const threads: Thread[] = [
     ["owner", await writeSessionEvents(home, "owner")],
@@ -267,6 +271,35 @@ test("an interrupted scan exports only selected records and reports missing logs
   } else {
     expect((await stat(dirname(output))).mode & 0o777).toBe(0o700);
     expect((await stat(output)).mode & 0o777).toBe(0o600);
+  }
+});
+
+test("a selected worker skips copied turns even without parent metadata in the replay", async () => {
+  const { env, home, scanId, task } = await interruptedScan(
+    childUuid7Thread,
+    higherUuid7Turn,
+  );
+  const copied = [
+    { ...legacyMessage("copied preamble"), timestamp: task.timestamp },
+    { ...task, payload: { ...task.payload, turn_id: lowerUuid7Turn } },
+    legacyMessage("private parent"),
+  ];
+  const owned = [task, legacyMessage("worker")];
+  for (const parentField of ["source", "forked_from_id"] as const) {
+    const path = await writeSessionEvents(home, childUuid7Thread, [], {
+      parent: "worker",
+      parentField,
+      timestamp: task.timestamp,
+    });
+    const header = await readFile(path, "utf8");
+    await appendRecords(path, [...copied, ...owned]);
+    const [result] = await exportScanSessions(scanId, {
+      threadIds: [childUuid7Thread],
+      environment: env,
+    });
+    expect(await readFile(result!.path!, "utf8")).toBe(
+      header + owned.map((event) => JSON.stringify(event) + "\n").join(""),
+    );
   }
 });
 

@@ -574,6 +574,30 @@ describe("saved scan logs", () => {
     },
   );
 
+  test.each(["task_complete", "turn_aborted"])(
+    "an orphan event cannot place a closed turn with undated %s",
+    async (end) => {
+      const home = await temporaryHome();
+      const usage = taskEvent("token_count", undefined, during);
+      const closed = (timestamp?: string) => [
+        taskEvent("task_started", "old", timestamp),
+        { ...legacyMessage("private"), timestamp },
+        taskEvent(end, "old"),
+        usage,
+      ];
+      const scan = [
+        taskEvent("task_started", "scan", during),
+        legacyMessage("scan"),
+      ];
+      await writeSession(home, "parent", [
+        ...closed(before),
+        ...closed(),
+        ...scan,
+      ]);
+      expect(await exportedEvents(home)).toEqual([usage, usage, ...scan]);
+    },
+  );
+
   test("a persisted boundary keeps the launching and finishing turns and excludes other work", async () => {
     const home = await temporaryHome();
     const cwd = join(home, "artifacts");
@@ -793,17 +817,30 @@ describe("saved scan logs", () => {
           started_at: Date.parse(time("000")) / 1000,
         },
       });
+      const copied = [
+        turn(timestamp),
+        { ...legacyMessage("private"), timestamp: prompt },
+      ];
       const owned = [turn(time("950")), legacyMessage("worker")];
+      const metadata = { parent: "original", timestamp: created };
       await writeSession(
         home,
         "parent",
         [
           { type: "session_meta", payload: { id: "original" } },
-          turn(timestamp),
-          { ...legacyMessage("private"), timestamp: prompt },
+          ...copied,
           ...owned,
         ],
-        { parent: "original", timestamp: created },
+        metadata,
+      );
+      expect(await exportedEvents(home)).toEqual(owned);
+
+      // Legacy forks can omit the parent header entirely.
+      await writeSession(
+        home,
+        "parent",
+        [...copied, taskEvent("task_complete", undefined), ...owned],
+        { ...metadata, parentField: "forked_from_id" },
       );
       expect(await exportedEvents(home)).toEqual(owned);
     },

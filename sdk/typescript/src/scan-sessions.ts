@@ -21,7 +21,7 @@ export function sessionOwnsTurn(
   session: { threadId: string | null; startedAt: number | null },
   payload: Readonly<Record<string, unknown>>,
   timestamp?: unknown,
-  replayStart?: string | null,
+  replay?: { createdAt: string | null; copiedHeader: boolean },
 ): boolean {
   // Fresh Codex worker thread/turn IDs share a same-process monotonic UUIDv7 generator.
   const threadOrder = uuid7Order(session.threadId);
@@ -30,13 +30,17 @@ export function sessionOwnsTurn(
     return turnOrder !== null && turnOrder >= threadOrder;
   const started = payload["started_at"];
   const { startedAt } = session;
+  // Older workers can omit started_at altogether. Without a copied header,
+  // a dated task start at or after worker creation still identifies the turn.
+  if (replay && !replay.copiedHeader && started === undefined)
+    return timeOrder(timestamp, replay.createdAt) >= 0;
   if (typeof started !== "number" || startedAt === null) return false;
   const second = Math.floor(startedAt / 1_000);
   if (started < second) return false;
   // A legacy turn's started_at is only precise to the second. A raw export
   // needs the full event timestamp to prove ownership within that second.
-  if (replayStart) {
-    const order = timeOrder(timestamp, replayStart);
+  if (replay) {
+    const order = timeOrder(timestamp, replay.createdAt);
     return Number.isNaN(order) ? started > second : order >= 0;
   }
   return (sessionStartedAt(timestamp) ?? startedAt) >= startedAt;
