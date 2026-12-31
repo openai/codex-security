@@ -1,11 +1,12 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { type BigIntStats, constants, createReadStream } from "node:fs";
 import {
   cp,
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
   readlink,
@@ -47,7 +48,7 @@ export interface WorkspaceSource {
     ): Promise<Workspace>;
   };
   cache?: {
-    alternates?: Promise<string>;
+    history?: ReturnType<typeof gitHistory>;
     slots?: Map<number, Promise<Workspace>>;
   };
   git: string;
@@ -121,11 +122,46 @@ export function localGit(
 
 type Git = ReturnType<typeof localGit>;
 
-async function gitAlternates(source: WorkspaceSource) {
+async function readShallowFile(path: string, signal: AbortSignal) {
+  const lookup = () => lstat(path, { bigint: true });
+  const entry = await lookup().catch(nullIfMissingFile);
+  if (!entry) return null;
+  const verify = (stat: BigIntStats, handle = false) => {
+    if (
+      !stat.isFile() ||
+      stat.nlink !== 1n ||
+      stat.ino === 0n ||
+      stat.ino !== entry.ino ||
+      stat.size !== entry.size ||
+      stat.mtimeNs !== entry.mtimeNs ||
+      // Windows can report different device IDs for paths and handles.
+      (stat.dev !== entry.dev && !(handle && process.platform === "win32"))
+    )
+      throw new CodexSecurityError(
+        "Expected a stable regular, single-link Git shallow file with a known identity.",
+      );
+  };
+  verify(entry);
+  const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = constants;
+  const file = await open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    verify(await file.stat({ bigint: true }), true);
+    verify(await lookup());
+    const bytes = await readFile(file, { signal });
+    verify(await lookup());
+    return bytes;
+  } finally {
+    await file.close();
+  }
+}
+
+async function gitHistory(source: WorkspaceSource) {
   const origin = localGit(source, source.repository);
-  const objects = (
-    await origin("rev-parse", "--path-format=absolute", "--git-path", "objects")
+  // Linked worktrees share both the object store and the shallow boundary.
+  const common = (
+    await origin("rev-parse", "--path-format=absolute", "--git-common-dir")
   ).replace(/\r?\n$/u, "");
+  const objects = join(common, "objects");
   const alternates = source.snapshotObjects
     ? [objects, source.snapshotObjects]
     : [objects];
@@ -133,7 +169,10 @@ async function gitAlternates(source: WorkspaceSource) {
     throw new CodexSecurityError(
       "Git object directory cannot contain a line break.",
     );
-  return alternates.join("\n") + "\n";
+  return {
+    alternates: alternates.join("\n") + "\n",
+    shallow: await readShallowFile(join(common, "shallow"), source.signal),
+  };
 }
 
 export interface SubmoduleSnapshot {
@@ -250,8 +289,8 @@ export async function fingerprintSubmodules(
       hash.update(await readlink(path)).update("\0");
     } else if (entry.isFile()) {
       hash.update(`${entry.size}\0`);
-      for await (const chunk of createReadStream(path, { signal }))
-        hash.update(chunk);
+      const stream: AsyncIterable<Buffer> = createReadStream(path, { signal });
+      for await (const chunk of stream) hash.update(chunk);
     } else
       throw new CandidateExportError(`Unsupported submodule file: ${path}`);
   }
@@ -361,7 +400,8 @@ export async function checkout(
     const metadata = join(worktree, ".git");
     const command = localGit(source, worktree, metadata);
     const cache = source.cache ?? {};
-    const alternates = await (cache.alternates ??= gitAlternates(source));
+    const { alternates, shallow } = await (cache.history ??=
+      gitHistory(source));
     // Borrow immutable Git objects only. Refs, index and working files are private.
     await command(
       "init",
@@ -372,6 +412,8 @@ export async function checkout(
     if (source.autocrlf)
       await command("config", "core.autocrlf", source.autocrlf);
     await writeFile(join(metadata, "objects/info/alternates"), alternates);
+    // The oldest commits of a shallow clone name parents that it does not have.
+    if (shallow) await writeFile(join(metadata, "shallow"), shallow);
   }
 
   const reusePatch = previous && !solver && patch === previous.patch;

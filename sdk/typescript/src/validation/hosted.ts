@@ -93,7 +93,7 @@ const recordObservationsInputSchema = z.union([
   stacksSchema,
   z.strictObject({ receiptId: text }),
 ]);
-export const hostedInitSchema = investigationMetadataSchema.extend({
+const hostedInitSchema = investigationMetadataSchema.extend({
   plan: planSchema.shape.plan.optional(),
   explanation: planSchema.shape.explanation,
 });

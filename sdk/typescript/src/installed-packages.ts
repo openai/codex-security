@@ -6,7 +6,7 @@ import {
   releaseKey,
   type InstalledPackage,
   type PackagePin,
-} from "./dependency-leads.js";
+} from "./validation/package.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";
@@ -88,12 +88,14 @@ export async function installedPackages({
   excludePaths,
   signal,
   warn,
+  onArchiveLimit = warn,
   external = false,
 }: {
   repository: string;
   excludePaths: readonly string[];
   signal: AbortSignal;
   warn?: (message: string) => void;
+  onArchiveLimit?: (message: string) => void;
   external?: boolean;
 }) {
   function unreadable(error: NodeJS.ErrnoException) {
@@ -142,7 +144,9 @@ export async function installedPackages({
         directories.push(path);
         continue;
       }
-      const lock = external ? undefined : lockfileParser(path, warn);
+      const lock = external
+        ? undefined
+        : lockfileParser(path, name === "go.mod" ? incomplete : warn);
       const skip = !external && !lock && lockfileNames.has(name);
       const project = !external && name === "pom.xml" && !isMavenPom(path);
       if (
@@ -209,7 +213,7 @@ export async function installedPackages({
       repository,
       async (file): Promise<Omit<InstalledPackage, "locations">[]> => {
         if (mavenArchive.test(path))
-          return mavenPackages(path, file.fd, signal);
+          return mavenPackages(path, file.fd, signal, onArchiveLimit);
         const bytes = await file.readFile({ signal });
         if (!parse && !project) return mavenPackages(path, bytes, signal);
         try {
@@ -222,7 +226,9 @@ export async function installedPackages({
           return uvPackages(text, (pin, host) =>
             skipped.push({ key: uvKey(pin), path, host }),
           );
-        } catch {
+        } catch (error) {
+          // Strict inventory can reject a valid file with unresolved releases.
+          if (error instanceof ConfigurationError) throw error;
           if (locked) malformed.add(path);
           return [];
         }
@@ -251,6 +257,8 @@ export async function installedPackages({
       } else if (pin.roots) {
         for (const root of pin.roots) (release.roots ??= []).push(root);
       }
+      // Another copy with the same version cannot identify this one's registry.
+      if (pin.unverifiedPnpmRegistry) release.unverifiedPnpmRegistry = true;
       // Lockfiles can identify affected releases but cannot supply source.
       const paths = locked ? (release.lockfiles ??= []) : release.locations;
       if (paths.at(-1) !== path) paths.push(path);
@@ -270,6 +278,7 @@ export async function installedPackages({
   const {
     packages: declared,
     unresolved,
+    unresolvedModules,
     unresolvedParents,
   } = projectDependencies(projects);
   for (const { path } of files) {
@@ -283,6 +292,10 @@ export async function installedPackages({
   if (unresolvedParents.length)
     warn?.(
       `Could not resolve ${unresolvedParents.length} Maven parent POM${unresolvedParents.length === 1 ? "" : "s"} with version ranges in the checkout: ${unresolvedParents.slice(0, 3).join(", ")}. Inherited dependencies may be missing.`,
+    );
+  if (unresolvedModules.length)
+    warn?.(
+      `Could not resolve ${unresolvedModules.length} Maven module path${unresolvedModules.length === 1 ? "" : "s"} in the checkout: ${unresolvedModules.slice(0, 3).join(", ")}. Local dependencies may be reported as external.`,
     );
   if (malformed.size) {
     incomplete(

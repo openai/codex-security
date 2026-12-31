@@ -13,3 +13,4 @@ export {
 } from "../src/deep-scan/registry.ts";
 export { WorkbenchDeepScanStore } from "../src/deep-scan/store.ts";
 export { savedWorkers } from "../src/workbench/worker-observation.ts";
+export { deepScanCommand } from "../src/workbench/deep-state.ts";
