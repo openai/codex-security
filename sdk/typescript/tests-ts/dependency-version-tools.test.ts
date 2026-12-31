@@ -56,3 +56,90 @@ test("a version query needs exactly one package or sink selector", () => {
     reason: "Unknown sinkId in this investigation.",
   });
 });
+
+test("repository-qualified Maven and Packagist queries stay scoped to their registry", () => {
+  const check = tool("is-version-affected");
+  const ranges = [
+    { type: "ECOSYSTEM", events: [{ introduced: "0" }, { fixed: "1.3.0" }] },
+  ];
+  const advisories = [
+    {
+      id: "DRUPAL-SAMPLE",
+      url: "https://example.invalid/drupal",
+      affected: [
+        {
+          package: {
+            ecosystem: "Packagist:https://packages.drupal.org/8",
+            name: "sample/module",
+          },
+          ranges,
+        },
+      ],
+    },
+    {
+      id: "MAVEN-SAMPLE",
+      url: "https://example.invalid/maven",
+      affected: [
+        {
+          package: {
+            ecosystem: "Maven:https://maven.google.com",
+            name: "com.example:widget",
+          },
+          ranges,
+        },
+      ],
+    },
+  ];
+  expect(
+    check(
+      {
+        package: "Packagist:https://packages.drupal.org/8:sample/module",
+        version: "1.2.0",
+      },
+      advisories,
+    ),
+  ).toMatchObject({
+    affected: true,
+    advisories: [{ id: "DRUPAL-SAMPLE", ranges }],
+  });
+  expect(
+    check(
+      {
+        package: "Packagist:https://packages.drupal.org/8:sample/module",
+        version: "1.3.0",
+      },
+      advisories,
+    ),
+  ).toMatchObject({ affected: false });
+  expect(
+    check({ package: "Packagist:sample/module", version: "1.2.0" }, advisories),
+  ).toEqual({ affected: null, advisories: [] });
+
+  expect(
+    check(
+      {
+        package: "Maven:https://maven.google.com:com.example:widget",
+        version: "1.3.0-alpha1",
+      },
+      advisories,
+    ),
+  ).toMatchObject({
+    affected: true,
+    advisories: [{ id: "MAVEN-SAMPLE", ranges }],
+  });
+  expect(
+    check(
+      {
+        package: "Maven:https://maven.google.com:com.example:widget",
+        version: "1.3.0.Final",
+      },
+      advisories,
+    ),
+  ).toMatchObject({ affected: false });
+  expect(
+    check(
+      { package: "Maven:com.example:widget", version: "1.2.0" },
+      advisories,
+    ),
+  ).toEqual({ affected: null, advisories: [] });
+});

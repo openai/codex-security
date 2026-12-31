@@ -999,6 +999,80 @@ test("named Maven releases do not obscure a fix in an OSV range", () => {
   expect(affectedByOsvEntry("Maven", "0.1", ga)).toBe(false);
 });
 
+test("repository-qualified Maven and Packagist OSV entries use their ecosystem ordering", () => {
+  const drupal = "Packagist:https://packages.drupal.org/8";
+  const drupalRange = ecosystemRange([{ introduced: "0" }, { fixed: "1.3.0" }]);
+  for (const version of ["1.2.0", "v1.2.9", "1.3.0-RC1"])
+    expect(affectedByOsvEntry(drupal, version, drupalRange)).toBe(true);
+  for (const version of ["1.3.0", "v1.3.0.0", "1.3.0-p1", "2.0.0"])
+    expect(affectedByOsvEntry(drupal, version, drupalRange)).toBe(false);
+  expect(affectedByOsvEntry(drupal, "dev-main", drupalRange)).toBeUndefined();
+  expect(affectedByOsvEntry(drupal, "v7.4.4", { versions: ["7.4.4"] })).toBe(
+    true,
+  );
+  expect(affectedByOsvEntry(drupal, "7.4.5", { versions: ["7.4.4"] })).toBe(
+    false,
+  );
+  expect(
+    affectedByOsvEntry(drupal, "7.4.5", { versions: ["unknown"] }),
+  ).toBeUndefined();
+
+  for (const maven of [
+    "Maven:https://maven.google.com",
+    "Maven:https://repo.example:8443/maven2",
+  ]) {
+    const range = ecosystemRange([{ introduced: "1.0" }, { fixed: "1.2.0" }]);
+    expect(affectedByOsvEntry(maven, "1.2.0-rc1", range)).toBe(true);
+    expect(affectedByOsvEntry(maven, "1.2.0.Final", range)).toBe(false);
+    expect(affectedByOsvEntry(maven, "0.9", range)).toBe(false);
+    expect(affectedByOsvEntry(maven, "1.2", { versions: ["1.2.Final"] })).toBe(
+      true,
+    );
+    expect(
+      affectedByOsvEntry(maven, "32.0.0-android", {
+        ...ecosystemRange([{ introduced: "0" }, { fixed: "32.0.0-android" }]),
+        versions: ["r09"],
+      }),
+    ).toBe(false);
+    const unranked = ecosystemRange([
+      { introduced: "1184.v1a" },
+      { fixed: "1184.v2b" },
+    ]);
+    expect(affectedByOsvEntry(maven, "1185", unranked)).toBeUndefined();
+    expect(
+      affectedByOsvEntry(
+        maven,
+        "1190",
+        ecosystemRange([...unranked.ranges[0]!.events, { fixed: "1186.v3c" }]),
+      ),
+    ).toBe(false);
+  }
+
+  for (const unsupported of [
+    "Packagist:",
+    "Maven:",
+    "Packagist:drupal",
+    "Maven:central",
+    "Packagist:https://",
+    "Packagist:https:///packages.drupal.org/8",
+    "Packagist:https://packages.drupal.org/8/",
+    "Maven:https://maven.google.com/",
+    "Maven:ftp://maven.google.com",
+    "Maven:https://user@maven.google.com",
+    "Maven:https://maven.google.com?repo=1",
+    "Maven:https://maven.google.com#main",
+    "npm:https://registry.npmjs.org",
+    "PyPI:https://pypi.org/simple",
+    "Echo:Maven",
+    "Debian:12",
+  ]) {
+    expect(
+      affectedByOsvEntry(unsupported, "1.3.0", drupalRange),
+      unsupported,
+    ).toBeUndefined();
+  }
+});
+
 test("NuGet release lists distinguish adjacent oversized prerelease labels", () => {
   const entry = { versions: ["1.2.3-rc.9007199254740993"] };
   expect(affectedByOsvEntry("NuGet", "1.2.3-RC.9007199254740992", entry)).toBe(
