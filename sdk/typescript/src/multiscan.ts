@@ -55,7 +55,7 @@ import {
   sha256Text,
 } from "./contract.js";
 import type { ScanCost, ScanUsageMeasurement } from "./cost.js";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord, isArray, isRecord } from "./record.js";
 import {
   BATCH_COST_EXHAUSTED,
   BatchCostPool,
@@ -97,6 +97,7 @@ import {
   UNSUPPORTED_GIT_ENVIRONMENT,
   resolveTargetPath,
   type ScanMode,
+  isPathTarget,
 } from "./targets.js";
 import {
   atOrAboveSeverity,
@@ -161,32 +162,12 @@ interface AttemptDetails {
 
 // Replay needs only the evidence used to check saved artifacts. Policy is
 // recomputed from sealed findings, and prices belong to the original attempt.
-type SavedAttempt = Pick<
-  MultiscanReceipt,
-  | "attempt"
-  | "operationId"
-  | "scanId"
-  | "targetId"
-  | "snapshotDigest"
-  | "resolvedScope"
-  | "resolvedPaths"
-  | "cleanupPending"
-  | "deferredCount"
-> & {
-  outputDir?: string;
-  warnings: string[];
-  completed: boolean;
-  matches: boolean;
-};
-
-type HistoryEntry =
-  | { kind: "budget-denied" | "pre-scan"; attempt: number }
-  | ({ kind: "scan" } & SavedAttempt);
+type SavedAttempt = Extract<ReturnType<typeof historyEntry>, { kind: "scan" }>;
 
 interface MultiscanHistory {
   onlyBudgetDenials: boolean;
   maxAttempt: number;
-  scan?: Extract<HistoryEntry, { kind: "scan" }>;
+  scan?: SavedAttempt;
 }
 
 interface CampaignAttempt {
@@ -220,6 +201,8 @@ type BulkAttemptResult = RecoveryResult &
 
 export interface MultiscanOptions extends ScanPromptSettings {
   inputPath: string;
+  /** @internal Use the approved rows directly for the first interactive scan. */
+  inventory?: string;
   outputDir: string;
   githubHost?: string;
   knowledgeBasePaths?: string[];
@@ -291,7 +274,7 @@ export async function runMultiscan(
     throw new Error("Multiscan max attempts must be a positive integer.");
   }
   const tasks = parseInventory(
-    await readUtf8File(options.inputPath),
+    options.inventory ?? (await readUtf8File(options.inputPath)),
     dirname(resolveTargetPath(options.inputPath)),
     options.mode,
   );
@@ -1458,8 +1441,18 @@ async function ensureManifest(
       ]),
     );
   const { codexOverrides: codex, pluginPath, pythonPath } = options.config;
+  const { scanOptionsByMode } = options;
+  // Bind both modes to the confirmed campaign directory. The original option
+  // may be an alias or a wizard default the user replaced.
   const configuration = {
-    scanOptions: options.scanOptionsByMode,
+    scanOptions:
+      scanOptionsByMode &&
+      Object.fromEntries(
+        Object.entries(scanOptionsByMode).map(([mode, settings]) => [
+          mode,
+          { ...settings, outputDir: dirname(path) },
+        ]),
+      ),
     codex,
     pluginPath,
   };
@@ -1496,12 +1489,15 @@ async function ensureManifest(
     const { knowledgeBaseDigests = {}, ...savedInputs } = saved;
     const parsed = knowledgeDigestsSchema.safeParse(knowledgeBaseDigests);
     if (!parsed.success) throw mismatch;
-    // Legacy manifests included the interpreter. Verify the complete original
-    // configuration before rewriting one without the now ignored option.
-    if (
+    // Keep a legacy path binding when the full original configuration matches.
+    // Only the retired interpreter binding needs migration.
+    const original = { scanOptions: scanOptionsByMode, codex, pluginPath };
+    const digest = savedInputs["configurationDigest"];
+    if (scanOptionsByMode && digest === workflowDigest(original)) {
+      manifest.configurationDigest = digest;
+    } else if (
       pythonPath !== undefined &&
-      savedInputs["configurationDigest"] ===
-        workflowDigest({ ...configuration, pythonPath })
+      digest === workflowDigest({ ...original, pythonPath })
     ) {
       savedInputs["configurationDigest"] = manifest.configurationDigest;
     }
@@ -1539,8 +1535,8 @@ function historyEntry(
   saved: Record<string, unknown>,
   task: MultiscanTask,
   options: MultiscanOptions,
-  previous?: MultiscanHistory,
-): HistoryEntry | undefined {
+  previous?: { scan?: Pick<MultiscanReceipt, "operationId"> },
+) {
   const { attempt, status, outputDir, cleanupPending, operationId } = saved;
   const failed = status === "failed";
   // Older versions wrote failed receipts when the budget denied dispatch.
@@ -1591,9 +1587,9 @@ function historyEntry(
       saved["checkoutOccupied"])
   )
     throw new Error("Invalid policyFailed marker");
-  if (denied) return { kind: "budget-denied", attempt };
+  if (denied) return { kind: "budget-denied", attempt } as const;
   if (saved["knowledgeBaseFailure"] || saved["checkoutOccupied"])
-    return { kind: "pre-scan", attempt };
+    return { kind: "pre-scan", attempt } as const;
 
   const { warnings, warning, deferredCount, scanId } = saved;
   const messages =
@@ -1650,7 +1646,7 @@ function historyEntry(
     resolvedScope:
       typeof resolvedScope === "string" ? resolvedScope : undefined,
     resolvedPaths,
-  };
+  } as const;
 }
 
 function failsSeverityPolicy(
@@ -1776,7 +1772,7 @@ function registeredPaths(
   if (
     isRecord(target) &&
     target["kind"] === "paths" &&
-    Array.isArray(target["paths"])
+    isArray(target["paths"])
   )
     return target["paths"];
 }
@@ -1796,7 +1792,7 @@ function matchesRegisteredRequest(
     knowledgeBaseSnapshot,
   );
   const matches = (settings: ScanOptions): boolean => {
-    if (Array.isArray(settings.target)) {
+    if (isPathTarget(settings.target)) {
       if (scanRequestDigest(options.config, settings, checkout) === saved)
         return true;
       // A legacy digest could collapse symlink/.. traversal. Confirm the

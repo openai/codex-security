@@ -134,7 +134,6 @@
   "dependency-advisory.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "dependency-attempt-store.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.2 },
   "dependency-blocked-evidence.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.3 },
-  "dependency-caller-scope.test.ts": { "linux": 0.1, "darwin": 0.2, "win32": 0.7 },
   "dependency-coordinator-recovery.test.ts": { "linux": 0.3, "darwin": 0.5, "win32": 0.9 },
   "dependency-coordinator.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "dependency-evidence-cli.test.ts": { "linux": 1.2, "darwin": 2.1, "win32": 7.2 },

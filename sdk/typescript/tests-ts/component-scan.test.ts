@@ -4,7 +4,8 @@ import { requestMetadata } from "./support/request-metadata.js";
 import { codexWithRun, recordingCodex } from "./support/codex.js";
 import { createCliTest } from "./support/cli-run.js";
 import { nodeCommand } from "./support/shell.js";
-import { commit, git } from "./support/multiscan.js";
+import { git } from "./git-fixture.js";
+import { commit } from "./support/multiscan.js";
 import { resolving } from "./support/promises.js";
 import { ok } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -88,6 +89,7 @@ const components: ComponentPlan["components"] = [
 ];
 const noMatches: ScanComparisonResult = { matches: [], uncertain: [] };
 type Fixture = Awaited<ReturnType<typeof fixture>>;
+type CliDependencies = ReturnType<typeof dependencies>;
 
 const repositoryFiles = [
   "package.json",
@@ -197,12 +199,11 @@ function client(
     options: ScanOptions,
   ) => Promise<ScanResult> = completed,
   close = async () => {},
-) {
+): CliDependencies["createSecurity"] {
   return () => ({
-    ...dependencies().createSecurity({}),
-    run: async (repository: string, options: ScanOptions = {}) =>
-      run(repository, options),
-    preflight: async (repository: string) => fakePreflight(repository),
+    run: (repository, options = {}) => run(repository, options),
+    preflight: async (repository) => fakePreflight(repository),
+    validate: rejecting("unexpected validation"),
     close,
   });
 }
@@ -242,11 +243,13 @@ async function scanBatches(
 async function cli(
   paths: Fixture,
   args: string[],
-  overrides: Partial<ReturnType<typeof dependencies>> = {},
+  options: Partial<CliDependencies> & { signals?: FakeSignals } = {},
   tty = false,
 ) {
   const { stdout, stderr, runCli } = createCliTest(main, { stderr: tty });
 
+  const { signals, ...overrides } = options;
+  const defaults = dependencies({ currentDirectory: paths.root, signals });
   const code = await runCli(
     [
       "scan-components",
@@ -256,7 +259,7 @@ async function cli(
       ...args,
       "--json",
     ],
-    { ...dependencies({ currentDirectory: paths.root }), ...overrides },
+    { ...defaults, ...overrides },
   );
   return { code, stdout: stdout.text(), stderr: stderr.text() };
 }
@@ -267,6 +270,10 @@ function fakeCodex(
   return codexWithRun(async () => ({
     finalResponse: JSON.stringify(await response()),
   }));
+}
+
+function planFromProposal(repository: string, proposal: unknown) {
+  return planComponents(repository, { codex: fakeCodex(() => proposal) });
 }
 
 async function scopedInventory(
@@ -599,12 +606,18 @@ test("resumed component matching rejects mock settings and keeps class observers
   expect(matchFindings).toHaveBeenCalledTimes(1);
 });
 
-test("resumed matches keep input order and severity ties without changing the saved groups", async () => {
+test("resumed transitive matches preserve input order and favor the earliest severity tie", async () => {
   const paths = await fixture();
   const batches = {
-    "apps/api": [finding("a"), finding("unmatched"), finding("b")],
-    "apps/web": [finding("c", "critical"), finding("d")],
-    shared: [finding("e", "critical"), finding("f")],
+    "apps/api": [
+      finding("a"),
+      finding("unmatched"),
+      finding("early", "critical"),
+      finding("b"),
+      finding("z"),
+    ],
+    "apps/web": [finding("c", "critical"), finding("d", "critical")],
+    shared: [finding("e", "critical"), finding("f"), finding("h")],
   };
   const summary = await scanBatches(paths, batches, { maxTotalCostUsd: 9 });
   const saved = await readFindings(summary.findingsPath!);
@@ -614,19 +627,25 @@ test("resumed matches keep input order and severity ties without changing the sa
       matches:
         after[0]!.occurrenceId === "c"
           ? [match(["b"], ["c"]), match(["a"], ["d"])]
-          : [match(["c"], ["e"]), match(["d"], ["f"])],
+          : [
+              match(["c"], ["e"]),
+              match(["early", "d"], ["f"]),
+              match(["z"], ["h"]),
+            ],
       uncertain: [],
     })),
   });
   expect(groups(result)).toEqual([
-    ["a", "d", "f"],
+    ["a", "early", "d", "f"],
     ["unmatched"],
     ["b", "c", "e"],
+    ["z", "h"],
   ]);
   expect(result.findings.map(({ finding }) => finding.occurrenceId)).toEqual([
-    "a",
+    "early",
     "unmatched",
     "c",
+    "z",
   ]);
   expect(saved).toEqual(await readFindings(summary.findingsPath!));
 });
@@ -647,30 +666,6 @@ test("resumed component and finding IDs cannot alias across separators", async (
     matchFindings: matcher(() => noMatches),
   });
   expect(groups(result)).toEqual([["apps/api"], ["apps/web"]]);
-});
-
-test("a transitive join keeps the earliest finding tied for highest severity", async () => {
-  const paths = await fixture();
-  const batches = {
-    "apps/api": [finding("a"), finding("b", "critical")],
-    "apps/web": [finding("c", "critical")],
-    shared: [finding("d")],
-  };
-  const summary = await scanBatches(paths, batches, { maxTotalCostUsd: 9 });
-  const saved = await readFindings(summary.findingsPath!);
-  const result = await resumeComponentMatching(saved, {
-    repository: paths.repository,
-    matchFindings: matcher(({ after }) => ({
-      matches: [
-        after[0]!.occurrenceId === "c"
-          ? match(["a"], ["c"])
-          : match(["b", "c"], ["d"]),
-      ],
-      uncertain: [],
-    })),
-  });
-  expect(groups(result)).toEqual([["a", "b", "c", "d"]]);
-  expect(result.findings[0]!.finding.occurrenceId).toBe("b");
 });
 
 test("rejects already matched or inconsistent component results before matching", async () => {
@@ -1284,11 +1279,7 @@ test.each([
         ...costFlags,
       ],
       {
-        ...dependencies({
-          currentDirectory: paths.root,
-          environment:
-            presentation === "ci" ? { CI: "true" } : { NO_COLOR: "1" },
-        }),
+        environment: presentation === "ci" ? { CI: "true" } : { NO_COLOR: "1" },
         createSecurity: client(async (repository, options) => {
           expect(options.mode).toBe("deep");
           options.onAuthentication?.({
@@ -1465,7 +1456,7 @@ test("CLI restores the dashboard and reports saved partial results on cancellati
     paths,
     ["--component", "apps/api", "--component", "apps/web", "--workers", "1"],
     {
-      ...dependencies({ currentDirectory: paths.root, signals }),
+      signals,
       createSecurity: client(async (repository, options) => {
         const result = await completed(repository, options);
         signals.emit("SIGINT");
@@ -1751,32 +1742,34 @@ test("rejects escaped component paths and output inside the enclosing worktree",
   await rejectOutput();
 });
 
-test.skipIf(process.platform === "win32")(
-  "follows symlink parent traversal through component planning and execution",
-  async () => {
-    const paths = await fixture();
-    await mkdir(join(paths.repository, "api"));
-    await writeFile(join(paths.repository, "api", "decoy.ts"), "export {};\n");
-    await symlink("apps/web", join(paths.repository, "link"));
-    const proposed = { components: [{ name: "API", paths: ["link/../api"] }] };
-    const planned = await planComponents(paths.repository, {
-      codex: fakeCodex(() => proposed),
-    });
-    const run = mock(completed);
-    const summary = await scan(paths, {
-      ...proposed,
-      createSecurity: client(run),
-    });
-    const expected = { name: "API", paths: ["apps/api"] };
-    expect(planned.components[0]).toEqual(expected);
-    expect(await readJson(summary.planPath)).toEqual({
-      components: [expected],
-    });
-    expect(run.mock.calls.map(([, options]) => options.target)).toEqual([
-      [join(paths.repository, "apps/api")],
-    ]);
-  },
-);
+test("resolves directory links through component planning and execution", async () => {
+  const paths = await fixture();
+  await mkdir(join(paths.repository, "api"));
+  await writeFile(join(paths.repository, "api", "decoy.ts"), "export {};\n");
+  const windows = process.platform === "win32";
+  await symlink(
+    windows ? join(paths.repository, "apps/api") : "apps/web",
+    join(paths.repository, "link"),
+    windows ? "junction" : "dir",
+  );
+  const proposed = {
+    components: [{ name: "API", paths: [windows ? "link" : "link/../api"] }],
+  };
+  const planned = await planFromProposal(paths.repository, proposed);
+  const run = mock(completed);
+  const summary = await scan(paths, {
+    ...proposed,
+    createSecurity: client(run),
+  });
+  const expected = { name: "API", paths: ["apps/api"] };
+  expect(planned.components[0]).toEqual(expected);
+  expect(await readJson(summary.planPath)).toEqual({
+    components: [expected],
+  });
+  expect(run.mock.calls.map(([, options]) => options.target)).toEqual([
+    [join(paths.repository, "apps/api")],
+  ]);
+});
 
 test("keeps literal component paths through planning and execution", async () => {
   const paths = await fixture();
@@ -1792,9 +1785,7 @@ test("keeps literal component paths through planning and execution", async () =>
   const plan = await normalizeComponentPlan(paths.repository, proposed);
   expect(plan.components[0]!.paths).toEqual(["~/src"]);
   git(paths.repository, "init", "-q");
-  const automatic = await planComponents(paths.repository, {
-    codex: fakeCodex(() => proposed),
-  });
+  const automatic = await planFromProposal(paths.repository, proposed);
   expect(automatic.components.slice(0, literals.length)).toEqual(
     plan.components,
   );
@@ -1827,10 +1818,8 @@ test("component inventory uses the shared Git runner without fsmonitor callbacks
     { mode: 0o700 },
   );
   git(paths.repository, "config", "core.fsmonitor", hook);
-  const plan = await planComponents(paths.repository, {
-    codex: fakeCodex(() => ({
-      components: [{ name: "Source", paths: ["."] }],
-    })),
+  const plan = await planFromProposal(paths.repository, {
+    components: [{ name: "Source", paths: ["."] }],
   });
   expect(plan.components).toHaveLength(1);
   expect(await stat(marker).catch(() => null)).toBeNull();
@@ -1936,9 +1925,9 @@ test("plans from a Git inventory without tools or ignored files", async () => {
   ]);
   for (const path of ["ignored", "ignored/secret.txt"]) {
     const proposed = { components: [{ name: "Ignored", paths: [path] }] };
-    await expect(
-      planComponents(paths.repository, { codex: fakeCodex(() => proposed) }),
-    ).rejects.toThrow("file inventory");
+    await expect(planFromProposal(paths.repository, proposed)).rejects.toThrow(
+      "file inventory",
+    );
     expect(await normalizeComponentPlan(paths.repository, proposed)).toEqual(
       proposed,
     );
@@ -2116,7 +2105,7 @@ test.each(["Git", "plain directory"])(
   async (kind) => {
     const repository = join(await temporaryDirectory(), "repository");
     await mkdir(repository);
-    if (kind === "Git") execFileSync("git", ["-C", repository, "init", "-q"]);
+    if (kind === "Git") git(repository, "init", "-q");
     const paths = ["name-\uFFFD.ts", "\uFEFF来源.ts", "résumé.ts", "🙂.ts"];
     for (const path of paths)
       await writeFile(join(repository, path), "export {};\n");
@@ -2405,9 +2394,9 @@ test("plans and fills gaps within each batch, enforcing its scope and cancellati
   const propose = (path: string) => ({
     components: [{ name: "Selected", paths: [path] }],
   });
-  await expect(
-    planComponents(repository, { codex: fakeCodex(() => propose("apps")) }),
-  ).rejects.toThrow("outside its planning batch");
+  await expect(planFromProposal(repository, propose("apps"))).rejects.toThrow(
+    "outside its planning batch",
+  );
   const controller = new AbortController();
   const reason = new Error("planning canceled");
   const run = mock(() => {
@@ -2435,28 +2424,12 @@ test("keeps scoped inventories and plans aligned after a case-only Git rename", 
   const source = "src";
   const uppercase = source.toUpperCase();
   const runGit = (...args: string[]) =>
-    execFileSync(
-      "git",
-      [
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.invalid",
-        "-c",
-        "core.hooksPath=" + join(paths.root, "hooks"),
-        ...args,
-      ],
-      {
-        cwd: paths.repository,
-        encoding: "utf8",
-        stdio: "pipe",
-        env: {
-          ...process.env,
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: join(paths.root, "gitconfig"),
-        },
-      },
-    ).trim();
+    git(
+      paths.repository,
+      "-c",
+      "core.hooksPath=" + join(paths.root, "hooks"),
+      ...args,
+    );
   await writeIgnoredBuildTree(paths.repository, source);
   runGit("init", "-q", "-b", "main");
   runGit("add", "--force", ".");
@@ -2500,11 +2473,7 @@ test("keeps scoped inventories and plans aligned after a case-only Git rename", 
     name: "Other files",
     paths: [".gitignore", "apps", "package.json", "shared"],
   };
-  expect(
-    await planComponents(paths.repository, {
-      codex: fakeCodex(() => proposed),
-    }),
-  ).toEqual({
+  expect(await planFromProposal(paths.repository, proposed)).toEqual({
     components: [{ name: "Source", paths: [scope] }, other],
   });
 
@@ -2519,10 +2488,8 @@ test("keeps scoped inventories and plans aligned after a case-only Git rename", 
     ]);
     const separate = { name: "Separate source", paths: [uppercase] };
     expect(
-      await planComponents(paths.repository, {
-        codex: fakeCodex(() => ({
-          components: [...proposed.components, separate],
-        })),
+      await planFromProposal(paths.repository, {
+        components: [...proposed.components, separate],
       }),
     ).toEqual({ components: [...proposed.components, separate, other] });
   }
@@ -2589,9 +2556,9 @@ test("rejects unsafe or overlapping proposed model scopes", async () => {
       "overlapping paths",
     ],
   ] as const) {
-    await expect(
-      planComponents(paths.repository, { codex: fakeCodex(() => plan) }),
-    ).rejects.toThrow(error);
+    await expect(planFromProposal(paths.repository, plan)).rejects.toThrow(
+      error,
+    );
   }
 });
 
@@ -2668,7 +2635,7 @@ test.each([
         ...(auth === "auto" ? [] : ["--auth", auth]),
       ],
       {
-        ...dependencies({ currentDirectory: paths.root, environment }),
+        environment,
         planComponents: async (_repository, options) => {
           expect(options?.surface).toBe("cli");
           expect(options?.auth).toBe(auth);
@@ -2890,7 +2857,7 @@ test("CLI requires an explicitly selected API key before automatic planning", as
     paths,
     ["--auto", "--plan-only", "--auth", "api-key"],
     {
-      ...dependencies({ currentDirectory: paths.root, environment: {} }),
+      environment: {},
       planComponents: planComponentsMock,
     },
   );
@@ -2906,10 +2873,10 @@ test("CLI forwards scan settings and accepts legacy scope notes", async () => {
     planFile,
     `\uFEFF${JSON.stringify({ components: [components[0]] })}`,
   );
-  const run = mock(async (repository: string, options: ScanOptions) => {
-    return completed(repository, options, [], "partial");
-  });
-  const createSecurity = mock((_config: unknown) => client(run)());
+  const run = mock((repository: string, options: ScanOptions) =>
+    completed(repository, options, [], "partial"),
+  );
+  const createSecurity = mock(client(run));
   const result = await cli(
     paths,
     [
@@ -3025,11 +2992,10 @@ test("requires exactly one component source before opening files or planning", a
     const previous = process.env["PATH"];
     process.env["PATH"] = bin + delimiter + previous;
     try {
-      const plan = await planComponents(join(paths.repository, "apps", "api"), {
-        codex: fakeCodex(() => ({
-          components: [{ name: "Source", paths: ["."] }],
-        })),
-      });
+      const plan = await planFromProposal(
+        join(paths.repository, "apps", "api"),
+        { components: [{ name: "Source", paths: ["."] }] },
+      );
       expect(plan.components).toHaveLength(1);
       expect(await stat(marker).catch(() => null)).toBeNull();
     } finally {

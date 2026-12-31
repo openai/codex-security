@@ -14,10 +14,10 @@ import {
   readHistory,
   requireSqliteText,
 } from "./database";
-import { remediationCheckoutSnapshot } from "./remediation-checkout";
 import {
   action,
   activeClaim,
+  attemptCheckout,
   credential,
   latestAttempt,
   prepareRequest,
@@ -94,14 +94,7 @@ async function setTriage(
         .run(time, id, note, note);
       if (retry.changes) return;
       if (current?.state === "verified") {
-        const proof = await remediationCheckoutSnapshot(
-          database,
-          scanId,
-          current.base_revision,
-          current.applied_content_digest,
-          current.replay_paths_json,
-        );
-        if (!proof)
+        if (!(await attemptCheckout(database, scanId, current, "verify")))
           throw new Error("Could not verify the remediation checkout.");
       }
     }

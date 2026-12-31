@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
-import { truncateUtf8 } from "../helpers/source-preview";
+import { previewPath, previewText } from "./finding-text";
 import { iterateRows } from "./sqlite-rows";
 import {
   databaseDecoder,
@@ -91,7 +91,7 @@ export function reviewedFeedback(
     (value) => times.get(String(value)) ?? null,
   );
   database.function("feedback_group", { deterministic: true }, (id) =>
-    root(JSON.parse(String(id))),
+    root(JSON.parse(String(id)) as string),
   );
   const falsePositives = [];
   const scans = indexedScans(scope);
@@ -120,11 +120,10 @@ export function reviewedFeedback(
     falsePositives.push({
       ...source,
       identity: { anchor, ...(instance === null ? {} : { instance }) },
-      title: truncateUtf8(title, 512),
-      summary: truncateUtf8(summary, 2000),
+      ...previewText({ title, summary }),
       locations: [
         {
-          path: truncateUtf8(path, 2048),
+          path: previewPath(path),
           startLine,
           endLine,
           ...(role === null ? {} : { role }),
