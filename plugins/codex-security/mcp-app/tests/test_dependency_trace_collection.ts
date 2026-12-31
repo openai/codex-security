@@ -1,11 +1,10 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import { replaceEnvironment } from "./support/environment.ts";
 import { available, nativeRules } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { promisify } from "node:util";
 import {
   localProvider,
   sourceFileScopes,
@@ -52,17 +51,8 @@ async function trackedIgnoredFiles(root: string, count: number) {
   );
   await writeFile(join(root, nonmatches[1]), "decode(data)\n");
   await writeFile(join(root, ".gitignore"), "consumer-*.py\n");
-  const git = promisify(execFile);
-  await git("git", ["init", "-q", root]);
-  await git("git", [
-    "-C",
-    root,
-    "add",
-    "--force",
-    "--",
-    ...files,
-    ...nonmatches,
-  ]);
+  fixtureGit(root, ["init", "-q"]);
+  fixtureGit(root, ["add", "--force", "--", ...files, ...nonmatches]);
   return { files, nonmatches };
 }
 

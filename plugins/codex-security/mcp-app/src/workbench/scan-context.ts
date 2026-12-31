@@ -8,7 +8,8 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { isRecord } from "../record";
 import { readHistory } from "./database";
-import { scanFindingLimit, scanFindings } from "./finding-page";
+import { findingPreviewLimit } from "./collection-filters";
+import { scanFindings } from "./finding-page";
 import { scanContract, scanRecipe, storedDiffTarget } from "./scan-contract";
 import { scanReader } from "./completion-binding";
 import { scanFiles } from "./scan-files";
@@ -274,10 +275,10 @@ export function scanContext(
         ...workspace,
         userContext: results.userContext,
         results:
-          results.findings.length > scanFindingLimit
+          results.findings.length > findingPreviewLimit
             ? {
                 ...results,
-                findings: results.findings.slice(0, scanFindingLimit),
+                findings: results.findings.slice(0, findingPreviewLimit),
                 findingsTruncated: true,
               }
             : results,

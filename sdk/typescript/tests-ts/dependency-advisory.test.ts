@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import {
   affectedByFrozenVersion,
   affectedByOsvEntry,
@@ -19,7 +19,6 @@ import {
   matchesPackage,
   parseDependencyPackage,
 } from "../src/validation/package.js";
-import { dependencyRecordHash } from "../src/validation/attempt-store.js";
 import { versionTools } from "../src/validation/version-tools.js";
 
 const cve = "CVE-2099-0001";
@@ -94,19 +93,30 @@ test("CVE aliases freeze the original advisory text and disjoint version events"
       cve,
       advisoryDetails: [detail],
     });
-  const current = advisories[0]!;
-  expect(effectiveSinks(catalog(current))).toEqual([]);
+  expect(effectiveSinks(catalog(advisories[0]))).toEqual([]);
 
-  // Earlier v2 catalogs hashed the advisory including any function hints.
-  const legacy = { ...current, vulnerableFunctions: ["decode"] };
-  for (const detail of [current, legacy]) {
-    const sha256 = dependencyRecordHash(detail);
-    expect(catalog({ ...detail, sha256 }).advisoryDetails).toEqual(advisories);
-  }
+  // Frozen v2 digests from freezeAdvisory at 702ec834, before #2927.
+  const { details: body, ...metadata } = record;
+  const detail = {
+    ...metadata,
+    body,
+    url: "https://osv.dev/vulnerability/SAMPLE-1",
+  };
+  const legacy = { ...detail, vulnerableFunctions: ["decode"] };
+  const plainHash =
+    "95785dc65e1b529f215fe84aa5cfe13f74fdf25376693c7161214e450d19c760";
+  const hintHash =
+    "3f2d2a820cbe3d61a8deacae2e90a7c8439b7d7c68fb984ab3e5ec933e0e30db";
+  expect(catalog({ ...detail, sha256: plainHash }).advisoryDetails).toEqual([
+    detail,
+  ]);
+  expect(catalog({ ...legacy, sha256: hintHash }).advisoryDetails).toEqual([
+    detail,
+  ]);
   expect(() => catalog(legacy)).toThrow();
-  expect(() =>
-    catalog({ ...legacy, sha256: dependencyRecordHash(current) }),
-  ).toThrow(/SHA-256 mismatch/);
+  expect(() => catalog({ ...legacy, sha256: plainHash })).toThrow(
+    /SHA-256 mismatch/,
+  );
 });
 
 test("blocked OSV falls back to published GitHub records for this CVE and keeps their ranges", async () => {
@@ -502,6 +512,23 @@ test("Pub ranges follow pub_semver order", () => {
   expect(affectedByOsvEntry("Pub", "0.3.5+1", listed)).toBe(false);
 });
 
+test("Pub bounds integer conversion without losing padding on text labels", () => {
+  const padding = "0".repeat(1000);
+  const overflow = "9".repeat(1000);
+  const listed = (version: string, other: string) =>
+    affectedByOsvEntry("Pub", version, { versions: [other] });
+  using integers = spyOn(globalThis, "BigInt");
+  expect(listed(`${padding}1.0.0+${padding}`, "1.0.0+0")).toBe(true);
+  expect(listed(`${overflow}.0.0`, "1.0.0")).toBeUndefined();
+  for (const sep of ["-", "+"]) {
+    expect(listed(`1.0.0${sep}0${overflow}`, `1.0.0${sep}${overflow}`)).toBe(
+      false,
+    );
+  }
+  // Signed 64-bit integers have at most 19 decimal digits.
+  expect(integers.mock.calls.every(([n]) => String(n).length <= 19)).toBe(true);
+});
+
 const action = { ecosystem: "GitHub Actions", name: "example" };
 
 async function lookupAction(...entries: object[]) {
@@ -744,6 +771,9 @@ test("uses Maven's qualifier order to decide which releases include a fix", () =
   expect(affected("1.0-rc.9007199254740992", "1.0-rc.9007199254740993")).toBe(
     true,
   );
+  expect(affected("1.0.Q3.9007199254740992", "1.Q3.9007199254740993")).toBe(
+    true,
+  );
   expect(affected("1.0-RC.2", "1.0-rc.2")).toBe(false);
   expect(affected("1.0-rc.1", "1.0")).toBe(true);
   expect(affected("1.0", "1.0-rc.1")).toBe(false);
@@ -904,6 +934,8 @@ test.each([
   ["Packagist", "dev-main", "1.0", undefined],
   ["Packagist", "1.0", "1.0-beta" + "1".repeat(26) + "x", undefined],
   ["Packagist", "1.0-beta12.3", "1.0-beta12.10", true],
+  ["Packagist", "1.0-beta", "1.0-beta0", true],
+  ["Packagist", "1.9007199254740992", "1.9007199254740993", true],
 ] as const)(
   "%s release %s with a fix in %s: affected is %p",
   (ecosystem, version, fixed, affected) => {
@@ -914,6 +946,7 @@ test.each([
 
 test.each([
   ["NuGet", "4.7.0.0", "4.7"],
+  ["NuGet", "1.0002147483647", "1.2147483647"],
   ["RubyGems", "1.16.2-x86_64-linux", "1.16.2"],
   ["RubyGems", "1.2.4-m68k-linux-gnu", "1.2.4"],
   ["RubyGems", "1.2.4-mipsisa32r6el-linux-gnu", "1.2.4"],
@@ -1026,15 +1059,21 @@ test.each([
   "x86-java1.6",
   "x86_64-java-1.8",
 ])(
-  "a RubyGems %s platform suffix preserves advisory boundaries and prereleases",
+  "GitHub and OSV agree on RubyGems %s releases and prereleases at both range boundaries",
   (platform) => {
-    const entry = ecosystemRange([{ introduced: "1.2.3" }, { fixed: "1.2.4" }]);
-    const affected = (v: string) =>
-      affectedByOsvEntry("RubyGems", v + "-" + platform, entry);
-    expect(affected("1.2.3-rc1")).toBe(false);
-    expect(affected("1.2.3")).toBe(true);
-    expect(affected("1.2.4-rc1")).toBe(true);
-    expect(affected("1.2.4")).toBe(false);
+    const pkg = { ecosystem: "RubyGems", name: "example" };
+    const osv = ecosystemRange([{ introduced: "1.2.3" }, { fixed: "1.2.4" }]);
+    const github = githubRange("rubygems", ">= 1.2.3, < 1.2.4");
+    for (const [release, affected] of [
+      ["1.2.3-rc1", false],
+      ["1.2.3", true],
+      ["1.2.4-rc1", true],
+      ["1.2.4", false],
+    ] as const) {
+      const gem = `${release}-${platform}`;
+      expect(affectedByOsvEntry(pkg.ecosystem, gem, osv), gem).toBe(affected);
+      expect(affectedByFrozenVersion(pkg, gem, [github]), gem).toBe(affected);
+    }
   },
 );
 
@@ -1183,10 +1222,7 @@ test.each([
     expect(affected(vulnerable, range)).toBe(true);
     expect(affected(safe, range)).toBe(false);
     expect(affected("unknown", range)).toBeUndefined();
-    for (const unclear of ["> 0, >= 1", "< 99 || > 100", "< 99,", "< unknown"])
-      expect(affected(vulnerable, unclear)).toBeUndefined();
-    for (const unclear of [">= 0, >= 1", "< 99, <= 99", "= 1, < 99"])
-      expect(affected(vulnerable, unclear)).toBeUndefined();
+    expect(affected(vulnerable, "< unknown")).toBeUndefined();
   },
 );
 
@@ -1224,12 +1260,15 @@ test("a GitHub Pub range leaves the gap before the first patched build inconclus
   expect(check("0.3.5+1")).toBe(false);
 });
 
-test("GitHub bounds must describe a nonempty interval in either order", () => {
+test("GitHub bounds must describe one nonempty interval in either order", () => {
   const matches = (range: string) =>
     affectedByFrozenVersion({ ecosystem: "Maven", name: "example" }, "4", [
       githubRange("maven", range),
     ]);
-  for (const range of [">= 3, < 2", "<= 2, >= 3", ">= 4, < 4", "> 4, <= 4"])
+  const malformed = ["< 99,", "< 99 || > 100", ">= 0, >= 1"];
+  const conflicting = ["> 0, >= 1", "< 99, <= 99", "= 1, < 99"];
+  const empty = [">= 3, < 2", "<= 2, >= 3", ">= 4, < 4", "> 4, <= 4"];
+  for (const range of [...malformed, ...conflicting, ...empty])
     expect(matches(range)).toBeUndefined();
   expect(matches("<= 4, >= 4")).toBe(true);
 });
@@ -1302,6 +1341,9 @@ test("Python sink ranges respect release boundaries and local build labels", () 
   expect(affected("1.0+K", "==1.0+k")).toBeUndefined();
   expect(affected("1.0.post1.dev1", "<1.0.post1")).toBe(false);
   expect(affected("1.0.dev1", ">=1.0.dev0,<=1.0")).toBe(true);
+  expect(affected("01!1.post0.dev02", ">=1!1.post.dev,<=1!1.post0.dev10")).toBe(
+    true,
+  );
   expect(affected("1.5", ">=1.0, <2, ")).toBe(true);
   expect(affected("2.0", ">=1.0, <2,")).toBe(false);
   for (const invalid of [",", ",>=1", ">=1,,", ">=1, ,<2,"])
