@@ -229,7 +229,7 @@ export async function startResponsesCompatProxy(
   const authority = `127.0.0.1:${port}`;
   const baseUrl = `http://${authority}/v1`;
   let closing: Promise<void> | undefined;
-  function close() {
+  async function close() {
     closing ??= Promise.all([
       server[Symbol.asyncDispose](),
       dispatcher.destroy(),

@@ -4,7 +4,7 @@ import {
 } from "./workbench/comparison-schema.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { existsSync } from "node:fs";
-import { isRecord } from "./record.js";
+import { isArray, isRecord } from "./record.js";
 import { notify } from "./value.js";
 import { dirname, join } from "node:path";
 import {
@@ -197,7 +197,7 @@ export function resolveMatchingBatch(
   ): readonly Finding[] {
     const rows =
       findingsByScanId === undefined ? inline : findingsByScanId?.[scanId];
-    if (!Array.isArray(rows))
+    if (!isArray(rows))
       throw new CodexSecurityError(
         `Matching plan is missing findings for scan ${scanId}.`,
       );
@@ -973,7 +973,7 @@ export async function matchCompletedScan(
   );
   const previousScans = new Set(
     previous.flatMap(({ knownScanIds }) =>
-      Array.isArray(knownScanIds) ? knownScanIds : [],
+      isArray(knownScanIds) ? knownScanIds : [],
     ),
   );
   const dismissals = new Set(
@@ -1001,9 +1001,11 @@ export async function matchCompletedScan(
 
   // A stopped scan can supply the latest dismissal but cannot be compared.
   // If this scan now represents that group, keep a completed predecessor.
-  const eligible = new Set(selected.beforeScans.map(({ scanId }) => scanId));
+  const eligible = new Set<unknown>(
+    selected.beforeScans.map(({ scanId }) => scanId),
+  );
   for (const { scanId, findingId, knownScanIds } of options.previousFindings) {
-    if (scanId !== options.scanId || !Array.isArray(knownScanIds)) continue;
+    if (scanId !== options.scanId || !isArray(knownScanIds)) continue;
     if (
       knownScanIds.some((id) => !eligible.has(id) && dismissed(id, findingId))
     ) {
@@ -1503,7 +1505,7 @@ export async function comparisonEnvironment(
 }
 
 function indexOccurrences(input: ScanComparisonInput) {
-  if (!Array.isArray(input.before) || !Array.isArray(input.after))
+  if (!isArray(input.before) || !isArray(input.after))
     throw new CodexSecurityError("Scan comparison findings must be arrays.");
   const before = new Map<string, Finding>();
   const after = new Map<string, Finding>();
