@@ -6,7 +6,7 @@ import {
   statSync,
 } from "node:fs";
 import { dirname, parse, relative, sep } from "node:path";
-import { relativeWithin } from "../trusted-executable.ts";
+import { relativeWithin } from "../windows-path.ts";
 import { decodePosixBytes } from "./posix-path.ts";
 import { append, fsPath, isMissingPathError } from "./helper-files.ts";
 
@@ -22,9 +22,9 @@ export function exists(path: string): boolean {
     return false;
   }
 }
-export function regular(path: string): boolean {
+export function regular(path: string, inspect = lstat): boolean {
   try {
-    return lstat(path).isFile();
+    return inspect(path).isFile();
   } catch (error) {
     if (isMissingPathError(error)) return false;
     throw error;

@@ -1,8 +1,7 @@
 import { isIP } from "node:net";
 import { CodexSecurityError } from "./errors.js";
 
-export const DEFAULT_CLOUD_BASE_URL =
-  "https://chatgpt.com/backend-api/aardvark";
+const DEFAULT_CLOUD_BASE_URL = "https://chatgpt.com/backend-api/aardvark";
 
 const CLOUD_APP_PATH =
   "/mcp-app/connector_openai_defense_factory/open_defense_factory";

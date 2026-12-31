@@ -1,4 +1,5 @@
 import * as z from "zod/v4";
+import { mergeLabels, noOpStatuses } from "./patch-risk-dispositions.ts";
 
 // Generator-only schema and static type. Runtime validation retains AJV's
 // exported JSON Schema, including uniqueness and minimum-property constraints.
@@ -43,8 +44,7 @@ export const patchRiskAssessment = z.strictObject({
   }),
   recommendation,
   workflowLabel: z.enum([
-    "auto_merge_candidate",
-    "human_review_required",
+    ...mergeLabels,
     ...recommendation.exclude(["merge"]).options,
   ]),
   impact: riskRating,
@@ -57,14 +57,7 @@ export const patchRiskAssessment = z.strictObject({
   recoverability: recoveryRating,
   confidence: confidenceRating,
   applicability: z.strictObject({
-    status: z.enum([
-      "confirmed",
-      "no_live_effect",
-      "wrong_owner",
-      "duplicate",
-      "superseded",
-      "unknown",
-    ]),
+    status: z.enum(["confirmed", ...noOpStatuses, "unknown"]),
     rationale: text,
   }),
   statusQuoRisk: rating(["low", "moderate", "high", "critical", "unknown"]),

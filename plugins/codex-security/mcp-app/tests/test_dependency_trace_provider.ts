@@ -1,6 +1,6 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import { available, nativeRules } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import fs, { mkdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test, { after, type TestContext } from "node:test";
@@ -482,7 +482,7 @@ test("discovery preserves valid matches when Git lists a non-UTF-8 path", async 
   if (process.platform === "win32" || !rg || !(await available("git")))
     return t.skip("requires POSIX Git and ripgrep");
   const root = await testDirectories(t).create("trace-non-utf8-");
-  const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args]);
+  const git = (...args: string[]) => fixtureGit(root, args);
   git("init", "-q");
   await writeSources(root, {
     ".gitignore": "vendor/\n",
@@ -493,11 +493,13 @@ test("discovery preserves valid matches when Git lists a non-UTF-8 path", async 
   git("add", "-f", "vendor/keep.js");
   // Git can store this name in its index even on macOS, where the
   // filesystem cannot represent it. Its UTF-8 replacement is untracked.
-  const oid = git("rev-parse", ":vendor/keep.js").toString().trim();
+  const oid = git("rev-parse", ":vendor/keep.js");
   const invalidName = "\xff.js";
-  execFileSync("git", ["-C", root, "update-index", "-z", "--index-info"], {
-    input: Buffer.from(`100644 ${oid}\tvendor/${invalidName}\0`, "latin1"),
-  });
+  fixtureGit(
+    root,
+    ["update-index", "-z", "--index-info"],
+    Buffer.from(`100644 ${oid}\tvendor/${invalidName}\0`, "latin1"),
+  );
   if (process.platform !== "darwin")
     for (const dir of [root, join(root, "vendor")])
       await writeFile(rawPath(dir, invalidName), "image_lib");
@@ -688,8 +690,8 @@ for (const [kind, path, replacement] of [
       if (!(await available("git"))) return t.skip("git required");
       await writeFile(join(root, ".gitignore"), "app/\n");
       await writeFile(join(other, target), "codec");
-      execFileSync("git", ["-C", root, "init", "-q"]);
-      execFileSync("git", ["-C", root, "add", "-f", target]);
+      fixtureGit(root, ["init", "-q"]);
+      fixtureGit(root, ["add", "-f", target]);
     }
     const provider = localProvider(root);
     const run = () => provider.run({ kind, path, package: "codec" }, signal);

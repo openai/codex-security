@@ -2,7 +2,7 @@ import { approvedReview } from "./support/dependency-review-fixture.js";
 import { expect, mock, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { main, runCodexSkillCommand } from "../src/cli.js";
 import { parse as parseToml } from "smol-toml";
@@ -77,13 +77,12 @@ test("pinned callers resolve only the main Bazel runfiles tree at the selected r
   expect(caller("/build/src/app.js", 2)).toBeUndefined();
 });
 
-async function sample(root: string, bindSource: boolean) {
+async function sample(root: string, bindSource = false) {
   const repo = join(root, "target");
   await mkdir(repo);
   initGitFixture(repo, {
     "app.js": "export function request(bytes) {\n  return decode(bytes);\n}\n",
   });
-  const sha = git(repo, "rev-parse", "HEAD");
   const source = {
     id: "input",
     function: "request",
@@ -107,7 +106,7 @@ async function sample(root: string, bindSource: boolean) {
           version: "1.0.0",
           provenance: "sample process",
         },
-        ...(bindSource && { sourceRevision: sha }),
+        ...(bindSource && { sourceRevision: git(repo, "rev-parse", "HEAD") }),
       },
       { name: "request", location: "app.js", line: 2 },
     ],
@@ -294,7 +293,7 @@ test("the stack process gets a private Codex home and can write only its workspa
           ":root": "read",
           [work]: { ".": "write" },
           [home]: { ".": "deny" },
-          [observed.home]: { ".": "deny" },
+          [dirname(observed.home)]: { ".": "deny" },
         },
       },
     },
@@ -303,7 +302,7 @@ test("the stack process gets a private Codex home and can write only its workspa
 
 test("invalid captures and catalogs fail before either analyzer starts", async () => {
   await using dir = await scopedTemporaryDirectory("stack-glob-");
-  const { repo, stacksPath, sinksPath } = await sample(dir.path, false);
+  const { repo, stacksPath, sinksPath } = await sample(dir.path);
   await writeCompactJson(sinksPath, {
     format: "codex-security.sinks/v2",
     cve,
@@ -395,7 +394,7 @@ test.skipIf(process.platform !== "linux")(
   "directory and glob inputs catch invalid UTF-8 in capture names and subdirectories",
   async () => {
     await using dir = await scopedTemporaryDirectory("stack-filenames-");
-    const { repo, stacksPath } = await sample(dir.path, false);
+    const { repo, stacksPath } = await sample(dir.path);
     const folder = join(dir.path, "captures");
     await mkdir(folder);
     const document = await readFile(stacksPath);
@@ -436,7 +435,7 @@ test.skipIf(process.platform !== "linux")(
 
 test("a glob preserves identical captures from separate files in lexical order", async () => {
   await using dir = await scopedTemporaryDirectory("stack-glob-order-");
-  const { repo, stacksPath } = await sample(dir.path, false);
+  const { repo, stacksPath } = await sample(dir.path);
   const batch = JSON.parse(await readFile(stacksPath, "utf8"));
   for (const name of ["z", "a", "b"]) {
     batch.captures[0].origin = name === "z" ? "later" : "first";
@@ -459,31 +458,29 @@ test("a glob preserves identical captures from separate files in lexical order",
   ]);
 });
 
-test.each([
-  ["missing", "codex.mcp_servers"],
-  ["disabled", "codex.mcp_servers"],
-  [investigationServer, "built-in investigation tools"],
-] as const)(
-  "invalid evidence source %s blocks both analyzer orders before launch",
-  async (server, reason) => {
-    await using dir = await scopedTemporaryDirectory("evidence-source-order-");
-    const { repo } = await sample(dir.path, false);
-    const config = join(dir.path, "project.json");
-    const stacks = { input: "./stacks.json" };
-    const repository = {};
-    const orders = [
+test("invalid evidence sources block both analyzer orders before launch", async () => {
+  await using dir = await scopedTemporaryDirectory("evidence-source-order-");
+  const { repo } = await sample(dir.path);
+  const config = join(dir.path, "project.json");
+  const stacks = { input: "./stacks.json" };
+  const repository = {};
+  const servers = {
+    disabled: { command: "fixture", enabled: false },
+    [investigationServer]: { command: "fixture" },
+  };
+  const onCodex = mock(() => 1);
+  const deps = dependencies({ currentDirectory: repo, onCodex });
+  const args = ["validate", "--package", "npm:sample-codec", condition];
+  for (const [server, reason] of [
+    ["missing", "codex.mcp_servers"],
+    ["disabled", "codex.mcp_servers"],
+    [investigationServer, "built-in investigation tools"],
+  ] as const) {
+    const source = { server, instructions: "Check builds." };
+    for (const analyzers of [
       { stacks, repository },
       { repository, stacks },
-    ];
-    const servers = {
-      disabled: { command: "fixture", enabled: false },
-      [investigationServer]: { command: "fixture" },
-    };
-    const source = { server, instructions: "Check builds." };
-    const onCodex = mock(() => 1);
-    const deps = dependencies({ currentDirectory: repo, onCodex });
-    const args = ["validate", "--package", "npm:sample-codec", condition];
-    for (const analyzers of orders) {
+    ]) {
       await writeJson(config, {
         codex: { mcp_servers: servers },
         validation: { analyzers, evidence_sources: [source] },
@@ -491,20 +488,19 @@ test.each([
       const { stdout, stderr, runCli } = createCliTest(main);
       const code = await runCli([...args, "-c", config, "--json"], deps);
       expect(onCodex).not.toHaveBeenCalled();
-      expect(code, stderr.text()).toBe(2);
+      expect(code, server + " " + stderr.text()).toBe(2);
       expect(JSON.parse(stdout.text())).toMatchObject({
         status: "blocked",
         reason: expect.stringContaining(reason),
       });
     }
-  },
-);
+  }
+});
 
-test.each(["-journal", "-wal", "-shm"])(
-  "stops before review when the investigation has a %s sidecar",
-  async (suffix) => {
-    await using dir = await scopedTemporaryDirectory("stack-review-");
-    const { repo, stacksPath } = await sample(dir.path, false);
+test("SQLite sidecars block investigation review", async () => {
+  await using dir = await scopedTemporaryDirectory("stack-review-");
+  const { repo, stacksPath } = await sample(dir.path);
+  for (const suffix of ["-journal", "-wal", "-shm"]) {
     const run = await prepareStackAnalyzer({
       repository: repo,
       input: stacksPath,
@@ -518,9 +514,12 @@ test.each(["-journal", "-wal", "-shm"])(
         return "Done";
       },
     });
-    await expect(run(() => {})).rejects.toThrow(/SQLite sidecar/);
-  },
-);
+    await expect(
+      run(() => undefined),
+      suffix,
+    ).rejects.toThrow(/SQLite sidecar/);
+  }
+});
 
 for (const mode of [
   "correct",
@@ -532,7 +531,7 @@ for (const mode of [
 ] as const)
   test("check reviews the hosted investigation · " + mode, async () => {
     await using dir = await scopedTemporaryDirectory("captured-check-");
-    const { repo, stacksPath } = await sample(dir.path, false);
+    const { repo, stacksPath } = await sample(dir.path);
     const raw = JSON.parse(await readFile(stacksPath, "utf8"));
     const capture = raw.captures[0];
     capture.stacks.push(structuredClone(capture.stacks[0]));
