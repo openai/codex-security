@@ -962,19 +962,18 @@ export async function disabledMcpServers(
 export async function matchCompletedScan(
   options: CompletedScanMatchingOptions,
 ): Promise<void> {
-  if (
-    options.findings.length === 0 ||
-    (options.previousFindings.length === 0 &&
-      options.falsePositives.length === 0)
-  ) {
-    return;
-  }
+  if (options.findings.length === 0) return;
+  const previous = options.previousFindings.filter(
+    ({ scanId }) => scanId !== options.scanId,
+  );
+  if (!previous.length && !options.falsePositives.length) return;
+
   const previousOccurrences = new Set(
-    options.previousFindings.map(({ occurrenceId }) => occurrenceId),
+    previous.map(({ occurrenceId }) => occurrenceId),
   );
   const previousScans = new Set(
-    options.previousFindings.flatMap((finding) =>
-      Array.isArray(finding["knownScanIds"]) ? finding["knownScanIds"] : [],
+    previous.flatMap(({ knownScanIds }) =>
+      Array.isArray(knownScanIds) ? knownScanIds : [],
     ),
   );
   const dismissals = new Set(
@@ -982,6 +981,8 @@ export async function matchCompletedScan(
       JSON.stringify([sourceScanId, findingId]),
     ),
   );
+  const dismissed = (scanId: unknown, findingId: unknown) =>
+    dismissals.has(JSON.stringify([scanId, findingId]));
 
   const plan = parseMatchingData(
     batchesSchema,
@@ -998,6 +999,19 @@ export async function matchCompletedScan(
   );
   if (selected === undefined) return;
 
+  // A stopped scan can supply the latest dismissal but cannot be compared.
+  // If this scan now represents that group, keep a completed predecessor.
+  const eligible = new Set(selected.beforeScans.map(({ scanId }) => scanId));
+  for (const { scanId, findingId, knownScanIds } of options.previousFindings) {
+    if (scanId !== options.scanId || !Array.isArray(knownScanIds)) continue;
+    if (
+      knownScanIds.some((id) => !eligible.has(id) && dismissed(id, findingId))
+    ) {
+      const prior = knownScanIds.findLast((id) => eligible.has(id));
+      if (prior) previousScans.add(prior);
+    }
+  }
+
   // A saved comparison covers the whole pair. Let the catalogue group repeated
   // occurrences instead of dropping findings from the selected scans.
   const batch = resolveMatchingBatch(
@@ -1008,7 +1022,7 @@ export async function matchCompletedScan(
       findings.some(
         (finding) =>
           previousOccurrences.has(finding.occurrenceId) ||
-          dismissals.has(JSON.stringify([scanId, finding["findingId"]])),
+          dismissed(scanId, finding["findingId"]),
       ),
   );
   if (batch.beforeScans.length === 0) return;

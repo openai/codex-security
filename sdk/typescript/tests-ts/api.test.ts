@@ -6843,7 +6843,12 @@ await import(pathToFileURL(process.argv[1]));
               batches: [
                 {
                   afterScanId: current.scanId,
-                  afterFindings: [current],
+                  afterFindings: [
+                    current,
+                    ...previous.filter(
+                      (row) => row["scanId"] === current.scanId,
+                    ),
+                  ],
                   beforeScans: [{ scanId: prior.scanId, findings: [prior] }],
                 },
               ],
@@ -6957,6 +6962,31 @@ await import(pathToFileURL(process.argv[1]));
       ]);
       expect(f.warnings).toEqual([]);
     });
+
+    test.each(["stopped", "unrelated"])(
+      "checks completed history when the dismissal source is %s",
+      async (sourceScanId) => {
+        const repeated = {
+          ...prior,
+          scanId: current.scanId,
+          occurrenceId: "repeated",
+          knownScanIds: [prior.scanId, "stopped", current.scanId],
+        };
+        const f = await history(
+          [repeated],
+          [{ findingId: prior.findingId, sourceScanId, reason: "Reviewed" }],
+        );
+        await using client = TestClient.withDependencies({
+          ...f.dependencies,
+          matchFindings: async () => comparison,
+        });
+        const result = await f.run(client);
+        expect(f.saved).toHaveLength(sourceScanId === "stopped" ? 1 : 0);
+        expect(result.repositoryFindings).toHaveLength(
+          sourceScanId === "stopped" ? 0 : 1,
+        );
+      },
+    );
 
     test.each(["matches", "needs evidence"])(
       "limits automatic matching of reviewed feedback to one turn when it %s",

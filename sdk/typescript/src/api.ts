@@ -4507,9 +4507,7 @@ export class CodexSecurity {
           await matchCompletedScan({
             scanId,
             repository: repo,
-            previousFindings: previousFindings.filter(
-              (finding) => finding["scanId"] !== scanId,
-            ),
+            previousFindings,
             falsePositives: falsePositiveExamples,
             findings: result.findings.findings,
             workbench: runWorkbench,
