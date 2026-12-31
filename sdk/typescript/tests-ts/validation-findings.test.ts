@@ -12,6 +12,7 @@ import { throwing } from "./support/errors.js";
 import { readJson, readJsonLines, writeJson } from "./support/json.js";
 import { writeSource } from "./support/shell.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
+import { runTestInSubprocess } from "./support/test-subprocess.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "finding-check-");
 
@@ -569,6 +570,26 @@ test("validation leaves ambient provider definitions out of process arguments", 
     { CODEX_HOME: home },
   );
   expect(result.status, result.stderr).toBe(0);
+});
+
+const globalIgnore =
+  "validation honors global Git excludes for untracked files";
+test(globalIgnore, async () => {
+  if (runTestInSubprocess(import.meta.path, globalIgnore)) return;
+  const { repo, validate } = await fixture();
+  const root = await temporaryDirectory();
+  const config = join(root, "gitconfig");
+  const ignore = join(root, "ignore");
+  await writeFile(ignore, "tool.log\n");
+  git(repo, "config", "--file", config, "core.excludesFile", ignore);
+  process.env["GIT_CONFIG_GLOBAL"] = config;
+
+  const check = () => validate(finding.title, respondWithAssessment);
+  writeSource(repo, "tool.log", "output");
+  const clean = await check();
+  expect(clean.status, clean.stderr).toBe(0);
+  writeSource(repo, "other.js", "export const page = render;\n");
+  expect((await check()).stderr).toContain("search scope differs");
 });
 
 test("checks a sparse checkout only where every tracked file is present", async () => {

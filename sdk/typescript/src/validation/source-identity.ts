@@ -71,16 +71,13 @@ export async function dependencyScopeChanged(
 ) {
   // In sparse mode Git clears skip-worktree for files on disk, so diff sees
   // their edits and ls-files tags only omitted paths. Leave the index intact.
-  const mode = [
-    "--no-optional-locks",
-    "-c",
-    "core.sparseCheckout=true",
-    "-c",
-    "sparse.expectFilesOutsideOfPatterns=false",
-  ];
   const git = (...args: string[]) =>
-    gitOutput(repository, [...mode, ...args, "--", ...paths], signal, {
-      overrides: localObjects,
+    gitOutput(repository, [...args, "--", ...paths], signal, {
+      gitConfig: [
+        "core.sparseCheckout=true",
+        "sparse.expectFilesOutsideOfPatterns=false",
+      ],
+      overrides: { ...localObjects, GIT_OPTIONAL_LOCKS: "0" },
     });
   const others = findingInputs ? ["--others", "--exclude-standard"] : [];
   const files = await git("ls-files", "--cached", "-t", "-z", ...others);

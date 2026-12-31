@@ -1411,6 +1411,7 @@ export async function trustedGitCommand(
 
 type GitOptions = {
   input?: Buffer;
+  gitConfig?: readonly string[];
   overrides?: NodeJS.ProcessEnv;
   workingDirectory?: string;
   protectedRoots?: string | readonly string[];
@@ -1435,6 +1436,7 @@ export async function gitOutput(
   signal?: AbortSignal,
   {
     input,
+    gitConfig = [],
     overrides = {},
     workingDirectory = repository,
     encoding = "utf8",
@@ -1470,6 +1472,7 @@ export async function gitOutput(
   throwIfAborted(signal);
   const remoteUrl = args[0] === "remote" && args[1] === "get-url";
   const base = ["-c", "core.fsmonitor=false", "-C", workingDirectory];
+  for (const setting of gitConfig) base.push("-c", setting);
   const env = localToolEnvironment({ ...command.environment, ...overrides });
   const config = worktreeConfig(args);
   if (config) {
