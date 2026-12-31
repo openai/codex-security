@@ -619,6 +619,7 @@ test("selects a renamed DOCX part over the default only when declared", async ()
     '<Relationship Id="rId3" Type="urn:other" TargetMode="External" Target="https://example.org/"/>';
   for (const [child, expected] of [
     [docxRelationship("./docs/../word/document&#50;.xml"), "guide"],
+    [docxRelationship("/WORD/Document2.XML"), "guide"],
     [strictMain, "guide"],
     ["", "default"],
   ] as const) {
@@ -677,10 +678,12 @@ test.each(["_rels/.rels", "word/document2.xml"])(
       await writeFile(path, modified);
       await expect(documents(path)).rejects.toThrow("Cannot extract text");
     }
-    archive.write(name, archive.indexOf(alias));
-    archive.write(name, archive.lastIndexOf(alias));
-    await writeFile(path, archive);
-    await expect(documents(path)).rejects.toThrow("Cannot extract text");
+    const aliases = [archive.indexOf(alias), archive.lastIndexOf(alias)];
+    for (const duplicate of [name.toUpperCase(), name]) {
+      for (const offset of aliases) archive.write(duplicate, offset);
+      await writeFile(path, archive);
+      await expect(documents(path)).rejects.toThrow("Cannot extract text");
+    }
   },
 );
 

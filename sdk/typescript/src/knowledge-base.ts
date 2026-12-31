@@ -409,18 +409,24 @@ function docxDocumentPart(xml: string | undefined): string | undefined {
   return part;
 }
 
+// OPC part names ignore ASCII case: /WORD/DOCUMENT.XML is word/document.xml.
+function docxPartKey(name: string): string {
+  return name.replace(/[A-Z]+/gu, (letters) => letters.toLowerCase());
+}
+
 async function readDocxPart(
   path: string,
   bytes: Buffer,
   name: string,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
+  const key = docxPartKey(name);
   const zip = await fromBufferPromise(bytes);
   try {
     let part: Entry | undefined;
     for await (const entry of zip.eachEntry()) {
       signal?.throwIfAborted();
-      if (entry.fileName !== name) continue;
+      if (docxPartKey(entry.fileName) !== key) continue;
       if (part) throw new Error(`Duplicate ${name}.`);
       if (entry.uncompressedSize > 25 * 1024 * 1024)
         throw new Error(`DOCX ${name} exceeds 25 MiB.`);

@@ -945,7 +945,7 @@ a name such as `word/document2.xml`. If the file or that relationship is
 absent, the loader uses `word/document.xml`. It rejects ambiguous, external
 or invalid document references and missing targets. The relationships file
 and the selected document must each be unique in the archive, have a valid
-checksum and be at most 25 MiB uncompressed.
+checksum and be at most 25 MiB uncompressed. Part names ignore ASCII case.
 The loader reads UTF-8 and UTF-16 XML in that part and preserves ordinary and
 positional tabs between words.
 It skips runs marked hidden directly (`w:vanish`). Text hidden through a style
