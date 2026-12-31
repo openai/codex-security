@@ -7,6 +7,7 @@ import { z } from "zod";
 import {
   cveIdSchema,
   matchesPackage,
+  osvBaseEcosystem,
   type DependencyPackage,
 } from "./package.js";
 import {
@@ -862,25 +863,13 @@ function affectedActionVersion(version: string, entry: Affected) {
   return anyAffected(releases.map(match));
 }
 
-// OSV qualifies non-default Maven and Packagist repositories with :REMOTE-REPO-URL.
-function osvEcosystem(ecosystem: string) {
-  const match = /^(Maven|Packagist):(https?:\/\/[^/\s\\?#][^\s\\?#]*)$/u.exec(
-    ecosystem,
-  );
-  if (!match) return ecosystem;
-  const [, base, repository] = match;
-  if (repository!.endsWith("/")) return ecosystem;
-  const url = URL.parse(repository!);
-  return url?.host && !url.username && !url.password ? base! : ecosystem;
-}
-
 export function affectedByOsvEntry(
   ecosystem: string,
   version: string,
   entry: Affected,
   query: "release" | "source" = "source",
 ) {
-  ecosystem = osvEcosystem(ecosystem);
+  ecosystem = osvBaseEcosystem(ecosystem);
   const { versions = [], ranges = [] } = entry;
   if (versions.includes(version)) return true;
   if (ecosystem === "GitHub Actions")

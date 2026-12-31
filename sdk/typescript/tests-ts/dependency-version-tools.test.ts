@@ -57,89 +57,56 @@ test("a version query needs exactly one package or sink selector", () => {
   });
 });
 
-test("repository-qualified Maven and Packagist queries stay scoped to their registry", () => {
-  const check = tool("is-version-affected");
-  const ranges = [
-    { type: "ECOSYSTEM", events: [{ introduced: "0" }, { fixed: "1.3.0" }] },
-  ];
-  const advisories = [
-    {
-      id: "DRUPAL-SAMPLE",
-      url: "https://example.invalid/drupal",
-      affected: [
-        {
-          package: {
-            ecosystem: "Packagist:https://packages.drupal.org/8",
-            name: "sample/module",
+test.each([
+  [
+    "Packagist",
+    "https://repo.example/8",
+    "sample/module",
+    "1.3.0-RC1",
+    "v1.3.0.0",
+  ],
+  [
+    "Maven",
+    "HTTPS://repo.example:8443/maven2",
+    "org.example:widget",
+    "1.3.0-alpha1",
+    "1.3.0.Final",
+  ],
+] as const)(
+  "%s version queries stay scoped to the OSV repository",
+  (base, repository, name, vulnerable, fixed) => {
+    const ecosystem = `${base}:${repository}`;
+    const ranges = [
+      { type: "ECOSYSTEM", events: [{ introduced: "0" }, { fixed: "1.3.0" }] },
+    ];
+    const advisories = [
+      {
+        id: "SAMPLE",
+        url: "https://example.invalid/advisory",
+        affected: [
+          {
+            package: { ecosystem, name },
+            ranges,
+            // A named Maven release must not obscure a fix in the range.
+            versions: base === "Maven" ? ["r09"] : [],
           },
-          ranges,
-        },
-      ],
-    },
-    {
-      id: "MAVEN-SAMPLE",
-      url: "https://example.invalid/maven",
-      affected: [
-        {
-          package: {
-            ecosystem: "Maven:https://maven.google.com",
-            name: "com.example:widget",
-          },
-          ranges,
-        },
-      ],
-    },
-  ];
-  expect(
-    check(
-      {
-        package: "Packagist:https://packages.drupal.org/8:sample/module",
-        version: "1.2.0",
+        ],
       },
-      advisories,
-    ),
-  ).toMatchObject({
-    affected: true,
-    advisories: [{ id: "DRUPAL-SAMPLE", ranges }],
-  });
-  expect(
-    check(
-      {
-        package: "Packagist:https://packages.drupal.org/8:sample/module",
-        version: "1.3.0",
-      },
-      advisories,
-    ),
-  ).toMatchObject({ affected: false });
-  expect(
-    check({ package: "Packagist:sample/module", version: "1.2.0" }, advisories),
-  ).toEqual({ affected: null, advisories: [] });
-
-  expect(
-    check(
-      {
-        package: "Maven:https://maven.google.com:com.example:widget",
-        version: "1.3.0-alpha1",
-      },
-      advisories,
-    ),
-  ).toMatchObject({
-    affected: true,
-    advisories: [{ id: "MAVEN-SAMPLE", ranges }],
-  });
-  expect(
-    check(
-      {
-        package: "Maven:https://maven.google.com:com.example:widget",
-        version: "1.3.0.Final",
-      },
-      advisories,
-    ),
-  ).toMatchObject({ affected: false });
-  expect(
-    check(
-      { package: "Maven:com.example:widget", version: "1.2.0" },
-      advisories,
-    ),
-  ).toEqual({ affected: null, advisories: [] });
-});
+    ];
+    const check = (version: string, registry = ecosystem) =>
+      tool("is-version-affected")(
+        { package: `${registry}:${name}`, version },
+        advisories,
+      );
+    expect(check(vulnerable)).toMatchObject({
+      affected: true,
+      advisories: [{ id: "SAMPLE", ranges }],
+    });
+    expect(check(fixed)).toMatchObject({ affected: false });
+    for (const other of [base, `${base}:https://other.example`])
+      expect(check(vulnerable, other)).toEqual({
+        affected: null,
+        advisories: [],
+      });
+  },
+);
