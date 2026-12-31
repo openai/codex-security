@@ -458,13 +458,34 @@ export function completeCli(
         supportsJsonOutput(commandPath),
       );
   }
-  const candidates = Completions.complete(
+  let candidates = Completions.complete(
     commands,
     undefined,
     [...before, current],
     before.length,
     { schema: z.object({ format: z.enum(formats) }) },
   );
+  if (
+    candidates.length === 0 &&
+    prefix === undefined &&
+    !current.startsWith("-")
+  ) {
+    const commandIndex = firstNonGlobal(before, 1, true);
+    const previous = before.at(-1);
+    if (
+      before[commandIndex] === "completions" &&
+      !(previous && FRAMEWORK_VALUE_OPTIONS.has(previous))
+    ) {
+      if (
+        before
+          .slice(commandIndex + 1)
+          .every((argument) => argument !== "--" && argument.startsWith("-"))
+      )
+        candidates = completionShell.options
+          .filter((value) => value.startsWith(current))
+          .map((value) => ({ value }));
+    }
+  }
   if (prefix === undefined) return Completions.format(shell, candidates);
   return Completions.format(
     shell,
