@@ -263,6 +263,7 @@ test("a redeclared dependency gets its missing version from management", async (
 test("only skips primary artifacts in the same explicit Maven build", async () => {
   const library = (artifact: string, body = "") =>
     pom(artifact, body).replace("com.acme", "org.example");
+  const explicitBundle = dependency("bundle", "1.0", "<type>bundle</type>");
   const { declarations, warnings } = await inventory({
     "pom.xml": pom(
       "root",
@@ -282,7 +283,7 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
         dependency("pom-only", "1.0", "<type>pom</type>"),
         dependency("plugin", "1.0"),
         dependency("bundle", "1.0"),
-        dependency("bundle", "1.0", "<type>bundle</type>"),
+        explicitBundle,
       ),
     ),
     "nested/external/pom.xml": pom(
@@ -297,16 +298,20 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
       "standalone",
       dependencies(dependency("lib", "1.0"), dependency("bundle", "1.0")),
     ),
-    // The second build also includes this consumer, but does not supply lib.
-    "other/pom.xml": pom("other", modules("../shared")),
-    "shared/pom.xml": pom("shared", dependencies(dependency("lib", "1.0"))),
+    // The second build lacks lib and supplies only a plain JAR for bundle.
+    "other/pom.xml": pom("other", modules("../shared", "plain")),
+    "other/plain/pom.xml": library("bundle"),
+    "shared/pom.xml": pom(
+      "shared",
+      dependencies(dependency("lib", "1.0"), explicitBundle),
+    ),
   });
   expect(declarations).toEqual([
     [
       "org.example:lib@1.0",
       ["nested/external/pom.xml", "shared/pom.xml", "standalone/pom.xml"],
     ],
-    ["org.example:bundle@1.0", ["standalone/pom.xml"]],
+    ["org.example:bundle@1.0", ["shared/pom.xml", "standalone/pom.xml"]],
     ["org.example:pom-only@1.0", ["nested/external/pom.xml"]],
     ["org.example:plugin@1.0", ["nested/external/pom.xml"]],
   ]);
