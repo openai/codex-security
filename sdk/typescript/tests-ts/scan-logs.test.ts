@@ -70,6 +70,19 @@ function taskEvent(
   };
 }
 
+function userMessage(turnId: string, timestamp: string) {
+  return {
+    type: "response_item",
+    timestamp,
+    payload: {
+      type: "message",
+      role: "user",
+      content: [{ type: "input_text", text: `Prompt for ${turnId}` }],
+      internal_chat_message_metadata_passthrough: { turn_id: turnId },
+    },
+  };
+}
+
 type Logs = Awaited<ReturnType<typeof readScanLogs>>;
 const ids = (logs: Logs) => logs.sessions.map((s) => s.threadId).sort();
 const before = "2026-08-11T12:00:00.100Z";
@@ -574,6 +587,44 @@ describe("saved scan logs", () => {
     },
   );
 
+  test("a response item from a later turn ends an interrupted scan turn", async () => {
+    const home = await temporaryHome();
+    const scan = [
+      taskEvent("task_started", "scan", during),
+      userMessage("scan", later),
+    ];
+    await writeSession(home, "parent", [
+      ...scan,
+      userMessage("follow-up", later),
+      { ...legacyMessage("private reply"), timestamp: later },
+    ]);
+    expect(await exportedEvents(home)).toEqual(scan);
+  });
+
+  test("an in-scan compaction cannot re-export an earlier prompt", async () => {
+    const home = await temporaryHome();
+    const earlier = userMessage("earlier", before);
+    const launch = taskEvent("task_started", "scan", before);
+    const reply = legacyMessage("scan reply");
+    const checkpoint = {
+      type: "compacted",
+      timestamp: during,
+      payload: { message: "summary", replacement_history: [earlier.payload] },
+    };
+    await writeSession(home, "parent", [
+      taskEvent("task_started", "earlier", before),
+      earlier,
+      taskEvent("task_complete", "earlier", before),
+      launch,
+      checkpoint,
+      reply,
+    ]);
+    // The checkpoint dates the overlapping turn even though it isn't exported.
+    expect(await exportedEvents(home)).toEqual([launch, reply]);
+    const logs = await readParentLogs(home);
+    expect(logs.events.map(({ event }) => event)).toContainEqual(checkpoint);
+  });
+
   test.each(["task_complete", "turn_aborted"])(
     "an orphan event cannot place a closed turn with undated %s",
     async (end) => {
@@ -828,11 +879,13 @@ describe("saved scan logs", () => {
         taskEvent("task_complete", "fourth"),
         taskEvent("task_started", undefined, time("195")),
         taskEvent("turn_aborted", "fifth"),
+        userMessage("sixth", time("199")),
         ...copied("first"),
         ...copied("second"),
         ...copied("third"),
         ...copied("fourth"),
         ...copied("fifth"),
+        ...copied("sixth"),
         ...owned,
       ],
       { parent: "original", timestamp: time("200") },

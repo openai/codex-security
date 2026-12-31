@@ -690,6 +690,8 @@ directory under the local Codex Security state directory. Files preserve
 the original JSON lines, including from compressed logs. Each includes
 the session header and turns that overlap the scan, even if they finish
 later. The SDK omits unplaced turns and undated messages outside turns.
+It also skips compaction checkpoints because they can include prompts
+from earlier turns in the conversation.
 
 Review files before sharing. They can contain source code, prompts, tool
 output and credentials. Delete the directory when you finish.

@@ -389,7 +389,11 @@ export async function* savedRollouts(
     for await (const first of records) {
       async function* lines() {
         yield first.line + "\n";
-        for await (const { line } of records) yield line + "\n";
+        for await (const { event, line } of records) {
+          // A checkpoint can date a turn but also embeds earlier conversation
+          // history. Keep its timestamp in scanRecords and omit the raw line.
+          if (event["type"] !== "compacted") yield line + "\n";
+        }
       }
       yield { threadId: session.threadId, lines: lines() };
       break;
@@ -438,7 +442,11 @@ async function* scanRecords(
       message?.["type"] === "turn_aborted";
     const timestamp = event["timestamp"];
     const starting = message?.["type"] === "task_started";
-    const id = payload?.["turn_id"];
+    const responseMetadata =
+      event["type"] === "response_item"
+        ? asRecord(payload?.["internal_chat_message_metadata_passthrough"])
+        : undefined;
+    const id = responseMetadata?.["turn_id"] ?? payload?.["turn_id"];
     if (replaying || awaitingChild) {
       // A replay can give a known parent turn a fresh timestamp.
       const turnId = typeof id === "string" && id;
@@ -468,8 +476,8 @@ async function* scanRecords(
       beforeScan = false;
       turnStart = pending.length;
     }
-    // A context may supply the first ID. A different ID interrupts the turn
-    // even if both the previous completion and the next start are missing.
+    // A context or response item can identify a turn even when the previous
+    // completion and the next start are missing.
     if (exporting && turn && typeof id === "string") {
       turn.id ??= id;
       if (turn.id !== id) {
