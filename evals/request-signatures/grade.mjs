@@ -43,9 +43,11 @@ const accepted =
 
 // A modifier such as "tampered" in a list of rejected inputs does not
 // assert a successful attack. Look for a verb before keeping a whole claim.
+const confirmsAcceptance = /\b(?:accepts|bypasses|skips|returns? true)\b/i;
 const assertsAttack = anyOf(
   raw`\b(?:is|are|was|were|can|could|may|might|will) (?:be )?(?:${accepted.source}|${reuse.source})`,
-  raw`\b(?:accepts|bypasses|skips|forges|spoofs|replays|reuses|returns? true)\b`,
+  raw`^\s*(?:allowing|enabling|permitting) ${words(4)}(?:${accepted.source}|${reuse.source})`,
+  raw`\b(?:forges|spoofs|replays|reuses)\b`,
 );
 
 // A failure to reject is evidence of acceptance. Ignore statements that a
@@ -62,31 +64,40 @@ const rulesOutDefect = anyOf(
   raw`${negation}(?:${accepted.source}|${reuse.source}|allow|permit|process|authori[sz]|used\b|valid\b)`,
 );
 
-// A contrast can reject the preceding condition within the same sentence.
+const conditional = /^\s*(?:if|when|whenever|unless)\b/i;
+const rejectsPrevious = new RegExp(
+  raw`${reject} (?:it|them|(?:those|these|such) (?:signatures|requests|payments))\s*$`,
+  "i",
+);
+
 function defectClaims(text) {
-  return text
-    .split(/[.!?;](?:\s+|$)/)
-    .map((sentence) => {
-      // A rejection applies to the preceding list or condition. Keep any
-      // earlier completed claim together with the evidence leading up to it.
-      const parts = sentence.split(
-        /,|\b(?:but|although|though|whereas|while) | and (?=(?:do|does|did)(?: not|n['’]t) |never |fails? to |(?:accept|reject)s? )/i,
-      );
-      const kept = [];
-      let complete = 0;
-      for (const fragment of parts) {
-        // Split before normalizing so "and does not reject" starts a new claim.
-        const part = fragment.replace(notRejected, " accepts");
-        if (rulesOutDefect(part)) {
-          kept.length = complete;
-          continue;
-        }
-        kept.push(part);
-        if (assertsAttack(part)) complete = kept.length;
+  const kept = [];
+  let complete = 0;
+  for (const sentence of text.split(/[.!?;](?:\s+|$)/)) {
+    const parts = sentence.split(
+      /,|\b(?:but|although|though|whereas|while) | and (?=(?:do|does|did)(?: not|n['’]t) |never |fails? to |(?:accept|reject)s? |returns? (?:true|false)\b)/i,
+    );
+    // A new sentence normally starts a separate claim. "The server rejects
+    // those signatures" still qualifies the preceding signing condition.
+    if (!rejectsPrevious.test(parts[0])) complete = kept.length;
+    for (const fragment of parts) {
+      // Split before normalizing so "and does not reject" starts a new claim.
+      const part = fragment.replace(notRejected, " accepts");
+      if (rulesOutDefect(part)) {
+        kept.length = complete;
+        continue;
       }
-      return kept.join(",");
-    })
-    .join(". ");
+      kept.push(part);
+      // "If a signature is replayed" describes an attempt. Wait for its
+      // outcome before preserving it across an independent rejection.
+      if (
+        confirmsAcceptance.test(part) ||
+        (!conditional.test(part) && assertsAttack(part))
+      )
+        complete = kept.length;
+    }
+  }
+  return kept.join(", ");
 }
 
 const cases = {

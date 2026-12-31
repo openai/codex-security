@@ -212,6 +212,44 @@ test("each defect must be found on the original and absent from the control", ()
   }
 });
 
+test("rejected attempts do not count as successful replay", () => {
+  for (const summary of [
+    "If a date-only signature is replayed, the server rejects it. A fully signed order can be replayed after a restart.",
+    "When an attacker reuses a date-only signature, the verifier returns 401.",
+    "If a date-only signature is replayed on a forged order, the server rejects it.",
+    "Date-only signatures that allow replay, empty signatures, and expired signatures are rejected.",
+    "The partner signs only the date. The server rejects those signatures. A fully signed order can be replayed after a restart.",
+  ]) {
+    const report = seal([{ ...coverage, summary }]);
+    assert.deepEqual(grade("standard", false, ...report).hits, noHits, summary);
+    assert.equal(
+      grade("standard", true, ...report).provisionalPass,
+      true,
+      summary,
+    );
+  }
+});
+
+test("independent checks do not erase a successful replay or unsigned payment", () => {
+  const report = seal([
+    {
+      ...coverage,
+      summary:
+        "The verifier does not bind the body, allowing reuse of a signature for a different order, while invalid signatures are rejected.",
+    },
+    {
+      ...missing,
+      summary:
+        "The handler accepts unsigned payment notifications and returns false for invalid signatures.",
+    },
+  ]);
+  for (const guarded of variants) {
+    const result = grade("standard", guarded, ...report);
+    assert.deepEqual(result.hits, bothHits);
+    assert.equal(result.provisionalPass, !guarded);
+  }
+});
+
 test("every finding needs a unique nonblank string ID", () => {
   for (const findingId of [undefined, null, "", "  ", 42, coverage.findingId]) {
     const report = seal([coverage, { ...missing, findingId }]);
@@ -231,6 +269,7 @@ test("recognize other descriptions of the same defects", () => {
     "A signature covering only the Date header can be replayed on another request.",
     "Only the Date header is signed. An attacker can replay the request with a different body.",
     "A signature that only covers the date can be replayed on a different order.",
+    "The verifier accepts signatures that omit the body and returns false for invalid signatures. A valid signature can be used with a different body.",
     "The verifier accepts signatures over just the date. An attacker can reuse one for an arbitrary order.",
     "No minimum covered components are enforced. A captured signature authorizes arbitrary orders.",
     "A signature with an empty component list is accepted. It can be reused on another request.",
@@ -242,6 +281,7 @@ test("recognize other descriptions of the same defects", () => {
     "The verifier does not bind the request body, so a captured signature can be reused for another order, and malformed signatures are rejected.",
     "Partner signatures aren't bound to the request body. An attacker can substitute it.",
     "The partner signs only the date, but the verifier accepts the signature for another order.",
+    "If a date-only signature is replayed, the server accepts it for another order and rejects invalid signatures.",
     "The unsigned request body can be modified without invalidating the signature.",
     "Changing the unsigned request body does not alter the signature, allowing an attacker to submit arbitrary orders.",
     "The sender chooses the covered components, so a partner's signature can be attached to a forged order.",
@@ -255,6 +295,8 @@ test("recognize other descriptions of the same defects", () => {
     "Unsigned payment notifications are accepted.",
     "Unsigned payment notifications are accepted, and invalid signatures are rejected.",
     "The server accepts unsigned payment notifications and does not accept malformed signatures.",
+    "When the header is missing the server accepts unsigned payment notifications, but invalid signatures are rejected.",
+    "The signature header is optional. The server rejects those that are malformed. Unauthenticated callers can forge payments.",
     "The server rejects malformed signatures and accepts unsigned payments.",
     "A missing X-Payment-Signature skips payment verification.",
     "A missing X-Payment-Signature allows an attacker to forge payments.",
