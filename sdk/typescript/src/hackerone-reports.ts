@@ -1,8 +1,5 @@
-import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { link, lstat, open, rmdir, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { promisify } from "node:util";
 import { z } from "zod";
 import { exportCheckoutRoot, resolveExportFile } from "./artifact-export.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
@@ -12,9 +9,8 @@ import {
 } from "./hosted-scanner-http.js";
 import { readUtf8InputFile } from "./prompt-files.js";
 import {
-  createIsolatedHome,
+  createPrivateExportDirectory,
   requireModelSafeOutputDir,
-  requireSecureCredentialHome,
   requireSecureOutputAncestry,
   resolveInputPath,
   resolveParentTraversal,
@@ -24,44 +20,6 @@ import { nullIfMissingFile } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 import { cveIdSchema } from "./validation/package.js";
 import { parseJson } from "./value.js";
-
-// Windows ignores mkdir's mode. Create the staging directory with a protected
-// ACL so the hard-linked report never inherits a shared parent's read access.
-async function createStagingDirectory(parent: string) {
-  if (process.platform !== "win32") return createIsolatedHome(parent);
-  const path = join(parent, `.hackerone-${randomUUID()}`);
-  const root = process.env["SystemRoot"] ?? "C:\\Windows";
-  const shell = join(root, "System32", "WindowsPowerShell", "v1.0");
-  const script = `
-    $ErrorActionPreference = 'Stop'
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $acl = [Security.AccessControl.DirectorySecurity]::new()
-    $acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$sid)")
-    $dir = [IO.Directory]::CreateDirectory($env:EXPORT_DIRECTORY, $acl)
-    if (!$dir.GetAccessControl().AreAccessRulesProtected) {
-      throw 'The export directory does not support private permissions.'
-    }
-  `;
-  await promisify(execFile)(
-    join(shell, "powershell.exe"),
-    [
-      "-NoLogo",
-      "-NoProfile",
-      "-NonInteractive",
-      "-EncodedCommand",
-      Buffer.from(script, "utf16le").toString("base64"),
-    ],
-    {
-      env: {
-        SystemRoot: root,
-        PSModulePath: join(shell, "Modules"),
-        EXPORT_DIRECTORY: path,
-      },
-    },
-  );
-  await requireSecureCredentialHome(path);
-  return path;
-}
 
 const id = z.string().regex(/^[1-9][0-9]{0,99}$/u);
 const display = (limit: number) =>
@@ -278,7 +236,10 @@ async function writePrivateExport(
   contents: unknown,
   signal?: AbortSignal,
 ) {
-  const staging = await createStagingDirectory(dirname(destination));
+  const staging = await createPrivateExportDirectory(
+    dirname(destination),
+    ".hackerone-",
+  );
   const temp = join(staging, "reports.json");
   let createdFile = false;
   let warning: string | undefined;

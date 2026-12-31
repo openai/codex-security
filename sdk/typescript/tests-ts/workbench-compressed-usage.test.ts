@@ -1,15 +1,25 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import {
+  appendFile,
+  mkdir,
+  readFile,
+  readdir,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
+import * as runtime from "../src/runtime.js";
+import { exportScanSessions } from "../src/index.js";
 import { readSavedScanLogs, scanLogSource } from "../src/scan-logs.js";
 import {
   appendRecords,
@@ -165,7 +175,7 @@ function indexRollouts(
   for (const [parent, child] of edges) link.run(parent, child);
 }
 
-test("an interrupted scan recovers a verifier after both parent logs expire", async () => {
+async function interruptedScan() {
   const { command, env, native, scanId } = await setup("owner");
   const args = ["--scan-id", scanId];
   await command(["set-scan-thread", ...args, "--thread-id", "owner"]);
@@ -192,11 +202,83 @@ test("an interrupted scan recovers a verifier after both parent logs expire", as
   indexRollouts(native, threads, edges);
   const { scan } = await command(["fail-scan", ...args, "--message=stopped"]);
   for (const [, path] of threads.slice(0, 2)) await unlink(path);
-  const logs = await readSavedScanLogs(scanLogSource.parse(scan), home, {
+  return {
+    scan: scanLogSource.parse(scan),
+    env,
+    scanId,
+    home,
+    path: threads[2]![1],
+    task,
+  };
+}
+
+test("an interrupted scan recovers a verifier after both parent logs expire", async () => {
+  const { scan, home } = await interruptedScan();
+  const logs = await readSavedScanLogs(scan, home, {
     includeSavedSessions: true,
     allowMissingRoot: true,
   });
   expect(logs.sessions.map(({ threadId }) => threadId)).toEqual(["verifier"]);
+});
+
+test("an interrupted scan exports only selected records and reports missing logs", async () => {
+  const { env, scanId, home, path, task } = await interruptedScan();
+  const raw =
+    '{ "type": "event_msg", "payload": { "value": 9007199254740993 } }\n';
+  const expected = (await readFile(path, "utf8")) + raw;
+  await appendFile(path, raw);
+  await appendRecords(path, [{ ...task, timestamp: "2100-01-01T00:00:00Z" }]);
+  await writeSessionEvents(home, "unrelated");
+  const select = (...threadIds: string[]) =>
+    exportScanSessions(scanId, { threadIds, environment: env });
+  const directories = async () =>
+    (await readdir(env.CODEX_SECURITY_STATE_DIR)).filter((name) =>
+      name.startsWith("session-logs-"),
+    );
+  await expect(select("verifier", "unrelated")).rejects.toThrow("not indexed");
+  expect(await select()).toEqual([]);
+  expect(await select("worker")).toEqual([{ threadId: "worker", path: null }]);
+  expect(await directories()).toEqual([]);
+
+  const result = await select("worker", "verifier", "verifier");
+  expect(result).toEqual([
+    { threadId: "worker", path: null },
+    { threadId: "verifier", path: expect.any(String) },
+  ]);
+  const output = result[1]!.path!;
+  expect(await readFile(output, "utf8")).toBe(expected);
+  expect(await readdir(dirname(output))).toHaveLength(1);
+  if (process.platform !== "win32") {
+    expect((await stat(dirname(output))).mode & 0o777).toBe(0o700);
+    expect((await stat(output)).mode & 0o777).toBe(0o600);
+  }
+});
+
+test("canceling a session export removes its new private directory", async () => {
+  const { scanId, env } = await interruptedScan();
+  const controller = new AbortController();
+  const create = runtime.createPrivateExportDirectory;
+  let created: string | undefined;
+  const spy = spyOn(runtime, "createPrivateExportDirectory").mockImplementation(
+    async (...args) => {
+      created = await create(...args);
+      controller.abort(new Error("canceled export"));
+      return created;
+    },
+  );
+  try {
+    await expect(
+      exportScanSessions(scanId, {
+        threadIds: ["verifier"],
+        environment: env,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("canceled export");
+    expect(created).toBeDefined();
+    expect(existsSync(created!)).toBe(false);
+  } finally {
+    spy.mockRestore();
+  }
 });
 
 async function nodeReader({

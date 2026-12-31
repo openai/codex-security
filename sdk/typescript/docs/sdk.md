@@ -562,11 +562,6 @@ mock scans, and the plugin version used at launch. Treat missing fields as unkno
 If `run()` rejects before you receive a registration, record the error separately
 from saved scan outcomes. The caller may have missed the registration receipt.
 
-After a registered local scan finishes, even on failure, pass its `scanId` from
-`onLifecycle` to `await readScanSessions(scanId)` from `@openai/codex-security`.
-Use the same local state directory. Each entry has a `threadId` and a nullable
-`parentThreadId`. Saved links can outlive native logs and scan artifacts.
-
 Use `onFindingUpdate` to observe reviewed findings during a local Standard,
 Diff, or Deep scan.
 The same finding ID links the first assessment to later changes and the final
@@ -670,6 +665,37 @@ is missing. Use `onMeasurement` for the subtotal. The workbench can still save
 validated findings and deferred work in the failed scan. Check the report in
 the error’s `scanDir` and the `scan.review.deferredCount` field in `scan-manifest.json`.
 See [progress and cost](cli.md#progress-and-cost) for accounting and budget callbacks.
+
+### Export saved session logs
+
+After a registered local scan finishes, even on failure, pass its `scanId` from
+`onLifecycle` to `await readScanSessions(scanId)` from `@openai/codex-security`.
+Use the same local state directory. Each entry has a `threadId` and a nullable
+`parentThreadId`. Saved links can outlive native logs and scan artifacts.
+
+To keep a local copy, pass a selected `threadId` from that list to
+`exportScanSessions` with the same `scanId`.
+
+```ts
+import { exportScanSessions } from "@openai/codex-security";
+
+const [session] = await exportScanSessions(scanId, { threadIds: [threadId] });
+console.log(session?.path ?? "Log unavailable");
+```
+
+The result has one `{ threadId, path }` per distinct ID in request order.
+An indexed session with no available log has a null path. An ID outside the
+index rejects the entire request before writing. An empty selection or a
+selection with no available logs creates no directory.
+
+Each call with available logs creates a private `session-logs-*` directory
+under the local Codex Security state directory. Each file contains the original
+JSON text of the selected session's records, one per line, including records
+from compressed logs. The reader keeps the preamble and turns that overlap the
+scan. When older scans lack a final log boundary, the export uses the saved
+completion time if available. Review files before sharing. They can contain
+source code, prompts, tool output and credentials. Delete the directory when
+you no longer need the files.
 
 ### Validate an existing finding
 

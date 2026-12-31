@@ -1,21 +1,30 @@
 import { scanLookup, workbenchArgs } from "./workbench-arguments.js";
 import { isNonEmptyString } from "./value.js";
-import { lstat } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
+import { chmod, lstat, rm, writeFile } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
 import type { JsonObject } from "./config.js";
 import { CodexSecurityError } from "./errors.js";
 import { isRecord as isJsonObject } from "./record.js";
-import { bundledPluginRoot, expandHome } from "./runtime.js";
-import { scanLogSource, type ScanSession } from "./scan-logs.js";
+import { configuredCodexHome } from "./auth.js";
+import {
+  bundledPluginRoot,
+  codexSecurityCredentialHome,
+  codexSecurityStateDirectory,
+  createPrivateExportDirectory,
+  expandHome,
+} from "./runtime.js";
+import {
+  readSavedScanLogs,
+  scanLogSource,
+  type ScanSession,
+} from "./scan-logs.js";
 import { savedScanWorkbench } from "./saved-scan-bootstrap.js";
 
 export type SavedScan = JsonObject & { scanId: string; scanDir: string };
 
-/** Read the saved thread associations for a scan ID reported by onLifecycle. */
-export async function readScanSessions(
-  scanId: string,
-  options: { environment?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
-): Promise<ScanSession[]> {
+type SessionOptions = { environment?: NodeJS.ProcessEnv; signal?: AbortSignal };
+
+async function sessionSource(scanId: string, options: SessionOptions) {
   const workbench = await savedScanWorkbench(scanId, {
     environment: options.environment ?? process.env,
     pluginRoot: await bundledPluginRoot(),
@@ -23,7 +32,83 @@ export async function readScanSessions(
     signal: options.signal,
   });
   const { scan } = await workbench(workbenchArgs("get-scan", { scanId }));
-  return scanLogSource.parse(scan).rolloutSessions ?? [];
+  return scanLogSource.parse(scan);
+}
+
+/** Read the saved thread associations for a scan ID reported by onLifecycle. */
+export async function readScanSessions(
+  scanId: string,
+  options: SessionOptions = {},
+): Promise<ScanSession[]> {
+  return (await sessionSource(scanId, options)).rolloutSessions ?? [];
+}
+
+/** Export selected local rollout records. A null path means the log is unavailable. */
+export async function exportScanSessions(
+  scanId: string,
+  options: SessionOptions & { threadIds: readonly string[] },
+): Promise<{ threadId: string; path: string | null }[]> {
+  const { environment = process.env, signal } = options;
+  const rollouts = new Map<string, string[]>();
+  for (const id of options.threadIds) rollouts.set(id, []);
+  if (!rollouts.size) return [];
+
+  const scan = await sessionSource(scanId, options);
+  const indexed = new Set(
+    scan.rolloutSessions?.map(({ threadId }) => threadId),
+  );
+  for (const id of rollouts.keys()) {
+    if (!indexed.has(id))
+      throw new CodexSecurityError(
+        `Session ${id} is not indexed for scan ${scanId}.`,
+      );
+  }
+  // A shared thread can contain later work. Preserve only the original lines
+  // selected by the log reader, never copy the underlying file wholesale.
+  await readSavedScanLogs(
+    scan,
+    [
+      codexSecurityCredentialHome(environment),
+      configuredCodexHome(environment),
+    ],
+    { allowMissingRoot: true, includeSavedSessions: true, rollouts },
+  );
+  signal?.throwIfAborted();
+
+  const result = [];
+  let directory: string | undefined;
+  try {
+    for (const [threadId, lines] of rollouts) {
+      if (!lines.length) {
+        result.push({ threadId, path: null });
+        continue;
+      }
+      directory ??= await createPrivateExportDirectory(
+        codexSecurityStateDirectory(environment),
+        "session-logs-",
+      );
+      // Keep session IDs out of paths, even for imported or legacy IDs.
+      const path = join(directory, `session-${result.length + 1}.jsonl`);
+      signal?.throwIfAborted();
+      await writeFile(
+        path,
+        lines.values().map((line) => line + "\n"),
+        {
+          mode: 0o600,
+          flag: "wx",
+          signal,
+        },
+      );
+      if (process.platform !== "win32" && (process.umask() & 0o600) !== 0)
+        await chmod(path, 0o600);
+      result.push({ threadId, path });
+    }
+    return result;
+  } catch (error) {
+    if (directory)
+      await rm(directory, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 export interface SavedScanDependencies {

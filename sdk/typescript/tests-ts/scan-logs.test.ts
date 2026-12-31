@@ -262,6 +262,11 @@ describe("saved scan logs", () => {
       join(archive, relative(sessions, path + ".zst")),
     ]);
     expect(result.events.slice(1).map((e) => e["event"])).toEqual([a, b, b, c]);
+    const lines: string[] = [];
+    await readSavedScanLogs(parentScan(), [compressed, first, second], {
+      rollouts: new Map([["parent", lines]]),
+    });
+    expect(lines).toEqual(contents.toString().split("\n"));
   });
 
   test("does not export a later turn from a replaced worker log", async () => {
@@ -592,6 +597,15 @@ describe("saved scan logs", () => {
       ]);
       expect(parentEvents(legacy)).toEqual(history);
     }
+    // Raw export uses the legacy completion time when there is no final turn.
+    const lines: string[] = [];
+    const exported = await readSavedScanLogs(
+      { ...scan, progress: { status: "failed", updatedAt: finish } },
+      home,
+      { rollouts: new Map([["parent", lines]]) },
+    );
+    expect(ids(exported)).toEqual(["parent"]);
+    expect(lines.slice(1).map((line) => JSON.parse(line))).toEqual(finishing);
     const invalid = await readSavedScanLogs(
       { ...scan, logCompletedAt: "invalid" },
       home,

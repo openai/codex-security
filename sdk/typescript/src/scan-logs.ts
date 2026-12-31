@@ -22,7 +22,13 @@ import { compareTimestamps } from "./timestamps.js";
 import { archiveSource } from "./scan-archive-path.js";
 import { relativeWithin } from "./windows-path.js";
 
-interface ScanLogOptions {
+interface LogSelection {
+  allowMissingRoot?: boolean;
+  /** Collect the original JSON lines for just these sessions, after turn filtering. */
+  rollouts?: ReadonlyMap<string, string[]>;
+}
+
+interface ScanLogOptions extends LogSelection {
   scanId: string;
   threadId?: string;
   threadIds?: readonly string[];
@@ -33,7 +39,6 @@ interface ScanLogOptions {
   startedAt?: string;
   completedAt?: string | null;
   logCompletedAt?: string | null;
-  allowMissingRoot?: boolean;
 }
 
 const scanSession = z.object({
@@ -102,7 +107,7 @@ function savedSessions(scan: ScanLogSource) {
 export function readSavedScanLogs(
   scan: ScanLogSource,
   codexHome: string | readonly string[],
-  options: { allowMissingRoot?: boolean; includeSavedSessions?: boolean } = {},
+  options: LogSelection & { includeSavedSessions?: boolean } = {},
 ) {
   const threadId = scan.continuationThreadId;
   if (!threadId && !options.allowMissingRoot) {
@@ -120,6 +125,7 @@ export function readSavedScanLogs(
     executionThreadIds: scan.executionThreadIds ?? [],
     codexHome,
     allowMissingRoot: options.allowMissingRoot,
+    rollouts: options.rollouts,
     scanDirectory: scan.mode === "deep" ? scan.scanDir : undefined,
     startedAt: scan.lifecycle?.startedAt,
     ...savedScanLogBoundaries(scan),
@@ -281,7 +287,11 @@ export async function readScanLogs(options: ScanLogOptions) {
       traversed.add(session.threadId);
     }
   }
-  const included = registered.union(traversed).union(recovered);
+  const related = registered.union(traversed).union(recovered);
+  // Resolve relationships before narrowing the request, including expired parents.
+  const included = options.rollouts
+    ? related.intersection(options.rollouts)
+    : related;
   // A damaged header might belong to a missing owner or registered worker.
   if (damage.error && (!included.size || !included.isSubsetOf(logs)))
     throw damage.error;
@@ -297,19 +307,19 @@ export async function readScanLogs(options: ScanLogOptions) {
     }
     sessions.push(session);
   }
-  const { observedPaths, live } = await readActivityPaths(
-    homes,
-    options.scanId,
-    { includeLive: true },
-  );
+  const activity = options.rollouts
+    ? undefined
+    : await readActivityPaths(homes, options.scanId, { includeLive: true });
   const events: Record<string, unknown>[] = [];
   // Keep the preamble and both boundary turns, even if a scan starts or
   // finishes mid-turn. Another start ends an interrupted turn.
   for (const session of sessions) {
     const { threadId } = session;
-    // A legacy owner may have resumed after sealing. Bound newly recovered
-    // workers by the same window that qualified them for this export.
-    const end = endFor(threadId);
+    const lines = options.rollouts?.get(threadId);
+    const output = lines ?? events;
+    // Keep legacy history views intact. When exporting raw records without
+    // a saved final turn, stop at completion rather than include later work.
+    const end = endFor(threadId) ?? (lines ? options.completedAt : undefined);
     const logStart =
       options.completedAt === null || sessionStartedAt(end) !== null
         ? options.startedAt
@@ -319,7 +329,7 @@ export async function readScanLogs(options: ScanLogOptions) {
     let replaying = false;
     let inTurn = false;
     let first = true;
-    for await (const event of sessionEvents(session.path)) {
+    for await (const { event, line } of sessionEvents(session.path)) {
       if (first) {
         first = false;
         if (!isDeepStrictEqual(sessionIdentity(session.path, event), session))
@@ -341,10 +351,10 @@ export async function readScanLogs(options: ScanLogOptions) {
         replaying = false;
         inTurn = true;
         // Another start ends an interrupted turn. Keep the preamble.
-        if (pendingTurn?.beforeScan) events.length = pendingTurn.index;
+        if (pendingTurn?.beforeScan) output.length = pendingTurn.index;
         pendingTurn = {
-          index: pendingTurn?.index ?? events.length,
-          start: events.length,
+          index: pendingTurn?.index ?? output.length,
+          start: output.length,
           beforeScan: false,
         };
       }
@@ -370,25 +380,30 @@ export async function readScanLogs(options: ScanLogOptions) {
         if (order >= 0) pendingTurn = undefined;
         else if (order < 0) {
           if (taskEnded) {
-            events.length = pendingTurn.index;
+            output.length = pendingTurn.index;
             pendingTurn = undefined;
             continue;
           }
           // Earlier undated turns ended before the scan. The current turn
           // may still cross the boundary, so keep it from its start.
           const { index, start, beforeScan } = pendingTurn;
-          if (!beforeScan && index < start) events.splice(index, start - index);
+          if (!beforeScan && index < start) output.splice(index, start - index);
           pendingTurn.beforeScan = true;
         }
       }
+      if (lines) {
+        lines.push(line);
+        continue;
+      }
       let paths: string[] | undefined;
       if (
-        observedPaths.size > 0 &&
+        activity &&
+        activity.observedPaths.size > 0 &&
         event["type"] === "response_item" &&
         isSessionToolCall(payload?.["type"])
       ) {
         const key = observedEventKey(threadId, event);
-        if (key) paths = observedPaths.get(key);
+        if (key) paths = activity.observedPaths.get(key);
       }
       events.push({ threadId, event, ...(paths && { paths }) });
     }
@@ -398,7 +413,7 @@ export async function readScanLogs(options: ScanLogOptions) {
     scanId: options.scanId,
     threadId: options.threadId ?? null,
     sessions: sessions.map(({ threadId, parentThreadId, path }) => {
-      const observed = live.get(threadId);
+      const observed = activity?.live.get(threadId);
       return {
         threadId,
         parentThreadId,
@@ -418,9 +433,10 @@ async function extendsSessionLog(
 ): Promise<boolean> {
   const events = sessionEvents(path);
   try {
-    for await (const previous of sessionEvents(previousPath)) {
+    for await (const { event } of sessionEvents(previousPath)) {
       const next = await events.next();
-      if (next.done || !isDeepStrictEqual(previous, next.value)) return false;
+      if (next.done || !isDeepStrictEqual(event, next.value.event))
+        return false;
     }
     return !(await events.next()).done;
   } finally {
@@ -432,14 +448,14 @@ async function firstSessionEvent(path: string, damage: HeaderDamage) {
   const event = parseSessionLine(await firstNativeSessionLine(path));
   if (event) return event;
   // Also handles metadata split across frames and malformed prefix lines.
-  for await (const event of sessionEvents(path, damage)) return event;
+  for await (const { event } of sessionEvents(path, damage)) return event;
 }
 
 async function* sessionEvents(path: string, damage?: HeaderDamage) {
   try {
     for await (const line of sessionLines(path, damage)) {
       const event = parseSessionLine(line);
-      if (event) yield event;
+      if (event) yield { event, line };
     }
   } catch (error) {
     if (asRecord(error)?.["code"] !== "ENOENT") throw error;

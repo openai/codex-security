@@ -90,7 +90,7 @@ export type {
   ComponentPlan,
   ComponentPlanningOptions,
 } from "./component-plan.js";
-export { readScanSessions } from "./saved-scan.js";
+export { exportScanSessions, readScanSessions } from "./saved-scan.js";
 export type { ScanSession } from "./scan-logs.js";
 export { estimateScanCost } from "./cost.js";
 export type {
