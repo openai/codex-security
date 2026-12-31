@@ -64,13 +64,81 @@ test("line citations follow effective JSON keys, including escaped and duplicate
 });
 
 test("workspace ranges keep the declared package name", () => {
-  for (const range of ["*", "^", "~", "^1.2.0-beta.1", ">=1 <3"]) {
-    const request = `workspace:${range}`;
-    const facts = npmFacts(`{"dependencies":{\n"codec":"${request}"}}`);
+  for (const name of ["codec", "@example/codec"]) {
+    for (const range of [
+      "*",
+      "^",
+      "~",
+      "^1.2.0-beta.1",
+      ">=1 <3",
+      " ^1.2.0",
+      "v1.2.3",
+      `${name}@*`,
+      `${name}@^1.2.0`,
+      `${name}@ *`,
+      `${name}@v1.2.3`,
+    ]) {
+      const request = `workspace:${range}`;
+      const facts = npmFacts(
+        `{"dependencies":{\n"${name}":"${request}"}}`,
+        name,
+      );
+      assert.deepEqual(
+        facts.map(({ line, step }) => [line, step.to?.name]),
+        [[2, name]],
+        `${name}: ${request}`,
+      );
+    }
+  }
+});
+
+test("pnpm catalog lookups resolve YAML aliases, trimmed names, and workspace ranges", () => {
+  const workspace = [
+    "catalog:",
+    "  base: &shared ^1.2.0",
+    "  codec: *shared",
+    "catalogs:",
+    "  template: &group",
+    "    codec: *shared",
+    '    "@example/codec": "workspace:@example/codec@^1.2.0"',
+    "  mirror: *group",
+  ].join("\n");
+  for (const [name, request] of [
+    ["codec", "catalog:"],
+    ["codec", "catalog: default"],
+    ["codec", "catalog: mirror"],
+    ["@example/codec", "catalog:mirror"],
+    ["@example/codec", "catalog: mirror"],
+  ] as const) {
+    const facts = dependencyEvidence(
+      `{"dependencies":{\n"${name}":"${request}"}}`,
+      "package.json",
+      name,
+      () => workspace,
+    );
     assert.deepEqual(
       facts.map(({ line, step }) => [line, step.to?.name]),
-      [[2, "codec"]],
-      request,
+      [[2, name]],
+      `${name}: ${request}`,
+    );
+  }
+
+  for (const invalidWorkspace of [
+    "catalog:\n  codec: ^1.0.0\ncatalogs:\n  default:\n    codec: ^1.0.0\n",
+    "catalog:\n  codec: *missing\n",
+    "catalog:\n  codec: *later\n  later: &later ^1.0.0\n",
+    "catalog:\n  other: &alias npm:other@1.0.0\n  codec: *alias\n",
+    "catalog:\n  other: &ws workspace:other@*\n  codec: *ws\n",
+  ]) {
+    assert.deepEqual(
+      dependencyEvidence(
+        '{"dependencies":{"codec":"catalog:"}}',
+        "package.json",
+        "codec",
+        () => invalidWorkspace,
+      ),
+      [],
+      invalidWorkspace,
     );
   }
 });
@@ -84,7 +152,11 @@ test("npm evidence requires a direct dependency key and a strict manifest", () =
     '{"dependencies":{"codec":"file:../other"}}',
     '{"dependencies":{"codec":"other.tgz"}}',
     '{"dependencies":{"codec":"workspace:other@*"}}',
+    '{"dependencies":{"codec":"workspace: codec@*"}}',
+    '{"dependencies":{"codec":"workspace:codec@../other"}}',
     '{"dependencies":{"codec":"workspace:3d-codec@^1"}}',
+    '{"dependencies":{"codec":"workspace:3d-codec"}}',
+    '{"dependencies":{"codec":"workspace:v8-codec"}}',
     '{"dependencies":{"codec":"workspace:../other"}}',
     '{"dependencies":{"codec":{"version":"1"}}}',
     '{"dependencies":{"codec":"1"},}',

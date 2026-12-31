@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import { parseDocument } from "yaml";
+import { isAlias, isMap, isScalar, parseDocument } from "yaml";
 import { isRecord } from "../record.ts";
 import type { TraceEntity, TraceEvidence } from "./types.ts";
 
@@ -59,6 +59,20 @@ function declarationLine(contents: string, map: string, packageName: string) {
     : contents.slice(0, offset).split("\n").length;
 }
 
+function workspaceValue(
+  workspace: ReturnType<typeof parseDocument>,
+  path: readonly string[],
+) {
+  let node: unknown = workspace.contents;
+  for (const key of path) {
+    if (isAlias(node)) node = node.resolve(workspace);
+    if (!isMap(node)) return undefined;
+    node = node.get(key, true);
+  }
+  if (isAlias(node)) node = node.resolve(workspace);
+  return isScalar(node) ? node.value : node;
+}
+
 function npmDeclaration(
   contents: string,
   file: string,
@@ -84,15 +98,27 @@ function npmDeclaration(
       workspace ??= parseDocument(readWorkspace?.() ?? "", {
         prettyErrors: false,
       });
-      if (workspace.errors.length || workspace.warnings.length) continue;
-      const catalog = version.slice("catalog:".length) || "default";
-      let entry = workspace.getIn(["catalogs", catalog, packageName]);
+      if (
+        workspace.errors.length ||
+        workspace.warnings.length ||
+        (workspaceValue(workspace, ["catalog"]) != null &&
+          workspaceValue(workspace, ["catalogs", "default"]) != null)
+      )
+        continue;
+      const catalog = version.slice("catalog:".length).trim() || "default";
+      let entry = workspaceValue(workspace, ["catalogs", catalog, packageName]);
       if (catalog === "default")
-        entry ??= workspace.getIn(["catalog", packageName]);
+        entry ??= workspaceValue(workspace, ["catalog", packageName]);
       if (typeof entry !== "string") continue;
       version = entry.trim();
     }
-    version = version.replace(/^workspace:(?=[*^~<>=\d][^@]*$)/u, "");
+    if (version.startsWith("workspace:")) {
+      let range = version.slice("workspace:".length);
+      if (range.startsWith(packageName + "@"))
+        range = range.slice(packageName.length + 1);
+      range = range.trimStart();
+      if (/^(?:[*^~<>=]|v?\d+(?=$|[\s.|]))[^@]*$/u.test(range)) version = range;
+    }
     // Aliases, paths, tarballs and URLs can name a different package.
     if (/[:/\\]|^\.{1,2}$|\.(?:tgz|tar(?:\.gz)?)$/iu.test(version)) continue;
     const line = declarationLine(contents, name, packageName);
