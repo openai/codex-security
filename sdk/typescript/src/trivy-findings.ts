@@ -1,5 +1,8 @@
 import { posix, sep } from "node:path";
-import type { ExternalImportTarget } from "./external-import-contract.js";
+import {
+  validateExternalEvidence,
+  type ExternalImportTarget,
+} from "./external-import-contract.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { isGitHubCloudHost, isGitSsh, parseGitRemote } from "./git-remote.js";
@@ -10,7 +13,7 @@ import {
 import { canonicalJson, isRecord } from "./record.js";
 import {
   locationLine,
-  groupScannerFindings,
+  exclusionReason,
   array,
   scannerJsonReader,
   record,
@@ -22,7 +25,7 @@ import {
   strings,
   text,
 } from "./scanner-import.js";
-import { SCAN_SEVERITIES } from "./scan-settings.js";
+import { REPORTABLE_SEVERITIES } from "./scan-settings.js";
 
 type NativeRecord = Record<string, unknown>;
 
@@ -361,22 +364,126 @@ function occurrence(entry: Entry | string, root: string) {
   if (typeof entry === "string") throw new Error(entry);
   const vulnerability = record(entry.value, "Trivy vulnerability");
   const { Target, Type } = entry.result;
+  const advisory = requiredText(
+    vulnerability["VulnerabilityID"],
+    "Trivy VulnerabilityID",
+  );
+  const name = requiredText(vulnerability["PkgName"], "Trivy PkgName");
+  const pkgPath = text(vulnerability["PkgPath"]);
+  const targetPath =
+    aggregateTargets.get(Type) === Target ? null : scopedPath(root, Target);
+  const packagePath = scopedPath(root, vulnerability["PkgPath"]);
+  const manifest = targetPath ?? text(Target);
+  const concretePath = packagePath ?? pkgPath;
   return {
     ...entry,
     vulnerability,
-    advisory: requiredText(
-      vulnerability["VulnerabilityID"],
-      "Trivy VulnerabilityID",
-    ),
-    name: requiredText(vulnerability["PkgName"], "Trivy PkgName"),
-    pkgPath: text(vulnerability["PkgPath"]),
-    targetPath:
-      aggregateTargets.get(Type) === Target ? null : scopedPath(root, Target),
-    packagePath: scopedPath(root, vulnerability["PkgPath"]),
+    advisory,
+    name,
+    pkgPath,
+    targetPath,
+    packagePath,
+    id: stableId("trivy", [
+      Type,
+      manifest,
+      advisory,
+      name,
+      concretePath === manifest ? null : concretePath,
+      ...(!targetPath && !packagePath && root !== "." ? [root] : []),
+    ]),
   };
 }
 
-const severityOrder: string[] = [...SCAN_SEVERITIES, "unknown"];
+// Preserve original positions across JSON and stored imports. Keeping them in
+// report metadata lets a reordered import reuse the exact same evidence.
+export function trivySourcePositions(
+  input: Pick<ExternalFindings, "read" | "report" | "excluded">,
+  selectedIds: string[],
+) {
+  const ids = input.report?.["trivySourceIds"];
+  if (ids === undefined) return;
+  if (!Array.isArray(ids) || ids.length !== input.read)
+    throw new Error("Expected one Trivy source ID per input row.");
+  const skipped = new Set(input.excluded.map(({ position }) => position));
+  const positions = new Map<string, number[]>();
+  for (const [index, id] of ids.entries()) {
+    if (skipped.has(index + 1)) continue;
+    if (typeof id !== "string") throw new Error("Invalid Trivy source ID.");
+    const rows = positions.get(id) ?? [];
+    rows.push(index + 1);
+    positions.set(id, rows);
+  }
+  if (selectedIds.some((id) => !positions.has(id)))
+    throw new Error(
+      "Missing Trivy source positions for the selected findings.",
+    );
+  return positions;
+}
+
+function groupVersions(
+  entries: (Entry | string)[],
+  root: string,
+  project: (row: ReturnType<typeof occurrence>) => ExternalFindingEvidence,
+  target: ExternalImportTarget,
+  report: NativeRecord,
+): ExternalFindings {
+  const output: ExternalFindings = {
+    read: entries.length,
+    findings: [],
+    excluded: [],
+  };
+  const groups = new Map<
+    string,
+    { rows: ExternalFindingEvidence[]; positions: number[] }
+  >();
+  for (const [index, entry] of entries.entries()) {
+    let id: string | null = null;
+    try {
+      const row = occurrence(entry, root);
+      id = row.id;
+      // Reject malformed rows individually. Enforce Cloud limits on the full
+      // occurrence so an oversized match cannot silently lower its severity.
+      const evidence = validateExternalEvidence(project(row), "local");
+      const group = groups.get(id) ?? { rows: [], positions: [] };
+      group.rows.push(evidence);
+      group.positions.push(index + 1);
+      groups.set(id, group);
+    } catch (error) {
+      output.excluded.push({
+        position: index + 1,
+        source_finding_id: id,
+        reason: exclusionReason(error),
+      });
+    }
+  }
+  const trivySourceIds = Array<string | null>(entries.length).fill(null);
+  for (const [id, { rows, positions }] of groups) {
+    try {
+      let evidence = rows[0]!;
+      if (rows.length > 1)
+        evidence = combineVersions(
+          rows,
+          target === "cloud" ? cloudLocationLimit : Infinity,
+        );
+      if (target === "cloud" || rows.length > 1)
+        validateExternalEvidence(evidence, target);
+      output.findings.push({ source_finding_id: id, evidence });
+      for (const position of positions) trivySourceIds[position - 1] = id;
+    } catch (error) {
+      const reason = exclusionReason(error);
+      for (const position of positions)
+        output.excluded.push({ position, source_finding_id: id, reason });
+    }
+  }
+  output.excluded.sort((left, right) => left.position - right.position);
+  if (!output.findings.length) output.report = report;
+  else if (output.findings.length + output.excluded.length < output.read) {
+    output.report = { ...report, trivySourceIds };
+  }
+  return output;
+}
+
+const severityOrder: string[] = [...REPORTABLE_SEVERITIES, "unknown"];
 
 function distinct<T>(values: T[]): T[] {
   return [
@@ -399,23 +506,24 @@ function combineVersions(
     }),
   );
   const ordered = [...byRank.keys()].sort().map((key) => byRank.get(key)!);
-  const [first, ...others] = ordered;
+  const first = ordered[0]!;
+  if (ordered.length === 1) return first;
   return {
-    ...first!,
+    ...first,
     advisory_ids: distinct(ordered.flatMap((row) => row.advisory_ids ?? [])),
     packages: distinct(ordered.flatMap((row) => row.packages ?? [])),
     locations: distinct(ordered.flatMap((row) => row.locations ?? [])).slice(
       0,
       locationLimit,
     ),
-    ...(others.length && {
-      source_data: {
-        ...first!.source_data,
-        additional_matches: others.map(({ source_data }) =>
+    source_data: {
+      ...first.source_data,
+      additional_matches: ordered
+        .slice(1)
+        .map(({ source_data }) =>
           pick(source_data!, ["result", "vulnerability", "package"]),
         ),
-      },
-    }),
+    },
   };
 }
 
@@ -497,10 +605,10 @@ export function normalizeTrivyFindings(
       entries.push({ result: context, packages, value });
   }
 
-  const findings = groupScannerFindings(
+  return groupVersions(
     entries,
-    (entry) => {
-      const row = occurrence(entry, root);
+    root,
+    (row) => {
       const { result, packages, vulnerability, advisory, name, targetPath } =
         row;
       const identifier = vulnerability["PkgIdentifier"];
@@ -581,25 +689,9 @@ export function normalizeTrivyFindings(
         }),
       };
     },
-    (entry) => {
-      const { result, advisory, name, pkgPath, targetPath, packagePath } =
-        occurrence(entry, root);
-      const manifest = targetPath ?? text(result.Target);
-      const concretePath = packagePath ?? pkgPath;
-      return stableId("trivy", [
-        result.Type,
-        manifest,
-        advisory,
-        name,
-        concretePath === manifest ? null : concretePath,
-        ...(!targetPath && !packagePath && root !== "." ? [root] : []),
-      ]);
-    },
-    (rows) => combineVersions(rows, locationLimit),
     target,
+    report,
   );
-  if (!findings.findings.length) findings.report = report;
-  return findings;
 }
 
 /** Read a saved Trivy JSON or gzip report and normalize its dependency findings. */

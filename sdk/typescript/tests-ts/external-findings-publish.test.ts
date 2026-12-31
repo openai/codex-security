@@ -109,6 +109,7 @@ import {
   type LocalExternalFindingSelection,
   type StoredExternalFinding,
 } from "../src/external-findings-local.js";
+import { prepareStoredImportPublication } from "../src/stored-findings-publication.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
 import {
   collectSelectedSemgrepGuardianFindings,
@@ -6172,26 +6173,78 @@ test("repository severity exclusions identify every affected version in a Trivy 
   const other = { ...Vulnerabilities[0]!, VulnerabilityID: "CVE-2099-0002" };
   Vulnerabilities.splice(1, 0, other);
   for (const row of Vulnerabilities) row.Severity = "LOW";
-  const f = await fixture(report);
+  const f = await trivyCloud(report);
   f.state.catalogHeaders["Codex-Security-Repository-Import-Severities"] =
     "high";
-  const failure = await f
-    .prepareFile({ ...options, provider: "trivy", trivyScanRoot: "." })
-    .catch((error: unknown) => error);
-  expect(failure).toBeInstanceOf(NoPublishableFindingsError);
-  const { selection } = failure as NoPublishableFindingsError;
-  const [versions, single] = normalizeTrivyFindings(
-    report,
-    "cloud",
-    ".",
-  ).findings;
-  expect(
-    selection.excluded.map((row) => [row.position, row.source_finding_id]),
-  ).toEqual([
-    [1, versions!.source_finding_id],
-    [2, single!.source_finding_id],
-    [3, versions!.source_finding_id],
-  ]);
+  const parsed = normalizeTrivyFindings(report, "cloud", ".");
+  const [versions, single] = parsed.findings;
+  await using local = await storedPublicationFixture(f);
+  const { importId } = await local.store("trivy", parsed);
+  for (const load of [
+    f.fileImport,
+    () => f.selected(structuredClone(parsed)),
+    () => f.selected(JSON.parse(JSON.stringify(parsed))),
+    () =>
+      prepareStoredImportPublication(
+        { repository: local.repository, importId: importId! },
+        options,
+        local.deps,
+      ),
+  ]) {
+    const failure = await load().catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(NoPublishableFindingsError);
+    const { selection, summary } = failure as NoPublishableFindingsError;
+    expect(summary).toContain("3 read, 3 excluded");
+    expect(
+      selection.excluded.map((row) => [row.position, row.source_finding_id]),
+    ).toEqual([
+      [1, versions!.source_finding_id],
+      [2, single!.source_finding_id],
+      [3, versions!.source_finding_id],
+    ]);
+  }
+  const stale = structuredClone(parsed);
+  stale.findings[0]!.source_finding_id = "different";
+  await expect(f.selected(stale)).rejects.toThrow(
+    "Missing Trivy source positions",
+  );
+  expect(f.posts).toHaveLength(0);
+});
+
+test("Cloud cannot publish only the smaller sibling of a stored critical Trivy match", async () => {
+  const report = trivyReportWithTwoVersions();
+  const rows = report.Results[0]!.Vulnerabilities;
+  // The location limit can be projected away. Report the remaining size error.
+  report.Results[0]!.Packages[1]!.Locations = Array.from(
+    { length: 100 },
+    (_, i) => ({ StartLine: i + 40, EndLine: i + 40 }),
+  );
+  Object.assign(rows[1]!, {
+    Severity: "CRITICAL",
+    Custom: "x".repeat(270 * 1024),
+  });
+  rows.splice(1, 0, { ...rows[0]!, VulnerabilityID: "CVE-2099-0002" });
+  const f = await trivyCloud(report);
+  await using local = await storedPublicationFixture(f);
+  const parsed = normalizeTrivyFindings(report, "local", ".");
+  const [group, other] = parsed.findings;
+  expect(group!.evidence.severity).toBe("critical");
+  const { importId } = await local.store("trivy", parsed);
+  for (const { preview } of [
+    await f.fileImport(),
+    await local.group(importId!),
+  ]) {
+    expect(preview.read).toBe(3);
+    expect(preview.findings).toEqual([other!]);
+    expect(preview.excluded).toEqual(
+      [1, 3].map((position) => ({
+        position,
+        source_finding_id: group!.source_finding_id,
+        reason: expect.stringContaining("256 KiB"),
+      })),
+    );
+  }
+  expect(f.posts).toHaveLength(0);
 });
 
 test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading", async () => {

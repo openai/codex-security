@@ -31,6 +31,7 @@ import {
   type ExternalFindings,
   type ExternalSourceRepository,
 } from "./external-findings.js";
+import { trivySourcePositions } from "./trivy-findings.js";
 import { projectStoredFinding } from "./stored-finding-projection.js";
 
 type Dependencies = ExternalPublicationDependencies &
@@ -81,6 +82,13 @@ function cloudSelection(
         : undefined),
   };
   const nextPosition = sourcePositionCounter(selected.excluded);
+  const trivy =
+    rows[0]?.provider === "trivy" && metadata
+      ? trivySourcePositions(
+          metadata,
+          rows.map((row) => row.sourceFindingId),
+        )
+      : undefined;
   for (const row of rows) {
     const projection = projectStoredFinding(
       row,
@@ -88,6 +96,13 @@ function cloudSelection(
       inspectorMap,
     );
     selected.findings.push(...projection.findings);
+    if (trivy) {
+      const positions = trivy.get(row.sourceFindingId)!;
+      for (const item of projection.excluded)
+        for (const position of positions)
+          selected.excluded.push({ ...item, position });
+      continue;
+    }
     selected.read += projection.read;
     const positions = Array.from({ length: projection.read }, nextPosition);
     for (const item of projection.excluded)

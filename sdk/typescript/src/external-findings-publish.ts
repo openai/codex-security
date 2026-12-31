@@ -4,7 +4,7 @@ import {
   prepareCrowdStrikeCloudReport,
   type StoredFindingVersion,
 } from "./external-findings-local.js";
-import { getSourcePositions, readScannerJson } from "./scanner-import.js";
+import { readScannerJson } from "./scanner-import.js";
 import { z } from "zod";
 import { hash, randomUUID } from "node:crypto";
 import {
@@ -67,6 +67,7 @@ import {
 import { notify } from "./value.js";
 import { isWizPackageFinding } from "./wiz-findings.js";
 import { wizCsvRepositoryUrl, wizFindingRepository } from "./wiz-repository.js";
+import { getOpenGrepSourcePositions } from "./opengrep-findings.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import { retainedGitHubRepository } from "./github-findings.js";
 import {
@@ -94,7 +95,11 @@ import {
   hostedRepositoryUrlKey,
   normalizeHostedGitRepositoryUrl,
 } from "./hosted-git-repository.js";
-import { trivyRemoteKey, trivyRepositoryUrl } from "./trivy-findings.js";
+import {
+  trivyRemoteKey,
+  trivyRepositoryUrl,
+  trivySourcePositions,
+} from "./trivy-findings.js";
 import { hostedRepositoryUrl } from "./hosted-scanner-http.js";
 import { endorRepositoryUrls } from "./endor-findings.js";
 import {
@@ -985,7 +990,13 @@ function normalizedPublicationInput(
   checkFindingProvider(current, provider);
   return {
     current,
-    sourcePositions: getSourcePositions(ownData(input, "findings")),
+    sourcePositions:
+      provider === "trivy"
+        ? trivySourcePositions(
+            current,
+            current.findings.map((row) => row.source_finding_id),
+          )
+        : getOpenGrepSourcePositions(ownData(input, "findings")),
   };
 }
 

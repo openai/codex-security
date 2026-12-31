@@ -55,7 +55,13 @@ function* nativeReaders(
         Packages: match["package"] ? [match["package"]] : [],
       })),
     };
-    yield (target) => normalizeTrivyFindings(input, target, root);
+    yield (target) => {
+      const projected = normalizeTrivyFindings(input, target, root);
+      // Publish the complete reviewed occurrence or report why it cannot fit.
+      const [excluded] = projected.excluded;
+      if (excluded) throw new Error(excluded.reason);
+      return projected;
+    };
   }
   const url = data["sourceRepositoryUrl"];
   if (typeof url !== "string") return;
