@@ -1,3 +1,4 @@
+import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
@@ -378,6 +379,7 @@ linuxTest(
       ["update-index", "--add", "-z", "--index-info"],
       {
         cwd: targetPath,
+        env: gitFixtureEnv(),
         input: Buffer.from(`160000 ${revision}\t${name}\0`, "latin1"),
       },
     );
@@ -560,6 +562,10 @@ linuxTest(
   async (t) => {
     const { git, targetPath, scanId, db } = await scannedRepo(t);
     const slot = join(targetPath, "slot");
+    await assert.rejects(
+      snapshot(db, scanId, undefined, undefined, '"slot"'),
+      /Invalid saved remediation replay paths/u,
+    );
     await writeFile(slot, "staged");
     git("add", "slot");
     await rm(slot);

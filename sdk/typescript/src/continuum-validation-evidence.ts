@@ -1,5 +1,5 @@
 import { isRecord } from "./record.js";
-import { requiredText, text } from "./scanner-import.js";
+import { requiredText } from "./scanner-import.js";
 import type { ValidationItemRecord } from "./validation-provider.js";
 
 export type ContinuumObservation = {
@@ -15,18 +15,14 @@ export const continuumObservations = new WeakMap<
   ContinuumObservation
 >();
 
-/** Distinct issue links in destination-first order. */
+/** Keep malformed destinations ahead of old links until the caller validates them. */
 export function linkedIssueIds(finding: Record<string, unknown>) {
   const ids = [
-    text(finding["mergedIntoIssueId"]),
-    text(finding["duplicateOfIssueId"]),
-    text(finding["createdIssueId"]),
+    finding["mergedIntoIssueId"],
+    finding["duplicateOfIssueId"],
+    finding["createdIssueId"],
   ];
-  return [...new Set(ids.filter((id) => id !== null))];
-}
-
-export function linkedIssueId(finding: Record<string, unknown>) {
-  return linkedIssueIds(finding)[0];
+  return [...new Set(ids.filter((id) => id != null))];
 }
 
 export function singleFindingValidationIssue(

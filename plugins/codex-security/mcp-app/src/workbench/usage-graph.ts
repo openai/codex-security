@@ -1,8 +1,9 @@
-import { basename, dirname, join, sep, win32 } from "node:path";
+import { asRecord } from "../record";
+import { basename, join, sep, win32 } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { openSqliteDatabase } from "../sqlite";
 import * as z from "zod/v4";
-import { isWithin, relativeWithin } from "../trusted-executable";
+import { isWithin, ordinaryWindowsPath, relativeWithin } from "../windows-path";
 import { compareCodePoints } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
 import { rolloutLines, rolloutPath } from "./rollout-files";
@@ -14,7 +15,7 @@ import {
   textColumn,
   scanTextReader,
 } from "./scan-thread";
-import { previousSibling } from "./scan-archive";
+import { archiveSource } from "../scan-archive-path";
 import { parseUsageJson, timestamp } from "./usage-values";
 
 export type UsageScan = ReturnType<typeof usageScan>;
@@ -99,8 +100,8 @@ export function usageScan(
     typeof row.recipe_json === "string" &&
     row.recipe_json.includes('"leadSources"')
   ) {
-    const recipe = JSON.parse(row.recipe_json);
-    if (Array.isArray(recipe.leadSources) && recipe.leadSources.length) {
+    const recipe = asRecord(JSON.parse(row.recipe_json));
+    if (Array.isArray(recipe?.leadSources) && recipe.leadSources.length) {
       // Independent review and validation attempts have no spawn edges.
       if (recipe.leadSources.includes("dependencies"))
         addDirectory(join(state, "lead-review-" + id));
@@ -166,20 +167,11 @@ function directorySources(
     if (cwd && !cwd.includes("\0")) bound.add(workerPath(cwd));
   }
   const boundPaths = new Set([...bound].map(workerDirectory));
-  const parent = dirname(scanDir);
   const candidates = new Set<string>();
   for (const path of [...bound, ...directories.keys()]) {
     if (path.split(sep).includes("..")) continue;
-    const name = relativeWithin(parent, path)?.split(sep)[0];
-    if (name === undefined) continue;
-    const original = join(parent, name);
-    // Keep the original spelling for archives named with a basename hash.
-    if (
-      previousSibling(original, scanDir) ||
-      (process.platform === "win32" &&
-        previousSibling(workerDirectory(original), workerDirectory(scanDir)))
-    )
-      candidates.add(original);
+    const original = archiveSource(scanDir, path);
+    if (original) candidates.add(original);
   }
   for (const original of candidates) {
     const aliases = new Map<string, string>();
@@ -206,12 +198,7 @@ function directorySources(
 
 function workerPath(path: string) {
   if (process.platform !== "win32") return path;
-  const normalized = win32.normalize(path);
-  const value = normalized.toLowerCase().startsWith("\\\\?\\unc\\")
-    ? "\\\\" + normalized.slice(8)
-    : normalized.startsWith("\\\\?\\")
-      ? normalized.slice(4)
-      : normalized;
+  const value = ordinaryWindowsPath(win32.normalize(path));
   return value.endsWith("\\") && value !== win32.parse(value).root
     ? value.slice(0, -1)
     : value;
