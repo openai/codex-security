@@ -322,7 +322,10 @@ function continuesWord(left: PdfRun, right: PdfRun): boolean {
   // Bidi reordering means touching runs need not be adjacent in the text.
   if (left.dir !== "ltr" || right.dir !== "ltr") return false;
   const [a = 0, b = 0, c = 0, d = 0, x = 0, y = 0] = left.transform;
-  const [, , nextC = 0, nextD = 0, nextX = 0, nextY = 0] = right.transform;
+  const [nextA = 0, nextB = 0, nextC = 0, nextD = 0, nextX = 0, nextY = 0] =
+    right.transform;
+  // Perpendicular or reversed labels can touch without continuing the word.
+  if (a * nextA + b * nextB <= 0) return false;
   // Follow the text direction so rotated pages work too.
   const scale = left.width / Math.hypot(a, b);
   const gap = Math.hypot(nextX - x - a * scale, nextY - y - b * scale);

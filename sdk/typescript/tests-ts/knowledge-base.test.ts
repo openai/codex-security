@@ -319,6 +319,12 @@ test("preserves PDF line breaks and separates words in a form", async () => {
 test.each([
   ["1 0 0 1 72 720", "(Call get) Tj /F2 12 Tf (User) Tj", "Call getUser"],
   ["0 1 -1 0 72 72", "(Call get) Tj /F2 12 Tf (User) Tj", "Call getUser"],
+  // The second label starts at the end of "one" but runs down the page.
+  [
+    "1 0 0 1 72 720",
+    "(one) Tj /F2 12 Tf 0 -1 1 0 92.016 720 Tm (two) Tj",
+    "one two",
+  ],
   ["1 0 0 1 72 720", "(Always ) Tj /F2 12 Tf (call) Tj", "Always call"],
   ["1 0 0 1 72 720", "[(Always) -150] TJ /F2 12 Tf (call) Tj", "Always call"],
 ])(
