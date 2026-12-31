@@ -469,6 +469,42 @@ test("an invalid version is excluded alone and an oversized Cloud finding report
   expect(local.findings[0]!.evidence.packages).toHaveLength(2);
 });
 
+test("Cloud counts distinct native matches once and keeps validating rows after overflow", () => {
+  const report = trivyReport();
+  const result = report.Results[0]!;
+  const [vuln] = result.Vulnerabilities;
+  const large = { ...vuln!, Custom: "x".repeat(150 * 1024) };
+  result.Vulnerabilities = [large];
+  const other = structuredClone(result);
+  report.Results.push(other);
+  // The same match in another result with identical inventory fits once.
+  const single = normalizeAtRoot(report);
+  expect(single.excluded).toEqual([]);
+  expect(single.findings).toHaveLength(1);
+  expect(single.findings[0]!.evidence.source_data).not.toHaveProperty(
+    "additional_matches",
+  );
+
+  other.Vulnerabilities.push(
+    { ...large, Fingerprint: "different" },
+    { ...vuln!, PrimaryURL: "https://user@example.invalid/advisory" },
+    { ...vuln!, VulnerabilityID: "CVE-2099-0002" },
+    { ...vuln!, Severity: "CRITICAL" },
+  );
+  const cloud = normalizeAtRoot(report);
+  expect(cloud.read).toBe(6);
+  expect(cloud.findings).toHaveLength(1);
+  expect(cloud.findings[0]!.evidence.advisory_ids).toContain("CVE-2099-0002");
+  const oversized = expect.stringContaining("256 KiB");
+  expect(cloud.excluded).toMatchObject([
+    { position: 1, reason: oversized },
+    { position: 2, reason: oversized },
+    { position: 3, reason: oversized },
+    { position: 4, reason: expect.stringMatching(/credential/i) },
+    { position: 6, reason: oversized },
+  ]);
+});
+
 test("language labels have no location while binary targets identify a file", () => {
   for (const [type, label] of [
     ["node-pkg", "Node.js"],

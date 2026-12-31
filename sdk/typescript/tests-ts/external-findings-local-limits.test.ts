@@ -348,10 +348,24 @@ test("local numeric evidence, repeated Trivy matches and GitHub batches fit in a
     const output = module.exports.normalizeTrivyFindings(report, "local", ".");
     const [finding] = output.findings;
     const positions = output.report.trivySourceIds.filter(id => id === finding.source_finding_id);
-    process.stdout.write(JSON.stringify([output.read, output.findings.length, positions.length, finding.evidence.locations.length]));
+    // Distinct fingerprints must retain the native matches without expanding
+    // the shared package inventory into 512 copies before checking Cloud limits.
+    result.Vulnerabilities.forEach((row, i) => { row.Fingerprint = "sha256:" + i.toString(16).padStart(64, "0"); });
+    const cloud = module.exports.normalizeTrivyFindings(report, "cloud", ".");
+    const local = module.exports.normalizeTrivyFindings(report, "local", ".");
+    const [group] = local.findings;
+    process.stdout.write(JSON.stringify({
+      repeated: [output.read, output.findings.length, positions.length, finding.evidence.locations.length],
+      cloud: [cloud.findings.length, cloud.excluded.length, cloud.excluded.every(row => row.reason.includes("256 KiB"))],
+      local: [local.findings.length, group.evidence.locations.length, group.evidence.source_data.additional_matches.length],
+    }));
   `,
   );
-  expect(JSON.parse(trivy)).toEqual([512, 1, 512, 1024]);
+  expect(JSON.parse(trivy)).toEqual({
+    repeated: [512, 1, 512, 1024],
+    cloud: [0, 512, true],
+    local: [1, 1024, 511],
+  });
 
   for (const kind of ["alert", "advisory"] as const) {
     const alert = kind === "alert";

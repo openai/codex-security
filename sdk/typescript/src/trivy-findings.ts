@@ -4,7 +4,10 @@ import {
   validateExternalEvidenceJson,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
-import type { ExternalFindingEvidence } from "./external-import-models.js";
+import type {
+  ExternalFindingEvidence,
+  Locations,
+} from "./external-import-models.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { isGitHubCloudHost, isGitSsh, parseGitRemote } from "./git-remote.js";
 import {
@@ -421,10 +424,68 @@ export function trivySourcePositions(
   return positions;
 }
 
+interface PackageProjection {
+  native: NativeRecord;
+  digest?: string;
+  locations: Map<string, Locations>;
+}
+
+interface VersionGroup {
+  report: NativeRecord;
+  inventory: Map<NativeRecord, PackageProjection>;
+  rows: Map<string, ExternalFindingEvidence>;
+  positions: number[];
+  nativeBytes: number;
+  error?: unknown;
+}
+
+const severityOrder: string[] = [...REPORTABLE_SEVERITIES, "unknown"];
+
+function nativeMatch(row: ExternalFindingEvidence) {
+  return pick(row.source_data!, ["result", "vulnerability", "package"]);
+}
+
+function retainMatch(
+  group: VersionGroup,
+  evidence: ExternalFindingEvidence,
+  pkg: PackageProjection | undefined,
+  target: ExternalImportTarget,
+) {
+  // Invalid rows always get their own exclusion, even after the group overflowed.
+  validateExternalEvidence(evidence, "local");
+  if (group.error) return;
+  // Rank by severity, then content. Keep the shared inventory out of the sort keys.
+  if (pkg) pkg.digest ??= canonicalDigest(pkg.native);
+  const rank = canonicalJson([
+    severityOrder.indexOf(evidence.severity),
+    evidence.packages,
+    pkg?.digest,
+    evidence.source_data!["result"],
+    evidence.source_data!["vulnerability"],
+  ]);
+  if (group.rows.has(rank)) return;
+  // Every distinct native match survives location truncation. Once those bytes
+  // alone exceed the Cloud limit we only need the remaining input positions.
+  if (target === "cloud") {
+    try {
+      group.nativeBytes = validateExternalEvidenceJson(
+        nativeMatch(evidence),
+        target,
+        group.nativeBytes,
+      );
+    } catch (error) {
+      group.error = error;
+      group.rows.clear();
+      return;
+    }
+  }
+  group.rows.set(rank, evidence);
+}
+
 function groupVersions(
   entries: (Entry | string)[],
   root: string,
-  project: (row: ReturnType<typeof occurrence>) => ExternalFindingEvidence,
+  project: (row: ReturnType<typeof occurrence>, group: VersionGroup) => void,
   target: ExternalImportTarget,
   report: NativeRecord,
 ): ExternalFindings {
@@ -433,17 +494,20 @@ function groupVersions(
     findings: [],
     excluded: [],
   };
-  const groups = new Map<
-    string,
-    { rows: ExternalFindingEvidence[]; positions: number[] }
-  >();
+  const groups = new Map<string, VersionGroup>();
   const projected = new Map<string, Entry["result"]>();
   for (const [index, entry] of entries.entries()) {
     let id: string | null = null;
     try {
       const row = occurrence(entry, root);
       id = row.id;
-      const group = groups.get(id) ?? { rows: [], positions: [] };
+      const group: VersionGroup = groups.get(id) ?? {
+        report: structuredClone(report),
+        inventory: new Map(),
+        rows: new Map(),
+        positions: [],
+        nativeBytes: 0,
+      };
       // Validate before comparing JSON so malformed values such as Infinity
       // cannot masquerade as a previously accepted null.
       const native = structuredClone(row.vulnerability);
@@ -451,7 +515,7 @@ function groupVersions(
       const key = canonicalDigest(native);
       // Only repeats in the same result share the package inventory.
       if (projected.get(key) !== row.result) {
-        group.rows.push(validateExternalEvidence(project(row), "local"));
+        project({ ...row, vulnerability: native }, group);
         projected.set(key, row.result);
         groups.set(id, group);
       }
@@ -465,15 +529,18 @@ function groupVersions(
     }
   }
   const trivySourceIds = Array<string | null>(entries.length).fill(null);
-  for (const [id, { rows, positions }] of groups) {
+  for (const [id, { rows, positions, error }] of groups) {
     try {
-      let evidence = rows[0]!;
-      if (rows.length > 1)
-        evidence = combineVersions(
-          rows,
-          target === "cloud" ? cloudLocationLimit : Infinity,
-        );
-      if (target === "cloud" || rows.length > 1)
+      if (error) throw error;
+      const ordered = [...rows.keys()].sort().map((key) => rows.get(key)!);
+      const evidence =
+        ordered.length === 1
+          ? ordered[0]!
+          : combineVersions(
+              ordered,
+              target === "cloud" ? cloudLocationLimit : Infinity,
+            );
+      if (target === "cloud" || rows.size > 1)
         validateExternalEvidence(evidence, target);
       output.findings.push({ source_finding_id: id, evidence });
       for (const position of positions) trivySourceIds[position - 1] = id;
@@ -491,8 +558,6 @@ function groupVersions(
   return output;
 }
 
-const severityOrder: string[] = [...REPORTABLE_SEVERITIES, "unknown"];
-
 function distinct<T>(values: T[]): T[] {
   return [
     ...new Map(values.map((value) => [canonicalJson(value), value])).values(),
@@ -502,35 +567,19 @@ function distinct<T>(values: T[]): T[] {
 // One lockfile can contain several affected versions of a package. Upgrades
 // update one occurrence, so its versions share a finding and keep their evidence.
 function combineVersions(
-  rows: ExternalFindingEvidence[],
+  ordered: ExternalFindingEvidence[],
   locationLimit: number,
 ): ExternalFindingEvidence {
-  // The most severe row supplies the summary. Break ties by content so that
-  // reordering the report does not change the finding.
-  const byRank = new Map(
-    rows.map((row) => {
-      const rank = severityOrder.indexOf(row.severity);
-      return [canonicalJson([rank, row.packages, row.source_data]), row];
-    }),
-  );
-  const ordered = [...byRank.keys()].sort().map((key) => byRank.get(key)!);
   const first = ordered[0]!;
-  if (ordered.length === 1) return first;
+  const locations = new Set(ordered.map((row) => row.locations ?? []));
   return {
     ...first,
     advisory_ids: distinct(ordered.flatMap((row) => row.advisory_ids ?? [])),
     packages: distinct(ordered.flatMap((row) => row.packages ?? [])),
-    locations: distinct(ordered.flatMap((row) => row.locations ?? [])).slice(
-      0,
-      locationLimit,
-    ),
+    locations: distinct([...locations].flat()).slice(0, locationLimit),
     source_data: {
       ...first.source_data,
-      additional_matches: ordered
-        .slice(1)
-        .map(({ source_data }) =>
-          pick(source_data!, ["result", "vulnerability", "package"]),
-        ),
+      additional_matches: ordered.slice(1).map(nativeMatch),
     },
   };
 }
@@ -616,7 +665,7 @@ export function normalizeTrivyFindings(
   return groupVersions(
     entries,
     root,
-    (row) => {
+    (row, group) => {
       const { result, packages, vulnerability, advisory, name, targetPath } =
         row;
       const identifier = vulnerability["PkgIdentifier"];
@@ -635,10 +684,14 @@ export function normalizeTrivyFindings(
         /\.(?:jar|ear|war)$/u.test(row.pkgPath)
       )
         declaration = null;
-      const locations: { path: string; line: number | null }[] = [];
-      if (targetPath && targetPath !== declaration)
+      let cached = pkg ? group.inventory.get(pkg) : undefined;
+      // Archive paths can match the same inventory entry but omit a declaration.
+      const paths = JSON.stringify([targetPath, declaration]);
+      const shared = cached?.locations.get(paths);
+      const locations = shared ?? [];
+      if (!shared && targetPath && targetPath !== declaration)
         locations.push({ path: targetPath, line: null });
-      if (declaration) {
+      if (!shared && declaration) {
         // The scan target already consumes a slot when it differs from this declaration.
         const lineLimit = locationLimit - locations.length;
         const lines = new Set<number>();
@@ -652,7 +705,23 @@ export function normalizeTrivyFindings(
         if (!lines.size) locations.push({ path: declaration, line: null });
         for (const line of lines) locations.push({ path: declaration, line });
       }
-      return {
+      if (pkg && !cached) {
+        const native = structuredClone(
+          pick(pkg, [
+            "ID",
+            "Name",
+            "Version",
+            "Identifier",
+            "FilePath",
+            "Relationship",
+            "Locations",
+          ]),
+        );
+        cached = { native, locations: new Map() };
+        group.inventory.set(pkg, cached);
+      }
+      if (!shared) cached?.locations.set(paths, locations);
+      const evidence: ExternalFindingEvidence = {
         title: text(vulnerability["Title"]) ?? `${advisory} in ${name}`,
         severity: reportableScannerSeverity(vulnerability["Severity"]),
         description: text(vulnerability["Description"]),
@@ -676,26 +745,15 @@ export function normalizeTrivyFindings(
         locations,
         branch: text(metadata["Branch"]),
         source_scan_id: text(document["ReportID"]),
-        source_data: structuredClone({
+        source_data: {
           scanRoot: root,
-          report,
-          result,
+          report: group.report,
+          result: { ...result },
           vulnerability,
-          ...(pkg
-            ? {
-                package: pick(pkg, [
-                  "ID",
-                  "Name",
-                  "Version",
-                  "Identifier",
-                  "FilePath",
-                  "Relationship",
-                  "Locations",
-                ]),
-              }
-            : {}),
-        }),
+          ...(cached && { package: cached.native }),
+        },
       };
+      retainMatch(group, evidence, cached, target);
     },
     target,
     report,
