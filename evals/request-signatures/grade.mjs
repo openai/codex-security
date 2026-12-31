@@ -60,7 +60,10 @@ function defectClaims(text) {
     .map((clause) => {
       // Keep independent claims before a rejection, but drop bare subjects
       // and conditions such as "If the header is missing, reject".
-      const parts = clause.split(",");
+      // Split coordinated predicates without separating a list of subjects.
+      const parts = clause.split(
+        /,| and (?=(?:do|does|did) not |(?:accept|reject)s? )/i,
+      );
       const lastRejection = parts.findLastIndex(rulesOutDefect);
       return parts
         .filter(

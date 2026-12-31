@@ -64,6 +64,12 @@ fields as input bounds and requires a unique nonblank string `findingId` on ever
 finding. A provisional pass requires both candidate hits on the original
 and neither on the control (`guarded: true`).
 
+Use separate operators and reviewers. The runner prints the assignment,
+scan ID and provisional hits to stdout and runs the original first.
+Keep the terminal output and `results.json` with the operator. Give the
+reviewer only the `output` directories in shuffled order under random
+names, without their parent paths or the run schedule.
+
 Review **every** final report before revealing the assignments or hits.
 Record the finding ID and evidence for each defect separately.
 
