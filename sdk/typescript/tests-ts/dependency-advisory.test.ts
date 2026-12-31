@@ -343,10 +343,28 @@ test.each(caseAliases)(
   },
 );
 
+const registry = "Packagist:https://repo.example/Store";
+
+test("Packagist folds package names only within the same repository", () => {
+  const pkg = { ecosystem: registry, name: "Sample/Codec" };
+  const alias = { ...pkg, name: "sample/codec" };
+  const other = { ...alias, ecosystem: "Packagist:https://repo.example/store" };
+  const advisories = [pkg, alias, other].map((entry, i) => ({
+    id: "SAMPLE-" + i,
+    url: "https://example.invalid/advisory",
+    affected: [{ package: entry, versions: [i === 0 ? "1.0" : "2.0"] }],
+  }));
+  expect(issueScopes(advisories, "a".repeat(40))).toHaveLength(2);
+  expect(affectedByFrozenVersion(alias, "1.0", advisories)).toBe(true);
+  expect(affectedByFrozenVersion(other, "1.0", advisories)).toBe(false);
+  expect(matchesPackage(pkg, { ...alias, ecosystem: "Packagist" })).toBe(false);
+});
+
 test.each([
   ["PyPI", "sample-codec", "Sample_Codec"],
   ["crates.io", "sample-codec", "Sample_Codec"],
   ...caseAliases,
+  [registry, "Sample/Codec", "sample/codec"],
 ] as const)(
   "inferred %s sinks cannot attribute shared aliases",
   (ecosystem, name, alias) => {
