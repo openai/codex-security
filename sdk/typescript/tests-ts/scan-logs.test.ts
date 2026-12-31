@@ -800,6 +800,46 @@ describe("saved scan logs", () => {
   });
 
   const time = (digits: string) => `2026-08-11T12:02:00.${digits}Z`;
+  test("a later timestamp cannot transfer a copied legacy turn to the worker", async () => {
+    const home = await temporaryHome();
+    const owned = [
+      taskEvent("task_started", "worker", time("300")),
+      legacyMessage("worker"),
+    ];
+    const copied = (id: string) => [
+      taskEvent("task_started", id, time("250")),
+      legacyMessage("private " + id),
+      taskEvent("task_complete", id),
+    ];
+    await writeSession(
+      home,
+      "parent",
+      [
+        taskEvent("task_started", "first", time("100")),
+        taskEvent("task_complete", "first"),
+        taskEvent("task_started", "second", time("150")),
+        taskEvent("turn_aborted", "second"),
+        {
+          type: "turn_context",
+          timestamp: time("180"),
+          payload: { turn_id: "third" },
+        },
+        taskEvent("task_started", undefined, time("190")),
+        taskEvent("task_complete", "fourth"),
+        taskEvent("task_started", undefined, time("195")),
+        taskEvent("turn_aborted", "fifth"),
+        ...copied("first"),
+        ...copied("second"),
+        ...copied("third"),
+        ...copied("fourth"),
+        ...copied("fifth"),
+        ...owned,
+      ],
+      { parent: "original", timestamp: time("200") },
+    );
+    expect(await exportedEvents(home)).toEqual(owned);
+  });
+
   test.each([
     [time("100"), time("200"), time("900")],
     [undefined, time("200"), time("900")],

@@ -412,6 +412,10 @@ async function* scanRecords(
   // Child and fork logs can copy parent turns without a second header.
   let awaitingChild = !!exporting && session.parentThreadId !== null;
   let replaying = false;
+  const copiedTurns =
+    exporting && !z.regexes.uuid7.test(session.threadId)
+      ? new Set<string>()
+      : undefined;
   let first = true;
   for await (const record of sessionEvents(session.path)) {
     exporting?.signal?.throwIfAborted();
@@ -434,18 +438,28 @@ async function* scanRecords(
       message?.["type"] === "turn_aborted";
     const timestamp = event["timestamp"];
     const starting = message?.["type"] === "task_started";
-    if (starting) {
-      if (replaying || awaitingChild) {
-        const owned = exporting
+    const id = payload?.["turn_id"];
+    if (replaying || awaitingChild) {
+      // A replay can give a known parent turn a fresh timestamp.
+      const turnId = typeof id === "string" && id;
+      if (turnId && copiedTurns?.has(turnId)) continue;
+      const owned =
+        starting &&
+        (exporting
           ? sessionOwnsTurn(session, message, timestamp, {
               createdAt: session.timestamp,
               copiedHeader: replaying,
             })
-          : sessionOwnsTurn(session, message);
-        if (!owned) continue;
-        awaitingChild = false;
-        replaying = false;
+          : sessionOwnsTurn(session, message));
+      if (!owned) {
+        if (turnId) copiedTurns?.add(turnId);
+        continue;
       }
+      copiedTurns?.clear();
+      awaitingChild = false;
+      replaying = false;
+    }
+    if (starting) {
       if (timeOrder(timestamp, end) >= 0) break;
       turn = {};
       // Another start interrupts the previous turn. Export undated turns only
@@ -454,10 +468,8 @@ async function* scanRecords(
       beforeScan = false;
       turnStart = pending.length;
     }
-    if (replaying || awaitingChild) continue;
     // A context may supply the first ID. A different ID interrupts the turn
     // even if both the previous completion and the next start are missing.
-    const id = payload?.["turn_id"];
     if (exporting && turn && typeof id === "string") {
       turn.id ??= id;
       if (turn.id !== id) {
