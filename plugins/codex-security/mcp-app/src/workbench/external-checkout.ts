@@ -13,14 +13,6 @@ import { requireSqlite } from "../sqlite";
 import { enclosingCheckouts } from "./git-generation";
 import { transaction, type SyncValue } from "./transaction";
 
-// A restart or remount can give the same volume a new device number. Save the
-// number only when no creation time can tell a replacement checkout apart.
-function stamp(info?: BigIntStats, detail: string | bigint = "") {
-  if (!info) return;
-  const { dev, ino, birthtimeNs } = info;
-  return [birthtimeNs ? "" : dev, ino, birthtimeNs, detail].join(":");
-}
-
 function checkout(path: string) {
   const directory = statSync(path, { bigint: true, throwIfNoEntry: false });
   if (!directory?.isDirectory()) return;
@@ -50,23 +42,59 @@ function checkout(path: string) {
           throwIfNoEntry: false,
         })
       : undefined;
+  function key(includeDevice: boolean) {
+    // A remount can change the device number. Keep it in new keys only
+    // when there is no creation time to distinguish a reused inode.
+    function stamp(info?: BigIntStats, detail = "") {
+      if (!info) return;
+      const { dev, ino, birthtimeNs } = info;
+      const device = includeDevice || birthtimeNs <= 0n ? dev : "";
+      return [device, ino, birthtimeNs, detail].join(":");
+    }
+    return {
+      identity: hash(
+        "sha256",
+        JSON.stringify([path, stamp(directory), stamp(git, pointer)]),
+      ),
+      // A rename changes ctime even when restoring the original file.
+      configKey: stamp(config, `${config?.mtimeNs}:${config?.size}`) ?? "",
+    };
+  }
   return {
-    identity: hash(
-      "sha256",
-      JSON.stringify([path, stamp(directory), stamp(git, pointer)]),
-    ),
-    // Device numbers are stable while an import is being confirmed.
-    devices: [directory.dev, git?.dev, config?.dev],
+    current: key(false),
+    // Also compare devices throughout confirmation, even for new imports.
+    deviceBound: key(true),
     gitfileCtime: git?.isFile() ? git.ctimeNs : undefined,
-    config: stamp(config, config?.ctimeNs),
-    // A rename changes ctime even when restoring the original file.
-    configKey: stamp(config, `${config?.mtimeNs}:${config?.size}`) ?? "",
+    configCtime: config?.ctimeNs,
   };
 }
 
 // Absolute path keys carry no proof of ownership. Older previews even
 // associated them with the first checkout to reimport. Never use such an
 // association for a read, including offline history and publication receipts.
+function bindings(db: DatabaseSync, path: string) {
+  return db
+    .prepare(
+      `SELECT identity, repository, pending_config FROM external_finding_checkouts
+       WHERE path = ? AND repository = 'checkout:' || identity`,
+    )
+    .all(path);
+}
+
+// Finding IDs include the repository key. Prefer the key that survives
+// remounts even if an earlier device number returns. Never fall back to
+// another history when the selected config pin fails.
+function importKey(
+  rows: ReturnType<typeof bindings>,
+  { current, deviceBound }: NonNullable<ReturnType<typeof checkout>>,
+) {
+  if (current.identity === deviceBound.identity) return deviceBound;
+  if (rows.some((row) => row.identity === current.identity)) return current;
+  return rows.some((row) => row.identity === deviceBound.identity)
+    ? deviceBound
+    : current;
+}
+
 export function findingRepository(
   db: DatabaseSync,
   path: string,
@@ -76,24 +104,20 @@ export function findingRepository(
   // A missing directory can be the gap between two renames. Offline
   // readback must never authorize publication or a receipt write.
   if (!selected && access === "publication") return null;
-  const bindings = db
-    .prepare(
-      `SELECT identity, repository, pending_config FROM external_finding_checkouts
-       WHERE path = ? AND repository = 'checkout:' || identity`,
-    )
-    .all(path);
+  const rows = bindings(db, path);
   if (!selected) {
-    if (bindings.length > 1 || bindings[0]?.pending_config != null)
+    if (rows.length > 1 || rows[0]?.pending_config != null)
       throw new Error(
         "Restore the selected checkout to read its import history.",
       );
-    return bindings[0] ? String(bindings[0].repository) : null;
+    return rows[0] ? String(rows[0].repository) : null;
   }
-  const match = bindings.find((row) => row.identity === selected.identity);
+  const { identity, configKey } = importKey(rows, selected);
+  const match = rows.find((row) => row.identity === identity);
   if (
     !match ||
     (match.pending_config != null &&
-      !String(match.pending_config).startsWith(selected.configKey + "/"))
+      !String(match.pending_config).startsWith(configKey + "/"))
   )
     return null;
   return String(match.repository);
@@ -110,9 +134,6 @@ export function importTransaction<T extends SyncValue>(
   const selected = checkout(path);
   if (!selected)
     throw new Error("Restore the selected checkout before importing findings.");
-  const repository = "checkout:" + selected.identity;
-  // A prior writer must never release a concurrent writer's config pin.
-  const pin = selected.configKey + "/" + randomUUID();
   const check = () => {
     if (!isDeepStrictEqual(selected, checkout(path)))
       throw new Error(
@@ -120,10 +141,14 @@ export function importTransaction<T extends SyncValue>(
       );
   };
   let authorizing = false;
-  let result: T;
+  let result: { stored: T; repository: string; pin: string };
   let denied: unknown;
   try {
     result = transaction(db, "BEGIN IMMEDIATE", () => {
+      const { identity, configKey } = importKey(bindings(db, path), selected);
+      const repository = "checkout:" + identity;
+      // A prior writer must never release a concurrent writer's config pin.
+      const pin = configKey + "/" + randomUUID();
       // A fresh import gets its own IDs. Replace a preview's path-valued
       // binding only, leaving every legacy report, import and receipt intact.
       // Keep the config pin through the native commit, including on runtimes
@@ -138,13 +163,7 @@ export function importTransaction<T extends SyncValue>(
            (repository = excluded.repository AND
              (pending_config IS NULL OR pending_config GLOB ?))`,
         )
-        .run(
-          path,
-          selected.identity,
-          repository,
-          pin,
-          selected.configKey + "/*",
-        );
+        .run(path, identity, repository, pin, configKey + "/*");
       if (!bound.changes)
         throw new Error(
           "Restore the checkout configuration to recover the interrupted import.",
@@ -171,7 +190,7 @@ export function importTransaction<T extends SyncValue>(
         });
         authorizing = true;
       }
-      return stored;
+      return { stored, repository, pin };
     });
   } catch (error) {
     throw denied ?? error;
@@ -183,6 +202,6 @@ export function importTransaction<T extends SyncValue>(
   if (isDeepStrictEqual(selected, checkout(path)))
     db.prepare(
       "UPDATE external_finding_checkouts SET pending_config = NULL WHERE repository = ? AND pending_config = ?",
-    ).run(repository, pin);
-  return result;
+    ).run(result.repository, result.pin);
+  return result.stored;
 }

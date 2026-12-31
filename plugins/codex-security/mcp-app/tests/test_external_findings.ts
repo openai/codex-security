@@ -379,7 +379,7 @@ test("restoring a gitfile restores its history without sharing it with a differe
 
 // Report the same files as if their volume had been mounted again.
 function remount(t: TestContext, repository: string) {
-  const next = { device: 0n, birth: (time: bigint) => time };
+  const next = { device: 0n, birth: 1n };
   for (const name of ["statSync", "lstatSync"] as const) {
     const read = fs[name] as (
       ...args: unknown[]
@@ -392,7 +392,7 @@ function remount(t: TestContext, repository: string) {
         String(args[0]).startsWith(repository)
       ) {
         info.dev += next.device;
-        info.birthtimeNs = next.birth(info.birthtimeNs);
+        info.birthtimeNs = next.birth;
       }
       return info;
     });
@@ -412,23 +412,20 @@ for (const interrupted of [false, true]) {
     const { importId, findings } = storeExternalFindings(db, input, created);
     if (interrupted) swap();
     const { id, version } = findings[0];
-    const publish = (receiptId: string) =>
-      recordExternalFindingPublications(
-        db,
-        {
-          repository,
-          cloudApiUrl: "https://service.example",
-          accountId: "account",
-          destinationId: "project",
-          entries: [{ id, version, receiptId, outcome: "created" }],
-        },
-        created,
-      ).recorded;
-    assert.equal(publish("original"), 1);
-    const { publications } = listExternalFindingPublications(db, {
-      repository,
-    });
+    recordExternalFindingPublications(
+      db,
+      {
+        repository,
+        cloudApiUrl: "https://service.example",
+        accountId: "account",
+        destinationId: "project",
+        entries: [{ id, version, receiptId: "original", outcome: "created" }],
+      },
+      created,
+    );
 
+    const receipts = listExternalFindingPublications(db, { repository });
+    assert.equal(receipts.publications.length, 1);
     volume.device = 1n;
     assert.deepEqual(
       listExternalFindings(db, { repository, importId }).findings,
@@ -436,17 +433,87 @@ for (const interrupted of [false, true]) {
     );
     assert.equal(listExternalImports(db, { repository }).imports.length, 1);
     assert.deepEqual(
-      listExternalFindingPublications(db, { repository }).publications,
-      publications,
+      listExternalFindingPublications(db, { repository }),
+      receipts,
     );
     const again = storeExternalFindings(db, input, updated);
     assert.equal(again.counts.unchanged, 2);
-    assert.deepEqual(
-      again.findings.map((finding) => finding.id),
-      findings.map((finding) => finding.id),
-    );
+    assert.deepEqual(again.findings, findings);
   });
 }
+
+test("device-bound imports keep their IDs and configuration pin on the original device", async (t) => {
+  const db = open(t);
+  const { repository, swap } = await checkoutPair(".git/config", true);
+  const volume = remount(t, repository);
+  const input = { ...batch(), repository };
+  // Recreate the key and pending pin written before remount support.
+  const git = join(repository, ".git");
+  const stamp = ({ dev, ino, birthtimeNs }: fs.BigIntStats) =>
+    [dev, ino, birthtimeNs, ""].join(":");
+  const identity = hash(
+    "sha256",
+    JSON.stringify([
+      repository,
+      stamp(fs.statSync(repository, { bigint: true })),
+      stamp(fs.lstatSync(git, { bigint: true })),
+    ]),
+  );
+  const config = fs.statSync(join(git, "config"), { bigint: true });
+  const pin = stamp(config) + config.mtimeNs + ":" + config.size + "/pending";
+  const key = "checkout:" + identity;
+  db.prepare("INSERT INTO external_finding_checkouts VALUES (?, ?, ?, ?)").run(
+    repository,
+    identity,
+    key,
+    pin,
+  );
+  const { importId, findings } = storeExternalFindings(db, input, created);
+  assert.equal(
+    db.prepare("SELECT repository FROM external_finding_imports").get()
+      ?.repository,
+    key,
+  );
+  db.prepare("UPDATE external_finding_checkouts SET pending_config = ?").run(
+    pin,
+  );
+  const read = () => listExternalFindings(db, { repository }).findings;
+  assert.deepEqual(
+    listExternalFindings(db, { repository, importId }).findings,
+    findings,
+  );
+  volume.device = 1n;
+  assert.deepEqual(read(), []);
+  volume.device = 0n;
+  swap();
+  assert.deepEqual(read(), []);
+  assert.throws(
+    () => storeExternalFindings(db, input, updated),
+    /configuration/iu,
+  );
+  swap();
+  const again = storeExternalFindings(db, input, updated);
+  assert.equal(again.counts.unchanged, 2);
+  assert.deepEqual(again.findings, findings);
+
+  // A new binding made after a remount takes precedence even when the
+  // original device number returns. A mismatched pin must still block it.
+  volume.device = 1n;
+  swapAtCommit(t, db, "after", swap);
+  const fresh = storeExternalFindings(db, input, updated);
+  assert.equal(fresh.counts.created, 2);
+  volume.device = 0n;
+  assert.deepEqual(read(), []);
+  swap();
+  assert.deepEqual(
+    listExternalFindings(db, { repository, importId: fresh.importId }).findings,
+    fresh.findings,
+  );
+  assert.deepEqual(
+    storeExternalFindings(db, input, updated).findings,
+    fresh.findings,
+  );
+});
 
 for (const [name, first, second] of [
   ["has another creation time", 1n, 2n],
@@ -457,10 +524,10 @@ for (const [name, first, second] of [
     const { repository } = await checkoutPair(".", true);
     const volume = remount(t, repository);
     const input = { ...batch(), repository };
-    volume.birth = () => first;
+    volume.birth = first;
     const { importId } = storeExternalFindings(db, input, created);
     volume.device = 1n;
-    volume.birth = () => second;
+    volume.birth = second;
     assert.deepEqual(listExternalFindings(db, { repository }).findings, []);
     assert.deepEqual(listExternalImports(db, { repository }).imports, []);
     assert.throws(
