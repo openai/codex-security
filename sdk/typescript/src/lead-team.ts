@@ -1,6 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import type { ParsedFinding } from "./contract-helpers.js";
 import { readScanFile } from "./contract.js";
 import type { DependencyResolution } from "./dependency-tools.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
@@ -8,7 +9,6 @@ import { assertUniqueJsonKeys } from "./json-keys.js";
 import {
   appendLeadFindings,
   summarizePriorFindings,
-  type DraftFinding,
   type LeadDraft,
 } from "./lead-findings.js";
 import { prepareLeadReview, reviewLeads } from "./lead-review.js";
@@ -126,7 +126,8 @@ export async function startLeadTeam(
           reviewSignal,
         );
         const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-        const model = JSON.parse(text).scan?.threatModel;
+        const manifest = asRecord(JSON.parse(text));
+        const model = asRecord(manifest?.["scan"])?.["threatModel"];
         if (isRecord(model) && Object.keys(model).length > 0) {
           assertUniqueJsonKeys(text);
           return [
@@ -148,7 +149,7 @@ export async function startLeadTeam(
     }
   }
 
-  async function review(prior?: DraftFinding[]) {
+  async function review(prior?: ParsedFinding[]) {
     if (!staged) {
       outcome.status = "skipped";
       outcome.reason = "No active alerts with available evidence.";
@@ -192,7 +193,7 @@ export async function startLeadTeam(
     });
   }
 
-  function investigate(prior?: DraftFinding[]) {
+  function investigate(prior?: ParsedFinding[]) {
     return review(prior).catch((error: unknown) => {
       if (!reviewSignal.aborted) {
         outcome.status = "incomplete";
@@ -204,15 +205,13 @@ export async function startLeadTeam(
   }
 
   let pending: ReturnType<typeof review> | undefined;
-  function start() {
-    return (pending ??= investigate());
-  }
-
   return {
-    start,
+    start() {
+      pending ??= investigate();
+    },
     async finish(draft: LeadDraft) {
       standardFinished = true;
-      const proposals = await start();
+      const proposals = await (pending ??= investigate());
       signal.throwIfAborted();
       const overrides = [
         'web_search="disabled"',

@@ -7,7 +7,7 @@ import {
 } from "./worker-writer.js";
 import type { JsonObject as JsonRecord } from "../types.js";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
-import { asRecord as record } from "../record.js";
+import { asRecord as record, isArray, isStringList } from "../record.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { jsonLines, jsonLineStream } from "../../../scripts/json-lines.mjs";
 import { createReadStream } from "node:fs";
@@ -113,8 +113,7 @@ export async function readDeepScanRuntimeConfig(
       if (
         summary?.installed !== true ||
         summary.enabled !== true ||
-        !Array.isArray(servers) ||
-        !servers.every((name) => typeof name === "string")
+        !isStringList(servers)
       )
         return undefined;
       config = {
@@ -453,7 +452,7 @@ type WorkerApprovals =
 
 function requirementList(value: unknown): unknown[] | undefined {
   if (value == null) return;
-  if (!Array.isArray(value)) throw malformedPreflightError();
+  if (!isArray(value)) throw malformedPreflightError();
   return value;
 }
 
@@ -626,7 +625,7 @@ class AppServerPreflightClient {
         resolve();
       });
     });
-    this.child.stderr.on("data", (chunk) => this.stderr.push(chunk));
+    this.child.stderr.on("data", (chunk: Buffer) => this.stderr.push(chunk));
     this.child.stdout.on("error", this.onStdioError);
     this.stdoutLines = this.child.stdout.pipe(
       jsonLineStream(this.child.stdout),

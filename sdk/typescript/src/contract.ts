@@ -1,7 +1,12 @@
 import { constants, type BigIntStats, type Stats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
-import { ContractValidationError, throwIfAborted } from "./errors.js";
+import {
+  ContractValidationError,
+  IncompleteScanError,
+  throwIfAborted,
+} from "./errors.js";
 import { isRecord } from "./record.js";
+import { parseUniqueJson } from "./json-keys.js";
 import type { CoverageDocument, ScanManifest } from "./models.js";
 import type { NormalizedTarget, ScanMode } from "./targets.js";
 import { contractHelper } from "./bundled-plugin.js";
@@ -38,6 +43,33 @@ export const validatedFileDigests = new WeakMap<
 >();
 
 export class ContractSchemaError extends ContractValidationError {}
+
+/** Require the document envelope before the plugin validates draft contents. */
+export function draftObject(value: unknown, context: string) {
+  if (!isRecord(value))
+    throw new IncompleteScanError(
+      `Expected a scan draft object at ${context}.`,
+    );
+  return value;
+}
+
+export function parseDraftObject(
+  bytes: Uint8Array,
+  name: string,
+  context = name,
+) {
+  let value: unknown;
+  try {
+    value = parseUniqueJson(
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    );
+  } catch (cause) {
+    throw new IncompleteScanError(`Invalid JSON in scan draft ${name}.`, {
+      cause,
+    });
+  }
+  return draftObject(value, context);
+}
 
 type LoadContractOptions = {
   pluginRoot: string;

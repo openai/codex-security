@@ -7,7 +7,7 @@ import { readCompletionArtifact } from "./completion-binding";
 import { getWorkerOutputs, workerAttemptsPath } from "./worker-archives";
 
 // Older iterations wrote directly to dedup-N, newer ones use dedup-N/output.
-export function reducerIteration(output: string) {
+function reducerIteration(output: string) {
   const label = basename(
     basename(output) === "output" ? dirname(output) : output,
   );
@@ -24,7 +24,7 @@ export function latestResult(db: DatabaseSync, id: string) {
     ORDER BY coalesce(completed_at,'') DESC,id DESC`,
     )
     .all(id)) {
-    const path: string = JSON.parse(String(row.path));
+    const path = JSON.parse(String(row.path)) as string;
     const iteration = reducerIteration(dirname(path));
     if (iteration > latest) {
       latest = iteration;

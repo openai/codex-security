@@ -1,5 +1,5 @@
+import { git } from "../git-fixture.js";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import {
   mkdir,
@@ -485,8 +485,7 @@ async function history(path = requested, error?: RegExp) {
 }
 await history();
 await directory(join(owner, "tools"));
-for (const dir of [owner, repository])
-  execFileSync("git", ["init", "--quiet", dir]);
+for (const dir of [owner, repository]) git(dir, "init", "--quiet");
 await symlink(repository, join(owner, "alias"));
 await history("owner/tools/../alias");
 await checkOutputs();

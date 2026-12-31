@@ -96,6 +96,7 @@ for (const withParent of [true, false])
       const { scanId, scanDir, command, state, db } = run;
       const invoke = scanCommand(state, scanId);
       let extra = "";
+      let created = Date.now();
       for (const label of withParent
         ? ["finished", "pending"]
         : ["pending", "finished"]) {
@@ -135,7 +136,12 @@ for (const withParent of [true, false])
             "0".repeat(64) + ".json",
           );
         }
-        insertRetainedWorker(db, worker, succeeded ? "succeeded" : "running");
+        insertRetainedWorker(
+          db,
+          worker,
+          succeeded ? "succeeded" : "running",
+          created++,
+        );
       }
       const scan = completionScan(db, scanId);
       const binding = stoppedBinding(scan, "failed");
@@ -397,39 +403,54 @@ for (const payload of [true, false]) {
   );
 }
 
-for (const truncated of [true, false]) {
-  test(
-    `stopping a scan retains a sibling finding when another first write is ${truncated ? "truncated" : "absent"}`,
-    linux,
-    async (t) => {
-      const run = await createDeepScan(t);
-      const { db, scanId, command } = run;
-      const first = await createWorkerFixture(run, "first", "discovery");
-      const second = await createWorkerFixture(run, "second", "discovery");
-      insertRetainedWorker(db, first, "succeeded");
-      insertRetainedWorker(db, second, "running");
-      const report = finding("first", "fixture.py");
+test(
+  "stopping retains a sibling after missing and truncated writes and warns only about the truncation",
+  linux,
+  async (t) => {
+    const run = await createDeepScan(t);
+    const { db, scanId, command } = run;
+    let created = Date.now();
+    const report = finding("finished", "fixture.py");
+    for (const label of ["absent", "truncated", "finished"]) {
+      const worker = await createWorkerFixture(run, label, "discovery");
+      const finished = label === "finished";
+      insertRetainedWorker(
+        db,
+        worker,
+        finished ? "succeeded" : "running",
+        created++,
+      );
+      if (label === "truncated")
+        await writeFile(worker.resultPath, '{"scanId":"');
+      if (!finished) continue;
       const bytes = JSON.stringify({
         scanId,
         complete: true,
         findings: [report],
         reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
       });
-      await writeFile(first.resultPath, bytes);
-      await writeWorkerCheckpoint(first.artifactDir, bytes);
-      if (truncated) await writeFile(second.resultPath, '{"scanId":"');
-      const { scan } = await command("fail-scan", {
-        scanId,
-        message: "interruption",
-      });
-      assert.deepEqual(
-        scan.findings.map((row: { title: string }) => row.title),
-        [report.title],
-      );
-      assert.ok(scan.sealManifestDigest);
-    },
-  );
-}
+      await writeFile(worker.resultPath, bytes);
+      await writeWorkerCheckpoint(worker.artifactDir, bytes);
+    }
+    const { scan } = await command("fail-scan", {
+      scanId,
+      message: "interruption",
+    });
+    assert.deepEqual(
+      scan.findings.map((row: { title: string }) => row.title),
+      [report.title],
+    );
+    assert.ok(scan.sealManifestDigest);
+    const warnings = scan.warnings.filter((text: string) =>
+      text.includes("incomplete worker result"),
+    );
+    assert.equal(warnings.length, 1, JSON.stringify(scan.warnings));
+    assert.ok(
+      warnings[0].includes("truncated/output/result.json"),
+      warnings[0],
+    );
+  },
+);
 
 test("interrupted worker writes can end inside any JSON token or UTF-8 character", async () => {
   const { truncatedWorkerResult } = await importSource(

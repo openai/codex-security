@@ -175,9 +175,9 @@ test.each([
           codex_security_package_version: VERSION,
           codex_security_provider: "openai",
           codex_security_scan_mode: mode,
-          codex_security_operation_id: expect.any(String),
-          codex_security_attempt_id: expect.any(String),
         });
+        expect(metadata["codex_security_operation_id"]).toBeString();
+        expect(metadata["codex_security_attempt_id"]).toBeString();
         operations.add(metadata["codex_security_operation_id"]!);
         attempts.add(metadata["codex_security_attempt_id"]!);
         paths.add(path);

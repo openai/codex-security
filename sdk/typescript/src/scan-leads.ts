@@ -175,15 +175,15 @@ async function dependencyReport(options: DependencyResolution) {
   return {
     content: Buffer.from(JSON.stringify(dependencySarif(results))),
     runs: [
-      alerts.map(({ ruleId, properties, versions }, result) => ({
+      alerts.map(({ ruleId, properties, versions, ids, copies }, result) => ({
         ruleId,
         result,
         package: properties.package,
         versions,
+        match: { ids, copies },
       })),
     ],
     hasScores: Boolean(scores),
-    matches: alerts.map(({ ids, copies }) => ({ ids, copies })),
   };
 }
 

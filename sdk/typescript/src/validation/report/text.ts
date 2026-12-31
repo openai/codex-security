@@ -237,7 +237,7 @@ function contextLabel(f: model.Finding) {
     p && "deployment " + p.deploymentBasis.replaceAll("_", " "),
   ]);
 }
-function finding(
+function renderFinding(
   f: model.Finding,
   heading: string,
   target?: model.Report["target"],
@@ -287,34 +287,41 @@ function finding(
     ? code(f.anchor.path + ":" + f.anchor.line)
     : prose(f.label);
   return {
-    context,
+    finding: f,
+    scope: context,
     decision,
     evidence:
       evidence && blocks(heading + "# " + join([identity, context]), evidence),
   };
 }
-function decisionIndex(findings: model.Finding[], scopes: string[]) {
-  if (findings.length <= 1) return;
+type ScopedFinding = { finding: model.Finding; scope: string };
+
+function commonScope(rows: ScopedFinding[]) {
+  const first = rows[0]?.scope;
+  return rows.every(({ scope }) => scope === first) ? first : undefined;
+}
+
+function decisionIndex(results: ScopedFinding[]) {
+  if (results.length <= 1) return;
   // Use the short file name unless two different files share it.
   const basename = (path: string) => path.split(/[\\/]/u).at(-1)!;
   const paths = new Set(
-    findings.flatMap((f) => (f.anchor ? [f.anchor.path] : [])),
+    results.flatMap(({ finding: f }) => (f.anchor ? [f.anchor.path] : [])),
   );
   const files = Map.groupBy(paths, basename);
-  const common = scopes.every((s) => s === scopes[0]) ? scopes[0] : undefined;
-  const rows = findings.map((f, i) => {
+  const common = commonScope(results);
+  const rows = results.map(({ finding: f, scope }) => {
     const name = f.anchor && basename(f.anchor.path);
     const path = name && files.get(name)!.length === 1 ? name : f.anchor?.path;
-    return join([title(f, path), !common && scopes[i]]);
+    return { label: join([title(f, path), !common && scope]), finding: f };
   });
-  const groups = Map.groupBy(rows, (row) => row);
+  const groups = Map.groupBy(rows, (row) => row.label);
   return blocks(
     join(["**Results**", common]),
     list(
-      rows.map((row, i) => {
-        if (groups.get(row)!.length === 1) return row;
-        const f = findings[i]!;
-        return join([row, f.capture ? code(f.capture.id) : prose(f.label)]);
+      rows.map(({ label, finding: f }) => {
+        if (groups.get(label)!.length === 1) return label;
+        return join([label, f.capture ? code(f.capture.id) : prose(f.label)]);
       }),
     ),
   );
@@ -376,7 +383,9 @@ function sectionBody(section: model.Section, heading: string) {
       a.overview && a.overview !== a.summary && prose(a.overview),
     ),
   );
-  const results = findings.map((f) => finding(f, heading, section.target));
+  const results = findings.map((f) =>
+    renderFinding(f, heading, section.target),
+  );
   const evidence = results.map((result) => result.evidence).filter(Boolean);
   const subsection = (title: string, items: string[]) =>
     items.length > 0 && blocks(heading + " " + title, list(items));
@@ -395,10 +404,7 @@ function sectionBody(section: model.Section, heading: string) {
       ),
       "Scope",
     ),
-    decisionIndex(
-      findings,
-      results.map((r) => r.context),
-    ),
+    decisionIndex(results),
     ...results.map((result) => result.decision),
     evidence.length > 0 && heading + " Evidence",
     ...evidence,
@@ -435,9 +441,8 @@ function markdownTarget(target: model.Report["target"]) {
     : "Checkout not recorded";
 }
 
-export function renderPreparedDependencyReportMarkdown(
-  report: model.Report,
-): string {
+export function renderDependencyReportMarkdown(value: unknown): string {
+  const report = model.prepareDependencyReport(value);
   const sections = report.sections.map((section) => {
     const hasHeading =
       report.sections.length !== 1 || section.title !== report.title;
@@ -465,24 +470,16 @@ export function renderPreparedDependencyReportMarkdown(
       sectionBody(section, hasHeading ? "###" : "##"),
     );
   });
-  return (
-    blocks(
-      "# " + prose(report.title),
-      markdownTarget(report.target),
-      report.description && prose(report.description),
-      sections.length
-        ? sections.join("\n\n")
-        : report.status === "blocked"
-          ? "**Investigation blocked** — " +
-            prose(report.reason ?? "No vulnerability could be assessed.")
-          : "No vulnerabilities recorded.",
-    ) + "\n"
-  );
-}
-
-export function renderDependencyReportMarkdown(value: unknown): string {
-  const text = renderPreparedDependencyReportMarkdown(
-    model.prepareDependencyReport(value),
+  const text = blocks(
+    "# " + prose(report.title),
+    markdownTarget(report.target),
+    report.description && prose(report.description),
+    sections.length
+      ? sections.join("\n\n")
+      : report.status === "blocked"
+        ? "**Investigation blocked** — " +
+          prose(report.reason ?? "No vulnerability could be assessed.")
+        : "No vulnerabilities recorded.",
   );
   return formatSecurityPolicyText(text, true).trimEnd() + "\n";
 }
@@ -493,7 +490,8 @@ function summaryScope(finding: model.Finding): string {
 }
 
 /** Keep stdout scannable at the terminal. The Markdown and JSON retain the full evidence. */
-export function summarizeDependencyReport(report: model.Report): string {
+export function renderDependencyReportSummary(value: unknown): string {
+  const report = model.prepareDependencyReport(value);
   const lines = [
     report.sections.length
       ? report.title
@@ -555,10 +553,13 @@ export function summarizeDependencyReport(report: model.Report): string {
         lines.push("This exclusion applies only to the captured frames.");
       if (limits.length) lines.push("Capture limits: " + limits.join(" · "));
     }
-    const scopes = findings.map(summaryScope);
-    const commonScope = new Set(scopes).size === 1 ? scopes[0] : undefined;
-    if (commonScope) lines.push("Scope: " + commonScope);
-    for (const [index, f] of findings.entries()) {
+    const rows = findings.map((finding) => ({
+      finding,
+      scope: summaryScope(finding),
+    }));
+    const common = commonScope(rows);
+    if (common) lines.push("Scope: " + common);
+    for (const [index, { finding: f, scope }] of rows.entries()) {
       const outcome = model.findingLabels[model.findingState(f)];
       const component =
         f.kind !== "coverage" && f.item.component
@@ -574,8 +575,7 @@ export function summarizeDependencyReport(report: model.Report): string {
         lines.push(
           "   " + (f.anchor?.kind === "call" ? "Call: " : "Reference: ") + site,
         );
-      if (!commonScope && scopes[index])
-        lines.push("   Scope: " + scopes[index]);
+      if (!common && scope) lines.push("   Scope: " + scope);
       const question =
         (f.kind === "coverage" ? f.item.handoff?.missing : undefined) ??
         f.item.place?.unresolvedQuestions[0];

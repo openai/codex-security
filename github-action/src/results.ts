@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import type { Finding as CliFinding, FindingLocation, SeverityLevel } from '../../sdk/typescript/src/models.ts';
+import type { Finding as CliFinding, FindingLocation, SeverityLevel } from '../../plugins/codex-security/mcp-app/src/models.ts';
 import type { Target } from './targets.ts';
 import { asRecord, isRecord, parseUniqueJson } from './json.ts';
 import { safeSourcePath, parseSarif } from './sarif.ts';
@@ -65,8 +65,10 @@ async function processReportFile(root: string, name: ReportName, adapt?: (bytes:
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw new Error('Report must be a regular file without links.');
   const flags = constants.O_NOFOLLOW | constants.O_NONBLOCK;
   let writeDenied: Error | undefined;
-  const file = await open(path, flags | (adapt ? constants.O_RDWR : constants.O_RDONLY)).catch(error => {
-    if (!adapt || !['EACCES', 'EPERM', 'EROFS'].includes(error.code)) throw error;
+  const file = await open(path, flags | (adapt ? constants.O_RDWR : constants.O_RDONLY)).catch((error: unknown) => {
+    if (!adapt || !(error instanceof Error) || !('code' in error)) throw error;
+    const {code} = error;
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS') throw error;
     writeDenied = error;
     return open(path, flags | constants.O_RDONLY);
   });

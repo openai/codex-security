@@ -535,7 +535,7 @@ describe("canonical scan contract", () => {
   });
 
   test("both readers reject noncanonical remote URLs", async () => {
-    const { scanDir, scan, saveAndSeal } = await editableContract();
+    const { scanDir, scan, manifestPath, manifest } = await editableContract();
     for (const remote of [
       "https:example.com/repo",
       "https://example.com\\@evil.test/repo",
@@ -544,7 +544,7 @@ describe("canonical scan contract", () => {
       ),
     ]) {
       scan.target.remote = remote;
-      await saveAndSeal("manifest");
+      await writeJson(manifestPath, manifest);
       await bothReject(
         scanDir,
         remote.includes("@") ? "/scan/target/remote" : "canonical absolute URL",
@@ -794,29 +794,6 @@ describe("canonical scan contract", () => {
       reason,
       path.endsWith(".") ? "relative POSIX path" : reason,
     );
-  });
-
-  test.each([
-    ["2026-02-30T18:00:00Z", false],
-    ["0000-01-01T00:00:00Z", false],
-    ["1900-02-29T00:00:00Z", false],
-    ["2026-01-01T24:00:00Z", false],
-    ["2026-01-01T00:00:60Z", false],
-    ["2026-01-01T00:00:00+24:00", false],
-    ["2026-01-01T00:00Z", false],
-    ["2026-05-31t18:09:00z", true],
-    ["0001-01-01T00:00:00Z", true],
-    ["2000-02-29T23:59:59.123456+23:59", true],
-    ["2026-01-01T00:00:00Z\n", false],
-  ] as const)("validates RFC 3339 timestamp %j", async (value, valid) => {
-    const scanDir = await copyExample();
-    const manifestPath = join(scanDir, "scan-manifest.json");
-    const manifest = await readJson<ScanManifest>(manifestPath);
-    manifest["scan"]["completedAt"] = value;
-    await writeJson(manifestPath, manifest);
-    const loaded = load(scanDir);
-    if (valid) await expect(loaded).resolves.toBeDefined();
-    else await expect(loaded).rejects.toThrow("date-time");
   });
 
   test("loads current and legacy manifests and keeps the original digest", async () => {

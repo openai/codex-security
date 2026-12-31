@@ -12,7 +12,7 @@ import {
   savedRecipe,
 } from "./cli-fixtures.js";
 import { expectCliExit } from "./support/cli-expect.js";
-import { createCliTest, captureCli } from "./support/cli-run.js";
+import { createCliTest } from "./support/cli-run.js";
 
 const result = fakeResult([], "complete", {
   input_tokens: 1250,
@@ -76,15 +76,13 @@ test.each(["resume", "rerun"])(
 test.each([false, true])(
   "missing pricing follows cost visibility: %j",
   async (showCost) => {
-    const stderr = captureCli(main, "stderr");
+    const { stderr } = await expectCliExit(
+      0,
+      ["scan", ...(showCost ? ["--show-cost"] : [])],
+      dependencies(),
+    );
     expect(
-      await stderr.run(
-        ["scan", ...(showCost ? ["--show-cost"] : [])],
-        dependencies(),
-      ),
-    ).toBe(0);
-    expect(
-      stderr.text().includes("unavailable (model pricing or usage missing)"),
+      stderr.includes("unavailable (model pricing or usage missing)"),
     ).toBe(showCost);
   },
 );
@@ -114,16 +112,13 @@ test.each([
       cache_write_input_tokens_reported: reported,
       output_tokens: 0,
     });
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(
-        ["scan", "--verbose", "--json"],
-        dependencies({ result: scan, costUpdates: [scan.cost!] }),
-      ),
-    ).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(scan.toJSON());
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      ["scan", "--verbose", "--json"],
+      dependencies({ result: scan, costUpdates: [scan.cost!] }),
+    );
+    expect(JSON.parse(stdout)).toEqual(scan.toJSON());
     const update = stderr
-      .text()
       .split("\n")
       .find((line) => line.includes("debug: cost.updated "));
     expect(update).toContain(
@@ -132,8 +127,8 @@ test.each([
     expect(update).toContain(
       `cache_write_input_tokens_reported=${reported ?? true}`,
     );
-    expect(stderr.text()).not.toContain("estimated_usd=");
-    expect(stderr.text()).not.toContain("cost_estimate=");
+    expect(stderr).not.toContain("estimated_usd=");
+    expect(stderr).not.toContain("cost_estimate=");
   },
 );
 
