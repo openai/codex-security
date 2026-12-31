@@ -566,9 +566,11 @@ test("Linear keeps identifiers and scan paths readable in rendered Markdown", as
   const findings = join(directory, "findings.json");
   const document = await readJson<FindingsDocument>(findings);
   Object.assign(document.findings[0]!, {
-    summary: "Check __proto__ in pkg/__init__.py and merge_deep.",
+    summary:
+      "Check __proto__ in pkg/__init__.py and merge_deep.\n\nUse `code\n2. __all__`.",
     rootCause: { summary: "Uses __dict__", code: "print(__name__)" },
-    remediation: "1. Run `__main__`.\n2. Check __slots__ and _only_.",
+    remediation:
+      "1. Run `__main__`.\n2. Check __slots__, obj._value_ and _italics_.",
     validation: { method: "Inspect __all__" },
     codeEvidence: [{ ...canonical("x()"), label: "__init__" }],
   } satisfies Partial<Finding>);
@@ -578,7 +580,7 @@ test("Linear keeps identifiers and scan paths readable in rendered Markdown", as
   );
   const scope = {
     includePaths: ["src", "pkg/__init__.py"],
-    excludePaths: ["src/__tests__"],
+    excludePaths: ["src/__tests__", "pkg/_private_/index", "app/[id]"],
   };
   Object.assign(manifest.scan.scope, scope);
   const coverage = join(directory, "coverage.json");
@@ -592,32 +594,33 @@ test("Linear keeps identifiers and scan paths readable in rendered Markdown", as
   const html = Bun.markdown.html(issues[0]!.description);
   for (const text of [
     "Check __proto__ in pkg/__init__.py and merge_deep.",
+    "<code>code 2. __all__</code>",
     "Uses __dict__",
     "print(__name__)",
     "<li>Run <code>__main__</code>.",
-    "Check __slots__ and _only_.",
+    "Check __slots__, obj._value_ and <em>italics</em>.",
     "Inspect __all__",
     "<h3>__init__</h3>",
     "src, pkg/__init__.py",
-    "src/__tests__",
+    "src/__tests__, pkg/_private_/index, app/[id]",
   ])
     expect(html).toContain(text);
 });
 
 test("Linear resolves Markdown references defined in another finding field", async () => {
   const description = await describeFinding({
-    summary: "See [__init__], [__init__][] and [docs][__init__].",
+    summary: "See [__init__], [__init__][] and [docs][__init__] for __proto__.",
     remediation: "[__init__]: https://example.test/__guide__/page",
   });
+  const html = Bun.markdown.html(description);
+  expect(html).toContain("for __proto__.");
   expect(
-    Bun.markdown
-      .html(description)
-      .match(/<a href="https:\/\/example\.test\/__guide__\/page">/g),
+    html.match(/<a href="https:\/\/example\.test\/__guide__\/page">/g),
   ).toHaveLength(3);
 });
 
 test("Linear preserves Markdown links, code and emphasized phrases", async () => {
-  const summary = [
+  const summaries = [
     '[docs](/__guide__ "__title__") and https://example.test/__guide__/page',
     "Try HTTPS://example.test/__path__/page or https://example.test?q=__init__&v=1",
     'Open <a href="/__admin__">the page</a>.',
@@ -625,9 +628,17 @@ test("Linear preserves Markdown links, code and emphasized phrases", async () =>
     "```py\nprint(__name__)\n````",
     "Use `code\n2. __all__` with _extra care_.",
     "a | b\n--- | ---\n1 ` | `__name__` and 2 `",
-  ].join("\n\n");
-  const description = await describeFinding({ summary });
+    "See __name__@example.test and www.example.test/a[b]/__path__.",
+    "See [link](https://example.test/`) then `print(__name__)`.",
+    "- Run\n\n    ```py\n  print(__name__)\n  ```",
+  ];
+  const issues = await prepareVariants(
+    summaries.map((summary) => ({ summary })),
+  );
   const render = (value: string) =>
     Bun.markdown.html(value, { autolinks: true });
-  expect(render(description)).toContain(render(summary).trim());
+  for (const [index, summary] of summaries.entries())
+    expect(render(issues[index]!.description)).toContain(
+      render(summary).trim(),
+    );
 });

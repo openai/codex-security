@@ -1,4 +1,3 @@
-import { parser, Table } from "@lezer/markdown";
 import { findingEntry } from "./value.js";
 import { isGitHubCloudHost } from "./git-remote.js";
 import { isRecord } from "./record.js";
@@ -296,35 +295,39 @@ function renderFindingDescription(
       renderLocation(scan.target, location),
     ),
   );
-  return preserveIdentifiers(`${lines.join("\n")}\n`);
+  return `${lines.map(preserveIdentifiers).join("\n")}\n`;
 }
 
-const markdown = parser.configure(Table);
+// Work on one field at a time so ambiguous Markdown in a finding cannot
+// suppress escaping in later fields such as the scanned paths.
+function preserveIdentifiers(field: string): string {
+  if (!field.includes("_")) return field;
+  const lines = field.split("\n");
+  for (const [index, line] of lines.entries()) {
+    // Set aside simple code spans and links. Other markup can extend
+    // across lines, so leave the rest of this field untouched.
+    if (/``|~~~|\\`|[<|]/u.test(line)) break;
+    const parts = line.split(
+      /(`[^`]+`|\[[^\[\]`]*\](?:\([^`()]*\)|(?![(:]))|(?::\/\/|www\.)[^\s`]*)/iu,
+    );
+    if (parts.some((part, i) => i % 2 === 0 && /[\[`]/u.test(part))) break;
+    if (/^[\s>]| {4}|\t/u.test(line)) continue;
+    lines[index] = parts
+      .map((part, i) =>
+        i % 2 ? part : part.replace(/\S+/gu, escapeIdentifier),
+      )
+      .join("");
+  }
+  return lines.join("\n");
+}
 
-// Parse the complete issue so code blocks and references can span fields.
-// Escape only identifier-shaped emphasis, keeping all other Markdown verbatim.
-function preserveIdentifiers(description: string): string {
-  // Renderers disagree on bare URLs (e.g. a query without a leading slash).
-  // Hide their underscores from the parser without moving source offsets.
-  const source = description.replace(
-    /(?::\/\/|www\.)\S*|(?<=^|[\s`])[^\s`]+@\S*/giu,
-    (address) => address.replaceAll("_", "x"),
+function escapeIdentifier(word: string): string {
+  if (word.includes("@")) return word;
+  // Prefer italics for _word_ unless it is a path or member name.
+  return word.replace(
+    /(?<![\\\p{L}\p{N}_])(__|(?<=[./])_)[\p{L}\p{N}][\p{L}\p{N}_]*\1(?![\p{L}\p{N}_])/gu,
+    (name) => name.replaceAll("_", "\\_"),
   );
-  let result = "";
-  let offset = 0;
-  markdown.parse(source).iterate({
-    enter({ name, from, to }) {
-      // Even the visible text can be the lookup key for a shortcut reference.
-      if (name === "Link" || name === "Image") return false;
-      if (name !== "Emphasis" && name !== "StrongEmphasis") return;
-      const text = description.slice(from, to);
-      if (!/^(_{1,2})[\p{L}\p{N}][\p{L}\p{N}_]*\1$/u.test(text)) return;
-      result += description.slice(offset, from) + text.replaceAll("_", "\\_");
-      offset = to;
-      return false;
-    },
-  });
-  return result + description.slice(offset);
 }
 
 function field(label: string, value: string | readonly string[] | undefined) {
