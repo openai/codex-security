@@ -11,6 +11,7 @@ import {
   trivyReport,
   trivyRepositoryReport as repositoryReport,
   trivyReportWithManyLocations,
+  trivyReportWithTwoVersions,
 } from "./support/trivy-import-fixtures.js";
 
 function normalizeAtRoot(input: unknown) {
@@ -378,29 +379,73 @@ test("manifests, analyzers, names, advisories and concrete package paths disting
   );
 });
 
-test("different installed versions alone cannot disambiguate two detections in a manifest", () => {
-  const result = trivyReport().Results[0]!;
-  const vuln = result.Vulnerabilities[0]!;
-  const output = normalizeResult({
-    ...result,
-    Vulnerabilities: [
-      vuln,
-      {
-        ...vuln,
-        PkgID: "other-version",
-        InstalledVersion: "2.0.0",
-        PkgPath: result.Target,
-      },
-      { ...vuln, VulnerabilityID: "another-advisory" },
-    ],
-  });
+test("affected versions of a package in one lockfile share a finding that keeps each of them", () => {
+  const [single] = normalizeAtRoot(trivyReport()).findings;
+  const report = trivyReportWithTwoVersions();
+  const result = report.Results[0]!;
+  const [vuln, second] = result.Vulnerabilities;
+  result.Vulnerabilities.push({ ...vuln!, VulnerabilityID: "CVE-2099-0002" });
+  const output = normalizeAtRoot(report);
   expect(output.read).toBe(3);
-  expect(output.findings).toHaveLength(1);
-  expect(output.excluded.map(({ position }) => position)).toEqual([1, 2]);
-  expect(output.excluded[0]!.source_finding_id).toBe(
-    output.excluded[1]!.source_finding_id,
+  expect(output.excluded).toEqual([]);
+  expect(output.findings).toHaveLength(2);
+  const [finding] = output.findings;
+  // Upgrading one of the versions updates the same occurrence.
+  expect(finding!.source_finding_id).toBe(single!.source_finding_id);
+  expect(finding!.evidence).toMatchObject({
+    packages: [{ installed_version: "1.0.0" }, { installed_version: "2.0.0" }],
+    locations: [
+      { path: "package-lock.json", line: 12 },
+      { path: "package-lock.json", line: 40 },
+    ],
+    source_data: {
+      vulnerability: vuln,
+      package: result.Packages[0],
+      additional_matches: [
+        { vulnerability: second, package: result.Packages[1] },
+      ],
+    },
+  });
+  expect(output.findings[1]!.evidence.source_data).not.toHaveProperty(
+    "additional_matches",
   );
-  expect(output.excluded[0]!.reason).toMatch(/ambiguous duplicate/i);
+
+  result.Vulnerabilities.reverse();
+  result.Packages.reverse();
+  expect(normalizeAtRoot(report).findings).toEqual(output.findings.reverse());
+
+  second!.Severity = "CRITICAL";
+  const { evidence } = normalizeAtRoot(report).findings[1]!;
+  expect(evidence).toMatchObject({
+    severity: "critical",
+    packages: [{ installed_version: "2.0.0" }, { installed_version: "1.0.0" }],
+  });
+});
+
+test("an invalid version is excluded alone and an oversized Cloud finding reports each source row", () => {
+  const report = trivyReportWithTwoVersions();
+  const [vuln, second] = report.Results[0]!.Vulnerabilities;
+  vuln!.PrimaryURL = "https://user@example.invalid/advisory";
+  const output = normalizeAtRoot(report);
+  expect(output.findings).toHaveLength(1);
+  expect(output.findings[0]!.evidence.packages).toMatchObject([
+    { installed_version: "2.0.0" },
+  ]);
+  expect(output.excluded.map(({ position }) => position)).toEqual([1]);
+
+  // Each row fits in the Cloud limit, but both together do not.
+  vuln!.PrimaryURL = second!.PrimaryURL;
+  for (const row of [vuln!, second!])
+    Object.assign(row, { Custom: "x".repeat(150 * 1024) });
+  const cloud = normalizeAtRoot(report);
+  expect(cloud.findings).toEqual([]);
+  expect(cloud.excluded).toMatchObject([
+    { position: 1, reason: expect.stringContaining("256 KiB") },
+    { position: 2, reason: expect.stringContaining("256 KiB") },
+  ]);
+  const local = normalizeTrivyFindings(report, "local", ".");
+  expect(local.excluded).toEqual([]);
+  expect(local.findings[0]!.evidence.packages).toHaveLength(2);
 });
 
 test("language labels have no location while binary targets identify a file", () => {

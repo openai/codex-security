@@ -4,6 +4,7 @@ import { normalizeEndorFindings } from "../src/endor-findings.js";
 import type { ExternalFindings } from "../src/external-findings.js";
 import { normalizeInspectorFindings } from "../src/inspector-findings.js";
 import { projectStoredFinding } from "../src/stored-finding-projection.js";
+import { normalizeTrivyFindings } from "../src/trivy-findings.js";
 import {
   blackDuckBomReport,
   blackDuckBomRow,
@@ -14,6 +15,7 @@ import {
   inspectorCodeFinding,
   inspectorRepositoryUrl,
 } from "./support/inspector-import-fixtures.js";
+import { trivyReportWithTwoVersions } from "./support/trivy-import-fixtures.js";
 
 function stored(provider: string, input: ExternalFindings) {
   const { source_finding_id: sourceFindingId, evidence } = input.findings[0]!;
@@ -78,4 +80,17 @@ test("stored Endor omits oversized packages only for the exact reviewed evidence
   expect(edited.excluded).toMatchObject([
     { source_finding_id: base.uuid, reason: expect.stringContaining("512") },
   ]);
+});
+
+test("stored Trivy keeps every affected version when Cloud limits the locations", () => {
+  const report = trivyReportWithTwoVersions();
+  report.Results[0]!.Packages[1]!.Locations = Array.from(
+    { length: 101 },
+    (_, i) => ({ StartLine: i * 5 + 40, EndLine: i * 5 + 44 }),
+  );
+  const row = stored("trivy", normalizeTrivyFindings(report, "local", "."));
+  expect(row.evidence.locations).toHaveLength(102);
+  const evidence = project(row);
+  expect(evidence.locations).toEqual(row.evidence.locations!.slice(0, 100));
+  expect(evidence.packages).toEqual(row.evidence.packages);
 });

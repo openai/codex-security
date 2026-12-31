@@ -45,15 +45,15 @@ function* nativeReaders(
     typeof data["scanRoot"] === "string"
   ) {
     const root = data["scanRoot"];
+    const additional = data["additional_matches"];
+    const matches = [data, ...(Array.isArray(additional) ? additional : [])];
     const input = {
       ...data["report"],
-      Results: [
-        {
-          ...data["result"],
-          Vulnerabilities: [data["vulnerability"]],
-          Packages: data["package"] ? [data["package"]] : [],
-        },
-      ],
+      Results: matches.filter(isRecord).map((match) => ({
+        ...(isRecord(match["result"]) ? match["result"] : {}),
+        Vulnerabilities: [match["vulnerability"]],
+        Packages: match["package"] ? [match["package"]] : [],
+      })),
     };
     yield (target) => normalizeTrivyFindings(input, target, root);
   }

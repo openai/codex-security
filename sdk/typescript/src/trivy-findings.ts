@@ -1,15 +1,16 @@
 import { posix, sep } from "node:path";
 import type { ExternalImportTarget } from "./external-import-contract.js";
+import type { ExternalFindingEvidence } from "./external-import-models.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { isGitHubCloudHost, isGitSsh, parseGitRemote } from "./git-remote.js";
 import {
   hostedRepositoryUrlKey,
   normalizeHostedGitRepositoryUrl,
 } from "./hosted-git-repository.js";
-import { isRecord } from "./record.js";
+import { canonicalJson, isRecord } from "./record.js";
 import {
   locationLine,
-  normalizeScannerFindings,
+  groupScannerFindings,
   array,
   scannerJsonReader,
   record,
@@ -21,6 +22,7 @@ import {
   strings,
   text,
 } from "./scanner-import.js";
+import { SCAN_SEVERITIES } from "./scan-settings.js";
 
 type NativeRecord = Record<string, unknown>;
 
@@ -374,6 +376,49 @@ function occurrence(entry: Entry | string, root: string) {
   };
 }
 
+const severityOrder: string[] = [...SCAN_SEVERITIES, "unknown"];
+
+function distinct<T>(values: T[]): T[] {
+  return [
+    ...new Map(values.map((value) => [canonicalJson(value), value])).values(),
+  ];
+}
+
+// One lockfile can contain several affected versions of a package. Upgrades
+// update one occurrence, so its versions share a finding and keep their evidence.
+function combineVersions(
+  rows: ExternalFindingEvidence[],
+  locationLimit: number,
+): ExternalFindingEvidence {
+  // The most severe row supplies the summary. Break ties by content so that
+  // reordering the report does not change the finding.
+  const byRank = new Map(
+    rows.map((row) => {
+      const rank = severityOrder.indexOf(row.severity);
+      return [canonicalJson([rank, row.packages, row.source_data]), row];
+    }),
+  );
+  const ordered = [...byRank.keys()].sort().map((key) => byRank.get(key)!);
+  const [first, ...others] = ordered;
+  return {
+    ...first!,
+    advisory_ids: distinct(ordered.flatMap((row) => row.advisory_ids ?? [])),
+    packages: distinct(ordered.flatMap((row) => row.packages ?? [])),
+    locations: distinct(ordered.flatMap((row) => row.locations ?? [])).slice(
+      0,
+      locationLimit,
+    ),
+    ...(others.length && {
+      source_data: {
+        ...first!.source_data,
+        additional_matches: others.map(({ source_data }) =>
+          pick(source_data!, ["result", "vulnerability", "package"]),
+        ),
+      },
+    }),
+  };
+}
+
 /**
  * Normalize dependency vulnerabilities from a Trivy schema-v2 report. Supply
  * the checkout-relative scan root unless the report's remote target and Git
@@ -452,7 +497,7 @@ export function normalizeTrivyFindings(
       entries.push({ result: context, packages, value });
   }
 
-  const findings = normalizeScannerFindings(
+  const findings = groupScannerFindings(
     entries,
     (entry) => {
       const row = occurrence(entry, root);
@@ -550,6 +595,7 @@ export function normalizeTrivyFindings(
         ...(!targetPath && !packagePath && root !== "." ? [root] : []),
       ]);
     },
+    (rows) => combineVersions(rows, locationLimit),
     target,
   );
   if (!findings.findings.length) findings.report = report;

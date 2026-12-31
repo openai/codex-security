@@ -34,7 +34,8 @@ Use credential-free repository URLs. If the importer reports ambiguous or confli
 - Open `evidence.url` for Trivy's primary advisory. Other advisory links are in `evidence.source_data.vulnerability.References`. A line in `locations` points to the package declaration when Trivy supplied one.
 - A package can appear many times in the same lockfile. Cloud projects the first 100 locations per finding. The full list of declaration ranges is in `source_data.package.Locations`.
 - Trivy can scan uncommitted files. Its reported commit stays in `source_data.report.Metadata.Commit`. Imported findings start as `not_assessed`, including when Trivy reports an upstream fix.
-- Changes to severity, installed version or declaration line update the same occurrence. A different manifest or package path identifies a separate occurrence. Duplicate identities are excluded as a group. Omitted findings stay open.
+- Changes to severity, installed version or declaration line update the same occurrence. A different manifest or package path identifies a separate occurrence. Omitted findings stay open.
+- If a lockfile contains several affected versions of a package, they share one finding per advisory. Its `packages` and `locations` list every version. The most severe match supplies the summary. The other native matches are in `source_data.additional_matches`.
 - With the SDK, use `readTrivyFindings` for a file or `normalizeTrivyFindings` for parsed JSON. When selecting rows from a repository-bound report, retain its native header and each row’s `source_data.report` or `details.repository.url`, and import with provider `trivy`. Empty and fully excluded reports also retain their native header.
 
 If a private-inbox upload is interrupted and the connected repository is renamed, check the existing job before retrying. The new catalog URL can fail the original report’s source check.

@@ -763,6 +763,23 @@ export function exclusionReason(error: unknown): string {
   return errorMessage(error);
 }
 
+// A finding can group rows that are not adjacent in the scanner report.
+const sourcePositions = new WeakMap<
+  readonly unknown[],
+  ReadonlyMap<string, readonly number[]>
+>();
+
+export function setSourcePositions(
+  findings: readonly unknown[],
+  positions: ReadonlyMap<string, readonly number[]>,
+) {
+  sourcePositions.set(findings, positions);
+}
+
+export function getSourcePositions(findings: unknown) {
+  return Array.isArray(findings) ? sourcePositions.get(findings) : undefined;
+}
+
 /** Append the evidence or its exclusion at the original input position. */
 export function appendFinding(
   result: ExternalFindings,
@@ -796,6 +813,59 @@ export function normalizeScannerFindings<T>(
     target,
     options,
   );
+}
+
+/** Combine records that share an occurrence instead of excluding all of them. */
+export function groupScannerFindings<T>(
+  records: T[],
+  project: (record: T, id: string) => ExternalFinding["evidence"],
+  identify: (record: T) => string,
+  combine: (rows: ExternalFinding["evidence"][]) => ExternalFinding["evidence"],
+  target: ExternalImportTarget,
+): ExternalFindings {
+  const output: ExternalFindings = {
+    read: records.length,
+    findings: [],
+    excluded: [],
+  };
+  const groups = new Map<
+    string,
+    { rows: ExternalFinding["evidence"][]; positions: number[] }
+  >();
+  function exclude(position: number, id: string | null, error: unknown) {
+    const reason = exclusionReason(error);
+    output.excluded.push({ position, source_finding_id: id, reason });
+  }
+  for (const [index, value] of records.entries()) {
+    let id: string | null = null;
+    try {
+      id = identify(value);
+      const evidence = validateExternalEvidence(project(value, id), target);
+      const group = groups.get(id) ?? { rows: [], positions: [] };
+      group.rows.push(evidence);
+      group.positions.push(index + 1);
+      groups.set(id, group);
+    } catch (error) {
+      exclude(index + 1, id, error);
+    }
+  }
+  const positions = new Map<string, number[]>();
+  for (const [id, group] of groups) {
+    try {
+      const evidence =
+        group.rows.length === 1
+          ? group.rows[0]!
+          : // Rows that fit on their own can exceed the Cloud limits together.
+            validateExternalEvidence(combine(group.rows), target);
+      output.findings.push({ source_finding_id: id, evidence });
+      positions.set(id, group.positions);
+    } catch (error) {
+      for (const position of group.positions) exclude(position, id, error);
+    }
+  }
+  output.excluded.sort((left, right) => left.position - right.position);
+  setSourcePositions(output.findings, positions);
+  return output;
 }
 
 /** Exclude every colliding record: choosing the first could overwrite another occurrence. */

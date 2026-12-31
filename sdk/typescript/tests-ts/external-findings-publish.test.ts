@@ -101,6 +101,7 @@ import { normalizeInspectorFindings } from "../src/inspector-findings.js";
 import {
   trivyReport,
   trivyReportWithManyLocations,
+  trivyReportWithTwoVersions,
   trivyRepositoryHeader,
 } from "./support/trivy-import-fixtures.js";
 import {
@@ -6163,6 +6164,34 @@ test("repository severity exclusions identify every original OpenGrep trace", as
     expect(selection.excluded[2]).toEqual(parsed.excluded[0]);
   }
   expect(f.posts).toHaveLength(0);
+});
+
+test("repository severity exclusions identify every affected version in a Trivy report", async () => {
+  const report = trivyReportWithTwoVersions();
+  const { Vulnerabilities } = report.Results[0]!;
+  const other = { ...Vulnerabilities[0]!, VulnerabilityID: "CVE-2099-0002" };
+  Vulnerabilities.splice(1, 0, other);
+  for (const row of Vulnerabilities) row.Severity = "LOW";
+  const f = await fixture(report);
+  f.state.catalogHeaders["Codex-Security-Repository-Import-Severities"] =
+    "high";
+  const failure = await f
+    .prepareFile({ ...options, provider: "trivy", trivyScanRoot: "." })
+    .catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(NoPublishableFindingsError);
+  const { selection } = failure as NoPublishableFindingsError;
+  const [versions, single] = normalizeTrivyFindings(
+    report,
+    "cloud",
+    ".",
+  ).findings;
+  expect(
+    selection.excluded.map((row) => [row.position, row.source_finding_id]),
+  ).toEqual([
+    [1, versions!.source_finding_id],
+    [2, single!.source_finding_id],
+    [3, versions!.source_finding_id],
+  ]);
 });
 
 test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading", async () => {
