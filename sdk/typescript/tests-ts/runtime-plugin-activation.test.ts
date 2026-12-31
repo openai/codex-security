@@ -355,6 +355,19 @@ function inject(steps: Step[]) {
   }) as typeof spawn);
 }
 
+testWindows(
+  "retries the first plugin cache activation after a sharing violation",
+  async () => {
+    const steps = [{ stderr: denied.replace("updated ", "") }, {}];
+    using _inject = inject(steps);
+    const f = await fixture("plain");
+    expect(steps).toHaveLength(0);
+    expect(await readFile(join(f.installedRoot, "marker.txt"), "utf8")).toBe(
+      "selected",
+    );
+  },
+);
+
 test("only Windows retries access denial after rollback", async () => {
   const f = await staleInstall("plain");
   using _inject = inject([failure, {}]);

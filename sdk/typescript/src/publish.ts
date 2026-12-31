@@ -18,14 +18,18 @@ import {
   spawnSync,
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
+import { once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  type FileHandle,
   appendFile,
   lstat,
   mkdir,
   mkdtemp,
   open,
   rm,
+  rmdir,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { dirname, join, win32 } from "node:path";
@@ -33,7 +37,7 @@ import { isDeepStrictEqual } from "node:util";
 import { regexes } from "zod/v4/core";
 import { nullIfMissingFile } from "./targets.js";
 import { readRegularInputFile } from "./prompt-files.js";
-import { isRecord } from "./record.js";
+import { isRecord, nodeErrorCode } from "./record.js";
 import type { LinearClient, Team, User } from "@linear/sdk";
 import {
   CodexSecurityError,
@@ -162,10 +166,13 @@ export interface CheckScanPublicationResult {
   };
 }
 
-export interface CheckScanPublicationDependencies {
+interface LinearPreparationDependencies {
   environment?: NodeJS.ProcessEnv;
   prepare?: typeof prepareScanPublication;
   inspectPublicationStore?: typeof inspectPublicationStore;
+}
+
+export interface CheckScanPublicationDependencies extends LinearPreparationDependencies {
   linearClient?: LinearClientFactory<
     "viewer" | "team" | "project" | "user" | "users"
   >;
@@ -178,14 +185,11 @@ export interface PublicationCodexResult {
   terminatedBySignal?: true;
 }
 
-export interface PublishScanDependencies {
+export interface PublishScanDependencies extends LinearPreparationDependencies {
   surface?: CodexSecuritySurface;
-  environment?: NodeJS.ProcessEnv;
   linearClient?: LinearClientFactory<"users" | "createIssue" | "issue">;
-  prepare?: typeof prepareScanPublication;
   resolveCodex?: (environment: NodeJS.ProcessEnv) => CodexCommand;
   runCodex?: typeof runPublicationCodex;
-  inspectPublicationStore?: typeof inspectPublicationStore;
   preparePublicationStore?: typeof preparePublicationStore;
   recordPublishedIssues?: typeof recordPublishedIssues;
   writeEvents?: typeof writePublicationEvents;
@@ -238,17 +242,14 @@ async function publishScanAttempt(
   dependencies: PublishScanDependencies,
   telemetry: PublicationTelemetryRecorder,
 ): Promise<PublishScanResult> {
-  options.signal?.throwIfAborted();
-  const environment = dependencies.environment ?? process.env;
-  const linearApiKey = publicationApiKey(options, environment);
-
-  const preparedScan = await (dependencies.prepare ?? prepareScanPublication)(
-    scanDirectory,
-    { ...options, environment },
-  );
+  const { environment, linearApiKey, preparedScan, pending, inspectHistory } =
+    await prepareLinearPublication(
+      scanDirectory,
+      options,
+      dependencies,
+      telemetry,
+    );
   let prepared = preparedScan;
-  telemetry.counts.selected = preparedScan.issues.length;
-  options.signal?.throwIfAborted();
   const result: PublishScanResult = {
     scanId: prepared.scanId,
     uploadId: prepared.scanId,
@@ -269,12 +270,8 @@ async function publishScanAttempt(
       ];
     }
   }
-  const pending = await linearAcknowledgments(preparedScan, environment);
   if (options.skipExisting) {
-    const recordedIssues = await (
-      dependencies.inspectPublicationStore ?? inspectPublicationStore
-    )(preparedScan, environment, options.signal, handoffKeys);
-    result.skipped = skippableLinearIssues(recordedIssues, pending);
+    result.skipped = await inspectHistory(handoffKeys);
     result.counts.skipped = result.skipped.length;
     telemetry.counts.reused = result.skipped.length;
     const recorded = new Set(result.skipped.map((issue) => issue.findingId));
@@ -286,13 +283,10 @@ async function publishScanAttempt(
     };
     options.signal?.throwIfAborted();
   }
-  const saveReceipt = async (
-    receipt: PublishScanResult,
-    environment: NodeJS.ProcessEnv,
-  ) => {
-    receipt.telemetry = telemetry.snapshot();
+  const saveReceipt = async () => {
+    result.telemetry = telemetry.snapshot();
     await (dependencies.writeReceipt ?? writePublicationReceipt)(
-      receipt,
+      result,
       environment,
     );
   };
@@ -352,22 +346,19 @@ async function publishScanAttempt(
     scanId: prepared.scanId,
     total: prepared.issues.length,
   });
+  const beginSubmission = () =>
+    telemetry.beginSubmission(prepared.issues.length);
   let invocation: PublicationCodexResult | undefined;
-  telemetry.attempted = true;
-  telemetry.counts.submitted = prepared.issues.length;
-  telemetry.counts.created = null;
-  telemetry.counts.acknowledged = null;
-  telemetry.counts.failed = null;
-  telemetry.outcome = "indeterminate";
-  // Keep the inode allocated through reconciliation. On Windows an open
-  // reader can block the child from renaming the handoff.
-  const original =
-    !linearClient && process.platform !== "win32"
-      ? await open(handoff.file, "r")
-      : undefined;
+  let original: FileHandle | undefined;
   let handoffEvidence: PublicationHandoffEvidence[];
   try {
+    // Keep the inode allocated through reconciliation. On Windows an open
+    // reader can block the child from renaming the handoff.
+    if (!linearClient && process.platform !== "win32")
+      original = await open(handoff.file, "r");
+    options.signal?.throwIfAborted();
     if (linearClient !== undefined) {
+      beginSubmission();
       await publishLinearApiIssues(
         handoff,
         pending,
@@ -380,11 +371,17 @@ async function publishScanAttempt(
       invocation = await invokeCodex();
     }
     handoffEvidence = await collectPublicationHandoffEvidence(handoff);
-  } finally {
-    await original?.close();
+  } catch (error) {
+    // Release the descriptor before cleanup. Keep evidence after submission.
+    await original?.close().catch(() => undefined);
+    if (!dependencies.runCodex && error instanceof PublicationSpawnError)
+      telemetry.counts.failed = prepared.issues.length;
+    if (!telemetry.attempted) await removeHandoff(handoff.directory);
+    throw error;
   }
+  await original?.close();
 
-  async function invokeCodex() {
+  function invokeCodex() {
     const requestContext = codexSecurityRequestContext(
       {},
       {
@@ -395,7 +392,7 @@ async function publishScanAttempt(
         providerResolved: false,
       },
     );
-    return (dependencies.runCodex ?? runPublicationCodex)(
+    const args = [
       command!,
       [
         "exec",
@@ -418,33 +415,19 @@ async function publishScanAttempt(
       definedEnvironment(environment),
       progressObserver === undefined
         ? undefined
-        : (event) => {
+        : (event: unknown) => {
             reportPublicationProgress(progressObserver, {
               type: "codex_event",
               event,
             });
           },
       options.signal,
-    ).catch(async (error: unknown) => {
-      const cause =
-        error instanceof CodexSecurityError ? error.cause : undefined;
-      if (
-        dependencies.runCodex === undefined &&
-        error instanceof CodexSecurityError &&
-        isRecord(cause) &&
-        typeof cause["syscall"] === "string" &&
-        cause["syscall"].startsWith("spawn ")
-      ) {
-        telemetry.outcome = "failed";
-        telemetry.counts.created = 0;
-        telemetry.counts.acknowledged = 0;
-        telemetry.counts.failed = prepared.issues.length;
-        await rm(handoff.directory, { recursive: true, force: true }).catch(
-          () => undefined,
-        );
-      }
-      throw error;
-    });
+    ] as const;
+    if (dependencies.runCodex) {
+      beginSubmission();
+      return dependencies.runCodex(...args);
+    }
+    return runPublicationCodex(...args, beginSubmission);
   }
   const failureMessage =
     linearClient !== undefined
@@ -543,7 +526,7 @@ async function publishScanAttempt(
     await preserveConnectorEvents();
     if (eventLogNotice !== undefined) result.warnings.push(eventLogNotice);
     try {
-      await saveReceipt(result, environment);
+      await saveReceipt();
     } catch (error) {
       result.warnings.push(
         `Could not save the initial indeterminate publication receipt: ${errorMessage(error)}.`,
@@ -600,7 +583,7 @@ async function publishScanAttempt(
         : result.created.length
           ? `Linear issues were recorded in local history, but the recovery copy failed: ${persistenceFailure.detail}`
           : `Could not persist created Linear issues: ${persistenceFailure.detail}`;
-    const cause =
+    const cause: unknown =
       persistenceFailure === undefined
         ? options.signal?.aborted
           ? options.signal.reason
@@ -610,7 +593,7 @@ async function publishScanAttempt(
       throw new CodexSecurityError(`${reason}. ${recoveryDetails}`, { cause });
     }
     try {
-      await saveReceipt(result, environment);
+      await saveReceipt();
     } catch (error) {
       const detail = errorMessage(error);
       throw new CodexSecurityError(
@@ -620,11 +603,9 @@ async function publishScanAttempt(
     }
     throw new CodexSecurityError(`${reason}. ${recoveryDetails}`, { cause });
   }
-  await rm(handoff.directory, { recursive: true, force: true }).catch(
-    () => undefined,
-  );
+  await removeHandoff(handoff.directory);
   try {
-    await saveReceipt(result, environment);
+    await saveReceipt();
   } catch (error) {
     if (result.created.length === 0) throw error;
     result.warnings = [
@@ -653,19 +634,12 @@ export async function checkScanPublicationInternal(
   options: CheckScanPublicationOptions,
   dependencies: CheckScanPublicationDependencies = {},
 ): Promise<CheckScanPublicationResult> {
-  options.signal?.throwIfAborted();
-  const environment = dependencies.environment ?? process.env;
-  const linearApiKey = publicationApiKey(options, environment);
-  const prepared = await (dependencies.prepare ?? prepareScanPublication)(
-    scanDirectory,
-    { ...options, environment },
-  );
-  options.signal?.throwIfAborted();
-  const pending = await linearAcknowledgments(prepared, environment);
-  const recordedIssues = await (
-    dependencies.inspectPublicationStore ?? inspectPublicationStore
-  )(prepared, environment, options.signal);
-  const recorded = skippableLinearIssues(recordedIssues, pending);
+  const {
+    preparedScan: prepared,
+    linearApiKey,
+    inspectHistory,
+  } = await prepareLinearPublication(scanDirectory, options, dependencies);
+  const recorded = await inspectHistory();
   options.signal?.throwIfAborted();
   const result: CheckScanPublicationResult = {
     scanId: prepared.scanId,
@@ -777,10 +751,14 @@ async function assigneeCanAccessTeam(
   return members.nodes.some(({ id }) => id === assignee.id);
 }
 
-function publicationApiKey(
+async function prepareLinearPublication(
+  scanDirectory: string,
   options: CheckScanPublicationOptions,
-  environment: NodeJS.ProcessEnv,
-): string | undefined {
+  dependencies: LinearPreparationDependencies,
+  telemetry?: PublicationTelemetryRecorder,
+) {
+  options.signal?.throwIfAborted();
+  const environment = dependencies.environment ?? process.env;
   if (options.destination !== "linear") {
     throw new ConfigurationError("The publication destination must be linear.");
   }
@@ -798,7 +776,23 @@ function publicationApiKey(
       "A Linear API key is required to select a publication assignee.",
     );
   }
-  return linearApiKey;
+  const preparedScan = await (dependencies.prepare ?? prepareScanPublication)(
+    scanDirectory,
+    { ...options, environment },
+  );
+  if (telemetry) telemetry.counts.selected = preparedScan.issues.length;
+  options.signal?.throwIfAborted();
+  const pending = await linearAcknowledgments(preparedScan, environment);
+  return { preparedScan, environment, linearApiKey, pending, inspectHistory };
+
+  // Ordinary previews do not require a scan-history database.
+  async function inspectHistory(handoffKeys?: Set<string>) {
+    const recorded = await (
+      dependencies.inspectPublicationStore ?? inspectPublicationStore
+    )(preparedScan, environment, options.signal, handoffKeys);
+    // A newer acknowledgment takes precedence over an older recorded issue.
+    return recorded.filter(({ findingId }) => !pending.get(findingId)?.id);
+  }
 }
 
 async function resolvePublicationAssignee(
@@ -824,14 +818,6 @@ type LinearAcknowledgment = {
   id: string | null;
   saved: boolean;
 };
-
-function skippableLinearIssues(
-  recorded: PublishedScanIssue[],
-  pending: ReadonlyMap<string, LinearAcknowledgment>,
-) {
-  // A newer acknowledgment takes precedence over a previous successful publication.
-  return recorded.filter(({ findingId }) => !pending.get(findingId)?.id);
-}
 
 function linearPublicationDirectory(environment: NodeJS.ProcessEnv) {
   return join(
@@ -1015,6 +1001,9 @@ function reportPublicationProgress(
   notify(() => observer(event));
 }
 
+// Node 22 prints `node -p` results during exit, before a large pipe write can drain.
+export const READ_PUBLICATION_COMMAND = `node -e "process.stdout.write(require('node:fs').readFileSync('publication.json'))"`;
+
 function publicationPrompt({
   file: handoffFile,
   publicationFile,
@@ -1038,7 +1027,7 @@ function publicationPrompt({
         ]),
     "The only permitted remote mutation is linear_save_issue with the exact argument object loaded from publicationFile for each finding.",
     "Process the supplied batches in order. For every batch, call linear_save_issue exactly once per finding concurrently with Promise.allSettled; wait for the entire batch to settle before starting the next batch.",
-    "Use one code-mode tool invocation per batch. Within that invocation, load publicationFile by calling tools.exec_command({ cmd: \"node -p \\\"require('node:fs').readFileSync('publication.json', 'utf8')\\\"\" }), parse its output as JSON, select the corresponding stored batch, and run await Promise.allSettled(batch.map((finding) => tools.mcp__codex_apps__linear_save_issue(finding.arguments))).",
+    `Use one code-mode tool invocation per batch. Within that invocation, load publicationFile by calling tools.exec_command({ cmd: ${JSON.stringify(READ_PUBLICATION_COMMAND)} }), parse its output as JSON, select the corresponding stored batch, and run await Promise.allSettled(batch.map((finding) => tools.mcp__codex_apps__linear_save_issue(finding.arguments))).`,
     "Pass the parsed finding.arguments object directly from publicationFile to linear_save_issue in the same code-mode invocation. Never reconstruct, retype, summarize, truncate, omit, or generate any argument or description.",
     "Start every issue-creation request in that invocation before awaiting any individual result; never make one issue-creation tool call per model turn or wait between issues in the same batch.",
     "If code-mode execution is unavailable or publicationFile cannot be loaded, stop without creating any Linear issues.",
@@ -1103,10 +1092,24 @@ async function createPublicationHandoff(
     const identity = await lstat(file, { bigint: true });
     return { directory, file, identity, publicationFile, issues, ...plan };
   } catch (error) {
-    await rm(directory, { recursive: true, force: true }).catch(
-      () => undefined,
-    );
+    await removeHandoff(directory);
     throw error;
+  }
+}
+
+async function removeHandoff(directory: string) {
+  try {
+    await rm(directory, { recursive: true, force: true });
+  } catch (error) {
+    // Recursive removal needs a descriptor to list the directory. With none
+    // left, unlink the known files by name without following a directory link.
+    const code = nodeErrorCode(error);
+    if (code !== "EMFILE" && code !== "ENFILE") return;
+    const current = await lstat(directory).catch(() => undefined);
+    if (!current?.isDirectory()) return;
+    for (const name of ["publication.json", "issues.jsonl"])
+      await unlink(join(directory, name)).catch(() => undefined);
+    await rmdir(directory).catch(() => undefined);
   }
 }
 
@@ -1471,6 +1474,16 @@ function codexFailureMessage(stderr: string, exitCode: number): string {
 
 const activePublicationProcesses = new Set<ChildProcessWithoutNullStreams>();
 
+// Only a failure before launch proves that no issue could have been created.
+class PublicationSpawnError extends CodexSecurityError {
+  constructor(cause: unknown) {
+    super(
+      `Could not start Codex for Linear publication: ${errorMessage(cause)}`,
+      { cause },
+    );
+  }
+}
+
 interface ForceTerminationDependencies {
   platform?: NodeJS.Platform;
   systemRoot?: string;
@@ -1495,25 +1508,31 @@ async function runPublicationCodex(
   environment: NodeJS.ProcessEnv,
   onEvent?: (event: unknown) => void,
   signal?: AbortSignal,
+  beginSubmission?: () => void,
 ): Promise<PublicationCodexResult> {
   signal?.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const child = spawn(executablePathForSpawn(command.command), [...args], {
+  let child: ChildProcessWithoutNullStreams;
+  try {
+    child = spawn(executablePathForSpawn(command.command), [...args], {
       env: environment,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       detached: process.platform !== "win32" && signal !== undefined,
     });
-    if (signal !== undefined) activePublicationProcesses.add(child);
+    // Node can queue a launch error without creating pipes. once rejects
+    // with that error before we register cancellation or touch the streams.
+    if (child.pid === undefined) await once(child, "spawn");
+  } catch (cause) {
+    throw new PublicationSpawnError(cause);
+  }
+  return new Promise((resolve, reject) => {
     let stdout = "";
     let stderr = "";
     let partialLine = "";
     let termination: Promise<void> | undefined;
     let forcedTermination: ReturnType<typeof setTimeout> | undefined;
-    let cancellationRequested = false;
     const onAbort = (): void => {
-      if (cancellationRequested) return;
-      cancellationRequested = true;
+      if (termination) return;
       termination = terminatePublicationProcess(child, signal);
       forcedTermination = setTimeout(() => {
         terminatePublicationProcessGroup(child, "SIGKILL");
@@ -1526,6 +1545,16 @@ async function runPublicationCodex(
       clearTimeout(forcedTermination);
       forcedTermination = undefined;
     };
+    child.once("error", (error) => {
+      cleanup();
+      reject(
+        new CodexSecurityError(
+          `Codex failed during Linear publication: ${errorMessage(error)}`,
+          { cause: error },
+        ),
+      );
+    });
+    if (signal !== undefined) activePublicationProcesses.add(child);
     signal?.addEventListener("abort", onAbort, { once: true });
     if (signal?.aborted === true) onAbort();
     child.stdout.setEncoding("utf8");
@@ -1549,36 +1578,28 @@ async function runPublicationCodex(
       stderr += chunk;
     });
     child.stdin.on("error", () => undefined);
-    child.once("error", (error) => {
-      cleanup();
-      reject(
-        new CodexSecurityError(
-          `Could not start Codex for Linear publication: ${errorMessage(error)}`,
-          {
-            cause: error,
-          },
-        ),
-      );
-    });
     child.once("close", (code, terminationSignal) => {
-      void (termination ?? Promise.resolve()).finally(() => {
-        if (cancellationRequested && process.platform !== "win32") {
-          terminatePublicationProcessGroup(child, "SIGKILL");
-        }
-        cleanup();
-        resolve({
-          exitCode: terminationSignal === null ? (code ?? 1) : 1,
-          stdout,
-          stderr,
-          ...(terminationSignal === null ? {} : { terminatedBySignal: true }),
-        });
-      });
+      void (termination ?? Promise.resolve())
+        .then(() => {
+          if (termination && process.platform !== "win32") {
+            terminatePublicationProcessGroup(child, "SIGKILL");
+          }
+          cleanup();
+          resolve({
+            exitCode: terminationSignal === null ? (code ?? 1) : 1,
+            stdout,
+            stderr,
+            ...(terminationSignal === null ? {} : { terminatedBySignal: true }),
+          });
+        })
+        .catch(reject);
     });
+    beginSubmission?.();
     child.stdin.end(input);
   });
 }
 
-function terminatePublicationProcess(
+async function terminatePublicationProcess(
   child: ChildProcessWithoutNullStreams,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -1587,14 +1608,11 @@ function terminatePublicationProcess(
       child,
       signal?.reason === "SIGINT" ? "SIGINT" : "SIGTERM",
     );
-    return Promise.resolve();
+    return;
   }
-  if (child.pid === undefined) {
-    terminatePublicationProcessGroup(child, "SIGKILL");
-    return Promise.resolve();
-  }
+  if (child.pid === undefined) return;
 
-  return new Promise((resolve) => {
+  try {
     const command = win32.join(
       process.env["SystemRoot"] ?? "C:\\Windows",
       "System32",
@@ -1605,15 +1623,12 @@ function terminatePublicationProcess(
       stdio: "ignore",
       windowsHide: true,
     });
-    taskkill.once("error", () => {
-      terminatePublicationProcessGroup(child, "SIGKILL");
-      resolve();
-    });
-    taskkill.once("close", (code) => {
-      if (code !== 0) terminatePublicationProcessGroup(child, "SIGKILL");
-      resolve();
-    });
-  });
+    const [code]: unknown[] = await once(taskkill, "close");
+    if (code === 0) return;
+  } catch {
+    // Even if taskkill cannot start, drain connector events on child close.
+  }
+  terminatePublicationProcessGroup(child, "SIGKILL");
 }
 
 function forceTerminatePublicationProcess(

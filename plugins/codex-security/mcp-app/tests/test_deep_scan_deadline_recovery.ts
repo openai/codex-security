@@ -1015,64 +1015,78 @@ test(
   },
 );
 
-const corrections = {
-  "a conflicting shared receipt": { receiptRefs: ["artifacts/A.txt"] },
-  "a missing receipt": { receiptRefs: ["artifacts/missing.txt"] },
-  "an invalid disposition": { disposition: ["rejected"] },
-};
-for (const [reason, reduced, terminal] of [
-  ["a conflicting shared receipt", false, false],
-  ["a conflicting shared receipt", true, true],
-  ["an invalid disposition", false, false],
-  ["an invalid disposition", false, true],
-  ["an invalid disposition", true, true],
-  ["a missing receipt", false, true],
-  ["a missing receipt", false, false],
-  ["a missing receipt", true, false],
-] as const) {
+const decisionErrors = {
+  conflict: [{ receiptRefs: ["artifacts/A.txt"] }, "duplicate artifact path"],
+  missing: [{ receiptRefs: ["artifacts/missing.txt"] }, "missing artifact"],
+  invalid: [{ disposition: ["rejected"] }, "review disposition"],
+} as const;
+const decisionCases = {
+  before: [
+    ["conflict", "partial"],
+    ["missing", "partial"],
+    ["missing", "terminal"],
+    ["invalid", "partial"],
+    ["invalid", "terminal"],
+  ],
+  after: [
+    ["conflict", "terminal"],
+    ["missing", "partial"],
+    ["invalid", "terminal"],
+  ],
+} as const;
+for (const [phase, cases] of Object.entries(decisionCases)) {
   test(
-    `A ${terminal ? "terminal" : "partial"} rejection with ${reason}${reduced ? " after reduction" : ""} cannot erase a checkpoint finding`,
+    `invalid decisions cannot erase worker findings ${phase} reduction`,
     linux,
     async (t) => {
+      const reduced = phase === "after";
       const f = await fixture(t, reduced);
-      let w = await f.worker("partial");
-      if (reason === "a conflicting shared receipt") {
-        let first = await f.worker("peer");
-        if (first.id > w.id) [first, w] = [w, first];
-        for (const ref of ["artifacts/a.txt", "artifacts/A.txt"])
-          await writePrivateFile(f.file(ref), ref);
-        await first.checkpoint([], {
-          surfaces: [apiSurface("no_issue_found", ["artifacts/a.txt"])],
-        });
+      // Saved workers are read in ID order. Reserve the lowercase path first.
+      let peer = await f.worker("peer");
+      let conflict = await f.worker("conflict");
+      if (peer.id > conflict.id) [peer, conflict] = [conflict, peer];
+      for (const file of ["artifacts/a.txt", "artifacts/A.txt"])
+        await writePrivateFile(f.file(file), file);
+      await peer.checkpoint([], {
+        surfaces: [apiSurface("no_issue_found", ["artifacts/a.txt"])],
+      });
+
+      const expected = [];
+      for (const [kind, outcome] of cases) {
+        const [patch, warning] = decisionErrors[kind];
+        const id = `${kind}-${outcome}`;
+        const w = kind === "conflict" ? conflict : await f.worker(id);
+        const report = candidate(id);
+        report.identity.anchor = "earlier-" + id;
+        await w.checkpoint([report]);
+        const surface = {
+          ...apiSurface("rejected", []),
+          candidateId: id,
+          ...patch,
+        };
+        const decision = {
+          surfaces: [surface],
+          deferred: [],
+          explicitExclusions: [],
+        };
+        if (w === conflict) await w.checkpoint([], decision);
+        await w.result(outcome === "terminal", [], decision);
+        expected.push({ w, id, warning });
       }
-      const candidateId = "candidate";
-      await w.checkpoint([
-        {
-          ...finding("earlier", "fixture.py"),
-          provenance: { source: "local_plugin", candidateId },
-        },
-      ]);
-      const decision = {
-        surfaces: [
-          {
-            ...apiSurface("rejected", []),
-            candidateId,
-            ...corrections[reason],
-          },
-        ],
-        deferred: [],
-        explicitExclusions: [],
-      };
-      if (reason === "a conflicting shared receipt")
-        await w.checkpoint([], decision);
-      await w.result(terminal, [], decision);
-      const { findings, review, warnings } = await f.finish();
-      assert.equal(review.surfaces.at(-1).disposition, "needs_follow_up");
-      assert.ok(warnings.some((text) => /disposition|receipt/.test(text)));
-      assert.deepEqual(
-        findings.map((item) => item.identity.anchor),
-        reduced ? ["parent", "earlier"] : ["earlier"],
-      );
+      const { anchors, findings, review, warnings } = await f.finish();
+      if (reduced) assert.equal(findings[0].identity.anchor, "parent");
+      const earlier = expected.map(({ id }) => "earlier-" + id).sort();
+      assert.deepEqual(anchors, reduced ? [...earlier, "parent"] : earlier);
+      for (const { w, id, warning } of expected) {
+        const path = relative(f.dir, w.output);
+        assert.partialDeepStrictEqual(review.surfaces, [
+          { workerId: w.id, candidateId: id, disposition: "needs_follow_up" },
+        ]);
+        assert.ok(
+          warnings.some((s) => s.includes(path) && s.includes(warning)),
+          id,
+        );
+      }
     },
   );
 }
@@ -1100,24 +1114,37 @@ test(
   },
 );
 
-for (const marker of [true, false, "false", 0, undefined]) {
-  test(
-    `Worker result completion marker ${JSON.stringify(marker)} preserves only the applicable pending history`,
-    linux,
-    async (t) => {
-      const f = await fixture(t);
-      const w = await f.worker("history");
-      await w.checkpoint(
-        [finding("earlier", "fixture.py"), candidate("rejected")],
-        {
-          deferred: [
-            { id: "review", reason: "Review remains." },
-            { id: "verify", candidateId: "open", reason: "Await proof." },
-          ],
-        },
-      );
-      await w.result(marker, [finding("latest", "fixture.py")], {
-        surfaces: [{ ...apiSurface("rejected", []), candidateId: "rejected" }],
+test(
+  "worker result completion markers preserve each worker's pending history",
+  linux,
+  async (t) => {
+    const f = await fixture(t);
+    const markers = {
+      legacy: undefined,
+      done: true,
+      gap: false,
+      text: "false",
+      zero: 0,
+    };
+    const pending = [];
+    for (const [label, marker] of Object.entries(markers)) {
+      const w = await f.worker(label);
+      const candidateId = "rejected-" + label;
+      const open = task("open-" + label, "verify");
+      const generic = { id: "review", reason: "Review " + label };
+      pending.push({
+        workerId: w.id,
+        candidateId: open.candidateId,
+        reason: open.reason,
+      });
+      if (marker !== true && marker !== undefined)
+        pending.push({ workerId: w.id, reason: generic.reason });
+      const earlier = finding("prior-" + label, "fixture.py");
+      await w.checkpoint([earlier, candidate(candidateId)], {
+        deferred: [generic, open],
+      });
+      await w.result(marker, [finding(label, "fixture.py")], {
+        surfaces: [{ ...apiSurface("rejected", []), candidateId }],
         deferred: [],
         explicitExclusions: [],
         resolvedDeferred: [
@@ -1125,26 +1152,26 @@ for (const marker of [true, false, "false", 0, undefined]) {
           { id: "verify", reason: "Review completed." },
         ],
       });
-      const { anchors, review, warnings } = await f.finish();
-      const terminal = marker === true || marker === undefined;
-      assert.deepEqual(
-        anchors,
-        terminal ? ["latest", "parent"] : ["earlier", "latest", "parent"],
-      );
-      assert.partialDeepStrictEqual(review.deferred, [{ candidateId: "open" }]);
-      assert.equal(
-        review.deferred.some(
-          (row: { reason: string }) => row.reason === "Review remains.",
-        ),
-        !terminal,
-      );
-      assert.equal(
-        warnings.some((text) => text.includes("Invalid complete marker")),
-        typeof marker !== "boolean" && marker !== undefined,
-      );
-    },
-  );
-}
+    }
+    const { anchors, review, warnings } = await f.finish();
+    const labels = Object.keys(markers).sort();
+    assert.deepEqual(
+      anchors,
+      [...labels, "parent", "prior-gap", "prior-text", "prior-zero"].sort(),
+    );
+    const tasks = review.deferred.filter(
+      (task: { workerId?: string }) => task.workerId,
+    );
+    assert.equal(tasks.length, pending.length);
+    for (const task of pending) assert.partialDeepStrictEqual(tasks, [task]);
+    const invalid = warnings.filter((s) =>
+      s.includes("Invalid complete marker"),
+    );
+    assert.equal(invalid.length, 2);
+    for (const label of ["text", "zero"])
+      assert.ok(invalid.some((s) => s.includes("/" + label + "/output/")));
+  },
+);
 
 test(
   "A malformed terminal sibling cannot displace a valid earlier observation",

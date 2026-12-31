@@ -4,31 +4,30 @@ import {
   type ContinuumAwsLauncher,
 } from "../../src/continuum-validation-provider.js";
 import { readFileSync } from "node:fs";
-import { beforeEach, afterEach } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { beforeAll, beforeEach, afterEach, afterAll } from "bun:test";
+import { git } from "../git-fixture.js";
 import { join } from "node:path";
-import { createTemporaryDirectories } from "./temporary-directories.js";
+import { useTestDirectory } from "./temporary-directories.js";
 
 export function continuumTestRepository() {
-  const dirs = createTemporaryDirectories(true);
+  const repository = useTestDirectory(afterAll, "continuum-validation-");
   const context = { repositoryPath: "" };
+  beforeAll(async () => {
+    const repo = await repository();
+    context.repositoryPath = repo;
+    git(repo, "init", "-q");
+    git(repo, "remote", "add", "origin", "https://github.com/example/project");
+  });
+
+  const state = useTestDirectory(afterEach, "continuum-state-");
   let saved: string | undefined;
   beforeEach(async () => {
     saved = process.env["CODEX_SECURITY_STATE_DIR"];
-    const home = await dirs.create("continuum-validation-");
-    context.repositoryPath = join(home, "repo");
-    process.env["CODEX_SECURITY_STATE_DIR"] = join(home, "state");
-    execFileSync("git", ["init", "-q", context.repositoryPath]);
-    execFileSync(
-      "git",
-      ["remote", "add", "origin", "https://github.com/example/project"],
-      { cwd: context.repositoryPath },
-    );
+    process.env["CODEX_SECURITY_STATE_DIR"] = join(await state(), "state");
   });
-  afterEach(async () => {
+  afterEach(() => {
     if (saved === undefined) delete process.env["CODEX_SECURITY_STATE_DIR"];
     else process.env["CODEX_SECURITY_STATE_DIR"] = saved;
-    await dirs.cleanup();
   });
   return context;
 }
