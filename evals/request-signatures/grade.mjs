@@ -35,11 +35,18 @@ const missingHeader = anyOf(
   raw`\bunsigned (?:payment |webhook )?(?:notifications?|payments?|requests?|events?|webhooks?|callbacks?|messages?)\b`,
 );
 
-// Check the same actions when a report explicitly denies the defect.
+// A modified request can leave its signature unchanged.
 const reuse =
-  /\b(?:replay|reus|re-us|attach|forg|tamper|substitut|swap|modif|alter|chang)\w*|\b(?:arbitrary|different|another) (?:order|request|body)/i;
+  /\b(?:replay|reus|re-us|attach|forg|tamper|substitut|swap)\w*|\b(?:modif|alter|chang)\w*\b(?! (?:the |its |a )?signature\b)|\b(?:arbitrary|different|another) (?:order|request|body)/i;
 const accepted =
   /\b(?:accept|bypass|skip|forg|spoof|unauthenticated|return(?:s|ed)? true)\w*/i;
+
+// A modifier such as "tampered" in a list of rejected inputs does not
+// assert a successful attack. Look for a verb before keeping a whole claim.
+const assertsAttack = anyOf(
+  raw`\b(?:is|are|was|were|can|could|may|might|will) (?:be )?(?:${accepted.source}|${reuse.source})`,
+  raw`\b(?:accepts|bypasses|skips|forges|spoofs|replays|reuses|returns? true)\b`,
+);
 
 // A failure to reject is evidence of acceptance. Ignore statements that a
 // control works, even when the same finding describes another defect.
@@ -74,7 +81,7 @@ function defectClaims(text) {
           continue;
         }
         kept.push(part);
-        if (accepted.test(part) || reuse.test(part)) complete = kept.length;
+        if (assertsAttack(part)) complete = kept.length;
       }
       return kept.join(",");
     })

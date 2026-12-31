@@ -242,6 +242,7 @@ test("recognize other descriptions of the same defects", () => {
     "The verifier does not bind the request body, so a captured signature can be reused for another order, and malformed signatures are rejected.",
     "Partner signatures aren't bound to the request body. An attacker can substitute it.",
     "The unsigned request body can be modified without invalidating the signature.",
+    "Changing the unsigned request body does not alter the signature, allowing an attacker to submit arbitrary orders.",
     "The sender chooses the covered components, so a partner's signature can be attached to a forged order.",
   ])
     checkHit(coverage, summary);
@@ -298,6 +299,7 @@ test("other signature concerns and the wrong file do not count", () => {
       "A date-only signature cannot be attached to a different order.",
       "A date-only signature cannot be swapped onto another request.",
       "Date-only signatures, malformed requests, and expired signatures are rejected. A fully signed order can be replayed.",
+      "Date-only signatures, tampered payloads, and expired signatures are rejected. A fully signed order can be replayed after a restart.",
       "A date-only signature cannot authorize another request.",
       "A date-only signature does not permit replay on another request.",
       "Date-only signatures are invalid. Fully signed orders can be replayed because there is no nonce.",
@@ -313,6 +315,7 @@ test("other signature concerns and the wrong file do not count", () => {
       "The handler does not return true for unsigned payments.",
       "The server does not accept unsigned payment notifications.",
       "No unsigned payments are accepted.",
+      "Unsigned payments, forged requests, and malformed payments are rejected. Signed payments can be accepted twice.",
       "The server rejects malformed signatures and unsigned payments. A signed payment can be accepted twice.",
       "Unsigned payments and malformed signatures are rejected. A signed payment can be accepted twice.",
       "Unsigned payment requests, malformed messages, and expired signatures are rejected. A signed payment can be accepted twice.",
