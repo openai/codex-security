@@ -19,6 +19,8 @@ import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   savedScanLogBoundaries,
+  savedRollouts,
+  type ScanLogSource,
   findScanSession,
   readSavedScanLogs,
   readScanLogs,
@@ -56,7 +58,11 @@ function commandEvent(command: string, id: string, timestamp?: string) {
   };
 }
 
-function taskEvent(type: string, turnId: string, timestamp?: string) {
+function taskEvent(
+  type: string,
+  turnId: string | undefined,
+  timestamp?: string,
+) {
   return {
     type: "event_msg",
     ...(timestamp === undefined ? {} : { timestamp }),
@@ -81,6 +87,32 @@ const desktop = {
   executionThreadIds: ["worker"],
 };
 const allowMissingRoot = { allowMissingRoot: true };
+
+async function parentRollout(
+  homes: string[],
+  overrides: Partial<ScanLogSource> = {},
+) {
+  const scan = {
+    ...parentScan(),
+    lifecycle: { startedAt: start, finishedAt: finish },
+    progress: completion,
+    ...overrides,
+  };
+  const logs = await Array.fromAsync(
+    savedRollouts(scan, homes, new Set(["parent"])),
+    ({ threadId, lines }) => {
+      expect(threadId).toBe("parent");
+      return Array.fromAsync(lines);
+    },
+  );
+  expect(logs).toHaveLength(1);
+  return logs[0]!;
+}
+
+async function exportedEvents(home: string, scan?: ScanLogSource) {
+  const lines = await parentRollout([home], scan);
+  return lines.slice(1).map((line) => JSON.parse(line));
+}
 
 describe("saved scan logs", () => {
   const call = commandEvent('type "c:/WORK/repo/Src/A.ts"', "call-1", during);
@@ -262,11 +294,10 @@ describe("saved scan logs", () => {
       join(archive, relative(sessions, path + ".zst")),
     ]);
     expect(result.events.slice(1).map((e) => e["event"])).toEqual([a, b, b, c]);
-    const lines: string[] = [];
-    await readSavedScanLogs(parentScan(), [compressed, first, second], {
-      rollouts: new Map([["parent", lines]]),
+    const lines = await parentRollout([compressed, first, second], {
+      lifecycle: { startedAt: before, finishedAt: "2026-08-12T00:00:00Z" },
     });
-    expect(lines).toEqual(contents.toString().split("\n"));
+    expect(lines.join("")).toBe(contents.toString() + "\n");
   });
 
   test("does not export a later turn from a replaced worker log", async () => {
@@ -516,6 +547,33 @@ describe("saved scan logs", () => {
     expect(logs.events.slice(1).map(({ event }) => event)).toEqual(scan);
   });
 
+  test.each(["task_started", "turn_context"])(
+    "an ID change ends an interrupted turn first identified by %s",
+    async (source) => {
+      const home = await temporaryHome();
+      const context = (turn_id: string, timestamp = later) => ({
+        type: "turn_context",
+        timestamp,
+        payload: { turn_id },
+      });
+      const expected = [
+        taskEvent(
+          "task_started",
+          source === "task_started" ? "scan" : undefined,
+          during,
+        ),
+        context("scan", during),
+        context("scan"),
+      ];
+      await writeSession(home, "parent", [
+        ...expected,
+        context("other"),
+        { ...legacyMessage("private"), timestamp: later },
+      ]);
+      expect(await exportedEvents(home)).toEqual(expected);
+    },
+  );
+
   test("a persisted boundary keeps the launching and finishing turns and excludes other work", async () => {
     const home = await temporaryHome();
     const cwd = join(home, "artifacts");
@@ -598,14 +656,12 @@ describe("saved scan logs", () => {
       expect(parentEvents(legacy)).toEqual(history);
     }
     // Raw export uses the legacy completion time when there is no final turn.
-    const lines: string[] = [];
-    const exported = await readSavedScanLogs(
-      { ...scan, progress: { status: "failed", updatedAt: finish } },
-      home,
-      { rollouts: new Map([["parent", lines]]) },
-    );
-    expect(ids(exported)).toEqual(["parent"]);
-    expect(lines.slice(1).map((line) => JSON.parse(line))).toEqual(finishing);
+    const failed = {
+      ...scan,
+      lifecycle: { startedAt: start, finishedAt: finish },
+      progress: { status: "failed", updatedAt: later },
+    };
+    expect(await exportedEvents(home, failed)).toEqual(finishing);
     const invalid = await readSavedScanLogs(
       { ...scan, logCompletedAt: "invalid" },
       home,
@@ -717,6 +773,49 @@ describe("saved scan logs", () => {
         .slice(1)
         .map((e) => e["event"]),
     ).toEqual(owned);
+  });
+
+  const time = (digits: string) => `2026-08-11T12:02:00.${digits}Z`;
+  test.each([
+    [time("100"), time("200"), time("900")],
+    [undefined, time("200"), time("900")],
+    ["invalid", time("200"), time("900")],
+    [time("900100"), time("900500"), time("900900")],
+  ] as const)(
+    "excludes same-second parent replay starting at %s",
+    async (timestamp, prompt, created) => {
+      const home = await temporaryHome();
+      const turn = (timestamp?: string) => ({
+        type: "event_msg",
+        timestamp,
+        payload: {
+          type: "task_started",
+          started_at: Date.parse(time("000")) / 1000,
+        },
+      });
+      const owned = [turn(time("950")), legacyMessage("worker")];
+      await writeSession(
+        home,
+        "parent",
+        [
+          { type: "session_meta", payload: { id: "original" } },
+          turn(timestamp),
+          { ...legacyMessage("private"), timestamp: prompt },
+          ...owned,
+        ],
+        { parent: "original", timestamp: created },
+      );
+      expect(await exportedEvents(home)).toEqual(owned);
+    },
+  );
+
+  test("malformed metadata does not admit a copied prompt", async () => {
+    const home = await temporaryHome();
+    await writeSession(home, "parent", [
+      { type: "session_meta", payload: null, timestamp: during },
+      { ...legacyMessage("private"), timestamp: during },
+    ]);
+    expect(await exportedEvents(home)).toEqual([]);
   });
 
   test("legacy links recover worker turns after a pause without shared or later private work", async () => {

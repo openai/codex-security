@@ -13,11 +13,7 @@ import {
   createPrivateExportDirectory,
   expandHome,
 } from "./runtime.js";
-import {
-  readSavedScanLogs,
-  scanLogSource,
-  type ScanSession,
-} from "./scan-logs.js";
+import { savedRollouts, scanLogSource, type ScanSession } from "./scan-logs.js";
 import { savedScanWorkbench } from "./saved-scan-bootstrap.js";
 
 export type SavedScan = JsonObject & { scanId: string; scanDir: string };
@@ -49,61 +45,45 @@ export async function exportScanSessions(
   options: SessionOptions & { threadIds: readonly string[] },
 ): Promise<{ threadId: string; path: string | null }[]> {
   const { environment = process.env, signal } = options;
-  const rollouts = new Map<string, string[]>();
-  for (const id of options.threadIds) rollouts.set(id, []);
-  if (!rollouts.size) return [];
-
+  const selected = new Set(options.threadIds);
+  if (!selected.size) return [];
   const scan = await sessionSource(scanId, options);
   const indexed = new Set(
     scan.rolloutSessions?.map(({ threadId }) => threadId),
   );
-  for (const id of rollouts.keys()) {
+  for (const id of selected) {
     if (!indexed.has(id))
       throw new CodexSecurityError(
         `Session ${id} is not indexed for scan ${scanId}.`,
       );
   }
-  // A shared thread can contain later work. Preserve only the original lines
-  // selected by the log reader, never copy the underlying file wholesale.
-  await readSavedScanLogs(
-    scan,
-    [
-      codexSecurityCredentialHome(environment),
-      configuredCodexHome(environment),
-    ],
-    { allowMissingRoot: true, includeSavedSessions: true, rollouts },
-  );
-  signal?.throwIfAborted();
 
-  const result = [];
+  const homes = [
+    codexSecurityCredentialHome(environment),
+    configuredCodexHome(environment),
+  ];
+  const rollouts = savedRollouts(scan, homes, selected, signal);
+  const paths = new Map<string, string>();
   let directory: string | undefined;
   try {
-    for (const [threadId, lines] of rollouts) {
-      if (!lines.length) {
-        result.push({ threadId, path: null });
-        continue;
-      }
+    for await (const { threadId, lines } of rollouts) {
       directory ??= await createPrivateExportDirectory(
         codexSecurityStateDirectory(environment),
         "session-logs-",
       );
       // Keep session IDs out of paths, even for imported or legacy IDs.
-      const path = join(directory, `session-${result.length + 1}.jsonl`);
+      const path = join(directory, `session-${paths.size + 1}.jsonl`);
       signal?.throwIfAborted();
-      await writeFile(
-        path,
-        lines.values().map((line) => line + "\n"),
-        {
-          mode: 0o600,
-          flag: "wx",
-          signal,
-        },
-      );
+      await writeFile(path, lines, { mode: 0o600, flag: "wx", signal });
       if (process.platform !== "win32" && (process.umask() & 0o600) !== 0)
         await chmod(path, 0o600);
-      result.push({ threadId, path });
+      paths.set(threadId, path);
     }
-    return result;
+    signal?.throwIfAborted();
+    return Array.from(selected, (threadId) => ({
+      threadId,
+      path: paths.get(threadId) ?? null,
+    }));
   } catch (error) {
     if (directory)
       await rm(directory, { recursive: true, force: true }).catch(() => {});

@@ -668,13 +668,9 @@ See [progress and cost](cli.md#progress-and-cost) for accounting and budget call
 
 ### Export saved session logs
 
-After a registered local scan finishes, even on failure, pass its `scanId` from
-`onLifecycle` to `await readScanSessions(scanId)` from `@openai/codex-security`.
-Use the same local state directory. Each entry has a `threadId` and a nullable
-`parentThreadId`. Saved links can outlive native logs and scan artifacts.
-
-To keep a local copy, pass a selected `threadId` from that list to
-`exportScanSessions` with the same `scanId`.
+After a local scan finishes or fails, use the `scanId` from `onLifecycle`
+and the same local state directory. `readScanSessions(scanId)` lists each
+`threadId` and its nullable `parentThreadId`. Choose the IDs to keep.
 
 ```ts
 import { exportScanSessions } from "@openai/codex-security";
@@ -683,19 +679,20 @@ const [session] = await exportScanSessions(scanId, { threadIds: [threadId] });
 console.log(session?.path ?? "Log unavailable");
 ```
 
-The result has one `{ threadId, path }` per distinct ID in request order.
-An indexed session with no available log has a null path. An ID outside the
-index rejects the entire request before writing. An empty selection or a
-selection with no available logs creates no directory.
+You get one `{ threadId, path }` per distinct ID in request order. An ID
+outside the index rejects the request before writing. A null path means
+the log is missing or the scan lacks reliable time bounds. The SDK uses the
+final log timestamp or the recorded completion time. Progress updates
+alone cannot establish when a scan ended.
 
-Each call with available logs creates a private `session-logs-*` directory
-under the local Codex Security state directory. Each file contains the original
-JSON text of the selected session's records, one per line, including records
-from compressed logs. The reader keeps the preamble and turns that overlap the
-scan. When older scans lack a final log boundary, the export uses the saved
-completion time if available. Review files before sharing. They can contain
-source code, prompts, tool output and credentials. Delete the directory when
-you no longer need the files.
+If any logs are available, the SDK creates a private `session-logs-*`
+directory under the local Codex Security state directory. Files preserve
+the original JSON lines, including from compressed logs. Each includes
+the session header and turns that overlap the scan, even if they finish
+later. The SDK omits unplaced turns and undated messages outside turns.
+
+Review files before sharing. They can contain source code, prompts, tool
+output and credentials. Delete the directory when you finish.
 
 ### Validate an existing finding
 

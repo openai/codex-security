@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { PLUGIN_ROOT } from "./plugin-root.js";
+import { runPowerShell } from "./support/windows-acl.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import * as runtime from "../src/runtime.js";
@@ -176,7 +177,7 @@ function indexRollouts(
 }
 
 async function interruptedScan() {
-  const { command, env, native, scanId } = await setup("owner");
+  const { command, env, native, scanId, open } = await setup("owner");
   const args = ["--scan-id", scanId];
   await command(["set-scan-thread", ...args, "--thread-id", "owner"]);
   const home = env.CODEX_HOME;
@@ -207,6 +208,7 @@ async function interruptedScan() {
     env,
     scanId,
     home,
+    open,
     path: threads[2]![1],
     task,
   };
@@ -231,14 +233,11 @@ test("an interrupted scan exports only selected records and reports missing logs
   await writeSessionEvents(home, "unrelated");
   const select = (...threadIds: string[]) =>
     exportScanSessions(scanId, { threadIds, environment: env });
-  const directories = async () =>
-    (await readdir(env.CODEX_SECURITY_STATE_DIR)).filter((name) =>
-      name.startsWith("session-logs-"),
-    );
   await expect(select("verifier", "unrelated")).rejects.toThrow("not indexed");
   expect(await select()).toEqual([]);
   expect(await select("worker")).toEqual([{ threadId: "worker", path: null }]);
-  expect(await directories()).toEqual([]);
+  const entries = await readdir(env.CODEX_SECURITY_STATE_DIR);
+  expect(entries.some((name) => name.startsWith("session-logs-"))).toBe(false);
 
   const result = await select("worker", "verifier", "verifier");
   expect(result).toEqual([
@@ -248,10 +247,73 @@ test("an interrupted scan exports only selected records and reports missing logs
   const output = result[1]!.path!;
   expect(await readFile(output, "utf8")).toBe(expected);
   expect(await readdir(dirname(output))).toHaveLength(1);
-  if (process.platform !== "win32") {
+  if (process.platform === "win32") {
+    // Check both the protected directory and the actual inherited file ACL.
+    const privateAccess = await runPowerShell(
+      `
+      $ErrorActionPreference = 'Stop'
+      $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+      $dir = [IO.Directory]::GetAccessControl($env:LOG_DIR)
+      $file = [IO.File]::GetAccessControl($env:LOG_FILE)
+      if (!$dir.AreAccessRulesProtected) { throw 'Inherited directory ACL' }
+      foreach ($acl in $dir, $file) {
+        $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        $rules.Count -eq 1 -and $rules[0].IdentityReference -eq $sid
+      }
+    `,
+      { LOG_DIR: dirname(output), LOG_FILE: output },
+    );
+    expect(privateAccess.split(/\s+/u)).toEqual(["True", "True"]);
+  } else {
     expect((await stat(dirname(output))).mode & 0o777).toBe(0o700);
     expect((await stat(output)).mode & 0o777).toBe(0o600);
   }
+});
+
+test("raw exports need a saved window and keep only turns that overlap it", async () => {
+  const { scanId, env, open } = await interruptedScan();
+  const time = (second: number) => `2026-01-01T00:00:0${second}Z`;
+  const event = (type: string, second?: number) => ({
+    type: "event_msg",
+    ...(second !== undefined && { timestamp: time(second) }),
+    payload: { type },
+  });
+  const scan = [
+    event("task_started", 0),
+    event("user_message", 1),
+    event("task_complete", 3),
+  ];
+  const path = await writeSessionEvents(env.CODEX_HOME, "owner", scan);
+  const expected = await readFile(path, "utf8");
+  await appendRecords(path, [
+    { type: "turn_context", timestamp: time(4), payload: { private: true } },
+    event("task_started"),
+    event("user_message", 4),
+  ]);
+  using db = open();
+  const select = async (
+    log: string | null,
+    completion: string | null,
+    updated = time(5),
+  ) => {
+    db.query(
+      "UPDATE scans SET log_completed_at=?, completed_at=? WHERE id=?",
+    ).run(log, completion, scanId);
+    db.query("UPDATE scan_progress SET updated_at=? WHERE scan_id=?").run(
+      updated,
+      scanId,
+    );
+    const [result] = await exportScanSessions(scanId, {
+      environment: env,
+      threadIds: ["owner"],
+    });
+    return result!.path && readFile(result!.path, "utf8");
+  };
+  expect(await select(null, null, "")).toBeNull();
+  expect(await select("invalid", time(2))).toBe(expected);
+  expect(await select(null, "invalid")).toBeNull();
+  expect(await select(null, null)).toBeNull();
+  expect(await select(time(2), time(5))).toBe(expected);
 });
 
 test("canceling a session export removes its new private directory", async () => {
@@ -259,26 +321,23 @@ test("canceling a session export removes its new private directory", async () =>
   const controller = new AbortController();
   const create = runtime.createPrivateExportDirectory;
   let created: string | undefined;
-  const spy = spyOn(runtime, "createPrivateExportDirectory").mockImplementation(
-    async (...args) => {
-      created = await create(...args);
-      controller.abort(new Error("canceled export"));
-      return created;
-    },
-  );
-  try {
-    await expect(
-      exportScanSessions(scanId, {
-        threadIds: ["verifier"],
-        environment: env,
-        signal: controller.signal,
-      }),
-    ).rejects.toThrow("canceled export");
-    expect(created).toBeDefined();
-    expect(existsSync(created!)).toBe(false);
-  } finally {
-    spy.mockRestore();
-  }
+  using _spy = spyOn(
+    runtime,
+    "createPrivateExportDirectory",
+  ).mockImplementation(async (...args) => {
+    created = await create(...args);
+    controller.abort(new Error("canceled export"));
+    return created;
+  });
+  await expect(
+    exportScanSessions(scanId, {
+      threadIds: ["verifier"],
+      environment: env,
+      signal: controller.signal,
+    }),
+  ).rejects.toThrow("canceled export");
+  expect(created).toBeDefined();
+  expect(existsSync(created!)).toBe(false);
 });
 
 async function nodeReader({

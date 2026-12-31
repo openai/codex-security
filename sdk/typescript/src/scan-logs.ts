@@ -17,18 +17,13 @@ import {
   sessionOwnsTurn,
   sessionParentThreadId,
   sessionStartedAt,
+  timeOrder,
 } from "./scan-sessions.js";
 import { compareTimestamps } from "./timestamps.js";
 import { archiveSource } from "./scan-archive-path.js";
 import { relativeWithin } from "./windows-path.js";
 
-interface LogSelection {
-  allowMissingRoot?: boolean;
-  /** Collect the original JSON lines for just these sessions, after turn filtering. */
-  rollouts?: ReadonlyMap<string, string[]>;
-}
-
-interface ScanLogOptions extends LogSelection {
+interface ScanLogOptions {
   scanId: string;
   threadId?: string;
   threadIds?: readonly string[];
@@ -39,6 +34,7 @@ interface ScanLogOptions extends LogSelection {
   startedAt?: string;
   completedAt?: string | null;
   logCompletedAt?: string | null;
+  allowMissingRoot?: boolean;
 }
 
 const scanSession = z.object({
@@ -76,10 +72,14 @@ export const savedScanSource = scanLogSource
   .pick({ scanId: true, progress: true })
   .extend({ sealManifestDigest: z.string().nullish() });
 
+function terminalScan(scan: ScanLogSource) {
+  const status = scan.progress?.status;
+  return status === "complete" || status === "failed" || status === "canceled";
+}
+
 export function savedScanLogBoundaries(scan: ScanLogSource) {
   const status = scan.progress?.status;
-  const terminal =
-    status === "complete" || status === "failed" || status === "canceled";
+  const terminal = terminalScan(scan);
   return {
     // Legacy completion still bounds inferred workers, but cannot identify the
     // final scan turn when sealed artifacts were completed before a resume.
@@ -107,32 +107,36 @@ function savedSessions(scan: ScanLogSource) {
 export function readSavedScanLogs(
   scan: ScanLogSource,
   codexHome: string | readonly string[],
-  options: LogSelection & { includeSavedSessions?: boolean } = {},
+  options: { allowMissingRoot?: boolean; includeSavedSessions?: boolean } = {},
 ) {
-  const threadId = scan.continuationThreadId;
-  if (!threadId && !options.allowMissingRoot) {
+  if (!scan.continuationThreadId && !options.allowMissingRoot) {
     throw new CodexSecurityError(
       `No session is associated with scan ${scan.scanId}.`,
     );
   }
   return readScanLogs({
-    scanId: scan.scanId,
-    // A shared Desktop continuation can contain unrelated turns during a pause.
-    ...(!scan.quotaPausedAt && {
-      threadId: threadId ?? scan.threadIds?.[0],
-      threadIds: scan.threadIds,
-    }),
-    executionThreadIds: scan.executionThreadIds ?? [],
+    ...savedLogOptions(scan),
     codexHome,
-    allowMissingRoot: options.allowMissingRoot,
-    rollouts: options.rollouts,
-    scanDirectory: scan.mode === "deep" ? scan.scanDir : undefined,
-    startedAt: scan.lifecycle?.startedAt,
     ...savedScanLogBoundaries(scan),
+    allowMissingRoot: options.allowMissingRoot,
     rolloutSessions: options.includeSavedSessions
       ? savedSessions(scan)
       : undefined,
   });
+}
+
+function savedLogOptions(scan: ScanLogSource) {
+  return {
+    scanId: scan.scanId,
+    // A shared Desktop continuation can contain unrelated turns during a pause.
+    ...(!scan.quotaPausedAt && {
+      threadId: scan.continuationThreadId ?? scan.threadIds?.[0],
+      threadIds: scan.threadIds,
+    }),
+    executionThreadIds: scan.executionThreadIds ?? [],
+    scanDirectory: scan.mode === "deep" ? scan.scanDir : undefined,
+    startedAt: scan.lifecycle?.startedAt,
+  };
 }
 
 type SessionLog = NonNullable<Awaited<ReturnType<typeof findScanSession>>>;
@@ -179,7 +183,10 @@ export async function findScanSession(codexHome: string, threadId: string) {
   return null;
 }
 
-export async function readScanLogs(options: ScanLogOptions) {
+async function resolveLogs(
+  options: ScanLogOptions,
+  selection?: ReadonlySet<string>,
+) {
   const logs = new Map<string, [SessionLog, ...SessionLog[]]>();
   const homes = new Set(
     typeof options.codexHome === "string"
@@ -204,11 +211,6 @@ export async function readScanLogs(options: ScanLogOptions) {
       `No saved session logs are available for scan ${options.scanId}.`,
     );
   }
-
-  const startsAfterCompletion = (timestamp: unknown, end: unknown) =>
-    typeof end === "string" &&
-    typeof timestamp === "string" &&
-    compareTimestamps(timestamp, end) >= 0;
 
   const registered = new Set([
     ...(options.threadId ? [options.threadId] : []),
@@ -281,17 +283,15 @@ export async function readScanLogs(options: ScanLogOptions) {
   }
   for (const parentId of traversed) {
     for (const session of children.get(parentId) ?? []) {
-      if (startsAfterCompletion(session.timestamp, endFor(parentId))) continue;
+      if (timeOrder(session.timestamp, endFor(parentId)) >= 0) continue;
       if (recovered.has(parentId) && !selected(session.threadId))
         recovered.add(session.threadId);
       traversed.add(session.threadId);
     }
   }
+  // Resolve ancestry through unselected and expired parents before narrowing.
   const related = registered.union(traversed).union(recovered);
-  // Resolve relationships before narrowing the request, including expired parents.
-  const included = options.rollouts
-    ? related.intersection(options.rollouts)
-    : related;
+  const included = selection ? related.intersection(selection) : related;
   // A damaged header might belong to a missing owner or registered worker.
   if (damage.error && (!included.size || !included.isSubsetOf(logs)))
     throw damage.error;
@@ -307,103 +307,34 @@ export async function readScanLogs(options: ScanLogOptions) {
     }
     sessions.push(session);
   }
-  const activity = options.rollouts
-    ? undefined
-    : await readActivityPaths(homes, options.scanId, { includeLive: true });
+  return { sessions, homes, endFor };
+}
+
+export async function readScanLogs(options: ScanLogOptions) {
+  const { sessions, homes, endFor } = await resolveLogs(options);
+  const { observedPaths, live } = await readActivityPaths(
+    homes,
+    options.scanId,
+    { includeLive: true },
+  );
   const events: Record<string, unknown>[] = [];
-  // Keep the preamble and both boundary turns, even if a scan starts or
-  // finishes mid-turn. Another start ends an interrupted turn.
   for (const session of sessions) {
     const { threadId } = session;
-    const lines = options.rollouts?.get(threadId);
-    const output = lines ?? events;
-    // Keep legacy history views intact. When exporting raw records without
-    // a saved final turn, stop at completion rather than include later work.
-    const end = endFor(threadId) ?? (lines ? options.completedAt : undefined);
+    const end = endFor(threadId);
     const logStart =
       options.completedAt === null || sessionStartedAt(end) !== null
         ? options.startedAt
         : undefined;
-    let pendingTurn:
-      { index: number; start: number; beforeScan: boolean } | undefined;
-    let replaying = false;
-    let inTurn = false;
-    let first = true;
-    for await (const { event, line } of sessionEvents(session.path)) {
-      if (first) {
-        first = false;
-        if (!isDeepStrictEqual(sessionIdentity(session.path, event), session))
-          throw new CodexSecurityError(
-            "Saved log ownership changed during export.",
-          );
-      }
+    for await (const { event } of scanRecords(session, logStart, end)) {
       const payload = asRecord(event["payload"]);
-      if (event["type"] === "session_meta" && payload)
-        replaying = payload["id"] !== threadId;
-      const message = event["type"] === "event_msg" ? payload : undefined;
-      const taskEnded =
-        message?.["type"] === "task_complete" ||
-        message?.["type"] === "turn_aborted";
-      const timestamp = event["timestamp"];
-      if (message?.["type"] === "task_started") {
-        if (replaying && !sessionOwnsTurn(session, message)) continue;
-        if (startsAfterCompletion(timestamp, end)) break;
-        replaying = false;
-        inTurn = true;
-        // Another start ends an interrupted turn. Keep the preamble.
-        if (pendingTurn?.beforeScan) output.length = pendingTurn.index;
-        pendingTurn = {
-          index: pendingTurn?.index ?? output.length,
-          start: output.length,
-          beforeScan: false,
-        };
-      }
-      // Bound orphaned messages by their own time.
-      if (
-        !inTurn &&
-        (message || event["type"] === "response_item") &&
-        typeof timestamp === "string" &&
-        (startsAfterCompletion(timestamp, end) ||
-          (logStart !== undefined &&
-            compareTimestamps(timestamp, logStart) < 0))
-      )
-        continue;
-      if (taskEnded) inTurn = false;
-      if (replaying) continue;
-      if (
-        pendingTurn &&
-        logStart !== undefined &&
-        typeof timestamp === "string"
-      ) {
-        // A later event can place a turn even when its start has no timestamp.
-        const order = compareTimestamps(timestamp, logStart);
-        if (order >= 0) pendingTurn = undefined;
-        else if (order < 0) {
-          if (taskEnded) {
-            output.length = pendingTurn.index;
-            pendingTurn = undefined;
-            continue;
-          }
-          // Earlier undated turns ended before the scan. The current turn
-          // may still cross the boundary, so keep it from its start.
-          const { index, start, beforeScan } = pendingTurn;
-          if (!beforeScan && index < start) output.splice(index, start - index);
-          pendingTurn.beforeScan = true;
-        }
-      }
-      if (lines) {
-        lines.push(line);
-        continue;
-      }
       let paths: string[] | undefined;
       if (
-        activity &&
-        activity.observedPaths.size > 0 &&
+        observedPaths.size > 0 &&
         event["type"] === "response_item" &&
         isSessionToolCall(payload?.["type"])
       ) {
         const key = observedEventKey(threadId, event);
-        if (key) paths = activity.observedPaths.get(key);
+        if (key) paths = observedPaths.get(key);
       }
       events.push({ threadId, event, ...(paths && { paths }) });
     }
@@ -413,7 +344,7 @@ export async function readScanLogs(options: ScanLogOptions) {
     scanId: options.scanId,
     threadId: options.threadId ?? null,
     sessions: sessions.map(({ threadId, parentThreadId, path }) => {
-      const observed = activity?.live.get(threadId);
+      const observed = live.get(threadId);
       return {
         threadId,
         parentThreadId,
@@ -423,6 +354,138 @@ export async function readScanLogs(options: ScanLogOptions) {
     }),
     events,
   };
+}
+
+/** Stream one selected rollout at a time. Never fall back to an unbounded
+ * history view for a shared conversation. */
+export async function* savedRollouts(
+  scan: ScanLogSource,
+  homes: readonly string[],
+  selected: ReadonlySet<string>,
+  signal?: AbortSignal,
+) {
+  if (!terminalScan(scan)) return;
+  const options = savedLogOptions(scan);
+  const start = options.startedAt;
+  // Republishing a stopped scan can advance progress.updatedAt long after it
+  // ended. Only a recorded end can bound raw logs from a resumed conversation.
+  const end = [scan.logCompletedAt, scan.lifecycle?.finishedAt].find(
+    (time) => sessionStartedAt(time) !== null,
+  );
+  if (!start || !end || !(compareTimestamps(start, end) < 0)) return;
+  const { sessions } = await resolveLogs(
+    {
+      ...options,
+      codexHome: homes,
+      allowMissingRoot: true,
+      rolloutSessions: savedSessions(scan),
+      logCompletedAt: end,
+    },
+    selected,
+  );
+  for (const session of sessions) {
+    const records = scanRecords(session, start, end, { signal });
+    // A log may have disappeared between discovery and opening the file.
+    for await (const first of records) {
+      async function* lines() {
+        yield first.line + "\n";
+        for await (const { line } of records) yield line + "\n";
+      }
+      yield { threadId: session.threadId, lines: lines() };
+      break;
+    }
+  }
+}
+
+async function* scanRecords(
+  session: SessionLog,
+  start: string | undefined,
+  end: string | null | undefined,
+  exporting?: { signal?: AbortSignal },
+) {
+  // Only buffer turns until the first timestamp places them in the scan.
+  const pending: { event: Record<string, unknown>; line: string }[] = [];
+  let turnStart = 0;
+  let reachedScan = false;
+  let beforeScan = false;
+  let turn: { id?: string } | undefined;
+  let replaying = false;
+  let first = true;
+  for await (const record of sessionEvents(session.path)) {
+    exporting?.signal?.throwIfAborted();
+    const { event } = record;
+    if (first) {
+      first = false;
+      if (!isDeepStrictEqual(sessionIdentity(session.path, event), session))
+        throw new CodexSecurityError(
+          "Saved log ownership changed during export.",
+        );
+      yield record;
+      continue;
+    }
+    const payload = asRecord(event["payload"]);
+    if (event["type"] === "session_meta" && (payload || exporting))
+      replaying = payload?.["id"] !== session.threadId;
+    const message = event["type"] === "event_msg" ? payload : undefined;
+    const taskEnded =
+      message?.["type"] === "task_complete" ||
+      message?.["type"] === "turn_aborted";
+    const timestamp = event["timestamp"];
+    const starting = message?.["type"] === "task_started";
+    if (starting) {
+      if (replaying) {
+        const owned = exporting
+          ? sessionOwnsTurn(session, message, timestamp, session.timestamp)
+          : sessionOwnsTurn(session, message);
+        if (!owned) continue;
+        replaying = false;
+      }
+      if (timeOrder(timestamp, end) >= 0) break;
+      turn = {};
+      // Another start interrupts the previous turn. Export undated turns only
+      // when timestamps on both sides place them inside the scan.
+      if (beforeScan || (exporting && !reachedScan)) pending.length = 0;
+      beforeScan = false;
+      turnStart = pending.length;
+    }
+    if (replaying) continue;
+    // A context may supply the first ID. A different ID interrupts the turn
+    // even if both the previous completion and the next start are missing.
+    const id = payload?.["turn_id"];
+    if (exporting && turn && typeof id === "string") {
+      turn.id ??= id;
+      if (turn.id !== id) {
+        turn = undefined;
+        pending.length = 0;
+      }
+    }
+    if (!turn && (exporting || message || event["type"] === "response_item")) {
+      const order = timeOrder(timestamp, start);
+      if (exporting && Number.isNaN(order)) continue;
+      if (order < 0 || timeOrder(timestamp, end) >= 0) continue;
+    }
+    if (taskEnded) turn = undefined;
+    if (start === undefined || (!starting && !pending.length)) {
+      yield record;
+      continue;
+    }
+    pending.push(record);
+    const order = timeOrder(timestamp, start);
+    if (order >= 0) {
+      // An undated start alone does not establish that a later prompt
+      // belongs to the scan. A dated launching turn may span both bounds.
+      if (exporting && !beforeScan && timeOrder(timestamp, end) >= 0) break;
+      reachedScan = true;
+      yield* pending;
+      pending.length = 0;
+      beforeScan = false;
+    } else if (order < 0) {
+      if (taskEnded) pending.length = 0;
+      else if (!beforeScan) pending.splice(0, turnStart);
+      beforeScan = !taskEnded;
+    }
+  }
+  if (!exporting) yield* pending;
 }
 
 // Prefer a longer copy only when it preserves every event in the earlier copy.
