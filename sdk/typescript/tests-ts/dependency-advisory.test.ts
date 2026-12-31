@@ -1116,7 +1116,7 @@ test("a frozen PyPI version list only excludes releases it can compare", () => {
   expect(ranged("2.0", svn)).toBeUndefined();
   expect(ranged("3.0", svn)).toBe(false);
   expect(ranged("2.0", [...svn, "2.0.0"])).toBe(true);
-  // Tags published in the gradio, ray, paramiko and transformers advisories.
+  // Source tag formats from PyPI advisories.
   for (const tag of [
     "gradio@3.50.2",
     "@gradio/gallery@3.50.2",
@@ -1129,11 +1129,20 @@ test("a frozen PyPI version list only excludes releases it can compare", () => {
     expect(ranged("0.5", ["1", tag])).toBe(true);
     expect(affected("3.50.20", ["1", tag])).toBeUndefined();
   }
-  // A commit or branch name does not identify a release.
-  for (const tag of ["malfet/tag-2ef5611", "submission", "ciflow/3c32"])
-    expect(ranged("9.8.0", ["1", tag])).toBeUndefined();
-  for (const tag of ["py3_0_8_0", "0-8-0", "==0.8.*"])
-    expect(ranged("0.8.0", ["1", tag])).toBeUndefined();
+  // Branches, wildcards and tags with two possible releases are ambiguous.
+  for (const tag of [
+    "build/tag-2ef5611",
+    "submission",
+    "5-git",
+    "py3_0_8_0",
+    "0-8-0",
+    "==0.8.*",
+    "0.8.*",
+    "0.8.x",
+    "python-3.10-v0.8.1",
+    "package-2.1-lib-0.8.1",
+  ])
+    expect(ranged("0.8.1", ["1", tag])).toBeUndefined();
   expect(affected("1.0+", ["1.0"])).toBeUndefined();
   expect(affected("1.0+k", ["1.0+K"])).toBeUndefined();
 });
