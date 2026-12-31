@@ -78,7 +78,7 @@ cs validate findings.json --context-file context.md --knowledge-base ../architec
 ```
 
 - `--context TEXT` and `--context-file PATH` add inline text and one UTF-8 file to the prompt.
-- Repeat `--knowledge-base PATH` for external documents. The CLI loads UTF-8 text (including JSON and YAML), PDF and DOCX from files or directories. It searches directories recursively, skipping binary files, symlinks and Git metadata. Choose paths outside the checkout. Codex reads the documents from a temporary directory that the CLI removes after the assessment.
+- Repeat `--knowledge-base PATH` for external documents. The CLI loads UTF-8 or BOM-marked UTF-16 text (including JSON and YAML), PDF and DOCX from files or directories. It searches directories recursively, skipping binary files, symlinks and Git metadata. Choose paths outside the checkout. Codex reads the documents from a temporary directory that the CLI removes after the assessment.
 
 ## Check a dependency
 

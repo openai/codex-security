@@ -745,6 +745,29 @@ test.each(["relative", "linked parent"])(
   },
 );
 
+test("reads UTF-16 text documents with a byte order mark", async () => {
+  const root = await temporaryDirectory();
+  const little = Buffer.from("\uFEFFcafé 🌲\r\n", "utf16le");
+  await source(root, "guide.md", "guide");
+  await source(root, "little.txt", little);
+  await source(root, "big.custom", Buffer.from(little).swap16());
+  // The UTF-32LE byte order mark starts with the UTF-16LE one.
+  await source(
+    root,
+    "utf32",
+    new Uint8Array([0xff, 0xfe, 0, 0, 0x61, 0, 0, 0]),
+  );
+  expect(await documents(root)).toEqual([
+    "café 🌲\r\n",
+    "café 🌲\r\n",
+    "guide",
+  ]);
+  await source(root, "little.txt", little.subarray(0, -1));
+  await expect(prepareKnowledgeBase([root])).rejects.toThrow(
+    "not valid UTF-16LE",
+  );
+});
+
 test("rejects empty, missing, and binary-only selections", async () => {
   const root = await temporaryDirectory();
   await expect(prepareKnowledgeBase([""])).rejects.toThrow("cannot be empty");

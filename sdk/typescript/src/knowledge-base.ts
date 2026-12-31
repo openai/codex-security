@@ -296,18 +296,23 @@ async function isAppleDouble(path: string): Promise<boolean> {
   }
 }
 
-function decodeText(path: string, bytes: Uint8Array, encoding = "utf-8") {
-  if (encoding === "utf-8" && bytes.includes(0)) {
-    throw new Error(`Knowledge base document contains binary data: ${path}`);
-  }
+function decodeText(path: string, bytes: Uint8Array) {
+  // Windows PowerShell 5.1 redirection saves text as UTF-16 with a BOM.
+  const encoding = xmlEncoding(bytes);
+  const binary = `Knowledge base document contains binary data: ${path}`;
+  if (encoding === "utf-8" && bytes.includes(0)) throw new Error(binary);
+  let text: string;
   try {
-    return new TextDecoder(encoding, { fatal: true }).decode(bytes);
+    text = new TextDecoder(encoding, { fatal: true }).decode(bytes);
   } catch (cause) {
     throw new Error(
       `Knowledge base document is not valid ${encoding.toUpperCase()}: ${path}`,
       { cause },
     );
   }
+  // UTF-32LE and other binary data can start like UTF-16.
+  if (text.includes("\0")) throw new Error(binary);
+  return text;
 }
 
 async function extractPdf(
@@ -398,7 +403,7 @@ async function extractDocx(
   try {
     const document = await readDocxPart(bytes, signal);
     signal?.throwIfAborted();
-    const xml = decodeText(path, document, xmlEncoding(document));
+    const xml = decodeText(path, document);
     // A text box starts a story. Field markers cannot cross story boundaries.
     const scopes: (
       { story: string[] } | { literal: string[]; result?: string[] }
