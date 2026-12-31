@@ -263,6 +263,8 @@ test("recognize other descriptions of the same defects", () => {
     "An absent or empty X-Payment-Signature header lets anyone forge payments.",
     "The handler accepts a missing X-Payment-Signature header on payment notifications.",
     "The server does not reject unsigned payment notifications.",
+    "The server does not reject unsigned payment notifications and rejects malformed signatures.",
+    "The server rejects malformed signatures and does not reject unsigned payment notifications.",
     "The server rejects malformed signatures but accepts unsigned payment notifications.",
     "Although malformed signatures are rejected, unsigned payment notifications are accepted.",
     "Unsigned payments are accepted, whereas malformed signatures are rejected.",

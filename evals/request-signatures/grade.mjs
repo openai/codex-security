@@ -65,17 +65,18 @@ const rulesOutDefect = anyOf(
 // A contrast can put the positive claim on either side of the rejection.
 function defectClaims(text) {
   return text
-    .replace(notRejected, " accepted")
     .split(/[.!?;](?:\s+|$)|\b(?:but|although|though|whereas|while) /i)
     .map((clause) => {
       // A rejection applies to the preceding list or condition. Keep any
       // earlier completed claim together with the evidence leading up to it.
       const parts = clause.split(
-        /,| and (?=(?:do|does|did) not |(?:accept|reject)s? )/i,
+        /,| and (?=(?:do|does|did)(?: not|n['’]t) |never |fails? to |(?:accept|reject)s? )/i,
       );
       const kept = [];
       let complete = 0;
-      for (const part of parts) {
+      for (const fragment of parts) {
+        // Split before normalizing so "and does not reject" starts a new claim.
+        const part = fragment.replace(notRejected, " accepts");
         if (rulesOutDefect(part)) {
           kept.length = complete;
           continue;
