@@ -113,20 +113,26 @@ NODE
   assert.deepEqual(JSON.parse(sandboxInvocation.env.PROBE_CONFIG), {overrides:['analytics.enabled=false'], model:'example/model', provider:'openrouter'});
   assert.equal(sandboxInvocation.env.PATH, invocation.env.PATH);
   assert.equal(invocation.env.OPENAI_API_KEY, undefined);
+  assert.equal(invocation.env.GIT_CONFIG_KEY_4, undefined);
   assert.equal(sandboxInvocation.env.OPENAI_API_KEY, undefined);
   process.env.RUNNER_TRACKING_ID = 'synthetic-later-job';
   process.env.LD_LIBRARY_PATH = '/synthetic-later-library';
-  const scanEnv = runtimeEnvironment(runtime, credentials);
+  const scanEnv = runtimeEnvironment(runtime, credentials, repository);
   assert.equal(scanEnv.PYTHON, undefined);
   assert.equal(fs.existsSync(join(runtime.root, 'bin', 'python3')), false);
   assert.equal(scanEnv.CODEX_MCP_NODE_PATH, join(runtime.root, 'bin', 'node'));
   assert.equal(scanEnv.RUNNER_TRACKING_ID, 'synthetic-first-job');
   assert.equal(scanEnv.LD_LIBRARY_PATH, libraryPath);
+  const cleared = Object.fromEntries(Object.entries(scanEnv).filter(([key]) => !key.startsWith('GIT_') && key !== 'RUNNER_TRACKING_ID'));
   const child = await runProcess(join(runtime.root, 'bin', 'node'), ['-e', 'console.log(JSON.stringify(process.env))'],
-    {cwd:root, env:{...scanEnv, RUNNER_TRACKING_ID:undefined}});
+    {cwd:root, env:cleared});
   assert.equal(child.exitCode, 0, child.stderr);
   const childEnv = JSON.parse(child.stdout);
   assert.equal(childEnv.RUNNER_TRACKING_ID, 'synthetic-first-job');
+  assert.equal(childEnv.GIT_CONFIG_VALUE_4, repository);
+  for (const [name, value] of Object.entries(scanEnv)) {
+    if (name.startsWith('GIT_')) assert.equal(childEnv[name], value, name);
+  }
   assert.equal(childEnv.OPENAI_API_KEY, 'synthetic-scan-key');
   for (const env of [invocation.env, sandboxInvocation.env, childEnv]) {
     for (const key of ['NODE_AUTH_TOKEN', 'NPM_TOKEN', 'ACTIONS_RUNTIME_TOKEN']) assert.equal(env[key], undefined, key);
@@ -253,17 +259,17 @@ test('private Node launchers restore per-scan runner tracking and preserve liter
   const markers = ["synthetic-first 'quoted' $literal;\njob", 'synthetic-second-job'];
   const launchers = await Promise.all(markers.map(async (marker, index) => {
     const launcher = join(root, `node-${index}`);
-    await writeNodeLauncher(launcher, marker);
+    await writeNodeLauncher(launcher, marker, join(root, marker));
     return launcher;
   }));
   for (const tracking of [undefined, 'synthetic-other-job']) {
     const results = await Promise.all(launchers.map(launcher => runProcess(launcher, ['-e',
       `const child = require('node:child_process').execFileSync(process.execPath, ['-e', 'process.stdout.write(process.env.RUNNER_TRACKING_ID)'], {encoding:'utf8'});
-       console.log(JSON.stringify({node:process.execPath,tracking:process.env.RUNNER_TRACKING_ID,child,args:process.argv.slice(1)}))`,
+       console.log(JSON.stringify({node:process.execPath,tracking:process.env.RUNNER_TRACKING_ID,repository:process.env.GIT_CONFIG_VALUE_4,child,args:process.argv.slice(1)}))`,
       '--', ...arguments_], {cwd:root, env:{RUNNER_TRACKING_ID:tracking}})));
     for (const [index, result] of results.entries()) {
       assert.equal(result.exitCode, 0, result.stderr);
-      assert.deepEqual(JSON.parse(result.stdout), {node:process.execPath, tracking:markers[index], child:markers[index], args:arguments_});
+      assert.deepEqual(JSON.parse(result.stdout), {node:process.execPath, tracking:markers[index], repository:join(root, markers[index]!), child:markers[index], args:arguments_});
     }
   }
 });

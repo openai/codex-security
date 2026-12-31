@@ -50,12 +50,16 @@ export function gitEnvironment(): NodeJS.ProcessEnv {
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
   };
 }
+export function safeDirectory(repository: string): string {
+  // Git treats a final /* as a wildcard. An empty value keeps the ownership check.
+  return repository.endsWith('/*') ? '' : repository;
+}
 async function gitResult(repository: string, args: string[], acceptedExitCodes = [0]): Promise<ProcessResult> {
   const result = await runProcess('/usr/bin/git', [
     '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.warnAmbiguousRefs=true',
     '-c', 'credential.helper=', '-c', 'core.askPass=/bin/false',
     // Another user can own the checkout in a job container. Without global config, trust only this path.
-    '-c', `safe.directory=${repository}`, ...args,
+    '-c', `safe.directory=${safeDirectory(repository)}`, ...args,
   ], { cwd: repository, env: gitEnvironment(), timeoutMs: 30_000 });
   if (!acceptedExitCodes.includes(result.exitCode) || result.timedOut || result.interrupted || result.signal)
     throw new Error(`Git ${args[0]} failed. Check the checkout and fetch-depth: 0 for PR/diff scans. ${safeLogLines(result.stderr || result.stdout).join("\n")}`);

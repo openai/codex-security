@@ -69,6 +69,19 @@ test('a checkout owned by another user is trusted, but other repositories are no
   await assert.rejects(git(f.path, ['-C', other.path, 'rev-parse', 'HEAD']), /dubious ownership/);
 });
 
+test('a literal star checkout cannot authorize sibling repositories', async t => {
+  const f = await fixture(t, '*');
+  const sibling = join(dirname(f.path), 'other');
+  await initGitFixture(sibling);
+  const alias = join(dirname(f.path), 'checkout');
+  await symlink(f.path, alias);
+  const select = () => resolveTarget(f.inputs({repository: alias}), f.event(f.base));
+  assert.equal((await select()).repository, f.path);
+  simulateDifferentOwner(t);
+  await assert.rejects(select(), /dubious ownership/);
+  await assert.rejects(git(f.path, ['-C', sibling, 'rev-parse', '--is-inside-work-tree']), /dubious ownership/);
+});
+
 async function divergedBranches(t: TestContext) {
   const f = await fixture(t);
   const app = await f.change();

@@ -35,13 +35,13 @@ try {
   await mkdir(join(root, 'bin'));
   await mkdir(join(root, 'tmp'));
   const nodeLauncher = join(root, 'bin', 'node');
-  await writeNodeLauncher(nodeLauncher, 'synthetic-cli-job');
+  await writeNodeLauncher(nodeLauncher, 'synthetic-cli-job', repository);
   function runtimePaths(home: string) {
     return {root, home, codexHome: join(home, '.codex'), stateDirectory: join(home, 'state'),
       runnerPath, runnerTrackingId: 'synthetic-cli-job', runnerLibraryPath: libraryPath};
   }
   const runtime = runtimePaths(home);
-  const env = runtimeEnvironment(runtime);
+  const env = runtimeEnvironment(runtime, undefined, repository);
   const stripped = {...env, LD_LIBRARY_PATH: undefined};
   await mkdir(runtime.codexHome, {recursive: true, mode: 0o700});
   const git = await initGitFixture(repository);
@@ -193,7 +193,7 @@ try {
       ]) args.push('--codex', override);
       const failure = await promisify(execFile)(process.execPath, [cli, ...args], {
         cwd:repository, timeout:120_000, maxBuffer:8 * 1024 * 1024,
-        env: {...runtimeEnvironment(paths, credentials),
+        env: {...runtimeEnvironment(paths, credentials, repository),
           HTTP_PROXY: endpoint, HTTPS_PROXY: endpoint, ALL_PROXY: endpoint, NO_PROXY: '127.0.0.1'},
       }).then(() => assert.fail('The synthetic request must fail'), error => error);
       assert.equal(failure.code, 2, failure.stderr);
@@ -245,6 +245,12 @@ try {
   assert.equal(mcpEnv.RUNNER_TRACKING_ID, undefined);
   assert.equal(mcpEnv.LD_LIBRARY_PATH, undefined);
   assert.equal(mcpEnv.CODEX_MCP_NODE_PATH, nodeLauncher);
+  const plugin = join(cliPackage, '_bundled_plugin');
+  const selected = execFileSync(join(plugin, mcpConfig.command), ['--check-deep-scan-target'], {
+    cwd: plugin, env: {...mcpEnv, GIT_TEST_ASSUME_DIFFERENT_OWNER: '1'}, encoding: 'utf8',
+    input: JSON.stringify({targetPath: repository, includePaths: ['.'], filePaths: []}),
+  });
+  assert.equal(selected, 'ok');
   const mcpResult = JSON.parse(execFileSync(mcpLauncher, mcpConfig.args, {cwd:repository, env:mcpEnv, encoding:'utf8'}));
   assert.deepEqual(mcpResult, {tracking:'synthetic-cli-job', child:'synthetic-cli-job'});
   const {resolveCodexCommand} = await import(pathToFileURL(join(cliPackage, 'dist/runtime.js')).href);

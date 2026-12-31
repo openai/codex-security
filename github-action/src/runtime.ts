@@ -1,8 +1,9 @@
 import { which } from '@actions/io';
 import fs from 'node:fs';
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { delimiter, isAbsolute, join, resolve, sep } from 'node:path';
 import { runProcess, safeLogLines, type ProcessOptions } from './process.ts';
+import { safeDirectory } from './targets.ts';
 import { cleanupRuntime, MARKER, ROOT_PREFIX } from './runtime-cleanup.ts';
 export { cleanupRuntime } from './runtime-cleanup.ts';
 import runtimeManifest from '../runtime/package.json' with { type: 'json' };
@@ -55,6 +56,18 @@ export interface Runtime {
   runnerLibraryPath?: string;
 }
 
+function gitConfig(repository?: string): Record<string, string> {
+  return {
+    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_COUNT: repository === undefined ? '4' : '5',
+    GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '',
+    GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',
+    GIT_CONFIG_KEY_2: 'core.fsmonitor', GIT_CONFIG_VALUE_2: 'false',
+    GIT_CONFIG_KEY_3: 'core.askPass', GIT_CONFIG_VALUE_3: '/bin/false',
+    ...(repository !== undefined && {GIT_CONFIG_KEY_4: 'safe.directory', GIT_CONFIG_VALUE_4: safeDirectory(repository)}),
+  };
+}
+
 /** Deliberately construct a new environment: never copy process.env. */
 export function runtimeEnvironment(paths: Pick<Runtime, 'root' | 'home' | 'codexHome' | 'stateDirectory' | 'runnerPath' | 'runnerTrackingId' | 'runnerLibraryPath'>, credentials?: ScanCredentials, repository?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
@@ -65,19 +78,8 @@ export function runtimeEnvironment(paths: Pick<Runtime, 'root' | 'home' | 'codex
     XDG_CONFIG_HOME: join(paths.home, '.config'), XDG_CACHE_HOME: join(paths.home, '.cache'),
     CI: 'true', NO_COLOR: '1', TERM: 'dumb', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8',
     CODEX_SECURITY_NO_UPDATE_NOTICE: '1', NO_UPDATE_NOTIFIER: '1',
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
-    GIT_CONFIG_COUNT: '4',
-    GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '',
-    GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',
-    GIT_CONFIG_KEY_2: 'core.fsmonitor', GIT_CONFIG_VALUE_2: 'false',
-    GIT_CONFIG_KEY_3: 'core.askPass', GIT_CONFIG_VALUE_3: '/bin/false',
+    ...gitConfig(repository),
   };
-  if (repository !== undefined) {
-    // The CLI and its Git children need the same checkout trust as targets.ts.
-    env.GIT_CONFIG_COUNT = '5';
-    env.GIT_CONFIG_KEY_4 = 'safe.directory';
-    env.GIT_CONFIG_VALUE_4 = repository;
-  }
   if (paths.runnerTrackingId !== undefined) {
     env.RUNNER_TRACKING_ID = paths.runnerTrackingId;
     env.CODEX_MCP_NODE_PATH = join(paths.root, 'bin', 'node');
@@ -223,10 +225,18 @@ export async function checkSandbox(nodePath: string, cliPath: string, options: P
   }
 }
 
-/** Restore the runner's tracking marker after Codex clears an MCP child's environment. */
-export function writeNodeLauncher(path: string, trackingId: string) {
+/** Codex clears Git settings and the runner tracking marker for MCP children. */
+export function writeNodeLauncher(path: string, trackingId: string | undefined, repository: string) {
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
-  return writeFile(path, `#!/bin/sh\nexport RUNNER_TRACKING_ID=${quote(trackingId)}\nexec ${quote(process.execPath)} "$@"\n`, { mode: 0o700, flag: 'wx' });
+  const tracking = trackingId === undefined ? '' : `export RUNNER_TRACKING_ID=${quote(trackingId)}\n`;
+  // The installer already has its own Git settings without checkout trust.
+  const git = Object.entries(gitConfig(repository)).map(([key, value]) => `  export ${key}=${quote(value)}`).join('\n');
+  return writeFile(path, `#!/bin/sh
+${tracking}if [ -z "$GIT_CONFIG_COUNT" ]; then
+${git}
+fi
+exec ${quote(process.execPath)} "$@"
+`, { mode: 0o700, flag: 'wx' });
 }
 
 export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
@@ -251,8 +261,7 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
     ...(runnerLibraryPath !== undefined && {runnerLibraryPath}) };
   try {
     for (const dir of [home, codexHome, stateDirectory, join(root, 'tmp'), join(root, 'bin'), join(root, 'install')]) await mkdir(dir, { mode: 0o700 });
-    if (runnerTrackingId === undefined) await symlink(nodePath, join(root, 'bin', 'node'));
-    else await writeNodeLauncher(join(root, 'bin', 'node'), runnerTrackingId);
+    await writeNodeLauncher(join(root, 'bin', 'node'), runnerTrackingId, options.repository);
     const env = runtimeEnvironment(paths);
     const source = join(actionRoot, 'runtime');
     const lockPath = await regularFile(join(source, 'package-lock.json'));

@@ -99811,6 +99811,9 @@ function gitEnvironment() {
     GIT_OPTIONAL_LOCKS: "0"
   };
 }
+function safeDirectory(repository) {
+  return repository.endsWith("/*") ? "" : repository;
+}
 async function gitResult(repository, args, acceptedExitCodes = [0]) {
   const result = await runProcess("/usr/bin/git", [
     "-c",
@@ -99827,7 +99830,7 @@ async function gitResult(repository, args, acceptedExitCodes = [0]) {
     "core.askPass=/bin/false",
     // Another user can own the checkout in a job container. Without global config, trust only this path.
     "-c",
-    `safe.directory=${repository}`,
+    `safe.directory=${safeDirectory(repository)}`,
     ...args
   ], { cwd: repository, env: gitEnvironment(), timeoutMs: 3e4 });
   if (!acceptedExitCodes.includes(result.exitCode) || result.timedOut || result.interrupted || result.signal)
@@ -100000,6 +100003,23 @@ function scanCredentials(provider, source) {
   for (const name of AWS_ENVIRONMENT_VARIABLES) if (source[name] !== void 0) environment[name] = source[name];
   return { provider, environment };
 }
+function gitConfig(repository) {
+  return {
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_COUNT: repository === void 0 ? "4" : "5",
+    GIT_CONFIG_KEY_0: "credential.helper",
+    GIT_CONFIG_VALUE_0: "",
+    GIT_CONFIG_KEY_1: "core.hooksPath",
+    GIT_CONFIG_VALUE_1: "/dev/null",
+    GIT_CONFIG_KEY_2: "core.fsmonitor",
+    GIT_CONFIG_VALUE_2: "false",
+    GIT_CONFIG_KEY_3: "core.askPass",
+    GIT_CONFIG_VALUE_3: "/bin/false",
+    ...repository !== void 0 && { GIT_CONFIG_KEY_4: "safe.directory", GIT_CONFIG_VALUE_4: safeDirectory(repository) }
+  };
+}
 function runtimeEnvironment(paths, credentials, repository) {
   const env = {
     PATH: `${(0, import_node_path4.join)(paths.root, "bin")}:${paths.runnerPath ?? "/usr/bin:/bin"}`,
@@ -100018,24 +100038,8 @@ function runtimeEnvironment(paths, credentials, repository) {
     LC_ALL: "C.UTF-8",
     CODEX_SECURITY_NO_UPDATE_NOTICE: "1",
     NO_UPDATE_NOTIFIER: "1",
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_CONFIG_COUNT: "4",
-    GIT_CONFIG_KEY_0: "credential.helper",
-    GIT_CONFIG_VALUE_0: "",
-    GIT_CONFIG_KEY_1: "core.hooksPath",
-    GIT_CONFIG_VALUE_1: "/dev/null",
-    GIT_CONFIG_KEY_2: "core.fsmonitor",
-    GIT_CONFIG_VALUE_2: "false",
-    GIT_CONFIG_KEY_3: "core.askPass",
-    GIT_CONFIG_VALUE_3: "/bin/false"
+    ...gitConfig(repository)
   };
-  if (repository !== void 0) {
-    env.GIT_CONFIG_COUNT = "5";
-    env.GIT_CONFIG_KEY_4 = "safe.directory";
-    env.GIT_CONFIG_VALUE_4 = repository;
-  }
   if (paths.runnerTrackingId !== void 0) {
     env.RUNNER_TRACKING_ID = paths.runnerTrackingId;
     env.CODEX_MCP_NODE_PATH = (0, import_node_path4.join)(paths.root, "bin", "node");
@@ -100168,10 +100172,15 @@ async function checkSandbox(nodePath, cliPath, options, env) {
     throw new Error(message);
   }
 }
-function writeNodeLauncher(path6, trackingId) {
+function writeNodeLauncher(path6, trackingId, repository) {
   const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const tracking = trackingId === void 0 ? "" : `export RUNNER_TRACKING_ID=${quote(trackingId)}
+`;
+  const git2 = Object.entries(gitConfig(repository)).map(([key, value]) => `  export ${key}=${quote(value)}`).join("\n");
   return (0, import_promises3.writeFile)(path6, `#!/bin/sh
-export RUNNER_TRACKING_ID=${quote(trackingId)}
+${tracking}if [ -z "$GIT_CONFIG_COUNT" ]; then
+${git2}
+fi
 exec ${quote(process.execPath)} "$@"
 `, { mode: 448, flag: "wx" });
 }
@@ -100203,8 +100212,7 @@ async function setupRuntime(options) {
   };
   try {
     for (const dir of [home, codexHome, stateDirectory, (0, import_node_path4.join)(root, "tmp"), (0, import_node_path4.join)(root, "bin"), (0, import_node_path4.join)(root, "install")]) await (0, import_promises3.mkdir)(dir, { mode: 448 });
-    if (runnerTrackingId === void 0) await (0, import_promises3.symlink)(nodePath, (0, import_node_path4.join)(root, "bin", "node"));
-    else await writeNodeLauncher((0, import_node_path4.join)(root, "bin", "node"), runnerTrackingId);
+    await writeNodeLauncher((0, import_node_path4.join)(root, "bin", "node"), runnerTrackingId, options.repository);
     const env = runtimeEnvironment(paths);
     const source = (0, import_node_path4.join)(actionRoot, "runtime");
     const lockPath = await regularFile((0, import_node_path4.join)(source, "package-lock.json"));
