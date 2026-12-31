@@ -11,6 +11,8 @@ const dependency = (artifact: string, version = "", extra = "") =>
   `${extra}</dependency>`;
 const pom = (artifact: string, body: string) =>
   `<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>${artifact}</artifactId><version>1.0</version>${body}</project>`;
+const library = (artifact: string, body = "") =>
+  pom(artifact, body).replace("com.acme", "org.example");
 const parent = (path?: string, version = "1.0") =>
   `<parent><groupId>com.acme</groupId><artifactId>root</artifactId><version>${version}</version>${path === undefined ? "" : `<relativePath>${path}</relativePath>`}</parent>`;
 const dependencies = (...entries: string[]) =>
@@ -261,8 +263,6 @@ test("a redeclared dependency gets its missing version from management", async (
 });
 
 test("only skips primary artifacts in the same explicit Maven build", async () => {
-  const library = (artifact: string, body = "") =>
-    pom(artifact, body).replace("com.acme", "org.example");
   const explicitBundle = dependency("bundle", "1.0", "<type>bundle</type>");
   const { declarations, warnings } = await inventory({
     "pom.xml": pom(
@@ -323,6 +323,30 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
     ["org.example:plugin@1.0", ["nested/external/pom.xml"]],
   ]);
   expect(warnings).toEqual([]);
+});
+
+test("a shared Maven consumer needs a matching JAR in every build", async () => {
+  const builds = {
+    "first/pom.xml": pom("first", modules("lib", "../app")),
+    "first/lib/pom.xml": library("lib", "<packaging>bundle</packaging>"),
+    "second/pom.xml": pom("second", modules("lib", "../app")),
+    "app/pom.xml": pom("app", dependencies(dependency("lib", "1.0"))),
+  };
+  const shared = await inventory({
+    ...builds,
+    "second/lib/pom.xml": library("lib", "<packaging>jar</packaging>"),
+  });
+  expect(shared.declarations).toEqual([]);
+  expect(shared.warnings).toEqual([]);
+
+  const partial = await inventory({
+    ...builds,
+    "second/lib/pom.xml": library("lib", "<packaging>pom</packaging>"),
+  });
+  expect(partial.declarations).toEqual([
+    ["org.example:lib@1.0", ["app/pom.xml"]],
+  ]);
+  expect(partial.warnings).toEqual([]);
 });
 
 test("a local Maven module masks only its own version and never masks system JARs", async () => {

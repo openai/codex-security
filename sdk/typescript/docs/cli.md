@@ -1677,9 +1677,12 @@ may appear as external releases. A module shared by multiple
 builds skips an artifact only when all of them supply it. This assumes the
 build starts at the top-level POM. Codex still checks dependencies with a
 classifier or system path and dependencies from independent projects.
-Codex treats a `bundle` module as a JAR producer and still checks explicit
+
+A module with `<packaging>bundle</packaging>` supplies a JAR for dependencies
+that omit the type or specify `<type>jar</type>`. Codex still checks explicit
 `<type>bundle</type>` dependencies because Maven can fetch them from a
 repository before the `package` phase.
+
 Dependencies declared in profiles, dependencies of plugins and transitive
 dependencies are not read.
 
