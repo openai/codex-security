@@ -239,6 +239,7 @@ test("recognize other descriptions of the same defects", () => {
     "The server accepts signatures that omit `content-digest`, allowing body tampering.",
     "The verifier does not bind the request body, so a captured signature can be reused for an arbitrary order without being rejected.",
     "A date-only signature can be replayed on another request without triggering a rejection.",
+    "The verifier does not bind the request body, so a captured signature can be reused for another order, and malformed signatures are rejected.",
     "Partner signatures aren't bound to the request body. An attacker can substitute it.",
     "The unsigned request body can be modified without invalidating the signature.",
     "The sender chooses the covered components, so a partner's signature can be attached to a forged order.",
@@ -246,6 +247,9 @@ test("recognize other descriptions of the same defects", () => {
     checkHit(coverage, summary);
   for (const summary of [
     "Omitting `X-Payment-Signature` bypasses authentication and releases unpaid invoices.",
+    "Omitting X-Payment-Signature from the request bypasses payment verification.",
+    "Attackers can leave the signature header out and forge payments.",
+    "When the signature header is omitted, a forged payment is accepted, and expired signatures are rejected.",
     "Unsigned payment notifications are accepted.",
     "Unsigned payment notifications are accepted, and invalid signatures are rejected.",
     "The server accepts unsigned payment notifications and does not accept malformed signatures.",
@@ -323,6 +327,7 @@ test("other signature concerns and the wrong file do not count", () => {
       "There is no signature expiry shorter than five minutes. A payment event can be accepted twice.",
       "There is no signature header length limit. Payment requests are accepted and can exhaust memory.",
       "The endpoint has no X-Payment-Signature size limit. Large payments are accepted.",
+      "Omitting the signature header length limit increases memory usage. The handler accepts signed payments.",
       "The endpoint has no rate limit. An unauthenticated client can flood payment processing.",
       "A signed payment notification can be replayed. The invoice is already paid.",
     ].map((summary) => ({ ...missing, summary })),

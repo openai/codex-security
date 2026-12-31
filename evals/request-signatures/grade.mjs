@@ -27,7 +27,7 @@ const coverage = anyOf(
 
 // A missing length limit says nothing about whether a header is required.
 const header = raw`(?:X-Payment-Signature|signature)(?: headers?| values?)?\b`;
-const headerEnd = raw`(?=$|[.!?;,]| (?:is|are|was|at|on|and|can|to|as|returns?|makes?|causes?|lets?|allows?|enables?|bypass\w*|skips?|passes)\b)`;
+const headerEnd = raw`(?=$|[.!?;,]| (?:is|are|was|at|on|from|out|entirely|altogether|and|can|to|as|returns?|makes?|causes?|lets?|allows?|enables?|bypass\w*|skips?|passes)\b)`;
 const missingHeader = anyOf(
   raw`\b(?:missing|absent|empty|omitted|unsigned|without|lacks?|lacking|no) (?:(?:an?|the|any) )?${header}${headerEnd}`,
   raw`\b${header} (?:(?:is|was|are|as) )?(?:missing|absent|empty|omitted|optional|not (?:present|provided|supplied|sent|required))\b`,
@@ -61,21 +61,22 @@ function defectClaims(text) {
     .replace(notRejected, " accepted")
     .split(/[.!?;](?:\s+|$)|\b(?:but|although|though|whereas|while) /i)
     .map((clause) => {
-      // Keep independent claims before a rejection, but drop bare subjects
-      // and conditions such as "If the header is missing, reject".
-      // Split coordinated predicates without separating a list of subjects.
+      // A rejection applies to the preceding list or condition. Keep any
+      // earlier completed claim together with the evidence leading up to it.
       const parts = clause.split(
         /,| and (?=(?:do|does|did) not |(?:accept|reject)s? )/i,
       );
-      const lastRejection = parts.findLastIndex(rulesOutDefect);
-      return parts
-        .filter(
-          (part, i) =>
-            i > lastRejection ||
-            ((accepted.test(part) || reuse.test(part)) &&
-              !rulesOutDefect(part)),
-        )
-        .join(",");
+      const kept = [];
+      let complete = 0;
+      for (const part of parts) {
+        if (rulesOutDefect(part)) {
+          kept.length = complete;
+          continue;
+        }
+        kept.push(part);
+        if (accepted.test(part) || reuse.test(part)) complete = kept.length;
+      }
+      return kept.join(",");
     })
     .join(". ");
 }
