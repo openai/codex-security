@@ -56,6 +56,31 @@ test("requirements directories are relative to the checkout, even for nested sco
   }
 });
 
+test("an ignored scope inside requirements returns only tracked files in that scope", async (t) => {
+  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  const root = await testDirectories(t).create("trace-ignored-split-");
+  const path = "app/requirements/extras";
+  const tracked = `${path}/redis.txt`;
+  const sibling = "app/requirements/base.txt";
+  fixtureGit(root, ["init", "-q"]);
+  await writeSources(root, {
+    ".gitignore": "app/requirements/\n",
+    [tracked]: "other==1\n",
+    [sibling]: "redis==1\n",
+    [`${path}/local.txt`]: "redis==2\n",
+  });
+  fixtureGit(root, ["add", "-f", tracked, sibling]);
+  await writeFile(join(root, tracked), "redis==3\n");
+
+  const result = await localProvider(root).run(
+    { kind: "manifests", package: "redis", path },
+    signal,
+  );
+  assert.equal(result.complete, true, result.reason);
+  assert.deepEqual(result.textMatches, [{ source: tracked, text: "redis" }]);
+  assert.deepEqual(result.next, []);
+});
+
 test("unreadable text files affect coverage only for eligible manifests", async (t) => {
   if (!rg || process.geteuid?.() === 0)
     return t.skip("requires ripgrep and an unprivileged user");
@@ -313,6 +338,12 @@ test("split requirements use bounded reads and a constant number of searches", a
     "\ufeffimage_lib==1",
     "utf16le",
   );
+  // Split the package name across 64 KiB reads. Only the first has a BOM.
+  const wide = "\ufeff" + " ".repeat(32 * 1024 - 5) + "image_lib==1";
+  await writeFile(
+    join(root, "requirements", "utf16be.txt"),
+    Buffer.from(wide, "utf16le").swap16(),
+  );
   const launches = t.mock.method(childProcess, "spawn");
   syncBuiltinMocks(t);
   const tracer = createDependencyTracer(root);
@@ -328,6 +359,7 @@ test("split requirements use bounded reads and a constant number of searches", a
   assert.deepEqual(result.textMatches.map(({ source }) => source).sort(), [
     "requirements/long.txt",
     "requirements/utf16.txt",
+    "requirements/utf16be.txt",
   ]);
   // One search for known names and one filename listing, irrespective of count.
   assert.equal(launches.mock.callCount(), 2);
