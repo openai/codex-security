@@ -2,6 +2,7 @@ import type { SQLOutputValue } from "node:sqlite";
 import { isUtf8 } from "node:buffer";
 import { hash } from "node:crypto";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
+import { assertUniqueJsonKeys } from "../json-keys";
 import { join } from "node:path";
 import { findingCandidateId } from "../artifact-scan-draft";
 import { normalizedScanRelativePath } from "../contract-values";
@@ -65,6 +66,7 @@ function candidates(dir: string, inputDigests: Map<string, string>) {
       let row: unknown;
       try {
         row = parseJson(line);
+        assertUniqueJsonKeys(line);
         requireFiniteNumbers(row);
       } catch (cause) {
         throw new Error(
