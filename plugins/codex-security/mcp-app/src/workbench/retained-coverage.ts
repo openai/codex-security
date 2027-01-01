@@ -48,6 +48,7 @@ type Fields = Record<string, unknown>;
 type RecoveryOptions = Partial<CheckpointSelection> & {
   scanMode?: string;
   findingScope?: FindingScope;
+  completed?: boolean;
   ignoreInvalidParent?: boolean;
   modelSource?: string;
 };
@@ -763,6 +764,7 @@ export async function captureSavedResults(
     pendingSnapshots,
     scanMode,
     findingScope,
+    completed,
   } = options;
   const filePaths =
     findingScope && "filePaths" in findingScope
@@ -778,7 +780,9 @@ export async function captureSavedResults(
       : undefined;
   // Check each stopped candidate before reconciliation can hide a malformed
   // or out-of-diff duplicate. Keep the raw selection for deterministic retries.
-  const recoverParent = stoppedDiff || (stopped && scanMode === "standard");
+  // A completed report has already passed these checks.
+  const recoverParent =
+    !completed && (stoppedDiff || (stopped && scanMode === "standard"));
   const discarded: string[] = [];
   async function recoverParentFindings(document: Fields) {
     const draft = { scanId, findings: document.findings };

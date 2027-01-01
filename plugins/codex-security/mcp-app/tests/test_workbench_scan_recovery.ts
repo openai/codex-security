@@ -524,7 +524,7 @@ test(
   },
 );
 
-async function inlineDeep(t: TestContext) {
+async function inlineDeep(t: TestContext, details = {}) {
   const { state, scanDir, scanId, db } = await createDeepScan(t);
   const invoke = scanCommand(state, scanId);
   const manifest = join(scanDir, "scan-manifest.json");
@@ -543,10 +543,61 @@ async function inlineDeep(t: TestContext) {
     },
   });
   await writeJson(join(scanDir, "findings.json"), {
-    findings: [finding("deep", "fixture.py")],
+    findings: [{ ...finding("deep", "fixture.py"), ...details }],
   });
   return { db, scanId, invoke, manifest, scanDir };
 }
+
+async function typedScan(t: TestContext, details: object, diff: boolean) {
+  const { state, targetPath, commit, openDatabase, registerTypedDraft } =
+    await createRepositoryHistory(t);
+  await writeFile(join(targetPath, "fixture.py"), "updated");
+  commit("-qam", "update");
+  const { scanDir, scanId, save } = await registerTypedDraft("typed", {
+    scope: diff ? "." : "fixture.py",
+    complete: false,
+    diff,
+  });
+  await save(true, details);
+  return { db: openDatabase(), scanDir, invoke: scanCommand(state, scanId) };
+}
+
+for (const mode of ["standard", "diff", "deep"] as const)
+  test(
+    `stopping after preparation keeps a ${mode} finding with details that are normalized`,
+    linux,
+    async (t) => {
+      const details = {
+        attackPath: { summary: "Reaches the sink.", assumptions: [] },
+        validation: { summary: "Reproduced.", evidence: "Log", status: null },
+      };
+      const { db, scanDir, invoke } =
+        mode === "deep"
+          ? await inlineDeep(t, details)
+          : await typedScan(t, details, mode === "diff");
+      const path = join(scanDir, "findings.json");
+      invoke("prepare-scan-completion");
+      const sealed = await readFile(path);
+      const stopped = invoke("fail-scan", { message: "stopped" });
+      assert.equal(stopped.scan.resultsRecoveryNeeded, false);
+      const [saved] = stopped.scan.findings;
+      assert.deepEqual(saved.attackPath, { summary: "Reaches the sink." });
+      assert.deepEqual(saved.validation, {
+        summary: "Reproduced.",
+        evidence: ["Log"],
+      });
+      assert.deepEqual(await readFile(path), sealed);
+      assert.deepEqual(invoke("recover-scan-results"), stopped);
+      assert.deepEqual(invoke("preserve-scan-results"), stopped);
+
+      // The stop can write its files and crash before its last transaction.
+      db.exec("UPDATE scans SET seal_manifest_digest=NULL");
+      db.exec("DELETE FROM finding_occurrences");
+      const retried = invoke("recover-scan-results");
+      assert.deepEqual(retried.scan.findings, stopped.scan.findings);
+      assert.deepEqual(await readFile(path), sealed);
+    },
+  );
 
 test(
   "a failed Deep review write leaves the selected finding recoverable",

@@ -165,37 +165,49 @@ export async function createWorkbenchFixture(t: TestContext) {
     registerStandard,
     async registerTypedDraft(
       name: string,
-      { scope, complete }: { scope: "." | "fixture.py"; complete: boolean },
+      {
+        scope,
+        complete,
+        diff = false,
+      }: { scope: "." | "fixture.py"; complete: boolean; diff?: boolean },
     ) {
       const { recordCodexSecurityScanDraftViaWorkbench } = await importSource(
         "src/artifact-scan-draft.ts",
       );
       const { scanDir, scanId, contract } = await registerStandard(
         name,
-        scope === "." ? { kind: "repository", paths: [] } : undefined,
+        diff
+          ? { kind: "refs", paths: [], base: "HEAD~1", head: "HEAD" }
+          : scope === "."
+            ? { kind: "repository", paths: [] }
+            : undefined,
       );
-      await recordCodexSecurityScanDraftViaWorkbench(
-        {
-          root: scanDir,
-          repoRoot: targetPath,
-          scanId,
-          layout: "scan",
-          mode: "standard",
-          scope,
-          status: "running",
-          ...(scope === "." ? { targetRevision: "unversioned" } : {}),
-          targetContract: contract,
-          pluginRoot,
-        },
-        {
-          scanId,
-          complete,
-          findings: [finding("typed", "fixture.py")],
-          reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
-        },
-        runWorkbench,
-      );
-      return { scanDir, scanId };
+      const save = (complete: boolean, details = {}) =>
+        recordCodexSecurityScanDraftViaWorkbench(
+          {
+            root: scanDir,
+            repoRoot: targetPath,
+            scanId,
+            layout: "scan",
+            mode: diff ? "diff" : "standard",
+            scope,
+            status: "running",
+            ...(scope === "." && !diff
+              ? { targetRevision: "unversioned" }
+              : {}),
+            targetContract: contract,
+            pluginRoot,
+          },
+          {
+            scanId,
+            complete,
+            findings: [{ ...finding("typed", "fixture.py"), ...details }],
+            reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+          },
+          runWorkbench,
+        );
+      await save(complete);
+      return { scanDir, scanId, save };
     },
     async registerDraft(name: string, diff?: "working_tree" | "refs") {
       const scan = await registerStandard(

@@ -266,21 +266,22 @@ function deepCompletionInputs(
 
 function verifySealedFindings(
   prepared: PreparedScanFinalization,
-  digest: string | undefined,
-  deep: boolean,
+  sealed: PreparedScanFinalization,
 ) {
+  const digest = sealed.inputDigests.get("findings.json");
   const receipt = prepared.manifest.scan.artifacts.find(
     (row) => row.path === "findings.json",
   );
   if (digest === receipt?.sha256) return;
-  // Replaying checkpoints can serialize 8.0 as 8. Retain the original
-  // decimal spellings only for identical findings and exact sealed bytes.
-  const bytes = deep && readCompletionFile(prepared.scanDir, "findings.json");
+  // Replaying checkpoints can serialize 8.0 as 8 and normalizes details such
+  // as an empty list. Keep the original spellings only if the normalized
+  // findings are identical and the sealed bytes did not change.
+  const bytes = readCompletionFile(prepared.scanDir, "findings.json");
   const original = bytes && parseContractJson(bytes);
   if (
     !bytes ||
     !receipt ||
-    !isDeepStrictEqual(original, prepared.findings) ||
+    !isDeepStrictEqual(sealed.findings, prepared.findings) ||
     hash("sha256", bytes) !== digest ||
     !bytes.equals(canonicalManifestBytes(original))
   )
@@ -362,7 +363,7 @@ export async function prepareRetention(
   let parent: Parent | undefined;
   let extension: ReturnType<typeof extendWorkerSelection>;
   let completionInputs: CheckpointSelection | undefined;
-  let sealedFiles: Map<string, string> | undefined;
+  let sealedReport: PreparedScanFinalization | undefined;
   if (hasSeal) {
     if (!isRecord(manifest?.scan) || manifest.scan.status !== outcome) return;
     if (retained?.replayingRecovery || !unchanged()) {
@@ -401,7 +402,7 @@ export async function prepareRetention(
     const digest = publishedManifestDigest(dir, existing.manifest);
     const review = completed ? finalizedReview(scan, digest) : undefined;
     if (completed && scan.finalized_review_json !== null && !review) return;
-    sealedFiles = existing.inputDigests;
+    sealedReport = existing;
     if (preparedDeep && review) {
       if (!retained) {
         // Inline retries must never infer a selection from a later live head.
@@ -466,6 +467,11 @@ export async function prepareRetention(
       {
         scanMode: String(scan.mode),
         findingScope,
+        // A crash while saving a stop can leave its manifest on a completed report.
+        completed:
+          !!sealed &&
+          (sealed.status === "completed" ||
+            scan.finalized_review_json !== null),
         ignoreInvalidParent: !!missingParent,
         ...selection,
         pendingSnapshots: retained?.pendingOrder
@@ -516,8 +522,8 @@ export async function prepareRetention(
   });
   if (!prepared || prepared.wasSealed !== !parent) return;
   // Keep every input of the previous seal bound until publication.
-  if (sealedFiles) {
-    for (const [name, digest] of sealedFiles) {
+  if (sealedReport) {
+    for (const [name, digest] of sealedReport.inputDigests) {
       if (
         prepared.inputDigests.has(name) &&
         prepared.inputDigests.get(name) !== digest
@@ -525,11 +531,7 @@ export async function prepareRetention(
         throw new Error("Sealed scan input changed during recovery.");
       prepared.inputDigests.set(name, digest);
     }
-    verifySealedFindings(
-      prepared,
-      sealedFiles.get("findings.json"),
-      scan.mode === "deep",
-    );
+    verifySealedFindings(prepared, sealedReport);
   }
   if (!canPreviewFindings(db, id, prepared.findings)) return;
   verifyManifestBinding(scan, prepared.manifest);
@@ -613,6 +615,8 @@ export async function prepareRetention(
           warnings,
           versions,
         );
+        // Index the normalized details, as for a completed CLI or SDK scan.
+        if (sealedReport) prepared.findings = sealedReport.findings;
         const digest = publishedManifestDigest(dir, prepared.manifest);
         if (!parent && digest !== scan.seal_manifest_digest)
           throw new Error(
