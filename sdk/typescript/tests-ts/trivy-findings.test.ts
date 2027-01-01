@@ -406,8 +406,12 @@ test("affected versions of a package in one lockfile share a finding that keeps 
       ],
     },
   });
-  expect(output.findings[1]!.evidence.source_data).not.toHaveProperty(
-    "additional_matches",
+  const other = output.findings[1]!.evidence;
+  expect(other.source_data).not.toHaveProperty("additional_matches");
+  // Editing a finding must not change another advisory on the same package.
+  expect(other.locations![0]).not.toBe(finding!.evidence.locations![0]);
+  expect(other.source_data!["package"]).not.toBe(
+    finding!.evidence.source_data!["package"],
   );
 
   result.Vulnerabilities.reverse();

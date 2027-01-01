@@ -256,6 +256,7 @@ async function prepareGroups(
 ) {
   const { importId } = selection;
   const stored = await selectLocalExternalFindings(selection, dependencies);
+  const skipped = new Set(stored.excluded.map((item) => item.position));
   const groups: StoredFindingsPublicationGroup[] = [];
   const excluded: StoredFindingsPublication["excluded"] = [];
   const bySource = Map.groupBy(stored.findings, ({ provider, sourceKey }) =>
@@ -338,9 +339,12 @@ async function prepareGroups(
     const accepted = new Set(
       projected.findings.map((f) => localId(f.source_finding_id)),
     );
-    const reasons = new Map(
-      projected.excluded.map((f) => [f.source_finding_id, f.reason]),
-    );
+    // An invalid input row can share an ID with a saved occurrence. Only a
+    // new Cloud exclusion explains why that stored version was left out.
+    const reasons = new Map<string | null, string>();
+    for (const item of projected.excluded)
+      if (!skipped.has(item.position))
+        reasons.set(item.source_finding_id, item.reason);
     for (const row of rows) {
       if (!accepted.has(row.sourceFindingId))
         excluded.push({

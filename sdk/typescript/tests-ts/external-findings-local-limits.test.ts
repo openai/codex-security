@@ -303,42 +303,54 @@ test("local reports and findings need only fit in separate JSON strings", () => 
   expect(observations).toEqual(["report", "findings"]);
 });
 
-test("local numeric evidence, repeated Trivy matches and GitHub batches fit in a 64 MiB Node heap", () => {
+function runInNode(entrypoint: string, script: string, heapMiB = 64) {
   const sdk = join(import.meta.dir, "..");
-  function run(entrypoint: string, script: string) {
-    const source = execFileSync(
-      process.execPath,
-      [
-        "build",
-        join(sdk, "src", entrypoint + ".ts"),
-        "--target=node",
-        "--format=cjs",
-        "--packages=external",
-      ],
-      { encoding: "utf8" },
-    );
-    return execFileSync(
-      "node",
-      ["--max-old-space-size=64", "--input-type=commonjs"],
-      {
-        input: `${source}\n{${script}}`,
-        cwd: sdk,
-        encoding: "utf8",
-      },
-    );
-  }
-  const direct = run(
-    "external-import-contract",
-    `
-    const samples = Array.from({length: 400_000}, (_, index) => index % 10);
-    const input = {title: "Samples", severity: "low", source_data: {samples}};
-    const result = module.exports.validateExternalEvidence(input, "local");
-    process.stdout.write(String(result.source_data.samples.length));
-  `,
+  const source = execFileSync(
+    process.execPath,
+    [
+      "build",
+      join(sdk, "src", entrypoint + ".ts"),
+      "--target=node",
+      "--format=cjs",
+      "--packages=external",
+    ],
+    { encoding: "utf8" },
   );
-  expect(direct).toBe("400000");
+  return execFileSync(
+    "node",
+    [`--max-old-space-size=${heapMiB}`, "--input-type=commonjs"],
+    {
+      input: `${source}\n{${script}}`,
+      cwd: sdk,
+      encoding: "utf8",
+    },
+  );
+}
 
-  const trivy = run(
+test("Cloud excludes an oversized Trivy package shared by 200 advisories in a 64 MiB Node heap", () => {
+  const result = runInNode(
+    "trivy-findings",
+    `
+    const report = ${JSON.stringify(trivyReport())};
+    const result = report.Results[0];
+    result.Packages[0].Locations = Array.from({length: 8192}, (_, i) => ({StartLine: i + 1, EndLine: i + 3}));
+    result.Vulnerabilities = Array.from({length: 200}, (_, i) => ({
+      ...result.Vulnerabilities[0], VulnerabilityID: "CVE-2099-" + (1000 + i),
+    }));
+    const {findings, excluded} = module.exports.normalizeTrivyFindings(report, "cloud", ".");
+    process.stdout.write(JSON.stringify([
+      findings.length, excluded.length, new Set(excluded.map(item => item.source_finding_id)).size,
+      excluded.every((item, i) => item.position === i + 1 && item.reason.includes("256 KiB")),
+    ]));
+    `,
+  );
+  expect(JSON.parse(result)).toEqual([0, 200, 200, true]);
+});
+
+test("Trivy retains shared matches locally and rejects oversized evidence after a JSON round trip", async () => {
+  await using temp = await scopedTemporaryDirectory("trivy-replay-");
+  const path = JSON.stringify(join(temp.path, "finding.json"));
+  const trivy = runInNode(
     "trivy-findings",
     `
     const report = ${JSON.stringify(trivyReport())};
@@ -354,6 +366,7 @@ test("local numeric evidence, repeated Trivy matches and GitHub batches fit in a
     const cloud = module.exports.normalizeTrivyFindings(report, "cloud", ".");
     const local = module.exports.normalizeTrivyFindings(report, "local", ".");
     const [group] = local.findings;
+    require("node:fs").writeFileSync(${path}, JSON.stringify(group));
     process.stdout.write(JSON.stringify({
       repeated: [output.read, output.findings.length, positions.length, finding.evidence.locations.length],
       cloud: [cloud.findings.length, cloud.excluded.length, cloud.excluded.every(row => row.reason.includes("256 KiB"))],
@@ -367,6 +380,34 @@ test("local numeric evidence, repeated Trivy matches and GitHub batches fit in a
     local: [1, 1024, 511],
   });
 
+  const replay = runInNode(
+    "stored-finding-projection",
+    `
+    const {source_finding_id: sourceFindingId, evidence} = JSON.parse(require("node:fs").readFileSync(${path}, "utf8"));
+    const row = {provider: "trivy", sourceFindingId, evidence};
+    const projected = module.exports.projectStoredFinding(row, []);
+    process.stdout.write(JSON.stringify(projected));
+    `,
+    128,
+  );
+  expect(JSON.parse(replay)).toMatchObject({
+    findings: [],
+    excluded: [{ reason: expect.stringContaining("256 KiB") }],
+  });
+});
+
+test("local numeric evidence and GitHub batches fit in a 64 MiB Node heap", () => {
+  const direct = runInNode(
+    "external-import-contract",
+    `
+    const samples = Array.from({length: 400_000}, (_, index) => index % 10);
+    const input = {title: "Samples", severity: "low", source_data: {samples}};
+    const result = module.exports.validateExternalEvidence(input, "local");
+    process.stdout.write(String(result.source_data.samples.length));
+  `,
+  );
+  expect(direct).toBe("400000");
+
   for (const kind of ["alert", "advisory"] as const) {
     const alert = kind === "alert";
     const record = alert ? importedAlert() : importedAdvisory();
@@ -376,7 +417,7 @@ test("local numeric evidence, repeated Trivy matches and GitHub batches fit in a
     const samples = alert
       ? "Array(650_000).fill(1)"
       : "Buffer.alloc(512 * 1024)";
-    const retained = run(
+    const retained = runInNode(
       "github-findings",
       `
       const record = ${JSON.stringify(record)};

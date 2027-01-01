@@ -8,6 +8,7 @@ import {
 import { normalizeEndorFindings } from "./endor-findings.js";
 import {
   validateExternalEvidence,
+  validateExternalEvidenceJson,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import type { StoredExternalFinding } from "./external-findings-local.js";
@@ -44,6 +45,9 @@ function* nativeReaders(
     isRecord(data["result"]) &&
     typeof data["scanRoot"] === "string"
   ) {
+    // Cloud can trim typed locations, but must keep the native matches.
+    // A saved JSON round trip has already expanded any shared packages.
+    validateExternalEvidenceJson(data, "cloud");
     const root = data["scanRoot"];
     const additional = data["additional_matches"];
     const matches = [data, ...(Array.isArray(additional) ? additional : [])];

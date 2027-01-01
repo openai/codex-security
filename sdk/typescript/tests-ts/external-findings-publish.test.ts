@@ -6247,6 +6247,40 @@ test("Cloud cannot publish only the smaller sibling of a stored critical Trivy m
   expect(f.posts).toHaveLength(0);
 });
 
+test("stored Trivy exclusions distinguish a rejected input row from its oversized siblings", async () => {
+  const report = trivyReportWithTwoVersions();
+  const rows = report.Results[0]!.Vulnerabilities;
+  const invalid = { ...rows[0]!, PrimaryURL: "https://user@example.invalid" };
+  for (const row of rows)
+    Object.assign(row, { Custom: "x".repeat(150 * 1024) });
+  rows.push(invalid);
+  const cloud = await trivyCloud(report);
+  await using local = await storedPublicationFixture(cloud);
+  for (const position of [3, 1]) {
+    const saved = await local.store(
+      "trivy",
+      normalizeTrivyFindings(report, "local", "."),
+    );
+    expect(saved.excluded).toMatchObject([
+      { position, reason: expect.stringMatching(/credential/i) },
+    ]);
+    const result = await local.prepare({
+      repository: local.repository,
+      importId: saved.importId!,
+    });
+    expect(result.groups).toHaveLength(0);
+    expect(result.excluded).toMatchObject([
+      {
+        id: saved.findings[0]!.id,
+        version: saved.findings[0]!.version,
+        reason: expect.stringContaining("256 KiB"),
+      },
+    ]);
+    rows.reverse();
+  }
+  expect(cloud.state.catalogReads).toBe(0);
+});
+
 test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading", async () => {
   const input = { ...opengrepJson(), results: [] };
   const f = await fixture(input);
