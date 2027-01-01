@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash } from "node:crypto";
 import { type BigIntStats, constants, createReadStream } from "node:fs";
@@ -15,7 +16,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { basename, extname, join, relative } from "node:path";
+import { basename, dirname, extname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { localToolEnvironment } from "../codex-sdk-environment.js";
 import { safeRelativePath } from "../contract-values.js";
@@ -91,7 +92,7 @@ export function localGit(
   metadata?: string,
 ) {
   const env = gitEnvironment(source.environment);
-  return async (...args: string[]) => {
+  const bytes = async (...args: string[]) => {
     source.signal.throwIfAborted();
     const { stdout } = await execFile(
       executablePathForSpawn(source.git),
@@ -113,11 +114,14 @@ export function localGit(
         windowsHide: true,
       },
     );
-    // Never replace invalid bytes in the diff we are about to review and apply.
-    return new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(
-      stdout,
-    );
+    return stdout;
   };
+  // Never replace invalid bytes in the diff we are about to review and apply.
+  const text = async (...args: string[]) =>
+    new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(
+      await bytes(...args),
+    );
+  return Object.assign(text, { bytes });
 }
 
 type Git = ReturnType<typeof localGit>;
@@ -182,7 +186,7 @@ export interface SubmoduleSnapshot {
 
 async function diff(git: Git, commit: string, cached = false) {
   // Canonicalize both new and tracked files independently of solver preferences.
-  return git(
+  const args = (path = ".", ...format: string[]) => [
     "-c",
     "core.quotePath=true",
     "-c",
@@ -191,6 +195,8 @@ async function diff(git: Git, commit: string, cached = false) {
     // solver handoff uses these to refresh the corresponding checkout files.
     "-c",
     "diff.autoRefreshIndex=false",
+    "-c",
+    "diff.exact-bytes.binary=true",
     "diff",
     ...(cached ? ["--cached"] : []),
     "--binary",
@@ -211,11 +217,32 @@ async function diff(git: Git, commit: string, cached = false) {
     "--output-indicator-new=+",
     "--output-indicator-old=-",
     "--output-indicator-context= ",
+    ...format,
     "--end-of-options",
     commit,
     "--",
-    ".",
-  );
+    path,
+  ];
+  const patch = await git.bytes(...args());
+  if (isUtf8(patch)) return patch.toString();
+  // Patches are stored as text. Git's ASCII binary form keeps the exact bytes of
+  // source files in other encodings. Only this command configures the driver,
+  // so git diff still shows the files as text in a role checkout.
+  let rules = "";
+  for (const name of (await git(...args(".", "--name-only", "-z"))).split("\0"))
+    if (name && !isUtf8(await git.bytes(...args(":(top,literal)" + name))))
+      rules += `${JSON.stringify("/" + name.replace(/[\\*?[]/gu, "\\$&"))} diff=exact-bytes\n`;
+  const attributes = (
+    await git(
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-path",
+      "info/attributes",
+    )
+  ).replace(/\r?\n$/u, "");
+  await mkdir(dirname(attributes), { recursive: true });
+  await writeFile(attributes, rules);
+  return git(...args());
 }
 
 function validatePatch(patch: string) {
@@ -462,7 +489,9 @@ export async function checkout(
       await rm(join(repo, ".git"), { recursive: true, force: true });
       await rename(previous.metadata, join(repo, ".git"));
     }
-    if (!reusePatch)
+    if (!reusePatch) {
+      // Rules from the previous patch would change this patch's diff.
+      await rm(join(repo, ".git/info/attributes"), { force: true });
       await git(
         "reset",
         "--quiet",
@@ -470,6 +499,7 @@ export async function checkout(
         "--no-recurse-submodules",
         commit,
       );
+    }
     await git("clean", "-fdX", "--", ".");
   } else {
     await mkdir(repo, { recursive: true });

@@ -82,6 +82,10 @@ using a private Git index. Three independent read-only reviewer sessions
 share that candidate's verified files. The judge uses the same checkouts.
 Later rounds reuse a checkout and retain earlier proposals as diffs.
 
+If a file's diff contains bytes outside UTF-8, such as Latin-1 or Shift JIS
+text, the patch stores that file in Git's binary format, which keeps the exact
+bytes. In a role's checkout, `git diff HEAD` still shows the applied edit as text.
+
 Snapshots and application bypass checkout filters. After the last accepted
 patch in a batch, the CLI rechecks all earlier accepted and existing fixes.
 An edit to a shared helper can undo a fix in a different file. If a saved-scan

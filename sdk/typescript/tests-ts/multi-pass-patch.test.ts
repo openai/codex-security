@@ -1065,6 +1065,36 @@ test("the earlier winner is applied at its reassessed score", async () => {
   expect(f.turns).toHaveLength(11);
 });
 
+test("an earlier winner keeps the bytes of a Latin-1 file that a later round also edited", async () => {
+  const f = await fixture();
+  const path = join(f.repository, "legacy.c");
+  const legacy = (comment: string, size: string) =>
+    Buffer.from(
+      `// ${comment}\n${"\n".repeat(9)}int size = ${size};\n`,
+      "latin1",
+    );
+  await writeFile(path, legacy("Gr\xf6\xdfe", "-1"));
+  git(f.repository, "add", ".");
+  git(f.repository, "commit", "-qm", "Add a Latin-1 file");
+  const rounds = [
+    legacy("Gr\xf6\xdfe", "0"),
+    legacy("Gr\xf6\xdfe in Bytes", "0"),
+  ];
+  f.script.scores = [8, 6, 7];
+  f.script.apply = async (directory) => {
+    await writeFile(join(directory, "value"), "fix\n");
+    await writeFile(join(directory, "legacy.c"), rounds.shift()!);
+  };
+  const { result, exitCode, stderr } = await f.cli([
+    ...serial,
+    "--max-rounds",
+    "2",
+  ]);
+  expect(exitCode, stderr).toBe(0);
+  expect(result.patches[0]).toMatchObject({ acceptedRound: 1, rounds: 2 });
+  expect(await readFile(path)).toEqual(legacy("Gr\xf6\xdfe", "0"));
+});
+
 test("a policy stop during the second judgment cannot apply the provisional first patch", async () => {
   const f = await fixture();
   f.script.scores = [8];

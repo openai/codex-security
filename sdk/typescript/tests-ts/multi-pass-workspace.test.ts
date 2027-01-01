@@ -295,6 +295,39 @@ test("patch capture ignores solver Git filters and index changes", async () => {
   });
 });
 
+test("edits to source files in other encodings keep their bytes and stay readable to reviewers", async () => {
+  const source = await fixture();
+  const name = "src/reçu [1].php";
+  const php = (value: string) =>
+    Buffer.from(
+      `<?php\n// Requ\xeate\nfunction id($id) {\n  return ${value};\n}\n`,
+      "latin1",
+    );
+  await mkdir(join(source.repository, "src"));
+  await writeFile(join(source.repository, name), php("$id"));
+  await writeFile(
+    join(source.repository, ".gitattributes"),
+    "*.php diff=php\n",
+  );
+  git(source.repository, "add", ".");
+  git(source.repository, "commit", "-qm", "Add a Latin-1 file");
+  source.commit = git(source.repository, "rev-parse", "HEAD");
+
+  const patch = await reviewCachedAndFresh(
+    source,
+    async (repo) => {
+      await writeFile(join(repo, name), php("(int) $id"));
+      await writeFile(join(repo, "target.txt"), "reçu\n");
+    },
+    async (repo) => {
+      expect(await readFile(join(repo, name))).toEqual(php("(int) $id"));
+      expect(git(repo, "diff", "HEAD")).toContain("+  return (int) $id;");
+    },
+  );
+  expect(patch.match(/^GIT binary patch$/gmu)).toHaveLength(1);
+  expect(patch).toContain("+reçu\n");
+});
+
 // Model a surviving solver writing just after Git restores the private index.
 async function captureDuringRewrite(
   capturePatch: () => Promise<string>,
