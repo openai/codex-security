@@ -368,30 +368,38 @@ test("GitHub checkout URLs allow a single HTTPS login and known ssh aliases", as
 });
 
 test.each([
+  ["https://gitlab.com/example/app.git", "https://gitlab.com/example/app"],
+  ["git@gitlab.com:example/app.git", "https://gitlab.com/example/app.git"],
   [
-    "https://example@dev.azure.com/example/project/_git/app",
-    "https://dev.azure.com/example/project/_git/app",
+    "https://gitlab-ci-token:job@gitlab.com/example/app.git",
+    "https://gitlab.com/example/app.git",
   ],
+  [
+    "ssh://git@bitbucket.org/example/app.git",
+    "https://bitbucket.org/example/app.git",
+  ],
+  ["git@bitbucket.org:example/app.git", "http://bitbucket.org/example/app"],
   [
     "https://user@bitbucket.org/example/app.git",
     "https://bitbucket.org/example/app.git",
   ],
   [
-    "https://gitlab-ci-token:job@gitlab.com/example/app.git",
-    "https://gitlab.com/example/app.git",
+    "git@ssh.dev.azure.com:v3/example/project/app",
+    "https://dev.azure.com/example/project/_git/app",
   ],
-])(
-  "checkout remote %s matches a report without its login",
-  async (remote, source) => {
-    await using checkout = await trivyCheckout(remote);
-    const prepare = (url: string) =>
-      checkout.prepareNormalized(normalize(repositoryReport(".", url)));
-    expect((await prepare(source)).preview.findings).toHaveLength(1);
-    await expect(prepare(source.replace("app", "other"))).rejects.toThrow(
-      mismatch,
-    );
-  },
-);
+  [
+    "https://example@dev.azure.com/example/project/_git/app",
+    "https://dev.azure.com/example/project/_git/app",
+  ],
+])("checkout remote %s matches a report from %s", async (remote, source) => {
+  await using checkout = await trivyCheckout(remote);
+  const prepare = (url: string) =>
+    checkout.prepareNormalized(normalize(repositoryReport(".", url)));
+  expect((await prepare(source)).preview.findings).toHaveLength(1);
+  await expect(prepare(source.replace("app", "other"))).rejects.toThrow(
+    mismatch,
+  );
+});
 
 test("a single-letter fetch host is a drive on Windows", async () => {
   await using checkout = await trivyCheckout("g:/srv/other.git");
