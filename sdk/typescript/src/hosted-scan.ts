@@ -27,6 +27,7 @@ import { z } from "zod";
 import { CodexSecurity, type CodexSecuritySurface } from "./api.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { errorMessage, ScanInterruptedError } from "./errors.js";
+import { runWorkbench } from "./runtime.js";
 import {
   abortable,
   DiffTarget,
@@ -244,6 +245,18 @@ function hostedScanEnvironment(stateDirectory: string): Record<string, string> {
   return environment;
 }
 
+/**
+ * Variables that tell Git which user configuration to read. On Windows,
+ * Node.js passes the profile folders to child processes by itself.
+ */
+function gitConfigurationEnvironment() {
+  return Object.fromEntries(
+    Object.entries(process.env).filter(([name]) =>
+      /^(?:HOME|XDG_CONFIG_HOME|GIT_CONFIG_\w+)$/iu.test(name),
+    ),
+  );
+}
+
 export interface HostedScanOptions extends ScanExecutionOptions {
   executor: ScanExecutor;
   /** @deprecated Automatic owner reports validate scan hints without additional inference. */
@@ -381,6 +394,20 @@ export async function runHostedScanInternal(
         },
         onEvent,
       },
+      // Git in the workbench must accept the checkout that Git accepted above.
+      // The executor has its own configuration, so its request omits this one.
+      runWorkbench: (command, args, input) =>
+        runWorkbench(
+          {
+            ...command,
+            environment: {
+              ...gitConfigurationEnvironment(),
+              ...command.environment,
+            },
+          },
+          args,
+          input,
+        ),
       createCodex() {
         throw new Error("Local inference is unavailable in hosted mode.");
       },

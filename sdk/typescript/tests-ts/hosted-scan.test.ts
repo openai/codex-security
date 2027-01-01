@@ -11,6 +11,7 @@ import {
   stat,
   symlink,
   unlink,
+  writeFile,
 } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { buildNodeModule } from "./support/test-subprocess.js";
@@ -1134,6 +1135,52 @@ test("a changed checkout cannot produce accepted completed output", async () => 
   });
   expect(result.severityRubric).toEqual(severityRubric);
 });
+
+test.skipIf(process.platform === "win32").each(["paths", "diff"])(
+  "a hosted scan accepts a checkout of another account that safe.directory trusts (%s)",
+  async (scope) => {
+    const input = await fixture();
+    if (scope === "diff") {
+      delete input.scope;
+      input.baseRevision = input.revision;
+      git(input.repository, "rm", "-q", "service-a/index.ts");
+      git(input.repository, "commit", "-qm", "remove file");
+      input.revision = git(input.repository, "rev-parse", "HEAD");
+    }
+    const home = await temporaryDirectory();
+    // CI images can trust every directory in the system configuration.
+    await writeFile(
+      join(home, "git"),
+      `#!/bin/sh
+export GIT_CONFIG_NOSYSTEM=1 GIT_TEST_ASSUME_DIFFERENT_OWNER=1
+exec "${Bun.which("git")}" "$@"
+`,
+      { mode: 0o755 },
+    );
+    await writeFile(join(home, ".gitconfig"), "[safe]\n\tdirectory = *\n");
+    const { messages, code, stderr } = await runHostCli(
+      process.execPath,
+      [join(import.meta.dirname, "../src/cli.ts"), "scan", "--host"],
+      { id: "run", method: "run", params: input },
+      async (message, send) => {
+        if (message.method !== "execution.run") return;
+        // The executor keeps its own home directory and Git configuration.
+        expect(message.params.runtime.environment).not.toHaveProperty("HOME");
+        await writeDraft(message.params);
+        send({ id: message.id, result: receipt(message.params) });
+      },
+      {
+        env: {
+          HOME: home,
+          PATH: [home, process.env["PATH"]].join(delimiter),
+          TMPDIR: process.env["TMPDIR"],
+        },
+      },
+    );
+    expect(code, stderr || JSON.stringify(messages.at(-1))).toBe(0);
+    expect(messages.at(-1).result.status).toBe("completed");
+  },
+);
 
 test("a frozen diff base is sufficient and cannot be narrowed or overridden", async () => {
   const params = await fixture();
