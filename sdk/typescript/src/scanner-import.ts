@@ -781,6 +781,23 @@ export function appendFinding(
   }
 }
 
+// A reader can group nonadjacent input rows into one finding.
+const sourcePositions = new WeakMap<
+  readonly unknown[],
+  ReadonlyMap<string, readonly number[]>
+>();
+
+export function setSourcePositions(
+  findings: readonly unknown[],
+  positions: ReadonlyMap<string, readonly number[]>,
+) {
+  sourcePositions.set(findings, positions);
+}
+
+export function getSourcePositions(findings: unknown) {
+  return Array.isArray(findings) ? sourcePositions.get(findings) : undefined;
+}
+
 /** Validate each scanner projection only after resolving ambiguous source identities. */
 export function normalizeScannerFindings<T>(
   records: T[],

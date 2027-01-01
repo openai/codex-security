@@ -4,7 +4,7 @@ import {
   prepareCrowdStrikeCloudReport,
   type StoredFindingVersion,
 } from "./external-findings-local.js";
-import { readScannerJson } from "./scanner-import.js";
+import { getSourcePositions, readScannerJson } from "./scanner-import.js";
 import { z } from "zod";
 import { hash, randomUUID } from "node:crypto";
 import {
@@ -67,7 +67,6 @@ import {
 import { notify } from "./value.js";
 import { isWizPackageFinding } from "./wiz-findings.js";
 import { wizCsvRepositoryUrl, wizFindingRepository } from "./wiz-repository.js";
-import { getOpenGrepSourcePositions } from "./opengrep-findings.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import { retainedGitHubRepository } from "./github-findings.js";
 import {
@@ -986,7 +985,7 @@ function normalizedPublicationInput(
   checkFindingProvider(current, provider);
   return {
     current,
-    sourcePositions: getOpenGrepSourcePositions(ownData(input, "findings")),
+    sourcePositions: getSourcePositions(ownData(input, "findings")),
   };
 }
 

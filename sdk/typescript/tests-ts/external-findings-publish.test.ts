@@ -6165,6 +6165,22 @@ test("repository severity exclusions identify every original OpenGrep trace", as
   expect(f.posts).toHaveLength(0);
 });
 
+test("repository severity exclusions identify every copy of a Snyk record", async () => {
+  const project = { ...snykJson(), packageManager: "nuget" };
+  const [high] = project.vulnerabilities;
+  const low = { ...high!, id: "SNYK-EXAMPLE-2", severity: "low" };
+  const f = await fixture([
+    { ...project, vulnerabilities: [low, high] },
+    { ...project, vulnerabilities: [high, low] },
+  ]);
+  f.state.catalogHeaders["Codex-Security-Repository-Import-Severities"] =
+    "high";
+  const { preview } = await f.prepareFile({ ...options, provider: "snyk" });
+  expect(preview.read).toBe(4);
+  expect(preview.findings.map((f) => f.evidence.severity)).toEqual(["high"]);
+  expect(preview.excluded.map(({ position }) => position)).toEqual([1, 4]);
+});
+
 test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading", async () => {
   const input = { ...opengrepJson(), results: [] };
   const f = await fixture(input);
