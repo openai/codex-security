@@ -84,6 +84,10 @@ const expectedRejection = new RegExp(
   raw`\b(?:instead of|rather than|should|must|supposed to) ${reject}`,
   "gi",
 );
+const confirmedExpected = new RegExp(
+  raw`\b(?:should|must|supposed to) ${reject}[^.!?]*(?:,\s*which it does|\band (?:it )?does|\bas expected)\b`,
+  "i",
+);
 const rulesOutDefect = anyOf(
   reject,
   raw`\b(?:401|rejections?|returns? false|(?:is|are) invalid|no (?:unsigned|empty|date[- ]only))\b`,
@@ -101,9 +105,9 @@ const predicate = anyOf(
 );
 const reference = raw`(?:it|them|(?:the|that|this|these|those|such) (?:requests?|signatures?|orders?|payments?|attempts?|replays?))\b`;
 const refersBack = anyOf(
-  raw`(?:${reject}|accept|allow|permit|process|authori[sz]e) ${reference}(?! (?:only )?(?:if|when|that)\b)`,
-  raw`^\s*${reference} (?:is|are|was|were|gets?|fails?)\b`,
-  raw`\breturns? (?:false|(?:an? )?(?:HTTP )?401)\b(?! (?:for|if|when|on)\b)`,
+  raw`(?:${reject}|accept|allow|permit|process|authori[sz]e) ${reference}(?! (?:only )?(?:if|when|that)\b| with (?:an? )?(?:invalid|malformed|expired|bad)\b)`,
+  raw`^\s*${reference} (?:is|are|was|were|will|would|gets?|fails?)\b(?!.*\bonly (?:if|when)\b)`,
+  raw`^\s*(?:${reference}|(?:the )?(?:server|handler|verifier|service|endpoint|app))\b[^.]*\breturns? (?:false|(?:an? )?(?:HTTP )?401)\b(?! (?:for|if|when|on|only)\b)`,
 );
 
 function* clauses(sentence) {
@@ -126,7 +130,7 @@ function makesClaim(text) {
   // A condition needs an affirmative result. A relative clause modifying
   // a list item ("signatures that allow replay") is not the list's verb.
   if (/^(?:if|when|whenever|unless)\b/i.test(text))
-    return affirmative.test(text);
+    return affirmative.test(text) || accepted.test(text);
   return predicate(text.split(/\b(?:that|which)\b/i, 1)[0]);
 }
 
@@ -134,7 +138,9 @@ function resolvesAttempt(claim, outcome) {
   return (
     refersBack(outcome) ||
     (dateOnly(claim) && dateOnly(outcome)) ||
-    (missingHeader(claim) && missingHeader(outcome))
+    (missingHeader(claim) && missingHeader(outcome)) ||
+    ((dateOnly(claim) || coverage(claim)) &&
+      (coverage(outcome) || /\bforged (?:orders?|requests?)\b/i.test(outcome)))
   );
 }
 
@@ -143,10 +149,12 @@ function defectClaims(text) {
   for (const sentence of text.split(/[.!?;](?:\s+|$)/)) {
     let pending = "";
     let first = true;
-    // Recommendations count as context only alongside an asserted outcome.
-    const assertion = affirmative.test(sentence)
-      ? sentence.replace(expectedRejection, "")
-      : sentence;
+    // Recommendations count as context only alongside an asserted outcome,
+    // unless the sentence explicitly confirms the expected check runs.
+    const assertion =
+      affirmative.test(sentence) && !confirmedExpected.test(sentence)
+        ? sentence.replace(expectedRejection, "")
+        : sentence;
     for (const clause of clauses(assertion)) {
       const part = clause
         .replace(notRejected, " accepts")
