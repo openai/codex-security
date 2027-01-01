@@ -367,6 +367,32 @@ test("GitHub checkout URLs allow a single HTTPS login and known ssh aliases", as
     expect((await prepare(remote)).preview.findings).toHaveLength(1);
 });
 
+test.each([
+  [
+    "https://example@dev.azure.com/example/project/_git/app",
+    "https://dev.azure.com/example/project/_git/app",
+  ],
+  [
+    "https://user@bitbucket.org/example/app.git",
+    "https://bitbucket.org/example/app.git",
+  ],
+  [
+    "https://gitlab-ci-token:job@gitlab.com/example/app.git",
+    "https://gitlab.com/example/app.git",
+  ],
+])(
+  "checkout remote %s matches a report without its login",
+  async (remote, source) => {
+    await using checkout = await trivyCheckout(remote);
+    const prepare = (url: string) =>
+      checkout.prepareNormalized(normalize(repositoryReport(".", url)));
+    expect((await prepare(source)).preview.findings).toHaveLength(1);
+    await expect(prepare(source.replace("app", "other"))).rejects.toThrow(
+      mismatch,
+    );
+  },
+);
+
 test("a single-letter fetch host is a drive on Windows", async () => {
   await using checkout = await trivyCheckout("g:/srv/other.git");
   const prepare = () => checkout.fromFile(trivyReport());

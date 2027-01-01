@@ -103,13 +103,18 @@ function comparableGitHubRemote(
   return normalized;
 }
 
+// Trivy omits the login of an HTTPS remote. Like GitHub, these hosts identify a
+// repository by host and path.
+const publicHostLogin =
+  /^(https?:\/\/)[^/\\?#@]+@(?=(?:gitlab\.com|bitbucket\.org|dev\.azure\.com)\/)/u;
+
 export function trivyRemoteKey(
   remote: string,
   cloudRepositoryUrl?: string,
   checkout = false,
 ): string {
   const normalized = comparableGitHubRemote(remote, cloudRepositoryUrl);
-  if (!normalized) return remote;
+  if (!normalized) return remote.replace(publicHostLogin, "$1");
   // GitHub identifies an HTTPS repository by host and path. Other Git servers
   // may use the HTTP username to select the repository.
   const url = checkout
