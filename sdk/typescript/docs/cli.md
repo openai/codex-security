@@ -2573,6 +2573,10 @@ replacement checkouts without a matching marker are preserved. Fresh attempts
 keep the checkout name but use a separate directory for each retry. Scoped
 checkouts remain until the campaign records their resolved paths in the ledger.
 
+If you delete or move a campaign's output directory, its attempts stay in the
+scan history. A new campaign in the same location skips those attempt numbers
+and starts, for example, with `attempt-2`.
+
 To reuse a completed result, the CLI verifies the saved contract, original
 request and manifest seal against the private scan registration. If the original
 request cannot be verified, restore the registration and receipt or use

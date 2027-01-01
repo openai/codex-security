@@ -109,6 +109,7 @@ import { workflowDigest, scanRequestDigest } from "./finding-workflow.js";
 import type { ScanResult } from "./result.js";
 import {
   readRegisteredScanAuthority,
+  registeredScanDirectories,
   type RegisteredScanAuthority,
 } from "./saved-scan-bootstrap.js";
 import { explicitlyCanceled } from "./scan-executor.js";
@@ -661,6 +662,7 @@ async function runCampaign(
     return receiptTail;
   }
 
+  const removedAttempts = await readRemovedAttempts(output, options);
   let next = 0;
   const worker = async (
     security: Pick<CodexSecurity, "run" | "close">,
@@ -680,11 +682,14 @@ async function runCampaign(
       let operationId = history?.scan?.operationId;
       let maxAttempt = history?.maxAttempt ?? 0;
       const nextAttempt = () => {
-        if (maxAttempt === Number.MAX_SAFE_INTEGER)
-          throw new AttemptNumberExhaustedError(
-            `No more attempt numbers are available for ${task.id}. Start a separate campaign in a new --output-dir.`,
-          );
-        return ++maxAttempt;
+        do {
+          if (maxAttempt === Number.MAX_SAFE_INTEGER)
+            throw new AttemptNumberExhaustedError(
+              `No more attempt numbers are available for ${task.id}. Start a separate campaign in a new --output-dir.`,
+            );
+          maxAttempt += 1;
+        } while (removedAttempts.has(attemptPath(maxAttempt)));
+        return maxAttempt;
       };
       let recoveryAttempt = history?.scan?.attempt ?? 0;
       const artifactRoot = join(output, "artifacts", task.id);
@@ -1656,6 +1661,25 @@ function attemptNumber(name: string) {
   if (!match) return;
   const attempt = Number(match[1]);
   return Number.isSafeInteger(attempt) ? attempt : undefined;
+}
+
+// A new checkout cannot take over the recorded path of an earlier one. Find the
+// recorded attempts whose directory is gone, so that new ones skip their numbers.
+async function readRemovedAttempts(
+  output: string,
+  { environment, signal }: MultiscanOptions,
+) {
+  const removed = new Set<string>();
+  for (const directory of await registeredScanDirectories(
+    join(output, "artifacts"),
+    environment ?? process.env,
+  )) {
+    signal?.throwIfAborted();
+    // Do not pass over an attempt that still has its directory. It may need --recover.
+    if (!(await lstat(directory).catch(nullIfMissingPath)))
+      removed.add(directory);
+  }
+  return removed;
 }
 
 async function readReceipts(

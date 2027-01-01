@@ -5,6 +5,8 @@ import {
   cp,
   mkdir,
   readFile,
+  rename,
+  rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -149,6 +151,31 @@ async function fixture(
     runs: () => runs,
   };
 }
+
+test("a new campaign skips only the recorded attempts of a deleted one", async () => {
+  const campaign = await fixture();
+  const { options, ledger, root } = campaign;
+  const artifacts = join(options.outputDir, "artifacts", "repo");
+  const moved = join(root, "moved");
+  for (const attempt of [1, 2, 3]) {
+    await campaign.expectCompleted();
+    expect(await results(ledger)).toMatchObject([
+      { attempt, outputDir: join(artifacts, `attempt-${attempt}`) },
+    ]);
+    await campaign.expectCompleted(1);
+    if (attempt === 2) await rename(options.outputDir, moved);
+    else await rm(options.outputDir, { recursive: true });
+  }
+
+  // Attempt 2 is back without its receipt, as after a crash.
+  await rename(moved, options.outputDir);
+  await rm(ledger);
+  expect(await campaign.run()).toMatchObject({ completed: 0, failed: 1 });
+  expect(await results(ledger)).toMatchObject([
+    { attempt: 2, error: expect.stringContaining("--recover") },
+  ]);
+  expect(campaign.runs()).toBe(3);
+});
 
 test("concurrent campaigns retain independent invocation authority during reuse and recovery", async () => {
   const ambientState = process.env["CODEX_SECURITY_STATE_DIR"];

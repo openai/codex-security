@@ -8,7 +8,7 @@ import type { JsonValue } from "./config.js";
 import { environmentEntry } from "./auth.js";
 import { inspectTrustedExecutable } from "./trusted-executable.js";
 import { access } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import {
   gitHistoryIdentity,
   gitMarkerRoot,
@@ -318,6 +318,22 @@ export async function readRegisteredScanAuthority(
       throw new CodexSecurityError("Invalid saved bulk scan recipe.");
     return { ...scan, recipe };
   });
+}
+
+/** List output directories in the scan history, even if their files are gone. */
+export async function registeredScanDirectories(
+  parent: string,
+  environment: ProcessEnvironment,
+): Promise<string[]> {
+  const directories = await readExistingSnapshot(environment, (database) => {
+    if (!tableColumns(database, "scans").has("scan_dir")) return [];
+    return readRows<{ scan_dir: string }>(
+      database,
+      "SELECT scan_dir FROM scans WHERE instr(scan_dir, ?) = 1",
+      parent + sep,
+    );
+  });
+  return directories?.map((row) => row.scan_dir) ?? [];
 }
 
 export type RegisteredScan = { id: string; options: WorkbenchCommandOptions };
