@@ -468,3 +468,12 @@ describe("Continuum validation provider", () => {
     });
   });
 });
+
+test("a long finding title keeps whole characters in the Continuum report", async () => {
+  const title = "A".repeat(159) + "\u{1F512} token leak";
+  const result = await provider().validate({ ...finding, title }, context);
+  const heading = result
+    .report!.split("\n")
+    .find((line) => line.startsWith("**"));
+  expect(heading).toBe(`**${"A".repeat(159)}**`);
+});

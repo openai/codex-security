@@ -85,7 +85,11 @@ function object(value: unknown): Record<string, unknown> {
 }
 
 function safeText(value: unknown, limit = 320): string {
-  return (text(value) ?? "not returned").replace(/\s+/gu, " ").slice(0, limit);
+  // Keep whole characters: an emoji at the limit must not leave half a surrogate pair.
+  return (text(value) ?? "not returned")
+    .replace(/\s+/gu, " ")
+    .slice(0, limit)
+    .replace(/[\uD800-\uDBFF]$/u, "");
 }
 
 function severityLevel(finding: AnyFinding): string {
