@@ -25,7 +25,7 @@ const mixedUsage = {
 const pricingPage = "https://developers.openai.com/api/docs/pricing";
 const docs = "https://developers.openai.com/api/docs/models/";
 const aws =
-  "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json";
+  "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261222182239/index.json";
 const card =
   "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-";
 const dec24 = "2026-12-24";
@@ -56,7 +56,6 @@ const gpt62Cyber = prices([40, 2, 50, 200], [80, 4, 100, 300]);
 const aws56Sol = prices([5.5, 0.55, 6.875, 33], [11, 1.1, 13.75, 49.5]);
 const aws6Sol = prices([2.2, 0.22, 2.75, 11], [4.4, 0.44, 5.5, 16.5]);
 const aws61Sol = prices([2.2, 0.11, 2.75, 11], [4.4, 0.22, 5.5, 16.5]);
-const awsBlue56Sol = prices([4.4, 0.44, 5.5, 22], [8.8, 0.88, 11, 33]);
 const aws56Cyber = prices([13.75, 1.375, 17.1875, 82.5]);
 const awsBlue6Luna = prices(
   [0.11, 0.011, 0.1375, 0.55],
@@ -65,7 +64,14 @@ const awsBlue6Luna = prices(
 const aws6Cyber = prices([22, 2.2, 27.5, 110], [44, 4.4, 55, 165]);
 
 // Minimum and maximum USD for mixedUsage. Reasoning is included in output.
-for (const [model, [short, long], min, max, source, asOf = "2026-12-04"] of [
+for (const [
+  model,
+  [short, long],
+  min,
+  max,
+  source,
+  asOf = source === aws ? "2027-01-01" : "2026-12-04",
+] of [
   ["gpt-5.5", gpt55, 7.1, 12.7, docs + "gpt-5.5"],
   ["gpt-5.5-2026-04-23", gpt55, 7.1, 12.7, docs + "gpt-5.5"],
   ["gpt-6-sol", gpt6Sol, 2.79, 5.08, docs + "gpt-6-sol"],
@@ -89,13 +95,7 @@ for (const [model, [short, long], min, max, source, asOf = "2026-12-04"] of [
   ["openai.gpt-6-sol", aws6Sol, 3.069, 5.588, card + "6-sol.html"],
   ["openai.gpt-6.1-sol", aws61Sol, 3.047, 5.544, card + "6-1-sol.html"],
   ["global.openai.gpt-6-sol", gpt6Sol, 2.79, 5.08, card + "6-sol.html"],
-  [
-    "openai.gpt-daybreak-blue-5.6-sol",
-    awsBlue56Sol,
-    6.138,
-    11.176,
-    card + "daybreak-blue-56-sol.html",
-  ],
+  ["openai.gpt-daybreak-blue-5.6-sol", aws56Sol, 8.2225, 14.795, aws],
   ["openai.gpt-5.6-cyber", aws56Cyber, 20.55625, null, card + "56-cyber.html"],
   ["openai.gpt-daybreak-blue-6-sol", aws6Sol, 3.069, 5.588, aws],
   ["openai.gpt-daybreak-blue-6-luna", awsBlue6Luna, 0.15345, 0.2794, aws],
