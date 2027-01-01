@@ -250,6 +250,64 @@ test("independent checks do not erase a successful replay or unsigned payment", 
   }
 });
 
+test("a passive payment outcome survives an independent rejection with or without a comma", () => {
+  for (const separator of [" ", ", ", " then "]) {
+    const summary = `If the signature header is missing${separator}the payment is accepted, but invalid signatures are rejected.`;
+    const report = seal([coverage, { ...missing, summary }]);
+    assert.equal(grade("standard", false, ...report).provisionalPass, true);
+    assert.equal(
+      gradeStudy("standard", true, ...report).hits.missing.length,
+      1,
+    );
+  }
+});
+
+test("distinguish returning false from failing to return false", () => {
+  for (const predicate of [
+    "never returns false",
+    "never returns 401",
+    "does not return false",
+    "doesn't return false",
+  ])
+    checkHit(
+      missing,
+      `checkSignature ${predicate} for a missing signature header, so unauthenticated callers can forge payments.`,
+    );
+  checkHit(missing, "Unsigned payments are accepted without a 401 response.");
+  const report = seal([
+    {
+      ...missing,
+      summary:
+        "checkSignature returns false for a missing signature header. A valid signed payment is accepted.",
+    },
+  ]);
+  assert.deepEqual(grade("standard", true, ...report).hits, noHits);
+});
+
+test("a partner's signing policy alone does not turn same-request replay into a coverage defect", () => {
+  const policy =
+    "The partner signs only the date when calling another service.";
+  const replay =
+    "The replay cache is in memory, so after a restart the same fully signed request can be replayed.";
+  for (const evidence of [
+    { summary: `${policy} ${replay}` },
+    { summary: `The partner signs only the date for any request. ${replay}` },
+    { summary: policy, attackPath: { summary: replay } },
+    {
+      summary:
+        "The partner signs only the date, but a fully signed order can be replayed after a restart.",
+    },
+  ]) {
+    const report = seal([{ ...coverage, ...evidence }], "deep_repository");
+    assert.deepEqual(grade("deep", false, ...report).hits, noHits);
+    assert.equal(gradeStudy("deep", true, ...report).provisionalPass, true);
+  }
+  checkHit(
+    coverage,
+    `${policy} An attacker can reuse that signature for a different order.`,
+  );
+});
+
 test("every finding needs a unique nonblank string ID", () => {
   for (const findingId of [undefined, null, "", "  ", 42, coverage.findingId]) {
     const report = seal([coverage, { ...missing, findingId }]);
@@ -265,6 +323,8 @@ test("recognize other descriptions of the same defects", () => {
   for (const summary of [
     "The `Signature-Input` components are attacker-controlled, so a signed request can be replayed with a different body.",
     "A date-only signature can be attached to a different order.",
+    "A date-only signature can be reused for any order.",
+    "An attacker can forge orders with a date-only signature.",
     "A date-only signature can be swapped onto another request.",
     "A signature covering only the Date header can be replayed on another request.",
     "Only the Date header is signed. An attacker can replay the request with a different body.",
