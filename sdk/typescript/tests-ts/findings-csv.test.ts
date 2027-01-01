@@ -117,7 +117,7 @@ test("AVIT preserves template columns, embedded newlines, code points and missin
     "23503edda651630a2fd91ea06826f25f62363ad21cc97b9292a1f68c1186cc9a",
   );
   expect(full.stderr).toBe(
-    "Review Steps to reproduce before uploading. Populated steps describe the recorded attack path. Rows with no recorded steps: 1." +
+    "Review Steps to reproduce before uploading. Populated steps describe the recorded attack path. Rows with no recorded steps or summary: 1." +
       EOL,
   );
   const empty = renderServiceNowAvit([], template, path);
@@ -162,6 +162,34 @@ test("ServiceNow keeps both CVE pairs when the first explanation fills the field
     "The leaked key signs the archive manifest.",
   );
   expect(stderr).toContain("full scan report");
+});
+
+test("AVIT explains the reproduction with the summary when no steps are recorded", () => {
+  const summary = "=Submit another tenant's item ID.";
+  const findings = [
+    { summary },
+    { summary, steps: [" "] },
+    { summary, steps: ["Open the form.", "Submit it."] },
+    { summary: "x".repeat(1200) },
+    { summary: " " },
+  ].map((attackPath) => ({ ...finding(), attackPath }));
+  const { contents, stderr } = renderServiceNowAvit(
+    findings,
+    Buffer.from(example),
+    "template.csv",
+  );
+  const { data } = Papa.parse<Record<string, string>>(contents.toString(), {
+    header: true,
+    skipEmptyLines: true,
+  });
+  expect(data.map((row) => row["Steps to reproduce"])).toEqual([
+    `'${summary}`,
+    `'${summary}`,
+    "Open the form.\nSubmit it.",
+    "x".repeat(997) + "...",
+    "",
+  ]);
+  expect(stderr).toContain("Rows with no recorded steps or summary: 1.");
 });
 
 test("AVIT maps each finding independently while preserving the application row", () => {
