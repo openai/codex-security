@@ -491,6 +491,14 @@ async function extractDocx(
         paragraph?.wordName === "p"
       )
         paragraph.deletedBreak = true;
+      // A drop cap frame displays its letter at the start of the next paragraph.
+      if (
+        wordName === "framePr" &&
+        parent?.wordName === "pPr" &&
+        elements.at(-2)?.wordName === "p" &&
+        ["drop", "margin"].includes(wordAttribute(attributes, "dropCap"))
+      )
+        elements.at(-2)!.deletedBreak = true;
       const ignored =
         parent?.ignored ||
         // Paragraph tab stops use w:tab elements inside w:tabs.

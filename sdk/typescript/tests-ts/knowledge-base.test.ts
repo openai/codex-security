@@ -543,6 +543,16 @@ test.each([
       "<w:t> After.</w:t></w:r></w:p>",
     "Before Rule 12700.\nRule 12700. After.\n",
   ],
+  [
+    "a drop cap that starts the next paragraph",
+    '<w:p><w:pPr><w:framePr w:dropCap="drop" w:lines="3" w:wrap="around" w:vAnchor="text" w:hAnchor="text"/>' +
+      '<w:rPr><w:position w:val="-10"/><w:sz w:val="110"/></w:rPr></w:pPr>' +
+      '<w:r><w:rPr><w:position w:val="-10"/><w:sz w:val="110"/></w:rPr><w:t>A</w:t></w:r></w:p>' +
+      "<w:p><w:r><w:t>ccess reviews run quarterly.</w:t></w:r></w:p>" +
+      '<w:p><w:pPr><w:framePr w:w="2000" w:wrap="around"/></w:pPr><w:r><w:t>Framed note</w:t></w:r></w:p>' +
+      "<w:p><w:r><w:t>Next paragraph</w:t></w:r></w:p>",
+    "Access reviews run quarterly.\nFramed note\nNext paragraph\n",
+  ],
 ])("extracts visible DOCX text around %s", async (_, body, expected) => {
   const path = await document("guide.docx", docxBody(body));
   expect(await documents(path)).toEqual([expected]);
