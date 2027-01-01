@@ -321,6 +321,20 @@ export async function inspectGitWorktree(
         );
       }
       if (markerRoot === null) return null;
+      // A bare repository can share its folder with its linked worktrees.
+      // The folder has no worktree of its own, but still needs protection.
+      if (
+        options.ancestor &&
+        (await readGit(
+          markerRoot,
+          ["rev-parse", "--is-bare-repository"],
+          signal,
+        )) === "true"
+      )
+        return {
+          root: await abortable(() => realpath(markerRoot), signal),
+          metadata: null,
+        };
     }
     const root = await readGit(
       repository,
