@@ -565,6 +565,32 @@ describe("CLI workbench", () => {
     },
   );
 
+  test("uses the singular for one finding and one known issue in matching progress", async () => {
+    const { stderr } = await expectCliExit(
+      0,
+      ["scans", "match", "before", "after", "--json"],
+      dependencies({
+        onWorkbench: (args): JsonObject =>
+          args[0] === "compare-scans"
+            ? { matchingInputs: { before: [], after: [] } }
+            : { summary: { persisting: 1 } },
+        onMatch: async (_input, options) => {
+          options?.onProgress?.({
+            phase: "catalogue",
+            beforeFindings: 1,
+            beforeIssues: 1,
+            afterFindings: 1,
+            page: 1,
+            pages: 1,
+          });
+          return { matches: [], uncertain: [] };
+        },
+      }),
+      { stderr: true },
+    );
+    expect(stderr).toContain("Matching 1 finding against 1 known issue.");
+  });
+
   test.each([
     [["before", "after"], "model", "SIGINT"],
     [["--all"], "model", "SIGTERM"],
