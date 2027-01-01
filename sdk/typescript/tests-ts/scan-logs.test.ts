@@ -70,6 +70,17 @@ function taskEvent(
   };
 }
 
+function legacyStart(turnId: string, timestamp: string) {
+  const event = taskEvent("task_started", turnId, timestamp);
+  return {
+    ...event,
+    payload: {
+      ...event.payload,
+      started_at: Math.floor(Date.parse(timestamp) / 1000),
+    },
+  };
+}
+
 function userMessage(turnId: string, timestamp: string) {
   return {
     type: "response_item",
@@ -413,7 +424,7 @@ describe("saved scan logs", () => {
     const old = await temporaryHome();
     const active = await temporaryHome();
     const parent = "expired";
-    const owned = taskEvent("task_started", "worker", during);
+    const owned = legacyStart("worker", during);
     await writeSession(
       old,
       "child",
@@ -963,14 +974,47 @@ describe("saved scan logs", () => {
   });
 
   const time = (digits: string) => `2026-08-11T12:02:00.${digits}Z`;
-  test("a later timestamp cannot transfer a copied legacy turn to the worker", async () => {
+  test("a saved worker link requires each exported turn to belong to that worker", async () => {
     const home = await temporaryHome();
     const owned = [
-      taskEvent("task_started", "worker", time("300")),
-      legacyMessage("worker"),
+      legacyStart("worker", during),
+      legacyMessage("worker reply"),
+      taskEvent("task_complete", "worker", during),
     ];
+    const followup = legacyStart("follow-up", during);
+    // A registered worker can lose the parent link in its native header.
+    await writeSession(
+      home,
+      "parent",
+      [
+        taskEvent("task_started", "copied", during),
+        legacyMessage("copied prompt"),
+        ...owned,
+        userMessage("unverified", during),
+        taskEvent("task_started", "other", during),
+        legacyMessage("other reply"),
+        legacyStart("copied", during),
+        legacyMessage("repeated prompt"),
+        followup,
+        userMessage("different-turn", during),
+        legacyMessage("different reply"),
+      ],
+      { timestamp: time("200") },
+    );
+    const scan = {
+      ...parentScan(),
+      rolloutSessions: [{ threadId: "parent", parentThreadId: "original" }],
+      lifecycle: { startedAt: start, finishedAt: finish },
+      progress: completion,
+    };
+    expect(await exportedEvents(home, scan)).toEqual([...owned, followup]);
+  });
+
+  test("a later timestamp cannot transfer a copied legacy turn to the worker", async () => {
+    const home = await temporaryHome();
+    const owned = [legacyStart("worker", during), legacyMessage("worker")];
     const copied = (id: string) => [
-      taskEvent("task_started", id, time("250")),
+      legacyStart(id, during),
       legacyMessage("private " + id),
       taskEvent("task_complete", id),
     ];
@@ -1006,6 +1050,7 @@ describe("saved scan logs", () => {
   });
 
   test.each([
+    [time("950"), time("960"), time("900")],
     [time("100"), time("200"), time("900")],
     [undefined, time("200"), time("900")],
     ["invalid", time("200"), time("900")],
@@ -1026,7 +1071,7 @@ describe("saved scan logs", () => {
         turn(timestamp),
         { ...legacyMessage("private"), timestamp: prompt },
       ];
-      const owned = [turn(time("950")), legacyMessage("worker")];
+      const owned = [legacyStart("worker", during), legacyMessage("worker")];
       const metadata = { parent: "original", timestamp: created };
       await writeSession(
         home,

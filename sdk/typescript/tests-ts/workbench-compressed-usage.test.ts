@@ -185,10 +185,15 @@ async function interruptedScan(verifier = "verifier", turnId = "turn") {
   const args = ["--scan-id", scanId];
   await command(["set-scan-thread", ...args, "--thread-id", "owner"]);
   const home = env.CODEX_HOME;
+  const timestamp = "2026-01-01T00:00:02Z";
   const task = {
     type: "event_msg",
-    timestamp: "2026-01-01T00:00:02Z",
-    payload: { type: "task_started", turn_id: turnId },
+    timestamp,
+    payload: {
+      type: "task_started",
+      turn_id: turnId,
+      started_at: Date.parse(timestamp) / 1000,
+    },
   };
   const edges: [string, string][] = [
     ["owner", "worker"],
@@ -200,7 +205,7 @@ async function interruptedScan(verifier = "verifier", turnId = "turn") {
   for (const [parent, id] of edges) {
     const path = await writeSessionEvents(home, id, [task], {
       parent,
-      timestamp: task.timestamp,
+      timestamp: "2026-01-01T00:00:01Z",
     });
     threads.push([id, path]);
   }
@@ -301,6 +306,47 @@ test("a selected worker skips copied turns even without parent metadata in the r
       header + owned.map((event) => JSON.stringify(event) + "\n").join(""),
     );
   }
+});
+
+test("a worker-only export cannot claim a first-seen parent turn by its replay time", async () => {
+  const { env, home, scanId, task } = await interruptedScan();
+  const parent = "worker";
+  const turn_id = "parent-turn";
+  const inherited = (timestamp: string) => [
+    {
+      type: "event_msg",
+      timestamp,
+      payload: { type: "task_started", turn_id },
+    },
+    {
+      type: "event_msg",
+      timestamp,
+      payload: { type: "user_message", message: "parent prompt" },
+    },
+    { ...legacyMessage("parent reply"), timestamp },
+    {
+      type: "event_msg",
+      timestamp,
+      payload: { type: "task_complete", turn_id },
+    },
+  ];
+  await writeSessionEvents(home, parent, inherited("2026-01-01T00:00:00Z"));
+  const path = await writeSessionEvents(home, "verifier", [], {
+    parent,
+    timestamp: "2026-01-01T00:00:01Z",
+  });
+  const header = await readFile(path, "utf8");
+  await appendRecords(path, inherited(task.timestamp));
+  const select = () =>
+    exportScanSessions(scanId, { threadIds: ["verifier"], environment: env });
+  expect(await select()).toEqual([{ threadId: "verifier", path: null }]);
+
+  const owned = [task, legacyMessage("worker reply")];
+  await appendRecords(path, owned);
+  const [result] = await select();
+  expect(await readFile(result!.path!, "utf8")).toBe(
+    header + owned.map((event) => JSON.stringify(event) + "\n").join(""),
+  );
 });
 
 test("a selected receiver's file excludes the sender's prompts and replies", async () => {

@@ -140,7 +140,13 @@ function savedLogOptions(scan: ScanLogSource) {
 }
 
 type SessionLog = NonNullable<Awaited<ReturnType<typeof findScanSession>>>;
-type ExportWindow = { start: string; end: string; signal?: AbortSignal };
+type SessionRecord = { event: Record<string, unknown>; line: string };
+type ExportWindow = {
+  start: string;
+  end: string;
+  parents: ReadonlyMap<string, string | null>;
+  signal?: AbortSignal;
+};
 
 function sessionIdentity(
   path: string,
@@ -381,7 +387,13 @@ export async function* savedRollouts(
     (time) => sessionStartedAt(time) !== null,
   );
   if (!start || !end || !(compareTimestamps(start, end) < 0)) return;
-  const window = { start, end, signal };
+  const parents = new Map(
+    scan.rolloutSessions?.map(({ threadId, parentThreadId }) => [
+      threadId,
+      parentThreadId,
+    ]),
+  );
+  const window = { start, end, parents, signal };
   const { sessions } = await resolveLogs(
     {
       ...options,
@@ -408,9 +420,16 @@ export async function* savedRollouts(
 
 async function* exportRecords(
   session: SessionLog,
-  { start, end, signal }: ExportWindow,
+  { start, end, parents, signal }: ExportWindow,
 ) {
-  for await (const record of scanRecords(session, start, end, { signal })) {
+  // A saved parent link can outlive the native metadata that established it.
+  const parent = parents.get(session.threadId);
+  if (parent && session.parentThreadId && parent !== session.parentThreadId)
+    return;
+  const worker = !!(session.parentThreadId ?? parent);
+  let workerHeader: SessionRecord | undefined;
+  const records = scanRecords(session, start, end, { worker, signal });
+  for await (const record of records) {
     // Keep the turn and timing evidence but omit entire records containing
     // earlier conversation history or a delegated task's sender history.
     const { event } = record;
@@ -419,6 +438,15 @@ async function* exportRecords(
       asRecord(event["metadata"])?.["sender_user_messages"] != null
     )
       continue;
+    // An unverified worker should return no file, even if its header is intact.
+    if (worker && event["type"] === "session_meta") {
+      workerHeader = record;
+      continue;
+    }
+    if (workerHeader) {
+      yield workerHeader;
+      workerHeader = undefined;
+    }
     yield record;
   }
 }
@@ -467,16 +495,15 @@ async function* scanRecords(
   session: SessionLog,
   start: string | undefined,
   end: string | null | undefined,
-  exporting?: { signal?: AbortSignal },
+  exporting?: { worker: boolean; signal?: AbortSignal },
 ) {
   // Only buffer turns until the first timestamp places them in the scan.
-  const pending: { event: Record<string, unknown>; line: string }[] = [];
+  const pending: SessionRecord[] = [];
   let turnStart = 0;
   let reachedScan = false;
   let beforeScan = false;
   let turn: { id?: string } | undefined;
-  // Child and fork logs can copy parent turns without a second header.
-  let awaitingChild = !!exporting && session.parentThreadId !== null;
+  const worker = exporting?.worker;
   let replaying = false;
   const copiedTurns =
     exporting && !z.regexes.uuid7.test(session.threadId)
@@ -509,24 +536,23 @@ async function* scanRecords(
         ? asRecord(payload?.["internal_chat_message_metadata_passthrough"])
         : undefined;
     const id = responseMetadata?.["turn_id"] ?? payload?.["turn_id"];
-    if (replaying || awaitingChild) {
+    // A worker can inherit turns without a second header. Only export its
+    // records inside a verified turn, including after a previous turn ends.
+    if (worker && (starting || event["type"] === "session_meta"))
+      turn = undefined;
+    if (replaying || (worker && !turn)) {
       // A replay can give a known parent turn a fresh timestamp.
       const turnId = typeof id === "string" && id;
       if (turnId && copiedTurns?.has(turnId)) continue;
       const owned =
         starting &&
         (exporting
-          ? sessionOwnsTurn(session, message, timestamp, {
-              createdAt: session.timestamp,
-              copiedHeader: replaying,
-            })
+          ? sessionOwnsTurn(session, message, timestamp, true)
           : sessionOwnsTurn(session, message));
       if (!owned) {
         if (turnId) copiedTurns?.add(turnId);
         continue;
       }
-      copiedTurns?.clear();
-      awaitingChild = false;
       replaying = false;
     }
     if (starting) {
@@ -545,6 +571,7 @@ async function* scanRecords(
       if (turn.id !== id) {
         turn = undefined;
         pending.length = 0;
+        if (worker) continue;
       }
     }
     if (!turn && (exporting || message || event["type"] === "response_item")) {

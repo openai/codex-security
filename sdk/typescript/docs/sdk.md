@@ -689,6 +689,12 @@ Reverting a thread can leave several logs with the same ID. The SDK uses
 the copy covering the scan, preferring a longer copy when it preserves
 the same records. If the copies disagree about the scan, you get a null path.
 
+Worker logs can include copies of parent messages with new timestamps.
+The SDK uses ordered UUIDv7 IDs to identify the worker's own turns.
+For older workers, the original turn start time must fall after the
+worker's creation second. If no worker turns can be verified within the
+scan, the path is null.
+
 If any logs are available, the SDK creates a private `session-logs-*`
 directory under the local Codex Security state directory. Files preserve
 the original JSON lines, including from compressed logs. Each includes
