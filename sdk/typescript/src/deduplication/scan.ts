@@ -43,12 +43,13 @@ import {
 import { normalizeRepository } from "../targets.js";
 import { LocalDeduplication, type FindingEmbeddingBinding } from "./local.js";
 import type { EmbeddingUsageObserver } from "../server/embeddings.js";
-import { configuredCodexHome, readCodexHomeConfig } from "../auth.js";
+import { configuredCodexHome } from "../auth.js";
 import { CodexSecurityError } from "../errors.js";
-import { comparisonEnvironment } from "../scan-comparison.js";
+import {
+  comparisonEnvironment,
+  modelConfigurationForReview,
+} from "../scan-comparison.js";
 import { isDeepStrictEqual } from "node:util";
-import { isRecord } from "../record.js";
-import { resolveCodexProfile, type JsonObject } from "../config.js";
 import {
   savedSourceContext,
   type FindingSourceContext,
@@ -461,46 +462,4 @@ async function deduplicateResolvedScan(
     : await dedupe();
   options.signal?.throwIfAborted();
   return result;
-}
-
-async function modelConfigurationForReview(
-  source: NodeJS.ProcessEnv,
-  effective: NodeJS.ProcessEnv,
-  signal?: AbortSignal,
-): Promise<JsonObject> {
-  const selected = resolveCodexProfile(
-    await readCodexHomeConfig(effective, signal),
-  );
-  if (configuredCodexHome(source) === configuredCodexHome(effective))
-    return selected;
-  const ambient = resolveCodexProfile(
-    await readCodexHomeConfig(source, signal),
-  );
-  const providerIdentity = (config: JsonObject) => {
-    const provider = config["model_provider"] ?? "openai";
-    const definitions = config["model_providers"];
-    const definition =
-      typeof provider === "string" &&
-      isRecord(definitions) &&
-      isRecord(definitions[provider])
-        ? definitions[provider]
-        : undefined;
-    return {
-      provider,
-      baseUrl: definition?.["base_url"],
-      wireApi: definition?.["wire_api"] ?? "responses",
-      openaiBaseUrl:
-        provider === "openai" ? config["openai_base_url"] : undefined,
-    };
-  };
-  // A managed sign-in home can contain only authentication/runtime settings.
-  // Keep compatible caller model choices without crossing provider namespaces.
-  if (
-    isDeepStrictEqual(providerIdentity(ambient), providerIdentity(selected))
-  ) {
-    for (const key of ["model", "model_reasoning_effort"])
-      if (selected[key] === undefined && ambient[key] !== undefined)
-        selected[key] = ambient[key];
-  }
-  return selected;
 }

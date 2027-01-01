@@ -7,6 +7,7 @@ import { existsSync } from "node:fs";
 import { isArray, isRecord } from "./record.js";
 import { notify } from "./value.js";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   Codex,
   type CodexOptions,
@@ -738,6 +739,16 @@ export async function withReadOnlyCodex<T>(
     };
   }
   const launchHome = configuredCodexHome(environment);
+  if (model === undefined && launchHome !== home) {
+    // The home of the stored login does not hold the caller's model.
+    const selected = await modelConfigurationForReview(
+      source,
+      environment,
+      options.signal,
+    );
+    if (typeof selected["model"] === "string")
+      threadOptions.model = selected["model"];
+  }
   // Pin renewal to the shared file in the home actually used for this launch.
   if (await hasSharedLogin(launchHome)) {
     const store = providerConfig["cli_auth_credentials_store"] ?? "file";
@@ -1486,6 +1497,49 @@ export async function comparisonEnvironment(
     return withoutProviderKeys(environment);
   }
   return environment;
+}
+
+/** @internal */
+export async function modelConfigurationForReview(
+  source: NodeJS.ProcessEnv,
+  effective: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): Promise<JsonObject> {
+  const selected = resolveCodexProfile(
+    await readCodexHomeConfig(effective, signal),
+  );
+  if (configuredCodexHome(source) === configuredCodexHome(effective))
+    return selected;
+  const ambient = resolveCodexProfile(
+    await readCodexHomeConfig(source, signal),
+  );
+  const providerIdentity = (config: JsonObject) => {
+    const provider = config["model_provider"] ?? "openai";
+    const definitions = config["model_providers"];
+    const definition =
+      typeof provider === "string" &&
+      isRecord(definitions) &&
+      isRecord(definitions[provider])
+        ? definitions[provider]
+        : undefined;
+    return {
+      provider,
+      baseUrl: definition?.["base_url"],
+      wireApi: definition?.["wire_api"] ?? "responses",
+      openaiBaseUrl:
+        provider === "openai" ? config["openai_base_url"] : undefined,
+    };
+  };
+  // A managed sign-in home can contain only authentication/runtime settings.
+  // Keep compatible caller model choices without crossing provider namespaces.
+  if (
+    isDeepStrictEqual(providerIdentity(ambient), providerIdentity(selected))
+  ) {
+    for (const key of ["model", "model_reasoning_effort"])
+      if (selected[key] === undefined && ambient[key] !== undefined)
+        selected[key] = ambient[key];
+  }
+  return selected;
 }
 
 function indexOccurrences(input: ScanComparisonInput) {

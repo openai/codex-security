@@ -41,6 +41,7 @@ import {
 } from "../src/scan-comparison.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { fail, throwing } from "./support/errors.js";
+import { classifySeverity } from "../src/classify-severity.js";
 import { planComponents } from "../src/component-plan.js";
 import { VERSION } from "../src/version.js";
 
@@ -1042,6 +1043,54 @@ describe("semantic scan comparison", () => {
     expect(selected["CODEX_HOME"]).toBe(await realpath(stored));
     expect(selected).not.toHaveProperty("GATEWAY_HEADER");
   });
+
+  test.each(["scans match", "classify-severity"] as const)(
+    "%s keeps the caller's configured model when it uses a stored login",
+    async (command) => {
+      const home = await temporaryDirectory();
+      await writeConfig(home, { model: "caller-model" });
+      const { environment, workingDirectory } = comparisonOptions(home);
+      const stored = await prepareCodexSecurityCredentialHome(environment);
+      await writeConfig(stored, { cli_auth_credentials_store: "file" });
+      await writeFile(
+        join(stored, "auth.json"),
+        JSON.stringify({ OPENAI_API_KEY: "synthetic" }),
+        { mode: 0o600 },
+      );
+      const matching = command === "scans match";
+      const assessment = {
+        findingId: "finding",
+        decision: "assessed",
+        level: "medium",
+        rubricLabel: "MEDIUM",
+        rationale: "Synthetic assessment.",
+        confidence: "high",
+        reviewTrigger: "New evidence.",
+      };
+      const answer = matching ? noMatches : assessment;
+      const model = captureModel(home, answer, answer);
+      const review = async (selection: { model?: string }) => {
+        const options = { environment, workingDirectory, ...selection };
+        if (matching) await matchScanFindings(pair, options);
+        else
+          await classifySeverity(
+            [{ findingId: "finding", title: "Synthetic", summary: "Example." }],
+            { ...options, classificationRuns: 1 },
+          );
+      };
+      await review({});
+      await review({ model: "requested-model" });
+      for (const [index, expected] of [
+        "caller-model",
+        "requested-model",
+      ].entries()) {
+        const { args, env } = await model.turn(index);
+        expect(env["CODEX_HOME"]).toBe(stored);
+        expect(args).toContain("--model");
+        expect(args[args.indexOf("--model") + 1]).toBe(expected);
+      }
+    },
+  );
 
   test("does not substitute managed login for an explicitly configured command provider", async () => {
     const home = await temporaryDirectory("codex-security-command-login-");
