@@ -210,6 +210,17 @@ test("saved legacy traces group omissions once across search details and limitat
   expect(summary).not.toContain("structural trace entries");
 });
 
+test.each([
+  "404. Package metadata was unavailable.",
+  "2) Check the manifest.",
+  "1.",
+])("Markdown keeps the saved reason %s in a paragraph", (reason) => {
+  const markdown = renderDependencyReportMarkdown(
+    repositoryReport(report([], [unresolved(1, { reason })])),
+  );
+  expect(Bun.markdown.html(markdown)).toContain(`<p>${reason}</p>`);
+});
+
 test("Markdown renders saved identifiers literally and keeps links and code spans", () => {
   const names = "_only_ src/pkg/__init__.py merge_deep __proto__";
   const url = "https://example.org/_next_/guide";
