@@ -999,6 +999,26 @@ describe("patch outcomes", () => {
     },
   );
 
+  test.skipIf(!unix || process.getuid?.() === 0)(
+    "finds Git next to an unreadable program while the worker can write to /tmp",
+    async () => {
+      // A checkout below /tmp would turn off the /tmp grant.
+      using _tmp = gitEnvironment({ TMPDIR: "/var/tmp" });
+      await using f = await repositoryFixture();
+      const tools = f.path("../tools");
+      await mkdir(tools);
+      await symlink(Bun.which("git")!, join(tools, "git"));
+      // macOS and Fedora install sudo without read access for users.
+      await writeFile(join(tools, "sudo"), "", { mode: 0o111 });
+      using _env = gitEnvironment({ PATH: tools, TMPDIR: "/tmp" });
+      const result = await runSandboxPatch(f, [], () => ({
+        SYNTHETIC_PATCH_POLICY: JSON.stringify({ type: "workspaceWrite" }),
+      }));
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.result.files).toEqual(["app.ts"]);
+    },
+  );
+
   test.each([
     "expand",
     "narrow",
