@@ -186,6 +186,28 @@ test("history keeps previous tests while remediation uses only unambiguous, curr
   ]);
 });
 
+test("a terminated test displaces the verdict of an earlier test", async () => {
+  await using dir = await scopedTemporaryDirectory("validation-");
+  const env = { CODEX_SECURITY_STATE_DIR: join(dir.path, "state") };
+  const repo = join(dir.path, "repo");
+  await mkdir(repo);
+  const config = { provider: "tenzai", tenzai };
+  const earlier = runtimeAssessment("occ_1", "REFUTED").record!;
+  const terminated = {
+    ...runtimeAssessment("occ_1", "UNAVAILABLE").record!,
+    terminalStatus: "TERMINATED",
+  };
+  await saveValidationAssessments(env, repo, "scan", config, [earlier], 1);
+  await saveValidationAssessments(env, repo, "scan", config, [terminated], 2);
+  const saved = await savedValidationAssessments(env, "scan", repo, ["occ_1"]);
+  expect(saved.get("occ_1")).toBeUndefined();
+  const [item] = await validationHistory(env, "scan", repo, ["occ_1"]);
+  expect(item!.history).toMatchObject([
+    { verdict: "REFUTED" },
+    { verdict: "UNAVAILABLE", terminalStatus: "TERMINATED" },
+  ]);
+});
+
 test("a missing receipt cannot turn a paid replacement into a fresh submission", async () => {
   await using dir = await scopedTemporaryDirectory("saved-tenzai-");
   const { deps, args, findings } = await savedValidation(dir.path, "tenzai");

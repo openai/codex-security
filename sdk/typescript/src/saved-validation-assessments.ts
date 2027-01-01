@@ -29,7 +29,7 @@ const runtime = z.object({
     "UNAVAILABLE",
   ]),
   terminalStatus: z
-    .enum(["SUCCESS", "FAILED", "ERROR", "CANCELED", "CANCELLED"])
+    .enum(["SUCCESS", "FAILED", "ERROR", "TERMINATED", "CANCELED", "CANCELLED"])
     .optional(),
   freshness: z.object({
     stale: z.boolean(),

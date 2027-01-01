@@ -31,6 +31,7 @@ const RUNNING = new Set([
   "PENDING",
   "INITIALIZING",
   "INPROGRESS",
+  "PAUSED",
   "CANCELLING",
 ]);
 const POLL_INTERVAL_MS = 60_000;
@@ -359,9 +360,13 @@ export class TenzaiValidationProvider implements ValidationProvider {
     const terminalStatus =
       text(isRecord(status) ? status["type"] : status) ?? "UNKNOWN";
     if (RUNNING.has(terminalStatus)) return;
-    const failed = ["ERROR", "FAILED", "CANCELED", "CANCELLED"].includes(
-      terminalStatus,
-    );
+    const failed = [
+      "ERROR",
+      "FAILED",
+      "TERMINATED",
+      "CANCELED",
+      "CANCELLED",
+    ].includes(terminalStatus);
     if (!failed && terminalStatus !== "SUCCESS")
       throw new Error(
         `Unrecognized Tenzai test status ${terminalStatus}. Receipt retained.`,
