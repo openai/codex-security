@@ -111,6 +111,7 @@ interface Review {
   excludePaths: readonly string[];
   context: string;
   kind: "standalone" | "review" | "chain";
+  onAccepted?(findings: DraftFinding[]): void;
 }
 
 // The draft permits a leading "./" on either kind of citation.
@@ -234,6 +235,7 @@ export async function prepareLeadReview(review: Review) {
       const checked = await validateSubmission(review, args);
       if (findings) throw new Error("Lead findings already accepted.");
       findings = checked;
+      review.onAccepted?.(checked);
       return { accepted: checked.length };
     },
   });

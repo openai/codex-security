@@ -17,6 +17,7 @@ import { afterEach, expect, test } from "bun:test";
 import { parse, stringify } from "smol-toml";
 import { main } from "../src/cli.js";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
+import { loadContract } from "../src/contract.js";
 import { asRecord } from "../src/record.js";
 import type { LeadRequest } from "../src/dependency-leads.js";
 import { codexSecurityCredentialHome, pluginMetadata } from "../src/runtime.js";
@@ -558,7 +559,7 @@ function dependencyAlert(scan: Launch) {
   return results[0].properties;
 }
 
-test("SARIF alone runs one reviewer, saves only cited findings and charges one session", async () => {
+async function reviewSarif({ canceled = false } = {}) {
   const { root, repository, home, scanDir, environment } = await directories();
   const workbench = workbenchCommand(environment);
   const file = join(root, "alerts.sarif");
@@ -576,11 +577,15 @@ test("SARIF alone runs one reviewer, saves only cited findings and charges one s
   const ruleId = "example.synthetic-rule";
   const runtime = preparedRuntime(home);
   runtime.plugin.version = (await pluginMetadata(PLUGIN_ROOT)).version;
+  const controller = new AbortController();
   let turns = 0;
   await using client = TestClient.withDependencies({
     environment,
     prepareRuntime: async () => runtime,
-    runWorkbench: (_, args, input) => workbench(args, input),
+    runWorkbench: (options, args, input) => {
+      options.signal?.throwIfAborted();
+      return workbench(args, input);
+    },
     createCodex: ({ env, configOverrides }) =>
       codexWithStream(async (prompt: string) => {
         turns++;
@@ -597,15 +602,30 @@ test("SARIF alone runs one reviewer, saves only cited findings and charges one s
           ],
         });
         await recordTurnUsage(home, "reviewer", scanDir);
+        if (canceled) controller.abort();
         return { events: completedEvents("reviewer") };
       }),
   });
-  const result = await client.run(repository, {
+  const running = client.run(repository, {
     outputDir: scanDir,
     leadSources: [file],
     scanPrompt: "Inspect the upload endpoint.",
     maxCostUsd: 1,
+    signal: controller.signal,
   });
+  if (canceled) {
+    await expect(running).rejects.toThrow("interrupted");
+    const saved = await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
+    expect(saved.manifest.scan).toMatchObject({
+      status: "canceled",
+      extensions: { leadReview: { status: "incomplete" } },
+    });
+    expect(saved.findings.findings).toMatchObject([
+      { title: finding["title"], provenance: { lead: { ruleId } } },
+    ]);
+    return;
+  }
+  const result = await running;
   expect(turns).toBe(1);
   expect(result.threadId).toBe("reviewer");
   expect(result.cost).toMatchObject({ inputTokens: 10, outputTokens: 3 });
@@ -631,7 +651,12 @@ test("SARIF alone runs one reviewer, saves only cited findings and charges one s
       codeEvidence: [{ path: "src/extract.py", startLine: 41 }],
     },
   ]);
-});
+}
+
+test("SARIF alone runs one reviewer, saves only cited findings and charges one session", () =>
+  reviewSarif());
+test("a canceled scan keeps the submitted findings of a SARIF review", () =>
+  reviewSarif({ canceled: true }));
 
 async function bannerFixture(repository: string, withSarif: boolean) {
   const ordinary = await exampleLeadFinding();
@@ -701,6 +726,8 @@ async function scanBanner({
   expireBefore,
   chain = (submit) => submit(),
   maxCostUsd,
+  stop,
+  complete = true,
 }: {
   withSarif?: boolean;
   expireBefore?: "dependency" | "chain";
@@ -709,6 +736,10 @@ async function scanBanner({
     fixture: Awaited<ReturnType<typeof bannerFixture>>,
   ) => Promise<unknown>;
   maxCostUsd?: number;
+  /** Cancel during this turn, after the last submission. */
+  stop?: "standard" | "chain";
+  /** Whether Standard's saved draft is complete. */
+  complete?: boolean;
 } = {}) {
   const { root, repository, home, scanDir, environment } = await directories();
   const workbench = workbenchCommand(environment);
@@ -717,6 +748,15 @@ async function scanBanner({
   const fixture = await bannerFixture(repository, withSarif);
   const { ordinary, overwrite } = fixture;
   const counterEvidence = ["Members cannot edit the banner directly."];
+  const controller = new AbortController();
+  const reviewed = Promise.withResolvers<void>();
+
+  async function* canceledEvents() {
+    yield completedMessage("progress", "Tracing the upload");
+    await reviewed.promise;
+    controller.abort();
+    controller.signal.throwIfAborted();
+  }
 
   async function finishStandard(scanId: string) {
     const draftPath = join(scanDir, "drafts", scanId + ".json");
@@ -727,7 +767,15 @@ async function scanBanner({
     };
     await mkdir(dirname(draftPath), { recursive: true });
     await writeJson(draftPath, {
-      manifest: { scan: { complete: true } },
+      manifest: {
+        scan: {
+          complete,
+          // The dependency review starts once the threat model is saved.
+          ...(stop === "standard" && {
+            threatModel: { summary: "Members can upload archives." },
+          }),
+        },
+      },
       findings: { findings: [standard] },
       reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
     });
@@ -745,7 +793,10 @@ async function scanBanner({
     environment,
     now: () => clock,
     prepareRuntime: async () => runtime,
-    runWorkbench: (_, args, input) => workbench(args, input),
+    runWorkbench: (options, args, input) => {
+      options.signal?.throwIfAborted();
+      return workbench(args, input);
+    },
     requestLeadData: async () => osvArchive(codecAdvisory),
     createCodex: ({ env, configOverrides }) => {
       const call = toolServer(configOverrides!);
@@ -780,7 +831,10 @@ async function scanBanner({
           expect(prompt).toContain(deadline);
           await finishStandard(env!["CODEX_SECURITY_SCAN_ID"]!);
           if (expireBefore === "dependency") clock = expiry;
-          return finish("standard");
+          return finish(
+            "standard",
+            stop === "standard" ? canceledEvents() : undefined,
+          );
         });
       if (!index)
         return codexWithStream(async () => {
@@ -803,6 +857,7 @@ async function scanBanner({
             expect(id).toBe("inventory");
             expect(prompt).toContain(deadline);
             await submit(overwrite);
+            reviewed.resolve();
             clock = expireBefore === "chain" ? expiry : expiry - 1;
             return finish(id);
           },
@@ -827,13 +882,15 @@ async function scanBanner({
             { title: overwrite.finding.title },
           ]);
           await chain(submit, fixture);
+          if (stop === "chain") controller.abort();
+          controller.signal.throwIfAborted();
           return finish("chain");
         }),
       };
     },
   });
   let matched: number | undefined;
-  const result = await client.run(repository, {
+  const scan = client.run(repository, {
     outputDir: scanDir,
     leadSources: withSarif ? ["dependencies", file] : ["dependencies"],
     onDependencySources(counts) {
@@ -843,7 +900,15 @@ async function scanBanner({
     leadWorkers: 1,
     maxTimeMinutes: 1,
     maxCostUsd,
+    signal: controller.signal,
   });
+  if (stop) await expect(scan).rejects.toThrow("interrupted");
+  const result = stop
+    ? {
+        ...(await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT })),
+        cost: null,
+      }
+    : await scan;
   const review = (result.manifest.scan["extensions"] as JsonObject)[
     "leadReview"
   ];
@@ -860,6 +925,7 @@ async function scanBanner({
     turns,
     findings,
     review,
+    status: result.manifest.scan.status,
     cost: result.cost,
     chain: fixture.execution,
   };
@@ -920,6 +986,37 @@ test.each([
       : { status: "completed" },
   );
 });
+
+test.each([
+  ["Standard still runs", { stop: "standard" }, ["dependency"], 2],
+  [
+    "Standard saved a partial draft",
+    { stop: "standard", complete: false },
+    ["dependency"],
+    2,
+  ],
+  [
+    "the chain reviewer submitted",
+    { stop: "chain" },
+    ["dependency", "chain"],
+    3,
+  ],
+] as const)(
+  "a canceled scan keeps submitted lead findings when %s",
+  async (_, options, expectedTurns, count) => {
+    const { turns, findings, review, status } = await scanBanner({
+      ...options,
+      chain: (submit, { execution }) => submit(execution),
+    });
+    expect(status).toBe("canceled");
+    expect(turns).toEqual([...expectedTurns]);
+    expect(findings).toHaveLength(count);
+    expect(review).toMatchObject({
+      status: "incomplete",
+      reason: "The scan stopped before the lead review finished.",
+    });
+  },
+);
 
 test("a failed inventory stream retains completed usage without a local rollout", async () => {
   const { repository, attempt } = await campaign("standard", false, async () =>

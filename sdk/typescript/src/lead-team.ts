@@ -8,6 +8,7 @@ import { ConfigurationError, errorMessage } from "./errors.js";
 import {
   appendLeadFindings,
   summarizePriorFindings,
+  type DraftFinding,
   type LeadDraft,
 } from "./lead-findings.js";
 import { prepareLeadReview, reviewLeads } from "./lead-review.js";
@@ -69,6 +70,32 @@ export async function startLeadTeam(
       run({ kind: "inventory" }, prompt, [...overrides, cap(1)], signal),
   });
 
+  // Accepted findings that the saved draft does not contain yet.
+  let unsaved: DraftFinding[] = [];
+  function onAccepted(findings: DraftFinding[]) {
+    unsaved = findings;
+  }
+  async function append(...args: Parameters<typeof appendLeadFindings>) {
+    const saved = await appendLeadFindings(...args);
+    if (saved) unsaved = [];
+    return saved;
+  }
+  // Saving starts no model turn, so only exact duplicates are merged and no
+  // chain review runs.
+  async function saveStopped(draft: LeadDraft) {
+    if (!unsaved.length) return;
+    const reason = "The scan stopped before the lead review finished.";
+    await append(
+      {
+        ...draft,
+        stopped: true,
+        warn,
+        leadReview: { ...outcome, status: "incomplete", reason },
+      },
+      unsaved,
+    );
+  }
+
   if (!leads.recipe.leadSources.includes("dependencies")) {
     if (!staged)
       throw new ConfigurationError(
@@ -82,6 +109,7 @@ export async function startLeadTeam(
       excludePaths: resolution.excludePaths,
       signal,
       kind: "standalone",
+      onAccepted,
       get context() {
         return context();
       },
@@ -98,11 +126,12 @@ export async function startLeadTeam(
       },
       finish: async (draft: LeadDraft) =>
         Boolean(
-          await appendLeadFindings(
+          await append(
             { ...draft, standalone: true, leadReview: outcome },
             reviewer.accepted(),
           ),
         ),
+      saveStopped,
       close: reviewer.close,
     };
   }
@@ -187,6 +216,7 @@ export async function startLeadTeam(
       run: (prompt, overrides, signal) =>
         run({ kind }, prompt, [...overrides, cap(limit)], signal),
       signal: reviewSignal,
+      onAccepted,
     });
   }
 
@@ -221,10 +251,10 @@ export async function startLeadTeam(
         run({ kind: "compare", schema }, prompt, overrides, signal);
       const options = { ...draft, warn, leadReview: outcome };
       if (!staged?.canChain || outcome.status !== "completed")
-        return Boolean(await appendLeadFindings(options, proposals, compare));
+        return Boolean(await append(options, proposals, compare));
 
       // Checkpoint both teams' findings before starting another paid turn.
-      const prior = await appendLeadFindings(
+      const prior = await append(
         {
           ...options,
           forChainReview: true,
@@ -240,9 +270,10 @@ export async function startLeadTeam(
       if (!prior) return false;
       const chains = await investigate(prior);
       signal.throwIfAborted();
-      await appendLeadFindings(options, chains, compare);
+      await append(options, chains, compare);
       return true;
     },
+    saveStopped,
     async close() {
       cancel.abort();
       await pending;

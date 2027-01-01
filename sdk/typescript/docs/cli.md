@@ -1804,9 +1804,9 @@ check whether the two describe the same bug. Both count toward `--max-cost`.
 #### Trace findings to their source
 
 The [combined report](lead-scans.md#read-the-combined-report) shows whether
-review completed, was skipped for lack of usable leads or ended without
-a submission. A completed review can return zero findings. A lead without
-a finding remains inconclusive. To inspect a saved scan, run
+review completed, was skipped for lack of usable leads or did not finish.
+A completed review can return zero findings. A lead without a finding
+remains inconclusive. To inspect a saved scan, run
 
 ```sh
 jq '.scan.extensions.leadReview' scan-manifest.json

@@ -1,4 +1,5 @@
 import { hash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { contractHelper } from "./bundled-plugin.js";
@@ -164,6 +165,8 @@ export interface LeadDraft {
   scanDir: string;
   scanId: string;
   standalone?: boolean;
+  /** The scan is stopping. Its draft can be partial or missing. */
+  stopped?: boolean;
   customValidation?: boolean;
   forChainReview?: boolean;
   leadReview?: {
@@ -208,15 +211,16 @@ function validateDraft(
 }
 
 async function readDraft(
-  { scanDir, signal, standalone }: LeadDraft,
+  { scanDir, signal, standalone, stopped }: LeadDraft,
   helper: ContractHelpers,
 ): Promise<{ draft: Draft; expectedDraftDigest?: string } | undefined> {
-  // A standalone review writes the first draft. The workbench fills in the
-  // registered target and scope, just as it does for a Standard draft.
-  if (standalone)
+  // A standalone review writes the first draft, and so does a scan that stops
+  // before Standard has saved one. The workbench fills in the registered
+  // target and scope, just as it does for a Standard draft.
+  if (stopped ? !existsSync(join(scanDir, "scan-manifest.json")) : standalone)
     return {
       draft: {
-        manifest: { scan: { complete: true } },
+        manifest: { scan: { complete: !stopped } },
         findings: { findings: [] },
         reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
       },
@@ -235,7 +239,7 @@ async function readDraft(
     ? artifacts.length > 0
     : artifacts != null;
   if (
-    scan["complete"] === false ||
+    (scan["complete"] === false && !stopped) ||
     (scan["status"] && scan["status"] !== "completed") ||
     sealed
   )

@@ -4567,6 +4567,7 @@ export class CodexSecurity {
           ? hostedScanFailureStatus(failure, callerCancellation)
           : "failed";
       this.#activeOperation!.failureStatus = failureStatus;
+      const stoppedTeam = leadTeam;
       if (leadTeam) {
         await leadTeam
           .close()
@@ -4733,6 +4734,20 @@ export class CodexSecurity {
             status: "incomplete",
             reason: errorMessage(failure),
           }).catch(() => undefined);
+        }
+        if (stoppedTeam) {
+          scanProgressTracker?.stop();
+          const cleanupOptions = { ...activeScan.options, signal: undefined };
+          await stoppedTeam
+            .saveStopped({
+              scanDir,
+              scanId: activeScan.id,
+              workbench: (args, input) =>
+                workbench(cleanupOptions, args, input),
+            })
+            .catch((cause: unknown) =>
+              warnFailure("save the lead findings", cause),
+            );
         }
         try {
           await stopRegisteredScan(
