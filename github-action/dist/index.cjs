@@ -66669,865 +66669,528 @@ var require_commonjs4 = __commonJS({
   }
 });
 
-// node_modules/@isaacs/nonrecursive-glob-match/dist/commonjs/numeric-range.js
-var require_numeric_range = __commonJS({
-  "node_modules/@isaacs/nonrecursive-glob-match/dist/commonjs/numeric-range.js"(exports2) {
+// node_modules/@isaacs/nonrecursive-glob-match/dist/commonjs/index.min.js
+var require_index_min = __commonJS({
+  "node_modules/@isaacs/nonrecursive-glob-match/dist/commonjs/index.min.js"(exports2) {
     "use strict";
-    Object.defineProperty(exports2, "__esModule", { value: true });
-    exports2.numericRange = void 0;
-    var digit = (a, b) => a === b ? { t: "lit", ch: String(a) } : { t: "class", re: new RegExp(`^[${a}-${b}]$`) };
-    var prefix2 = (d, alts) => alts.map((s) => [digit(d, d), ...s]);
-    var fixed = (a, b) => {
-      if (!a)
-        return [[]];
-      let lo = +a[0];
-      let hi = +b[0];
-      const ra = a.slice(1);
-      const rb = b.slice(1);
-      if (lo === hi)
-        return prefix2(lo, fixed(ra, rb));
-      const zeros = "0".repeat(ra.length);
-      const nines = "9".repeat(ra.length);
-      const out = [];
-      if (ra !== zeros)
-        out.push(...prefix2(lo++, fixed(ra, nines)));
-      const last = rb === nines ? [] : prefix2(hi--, fixed(zeros, rb));
-      if (lo <= hi) {
-        out.push([digit(lo, hi), ...Array.from(ra, () => digit(0, 9))]);
-      }
-      out.push(...last);
-      return out;
-    };
-    var nonneg = (a, b, width) => {
-      if (width) {
-        return fixed(String(a).padStart(width, "0"), String(b).padStart(width, "0"));
-      }
-      const out = [];
-      for (let len = String(a).length; len <= String(b).length; len++) {
-        const lo = Math.max(a, len === 1 ? 0 : 10 ** (len - 1));
-        const hi = Math.min(b, 10 ** len - 1);
-        out.push(...fixed(String(lo), String(hi)));
-      }
-      return out;
-    };
-    var numericRange = (loStr, hiStr) => {
-      let lo = Number(loStr);
-      let hi = Number(hiStr);
-      if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi))
-        return;
-      if (lo > hi)
-        [lo, hi] = [hi, lo];
-      const padded = /^-?0\d/.test(loStr) || /^-?0\d/.test(hiStr);
-      const width = padded ? Math.max(loStr.length, hiStr.length) : 0;
-      const out = [];
-      if (lo < 0) {
-        const neg = nonneg(Math.max(-hi, 1), -lo, width && width - 1);
-        out.push(...neg.map((s) => [{ t: "lit", ch: "-" }, ...s]));
-      }
-      if (hi >= 0)
-        out.push(...nonneg(Math.max(lo, 0), hi, width));
-      return out;
-    };
-    exports2.numericRange = numericRange;
-  }
-});
-
-// node_modules/@isaacs/nonrecursive-glob-match/dist/commonjs/parse-class.js
-var require_parse_class = __commonJS({
-  "node_modules/@isaacs/nonrecursive-glob-match/dist/commonjs/parse-class.js"(exports2) {
-    "use strict";
-    Object.defineProperty(exports2, "__esModule", { value: true });
-    exports2.parseClass = void 0;
-    var posixClasses = {
-      "[:alnum:]": ["\\p{L}\\p{Nl}\\p{Nd}"],
-      "[:alpha:]": ["\\p{L}\\p{Nl}"],
-      "[:ascii:]": ["\\x00-\\x7f"],
-      "[:blank:]": ["\\p{Zs}\\t"],
-      "[:cntrl:]": ["\\p{Cc}"],
-      "[:digit:]": ["\\p{Nd}"],
-      "[:graph:]": ["\\p{Z}\\p{C}", true],
-      "[:lower:]": ["\\p{Ll}"],
-      "[:print:]": ["\\p{C}", true],
-      "[:punct:]": ["\\p{P}\\p{S}"],
-      "[:space:]": ["\\p{Z}\\t\\r\\n\\v\\f"],
-      "[:upper:]": ["\\p{Lu}"],
-      "[:word:]": ["\\p{L}\\p{Nl}\\p{Nd}\\p{Pc}"],
-      "[:xdigit:]": ["A-Fa-f0-9"]
-    };
-    var braceEscape = (s) => s.replace(/[[\]\\-]/g, "\\$&");
-    var noMatch = /$./;
-    var parseClass = (glob, position, nocase = false, form) => {
-      const norm = (c) => {
-        const n = form ? c.normalize(form) : c;
-        return [...n].length === 1 ? n : c;
+    var e = (e2, t2) => () => (t2 || (e2((t2 = { exports: {} }).exports, t2, t2.exports), e2 = null), t2.exports);
+    var t = /* @__PURE__ */ e(((e2) => {
+      Object.defineProperty(e2, "__esModule", { value: true }), e2.numericRange = void 0;
+      let t2 = (e3, t3) => e3 === t3 ? { t: `lit`, ch: String(e3) } : { t: `class`, re: RegExp(`^[${e3}-${t3}]$`) }, n2 = (e3, n3) => n3.map((n4) => [t2(e3, e3), ...n4]), r2 = (e3, i3) => {
+        let a2 = 0;
+        for (; a2 < e3.length && e3[a2] === i3[a2]; ) a2++;
+        if (a2) {
+          let n3 = Array.from(e3.slice(0, a2), (e4) => t2(+e4, +e4));
+          return r2(e3.slice(a2), i3.slice(a2)).map((e4) => [...n3, ...e4]);
+        }
+        if (!e3) return [[]];
+        let o2 = +e3[0], s2 = +i3[0], c2 = e3.slice(1), l2 = i3.slice(1), u2 = `0`.repeat(c2.length), d2 = `9`.repeat(c2.length), f2 = [];
+        c2 !== u2 && f2.push(...n2(o2++, r2(c2, d2)));
+        let p2 = l2 === d2 ? [] : n2(s2--, r2(u2, l2));
+        return o2 <= s2 && f2.push([t2(o2, s2), ...Array.from(c2, () => t2(0, 9))]), f2.push(...p2), f2;
+      }, i2 = (e3, t3, n3) => {
+        if (n3) return r2(String(e3).padStart(n3, `0`), String(t3).padStart(n3, `0`));
+        let i3 = [];
+        for (let n4 = String(e3).length; n4 <= String(t3).length; n4++) {
+          let a2 = Math.max(e3, n4 === 1 ? 0 : 10 ** (n4 - 1)), o2 = Math.min(t3, 10 ** n4 - 1);
+          i3.push(...r2(String(a2), String(o2)));
+        }
+        return i3;
       };
-      const pos = position;
-      if (glob.charAt(pos) !== "[") {
-        throw new Error("not in a brace expression");
-      }
-      const ranges = [];
-      const negs = [];
-      let i = pos + 1;
-      let sawStart = false;
-      let escaping = false;
-      let negate = false;
-      let endPos = pos;
-      let rangeStart = "";
-      WHILE: while (i < glob.length) {
-        const c = String.fromCodePoint(glob.codePointAt(i));
-        if ((c === "!" || c === "^") && i === pos + 1) {
-          negate = true;
-          i++;
-          continue;
+      e2.numericRange = (e3, t3) => {
+        let n3 = Number(e3), r3 = Number(t3);
+        if (!Number.isSafeInteger(n3) || !Number.isSafeInteger(r3)) return;
+        n3 > r3 && ([n3, r3] = [r3, n3]);
+        let a2 = /^-?0\d/.test(e3) || /^-?0\d/.test(t3) ? Math.max(e3.length, t3.length) : 0, o2 = [];
+        if (n3 < 0) {
+          let e4 = i2(Math.max(-r3, 1), -n3, a2 && a2 - 1);
+          o2.push(...e4.map((e5) => [{ t: `lit`, ch: `-` }, ...e5]));
         }
-        if (c === "]" && sawStart && !escaping) {
-          endPos = i + 1;
-          break;
-        }
-        sawStart = true;
-        if (c === "\\") {
-          if (!escaping) {
-            escaping = true;
-            i++;
+        return r3 >= 0 && o2.push(...i2(Math.max(n3, 0), r3, a2)), o2;
+      };
+    }));
+    var n = /* @__PURE__ */ e(((e2) => {
+      Object.defineProperty(e2, "__esModule", { value: true }), e2.parseClass = e2.startsPosixClass = void 0;
+      let t2 = { "[:alnum:]": [`\\p{L}\\p{Nl}\\p{Nd}`], "[:alpha:]": [`\\p{L}\\p{Nl}`], "[:ascii:]": [`\\x00-\\x7f`], "[:blank:]": [`\\p{Zs}\\t`], "[:cntrl:]": [`\\p{Cc}`], "[:digit:]": [`\\p{Nd}`], "[:graph:]": [`\\p{Z}\\p{C}`, true], "[:lower:]": [`\\p{Ll}`], "[:print:]": [`\\p{C}`, true], "[:punct:]": [`\\p{P}\\p{S}`], "[:space:]": [`\\p{Z}\\t\\r\\n\\v\\f`], "[:upper:]": [`\\p{Lu}`], "[:word:]": [`\\p{L}\\p{Nl}\\p{Nd}\\p{Pc}`], "[:xdigit:]": [`A-Fa-f0-9`] };
+      e2.startsPosixClass = (e3, n3) => Object.keys(t2).some((t3) => e3.startsWith(t3, n3));
+      let n2 = (e3) => e3.replace(/[[\]\\^-]/g, `\\$&`), r2 = /$./, i2 = /^./su;
+      e2.parseClass = (e3, a2, o2 = false, s2) => {
+        let c2 = (e4) => {
+          let t3 = s2 ? e4.normalize(s2) : e4;
+          return [...t3].length === 1 ? t3 : e4;
+        }, l2 = a2;
+        if (e3.charAt(l2) !== `[`) throw Error(`not in a brace expression`);
+        let u2 = [], d2 = [], f2 = l2 + 1, p2 = false, m2 = false, h2 = false, g2 = l2, _3 = ``, v2 = false;
+        e: for (; f2 < e3.length; ) {
+          let r3 = String.fromCodePoint(e3.codePointAt(f2));
+          if ((r3 === `!` || r3 === `^`) && f2 === l2 + 1) {
+            h2 = true, f2++;
             continue;
           }
-        }
-        if (c === "[" && !escaping) {
-          for (const [cls, [unip, neg]] of Object.entries(posixClasses)) {
-            if (glob.startsWith(cls, i)) {
-              if (rangeStart) {
-                return [noMatch, glob.length - pos];
-              }
-              i += cls.length;
-              if (neg)
-                negs.push(unip);
-              else
-                ranges.push(unip);
-              continue WHILE;
+          if (r3 === `]` && p2 && !m2) {
+            g2 = f2 + 1;
+            break;
+          }
+          if (p2 = true, r3 === `\\` && !m2) {
+            m2 = true, f2++;
+            continue;
+          }
+          if (r3 === `[` && !m2) {
+            for (let [n3, [r4, i4]] of Object.entries(t2)) if (e3.startsWith(n3, f2)) {
+              _3 && (v2 = true), f2 += n3.length, i4 ? d2.push(r4) : u2.push(r4);
+              continue e;
             }
           }
+          m2 = false;
+          let i3 = c2(r3);
+          _3 ? (i3.codePointAt(0) > _3.codePointAt(0) ? u2.push(n2(_3) + `-` + n2(i3)) : i3 === _3 && u2.push(n2(i3)), _3 = ``, f2 += r3.length) : e3.startsWith(`-]`, f2 + r3.length) ? (u2.push(n2(i3 + `-`)), f2 += r3.length + 1) : e3.startsWith(`-`, f2 + r3.length) ? (_3 = i3, f2 += r3.length + 1) : (u2.push(n2(i3)), f2 += r3.length);
         }
-        escaping = false;
-        const n = norm(c);
-        if (rangeStart) {
-          if (n.codePointAt(0) > rangeStart.codePointAt(0)) {
-            ranges.push(braceEscape(rangeStart) + "-" + braceEscape(n));
-          } else if (n === rangeStart) {
-            ranges.push(braceEscape(n));
-          }
-          rangeStart = "";
-          i += c.length;
-          continue;
-        }
-        if (glob.startsWith("-]", i + c.length)) {
-          ranges.push(braceEscape(n + "-"));
-          i += c.length + 1;
-          continue;
-        }
-        if (glob.startsWith("-", i + c.length)) {
-          rangeStart = n;
-          i += c.length + 1;
-          continue;
-        }
-        ranges.push(braceEscape(n));
-        i += c.length;
-      }
-      if (endPos < i) {
-        return [noMatch, 0];
-      }
-      if (!ranges.length && !negs.length) {
-        return [noMatch, glob.length - pos];
-      }
-      const sranges = "[" + (negate ? "^" : "") + ranges.join("") + "]";
-      const snegs = "[" + (negate ? "" : "^") + negs.join("") + "]";
-      const comb = "^" + (ranges.length && negs.length ? "(" + sranges + "|" + snegs + ")" : ranges.length ? sranges : snegs);
-      return [new RegExp(comb, nocase ? "iu" : "u"), endPos - pos];
+        if (g2 < f2) return [r2, 0];
+        if (v2 || !u2.length && !d2.length) return [h2 && !v2 ? i2 : r2, g2 - l2];
+        let y2 = `[` + (h2 ? `^` : ``) + u2.join(``) + `]`, b2 = `[` + (h2 ? `` : `^`) + d2.join(``) + `]`, x2 = `^` + (u2.length && d2.length ? `(` + y2 + `|` + b2 + `)` : u2.length ? y2 : b2);
+        return [new RegExp(x2, o2 ? `iu` : `u`), g2 - l2];
+      };
+    }));
+    Object.defineProperty(exports2, "__esModule", { value: true }), exports2.Matcher = void 0;
+    var r = t();
+    var i = n();
+    var a = { t: `match`, id: 0 };
+    var o = (e2) => ({ t: `lit`, ch: e2 });
+    var s = (e2) => e2.replace(/[\\^$.*+?()[\]{}|/]/g, `\\$&`);
+    var c = (e2) => RegExp(`^${s(e2)}$`, `iu`);
+    var l = /* @__PURE__ */ new Map();
+    var u = (e2) => {
+      let t2 = l.get(e2);
+      return t2 || (t2 = c(e2), l.size >= 1e3 && l.clear(), l.set(e2, t2)), t2;
     };
-    exports2.parseClass = parseClass;
-  }
-});
-
-// node_modules/@isaacs/nonrecursive-glob-match/dist/commonjs/index.js
-var require_commonjs5 = __commonJS({
-  "node_modules/@isaacs/nonrecursive-glob-match/dist/commonjs/index.js"(exports2) {
-    "use strict";
-    Object.defineProperty(exports2, "__esModule", { value: true });
-    exports2.Matcher = void 0;
-    var numeric_range_js_1 = require_numeric_range();
-    var parse_class_js_1 = require_parse_class();
-    var MATCH = { t: "match", id: 0 };
-    var extTypes = "!?+*@";
-    var lit = (ch) => ({ t: "lit", ch });
-    var reEscape = (s) => s.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
-    var newFoldRe = (s) => new RegExp(`^${reEscape(s)}$`, "iu");
-    var foldCache = /* @__PURE__ */ new Map();
-    var foldRe = (ch) => {
-      let re = foldCache.get(ch);
-      if (!re) {
-        re = newFoldRe(ch);
-        if (foldCache.size >= 1e3)
-          foldCache.clear();
-        foldCache.set(ch, re);
-      }
-      return re;
+    var d = (e2, t2) => {
+      if (t2 === e2.ch) return true;
+      if (!e2.re) return false;
+      let n2 = t2.charCodeAt(0);
+      if (n2 >= 128) return e2.re.test(t2);
+      let r2 = e2.ascii ??= /* @__PURE__ */ new Uint8Array(128);
+      return r2[n2] ||= e2.re.test(t2) ? 1 : 2, r2[n2] === 1;
     };
-    var litMatch = (l, c) => {
-      if (c === l.ch)
-        return true;
-      if (!l.re)
-        return false;
-      const code = c.charCodeAt(0);
-      if (code >= 128)
-        return l.re.test(c);
-      const ascii = l.ascii ??= new Uint8Array(128);
-      ascii[code] ||= l.re.test(c) ? 1 : 2;
-      return ascii[code] === 1;
-    };
-    var tokenize = (p, nocase, noext, form, mark) => {
-      const toks = [];
-      for (let i = 0; i < p.length; ) {
-        const c = String.fromCodePoint(p.codePointAt(i));
-        if (mark) {
-          const m = c === "\\" && p.startsWith(mark, i + 1) ? 1 : 0;
-          if (m || c === mark) {
-            const start = i + m + mark.length;
-            const end = p.indexOf(mark, start);
-            const r = /^(-?\d+)\.\.(-?\d+)$/.exec(p.slice(start, end));
-            const alts = end !== -1 && r && (0, numeric_range_js_1.numericRange)(r[1], r[2]);
-            if (alts) {
-              toks.push({ t: "ext", type: "@", alts });
-              i = end + mark.length;
+    var f = (e2, t2, n2, a2, s2) => {
+      let c2 = [], l2 = false;
+      for (let u2 = 0; u2 < e2.length; ) {
+        let d2 = String.fromCodePoint(e2.codePointAt(u2));
+        if (s2) {
+          let t3 = d2 === `\\` && e2.startsWith(s2, u2 + 1) ? 1 : 0;
+          if (t3 || d2 === s2) {
+            let n3 = u2 + t3 + s2.length, i2 = e2.indexOf(s2, n3), a3 = /^(-?\d+)\.\.(-?\d+)$/.exec(e2.slice(n3, i2)), o2 = i2 !== -1 && a3 && (0, r.numericRange)(a3[1], a3[2]);
+            if (o2) {
+              c2.push({ t: `ext`, type: `@`, alts: o2 }), u2 = i2 + s2.length;
               continue;
             }
           }
         }
-        if (c === "\\") {
-          const e = p.codePointAt(i + 1);
-          const ch = e === void 0 ? c : String.fromCodePoint(e);
-          toks.push(lit(ch));
-          i += 1 + ch.length;
-          continue;
-        }
-        if (c === "[") {
-          const [re, consumed] = (0, parse_class_js_1.parseClass)(p, i, nocase, form);
-          if (consumed) {
-            toks.push({ t: "class", re });
-            i += consumed;
-            continue;
-          }
-        }
-        if (!noext && extTypes.includes(c) && p[i + 1] === "(") {
-          toks.push({ t: "open", type: c });
-          i += 2;
-          continue;
-        }
-        toks.push(!noext && c === "|" ? { t: "bar" } : !noext && c === ")" ? { t: "close" } : c === "*" ? { t: "star" } : c === "?" ? { t: "any" } : lit(c));
-        i += c.length;
-      }
-      return toks;
-    };
-    var pair = (toks) => {
-      const pairs = /* @__PURE__ */ new Map();
-      const stack = [];
-      toks.forEach((tok, i) => {
-        if (tok.t === "open")
-          stack.push(i);
-        else if (tok.t === "close" && stack.length)
-          pairs.set(stack.pop(), i);
-      });
-      return pairs;
-    };
-    var build = (toks, pairs, start, end, top) => {
-      let seq = [];
-      const alts = [seq];
-      for (let i = start; i < end; i++) {
-        const tok = toks[i];
-        const close = pairs.get(i);
-        if (tok.t === "open" && close !== void 0) {
-          const sub = build(toks, pairs, i + 1, close, false);
-          seq.push({ t: "ext", type: tok.type, alts: sub });
-          i = close;
-        } else if (tok.t === "bar" && !top) {
-          alts.push(seq = []);
-        } else if (tok.t === "open") {
-          seq.push(lit(tok.type), lit("("));
-        } else if (tok.t === "bar") {
-          seq.push(lit("|"));
-        } else if (tok.t === "close") {
-          seq.push(lit(")"));
+        if (d2 === `\\`) {
+          let t3 = e2.codePointAt(u2 + 1), n3 = t3 === void 0 ? d2 : String.fromCodePoint(t3);
+          c2.push(o(n3)), u2 += 1 + n3.length;
         } else {
-          seq.push(tok);
+          if (d2 === `[` && (!l2 || (0, i.startsPosixClass)(e2, u2))) {
+            let [n3, r2] = (0, i.parseClass)(e2, u2, t2, a2);
+            if (r2) {
+              c2.push({ t: `class`, re: n3 }), u2 += r2;
+              continue;
+            }
+            l2 = true;
+          }
+          !n2 && `!?+*@`.includes(d2) && e2[u2 + 1] === `(` ? (c2.push({ t: `open`, type: d2 }), u2 += 2) : (c2.push(!n2 && d2 === `|` ? { t: `bar` } : !n2 && d2 === `)` ? { t: `close` } : d2 === `*` ? { t: `star` } : d2 === `?` ? { t: `any` } : o(d2)), u2 += d2.length);
         }
       }
-      return alts;
+      return c2;
     };
-    var normalize2 = (items, form) => {
-      const out = [];
-      let run = "";
-      const flush = () => {
-        for (const ch of run.normalize(form))
-          out.push(lit(ch));
-        run = "";
-      };
-      for (const it of items) {
-        if (it.t === "lit") {
-          run += it.ch;
-          continue;
-        }
-        flush();
-        out.push(it.t === "ext" ? { ...it, alts: it.alts.map((a) => normalize2(a, form)) } : it);
+    var p = (e2) => {
+      let t2 = /* @__PURE__ */ new Map(), n2 = [];
+      return e2.forEach((e3, r2) => {
+        e3.t === `open` ? n2.push(r2) : e3.t === `close` && n2.length && t2.set(n2.pop(), r2);
+      }), t2;
+    };
+    var m = (e2, t2, n2, r2, i2) => {
+      let a2 = [], s2 = [a2];
+      for (let c2 = n2; c2 < r2; c2++) {
+        let n3 = e2[c2], r3 = t2.get(c2);
+        if (n3.t === `open` && r3 !== void 0) {
+          let i3 = m(e2, t2, c2 + 1, r3, false);
+          a2.push({ t: `ext`, type: n3.type, alts: i3 }), c2 = r3;
+        } else n3.t === `bar` && !i2 ? s2.push(a2 = []) : n3.t === `open` ? a2.push(o(n3.type), o(`(`)) : n3.t === `bar` ? a2.push(o(`|`)) : n3.t === `close` ? a2.push(o(`)`)) : a2.push(n3);
       }
-      flush();
-      return out;
+      return s2;
     };
-    var compile = (items, nocase) => {
-      let id = 1;
-      const split = (out) => ({ t: "split", id: id++, out });
-      const seq = (items2, next) => items2.reduceRight((next2, it) => item(it, next2), next);
-      const item = (it, next) => {
-        switch (it.t) {
-          case "lit":
-            const re = nocase ? foldRe(it.ch) : void 0;
-            return { t: "lit", id: id++, ch: it.ch, re, next };
-          case "any":
-          case "star":
-            return { t: it.t, id: id++, next };
-          case "class":
-            return { t: "class", id: id++, re: it.re, next };
-        }
-        const alts = (next2) => it.alts.map((a) => seq(a, next2));
-        switch (it.type) {
-          case "@":
-            return split(alts(next));
-          case "?":
-            return split([next, ...alts(next)]);
-          case "!":
-            return { t: "neg", id: id++, sub: split(alts(MATCH)), next };
-        }
-        const after = split([]);
-        const entry = split(alts(after));
-        after.out.push(next, entry);
-        return it.type === "*" ? after : entry;
+    var h = (e2, t2) => {
+      let n2 = [], r2 = ``, i2 = () => {
+        for (let e3 of r2.normalize(t2)) n2.push(o(e3));
+        r2 = ``;
       };
-      const start = seq(items, MATCH);
-      return [start, id];
+      for (let a2 of e2) a2.t === `lit` ? r2 += a2.ch : (i2(), n2.push(a2.t === `ext` ? { ...a2, alts: a2.alts.map((e3) => h(e3, t2)) } : a2));
+      return i2(), n2;
     };
-    var show = (start) => {
-      const lines = [];
-      const seen = /* @__PURE__ */ new Set();
-      const ref = (n) => n.t === "match" ? "match" : String(n.id);
-      const walk = (n, indent) => {
-        if (n.t === "match" || seen.has(n))
-          return;
-        seen.add(n);
-        const line = (desc) => lines.push(`${indent}${n.id}: ${desc}`);
-        switch (n.t) {
-          case "split":
-            line(`split -> ${n.out.map(ref).join(", ")}`);
-            for (const o of n.out)
-              walk(o, indent);
+    var g = (e2, t2) => {
+      let n2 = 1, r2 = (e3) => ({ t: `split`, id: n2++, out: e3 }), i2 = (e3, t3) => e3.reduceRight((e4, t4) => o2(t4, e4), t3), o2 = (e3, o3) => {
+        switch (e3.t) {
+          case `lit`:
+            let r3 = t2 ? u(e3.ch) : void 0;
+            return { t: `lit`, id: n2++, ch: e3.ch, re: r3, next: o3 };
+          case `any`:
+          case `star`:
+            return { t: e3.t, id: n2++, next: o3 };
+          case `class`:
+            return { t: `class`, id: n2++, re: e3.re, next: o3 };
+        }
+        let s2 = (t3) => e3.alts.map((e4) => i2(e4, t3));
+        switch (e3.type) {
+          case `@`:
+            return r2(s2(o3));
+          case `?`:
+            return r2([o3, ...s2(o3)]);
+          case `!`:
+            return { t: `neg`, id: n2++, sub: r2(s2(a)), next: o3 };
+        }
+        let c2 = r2([]), l2 = r2(s2(c2));
+        return c2.out.push(o3, l2), e3.type === `*` ? c2 : l2;
+      };
+      return [i2(e2, a), n2];
+    };
+    var _2 = (e2) => {
+      let t2 = [], n2 = /* @__PURE__ */ new Set(), r2 = (e3) => e3.t === `match` ? `match` : String(e3.id), i2 = (e3, a2) => {
+        if (e3.t === `match` || n2.has(e3)) return;
+        n2.add(e3);
+        let o2 = (n3) => t2.push(`${a2}${e3.id}: ${n3}`);
+        switch (e3.t) {
+          case `split`:
+            o2(`split -> ${e3.out.map(r2).join(`, `)}`);
+            for (let t3 of e3.out) i2(t3, a2);
             return;
-          case "neg":
-            line(`!(${ref(n.sub)}) -> ${ref(n.next)}`);
-            walk(n.sub, indent + "  ");
-            return walk(n.next, indent);
-          case "lit":
-            line(`${JSON.stringify(n.ch)} -> ${ref(n.next)}`);
+          case `neg`:
+            return o2(`!(${r2(e3.sub)}) -> ${r2(e3.next)}`), i2(e3.sub, a2 + `  `), i2(e3.next, a2);
+          case `lit`:
+            o2(`${JSON.stringify(e3.ch)} -> ${r2(e3.next)}`);
             break;
-          case "class":
-            line(`${n.re} -> ${ref(n.next)}`);
+          case `class`:
+            o2(`${e3.re} -> ${r2(e3.next)}`);
             break;
           default:
-            line(`${n.t === "any" ? "?" : "*"} -> ${ref(n.next)}`);
+            o2(`${e3.t === `any` ? `?` : `*`} -> ${r2(e3.next)}`);
         }
-        walk(n.next, indent);
+        i2(e3.next, a2);
       };
-      walk(start, "");
-      return [`start -> ${ref(start)}`, ...lines].join("\n");
+      return i2(e2, ``), [`start -> ${r2(e2)}`, ...t2].join(`
+`);
     };
-    var State = class {
-      // set by the Sim, to mark the nodes that this state has
+    var v = class {
       gen;
       threads = [];
       match = false;
       runs = [];
-      // the sorted ids of the threads, with 0 for a match, once the
-      // state is done
+      byNeg = /* @__PURE__ */ new Map();
       ids = [];
-      constructor(gen) {
-        this.gen = gen;
+      constructor(e2) {
+        this.gen = e2;
       }
-      // no threads, so nothing more can match
       get dead() {
         return !this.threads.length && !this.match && !this.runs.length;
       }
     };
-    var sameState = (a, b) => {
-      if (a.ids.length !== b.ids.length)
-        return false;
-      if (a.runs.length !== b.runs.length)
-        return false;
-      if (a.ids.some((id, i) => id !== b.ids[i]))
-        return false;
-      return a.runs.every((r) => b.runs.some((o) => o.neg === r.neg && sameState(o.state, r.state)));
+    var y = 0;
+    var b = 0;
+    var x = (e2 = 1) => {
+      if ((y += e2) > b) throw RangeError(`pattern is too complex to match`);
     };
-    var marks = (size) => ({
-      has: new Float64Array(size),
-      seen: new Float64Array(size),
-      gen: 0
-    });
-    var Sim = class {
-      // `.` and `..` only match literal dots, even with `dot:true`
+    var S = (e2, t2) => {
+      if (x(), e2.ids.length !== t2.ids.length || e2.runs.length !== t2.runs.length) return false;
+      for (let n2 = 0; n2 < e2.ids.length; n2++) if (x(), e2.ids[n2] !== t2.ids[n2]) return false;
+      return e2.runs.every((e3) => t2.byNeg.get(e3.neg)?.some((t3) => S(t3.state, e3.state)));
+    };
+    var C = (e2) => ({ has: new Float64Array(e2), seen: new Float64Array(e2), gen: 0 });
+    var w = class {
       dots;
-      // the string starts with `.`, and `dot:true` is not set
       dotStart;
-      #marks;
-      constructor(dots, dotStart, marks2) {
-        this.dots = dots;
-        this.dotStart = dotStart;
-        this.#marks = marks2;
+      #e;
+      constructor(e2, t2, n2) {
+        this.dots = e2, this.dotStart = t2, this.#e = n2;
       }
       state() {
-        return new State(++this.#marks.gen);
+        return new v(++this.#e.gen);
       }
-      // sort the ids of a state, once it has all of its threads
-      done(state3) {
-        state3.ids = state3.threads.map((n) => n.id).sort((a, b) => a - b);
-        if (state3.match)
-          state3.ids.unshift(MATCH.id);
-        return state3;
+      done(e2) {
+        return x(e2.threads.length + 1), e2.ids = e2.threads.map((e3) => e3.id).sort((e3, t2) => e3 - t2), e2.match && e2.ids.unshift(a.id), e2;
       }
-      // true the first time that the state walks through the node, so
-      // that loops in the graph stop
-      #visit(state3, node) {
-        const { seen } = this.#marks;
-        if (seen[node.id] === state3.gen)
-          return false;
-        seen[node.id] = state3.gen;
-        return true;
+      #t(e2, t2) {
+        let { seen: n2 } = this.#e;
+        return n2[t2.id] !== e2.gen && (n2[t2.id] = e2.gen, true);
       }
-      #addThread(state3, node) {
-        const { has } = this.#marks;
-        if (has[node.id] === state3.gen)
-          return false;
-        has[node.id] = state3.gen;
-        state3.threads.push(node);
-        return true;
+      #n(e2, t2) {
+        let { has: n2 } = this.#e;
+        return n2[t2.id] !== e2.gen && (n2[t2.id] = e2.gen, e2.threads.push(t2), true);
       }
-      // wildcards only match a leading dot if `dot:true`. In a negated
-      // sub-pattern, this does not apply, because the negation itself
-      // can not match a leading dot.
-      restricted(i, top) {
-        return top && (this.dots || this.dotStart && i === 0);
+      restricted(e2, t2) {
+        return t2 && (this.dots || this.dotStart && e2 === 0);
       }
-      add(state3, node, i, top) {
-        switch (node.t) {
-          case "split":
-            if (!this.#visit(state3, node))
-              return;
-            for (const o of node.out)
-              this.add(state3, o, i, top);
+      add(e2, t2, n2, r2) {
+        switch (x(), t2.t) {
+          case `split`:
+            if (!this.#t(e2, t2)) return;
+            for (let i3 of t2.out) this.add(e2, i3, n2, r2);
             return;
-          case "neg":
-            if (!this.#visit(state3, node))
-              return;
-            const sub = this.state();
-            this.add(sub, node.sub, i, false);
-            this.done(sub);
-            return this.addRun(state3, { t: "run", neg: node, state: sub }, i, top);
-          case "star":
-            if (this.restricted(i, top))
-              return;
-            if (this.#addThread(state3, node))
-              this.add(state3, node.next, i, top);
+          case `neg`:
+            if (!this.#t(e2, t2)) return;
+            let i2 = this.state();
+            return this.add(i2, t2.sub, n2, false), this.done(i2), this.addRun(e2, { t: `run`, neg: t2, state: i2 }, n2, r2);
+          case `star`:
+            if (this.restricted(n2, r2)) return;
+            this.#n(e2, t2) && this.add(e2, t2.next, n2, r2);
             return;
-          case "match":
-            state3.match = true;
+          case `match`:
+            e2.match = true;
             return;
           default:
-            this.#addThread(state3, node);
+            this.#n(e2, t2);
         }
       }
-      addRun(state3, run, i, top) {
-        for (const r of state3.runs) {
-          if (r.neg === run.neg && sameState(r.state, run.state))
-            return;
+      addRun(e2, t2, n2, r2) {
+        let i2 = e2.byNeg.get(t2.neg);
+        if (!i2) e2.byNeg.set(t2.neg, [t2]);
+        else {
+          for (let e3 of i2) if (S(e3.state, t2.state)) return;
+          i2.push(t2);
         }
-        state3.runs.push(run);
-        if (!run.state.match) {
-          this.add(state3, run.neg.next, i, top);
-        }
+        e2.runs.push(t2), t2.state.match || this.add(e2, t2.neg.next, n2, r2);
       }
-      // the threads after char `c`, at index `i`
-      step(state3, c, i, top) {
-        const next = this.state();
-        for (const th of state3.threads) {
-          switch (th.t) {
-            case "lit":
-              if (litMatch(th, c)) {
-                this.add(next, th.next, i + 1, top);
-              }
-              break;
-            case "any":
-              if (!this.restricted(i, top))
-                this.add(next, th.next, i + 1, top);
-              break;
-            case "class":
-              if (!this.restricted(i, top) && th.re.test(c)) {
-                this.add(next, th.next, i + 1, top);
-              }
-              break;
-            case "star":
-              if (!this.restricted(i, top))
-                this.add(next, th, i + 1, top);
+      step(e2, t2, n2, r2) {
+        let i2 = this.state();
+        for (let a2 of e2.threads) switch (a2.t) {
+          case `lit`:
+            d(a2, t2) && this.add(i2, a2.next, n2 + 1, r2);
+            break;
+          case `any`:
+            this.restricted(n2, r2) || this.add(i2, a2.next, n2 + 1, r2);
+            break;
+          case `class`:
+            !this.restricted(n2, r2) && a2.re.test(t2) && this.add(i2, a2.next, n2 + 1, r2);
+            break;
+          case `star`:
+            this.restricted(n2, r2) || this.add(i2, a2, n2 + 1, r2);
+        }
+        if (!this.restricted(n2, r2)) for (let a2 of e2.runs) {
+          if (a2.state.dead) {
+            this.addRun(i2, a2, n2 + 1, r2);
+            continue;
           }
+          let e3 = this.step(a2.state, t2, n2, false);
+          this.addRun(i2, { t: `run`, neg: a2.neg, state: e3 }, n2 + 1, r2);
         }
-        if (!this.restricted(i, top)) {
-          for (const run of state3.runs) {
-            if (run.state.dead) {
-              this.addRun(next, run, i + 1, top);
-              continue;
-            }
-            const sub = this.step(run.state, c, i, false);
-            this.addRun(next, { t: "run", neg: run.neg, state: sub }, i + 1, top);
+        return this.done(i2);
+      }
+    };
+    var T = (e2) => {
+      x(e2.ids.length + 1);
+      let t2 = e2.ids.join();
+      return e2.runs.length ? `${t2}|${e2.runs.map((e3) => `${e3.neg.id}(${T(e3.state)})`).sort().join(`|`)}` : t2;
+    };
+    var E = class {
+      #e;
+      #t = /* @__PURE__ */ new Map();
+      #n = 0;
+      #r;
+      #i;
+      #a;
+      #o;
+      constructor(e2, t2) {
+        this.#e = e2, this.#a = new w(false, false, t2), this.#o = new w(false, true, t2);
+      }
+      #s(e2) {
+        return { state: e2, match: e2.match, dead: e2.dead, next: /* @__PURE__ */ new Map() };
+      }
+      #c(e2) {
+        this.#n > 262144 && this.#l();
+        let t2 = T(e2), n2 = this.#t.get(t2);
+        if (n2) return n2;
+        let r2 = this.#s(e2);
+        return this.#t.set(t2, r2), this.#n += t2.length + 1, r2;
+      }
+      #l() {
+        this.#t.clear(), this.#n = 0, this.#r = void 0, this.#i = void 0;
+      }
+      start(e2) {
+        if (e2) {
+          if (this.#i) return this.#i;
+          let e3 = this.#o.state();
+          return this.#o.add(e3, this.#e, 0, true), this.#i = this.#s(this.#o.done(e3));
+        }
+        if (this.#r) return this.#r;
+        let t2 = this.#a.state();
+        return this.#a.add(t2, this.#e, 0, true), this.#r = this.#c(this.#a.done(t2));
+      }
+      next(e2, t2) {
+        let n2 = t2.charCodeAt(0), r2 = n2 < 128 ? void 0 : e2.next.get(t2);
+        if (r2) return r2;
+        let i2 = e2 === this.#i ? this.#c(this.#o.step(e2.state, t2, 0, true)) : this.#c(this.#a.step(e2.state, t2, 1, true));
+        return n2 < 128 ? (e2.ascii || (e2.ascii = Array(128), this.#n += 128), e2.ascii[n2] = i2) : e2.next.set(t2, i2), this.#n++, i2;
+      }
+    };
+    var D = (e2) => {
+      let t2 = [];
+      for (let n2 = e2; n2.t !== `match`; n2 = n2.next) {
+        if (n2.t === `split` || n2.t === `neg`) return;
+        t2.push(n2);
+      }
+      return t2;
+    };
+    var O = (e2, t2, n2, r2) => {
+      let i2 = e2.length - 1;
+      for (; i2 >= 0 && e2[i2].t !== `star`; ) i2--;
+      let a2 = 0, o2 = n2, s2 = -1, c2 = 0;
+      for (; o2 < r2; ) {
+        let n3 = e2[a2];
+        if (n3?.t === `star`) {
+          if (a2 === i2) {
+            let t3 = r2 - (e2.length - ++a2);
+            if (t3 < o2) return false;
+            o2 = t3, s2 = -1;
+            continue;
           }
-        }
-        return this.done(next);
-      }
-    };
-    var stateKey = (state3) => {
-      const ids = state3.ids.join();
-      if (!state3.runs.length)
-        return ids;
-      const runs = state3.runs.map((r) => `${r.neg.id}(${stateKey(r.state)})`);
-      return `${ids}|${runs.sort().join("|")}`;
-    };
-    var DFA_BUDGET = 1 << 18;
-    var Dfa = class {
-      #start;
-      #states = /* @__PURE__ */ new Map();
-      #size = 0;
-      #plain;
-      #dotStart;
-      #sim;
-      #dotSim;
-      constructor(start, marks2) {
-        this.#start = start;
-        this.#sim = new Sim(false, false, marks2);
-        this.#dotSim = new Sim(false, true, marks2);
-      }
-      #make(state3) {
-        return {
-          state: state3,
-          match: state3.match,
-          dead: state3.dead,
-          next: /* @__PURE__ */ new Map()
-        };
-      }
-      #intern(state3) {
-        const key = stateKey(state3);
-        const found = this.#states.get(key);
-        if (found)
-          return found;
-        if (this.#size > DFA_BUDGET)
-          this.#clear();
-        const d = this.#make(state3);
-        this.#states.set(key, d);
-        this.#size += key.length + 1;
-        return d;
-      }
-      #clear() {
-        this.#states.clear();
-        this.#size = 0;
-        this.#plain = void 0;
-        this.#dotStart = void 0;
-      }
-      start(dotStart) {
-        if (dotStart) {
-          if (this.#dotStart)
-            return this.#dotStart;
-          const state4 = this.#dotSim.state();
-          this.#dotSim.add(state4, this.#start, 0, true);
-          return this.#dotStart = this.#make(this.#dotSim.done(state4));
-        }
-        if (this.#plain)
-          return this.#plain;
-        const state3 = this.#sim.state();
-        this.#sim.add(state3, this.#start, 0, true);
-        return this.#plain = this.#intern(this.#sim.done(state3));
-      }
-      // the next state, after a miss in `d.ascii`
-      next(d, c) {
-        const code = c.charCodeAt(0);
-        const found = code < 128 ? void 0 : d.next.get(c);
-        if (found)
-          return found;
-        const n = d === this.#dotStart ? this.#intern(this.#dotSim.step(d.state, c, 0, true)) : this.#intern(this.#sim.step(d.state, c, 1, true));
-        if (code < 128) {
-          if (!d.ascii) {
-            d.ascii = new Array(128);
-            this.#size += 128;
-          }
-          d.ascii[code] = n;
-        } else {
-          d.next.set(c, n);
-        }
-        this.#size++;
-        return n;
-      }
-    };
-    var linear = (start) => {
-      const nodes = [];
-      for (let n = start; n.t !== "match"; n = n.next) {
-        if (n.t === "split" || n.t === "neg")
-          return void 0;
-        nodes.push(n);
-      }
-      return nodes;
-    };
-    var testLinear = (nodes, chars, start, end) => {
-      let ni = 0;
-      let ci = start;
-      let starNi = -1;
-      let starCi = 0;
-      while (ci < end) {
-        const n = nodes[ni];
-        if (n?.t === "star") {
-          starNi = ni++;
-          starCi = ci;
+          s2 = a2++, c2 = o2;
           continue;
         }
-        const c = chars[ci];
-        if (n && (n.t === "any" || n.t === "lit" && litMatch(n, c) || n.t === "class" && n.re.test(c))) {
-          ni++;
-          ci++;
-          continue;
+        let l2 = t2[o2];
+        if (n3 && (n3.t === `any` || n3.t === `lit` && d(n3, l2) || n3.t === `class` && n3.re.test(l2))) a2++, o2++;
+        else {
+          if (s2 === -1) return false;
+          a2 = s2 + 1, o2 = ++c2;
         }
-        if (starNi === -1)
-          return false;
-        ni = starNi + 1;
-        ci = ++starCi;
       }
-      while (nodes[ni]?.t === "star")
-        ni++;
-      return ni === nodes.length;
+      for (; e2[a2]?.t === `star`; ) a2++;
+      return a2 === e2.length;
     };
-    var lengths = (items) => {
-      let min = 0;
-      let max = 0;
-      for (const it of items) {
-        const [lo, hi] = itemLengths(it);
-        min += lo;
-        max += hi;
+    var k = (e2) => {
+      let t2 = 0, n2 = 0;
+      for (let r2 of e2) {
+        let [e3, i2] = A(r2);
+        t2 += e3, n2 += i2;
       }
-      return [min, max];
+      return [t2, n2];
     };
-    var itemLengths = (it) => {
-      if (it.t === "star")
-        return [0, Infinity];
-      if (it.t !== "ext")
-        return [1, 1];
-      if (it.type === "!")
-        return [0, Infinity];
-      const alts = it.alts.map(lengths);
-      const min = Math.min(...alts.map((a) => a[0]));
-      const max = Math.max(...alts.map((a) => a[1]));
-      const loop = max === 0 ? 0 : Infinity;
-      return it.type === "@" ? [min, max] : it.type === "?" ? [0, max] : it.type === "*" ? [0, loop] : [min, loop];
+    var A = (e2) => {
+      if (e2.t === `star`) return [0, 1 / 0];
+      if (e2.t !== `ext`) return [1, 1];
+      if (e2.type === `!`) return [0, 1 / 0];
+      let t2 = e2.alts.map(k), n2 = Math.min(...t2.map((e3) => e3[0])), r2 = Math.max(...t2.map((e3) => e3[1])), i2 = r2 === 0 ? 0 : 1 / 0;
+      return e2.type === `@` ? [n2, r2] : e2.type === `?` ? [0, r2] : e2.type === `*` ? [0, i2] : [n2, i2];
     };
-    var hasAffix = (lits, chars, start) => {
-      for (let j = 0; j < lits.length; j++) {
-        if (!litMatch(lits[j], chars[start + j]))
-          return false;
-      }
+    var j = (e2, t2, n2) => {
+      for (let r2 = 0; r2 < e2.length; r2++) if (!d(e2[r2], t2[n2 + r2])) return false;
       return true;
     };
-    var slashOrSurrogate = /[/\ud800-\udfff]/;
-    var surrogate = /[\ud800-\udfff]/;
-    var codePoints = (s) => surrogate.test(s) ? [...s] : s;
-    var noSlash = (s) => {
-      if (s.includes("/")) {
-        throw new Error("can only match a single path portion, got: " + s);
-      }
+    var M = /[/\ud800-\udfff]/;
+    var N = /[\ud800-\udfff]/;
+    var P = (e2) => N.test(e2) ? [...e2] : e2;
+    var F = (e2) => {
+      if (e2.includes(`/`)) throw Error(`can only match a single path portion, got: ` + e2);
     };
-    var Matcher2 = class {
+    var I = class {
       pattern;
       options;
-      #start;
-      // the number of node ids
-      #size;
-      #marks;
-      // the Sim for strings that are only `.` or `..`
-      #dotsSim;
-      // the string to compare, if the pattern has no magic. With
-      // `nocase:true`, the RegExp that folds case is made when it is
-      // first used.
-      #literal;
-      #literalFold = false;
-      #literalRe;
-      // the nodes between the prefix and suffix, if the graph is a
-      // single chain
-      #linear;
-      // the linear nodes are only `*` and `?`, so the length bounds and
-      // the prefix and suffix decide the match
-      #wild = false;
-      // the least and most chars that a match can have
-      #min = 0;
-      #max = Infinity;
-      // the literals that a match must start and end with. Each one
-      // matches exactly one char, and they are distinct items in the
-      // pattern, so a string that does not have them can not match.
-      #prefix = [];
-      #suffix = [];
-      // the prefix and suffix as strings, if they do not fold case
-      #prefixStr;
-      #suffixStr;
-      // there is a prefix or suffix to check
-      #affix = false;
-      #dfa;
-      #form;
-      constructor(pattern, options = {}) {
-        if (pattern.includes("/")) {
-          throw new Error("can only match a single path portion, got pattern: " + pattern);
-        }
-        this.pattern = pattern;
-        this.options = options;
-        const { nocase = false, noext = false, normalize: n } = options;
-        this.#form = n === true ? "NFC" : n || void 0;
-        const literal = /^[?*+@]\(\)$/.test(pattern);
-        const toks = tokenize(pattern, nocase, noext || literal, this.#form, options.rangeMark);
-        let [items] = build(toks, pair(toks), 0, toks.length, true);
-        if (this.#form)
-          items = normalize2(items, this.#form);
-        const [start, size] = compile(items, nocase);
-        this.#start = start;
-        this.#size = size;
-        if (items.every((it) => it.t === "lit")) {
-          this.#literal = items.map((it) => it.ch).join("");
-          this.#literalFold = nocase;
-        } else {
-          const lit2 = (it) => it.t !== "lit" ? void 0 : nocase ? { ch: it.ch, re: foldRe(it.ch) } : { ch: it.ch };
-          for (const it of items) {
-            const l = lit2(it);
-            if (!l)
-              break;
-            this.#prefix.push(l);
+      #e;
+      #t;
+      #n;
+      #r;
+      #i;
+      #a = false;
+      #o;
+      #s;
+      #c = false;
+      #l = 0;
+      #u = 1 / 0;
+      #d = [];
+      #f = [];
+      #p;
+      #m;
+      #h = false;
+      #g;
+      #_;
+      constructor(e2, t2 = {}) {
+        if (e2.includes(`/`)) throw Error(`can only match a single path portion, got pattern: ` + e2);
+        this.pattern = e2, this.options = t2;
+        let { nocase: n2 = false, noext: r2 = false, normalize: i2 } = t2;
+        this.#_ = i2 === true ? `NFC` : i2 || void 0;
+        let a2 = /^[?*+@]\(\)$/.test(e2), o2 = f(e2, n2, r2 || a2, this.#_, t2.rangeMark), [s2] = m(o2, p(o2), 0, o2.length, true);
+        this.#_ && (s2 = h(s2, this.#_));
+        let [c2, l2] = g(s2, n2);
+        if (this.#e = c2, this.#t = l2, s2.every((e3) => e3.t === `lit`)) this.#i = s2.map((e3) => e3.ch).join(``), this.#a = n2;
+        else {
+          let e3 = (e4) => e4.t === `lit` ? n2 ? { ch: e4.ch, re: u(e4.ch) } : { ch: e4.ch } : void 0;
+          for (let t4 of s2) {
+            let n3 = e3(t4);
+            if (!n3) break;
+            this.#d.push(n3);
           }
-          for (let j = items.length - 1; j >= 0; j--) {
-            const l = lit2(items[j]);
-            if (!l)
-              break;
-            this.#suffix.unshift(l);
+          for (let t4 = s2.length - 1; t4 >= 0; t4--) {
+            let n3 = e3(s2[t4]);
+            if (!n3) break;
+            this.#f.push(n3);
           }
-          this.#affix = !!(this.#prefix.length || this.#suffix.length);
-          if (!nocase) {
-            this.#prefixStr = this.#prefix.map((l) => l.ch).join("");
-            this.#suffixStr = this.#suffix.map((l) => l.ch).join("");
-          }
-          this.#linear = linear(this.#start)?.slice(this.#prefix.length, -this.#suffix.length || void 0);
-          this.#wild = !!this.#linear?.every((n2) => n2.t === "star" || n2.t === "any");
-          const [min, max] = lengths(items);
-          this.#min = min;
-          this.#max = max;
+          this.#f.reverse(), this.#h = !!(this.#d.length || this.#f.length), n2 || (this.#p = this.#d.map((e4) => e4.ch).join(``), this.#m = this.#f.map((e4) => e4.ch).join(``)), this.#s = D(this.#e)?.slice(this.#d.length, -this.#f.length || void 0), this.#c = !!this.#s?.every((e4) => e4.t === `star` || e4.t === `any`);
+          let [t3, r3] = k(s2);
+          this.#l = t3, this.#u = r3;
         }
       }
-      test(s) {
-        if (this.#form) {
-          noSlash(s);
-          return this.#test(s.normalize(this.#form));
-        }
-        if (slashOrSurrogate.test(s)) {
-          noSlash(s);
-          return this.#test(s, [...s]);
-        }
-        return this.#test(s, s);
+      test(e2) {
+        return this.#_ ? (F(e2), this.#v(e2.normalize(this.#_))) : M.test(e2) ? (F(e2), this.#v(e2, [...e2])) : this.#v(e2, e2);
       }
-      /**
-       * The same as {@link Matcher#test}, but the string is not checked
-       * for `/` chars, so the result for a string that has one is not
-       * defined. Only use it for a string that is known to be one path
-       * portion, such as a part of a path that was split on `/`. It can
-       * be faster, because some patterns do not need to look at each char
-       * of the string.
-       */
-      testUnchecked(s) {
-        return this.#test(this.#form ? s.normalize(this.#form) : s);
+      testUnchecked(e2) {
+        return this.#v(this.#_ ? e2.normalize(this.#_) : e2);
       }
-      // Test a string that has no `/`. `chars` indexes it by code point.
-      // If it is not given, it is only found if a step needs it.
-      #test(s, chars) {
-        if (this.#literal !== void 0) {
-          return this.#literalFold ? (this.#literalRe ??= newFoldRe(this.#literal)).test(s) : s === this.#literal;
+      #v(e2, t2) {
+        if (this.#i !== void 0) return this.#a ? (this.#o ??= c(this.#i)).test(e2) : e2 === this.#i;
+        let n2 = this.#l, r2 = this.#u;
+        if (t2 === void 0) {
+          let i3 = e2.length, a3 = i3 + 1 >> 1;
+          if (i3 < n2 || a3 > r2) return false;
+          (a3 < n2 || i3 > r2) && (t2 = P(e2));
         }
-        const min = this.#min;
-        const max = this.#max;
-        if (chars === void 0) {
-          const most = s.length;
-          const least = most + 1 >> 1;
-          if (most < min || least > max)
-            return false;
-          if (least < min || most > max)
-            chars = codePoints(s);
-        }
-        if (chars !== void 0 && (chars.length < min || chars.length > max)) {
-          return false;
-        }
-        const prefix2 = this.#prefix.length;
-        if (this.#affix) {
-          if (this.#prefixStr !== void 0 && this.#suffixStr !== void 0) {
-            if (!s.startsWith(this.#prefixStr) || !s.endsWith(this.#suffixStr)) {
-              return false;
-            }
+        if (t2 !== void 0 && (t2.length < n2 || t2.length > r2)) return false;
+        let i2 = this.#d.length;
+        if (this.#h) {
+          if (this.#p !== void 0 && this.#m !== void 0) {
+            if (!e2.startsWith(this.#p) || !e2.endsWith(this.#m)) return false;
           } else {
-            chars ??= codePoints(s);
-            const end = chars.length - this.#suffix.length;
-            if (!hasAffix(this.#prefix, chars, 0) || !hasAffix(this.#suffix, chars, end)) {
-              return false;
-            }
+            t2 ??= P(e2);
+            let n3 = t2.length - this.#f.length;
+            if (!j(this.#d, t2, 0) || !j(this.#f, t2, n3)) return false;
           }
         }
-        const dotStart = !this.options.dot && s.startsWith(".");
-        if (this.#linear) {
-          if (s === "." || s === "..")
-            return false;
-          if (dotStart && !prefix2)
-            return false;
-          if (this.#wild)
-            return true;
-          chars ??= codePoints(s);
-          const end = chars.length - this.#suffix.length;
-          return testLinear(this.#linear, chars, prefix2, end);
+        let a2 = !this.options.dot && e2.startsWith(`.`);
+        if (this.#s) {
+          if (e2 === `.` || e2 === `..` || a2 && !i2) return false;
+          if (this.#c) return true;
+          t2 ??= P(e2);
+          let n3 = t2.length - this.#f.length;
+          return O(this.#s, t2, i2, n3);
         }
-        chars ??= codePoints(s);
-        if (s === "." || s === "..") {
-          this.#marks ??= marks(this.#size);
-          const sim = this.#dotsSim ??= new Sim(true, false, this.#marks);
-          const start = sim.state();
-          sim.add(start, this.#start, 0, true);
-          let state3 = sim.done(start);
-          for (let i = 0; i < chars.length; i++) {
-            state3 = sim.step(state3, chars[i], i, true);
-          }
-          return state3.match;
+        if (t2 ??= P(e2), y = 0, b = Math.min(16 * (t2.length + 1) * this.#t, 4194304), e2 === `.` || e2 === `..`) {
+          this.#n ??= C(this.#t);
+          let e3 = this.#r ??= new w(true, false, this.#n), n3 = e3.state();
+          e3.add(n3, this.#e, 0, true);
+          let r3 = e3.done(n3);
+          for (let n4 = 0; n4 < t2.length; n4++) r3 = e3.step(r3, t2[n4], n4, true);
+          return r3.match;
         }
-        this.#marks ??= marks(this.#size);
-        const dfa = this.#dfa ??= new Dfa(this.#start, this.#marks);
-        let d = dfa.start(dotStart);
-        const str = chars === s;
-        for (let i = 0; i < chars.length; i++) {
-          if (d.dead)
-            return false;
-          const code = str ? s.charCodeAt(i) : chars[i].charCodeAt(0);
-          d = d.ascii?.[code] ?? dfa.next(d, chars[i]);
+        this.#n ??= C(this.#t);
+        let o2 = this.#g ??= new E(this.#e, this.#n), s2 = o2.start(a2), l2 = t2 === e2;
+        for (let n3 = 0; n3 < t2.length; n3++) {
+          if (s2.dead) return false;
+          let r3 = l2 ? e2.charCodeAt(n3) : t2[n3].charCodeAt(0);
+          s2 = s2.ascii?.[r3] ?? o2.next(s2, t2[n3]);
         }
-        return d.match;
+        return s2.match;
       }
-      /** a readable listing of the state machine */
       toString() {
-        return show(this.#start);
+        return _2(this.#e);
       }
     };
-    exports2.Matcher = Matcher2;
+    exports2.Matcher = I;
   }
 });
 
@@ -67591,13 +67254,13 @@ var require_unescape = __commonJS({
 });
 
 // node_modules/minimatch/dist/commonjs/index.js
-var require_commonjs6 = __commonJS({
+var require_commonjs5 = __commonJS({
   "node_modules/minimatch/dist/commonjs/index.js"(exports2) {
     "use strict";
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.unescape = exports2.escape = exports2.Minimatch = exports2.match = exports2.braceExpand = exports2.defaults = exports2.filter = exports2.GLOBSTAR = exports2.sep = exports2.minimatch = void 0;
     var brace_expansion_1 = require_commonjs4();
-    var nonrecursive_glob_match_1 = require_commonjs5();
+    var nonrecursive_glob_match_1 = require_index_min();
     var assert_valid_pattern_js_1 = require_assert_valid_pattern();
     var escape_js_1 = require_escape();
     var unescape_js_1 = require_unescape();
@@ -69017,7 +68680,7 @@ var require_readdir_glob = __commonJS({
     module2.exports = readdirGlob;
     var fs9 = require("fs");
     var { EventEmitter: EventEmitter3 } = require("events");
-    var { Minimatch } = require_commonjs6();
+    var { Minimatch } = require_commonjs5();
     var { resolve: resolve7 } = require("path");
     function readdir2(dir, strict) {
       return new Promise((resolve8, reject) => {
@@ -81905,7 +81568,7 @@ var require_isPlainObject = __commonJS({
 });
 
 // node_modules/glob/dist/commonjs/index.min.js
-var require_index_min = __commonJS({
+var require_index_min2 = __commonJS({
   "node_modules/glob/dist/commonjs/index.min.js"(exports2) {
     "use strict";
     var _2 = (r, t) => () => {
@@ -85033,7 +84696,7 @@ var require_file2 = __commonJS({
     var difference = require_difference();
     var union = require_union();
     var isPlainObject3 = require_isPlainObject();
-    var glob = require_index_min();
+    var glob = require_index_min2();
     var file = module2.exports = {};
     var pathSeparatorRe = /[\/\\]/g;
     var processPatterns = function(patterns, fn) {
