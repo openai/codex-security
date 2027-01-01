@@ -1679,9 +1679,9 @@ build starts at the top-level POM. Codex still checks dependencies with a
 classifier or system path and dependencies from independent projects.
 
 A module with `<packaging>bundle</packaging>` supplies a JAR for dependencies
-that omit the type or specify `<type>jar</type>`. Codex still checks explicit
-`<type>bundle</type>` dependencies because Maven can fetch them from a
-repository before the `package` phase.
+that omit the type or specify `<type>jar</type>`. Codex still checks dependencies
+that explicitly request `bundle`, `ejb` or `maven-plugin` because Maven can
+fetch them from a repository before the `package` phase.
 
 Dependencies declared in profiles, dependencies of plugins and transitive
 dependencies are not read.

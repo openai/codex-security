@@ -217,9 +217,16 @@ function interpolator(chain: readonly Project[], nestedLimit = propertyLimit) {
   };
 }
 
-function extension(type: string | undefined) {
-  if (type === "maven-plugin" || type === "ejb") return "jar";
-  if (type && ["jar", "pom", "war", "ear", "rar"].includes(type)) return type;
+// Match the requested dependency type, not just its file extension. Before
+// package, Maven can use a bundle's classes for a plain JAR request but
+// resolve ejb and maven-plugin requests from a repository.
+const jarTypes = ["jar", "maven-plugin", "ejb"];
+function suppliedTypes(packaging: string | undefined) {
+  if (packaging === "bundle") return ["jar"];
+  if (packaging && jarTypes.includes(packaging)) return jarTypes;
+  if (packaging && ["war", "ear", "rar"].includes(packaging))
+    return [packaging];
+  return [];
 }
 
 function localArtifacts(
@@ -278,11 +285,8 @@ function localArtifacts(
       if (!module) continue;
       const release = `${module.name}@${module.version}`;
       artifacts.add(release + ":pom");
-      // Felix produces a JAR. Explicit bundle requests can resolve externally
-      // before the package phase.
-      const packaging = expand(project.packaging);
-      const type = packaging === "bundle" ? "jar" : extension(packaging);
-      if (type) artifacts.add(release + ":" + type);
+      for (const type of suppliedTypes(expand(project.packaging)))
+        artifacts.add(release + ":" + type);
     }
     for (const member of reactor)
       local.set(
@@ -356,7 +360,7 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
       const [release] = mavenRelease(group, artifact, exact);
       if (!release) unresolved.add(dependencyName);
       else {
-        const type = extension(expand(field(dependency, "type") || "jar"));
+        const type = expand(field(dependency, "type") || "jar");
         if (
           field(dependency, "classifier") ||
           value("systemPath") ||

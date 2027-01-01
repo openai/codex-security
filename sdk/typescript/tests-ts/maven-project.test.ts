@@ -325,6 +325,30 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
   expect(warnings).toEqual([]);
 });
 
+test("a bundle does not supply every dependency type with a JAR extension", async () => {
+  const { declarations, warnings } = await inventory({
+    "pom.xml": pom("root", modules("lib", "plugin", "bean", "plain")),
+    "lib/pom.xml": library("lib", "<packaging>bundle</packaging>"),
+    "plugin/pom.xml": pom(
+      "plugin",
+      dependencies(dependency("lib", "1.0", "<type>maven-plugin</type>")),
+    ),
+    "bean/pom.xml": pom(
+      "bean",
+      "<properties><kind>ejb</kind></properties>" +
+        dependencies(dependency("lib", "1.0", "<type>${kind}</type>")),
+    ),
+    "plain/pom.xml": pom(
+      "plain",
+      dependencies(dependency("lib", "1.0", "<type>jar</type>")),
+    ),
+  });
+  expect(declarations).toEqual([
+    ["org.example:lib@1.0", ["bean/pom.xml", "plugin/pom.xml"]],
+  ]);
+  expect(warnings).toEqual([]);
+});
+
 test("a shared Maven consumer needs a matching JAR in every build", async () => {
   const builds = {
     "first/pom.xml": pom("first", modules("lib", "../app")),
