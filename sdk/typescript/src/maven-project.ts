@@ -217,16 +217,13 @@ function interpolator(chain: readonly Project[], nestedLimit = propertyLimit) {
   };
 }
 
-// Match the requested dependency type, not just its file extension. Before
-// package, Maven can use a bundle's classes for a plain JAR request but
-// resolve ejb and maven-plugin requests from a repository.
-const jarTypes = ["jar", "maven-plugin", "ejb"];
-function suppliedTypes(packaging: string | undefined) {
-  if (packaging === "bundle") return ["jar"];
-  if (packaging && jarTypes.includes(packaging)) return jarTypes;
-  if (packaging && ["war", "ear", "rar"].includes(packaging))
-    return [packaging];
-  return [];
+// Before package, Maven can supply compiled classes for a plain JAR
+// request. Other types with the same extension can resolve externally.
+function suppliedType(packaging: string | undefined) {
+  if (!packaging) return;
+  if (["jar", "bundle", "maven-plugin", "ejb"].includes(packaging))
+    return "jar";
+  if (["war", "ear", "rar"].includes(packaging)) return packaging;
 }
 
 function localArtifacts(
@@ -285,8 +282,8 @@ function localArtifacts(
       if (!module) continue;
       const release = `${module.name}@${module.version}`;
       artifacts.add(release + ":pom");
-      for (const type of suppliedTypes(expand(project.packaging)))
-        artifacts.add(release + ":" + type);
+      const type = suppliedType(expand(project.packaging));
+      if (type) artifacts.add(release + ":" + type);
     }
     for (const member of reactor)
       local.set(

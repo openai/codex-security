@@ -1678,10 +1678,12 @@ builds skips an artifact only when all of them supply it. This assumes the
 build starts at the top-level POM. Codex still checks dependencies with a
 classifier or system path and dependencies from independent projects.
 
-A module with `<packaging>bundle</packaging>` supplies a JAR for dependencies
-that omit the type or specify `<type>jar</type>`. Codex still checks dependencies
-that explicitly request `bundle`, `ejb` or `maven-plugin` because Maven can
-fetch them from a repository before the `package` phase.
+Modules packaged as `bundle`, `jar`, `ejb` or `maven-plugin` supply a JAR for
+dependencies that omit the type or specify `<type>jar</type>`. Codex still
+checks explicit `bundle`, `ejb` and `maven-plugin` requests. For example,
+when a sibling has no sources to compile, Maven can fetch those dependencies
+from a repository during `mvn test`, even if the sibling's packaging matches
+the requested type.
 
 Dependencies declared in profiles, dependencies of plugins and transitive
 dependencies are not read.
