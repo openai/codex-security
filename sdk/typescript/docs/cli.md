@@ -221,7 +221,8 @@ even when it is blank. The same rule applies to `env_http_headers`.
 
 Local scans, validation, deduplication reviews, patching, patch risk assessments
 and fix verification block sandboxed shell access to `.codex-security-launches`
-in the OS account's home directory. The directory
+in the OS account's home directory, or in `HOME` if the user ID has no account
+entry, as in some containers. The directory
 must be writable and private. It holds Deep worker snapshots, validation
 homes, and the contents of profiles with literal credentials or other private
 settings. Native Codex looks up profiles by name, so the SDK links these files

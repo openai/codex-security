@@ -38,6 +38,7 @@ import {
   runCodexCommand,
 } from "../src/runtime.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
+import { buildNodeModule } from "./support/test-subprocess.js";
 
 const temporaryDirectory = useTestDirectory(
   afterEach,
@@ -76,6 +77,26 @@ test("Bun and Node protect the same launch directory with a different HOME", asy
     options,
   );
   expect(root).toBe(join(accountHome, ".codex-security-launches"));
+});
+
+test("a user ID without an account entry keeps its launch directory in HOME", async () => {
+  const home = await temporaryDirectory();
+  const module = await buildNodeModule("src/launch-profile-files.ts");
+  const script = `
+    import os from "node:os";
+    import { syncBuiltinESMExports } from "node:module";
+    os.userInfo = () => {
+      throw new Error("uv_os_get_passwd returned ENOENT");
+    };
+    syncBuiltinESMExports();
+    const { privateLaunchRoot } = await import(${JSON.stringify(pathToFileURL(module).href)});
+    process.stdout.write(privateLaunchRoot());
+  `;
+  const root = execFileSync("node", ["--input-type=module", "-e", script], {
+    env: { ...process.env, HOME: home, USERPROFILE: home },
+    encoding: "utf8",
+  });
+  expect(root).toBe(join(home, ".codex-security-launches"));
 });
 
 test("private replay retains omitted nested settings and explicit resets", () => {

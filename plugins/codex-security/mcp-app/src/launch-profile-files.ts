@@ -1,18 +1,17 @@
 import { execFileSync } from "node:child_process";
 import { rm, symlink } from "node:fs/promises";
-import { userInfo } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { join, parse } from "node:path";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { asRecord } from "./record.js";
 
-let accountHome: string | undefined;
 function osAccountHome(): string {
   if (!process.versions["bun"]) return userInfo().homedir;
   // Bun caches HOME at startup, even for userInfo(). Ask the same runtime
   // without home overrides, outside the checkout and without loading .env.
   // On Windows libuv restores USERPROFILE when spawning the child, so
   // remove it inside the child before Bun asks libuv for the home directory.
-  return (accountHome ??= JSON.parse(
+  return JSON.parse(
     execFileSync(
       process.execPath,
       [
@@ -27,11 +26,19 @@ function osAccountHome(): string {
         windowsHide: true,
       },
     ),
-  ) as string);
+  ) as string;
 }
 
+let accountHome: string | undefined;
 export function privateLaunchRoot() {
-  return join(osAccountHome(), ".codex-security-launches");
+  try {
+    accountHome ??= osAccountHome();
+  } catch (error) {
+    // The current UID may have no account entry in a container.
+    if (!errorMessage(error).includes("ENOENT")) throw error;
+    accountHome = homedir();
+  }
+  return join(accountHome, ".codex-security-launches");
 }
 
 export function providerEnvironmentNames(providers: unknown): string[] {
