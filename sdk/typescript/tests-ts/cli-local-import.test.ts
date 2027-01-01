@@ -20,7 +20,10 @@ import {
 import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { opengrepJson } from "./support/opengrep-import-fixtures.js";
-import { trivyReport } from "./support/trivy-import-fixtures.js";
+import {
+  trivyReport,
+  trivyReportWithTwoVersions,
+} from "./support/trivy-import-fixtures.js";
 import {
   inspectorReport,
   inspectorRepositoryUrl,
@@ -379,6 +382,59 @@ test("CLI stores OpenGrep evidence as unassessed Semgrep and names the scanner o
   expect(stdout).toContain(
     `Source: semgrep (tenant-example/findings)  Finding ID: ${findings[0].sourceFindingId}`,
   );
+});
+
+test("Trivy explains grouped rows and updates only the versions in the rescanned manifest", async () => {
+  await using f = await fixture("trivy");
+  const report = trivyReportWithTwoVersions();
+  const [first, second] = report.Results[0]!.Vulnerabilities;
+  first!.FixedVersion = "1.0.1";
+  second!.FixedVersion = "2.0.3";
+  second!.Severity = "CRITICAL";
+  const nested = "apps/web/package-lock.json";
+  report.Results.push({ ...trivyReport().Results[0]!, Target: nested });
+  await f.write(report);
+  const args = [...f.command, "--trivy-scan-root", "."];
+  const preview = () => f.run([...args, "--dry-run"], 0, true);
+  const { stderr } = await preview();
+  expect(stderr).toContain("Read: 3  Ready: 2  Excluded: 0");
+  expect(stderr).toContain("same advisory, package and path");
+  expect(stderr).toContain("evidence.packages");
+  const save = () => f.json([...args, "--yes"]);
+  const {
+    findings: [root, web],
+  } = await save();
+  expect(root.evidence.packages).toMatchObject([
+    { installed_version: "2.0.0", fixed_versions: ["2.0.3"] },
+    { installed_version: "1.0.0", fixed_versions: ["1.0.1"] },
+  ]);
+  expect(web.evidence.packages).toMatchObject([{ manifest_path: nested }]);
+
+  // The next scan omits the nested manifest and reports only one version at the root.
+  report.Results.pop();
+  report.Results[0]!.Vulnerabilities.pop();
+  await f.write(report);
+  expect((await preview()).stderr).not.toContain("evidence.packages");
+  expect((await save()).counts).toEqual({
+    created: 0,
+    updated: 1,
+    unchanged: 0,
+  });
+  const stored = await f.json(readback);
+  expect(stored.findings).toHaveLength(2);
+  expect(stored.findings).toContainEqual(web);
+  const updated = stored.findings.find(
+    (row: { id: string }) => row.id === root.id,
+  );
+  expect(updated).toMatchObject({
+    version: 2,
+    evidence: {
+      severity: "high",
+      packages: [{ installed_version: "1.0.0", fixed_versions: ["1.0.1"] }],
+      locations: [{ path: "package-lock.json", line: 12 }],
+    },
+  });
+  expect(updated.evidence.source_data).not.toHaveProperty("additional_matches");
 });
 
 test("the terminal groups imported packages only when their primary advisory is known", async () => {

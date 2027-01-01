@@ -5773,6 +5773,14 @@ export async function main(
             preview: ExternalFindings,
             provider: ExternalFindingsReader,
           ) => {
+            if (
+              provider === "trivy" &&
+              Array.isArray(preview.report?.["trivySourceIds"]) &&
+              preview.read > preview.findings.length + preview.excluded.length
+            )
+              return writeDiagnostic(
+                "Trivy rows with the same advisory, package and path can share one finding. See evidence.packages in the JSON preview for each installed version and its reported fixes.\n",
+              );
             if (provider === "opengrep")
               writeDiagnostic("Reader: OpenGrep (stored provider: semgrep)\n");
             else if (provider === "modelscan") {

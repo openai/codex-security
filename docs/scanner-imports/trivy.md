@@ -27,16 +27,51 @@ A repository scan can omit `--trivy-scan-root` when its remote target and Git me
 
 Use credential-free repository URLs. If the importer reports ambiguous or conflicting repository claims, compare `Metadata.RepoURL` with the checkout's Git remotes. Regenerate the report with a verified HTTPS URL or an unambiguous SSH remote, preserving its account, host, port and path. An artifact label cannot restore an SSH account that Trivy omitted. Unknown Git hosts may require the same remote spelling. If a Windows report uses backslashes as directory separators, regenerate it with Trivy v0.36.0 or later to get repository paths that use `/`.
 
-## Read the evidence and repeat an import
+## Check affected versions
 
-- Each finding retains its native vulnerability, exact `FixedVersion` expression and, when available, the matched package and declaration lines. Ambiguous archive paths stay in the raw evidence.
-- An invalid primary advisory link excludes that vulnerability. A missing link is allowed.
-- Open `evidence.url` for Trivy's primary advisory. Other advisory links are in `evidence.source_data.vulnerability.References`. A line in `locations` points to the package declaration when Trivy supplied one.
-- A package can appear many times in the same lockfile. Cloud projects the first 100 locations per finding. Each matched package retains its full `Locations` list in the native evidence.
-- Trivy can scan uncommitted files. Its reported commit stays in `source_data.report.Metadata.Commit`. Imported findings start as `not_assessed`, including when Trivy reports an upstream fix.
-- Changes to severity, installed version or declaration line update the same occurrence. A different manifest or package path identifies a separate occurrence. Omitted findings stay open.
-- Affected versions of a package at the same path in one lockfile share a finding per advisory. Its `packages` list the versions. The most severe match supplies the summary and the other native matches are in `source_data.additional_matches`. If the combined evidence exceeds a Cloud limit, Cloud preparation excludes all rows for that occurrence. You can still save them locally.
-- With the SDK, use `readTrivyFindings` for a file or `normalizeTrivyFindings` for parsed JSON. When selecting rows from a repository-bound report, retain its native header and each row’s `source_data.report` or `details.repository.url`, and import with provider `trivy`. Keep the report metadata when saving a normalized batch. Grouped imports use `report.trivySourceIds` to identify the original rows in exclusions. Empty and fully excluded reports also retain their native header.
+`Read` counts input rows. `Ready` counts findings. The reader groups affected
+versions when the analyzer, advisory, package name, target and package path
+match. For example, suppose one advisory affects two versions of a package in
+`package-lock.json` and one version in `apps/web/package-lock.json`. The preview
+shows **3 read, 2 ready, 0 excluded**. Each lockfile gets its own finding.
+
+In the JSON preview, check each `evidence.packages[]` entry's `installed_version`
+against its own `fixed_versions`. The most severe match supplies the finding's
+severity, title, description and primary advisory link (`evidence.url`). An
+invalid primary link excludes only that input row. A missing link is allowed.
+
+To find the declaration for a particular version, use `evidence.source_data`
+for the primary match and `evidence.source_data.additional_matches[]` for the
+other distinct matches. Each retains Trivy's `vulnerability`, including the
+original `FixedVersion` expression and `References` when supplied, and the
+matched `package` with its full `Locations` when available. Ambiguous archive
+paths stay in this native evidence.
+
+`evidence.locations` combines distinct locations across versions, so its indexes
+do not correspond to `evidence.packages`. Cloud includes the first 100 locations
+per finding. If the combined evidence still exceeds a
+[Cloud limit](schema-guide.md#verify-local-and-cloud-imports), Cloud preparation
+excludes every row for that finding. You can still save it locally.
+
+## Repeat an import
+
+When you repeat a local import with the same source key, changes to severity,
+installed versions or declaration lines update the existing finding. In the
+example above, if the next scan reports only one affected version in the root
+lockfile, that version replaces the previous list. If the report omits the
+nested lockfile entirely, its saved finding stays open.
+
+Trivy can scan uncommitted files. Its reported commit stays in
+`evidence.source_data.report.Metadata.Commit`. Imported findings start as
+`not_assessed`, including when Trivy reports an upstream fix.
+
+With the SDK, use `readTrivyFindings` for a file or `normalizeTrivyFindings` for
+parsed JSON. When selecting rows from a repository-bound report, retain its
+native header and each row’s `source_data.report` or `details.repository.url`,
+and import with provider `trivy`. Keep the report metadata when saving a
+normalized batch. Grouped imports use `report.trivySourceIds` to identify the
+original rows in exclusions. Empty and fully excluded reports also retain
+their native header.
 
 If a private-inbox upload is interrupted and the connected repository is renamed, check the existing job before retrying. The new catalog URL can fail the original report’s source check.
 
