@@ -2360,6 +2360,7 @@ export class CodexSecurity {
     let validationThreadId: string | undefined;
     let nativeTurnFailure: string | undefined;
     let scanTurnStatus: "in_progress" | "completed" | "failed" | null = null;
+    let savedLimitUnverified = false;
     let finishBudgetRecovery:
       ((saved: unknown, usage: unknown) => Promise<void>) | undefined;
     let preparedTargetWarnings: unknown;
@@ -4348,6 +4349,10 @@ export class CodexSecurity {
           throwIfAborted(signal, scanDir);
           if (maxCostUsd !== undefined && snapshot.cost === null) {
             runPostScan = null;
+            // A bulk recovery can set a limit for itself only. Then a later
+            // recovery can still complete the scan.
+            savedLimitUnverified =
+              asRecord(registration["recipe"])?.["maxCostUsd"] !== undefined;
             throw new IncompleteScanError(
               "Could not verify the requested scan cost limit because scan-owned token usage is incomplete.",
             );
@@ -4721,11 +4726,13 @@ export class CodexSecurity {
           runPostScan = null;
         }
       }
-      // A resumed Deep Scan persists its own terminal status.
+      // A resumed Deep Scan persists its own terminal status. If its cost cannot
+      // be checked against its saved limit, save it here: lost usage stays lost.
       if (
         activeScan !== null &&
         (options.resumeScanId === undefined ||
-          releaseStandardScan !== undefined)
+          releaseStandardScan !== undefined ||
+          savedLimitUnverified)
       ) {
         if (validationInput && customValidation.status !== "complete") {
           await writeCustomValidationStatus(validationInput, {

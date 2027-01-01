@@ -3705,6 +3705,11 @@ If Deep Scan recorded a cost stop but was interrupted while saving results,
 `scans resume` finishes saving the findings and reports the original cost
 limit failure without starting another model turn.
 
+An interruption can lose token usage of a Deep Scan. If the scan was started with
+`--max-cost`, the resumed scan then cannot verify this limit. It finishes the
+review, saves the findings and ends as failed with exit code 2. It cannot be
+resumed again.
+
 Knowledge-bearing scans save their extracted documents in
 the private `.scan-knowledge.json` continuation file beside the scan artifacts.
 Resume verifies and uses that snapshot even if the original files changed or were
