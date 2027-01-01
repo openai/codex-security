@@ -214,8 +214,8 @@ async function invoke(
   args: string[],
   cwd: string,
   signal: AbortSignal,
-  mode?: GrepMode | "list",
-  input?: number | number[] | ScanFile,
+  mode?: GrepMode | "list" | "check-ignore",
+  input?: number | number[] | ScanFile | string,
 ): Promise<{ stdout: Buffer; truncated: boolean; stderr?: string }> {
   signal.throwIfAborted();
   const windows = process.platform === "win32";
@@ -227,7 +227,11 @@ async function invoke(
     stdio: Array.isArray(input)
       ? ["ignore", "pipe", "pipe", ...input]
       : [
-          fromStart ? "pipe" : typeof input === "number" ? input : "ignore",
+          fromStart || typeof input === "string"
+            ? "pipe"
+            : typeof input === "number"
+              ? input
+              : "ignore",
           "pipe",
           "pipe",
         ],
@@ -272,7 +276,12 @@ async function invoke(
   let source: ReadStream | undefined;
   let inputError: Error | undefined;
   try {
-    if (fromStart) {
+    if (typeof input === "string") {
+      child.stdin!.on("error", (error) => {
+        inputError = error;
+      });
+      child.stdin!.end(input);
+    } else if (fromStart) {
       source = fromStart.takeReadStream(0);
       source.once("error", (error) => {
         inputError = error;
@@ -319,7 +328,9 @@ async function invoke(
     return {
       stdout: Buffer.concat(output),
       truncated,
-      ...(!mode ? { stderr: Buffer.concat(errors).toString() } : {}),
+      ...(!mode || mode === "list" || mode === "check-ignore"
+        ? { stderr: Buffer.concat(errors).toString() }
+        : {}),
     };
   } finally {
     source?.destroy();
@@ -727,6 +738,40 @@ export function localProvider(
     return { ...git, environment };
   }
 
+  // Git and ripgrep can disagree about case and configured ignore files.
+  // Check one NUL-delimited batch per walk. --no-index keeps wildcard names
+  // literal. The separate ls-files lookup restores tracked ignored files.
+  async function gitIgnoredPaths(
+    git: TrustedExecutable,
+    paths: string[],
+    signal: AbortSignal,
+  ) {
+    const ignored = await invoke(
+      git,
+      [
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "-C",
+        root,
+        "check-ignore",
+        "--no-index",
+        "--stdin",
+        "-z",
+      ],
+      tmpdir(),
+      signal,
+      "check-ignore",
+      paths.map((path) => "./" + toRelative(path) + "\0").join(""),
+    );
+    // Git can warn about an unreadable ignore file and still exit 0 or 1.
+    if (ignored.truncated) throw new Error("Git ignore check did not finish.");
+    if (ignored.stderr?.trim()) throw new Error(ignored.stderr.trim());
+    const excluded = decodePaths(ignored.stdout);
+    if (excluded.reason) throw new Error(excluded.reason);
+    return excluded.paths;
+  }
+
   // Only probe siblings of files that matched this query. Most queries do not
   // have a catalog nearby and need no extra child process.
   async function adjacentCatalogs(
@@ -771,6 +816,7 @@ export function localProvider(
           "files",
         );
     const { paths: visible, reason } = decodePaths(list.stdout);
+    if (list.stderr?.trim()) throw new Error(list.stderr.trim());
     if (list.truncated || reason)
       throw new Error(reason ?? "Catalog listing did not finish.");
     const catalogs = names.filter((file) => visible.has(file));
@@ -1332,29 +1378,10 @@ export function localProvider(
           // rg traverses an explicit directory even when its parent ignores it.
           // Only the checkout root can be searched if the Git check fails.
           if (path !== root && gitGap !== undefined) return empty(gitGap);
-          let ignoredRoot = false;
-          if (git && path !== root) {
-            const ignored = await invoke(
-              git,
-              [
-                "--no-pager",
-                "-c",
-                "core.fsmonitor=false",
-                "-C",
-                root,
-                "check-ignore",
-                "--no-index",
-                "--",
-                "./" + file,
-              ],
-              tmpdir(),
-              signal,
-              "grep",
-            );
-            if (ignored.truncated)
-              return empty("Git ignore check did not finish.");
-            ignoredRoot = Boolean(ignored.stdout.length);
-          }
+          const ignoredRoot =
+            git &&
+            path !== root &&
+            (await gitIgnoredPaths(git, [path], signal)).size > 0;
           // A symbol search only scans supported source. Dependency discovery
           // reads known manifests and can point to imports in source files.
           const searchSources = scope.kind === "search";
@@ -1399,6 +1426,27 @@ export function localProvider(
             const listing = decodePaths(stdout, include);
             if (truncated) listing.reason = "File discovery did not finish.";
             else if (stderr) listing.reason = stderr.slice(0, 1500);
+            if (git && listing.paths.size) {
+              verify();
+              try {
+                const ignored = await gitIgnoredPaths(
+                  git,
+                  [...listing.paths],
+                  signal,
+                );
+                for (const name of ignored)
+                  listing.paths.delete(resolve(root, name));
+              } catch (error) {
+                signal.throwIfAborted();
+                listing.paths.clear();
+                listing.reason = [
+                  listing.reason,
+                  errorMessage(error).slice(0, 1500),
+                ]
+                  .filter(Boolean)
+                  .join(" ");
+              }
+            }
             return listing;
           }
 
@@ -1495,6 +1543,7 @@ export function localProvider(
             direct?.reason,
             tracked?.truncated &&
               "Tracked ignored file listing did not finish.",
+            tracked?.stderr?.trim().slice(0, 1500),
             ignored?.reason,
             namedGap,
             searchGap,
@@ -1521,10 +1570,12 @@ export function localProvider(
           }
           if (files.size && !gitGap) {
             const catalogs = await adjacentCatalogs(files, git, signal).catch(
-              () => {
+              (error: Error) => {
                 signal.throwIfAborted();
                 result.complete = false;
-                result.reason ??= "Catalog discovery did not finish.";
+                result.reason ??=
+                  "Catalog discovery did not finish. " +
+                  error.message.slice(0, 500);
                 return [];
               },
             );

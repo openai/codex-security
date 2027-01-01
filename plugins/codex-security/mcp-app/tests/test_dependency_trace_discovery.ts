@@ -81,6 +81,147 @@ test("an ignored scope inside requirements returns only tracked files in that sc
   assert.deepEqual(result.next, []);
 });
 
+test("Git's case rules apply to both passes in parent and nested searches", async (t) => {
+  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  const root = await testDirectories(t).create("trace-ignore-case-");
+  const dir = "app/requirements";
+  const tracked = [
+    `${dir}/base-x.txt`,
+    `${dir}/pinned requirements.txt`,
+    `${dir}/tracked/package.json`,
+  ];
+  const ignored = [
+    `${dir}/base.txt`,
+    // An index pathspec would match the tracked base-x.txt.
+    `${dir}/base-[xy].txt`,
+    `${dir}/dev-requirements.txt`,
+    `${dir}/package.json`,
+    `${dir}/local.py`,
+  ];
+  fixtureGit(root, ["init", "-q"]);
+  fixtureGit(root, ["config", "core.ignorecase", "true"]);
+  await writeSources(root, {
+    ".gitignore": "REQUIREMENTS/\n",
+    ...Object.fromEntries(tracked.map((name) => [name, "other"])),
+  });
+  fixtureGit(root, ["add", "-f", "--", ...tracked]);
+  await writeSources(root, {
+    ...Object.fromEntries(
+      [...tracked, ...ignored].map((name) => [name, "redis"]),
+    ),
+    "app/visible-requirements.txt": "redis",
+  });
+  const checkout = openTraceCheckout(root);
+  const provider = createProvider(checkout);
+  t.after(provider.close);
+  const opened = t.mock.method(checkout.readRoot, "openFile");
+  for (const path of [".", "app", dir]) {
+    const result = await provider.run(
+      { kind: "search", package: "redis", path },
+      signal,
+    );
+    assert.equal(result.complete, true, result.reason);
+    assert.deepEqual(
+      result.textMatches?.map(({ source }) => source).sort(),
+      path === dir
+        ? tracked
+        : [...tracked, "app/visible-requirements.txt"].sort(),
+    );
+    assert.deepEqual(
+      result.next.map(({ path }) => path),
+      [tracked[2]],
+    );
+  }
+  for (const call of opened.mock.calls)
+    assert.ok(!ignored.includes(call.arguments[0]), call.arguments[0]);
+});
+
+async function withUnreadableFile(
+  path: string,
+  contents: string,
+  run: () => Promise<void>,
+) {
+  const windows = process.platform === "win32";
+  await writeFile(path, contents, windows ? {} : { mode: 0o000 });
+  // Windows ignores POSIX mode bits. libuv's UV_FS_O_EXLOCK denies other opens.
+  const lock = windows ? await open(path, 0x10000000) : undefined;
+  try {
+    await run();
+  } finally {
+    await lock?.close();
+    await rm(path);
+  }
+}
+
+test("Git ignore read warnings leave scoped discovery incomplete and withhold unchecked hits", async (t) => {
+  if (!rg || !(await available("git")) || process.geteuid?.() === 0)
+    return t.skip("requires ripgrep, git and an unprivileged user");
+  const root = await testDirectories(t).create("trace-ignore-read-");
+  const tracked = "app/requirements/base.txt";
+  fixtureGit(root, ["init", "-q"]);
+  await writeSources(root, {
+    [tracked]: "redis",
+    "app/requirements/dev-requirements.txt": "redis",
+    "app/package.json": '{"dependencies":{"redis":"1"}}',
+  });
+  fixtureGit(root, ["add", tracked]);
+  const provider = localProvider(root);
+  const request = { kind: "search", package: "redis", path: "app" } as const;
+  const visible = await provider.run(request, signal);
+  assert.equal(visible.complete, true, visible.reason);
+  assert.equal(visible.textMatches?.length, 3);
+  const ignore = join(root, ".gitignore");
+  await withUnreadableFile(ignore, "app/\n", async () => {
+    const scoped = await provider.run(request, signal);
+    assert.equal(scoped.complete, false);
+    assert.match(scoped.reason ?? "", /\.gitignore/);
+    assert.deepEqual(scoped.textMatches ?? [], []);
+    assert.deepEqual(scoped.next, []);
+    // No ripgrep candidates. The tracked-file listing alone warns about the gap.
+    const empty = await provider.run(
+      { ...request, path: ".", symbol: "absent" },
+      signal,
+    );
+    assert.equal(empty.complete, false);
+    assert.match(empty.reason ?? "", /\.gitignore/);
+  });
+  await writeFile(ignore, "app/\n");
+  const restored = await provider.run(request, signal);
+  assert.equal(restored.complete, true, restored.reason);
+  assert.deepEqual(restored.textMatches, [{ source: tracked, text: "redis" }]);
+});
+
+test("an ignore read failure in the split pass retains verified primary matches", async (t) => {
+  if (!rg || !(await available("git")) || process.geteuid?.() === 0)
+    return t.skip("requires ripgrep, git and an unprivileged user");
+  const root = await testDirectories(t).create("trace-split-ignore-");
+  fixtureGit(root, ["init", "-q"]);
+  await writeSources(root, {
+    "app/requirements/base.txt": "redis",
+    "app/package.json": '{"dependencies":{"redis":"1"}}',
+  });
+  const provider = localProvider(root);
+  await withUnreadableFile(
+    join(root, "app/requirements/.gitignore"),
+    "base.txt\n",
+    async () => {
+      const result = await provider.run(
+        { kind: "search", package: "redis", path: "app" },
+        signal,
+      );
+      assert.equal(result.complete, false);
+      assert.match(result.reason ?? "", /\.gitignore/);
+      assert.deepEqual(result.textMatches, [
+        { source: "app/package.json", text: "redis" },
+      ]);
+      assert.deepEqual(
+        result.next.map(({ path }) => path),
+        ["app/package.json"],
+      );
+    },
+  );
+});
+
 test("unreadable text files affect coverage only for eligible manifests", async (t) => {
   if (!rg || process.geteuid?.() === 0)
     return t.skip("requires ripgrep and an unprivileged user");
@@ -89,19 +230,6 @@ test("unreadable text files affect coverage only for eligible manifests", async 
     "package.json": '{"dependencies":{"image_lib":"1"}}\n',
     "requirements/base.txt": "image_lib==1\n",
   });
-  async function withUnreadable(name: string, run: () => Promise<void>) {
-    const path = join(root, name);
-    const windows = process.platform === "win32";
-    await writeFile(path, "image_lib\n", windows ? {} : { mode: 0o000 });
-    // Windows ignores POSIX mode bits. libuv's UV_FS_O_EXLOCK denies other opens.
-    const lock = windows ? await open(path, 0x10000000) : undefined;
-    try {
-      await run();
-    } finally {
-      await lock?.close();
-      await rm(path);
-    }
-  }
   const provider = localProvider(root);
   async function check(kind: "search" | "manifests", unreadable?: string) {
     const result = await provider.run(
@@ -120,12 +248,14 @@ test("unreadable text files affect coverage only for eligible manifests", async 
       ["package.json"],
     );
   }
-  await withUnreadable("notes.txt", async () => {
+  await withUnreadableFile(join(root, "notes.txt"), "image_lib\n", async () => {
     await check("search");
     await check("manifests");
   });
   for (const name of ["dev-requirements.txt", "requirements/extra.txt"])
-    await withUnreadable(name, () => check("manifests", name));
+    await withUnreadableFile(join(root, name), "image_lib\n", () =>
+      check("manifests", name),
+    );
 });
 
 test("tracked requirements.txt survives a deadline during the first structural lookup", async (t) => {

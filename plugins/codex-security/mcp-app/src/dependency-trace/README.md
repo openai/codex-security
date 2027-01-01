@@ -4,7 +4,9 @@
 
 Directory discovery uses ripgrep from the host’s trusted `PATH`. If it is unavailable, the SDK investigation host checks its bundled Codex tools. If neither provides ripgrep, discovery reports incomplete coverage. Explicit file lookups such as a single `package.json` can still run. Local search tools receive the same filtered environment as other offline tools.
 
-In a Git checkout, searching a subdirectory requires Git to check whether its parent excludes it. If that check is unavailable or fails, discovery reports incomplete coverage and returns no hits for that subdirectory. A checkout-wide search can still use ripgrep, with incomplete coverage for tracked files that match ignore rules.
+In a Git checkout, discovery checks each batch of ripgrep candidates against Git's ignore rules, including the checkout's case settings. A separate Git index lookup restores tracked files that match ignore rules. If Git warns that it cannot read an ignore file, discovery reports incomplete coverage and withholds the unchecked batch.
+
+Searching a subdirectory also requires Git to check whether its parent excludes it. If that check is unavailable or fails, discovery returns no hits for that subdirectory and reports incomplete coverage. Without Git, a checkout-wide search can still use ripgrep with incomplete coverage.
 
 Directory discovery collects every matching filename, including tracked files that match ignore rules, and analyzes files in batches of 16. Exact file lists use the same batch size; dependency manifests are inspected separately. Complete source batches stay cached until a file in the batch changes. Each source file has a 1 MiB limit.
 
