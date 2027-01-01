@@ -114,7 +114,8 @@ Set
 and [Issues API permissions](https://docs.snyk.io/developer-tools/snyk-api/reference/issues).
 Select the organization ID, project ID and source repository URL. Open Source
 is the default. For a Snyk Code project, add `--snyk-product code`. For a
-regional deployment, set `--snyk-api-origin` to its documented API origin.
+regional deployment, including Snyk for Government, set `--snyk-api-origin` to its
+[documented API origin](https://docs.snyk.io/developer-tools/snyk-cli/commands/config-environment).
 
 Run the commands from a trusted directory outside the project checkout. The
 example saves a fresh report there and imports it into the checkout at `./project`.
