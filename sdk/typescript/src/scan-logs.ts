@@ -140,6 +140,7 @@ function savedLogOptions(scan: ScanLogSource) {
 }
 
 type SessionLog = NonNullable<Awaited<ReturnType<typeof findScanSession>>>;
+type ExportWindow = { start: string; end: string; signal?: AbortSignal };
 
 function sessionIdentity(
   path: string,
@@ -185,7 +186,7 @@ export async function findScanSession(codexHome: string, threadId: string) {
 
 async function resolveLogs(
   options: ScanLogOptions,
-  selection?: ReadonlySet<string>,
+  selection?: ExportWindow & { threadIds: ReadonlySet<string> },
 ) {
   const logs = new Map<string, [SessionLog, ...SessionLog[]]>();
   const homes = new Set(
@@ -197,6 +198,8 @@ async function resolveLogs(
   for (const directory of ["sessions", "archived_sessions"]) {
     for (const home of homes) {
       for await (const session of scanSessions(join(home, directory), damage)) {
+        if (selection && timeOrder(session.timestamp, selection.end) >= 0)
+          continue;
         const copies = logs.get(session.threadId);
         if (copies === undefined) logs.set(session.threadId, [session]);
         else copies.push(session);
@@ -242,9 +245,17 @@ async function resolveLogs(
   const recovered = new Set<string>();
   for (const link of options.rolloutSessions ?? []) {
     if (selected(link.threadId)) continue;
-    const session = logs.get(link.threadId)?.[0];
-    if (session?.parentThreadId === link.parentThreadId && inWindow(session))
-      recovered.add(link.threadId);
+    const copies = logs.get(link.threadId);
+    if (!copies) continue;
+    // An expired parent leaves just the saved link. Each generation considered
+    // for export must independently match both that parent and the scan window.
+    const exporting = selection?.threadIds.has(link.threadId);
+    const [session, ...rest] = (exporting ? copies : [copies[0]]).filter(
+      (copy) => copy.parentThreadId === link.parentThreadId && inWindow(copy),
+    );
+    if (!session) continue;
+    recovered.add(link.threadId);
+    if (exporting) logs.set(link.threadId, [session, ...rest]);
   }
   // An indexed worker keeps the same cutoff if a native parent log returns.
   const endFor = (id: string) =>
@@ -291,7 +302,9 @@ async function resolveLogs(
   }
   // Resolve ancestry through unselected and expired parents before narrowing.
   const related = registered.union(traversed).union(recovered);
-  const included = selection ? related.intersection(selection) : related;
+  const included = selection
+    ? related.intersection(selection.threadIds)
+    : related;
   // A damaged header might belong to a missing owner or registered worker.
   if (damage.error && (!included.size || !included.isSubsetOf(logs)))
     throw damage.error;
@@ -299,13 +312,8 @@ async function resolveLogs(
   for (const threadId of included) {
     const copies = logs.get(threadId);
     if (copies === undefined) continue;
-    let session = copies[0];
-    for (const copy of copies.slice(1)) {
-      // Keep the identity used to select this thread even if a copy takes over.
-      if (await extendsSessionLog(session.path, copy.path))
-        session = { ...session, path: copy.path };
-    }
-    sessions.push(session);
+    const session = await selectCopy(copies, selection);
+    if (session) sessions.push(session);
   }
   return { sessions, homes, endFor };
 }
@@ -373,6 +381,7 @@ export async function* savedRollouts(
     (time) => sessionStartedAt(time) !== null,
   );
   if (!start || !end || !(compareTimestamps(start, end) < 0)) return;
+  const window = { start, end, signal };
   const { sessions } = await resolveLogs(
     {
       ...options,
@@ -381,24 +390,77 @@ export async function* savedRollouts(
       rolloutSessions: savedSessions(scan),
       logCompletedAt: end,
     },
-    selected,
+    { ...window, threadIds: selected },
   );
   for (const session of sessions) {
-    const records = scanRecords(session, start, end, { signal });
+    const records = exportRecords(session, window);
     // A log may have disappeared between discovery and opening the file.
     for await (const first of records) {
       async function* lines() {
         yield first.line + "\n";
-        for await (const { event, line } of records) {
-          // A checkpoint can date a turn but also embeds earlier conversation
-          // history. Keep its timestamp in scanRecords and omit the raw line.
-          if (event["type"] !== "compacted") yield line + "\n";
-        }
+        for await (const { line } of records) yield line + "\n";
       }
       yield { threadId: session.threadId, lines: lines() };
       break;
     }
   }
+}
+
+async function* exportRecords(
+  session: SessionLog,
+  { start, end, signal }: ExportWindow,
+) {
+  for await (const record of scanRecords(session, start, end, { signal })) {
+    // Keep the turn and timing evidence but omit entire records containing
+    // earlier conversation history or a delegated task's sender history.
+    const { event } = record;
+    if (
+      event["type"] === "compacted" ||
+      asRecord(event["metadata"])?.["sender_user_messages"] != null
+    )
+      continue;
+    yield record;
+  }
+}
+
+// Revert retains the old rollout and creates another with the same thread ID.
+// Neither directory order nor the current native pointer identifies a past scan.
+async function selectCopy(
+  copies: [SessionLog, ...SessionLog[]],
+  window?: ExportWindow,
+) {
+  const [first] = copies;
+  if (copies.length === 1) return first;
+  if (
+    window &&
+    copies.some(
+      (copy) =>
+        copy.parentThreadId !== first.parentThreadId ||
+        copy.workingDirectory !== first.workingDirectory,
+    )
+  )
+    return;
+
+  let selected: SessionLog | undefined;
+  for (const copy of copies) {
+    if (window && !(await overlapsScan(copy, window))) continue;
+    if (!selected) {
+      selected = copy;
+      continue;
+    }
+    const order = await compareCopies(selected, copy, window);
+    // The history reader retains home/archive precedence on divergence.
+    if (window && order === "divergent") return;
+    if (order === "longer") selected = { ...selected, path: copy.path };
+  }
+  return selected;
+}
+
+async function overlapsScan(session: SessionLog, window: ExportWindow) {
+  // A header alone doesn't show that this generation covers the scan.
+  for await (const { event } of exportRecords(session, window))
+    if (event["type"] !== "session_meta") return true;
+  return false;
 }
 
 async function* scanRecords(
@@ -515,20 +577,28 @@ async function* scanRecords(
   if (!exporting) yield* pending;
 }
 
-// Prefer a longer copy only when it preserves every event in the earlier copy.
-// Identical or divergent copies keep the existing home/archive precedence.
-async function extendsSessionLog(
-  previousPath: string,
-  path: string,
-): Promise<boolean> {
-  const events = sessionEvents(path);
+// Only a full prefix can be extended. Raw exports compare the original
+// lines because parsing large JSON numbers can collapse distinct values.
+async function compareCopies(
+  previous: SessionLog,
+  candidate: SessionLog,
+  window?: ExportWindow,
+) {
+  const records = (session: SessionLog) =>
+    window ? exportRecords(session, window) : sessionEvents(session.path);
+  const events = records(candidate);
   try {
-    for await (const { event } of sessionEvents(previousPath)) {
+    for await (const record of records(previous)) {
       const next = await events.next();
-      if (next.done || !isDeepStrictEqual(event, next.value.event))
-        return false;
+      if (next.done) return "prefix";
+      if (
+        window
+          ? record.line !== next.value.line
+          : !isDeepStrictEqual(record.event, next.value.event)
+      )
+        return "divergent";
     }
-    return !(await events.next()).done;
+    return (await events.next()).done ? "prefix" : "longer";
   } finally {
     await events.return(undefined);
   }

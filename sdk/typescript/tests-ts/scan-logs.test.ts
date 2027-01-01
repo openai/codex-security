@@ -352,6 +352,91 @@ describe("saved scan logs", () => {
     ]);
   });
 
+  test("a revert keeps the generation covering the scan in either discovery order", async () => {
+    const original = await temporaryHome();
+    const replacement = await temporaryHome();
+    const prior = [
+      taskEvent("task_started", "prior", before),
+      userMessage("prior", before),
+      taskEvent("task_complete", "prior", before),
+    ];
+    const scan = [
+      taskEvent("task_started", "scan", start),
+      userMessage("scan", during),
+      taskEvent("task_complete", "scan", later),
+    ];
+    const oldPath = await writeSession(original, "parent", prior, {
+      timestamp: before,
+    });
+    const newPath = await writeSession(replacement, "parent", scan, {
+      timestamp: start,
+    });
+    for (const homes of [
+      [original, replacement],
+      [replacement, original],
+    ]) {
+      const current = await parentRollout(homes);
+      expect(current.join("")).toBe(await readFile(newPath, "utf8"));
+      const previous = await parentRollout(homes, {
+        lifecycle: { startedAt: before, finishedAt: start },
+      });
+      expect(previous.join("")).toBe(await readFile(oldPath, "utf8"));
+    }
+  });
+
+  test("a divergent copy cannot change worker ownership during export", async () => {
+    const original = await temporaryHome();
+    const other = await temporaryHome();
+    await writeSession(original, "parent", [], { timestamp: before });
+    await writeSession(
+      other,
+      "parent",
+      [
+        taskEvent("task_started", "foreign", during),
+        userMessage("foreign", during),
+      ],
+      {
+        timestamp: start,
+        parent: "another-thread",
+      },
+    );
+    const scan = {
+      ...parentScan(),
+      lifecycle: { startedAt: start, finishedAt: finish },
+      progress: completion,
+    };
+    const logs = savedRollouts(scan, [original, other], new Set(["parent"]));
+    expect(await Array.fromAsync(logs)).toEqual([]);
+  });
+
+  test("an expired parent does not hide a worker's in-scan generation", async () => {
+    const old = await temporaryHome();
+    const active = await temporaryHome();
+    const parent = "expired";
+    const owned = taskEvent("task_started", "worker", during);
+    await writeSession(
+      old,
+      "child",
+      [taskEvent("task_started", "private", before)],
+      { parent, timestamp: before },
+    );
+    const path = await writeSession(active, "child", [owned], {
+      parent,
+      timestamp: start,
+    });
+    const scan = {
+      scanId: "scan-1",
+      rolloutSessions: [{ threadId: "child", parentThreadId: parent }],
+      lifecycle: { startedAt: start, finishedAt: finish },
+      progress: completion,
+    };
+    const records = await Array.fromAsync(
+      savedRollouts(scan, [old, active], new Set(["child"])),
+      async ({ lines }) => (await Array.fromAsync(lines)).join(""),
+    );
+    expect(records).toEqual([await readFile(path, "utf8")]);
+  });
+
   test("collects Desktop and worker logs across homes, traversing only execution threads", async () => {
     const old = await temporaryHome();
     const cli = await temporaryHome();
@@ -623,6 +708,33 @@ describe("saved scan logs", () => {
     expect(await exportedEvents(home)).toEqual([launch, reply]);
     const logs = await readParentLogs(home);
     expect(logs.events.map(({ event }) => event)).toContainEqual(checkpoint);
+  });
+
+  test("a delegated response can place a turn without exporting the sender's history", async () => {
+    const home = await temporaryHome();
+    const launch = taskEvent("task_started", "receiver", before);
+    const delivery = {
+      type: "response_item",
+      timestamp: during,
+      payload: {
+        type: "function_call_output",
+        namespace: "codex_app",
+        name: "send_message_to_thread",
+        output: "Review the fixture.",
+        internal_chat_message_metadata_passthrough: { turn_id: "receiver" },
+      },
+      metadata: {
+        sender_user_messages: {
+          text: "user: earlier prompt\nassistant: earlier reply",
+        },
+      },
+    };
+    const reply = legacyMessage("scan reply");
+    await writeSession(home, "parent", [launch, delivery, reply]);
+    expect(await exportedEvents(home)).toEqual([launch, reply]);
+    expect(
+      (await readParentLogs(home)).events.map(({ event }) => event),
+    ).toContainEqual(delivery);
   });
 
   test.each(["task_complete", "turn_aborted"])(

@@ -303,6 +303,65 @@ test("a selected worker skips copied turns even without parent metadata in the r
   }
 });
 
+test("a selected receiver's file excludes the sender's prompts and replies", async () => {
+  const { env, scanId, task, home } = await interruptedScan();
+  const delivery = {
+    type: "response_item",
+    timestamp: task.timestamp,
+    payload: {
+      type: "function_call_output",
+      id: "delivery",
+      namespace: "codex_app",
+      name: "send_message_to_thread",
+      output: "Review the fixture.",
+      internal_chat_message_metadata_passthrough: {
+        turn_id: task.payload.turn_id,
+      },
+    },
+    metadata: {
+      sender_user_messages: {
+        receiver_turn_id: task.payload.turn_id,
+        receiver_message_id: "delivery",
+        text: "user: private prompt\nassistant: private reply",
+      },
+    },
+  };
+  const ordinary = { ...delivery, metadata: { user_input_order: 2 } };
+  await writeSessionEvents(home, "owner", [task, delivery, ordinary]);
+  const [result] = await exportScanSessions(scanId, {
+    environment: env,
+    threadIds: ["owner"],
+  });
+  const contents = await readFile(result!.path!, "utf8");
+  expect(contents).not.toContain("private prompt");
+  expect(contents).not.toContain("private reply");
+  expect(contents).toContain(JSON.stringify(ordinary));
+});
+
+test("conflicting records within the same scan make just that export unavailable", async () => {
+  const { env, scanId, task, home } = await interruptedScan();
+  const metadata = { timestamp: task.timestamp };
+  await writeSessionEvents(
+    home,
+    "owner",
+    [task, legacyMessage("first")],
+    metadata,
+  );
+  await writeSessionEvents(home, "owner", [task, legacyMessage("second")], {
+    ...metadata,
+    archived: true,
+  });
+  expect(
+    await exportScanSessions(scanId, {
+      environment: env,
+      threadIds: ["owner", "verifier"],
+    }),
+  ).toEqual([
+    { threadId: "owner", path: null },
+    { threadId: "verifier", path: expect.any(String) },
+  ]);
+});
+
 test("raw exports need a saved window and keep only turns that overlap it", async () => {
   const { scanId, env, open } = await interruptedScan();
   const time = (second: number) => `2026-01-01T00:00:0${second}Z`;

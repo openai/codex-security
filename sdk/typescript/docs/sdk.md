@@ -681,17 +681,22 @@ console.log(session?.path ?? "Log unavailable");
 
 You get one `{ threadId, path }` per distinct ID in request order. An ID
 outside the index rejects the request before writing. A null path means
-the log is missing or the scan lacks reliable time bounds. The SDK uses the
+the log is unavailable or the scan lacks reliable time bounds. The SDK uses the
 final log timestamp or the recorded completion time. Progress updates
 alone cannot establish when a scan ended.
+
+Reverting a thread can leave several logs with the same ID. The SDK uses
+the copy covering the scan, preferring a longer copy when it preserves
+the same records. If the copies disagree about the scan, you get a null path.
 
 If any logs are available, the SDK creates a private `session-logs-*`
 directory under the local Codex Security state directory. Files preserve
 the original JSON lines, including from compressed logs. Each includes
 the session header and turns that overlap the scan, even if they finish
 later. The SDK omits unplaced turns and undated messages outside turns.
-It also skips compaction checkpoints because they can include prompts
-from earlier turns in the conversation.
+It skips compaction checkpoints and records carrying a delegated task's
+sender history. Those records can include prompts and replies from earlier
+turns or other conversations.
 
 Review files before sharing. They can contain source code, prompts, tool
 output and credentials. Delete the directory when you finish.
