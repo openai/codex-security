@@ -124,7 +124,7 @@ Automatic Continuum validation saves sensitive `validation.md` and
 | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `findingArn`, `submittedAt`                                 | AWS accepted the finding even if polling failed.                                                                                                 |
 | `resultScope`, `verdict`                                    | Only an explicit member result has scope `finding`. An `issue` can have just one member.                                                         |
-| `terminalStatus`, `disposition`                             | Partial, uncertain or failed runs are deferred. Declined or discarded submissions are `not_applicable`. Check `unavailable` and `statusMessage`. |
+| `terminalStatus`, `disposition`                             | Partial, uncertain or failed runs are deferred. Most declined or discarded findings are `not_applicable`. See `unavailable` and `statusMessage`. |
 | `claimMatch`                                                | Stays `unknown`. Codex has no independent reproduction.                                                                                          |
 | `issueVerdict`, `providerSeverity`, `reachableFromAttacker` | Describe the issue. The finding verdict may differ. Missing reachability means unknown.                                                          |
 | `validationArtifactId`, `scoringArtifactId`, `freshness`    | Identify and date the evidence. `joinedValidatedIssue` indicates existing issue validation.                                                      |
@@ -133,6 +133,10 @@ Automatic Continuum validation saves sensitive `validation.md` and
 Codex checks membership and uses the newest applicable run, even after an
 earlier success. Ties defer the verdict. During validation, only current
 finding-specific evidence can end polling.
+
+AWS can discard a finding as a duplicate of an open issue. Codex then reports
+the result of that issue instead of `not_applicable`, even if the issue does not
+list the finding as a member.
 
 ## Resume without starting a new scan
 

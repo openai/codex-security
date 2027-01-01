@@ -302,6 +302,34 @@ describe("Continuum validation provider", () => {
     expect(result.report).not.toContain("proved a related flaw");
   });
 
+  test.each([
+    ["DUPLICATE_OF_OPEN_ISSUE", "EXPLOITABLE", "reportable"],
+    ["DUPLICATE_OF_CLOSED_ISSUE", "DISCARDED", "not_applicable"],
+  ] as const)(
+    "a finding discarded as %s has the verdict %s",
+    async (discardReason, verdict, disposition) => {
+      const result = await provider(async (op, args) => {
+        const response = await launch(op, args);
+        if (op === "get-code-finding")
+          return {
+            ...response,
+            status: "DISCARDED",
+            discardReason,
+            createdIssueId: undefined,
+            duplicateOfIssueId: recorded.issueId,
+          };
+        if (op === "get-code-issue")
+          return { ...response, findingIds: ["original"] };
+        return response;
+      }).validate(finding, context);
+      expect(result.disposition).toBe(disposition);
+      expect(result.record).toMatchObject({ verdict });
+      expect(result.record?.issueId).toBe(
+        disposition === "reportable" ? recorded.issueId : undefined,
+      );
+    },
+  );
+
   test.each(["deadline", "abort"])("batch order on %s", async (stop) => {
     const caller = new AbortController();
     const waiting = ["1", "2", "3", "4"];

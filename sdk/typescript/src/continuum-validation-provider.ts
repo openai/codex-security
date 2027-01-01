@@ -689,7 +689,9 @@ export class ContinuumValidationProvider implements ValidationProvider {
         "Continuum returned another source finding while polling.",
       );
     const status = text(current["status"]);
-    const terminal = status && TERMINAL_WITHOUT_ISSUE.has(status);
+    // AWS also discards a finding that it folds into an open issue.
+    const folded = current["discardReason"] === "DUPLICATE_OF_OPEN_ISSUE";
+    const terminal = status && TERMINAL_WITHOUT_ISSUE.has(status) && !folded;
     const [issueId] = linkedIssueIds(current);
     if (terminal || !continuumId.validate(issueId)) {
       delete submission.issueId;
@@ -726,7 +728,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
       throw new Error("Continuum returned a different issue while polling.");
     const ids = issue["findingIds"];
     if (!Array.isArray(ids)) return;
-    if (!ids.includes(findingId)) {
+    if (!folded && !ids.includes(findingId)) {
       submission.issueUnlinked = true;
       return;
     }

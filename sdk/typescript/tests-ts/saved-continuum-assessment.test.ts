@@ -471,7 +471,7 @@ test("each readable legacy plugin version pins the original submission without a
   await save([completed], { schemaVersion: 6 });
   expect(await selected()).toBeUndefined();
   expect(await saveCli([conclusion])).toBeUndefined();
-  for (const schemaVersion of [undefined, 2, 3, 4, 5, 6]) {
+  for (const schemaVersion of [undefined, 2, 3, 4, 5, 6, 7]) {
     await save([blocked, completed], { schemaVersion });
     const results = await read({ ids: ["occ_b", "occ_a"] });
     expect([...results], String(schemaVersion)).toEqual([
@@ -480,18 +480,18 @@ test("each readable legacy plugin version pins the original submission without a
   }
 });
 
-test("v6 CLI snapshots remain untouched and cannot mask a refreshed assessment", async () => {
-  // #2794 wrote version 6 in a separate directory.
+test("v7 CLI snapshots remain untouched and cannot mask a refreshed assessment", async () => {
+  // Each version writes to a separate directory.
   const repositoryPath = await fs.realpath(repo);
   const digest = (value: string) => hash("sha256", value);
   const directory = join(
     root,
-    "cli-continuum-v6-" + digest(JSON.stringify([repositoryPath, "scan"])),
+    "cli-continuum-v7-" + digest(JSON.stringify([repositoryPath, "scan"])),
   );
   await fs.mkdir(directory, { mode: 0o700 });
   const entries = [{ environmentId: "env", record: completed }];
   const raw = JSON.stringify({
-    schemaVersion: 6,
+    schemaVersion: 7,
     repositoryPath,
     scanId: "scan",
     entries,
