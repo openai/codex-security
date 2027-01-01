@@ -6,6 +6,8 @@ Directory discovery uses ripgrep from the host’s trusted `PATH`. If it is unav
 
 In a Git checkout, discovery checks each batch of ripgrep candidates against Git's ignore rules, including the checkout's case settings. A separate Git index lookup restores tracked files that match ignore rules. If Git warns that it cannot read an ignore file, discovery reports incomplete coverage and withholds the unchecked batch.
 
+Initialized submodules use their own index and ignore rules. Discovery reads the checked-out files, including local edits, and never initializes a submodule. If a populated submodule cannot be verified, the trace reports incomplete coverage and keeps verified results from other checkouts.
+
 Searching a subdirectory also requires Git to check whether its parent excludes it. If that check is unavailable or fails, discovery returns no hits for that subdirectory and reports incomplete coverage. Without Git, a checkout-wide search can still use ripgrep with incomplete coverage.
 
 Directory discovery collects every matching filename, including tracked files that match ignore rules, and analyzes files in batches of 16. Exact file lists use the same batch size; dependency manifests are inspected separately. Complete source batches stay cached until a file in the batch changes. Each source file has a 1 MiB limit.

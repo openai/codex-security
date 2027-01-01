@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import { open, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import test, { after } from "node:test";
+import { copyFile, open, rm, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import test, { after, type TestContext } from "node:test";
 import { fixtureGit } from "./support/git-fixture.mjs";
 import { createDependencyTracer } from "../src/dependency-trace/trace.ts";
 import { traceResponse } from "../src/dependency-trace/response.ts";
@@ -136,6 +136,199 @@ test("Git's case rules apply to both passes in parent and nested searches", asyn
     assert.ok(!ignored.includes(call.arguments[0]), call.arguments[0]);
 });
 
+function initSubmodule(root: string, name: string) {
+  const sub = join(root, name);
+  const git = (directory: string, ...args: string[]) =>
+    fixtureGit(directory, args);
+  git(sub, "init", "-q");
+  git(sub, "add", "-f", ".");
+  git(sub, "-c", "commit.gpgSign=false", "commit", "-qm", "Dependency");
+  // Use a real gitlink and absorbed gitfile without cloning or transport.
+  git(root, "submodule", "add", "-q", "./local-repo", name);
+  git(root, "submodule", "absorbgitdirs", "--", name);
+}
+
+async function submoduleFixture(t: TestContext) {
+  const root = await testDirectories(t).create("trace-submodule-");
+  const name = "components/sub [1]";
+  const sub = join(root, name);
+  await writeSources(root, {
+    ".gitignore": "Cargo.lock\nrequirements/\n",
+    "requirements.txt": "codec",
+    "Cargo.lock": "codec",
+    [`${name}/Cargo.lock`]: "other",
+    [`${name}/.gitignore`]: "private/\n",
+    [`${name}/private/requirements/base.txt`]: "other",
+    [`${name}/private/package.json`]: "other",
+    [`${name}/private/catalog-info.yaml`]: "kind: Component",
+  });
+  fixtureGit(root, ["init", "-q"]);
+  initSubmodule(root, name);
+  await writeSources(sub, {
+    "Cargo.lock": "codec",
+    "requirements/visible.txt": "codec",
+    "private/requirements/base.txt": "codec",
+    "private/requirements/local.txt": "codec",
+    "private/package.json": '{"dependencies":{"codec":"1"}}',
+    "private/dev-requirements.txt": "codec",
+  });
+  return { root, name, sub };
+}
+
+test("initialized submodules use their own ignores, index and worktree for discovery", async (t) => {
+  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  const { root, name } = await submoduleFixture(t);
+  const provider = localProvider(root);
+  const launches = t.mock.method(childProcess, "spawn");
+  syncBuiltinMocks(t);
+  const hits = [
+    "Cargo.lock",
+    "private/package.json",
+    "private/requirements/base.txt",
+    "requirements/visible.txt",
+  ].map((path) => `${name}/${path}`);
+  for (const path of [".", "components", name, `${name}/private`]) {
+    for (const kind of ["search", "manifests"] as const) {
+      const result = await provider.run(
+        { kind, path, package: "codec" },
+        signal,
+      );
+      assert.equal(result.complete, true, result.reason);
+      const expected = path === "." ? [...hits, "requirements.txt"] : hits;
+      assert.deepEqual(
+        result.textMatches?.map(({ source }) => source).sort(),
+        expected.filter((file) => path === "." || file.startsWith(path + "/")),
+      );
+      assert.deepEqual(result.next.map(({ path }) => path).sort(), [
+        `${name}/private/catalog-info.yaml`,
+        `${name}/private/package.json`,
+      ]);
+    }
+  }
+  // Each visible search walked once for matches and once for split names.
+  // The ignored private scope needed only its index. Count directory walks,
+  // excluding ripgrep searches of individual tracked file descriptors.
+  const walks = launches.mock.calls.filter(({ arguments: args }) =>
+    args[1].includes("--hidden"),
+  );
+  assert.equal(walks.length, 3 * 2 * 2);
+  // Even if the whole gitlink is ignored by the parent, its own index applies.
+  await writeFile(join(root, ".gitignore"), "components/\nCargo.lock\n");
+  const result = await provider.run(
+    { kind: "search", path: ".", package: "codec" },
+    signal,
+  );
+  assert.equal(result.complete, true, result.reason);
+  assert.deepEqual(result.textMatches?.map(({ source }) => source).sort(), [
+    ...hits,
+    "requirements.txt",
+  ]);
+});
+
+test("a conflicted parent index cannot cause a nested checkout to be searched twice", async (t) => {
+  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  const { root, sub, name } = await submoduleFixture(t);
+  const child = join(sub, "nested");
+  await writeSources(child, { "Cargo.lock": "nested-codec" });
+  fixtureGit(child, ["init", "-q"]);
+  const commit = fixtureGit(sub, ["rev-parse", "HEAD"]);
+  fixtureGit(sub, [
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    "160000",
+    commit,
+    "nested",
+  ]);
+  // Different sides of a merge can record gitlinks at overlapping paths.
+  fixtureGit(root, ["update-index", "--force-remove", "--", name]);
+  fixtureGit(
+    root,
+    ["update-index", "-z", "--index-info"],
+    `160000 ${commit} 2\t${name}\0` + `160000 ${commit} 3\t${name}/nested\0`,
+  );
+  const launches = t.mock.method(childProcess, "spawn");
+  syncBuiltinMocks(t);
+  const result = await localProvider(root).run(
+    { kind: "search", path: ".", package: "nested-codec" },
+    signal,
+  );
+  assert.equal(result.complete, true, result.reason);
+  assert.deepEqual(result.textMatches, [
+    { source: `${name}/nested/Cargo.lock`, text: "nested-codec" },
+  ]);
+  assert.equal(
+    launches.mock.calls.filter(
+      ({ arguments: args }) =>
+        args[1].includes(child) && args[1].includes("--stage"),
+    ).length,
+    1,
+  );
+});
+
+test("a redirected submodule cannot use a sibling's index to publish ignored files", async (t) => {
+  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  const { root, name, sub } = await submoduleFixture(t);
+  const sibling = "components/other";
+  const tracked = `${sibling}/private/dev-requirements.txt`;
+  await writeSources(root, {
+    [`${sibling}/.gitignore`]: "private/\n",
+    [tracked]: "codec",
+  });
+  initSubmodule(root, sibling);
+  await copyFile(join(root, sibling, ".git"), join(sub, ".git"));
+  assert.equal(
+    resolve(fixtureGit(sub, ["rev-parse", "--show-toplevel"])),
+    join(root, sibling),
+  );
+  const provider = localProvider(root);
+  for (const path of [".", name, sibling]) {
+    const result = await provider.run(
+      { kind: "search", path, package: "codec" },
+      signal,
+    );
+    assert.equal(result.complete, path === sibling, result.reason);
+    const valid = path === "." ? [tracked, "requirements.txt"] : [tracked];
+    assert.deepEqual(
+      (result.textMatches ?? []).map(({ source }) => source).sort(),
+      path === name ? [] : valid,
+    );
+  }
+});
+
+test("an invalid submodule checkout withholds its hits without hiding verified siblings", async (t) => {
+  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  const { root, sub, name } = await submoduleFixture(t);
+  const outside = await testDirectories(t).create("trace-outside-");
+  fixtureGit(outside, ["init", "-q"]);
+  await writeFile(join(sub, ".git"), `gitdir: ${join(outside, ".git")}\n`);
+  const provider = localProvider(root);
+  for (const path of [".", name]) {
+    const result = await provider.run(
+      { kind: "manifests", path, package: "codec" },
+      signal,
+    );
+    assert.equal(result.complete, false);
+    assert.match(result.reason ?? "", /submodule/i);
+    assert.deepEqual(
+      result.textMatches ?? [],
+      path === "." ? [{ source: "requirements.txt", text: "codec" }] : [],
+    );
+    assert.deepEqual(result.next, []);
+  }
+  // A broken gitlink outside the selected directory cannot narrow or
+  // invalidate an unrelated search.
+  await writeSources(root, { "components/other/requirements.txt": "codec" });
+  const result = await provider.run(
+    { kind: "search", path: "components/other", package: "codec" },
+    signal,
+  );
+  assert.equal(result.complete, true, result.reason);
+  assert.deepEqual(result.textMatches, [
+    { source: "components/other/requirements.txt", text: "codec" },
+  ]);
+});
+
 async function withUnreadableFile(
   path: string,
   contents: string,
@@ -152,6 +345,33 @@ async function withUnreadableFile(
     await rm(path);
   }
 }
+
+test("a gitlink ignore warning retains verified matches in the parent and submodule", async (t) => {
+  if (!rg || !(await available("git")) || process.geteuid?.() === 0)
+    return t.skip("requires ripgrep, git and an unprivileged user");
+  const { root, sub, name } = await submoduleFixture(t);
+  await writeFile(join(root, "requirements.txt"), "parent-codec");
+  await writeFile(join(sub, "Cargo.lock"), "child-codec");
+  const provider = localProvider(root);
+  await withUnreadableFile(
+    join(root, "components/.gitignore"),
+    "sub*/\n",
+    async () => {
+      for (const [pkg, source] of [
+        ["parent-codec", "requirements.txt"],
+        ["child-codec", `${name}/Cargo.lock`],
+      ]) {
+        const result = await provider.run(
+          { kind: "manifests", package: pkg, path: "." },
+          signal,
+        );
+        assert.equal(result.complete, false);
+        assert.match(result.reason ?? "", /\.gitignore/);
+        assert.deepEqual(result.textMatches, [{ source, text: pkg }]);
+      }
+    },
+  );
+});
 
 test("Git ignore read warnings leave scoped discovery incomplete and withhold unchecked hits", async (t) => {
   if (!rg || !(await available("git")) || process.geteuid?.() === 0)
@@ -229,6 +449,7 @@ test("unreadable text files affect coverage only for eligible manifests", async 
   await writeSources(root, {
     "package.json": '{"dependencies":{"image_lib":"1"}}\n',
     "requirements/base.txt": "image_lib==1\n",
+    "catalog-info.yaml": "kind: Component",
   });
   const provider = localProvider(root);
   async function check(kind: "search" | "manifests", unreadable?: string) {
@@ -245,7 +466,7 @@ test("unreadable text files affect coverage only for eligible manifests", async 
     ]);
     assert.deepEqual(
       result.next.map(({ path }) => path),
-      ["package.json"],
+      ["package.json", "catalog-info.yaml"],
     );
   }
   await withUnreadableFile(join(root, "notes.txt"), "image_lib\n", async () => {
