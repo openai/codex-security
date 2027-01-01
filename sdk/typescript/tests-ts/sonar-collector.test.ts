@@ -546,6 +546,7 @@ test("canonical Cloud endpoints are accepted and connection changes during issue
   for (const [initialServer, final] of [
     ["https://SONARCLOUD.IO:443", { ...auth, server: "https://sonarcloud.io" }],
     ["https://SONARQUBE.US:443/", auth],
+    ["https://sonarqube.au", { ...auth, server: "https://sonarqube.au" }],
     [server, { ...auth, org: "other" }],
     [server, { ...auth, server: "https://sonarcloud.io" }],
   ] as const) {

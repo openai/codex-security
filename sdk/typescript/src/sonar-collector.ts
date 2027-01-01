@@ -274,7 +274,11 @@ async function activeSonarConnection(sonar: SonarCommand) {
   if (
     !server ||
     url?.href !== server + "/" ||
-    !["https://sonarcloud.io", "https://sonarqube.us"].includes(server) ||
+    ![
+      "https://sonarcloud.io",
+      "https://sonarqube.us",
+      "https://sonarqube.au",
+    ].includes(server) ||
     !auth["org"]
   )
     throw new CodexSecurityError(
