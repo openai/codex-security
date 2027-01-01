@@ -917,6 +917,28 @@ describe("CLI skill commands", () => {
     },
   );
 
+  test.each(["validate", "patch", "verify-fix"])(
+    "%s reads finding files saved by Windows PowerShell",
+    async (command) => {
+      const directory = await skillState.temporaryDirectory();
+      let prompt = "";
+      const onCodex = mock<OnCodex>((_args, output, _env, input) => {
+        prompt = output?.appServer?.prompt ?? input ?? "";
+        if (command === "verify-fix")
+          output!.stdout.write(fixedFindingJson("Verified."));
+        return 0;
+      });
+      const deps = dependencies({ currentDirectory: directory, onCodex });
+      const text = "# Überlauf in parse()\r\n";
+      const utf16 = Buffer.from("\uFEFF" + text, "utf16le");
+      for (const bytes of [utf16, Buffer.from(utf16).swap16()]) {
+        await writeFile(join(directory, "finding.md"), bytes);
+        await expectCliExit(0, [command, "finding.md"], deps);
+        expect(prompt).toContain(JSON.stringify([text]));
+      }
+    },
+  );
+
   const missingLocalInput =
     "explicit local finding file URLs resolve escapes and fail before model work when missing";
   test(missingLocalInput, async () => {

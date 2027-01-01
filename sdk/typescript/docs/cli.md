@@ -1346,7 +1346,8 @@ investigations of findings, CVEs and packages. Use
 saved findings.
 
 JSON project files and component plans (`--components-file`) accept UTF-8 with
-or without a leading byte-order mark.
+or without a leading byte-order mark. Component plans can also be UTF-16 with a
+byte-order mark, as saved by `>` in Windows PowerShell 5.1.
 
 Treat the selected file as trusted operator configuration: native settings can
 start MCP processes and choose model-service destinations. Keep CI scanner
@@ -3370,7 +3371,8 @@ classification methods accept `signal`; keep human overrides in your workflow.
 codex-security suggest-owners findings.json --source-root /path/to/repo --json > owners.json
 ```
 
-Input is a findings document or `{ "findings": [...] }`. The source root
+Input is a findings document or `{ "findings": [...] }`, saved as UTF-8 or as
+UTF-16 with a byte-order mark. The source root
 defaults to the current directory. The command reads committed `HEAD`, relevant
 source, CODEOWNERS, blame, and history; it does not read uncommitted source or assign tickets.
 Finding location paths are relative to the Git worktree root, including when

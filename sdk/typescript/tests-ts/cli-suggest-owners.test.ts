@@ -43,7 +43,8 @@ test("resolves exported findings against the selected Git checkout and reports l
       { ...finding.locations[0]!, path: "missing\u009d.py" },
     ],
   });
-  const bytes = JSON.stringify(report);
+  // Windows PowerShell saves redirected JSON as UTF-16.
+  const bytes = Buffer.from("\uFEFF" + JSON.stringify(report), "utf16le");
   await writeFile(input, bytes);
   initGitFixture(repository, {
     "src/extract.py": "# extractor",
@@ -100,7 +101,7 @@ test("resolves exported findings against the selected Git checkout and reports l
     revision,
     results: [identified, { ...other, status: "error", owner: null }],
   });
-  expect(await readFile(input, "utf8")).toBe(bytes);
+  expect(await readFile(input)).toEqual(bytes);
 });
 
 test("rejects malformed finding input and extra paths before model execution", async () => {
