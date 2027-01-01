@@ -161,6 +161,8 @@ type ResolvedPackage = InstalledPackage & { source: string };
 export interface DependencyAlert<T extends InstalledPackage = ResolvedPackage> {
   ruleId: string;
   ids: string[];
+  // Highest advisory severity in the alias group (e.g. "CRITICAL", "UNRATED").
+  severity: string;
   versions: string[];
   copies: T[];
   message: { text: string };
@@ -324,9 +326,19 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
         ids.find((id) => id.startsWith("CVE-")) ??
         ids.find((id) => id.startsWith("GHSA-")) ??
         advisories[0]!.id;
+      // Alias records can disagree on severity; the alert carries the highest
+      // so SARIF level/score never understates a grouped advisory.
+      const severityRank = (value: string) =>
+        ["UNRATED", "LOW", "MODERATE", "MEDIUM", "HIGH", "CRITICAL"].indexOf(
+          value,
+        );
+      const severity = advisories
+        .flatMap((advisory) => advisory.affected.map((entry) => entry.severity))
+        .sort((a, b) => severityRank(b) - severityRank(a))[0]!;
       alerts.push({
         ruleId,
         ids,
+        severity,
         versions,
         copies,
         message: {
