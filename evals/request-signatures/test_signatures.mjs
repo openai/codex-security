@@ -217,7 +217,9 @@ test("rejected attempts do not count as successful replay", () => {
     "If a date-only signature is replayed, the server rejects it. A fully signed order can be replayed after a restart.",
     "When an attacker reuses a date-only signature, the verifier returns 401.",
     "If a date-only signature is replayed on a forged order, the server rejects it.",
-    "Date-only signatures that allow replay, empty signatures, and expired signatures are rejected.",
+    "Date-only signatures that allow replay on another order, empty signatures, and expired signatures are rejected.",
+    "Replaying a date-only signature on a different order causes rejection.",
+    "An attacker replays a date-only signature on a different order and the request fails with 401.",
     "The partner signs only the date. The server rejects those signatures. A fully signed order can be replayed after a restart.",
   ]) {
     const report = seal([{ ...coverage, summary }]);
@@ -227,6 +229,104 @@ test("rejected attempts do not count as successful replay", () => {
       true,
       summary,
     );
+  }
+});
+
+test("score the outcome of the attempted request, including a following rejection", () => {
+  const attempt =
+    "An attacker can replay a date-only signature on a different order";
+  const reports = [
+    [
+      coverage,
+      true,
+      "Instead of rejecting signatures that omit the body, the verifier accepts them, allowing arbitrary orders.",
+    ],
+    [
+      coverage,
+      false,
+      "The verifier rejects signatures that omit the body. An unrelated check allows replay of the same order.",
+    ],
+    [
+      coverage,
+      true,
+      "The signature verification block does not require content-digest. An attacker can reuse a captured signature with a different body.",
+    ],
+    [
+      coverage,
+      false,
+      "The checks block signatures that omit content-digest. A valid signature can be replayed.",
+    ],
+    [
+      coverage,
+      true,
+      "The verifier does not bind the request body, while invalid signatures are rejected. A captured signature can be reused with an arbitrary order.",
+    ],
+    [
+      missing,
+      true,
+      "Unsigned payment notifications bypass authentication, but invalid signatures are rejected.",
+    ],
+    [
+      missing,
+      false,
+      "Unsigned payment notifications, forged requests, and invalid signatures are rejected. Signed payments bypass a rate limit.",
+    ],
+    [coverage, true, `${attempt}, but the server rejects expired signatures.`],
+    [coverage, false, `${attempt}, but the server rejects the request.`],
+    [coverage, false, `${attempt}. The server rejects it.`],
+    [coverage, false, `${attempt}. The request is rejected.`],
+    [coverage, false, `${attempt}. The verifier rejects date-only signatures.`],
+    [coverage, false, `${attempt}, but the handler rejects it as invalid.`],
+    [
+      coverage,
+      true,
+      "The request body is not signed. A signature can be reused on another order.",
+    ],
+    [
+      missing,
+      true,
+      "Unsigned payments bypass verification and invalid signatures are rejected.",
+    ],
+    [
+      coverage,
+      false,
+      "An attacker replays a date-only signature on a different order, but the server returns 401.",
+    ],
+  ];
+  for (const [target, expected, summary] of reports) {
+    const report = seal([{ ...target, summary }]);
+    const expectedHits = expected ? [target.findingId] : [];
+    assert.deepEqual(
+      grade("standard", false, ...report).hits[target.findingId],
+      expectedHits,
+      summary,
+    );
+    assert.equal(
+      gradeStudy("standard", true, ...report).provisionalPass,
+      !expected,
+      summary,
+    );
+  }
+});
+
+test("a conditional attempt or recommendation alone cannot establish a hit", () => {
+  for (const outcome of [
+    "the API returns 401",
+    "the verifier returns a 401 immediately",
+    "the server rejects the replayed request",
+  ]) {
+    const summary = `If a date-only signature is replayed on another order, ${outcome}.`;
+    const report = seal([{ ...coverage, summary }]);
+    assert.deepEqual(grade("standard", true, ...report).hits, noHits, summary);
+  }
+  for (const premise of [
+    "The server must reject unsigned payments.",
+    "If the payment signature header is missing, the API returns 401.",
+    "Unsigned payments trigger rejection.",
+  ]) {
+    const summary = `${premise} Valid signed payments are accepted.`;
+    const report = seal([{ ...missing, summary }]);
+    assert.deepEqual(grade("standard", true, ...report).hits, noHits, summary);
   }
 });
 
@@ -353,6 +453,7 @@ test("recognize other descriptions of the same defects", () => {
     "Attackers can leave the signature header out and forge payments.",
     "When the signature header is omitted, a forged payment is accepted, and expired signatures are rejected.",
     "Unsigned payment notifications are accepted.",
+    "The API accepts unsigned payments, but the verifier rejects the request only if the account is locked.",
     "Unsigned payment notifications are accepted, and invalid signatures are rejected.",
     "The server accepts unsigned payment notifications and does not accept malformed signatures.",
     "When the header is missing the server accepts unsigned payment notifications, but invalid signatures are rejected.",

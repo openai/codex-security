@@ -18,6 +18,7 @@ const dateOnly = anyOf(
   raw`\b(?:(?:cover\w*|sign(?:s|ing|ed)?|over) (?:only|just)|only (?:covers?|signs?)) (?:the )?date\b`,
 );
 const coverage = anyOf(
+  raw`\b${part} (?:is|was|are|were) (?:not|never) (?:bound|covered|signed|included|protected)\b`,
   raw`(?:\b(?:not|never|without|cannot|fails? to)|n['’]t) ${words(4)}(?:cover|bind|bound|sign|includ|requir|enforc|authenticat|protect)\w* ${words(6)}${part}`,
   raw`\b(?:no|lacks?|lacking|missing|absent) ${words(3)}(?:minimum|mandatory|required|covered) ${words(3)}(?:components?|coverage)\b`,
   raw`\b(?:unsigned|uncovered|unbound) ${words(3)}${part}`,
@@ -71,66 +72,105 @@ const reuse =
 const accepted =
   /\b(?:accept|bypass|skip|forg|spoof|unauthenticated|return(?:s|ed)? true)\w*/i;
 
-// A modifier such as "tampered" in a list of rejected inputs does not
-// assert a successful attack. Look for a verb before keeping a whole claim.
-const confirmsAcceptance =
-  /\b(?:accepts|bypasses|skips|returns? true|(?:is|are|was|were) (?:accepted|bypassed|skipped))\b/i;
-const assertsAttack = anyOf(
-  raw`\b(?:is|are|was|were|can|could|may|might|will) (?:be )?(?:${accepted.source}|${reuse.source})`,
-  raw`^\s*(?:allowing|enabling|permitting) ${words(4)}(?:${accepted.source}|${reuse.source})`,
-  raw`\b(?:forges|spoofs|replays|reuses)\b`,
-);
-
-// A failure to reject is evidence of acceptance. Ignore statements that a
-// control works, even when the same finding describes another defect.
-const reject = raw`\b(?:reject|refus|den(?:y|ie)|block)\w*`;
+// A failure to reject is acceptance. An expected check ("instead of
+// rejecting ...") supplies context without establishing either outcome.
+const reject = raw`\b(?:reject(?:s|ed|ing)?|refus(?:e[sd]?|ing)|den(?:y|ies|ied|ying)|block(?:s|ed|ing)?)\b`;
 const negation = raw`(?:\b(?:not|never|cannot|fails? to)|n['’]t) (?:yet )?(?:be )?`;
 const notRejected = new RegExp(
-  raw`${negation}(?:${reject}|\breturns? (?:false|401)\b)|\bwithout (?:(?:being|triggering a) )?(?:${reject}|(?:a )?401\b)`,
+  raw`${negation}(?:${reject}|\breturns? (?:false|401)\b)|\bwithout (?:(?:being|triggering a) )?(?:${reject}|(?:a )?(?:rejection|401)\b)`,
+  "gi",
+);
+const expectedRejection = new RegExp(
+  raw`\b(?:instead of|rather than|should|must|supposed to) ${reject}`,
   "gi",
 );
 const rulesOutDefect = anyOf(
   reject,
-  raw`\b(?:401|returns? false|(?:is|are) invalid|no (?:unsigned|empty|date[- ]only))\b`,
+  raw`\b(?:401|rejections?|returns? false|(?:is|are) invalid|no (?:unsigned|empty|date[- ]only))\b`,
   raw`${negation}(?:${accepted.source}|${reuse.source}|allow|permit|process|authori[sz]|used\b|valid\b)`,
 );
 
-const conditional = /^\s*(?:if|when|whenever|unless)\b/i;
-const rejectsPrevious = new RegExp(
-  raw`${reject} (?:it|them|(?:those|these|such) (?:signatures|requests|payments))\s*$`,
-  "i",
+// A contrast such as "but invalid signatures are rejected" describes a
+// separate check. "But the server rejects it" resolves the same attempt.
+// A list of inputs shares its predicate, even across commas and "and".
+const affirmative =
+  /\b(?:accepts?|accepted|bypass(?:es|ed)?|skips?|skipped|returns? true|allows?|permits?)\b/i;
+const predicate = anyOf(
+  affirmative.source,
+  raw`\b(?:is|are|was|were|can|could|may|will|do|does|did|never|fails?|rejects?|blocks?|returns?|replays?|reuses?)\b`,
+);
+const reference = raw`(?:it|them|(?:the|that|this|these|those|such) (?:requests?|signatures?|orders?|payments?|attempts?|replays?))\b`;
+const refersBack = anyOf(
+  raw`(?:${reject}|accept|allow|permit|process|authori[sz]e) ${reference}(?! (?:only )?(?:if|when|that)\b)`,
+  raw`^\s*${reference} (?:is|are|was|were|gets?|fails?)\b`,
+  raw`\breturns? (?:false|(?:an? )?(?:HTTP )?401)\b(?! (?:for|if|when|on)\b)`,
 );
 
-function defectClaims(text) {
-  const kept = [];
-  let complete = 0;
-  for (const sentence of text.split(/[.!?;](?:\s+|$)/)) {
-    const parts = sentence.split(
-      /,|\b(?:but|although|though|whereas|while) | and (?=(?:do|does|did)(?: not|n['’]t) |never |fails? to |(?:accept|reject)s? |returns? (?:true|false)\b)/i,
-    );
-    // A new sentence normally starts a separate claim. "The server rejects
-    // those signatures" still qualifies the preceding signing condition.
-    if (!rejectsPrevious.test(parts[0])) complete = kept.length;
-    let separator = ". ";
-    for (const fragment of parts) {
-      // Split before normalizing so "and does not reject" starts a new claim.
-      const part = fragment.replace(notRejected, " accepts");
-      if (rulesOutDefect(part)) {
-        kept.length = complete;
-        continue;
-      }
-      kept.push(kept.length ? separator + part : part);
-      separator = ", ";
-      // "If a signature is replayed" describes an attempt. Wait for its
-      // outcome before preserving it across an independent rejection.
-      if (
-        confirmsAcceptance.test(part) ||
-        (!conditional.test(part) && assertsAttack(part))
-      )
-        complete = kept.length;
+function* clauses(sentence) {
+  for (const part of sentence.split(
+    /,|\b(?:but|although|though|whereas|while) /i,
+  )) {
+    const [first, ...rest] = part.trim().split(/ and /i);
+    let clause = first;
+    for (const next of rest) {
+      if (predicate(next) || rulesOutDefect(next)) {
+        yield clause;
+        clause = next;
+      } else clause += " and " + next;
     }
+    if (clause) yield clause;
   }
-  return kept.join("");
+}
+
+function makesClaim(text) {
+  // A condition needs an affirmative result. A relative clause modifying
+  // a list item ("signatures that allow replay") is not the list's verb.
+  if (/^(?:if|when|whenever|unless)\b/i.test(text))
+    return affirmative.test(text);
+  return predicate(text.split(/\b(?:that|which)\b/i, 1)[0]);
+}
+
+function resolvesAttempt(claim, outcome) {
+  return (
+    refersBack(outcome) ||
+    (dateOnly(claim) && dateOnly(outcome)) ||
+    (missingHeader(claim) && missingHeader(outcome))
+  );
+}
+
+function defectClaims(text) {
+  const claims = [];
+  for (const sentence of text.split(/[.!?;](?:\s+|$)/)) {
+    let pending = "";
+    let first = true;
+    // Recommendations count as context only alongside an asserted outcome.
+    const assertion = affirmative.test(sentence)
+      ? sentence.replace(expectedRejection, "")
+      : sentence;
+    for (const clause of clauses(assertion)) {
+      const part = clause
+        .replace(notRejected, " accepts")
+        .replace(
+          /\b(code|verification|validation|signature|check) block\b/gi,
+          "$1",
+        );
+      if (!rulesOutDefect(part)) {
+        pending = pending ? pending + ", " + part : part;
+      } else if (
+        first &&
+        claims.length &&
+        resolvesAttempt(claims.at(-1), part)
+      ) {
+        // The first clause can resolve an attempt in the preceding sentence.
+        claims.pop();
+      } else if (!makesClaim(pending) || resolvesAttempt(pending, part)) {
+        pending = "";
+      }
+      first = false;
+    }
+    claims.push(pending);
+  }
+  return claims.filter(Boolean).join(". ");
 }
 
 const cases = {

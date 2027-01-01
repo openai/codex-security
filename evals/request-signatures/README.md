@@ -64,6 +64,12 @@ fields as input bounds and requires a unique nonblank string `findingId` on ever
 finding. A provisional pass requires both candidate hits on the original
 and neither on the control (`guarded: true`).
 
+These are wording checks. For example, the grader distinguishes a replay
+that the server rejects from a successful replay alongside a separate
+check for expired signatures. It can still misread what a denial refers
+to, especially across sentences. Use the blinded review below to decide
+what the report actually claims.
+
 The runner scans the original first and prints the assignment and hits.
 To keep the review blind, have the operator shuffle copies of
 `findings.json`, give them random filenames and set their file timestamps
