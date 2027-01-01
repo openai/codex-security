@@ -12,14 +12,16 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { join, sep } from "node:path";
+import { delimiter, join, sep } from "node:path";
 import { flow } from "../src/multi-pass/prompts.js";
+import { runPatchStep } from "../src/multi-pass/steps.js";
 import { main } from "../src/cli.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { remediationInput } from "./support/hosted-remediation.mjs";
 import {
   addSubmodule,
+  otherOwnerGit,
   PatchScript,
   patchContext,
 } from "./support/multi-pass.js";
@@ -163,6 +165,30 @@ test("resume parallel roles out of order, verify all trees and export without ap
   expect(outcome.trees).toEqual(trees);
   expect(git(repository, "status", "--porcelain")).toBe("");
 });
+
+test.skipIf(process.platform === "win32")(
+  "a patch run starts in a checkout of another account that safe.directory trusts",
+  async () => {
+    const { root, repository } = await fixture();
+    await otherOwnerGit(root, repository);
+    const config = join(root, "gitconfig");
+    const init = (name: string) =>
+      runPatchStep(
+        join(root, name),
+        { action: "init", input: join(root, "input.json") },
+        new AbortController().signal,
+        {
+          ...process.env,
+          PATH: root + delimiter + process.env["PATH"],
+          GIT_CONFIG_GLOBAL: config,
+        },
+      );
+    await writeFile(config, "");
+    await expect(init("refused")).rejects.toThrow("dubious ownership");
+    git(root, "config", "--file", config, "safe.directory", repository);
+    expect(await init("trusted")).toMatchObject({ status: "initialized" });
+  },
+);
 
 test("resume a correction and a reassessment without trusting changed workspaces", async () => {
   async function identity(directory: string) {

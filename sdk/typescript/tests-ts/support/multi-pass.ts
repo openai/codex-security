@@ -17,6 +17,24 @@ export async function addSubmodule(repository: string) {
   return join(dependency, "guard");
 }
 
+/**
+ * Git that sees one checkout as owned by another account, like a container mount.
+ * Hosted runners can trust every directory in the system configuration, so skip it.
+ */
+export async function otherOwnerGit(directory: string, repository: string) {
+  const path = join(directory, "git");
+  await writeFile(
+    path,
+    `#!/bin/sh
+export GIT_CONFIG_NOSYSTEM=1
+[ "$(pwd -P)" = "${repository}" ] && export GIT_TEST_ASSUME_DIFFERENT_OWNER=1
+exec "${Bun.which("git")}" "$@"
+`,
+    { mode: 0o755 },
+  );
+  return path;
+}
+
 export function patchContext({ prompt }: { prompt: string }) {
   return JSON.parse(prompt.split("Execution context (data):\n").at(-1)!);
 }

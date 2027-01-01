@@ -20,6 +20,7 @@ import {
   withJudge,
 } from "../src/multi-pass/workspace.js";
 import { git } from "./git-fixture.js";
+import { otherOwnerGit } from "./support/multi-pass.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "multi pass role ");
@@ -130,6 +131,36 @@ test("solvers, reviewers and judges can read the history of a shallow clone", as
       );
     });
 });
+
+test.skipIf(process.platform === "win32").each(["file", "environment"])(
+  "roles can start from a checkout of another account that safe.directory trusts (%s)",
+  async (setting) => {
+    const source = await fixture();
+    const root = await temporaryDirectory();
+    const config = join(root, "gitconfig");
+    await writeFile(config, "");
+    source.git = await otherOwnerGit(root, source.repository);
+    source.environment["GIT_CONFIG_GLOBAL"] = config;
+    await expect(proposal(source)).rejects.toThrow("dubious ownership");
+
+    if (setting === "file")
+      git(
+        root,
+        "config",
+        "--file",
+        config,
+        "safe.directory",
+        source.repository,
+      );
+    else
+      Object.assign(source.environment, {
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "safe.directory",
+        GIT_CONFIG_VALUE_0: source.repository,
+      });
+    expect(await proposal(source)).toContain("+new\n");
+  },
+);
 
 test.each(["symlink", "dangling symlink", "hard link", "directory"])(
   "rejects a %s as the shallow file before running a worker",

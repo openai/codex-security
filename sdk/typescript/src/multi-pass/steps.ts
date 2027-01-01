@@ -362,7 +362,7 @@ export async function runPatchStep(
     throw new Error("Use the pinned Git checkout root for this patch run.");
   input.repository = repository;
   const host = await patchHost(repository, environment, signal);
-  const git = localGit({ ...host, signal }, repository);
+  const git = localGit({ ...host, signal }, repository, { callerConfig: true });
   const submodules = await snapshotSubmodules(
     repository,
     await git("ls-tree", "-r", "-z", input.revision),

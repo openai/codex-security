@@ -262,7 +262,7 @@ export async function patchHost(
     requireOutputOutsideRepositories(roots, path);
   const git = await trustedGitCommand(
     repository,
-    false,
+    true,
     environment,
     roots,
     signal,

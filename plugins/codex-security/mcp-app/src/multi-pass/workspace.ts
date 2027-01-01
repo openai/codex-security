@@ -71,14 +71,18 @@ export class CandidateExportError extends CodexSecurityError {}
 const execFile = promisify(execFileCallback);
 
 // Keep the caller's index, hooks, filters and Git configuration out of role checkouts.
-function gitEnvironment(environment: NodeJS.ProcessEnv) {
+// Reading the caller's own checkout can require their safe.directory setting.
+function gitEnvironment(environment: NodeJS.ProcessEnv, callerConfig = false) {
   const env = localToolEnvironment(environment);
+  const isolated = callerConfig ? /^GIT_(?!CONFIG)/iu : /^GIT_/iu;
   for (const name of Object.keys(env))
-    if (name.toUpperCase().startsWith("GIT_")) delete env[name];
+    if (isolated.test(name)) delete env[name];
   Object.assign(env, {
-    GIT_CONFIG_NOSYSTEM: "1",
-    // Git for Windows recognizes /dev/null but rejects Node's os.devNull.
-    GIT_CONFIG_GLOBAL: "/dev/null",
+    ...(!callerConfig && {
+      GIT_CONFIG_NOSYSTEM: "1",
+      // Git for Windows recognizes /dev/null but rejects Node's os.devNull.
+      GIT_CONFIG_GLOBAL: "/dev/null",
+    }),
     GIT_NO_LAZY_FETCH: "1",
     GIT_ALLOW_PROTOCOL: "",
   });
@@ -88,9 +92,12 @@ function gitEnvironment(environment: NodeJS.ProcessEnv) {
 export function localGit(
   source: Pick<WorkspaceSource, "git" | "environment" | "signal">,
   cwd: string,
-  metadata?: string,
+  {
+    metadata,
+    callerConfig,
+  }: { metadata?: string; callerConfig?: boolean } = {},
 ) {
-  const env = gitEnvironment(source.environment);
+  const env = gitEnvironment(source.environment, callerConfig);
   return async (...args: string[]) => {
     source.signal.throwIfAborted();
     const { stdout } = await execFile(
@@ -156,7 +163,7 @@ async function readShallowFile(path: string, signal: AbortSignal) {
 }
 
 async function gitHistory(source: WorkspaceSource) {
-  const origin = localGit(source, source.repository);
+  const origin = localGit(source, source.repository, { callerConfig: true });
   // Linked worktrees share both the object store and the shallow boundary.
   const common = (
     await origin("rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -398,7 +405,7 @@ export async function checkout(
 
   async function initializeGit(worktree = repo) {
     const metadata = join(worktree, ".git");
-    const command = localGit(source, worktree, metadata);
+    const command = localGit(source, worktree, { metadata });
     const cache = source.cache ?? {};
     const { alternates, shallow } = await (cache.history ??=
       gitHistory(source));
@@ -564,7 +571,7 @@ export async function checkout(
     exported = undefined;
     const staging = await mkdtemp(join(source.root, "export-git-"));
     const metadata = join(staging, ".git");
-    const capture = localGit(source, repo, metadata);
+    const capture = localGit(source, repo, { metadata });
     const captureIndex = join(metadata, "index");
     try {
       await submodules.verify();
