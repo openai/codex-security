@@ -61,6 +61,7 @@ import {
   type DependencyReceiptSelection,
 } from "../../evidence.js";
 import { nameSeparator } from "../../package.js";
+import { stripGemPlatform } from "../../ruby-version.js";
 import { isRecord } from "../../../record.js";
 import { CodexSecurityError } from "../../../errors.js";
 
@@ -256,10 +257,15 @@ function identifier(value: string, separator?: RegExp) {
 // multi-package deployment reply or a multi-entry lockfile excerpt.
 function packageVersions(pkg: { name: string; ecosystem?: string }) {
   const name = identifier(pkg.name, nameSeparator(pkg.ecosystem));
+  // Embedded components have no ecosystem. A group:artifact must start its
+  // coordinate, but an explicit package@version can have an ecosystem prefix.
+  const coordinate = pkg.name.includes(":")
+    ? `(?<!:)${name.source}`
+    : undefined;
   const nuget = pkg.ecosystem === "NuGet";
   const exact = new RegExp(`^${name.source}$`, nuget ? "iu" : name.flags);
   const inline = new RegExp(
-    name.source +
+    (coordinate ? `(?:${coordinate}|${name.source}(?=@))` : name.source) +
       (pkg.ecosystem === "PyPI" ? String.raw`(?:[ \t]*\[[\w., \t-]+\])?` : "") +
       String.raw`(?:\s*(?:@|==?|:)[ \t]*|\s+version\b\s*(?:[:=]\s*)?|[ \t]+(?=v?\d|\())` +
       String.raw`["']?(?:\((v?\d[^\s,()]*)\)|([^\s"',;=(){}\[\]]+))`,
@@ -308,11 +314,42 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
     }
     // A resolved entry outranks a dependency requested by a sibling package.
     if (resolved.length) return resolved;
+    if (coordinate) {
+      // Gradle prints requested -> selected. Unresolved entries supply no pin.
+      const unresolved = String.raw`(?:->[ \t]+\S+[ \t]+)?(?:\(n\)|FAILED\b)`;
+      const gradle = new RegExp(
+        String.raw`(${coordinate})(?::(?:\{[^{}\n]*\}|[^\s:{}]*))?[ \t]+` +
+          String.raw`(?:${unresolved}|->[ \t]+(project[ \t]+:\S*|\S+))`,
+        "gu",
+      );
+      // Maven prints type[:classifier]:version:scope. Managed ranges before
+      // a conflict can contain parentheses. Stop at a new coordinate or line.
+      const maven = new RegExp(
+        String.raw`(${coordinate})(?::[\w.-]+){1,2}:([^\s:]+):(?:compile|provided|runtime|system|test)\b` +
+          String.raw`(?: (?:\(optional\) )?- (?:[^:\n]*; )?omitted for conflict with ([^\s;)]+))?`,
+        "gu",
+      );
+      quote = quote
+        .replace(gradle, (_, id, selected) => {
+          if (!selected) return "";
+          // Only a bare version belongs to the requested coordinate.
+          // A substituted project or module carries its own name.
+          return selected.includes(":") ? selected : `${id}:${selected}`;
+        })
+        .replace(
+          maven,
+          (_, id, version, selected) => `${id}:${selected ?? version}`,
+        );
+    }
     const pins = Array.from(
       quote.matchAll(inline),
       (m) => m[1] ?? m[2]!.replace(/[.:]$/u, ""),
     );
-    return pins.length ? pins : declarations;
+    if (!pins.length) return declarations;
+    // Bundler appends the platform of a native gem to its version.
+    return pkg.ecosystem === "RubyGems"
+      ? pins.concat(pins.map(stripGemPlatform))
+      : pins;
   };
 }
 

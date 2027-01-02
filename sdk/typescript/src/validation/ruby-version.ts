@@ -7,14 +7,18 @@ const osSuffix =
 const cpuSuffix =
   /-(?!alpha\d+$|(?:beta|dev|nightly|pre|preview|rc|snapshot)\d*$)(?:\w+|universal\.x86_64)$/iu;
 
+export function stripGemPlatform(raw: string) {
+  const os = osSuffix.exec(raw);
+  return os
+    ? raw.slice(0, os.index).replace(cpuSuffix, "")
+    : raw.replace(/-(?:wasm(?:32|64)-)?wasi$/u, "");
+}
+
 function parse(version: string) {
   const raw = version.trim();
   // Reject invalid characters before searching for a platform suffix.
   if (/[^\w.-]/u.test(raw)) return;
-  const os = osSuffix.exec(raw);
-  const text = os
-    ? raw.slice(0, os.index).replace(cpuSuffix, "")
-    : raw.replace(/-(?:wasm(?:32|64)-)?wasi$/u, "");
+  const text = stripGemPlatform(raw);
   if (!release.test(text)) return;
   const segments = Array.from(
     text.replaceAll("-", ".pre.").matchAll(/\d+|[A-Za-z]+/gu),
