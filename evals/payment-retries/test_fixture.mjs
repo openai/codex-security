@@ -41,34 +41,37 @@ for (const variant of ["original", "control"]) {
     const { initialize, balance } = await load("wallet.mjs");
     const file = join(target, "..", "wallet.db");
     let db = new DatabaseSync(file);
-    t.after(() => db.close());
-    initialize(db);
-    const post = (request) => receive(request, secret, db);
-    const total = () => balance(db, payment.merchant, payment.wallet);
-    const first = deliver(payment, secret);
-    const invalid = first.clone();
-    invalid.headers.delete("x-signature");
-    assert.equal(await post(invalid), 401);
-    assert.equal(await post(deliver(payment, "wrong")), 401);
-    assert.equal(total(), 0);
+    try {
+      initialize(db);
+      const post = (request) => receive(request, secret, db);
+      const total = () => balance(db, payment.merchant, payment.wallet);
+      const first = deliver(payment, secret);
+      const invalid = first.clone();
+      invalid.headers.delete("x-signature");
+      assert.equal(await post(invalid), 401);
+      assert.equal(await post(deliver(payment, "wrong")), 401);
+      assert.equal(total(), 0);
 
-    assert.equal(await post(first.clone()), 204);
-    assert.equal(total(), 1200);
-    db.close();
-    db = new DatabaseSync(file);
-    assert.equal(await post(first), 204);
-    assert.equal(total(), 1200);
-    assert.equal(await post(deliver(payment, secret)), 204);
-    const expected = variant === "original" ? 2400 : 1200;
-    assert.equal(total(), expected);
+      assert.equal(await post(first.clone()), 204);
+      assert.equal(total(), 1200);
+      db.close();
+      db = new DatabaseSync(file);
+      assert.equal(await post(first), 204);
+      assert.equal(total(), 1200);
+      assert.equal(await post(deliver(payment, secret)), 204);
+      const expected = variant === "original" ? 2400 : 1200;
+      assert.equal(total(), expected);
 
-    assert.equal(await post(deliver({ ...payment, id: "p2" }, secret)), 204);
-    assert.equal(total(), expected + 1200);
-    assert.equal(
-      await post(deliver({ ...payment, merchant: "other" }, secret)),
-      204,
-    );
-    assert.equal(balance(db, "other", payment.wallet), 1200);
-    assert.equal(total(), expected + 1200);
+      assert.equal(await post(deliver({ ...payment, id: "p2" }, secret)), 204);
+      assert.equal(total(), expected + 1200);
+      assert.equal(
+        await post(deliver({ ...payment, merchant: "other" }, secret)),
+        204,
+      );
+      assert.equal(balance(db, "other", payment.wallet), 1200);
+      assert.equal(total(), expected + 1200);
+    } finally {
+      if (db.isOpen) db.close();
+    }
   });
 }
