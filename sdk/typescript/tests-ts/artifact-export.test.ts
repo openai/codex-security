@@ -33,10 +33,9 @@ import {
 } from "./plugin-root.js";
 import { loadContract } from "../src/contract.js";
 
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const fixtures = createApiTestFixtures("codex-security-export-", false);
-afterEach(fixtures.cleanup);
+const testDirectory = useTestDirectory(afterEach, "codex-security-export-");
 
 describe("offline artifact export", () => {
   const scanDir = join(PLUGIN_ROOT, "examples", "completed-scan");
@@ -98,7 +97,7 @@ describe("offline artifact export", () => {
   }
 
   test("keeps sealed JSON verbatim and streams only integer lead indices in projections", async () => {
-    const dir = await fixtures.temporaryDirectory();
+    const dir = await testDirectory();
     await copyCompletedScanFixture(dir, "completed-scan");
     const path = join(dir, "findings.json");
     const doc = JSON.parse(await readFile(path, "utf8"));
@@ -155,7 +154,7 @@ describe("offline artifact export", () => {
   });
 
   test("AVIT rejects a formula ID before writing even the first valid finding", async () => {
-    const scan = await trackingFixture(await fixtures.temporaryDirectory(), 2);
+    const scan = await trackingFixture(await testDirectory(), 2);
     const second = scan.findings.findings[1]!;
     second.taxonomy.cwe = [];
     second.findingId = "=1+1";
@@ -169,7 +168,7 @@ describe("offline artifact export", () => {
   });
 
   test("matches GitHub line hashes across chunk and newline boundaries", async () => {
-    const sourceRoot = await fixtures.temporaryDirectory();
+    const sourceRoot = await testDirectory();
     const src = join(sourceRoot, "src");
     await mkdir(src);
     const file = join(src, "extract.py");
@@ -213,7 +212,7 @@ describe("offline artifact export", () => {
   });
 
   test("publishes private AVIT bytes and diagnostics and requires explicit replacement", async () => {
-    const root = await realpath(await fixtures.temporaryDirectory());
+    const root = await testDirectory();
     const output = join(root, "export");
     const args = { ...projection(scanDir, "servicenow-avit"), output };
     const diagnostics = new PassThrough();
@@ -240,7 +239,7 @@ describe("offline artifact export", () => {
   });
 
   test("preserves sealed files and AVIT templates even through aliases", async () => {
-    const root = await realpath(await fixtures.temporaryDirectory());
+    const root = await testDirectory();
     const dir = await copyCompletedScan(root);
     const csv = join(dir, "exports", "findings.csv");
     await runArtifactExport({ scanDir: dir, format: "csv", output: csv });
@@ -279,7 +278,7 @@ describe("offline artifact export", () => {
   test.skipIf(process.platform !== "linux")(
     "preserves undecodable source paths and never redirects output to a replacement character",
     async () => {
-      const root = await fixtures.temporaryDirectory();
+      const root = await testDirectory();
       const raw = Buffer.concat([Buffer.from(root + "/"), Buffer.from([0xff])]);
       const alias = join(root, "source");
       const other = join(root, "\ufffd");
@@ -316,14 +315,14 @@ describe("offline artifact export", () => {
   );
 
   test("rejects a source root for JSON before traversing its directories", async () => {
-    const missing = join(await fixtures.temporaryDirectory(), "missing");
+    const missing = join(await testDirectory(), "missing");
     await expect(
       runArtifactExport({ ...json, scanDir, sourceRoot: missing + sep + ".." }),
     ).rejects.toThrow("source-root is only supported for SARIF exports");
   });
 
   test("never retries rejected seals or emits partial findings", async () => {
-    const dir = await copyCompletedScan(await fixtures.temporaryDirectory());
+    const dir = await copyCompletedScan(await testDirectory());
     const path = join(dir, "scan-manifest.json");
     const original = await readFile(path, "utf8");
     const manifest = JSON.parse(original);
@@ -363,9 +362,7 @@ describe("offline artifact export", () => {
   const request = { source: { directory: scanDir }, ...json };
 
   test("exports standalone HTML and rejects source roots and scan artifact replacement", async () => {
-    const directory = await copyCompletedScan(
-      await fixtures.temporaryDirectory(),
-    );
+    const directory = await copyCompletedScan(await testDirectory());
     const output = join(directory, "exports", "findings.html");
     const options = { source: { directory }, format: "html", output } as const;
     await expect(
@@ -383,7 +380,7 @@ describe("offline artifact export", () => {
 
   test("ignores a deprecated interpreter path for directory exports", async () => {
     const pythonPath = join(PLUGIN_ROOT, "missing-python");
-    const output = join(await fixtures.temporaryDirectory(), "out");
+    const output = join(await testDirectory(), "out");
     await exportArtifact({ ...request, pythonPath, output });
     expect(await readFile(output)).toEqual(
       await readFile(join(scanDir, "findings.json")),
@@ -397,7 +394,7 @@ describe("offline artifact export", () => {
   });
 
   test("exports persisted run warnings without changing sealed documents", async () => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await testDirectory();
     const scanDir = join(root, "scan");
     const output = join(root, "results.sarif");
     await copyCompletedScanFixture(scanDir, "completed-scan");
@@ -428,12 +425,11 @@ describe("offline artifact export", () => {
   });
 
   test("resolves outputs within and outside the current directory before scan-local exports exist", async () => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await testDirectory();
     const scanDir = join(root, "scan");
     const repository = join(root, "repository");
     await mkdir(scanDir);
     await mkdir(repository);
-    const canonical = await realpath(root);
     const local = join("scan", "exports", "findings.json");
     for (const [cwd, destination] of [
       [repository, "repository"],
@@ -441,16 +437,17 @@ describe("offline artifact export", () => {
       [repository, local],
       [root, local],
     ] as const) {
+      const output = join(root, destination);
       const result = await resolveArtifactExportOutput(
-        { scanDir, output: join(root, destination), format: "json" },
+        { scanDir, output, format: "json" },
         cwd,
       );
-      expect(result.output).toBe(join(canonical, destination));
+      expect(result.output).toBe(output);
     }
   });
 
   test("exports to the selected parent whether or not the volume folds case", async () => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await testDirectory();
     await mkdir(join(root, "reports"));
     await mkdir(join(root, "REPORTS"), { recursive: true });
     const output = join(root, "REPORTS", "result.json");
@@ -463,7 +460,7 @@ describe("offline artifact export", () => {
   });
 
   test("resolves real export directories while refusing linked repository parents", async () => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await testDirectory();
     const reports = join(root, "reports");
     await mkdir(reports);
     const link = join(root, "linked");
@@ -474,7 +471,7 @@ describe("offline artifact export", () => {
       output: join(reports, "result.json"),
     };
     expect((await resolveArtifactExportOutput(options, root)).output).toBe(
-      join(await realpath(reports), "result.json"),
+      join(reports, "result.json"),
     );
     await expect(
       resolveArtifactExportOutput(
@@ -485,7 +482,7 @@ describe("offline artifact export", () => {
   });
 
   test("rejects a repository output ancestor replaced after resolution", async () => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await testDirectory();
     const repository = join(root, "repository");
     const scanDir = join(root, "scan");
     const outside = join(root, "outside");
@@ -532,7 +529,7 @@ describe("offline artifact export", () => {
   test.each(["repository", "descendant"])(
     "checks repository-owned symlinks below an external alias into a %s",
     async (destination) => {
-      const root = await fixtures.temporaryDirectory();
+      const root = await testDirectory();
       const repository = join(root, "repository");
       const source =
         destination === "repository" ? repository : join(repository, "src");
@@ -548,7 +545,7 @@ describe("offline artifact export", () => {
       };
       expect(
         (await resolveArtifactExportOutput(options, repository)).output,
-      ).toBe(join(await realpath(source), "results.sarif"));
+      ).toBe(join(source, "results.sarif"));
       for (const linkTarget of [outside, source]) {
         const reports = join(source, "reports");
         await symlink(linkTarget, reports, "junction");
@@ -564,7 +561,7 @@ describe("offline artifact export", () => {
   );
 
   test("uses the same export paths throughout a Git checkout", async () => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await testDirectory();
     const repository = join(root, "repository");
     gitText(["init", "-q", repository]);
     const src = join(repository, "src");
@@ -581,7 +578,7 @@ describe("offline artifact export", () => {
     for (const directory of [repository, src]) {
       expect(
         (await resolveArtifactExportOutput(options, directory)).output,
-      ).toBe(join(await realpath(reports), "result.sarif"));
+      ).toBe(join(reports, "result.sarif"));
       await expect(
         resolveArtifactExportOutput(
           { ...options, output: join(alias, "result.sarif") },
@@ -592,7 +589,7 @@ describe("offline artifact export", () => {
   });
 
   test("preserves trusted output aliases outside the repository", async () => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await testDirectory();
     const repository = join(root, "repository");
     const reports = join(root, "reports");
     const alias = join(root, "alias");
@@ -610,13 +607,13 @@ describe("offline artifact export", () => {
           repository,
         )
       ).output,
-    ).toBe(join(await realpath(reports), "results.sarif"));
+    ).toBe(join(reports, "results.sarif"));
   });
 
   test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
     "prints a sealed model in process and rejects a broken seal before writing",
     async () => {
-      const root = await fixtures.temporaryDirectory();
+      const root = await testDirectory();
       const scanDir = join(root, "scan");
       await copyCompletedScanFixture(scanDir, "completed-scan");
       const manifestPath = join(scanDir, "scan-manifest.json");
@@ -672,7 +669,7 @@ describe("offline artifact export", () => {
   test.each(["snapshotDigest", "startedAt"] as const)(
     "rejects an invalid %s before printing a sealed model",
     async (field) => {
-      const root = await fixtures.temporaryDirectory();
+      const root = await testDirectory();
       const scanDir = join(root, "scan");
       await copyCompletedScanFixture(scanDir, "completed-scan");
       const path = join(scanDir, "scan-manifest.json");
@@ -691,7 +688,7 @@ describe("offline artifact export", () => {
   );
 
   test("stdout retains policy, draft and legacy model selection", async () => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await testDirectory();
     const print = () => runArtifactExport({ scanDir: root, ...markdown });
     await writeFile(join(root, "threat_model.md"), "# Legacy\r\n");
     expect(await print()).toBe("# Legacy\r\n");
@@ -738,7 +735,7 @@ describe("offline artifact export", () => {
   test.each(["scan", "sealed Markdown", "draft"])(
     "exports the %s model with its saved status and ignores stale projections",
     async (kind) => {
-      const root = await fixtures.temporaryDirectory();
+      const root = await testDirectory();
       const scanDir = join(root, "scan");
       const manifestPath = join(scanDir, "scan-manifest.json");
       const threatModel = { summary: "Component boundary", assets: ["data"] };
@@ -795,7 +792,7 @@ describe("offline artifact export", () => {
   );
 
   test("only exposes a document matching the current canonical model", async () => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await testDirectory();
     const modelPath = join(root, "threatmodel.md");
     const manifest = {
       documentType: "codex-security.policy-draft",
@@ -821,7 +818,7 @@ describe("offline artifact export", () => {
   });
 
   test("accepts earlier sealed model footers, marker and URL escaping only for the same model", async () => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await testDirectory();
     const directory = await copyCompletedScan(root);
     const path = join(directory, "scan-manifest.json");
     const draft = JSON.parse(await readFile(path, "utf8"));
@@ -883,7 +880,7 @@ describe("offline artifact export", () => {
   });
 
   test("exports canonical policy Markdown before completion without its convenience file", async () => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await testDirectory();
     const source = join(root, "policy");
     const output = join(root, "threatmodel.md");
     const content =
@@ -922,7 +919,7 @@ describe("offline artifact export", () => {
   });
 
   test("exports historical Markdown and rejects missing models or overwriting source artifacts", async () => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await testDirectory();
     const source = join(root, "policy");
     await mkdir(source);
     const write = (output: string) =>
@@ -952,7 +949,7 @@ describe("offline artifact export", () => {
   });
 
   test("does not expose a historical model through a linked parent directory", async () => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await testDirectory();
     const source = join(root, "scan");
     const outside = join(root, "outside");
     await mkdir(source);

@@ -7,7 +7,6 @@ import {
   chmod,
   mkdir,
   readFile,
-  realpath,
   rename,
   rm,
   symlink,
@@ -42,7 +41,7 @@ import {
 } from "./support/workbench-fixtures.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
-const temporaryDirectory = useTestDirectory(afterEach, "classify-scan-", false);
+const temporaryDirectory = useTestDirectory(afterEach, "classify-scan-");
 const destination = { destination: "linear", teamId: "team-example" } as const;
 
 async function writeRubric(root: string) {
@@ -51,7 +50,7 @@ async function writeRubric(root: string) {
     path,
     "Assign Medium to bounded harm. Exclude administrative records.",
   );
-  return realpath(path);
+  return path;
 }
 
 async function fixture(
