@@ -720,6 +720,21 @@ test("only the index install supplies source for the same locked Python release"
   ).toEqual([]);
 });
 
+test("release wheels and non-editable build directories still count", async () => {
+  await using tmp = await scopedTemporaryDirectory("python-archives-");
+  const { install, options } = pythonInventory(tmp.path);
+  const origins = [
+    { url: "https://example.org/codec-1.0-py3-none-any.whl", archive_info: {} },
+    { url: "file:///wheels/codec-1.0-py3-none-any.whl", archive_info: {} },
+    { url: "file:///opt/conda/conda-bld/codec/work/codec", dir_info: {} },
+  ];
+  for (const [index, origin] of origins.entries())
+    await install(String(index), JSON.stringify(origin));
+  const packages = await installedPackages(options);
+  expect(packages).toHaveLength(1);
+  expect(packages[0]!.locations).toHaveLength(origins.length);
+});
+
 test("a skipped Python copy still makes a shared installation ambiguous", async () => {
   await using tmp = await scopedTemporaryDirectory("python-stale-");
   const { install, options } = pythonInventory(tmp.path);

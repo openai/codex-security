@@ -346,9 +346,16 @@ test("dependency alerts reports an OSV outage instead of an empty report", async
   expect(stderr.text()).toContain("OSV advisories for npm (HTTP 503)");
 });
 
-test("installed Python copies from a direct URL are not PyPI releases", async () => {
+test("dependency alerts skips Git and editable copies without an advisory request", async () => {
   await using tmp = await scopedTemporaryDirectory("direct-url-");
-  async function install(name: string, directUrl?: object) {
+  const origins = {
+    codec: {
+      url: "https://example.org/fork/codec.git",
+      vcs_info: { vcs: "git", commit_id: "abc123" },
+    },
+    decoder: { url: "file:///home/dev/decoder", dir_info: { editable: true } },
+  };
+  for (const [name, origin] of Object.entries(origins)) {
     const dir = join(
       tmp.path,
       ".venv/lib/site-packages",
@@ -356,45 +363,14 @@ test("installed Python copies from a direct URL are not PyPI releases", async ()
     );
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, "METADATA"), `Name: ${name}\nVersion: 1.0.0\n`);
-    if (directUrl)
-      await writeFile(join(dir, "direct_url.json"), JSON.stringify(directUrl));
+    await writeJson(join(dir, "direct_url.json"), origin);
   }
-  // A Git fork and an editable checkout kept the upstream name and version.
-  await install("codec", {
-    url: "https://example.org/fork/codec.git",
-    vcs_info: { vcs: "git", commit_id: "abc123" },
-  });
-  await install("decoder", {
-    url: "file:///home/dev/decoder",
-    dir_info: { editable: true },
-  });
-  await install("encoder", {
-    url: "https://example.org/encoder-1.0.0-py3-none-any.whl",
-    archive_info: {},
-  });
-  await install("parser");
-  // A conda build-directory origin and a local release wheel stay.
-  await install("certifi", {
-    url: "file:///opt/conda/conda-bld/certifi/work/certifi",
-    dir_info: {},
-  });
-  await install("requests", {
-    url: "file:///wheels/requests-1.0.0-py3-none-any.whl",
-    archive_info: {},
-  });
-  const warnings: string[] = [];
-  const packages = await installedPackages({
-    repository: tmp.path,
-    excludePaths: [],
-    signal: new AbortController().signal,
-    warn: (message) => warnings.push(message),
-  });
-  expect(packages.map(({ name }) => name).sort()).toEqual([
-    "certifi",
-    "encoder",
-    "parser",
-    "requests",
-  ]);
-  expect(warnings.join("\n")).toContain("codec@1.0.0");
-  expect(warnings.join("\n")).toContain("decoder@1.0.0");
+
+  const deps = dependencies({ currentDirectory: tmp.path });
+  deps.requestLeadData = throwing("Unexpected OSV request");
+  const { runCli, stdout, stderr } = createCliTest(main);
+  expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
+  expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
+  expect(stderr.text()).toContain("codec@1.0.0");
+  expect(stderr.text()).toContain("decoder@1.0.0");
 });
