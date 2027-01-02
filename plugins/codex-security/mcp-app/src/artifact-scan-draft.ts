@@ -3332,10 +3332,25 @@ export function preserveFindingDetails(
     "saved finding provenance",
   );
   const oldProvenance = asRecord(previous.provenance) ?? {};
+  // Standard can resubmit its original rating without the lead review.
+  // Restore the combined rating only if validation has not revised it.
+  if (
+    !provenance.originalSeverity &&
+    oldProvenance.originalSeverity &&
+    asArray(oldProvenance.corroboratingLeads).length
+  ) {
+    if (
+      isDeepStrictEqual(current.severity, oldProvenance.originalSeverity) &&
+      isDeepStrictEqual(current.validation, previous.validation)
+    )
+      current.severity = previous.severity;
+    provenance.originalSeverity = oldProvenance.originalSeverity;
+  }
   for (const field of [
     "sourceFindingIds",
     "sourceFindings",
     "previousFindings",
+    "corroboratingLeads",
     "originalCandidates",
   ] as const) {
     const values = exactUnion(

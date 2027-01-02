@@ -17,7 +17,8 @@ import { afterEach, expect, test } from "bun:test";
 import { parse, stringify } from "smol-toml";
 import { main } from "../src/cli.js";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
-import { loadContract } from "../src/contract.js";
+import { deriveFindingIdentity, loadContract } from "../src/contract.js";
+import type { Finding } from "../src/models.js";
 import { asRecord } from "../src/record.js";
 import type { LeadRequest } from "../src/dependency-leads.js";
 import { codexSecurityCredentialHome, pluginMetadata } from "../src/runtime.js";
@@ -559,16 +560,21 @@ function dependencyAlert(scan: Launch) {
   return results[0].properties;
 }
 
-async function reviewSarif({ canceled = false } = {}) {
-  const { root, repository, home, scanDir, environment } = await directories();
-  const workbench = workbenchCommand(environment);
+async function writeExampleSarif(root: string) {
   const file = join(root, "alerts.sarif");
-  const finding = await exampleLeadFinding();
   const run = semgrepSarif().runs[0]!;
   const site = run.results[0]!.locations[0]!.physicalLocation;
   site.artifactLocation.uri = "src/extract.py";
   site.region.startLine = site.region.endLine = 41;
   await writeFile(file, mixedSarif(run).document);
+  return file;
+}
+
+async function reviewSarif({ canceled = false } = {}) {
+  const { root, repository, home, scanDir, environment } = await directories();
+  const workbench = workbenchCommand(environment);
+  const file = await writeExampleSarif(root);
+  const finding = await exampleLeadFinding();
   writeSource(
     repository,
     "src/extract.py",
@@ -721,6 +727,25 @@ async function bannerFixture(repository: string, withSarif: boolean) {
   };
 }
 
+async function saveStandard(
+  workbench: ReturnType<typeof workbenchCommand>,
+  scanDir: string,
+  scanId: string,
+  scan: JsonObject,
+  finding: JsonObject,
+) {
+  const draftPath = join(scanDir, "drafts", scanId + ".json");
+  await mkdir(dirname(draftPath), { recursive: true });
+  await writeJson(draftPath, {
+    manifest: { scan },
+    findings: {
+      findings: [{ ...finding, provenance: { source: "local_plugin" } }],
+    },
+    reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+  });
+  await workbench(workbenchArgs("write-scan-draft", { scanId, draftPath }));
+}
+
 async function scanBanner({
   withSarif = true,
   expireBefore,
@@ -758,28 +783,23 @@ async function scanBanner({
     controller.signal.throwIfAborted();
   }
 
-  async function finishStandard(scanId: string) {
-    const draftPath = join(scanDir, "drafts", scanId + ".json");
-    const standard = {
-      ...ordinary,
-      validation: { ...asRecord(ordinary["validation"]), counterEvidence },
-      provenance: { source: "local_plugin" },
-    };
-    await mkdir(dirname(draftPath), { recursive: true });
-    await writeJson(draftPath, {
-      manifest: {
-        scan: {
-          complete,
-          // The dependency review starts once the threat model is saved.
-          ...(stop === "standard" && {
-            threatModel: { summary: "Members can upload archives." },
-          }),
-        },
+  function finishStandard(scanId: string) {
+    return saveStandard(
+      workbench,
+      scanDir,
+      scanId,
+      {
+        complete,
+        // The dependency review starts once the threat model is saved.
+        ...(stop === "standard" && {
+          threatModel: { summary: "Members can upload archives." },
+        }),
       },
-      findings: { findings: [standard] },
-      reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
-    });
-    await workbench(workbenchArgs("write-scan-draft", { scanId, draftPath }));
+      {
+        ...ordinary,
+        validation: { ...asRecord(ordinary["validation"]), counterEvidence },
+      },
+    );
   }
 
   let clock = Date.UTC(2026, 0, 1);
@@ -1050,6 +1070,173 @@ test.each([
     });
   },
 );
+
+for (const kind of ["SARIF", "dependency", "matching dependency"])
+  test(`resuming a disconnected ${kind} review keeps accepted evidence once`, async () => {
+    const mixed = kind !== "SARIF";
+    const matched = kind === "matching dependency";
+    const { root, repository, home, scanDir, environment } =
+      await directories();
+    const workbench = workbenchCommand(environment);
+    const { ordinary, overwrite } = await bannerFixture(repository, false);
+    const inputs = mixed
+      ? ["--include-dependencies"]
+      : ["--leads", await writeExampleSarif(root)];
+    const lead = mixed
+      ? overwrite
+      : {
+          report: "report.sarif",
+          run: 0,
+          result: 0,
+          ruleId: "example.synthetic-rule",
+          finding: ordinary,
+        };
+    const runtime = preparedRuntime(home);
+    runtime.plugin.version = (await pluginMetadata(PLUGIN_ROOT)).version;
+    let resumeScanId: string | undefined;
+    let finishing = false;
+    let reviewed = Promise.withResolvers<void>();
+    const createCodex: ConstructorParameters<
+      typeof TestClient
+    >[1]["createCodex"] = ({ env, configOverrides }) => {
+      const call = toolServer(configOverrides!);
+      const work = env!["CODEX_SECURITY_SCAN_DIR"]!;
+      const index = env!["CODEX_SECURITY_LEAD_INDEX"];
+      if (call && !index)
+        return codexWithStream(async () => {
+          await prepareDependencies(
+            call,
+            work,
+            join(repository, codecSource),
+            "",
+          );
+          return { events: completedEvents("inventory") };
+        });
+      async function runStreamed() {
+        if (call) {
+          const submission = call("submit_lead_findings", {
+            findings: finishing ? [] : [lead],
+          });
+          if (finishing) await submission;
+          else await submission.then(() => reviewed.resolve(), reviewed.reject);
+          if (mixed) return { events: completedEvents("inventory") };
+        }
+        const scanId = env!["CODEX_SECURITY_SCAN_ID"]!;
+        if (!resumeScanId)
+          await writeSession(home, "primary", {}, { cwd: scanDir });
+        resumeScanId = scanId;
+        if (mixed) {
+          await saveStandard(
+            workbench,
+            scanDir,
+            scanId,
+            {
+              complete: finishing,
+              threatModel: { summary: "Members upload archives." },
+            },
+            matched
+              ? { ...overwrite.finding, severity: { level: "low" } }
+              : ordinary,
+          );
+        }
+        async function* disconnected() {
+          yield { type: "thread.started" as const, thread_id: "primary" };
+          await reviewed.promise;
+          yield {
+            type: "error" as const,
+            message:
+              "Reconnecting... waiting for network (Connection failed: error sending request)",
+          };
+        }
+        return {
+          events: finishing ? completedEvents("primary") : disconnected(),
+        };
+      }
+      return {
+        ...codexWithStream(runStreamed),
+        resumeThread: (id) => ({ id, runStreamed }),
+      };
+    };
+    async function run() {
+      const { runCli, stderr } = createCliTest(main);
+      const args = resumeScanId
+        ? ["scans", "resume", resumeScanId]
+        : [
+            "scan",
+            repository,
+            "--mode",
+            "standard",
+            "--output-dir",
+            scanDir,
+            ...inputs,
+          ];
+      const status = await runCli(args, {
+        ...dependencies({ environment, currentDirectory: root }),
+        runWorkbench: workbench,
+        createSecurity: (config) =>
+          new TestClient(config, {
+            environment,
+            prepareRuntime: async () => runtime,
+            runWorkbench: (_, args, input) => workbench(args, input),
+            requestLeadData: async () => osvArchive(codecAdvisory),
+            createCodex,
+          }),
+      });
+      expect(status, stderr.text()).toBe(finishing ? 0 : 2);
+      if (!finishing)
+        expect(stderr.text()).toContain(`scans resume ${resumeScanId}`);
+    }
+    // The reviewer repeats the same submission after the first disconnect.
+    // Standard rewrites its own draft each time.
+    let identity: Finding["identity"] | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      reviewed = Promise.withResolvers<void>();
+      await run();
+      const draft = await readJson<{
+        findings: Pick<Finding, "identity" | "title">[];
+      }>(join(scanDir, "findings.json"));
+      const saved = draft.findings.find(
+        (row) => row.title === lead.finding["title"],
+      )!;
+      identity ??= saved.identity;
+      expect(saved.identity).toEqual(identity);
+    }
+    // The final reviewer has nothing to add.
+    finishing = true;
+    await run();
+    const result = await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
+    const { id, target } = result.manifest.scan;
+    expect(resumeScanId).toBe(id);
+    expect(result.manifest.scan["extensions"]).toMatchObject({
+      leadReview: { status: "completed" },
+    });
+    expect(result.findings.findings).toHaveLength(
+      kind === "dependency" ? 2 : 1,
+    );
+    const kept = result.findings.findings.find(
+      (row) => row.title === lead.finding["title"],
+    )!;
+    expect(kept).toMatchObject(
+      deriveFindingIdentity(id, target.targetId, kept.ruleId, identity!),
+    );
+    const citation = { ruleId: lead.ruleId };
+    const { codeEvidence } = lead.finding;
+    if (matched) {
+      expect(kept.severity.level).toBe("high");
+      expect(kept.provenance["originalSeverity"]).toMatchObject({
+        level: "low",
+      });
+      expect(kept.provenance["corroboratingLeads"]).toMatchObject([
+        { ...citation, codeEvidence },
+      ]);
+    } else {
+      expect(kept).toMatchObject({
+        codeEvidence,
+        provenance: { lead: citation },
+      });
+      expect(kept.provenance["corroboratingLeads"]).toBeUndefined();
+    }
+  });
 
 test("a failed inventory stream retains completed usage without a local rollout", async () => {
   const { repository, attempt } = await campaign("standard", false, async () =>

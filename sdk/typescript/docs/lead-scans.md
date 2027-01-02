@@ -62,8 +62,9 @@ that names a missing file or a line past the end of a readable file.
 If the review is interrupted, the earlier findings stay saved and the
 report marks lead review incomplete. A scan that stops early, for example
 at `--max-cost`, also keeps the findings that a lead reviewer has already
-submitted. Each reviewer submits once, at the end of its review. Some of
-these findings can repeat a Standard finding, because the full check for
+submitted. If a connection drops, `scans resume` runs the lead review
+again. An empty submission on resume keeps the earlier findings.
+Some findings can repeat a Standard finding because the full check for
 duplicates needs another model turn.
 
 You can also ask Codex to check existing findings directly.

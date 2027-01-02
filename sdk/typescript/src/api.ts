@@ -4679,6 +4679,21 @@ export class CodexSecurity {
           warnFailure("finalize scan token usage", cleanupError);
         }
       }
+      // Checkpoint accepted leads before a disconnect can leave this scan
+      // running for resume. The next reviewer may submit an empty batch.
+      if (activeScan && stoppedTeam) {
+        scanProgressTracker?.stop();
+        const cleanupOptions = { ...activeScan.options, signal: undefined };
+        await stoppedTeam
+          .saveStopped({
+            scanDir,
+            scanId: activeScan.id,
+            workbench: (args, input) => workbench(cleanupOptions, args, input),
+          })
+          .catch((cause: unknown) =>
+            warnFailure("save the lead findings", cause),
+          );
+      }
       const rejectedSeal =
         scanTurnStatus !== null && isNonCanonicalManifestError(failure);
       // An unavailable advisory feed during resume must not invalidate
@@ -4734,20 +4749,6 @@ export class CodexSecurity {
             status: "incomplete",
             reason: errorMessage(failure),
           }).catch(() => undefined);
-        }
-        if (stoppedTeam) {
-          scanProgressTracker?.stop();
-          const cleanupOptions = { ...activeScan.options, signal: undefined };
-          await stoppedTeam
-            .saveStopped({
-              scanDir,
-              scanId: activeScan.id,
-              workbench: (args, input) =>
-                workbench(cleanupOptions, args, input),
-            })
-            .catch((cause: unknown) =>
-              warnFailure("save the lead findings", cause),
-            );
         }
         try {
           await stopRegisteredScan(
