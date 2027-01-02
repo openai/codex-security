@@ -1,16 +1,15 @@
 import assert from "node:assert/strict";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 import { migrationsThrough, open } from "./workbench-database-fixture.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import type * as Severity from "../src/workbench/severity.ts";
 
 const { assessments, severityCheckpoint, readSeverityClassification } =
   (await importSource("src/workbench/severity.ts")) as typeof Severity;
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 
 function save(
   findingId: string,
@@ -48,7 +47,7 @@ function save(
 function begin(
   scanId: string,
   findingIds: string[],
-): Severity.SeverityCheckpoint {
+): Extract<Severity.SeverityCheckpoint, { action: "begin" }> {
   return {
     action: "begin",
     scanId,
@@ -128,21 +127,45 @@ test("severity checkpoints retain external findings and each scan's cached asses
   ]);
 });
 
-test("failed assessment writes roll back external finding insertion and preserve the cache", (t) => {
+test("malformed checkpoints cannot overwrite or invalidate another finding", (t) => {
   const database = open(t);
-  severityCheckpoint(database, begin("scan", ["saved", "new"]), "started");
-  severityCheckpoint(database, save("saved"), "first");
+  const settings = {
+    ...begin("scan", ["saved", "new"]),
+    classificationRuns: 3,
+  };
+  severityCheckpoint(database, settings, "started");
+  const first = save("saved");
+  first.assessment.classificationRuns = 3;
+  delete first.assessment.assessedAt;
+  severityCheckpoint(database, first, "first");
+  const before = assessments(database, ["saved"]);
   const invalid = save("new");
-  invalid.assessment.findingId = "missing";
+  invalid.assessment.classificationRuns = 3;
+  for (const id of ["saved", "missing"]) {
+    invalid.assessment.findingId = id;
+    assert.throws(
+      () => severityCheckpoint(database, invalid, "second"),
+      /IDs must match/,
+    );
+  }
+  const retry = { ...settings, reprocess: "false" };
+  assert.throws(
+    () => severityCheckpoint(database, retry, "retry"),
+    /Invalid severity checkpoint/,
+  );
+  // A database failure must also roll back the external finding insertion.
+  invalid.assessment.findingId = "new";
+  invalid.assessment.level = null;
   assert.throws(
     () => severityCheckpoint(database, invalid, "second"),
-    /FOREIGN KEY/,
+    /CHECK constraint/,
   );
   assert.equal(
     database.prepare("SELECT 1 FROM findings WHERE id = 'new'").get(),
     undefined,
   );
-  assert.equal(assessments(database, ["saved"])[0].assessedAt, "first");
+  assert.deepEqual(assessments(database, ["saved"]), before);
+  assert.deepEqual(assessments(database, ["saved"], "scan"), before);
   invalid.finding.findingId = "saved\ud800";
   assert.throws(
     () => severityCheckpoint(database, invalid, "third"),
@@ -200,4 +223,78 @@ test("old database reads use legacy assessments without migrating or changing th
   const missing = join(directory, "missing.sqlite3");
   assert.throws(() => readSeverityClassification(missing, "scan"));
   await assert.rejects(stat(missing), { code: "ENOENT" });
+});
+
+test("a late severity vote cannot replace a newer classification with different settings", (t) => {
+  const database = open(t);
+  const start = begin("scan", ["finding"]);
+  const earlier = save("finding");
+  earlier.assessment.classificationRuns = 1;
+  severityCheckpoint(database, { ...start, classificationRuns: 1 }, "first");
+
+  const current = save("finding");
+  current.assessment.classificationRuns = 3;
+  current.assessment.level = "critical";
+  const settings = { ...start, classificationRuns: 3 };
+  severityCheckpoint(database, settings, "second");
+  severityCheckpoint(database, current, "completed");
+
+  assert.throws(
+    () => severityCheckpoint(database, earlier, "late"),
+    /Severity classification settings changed/,
+  );
+  for (const field of ["rubricSha256", "knowledgeBaseSha256"] as const) {
+    const stale = save("finding");
+    stale.assessment.classificationRuns = 3;
+    stale.assessment[field] = "different";
+    assert.throws(
+      () => severityCheckpoint(database, stale, "late"),
+      /Severity classification settings changed/,
+    );
+  }
+  const expected = [{ ...current.assessment, assessedAt: "completed" }];
+  assert.deepEqual(assessments(database, ["finding"]), expected);
+  assert.deepEqual(severityCheckpoint(database, settings, "resume"), {
+    assessments: expected,
+  });
+});
+
+test("a superseded review cannot publish its cached export", async (t) => {
+  const directory = await temporary.create("severity-export-");
+  const path = join(directory, "workbench.sqlite3");
+  const database = open(t, path);
+  const pending = () =>
+    (
+      readSeverityClassification(path, "scan") as {
+        rubric: { pending?: boolean };
+      }
+    ).rubric.pending;
+  const output = join(directory, "severity-classification.json");
+  const start = begin("scan", []);
+  for (const reviewId of ["first", "second"]) {
+    severityCheckpoint(
+      database,
+      { ...start, rubric: { sha256: null, reviewId } },
+      "started",
+    );
+  }
+  const finish = (reviewId: string) =>
+    severityCheckpoint(
+      database,
+      {
+        action: "finish",
+        scanId: "scan",
+        reviewId,
+        temporary: join(directory, reviewId),
+      },
+      "completed",
+    );
+  await writeFile(join(directory, "first"), "earlier");
+  await writeFile(join(directory, "second"), "current");
+  assert.throws(() => finish("first"), /superseded/);
+  assert.equal(pending(), true);
+  finish("second");
+  assert.ok(!pending());
+  assert.throws(() => finish("first"), /superseded/);
+  assert.equal(await readFile(output, "utf8"), "current");
 });

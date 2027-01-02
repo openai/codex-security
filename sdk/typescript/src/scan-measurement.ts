@@ -1,11 +1,15 @@
-import { addTokenUsage, type ScanUsageMeasurement } from "./cost.js";
+import type { ScanUsageMeasurement } from "./cost.js";
 import {
+  addTokenUsage,
   estimateScanCost,
+  sumScanCostRanges,
   tokenUsage,
   type ScanPricingContext,
+  type ScanCost,
   type ScanTokenUsage,
 } from "./cost-model.js";
 import { compareTimestamps } from "./timestamps.js";
+import { unitsToUsd, usdUnits } from "./usd.js";
 
 export function measurementFromUsage(
   value: unknown,
@@ -23,35 +27,65 @@ export function measurementFromUsage(
   };
 }
 
+export function addScanCosts(
+  previous: Readonly<ScanCost> | null,
+  current: Readonly<ScanCost>,
+): ScanCost {
+  if (previous === null) return { ...current };
+  return {
+    ...current,
+    inputTokens: previous.inputTokens + current.inputTokens,
+    cachedInputTokens: previous.cachedInputTokens + current.cachedInputTokens,
+    cacheWriteInputTokens:
+      previous.cacheWriteInputTokens + current.cacheWriteInputTokens,
+    outputTokens: previous.outputTokens + current.outputTokens,
+    estimatedUsd: unitsToUsd(
+      usdUnits(previous.estimatedUsd) + usdUnits(current.estimatedUsd),
+    ),
+    ...(previous.cacheWriteInputTokensReported === false
+      ? { cacheWriteInputTokensReported: false }
+      : {}),
+    estimatedUsdRange: sumScanCostRanges([previous, current]),
+  };
+}
+
 /** Only for disjoint stage invocations, not cumulative observations of one thread. */
 export function combineMeasurements(
   values: readonly Readonly<ScanUsageMeasurement>[],
-  model: string,
-  pricingContext?: ScanPricingContext,
 ): ScanUsageMeasurement {
-  let usage: ScanTokenUsage | null = null;
-  for (const value of values) {
-    if (value.usage !== null) usage = addTokenUsage(usage, value.usage);
+  let usage: ScanTokenUsage | null | undefined;
+  let cost: ScanCost | null = null;
+  let unpriced = false;
+  for (const stage of values) {
+    if (stage.usage === null) continue;
+    usage = addTokenUsage(usage, stage.usage);
+    if (usage === null) break;
+    // Repricing the combined tokens would treat known inputs in every stage
+    // as possible cache writes if just one stage lacked write counts.
+    if (stage.cost === null) unpriced = true;
+    else cost = addScanCosts(cost, stage.cost);
   }
   const warnings = [
     ...new Set(values.flatMap((value) => value.warnings ?? [])),
   ].sort();
   return {
-    ...measurementFromUsage(usage, model, pricingContext),
+    usage: usage ?? null,
+    cost: unpriced || !usage ? null : cost,
     ...(warnings.length ? { warnings } : {}),
     coverage:
-      usage === null
+      usage == null
         ? "unavailable"
         : values.every((value) => value.coverage === "complete")
           ? "complete"
           : "partial",
-    ...(values.length > 0 && {
-      observedAt: values.reduce((latest, stage) =>
-        compareTimestamps(stage.observedAt, latest.observedAt) > 0
-          ? stage
-          : latest,
-      ).observedAt,
-    }),
+    observedAt:
+      values.length === 0
+        ? new Date().toISOString()
+        : values.reduce((latest, stage) =>
+            compareTimestamps(stage.observedAt, latest.observedAt) > 0
+              ? stage
+              : latest,
+          ).observedAt,
     threadCount: values.reduce((sum, value) => sum + value.threadCount, 0),
     missingThreadCount: values.reduce(
       (sum, value) => sum + value.missingThreadCount,

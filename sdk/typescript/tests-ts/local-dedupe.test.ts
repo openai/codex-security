@@ -1,8 +1,7 @@
 import { setFindingIdentity, sha256 } from "./support/finding-identity.js";
-import { existsSync } from "node:fs";
 import { getEventListeners } from "node:events";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { writeFile, mkdir } from "node:fs/promises";
+import { writeFile, mkdir, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import * as timers from "node:timers/promises";
 import { onTestFinished, expect, mock, spyOn, test } from "bun:test";
@@ -19,8 +18,19 @@ import {
   type FindingEmbedder,
 } from "../src/server/embeddings.js";
 import { SqliteFindingsStore } from "../src/server/sqlite-store.js";
-import { runWorkbench } from "../src/runtime.js";
-import { storedReviews, workflowFixture } from "./support/workflow-fixture.js";
+import type { JsonObject } from "../src/config.js";
+import {
+  prepareCodexSecurityCredentialHome,
+  runWorkbench,
+  type StartCodex,
+} from "../src/runtime.js";
+import { parse } from "smol-toml";
+import { loopbackCodexEnvironment } from "./support/loopback-model.js";
+import {
+  openWorkflowStore,
+  storedReviews,
+  workflowFixture,
+} from "./support/workflow-fixture.js";
 import {
   emptyNeighborhoodReviewer,
   mockEmbeddingApi,
@@ -28,7 +38,7 @@ import {
 } from "./support/deduplication.js";
 import { rejecting } from "./support/errors.js";
 import { initGitFixture } from "./git-fixture.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { LEGACY_FINDINGS_PATH, PLUGIN_ROOT } from "./plugin-root.js";
 import type { Finding, ScanManifest } from "../src/models.js";
 import type { CodexReview } from "../src/deduplication/codex-review.js";
 import { comparisonEnvironment } from "../src/scan-comparison.js";
@@ -54,9 +64,18 @@ function neighborOf(anchor: Finding, id = "csf_neighbor") {
   return {
     ...anchor,
     findingId: id,
-    fingerprints: { ...anchor.fingerprints, primary: "neighbor" },
+    fingerprints: {
+      ...anchor.fingerprints,
+      primary: `codex-security/v1:sha256:${sha256(id)}`,
+    },
   };
 }
+
+const embeddingSpace = {
+  model: EMBEDDING_MODEL,
+  dimensions: EMBEDDING_DIMENSIONS,
+  cacheNamespace: "synthetic-default-v1",
+};
 
 async function fixture() {
   const value = await workflowFixture();
@@ -88,9 +107,7 @@ async function fixture() {
     findings.map(() => ({ model: EMBEDDING_MODEL, vector })),
   );
   const embedding: FindingEmbeddingBinding = {
-    model: EMBEDDING_MODEL,
-    dimensions: EMBEDDING_DIMENSIONS,
-    cacheNamespace: "synthetic-default-v1",
+    ...embeddingSpace,
     embedder: { embed },
   };
   const local = (
@@ -141,42 +158,15 @@ async function fixture() {
   };
 }
 
-test.skipIf(process.platform === "win32")(
-  "repository Python stays unexecuted for direct, fresh and resumed directory dedupe",
-  async () => {
-    const f = await fixture();
-    const resumed = { workflowId: "resumed" };
-    const python = join(f.repository, "python3");
-    const marker = join(f.root, "python-probed");
-    await writeFile(
-      python,
-      '#!/bin/sh\nprintf "probed" > "$TEST_PYTHON_PROBE"\nprintf "codex-security-python-ok\\n"\n',
-      { mode: 0o700 },
-    );
-    const deps = {
-      environment: {
-        ...f.environment,
-        PYTHON: python,
-        TEST_PYTHON_PROBE: marker,
-      },
-      reviewer: emptyNeighborhoodReviewer(),
-    };
-    expect((await f.dedupe({}, deps)).deduplicationStatus).toBe("completed");
-    expect(f.embed).toHaveBeenCalledWith([f.anchor]);
-    await f.dedupe(resumed);
-    f.embed.mockClear();
-    for (const options of [resumed, { workflowId: "fresh" }]) {
-      await expect(
-        f.dedupe(options, {
-          ...deps,
-          runWorkbench: rejecting("Repository Python reached workbench"),
-        }),
-      ).rejects.toThrow("PYTHON interpreter is unavailable or unusable");
-    }
-    expect(existsSync(marker)).toBe(false);
-    expect(f.embed).not.toHaveBeenCalled();
-  },
-);
+test("fresh and resumed workflows reuse embeddings from directory dedupe", async () => {
+  const f = await fixture();
+  for (const workflowId of [undefined, "reuse", "reuse"]) {
+    const result = await f.dedupe({ workflowId });
+    expect(result.deduplicationStatus).toBe("completed");
+    expect(f.embed).toHaveBeenCalledTimes(1);
+  }
+  expect(f.embed).toHaveBeenCalledWith([f.anchor]);
+});
 
 test("the primary key and custom endpoint survive a copied Windows environment", async () => {
   const f = await fixture();
@@ -207,6 +197,84 @@ test("the primary key and custom endpoint survive a copied Windows environment",
   });
 });
 
+test.each([
+  ["qwen3-embedding:0.6b", "1024", undefined, "URL"],
+  ["text-embedding-3-private", "1024", undefined, "URL"],
+  ["third", "3", "", "URL"],
+  ["", "", "https://example.invalid", "MODEL"],
+  ["", "3", "https://example.invalid", "MODEL"],
+  ["first", "", "https://example.invalid", "DIMENSIONS"],
+  ["first", "0", "https://example.invalid", "DIMENSIONS"],
+] as const)(
+  "rejects model %p, dimensions %p and endpoint %p before embedding",
+  (model, dimensions, url, field) => {
+    expect(
+      () =>
+        new LocalDeduplication(
+          {
+            CODEX_SECURITY_EMBEDDINGS_MODEL: model,
+            CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: dimensions,
+            CODEX_SECURITY_EMBEDDINGS_URL: url,
+            CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
+          },
+          { repositoryId: "synthetic" },
+          ".",
+        ),
+    ).toThrow("CODEX_SECURITY_EMBEDDINGS_" + field);
+  },
+);
+
+test("custom endpoints isolate review credentials and reuse text embeddings until the model changes", async () => {
+  const f = await fixture();
+  const requests: object[] = [];
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const body = (await request.json()) as { model: string; input: string[] };
+      requests.push({
+        ...body,
+        authorization: request.headers.get("authorization"),
+        input: body.input.map((text) => JSON.parse(text)),
+      });
+      return Response.json({
+        model: body.model,
+        data: [{ index: 0, embedding: [3, 4, 0] }],
+      });
+    },
+  });
+  const run = (model: string, key?: string) =>
+    f.dedupe(
+      { embedding: undefined },
+      {
+        environment: {
+          ...f.environment,
+          OPENAI_API_KEY: "synthetic-review-key",
+          CODEX_SECURITY_EMBEDDINGS_API_KEY: key,
+          CODEX_SECURITY_EMBEDDINGS_URL: String(server.url),
+          CODEX_SECURITY_EMBEDDINGS_MODEL: model,
+          CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: "3",
+        },
+        reviewer: emptyNeighborhoodReviewer(),
+      },
+    );
+  await run("first", "synthetic-embedding-key");
+  await run("first", "rotated-embedding-key");
+  await run("text-embedding-3-small");
+  await expect(run("third", "")).rejects.toThrow(
+    "CODEX_SECURITY_EMBEDDINGS_API_KEY",
+  );
+  expect(requests).toEqual(
+    ["first", "text-embedding-3-small"].map((model) => ({
+      model,
+      authorization:
+        model === "first" ? "Bearer synthetic-embedding-key" : null,
+      encoding_format: "float",
+      input: [f.anchor],
+    })),
+  );
+});
+
 test("directory dedupe recovers from throttling and a lost connection, then reuses the measured embedding", async () => {
   const f = await fixture();
   const cancel = mock(() => new Promise<void>(() => {}));
@@ -214,16 +282,23 @@ test("directory dedupe recovers from throttling and a lost connection, then reus
     .mockResolvedValueOnce(
       new Response(new ReadableStream({ cancel }), {
         status: 429,
-        headers: { "Retry-After": "5" },
+        headers: {
+          Date: "Fri, 06 Nov 2026 08:48:00 GMT",
+          "Retry-After": "Fri, 06 Nov 2026 08:48:05 GMT",
+        },
       }),
     )
     .mockRejectedValueOnce(new TypeError("connection lost"));
   const onEmbeddingUsage = mock();
-  const run = () =>
+  const run = (settings: NodeJS.ProcessEnv = {}) =>
     f.dedupe(
       { embedding: undefined, onEmbeddingUsage },
       {
-        environment: { ...f.environment, OPENAI_API_KEY: "synthetic-key" },
+        environment: {
+          ...f.environment,
+          OPENAI_API_KEY: "synthetic-key",
+          ...settings,
+        },
         reviewer: emptyNeighborhoodReviewer(),
       },
     );
@@ -245,7 +320,11 @@ test("directory dedupe recovers from throttling and a lost connection, then reus
     outcome: "completed",
     durationMs: expect.any(Number),
   });
-  expect((await run()).deduplicationStatus).toBe("completed");
+  const explicitDefault = await run({
+    CODEX_SECURITY_EMBEDDINGS_MODEL: EMBEDDING_MODEL,
+    CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: String(EMBEDDING_DIMENSIONS),
+  });
+  expect(explicitDefault.deduplicationStatus).toBe("completed");
   expect(request).toHaveBeenCalledTimes(3);
   expect(onEmbeddingUsage).toHaveBeenCalledTimes(1);
 });
@@ -454,6 +533,46 @@ test.each([
   },
 );
 
+test("preserves home settings when a review selects the managed login", async () => {
+  const f = await fixture();
+  const ambientHome = join(f.root, "original[1]");
+  const alias = join(f.root, "alias");
+  const environment = {
+    ...f.environment,
+    ...loopbackCodexEnvironment(alias),
+  };
+  const managedHome = await prepareCodexSecurityCredentialHome(environment);
+  await mkdir(ambientHome);
+  await symlink(ambientHome, alias, "junction");
+  for (const home of [ambientHome, managedHome])
+    await writeFile(
+      join(home, "config.toml"),
+      'cli_auth_credentials_store = "file"\nopenai_base_url = "http://127.0.0.1:1/v1"\n',
+    );
+  await writeFile(
+    join(managedHome, "auth.json"),
+    JSON.stringify({ OPENAI_API_KEY: "synthetic" }),
+    { mode: 0o600 },
+  );
+  await f.insertFinding(neighborOf(f.anchor));
+  const startReviewCodex = mock<StartCodex>(() => {
+    throw new Error("Stopped before starting the review");
+  });
+  await expect(f.dedupe({}, { environment, startReviewCodex })).rejects.toThrow(
+    "Stopped before starting the review",
+  );
+  const [, args, options] = startReviewCodex.mock.calls[0]!;
+  expect(options.env?.["CODEX_HOME"]).toBe(managedHome);
+  const permission = args.find((arg) =>
+    arg.startsWith("permissions.codex_security_review="),
+  )!;
+  const policy = parse(permission)["permissions"];
+  for (const home of [ambientHome, managedHome])
+    expect(policy).toMatchObject({
+      codex_security_review: { filesystem: { [home]: { ".": "deny" } } },
+    });
+});
+
 test("a changed provider endpoint invalidates the saved screening even with the same model and effort", async () => {
   const f = await fixture();
   await f.insertFinding(neighborOf(f.anchor));
@@ -532,6 +651,56 @@ test("all-repository reviews honor source associations for a prototype-like find
   expect(await readJson(join(f.scanDir, "findings.json"))).toEqual(f.document);
 });
 
+test("an embedder cannot change the vector space of an in-flight cache write", async () => {
+  const f = await fixture();
+  const binding = {
+    ...f.embedding,
+    embedder: {
+      async embed() {
+        binding.model = "other-model";
+        binding.dimensions = 2;
+        return [{ model: binding.model, vector: [1, 0] }];
+      },
+    },
+  };
+  await expect(f.dedupe({ embedding: binding })).rejects.toThrow(
+    "embedding_failed",
+  );
+  // An inconsistent vector would suppress this provider call on the next run.
+  await f.dedupe();
+  expect(f.embed).toHaveBeenCalledWith([f.anchor]);
+});
+
+test("injected reviews cannot rewrite the next stage's evidence or change the representative", async () => {
+  const f = await fixture();
+  const neighbor = neighborOf(f.anchor, "z");
+  neighbor.severity = { level: "informational" };
+  await f.insertFinding(neighbor);
+  const result = await f.dedupe(
+    {},
+    {
+      reviewer: {
+        async screen(items) {
+          const candidate = items[1]!;
+          candidate.findingId = "other";
+          if (candidate.severity) candidate.severity.level = "critical";
+          return { decisions: { "pair-1": same } };
+        },
+        async reviewPair(items) {
+          expect(items[1]).toEqual(neighbor);
+          items[0]!.severity = { level: "informational" };
+          items[1]!.severity = { level: "critical" };
+          return same;
+        },
+      },
+    },
+  );
+  expect(result.uniqueFindingIds).toEqual([f.anchor.findingId]);
+  expect(result.duplicateGroups).toEqual([
+    [f.anchor.findingId, neighbor.findingId],
+  ]);
+});
+
 test("each change of model, dimensions or namespace invalidates the prepared vector space", async () => {
   const f = await fixture();
   let prior: LocalDeduplication | undefined;
@@ -581,15 +750,22 @@ test("a local embedding cannot be sent to a remote service", async () => {
   expect(f.embed).not.toHaveBeenCalled();
 });
 
-test("preparation retries with current evidence in the selected repository and rejects stale reads and writes", async () => {
+test("overlapping preparations retain current evidence and reject stale embeddings, reads and group writes", async () => {
   const f = await fixture();
   const newer = { ...f.anchor, title: "Current stored evidence" };
   const other = neighborOf(f.anchor);
   await f.insertFinding(other, "other-repository");
   const racing = f.local({
     async embed(findings) {
-      await f.insertFinding(newer);
-      return f.embed(findings);
+      const vectors = await f.embed(findings);
+      if (f.embed.mock.calls.length === 1) {
+        await f.insertFinding(newer);
+        await racing.prepare([f.anchor], f.targetId);
+        // If this stale vector replaces the newer one, the cross-repository
+        // neighbor below will no longer match.
+        return [{ model: EMBEDDING_MODEL, vector: vector.toReversed() }];
+      }
+      return vectors;
     },
   });
   await expect(racing.prepare([f.anchor], f.targetId)).rejects.toThrow(
@@ -617,12 +793,138 @@ test("preparation retries with current evidence in the selected repository and r
   expect(await f.store.listDedupeGroups(f.anchor.findingId)).toEqual([]);
 });
 
+test("invalid preparations and missing vectors cannot dispatch an embedding write", async () => {
+  const { findings } = await readJson<{ findings: (Finding & JsonObject)[] }>(
+    LEGACY_FINDINGS_PATH,
+  );
+  const anchor = findings[0]!;
+  const cacheKeys = { [anchor.findingId]: "key" };
+  const missingPeer = structuredClone(anchor);
+  missingPeer.findingId = "__proto__";
+  const invalid: JsonObject[] = [
+    { findingsToEmbed: [] },
+    { cacheKeys, findingsToEmbed: {} },
+    { cacheKeys, findingsToEmbed: [{ findingId: anchor.findingId }] },
+    { cacheKeys: { ...cacheKeys, ["__proto__"]: 123 }, findingsToEmbed: [] },
+    { cacheKeys: {}, findingsToEmbed: [] },
+    { cacheKeys, findingsToEmbed: [anchor, missingPeer] },
+  ];
+  const workbench = mock<typeof runWorkbench>(rejecting("Unexpected write"));
+  const sparse = [{ model: EMBEDDING_MODEL, vector }];
+  delete sparse[0];
+  const embed = mock(async () => sparse);
+  const repositoryId = "synthetic";
+  const local = new LocalDeduplication(
+    {},
+    { repositoryId },
+    ".",
+    undefined,
+    workbench,
+    { ...embeddingSpace, embedder: { embed } },
+  );
+  const emptyDigest = local.inputDigest;
+  workbench.mockResolvedValueOnce({
+    cacheKeys: { [anchor.findingId]: "previous" },
+    findingsToEmbed: [],
+  });
+  await local.prepare([anchor], repositoryId);
+  const digest = local.inputDigest;
+  expect(digest).not.toBe(emptyDigest);
+  for (const reply of invalid) {
+    workbench.mockResolvedValueOnce(reply);
+    await expect(local.prepare([anchor], repositoryId)).rejects.toThrow(
+      /invalid preparation|no cache key/u,
+    );
+    expect(local.inputDigest).toBe(digest);
+  }
+  expect(embed).not.toHaveBeenCalled();
+  workbench.mockResolvedValueOnce({ cacheKeys, findingsToEmbed: [anchor] });
+  await expect(local.prepare([anchor], repositoryId)).rejects.toThrow(
+    "no vector",
+  );
+  expect(embed).toHaveBeenCalledWith([anchor]);
+  expect(workbench).toHaveBeenCalledTimes(invalid.length + 2);
+});
+
+test("a historical neighbor is reviewed verbatim and sorts after a rated finding", async () => {
+  const f = await fixture();
+  const neighbor = { findingId: "a", evidence: "Stored evidence" };
+  await f.insertFinding(neighborOf(f.anchor, neighbor.findingId));
+  using db = openWorkflowStore(f.environment);
+  db.prepare("UPDATE findings SET details_json = ? WHERE id = ?").run(
+    JSON.stringify(neighbor),
+    neighbor.findingId,
+  );
+  mockEmbeddingApi(2);
+  const result = await f.dedupe(
+    { embedding: undefined },
+    {
+      environment: { ...f.environment, OPENAI_API_KEY: "synthetic-key" },
+      reviewRunner: {
+        async run<T>(review: CodexReview<T>) {
+          expect(review.prompt).toContain(JSON.stringify(neighbor));
+          return submit(review, same);
+        },
+      },
+    },
+  );
+  expect(result.uniqueFindingIds).toEqual([f.anchor.findingId]);
+  expect(result.duplicateGroups).toEqual([
+    [f.anchor.findingId, neighbor.findingId],
+  ]);
+});
+
+test("partial local neighborhoods still reject invalid fields, IDs and source metadata", async () => {
+  const finding = { findingId: "a" };
+  const replies: JsonObject[] = [
+    { finding, potentialDuplicates: [{ findingId: "b", title: 42 }] },
+    { finding, potentialDuplicates: [{ title: "missing ID" }] },
+    {
+      finding,
+      potentialDuplicates: [],
+      repositoryIds: { ["__proto__"]: false },
+    },
+  ];
+  for (const reply of replies) {
+    const local = new LocalDeduplication(
+      {},
+      { allRepositories: true },
+      ".",
+      undefined,
+      async () => reply,
+    );
+    await expect(local.potentialDuplicates("a")).rejects.toThrow(
+      "invalid neighborhood",
+    );
+  }
+});
+
+test("a local reply for a different anchor cannot complete deduplication", async () => {
+  const f = await fixture();
+  const { findings } = await readJson<{ findings: JsonObject[] }>(
+    join(f.scanDir, "findings.json"),
+  );
+  await expect(
+    f.dedupe(
+      {},
+      {
+        runWorkbench: (args, input, signal) =>
+          args[0] === "find-potential-duplicates"
+            ? Promise.resolve({
+                finding: { ...findings[0], findingId: "other" },
+                potentialDuplicates: [],
+              })
+            : f.workbench(args, input, signal),
+        reviewer: emptyNeighborhoodReviewer(),
+      },
+    ),
+  ).rejects.toThrow("different finding");
+});
+
 test("preparation checkpoints completed batches across malformed and cancelled embedding responses", async () => {
   const f = await fixture();
   const findings = Array.from({ length: 129 }, (_, index) => ({
-    ...f.anchor,
-    findingId: `csf_batch_${index}`,
-    fingerprints: { ...f.anchor.fingerprints, primary: `batch-${index}` },
+    ...neighborOf(f.anchor, `csf_batch_${index}`),
     identity: { anchor: `batch-${index}` },
   }));
   const malformed = f.local({

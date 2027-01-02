@@ -2,21 +2,17 @@ import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test, mock } from "bun:test";
-import { main } from "../src/cli.js";
 import {
   createAuthenticatedGitHub,
   importGitHubCodeScanningAlerts,
   type GitHubCodeScanningImportOptions,
 } from "../src/github.js";
 import { dependencies, FakeSignals, type OnCodex } from "./cli-fixtures.js";
-import {
-  createCliTest,
-  runCapturedCli,
-  captureCli,
-} from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import {
   githubClient,
   importedAlert,
+  secondaryRateLimit,
 } from "./support/github-import-fixtures.js";
 import { nodeCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -109,6 +105,29 @@ test.each([
   expect(requests[0]!.searchParams.has("ref")).toBe(false);
 });
 
+test("an exact alert must match the returned detail", async () => {
+  await expect(
+    collect(() => Response.json(alert(9)), { alertNumbers: [7] }),
+  ).rejects.toThrow("alert number");
+});
+
+test("a selected ref requires a matching listed instance and accepts short branch names", async () => {
+  const list = (ref: string, instance?: { ref: string }) =>
+    collect(
+      (url) =>
+        url.pathname === path
+          ? Response.json([{ number: 7, most_recent_instance: instance }])
+          : Response.json(alert(7)),
+      { ref, alertNumbers: [7] },
+    );
+  await expect(list(review, { ref: "refs/heads/main" })).rejects.toThrow(
+    "requested reference",
+  );
+  await expect(list(review)).rejects.toThrow("requested reference");
+  const rows = await list("review", { ref: review });
+  expect(rows[0]!.alert.most_recent_instance?.ref).toBe(review);
+});
+
 test("a selected number missing on the requested ref cannot fall back to the default branch", async () => {
   await expect(
     collect(() => Response.json([]), { alertNumbers: [7], ref: "missing" }),
@@ -116,20 +135,29 @@ test("a selected number missing on the requested ref cannot fall back to the def
 });
 
 test.each([
-  [401, "authentication failed"],
-  [403, "denied code scanning access"],
-  [404, "not found or is not accessible"],
-  [429, "rate limited"],
+  [401, "authentication failed", {}],
+  [403, "denied code scanning access", {}],
+  [403, "denied code scanning access", { "retry-after": "nonsense" }],
+  [403, "rate limited", { "retry-after": "0" }],
+  [403, "rate limited", { "x-ratelimit-remaining": "0" }],
+  [404, "not found or is not accessible", {}],
+  [429, "rate limited", {}],
 ] as const)(
-  "replaces HTTP %i response details with guidance",
-  async (status, message) => {
+  "replaces HTTP %i response details with %s",
+  async (status, message, headers) => {
     const request = collect(() =>
-      Response.json({ message: "SYNTHETIC_GITHUB_TOKEN" }, { status }),
+      Response.json({ message: "SYNTHETIC_GITHUB_TOKEN" }, { status, headers }),
     );
     await expect(request).rejects.toThrow(message);
     await expect(request).rejects.not.toThrow("SYNTHETIC_GITHUB_TOKEN");
   },
 );
+
+test("recognizes secondary rate limits with primary requests remaining", async () => {
+  await expect(
+    collect(() => secondaryRateLimit({ "x-ratelimit-remaining": "42" })),
+  ).rejects.toThrow("rate limited");
+});
 
 test("preserves unclassified HTTP and transport error messages", async () => {
   const message = "Connection failed: token=SYNTHETIC_DIAGNOSTIC_VALUE";
@@ -250,7 +278,6 @@ test.each([
 );
 
 test("CLI exports the requested numbers on the selected ref for later file validation", async () => {
-  const { runCli, stdout } = createCliTest(main);
   const unexpected = mock(() => 0);
   const sdk = dependencies({
     onCodex: unexpected,
@@ -263,7 +290,9 @@ test("CLI exports the requested numbers on the selected ref for later file valid
           return Response.json(
             [7, 8, 12].map((number) => ({
               number,
-              most_recent_instance: { ref: review },
+              most_recent_instance: {
+                ref: number === 8 ? "refs/heads/main" : review,
+              },
             })),
           );
         }
@@ -279,9 +308,9 @@ test("CLI exports the requested numbers on the selected ref for later file valid
     review,
     "--json",
   ];
-  expect(await runCli([...argv, ...flags], sdk)).toBe(0);
+  const { stdout } = await expectCliExit(0, [...argv, ...flags], sdk);
   expect(unexpected).not.toHaveBeenCalled();
-  expect(JSON.parse(stdout.text())).toEqual(
+  expect(JSON.parse(stdout)).toEqual(
     [12, 7].map((number) => ({
       source: "github-code-scanning",
       repository,
@@ -292,27 +321,23 @@ test("CLI exports the requested numbers on the selected ref for later file valid
   );
   await using dir = await scopedTemporaryDirectory("github-export-");
   const file = join(dir.path, "alerts.json");
-  await writeFile(file, stdout.text());
+  await writeFile(file, stdout);
   const onCodex = mock<OnCodex>().mockReturnValue(0);
-  expect(
-    await runCapturedCli(
-      main,
-      ["validate", file],
-      dependencies({ currentDirectory: dir.path, onCodex }),
-    ),
-  ).toBe(0);
-  expect(onCodex.mock.lastCall?.[3]).toContain(JSON.stringify([stdout.text()]));
+  await expectCliExit(
+    0,
+    ["validate", file],
+    dependencies({ currentDirectory: dir.path, onCodex }),
+  );
+  expect(onCodex.mock.lastCall?.[3]).toContain(JSON.stringify([stdout]));
 });
 
 test("documents selectors and state defaults", async () => {
-  const schema = captureCli(main, "stdout");
-  expect(
-    await schema.run(
-      ["import", "github", "--schema", "--format", "json"],
-      dependencies(),
-    ),
-  ).toBe(0);
-  expect(JSON.parse(schema.text())).toMatchObject({
+  const { stdout: schema } = await expectCliExit(
+    0,
+    ["import", "github", "--schema", "--format", "json"],
+    dependencies(),
+  );
+  expect(JSON.parse(schema)).toMatchObject({
     args: { required: ["repository"] },
     options: {
       properties: {
@@ -337,28 +362,45 @@ test("rejects invalid GitHub CLI selectors before calling the collector", async 
     [...argv, "--github-alert", "1.5"],
     [...argv, "--github-state", "unknown"],
   ])
-    expect(
-      await runCapturedCli(main, args, dependencies({ importGitHubAlerts })),
-    ).toBe(2);
+    await expectCliExit(2, args, dependencies({ importGitHubAlerts }));
   expect(importGitHubAlerts).not.toHaveBeenCalled();
 });
 test("returns cancellation and removes signal handlers", async () => {
   const signals = new FakeSignals();
-  const stderr = captureCli(main, "stderr");
-  expect(
-    await stderr.run(
-      ["import", "github", "example/repository"],
-      dependencies({
-        signals,
-        importGitHubAlerts: async ({ signal }) => {
-          signals.emit("SIGINT");
-          signal!.throwIfAborted();
-          return [];
-        },
-      }),
-    ),
-  ).toBe(130);
-  expect(stderr.text()).toContain("canceled");
+  const { stderr } = await expectCliExit(
+    130,
+    ["import", "github", "example/repository"],
+    dependencies({
+      signals,
+      importGitHubAlerts: async ({ signal }) => {
+        signals.emit("SIGINT");
+        signal!.throwIfAborted();
+        return [];
+      },
+    }),
+  );
+  expect(stderr).toContain("canceled");
   expect(signals.listeners.get("SIGINT")?.size).toBe(0);
   expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
+});
+
+test("rejects malformed successful alert lists before requesting details", async () => {
+  for (const body of [
+    "bad data",
+    [null],
+    [{}],
+    [{ number: "2" }],
+    [{ number: 0 }],
+  ]) {
+    let calls = 0;
+    await expect(
+      collect(() => {
+        calls++;
+        return typeof body === "string"
+          ? new Response(body)
+          : Response.json(body);
+      }),
+    ).rejects.toThrow("invalid code scanning alert");
+    expect(calls).toBe(1);
+  }
 });

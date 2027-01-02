@@ -96,6 +96,43 @@ test("Node output close after a successful terminal flush preserves success", as
   expect(await host.exited).toEqual([0, null]);
 });
 
+test.each([
+  "already-closed",
+  "already-errored",
+  "queued-error",
+  "delayed-error",
+  "draining",
+  "drain-error",
+  "finish-output",
+])(
+  "Node protocol exits when host output is unavailable (%s)",
+  async (scenario) => {
+    await using host = launch("output", scenario);
+    if (scenario === "finish-output") host.send(run);
+    expect(await host.exited).toEqual([2, null]);
+  },
+);
+
+test("queued progress shares the host output close listener", async () => {
+  await using host = launch("progress-burst");
+  const lines = createInterface({ input: host.child.stdout });
+  host.send(run);
+  const frames = await Array.fromAsync(lines, (line) => JSON.parse(line));
+  expect(await host.exited).toEqual([0, null]);
+  expect(frames).toEqual([
+    ...Array.from({ length: 24 }, (_, event) => ({
+      jsonrpc: "2.0",
+      method: "scan.progress",
+      params: { id: run.id, event },
+    })),
+    {
+      jsonrpc: "2.0",
+      id: run.id,
+      result: { status: "completed", addedCloseListeners: 0 },
+    },
+  ]);
+});
+
 test.each(["cancel", "disconnect"])(
   "Node queued stdout execution write terminates on %s without recursive teardown",
   async (action) => {
@@ -117,6 +154,8 @@ test.each(["cancel", "disconnect"])(
 );
 
 test("Node CLI exits with a transport failure when its reader closes before a successful result", async () => {
+  // The protocol-only children can skip loading the CLI and its dependencies.
+  await buildNodeModule(join(import.meta.dirname, "../src/cli.ts"), directory);
   await using host = launch("cli", "dedupe", "--records");
   const params = { version: 1, observations: [], candidateRelationships: [] };
   const closed = once(host.child.stdout, "close");

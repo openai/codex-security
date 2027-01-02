@@ -2,11 +2,11 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test, mock, onTestFinished } from "bun:test";
 import Ajv2020 from "ajv/dist/2020.js";
-import type { Finding, FindingsDocument } from "../src/models.js";
+import type { Finding } from "../src/models.js";
 import type {
   FindingNeighborhood,
   FindingSourceSnapshot,
-} from "../src/finding-retrieval.js";
+} from "../src/finding-store.js";
 import type { CodexReview } from "../src/deduplication/codex-review.js";
 import {
   contradictionFreeSubgroups,
@@ -22,15 +22,12 @@ import {
   deduplicateScanDirectoryInternal,
   deduplicateScanInternal,
 } from "../src/deduplication/scan.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import { readJson } from "./support/json.js";
+import { legacyFindings } from "./plugin-root.js";
 import { workflowFixture } from "./support/workflow-fixture.js";
 import { rejecting } from "./support/errors.js";
 import { writePublicationFindings } from "./support/sealed-scan.js";
 
-const document = await readJson<FindingsDocument>(
-  join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-);
+const document = await legacyFindings();
 function entry(index: number): Finding {
   return {
     ...structuredClone(document.findings[0]!),
@@ -72,11 +69,11 @@ function merge(finding: Finding) {
   };
 }
 
-function ids(findings: readonly Finding[]) {
+function ids(findings: readonly Pick<Finding, "findingId">[]) {
   return findings.map((finding) => finding.findingId);
 }
 function screening(
-  findings: readonly Finding[],
+  findings: readonly Pick<Finding, "findingId">[],
   nominate: (a: string, b: string) => boolean = () => true,
 ) {
   const [anchor, ...neighbors] = ids(findings);
@@ -188,27 +185,45 @@ test.each(["screen:a", "pair:bx", "cancel"])(
   },
 );
 
-test.each(["a", "b"])(
-  "a delayed reciprocal screening of %s preserves a DISTINCT veto",
-  async (delayed) => {
-    const release = Promise.withResolvers<void>();
-    const reviewPair = mock(async () => recommend);
-    const done = new FindingDeduplicator(candidates([named("a"), named("b")]), {
-      async screen(findings) {
-        if (findings[0]!.findingId === delayed) await release.promise;
-        return screening(findings, (anchor) => anchor === "a");
-      },
-      reviewPair,
-    }).run(["a", "b"]);
-    await tick();
-    release.resolve();
-    expect(await done).toMatchObject({
-      uniqueFindingIds: ["a", "b"],
-      duplicateGroups: [],
-    });
-    expect(reviewPair).not.toHaveBeenCalled();
-  },
-);
+for (const [first, last] of [
+  ["a", "b"],
+  ["b", "a"],
+] as const) {
+  test.each(["none", "a", "b", "pair review"])(
+    `reciprocal screenings finish ${first} then ${last} with veto from %s`,
+    async (veto) => {
+      const release = Promise.withResolvers<void>();
+      const calls: string[] = [];
+      const done = new FindingDeduplicator(
+        candidates([named("a"), named("b")]),
+        {
+          async screen(findings) {
+            const anchor = findings[0]!.findingId;
+            if (anchor === last) await release.promise;
+            calls.push(`screen:${anchor}`);
+            return screening(findings, () => anchor !== veto);
+          },
+          async reviewPair(findings) {
+            calls.push(`pair:${ids(findings).join(",")}`);
+            return veto === "pair review" ? distinct : recommend;
+          },
+        },
+      ).run(["a", "b"]);
+      await tick();
+      release.resolve();
+      const result = await done;
+      const screenings = [`screen:${first}`, `screen:${last}`];
+      expect(calls).toEqual(
+        veto === "a" || veto === "b" ? screenings : [...screenings, "pair:b,a"],
+      );
+      expect(result).toEqual({
+        deduplicationStatus: "completed",
+        uniqueFindingIds: veto === "none" ? ["a"] : ["a", "b"],
+        duplicateGroups: veto === "none" ? [["a", "b"]] : [],
+      });
+    },
+  );
+}
 
 const findingsUrl = "http://synthetic.test/api/";
 test("cancellation and invalid concurrency stop before artifact or history lookup", async () => {
@@ -243,8 +258,11 @@ test("only selected anchors are screened, including one selected twice and an is
   const screen = mock(async (values: readonly Finding[]) => screening(values));
   const service = new FindingDeduplicator(
     {
-      potentialDuplicates: (id: string) =>
-        candidates(id === "d" ? [alone] : connected).potentialDuplicates(id),
+      // A service can include the requested finding in its search results.
+      potentialDuplicates: async (id: string) => ({
+        finding: id === "d" ? alone : connected[1]!,
+        potentialDuplicates: id === "d" ? [alone] : connected,
+      }),
     },
     { screen, reviewPair: async () => recommend },
   );
@@ -261,6 +279,35 @@ test("only selected anchors are screened, including one selected twice and an is
 function pairName(a: string, b: string) {
   return [a, b].sort().join("");
 }
+
+test("repeated IDs retain their last index for grouping ties", () => {
+  expect(
+    contradictionFreeSubgroups(
+      ["a", "b", "a", "c", "d"],
+      [
+        ["a", "d"],
+        ["b", "c"],
+        ["b", "d"],
+      ],
+      [["a", "c"]],
+    ),
+  ).toEqual([["b", "c", "d"]]);
+});
+
+test("checks every tied neighbor of the earliest winning group", () => {
+  expect(
+    contradictionFreeSubgroups(
+      ["a", "b", "c", "d"],
+      [
+        ["a", "c"],
+        ["a", "b"],
+        ["c", "d"],
+      ],
+      [["b", "d"]],
+    ),
+  ).toEqual([["a", "b", "c"]]);
+});
+
 test("prefers a well-supported triangle over a conflicting single edge", () => {
   expect(
     contradictionFreeSubgroups(
@@ -311,6 +358,34 @@ test("screening and pair review veto conflicting links in independent groups, br
   });
 });
 
+test("sparse support bounds neighbor checks when most pairs conflict", () => {
+  const ids = Array.from({ length: 32 }, (_, i) => String(i));
+  const same: [string, string][] = [];
+  const distinct: [string, string][] = [];
+  for (const [i, left] of ids.entries()) {
+    for (let j = i + 1; j < ids.length; j++) {
+      (j === i + 1 ? same : distinct).push([left, ids[j]!]);
+    }
+  }
+  const metrics = { candidateEvaluations: 0, conflictNeighborChecks: 0 };
+  const groups = contradictionFreeSubgroups(
+    ids,
+    same,
+    distinct,
+    undefined,
+    metrics,
+  );
+  // Adjacent links form a chain. Each endpoint has at most two supporters.
+  expect(groups).toEqual(
+    Array.from({ length: ids.length / 2 }, (_, i) =>
+      ids.slice(i * 2, i * 2 + 2),
+    ),
+  );
+  expect(metrics.conflictNeighborChecks).toBeLessThanOrEqual(
+    4 * metrics.candidateEvaluations,
+  );
+});
+
 test("scales contradiction grouping with conflict neighbors instead of all clusters", () => {
   const count = 200;
   const ids = Array.from(
@@ -331,7 +406,7 @@ test("scales contradiction grouping with conflict neighbors instead of all clust
     metrics,
   );
   expect(groups).toEqual([ids.slice(0, -1)]);
-  expect(metrics.candidateEvaluations).toBeLessThan(count * samePairs.length);
+  expect(metrics.candidateEvaluations).toBeLessThan(5 * samePairs.length);
   expect(metrics.conflictNeighborChecks).toBeLessThan(
     metrics.candidateEvaluations * 3,
   );
@@ -540,10 +615,14 @@ test("out-of-order lookups bind each review to the provenance of its own retriev
     revision: "b".repeat(40),
     snapshotDigest: `codex-security-snapshot/v1:sha256:${"c".repeat(64)}`,
   };
+  // ID order and A's original rating favor A. Its later rating must put B first.
+  expect(a.findingId < b.findingId).toBe(true);
+  a.severity.level = "critical";
+  b.severity.level = "critical";
   const latest = {
     ...a,
     title: "Later observation",
-    severity: { ...a.severity, level: "critical" as const },
+    severity: { ...a.severity, level: "low" as const },
   };
   // B has identical bytes in both results. Its second occurrence has no snapshot or repository.
   const neighborhoods = new Map<string, FindingNeighborhood>([
@@ -646,13 +725,13 @@ test("out-of-order lookups bind each review to the provenance of its own retriev
       sources: [source(b, []), latestSource],
     },
   });
-  const group = [a.findingId, b.findingId];
+  const group = [b.findingId, a.findingId];
   expect(result).toEqual({
     scanId,
     deduplicationStatus: "completed",
     duplicateGroups: [group],
-    scanRepresentativeFindingIds: [a.findingId, c.findingId],
-    uniqueFindingIds: [a.findingId, c.findingId],
+    scanRepresentativeFindingIds: [b.findingId, c.findingId],
+    uniqueFindingIds: [b.findingId, c.findingId],
   });
   expect(writes).toEqual([{ groups: [group] }]);
   expect(await artifacts()).toEqual(before);

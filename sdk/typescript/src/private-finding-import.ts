@@ -1,5 +1,10 @@
+import {
+  scannerImportMediaType,
+  checkScannerImportMedia,
+} from "./external-import-contract.js";
 import { hash } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
+import type { CloudCredentials } from "./cloud-publish.js";
+import { retryAfterDelay, waitForRetry } from "./deduplication/retry.js";
 import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 import { normalizeEndorObjects } from "./endor-findings.js";
@@ -333,11 +338,15 @@ export function rejectedSourceRevision(error: unknown) {
 
 export function privateImportClient(
   base: string,
-  credentials: { access_token: string; account_id: string },
+  credentials: CloudCredentials,
   fetch: (url: string, options: RequestInit) => Promise<Response>,
   signal?: AbortSignal,
 ) {
-  async function request(path: string, body?: FormData | string) {
+  async function request(
+    path: string,
+    body?: FormData | string,
+    mediaType = "application/json",
+  ) {
     const timeout = AbortSignal.timeout(body === undefined ? 30_000 : 60_000);
     const response = await fetch(`${base}${path}`, {
       method: body === undefined ? "GET" : "POST",
@@ -346,15 +355,13 @@ export function privateImportClient(
       headers: {
         Authorization: `Bearer ${credentials.access_token}`,
         "ChatGPT-Account-ID": credentials.account_id,
-        Accept: "application/json",
-        ...(typeof body === "string"
-          ? { "Content-Type": "application/json" }
-          : {}),
+        Accept: mediaType,
+        ...(typeof body === "string" ? { "Content-Type": mediaType } : {}),
       },
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     if (!response.ok) {
-      const payload = await response.json().catch(() => undefined);
+      const payload: unknown = await response.json().catch(() => undefined);
       const error = z
         .object({
           error: z.object({ code: z.string(), message: z.string().optional() }),
@@ -367,6 +374,7 @@ export function privateImportClient(
         `Private import failed (HTTP ${response.status}): ${detail?.message ?? detail?.code ?? response.statusText}`,
       );
     }
+    checkScannerImportMedia(response, mediaType);
     return response;
   }
   return {
@@ -438,9 +446,10 @@ export function privateImportClient(
     ) {
       const prefix = input.jobApiVersion ? `/v${input.jobApiVersion}` : "";
       const jobs = prefix + "/finding-imports/jobs";
+      const mediaType = scannerImportMediaType(input.source.provider);
       let id = input.jobId;
       let response = id
-        ? await request(`${jobs}/${id}`)
+        ? await request(`${jobs}/${id}`, undefined, mediaType)
         : await request(
             jobs,
             JSON.stringify({
@@ -461,6 +470,7 @@ export function privateImportClient(
                 },
               ],
             }),
+            mediaType,
           );
       for (;;) {
         const job = jobSchema.parse(await response.json());
@@ -479,17 +489,15 @@ export function privateImportClient(
           id = job.id;
           await accepted(id);
         }
-        const retry = response.headers.get("Retry-After");
-        const seconds = retry === null ? 0 : Number(retry);
-        await delay(
-          Math.max(
-            Number.isFinite(seconds) ? seconds : 0,
-            job.poll_after_seconds ?? 1,
-          ) * 1000,
-          undefined,
-          { signal },
+        const retry = retryAfterDelay(
+          response.headers.get("Retry-After"),
+          response.headers.get("Date"),
         );
-        response = await request(`${jobs}/${id}`);
+        await waitForRetry(
+          Math.max(retry ?? 0, (job.poll_after_seconds ?? 1) * 1000),
+          signal,
+        );
+        response = await request(`${jobs}/${id}`, undefined, mediaType);
       }
     },
   };

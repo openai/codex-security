@@ -32,6 +32,7 @@ import {
   snykPluginExport,
   snykSarif,
 } from "./support/snyk-import-fixtures.js";
+import { csvReport, csvRow } from "./support/wiz-csv-fixture.js";
 
 const repositoryUrl = "https://github.com/example/project";
 const retainedEvidence = `begin-${"x".repeat(300 * 1024)}-end`;
@@ -110,40 +111,7 @@ const formats: [string, Provider, () => string][] = [
       return jsonWithEvidence({ sastFindings: { nodes: [finding] } }, finding);
     },
   ],
-  [
-    "Wiz CSV",
-    "wiz",
-    () => {
-      const row = {
-        ID: "synthetic-finding",
-        Name: "CVE-2099-0001",
-        DetailedName: "example-package",
-        AssetID: "synthetic-asset",
-        WizURL: "https://vendor.example.test/findings/synthetic-finding",
-        CloudPlatform: "GitHub",
-        CloudProviderURL: `${repositoryUrl}/tree/main`,
-        Severity: "HIGH",
-        retainedEvidence,
-      };
-      return [Object.keys(row), Object.values(row)]
-        .map((cells) =>
-          cells.map((value) => `"${value.replaceAll('"', '""')}"`).join(","),
-        )
-        .join("\r\n");
-    },
-  ],
-  [
-    "normalized JSONL",
-    "wiz",
-    () =>
-      JSON.stringify({
-        ...normalized(),
-        evidence: {
-          ...normalized().evidence,
-          source_data: { retainedEvidence },
-        },
-      }),
-  ],
+  ["Wiz CSV", "wiz", () => csvReport([{ ...csvRow, retainedEvidence }])],
 ];
 
 test.each(formats)(
@@ -170,10 +138,15 @@ test.each(formats)(
 let nested: Record<string, unknown> = { leaf: "retained" };
 for (let index = 0; index < 24; index++) nested = { child: nested };
 
-const evidenceLimits: [string, Partial<ExternalFindingEvidence>][] = [
-  ["raw evidence size", { source_data: { retainedEvidence } }],
-  ["UTF-8 field bytes", { title: "é".repeat(257) }],
-  ["description length", { description: "x".repeat(65537) }],
+const identity = "x".repeat(513);
+const evidenceLimits: [string, Partial<ExternalFindingEvidence>, string][] = [
+  [
+    "raw evidence size",
+    { source_data: { raw: "x".repeat(256 * 1024) } },
+    "256 KiB",
+  ],
+  ["UTF-8 field bytes", { title: "é".repeat(257) }, "512"],
+  ["description length", { description: "x".repeat(65537) }, "65536"],
   [
     "nested detail length",
     {
@@ -183,6 +156,7 @@ const evidenceLimits: [string, Partial<ExternalFindingEvidence>][] = [
         code: { snippet: "x".repeat(65537) },
       },
     },
+    "65536",
   ],
   [
     "location count",
@@ -191,11 +165,12 @@ const evidenceLimits: [string, Partial<ExternalFindingEvidence>][] = [
         path: `src/file-${index}.ts`,
       })),
     },
+    "100",
   ],
-  ["JSON depth", { source_data: nested }],
+  ["JSON depth", { source_data: nested }, "depth limit of 20"],
+  [identity, {}, "512"],
 ];
 
-const identity = "x".repeat(513);
 const fixture = (provider: Provider) =>
   localReportFixture(
     "report",
@@ -205,12 +180,10 @@ const fixture = (provider: Provider) =>
 
 test("SQLite retains oversize fields and identities that Cloud rejects before authentication", async () => {
   await using f = await fixture("wiz");
-  const inputs = [...evidenceLimits, [identity, {}] as const].map(
-    ([id, fields]) => ({
-      source_finding_id: id,
-      evidence: { ...normalized().evidence, ...fields },
-    }),
-  );
+  const inputs = evidenceLimits.map(([id, fields]) => ({
+    source_finding_id: id,
+    evidence: { ...normalized().evidence, ...fields },
+  }));
   await writeFile(
     f.file,
     inputs.map((item) => JSON.stringify(item)).join("\n"),
@@ -232,7 +205,9 @@ test("SQLite retains oversize fields and identities that Cloud rejects before au
   const credentials = mock(async () => {
     throw new Error("Unexpected credential access");
   });
-  for (const row of inputs) {
+  for (const [index, row] of inputs.entries()) {
+    const limit = evidenceLimits[index]![2];
+    expect(cloud.excluded[index]!.reason).toContain(limit);
     expect(
       records.find((item) => item.sourceFindingId === row.source_finding_id)
         ?.evidence,
@@ -243,7 +218,7 @@ test("SQLite retains oversize fields and identities that Cloud rejects before au
         options,
         { environment: f.environment, credentials },
       ),
-    ).rejects.toThrow();
+    ).rejects.toThrow(limit);
   }
   expect(credentials).not.toHaveBeenCalled();
 });

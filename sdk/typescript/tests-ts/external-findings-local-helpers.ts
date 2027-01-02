@@ -1,4 +1,6 @@
-import { expect } from "bun:test";
+import * as fs from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
+import { expect, spyOn } from "bun:test";
 import type {
   ExternalFindings,
   ExternalSourceRepository,
@@ -14,8 +16,7 @@ import {
   type StoredExternalFinding,
 } from "../src/external-findings-local.js";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { join } from "node:path";
 
 /** Real Git checkout and separate state, shared by normalized and vendor import tests. */
@@ -26,9 +27,8 @@ type Checkout = {
 };
 
 export async function localFindingsFixture(options: Checkout = {}) {
-  const root = await mkdtemp(
-    join(await realpath(tmpdir()), "codex-security-external-local-"),
-  );
+  const { path: root, [Symbol.asyncDispose]: dispose } =
+    await scopedTemporaryDirectory("codex-security-external-local-");
   const repository = join(root, options.repositoryName ?? "repository");
   const env = {
     ...Object.fromEntries(
@@ -39,12 +39,11 @@ export async function localFindingsFixture(options: Checkout = {}) {
     GIT_CONFIG_GLOBAL: join(root, "global.gitconfig"),
     GIT_CONFIG_NOSYSTEM: "1",
   };
-  const dispose = () => rm(root, { recursive: true, force: true });
   const git = (...args: string[]) =>
     execFileSync("git", ["-C", repository, ...args], { env, encoding: "utf8" });
   try {
-    await writeFile(env.GIT_CONFIG_GLOBAL, "");
-    await mkdir(repository);
+    await fs.writeFile(env.GIT_CONFIG_GLOBAL, "");
+    await fs.mkdir(repository);
     git("init", "--quiet");
     if (options.remote !== undefined)
       git("remote", "add", "origin", options.remote);
@@ -67,7 +66,8 @@ export async function localFindingsFixture(options: Checkout = {}) {
   };
 }
 
-type ImportOverrides = {
+type Overrides = {
+  signal?: AbortSignal;
   repository?: string;
   sourceRepositoryUrl?: string;
   sourceRepositories?: readonly ExternalSourceRepository[];
@@ -90,21 +90,21 @@ export async function localReportFixture(
     ...fixture,
     file,
     sourceKey: source.sourceKey,
-    writeJson: (report: unknown) => writeFile(file, JSON.stringify(report)),
-    prepare: ({ sourceRepositories, ...overrides }: ImportOverrides = {}) =>
+    writeJson: (report: unknown) => fs.writeFile(file, JSON.stringify(report)),
+    prepare: ({ sourceRepositories, signal, ...rest }: Overrides = {}) =>
       prepareLocalExternalImport(
         file,
-        { ...options, ...overrides },
-        { ...dependencies, sourceRepositories },
+        { ...options, ...rest },
+        { ...dependencies, sourceRepositories, signal },
       ),
     prepareNormalized: (
       input: ExternalFindings,
-      { sourceRepositories, ...overrides }: ImportOverrides = {},
+      { sourceRepositories, signal, ...rest }: Overrides = {},
     ) =>
       prepareNormalizedLocalImport(
         input,
-        { ...normalizedOptions, ...overrides },
-        { ...dependencies, sourceRepositories },
+        { ...normalizedOptions, ...rest },
+        { ...dependencies, sourceRepositories, signal },
       ),
     read: () => listLocalExternalFindings(options, dependencies),
   };
@@ -170,4 +170,44 @@ export async function updateStoredFinding(
   expect(updated.assessment).toEqual({ state: "not_assessed" });
   expect(updated.evidence).toEqual(prepared.preview.findings[0]!.evidence);
   return updated;
+}
+
+/** Hold a real filesystem result until the caller has received its abort reason. */
+export async function expectLookupCancellation(
+  method: "realpath" | "lstat" | "stat" | "readFile",
+  path: string,
+  controller: AbortController,
+  operation: () => Promise<unknown>,
+  lateFailure?: Error,
+) {
+  const reached = Promise.withResolvers<string>();
+  const released = Promise.withResolvers<void>();
+  const original = fs[method];
+  using _lookup = spyOn(fs, method).mockImplementation(((
+    ...args: unknown[]
+  ) => {
+    const lookup: Promise<unknown> = Reflect.apply(original, fs, args);
+    if (args[0] !== path) return lookup;
+    return lookup.finally(async () => {
+      reached.resolve(path);
+      await released.promise;
+      if (lateFailure) throw lateFailure;
+    });
+  }) as typeof original);
+  const pending = operation().then(
+    () => "completed",
+    (error: unknown) => error,
+  );
+  try {
+    expect(await Promise.race([reached.promise, pending])).toBe(path);
+    const reason = new Error(`Cancelled during ${method}(${path})`);
+    controller.abort(reason);
+    expect(await Promise.race([pending, setImmediate("still pending")])).toBe(
+      reason,
+    );
+  } finally {
+    released.resolve();
+    await pending;
+    await setImmediate();
+  }
 }

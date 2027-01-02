@@ -1,21 +1,16 @@
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
-import { invokeCli, writeCliLogs } from "../dependency-reachability/cli.mjs";
 import {
-  commitFixture,
-  jsonFile,
-} from "../dependency-reachability/fixtures.mjs";
+  invokeCli,
+  runPaths,
+  startRun,
+  writeCliLogs,
+} from "../dependency-validation/cli.mjs";
+import { commitFixture, jsonFile } from "../dependency-validation/fixtures.mjs";
 import { cases, catalogServer, catalogTool } from "./cases.mts";
-import { gradeMapping, graphReplies } from "./grade.mts";
+import { gradeMapping, mappingEvidence } from "./grade.mts";
 
 const usage =
   "Usage: node --experimental-strip-types evals/package-application-mapping/run.mjs --cli PATH [--case ID] [--model MODEL] [--out NEW_DIR]";
@@ -35,18 +30,8 @@ if (values.help) {
 if (!values.cli) throw Error(usage);
 const selected = cases.filter((c) => !values.case || values.case === c.id);
 if (!selected.length) throw Error("Unknown case " + values.case);
-const cli = await realpath(resolve(values.cli));
-const output = values.out
-  ? resolve(values.out)
-  : await mkdtemp(join(tmpdir(), "application-mapping-"));
-if (values.out) await mkdir(output, { mode: 0o700 });
-const controller = new AbortController();
-for (const name of ["SIGINT", "SIGTERM"])
-  process.once(name, () => {
-    process.exitCode = name === "SIGINT" ? 130 : 143;
-    controller.abort();
-  });
-console.log("Results: " + output);
+const { cli, out: output } = await runPaths(values, "application-mapping-");
+const signal = startRun(output);
 
 async function run(c) {
   const dest = join(output, c.id);
@@ -65,7 +50,7 @@ async function run(c) {
       config = join(scratch, "project.json");
     if (c.catalog) await jsonFile(catalog, c.catalog);
     await jsonFile(config, {
-      exploitability: {
+      validation: {
         scope: {
           instructions:
             "Identify the applications that launch the affected dependency's consuming code. Trace importers through shared libraries, distinguish CI and similarly named projects, and check actual launcher settings. When finished, query the graph by each matching source file path to record its mappings.",
@@ -98,32 +83,33 @@ async function run(c) {
     });
     const reportFile = join(scratch, "assessment.json");
     const args = [
-      "check",
+      "validate",
+      "--package",
       "npm:" + c.package,
-      "--vuln-description",
       "The label function in version 1.0.0 invokes conversion on its argument. Determine which configured applications invoke label and whether the caller controls its input.",
       "--config",
       config,
       "--report-file",
       reportFile,
-      "--json",
+      "--format",
+      "json",
     ];
     if (values.model) args.push("--model", values.model);
     const proc = await invokeCli(cli, repo, args, {
-      signal: controller.signal,
+      signal,
     });
     await writeCliLogs(dest, proc);
     if (proc.code !== 0)
       throw Error("CLI exited " + proc.code + " (see retained command output)");
     const report = JSON.parse(await readFile(reportFile, "utf8"));
     await jsonFile(join(dest, "report.json"), report);
-    const replies = graphReplies(report);
+    const { replies, usage } = mappingEvidence(report);
     const grade = gradeMapping(c, replies);
     return {
       id: c.id,
       sourceSha: sha,
       elapsedMs: Math.round(performance.now() - start),
-      usage: report.checks?.[0]?.usage ?? null,
+      usage,
       grade,
     };
   } catch (error) {

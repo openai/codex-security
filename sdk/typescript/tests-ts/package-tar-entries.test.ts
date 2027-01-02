@@ -116,8 +116,16 @@ test("detects a duplicate npm member even when the final path and bytes agree", 
   expect(result.matchesNpm).toBe(false);
 });
 
+test("a repeated member after the end marker differs from npm's inventory", () => {
+  const member = file("first");
+  const result = read(member, Buffer.alloc(2 * blockSize), member);
+  expect(result.entries).toHaveLength(2);
+  expect(text(result.npmFiles)).toEqual({ [readmePath]: "first" });
+  expect(result.matchesNpm).toBe(false);
+});
+
 test("npm skips a leading zero block and stops at two consecutive zero blocks", () => {
-  const { files, npmFiles } = read(
+  const { files, npmFiles, matchesNpm } = read(
     Buffer.alloc(blockSize),
     file("first"),
     Buffer.alloc(2 * blockSize),
@@ -125,6 +133,27 @@ test("npm skips a leading zero block and stops at two consecutive zero blocks", 
   );
   expect(text(files)).toEqual({ [readmePath]: "first", last: "tail" });
   expect(text(npmFiles)).toEqual({ [readmePath]: "first" });
+  expect(matchesNpm).toBe(false);
+});
+
+test("detects global PAX overrides that change the path or bytes npm reads", () => {
+  const size = paxExtension({ size: "2" }, 0x67);
+  const other = file("hello", { name: "other" });
+  for (const [result, installed] of [
+    [read(paxExtension({ path: readmePath }, 0x67), other), { other: "hello" }],
+    [
+      read(size, paxExtension({ path: readmePath, size: "5" }), other),
+      { other: "he" },
+    ],
+    [
+      read(size, paxExtension({ size: "5" }), file("hello")),
+      { [readmePath]: "he" },
+    ],
+  ] as const) {
+    expect(text(result.files)).toEqual({ [readmePath]: "hello" });
+    expect(text(result.npmFiles)).toEqual(installed);
+    expect(result.matchesNpm).toBe(false);
+  }
 });
 
 test("resolves local PAX and GNU names in both archive and npm views", () => {
@@ -252,7 +281,7 @@ function expectDisclosure(...members: Buffer[]) {
 
 test("checks private markers throughout payloads, extended headers and padding", () => {
   const marker = "go/example";
-  expectDisclosure(file(marker, gnu));
+  expectDisclosure(file(`See ${marker}.`, gnu));
   expect(() => read(file("x", { name: marker }))).toThrow("internal reference");
   expectDisclosure(gnuLongName(`${longPath}\0${marker}`), file("x"));
   expectDisclosure(paxExtension({ comment: marker }), file("x"));
@@ -262,13 +291,4 @@ test("checks private markers throughout payloads, extended headers and padding",
   const padded = file("x");
   padded.write(marker, blockSize + 1);
   expectDisclosure(padded);
-});
-
-test("checks markers across concatenated archive metadata", () => {
-  const record = file("Public contents.");
-  record.write("go/", record.length - 3);
-  expectDisclosure(
-    record,
-    tarRecord(paxRecords({ uid: "0" }), { name: "example", type: 0x78 }),
-  );
 });

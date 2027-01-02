@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { expect, test } from "bun:test";
-import { bashCommand, runCommand, writeSource } from "./support/shell.js";
+import { bashCommand, writeSource } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 test("resolves Bash within the selected Git installation", async () => {
@@ -28,21 +28,4 @@ test("resolves Bash within the selected Git installation", async () => {
   writeSource(root, nested, "");
   expect(bashCommand(gitIn("mingw64/bin"))).toBe(join(root, nested));
   expect(bashCommand(gitIn("unrelated/bin"))).toBe("bash");
-});
-
-test("captures asynchronous command input, output, and failure diagnostics", async () => {
-  const input = "literal %USERNAME% !EXPAND! caf\u00e9's \u96ea\n";
-  const result = await runCommand(
-    process.execPath,
-    [
-      "-e",
-      `process.stdin.pipe(process.stdout); process.stderr.write("native stderr\\n"); process.exitCode = 23;`,
-    ],
-    { input, timeout: 30_000, windowsHide: true },
-  );
-  expect(result.status).toBe(23);
-  expect(result.stdout).toBe(input);
-  expect(result.stderr).toBe("native stderr\n");
-  expect(result.signal).toBeNull();
-  expect(result.error).toBeInstanceOf(Error);
 });

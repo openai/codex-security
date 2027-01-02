@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,7 +9,7 @@ import { buildNodeModule } from "./support/test-subprocess.js";
 const sdkRoot = join(import.meta.dir, "..");
 const fixtures = join(import.meta.dir, "fixtures");
 const fixture = join(fixtures, "verify-fix-stderr-isolation.ts");
-const harness = join(fixtures, "verify_fix_stderr_harness.py");
+const harness = join(fixtures, "verify-fix-stderr-harness.ts");
 
 describe.skipIf(process.platform === "win32")("verification output", () => {
   let runtime: string;
@@ -28,12 +29,17 @@ describe.skipIf(process.platform === "win32")("verification output", () => {
     ["a hung-up terminal", "resize", []],
     ["--json and a hung-up terminal", "resize", ["--json"]],
     ["a broken pipe", "pipe", []],
+    ["--json and a broken pipe", "pipe", ["--json"]],
+    ["an undrained pipe", "full-pipe", []],
+    ...(existsSync("/dev/full")
+      ? [["a full device", "device", []] as const]
+      : []),
   ] as const)(
     "delivers verdicts with %s on stderr",
     async (_, mode, flags) => {
       const result = await runCommand(
-        "python3",
-        ["-I", harness, module, mode, ...flags],
+        process.execPath,
+        [harness, module, mode, ...flags],
         {
           cwd: sdkRoot,
           timeout: 35_000,

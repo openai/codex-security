@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmod,
@@ -16,8 +15,8 @@ import {
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
 import { startRpc } from "./package-rpc.mjs";
 import { packageSmokeTimeouts } from "../package-smoke-timeouts.mjs";
 import { setTimeout as delay } from "node:timers/promises";
@@ -25,7 +24,7 @@ import { packageEnvironment, readOnlyProfile } from "./package-environment.mjs";
 
 const installedRoot = await realpath(process.argv[2]);
 const readJson = async (path) => JSON.parse(await readFile(path, "utf8"));
-const { resolvePluginPython, runWorkbench } = await import(
+const { runWorkbench } = await import(
   pathToFileURL(join(installedRoot, "dist", "runtime.js")).href
 );
 const root = await realpath(
@@ -128,10 +127,10 @@ async function fixture(name, pluginRoot, executable) {
   const home = join(directory, "home");
   await mkdir(target, { recursive: true });
   await mkdir(join(home, "codex-security"), { recursive: true });
-  for (const file of ["account.py", "tenant.py"]) {
+  for (const file of ["account.ts", "tenant.ts"]) {
     await writeFile(
       join(target, file),
-      "def read(path): return open(path).read()\n",
+      "export const read = (path: string) => require('node:fs').readFileSync(path);\n",
     );
   }
   await writeFile(
@@ -139,7 +138,7 @@ async function fixture(name, pluginRoot, executable) {
     "[deep_scan]\nworkers = 1\nsubagents = 0\nstop_after_no_new = 2\nmax_discovery_runs = 2\n",
   );
   const env = {
-    ...packageEnvironment(home, ["PYTHON"]),
+    ...packageEnvironment(home),
     CODEX_CLI_PATH: executable,
     CODEX_SECURITY_PLUGIN_ROOT: pluginRoot,
     CODEX_SECURITY_STATE_DIR: join(directory, "state"),
@@ -153,11 +152,6 @@ async function fixture(name, pluginRoot, executable) {
       : {}),
     PACKAGE_DEEP_TRACE: join(directory, "executions.jsonl"),
   };
-  env.PYTHON = await resolvePluginPython({
-    environment: env,
-    protectedRoot: target,
-    homeDirectory: home,
-  });
   return { directory, target, home, env, pluginRoot };
 }
 
@@ -195,7 +189,7 @@ async function runDetachedPlugin(pluginRoot, executable) {
   }
   async function savedRun(scanId) {
     const { deepScan } = await runWorkbench(
-      { python: f.env.PYTHON, environment: f.env, pluginRoot },
+      { environment: f.env, pluginRoot },
       ["get-deep-scan", "--scan-id", scanId, "--thread-id", owner],
     );
     return deepScan;
@@ -255,22 +249,23 @@ async function runDetachedPlugin(pluginRoot, executable) {
     ),
     { force: true },
   );
-  await promisify(execFile)(
-    f.env.PYTHON,
-    [
-      "-c",
-      "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('UPDATE deep_scan_runs SET updated_at = ? WHERE scan_id = ?', ('2000-01-01T00:00:00Z',sys.argv[2])); c.commit()",
-      join(f.env.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
-      scanId,
-    ],
-    { env: f.env },
+  const db = new DatabaseSync(
+    join(f.env.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
   );
+  try {
+    db.exec("PRAGMA busy_timeout=5000");
+    db.prepare(
+      "UPDATE deep_scan_runs SET updated_at = '2000-01-01T00:00:00Z' WHERE scan_id = ?",
+    ).run(scanId);
+  } finally {
+    db.close();
+  }
   await rm(hold);
   const bound = { scanId, handoffClaimToken: claimToken };
   const titles = (findings) => findings.map((f) => f.title).sort();
   const expected = [
-    "Arbitrary read in account.py",
-    "Arbitrary read in tenant.py",
+    "Arbitrary read in account.ts",
+    "Arbitrary read in tenant.ts",
   ];
   await withServer(async (call) => {
     const { manifestPath } = await call(
@@ -316,7 +311,7 @@ async function runInstalledSdk(pluginRoot, executable) {
   const owner = "package-sdk-owner";
   let scanId;
   const client = new sdk.CodexSecurity(
-    { pythonPath: f.env.PYTHON },
+    {},
     {
       environment: f.env,
       prepareRuntime: async () => ({
@@ -357,13 +352,16 @@ async function runInstalledSdk(pluginRoot, executable) {
     });
     const { targetId, displayName, snapshotDigest } =
       result.manifest.scan.target;
-    await assertExecutions(f, scanId, {
+    const workerIds = await assertExecutions(f, scanId, {
       kind: "directory_snapshot",
       targetId,
       displayName,
       snapshotDigest,
     });
     assert.equal(result.threadId, owner);
+    const sessions = await sdk.readScanSessions(scanId, { environment: f.env });
+    const savedIds = sessions.map(({ threadId }) => threadId);
+    assert.deepEqual(new Set(savedIds), new Set([owner, ...workerIds]));
     assert.equal(result.manifest.scan.status, "completed");
     assert.ok(result.manifest.scan.artifacts.length);
     assert.equal(result.manifest.scan.id, scanId);
@@ -382,10 +380,9 @@ async function assertExecutions(f, scanId, expectedTarget = {}) {
     .trim()
     .split("\n")
     .map(JSON.parse);
-  const python = await realpath(f.env.PYTHON);
   for (const execution of executions) {
     assert.notEqual(execution.phase, "fixture-error", execution.error);
-    assert.equal(await realpath(execution.python), python);
+    assert.equal(execution.node, process.versions.node);
   }
   const workers = executions.filter((entry) => entry.phase === "worker");
 
@@ -421,4 +418,5 @@ async function assertExecutions(f, scanId, expectedTarget = {}) {
     );
     assert.ok(execution.args.includes('approval_policy="never"'));
   }
+  return workers.map((worker) => worker.threadId);
 }

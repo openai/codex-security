@@ -17,11 +17,10 @@ test('input docs preserve escaped table values and reject reversed reference mar
   await writeFile(join(root, 'action.yml'), JSON.stringify({
     inputs: {
       example: { description: 'Path C:\\temp\\|value\nnext line', default: 'C:\\temp\\|<&value>  *text*' },
-      plain: { description: 'ordinary text', default: 'plain' },
       path: { description: 'ordinary path', default: 'C:\\temp' },
       choices: { description: 'pipe only', default: 'one|two' },
     },
-    outputs: { example: { description: 'one|two' } },
+    outputs: { example: { description: 'out|put' } },
   }));
   const readme = join(action, 'README.md');
   let markers = '<!-- action-reference:start -->\n<!-- action-reference:end -->\n';
@@ -33,16 +32,14 @@ test('input docs preserve escaped table values and reject reversed reference mar
   execFileSync(process.execPath, [script]);
   const generated = await readFile(readme, 'utf8');
   assert.ok(generated.includes(String.raw`Path C:\\temp\\\|value next line`), generated);
-  assert.ok(generated.includes(String.raw`one\|two`), generated);
-  assert.ok(generated.includes('`plain`'), generated);
+  assert.ok(generated.includes(String.raw`out\|put`), generated);
   const encodedDefault = /<code>(.*?)<\/code>/.exec(generated)?.[1];
   assert.ok(encodedDefault, generated);
   assert.equal(encodedDefault.replace(/&#(\d+);/g, (_, code: string) => String.fromCodePoint(Number(code))), 'C:\\temp\\|<&value>  *text*');
   assert.ok(generated.includes('`C:\\temp`'), generated);
   assert.ok(generated.includes('`one\\|two`'), generated);
-  execFileSync(process.execPath, [script, '--check']);
   await writeFile(join(action, 'examples', 'repository.yml'), 'name: updated repository\njobs: {}\n');
-  assert.throws(() => execFileSync(process.execPath, [script, '--check'], {stdio: 'pipe'}));
+  assert.throws(() => execFileSync(process.execPath, [script, '--check'], {stdio: 'pipe'}), /out of date/);
   execFileSync(process.execPath, [script]);
   assert.match(await readFile(readme, 'utf8'), /name: updated repository/);
   execFileSync(process.execPath, [script, '--check']);

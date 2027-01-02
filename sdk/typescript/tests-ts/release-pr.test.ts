@@ -25,6 +25,7 @@ const actionPackagePath = "github-action/package.json";
 const actionLockPath = "github-action/package-lock.json";
 const citationPath = "CITATION.cff";
 const exampleWorkflowPath = "examples/github-actions/codex-security.yml";
+const azurePipelinePath = "examples/azure-pipelines/azure-pipelines.yml";
 const notesPath = ".github/release-notes.md";
 type Sleep = (ms: number) => Promise<void>;
 type Proposal = {
@@ -82,6 +83,7 @@ function releaseMetadata(
     [actionLockPath]: JSON.stringify(lock, null, 2) + "\n",
     [runtimePath]: '{"dependencies":{"@openai/codex-security":"0.1.23"}}',
     [exampleWorkflowPath]: exampleWorkflowText(version, name),
+    [azurePipelinePath]: `variables:\n  codexSecurityVersion: "${version}" # CLI\n`,
     [citationPath]: `cff-version: 1.2.0\ntitle: ${name}\nversion: "${version}" # Software release\nreferences:\n  - version: "0.1.23"\n`,
   };
 }
@@ -205,8 +207,8 @@ class Fixture {
     branch: string,
     files: Record<string, string | null>,
     message: string,
-    from = this.head(branch),
   ) {
+    const from = this.head(branch);
     const tree = this.tree(from, files);
     const sha = this.commitTree(tree, from ? [from] : [], message);
     this.git("update-ref", `refs/heads/${branch}`, sha);
@@ -226,10 +228,9 @@ class Fixture {
   merge(
     title: string,
     files: Record<string, string | null> = {},
-    body = "",
     labels: string[] = [],
   ) {
-    const sha = this.commit("main", files, `${title}\n\n${body}`);
+    const sha = this.commit("main", files, title);
     const pull = this.github.addPull(
       `change/${this.github.pulls.length + 1}`,
       title,
@@ -237,7 +238,6 @@ class Fixture {
     );
     pull.state = "closed";
     pull.merged_at = "2026-01-01T00:00:00Z";
-    pull.body = body;
     pull.labels = labels.map((name) => ({ name }));
     return sha;
   }
@@ -264,6 +264,7 @@ function newPull(number: number, ref: string, title: string, sha: string) {
     state: "open",
     draft: false,
     merged_at: null as string | null,
+    merge_commit_sha: sha,
     head: { ref, sha, repo: { full_name: repository } },
     base: { ref: "main" },
     html_url: `https://github.com/${repository}/pull/${number}`,
@@ -275,6 +276,7 @@ function newPull(number: number, ref: string, title: string, sha: string) {
 
 class FakeGitHub {
   readonly pulls: ReturnType<typeof newPull>[] = [];
+  readonly commitLookups: string[] = [];
   readonly writes: string[] = [];
   readonly after = new Map<string, () => void>();
   stale = false;
@@ -359,6 +361,7 @@ class FakeGitHub {
         : new Response(null, { status: 404 });
     }
     if (method === "GET" && resource === "commits" && subresource === "pulls") {
+      this.commitLookups.push(id!);
       return Response.json(this.pulls.filter((p) => p.commits.includes(id!)));
     }
     if (method === "GET" && path === "pulls") {
@@ -773,22 +776,23 @@ describe("pre-1.0 release policy", () => {
     );
   });
 
-  test("updates only the CLI version pin in the shipped workflow", () => {
+  test.each([
+    [exampleWorkflowPath, "exampleWorkflowText", "CODEX_SECURITY_VERSION"],
+    [azurePipelinePath, "azurePipelineText", "codexSecurityVersion"],
+  ])("updates only the CLI version pin in %s", (path, field, key) => {
     const source = readFileSync(
-      new URL(`../../../${exampleWorkflowPath}`, import.meta.url),
+      new URL(`../../../${path}`, import.meta.url),
       "utf8",
     );
     const plan = createReleasePlan({
       ...history([change("fix: repair output")]),
-      exampleWorkflowText: source,
+      [field]: source,
     });
-    const pin = 'CODEX_SECURITY_VERSION: "0.1.24"';
-    const workflow = (plan.files as Record<string, string>)[
-      exampleWorkflowPath
-    ];
+    const pin = `${key}: "0.1.24"`;
+    const workflow = (plan.files as Record<string, string>)[path];
     expect(workflow).toContain(pin);
     expect(workflow).toBe(
-      source.replace(/CODEX_SECURITY_VERSION: "[^"]+"/u, pin),
+      source.replace(new RegExp(`${key}: "[^"]+"`, "u"), pin),
     );
   });
 
@@ -914,10 +918,16 @@ describe("rolling release reconciliation", () => {
   test("opens a ready PR and refreshes its pins from main while preserving the maintainer's description and draft", async () => {
     const fixture = new Fixture();
     fixture.merge("feat: initial feature");
-    fixture.git("branch", "maintenance", "main");
+    const maintenance = fixture.github.addPull(
+      "maintenance-release",
+      "release: prepare a maintenance release",
+      fixture.head()!,
+    );
+    maintenance.base.ref = "maintenance";
     const first = await fixture.run();
-    const pull = fixture.github.pull(first.pull);
     expect(first).toMatchObject({ action: "created", reviewRequested: true });
+    expect(first.pull).not.toBe(maintenance.number);
+    const pull = fixture.github.pull(first.pull);
     expect(pull).toMatchObject({
       draft: false,
       title: "chore(release): 0.1.24",
@@ -937,7 +947,6 @@ describe("rolling release reconciliation", () => {
     fixture.merge(
       "fix: internal change",
       releaseMetadata("0.1.23", "0.1.23", "Daily scan"),
-      "",
       ["breaking-change", "skip-release-notes"],
     );
     const updated = await fixture.run();
@@ -946,7 +955,11 @@ describe("rolling release reconciliation", () => {
       pull: first.pull,
       plan: { version: "0.2.0" },
     });
-    expect(fixture.github.open).toHaveLength(1);
+    expect(fixture.github.open).toHaveLength(2);
+    expect(maintenance).toMatchObject({
+      state: "open",
+      base: { ref: "maintenance" },
+    });
     expect(pull).toMatchObject({
       title: "chore(release): 0.2.0",
       body: "Reviewed by a maintainer.",
@@ -1213,7 +1226,9 @@ describe("rolling release reconciliation", () => {
     const fixture = new Fixture();
     fixture.merge("feat: initial feature");
     fixture.github.after.set("POST git/commits", () => {
-      fixture.merge("fix!: concurrent breaking change");
+      fixture.merge("fix: concurrent change");
+      fixture.github.pull(2).body =
+        "Details.\n\nBREAKING CHANGE: config changes";
     });
     const result = await fixture.run();
     expect(result.plan.version).toBe("0.2.0");
@@ -1258,37 +1273,6 @@ describe("rolling release reconciliation", () => {
     });
   });
 
-  test.each(["chore(release): 0.1.24", "release: prepare a release"])(
-    "does not touch another %s PR",
-    async (title) => {
-      const fixture = new Fixture();
-      fixture.merge("feat: initial feature");
-      const manual = fixture.github.addPull(
-        "manual-release",
-        title,
-        fixture.head()!,
-      );
-      const held = await fixture.run();
-      expect(held.action).toBe("held");
-      expect(held.reason).toContain(`#${manual.number}`);
-      expect(fixture.github.writes).toHaveLength(0);
-    },
-  );
-
-  test("does not create a duplicate when a manual release PR opens during preparation", async () => {
-    const fixture = new Fixture();
-    fixture.merge("feat: initial feature");
-    fixture.github.after.set("POST git/refs", () => {
-      fixture.github.addPull(
-        "manual-release",
-        "release: prepare a manual release",
-        fixture.head()!,
-      );
-    });
-    expect((await fixture.run()).action).toBe("held");
-    expect(fixture.github.open).toHaveLength(1);
-  });
-
   test("respects deletions of notes on the proposal and optional metadata on main", async () => {
     const { fixture, first } = await Fixture.withInitialPull();
     fixture.commit(
@@ -1307,7 +1291,7 @@ describe("rolling release reconciliation", () => {
 });
 
 describe("read-only release previews and Git history", () => {
-  test("deduplicates rebased PRs and recognizes breaking direct commits", async () => {
+  test("reads merged PRs together and resolves other commits individually", async () => {
     const fixture = new Fixture();
     const first = fixture.merge("feat: use <key> and [origin]");
     const pull = fixture.github.pull(1);
@@ -1317,6 +1301,8 @@ describe("read-only release previews and Git history", () => {
       "fix: amend\n\nBREAKING CHANGE: config changes",
     );
     pull.commits.push(second);
+    pull.merge_commit_sha = second;
+    const squash = fixture.merge("fix: repair output");
     const direct = fixture.commit(
       "main",
       {},
@@ -1325,8 +1311,10 @@ describe("read-only release previews and Git history", () => {
     const { plan } = await fixture.run(true);
     expect(plan.changes).toMatchObject([
       { sha: first, number: pull.number, breaking: true },
+      { sha: squash, number: 2, breaking: false },
       { sha: direct, number: null, breaking: true },
     ]);
+    expect(fixture.github.commitLookups).toEqual([first, direct]);
     expect(plan.generated.upgrades).toContain(
       "use \\<key\\> and \\[origin\\] ([#1](" + pull.html_url + "))",
     );
@@ -1373,6 +1361,7 @@ describe("release proposal pauses", () => {
       "example edits",
     ],
     [exampleWorkflowPath, null, "example edits"],
+    [azurePipelinePath, null, "example edits"],
   ] as const)(
     "pauses when a maintainer changes %s beyond its generated pin (%#)",
     async (path, text, reason) => {
@@ -1423,21 +1412,6 @@ describe("release proposal pauses", () => {
     });
   });
 
-  test("does not pause for an unrelated release targeting another base", async () => {
-    const fixture = new Fixture();
-    fixture.merge("feat: initial feature");
-    const maintenance = fixture.github.addPull(
-      "maintenance-release",
-      "release: prepare a maintenance release",
-      fixture.head()!,
-    );
-    maintenance.base.ref = "maintenance";
-    const result = await fixture.run();
-    expect(result.action).toBe("created");
-    expect(result.pull).not.toBe(maintenance.number);
-    expect(maintenance.base.ref).toBe("maintenance");
-  });
-
   test("pauses recovery when the orphan branch gains a PR targeting another base", async () => {
     const fixture = new Fixture();
     fixture.merge("feat: initial feature");
@@ -1476,28 +1450,43 @@ describe("release proposal pauses", () => {
     expect(fixture.head(first.plan.branch)).toBe(first.headSha!);
   });
 
-  test.each(["new", "existing"])(
-    "pauses before writing a %s release branch when another release opens",
-    async (proposal) => {
-      const hasPull = proposal === "existing";
-      const fixture = new Fixture();
-      fixture.merge("feat: initial feature");
-      const first = hasPull ? await fixture.run() : null;
-      if (first) fixture.merge("fix: later fix");
-      const branch = first?.plan.branch ?? "release/next-0.1.23";
-      const previousHead = fixture.head(branch);
-      fixture.github.after.set("POST git/commits", () => {
-        fixture.github.addPull(
-          "manual-release",
-          "release: prepare a manual release",
-          fixture.head()!,
-        );
-      });
+  const manualTitle = "release: prepare a manual release";
+  test.each([
+    ["new", "before planning", "chore(release): 0.1.24"],
+    ["new", "before planning", "release: prepare a release"],
+    ["new", "POST git/commits", manualTitle],
+    ["new", "POST git/refs", manualTitle],
+    ["existing", "POST git/commits", manualTitle],
+  ] as const)(
+    "pauses a competing release (%s proposal, %s, %s)",
+    async (proposal, boundary, title) => {
+      const initial =
+        proposal === "existing" ? await Fixture.withInitialPull() : undefined;
+      const fixture = initial?.fixture ?? new Fixture();
+      const main = fixture.merge(
+        initial ? "fix: later fix" : "feat: initial feature",
+      );
+      const { github } = fixture;
+      let writes = 0;
+      let number: number | undefined;
+      const open = () => {
+        writes = github.writes.length;
+        number = github.addPull("manual-release", title, main).number;
+      };
+      if (boundary === "before planning") open();
+      else github.after.set(boundary, open);
+
       const held = await fixture.run();
       expect(held.action).toBe("held");
       expect(held.reason).toContain("Another release PR");
-      expect(fixture.head(branch)).toBe(previousHead);
-      expect(fixture.github.open).toHaveLength(hasPull ? 2 : 1);
+      expect(held.reason).toContain(`#${number}`);
+      expect(github.open).toHaveLength(initial ? 2 : 1);
+      expect(github.writes).toHaveLength(writes);
+      expect(fixture.head("release/next-0.1.23")).toBe(
+        boundary === "POST git/refs"
+          ? held.headSha!
+          : (initial?.first.headSha ?? null),
+      );
     },
   );
 });

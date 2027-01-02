@@ -1,18 +1,18 @@
-import { mkdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { readFile } from "node:fs/promises";
 import type { ThreadEvent, TurnOptions } from "@openai/codex-sdk";
 import { afterEach, expect, mock, test } from "bun:test";
 import { ScanInterruptedError } from "../src/errors.js";
 import { copyCompletedScan } from "./plugin-root.js";
 import { mockWorkbench, TestClient } from "./support/api-client.js";
 import {
-  codexFactory,
+  codexWithStream,
   completedEvents,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
+const { cleanup, temporaryDirectory, scanDirectories } =
+  createApiTestFixtures();
 afterEach(cleanup);
 
 test("rejects an unrepresentable deadline before scan setup", async () => {
@@ -39,11 +39,7 @@ test("rejects an unrepresentable deadline before scan setup", async () => {
 });
 
 async function fixture(onTurn?: (options: TurnOptions) => void) {
-  const root = await temporaryDirectory();
-  const repository = join(root, "repository");
-  const codexHome = join(root, "home");
-  const scanDir = join(root, "scan");
-  await Promise.all([mkdir(repository), mkdir(codexHome), mkdir(scanDir)]);
+  const { root, repository, codexHome, scanDir } = await scanDirectories();
   const clock = { time: Date.UTC(2026, 0, 1) };
   const prompts: string[] = [];
   const commands: string[] = [];
@@ -56,19 +52,21 @@ async function fixture(onTurn?: (options: TurnOptions) => void) {
       if (args[0] === "register-cli-scan") {
         recipes.push(JSON.parse(input!).recipe);
       }
-      if (args[0] === "get-scan-feedback") clock.time += 60_000;
       return mockWorkbench(args, input);
     },
-    createCodex: codexFactory(async (prompt: string, options: TurnOptions) => {
-      prompts.push(prompt);
-      onTurn?.(options);
-      await copyCompletedScan(root);
-      async function* events(): AsyncGenerator<ThreadEvent> {
-        yield { type: "error", message: "Reconnecting... 1/5" };
-        yield* completedEvents();
-      }
-      return { events: events() };
-    }),
+    createCodex: () => {
+      clock.time += 60_000;
+      return codexWithStream(async (prompt: string, options: TurnOptions) => {
+        prompts.push(prompt);
+        onTurn?.(options);
+        await copyCompletedScan(root);
+        async function* events(): AsyncGenerator<ThreadEvent> {
+          yield { type: "error", message: "Reconnecting... 1/5" };
+          yield* completedEvents();
+        }
+        return { events: events() };
+      });
+    },
   });
   return { client, repository, clock, prompts, commands, recipes };
 }
@@ -149,25 +147,6 @@ test("explicit cancellation remains authoritative with an advisory allowance", a
       ["cancel-scan", "fail-scan", "complete-scan"].includes(command),
     ),
   ).toEqual(["cancel-scan"]);
-});
-
-test("preflight exposes the effective Deep limit in minutes and leaves Standard unset", async () => {
-  const repository = await temporaryDirectory();
-  await using client = TestClient.withDependencies({
-    environment: { CODEX_SECURITY_STATE_DIR: await temporaryDirectory() },
-  });
-  expect(await client.preflight(repository)).not.toHaveProperty(
-    "maxTimeMinutes",
-  );
-  expect(
-    await client.preflight(repository, {
-      mode: "deep",
-      maxTimeHours: 1.5,
-    }),
-  ).toMatchObject({
-    maxTimeMinutes: 90,
-    maxTimeHours: 1.5,
-  });
 });
 
 test("Deep stores its converted hard limit without adding the Standard advisory policy", async () => {

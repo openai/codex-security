@@ -1,5 +1,6 @@
 import { hash } from "node:crypto";
 import { defaultSeverityRubric } from "../src/default-severity-rubric.js";
+import { bundledSeverityRubric } from "../src/severity-rubric.js";
 import { recordingCodex } from "./support/codex.js";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -7,16 +8,19 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   classifySeverity,
+  classifySeverityInternal,
+  type BeginSeverityClassification,
+  type SeverityAssessment,
   validateSeverityClassification,
   type SeverityClassificationFinding,
 } from "../src/classify-severity.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "severity-policy-",
   false,
 );
-afterEach(cleanup);
 
 async function document(contents: string): Promise<string> {
   const directory = await temporaryDirectory();
@@ -75,7 +79,7 @@ test.each([undefined, "true", " 1"])(
     ]);
     expect(result).toMatchObject({
       classificationRuns: 1,
-      rubricRevision: 1,
+      rubricRevision: bundledSeverityRubric.revision,
       rubricSha256: hash("sha256", defaultSeverityRubric),
       assessments: [{ occurrenceId: null, level: "medium" }],
     });
@@ -134,7 +138,7 @@ test.each([
       defaultSeverityRubric,
     ]);
     expect(result.rubricSha256).toBe(hash("sha256", defaultSeverityRubric));
-    expect(result.rubricRevision).toBe(1);
+    expect(result.rubricRevision).toBe(bundledSeverityRubric.revision);
   },
 );
 
@@ -229,6 +233,35 @@ test("supplies complete evidence and separate policy/context to a restricted str
   ).toThrow("does not match");
 });
 
+test("a review and its checkpoint use the original finding even if its caller mutates it", async () => {
+  const original = { ...finding, evidence: { source: "original" } };
+  const mutable = structuredClone(original);
+  const saved: SeverityAssessment[] = [];
+  const checkpoint: BeginSeverityClassification = async () => ({
+    assessments: saved,
+    async save(input, assessment) {
+      expect(input).toEqual(original);
+      saved.push(assessment);
+    },
+  });
+  const { codex, calls } = recordingCodex(() => {
+    mutable.occurrenceId = "changed";
+    mutable.evidence.source = "changed";
+    return assessed;
+  });
+  const classify = (input: SeverityClassificationFinding) =>
+    classifySeverityInternal(
+      [input],
+      { codex, classificationRuns: 1 },
+      "sdk",
+      checkpoint,
+    );
+  const result = await classify(mutable);
+  expect(validateSeverityClassification(result, [original])).toEqual(result);
+  expect((await classify(original)).assessments).toEqual(result.assessments);
+  expect(calls).toHaveLength(1);
+});
+
 test("represents policy exclusions independently from Low", async () => {
   const rubricPath = await document("Exclude administrative records.");
   const excluded = {
@@ -258,12 +291,11 @@ test("represents policy exclusions independently from Low", async () => {
 
 test("rubric directories retain the ordered document digest without a revision", async () => {
   const directory = await temporaryDirectory();
-  await writeFile(join(directory, "02.md"), "Second policy");
-  await writeFile(join(directory, "01.md"), "First policy");
+  const policies = Array.from("ABCDEFGHIJK", (letter) => `Policy ${letter}`);
+  for (const policy of policies.toReversed())
+    await writeFile(join(directory, `${policy}.md`), policy);
   const result = await classifySeverity([], { rubricPath: directory });
-  expect(result.rubricSha256).toBe(
-    hash("sha256", '["First policy","Second policy"]'),
-  );
+  expect(result.rubricSha256).toBe(hash("sha256", JSON.stringify(policies)));
   expect(result.rubricRevision).toBeUndefined();
 });
 

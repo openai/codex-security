@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 import { parse } from "yaml";
-import { beforeAll } from "../assertions/sastbench-metrics.mts";
+import { answer, scannerFinding } from "./sastbench-fixture.mts";
 
 const sastbenchRoot = path.resolve(import.meta.dirname, "..");
 const evalRoot = path.resolve(sastbenchRoot, "..");
@@ -34,58 +34,6 @@ assert.deepEqual(
     (assertion: { metric: string }) => assertion.metric,
   ),
   ["schema_valid", "strict_case_correct"],
-);
-assert.ok(
-  config.extensions.includes(
-    "file://./assertions/sastbench-metrics.mts:afterEach",
-  ),
-);
-assert.ok(
-  config.extensions.includes(
-    "file://./assertions/sastbench-metrics.mts:beforeAll",
-  ),
-);
-const derivedMetrics = new Map(
-  beforeAll({ suite: config }).suite.derivedMetrics.map(
-    ({ name, value }) => [name, value] as const,
-  ),
-);
-for (const metric of [
-  "strict_precision",
-  "strict_recall",
-  "strict_f1",
-  "strict_f2",
-  "strict_mcc",
-  "decided_coverage",
-  "true_positive_retention",
-  "unsafe_closure_rate",
-  "false_alert_auto_closure_rate",
-  "false_alert_escalation_rate",
-  "confirmed_precision",
-  "abstention_rate",
-  "remaining_analyst_workload",
-  "execution_or_parse_error_rate",
-]) {
-  assert.ok(derivedMetrics.has(metric), `Missing aggregate metric: ${metric}`);
-}
-const strict = { strict_tp: 2, strict_tn: 3, strict_fp: 1, strict_fn: 2 };
-assert.equal(
-  derivedMetrics.get("strict_accuracy")?.({
-    ...strict,
-    positive_cases: 4,
-    negative_cases: 4,
-  }),
-  5 / 8,
-);
-assert.equal(derivedMetrics.get("strict_mcc")?.(strict), 4 / Math.sqrt(240));
-assert.equal(
-  derivedMetrics.get("strict_mcc")?.({
-    strict_tp: 0,
-    strict_tn: 0,
-    strict_fp: 0,
-    strict_fn: 0,
-  }),
-  0,
 );
 assert.equal(sampleConfig.$ref, entryConfig.$ref);
 assert.equal(
@@ -149,8 +97,16 @@ try {
   assert.equal(imported, "");
 
   // Promptfoo aggregates metrics after running the configured assertion and hook.
-  // The local provider emits all six label/verdict combinations plus two distinct failures.
+  // Exercise all six verdict/label combinations and each source of failure.
   Object.assign(process.env, env);
+  const { beforeAll } = await import("../assertions/sastbench-metrics.mts");
+  const mcc = beforeAll({ suite: config }).suite.derivedMetrics.find(
+    ({ name }) => name === "strict_mcc",
+  );
+  assert.equal(
+    mcc?.value({ strict_tp: 0, strict_tn: 0, strict_fp: 0, strict_fn: 0 }),
+    0,
+  );
   const { evaluate } = await import("promptfoo");
   const local = (ref: string) =>
     ref.replace("file://./", "file://" + sastbenchRoot + "/");
@@ -162,6 +118,13 @@ try {
   ) => ({ vars: { case_id }, metadata: { ground_truth, sample_weight } });
   const pos = "true_positive";
   const neg = "false_positive";
+  // Promptfoo reports a thrown JavaScript grader as a failed assertion,
+  // even when the provider supplied a complete verdict.
+  const grader = path.join(dispatchRoot, "grader.mjs");
+  fs.writeFileSync(
+    grader,
+    'export default () => { throw new Error("grading aborted"); };',
+  );
   const result = await evaluate(
     {
       writeLatestResults: false,
@@ -173,17 +136,30 @@ try {
         {
           id: () => "synthetic",
           async callApi(id: string) {
-            if (id === "unavailable") return { error: "worker offline" };
             if (id === "malformed") return { output: "invalid output" };
-            const finding = {
+            const verdict =
+              id === "unavailable" ? "confirmed" : id.split("-")[1];
+            const json = answer({
+              ...scannerFinding,
               input_id: id,
-              source_type: "scanner_ticket",
-              verdict: id.split("-")[1],
-            };
-            const json = JSON.stringify({
-              schema_version: "triage-finding/v0",
-              findings: [finding],
+              verdict,
+              boundary_assessment: {
+                ...scannerFinding.boundary_assessment,
+                boundary_crossed: verdict === "confirmed",
+              },
+              exploitability_stack_rank: {
+                ...scannerFinding.exploitability_stack_rank,
+                drivers: [],
+                rank_queue: verdict === "not_actionable" ? null : verdict,
+                rank: verdict === "not_actionable" ? null : 1,
+              },
+              fix_finding_handoff:
+                verdict === "confirmed"
+                  ? scannerFinding.fix_finding_handoff
+                  : null,
             });
+            if (id === "unavailable")
+              return { error: "worker offline", output: json };
             return { output: "```json\n" + json + "\n```" };
           },
         },
@@ -197,12 +173,16 @@ try {
         row(neg, "n-confirmed", 2),
         row(neg, "n-needs_review", 4),
         row(neg, "malformed"),
+        {
+          ...row(neg, "n-confirmed-grader", 2.5),
+          assert: [{ type: "javascript", value: "file://" + grader }],
+        },
       ],
     },
     { cache: false },
   );
   const { results } = await result.toEvaluateSummary();
-  assert.equal(results.length, 8);
+  assert.equal(results.length, 9);
   assert.deepEqual(
     results
       .filter((r) => r.success)
@@ -218,26 +198,37 @@ try {
   assert.partialDeepStrictEqual(failed.metadata, {
     sastbench: { status: "model_error", error: "worker offline" },
   });
-  // Strict scoring represents 18 cases (8 positives and 10 negatives) including
+  const failure = results.find((r) => r.vars.case_id === "n-confirmed-grader")!;
+  assert.partialDeepStrictEqual(failure.metadata, {
+    sastbench: { status: "evaluation_error", verdict: null },
+  });
+  assert.partialDeepStrictEqual(failure.namedScores, {
+    evaluation_error: 2.5,
+    strict_fp: 2.5,
+    decided_cases: 0,
+    confirmed_total: 0,
+  });
+
+  // Strict scoring represents 20.5 cases (8 positives and 12.5 negatives) including
   // errors and abstentions. Ten cases have a decision: TP 4, TN 3, FP 2, FN 1.
   const scores = result.prompts[0].metrics!.namedScores;
   assert.partialDeepStrictEqual(scores, {
     strict_case_correct: 2,
     strict_tp: 4,
     strict_tn: 3,
-    strict_fp: 7,
+    strict_fp: 9.5,
     strict_fn: 4,
-    strict_precision: 4 / 11,
+    strict_precision: 4 / 13.5,
     strict_recall: 0.5,
-    strict_f1: 8 / 19,
-    strict_f2: 20 / 43,
-    strict_accuracy: 7 / 18,
-    strict_mcc: -16 / Math.sqrt(6160),
+    strict_f1: 8 / 21.5,
+    strict_f2: 20 / 45.5,
+    strict_accuracy: 7 / 20.5,
+    strict_mcc: -26 / Math.sqrt(9450),
     decided_tp: 4,
     decided_tn: 3,
     decided_fp: 2,
     decided_fn: 1,
-    decided_coverage: 10 / 18,
+    decided_coverage: 10 / 20.5,
     decided_precision: 4 / 6,
     decided_recall: 4 / 5,
     decided_f1: 8 / 11,
@@ -246,12 +237,13 @@ try {
     decided_mcc: 10 / Math.sqrt(600),
     true_positive_retention: 5.5 / 8,
     unsafe_closure_rate: 1 / 8,
-    false_alert_auto_closure_rate: 3 / 10,
-    false_alert_escalation_rate: 4 / 10,
+    false_alert_auto_closure_rate: 3 / 12.5,
+    false_alert_escalation_rate: 4 / 12.5,
     confirmed_precision: 4 / 6,
-    abstention_rate: 5.5 / 18,
-    remaining_analyst_workload: 14 / 18,
-    execution_or_parse_error_rate: 2.5 / 18,
+    abstention_rate: 5.5 / 20.5,
+    remaining_analyst_workload: 16.5 / 20.5,
+    execution_or_parse_error_rate: 5 / 20.5,
+    evaluation_error: 2.5,
     model_error: 1.5,
     invalid_output: 1,
   });

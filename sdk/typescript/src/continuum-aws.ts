@@ -9,6 +9,7 @@ import {
   resolveTrustedExecutable,
   trustedHostPathResolver,
 } from "./trusted-executable.js";
+import type { ValidationProviderContext } from "./validation-provider.js";
 
 const windows = process.platform === "win32";
 const accountDirectories = [
@@ -132,12 +133,7 @@ export async function prepareContinuumAws(
   environment: NodeJS.ProcessEnv,
   signal?: AbortSignal,
   sourceRoot?: string,
-  hostPathResolver: (
-    cwd: string,
-    roots: readonly string[],
-  ) =>
-    | ((path: string) => string | null)
-    | Promise<(path: string) => string | null> = trustedHostPathResolver,
+  hostPathResolver: ValidationProviderContext["resolveHostPaths"] = trustedHostPathResolver,
 ) {
   const caller = await realpath(cwd);
   const source = sourceRoot ?? cwd;

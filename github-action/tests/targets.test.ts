@@ -1,13 +1,13 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { realpath, writeFile, mkdir, symlink } from 'node:fs/promises';
+import { appendFile, realpath, writeFile, mkdir, symlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { parseInputs } from '../src/inputs.ts';
-import { resolveTarget, validateEvent, originMatches, git, gitEnvironment, type EventContext } from '../src/targets.ts';
+import { resolveTarget, validateEvent, originMatches, git, gitEnvironment } from '../src/targets.ts';
 import { initGitFixture, testDirectory, preserveEnvironment } from './fixtures.ts';
 
-function eventContext(head = 'a'.repeat(40), eventName = 'pull_request', base = head): EventContext {
+function eventContext(head = 'a'.repeat(40), eventName = 'pull_request', base = head) {
   const repository = 'example/repo';
   const pr = eventName === 'pull_request';
   return {
@@ -19,8 +19,8 @@ function eventContext(head = 'a'.repeat(40), eventName = 'pull_request', base = 
   };
 }
 
-async function fixture(t: TestContext) {
-  const path = await testDirectory(t);
+async function fixture(t: TestContext, name = '') {
+  const path = join(await testDirectory(t), name);
   const run = await initGitFixture(path);
   run('remote','add','origin','https://github.com/example/repo.git');
   await mkdir(join(path,'src')); await writeFile(join(path,'src/app.ts'),'export const n = 1;\n');
@@ -33,26 +33,64 @@ async function fixture(t: TestContext) {
   const inputs = (values: Record<string,string>={scope:'diff'}) => parseInputs(key=>values[key]??'',path);
   return {path,run,base,change,event,inputs};
 }
-test('Git children retain the runner process-tracking marker', async t => {
-  preserveEnvironment(t);
+test('an ambiguous diff base requires an explicit ref or commit', async t => {
   const f = await fixture(t);
-  process.env.RUNNER_TRACKING_ID = 'synthetic-git-runner-tracking';
-  f.run('config', 'alias.capture-tracking', '!printf "%s" "$RUNNER_TRACKING_ID"');
-  assert.equal(await git(f.path, ['capture-tracking']), 'synthetic-git-runner-tracking');
+  f.run('branch', 'release');
+  const head = await f.change();
+  f.run('tag', 'release', head);
+  f.run('config', 'core.warnAmbiguousRefs', 'false');
+  const resolve = (base: string) => resolveTarget(f.inputs({scope: 'diff', 'diff-base': base}), f.event(head, 'push'));
+  await assert.rejects(resolve('release'), /ambiguous/);
+  assert.equal((await resolve('refs/heads/release')).diffBase, f.base);
+  assert.equal((await resolve('refs/tags/release')).emptyDiff, true);
+  assert.equal((await resolve(f.base)).emptyDiff, false);
 });
+
+test('Git children retain the runner marker and surface failure diagnostics', async t => {
+  preserveEnvironment(t);
+  const path = await testDirectory(t);
+  const run = await initGitFixture(path);
+  process.env.RUNNER_TRACKING_ID = 'synthetic-git-runner-tracking';
+  run('config', 'alias.capture-tracking', '!printf "%s" "$RUNNER_TRACKING_ID"');
+  assert.equal(await git(path, ['capture-tracking']), 'synthetic-git-runner-tracking');
+  await assert.rejects(git(path, ['show', 'missing-synthetic-revision']), /unknown revision|ambiguous argument/);
+});
+
+async function divergedBranches(t: TestContext) {
+  const f = await fixture(t);
+  const app = await f.change();
+  f.run('checkout', '--detach', f.base);
+  const policy = await f.change('SECURITY.md', 'Updated policy.\n');
+  return {f, app, policy};
+}
+
 test('PR target resolves merge base and preserves exact upload head identity', async t => {
-  const f=await fixture(t); const head=await f.change();
-  f.run('checkout','-b','updated-base',f.base);
-  const updatedBase=await f.change('SECURITY.md','Updated policy.\n');
-  f.run('checkout','--detach',head);
-  const event=f.event(head);
-  event.payload.pull_request.base.sha=updatedBase;
-  const target=await resolveTarget(f.inputs(),event);
-  assert.equal(target.diffBase,f.base); assert.equal(target.diffHead,head);
+  const {f, app, policy} = await divergedBranches(t);
+  f.run('checkout', '--detach', app);
+  const target = await resolveTarget(f.inputs(), eventContext(app, 'pull_request', policy));
+  assert.equal(target.diffBase,f.base); assert.equal(target.scannedSha,app);
   assert.equal(target.analysisRef,'refs/pull/7/head'); assert.equal(target.publishable,true);
 });
+test('a PR with multiple merge bases must not silently skip a changed file', async t => {
+  const {f, app, policy} = await divergedBranches(t);
+  // Both commits share two parents. Comparing the PR to policy would hide the app change.
+  const merge = (tree: string) => f.run('commit-tree', tree + '^{tree}', '-p', app, '-p', policy, '-m', 'merge');
+  const base = merge(app);
+  const head = merge(policy);
+  f.run('checkout', '--detach', head);
+  const event = eventContext(head, 'pull_request', base);
+  await assert.rejects(resolveTarget(f.inputs(), event), /unique PR merge base.*diff-base/i);
+  const target = await resolveTarget(f.inputs({scope: 'diff', 'diff-base': base}), event);
+  assert.equal(target.diffBase, base);
+  assert.equal(target.emptyDiff, false);
+
+  // Updating from the target branch should recover the same diff without an override.
+  f.run('merge', '--no-edit', '-s', 'ours', base);
+  const updated = eventContext(f.run('rev-parse', 'HEAD'), 'pull_request', base);
+  assert.deepEqual(await resolveTarget(f.inputs(), updated), {...target, scannedSha: updated.sha});
+});
 test('GitHub Cloud matches HTTPS, SSH and SCP origin spellings for each event host', () => {
-  for (const [host, sshUser] of [['github.com', 'git'], ['example-enterprise.ghe.com', 'example-enterprise']]) {
+  for (const [host, sshUser] of [['github.com', 'git'], ['example-enterprise.ghe.com', 'example-enterprise']] as const) {
     for (const origin of [
       `https://${host}/example/repo.git`, `https://${host}:443/example/repo`,
       `https://${host.toUpperCase()}/Example/Repo.git/`,
@@ -76,17 +114,72 @@ test('target resolution checks the configured SSH origin against the triggering 
   f.run('remote', 'set-url', 'origin', 'ssh://git@ssh.github.com:443/example/repo.git');
   const target = await resolveTarget(f.inputs({scope:'repository'}), schedule);
   assert.equal(target.scannedSha, head); assert.equal(target.publishable, true);
-  assert.equal(target.analysisRef, 'refs/heads/main'); assert.equal(target.diffBase, undefined);
+  assert.equal(target.analysisRef, 'refs/heads/main');
+  assert.equal(Object.hasOwn(target, 'diffBase'), false);
   await assert.rejects(resolveTarget(f.inputs(), enterpriseEvent), /origin does not match/);
   await assert.rejects(resolveTarget(f.inputs({scope:'repository'}), {...schedule, repository:'example/other'}), /origin does not match/);
 });
+test('every origin URL must identify the same repository', async t => {
+  const f = await fixture(t);
+  const add = (url: string) => f.run('config', '--add', 'remote.origin.url', url);
+  const target = () => resolveTarget(f.inputs(), f.event(f.base));
+  const current = 'git@github.com:example/repo.git';
+  add(current);
+  assert.equal((await target()).scannedSha, f.base);
+  add('https://github.com/example/other.git');
+  add('ssh://git@github.com/example/repo.git');
+  await assert.rejects(target(), /origin does not match/);
+  add('');
+  add(current);
+  if (f.run('remote', 'get-url', '--all', 'origin') === current)
+    assert.equal((await target()).scannedSha, f.base);
+  else await assert.rejects(target(), /origin does not match/);
+});
+test('a newline in a single fetch URL cannot masquerade as two matching origins', async t => {
+  const f = await fixture(t);
+  const url = 'https://github.com/example/repo.git';
+  f.run('config', 'remote.origin.url', `${url}\n${url}`);
+  await assert.rejects(resolveTarget(f.inputs(), f.event(f.base)), /origin does not match/);
+});
+test('checkout roots follow filesystem paths and retain trailing spaces', async t => {
+  const f = await fixture(t);
+  const workspace = await testDirectory(t);
+  const checkout = join(workspace, 'selected ');
+  f.run('worktree', 'add', '--detach', checkout, f.base);
+  const alias = join(workspace, 'inside');
+  await symlink(join(checkout, 'src'), alias);
+  for (const input of ['', checkout, `${alias}/..`]) {
+    const inputs = parseInputs(key => key === 'repository' ? input : '', checkout);
+    const target = await resolveTarget(inputs, f.event(f.base, 'schedule'));
+    assert.equal(target.repository, checkout);
+  }
+});
+test('checkout aliases and Git worktrees reject a raw-byte sibling', {skip: process.platform !== 'linux'}, async t => {
+  const f = await fixture(t, '\uFFFD');
+  const workspace = dirname(f.path);
+  const raw = Buffer.concat([Buffer.from(workspace + '/'), Buffer.from([0xff])]);
+  const alias = join(workspace, 'selected');
+  await mkdir(raw);
+  await symlink(raw, alias);
+  await assert.rejects(resolveTarget(f.inputs({repository: alias}), f.event(f.base)), /UTF-8/);
+  await appendFile(join(f.path, '.git', 'config'), Buffer.concat([Buffer.from('[core]\nworktree = '), raw, Buffer.from('\n')]));
+  await assert.rejects(resolveTarget(f.inputs(), f.event(f.base)), /checkout root/);
+});
 test('origins must match the event host, SSH endpoint and literal repository path', () => {
   for (const origin of ['https://ssh.github.com/example/repo.git', 'ssh://git@ssh.github.com:22/example/repo.git',
+    'https://github.com:8443/example/repo.git', 'ssh://git@github.com:443/example/repo.git',
+    'HTTPS://github.com/example/repo.git', 'SSH://git@github.com/example/repo.git',
+    'https://github.com/other/%2e%2e/example/repo.git', 'https://github.com/example/repo.git?query',
+    'https://github.com/example/repo.git#fragment', 'ssh://git:@github.com/example/repo.git',
+    'https://github.com\\@elsewhere.invalid/../example/repo.git', 'https://github.com/example/re\tpo.git',
     'ssh://git@ssh.github.com:443/other/repo.git', 'ssh://other@ssh.github.com:443/example/repo.git',
+    'ssh://git@github.com/other/../example/repo.git', 'ssh://git@github.com/other/%2e%2e/example/repo.git',
+    'ssh://git@github.com/example/repo.git?query', 'ssh://git@github.com/example/repo.git#',
     'git@github.com:example/repo.git#suffix', 'git@github.com:example/repo.git?suffix',
     'git@github.com:other/../example/repo.git']) {
     assert.equal(originMatches(origin, 'example/repo', 'https://github.com'), false, origin);
   }
+  assert.equal(originMatches('git@github.com:example/K', 'example/k', 'https://github.com'), false);
   for (const origin of ['https://github.com/example/repo.git', 'https://other-enterprise.ghe.com/example/repo.git',
     'other-enterprise@other-enterprise.ghe.com:example/repo.git', 'https://example-enterprise.ghe.com/other/repo.git',
     'example-enterprise@example-enterprise.ghe.com:other/repo.git']) {
@@ -105,7 +198,7 @@ test('manual diff scans resolve an explicit base against the checked-out head', 
   f.run('tag','scan-base');
   const head=await f.change();
   const target=await resolveTarget(f.inputs({scope:'diff','diff-base':'scan-base'}),f.event(head,'workflow_dispatch'));
-  assert.equal(target.diffBase,f.base); assert.equal(target.diffHead,head);
+  assert.equal(target.diffBase,f.base);
   assert.equal(target.scannedSha,head); assert.equal(target.emptyDiff,false);
 });
 test('large diffs are nonempty without collecting every changed pathname', async t => {
@@ -120,10 +213,10 @@ test('large diffs are nonempty without collecting every changed pathname', async
   const head = f.run('commit-tree', f.run('rev-parse', `${f.base}^{tree}`), '-p', base, '-m', 'Synthetic large diff head');
   f.run('reset', '--hard', head);
   const event = f.event(head);
-  event.payload.pull_request.base.sha = base;
+  event.payload.pull_request!.base.sha = base;
   const target = await resolveTarget(f.inputs(), event);
   assert.equal(target.diffBase, base);
-  assert.equal(target.diffHead, head);
+  assert.equal(target.scannedSha, head);
   assert.equal(target.emptyDiff, false);
 });
 test('a changed submodule commit is nonempty even when Git ignores the submodule', async t => {
@@ -137,7 +230,7 @@ test('a changed submodule commit is nonempty even when Git ignores the submodule
   f.run('update-index', '--cacheinfo', `160000,${base},lib`);
   f.run('commit', '-m', 'Update submodule');
   const event = f.event(f.run('rev-parse', 'HEAD'));
-  event.payload.pull_request.base.sha = base;
+  event.payload.pull_request!.base.sha = base;
   assert.equal((await resolveTarget(f.inputs(), event)).emptyDiff, false);
 });
 test('scan paths must stay inside the checkout without traversing symlinks', async t => {
@@ -163,7 +256,7 @@ test('wrong checkout, local changes, missing diff base and option revisions are 
 });
 test('forks and privileged events fail eligibility',()=>{
   const event=eventContext();
-  event.payload.pull_request.head.repo.full_name='fork/repo'; assert.throws(()=>validateEvent(event),/Fork PR/);
+  event.payload.pull_request!.head.repo.full_name='fork/repo'; assert.throws(()=>validateEvent(event),/Fork PR/);
   for(const eventName of ['pull_request_target','workflow_run','merge_group']) assert.throws(()=>validateEvent({...event,eventName}),/Unsupported event/);
 });
 test('enterprise checkouts reject persisted credentials without revealing their values', async t => {
@@ -198,18 +291,12 @@ test('worktree configuration is optional and clean linked checkouts are accepted
   for (const [key, value] of [
     ['http.https://github.com/.extraheader', 'AUTHORIZATION: bearer synthetic-worktree-key'],
     ['include.path', join(f.path, 'synthetic-external-config')],
-  ]) {
+  ] as const) {
     f.run('-C', checkout, 'config', '--worktree', key, value);
     await assert.rejects(resolveTarget(inputs, f.event(f.base, 'schedule')), /persist-credentials/);
     f.run('-C', checkout, 'config', '--worktree', '--unset', key);
   }
 });
-
-test('Git failures preserve diagnostic details', async t => {
-  const f = await fixture(t);
-  await assert.rejects(git(f.path, ['show', 'missing-synthetic-revision']), /unknown revision|ambiguous argument/);
-});
-
 
 test('selected paths require literal filesystem entries without glob expansion', async t => {
   const f = await fixture(t);
@@ -225,4 +312,12 @@ test('selected paths require literal filesystem entries without glob expansion',
   assert.equal(target.scannedSha, head);
   await assert.rejects(resolveTarget(f.inputs({scope:'repository', paths:'src/[sl]/page.tsx'}), event), /ENOENT/);
   await assert.rejects(resolveTarget(f.inputs({scope:'repository', paths:'src/*.ts'}), event), /ENOENT/);
+});
+
+test('pull request context requires immutable string revisions and a positive number', () => {
+  const event = eventContext();
+  const pr = event.payload.pull_request!;
+  assert.deepEqual(validateEvent(event), {head: event.sha, base: event.sha, number: 7});
+  for (const fields of [{number: 0}, {head: {...pr.head, sha: [event.sha]}}])
+    assert.throws(() => validateEvent({...event, payload: {pull_request: {...pr, ...fields}}}), /immutable revisions/);
 });

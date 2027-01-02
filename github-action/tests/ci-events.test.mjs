@@ -58,3 +58,10 @@ test('hosted smoke uses the shipped sandbox setup without a CI-only prerequisite
   assert.ok(workflow.jobs.validate.steps.some(step => step.run === 'node scripts/linux-smoke.mjs'));
   assert.ok(workflow.jobs.smoke.steps.some(step => step.uses === './'));
 });
+
+test('scanner probes exercise both the runtime pin and the packed CLI', async () => {
+  assert.ok(workflow.jobs.validate.steps.some(step => step.run === 'node scripts/scanner-canary.mjs'));
+  const candidate = parse(await readFile(new URL('../../.github/actions/check-action-candidate/action.yml', import.meta.url), 'utf8'));
+  const install = candidate.runs.steps.find(step => step.run?.includes('npm install --prefix "$consumer"'));
+  assert.ok(install.run.includes('node github-action/scripts/scanner-canary.mjs "$consumer/node_modules"'));
+});

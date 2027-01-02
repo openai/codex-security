@@ -8,7 +8,7 @@ import type {
 function assessment(
   itemId: string,
   fields: Partial<ValidationItemRecord> = {},
-): ValidationProviderAssessment {
+) {
   return {
     disposition: "reportable",
     provenance: { provider: "continuum", providerVersion: "1" },
@@ -43,11 +43,15 @@ function assessment(
       },
       ...fields,
     },
-  };
+  } satisfies ValidationProviderAssessment;
 }
 
 test("groups identical issue conclusions without inferring reachability or changing records", () => {
-  const items = [assessment("first"), assessment("second")];
+  const second = assessment("second");
+  // Replayed records can serialize the same evidence in a different key order.
+  const { verdict, ...fields } = second.record;
+  second.record = { verdict, ...fields };
+  const items = [assessment("first"), second];
   const before = structuredClone(items);
   const summary = validationSummary(items);
   expect(summary).toContain("Items first, second");
