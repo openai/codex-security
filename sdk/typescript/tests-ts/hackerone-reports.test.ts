@@ -14,10 +14,9 @@ import { exportHackerOneReports } from "../src/hackerone-reports.js";
 import { dependencies, FakeSignals } from "./cli-fixtures.js";
 import projection from "./fixtures/hackerone-reports-v1.json";
 import { expectCliExit } from "./support/cli-expect.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("h1-export-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "h1-export-");
 
 const environment = {
   HACKERONE_API_USERNAME: "example",
@@ -201,21 +200,6 @@ test("interruption cancels the request and discards the batch", async () => {
   expect(await readdir(dir)).toEqual([]);
 });
 
-test("reports which request failed without publishing earlier reports", async () => {
-  const dir = await temporaryDirectory();
-  await expect(
-    exportHackerOneReports({
-      ...selection(dir),
-      reportIds: "7101,7102",
-      fetch: async (url) => {
-        if (url.pathname.endsWith("/7102")) throw new Error("fetch failed");
-        return Response.json({ data: report() });
-      },
-    }),
-  ).rejects.toThrow(/7102.*fetch failed/u);
-  expect(await readdir(dir)).toEqual([]);
-});
-
 test("rejects invalid selections and occupied output paths before fetching", async () => {
   const options = selection(await temporaryDirectory());
   for (const reportIds of ["7101,7101", "7101,", "../7101"])
@@ -244,32 +228,41 @@ test("preserves a competing file created while reports are in flight", async () 
   expect(await readFile(options.output, "utf8")).toBe("other export");
 });
 
-test("an invalid or inaccessible second report leaves no partial export", async () => {
+test("identifies an invalid or inaccessible second report and leaves no partial export", async () => {
   const dir = await temporaryDirectory();
   const invalid = Buffer.from(JSON.stringify({ data: report("7102") }));
   invalid[invalid.indexOf("Example")] = 0xff;
   const wrongType = report("7102");
   wrongType.relationships.severity.data.type = "program";
-  for (const second of [
-    Response.json({ data: wrongType }),
-    Response.json({ data: report("7102", "22") }),
-    Response.json({ data: report() }),
-    Response.json({ data: report("7102", "11", "a".repeat(513)) }),
-    Response.json({ data: report("7102", "11", "bad\0title") }),
-    new Response(null, { status: 403 }),
-    new Response("invalid JSON"),
-    new Response(invalid),
-  ]) {
+  const mismatch = /7102.*did not match/u;
+  const invalidField = /7102.*invalid field/u;
+  for (const [second, error] of [
+    [new Error("fetch failed"), /7102.*fetch failed/u],
+    [Response.json({ data: wrongType }), invalidField],
+    [Response.json({ data: report("7102", "22") }), mismatch],
+    [Response.json({ data: report() }), mismatch],
+    [
+      Response.json({ data: report("7102", "11", "a".repeat(513)) }),
+      invalidField,
+    ],
+    [Response.json({ data: report("7102", "11", "bad\0title") }), invalidField],
+    [new Response(null, { status: 403 }), /7102.*HTTP 403/u],
+    [new Response("invalid JSON"), invalidField],
+    [new Response(invalid), invalidField],
+  ] as const) {
     await expect(
       exportHackerOneReports({
         ...selection(dir),
         reportIds: "7101,7102",
-        fetch: async (url) =>
-          url.pathname.endsWith("/7101")
-            ? Response.json({ data: report() })
-            : second,
+        fetch: async (url) => {
+          if (url.pathname.endsWith("/7101"))
+            return Response.json({ data: report() });
+          expect(url.pathname).toBe("/v1/reports/7102");
+          if (second instanceof Error) throw second;
+          return second;
+        },
       }),
-    ).rejects.toThrow();
+    ).rejects.toThrow(error);
     expect(await readdir(dir)).toEqual([]);
   }
 });

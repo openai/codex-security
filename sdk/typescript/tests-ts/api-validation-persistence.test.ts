@@ -18,9 +18,11 @@ import {
 } from "../src/index.js";
 import {
   readOperationTelemetry,
+  summarizeOperationTelemetry,
   type OperationTelemetryEvent,
 } from "../src/operation-telemetry.js";
 import { runWorkbench } from "../src/runtime.js";
+import { workbenchInProcess } from "./support/workbench-fixtures.js";
 
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { git } from "./git-fixture.js";
@@ -125,6 +127,7 @@ describe("CodexSecurity finding validation", () => {
     }
     const fixture = await persistedValidationClient(events);
     const request = await fixture.workflowRequest();
+    fixture.workbench.mockImplementation(workbenchInProcess);
     return {
       ...fixture,
       request: { ...request, outputDir: fixture.options.outputDir },
@@ -140,6 +143,7 @@ describe("CodexSecurity finding validation", () => {
     const fixture = await evidenceFixture(
       change === "changed Git metadata" ? ".git/HEAD" : "proof.txt",
     );
+    fixture.enableTelemetry();
     await using client = fixture.client;
     if (change === "legacy unbound assessment") {
       fixture.workbench.mockImplementation(async (options, args, input) => {
@@ -155,19 +159,54 @@ describe("CodexSecurity finding validation", () => {
     }
     const request = { ...fixture.request, outputDir: undefined };
     const first = await client.validate(request);
-    fixture.workbench.mockImplementation(runWorkbench);
+    fixture.workbench.mockImplementation(workbenchInProcess);
     if (change === "deleted output")
       await rm(first.outputDir, { recursive: true });
     if (change === "changed Git metadata")
-      await writeFile(
-        join(first.outputDir, ".git", "HEAD"),
-        "Changed metadata",
-      );
+      await writeFile(join(first.outputDir, ".git", "HEAD"), "Evidence X");
     const second = await client.validate(request);
     expect(await fixture.readProof(second.outputDir)).toBe("Evidence 2");
     expect(await client.validate(request)).toEqual(second);
     expect(fixture.model).toHaveBeenCalledTimes(2);
+    const { events } = await readOperationTelemetry(fixture.stateDirectory);
+    expect(summarizeOperationTelemetry(events)).toMatchObject({
+      operations: 1,
+      attempts: 3,
+      reusedAttempts: 1,
+    });
   });
+
+  test.each(["legacy", "missing digest"])(
+    "protects %s evidence from the journal during regeneration",
+    async (shape) => {
+      const fixture = await persistedValidationClient();
+      fixture.enableTelemetry();
+      await using client = fixture.client;
+      const request = await fixture.workflowRequest();
+      const outputDir = join(fixture.stateDirectory, "telemetry");
+      await mkdir(outputDir, { recursive: true, mode: 0o700 });
+      await writeFile(join(outputDir, "proof.txt"), "Original evidence.");
+      fixture.workbench.mockImplementation(async (options, args, input) => {
+        if (
+          args[0] === "finding-workflow" &&
+          input &&
+          JSON.parse(input).action === "get-review"
+        ) {
+          const assessment = {
+            disposition: "reportable",
+            report: "Earlier assessment",
+            outputDir,
+            threadId: null,
+          };
+          return { review: shape === "legacy" ? assessment : { assessment } };
+        }
+        return await runWorkbench(options, args, input);
+      });
+      const regenerated = await client.validate(request);
+      expect(regenerated.outputDir).not.toBe(outputDir);
+      expect(await readdir(outputDir)).toEqual(["proof.txt"]);
+    },
+  );
 
   test("reuses explicit validation output without overwriting changed evidence", async () => {
     const fixture = await evidenceFixture();
@@ -196,6 +235,9 @@ describe("CodexSecurity finding validation", () => {
       outputDir: undefined,
     });
     expect(await fixture.readProof(regenerated.outputDir)).toBe("Evidence 2");
+    // A retry without review lookup must leave the original output alone.
+    await writeFile(join(fixture.codexHome, "AGENTS.md"), "Review locally.");
+    await client.validate({ ...request, outputDir: undefined });
     expect(await readdir(first.outputDir)).toEqual(["proof.txt"]);
     expect(await fixture.readProof(first.outputDir)).toBe(
       "Changed evidence.\n",
@@ -204,6 +246,7 @@ describe("CodexSecurity finding validation", () => {
 
   test("regenerates validation at a different explicit destination only when it is empty", async () => {
     const fixture = await evidenceFixture();
+    fixture.enableTelemetry();
     await using client = fixture.client;
     const first = await client.validate(fixture.request);
     const outputDir = join(fixture.root, "other-validation");
@@ -220,9 +263,19 @@ describe("CodexSecurity finding validation", () => {
     const second = await client.validate(request);
     expect(second.outputDir).toBe(await realpath(outputDir));
     expect(await fixture.readProof(outputDir)).toBe("Evidence 2");
-    expect(await client.validate(request)).toEqual(second);
+    expect(await client.validate({ ...request, outputDir: undefined })).toEqual(
+      second,
+    );
     expect(fixture.model).toHaveBeenCalledTimes(2);
     expect(await fixture.readProof(first.outputDir)).toBe("Evidence 1");
+    const { events } = await readOperationTelemetry(fixture.stateDirectory);
+    // The rejected nonempty destination and its retry are the same review.
+    expect(summarizeOperationTelemetry(events)).toMatchObject({
+      attempts: 4,
+      operations: 2,
+      successfulOperations: 2,
+      reusedAttempts: 1,
+    });
   });
 
   test.each(["unavailable", "aborted"] as const)(
@@ -309,63 +362,64 @@ describe("CodexSecurity finding validation", () => {
     const { events: journal } = await readOperationTelemetry(
       original.stateDirectory,
     );
-    expect(journal.filter((event) => event.reusedResult)).toHaveLength(2);
+    expect(summarizeOperationTelemetry(journal)).toMatchObject({
+      attempts: 5,
+      operations: 2,
+      successfulOperations: 2,
+      reusedAttempts: 2,
+    });
+    expect(finished[2]!.operationId).toBe(finished[0]!.operationId);
+    expect(finished[3]!.operationId).toBe(finished[1]!.operationId);
+    expect(finished[4]!.operationId).toBe(finished[1]!.operationId);
+    expect(new Set(finished.map((event) => event.usageScopeId)).size).toBe(5);
+    const ids = new Map(finished.map((e) => [e.attemptId, e.operationId]));
+    for (const event of journal)
+      expect(ids.get(event.attemptId)).toBe(event.operationId);
   });
 
-  type Settings = Pick<
-    ValidationOptions,
-    "safetyIdentifier" | "cyberAccessProgram" | "model" | "reasoningEffort"
-  >;
-  const settingsCases: [string, Settings[]][] = [
-    [
-      "model and effort",
-      [{ model: "alternate" }, { reasoningEffort: "low" }, {}],
-    ],
-    [
-      "access program",
-      [
-        {},
-        { cyberAccessProgram: "daybreak_blue" },
-        { cyberAccessProgram: "daybreak_red" },
-      ],
-    ],
-    [
-      "safety identifier",
-      [{ safetyIdentifier: "first" }, { safetyIdentifier: "second" }, {}],
-    ],
-  ];
-
-  test.each(settingsCases)(
-    "persists distinct assessments by %s across clients",
-    async (_name, variants) => {
-      const original = await persistedValidationClient();
-      await using originalClient = original.client;
-      const request = await original.workflowRequest();
-      const saved = [];
-      for (const settings of variants) {
-        const options = { ...request, ...settings };
-        const result = await originalClient.validate(options);
-        expect(original.captured.codex?.env?.["CODEX_SAFETY_IDENTIFIER"]).toBe(
-          options.safetyIdentifier,
-        );
-        saved.push({ options, result });
-      }
-      expect(original.model).toHaveBeenCalledTimes(variants.length);
-      await originalClient.close();
-
-      const resumed = await persistedValidationClient(
-        undefined,
-        PLUGIN_ROOT,
-        original.root,
+  test("reopens the distinct report for each per-call validation setting without another turn or charge", async () => {
+    let report = "";
+    const original = await persistedValidationClient(() =>
+      validationEvents(JSON.stringify({ disposition: "reportable", report })),
+    );
+    await using originalClient = original.client;
+    const request = await original.workflowRequest();
+    original.workbench.mockImplementation(workbenchInProcess);
+    const saved = [];
+    for (const settings of [
+      {},
+      { model: "alternate" },
+      { reasoningEffort: "low" },
+      { cyberAccessProgram: "daybreak_blue" },
+      { cyberAccessProgram: "daybreak_red" },
+      { safetyIdentifier: "first" },
+      { safetyIdentifier: "second" },
+    ] as const) {
+      const options: ValidationOptions = { ...request, ...settings };
+      report = "Assessment for " + JSON.stringify(settings);
+      const result = await originalClient.validate(options);
+      expect(result.report).toBe(report);
+      expect(original.captured.codex?.env?.["CODEX_SAFETY_IDENTIFIER"]).toBe(
+        options.safetyIdentifier,
       );
-      await using client = resumed.client;
-      const observe = mock();
-      for (const { options, result } of saved) {
-        const replay = { ...options, onCost: observe, onMeasurement: observe };
-        expect(await client.validate(replay)).toEqual(result);
-      }
-      expect(observe).not.toHaveBeenCalled();
-      expect(resumed.model).not.toHaveBeenCalled();
-    },
-  );
+      saved.push({ options, result });
+    }
+    expect(original.model).toHaveBeenCalledTimes(saved.length);
+    await originalClient.close();
+
+    const resumed = await persistedValidationClient(
+      undefined,
+      PLUGIN_ROOT,
+      original.root,
+    );
+    resumed.workbench.mockImplementation(workbenchInProcess);
+    await using client = resumed.client;
+    const observe = mock();
+    for (const { options, result } of saved.reverse()) {
+      const replay = { ...options, onCost: observe, onMeasurement: observe };
+      expect(await client.validate(replay)).toEqual(result);
+    }
+    expect(observe).not.toHaveBeenCalled();
+    expect(resumed.model).not.toHaveBeenCalled();
+  });
 });

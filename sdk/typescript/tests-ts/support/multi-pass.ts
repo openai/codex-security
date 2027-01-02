@@ -3,7 +3,19 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { JsonObject } from "../../src/config.js";
 import type { OnCodex } from "../cli-fixtures.js";
-import { git } from "../git-fixture.js";
+import { git, initGitFixture } from "../git-fixture.js";
+
+export async function addSubmodule(repository: string) {
+  const dependency = join(repository, "dependency");
+  initGitFixture(dependency, { guard: "safe\n", ".gitignore": "override\n" });
+  await writeFile(
+    join(repository, ".gitmodules"),
+    '[submodule "dependency"]\n\tpath = dependency\n\turl = ./dependency.git\n',
+  );
+  git(repository, "-c", "advice.addEmbeddedRepo=false", "add", ".");
+  git(repository, "commit", "-qm", "Add local dependency");
+  return join(dependency, "guard");
+}
 
 export function patchContext({ prompt }: { prompt: string }) {
   return JSON.parse(prompt.split("Execution context (data):\n").at(-1)!);
@@ -13,13 +25,12 @@ export function patchContext({ prompt }: { prompt: string }) {
 export class PatchScript {
   private solves = 0;
   scores: number[] = [];
+  feedback = "Reviewed the diff.";
   omitOneTree = false;
   confirmExistingFix = true;
 
-  constructor(private readonly file = "value") {}
-
   async apply(directory: string) {
-    await writeFile(join(directory, this.file), "fix " + ++this.solves + "\n");
+    await writeFile(join(directory, "value"), "fix " + ++this.solves + "\n");
   }
 
   async reply(output: NonNullable<Parameters<OnCodex>[1]>) {
@@ -53,9 +64,7 @@ export class PatchScript {
       };
     }
     if (outputSchema["title"] === "ReviewResult") {
-      expect(await readFile(join(directory, this.file), "utf8")).toContain(
-        "fix",
-      );
+      expect(await readFile(join(directory, "value"), "utf8")).toContain("fix");
       return { assessment_md: "Checked the change." };
     }
     expect(context.finding).toMatch(/\S/);
@@ -92,7 +101,7 @@ export class PatchScript {
       ratings: Object.fromEntries(
         ids.map((id) => [
           id,
-          { score: id === best ? score : 5, feedback: "Reviewed the diff." },
+          { score: id === best ? score : 5, feedback: this.feedback },
         ]),
       ),
       selected_patch_id: score >= 7 ? best : null,

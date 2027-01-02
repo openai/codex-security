@@ -179,6 +179,38 @@ test(
   },
 );
 
+test(
+  "Deep publication preserves measured bundles in order when a worker measurement is missing",
+  linux,
+  async (t) => {
+    const f = await publication(t);
+    const parent = f.db
+      .prepare("SELECT instruction_digest FROM scans WHERE id=?")
+      .get(f.scanId)!.instruction_digest;
+    assert.match(String(parent), /^sha256:[a-f0-9]{64}$/);
+    const a = "sha256:" + "a".repeat(64);
+    const b = "sha256:" + "b".repeat(64);
+    for (const [i, digest] of [b, null, a, b].entries()) {
+      const worker = await createWorkerFixture(
+        f.deepScan,
+        "review-" + i,
+        "discovery",
+      );
+      insertWorker(f.db, worker, "succeeded");
+      f.db
+        .prepare(
+          "UPDATE deep_scan_workers SET started_at=?, instruction_digest=? WHERE id=?",
+        )
+        .run("2026-01-01T00:00:0" + i + "Z", digest, worker.id);
+    }
+    await f.complete(true);
+    const manifest = await f.json("scan-manifest.json");
+    assert.deepEqual(manifest.scan.producer.instructionDigests, [parent, b, a]);
+    await f.complete();
+    assert.deepEqual(await f.json("scan-manifest.json"), manifest);
+  },
+);
+
 for (const inline of [false, true]) {
   const layout = inline ? "inline review" : "coverage file";
   test(
@@ -227,57 +259,44 @@ for (const inline of [false, true]) {
       assert.equal((await f.complete()).findingCount, 1);
     },
   );
-  test(
-    `stopping a Deep scan keeps sealed decimal scores with ${layout}`,
-    linux,
-    async (t) => {
-      const f = await publication(t, ".", inline);
-      const row = finding("primary", path);
-      await writeFile(
-        f.file("findings.json"),
-        JSON.stringify({
-          findings: [
-            {
-              ...row,
-              severity: { level: "high", score: 8, scoringSystem: "CVSS:3.1" },
-            },
-          ],
-        }).replace('"score":8', '"score":8.0'),
-      );
-      await f.complete(true);
-      const original = await f.read("findings.json");
-      assert.match(original, /"score": 8\.0/);
-      const { scan } = await f.command("fail-scan", {
-        scanId: f.scanId,
-        message: "stopped",
-      });
-      assert.equal(scan.findings.length, 1, JSON.stringify(scan.warnings));
-      assert.equal(await f.read("findings.json"), original);
-    },
-  );
   for (const command of ["cancel-scan", "fail-scan"])
     test(
       `${command} retains prepared findings and clears the surface count with ${layout}`,
       linux,
       async (t) => {
         const f = await publication(t, ".", inline);
+        const { scanId } = f;
+        const row = {
+          ...finding("primary", path),
+          severity: { level: "high", score: 8, scoringSystem: "CVSS:3.1" },
+        };
+        const draft = JSON.stringify({ findings: [row] });
+        await writeFile(
+          f.file("findings.json"),
+          draft.replace('"score":8', '"score":8.0'),
+        );
         await f.complete(true);
         assert.equal(f.count(), 1);
-        const original = (await f.json("findings.json")).findings;
-        await f.command(command, {
-          scanId: f.scanId,
+        const original = await f.read("findings.json");
+        assert.match(original, /"score": 8\.0/);
+        const result = await f.command(command, {
+          scanId,
           ...(command === "cancel-scan"
             ? { threadId: "owner" }
             : { message: "interrupted" }),
         });
         assert.equal(f.count(), null);
-        const { scanId } = f;
         const { scan } = await f.command("get-scan", { scanId });
+        if (command === "fail-scan")
+          assert.deepEqual(result.scan.findings, scan.findings);
         assert.ok(scan.sealManifestDigest, JSON.stringify(scan.warnings));
         assert.equal(scan.findings.length, 1);
-        assert.equal(scan.findings[0].findingId, original[0].findingId);
+        assert.equal(
+          scan.findings[0].findingId,
+          JSON.parse(original).findings[0].findingId,
+        );
         assert.equal(scan.resultsRecoveryNeeded, false);
-        assert.deepEqual((await f.json("findings.json")).findings, original);
+        assert.equal(await f.read("findings.json"), original);
         assert.deepEqual(
           (await f.command("preserve-scan-results", { scanId })).scan.findings,
           scan.findings,
@@ -598,60 +617,48 @@ for (const scope of [".", "subdir"]) {
   );
 }
 
-for (const invalid of [
-  "unsafe path",
-  "directory",
-  "severity",
-  "surfaces",
-  "location",
-]) {
-  test(
-    `Scope filtering and optional writeup recovery cannot hide invalid ${invalid}`,
-    linux,
-    async (t) => {
-      const f = await publication(t, "subdir");
-      const reportPath =
-        invalid === "unsafe path"
-          ? "../invalid.md"
-          : "findings/invalid/invalid.md";
-      if (invalid === "directory")
-        await mkdir(f.file(reportPath), { recursive: true });
-      if (invalid === "surfaces")
-        await writeFile(
-          f.file("coverage.json"),
-          JSON.stringify({ ...f.coverage, surfaces: "invalid" }),
-        );
-      const item = finding(
-        "invalid",
-        invalid === "location"
-          ? "../escape.ts"
-          : invalid === "severity" || invalid === "surfaces"
-            ? path
-            : "unrelated.ts",
-      );
-      await f.save({
-        ...item,
-        writeup: { reportPath },
-        ...(invalid === "severity" ? { severity: { level: "invalid" } } : {}),
-      });
-      await assert.rejects(
-        f.complete(),
-        /severity|surfaces|reportPath|regular non-symlink (?:scan )?file|locations|path/i,
-      );
-      assert.notEqual(f.status(), "complete");
-    },
-  );
-}
-
 test(
-  "Deep completion checks the selected findings and preserves warnings across sealing",
+  "invalid coverage fails a scoped Deep scan even with a missing writeup",
   linux,
   async (t) => {
     const f = await publication(t, "subdir");
-    await f.save(
-      finding("excluded", "other.ts"),
-      finding("retained", "subdir/missing.ts"),
+    await f.save({
+      ...finding("invalid", path),
+      writeup: { reportPath: "findings/invalid/invalid.md" },
+    });
+    await writeFile(
+      f.file("coverage.json"),
+      JSON.stringify({ ...f.coverage, surfaces: "invalid" }),
     );
+    await assert.rejects(f.complete(), /surfaces/);
+    assert.equal(f.status(), "failed");
+  },
+);
+
+test(
+  "scoped Deep completion rejects invalid findings, then seals the repaired selection and warnings",
+  linux,
+  async (t) => {
+    const f = await publication(t, "subdir");
+    const missing = "findings/invalid/invalid.md";
+    const directory = "findings/directory/directory.md";
+    await mkdir(f.file(directory), { recursive: true });
+    const excluded = finding("excluded", "other.ts");
+    for (const [row, reportPath, reason] of [
+      [excluded, "../invalid.md", /reportPath/],
+      [excluded, directory, /regular non-symlink (?:scan )?file/],
+      [finding("invalid", "../escape.ts"), missing, /locations/],
+      [
+        { ...finding("invalid", path), severity: { level: "invalid" } },
+        missing,
+        /severity/,
+      ],
+    ] as const) {
+      await f.save({ ...row, writeup: { reportPath } });
+      await assert.rejects(f.complete(), reason);
+      assert.equal(f.status(), "running");
+    }
+    await f.save(excluded, finding("retained", "subdir/missing.ts"));
     const prepared = await f.complete(true);
     assert.equal(prepared.warnings.length, 1);
     assert.match(

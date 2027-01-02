@@ -1,6 +1,6 @@
 import { groupedChains, leadCitations, ticketChains } from "./lead-citations";
 import type { Finding, ScanManifest } from "./models";
-import { asRecord } from "./record";
+import { asRecord, isRecord, stringValues } from "./record";
 import {
   appendValidation,
   assessmentLines,
@@ -9,8 +9,39 @@ import {
 } from "./report-evidence";
 import { blockText, cell } from "./report-format";
 
-export function* leadReviewRows(scan: ScanManifest["scan"]) {
+export function leadReviewWarning(scan: ScanManifest["scan"]) {
   const review = asRecord(asRecord(scan.extensions)?.leadReview);
+  if (review?.status !== "incomplete") return;
+  const reason = typeof review.reason === "string" ? review.reason.trim() : "";
+  return reason
+    ? `Lead review incomplete. ${reason}`
+    : "Lead review incomplete.";
+}
+
+export function* leadReviewRows(scan: ScanManifest["scan"]) {
+  const extensions = asRecord(scan.extensions);
+  const chain = asRecord(extensions?.dependencyChainReview);
+  if (scan.status === "completed" && typeof chain?.disposition === "string") {
+    const reason = chain.reason ? " — " + cell(chain.reason) : "";
+    yield `| Dependency chain review | ${cell(chain.disposition.replaceAll("_", " "))}${reason} |`;
+    const reviewed = asRecord(chain.reviewed);
+    if (reviewed)
+      yield `| Reviewed chains | ${cell(reviewed.disposition)} — ${cell(reviewed.reason)} |`;
+    if (Array.isArray(chain.deferred)) {
+      for (const task of chain.deferred.filter(isRecord)) {
+        const details = [
+          cell(task.unverifiedStep),
+          cell(task.reason),
+          "Evidence needed — " + cell(task.evidenceNeeded),
+        ];
+        if (task.candidateId)
+          details.push("Candidate " + cell(task.candidateId));
+        details.push(...stringValues(task.paths).map(cell));
+        yield `| Deferred chain ${cell(task.id)} | ${details.join("<br>")} |`;
+      }
+    }
+  }
+  const review = asRecord(extensions?.leadReview);
   if (!review) return;
   yield `| Lead review | ${cell(review.status)} |`;
   if (review.reason) yield `| Review details | ${cell(review.reason)} |`;
@@ -54,7 +85,17 @@ export function chainMarkdown(finding: Finding) {
     .join("\n\n");
 }
 
-export function attackChains(findings: Finding[]) {
+function chainLabel(ids: readonly unknown[]) {
+  return ids.map(cell).join(" → ");
+}
+
+export function* linkedCveRows(finding: Finding) {
+  // A shared chain can have different CVE labels on individual findings.
+  for (const { cves } of groupedChains([finding]))
+    yield `| Linked CVEs | ${chainLabel(cves) || "None"} · [How they link](#attack-chains) |`;
+}
+
+function attackChains(findings: Finding[]) {
   return Array.from(
     groupedChains(findings),
     ({ cves, numbers, reference, reviews }) => {
@@ -89,8 +130,8 @@ export function attackChains(findings: Finding[]) {
       }
       return {
         numbers,
-        path: rules.map(cell).join(" → "),
-        cves: cves.map(cell).join(" → "),
+        path: chainLabel(rules),
+        cves: chainLabel(cves),
         description: blockText(description),
         details,
       };

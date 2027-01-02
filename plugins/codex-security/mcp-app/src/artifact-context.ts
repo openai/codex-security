@@ -91,6 +91,7 @@ export async function createScanArtifactContext(
     modelThreadId,
     targetContract: asRecord(scan.contract),
     targetRevision: optionalString(scan.targetRevision),
+    sealManifestDigest: optionalString(scan.sealManifestDigest),
     handoffClaimToken: suppliedClaim,
     status,
     mode: optionalString(scan.mode),

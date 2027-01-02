@@ -18,7 +18,7 @@ export function promptPacket(prompt: string) {
   return JSON.parse(prompt.split("\n\n").at(-1)!);
 }
 
-export const noBuild = JSON.stringify({
+const noBuild = JSON.stringify({
   uses: [],
   limitations: ["No candidate build."],
 });
@@ -67,11 +67,4 @@ export async function checkPackage(
     }),
   );
   return { status, stdout: stdout.text().trim(), stderr: stderr.text() };
-}
-
-export async function progressEvents(path: string) {
-  return (await Bun.file(path).text())
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
 }

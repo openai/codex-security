@@ -2,6 +2,7 @@ import type { RateLimit } from "./usage-schema";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { rolloutLines, stateDatabase } from "./rollout-files";
+import { saveScanSessions, threads, type SessionLinks } from "./scan-thread";
 import { usageReceipts } from "./usage-receipts";
 import { readRolloutUsage } from "./rollout-usage";
 import { transaction } from "./transaction";
@@ -9,7 +10,6 @@ import {
   discoverRollouts,
   usageRequest,
   usageScan,
-  type Session,
   type UsageRequest,
 } from "./usage-graph";
 import { compareTokenQuality } from "./usage-merge";
@@ -40,7 +40,7 @@ function unavailable(
 export async function collectScanUsage(
   db: DatabaseSync,
   state: string,
-  request: UsageRequest,
+  request: UsageRequest & { sessionLinks?: SessionLinks },
   env: NodeJS.ProcessEnv,
   observed: bigint,
   completedAt?: string,
@@ -48,48 +48,39 @@ export async function collectScanUsage(
 ) {
   const scan = transaction(db, "BEGIN", () => usageScan(db, state, request));
   const { warnings } = scan;
+  // Only registered roots belong in history. Live requests can add other IDs.
+  const links = request.sessionLinks;
+  if (links)
+    for (const id of threads([...scan.owners, ...scan.workers]))
+      links.set(id, null);
   const started = timestamp(scan.startedAt);
   if (started === undefined) return unavailable("scan_window_unavailable");
   // Live usage includes later validation. For a retry, bound rollout events
   // by the saved end time except for the identified completion turn.
   let ended = timestamp(completedAt) ?? observed;
-  const runtime = usageReceipts(state, scan, started, ended);
+  const runtime = usageReceipts(state, scan, started, ended, false, links);
   // Each SDK session can own a separate tree of spawned threads.
   for (const id of runtime.sessionIds) {
     scan.roots.add(id);
     scan.parents.add(id);
   }
-  let graph: string | undefined;
+  let index;
   try {
-    graph = stateDatabase(env);
+    const path = stateDatabase(env);
+    if (path) index = await discoverRollouts(path, scan, started, ended);
   } catch {
-    warnings.add("codex_state_unavailable");
+    // A missing or unreadable index cannot invalidate the SDK receipts.
   }
-  let sessions = new Map<string, Session>();
-  let missing = new Set(scan.roots);
-  if (graph) {
-    try {
-      ({ sessions, missing } = await discoverRollouts(
-        graph,
-        scan,
-        started,
-        ended,
-      ));
-    } catch {
-      warnings.add("codex_state_unavailable");
-    }
-  } else warnings.add("codex_state_unavailable");
-  if (!sessions.size && !runtime.receipts.size)
+  if (!index) warnings.add("codex_state_unavailable");
+  if (!index?.sessions.size && !runtime.receipts.size)
     return unavailable(
-      warnings.has("codex_state_unavailable")
-        ? "codex_state_unavailable"
-        : "scan_thread_unavailable",
+      index ? "scan_thread_unavailable" : "codex_state_unavailable",
       warnings,
     );
 
+  const missing = index?.missing ?? new Set(scan.roots);
   const excluded = new Set<string>();
-  const accepted = new Set<string>();
-  const complete = new Set<string>();
+  const accepted = new Map<string, { parent?: string; complete: boolean }>();
   const measured = new Map<string, Tokens>();
   const rates = new Map<string, RateLimit>();
   let updated: bigint | undefined;
@@ -98,8 +89,8 @@ export async function collectScanUsage(
     if (at !== undefined && (updated === undefined || updated < at))
       updated = at;
   }
-  for (const [id, session] of sessions) {
-    const parent = session.parentThreadId;
+  for (const [id, session] of index?.sessions ?? []) {
+    const parent = session.root ? undefined : session.parentThreadId;
     if (parent !== undefined && excluded.has(parent)) {
       excluded.add(id);
       continue;
@@ -137,7 +128,10 @@ export async function collectScanUsage(
       missing.add(id);
       continue;
     }
-    accepted.add(id);
+    accepted.set(id, {
+      parent: usage.parentThreadId,
+      complete: !usage.warnings.size,
+    });
     for (const [key, rate] of usage.rateLimits)
       if (!rates.has(key) || rates.get(key)!.observedAt < rate.observedAt)
         rates.set(key, rate);
@@ -148,8 +142,29 @@ export async function collectScanUsage(
       missing.add(id);
       continue;
     }
-    if (!usage.warnings.size) complete.add(id);
     measure(id, usage.tokens, usage.tokensUpdatedAt);
+  }
+
+  // Directory matches may precede their parents. Follow verified spawn edges
+  // from saved roots, including newly added descendants. Children of a shared
+  // conversation always need their own registration or receipt.
+  if (links) {
+    const children = Map.groupBy(
+      accepted.keys(),
+      (id) => accepted.get(id)?.parent,
+    );
+    for (const parent of links.keys()) {
+      const shared =
+        scan.owners.includes(parent) &&
+        !(scan.dedicated && parent === scan.continuation);
+      for (const id of children.get(parent) ?? [])
+        if (
+          id !== parent &&
+          (links.has(id) ||
+            (!shared && index?.sessions.get(id)?.parentThreadId === parent))
+        )
+          links.set(id, parent);
+    }
   }
 
   // A missing or rejected owner rollout never reaches the turn check in
@@ -164,21 +179,21 @@ export async function collectScanUsage(
     const native = measured.get(id);
     if (native && compareTokenQuality(receipt.tokens, native) <= 0) continue;
     usedReceipt = true;
-    accepted.add(id);
     measure(id, receipt.tokens, receipt.updated);
-    if (runtime.sessionIds.has(id)) {
-      // A completed SDK session can be ahead of its indexed rollout.
-      if (!native) {
-        missing.add(id);
-        warnings.add("session_rollout_usage_incomplete");
-      }
-    } else if (!native || native.totalTokens < receipt.tokens.totalTokens) {
-      complete.delete(id);
-      missing.add(id);
-      warnings.add("worker_rollout_usage_incomplete");
-    }
+    // A completed SDK session can be ahead of its indexed rollout.
+    const session = runtime.sessionIds.has(id);
+    if (native && (session || native.totalTokens >= receipt.tokens.totalTokens))
+      continue;
+    accepted.set(id, { complete: false });
+    missing.add(id);
+    warnings.add(
+      session
+        ? "session_rollout_usage_incomplete"
+        : "worker_rollout_usage_incomplete",
+    );
   }
-  for (const id of complete) runtime.missing.delete(`thread:${id}`);
+  for (const [id, { complete }] of accepted)
+    if (complete) runtime.missing.delete(`thread:${id}`);
   if (runtime.missing.size) warnings.add("worker_usage_unavailable");
   const accountRateLimits = [...rates.keys()]
     .sort(compareCodePoints)
@@ -238,6 +253,27 @@ export async function collectScanUsage(
     ...(missingThreadCount ? { missingThreadCount } : {}),
     ...(warnings.size ? { warnings: [...warnings].sort() } : {}),
   };
+}
+
+export async function collectTerminalUsage(
+  db: DatabaseSync,
+  state: string,
+  scanId: string,
+  completedAt: string,
+  completion?: { threadId: string; turnId: string },
+) {
+  const sessionLinks: SessionLinks = new Map();
+  const usage = await collectScanUsage(
+    db,
+    state,
+    { scanId, threadId: completion?.threadId ?? "", sessionLinks },
+    process.env,
+    BigInt(Date.now()) * 1000n,
+    completedAt,
+    completion?.turnId,
+  );
+  saveScanSessions(db, scanId, sessionLinks);
+  return usage;
 }
 
 export async function readScanUsage(

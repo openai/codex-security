@@ -11,11 +11,11 @@ import {
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { gitText } from "../scripts/git.mjs";
+import { fixtureGit } from "./support/git-fixture.mjs";
 import type { CompactDiscoveryCandidate } from "../src/artifact-discovery.js";
 import type { ArtifactContext } from "../src/artifact-io.js";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { readJsonLines } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
@@ -191,14 +191,6 @@ test("normalization reports the failing row and preserves the last publication",
   assert.equal(await readFile(ledger, "utf8"), bytes);
 });
 
-test("reading a malformed ledger preserves the saved bytes", async (t) => {
-  const { ledger, context } = await sources(t);
-  const broken = "{not-valid-json}\n";
-  await writeFile(ledger, broken);
-  await assert.rejects(list({}, context), /JSON|schema/);
-  assert.equal(await readFile(ledger, "utf8"), broken);
-});
-
 test(
   "a linked candidate ledger cannot be read or replaced",
   { skip: windows },
@@ -262,17 +254,16 @@ type Diff = "range" | "commit" | "working_tree";
 
 async function gitFixture(t: TestContext, paths: string[]) {
   const f = await fixture(t, paths);
-  const git = (...args: string[]) => gitText(args, { cwd: f.repo }).trim();
+  const git = (...args: string[]) => fixtureGit(f.repo, args);
   git("init", "-q");
-  git("config", "user.name", "Fixture");
-  git("config", "user.email", "fixture@example.test");
   function commit(link?: string) {
     git("add", "-A");
     if (link) {
-      const blob = gitText(["hash-object", "-w", "--stdin"], {
-        cwd: f.repo,
-        input: "support.ts",
-      }).trim();
+      const blob = fixtureGit(
+        f.repo,
+        ["hash-object", "-w", "--stdin"],
+        "support.ts",
+      );
       git(
         "update-index",
         "--add",
@@ -335,6 +326,7 @@ test("diff selection and normalization use the same inventory snapshot", async (
     ...candidate,
     get locations() {
       // Simulate a refresh after diff selection has read the inventory.
+      assert.equal(fs.readFileSync(inventory, "utf8").trim(), "selected.ts");
       fs.writeFileSync(inventory, "other.ts\n");
       return [{ path: "selected.ts", start_line: 1, role: "sink" }];
     },

@@ -1,3 +1,4 @@
+import type { ReviewRequest, ReviewRunner } from "./record-review.js";
 import { SCAN_SEVERITIES } from "./scan-settings.js";
 import {
   bundledSeverityRubric,
@@ -20,7 +21,7 @@ const text = z
   .string()
   .refine((value) => value.trim().length > 0, "Must not be blank.");
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
-const revision = z.number().int().nonnegative();
+const revision = z.int().nonnegative();
 
 const reportSchema = z.looseObject({
   findingId: text,
@@ -56,14 +57,9 @@ export type ClassifySeverityRecordsInput = z.infer<
   typeof classifySeverityRecordsInputSchema
 >;
 
-export interface SeverityClassificationReviewRequest {
-  requestId: string;
+export interface SeverityClassificationReviewRequest extends ReviewRequest {
   stage: "severity-classification";
-  model: string;
   effort: ClassifySeverityRecordsInput["effort"];
-  trustedInstructions: string;
-  prompt: string;
-  schema: unknown;
 }
 
 export type SeverityRecordDiagnosticCode =
@@ -88,12 +84,7 @@ export interface ClassifySeverityRecordsOptions {
   onDiagnostic?: (code: SeverityRecordDiagnosticCode, ordinal?: number) => void;
   /** Independent reviews per record: integer 1–10, default 3. */
   classificationRuns?: number;
-  reviewRunner: {
-    run(
-      request: SeverityClassificationReviewRequest,
-      options?: { signal?: AbortSignal },
-    ): Promise<unknown>;
-  };
+  reviewRunner: ReviewRunner<SeverityClassificationReviewRequest>;
   signal?: AbortSignal;
 }
 
@@ -123,10 +114,7 @@ export type ClassifySeverityRecordsResult = RecordsResultBinding &
       }
   );
 
-function validateRecords(
-  input: ClassifySeverityRecordsInput,
-  requestedRuns?: number,
-) {
+function validateRecords(input: unknown, requestedRuns?: number) {
   const classificationRuns = reviewRunsOption.parse(requestedRuns);
   const data = classifySeverityRecordsInputSchema.parse(input);
   const rubric = data.rubric ?? bundledSeverityRubric;
@@ -150,8 +138,16 @@ function validateRecords(
  * Classify immutable host-provided reports. No filesystem, auth, local model,
  * repository access, retries, or persistence. The host owns those lifecycles.
  */
-export async function classifySeverityRecords(
+export function classifySeverityRecords(
   input: ClassifySeverityRecordsInput,
+  options: ClassifySeverityRecordsOptions,
+): Promise<ClassifySeverityRecordsResult> {
+  return classifySeverityRecordsInternal(input, options);
+}
+
+/** @internal */
+export async function classifySeverityRecordsInternal(
+  input: unknown,
   options: ClassifySeverityRecordsOptions,
 ): Promise<ClassifySeverityRecordsResult> {
   options.signal?.throwIfAborted();

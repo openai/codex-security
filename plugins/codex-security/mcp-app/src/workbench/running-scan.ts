@@ -1,10 +1,10 @@
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, join, resolve, toNamespacedPath } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isWithin } from "../trusted-executable";
 import { defaultPluginRoot, resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
-import { canonicalJson } from "../record";
+import { asRecord, canonicalJson } from "../record";
 import { reviewedFeedback } from "./scan-feedback";
 import { escapeNonAscii, stringifyJson } from "../helpers/json";
 import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
@@ -45,14 +45,17 @@ export function createScanDirectory(
     throw new Error(
       "The scan artifact directory must be outside the selected target.",
     );
+  const uid = process.geteuid?.();
   for (const path of [...ancestors(parent)].reverse()) {
-    if (!lstatSync(path, { throwIfNoEntry: false }))
-      mkdirSync(path, { mode: 0o700 });
-    const problem = scanParentProblem(lstatSync(path), process.geteuid?.());
+    const existing = lstatSync(path, { throwIfNoEntry: false });
+    if (!existing) mkdirSync(path, { mode: 0o700 });
+    const problem = scanParentProblem(existing ?? lstatSync(path), uid);
     if (problem) throw new Error(`Scan output parent ${problem}.`);
   }
   const date = timestamp.replace(/[-:]|\.\d+/gu, "");
-  return mkdtempSync(join(parent, segment(revision) + "_" + date + "_"));
+  // mkdtemp needs the extended Windows prefix, but scan records use the canonical parent.
+  const prefix = join(parent, `${segment(revision)}_${date}_`);
+  return join(parent, basename(mkdtempSync(toNamespacedPath(prefix))));
 }
 
 function needsFeedback(db: DatabaseSync, binding: Binding) {
@@ -122,6 +125,7 @@ export function insertWorkspace(
 }
 
 type RunningScan = ScanWorkspace & {
+  instructions: string | null;
   scanId: string;
   scanDir: string;
   handoffStatus: "pending" | "delivered";
@@ -139,7 +143,7 @@ type RunningScan = ScanWorkspace & {
 export function loadedPluginVersion() {
   const path = join(defaultPluginRoot(), ".codex-plugin", "plugin.json");
   try {
-    const { version } = JSON.parse(readFileSync(path, "utf8"));
+    const version = asRecord(JSON.parse(readFileSync(path, "utf8")))?.version;
     return typeof version === "string" && version ? version : null;
   } catch {
     return null;
@@ -175,12 +179,12 @@ export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
         target_snapshot_digest,target_device,target_inode,target_volume_uuid,source_scopes_json,scope,mode,
         diff_target_kind,diff_base_revision,diff_head_revision,diff_content_digest,scan_dir,model,reasoning_effort,
         target_summary,user_context,deep_scan_owner_thread_id,status,phase,handoff_status,started_at,created_at,updated_at,
-        launch_surface,launch_package_version,launch_plugin_version,launch_kind,include_dependencies)
+        launch_surface,launch_package_version,launch_plugin_version,launch_kind,include_dependencies,instruction_digest)
       VALUES ($scanId,$workspaceId,$target,$generation,$path,$revision,
         $snapshot,$device,$inode,$volume,$scopes,$scope,$mode,
         $diff,$base,$head,$digest,$scanDir,$model,$effort,
         $summary,$context,$owner,'running',$phase,$handoff,$now,$now,$now,
-        $surface,$version,$plugin,$kind,$includeDependencies)`,
+        $surface,$version,$plugin,$kind,$includeDependencies,$instructions)`,
   ).run({
     ...scanValues(args),
     scanId,
@@ -200,6 +204,7 @@ export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
     surface: cli ? cli.surface : "plugin",
     version: cli?.packageVersion ?? null,
     plugin: loadedPluginVersion(),
+    instructions: args.instructions,
   });
   db.prepare(
     "INSERT INTO scan_progress(scan_id,review_items_total,review_items_completed,reportable_findings_count,updated_at) VALUES (?,0,0,0,?)",

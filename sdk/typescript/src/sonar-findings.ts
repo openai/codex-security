@@ -18,8 +18,14 @@ import {
 } from "./scanner-import.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
+const sourceLine = z.number().nullable();
 const sonarFormat = "sonar-issues/v1";
-const captureText = z.string().refine((value) => Boolean(value.trim()));
+const captureText = z
+  .string()
+  .refine(
+    (value) => Boolean(value.trim()),
+    "Sonar capture text must not be blank.",
+  );
 const captureSchema = z.object({
   format: z.literal(sonarFormat),
   server: captureText,
@@ -30,7 +36,10 @@ const captureSchema = z.object({
   repositoryUrl: captureText.optional(),
   projectBase: z
     .string()
-    .refine((path) => path === "" || relativePath(path) === path)
+    .refine(
+      (path) => path === "" || relativePath(path) === path,
+      "Use a repository-relative projectBase with forward slashes and no '..' segments, or an empty string for the repository root.",
+    )
     .optional(),
   pages: z.array(z.unknown()).min(1),
   queryPageCounts: z.array(z.int().positive()).min(1).optional(),
@@ -154,7 +163,7 @@ export function sonarRepositoryUrls(
   return urls;
 }
 
-const pagingSchema = z.object({
+export const sonarPagingSchema = z.object({
   pageIndex: z.int().positive(),
   pageSize: z.int().positive(),
   total: z.int().nonnegative(),
@@ -177,13 +186,27 @@ export function mergeSonarIssueScope(scope: SonarScope, issue: NativeRecord) {
 function readPage(value: unknown) {
   const page = record(value, "Sonar issue search page");
   return {
-    paging: pagingSchema.parse(page["paging"]),
+    paging: sonarPagingSchema.parse(page["paging"]),
     issues: array(page["issues"], "Sonar issues").map((issue) =>
       record(issue, "Sonar issue"),
     ),
     components: indexByKey(page["components"], "Sonar component"),
     rules: indexByKey(page["rules"], "Sonar rule"),
   };
+}
+
+export function matchesSonarPage(
+  paging: z.infer<typeof sonarPagingSchema>,
+  index: number,
+  count: number,
+  { pageSize, total } = paging,
+) {
+  return (
+    paging.pageIndex === index &&
+    paging.pageSize === pageSize &&
+    paging.total === total &&
+    count === Math.min(pageSize, total - (index - 1) * pageSize)
+  );
 }
 
 function completeQueryPages(values: unknown[]) {
@@ -196,11 +219,7 @@ function completeQueryPages(values: unknown[]) {
     pages.length !== Math.max(1, Math.ceil(first.total / first.pageSize)) ||
     pages.some(
       ({ paging, issues }, i) =>
-        paging.pageIndex !== i + 1 ||
-        paging.total !== first.total ||
-        paging.pageSize !== first.pageSize ||
-        issues.length !==
-          Math.min(first.pageSize, first.total - i * first.pageSize),
+        !matchesSonarPage(paging, i + 1, issues.length, first),
     )
   )
     throw new Error(
@@ -348,7 +367,7 @@ export function normalizeSonarFindings(
     ...scope,
     repositoryUrl: repository,
   };
-  return normalizeScannerFindings(
+  const result = normalizeScannerFindings(
     rows,
     ({ issue, page }, id) => {
       const component = requiredText(
@@ -370,11 +389,18 @@ export function normalizeSonarFindings(
           ? null
           : record(issue["textRange"], "Sonar issue textRange");
       const line = range?.["startLine"] ?? issue["line"] ?? null;
+      const endLine = path
+        ? sourceLine.parse(range?.["endLine"] ?? null)
+        : null;
       const rule = requiredText(issue["rule"], "Sonar issue rule");
       const descriptor = page.rules.get(rule);
       const name = text(descriptor?.["name"]);
-      const updated = text(issue["updateDate"]);
       const severity = securitySeverity(issue);
+      const updated = text(issue["updateDate"]);
+      // Date.parse rolls impossible days into the next month. Check the
+      // reported day before applying Sonar's offset, which can cross midnight.
+      if (updated && !z.regexes.date.test(updated.trimStart().slice(0, 10)))
+        throw new Error("Invalid Sonar updateDate.");
       return {
         title: name ?? rule,
         severity,
@@ -388,7 +414,7 @@ export function normalizeSonarFindings(
               scope.pullRequest,
             )
           : null,
-        locations: path ? [{ path, line }] : [],
+        locations: path ? [{ path, line: sourceLine.parse(line) }] : [],
         branch: scope.branch ?? null,
         source_updated_at: updated
           ? Math.floor(Date.parse(updated) / 1000)
@@ -399,7 +425,7 @@ export function normalizeSonarFindings(
           repository: { url: repository },
           source_status: text(issue["issueStatus"]) ?? text(issue["status"]),
           rule: { id: rule, name },
-          code: { end_line: path ? (range?.["endLine"] ?? null) : null },
+          code: { end_line: endLine },
         },
         source_data: structuredClone({
           ...context,
@@ -411,8 +437,8 @@ export function normalizeSonarFindings(
     },
     ({ issue }) => requiredText(issue["key"], "Sonar issue key"),
     target,
-    { report: context },
-  ) as ExternalFindings & { report: typeof context };
+  );
+  return Object.assign(result, { report: context });
 }
 
 export const readSonarFindings = scannerJsonReader(normalizeSonarFindings);

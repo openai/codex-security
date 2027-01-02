@@ -13,11 +13,29 @@ Each match with readable source becomes a [lead](lead-scans.md). An extra
 reviewer traces calls from your application to the affected code and adds
 findings to your Standard scan report.
 
+Under the [bundled severity rubric](cli.md#choose-a-severity-rubric), a crash
+in a dependency alone does not establish control of the calling service.
+Evidence of that control can support High on the tested build. Critical also
+requires evidence that an external attacker can achieve the same result on
+a reachable deployment.
+
 With a resolved dependency and a second distinct lead, the CLI saves both reviews and starts one
 fresh reviewer to check for [attack chains](lead-scans.md#check-for-chains).
 This uses more of the scan's time and cost budget.
 
+On Desktop, enabling **Dependencies** includes this chain check in the
+Standard scan's attack-path review. The report explains how the issues
+connect or why the reviewer ruled out a chain. If a check is blocked, the
+report names the path that remains unverified and what evidence is missing.
+If the scanner can't tell whether an advisory applies to an installed version,
+it saves the version and advisory together so you can check that comparison.
+
 ## Export matches for review
+
+If the checkout contains a recognized but unsupported lockfile such as
+`poetry.lock` or `yarn.lock`, `cs dependency alerts` warns on stderr. An
+empty SARIF report does not rule out vulnerabilities in releases listed only
+in those files.
 
 To see which advisories match without calling a model, export them as SARIF.
 
@@ -52,6 +70,24 @@ had readable source. By default, the scan warns once and skips matches without
 source. Use `--on-lead-resolution-failure=fail` to stop before Standard starts
 if any match lacks source.
 
+For a relative pnpm tarball path such as `codec/download/codec-1.0.0.tgz`,
+Codex checks the locked name and version against public npm advisories when
+both match the path. To establish the public npm source, `resolution.registry`
+must point to `https://registry.npmjs.org/` and any host in the package ID
+must agree. A host alone does not identify the base URL for a relative path.
+The alert flags the version if any copy with a relative tarball lacks this
+evidence. Check the project's registry and confirm the installed package
+matches the public release before acting on the advisory.
+
+`uv.lock` records the index that each release came from. Only releases from PyPI
+are checked, because a private index can reuse a public package name. If your
+project locks through a mirror or a company index, a warning counts the skipped
+releases and names the index. With `--on-lead-resolution-failure=fail`, the
+scan stops if any of these releases remain unchecked. For a trusted project,
+run `uv sync` inside the project. An installed copy counts toward the nearest
+`uv.lock` above it. Matching names and versions in other projects do not
+show which release this project installed.
+
 To supply your own advisories, [pass a SARIF report with `--leads`](lead-scans.md#use-a-sarif-report).
 
 [`cs validate CVE-2019-10744`](validation.md#check-a-dependency) runs an
@@ -68,4 +104,13 @@ full-repository Standard scan. Omit it to keep the default scan behavior.
 The SDK downloads public OSV archives by ecosystem and matches versions
 locally. The scan reviews matches alongside the code audit. An advisory match
 alone does not establish a finding. Missing source and failed downloads are
-coverage gaps. The code audit can still finish.
+coverage gaps. If one ecosystem's archive is unavailable, the app records
+the gap and keeps matches from the other archives it checked. The code
+audit can still finish. The completed report flags incomplete dependency
+coverage. Check `dependency-review/index.json` in the scan directory for
+the available matches and lookup diagnostics.
+
+Repeated starts of the same scan wait for dependency preparation and reuse
+its saved outcome. If the app cancels the request before that outcome is
+saved, joining the scan retries preparation. Start a new scan to refresh
+completed evidence or retry a recorded download failure.

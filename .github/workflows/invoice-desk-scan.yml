@@ -75,7 +75,7 @@ jobs:
       - name: Populate CLI package download cache
         if: steps.target.outputs.sha != '' && steps.cache.outputs.cache-hit != 'true'
         working-directory: ${{ runner.temp }}
-        run: |
+        run: &install-cli |
           npm install --prefix "$RUNNER_TEMP/codex-security-cli" \
             --cache "$RUNNER_TEMP/invoice-desk-npm-cache" --prefer-offline \
             --ignore-scripts --no-audit --no-fund \
@@ -127,20 +127,7 @@ jobs:
         id: install
         working-directory: ${{ runner.temp }}
         shell: bash
-        run: |
-          npm install --prefix "$RUNNER_TEMP/codex-security-cli" \
-            --cache "$RUNNER_TEMP/invoice-desk-npm-cache" --prefer-offline \
-            --ignore-scripts --no-audit --no-fund \
-            --registry=https://registry.npmjs.org/ \
-            "@openai/codex-security@$CODEX_SECURITY_VERSION"
-          if [[ -f "$RUNNER_TEMP/codex-security-cli/node_modules/@openai/codex-security/_bundled_plugin/scripts/workbench_db.py" ]]; then
-            echo "legacy=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Set up Python for older CLI releases
-        if: steps.install.outputs.legacy == 'true'
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
+        run: *install-cli
       - name: Check out the exact source commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

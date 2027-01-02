@@ -76,7 +76,7 @@ async function render() {
     );
 }
 
-const [action, file, output] = process.argv.slice(2);
+const [action, file, output, cache] = process.argv.slice(2);
 switch (action) {
   case "key":
     assert.equal(
@@ -91,8 +91,8 @@ switch (action) {
     const lock = JSON.parse(read(file));
     checkLock(action, lock.contents);
     if (action === "builder" && output) {
-      // Download and pin the exact package list we just authenticated.
-      await snapshot(lock, output);
+      // Reuse the segments apko downloaded while creating this lock.
+      await snapshot(lock, output, cache);
       console.log(
         lock.contents.packages
           .map((p: Apk) => p.name + "=" + p.version)

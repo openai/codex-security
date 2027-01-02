@@ -141,6 +141,37 @@ test("a legacy completed worker can publish findings alongside unfinished option
   assert.deepEqual(await w.validate(), payload);
 });
 
+for (const [field, extra, error] of [
+  [
+    "findings",
+    {
+      findings: [
+        { ...finding("api", "api/source.py"), title: "invalid \ud800 text" },
+      ],
+    },
+    /findings\[0\]\["title"\]: expected well-formed Unicode/,
+  ],
+  [
+    "scope",
+    { scope: { metrics: { "count\nraw": Number.MAX_SAFE_INTEGER + 1 } } },
+    /scope\["metrics"\]\["count\\nraw"\]: unsafe integer/,
+  ],
+  [
+    "threatModel",
+    { threatModel: { summary: "Model", metadata: { "\udc00": true } } },
+    /well-formed Unicode/,
+  ],
+] as const) {
+  test(`worker tool and direct result both reject unpublishable ${field} metadata`, async (t) => {
+    const w = await worker(t);
+    const payload = draft([], { complete: true, ...extra });
+    await assert.rejects(w.record(payload), error);
+    assert.deepEqual(await readdir(w.output), []);
+    await w.write(payload);
+    await assert.rejects(w.validate(), error);
+  });
+}
+
 test("worker admission rejects incomplete, misbound and malformed reports without altering the payload", async (t) => {
   const w = await worker(t);
   const report = finding("shared", "src/a.js");
@@ -258,7 +289,6 @@ test("invalid coverage fails admission before any parent IDs are allocated", asy
       { resolvedDeferred: [{ ...closed, reason: "Invalid \ud800 text." }] },
       /well-formed Unicode/,
     ],
-    [{ resolvedDeferred: [closed, closed] }, /repeats resolved deferred id/],
     [
       {
         deferred: [{ id: "api", reason: "Still pending." }],

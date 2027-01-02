@@ -1,37 +1,42 @@
-import { mkdir, readdir, rename, symlink } from "node:fs/promises";
+import { mkdir, readdir, rename, symlink, unlink } from "node:fs/promises";
 import { writeJson } from "./support/json.js";
-import { git } from "./git-fixture.js";
-import { useTestDirectory } from "./support/temporary-directories.js";
+import { localFindingsFixture } from "./external-findings-local-helpers.js";
 import { join, sep } from "node:path";
-import { afterEach, expect, mock, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 import modelscan from "../../../examples/modelscan/report.json";
 import { main } from "../src/cli.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import { readLocalExternalFindings } from "../src/external-findings-local.js";
+import {
+  prepareNormalizedLocalImport,
+  readLocalExternalFindings,
+} from "../src/external-findings-local.js";
+import { runWorkbench } from "../src/runtime.js";
 import { rejecting } from "./support/errors.js";
 import {
   dependencies,
   FakeSignals,
   mustNotInitializeCodex,
 } from "./cli-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { opengrepJson } from "./support/opengrep-import-fixtures.js";
+import { trivyReport } from "./support/trivy-import-fixtures.js";
 import {
   inspectorReport,
   inspectorRepositoryUrl,
 } from "./support/inspector-import-fixtures.js";
 
-const temporaryDirectory = useTestDirectory(afterEach, "local-import-cli-");
-
 const url = "https://github.com/example/project";
-const readback = ["findings", "imported", "example project"];
+const repositoryName = "example project";
+const readback = ["findings", "imported", repositoryName];
 async function fixture(provider = "wiz", destination = "local") {
-  const root = await temporaryDirectory();
-  const repository = join(root, "example project");
-  await mkdir(repository);
-  git(repository, "init", "--quiet");
-  git(repository, "remote", "add", "origin", url + ".git");
-  const file = join(root, "selected.json");
+  const checkout = await localFindingsFixture({
+    repositoryName,
+    remote: url + ".git",
+  });
+  const { root } = checkout;
+  const filename = "selected.json";
+  const file = join(root, filename);
   const record = {
     id: "vendor-finding-1",
     name: "CVE-2026-0001",
@@ -49,17 +54,15 @@ async function fixture(provider = "wiz", destination = "local") {
   };
   const write = (input: unknown) => writeJson(file, input);
   const signals = new FakeSignals();
-  const state = join(root, "state");
   const deps = {
     ...dependencies({
       currentDirectory: root,
       signals,
       environment: {
-        ...process.env,
+        ...checkout.environment,
         HOME: join(root, "home"),
         USERPROFILE: join(root, "home"),
         CODEX_HOME: join(root, "codex"),
-        CODEX_SECURITY_STATE_DIR: state,
         CODEX_SECURITY_CLOUD_BASE_URL: "invalid-cloud-url",
       },
       onConfig: mustNotInitializeCodex,
@@ -70,25 +73,22 @@ async function fixture(provider = "wiz", destination = "local") {
   const command = [
     "publish",
     "findings",
-    "selected.json",
+    filename,
     "--to",
     destination,
     "--repository",
-    destination === "local" ? "example project" : "example/project",
+    destination === "local" ? repositoryName : "example/project",
     "--provider",
     provider,
     "--source-key",
     "tenant-example/findings",
     ...(provider === "opengrep" ? ["--source-repository-url", url] : []),
   ];
-  async function run(args: string[], exit = 0, tty = false) {
-    const { stdout, stderr, runCli } = createCliTest(main, { stdout: tty });
-    expect(await runCli(args, deps), stderr.text()).toBe(exit);
-    return { stdout: stdout.text(), stderr: stderr.text() };
+  function run(args: string[], exit = 0, tty = false) {
+    return expectCliExit(exit, args, deps, { stdout: tty });
   }
   return {
-    root,
-    repository,
+    ...checkout,
     file,
     record,
     deps,
@@ -99,7 +99,7 @@ async function fixture(provider = "wiz", destination = "local") {
     json: async (args: string[], exit = 0) =>
       JSON.parse((await run([...args, "--format=json"], exit)).stdout),
     requireNoState: async () =>
-      expect(readdir(state)).rejects.toThrow("ENOENT"),
+      expect(readdir(checkout.stateDirectory)).rejects.toThrow("ENOENT"),
   };
 }
 
@@ -112,15 +112,19 @@ test.each([
   { scanned: { total_scanned: -1 } },
   { skipped: { total_skipped: 0.5 } },
 ])("ModelScan rejects inconsistent counts in %j", async (counts) => {
-  const f = await fixture("modelscan");
+  await using f = await fixture("modelscan");
   await f.write({ summary: { ...modelscan.summary, ...counts }, issues: [] });
   const args = [...f.command, "--source-repository-url", url, "--dry-run"];
   expect((await f.json(args, 2)).error).toContain("total_");
 });
 
 test("ModelScan distinguishes no coverage, a clean scan and partial findings", async () => {
-  const f = await fixture("modelscan");
+  await using f = await fixture("modelscan");
   const args = [...f.command, "--source-repository-url", url, "--dry-run"];
+  await f.write({ summary: modelscan.summary, issues: [], errors: [] });
+  expect(await f.json(args, 2)).toMatchObject({
+    error: expect.stringContaining("total_scanned or scanned_files"),
+  });
   const summary = { ...modelscan.summary, scanned: { total_scanned: 0 } };
   await f.write({ summary, issues: [], errors: [] });
   expect(await f.json(args, 2)).toMatchObject({
@@ -161,7 +165,7 @@ test("ModelScan distinguishes no coverage, a clean scan and partial findings", a
 test.each(["local", "cloud"])(
   "zero-record OpenGrep imports to %s preserve scanner diagnostics",
   async (destination) => {
-    const f = await fixture("opengrep", destination);
+    await using f = await fixture("opengrep", destination);
     const input = { ...opengrepJson(), results: [] };
     await f.write(input);
     expect(await f.json([...f.command, "--dry-run"], 2)).toMatchObject({
@@ -192,7 +196,7 @@ test.each(["local", "cloud"])(
 );
 
 test("a local preview, declined confirmation or excluded batch does not open the workbench", async () => {
-  const f = await fixture();
+  await using f = await fixture();
   await f.write([f.record]);
   const preview = await f.run([...f.command, "--dry-run", "--json"]);
   expect(preview.stderr).toBe("");
@@ -230,7 +234,7 @@ test("a local preview, declined confirmation or excluded batch does not open the
 });
 
 test("a partial local import stores only accepted findings and updates their existing identities", async () => {
-  const f = await fixture();
+  await using f = await fixture();
   const first = createCliTest(main);
   await f.write([
     f.record,
@@ -294,7 +298,7 @@ test("a partial local import stores only accepted findings and updates their exi
 });
 
 test("Inspector CLI binds an opaque project to the operator's ARN and repository URL", async () => {
-  const f = await fixture("inspector");
+  await using f = await fixture("inspector");
   const report = inspectorReport();
   const finding = report.findings[0]!;
   const resource = finding.resources[0]!;
@@ -343,7 +347,7 @@ test("Inspector CLI binds an opaque project to the operator's ARN and repository
 });
 
 test("CLI stores OpenGrep evidence as unassessed Semgrep and names the scanner on readback", async () => {
-  const f = await fixture("opengrep");
+  await using f = await fixture("opengrep");
   const report = opengrepJson();
   report.results[0]!.extra.message =
     "Synthetic finding\nAdditional scanner detail";
@@ -377,8 +381,79 @@ test("CLI stores OpenGrep evidence as unassessed Semgrep and names the scanner o
   );
 });
 
+test("the terminal groups imported packages only when their primary advisory is known", async () => {
+  await using f = await fixture("trivy");
+  await f.write(trivyReport());
+  await f.json([...f.command, "--trivy-scan-root", ".", "--yes"]);
+  const id = "CVE-2099-0001";
+  const ghsa = "GHSA-2345-6789-cfgh";
+  function grype(
+    source_finding_id: string,
+    advisory_ids: string[],
+    source_data = {},
+  ) {
+    return {
+      source_finding_id,
+      evidence: {
+        title: "Synthetic dependency",
+        severity: "high" as const,
+        advisory_ids,
+        packages: [
+          { name: "example" },
+          { name: "other", fixed_versions: [" "] },
+        ],
+        source_data,
+      },
+    };
+  }
+  const match = { vulnerability: { id: ` ${id} ` } };
+  const findings = [
+    grype("omitted-primary", [ghsa], { match }),
+    grype("ambiguous", [ghsa, id]),
+    grype("conflict", [ghsa, id], { match, vulnerability: { id: ghsa } }),
+    grype("reordered", [ghsa, id.toLowerCase()], { match }),
+    grype("single-id", [id]),
+    grype("direct", [ghsa, id], { vulnerability: { id: ghsa.toUpperCase() } }),
+    grype("duplicates", [ghsa, ghsa.toUpperCase()]),
+  ];
+  const prepared = await prepareNormalizedLocalImport(
+    { findings, read: findings.length, excluded: [] },
+    { repository: f.repository, provider: "grype", sourceKey: "sample" },
+    { environment: f.deps.environment },
+  );
+  await prepared.import();
+  const { stdout } = await f.run(readback, 0, true);
+  const [grouped, other] = stdout.split("Other imported findings");
+  expect(grouped).toContain(`${id} · 3 package findings`);
+  expect(grouped).toContain(`${ghsa} · 2 package findings`);
+  expect(grouped).toContain("Source: trivy");
+  expect(grouped).toContain(
+    "Source to confirm: package-lock.json\n  Once confirmed: Generate a patch",
+  );
+  expect(grouped).toContain(
+    "Package: other\n  Next: Identify the consuming repository and build input.\n  Once confirmed: Investigate exposure",
+  );
+  expect(grouped).toContain("Finding ID: reordered");
+  expect(grouped).toContain("Finding ID: single-id");
+  expect(other).toContain("Finding ID: omitted-primary");
+  expect(other).toContain("Finding ID: ambiguous");
+  expect(other).toContain("Finding ID: conflict");
+  expect(other).not.toContain("Once confirmed:");
+  const saved = await f.json(readback);
+  expect(saved.findings).toHaveLength(findings.length + 1);
+  expect(saved.findings).toContainEqual(
+    expect.objectContaining({
+      sourceFindingId: "reordered",
+      evidence: expect.objectContaining({
+        advisory_ids: [ghsa, id.toLowerCase()],
+      }),
+      assessment: { state: "not_assessed" },
+    }),
+  );
+});
+
 test("the terminal summarizes only known package fields while machine output preserves details", async () => {
-  const f = await fixture();
+  await using f = await fixture();
   const reference = "https://github.com/example/project/alerts/42";
   const fileUrl =
     "https://github.com/example/project/blob/test-fixture/src/app.ts";
@@ -391,6 +466,7 @@ test("the terminal summarizes only known package fields while machine output pre
   const evidence = {
     title: "Dependency\nissue",
     severity: "high",
+    advisory_ids: ["CVE-2099-0001"],
     url: reference,
     details: { kind: "sast", repository: { url }, file_url: reference },
     packages: [pkg],
@@ -438,35 +514,52 @@ test("the terminal summarizes only known package fields while machine output pre
   expect((await f.run(readback)).stdout).toContain("vendorField");
 });
 
-test.skipIf(process.platform === "win32")(
-  "imported readback labels the repository used for an empty query after an alias changes",
-  async () => {
-    const f = await fixture();
-    const other = join(f.root, "other");
-    for (const repo of [f.repository, other])
-      await mkdir(join(repo, "child"), { recursive: true });
-    const entry = join(f.root, "entry");
-    await mkdir(entry);
-    const link = join(entry, "link");
-    const replacement = join(entry, "replacement");
-    await symlink(join(f.repository, "child"), link);
-    await symlink(join(other, "child"), replacement);
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(["findings", "imported", `${link}${sep}..`, "--json"], {
-        ...f.deps,
-        readLocalExternalFindings: async (selection, settings) => {
-          await rename(replacement, link);
-          return readLocalExternalFindings(selection, settings);
-        },
-      }),
-    ).toBe(0);
-    expect(JSON.parse(cli.stdout.text())).toEqual({
-      repository: other,
-      findings: [],
-    });
-  },
-);
+test("imported readback labels the repository used for an empty query after an alias changes", async () => {
+  await using f = await fixture();
+  const other = join(f.root, "other");
+  for (const repo of [f.repository, other])
+    await mkdir(join(repo, "child"), { recursive: true });
+  const entry = join(f.root, "entry");
+  await mkdir(entry);
+  const link = join(entry, "link");
+  const replacement = join(entry, "replacement");
+  const windows = process.platform === "win32";
+  const pointTo = (repo: string, path: string) =>
+    symlink(
+      windows ? repo : join(repo, "child"),
+      path,
+      windows ? "junction" : "dir",
+    );
+  await pointTo(f.repository, link);
+  await pointTo(other, replacement);
+  const query = mock(runWorkbench);
+  const cli = await expectCliExit(
+    0,
+    ["findings", "imported", windows ? link : `${link}${sep}..`, "--json"],
+    {
+      ...f.deps,
+      readLocalExternalFindings: async (selection, settings) => {
+        if (windows) await unlink(link);
+        await rename(replacement, link);
+        return readLocalExternalFindings(selection, {
+          ...settings,
+          runWorkbench: query,
+        });
+      },
+    },
+  );
+  // Windows keeps the selected alias for display. Check the actual query too.
+  expect(query).toHaveBeenCalledTimes(1);
+  expect(query).toHaveBeenCalledWith(
+    expect.anything(),
+    ["read-external-findings"],
+    JSON.stringify({ repository: other }),
+  );
+  expect(JSON.parse(cli.stdout)).toEqual({
+    repository: windows ? link : other,
+    findings: [],
+  });
+});
 
 test.each([
   ["SIGINT", "json", 130],
@@ -474,7 +567,7 @@ test.each([
 ] as const)(
   "local imports and reads forward %s without persisting a record",
   async (signal, format, exit) => {
-    const f = await fixture();
+    await using f = await fixture();
     await f.write([f.record]);
     const aborted: AbortSignal[] = [];
     function interrupt(settings?: { signal?: AbortSignal }) {
@@ -510,7 +603,7 @@ test.each([
 );
 
 test("an immediate interruption stops readback before resolving a missing component", async () => {
-  const f = await fixture();
+  await using f = await fixture();
   const read = mock(readLocalExternalFindings);
   f.deps.readLocalExternalFindings = read;
   f.deps.addSignalListener = (signal, listener) => {

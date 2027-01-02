@@ -121,6 +121,7 @@ export function sourceForScan(database: DatabaseSync, scanId: string) {
     return;
   }
   const unavailable = {
+    committedSelection: () => undefined,
     absolutePath: (_path: string) => undefined,
     excerpt: (_locations: Location[]) => null,
   };
@@ -152,6 +153,21 @@ export function scanSource(
     if (resolved?.isWellFormed()) return resolved;
   }
   let reader: ReturnType<typeof sourceReader>;
+  function open() {
+    if (!reader && requested) {
+      const selected = checkout();
+      if (selected)
+        reader = sourceReader(
+          selected,
+          scan.path,
+          scan.revision,
+          requested.paths,
+          scan.scopes,
+          requested.legacyFiles,
+        );
+    }
+    return reader;
+  }
   let previous: string | undefined;
   let lines: string[] = [];
   function excerpt(locations: Location[]) {
@@ -173,26 +189,15 @@ export function scanSource(
         absolutePath(location.path) !== undefined,
     );
     if (!candidates.length) return null;
-    if (!reader) {
-      const selected = checkout();
-      if (!selected) return null;
-      reader = sourceReader(
-        selected,
-        scan.path,
-        scan.revision,
-        requested.paths,
-        scan.scopes,
-        requested.legacyFiles,
-      );
-      if (!reader) return null;
-    }
+    const source = open();
+    if (!source) return null;
     candidates.sort((a, b) => priority(a.role) - priority(b.role));
     for (const location of candidates) {
       try {
-        const id = reader.blob(location.path);
+        const id = source.blob(location.path);
         if (!id) continue;
         if (id !== previous) {
-          lines = linesOf(reader.read(id));
+          lines = linesOf(source.read(id));
           previous = id;
         }
         const result = numbered(lines, location);
@@ -205,6 +210,7 @@ export function scanSource(
   }
   return {
     absolutePath,
+    committedSelection: () => open()?.committedSelection(),
     excerpt(locations: Location[]) {
       try {
         return excerpt(locations);

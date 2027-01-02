@@ -2,10 +2,29 @@ import { parseJson } from "../helpers/json";
 import { basename } from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import { publicRecipe } from "./scan-metadata";
-import { isRecord } from "../record";
+import type { TargetKind } from "../models";
+import { isRecord, isStringList as isPathList } from "../record";
 import { cleanWorktreeDigest } from "./scan-source";
 
 type Row = Record<string, SQLOutputValue>;
+
+export function expectedCoverageMode(
+  scan: Pick<Row, "mode" | "diff_target_kind" | "recipe_json" | "scope">,
+  recipe?: ReturnType<typeof scanRecipe>,
+) {
+  if (scan.mode === "diff") {
+    const kind = scan.diff_target_kind;
+    if (kind === "range") return "branch_diff";
+    if (kind === "commit" || kind === "working_tree") return kind;
+    throw new Error(
+      "This migrated diff scan does not have a validated change set.",
+    );
+  }
+  const target = (recipe ?? scanRecipe(scan))?.target;
+  if (scan.scope !== "." || (isRecord(target) && target.kind === "paths"))
+    return "scoped_path";
+  return scan.mode === "deep" ? "deep_repository" : "repository";
+}
 
 export function storedDiffTarget(row: Row) {
   if (!row.diff_target_kind) return null;
@@ -19,7 +38,7 @@ export function storedDiffTarget(row: Row) {
   };
 }
 
-function allowedKinds(scan: Row) {
+function allowedKinds(scan: Row): TargetKind[] {
   if (scan.mode === "diff") return ["git_diff"];
   if (scan.target_revision === "unversioned") return ["directory_snapshot"];
   if (scan.target_snapshot_digest === null)
@@ -29,11 +48,7 @@ function allowedKinds(scan: Row) {
     : ["git_worktree"];
 }
 
-export function isPathList(value: unknown): value is string[] {
-  return (
-    Array.isArray(value) && value.every((path) => typeof path === "string")
-  );
-}
+export { isPathList };
 
 // Registration treats empty segments and "." as aliases, but preserves "..".
 export function registeredPathParts(path: string) {

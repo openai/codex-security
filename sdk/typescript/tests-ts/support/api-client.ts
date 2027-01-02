@@ -1,27 +1,6 @@
 import { CodexSecurity } from "../../src/api.js";
-import {
-  FIREWORKS_CODEX_PROVIDER,
-  OPENROUTER_CODEX_PROVIDER,
-  type JsonObject,
-} from "../../src/config.js";
+import type { JsonObject } from "../../src/config.js";
 import { throwing } from "./errors.js";
-
-export const EXTERNAL_PROVIDER_CASES = [
-  [
-    "OpenRouter",
-    "openrouter",
-    "OPENROUTER_API_KEY",
-    "anthropic/claude-sonnet-4.5",
-    OPENROUTER_CODEX_PROVIDER,
-  ],
-  [
-    "Fireworks AI",
-    "fireworks",
-    "FIREWORKS_API_KEY",
-    "accounts/fireworks/models/qwen3-235b-a22b",
-    FIREWORKS_CODEX_PROVIDER,
-  ],
-] as const;
 
 type ClientArguments = ConstructorParameters<typeof CodexSecurity>;
 type Dependencies = NonNullable<ClientArguments[1]>;
@@ -91,6 +70,7 @@ export function mockWorkbench(
   input?: string,
 ): JsonObject {
   if (args[0] === "list-scans") return { scans: [] };
+  if (args[0] === "list-unmatched-scan-pairs") return { batches: [] };
   if (args[0] === "register-cli-scan") {
     return mockScanRegistration(args, input);
   }

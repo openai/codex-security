@@ -1,7 +1,12 @@
-import { PatchScript } from "./support/multi-pass.js";
+import { requestMetadata } from "./support/request-metadata.js";
+import {
+  addSubmodule,
+  patchContext,
+  PatchScript,
+} from "./support/multi-pass.js";
 import { assessment } from "./support/patch-risk.js";
 import { afterEach, expect, test } from "bun:test";
-import { git, initGitFixture } from "./git-fixture.js";
+import { git, initGitFixture, trackLfsPointers } from "./git-fixture.js";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
@@ -11,6 +16,7 @@ import {
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
@@ -19,11 +25,8 @@ import { exportEnvironment } from "../src/artifact-export.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import type { LinearClientFactory } from "../src/linear.js";
 import type { JsonObject } from "../src/config.js";
-import {
-  main,
-  runCodexSkillCommand,
-  runRepositoryCommand,
-} from "../src/cli.js";
+import { main, runCodexSkillCommand } from "../src/cli.js";
+import { patchGitCommand as runRepositoryCommand } from "./support/patch-remote.js";
 import {
   capture,
   dependencies,
@@ -31,10 +34,9 @@ import {
   FakeSignals,
 } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const fixtures = createApiTestFixtures("patch test ");
-afterEach(fixtures.cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "patch test ");
 type TestDependencies = ReturnType<typeof dependencies>;
 type Run = TestDependencies["runCodex"];
 
@@ -44,7 +46,7 @@ const parallel = [finding, "--candidates", "2"];
 const checkExisting = [finding, "--candidates", "1", "--allow-no-patch"];
 
 async function fixture({ automaticModel = false } = {}) {
-  const root = await fixtures.temporaryDirectory();
+  const root = await temporaryDirectory();
   const repository = join(root, "source");
   const environment = {
     ...exportEnvironment(),
@@ -234,7 +236,7 @@ test("a TTY shows partial review progress before judgment and restores the curso
           expect(partial.match(/✓ \w+ review · 2\/2/gu)).toHaveLength(2);
           expect(partial.match(/· \w+ review · 1\/2/gu)).toHaveLength(1);
           expect(text).toContain("6/6 reviews complete");
-          expect(text).not.toContain("ACCEPTED");
+          expect(text).not.toContain("APPLIED");
           now = 84_000;
           for (const tick of timers.values()) tick();
           expect(io.stderr.text()).toEndWith("[01:24] Judging patch");
@@ -246,13 +248,13 @@ test("a TTY shows partial review progress before judgment and restores the curso
   );
   expect(exitCode, stderr).toBe(0);
   expect(stderr).toContain(
-    "[01:24] ACCEPTED · 9/10 · Round 1 of 1 · 1 file changed",
+    "[01:24] APPLIED · 9/10 · Round 1 of 1 · 1 file changed",
   );
   expect(stderr).not.toMatch(/\u001B\[[\d;]+m/u);
   expect(stderr).toContain("\u001B[?25h");
   expect(timers.size).toBe(0);
 
-  const report = stripVTControlCharacters(stderr).split("ACCEPTED").at(-1)!;
+  const report = stripVTControlCharacters(stderr).split("APPLIED").at(-1)!;
   expect(report).toContain("\n\nSummary\n  Changed value");
   expect(report).not.toContain("pr_description.md");
   expect(report).toContain(
@@ -260,7 +262,7 @@ test("a TTY shows partial review progress before judgment and restores the curso
   );
   const { feedback, justification, summary } = result.patches[0];
   expect(summary).toContain("pr_description.md");
-  expect(report).not.toContain(feedback);
+  expect(report).toContain(feedback);
   expect(report).not.toContain(justification);
   expect((await f.state()).rounds[0]).toMatchObject({
     attempts: expect.arrayContaining([
@@ -272,17 +274,19 @@ test("a TTY shows partial review progress before judgment and restores the curso
   });
 });
 
-test("serial repair by default reassesses earlier rounds before rejecting a patch", async () => {
+test("publishes the best reassessed patch even when all final scores fall below 7", async () => {
   const f = await fixture();
-  f.script.scores = [8, 6, 6, 6, 6];
-  const { exitCode, result, stderr } = await f.cli(serial);
-  expect(exitCode, stderr).toBe(1);
-  expect(result).toMatchObject({
-    ok: false,
-    mode: "multi-pass",
-    applied: false,
-    files: [],
-    patches: [{ status: "failed", rounds: 3, files: [] }],
+  f.script.scores = [8, 5, 4, 5, 6];
+  f.remote();
+  const { exitCode, result, stderr } = await runPatch(f, true);
+  expect(exitCode, stderr).toBe(0);
+  expect(result.pullRequest.url).toBe("https://example.test/review/1");
+  expect(result.patches[0]).toMatchObject({
+    status: "accepted",
+    rounds: 3,
+    acceptedRound: 2,
+    score: 6,
+    feedback: "Reviewed the diff.",
   });
   expect(f.turns).toHaveLength(17);
   expect(
@@ -290,19 +294,13 @@ test("serial repair by default reassesses earlier rounds before rejecting a patc
       (match) => Number(match[1]),
     ),
   ).toEqual([1, 2, 3, 1, 2]);
-  expect(stderr).toContain("NO PATCH · 3 rounds · 0 files changed");
-  expect(stderr).not.toMatch(/ACCEPTED|\u001B|\r/u);
-  const saved = await f.state();
-  expect(saved.accepted_patch_id).toBeNull();
-  expect(git(f.repository, "status", "--porcelain")).toBe("");
-  const retry = await f.cli(serial);
-  expect(retry.exitCode).toBe(exitCode);
-  expect(retry.result).toEqual(result);
-  expect(f.turns).toHaveLength(17);
-  expect(await f.state()).toEqual(saved);
+  expect(stderr).toContain("APPLIED · 6/10 · Round 2 of 3");
+  expect(stderr).toContain(result.patches[0].feedback);
+  expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 2\n");
+  expect((await f.state()).accepted_round).toBe(2);
 });
 
-test("explicit default round limit resumes at the judge after a missing candidate inspection", async () => {
+test("every candidate needs a successful tree inspection when resuming with the explicit default round limit", async () => {
   const f = await fixture();
   const path = join(dirname(f.repository), "finding.json");
   await writeFile(
@@ -314,28 +312,66 @@ test("explicit default round limit resumes at the judge after a missing candidat
   );
   f.script.omitOneTree = true;
   const first = await f.cli([path, "--candidates", "2"]);
-  expect(first.result.error.message).toContain("verify the applied trees");
+  expect(f.turns, first.stderr).toHaveLength(9);
+  const ids = Object.keys(patchContext({ prompt: f.turns.at(-1)! }).candidates);
+  expect(ids).toHaveLength(2);
+  async function rejected(reply: typeof first, missing: string[]) {
+    expect(reply.exitCode, reply.stderr).toBe(2);
+    const { applied, error } = reply.result;
+    expect(error.message).toContain("verify the applied trees");
+    expect(ids.filter((id) => error.message.includes(id))).toEqual(missing);
+    expect(applied).toBe(false);
+    expect(await readFile(join(f.repository, "value"), "utf8")).toBe("base\n");
+    expect((await f.state()).status).toBe("running");
+  }
+  // The judge selected the second candidate, but still had to inspect the first.
+  await rejected(first, [ids[0]!]);
   expect(first.stderr).toContain("Patching 1/1 · Broken value");
   expect(first.stderr).toContain("6/6 reviews complete");
-  expect(first.result.applied).toBe(false);
-  expect((await f.state()).status).toBe("running");
-  expect(f.turns).toHaveLength(9);
   expect(f.turns[0]).toContain("Broken value");
   expect(f.turns[0]).not.toContain("forged");
 
   f.script.omitOneTree = false;
-  f.turns.length = 0;
-  const { exitCode, result, stderr } = await f.cli([
-    path,
-    "--candidates",
-    "2",
-    "--max-rounds",
-    "3",
-  ]);
+  const run = f.script.run.bind(f.script);
+  async function retry(mode: "invalid" | "duplicate" | "valid") {
+    let firstOutput: string | undefined;
+    f.script.run = (input, emit) =>
+      run(input, (event) => {
+        const { item } = event["params"] as {
+          item: { aggregatedOutput: string; exitCode: number };
+        };
+        if (mode === "invalid" && firstOutput !== undefined) item.exitCode = 1;
+        else if (mode === "invalid")
+          item.aggregatedOutput = item.aggregatedOutput.replace(
+            / [0-9a-f]{40,64}/u,
+            (hash) => " " + "0".repeat(hash.length - 1),
+          );
+        firstOutput ??= item.aggregatedOutput;
+        if (mode === "duplicate") item.aggregatedOutput = firstOutput;
+        if (mode === "valid")
+          item.aggregatedOutput = [
+            "build log",
+            ...item.aggregatedOutput.split(/\r?\n/u),
+            "more output",
+          ].join("\r\n");
+        emit(event);
+      });
+    f.turns.length = 0;
+    const reply = await f.cli([path, "--candidates", "2", "--max-rounds", "3"]);
+    expect(f.turns, reply.stderr).toHaveLength(1);
+    expect(f.turns[0], mode).toContain("workspace_verification_command");
+    return reply;
+  }
+  // A wrong tree for the first and a failed command for the winner clear neither ID.
+  await rejected(await retry("invalid"), ids);
+  // The winner's marker from the first attempt must not carry over.
+  await rejected(await retry("duplicate"), [ids[1]!]);
+  const { exitCode, result, stderr } = await retry("valid");
   expect(exitCode, stderr).toBe(0);
-  expect(f.turns).toHaveLength(1);
-  expect(f.turns[0]).toContain("workspace_verification_command");
-  expect((await f.state()).status).toBe("accepted");
+  expect(await f.state()).toMatchObject({
+    status: "accepted",
+    accepted_patch_id: ids[1],
+  });
   expect(result).toMatchObject({
     applied: true,
     filesChanged: 1,
@@ -392,6 +428,16 @@ function reportFixed(
   return 0;
 }
 
+function reportVerification(
+  output: NonNullable<Parameters<Run>[1]>,
+  status: "fixed" | "still_vulnerable" | "inconclusive",
+  id = "finding-1",
+) {
+  const evidence = "Checked final " + id;
+  output.stdout.write(JSON.stringify({ results: [{ id, status, evidence }] }));
+  return 0;
+}
+
 function existingFixRun(codex: Run): Run {
   return async (args, output, env) => {
     if (output!.appServer!.patchSchema!["title"] === "SolverReport") {
@@ -404,22 +450,12 @@ function existingFixRun(codex: Run): Run {
   };
 }
 
-test("turning off existing-fix judgments starts a fresh patch run", async () => {
-  const f = await fixture();
-  const enabled = await f.cli(checkExisting, {
-    runCodex: existingFixRun(f.codex),
-  });
-  expect(enabled.result.patches[0].status).toBe("already_fixed");
-  const disabled = await f.cli([finding, "--candidates", "1"]);
-  expect(disabled.result.patches[0].status).toBe("accepted");
-  expect(f.turns[2]).not.toContain("already_fixed");
-});
-
-test("unanimous solver evidence still requires an independent inspection of the base on resume", async () => {
+test("requires independent base inspection on retry and a new solve without --allow-no-patch", async () => {
   const f = await fixture();
   const run = () => f.cli(checkExisting, { runCodex: existingFixRun(f.codex) });
   f.script.omitOneTree = true;
   const first = await run();
+  expect(first.exitCode, first.stderr).toBe(2);
   expect(first.result.error.message).toContain(
     "verify the applied trees for base",
   );
@@ -429,6 +465,12 @@ test("unanimous solver evidence still requires an independent inspection of the 
   expect(retry.exitCode, retry.stderr).toBe(0);
   expect(retry.result.patches[0].status).toBe("already_fixed");
   expect(f.turns).toHaveLength(3);
+
+  const disabled = await f.cli([finding, "--candidates", "1"]);
+  expect(disabled.exitCode, disabled.stderr).toBe(0);
+  expect(disabled.result.patches[0].status).toBe("accepted");
+  expect(f.turns[3]).not.toContain("already_fixed");
+  expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 1\n");
 });
 
 test("the judge can require a patch even when all solvers report an existing fix", async () => {
@@ -565,18 +607,108 @@ test.each([
   },
 );
 
-async function addSubmodule(repository: string) {
-  const dependency = join(repository, "dependency");
-  await mkdir(dependency);
-  initGitFixture(dependency, { guard: "safe\n" });
+test.each([
+  "clean",
+  "modified",
+  "ignored",
+  "nested",
+  "timestamp",
+  "assumed",
+] as const)(
+  "multi-pass publication checks %s submodule contents against the gitlink",
+  async (change) => {
+    const f = await fixture();
+    f.remote();
+    let guard = await addSubmodule(f.repository);
+    if (change === "nested" || change === "clean") {
+      guard = await addSubmodule(dirname(guard));
+      git(f.repository, "add", "dependency");
+      git(f.repository, "commit", "-qm", "Update dependency");
+    }
+    const before = git(f.repository, "rev-parse", "HEAD");
+    const child = dirname(guard);
+    const cached = change === "timestamp" || change === "assumed";
+    const contents = cached ? "fake\n" : "local guard\n";
+    if (change === "ignored") {
+      const excludes = join(dirname(f.repository), "excludes");
+      git(child, "config", "core.excludesFile", excludes);
+      await writeFile(excludes, "local\n");
+      guard = join(child, "local");
+    }
+    if (change === "clean") {
+      git(child, "config", "core.autocrlf", "true");
+      await writeFile(guard, "safe\r\n");
+      git(child, "add", "guard");
+    } else if (cached) {
+      const stamp = new Date("2025-01-01T00:00:00Z");
+      git(child, "config", "core.trustctime", "false");
+      await utimes(guard, stamp, stamp);
+      git(child, "update-index", "--refresh");
+      if (change === "assumed")
+        git(child, "update-index", "--assume-unchanged", "guard");
+      await writeFile(guard, contents);
+      await utimes(guard, stamp, stamp);
+    } else await writeFile(guard, contents);
+    const { result, exitCode, stderr } = await runPatch(f, true);
+    if (change === "clean") {
+      expect(exitCode, stderr).toBe(0);
+      expect(git(f.repository, "show", "HEAD:value")).toBe("fix 1");
+      return;
+    }
+    expect(exitCode, stderr).toBe(2);
+    expect(result.error.message).toContain("submodule");
+    expect(git(f.repository, "rev-parse", "HEAD")).toBe(before);
+    expect(f.turns).toHaveLength(0);
+    expect(await readFile(guard, "utf8")).toBe(contents);
+  },
+);
+
+test("private snapshots never run a submodule's clean filter", async () => {
+  const f = await fixture();
+  const guard = await addSubmodule(f.repository);
+  const child = dirname(guard);
+  const marker = join(child, ".git", "ran");
+  await mkdir(join(child, ".git", "info"), { recursive: true });
   await writeFile(
-    join(repository, ".gitmodules"),
-    '[submodule "dependency"]\n\tpath = dependency\n\turl = ./dependency.git\n',
+    join(child, ".git", "info", "attributes"),
+    "guard filter=fixture\n",
   );
-  git(repository, "-c", "advice.addEmbeddedRepo=false", "add", ".");
-  git(repository, "commit", "-qm", "Add local dependency");
-  return join(dependency, "guard");
-}
+  git(child, "config", "filter.fixture.clean", "echo ran > .git/ran && false");
+  git(child, "config", "filter.fixture.required", "true");
+  await utimes(guard, 1, 1);
+  const local = await f.cli(checkExisting, {
+    runCodex: existingFixRun(f.codex),
+  });
+  expect(local.exitCode, local.stderr).toBe(0);
+  const published = await f.cli([...serial, "--create-pr"]);
+  expect(published.exitCode, published.stderr).toBe(2);
+  expect(existsSync(marker)).toBe(false);
+  expect(await readFile(guard, "utf8")).toBe("safe\n");
+});
+
+test("a moved submodule commit invalidates a local existing-fix check", async () => {
+  const f = await fixture();
+  const guard = await addSubmodule(f.repository);
+  git(dirname(guard), "commit", "--allow-empty", "-qm", "Advance dependency");
+  const { exitCode, result } = await f.cli(checkExisting, {
+    runCodex: existingFixRun(f.codex),
+  });
+  expect(exitCode).toBe(2);
+  expect(result.error.message).toContain("checkout changed");
+});
+
+test("snapshots refuse lossy submodule names before updating the index", async () => {
+  const { refreshPatchFiles } = await import("../src/multi-pass/patch.js");
+  const commands: string[] = [];
+  const worktree = async (args: string[]) => {
+    commands.push(args[0]!);
+    return "160000 " + "0".repeat(40) + " 0\tchild-\uFFFD\0";
+  };
+  await expect(refreshPatchFiles(worktree, [":/"], "--update")).rejects.toThrow(
+    "submodule path",
+  );
+  expect(commands).toEqual(["ls-files"]);
+});
 
 test("submodule edits invalidate an already_fixed checkpoint without changing the parent commit", async () => {
   const f = await fixture();
@@ -644,18 +776,16 @@ test.each(["already_fixed", "review", "application"] as const)(
   },
 );
 
-test("an existing fix cannot hide another finding's rejection", async () => {
+test("a finding with no proposed patch still needs a confirmed existing fix", async () => {
   const f = await fixture();
-  f.script.scores = [6];
   const { exitCode, result } = await f.cli(
     [...checkExisting, "Other path", "--max-rounds", "1"],
     {
       async runCodex(args, output) {
-        if (
-          output!.appServer!.patchSchema!["title"] === "SolverReport" &&
-          output!.appServer!.prompt.includes(finding)
-        )
+        if (output!.appServer!.patchSchema!["title"] === "SolverReport")
           return reportFixed(output!);
+        f.script.confirmExistingFix =
+          output!.appServer!.prompt.includes(finding);
         return f.codex(args, output);
       },
     },
@@ -669,20 +799,139 @@ test("an existing fix cannot hide another finding's rejection", async () => {
   });
 });
 
-test("a saved batch publishes only its accepted winner and reports the rejection and existing fix", async () => {
-  const f = await fixture();
-  const root = f.repository;
-  f.remote();
-  await writeFile(join(root, "unrelated.ts"), "staged separately\n");
-  git(root, "add", "unrelated.ts");
-  const findings = fakeResult(["high", "high", "high"]).findings.findings.map(
+function savedScan(root: string, count: number) {
+  const findings = fakeResult(Array(count).fill("high")).findings.findings.map(
     (finding, index) => ({
       ...finding,
       occurrenceId: "occ_" + index,
       summary: "Sealed evidence " + index,
     }),
   );
-  f.script.scores = [7, 6];
+  return {
+    runWorkbench: async () => ({
+      scan: {
+        scanId: "example",
+        targetPath: root,
+        findings: findings as unknown as JsonObject[],
+      },
+    }),
+    readSavedFindings: async () => findings,
+  };
+}
+
+test("a pre-existing edit omitted from publication can invalidate even one accepted fix", async () => {
+  const f = await fixture();
+  const root = f.repository;
+  f.remote();
+  const head = git(root, "rev-parse", "HEAD");
+  await writeFile(join(root, "guard"), "required helper");
+  f.script.apply = async (directory) => {
+    expect(existsSync(join(directory, "guard"))).toBe(true);
+    await writeFile(join(directory, "value"), "fix uses guard\n");
+  };
+  const { exitCode, stderr, result } = await f.cli(
+    ["--scan", "example", "--create-pr"],
+    {
+      ...savedScan(root, 1),
+      async runCodex(args, output) {
+        if (output!.command !== "verify-fix") return f.codex(args, output);
+        const { directory } = output!.appServer!;
+        expect(existsSync(join(directory, "guard"))).toBe(false);
+        expect(await readFile(join(directory, "value"), "utf8")).toContain(
+          "fix uses guard",
+        );
+        return reportVerification(output!, "still_vulnerable", "occ_0");
+      },
+      async runRepositoryCommand(cmd, args, cwd, opts) {
+        expect(cmd).toBe("git");
+        return runRepositoryCommand(cmd, args, cwd, opts);
+      },
+    },
+  );
+  expect(exitCode, stderr).toBe(1);
+  expect(result.patches[0].finalVerification.status).toBe("still_vulnerable");
+  expect(result.applied).toBe(true);
+  expect(git(root, "rev-parse", "HEAD")).toBe(head);
+  expect(existsSync(join(root, "guard"))).toBe(true);
+});
+
+test("a later accepted patch can invalidate an existing fix", async () => {
+  const f = await fixture();
+  const { exitCode, result, stderr } = await f.cli(
+    [...checkExisting, "Other path"],
+    {
+      async runCodex(args, output) {
+        const session = output!.appServer!;
+        if (output!.command === "verify-fix") {
+          expect(await readFile(join(session.directory, "value"), "utf8")).toBe(
+            "fix 1\n",
+          );
+          return reportVerification(output!, "still_vulnerable");
+        }
+        if (
+          session.patchSchema!["title"] === "SolverReport" &&
+          session.prompt.includes(finding)
+        )
+          return reportFixed(output!);
+        return f.codex(args, output);
+      },
+    },
+  );
+  expect(exitCode, stderr).toBe(1);
+  expect(result.patches[0].finalVerification.status).toBe("still_vulnerable");
+  expect(result.applied).toBe(true);
+});
+
+test("a disjoint patch can invalidate an earlier fix via a shared guard", async () => {
+  const f = await fixture();
+  const root = f.repository;
+  await writeFile(join(root, "guard"), "admins only");
+  git(root, "add", "guard");
+  git(root, "commit", "-qm", "Shared guard");
+  let step = 0;
+  f.script.apply = async (directory) => {
+    if (++step === 1) {
+      expect(await readFile(join(directory, "guard"), "utf8")).toBe(
+        "admins only",
+      );
+      await writeFile(join(directory, "value"), "fix uses guard");
+    } else {
+      await writeFile(join(directory, "guard"), "allow guests");
+    }
+  };
+  const { exitCode, result, stderr } = await f.cli(
+    ["Restrict admin page", "Restore public page"],
+    {
+      async runCodex(args, output) {
+        if (output!.command !== "verify-fix") return f.codex(args, output);
+        const { directory } = output!.appServer!;
+        expect(await readFile(join(directory, "value"), "utf8")).toBe(
+          "fix uses guard",
+        );
+        expect(await readFile(join(directory, "guard"), "utf8")).toBe(
+          "allow guests",
+        );
+        return reportVerification(output!, "still_vulnerable");
+      },
+    },
+  );
+  expect(exitCode, stderr).toBe(1);
+  expect(result.patches).toMatchObject([
+    { files: ["value"], finalVerification: { status: "still_vulnerable" } },
+    { files: ["guard"] },
+  ]);
+  expect(result.applied).toBe(true);
+});
+
+test("a saved batch publishes the reviewed patch and reports unconfirmed and confirmed fixes", async () => {
+  const f = await fixture();
+  const root = f.repository;
+  f.remote();
+  const marker = "synthetic-staged-value";
+  await writeFile(join(root, "unrelated.ts"), `${marker}\n`);
+  git(root, "add", "unrelated.ts");
+  f.script.scores = [6];
+  f.script.feedback = `The main path is fixed.\n\nThe fallback still accepts ${marker}.`;
   const url = "https://example.test/review/1";
   const drafts: (readonly string[])[] = [];
   const publish: TestDependencies["runRepositoryCommand"] = async (
@@ -694,7 +943,7 @@ test("a saved batch publishes only its accepted winner and reports the rejection
     if (command === "git")
       return runRepositoryCommand(command, args, cwd, options);
     expect(command).toBe("gh");
-    if (args[1] === "list") return "";
+    if (args[1] === "list") return "[]";
     expect(args.slice(0, 3)).toEqual(["pr", "create", "--draft"]);
     drafts.push(args);
     return url;
@@ -712,20 +961,24 @@ test("a saved batch publishes only its accepted winner and reports the rejection
       "--create-pr",
     ],
     {
-      runWorkbench: async () => ({
-        scan: {
-          scanId: "example",
-          targetPath: root,
-          findings: findings as unknown as JsonObject[],
-        },
-      }),
-      readSavedFindings: async () => findings,
+      ...savedScan(root, 3),
       async runCodex(args, output) {
         if (
           output!.appServer!.patchSchema?.["title"] === "SolverReport" &&
-          output!.appServer!.prompt.includes("Sealed evidence 2")
-        )
+          !output!.appServer!.prompt.includes("Sealed evidence 0")
+        ) {
+          f.script.confirmExistingFix =
+            output!.appServer!.prompt.includes("Sealed evidence 2");
           return reportFixed(output!);
+        }
+        if (output!.command === "verify-fix") {
+          const session = output!.appServer!;
+          expect(existsSync(join(session.directory, "unrelated.ts"))).toBe(
+            false,
+          );
+          const id = session.prompt.includes("occ_0") ? "occ_0" : "occ_2";
+          return reportVerification(output!, "fixed", id);
+        }
         if (output?.telemetryCommand !== "assess-patch-risk")
           return f.codex(args, output);
         const { path, ...patch } = JSON.parse(
@@ -749,14 +1002,19 @@ test("a saved batch publishes only its accepted winner and reports the rejection
     },
   );
   expect(exitCode, stderr).toBe(1);
-  expect(f.turns).toHaveLength(13);
+  expect(f.turns).toHaveLength(12);
   expect(f.turns[0]).toContain("Sealed evidence 0");
   expect(result).toMatchObject({
     ok: false,
     scanId: "example",
     applied: true,
     patches: [
-      { status: "accepted", occurrenceId: "occ_0", score: 7 },
+      {
+        status: "accepted",
+        occurrenceId: "occ_0",
+        score: 6,
+        feedback: f.script.feedback,
+      },
       { status: "failed", occurrenceId: "occ_1" },
       { status: "already_fixed", occurrenceId: "occ_2", files: [] },
     ],
@@ -765,18 +1023,22 @@ test("a saved batch publishes only its accepted winner and reports the rejection
   });
   expect(git(root, "show", "HEAD:value")).toBe("fix 1");
   expect(git(root, "diff", "--cached", "--name-only")).toBe("unrelated.ts");
+  expect(git(root, "show", ":unrelated.ts")).toBe(marker);
   expect(git(root, "show", "--format=", "--name-only", "HEAD")).toBe("value");
-  const request = drafts[0]!.join(" ");
-  expect(request).toContain("7/10");
-  expect(request).toContain("Change the value.");
-  expect(request).not.toContain(fixedReport.summary);
-  expect(request).not.toMatch(/verified|Reviewed the diff/);
+  expect(stderr).toContain(f.script.feedback);
   const retry = () =>
     f.cli(["--resume-pr", result.pullRequest.branch], {
       runRepositoryCommand: publish,
     });
   expect((await retry()).result.pullRequest).toEqual(result.pullRequest);
   expect(drafts[1]).toEqual(drafts[0]);
+  const request = drafts[0]!.join(" ");
+  expect(request).toContain("Checked final occ_0");
+  expect(request).not.toContain("Checked final occ_2");
+  expect(request).not.toContain(fixedReport.summary);
+  expect(request).not.toContain(marker);
+  expect(request).not.toContain("6/10");
+  expect(request).not.toContain("verified");
   git(root, "commit", "--allow-empty", "--only", "-m", "Later change");
   expect((await retry()).exitCode).toBe(2);
   expect(drafts).toHaveLength(2);
@@ -799,7 +1061,7 @@ test("the earlier winner is applied at its reassessed score", async () => {
   expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 1\n");
   expect(stderr).toContain("8/10   Revise");
   expect(stderr).toMatch(/Round 1\/2.*7\/10.*Selected/u);
-  expect(stderr).toContain("ACCEPTED · 7/10 · Round 1 of 2");
+  expect(stderr).toContain("APPLIED · 7/10 · Round 1 of 2");
   expect(f.turns).toHaveLength(11);
 });
 
@@ -1055,19 +1317,38 @@ test.each([
   },
 );
 
-test("automatic solver model selection stays local to one turn", async () => {
-  const f = await fixture({ automaticModel: true });
-  const { exitCode, stderr } = await f.cli([finding], {
-    async runCodex(args, output) {
-      const session = output!.appServer!;
-      if (session.patchSchema!["title"] === "SolverReport")
-        session.onAutomaticPatchModel!("solver-model", "fixture");
-      else expect(args).not.toContain('model="solver-model"');
-      return f.codex(args, output);
-    },
-  });
-  expect(exitCode, stderr).toBe(0);
-});
+test.each([
+  [[], "gpt-6-sol", "gpt-6-sol", "gpt-6-sol"],
+  [["--model=shared", "--reviewer-model=review"], "shared", "review", "shared"],
+  [
+    ["--solver-model=solve", "--reviewer-model=review", "--judge-model=score"],
+    "solve",
+    "review",
+    "score",
+  ],
+] as const)(
+  "multi-pass selects the expected model for each role with %j",
+  async (flags, solver, reviewer, judge) => {
+    const f = await fixture({ automaticModel: true });
+    const expected = {
+      solver,
+      completeness: reviewer,
+      behavior: reviewer,
+      maintainability: reviewer,
+      judge,
+    };
+    const { exitCode, stderr } = await f.cli([finding, ...flags], {
+      async runCodex(args, output) {
+        const { patchRole, onAutomaticPatchModel } = output!.appServer!;
+        expect(args).toContain(`model="${expected[patchRole!]}"`);
+        expect(onAutomaticPatchModel).toBeUndefined();
+        return f.codex(args, output);
+      },
+    });
+    expect(exitCode, stderr).toBe(0);
+    expect(f.turns).toHaveLength(5);
+  },
+);
 
 test("one local finding reviews three HEAD candidates without scanning the working tree", async () => {
   const f = await fixture();
@@ -1140,6 +1421,77 @@ test.each(["HEAD", "touched file"])(
   },
 );
 
+function runPatch(f: Awaited<ReturnType<typeof fixture>>, publish: boolean) {
+  if (!publish) return f.cli();
+  return f.cli([finding, "--create-pr"], {
+    async runRepositoryCommand(cmd, args, cwd, options) {
+      if (cmd === "gh")
+        return args[1] === "list" ? "[]" : "https://example.test/review/1";
+      return runRepositoryCommand(cmd, args, cwd, options);
+    },
+  });
+}
+
+test.each([true, false])(
+  "multi-pass respects checkout line endings (publish=%p)",
+  async (publish) => {
+    const f = await fixture();
+    if (publish) f.remote();
+    const repo = f.repository;
+    const file = join(repo, "value");
+    git(repo, "config", "core.autocrlf", "true");
+    await writeFile(file, "base\r\n");
+    git(repo, "add", "value");
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    if (!publish) {
+      const existing = await f.cli(checkExisting, {
+        runCodex: existingFixRun(f.codex),
+      });
+      expect(existing.exitCode, existing.stderr).toBe(0);
+      expect(existing.result.patches[0].status).toBe("already_fixed");
+    }
+    const apply = f.script.apply.bind(f.script);
+    f.script.apply = async (directory) => {
+      expect(await readFile(join(directory, "value"), "utf8")).toBe("base\r\n");
+      await apply(directory);
+    };
+    const { exitCode, stderr } = await runPatch(f, publish);
+    expect(exitCode, stderr).toBe(0);
+    expect(await readFile(file, "utf8")).toBe("fix 1\r\n");
+    if (publish) {
+      expect(git(repo, "status", "--porcelain")).toBe("");
+      expect(git(repo, "cat-file", "-s", "HEAD:value")).toBe("6");
+    }
+  },
+);
+
+test.each([true, false])(
+  "multi-pass compares hydrated LFS assets by identity (publish=%p)",
+  async (publish) => {
+    const f = await fixture();
+    const repo = f.repository;
+    const file = join(repo, "asset.bin");
+    const data = trackLfsPointers(repo);
+    await writeFile(file, data);
+    const run = () =>
+      f.cli([...checkExisting, ...(publish ? ["--create-pr"] : [])], {
+        runCodex: existingFixRun(f.codex),
+      });
+    const clean = await run();
+    expect(clean.exitCode, clean.stderr).toBe(0);
+    expect(clean.result.patches[0].status).toBe("already_fixed");
+    expect(await readFile(file)).toEqual(data);
+    data[0] = 11;
+    await writeFile(file, data);
+    const edited = await run();
+    expect(edited.exitCode).toBe(2);
+    expect(edited.result.error.message).toContain(
+      publish ? "clean working tree" : "checkout changed",
+    );
+    expect(await readFile(file)).toEqual(data);
+  },
+);
+
 test.each([
   ["tracked", "value"],
   ["untracked", "dependency"],
@@ -1205,16 +1557,7 @@ test.each([
       if (source === "candidate")
         await writeFile(join(directory, ".gitattributes"), rule);
     };
-    const { exitCode, stderr } = await f.cli(
-      publish ? [finding, "--create-pr"] : serial,
-      {
-        async runRepositoryCommand(cmd, args, cwd, options) {
-          if (cmd !== "git")
-            return args[1] === "list" ? "" : "https://example.test/review/1";
-          return runRepositoryCommand(cmd, args, cwd, options);
-        },
-      },
-    );
+    const { exitCode, stderr } = await runPatch(f, publish);
     expect(exitCode, stderr).toBe(0);
     const metadata = await readdir(join(repo, ".git"));
     for (const marker of ["filter-ran", "monitor-ran", "index-hook-ran"])
@@ -1225,9 +1568,78 @@ test.each([
   },
 );
 
+test.skipIf(process.platform === "win32")(
+  "multi-pass verifies a symbolic link replacing a tracked directory",
+  async () => {
+    const f = await fixture();
+    const path = join(f.repository, "legacy");
+    await mkdir(path);
+    await writeFile(join(path, "handler"), "old\n");
+    git(f.repository, "add", ".");
+    git(f.repository, "commit", "-qm", "Track legacy handler");
+    f.script.apply = async (directory) => {
+      await writeFile(join(directory, "value"), "fix\n");
+      await rm(join(directory, "legacy"), { recursive: true });
+      await symlink("value", join(directory, "legacy"));
+    };
+    const { exitCode, stderr, result } = await f.cli();
+    expect(exitCode, stderr).toBe(0);
+    expect(result.applied).toBe(true);
+    expect(await readFile(path, "utf8")).toBe("fix\n");
+  },
+);
+
+test("a local multi-pass patch preserves a leading U+FEFF and excludes unrelated local work", async () => {
+  const f = await fixture();
+  const repo = f.repository;
+  const path = "\uFEFFnotes";
+  await writeFile(join(repo, "pending"), "staged");
+  git(repo, "add", "pending");
+  await writeFile(join(repo, "pending"), "unstaged");
+  await writeFile(join(repo, "local.txt"), "untracked");
+  const index = await readFile(join(repo, ".git", "index"));
+  const objects = git(repo, "count-objects", "-v");
+
+  f.script.scores = [0];
+  f.script.apply = async (directory) => {
+    for (const name of ["pending", "local.txt"])
+      await expect(readFile(join(directory, name))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    expect(await readFile(join(directory, "value"), "utf8")).toBe("base\n");
+    await writeFile(join(directory, "value"), "fix\n");
+    await writeFile(join(directory, path), "notes\n");
+  };
+  const { exitCode, stderr, result } = await f.cli(
+    [...serial, "--candidates", "1", "--max-rounds", "1"],
+    {
+      runCodex(...args) {
+        expect(requestMetadata(args[0])).toMatchObject({
+          codex_security_command: "patch",
+          codex_security_patch_mode: "multi-pass",
+        });
+        return f.codex(...args);
+      },
+    },
+  );
+  expect(exitCode, stderr).toBe(0);
+  expect(result).toMatchObject({
+    applied: true,
+    filesChanged: 2,
+    patches: [{ score: 0 }],
+  });
+  expect(result.files).toEqual(["value", path]);
+  expect(await readFile(join(repo, "value"), "utf8")).toBe("fix\n");
+  expect(await readFile(join(repo, path), "utf8")).toBe("notes\n");
+  expect(await readFile(join(repo, "pending"), "utf8")).toBe("unstaged");
+  expect(await readFile(join(repo, "local.txt"), "utf8")).toBe("untracked");
+  expect(await readFile(join(repo, ".git", "index"))).toEqual(index);
+  expect(git(repo, "count-objects", "-v")).toBe(objects);
+});
+
 test("an ignored checkout symlink cannot redirect the accepted patch", async () => {
   const { repository, script, cli } = await fixture();
-  const outside = await fixtures.temporaryDirectory();
+  const outside = await temporaryDirectory();
   const ignore = join(repository, ".gitignore");
   await writeFile(ignore, "generated\n");
   git(repository, "add", ".gitignore");
@@ -1269,6 +1681,14 @@ test("multi-pass batch snapshots preserve literal untracked names and local excl
   };
   const { exitCode, stderr } = await f.cli([...checkExisting, "Other path"], {
     async runCodex(args, output) {
+      if (output!.command === "verify-fix") {
+        const { directory } = output!.appServer!;
+        expect(existsSync(join(directory, "local-only"))).toBe(false);
+        expect(await readFile(join(directory, " [test]"), "utf8")).toBe(
+          "keep\n",
+        );
+        return reportVerification(output!, "fixed");
+      }
       if (f.turns.length === 1) return reportFixed(output!);
       return f.codex(args, output);
     },
@@ -1366,11 +1786,14 @@ test.each(["commit", "before push"] as const)(
       cwd,
       options,
     ) => {
-      if (cmd !== "git")
-        return args[1] === "list" ? "" : "https://example.test/review/1";
+      if (cmd !== "git") {
+        if (stage === "before push" && args[1] === "list")
+          f.signals.emit("SIGINT");
+        return args[1] === "list" ? "[]" : "https://example.test/review/1";
+      }
       if (args[0] === "push") pushes++;
       const result = await runRepositoryCommand(cmd, args, cwd, options);
-      if (args[0] === (stage === "commit" ? "update-ref" : "remote"))
+      if (stage === "commit" && args[0] === "update-ref")
         f.signals.emit("SIGINT");
       return result;
     };
@@ -1433,7 +1856,7 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
           ? "fix 2\n"
           : "base\n";
     f.script.apply = async (directory) => {
-      count++;
+      f.script.feedback = `Review of tree ${++count}`;
       await writeFile(
         join(directory, "value"),
         count === 1 ? "fix 1\n" : finalValue,
@@ -1458,18 +1881,8 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
             expect(
               await readFile(join(session.directory, second), "utf8"),
             ).toBe("fix 2\n");
-            output!.stdout.write(
-              JSON.stringify({
-                results: [
-                  {
-                    id: "finding-1",
-                    status,
-                    evidence: "Checked the final guard.",
-                  },
-                ],
-              }),
-            );
-            return 0;
+            if (status === "reverted") throw new Error("No changes to verify");
+            return reportVerification(output!, status);
           }
           if (session.patchSchema!["title"] === "ReviewResult") {
             output!.stdout.write(
@@ -1481,7 +1894,7 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
         },
         async runRepositoryCommand(cmd, args, cwd, opts) {
           if (cmd === "git") return runRepositoryCommand(cmd, args, cwd, opts);
-          if (args[1] === "list") return "";
+          if (args[1] === "list") return "[]";
           draft = args.join("\n");
           return "https://example.test/review/1";
         },
@@ -1510,7 +1923,9 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
     if (status !== "reverted")
       expect(result.patches[0].finalVerification.status).toBe(status);
     if (status === "fixed") {
-      expect(draft).toContain("Checked the final guard.");
+      expect(draft).toContain("Checked final finding-1");
+      expect(draft).not.toContain(result.patches[0].feedback);
+      expect(draft).toContain(result.patches[1].feedback);
       expect(draft.split("Change the value.")).toHaveLength(2);
       expect(
         git(
@@ -1572,42 +1987,6 @@ test("imported issues show distinct identifiers without exposing Linear credenti
     expect(f.turns[2 * i]).toContain("Synthetic evidence " + id);
   }
 });
-
-test.each(["wrong tree", "failed", "duplicate", "valid"] as const)(
-  "judge markers must match every successful inspection (%s)",
-  async (mode) => {
-    const f = await fixture();
-    const run = f.script.run.bind(f.script);
-    let first: string | undefined;
-    f.script.run = async (input, emit) =>
-      run(input, (event) => {
-        const item = (
-          event["params"] as {
-            item: { aggregatedOutput: string; exitCode: number };
-          }
-        ).item;
-        first ??= item.aggregatedOutput;
-        if (mode === "wrong tree")
-          item.aggregatedOutput = item.aggregatedOutput.replace(
-            / [0-9a-f]{40,64}/u,
-            " 0000",
-          );
-        if (mode === "failed") item.exitCode = 1;
-        if (mode === "duplicate") item.aggregatedOutput = first;
-        if (mode === "valid")
-          item.aggregatedOutput =
-            "build log\r\n" + item.aggregatedOutput + "\r\nmore output";
-        emit(event);
-      });
-    const { result, exitCode, stderr } = await f.cli(parallel);
-    if (mode === "valid") expect(exitCode, stderr).toBe(0);
-    else {
-      expect(exitCode).toBe(2);
-      expect(result.error.message).toContain("verify the applied trees");
-      expect(result.applied).toBe(false);
-    }
-  },
-);
 
 test("an accepted parallel checkpoint stores its winning diff once", async () => {
   const f = await fixture();
@@ -1683,13 +2062,14 @@ test.each([true, false])(
     };
     const run = () => f.cli([...parallel, "--allow-no-patch"], { runCodex });
     const first = await run();
-    expect(first.exitCode, first.stderr).toBe(confirmed ? 0 : 1);
+    expect(first.exitCode, first.stderr).toBe(0);
     expect(first.result.patches[0]).toMatchObject(
       confirmed
         ? { status: "already_fixed", rounds: 1 }
-        : { status: "failed", rounds: 3 },
+        : { status: "accepted", rounds: 3, acceptedRound: 1, score: 6 },
     );
     expect(f.turns).toHaveLength(confirmed ? 6 : 16);
+    if (!confirmed) await writeFile(join(f.repository, "value"), "base\n");
     expect((await run()).result).toEqual(first.result);
     expect(f.turns).toHaveLength(confirmed ? 6 : 16);
   },

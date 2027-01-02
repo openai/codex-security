@@ -1,51 +1,50 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { importPluginSource, importSource } from "./import-module.ts";
-import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
+import {
+  bundledMcpDefine,
+  importSource,
+  syncBuiltinMocks,
+} from "./import-module.ts";
+import {
+  createWorkbenchFixture,
+  holdWriterUntilLaunch,
+} from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
-const { registerCliScan } = (await importPluginSource(
+// Both registration paths must measure the same installed instructions.
+const { registerCliScan } = (await importSource(
   "src/workbench/scan-registration.ts",
+  { define: bundledMcpDefine("helpers") },
 )) as typeof import("../src/workbench/scan-registration.ts");
 const linux = { skip: process.platform !== "linux" };
+
+function standardRecipe(repository: string) {
+  return {
+    repository,
+    mode: "standard",
+    config: {},
+    target: { kind: "repository", paths: [] },
+  };
+}
 
 test(
   "overlapping CLI registrations share a target without losing either scan",
   linux,
   async (t) => {
-    const {
-      targetPath: repository,
-      scanRoot,
-      state,
-      openDatabase,
-    } = await createWorkbenchFixture(t);
-    const outputs = ["first", "second"].map((name) => join(scanRoot, name));
-    for (const dir of outputs)
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-    const registration = JSON.stringify({
-      recipe: {
-        repository,
-        mode: "standard",
-        config: {},
-        target: { kind: "repository", paths: [] },
-      },
-    });
+    const { prepareRegistration, dbPath, openDatabase } =
+      await createWorkbenchFixture(t);
+    const outputs = await Promise.all(
+      ["first", "second"].map((name) => prepareRegistration(name)),
+    );
     const [first, second] = await Promise.all(
-      outputs.map((scanDir) =>
-        registerCliScan(join(state, "workbench.sqlite3"), {
-          repository,
-          scanDir,
-          registration,
-        }),
-      ),
+      outputs.map((args) => registerCliScan(dbPath, args)),
     );
     assert.equal(first.targetId, second.targetId);
+    assert.equal(first.canSaveTimeBudgetStart, undefined);
     assert.notEqual(first.scanId, second.scanId);
     assert.equal(
       openDatabase().prepare("SELECT count(*) AS n FROM scans").get()!.n,
@@ -58,48 +57,17 @@ test(
   "SDK registration rejects a changed HEAD after waiting for a writer",
   linux,
   async (t) => {
-    const {
-      targetPath: repository,
-      scanRoot,
-      state,
-      command,
-      openDatabase,
-      commit,
-    } = await createRepositoryHistory(t);
+    const { prepareRegistration, dbPath, command, openDatabase, commit } =
+      await createRepositoryHistory(t);
     await command("database-info", {});
-    const scanDir = join(scanRoot, "fresh");
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const args = await prepareRegistration("fresh", { surface: "sdk" });
     const writer = openDatabase();
-    writer.exec("BEGIN IMMEDIATE");
-    let locked = true;
-    const { exec } = DatabaseSync.prototype;
-    t.mock.method(
-      DatabaseSync.prototype,
-      "exec",
-      function (this: DatabaseSync, sql: string) {
-        if (sql === "BEGIN IMMEDIATE" && locked) {
-          // Change HEAD without changing any files or database rows.
-          commit("--allow-empty", "-qm", "new revision");
-          exec.call(writer, "COMMIT");
-          locked = false;
-        }
-        return exec.call(this, sql);
-      },
+    // Change HEAD without changing any files or database rows.
+    holdWriterUntilLaunch(t, writer, () =>
+      commit("--allow-empty", "-qm", "new revision"),
     );
     await assert.rejects(
-      registerCliScan(join(state, "workbench.sqlite3"), {
-        repository,
-        scanDir,
-        registration: JSON.stringify({
-          surface: "sdk",
-          recipe: {
-            repository,
-            mode: "standard",
-            config: {},
-            target: { kind: "repository", paths: [] },
-          },
-        }),
-      }),
+      registerCliScan(dbPath, args),
       /changed while the scan was starting/,
     );
     assert.equal(writer.prepare("SELECT 1 FROM scans").get(), undefined);
@@ -117,7 +85,7 @@ test(
       openDatabase,
       git,
       commit,
-      state,
+      dbPath,
     } = await createRepositoryHistory(t);
     const { inspectTarget } = await importSource(
       "src/workbench/setup-inspection.ts",
@@ -138,6 +106,7 @@ test(
       captureTarget(inspected, []),
       /changed while the scan was starting/,
     );
+    const revision = git("rev-parse", "HEAD").trim();
     const cases = [
       { target: { kind: "paths", paths: ["renamed.py"] } },
       { mode: "deep" },
@@ -155,17 +124,16 @@ test(
       },
     ];
     for (const [index, entry] of cases.entries()) {
-      if (entry.target?.kind === "working_tree") {
+      const workingTree = entry.target?.kind === "working_tree";
+      if (workingTree) {
         await writeFile(raw, "edited");
         await writeFile(join(repository, "renamed.py"), "local changes");
         await writeFile(join(repository, "new-λ.py"), "untracked");
       }
       const registration = {
         recipe: {
-          repository,
-          mode: "standard",
+          ...standardRecipe(repository),
           config: { model: "configured" },
-          target: { kind: "repository", paths: [] },
           maxTimeMinutes: 5,
           scopeFilePaths: ["invented"],
           excludePaths: ["ignored"],
@@ -178,65 +146,83 @@ test(
         reasoningEffort: "high",
         packageVersion: "22.0",
       };
-      const scanDir = join(scanRoot, "node" + index),
-        reference = join(scanRoot, "reference" + index);
+      const scanDir = join(scanRoot, String(index));
       await mkdir(scanDir, { recursive: true, mode: 0o700 });
-      await mkdir(reference, { mode: 0o700 });
       const scanId = randomUUID();
-      const actual = await registerCliScan(join(state, "workbench.sqlite3"), {
-        repository,
-        scanDir,
-        registration: JSON.stringify({ ...registration, scanId }),
-      });
+      const payload = JSON.stringify({ ...registration, scanId });
+      const diff = workingTree || entry.target?.kind === "refs";
+      // Keep the packaged stdin boundary for the dirty tree with a non-UTF-8 path.
+      const actual = workingTree
+        ? await command(
+            "register-cli-scan",
+            { repository, scanDir, registrationJsonStdin: true },
+            payload,
+          )
+        : await registerCliScan(dbPath, {
+            repository,
+            scanDir,
+            registration: payload,
+          });
       assert.ok("scanId" in actual);
-      const expected = await command(
-        "register-cli-scan",
-        { repository, scanDir: reference, registrationJsonStdin: true },
-        JSON.stringify(registration),
-      );
       const query = openDatabase()
-        .prepare(`SELECT s.*, w.thread_id AS workspace_owner,
+        .prepare(`SELECT s.model, s.reasoning_effort, s.user_context, s.target_id, s.instruction_digest,
+        s.diff_content_digest, s.recipe_json, s.source_scopes_json, w.thread_id AS workspace_owner,
         w.user_context AS workspace_context, w.diff_content_digest AS workspace_digest
         FROM scans s JOIN workspaces w ON w.id=s.workspace_id WHERE s.id=?`);
-      query.setReadBigInts(true);
-      const snapshot = (id: string) => {
-        const row = query.get(id)!;
-        assert.equal(row.workspace_owner, null);
-        assert.equal(row.workspace_context, null);
-        assert.equal(row.workspace_digest, row.diff_content_digest);
-        if (entry.target?.kind === "working_tree")
-          assert.ok(row.workspace_digest);
-        for (const key of [
-          "id",
-          "workspace_id",
-          "scan_dir",
-          "created_at",
-          "started_at",
-          "updated_at",
-        ])
-          delete row[key];
-        row.recipe_json = String(row.recipe_json).replace(id, "scan-id");
-        return row;
-      };
-      const row = snapshot(scanId);
-      assert.deepEqual(row, snapshot(expected.scanId));
-      if (
-        entry.target?.kind === "refs" ||
-        entry.target?.kind === "working_tree"
-      ) {
-        const { diffPaths } = JSON.parse(String(row.source_scopes_json));
-        assert.ok(diffPaths.includes("source-\udcff.ts"));
-        await command("get-scan", { scanId, checkTarget: true });
-      }
-      assert.deepEqual(actual.contract, expected.contract);
-      assert.equal(actual.phase, expected.phase);
+      const row = query.get(scanId)!;
+      const importedOrMock = entry.import || entry.mock;
+      assert.equal(row.model, importedOrMock ? null : "configured");
+      assert.equal(row.reasoning_effort, "high");
+      assert.equal(row.user_context, "context é");
+      assert.equal(row.workspace_owner, null);
+      assert.equal(row.workspace_context, null);
+      assert.equal(row.workspace_digest, row.diff_content_digest);
+      if (workingTree) assert.ok(row.workspace_digest);
+      if (importedOrMock) assert.equal(row.instruction_digest, null);
+      else
+        assert.match(String(row.instruction_digest), /^sha256:[a-f0-9]{64}$/);
+
+      const recipe = JSON.parse(String(row.recipe_json));
+      assert.equal(
+        recipe._codexSecurityHostedScanId ?? null,
+        entry.hosted ? scanId : null,
+      );
+      const paths = entry.target?.kind === "paths" ? ["renamed.py"] : [];
+      assert.deepEqual(recipe.scopeFilePaths ?? [], paths);
+      const mode = diff ? "diff" : (entry.mode ?? "standard");
+      assert.partialDeepStrictEqual(actual, {
+        scanId,
+        targetId: row.target_id,
+        targetRevision: revision,
+        lifecycle: {
+          scanId,
+          status: "running",
+          mode: entry.import ? "import" : mode,
+          surface: "sdk",
+          packageVersion: "22.0",
+        },
+      });
+      const standardPhase = paths.length ? "threat_model" : "preflight";
+      assert.equal(
+        actual.phase,
+        mode === "standard" ? standardPhase : undefined,
+      );
       assert.equal(
         actual.canSaveTimeBudgetStart,
-        expected.canSaveTimeBudgetStart,
+        mode === "deep" ? undefined : true,
       );
-      assert.equal(actual.targetId, expected.targetId);
-      assert.equal(actual.scanId, scanId);
-      assert.ok(actual.lifecycle);
+      assert.deepEqual(actual.contract.scope.filePaths, paths);
+      assert.deepEqual(actual.contract.scope.requiredExcludePaths, ["ignored"]);
+      if (diff) {
+        const { diffPaths } = JSON.parse(String(row.source_scopes_json));
+        assert.deepEqual(diffPaths.sort(), [
+          "fixture.py",
+          ...(workingTree ? ["new-λ.py"] : []),
+          "renamed.py",
+          "source-\udcff.ts",
+        ]);
+        await command("get-scan", { scanId, checkTarget: true });
+      }
     }
   },
 );
@@ -249,18 +235,13 @@ test(
       targetPath: repository,
       scanRoot,
       openDatabase,
-      state,
+      dbPath,
     } = await createWorkbenchFixture(t);
     const scanDir = join(scanRoot, "fresh");
     await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    const recipe = {
-      repository,
-      mode: "standard",
-      target: { kind: "repository", paths: [] },
-      config: {},
-    };
+    const recipe = standardRecipe(repository);
     const register = (value: unknown, output = scanDir) =>
-      registerCliScan(join(state, "workbench.sqlite3"), {
+      registerCliScan(dbPath, {
         repository,
         scanDir: output,
         registration: JSON.stringify(value),
@@ -288,7 +269,7 @@ test(
     const count = () => db.prepare("SELECT count(*) AS n FROM scans").get()!.n;
     assert.equal(count(), 0);
     await assert.rejects(
-      registerCliScan(join(state, "workbench.sqlite3"), {
+      registerCliScan(dbPath, {
         repository,
         scanDir,
         registration: JSON.stringify({ recipe }),
@@ -337,12 +318,7 @@ test(
     const scanDir = join(scanRoot, "result");
     const archivedScanDir = scanDir + ".previous-client";
     await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    const recipeJson = JSON.stringify({
-      repository,
-      mode: "standard",
-      config: {},
-      target: { kind: "repository", paths: [] },
-    });
+    const recipeJson = JSON.stringify(standardRecipe(repository));
     const args = { repository, scanDir, recipeJson };
     const { scanId } = await command("register-cli-scan", args);
     openDatabase()
@@ -395,14 +371,13 @@ for (const changed of ["fixture.py", "new.txt", "a.txt"]) {
     async (t) => {
       const {
         targetPath: repository,
-        scanRoot,
-        state,
+        prepareRegistration,
+        dbPath,
         command,
         openDatabase,
       } = await createRepositoryHistory(t);
       await command("database-info", {});
-      const scanDir = join(scanRoot, "fresh");
-      await mkdir(scanDir, { recursive: true, mode: 0o700 });
+      const args = await prepareRegistration("fresh", { surface: "sdk" });
       const untracked = join(repository, "log.txt");
       await writeFile(join(repository, "a.txt"), "original");
       await writeFile(untracked, "log");
@@ -430,25 +405,9 @@ for (const changed of ["fixture.py", "new.txt", "a.txt"]) {
           return count;
         },
       );
-      syncBuiltinESMExports();
-      t.after(() => {
-        t.mock.restoreAll();
-        syncBuiltinESMExports();
-      });
+      syncBuiltinMocks(t);
       await assert.rejects(
-        registerCliScan(join(state, "workbench.sqlite3"), {
-          repository,
-          scanDir,
-          registration: JSON.stringify({
-            surface: "sdk",
-            recipe: {
-              repository,
-              mode: "standard",
-              config: {},
-              target: { kind: "repository", paths: [] },
-            },
-          }),
-        }),
+        registerCliScan(dbPath, args),
         /changed while the scan was starting|Could not snapshot/,
       );
       assert.equal(reads, 2);

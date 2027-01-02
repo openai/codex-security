@@ -66,7 +66,7 @@ export interface PreparedScanPublication {
   issues: PreparedPublicationIssue[];
 }
 
-export function linearPublicationArguments(
+function linearPublicationArguments(
   { teamId, projectId }: LinearPublicationDestination,
   { title, description, priority }: PreparedPublicationIssue,
 ) {
@@ -98,7 +98,10 @@ const LINEAR_PRIORITIES = {
   medium: 3,
   low: 4,
   informational: undefined,
-} as const satisfies Record<SeverityLevel, 1 | 2 | 3 | 4 | undefined>;
+} as const satisfies Record<
+  SeverityLevel,
+  PreparedPublicationIssue["priority"]
+>;
 
 export async function prepareScanPublication(
   scanDirectory: string,

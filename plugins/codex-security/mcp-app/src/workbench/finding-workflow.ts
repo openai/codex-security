@@ -1,9 +1,16 @@
+import { storedCompletionWarnings } from "./scan-summary";
+import {
+  workflowBinding,
+  type WorkflowBinding,
+  type WorkflowSource,
+} from "../finding-store";
+import { requireSqliteText } from "./database";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { lstatSync } from "node:fs";
 import { isAbsolute, sep } from "node:path";
 import { createHash } from "node:crypto";
-import * as z from "zod/v4";
+import { recoveredScanCost } from "../scan-cost-schema";
 import { resolvedPathText } from "../helpers/helper-files";
 import {
   parseJson,
@@ -17,7 +24,7 @@ import { prepareTargetCheck } from "./checked-target";
 import { targetWarnings } from "./completion-target";
 import { stripScanText } from "./scan-text";
 import { dataVersion, transaction } from "./transaction";
-import { costWarning, recordedEstimate } from "./usage-schema";
+import { costWarning } from "./usage-schema";
 import { parseUsageJson } from "./usage-values";
 
 const bindings = {
@@ -27,7 +34,7 @@ const bindings = {
   scanDir: "scan_dir",
   artifactDigest: "artifact_digest",
   destination: "destination",
-};
+} as const satisfies Record<Exclude<keyof WorkflowBinding, "scope">, string>;
 const stages = ["scan", "publish", "dedupe"] as const;
 type Stage = (typeof stages)[number];
 type RecordValue = Record<string, unknown>;
@@ -44,36 +51,6 @@ type State = RecordValue & {
   };
   scope?: { repositoryId?: string; allRepositories?: boolean };
 };
-const amount = z.number().nonnegative();
-const bounds = z
-  .object({
-    context: z.literal("unknown"),
-    min: amount,
-    max: amount.nullable(),
-  })
-  .refine((v) => v.max === null || v.min <= v.max);
-const rates = z.object({
-  input: amount,
-  cacheRead: amount,
-  cacheWrite: amount,
-  output: amount,
-});
-const pricing = z.object({
-  asOf: z.string(),
-  source: z.string(),
-  context: z.literal("short"),
-  serviceTier: z.literal("standard"),
-  usdPerMillionTokens: rates,
-  longContextUsdPerMillionTokens: rates.optional().catch(undefined),
-});
-
-// Older receipts can carry independently invalid pricing and range metadata.
-const recorded = recordedEstimate.safeExtend({
-  cacheWriteInputTokensReported: z.boolean().optional().catch(undefined),
-  estimatedUsdRange: bounds.optional().catch(undefined),
-  pricing: pricing.optional().catch(undefined),
-});
-
 function recordedCost(json: string | null) {
   if (!json) return {};
   let saved: unknown;
@@ -91,7 +68,9 @@ function recordedCost(json: string | null) {
       (Array.isArray(usage.warnings) && usage.warnings.includes(costWarning)))
   )
     return { recordedCost: null };
-  const checked = recorded.safeParse("usage" in saved ? saved.cost : saved);
+  const checked = recoveredScanCost.safeParse(
+    "usage" in saved ? saved.cost : saved,
+  );
   return checked.success ? { recordedCost: checked.data } : {};
 }
 
@@ -114,6 +93,7 @@ function initial(id: string): State {
   };
 }
 function read(db: DatabaseSync, id: string): State | null {
+  requireSqliteText([id]);
   const row = db
     .prepare(
       `SELECT json_object(${quoted},'cost',s.cost_json) AS data
@@ -122,7 +102,17 @@ function read(db: DatabaseSync, id: string): State | null {
     )
     .get(id);
   if (!row) return null;
-  const saved = JSON.parse(String(row.data));
+  const saved = JSON.parse(String(row.data)) as Record<
+    (typeof bindings)[keyof typeof bindings] | `${Stage}_error`,
+    string | null
+  > &
+    Record<`${Stage}_status`, StageState["status"]> & {
+      cost: string | null;
+      scope_repository_id: string | null;
+      scope_all_repositories: number | null;
+      results_json: string;
+    };
+
   const state: State = { ...initial(id), ...recordedCost(saved.cost) };
   for (const [field, column] of Object.entries(bindings))
     if (saved[column] !== null) state[field] = saved[column];
@@ -133,8 +123,8 @@ function read(db: DatabaseSync, id: string): State | null {
   const results = parseJson(saved.results_json) as RecordValue;
   for (const stage of stages) {
     const value = state.stages[stage];
-    value.status = saved[stage + "_status"];
-    const error = saved[stage + "_error"];
+    value.status = saved[`${stage}_status`];
+    const error = saved[`${stage}_error`];
     if (error !== null) {
       if (value.status === "running") value.previousError = error;
       else value.error = error;
@@ -211,7 +201,10 @@ export function registerWorkflowScan(
   save(db, { ...state, scanId, scanDir }, now);
 }
 
-async function source(db: DatabaseSync, args: RecordValue) {
+async function source(
+  db: DatabaseSync,
+  args: RecordValue,
+): Promise<{ source: WorkflowSource | null }> {
   if (typeof args.repository !== "string")
     throw new Error("A workflow source repository is required.");
   const evidence = args.evidence === true;
@@ -231,7 +224,9 @@ async function source(db: DatabaseSync, args: RecordValue) {
   const paths = args.privateStatePaths ?? [];
   if (
     !Array.isArray(paths) ||
-    paths.some((p) => typeof p !== "string" || !isAbsolute(p))
+    !paths.every(
+      (p: unknown): p is string => typeof p === "string" && isAbsolute(p),
+    )
   )
     throw new Error("Private runtime paths must be absolute paths.");
   const excluded = [
@@ -292,12 +287,10 @@ function change(
   db: DatabaseSync,
   id: string,
   args: RecordValue,
-  binding: RecordValue,
+  binding: WorkflowBinding,
 ) {
   const state = read(db, id) ?? initial(id);
   for (const [field, value] of Object.entries(binding)) {
-    if (!Object.hasOwn(bindings, field) && field !== "scope")
-      throw new Error("Unknown workflow binding.");
     if (Object.hasOwn(state, field) && !isDeepStrictEqual(state[field], value))
       throw new Error(
         `Workflow ${id} is already bound to a different ${field}. Use another --workflow-id.`,
@@ -305,8 +298,8 @@ function change(
     state[field] = value;
   }
   if (args.action !== "bind") {
-    const stage = args.stage as Stage;
-    if (!stages.includes(stage)) throw new Error("Unknown workflow stage.");
+    const stage = stages.find((candidate) => candidate === args.stage);
+    if (!stage) throw new Error("Unknown workflow stage.");
     const current = state.stages[stage];
     if (current.status !== "completed") {
       if (args.action === "begin") {
@@ -345,7 +338,7 @@ async function verifyReplay(db: DatabaseSync, id: string) {
       const scan = query.get(id);
       if (!scan) throw new Error("Cannot verify the saved scan.");
       const [warning] = targetWarnings(
-        JSON.parse(String(scan.completion_warnings_json)),
+        storedCompletionWarnings(scan.completion_warnings_json),
       );
       if (warning) throw new Error(warning);
       return {
@@ -377,7 +370,11 @@ export async function findingWorkflow(db: DatabaseSync, payload: unknown) {
   )
     throw new Error("workflowId must be a nonempty string.");
   const { id } = payload;
-  const binding = isRecord(payload.binding) ? payload.binding : {};
+  const parsed = workflowBinding.safeParse(payload.binding ?? {});
+  if (!parsed.success) throw new Error("Unknown workflow binding.");
+  const binding = parsed.data;
+  const { scope, ...fields } = binding;
+  requireSqliteText([scope?.repositoryId, ...Object.values(fields)]);
   const recheck =
     payload.replay === true
       ? await verifyReplay(db, String(binding.scanId))

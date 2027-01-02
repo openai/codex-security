@@ -32,6 +32,8 @@ import {
 } from "./comparison-save";
 import {
   databaseDecoder,
+  type DatabaseOptions,
+  historyLookup,
   withWorkbenchDatabase,
   requireSupportedHistory,
 } from "./database";
@@ -56,9 +58,10 @@ export const saveComparisonRequest = z.strictObject({
 
 async function withHistory<T>(
   path: string,
+  options: DatabaseOptions,
   action: (db: DatabaseSync) => Promise<T>,
 ) {
-  return withWorkbenchDatabase(path, { deferred: true }, (db) => {
+  return withWorkbenchDatabase(path, options, (db) => {
     requireSupportedHistory(db);
     return action(db);
   });
@@ -86,12 +89,17 @@ async function coverage(
     throw new SealedContractError(
       "Expected a canonical absolute scan directory.",
     );
-  const { contract } = await read(scan.dir, scan.id, scan.digest);
+  const { contract, coverage } = await read(scan.dir, scan.id, scan.digest);
   const { includePaths, excludePaths } = contract.manifest.scan.scope;
   return {
     includePaths,
     excludePaths,
     patterns: contract.review.excludedPaths,
+    sealed: {
+      scan: contract.manifest.scan,
+      mode: contract.mode,
+      coverage,
+    },
   };
 }
 
@@ -120,7 +128,7 @@ function comparisonState(
 }
 
 export async function compareScans(path: string, request: CompareRequest) {
-  return withHistory(path, async (db) => {
+  return withHistory(path, historyLookup, async (db) => {
     const before = selectedScan(db, request.beforeScanId);
     const after = selectedScan(db, request.afterScanId);
     requirePair(before, after, repositoryMatcher(db));
@@ -189,7 +197,7 @@ export async function saveScanComparison(
   path: string,
   request: z.infer<typeof saveComparisonRequest>,
 ) {
-  return withHistory(path, async (db) => {
+  return withHistory(path, { deferred: true }, async (db) => {
     const { batch, comparisons } = parseComparisons(
       request.beforeScanId,
       request.matchesJson,
@@ -246,7 +254,7 @@ export async function listUnmatchedScanPairs(
 ) {
   if (resolve(request.repository) !== request.repository)
     throw new Error("Expected a canonical absolute repository path.");
-  return withHistory(path, async (db) => {
+  return withHistory(path, historyLookup, async (db) => {
     const repository = resolvedPathText(request.repository, false);
     const decoder = databaseDecoder(db);
     const select = () => {

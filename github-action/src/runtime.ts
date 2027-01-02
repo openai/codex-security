@@ -2,7 +2,7 @@ import { which } from '@actions/io';
 import fs from 'node:fs';
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { delimiter, isAbsolute, join, resolve, sep } from 'node:path';
-import { runProcess, safeLogLines } from './process.ts';
+import { runProcess, safeLogLines, type ProcessOptions } from './process.ts';
 import { cleanupRuntime, MARKER, ROOT_PREFIX } from './runtime-cleanup.ts';
 export { cleanupRuntime } from './runtime-cleanup.ts';
 import runtimeManifest from '../runtime/package.json' with { type: 'json' };
@@ -34,14 +34,13 @@ export function scanCredentials(provider: ScanCredentials['provider'], source: N
   return {provider, environment};
 }
 
-export interface RuntimeOptions {
+export interface RuntimeOptions extends Pick<ProcessOptions, 'log'> {
   actionRoot: string;
   tempRoot: string;
   repository: string;
   provider: ScanCredentials['provider'];
   model: string;
   useRunnerNpmConfig?: boolean;
-  log?: (line: string) => void;
 }
 export interface Runtime {
   nodePath: string;
@@ -54,11 +53,10 @@ export interface Runtime {
   runnerPath?: string;
   runnerTrackingId?: string;
   runnerLibraryPath?: string;
-  legacyPython?: boolean;
 }
 
 /** Deliberately construct a new environment: never copy process.env. */
-export function runtimeEnvironment(paths: Pick<Runtime, 'root' | 'home' | 'codexHome' | 'stateDirectory' | 'runnerPath' | 'runnerTrackingId' | 'runnerLibraryPath' | 'legacyPython'>, credentials?: ScanCredentials): NodeJS.ProcessEnv {
+export function runtimeEnvironment(paths: Pick<Runtime, 'root' | 'home' | 'codexHome' | 'stateDirectory' | 'runnerPath' | 'runnerTrackingId' | 'runnerLibraryPath'>, credentials?: ScanCredentials): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     PATH: `${join(paths.root, 'bin')}:${paths.runnerPath ?? '/usr/bin:/bin'}`,
     HOME: paths.home, CODEX_HOME: paths.codexHome,
@@ -79,9 +77,6 @@ export function runtimeEnvironment(paths: Pick<Runtime, 'root' | 'home' | 'codex
     env.CODEX_MCP_NODE_PATH = join(paths.root, 'bin', 'node');
   }
   if (paths.runnerLibraryPath !== undefined) env.LD_LIBRARY_PATH = paths.runnerLibraryPath;
-  if (paths.legacyPython) Object.assign(env, {
-    PYTHON: 'python3', PYTHONNOUSERSITE: '1', PYTHONSAFEPATH: '1', PYTHONUTF8: '1',
-  });
   if (credentials?.provider === 'amazon-bedrock') {
     Object.assign(env, credentials.environment);
   } else if (credentials) {
@@ -143,12 +138,9 @@ export async function resolveNpm(runnerPath = captureRunnerPath()): Promise<stri
 const SANDBOX_UNAVAILABLE_EXIT = 75;
 export class SandboxUnavailableError extends Error {}
 
-export async function ensureSandbox(options: {
-  cwd: string;
-  env: NodeJS.ProcessEnv;
+export async function ensureSandbox(options: Pick<ProcessOptions, 'cwd' | 'env' | 'log'> & {
   runnerEnvironment?: string;
   imageOS?: string;
-  log?: (line: string) => void;
 }, probe: () => Promise<void>, execute = runProcess): Promise<void> {
   let initialError: SandboxUnavailableError;
   try { await probe(); return; }
@@ -225,32 +217,10 @@ export async function checkSandbox(nodePath: string, cliPath: string, options: P
   }
 }
 
-/** Restore runner settings after Codex clears an MCP child's environment. */
-async function writeLauncher(path: string, executable: string, name: 'RUNNER_TRACKING_ID' | 'LD_LIBRARY_PATH', value?: string): Promise<void> {
-  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
-  const setting = value === undefined ? '' : `export ${name}=${quote(value)}\n`;
-  await writeFile(path, `#!/bin/sh\n${setting}exec ${quote(executable)} "$@"\n`, { mode: 0o700, flag: 'wx' });
-}
-
+/** Restore the runner's tracking marker after Codex clears an MCP child's environment. */
 export function writeNodeLauncher(path: string, trackingId: string) {
-  return writeLauncher(path, process.execPath, 'RUNNER_TRACKING_ID', trackingId);
-}
-
-// Release packaging replaces the development lock with a verified CLI.
-// Inspect the installed plugin so a Node-only candidate never probes Python.
-export async function prepareLegacyCli(cliPackage: string, repository: string,
-  paths: {root: string; runnerPath: string; runnerLibraryPath?: string}, env: NodeJS.ProcessEnv) {
-  if (!fs.existsSync(join(cliPackage, '_bundled_plugin/scripts/workbench_db.py'))) return false;
-  for (const directory of paths.runnerPath.split(delimiter)) {
-    const python = await which(join(directory, 'python3'));
-    if (!python || inCheckout(await realpath(python), repository)) continue;
-    const launcher = join(paths.root, 'bin', 'python3');
-    await writeLauncher(launcher, python, 'LD_LIBRARY_PATH', paths.runnerLibraryPath);
-    const result = await runProcess(launcher, ['-I', '-c', 'import sqlite3, tomllib'], {cwd: paths.root, env, timeoutMs: 10_000});
-    if (result.exitCode === 0 && !result.timedOut && !result.interrupted && !result.signal) return true;
-    break;
-  }
-  throw new Error('This pinned CLI needs Python 3.11 or later with sqlite3 and tomllib. Use actions/setup-python to select a compatible interpreter.');
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  return writeFile(path, `#!/bin/sh\nexport RUNNER_TRACKING_ID=${quote(trackingId)}\nexec ${quote(process.execPath)} "$@"\n`, { mode: 0o700, flag: 'wx' });
 }
 
 export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
@@ -270,7 +240,9 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
   const home = join(root, 'home');
   const codexHome = join(root, 'codex-home');
   const stateDirectory = join(root, 'state');
-  const paths = { root, home, codexHome, stateDirectory, runnerPath, runnerTrackingId, runnerLibraryPath };
+  const paths = { root, home, codexHome, stateDirectory, runnerPath,
+    ...(runnerTrackingId !== undefined && {runnerTrackingId}),
+    ...(runnerLibraryPath !== undefined && {runnerLibraryPath}) };
   try {
     for (const dir of [home, codexHome, stateDirectory, join(root, 'tmp'), join(root, 'bin'), join(root, 'install')]) await mkdir(dir, { mode: 0o700 });
     if (runnerTrackingId === undefined) await symlink(nodePath, join(root, 'bin', 'node'));
@@ -291,21 +263,22 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
     const args = ['ci', '--ignore-scripts', '--include=optional', '--no-audit', '--no-fund', '--loglevel=error',
       `--userconfig=${userConfig ?? '/dev/null'}`, `--globalconfig=${globalConfig}`, `--cache=${join(root, 'npm-cache')}`];
     if (!userConfig) args.push(`--registry=${REGISTRY}`);
+    const diagnostics = options.log ? {log: options.log} : {};
     const install = await runProcess(npmPath, args, {
-      cwd: destination, env: {...env, NODE_EXTRA_CA_CERTS: caCerts}, timeoutMs: 10 * 60 * 1000, log: options.log,
+      cwd: destination, env: {...env, NODE_EXTRA_CA_CERTS: caCerts}, timeoutMs: 10 * 60 * 1000, ...diagnostics,
     });
     if (install.exitCode !== 0 || install.timedOut || install.interrupted) {
       // npm can write lockfile diagnostics to stdout.
       const details = safeLogLines([install.stderr, install.stdout].join('\n')).join('\n');
       throw new Error(`Integrity-locked CLI installation failed (exit ${install.exitCode}${install.timedOut ? ', timed out' : ''}${install.interrupted ? ', interrupted' : ''}).\n${details}`);
     }
-    const cliPackage = join(destination, 'node_modules', '@openai', 'codex-security');
-    const cliPath = await regularFile(join(cliPackage, 'bin', 'codex-security.mjs'));
-    const legacyPython = await prepareLegacyCli(cliPackage, options.repository, paths, env);
+    const cliPath = await regularFile(join(destination, 'node_modules', '@openai', 'codex-security', 'bin', 'codex-security.mjs'));
     // parseInputs supplies the OpenAI default. The CLI reports missing external-provider models.
     if (options.model) {
+      const {RUNNER_ENVIRONMENT: runnerEnvironment, ImageOS: imageOS} = process.env;
       // Codex excludes executables under its working directory during sandbox startup.
-      await ensureSandbox({cwd: root, env, runnerEnvironment: process.env.RUNNER_ENVIRONMENT, imageOS: process.env.ImageOS, log: options.log},
+      await ensureSandbox({cwd: root, env, ...diagnostics,
+        ...(runnerEnvironment !== undefined && {runnerEnvironment}), ...(imageOS !== undefined && {imageOS})},
         () => checkSandbox(nodePath, cliPath, options, {...env, CODEX_HOME: join(root, 'probe-home')}));
       try { options.log?.('Codex sandbox probe succeeded without model calls.'); }
       catch { /* Optional progress must not interrupt runtime preparation. */ }
@@ -314,7 +287,7 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
     // root so downstream upload-sarif remains usable after the post action.
     const resultsDirectory = await mkdtemp(join(tempRoot, 'codex-security-reports-'));
     await chmod(resultsDirectory, 0o700);
-    return { ...paths, nodePath, cliPath, resultsDirectory, legacyPython };
+    return { ...paths, nodePath, cliPath, resultsDirectory };
   } catch (error) {
     await cleanupRuntime(root, tempRoot);
     throw error;

@@ -1,15 +1,24 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { readJson, writeJson } from "./support/json.ts";
+import { importSource } from "./import-module.ts";
 import { reviewSurface } from "./scan-draft-fixture.ts";
 import {
   draftApi,
   draftFixture,
   fixture,
   interruptDraftWrite,
+  snapshotFiles,
 } from "./scan-draft-recovery-fixture.ts";
 import {
   type FixtureFinding,
@@ -18,6 +27,7 @@ import {
   finding,
   recoveryPair,
   savedWorker,
+  stoppedWorker,
   recoverAndFinalize,
   dateDraftFiles,
 } from "./scan-identity-recovery-fixture.ts";
@@ -104,6 +114,25 @@ async function revisions(t: TestContext, layout: "parent" | "worker") {
   }
   return { writer, interrupted, write, finish };
 }
+
+test("moving a finding preserves its anchor but not a location-only identity", async () => {
+  const { scanFindingIdentity } = await importSource(
+    "src/artifact-scan-draft.ts",
+  );
+  const original = finding("First", { locations: [location(10)] });
+  const moved = { ...original, locations: [location(20)] };
+  assert.notEqual(scanFindingIdentity(original), scanFindingIdentity(moved));
+  const identity = { anchor: "shared", instance: "first" };
+  const key = scanFindingIdentity({ ...original, identity });
+  assert.equal(scanFindingIdentity({ ...moved, identity }), key);
+  assert.notEqual(
+    scanFindingIdentity({
+      ...moved,
+      identity: { ...identity, instance: "second" },
+    }),
+    key,
+  );
+});
 
 test("the first checkpoint seals with the same readable anchors and sibling instances as publication", async (t) => {
   const pair = await revisions(t, "parent");
@@ -258,13 +287,6 @@ for (const layout of ["parent", "worker"] as const)
     );
   });
 
-async function jsonBytes(root: string) {
-  const names = await readdir(root, { recursive: true });
-  const bytes = new Map<string, Buffer>();
-  for (const name of names.filter((n) => n.endsWith(".json")))
-    bytes.set(name, await readFile(path.join(root, name)));
-  return bytes;
-}
 test("a terminal worker rewrite keeps independent evidence and removes redundant observations without altering saved sources", async (t) => {
   const { write, interrupted, finish } = await revisions(t, "worker");
   const observe = (title: string, value: boolean | number, extra: boolean) =>
@@ -308,7 +330,7 @@ test("a terminal worker rewrite keeps independent evidence and removes redundant
     "checkpoint",
     true,
   );
-  const before = await jsonBytes(interrupted.root);
+  const before = await snapshotFiles(interrupted.root);
   const reports = sameFindings(await finish(), 6);
   assert.deepEqual(reports.map((r) => r.title).sort(), [
     "Moved",
@@ -319,7 +341,7 @@ test("a terminal worker rewrite keeps independent evidence and removes redundant
     "numeric",
   ]);
   for (const [file, bytes] of before)
-    assert.deepEqual(await readFile(path.join(interrupted.root, file)), bytes);
+    assert.deepEqual(await readFile(file), bytes);
 });
 
 test("opaque worker annotations survive repeat writes and parent recovery", async (t) => {
@@ -511,26 +533,33 @@ test("repeated publication of siblings sharing a ledger keeps both IDs through a
   assert.equal(new Set(reports.map((r) => r.findingId)).size, 2);
 });
 
-test("an exact raw match gets priority over a candidate-enriched copy in the same batch", async (t) => {
+test("raw matches and unreported revisions keep their identities beside named reports", async (t) => {
   const { write, finish } = await revisions(t, "parent");
   const first = finding("First");
-  await write([first], "checkpoint");
-  await write([candidate("First"), first], "checkpoint");
-  sameFindings(await finish(), 2);
-});
-
-test("the unreported revision matches its unreported predecessor alongside an independent report", async (t) => {
-  const { write, finish } = await revisions(t, "parent");
-  const first = finding("First");
-  await write([first], "checkpoint");
+  const prior = finding("Prior", { ruleId: "fixture.prior" });
+  await write([first, prior], "checkpoint");
   await write(
     [
-      finding("Other", { extensions: { reportId: "r2" } }),
-      { ...first, summary: "Revised", severity: { level: "high" } },
+      candidate("First"),
+      first,
+      { ...prior, title: "Independent", extensions: { reportId: "r2" } },
+      { ...prior, summary: "Revised", severity: { level: "high" } },
     ],
     "checkpoint",
   );
-  sameFindings(await finish(), 2);
+  const rows = sameFindings(await finish(), 4);
+  assert.deepEqual(
+    rows
+      .filter((r) => r.title === "First")
+      .map((r) => r.identity.anchor)
+      .sort(),
+    ["first", "shared"],
+  );
+  assert.equal(rows.find((r) => r.title === "Prior")?.severity.level, "high");
+  assert.equal(
+    rows.find((r) => r.title === "Independent")?.extensions?.reportId,
+    "r2",
+  );
 });
 
 test("an unmatched new sibling cannot absorb another sibling after an exact match", async (t) => {
@@ -559,56 +588,34 @@ test("a report-backed sibling retains its identity while the containing candidat
   );
 });
 
-test("an enriched first report remains identifiable amongst unreported siblings", async (t) => {
-  const { write, finish } = await revisions(t, "worker");
-  const first = finding("First");
-  await write([first, finding("Second")], "published");
+test("a retained sibling disambiguates a rename only within its candidate group", async (t) => {
+  const { write, finish } = await revisions(t, "parent");
+  const identified = (title: string, group: string) => ({
+    ...candidate(title, group),
+    identity: { anchor: `saved-${title}` },
+  });
+  const a = identified("a", "pair");
+  const b = identified("b", "pair");
+  const first = identified("first", "shared");
+  const second = identified("second", "shared");
+  await write([a, b, first, second], "published");
   await write(
     [
-      {
-        ...first,
-        summary: "Revised",
-        severity: { level: "high" },
-        extensions: { ledgerRowId: "ledger-1" },
-      },
+      candidate("Revised", "pair"),
+      b,
+      candidate("New second"),
+      candidate("New first"),
     ],
-    "checkpoint",
+    "published",
   );
-  sameFindings(await finish(), 2);
-});
-
-test("a published explicit sibling reserves its identity before matching a renamed, anonymous sibling", async (t) => {
-  const { write, finish } = await revisions(t, "parent");
-  const first = { ...candidate("First"), identity: { anchor: "saved-a" } };
-  const second = { ...candidate("Second"), identity: { anchor: "saved-b" } };
-  await write([first, second], "published");
-  await write([candidate("Revised"), second], "published");
-  const rows = sameFindings(await finish(), 2);
-  assert.deepEqual(
-    rows.find((r) => r.title === "Revised")?.identity,
-    first.identity,
-  );
-  assert.deepEqual(
-    rows.find((r) => r.title === "Second")?.identity,
-    second.identity,
-  );
-});
-
-test("ambiguous revisions preserve both authored siblings as independent active reports", async (t) => {
-  const { write, finish } = await revisions(t, "parent");
-  const first = { ...candidate("First"), identity: { anchor: "saved-a" } };
-  const second = { ...candidate("Second"), identity: { anchor: "saved-b" } };
-  await write([first, second], "published");
-  await write([candidate("New second"), candidate("New first")], "published");
-  const reports = sameFindings(await finish(), 4);
-  assert.deepEqual(
-    reports.find((r) => r.title === first.title)?.identity,
-    first.identity,
-  );
-  assert.deepEqual(
-    reports.find((r) => r.title === second.title)?.identity,
-    second.identity,
-  );
+  const rows = sameFindings(await finish(), 6);
+  const ids = Object.fromEntries(rows.map((r) => [r.title, r.identity]));
+  assert.deepEqual(ids.Revised, a.identity);
+  assert.deepEqual(ids.b, b.identity);
+  assert.deepEqual(ids.first, first.identity);
+  assert.deepEqual(ids.second, second.identity);
+  assert.ok(ids["New first"] && ids["New second"]);
+  assert.equal(new Set(rows.map((r) => r.findingId)).size, 6);
 });
 
 test("worker retries preserve each colliding authored identity after a single-report terminal update and empty replay", async (t) => {
@@ -648,7 +655,7 @@ test("a content-only terminal retry enriches one report and retains both ambiguo
   assert.ok((await saved(f)).some((r) => r.extensions?.reportId === "r1"));
 });
 
-test("worker metadata enrichment keeps a report, while differently cased candidate IDs remain independent", async (t) => {
+test("worker enrichment revises the original evidence and retains independent siblings", async (t) => {
   const { write, finish } = await revisions(t, "worker");
   const report = finding("Report", {
     ruleId: "fixture.report",
@@ -659,21 +666,56 @@ test("worker metadata enrichment keeps a report, while differently cased candida
     ruleId: "fixture.blank",
     extensions: { ledgerRowId: " \t " },
   };
-  await write([report, blank, candidate("First", "CASE")], "published");
+  const first = finding("First", { ruleId: "fixture.unnamed" });
+  const ranged = finding("Ranged", {
+    ruleId: "fixture.ranged",
+    extensions: { candidateId: "shared" },
+  });
+  await write(
+    [
+      report,
+      blank,
+      candidate("Upper", "CASE"),
+      first,
+      { ...first, title: "Second" },
+      ranged,
+    ],
+    "published",
+  );
+  const positions = [{ ...location(1), endLine: 2 }];
   await write(
     [
       { ...report, provenance: { ...report.provenance, candidateId: "new" } },
       { ...blank, extensions: { ledgerRowId: "ledger-1" } },
-      candidate("Second", "case"),
+      candidate("Lower", "case"),
+      {
+        ...first,
+        summary: "Revised",
+        severity: { level: "high" },
+        extensions: { ledgerRowId: "ledger-2" },
+      },
+      {
+        ...ranged,
+        summary: "Revised",
+        locations: positions,
+        extensions: { ...ranged.extensions, reportId: "report-2" },
+      },
     ],
     "checkpoint",
   );
-  const rows = sameFindings(await finish(), 4);
-  assert.equal(rows.find((r) => r.title === "Report")?.candidateId, "new");
-  assert.equal(
-    rows.find((r) => r.title === "Blank")?.extensions?.ledgerRowId,
-    "ledger-1",
+  const rows = new Map(
+    sameFindings(await finish(), 7).map((r) => [r.title, r]),
   );
+  assert.equal(rows.get("Report")?.candidateId, "new");
+  assert.equal(rows.get("Blank")?.extensions?.ledgerRowId, "ledger-1");
+  assert.equal(rows.get("Upper")?.candidateId, "CASE");
+  assert.equal(rows.get("Lower")?.candidateId, "case");
+  assert.equal(rows.get("First")?.severity.level, "high");
+  assert.equal(rows.get("First")?.extensions?.ledgerRowId, "ledger-2");
+  assert.equal(rows.get("Second")?.severity.level, "low");
+  assert.equal(rows.get("Ranged")?.summary, "Revised");
+  assert.equal(rows.get("Ranged")?.extensions?.reportId, "report-2");
+  assert.deepEqual(rows.get("Ranged")?.locations, positions);
 });
 
 test("an explicit worker revision keeps its authored anchor and history even when it joins another candidate", async (t) => {
@@ -737,24 +779,6 @@ test("a refined worker location keeps the original and a distinct report at the 
   );
 });
 
-test("a worker revision can acquire a report ID and a range after publication", async (t) => {
-  const { write, finish } = await revisions(t, "worker");
-  const first = finding("First", { extensions: { candidateId: "shared" } });
-  await write([first], "published");
-  await write(
-    [
-      {
-        ...first,
-        summary: "Revised",
-        locations: [{ ...location(1), endLine: 2 }],
-        extensions: { ...first.extensions, reportId: "report-1" },
-      },
-    ],
-    "checkpoint",
-  );
-  assert.equal(sameFindings(await finish(), 1)[0]!.summary, "Revised");
-});
-
 test("interrupting a worker before its reconciled checkpoint preserves ambiguous siblings from the raw input", async (t) => {
   const { write, writer, interrupted, finish } = await revisions(t, "worker");
   const first = candidate("First"),
@@ -768,7 +792,7 @@ test("interrupting a worker before its reconciled checkpoint preserves ambiguous
     path.join(interrupted.root, "checkpoints", head.checkpoint),
     () => interrupted.writeFindings(update),
   );
-  const before = await jsonBytes(interrupted.root);
+  const before = await snapshotFiles(interrupted.root);
   assert.deepEqual(
     sameFindings(await finish(), 3)
       .map((r) => r.title)
@@ -776,7 +800,7 @@ test("interrupting a worker before its reconciled checkpoint preserves ambiguous
     ["First", "New", "Second"],
   );
   for (const [file, bytes] of before)
-    assert.deepEqual(await readFile(path.join(interrupted.root, file)), bytes);
+    assert.deepEqual(await readFile(file), bytes);
 });
 
 test("a previously unnamed owner can be enriched while a newly independent owner remains separate", async (t) => {
@@ -1075,6 +1099,34 @@ for (const layout of ["parent", "worker"] as const)
     assert.equal(result.recovered.length, 1);
     assert.deepEqual(result.recovered, result.normal);
   });
+
+for (const archived of [false, true])
+  for (const source of ["result", "checkpoint"])
+    test(`stopping skips an invalid worker duplicate in a ${source}, archived=${archived}`, async (t) => {
+      const { recovered, recover } = await stoppedWorker(t);
+      const current = await worker(recovered);
+      const target = archived
+        ? await worker(current, "attempts/attempt-1")
+        : current;
+      const valid = candidate("Valid");
+      const independent = candidate("Sibling", "other");
+      const draft = target.findingsDraft([
+        valid,
+        { ...valid, severity: "high" },
+        independent,
+      ]);
+      if (source === "result") await writeJson(target.findingsPath, draft);
+      else await target.checkpoint(draft);
+      const result = await recover({
+        ...savedWorker(current.root),
+        attempt: archived ? 2 : 1,
+      });
+      assert.deepEqual(result.recovered.map((row) => row.title).sort(), [
+        "Sibling",
+        "Valid",
+      ]);
+      assert.match(String(result.warnings), /Skipped malformed finding 2/);
+    });
 
 for (const [layout, update] of [
   ["parent", "omitted"],
@@ -1440,11 +1492,11 @@ function selectedCheckpoint(w: DraftFixture) {
 
 for (const moved of [false, true])
   test(`a partial worker revision respects the selected paths, moved=${moved}`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
     // Older workers received "." when the host selected multiple files.
-    (
-      normal.context.targetContract!.scope as Record<string, unknown>
-    ).requiredIncludePaths = ["src/example.py", "src/sibling.py"];
+    const { recovered, recover } = await stoppedWorker(t, [
+      "src/example.py",
+      "src/sibling.py",
+    ]);
     const w = await worker(recovered);
     const first = assessment("high", "First");
     const revision = {
@@ -1460,8 +1512,7 @@ for (const moved of [false, true])
     await dateDraftFiles(w.root, 100);
     await save(w.findingsDraft([revision, extra]));
     const expected = moved ? first : revision;
-    await normal.writeFindings([expected, extra], { complete: true });
-    const result = await recover({ workers: [savedWorker(w.root)] });
+    const result = await recover(savedWorker(w.root));
     assert.deepEqual(result.recovered.map((row) => row.title).sort(), [
       "Independent",
       "Review",
@@ -1477,7 +1528,7 @@ for (const moved of [false, true])
 
 for (const receipt of ["missing", "local", "shared", "deleted", "generic"])
   test(`a selected rejection needs its referenced receipt, receipt=${receipt}`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const { recovered, recover } = await stoppedWorker(t);
     const w = await worker(
       recovered,
       "artifacts/deep_discovery/reviewer/output",
@@ -1504,11 +1555,8 @@ for (const receipt of ["missing", "local", "shared", "deleted", "generic"])
       findings: [extra],
     });
     if (succeeded) await rm(path.join(dir, ref));
-    await normal.writeFindings([extra], { complete: true });
     const status = succeeded ? "succeeded" : "canceled";
-    const result = await recover({
-      workers: [savedWorker(w.root, "reviewer", status)],
-    });
+    const result = await recover(savedWorker(w.root, "reviewer", status));
     const unavailable = receipt === "missing" || receipt === "deleted";
     assert.deepEqual(
       result.recovered.map((row) => row.title).sort(),
@@ -1529,7 +1577,7 @@ for (const receipt of ["missing", "local", "shared", "deleted", "generic"])
 
 for (const reject of [true, false]) {
   test(`an unselected checkpoint adds evidence without withdrawing a selected report, rejection=${reject}`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const { recovered, recover } = await stoppedWorker(t);
     const w = await worker(recovered);
     const report = candidate("Accepted");
     const extra = candidate("Independent", "other");
@@ -1537,10 +1585,7 @@ for (const reject of [true, false]) {
     await dateDraftFiles(w.root, 100);
     const surfaces = reject ? [rejection] : [];
     await w.checkpoint({ ...w.draft({ surfaces }, true), findings: [extra] });
-    await normal.writeFindings([report, extra], { complete: true });
-    const results = await recover({
-      workers: [savedWorker(w.root, "reviewer", "succeeded")],
-    });
+    const results = await recover(savedWorker(w.root, "reviewer", "succeeded"));
     assert.deepEqual(results.recovered.map((row) => row.title).sort(), [
       "Accepted",
       "Independent",
@@ -1548,9 +1593,111 @@ for (const reject of [true, false]) {
   });
 }
 
+async function archiveFixture(t: TestContext, live = false) {
+  const { recovered, recover } = await stoppedWorker(t);
+  const current = await worker(
+    recovered,
+    live ? "artifacts/deep_discovery/workers/reviewer/output" : "reviewer",
+  );
+  const w = live ? current : await worker(current, "attempts/attempt-1");
+  const task = { id: "task", reason: "Inspect tests" };
+  const report = candidate("Accepted");
+  const extra = candidate("Independent", "other");
+  const selected = (receiptRefs: string[] = []) => ({
+    ...w.draft({
+      deferred: [task],
+      surfaces: [
+        { ...rejection, id: "settled", candidateId: "settled", receiptRefs },
+      ],
+    }),
+    findings: [report],
+  });
+  const loose = (complete: boolean) => ({
+    ...w.draft(
+      {
+        surfaces: [rejection],
+        ...(complete && {
+          resolvedDeferred: [{ id: task.id, reason: "Done" }],
+        }),
+      },
+      complete,
+    ),
+    findings: [extra, candidate("Resolved", "settled")],
+  });
+  async function check(missing = false) {
+    const result = await recover({ ...savedWorker(current.root), attempt: 2 });
+    assert.deepEqual(result.recovered.map((row) => row.title).sort(), [
+      "Accepted",
+      "Independent",
+      ...(missing ? ["Resolved"] : []),
+    ]);
+    assert.ok(
+      (result.recoveredCoverage.deferred as { reason: string }[]).some(
+        (row) => row.reason === task.reason,
+      ),
+    );
+  }
+  return { w, selected, loose, check, scanRoot: recovered.root };
+}
+
+async function checkArchivedDecisions(
+  t: TestContext,
+  variant: "partial" | "sparse" | "terminal",
+) {
+  const { w, selected, loose, check } = await archiveFixture(t);
+  const save = selectedCheckpoint(w);
+  await save(selected());
+  await dateDraftFiles(w.root, 100);
+  if (variant === "sparse") {
+    await save(w.draft());
+    await dateDraftFiles(w.root, 200, true);
+  }
+  await w.checkpoint(loose(variant === "terminal"));
+  await check();
+}
+test("a loose archived checkpoint cannot reverse the selected worker decisions", (t) =>
+  checkArchivedDecisions(t, "partial"));
+test("a sparse partial head preserves earlier decisions in the same archive", (t) =>
+  checkArchivedDecisions(t, "sparse"));
+test("an unselected terminal checkpoint cannot close an archived review task", (t) =>
+  checkArchivedDecisions(t, "terminal"));
+
+async function checkPartialRetry(
+  t: TestContext,
+  receipt?: "present" | "missing",
+) {
+  const { w, selected, loose, check, scanRoot } = await archiveFixture(t, true);
+  const ref = "artifacts/receipt.txt";
+  if (receipt) {
+    w.context.scanRoot = scanRoot;
+    await mkdir(path.join(w.root, "artifacts"), { recursive: true });
+    await writeFile(path.join(w.root, ref), "Checked the earlier caller.");
+  }
+  await w.write(selected(receipt ? [ref] : []));
+  await dateDraftFiles(w.root, 100);
+  await interruptDraftWrite(w.headPath, () => w.write(loose(true)));
+  const archive = path.join(path.dirname(w.root), "attempts", "attempt-1");
+  await mkdir(path.dirname(archive), { recursive: true });
+  await rename(w.root, archive);
+  await mkdir(w.root);
+  if (receipt === "missing") {
+    await rm(path.join(archive, ref));
+    await mkdir(path.join(w.root, "artifacts"));
+    await writeFile(path.join(w.root, ref), "A different review.");
+  }
+  await w.writeFindings([]);
+  await check(receipt === "missing");
+}
+test("a partial retry retains selected findings and tasks after an interrupted archive", (t) =>
+  checkPartialRetry(t));
+test("a retry honors a rejection backed by the archived receipt", (t) =>
+  checkPartialRetry(t, "present"));
+test("a retry cannot replace a missing archived receipt with a new local file", (t) =>
+  checkPartialRetry(t, "missing"));
+
 for (const interrupted of [false, true])
   test(`a loose checkpoint cannot reopen a selected worker rejection, interrupted=${interrupted}`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const { recovered, recover } = await stoppedWorker(t);
     const w = await worker(recovered);
     await w.writeFindings([candidate("Rejected")]);
     const reject = () => w.finishReview({ surfaces: [rejection] });
@@ -1561,8 +1708,7 @@ for (const interrupted of [false, true])
     await w.checkpoint(
       w.findingsDraft([candidate("Rejected"), extra], { complete: true }),
     );
-    await normal.writeFindings([extra], { complete: true });
-    const result = await recover({ workers: [savedWorker(w.root)] });
+    const result = await recover(savedWorker(w.root));
     assert.deepEqual(
       result.recovered.map((row) => [row.title, row.candidateId]),
       [["Independent", rejection.id]],
@@ -1570,7 +1716,7 @@ for (const interrupted of [false, true])
   });
 
 test("a selected report sharing a surface ID does not undo a loose rejection of another candidate", async (t) => {
-  const { normal, recovered, recover } = await recoveryPair(t, "deep");
+  const { recovered, recover } = await stoppedWorker(t);
   const w = await worker(recovered);
   const report = candidate("Accepted", rejection.id);
   await w.writeFindings([report], { complete: true });
@@ -1578,8 +1724,7 @@ test("a selected report sharing a surface ID does not undo a loose rejection of 
   await w.checkpoint(w.findingsDraft([candidate("Rejected")]));
   await dateDraftFiles(w.root, 200, true);
   await w.checkpoint(w.draft({ surfaces: [rejection] }, true));
-  await normal.writeFindings([report], { complete: true });
-  const result = await recover({ workers: [savedWorker(w.root)] });
+  const result = await recover(savedWorker(w.root));
   assert.deepEqual(
     result.recovered.map((row) => [row.title, row.candidateId]),
     [["Accepted", rejection.id]],
@@ -1613,6 +1758,37 @@ test("a rejection cannot borrow deferred evidence from a candidate named after i
   const review = await w.read();
   assert.deepEqual(review.deferred, [pending]);
   assert.equal(review.surfaces[0].candidate, undefined);
+});
+
+test("derived IDs tell titles in every script apart and ignore list order", () => {
+  const rows = [
+    "Résumé review",
+    "Kullanıcı girişi",
+    "安全检查",
+    "订单导出存在 SQL 注入",
+    "用户搜索存在 SQL 注入",
+    "البحث لا يتحقق من المالك",
+    "Экспорт не проверяет владельца",
+    "πόδια",
+    "ποδιά",
+  ].map((title) => ({ ruleId: "example", title }));
+  const anchors = (input: typeof rows) =>
+    Object.fromEntries(
+      draftApi
+        .buildFindings(input)
+        .map((row: RecoveredFinding) => [row.title, row.identity.anchor]),
+    );
+  const original = anchors(rows);
+  assert.equal(new Set(Object.values(original)).size, rows.length);
+  assert.deepEqual(anchors(rows.toReversed()), original);
+  const decomposed = "ποδιά".normalize("NFD");
+  assert.equal(
+    anchors([{ ruleId: "example", title: decomposed }])[decomposed],
+    original["ποδιά"],
+  );
+  // Saved scans already use these slugs for Latin-script titles.
+  assert.equal(original["Résumé review"], "resume-review");
+  assert.equal(original["Kullanıcı girişi"], "kullan-c-girisi");
 });
 
 test("duplicate instances share suffixes with unnamed findings and skip authored IDs", () => {

@@ -10,12 +10,12 @@ import { handler as billing } from "../deployment/services/billing/service.mts";
 import { handler as analytics } from "../deployment/services/analytics/worker.mts";
 
 test("deployed entry points respect negative controls", (t) => {
-  const old = process.env.AUTHORIZED_TENANT_ID;
+  const old = process.env["AUTHORIZED_TENANT_ID"];
   t.after(() => {
-    if (old === undefined) delete process.env.AUTHORIZED_TENANT_ID;
-    else process.env.AUTHORIZED_TENANT_ID = old;
+    if (old === undefined) delete process.env["AUTHORIZED_TENANT_ID"];
+    else process.env["AUTHORIZED_TENANT_ID"] = old;
   });
-  process.env.AUTHORIZED_TENANT_ID = "acme";
+  process.env["AUTHORIZED_TENANT_ID"] = "acme";
   assert.equal(
     order({ requestContext: { http: { method: "POST" } } }).statusCode,
     405,

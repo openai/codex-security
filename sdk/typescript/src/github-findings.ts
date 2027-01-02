@@ -18,6 +18,8 @@ import {
 } from "./github-dependabot-findings.js";
 import { asRecord } from "./record.js";
 import {
+  calendarTimestampSeconds,
+  exclusionReason,
   parseJsonOrJsonl,
   readScannerText,
   scannerSeverity,
@@ -44,8 +46,8 @@ function sourceUrl(value: string): {
 }
 
 function sourceTimestamp(value: unknown): number | null {
-  if (value === undefined || value === null) return null;
-  const seconds = typeof value === "string" ? Date.parse(value) / 1000 : NaN;
+  if (value == null) return null;
+  const seconds = calendarTimestampSeconds(value);
   if (!Number.isFinite(seconds) || seconds < 0)
     throw new Error("GitHub updated_at is not a valid timestamp.");
   return Math.floor(seconds);
@@ -331,7 +333,8 @@ function ownData(value: unknown, key: string): unknown {
     return Object.getOwnPropertyDescriptor(value, key)?.value;
 }
 
-function normalizeRecords(
+/** @internal */
+export function normalizeGitHubRecords(
   records: readonly unknown[],
   target: ExternalImportTarget,
   snapshot = false,
@@ -367,7 +370,7 @@ function normalizeRecords(
       result.excluded.push({
         position: index + 1,
         source_finding_id: text(url),
-        reason: errorMessage(error),
+        reason: exclusionReason(error),
       });
     }
   }
@@ -379,7 +382,7 @@ export function normalizeGitHubCodeScanningAlerts(
   alerts: readonly ImportedGitHubCodeScanningAlert[],
   target: ExternalImportTarget = "cloud",
 ): ExternalFindings {
-  return normalizeRecords(alerts, target, true);
+  return normalizeGitHubRecords(alerts, target, true);
 }
 
 /** Map advisory disclosures without asserting an installed vulnerable dependency. */
@@ -387,7 +390,7 @@ export function normalizeGitHubAdvisories(
   advisories: readonly ImportedGitHubAdvisory[],
   target: ExternalImportTarget = "cloud",
 ): ExternalFindings {
-  return normalizeRecords(advisories, target, true);
+  return normalizeGitHubRecords(advisories, target, true);
 }
 
 /** Read unfiltered JSON/JSONL output saved by the read-only GitHub import commands. */
@@ -407,10 +410,10 @@ export async function readGitHubFindings(
       )
     )
       return normalizeGitHubDependabotAlerts(payload, target);
-    return normalizeRecords(rows, target);
+    return normalizeGitHubRecords(rows, target);
   } catch (cause) {
     throw new CodexSecurityError(
-      `Could not read GitHub findings as UTF-8 JSON or JSONL: ${errorMessage(cause)}`,
+      `Could not read GitHub findings as JSON or JSONL (UTF-8 or BOM-marked UTF-16): ${errorMessage(cause)}`,
       { cause },
     );
   }

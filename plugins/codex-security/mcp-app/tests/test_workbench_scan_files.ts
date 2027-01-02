@@ -3,14 +3,9 @@ import { hash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { importPluginSource } from "./import-module.ts";
 import { readJson } from "./support/json.ts";
 import { pluginRoot } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
-
-const { scanFiles } = (await importPluginSource(
-  "src/workbench/scan-files.ts",
-)) as typeof import("../src/workbench/scan-files.ts");
 
 test(
   "scan file fields respect the checkout, manifest seal and saved review independently",
@@ -20,33 +15,14 @@ test(
       await createRepositoryHistory(t);
     const scanId = await start(targetPath, "2026-06-01T00:00:00Z");
     const db = openDatabase();
-    const statement = db.prepare("SELECT * FROM scans WHERE id=?");
-    statement.setReadBigInts(true);
-    const saved = () => statement.get(scanId)!;
-    const row = saved();
+    const row = db.prepare("SELECT * FROM scans WHERE id=?").get(scanId)!;
     const dir = String(row.scan_dir);
-    const native = () => scanFiles(db, saved(), true)?.();
-    async function compare() {
-      const result = await native();
+    async function read() {
       const { scan } = await command("get-scan", {
         scanId,
         includeCoverageDetails: true,
       });
-      assert.ok(result);
-      for (const field of [
-        "artifacts",
-        "reportAvailable",
-        "threatModelAvailable",
-        "threatModelProvenance",
-        "threatModelPath",
-        "coverage",
-        "remediationAvailable",
-        "remediationUnavailableReason",
-        "resultsRecoveryNeeded",
-      ] as const) {
-        assert.deepEqual(result[field], scan[field], field);
-      }
-      return result;
+      return scan;
     }
 
     const example = join(pluginRoot, "examples/completed-scan");
@@ -91,28 +67,39 @@ test(
       }),
       scanId,
     );
-    const full = await compare();
+    const full = await read();
+    assert.equal(
+      full.artifacts.sarifReport,
+      join(dir, "exports/results.sarif"),
+    );
+    assert.equal(full.reportAvailable, false);
     assert.ok(full.threatModelAvailable);
+    assert.equal(full.threatModelProvenance?.scanId, scanId);
+    assert.equal(full.threatModelProvenance?.revision, row.target_revision);
+    assert.equal(full.threatModelPath, undefined);
     assert.ok(full.remediationAvailable);
     assert.deepEqual(full.coverage?.deferredReview, [
       { reason: "Needs another review", paths: [] },
     ]);
 
     await writeFile(name, JSON.stringify(manifest) + "\n");
-    const altered = await compare();
+    const altered = await read();
     assert.equal(altered.coverage, undefined);
     assert.equal(altered.threatModelAvailable, false);
+    assert.equal(altered.threatModelProvenance, undefined);
 
     manifest.scan.target.displayName = "foreign";
     await pin();
-    assert.equal((await compare()).threatModelAvailable, false);
+    const foreign = await read();
+    assert.equal(foreign.threatModelAvailable, false);
+    assert.equal(foreign.coverage?.deferredCount, undefined);
     manifest.scan.target.displayName = basename(targetPath);
     delete manifest.scan.threatModel;
     manifest.scan.review.deferredCount = 2;
     await pin();
     await rm(findingsPath);
     commit("--allow-empty", "-qm", "changed");
-    const history = await compare();
+    const history = await read();
     assert.equal(history.remediationAvailable, false);
     assert.equal(history.coverage?.deferredCount, 2);
     assert.equal(history.coverage?.deferredReview, undefined);
@@ -122,16 +109,19 @@ test(
     const owner = db.prepare("UPDATE scans SET target_inode=? WHERE id=?");
     owner.run(0, scanId);
     assert.match(
-      (await compare()).remediationUnavailableReason!,
+      (await read()).remediationUnavailableReason!,
       /path was replaced/,
     );
     owner.run(row.target_inode, scanId);
 
     db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(scanId);
-    assert.equal((await compare()).remediationAvailable, false);
+    const failed = await read();
+    assert.equal(failed.remediationAvailable, false);
+    assert.equal(failed.resultsRecoveryNeeded, false);
+    assert.equal(failed.coverage?.deferredCount, undefined);
     db.prepare(
       "UPDATE deep_scan_runs SET publication_error_message='failed' WHERE scan_id=?",
     ).run(scanId);
-    assert.equal((await compare()).resultsRecoveryNeeded, true);
+    assert.equal((await read()).resultsRecoveryNeeded, true);
   },
 );

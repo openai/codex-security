@@ -1,4 +1,4 @@
-import { type ScanProgress } from "./worker-progress.js";
+import type { ScanProgress } from "./worker-progress.js";
 
 // A position identifies the saved event. Multiple progress markers can
 // share that event, so its position alone does not order the markers.
@@ -38,7 +38,8 @@ export interface ProgressItem {
 export interface SessionCompletion {
   position: number;
   item: ProgressItem | null;
-  kind?: ProgressItem["kind"];
+  // Keep the command slot after its output signature has been consumed.
+  kind?: "command";
   lastCommandProgress?: SessionProgress;
   // An exact completion, or a complete projection bounded by an exact anchor.
   // The latter does not identify the live command's occurrence.

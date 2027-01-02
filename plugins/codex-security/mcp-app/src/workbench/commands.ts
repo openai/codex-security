@@ -10,6 +10,8 @@ import { deepScanCommand, isDeepScanCommand } from "./deep-state";
 import { findingIssues } from "./finding-issues";
 import { parseJson } from "../helpers/json";
 import {
+  type DatabaseOptions,
+  historyLookup,
   withWorkbenchDatabase,
   readHistory,
   withReadOnlyDatabase,
@@ -28,7 +30,9 @@ import {
   listExternalFindings,
   listExternalImports,
   storeExternalFindings,
+  type ExternalFindingsImport,
 } from "./external-findings";
+import { confirmTransaction } from "./transaction";
 import {
   listExternalFindingPublications,
   recordExternalFindingPublications,
@@ -36,7 +40,7 @@ import {
 
 import { readSeverityClassification, severityCheckpoint } from "./severity";
 import { listGlobalFindings, listRepositories } from "./finding-index";
-import { listFindings } from "./finding-page";
+import { getFinding, listFindings } from "./finding-page";
 import { getScan, scanContextRequest } from "./scan-context";
 import {
   compareScans,
@@ -63,10 +67,10 @@ import {
   checkFindingScope,
   completionCommand,
   isCompletionCommand,
+  stopScan,
 } from "./scan-completion";
 import { readScanUsage } from "./scan-usage";
 import { finalizeScanUsage } from "./usage-completion";
-import { stopScan } from "./scan-stop";
 import { recoverResults } from "./scan-recovery";
 
 export async function workbenchCommand(
@@ -77,7 +81,21 @@ export async function workbenchCommand(
   const request = parseJson(input) as {
     stateDirectory: string;
     payload: unknown;
+    checkedImport?: ExternalFindingsImport;
   };
+  if (command === "store-external-findings" && request.checkedImport) {
+    const batch = request.checkedImport;
+    return withWorkbenchDatabase(
+      workbenchDatabasePath(request.stateDirectory),
+      {},
+      (db) =>
+        storeExternalFindings(db, batch, new Date().toISOString(), () =>
+          confirmTransaction(
+            "Local import canceled before committing findings.",
+          ),
+        ),
+    );
+  }
   return dispatchWorkbench(
     command,
     request.stateDirectory,
@@ -149,7 +167,7 @@ export async function dispatchWorkbench(
 
   function run<T, R>(
     action: (db: DatabaseSync, request: T) => R,
-    options: { deferred?: boolean } = {},
+    options: DatabaseOptions = {},
   ) {
     return withWorkbenchDatabase(path, options, (db) =>
       action(db, payload as T),
@@ -173,15 +191,16 @@ export async function dispatchWorkbench(
     "compare-scans": () => withPath(compareScans),
     "export-findings": () => withPath(savedExport),
     "list-global-findings": () => withPath(listGlobalFindings),
+    "get-finding": () => withPath(getFinding),
     "list-repositories": () => withPath(listRepositories),
     "list-scans": () => withPath(listScans),
     "list-finding-updates": () => run(listFindingUpdates, deferred),
     "check-finding-scope": () => run(checkFindingScope, deferred),
     "finding-workflow-state": () => run(findingWorkflow, deferred),
-    "read-external-findings": () => run(listExternalFindings, deferred),
-    "list-external-imports": () => run(listExternalImports, deferred),
+    "read-external-findings": () => run(listExternalFindings, historyLookup),
+    "list-external-imports": () => run(listExternalImports, historyLookup),
     "list-external-finding-publications": () =>
-      run(listExternalFindingPublications, deferred),
+      run(listExternalFindingPublications, historyLookup),
     "restore-cli-scan-archive": () => run(restoreArchive, deferred),
     "local-dedupe": () => runTimestamped(localDedupe),
     "store-external-findings": () => runTimestamped(storeExternalFindings),
@@ -234,12 +253,12 @@ export async function dispatchWorkbench(
       const id = requireScanId();
       return run(
         (db) => resumeCliScan(db, id, metadata.allowUnavailable),
-        deferred,
+        historyLookup,
       );
     }
     case "get-scan-recipe": {
       const id = requireScanId();
-      return run((db) => readScanRecipe(db, id), deferred);
+      return run((db) => readScanRecipe(db, id), historyLookup);
     }
     case "rename-scan": {
       const id = requireScanId();

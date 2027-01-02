@@ -1,5 +1,6 @@
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
+import * as z from "zod/v4";
 import {
   ARTIFACT_EXPORT_FILENAMES,
   resolveArtifactFormat,
@@ -128,6 +129,13 @@ export async function exportScanArtifact(
   const stderr = "stderr" in result ? result.stderr : "";
   signal?.throwIfAborted();
   if (options.output === "-") return { contents, stderr };
+  let metadata: ArtifactProjection["metadata"];
+  if (options.includeMetadata && "threatModel" in result) {
+    const { provenance, threatModel } = result;
+    if (!z.record(z.string(), z.json()).validate(provenance))
+      throw new Error("Invalid threat model export provenance.");
+    metadata = { path: resolve(options.output), provenance, threatModel };
+  }
   await writeExportFile(
     options,
     ARTIFACT_EXPORT_FILENAMES[format],
@@ -135,13 +143,5 @@ export async function exportScanArtifact(
     scanIdentity,
     "unsealed" in result && result.unsealed,
   );
-  const metadata =
-    options.includeMetadata && "threatModel" in result
-      ? JSON.stringify({
-          path: resolve(options.output),
-          provenance: result.provenance,
-          threatModel: result.threatModel,
-        })
-      : undefined;
   return { stderr, metadata };
 }

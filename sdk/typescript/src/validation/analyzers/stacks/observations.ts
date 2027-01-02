@@ -1,4 +1,4 @@
-import { dependencyRecordHash } from "../../attempt-store.js";
+import { dependencyRecordHash } from "../../record-hash.js";
 import {
   dependencyGraphEvidenceFormat,
   type DependencyEvidenceGraph,

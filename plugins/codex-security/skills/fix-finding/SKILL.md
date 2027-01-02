@@ -34,6 +34,12 @@ Before editing, inspect the affected implementation, its direct callers, nearby 
 
 Treat the finding as a data-flow and boundary problem, not merely the named input example. Check equivalent encodings, parser forms, aliases, callers, sinks, and every representation or copy of security-sensitive state that could bypass the proposed change. Handle unsafe state explicitly; do not silently accept, truncate, or reinterpret it into another reachable form.
 
+### Credential exposure
+
+Follow the [credential remediation guidance](../../references/finding-detail-fields.md#credential-exposure) for the code change and the owner's actions. Use synthetic credentials for local checks. Never replay an exposed credential or contact its issuer.
+
+Verify the repository change independently of credential rotation. After all source verification gates pass, report the verified patch even if the owner still needs to retire an exposed credential. In the verification summary, distinguish the repaired disclosure path from the owner's outstanding rotation and deployment checks. Do not claim that removing a literal invalidated earlier copies.
+
 ## Implementation Workflow
 
 1. Trace the reported path and inspect only the context needed to identify the real shared boundary. Return `no_change` when repository evidence shows that the reported path is already safe; do not make a speculative change.

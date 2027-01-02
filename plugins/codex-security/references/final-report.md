@@ -30,13 +30,15 @@ The generated `report.md` counts informational findings and omits their details.
 
 ## Review State And Pending Work
 
-Keep unfinished requested work and essential in-scope proof gaps in `reviewState.deferred`. Retain optional follow-up in `reviewState.openQuestions`. These notes are checkpoint bookkeeping, not measured file coverage, and do not change the scan execution outcome.
+Keep unfinished requested work and essential in-scope proof gaps in `reviewState.deferred`. Standard reports can show only the count of deferred items. On the final submission, summarize each material gap that remains open in `scope.limitations`. Include the candidate ID, relevant location, missing evidence and next check. For a parser, name the selector and locked version if known. Keep raw reviewer payloads and sensitive values out of the summary. If the check needs access outside the authorized inputs, state that prerequisite. Retain optional follow-up in `reviewState.openQuestions`. These notes are checkpoint bookkeeping, not measured file coverage, and do not change the scan execution outcome.
 
 Standard and diff drafts use `{ surfaces, explicitExclusions, deferred }`. Give surfaces meaningful labels and schema-defined dispositions, preserving saved surface IDs in updates. Retain reasons and evidence for rejected, not-applicable, and follow-up work. Open questions may be strings or `{ question, followUpPrompt? }` objects. An open question does not prevent the configured review from finishing.
 
 Preserve each saved deferred `id` or `candidateId`, use each deferred ID only once, and reuse IDs from the zero-based input row in `assignedSurfaces` or `assignedDeferred`. Full review state is saved in the draft manifest and retained checkpoints, or in the bound worker’s `result.json`. Omitting a saved task from the final draft does not close it. Close a generic saved task in the final Standard or diff draft with `reviewState.resolvedDeferred: [{ id, reason }]`; keep unfinished tasks deferred and update linked surfaces by ID. Candidate-linked tasks close through findings or terminal dispositions. Deep parents cannot close worker tasks; original checkpoints remain unchanged.
 
 The workbench assigns IDs to new surfaces and derives a finding's `identity` when omitted. Review notes do not measure file coverage; do not add reviewed-surface tables or file-coverage claims to the report. Omit host-owned target/scope metadata, `reviewState.inventoryStrategy`, `reviewState.receiptRefs`, and each active finding's `findingId`, `occurrenceId` and `fingerprints` from semantic drafts. SDK-authored canonical files follow `scan-contract.md` and the SDK's supplied metadata.
+
+A Standard parent can link a validated path to a grouped finding. Set the duplicate surface’s `disposition` to `rejected` and its `candidateId` to the duplicate ID. Set `groupedFinding.candidateId` to the surviving finding's `provenance.candidateId` and `groupedFinding.summaryExcerpt` to the exact text in its summary that explains the duplicate's trigger and effect. The draft writer checks the reference after combining checkpoints. It cannot judge whether the excerpt proves the path. If the summary changes, update the surface by ID with the new excerpt. If the evidence changes, replace the disposition with a reason or reopen the lead. For file handoffs and workers, compare each grouped path to the actual summary yourself.
 
 For compact diff candidates, map recorded outcomes in this order:
 
@@ -55,7 +57,7 @@ Detailed vulnerability writeups and hardening proposals are derived, unsealed ou
 
 An MCP `-32602` or `isError: true` input-validation rejection makes no draft write. Correct the rejected fields in the same draft, preserving valid evidence and pending work, then resubmit. Do not repeat an unchanged failing request or blindly retry an ambiguous transport/write failure.
 
-For a required phase, artifact, or completion failure, preserve and report the actual diagnostic. Resolve a recoverable cause when the tool's state makes retry safe; do not claim a final report, a no-findings conclusion, or a successful structured result while completion remains unresolved. Preserve the durable scan for continuation rather than canceling or failing it merely because assembly is blocked. Do not resubmit an accepted final draft or repeat successful completion.
+For a required phase, artifact, or completion failure, preserve and report the actual diagnostic. Resolve a recoverable cause when the tool's state makes retry safe. Do not claim a final report, a no-findings conclusion, or a successful structured result while completion remains unresolved. Preserve the durable scan for continuation when assembly is blocked. Do not resubmit an accepted final draft or repeat successful completion. If a later save reopens a Standard draft, review the newly pending work and submit an updated final draft once the review finishes.
 
 On explicit cancellation, stop additional model work. Use retained results and exports, distinguishing validated findings from pending candidates and recording incomplete scope. A stopped scan with no findings is not a clean-scan conclusion.
 

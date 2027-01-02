@@ -1,14 +1,13 @@
-import { hash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { lstat, mkdir } from "node:fs/promises";
 import { join, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { canonicalJson } from "./record.js";
+import { canonicalDigest } from "./record.js";
 import { openSqliteDatabase } from "./sqlite.js";
 import {
   scanActivitiesFromEvent,
-  scanActivityFromEvent,
   scanActivityFromSessionEvent,
   type ScanActivity,
   type sameWindowsActivityDirectory,
@@ -52,7 +51,7 @@ export class ActivityObservations {
     // Only reasoning can produce multiple activities. It never has paths.
     const [activity] = activities;
     if (verified && threadId && activity?.paths.length) {
-      const lexical = scanActivityFromEvent(event, repository);
+      const [lexical] = scanActivitiesFromEvent(event, repository);
       if (!isDeepStrictEqual(activity.paths, lexical?.paths))
         await saveLiveActivityPaths(codexHome, scanId, threadId, activity);
     }
@@ -109,7 +108,7 @@ export function observedEventKey(
   event: Readonly<Record<string, unknown>>,
 ): string | undefined {
   try {
-    return hash("sha256", canonicalJson([threadId, event]));
+    return canonicalDigest([threadId, event]);
   } catch {
     // Parsed rollout JSON can nest more deeply than JSON.stringify accepts.
     return undefined;

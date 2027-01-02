@@ -1,21 +1,24 @@
 import { findingsWithinScope } from "../artifact-scan-draft";
 import { hash } from "node:crypto";
+import { workerDigests } from "./instruction-digest";
 import { loadedPluginVersion } from "./running-scan";
 import { join, resolve } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import { asRecord, isRecord } from "../record";
+import { asRecord, isRecord, isStringList } from "../record";
 import { parseJson } from "../helpers/json";
 import { canonicalManifestBytes } from "../contract-json";
 import type { ScanManifest } from "../models";
 import { openScanReadRoot, sameVersion } from "../scan-read-root";
-import { portableRelativePath } from "../contract-values";
+import { portableRelativePath, SealedContractError } from "../contract-values";
 import type {
+  CompletionBinding,
   FindingScope,
   PreparedScanFinalization,
 } from "../scan-finalization";
 import { indexFindings } from "./findings";
 import { scanLocalRegularFile, trustedRoot } from "./finding-artifacts";
 import {
+  expectedCoverageMode,
   registeredDiffPaths,
   registeredPathSelection,
   scanContract,
@@ -24,34 +27,71 @@ import {
 import { manifestBound } from "./scan-manifest";
 import { selectRow } from "./sqlite-rows";
 
-export type CompletionScan = Record<string, SQLOutputValue>;
+// History and completion read different projections of the same scan.
+// Keep the keys tied to the SELECT and treat migrated values as nullable.
+const scanFields = [
+  "id",
+  "workspace_id",
+  "status",
+  "started_at",
+  "completed_at",
+  "canceled_at",
+  "mode",
+  "scope",
+  "include_dependencies",
+  "diff_target_kind",
+  "diff_base_revision",
+  "diff_head_revision",
+  "diff_content_digest",
+  "recipe_json",
+  "target_id",
+  "target_path",
+  "target_snapshot_digest",
+  "target_device",
+  "target_inode",
+  "target_volume_uuid",
+  "target_revision",
+  "repository_generation",
+  "scan_dir",
+  "handoff_claim_token",
+  "handoff_status",
+  "cost_json",
+  "completion_warnings_json",
+  "seal_manifest_digest",
+  "failure_message",
+  "finalized_review_json",
+  "retained_source_digests_json",
+  "retained_checkpoint_heads_json",
+] as const;
+type ScanRow = Record<(typeof scanFields)[number], SQLOutputValue>;
 
-export function expectedCoverageMode(scan: CompletionScan) {
-  if (scan.mode === "diff") {
-    switch (scan.diff_target_kind) {
-      case "commit":
-        return "commit";
-      case "range":
-        return "branch_diff";
-      case "working_tree":
-        return "working_tree";
-      default:
-        throw new Error(
-          "This migrated diff scan does not have a validated change set.",
-        );
-    }
-  }
-  const target = scanRecipe(scan)?.target;
-  if (scan.scope !== "." || (isRecord(target) && target.kind === "paths"))
-    return "scoped_path";
-  return scan.mode === "deep" ? "deep_repository" : "repository";
+export function scanReader<K extends string>(extra: readonly K[]) {
+  const fields = selectRow([...scanFields, ...extra].join(" "));
+  return (database: DatabaseSync, id: string) => {
+    const row = database
+      .prepare(`SELECT ${fields} FROM scans WHERE id=?`)
+      .get(id);
+    if (!row) throw new Error("Codex Security scan not found.");
+    return parseJson(String(row.data)) as ScanRow & Record<K, SQLOutputValue>;
+  };
 }
+
+const readCompletion = scanReader([
+  "launch_kind",
+  "source_scopes_json",
+  "instruction_digest",
+]);
+type CompletionRow = ReturnType<typeof readCompletion> & {
+  worker_digests?: SQLOutputValue;
+};
+export type CompletionScan = ScanRow & Partial<CompletionRow>;
+export { expectedCoverageMode };
 
 export function requestedFindingScope(scan: CompletionScan): FindingScope {
   const recipe = scanRecipe(scan);
   if (recipe?.mock === true) return { includePaths: ["mock"] };
   if (scan.mode === "diff") {
-    const paths = registeredDiffPaths(scan.source_scopes_json);
+    const paths = registeredDiffPaths(scan.source_scopes_json ?? null);
     if (paths === null)
       throw new Error(
         "Diff inventory was unavailable at registration. Start a new scan with the required Git objects available locally.",
@@ -59,6 +99,12 @@ export function requestedFindingScope(scan: CompletionScan): FindingScope {
     if (paths) return paths;
   }
   return registeredPathSelection(scanContract(scan, recipe).scope);
+}
+
+function bindingText(value: unknown, field: string) {
+  if (typeof value !== "string")
+    throw new SealedContractError(`manifest.scan.${field}: expected a string.`);
+  return value;
 }
 
 export function completionTarget(
@@ -70,13 +116,16 @@ export function completionTarget(
   }: ReturnType<typeof scanContract>["target"],
   sealed?: Record<string, unknown>,
 ) {
-  const target: Record<string, unknown> = { targetId, displayName };
+  const target: CompletionBinding["target"] = {
+    targetId: bindingText(targetId, "target.targetId"),
+    displayName,
+  };
   if (scan.mode === "diff") {
     const kind = scan.diff_target_kind,
       base = scan.diff_base_revision,
       head = scan.diff_head_revision;
-    target.baseRevision = base;
-    target.headRevision = head;
+    target.baseRevision = bindingText(base, "target.baseRevision");
+    target.headRevision = bindingText(head, "target.headRevision");
     const snapshot =
       kind === "working_tree"
         ? scan.diff_content_digest
@@ -87,48 +136,83 @@ export function completionTarget(
               "sha256",
               ["codex-security-diff/v1", kind, base, head].join("\0"),
             );
-    if (snapshot) target.snapshotDigest = snapshot;
+    if (snapshot)
+      target.snapshotDigest = bindingText(snapshot, "target.snapshotDigest");
   } else {
     if (scan.target_revision !== "unversioned")
-      target.revision = scan.target_revision;
-    if (requiredSnapshotDigest) target.snapshotDigest = requiredSnapshotDigest;
+      target.revision = bindingText(scan.target_revision, "target.revision");
+    if (requiredSnapshotDigest)
+      target.snapshotDigest = bindingText(
+        requiredSnapshotDigest,
+        "target.snapshotDigest",
+      );
   }
   return target;
 }
+
+export type { CompletionBinding } from "../scan-finalization";
 
 export function workbenchCompletionBinding(
   scan: CompletionScan,
   completedAt: string,
   manifest?: unknown,
-) {
-  const contract = scanContract(scan);
+): CompletionBinding {
+  const recipe = scanRecipe(scan);
+  const contract = scanContract(scan, recipe);
   const { requiredIncludePaths, requiredExcludePaths } = contract.scope;
   const saved = asRecord(asRecord(manifest)?.scan);
   const sealed =
     Array.isArray(saved?.artifacts) && saved.artifacts.length > 0
       ? saved
       : undefined;
+  const coverageMode = expectedCoverageMode(scan, recipe);
   const target = completionTarget(scan, contract.target, sealed);
   const version = loadedPluginVersion();
+  // A pre-existing seal without measurements must remain byte-for-byte intact.
+  // A supplied list is checked against these measurements by verifyBinding.
+  const digest = scan.instruction_digest;
+  const producer = asRecord(sealed?.producer);
+  let instructionDigests: string[] | undefined;
+  if (
+    typeof digest === "string" &&
+    (!sealed || (producer && "instructionDigests" in producer))
+  ) {
+    const workers: unknown = JSON.parse(String(scan.worker_digests ?? "[]"));
+    if (!isStringList(workers))
+      throw new SealedContractError(
+        "Expected an array of worker instruction digests.",
+      );
+    instructionDigests = [...new Set([digest, ...workers])];
+  }
   if (!version)
     throw new Error(
       "plugin.json: expected a nonempty Codex Security plugin version.",
     );
   return {
-    scanId: scan.id,
-    startedAt: sealed ? sealed.startedAt : scan.started_at,
-    completedAt: sealed ? sealed.completedAt : completedAt,
+    scanId: bindingText(scan.id, "id"),
+    startedAt: bindingText(
+      sealed ? sealed.startedAt : scan.started_at,
+      "startedAt",
+    ),
+    completedAt: sealed
+      ? bindingText(sealed.completedAt, "completedAt")
+      : completedAt,
     producer: {
       name: "codex-security-plugin",
-      version: isRecord(sealed?.producer) ? sealed.producer.version : version,
+      ...(instructionDigests && { instructionDigests }),
+      version: producer
+        ? bindingText(producer.version, "producer.version")
+        : version,
     },
     target,
     allowedTargetKinds: contract.target.allowedKinds,
     scope: {
-      includePaths: requiredIncludePaths ?? [scan.scope],
+      includePaths: requiredIncludePaths ?? [
+        bindingText(scan.scope, "scope.includePaths[0]"),
+      ],
       excludePaths: requiredExcludePaths,
     },
-    coverageMode: expectedCoverageMode(scan),
+    coverageMode,
   };
 }
 
@@ -222,24 +306,11 @@ export function publishedManifestDigest(
   return "sha256:" + hash("sha256", published);
 }
 
-const fields = selectRow(`
-  id workspace_id status started_at completed_at canceled_at mode launch_kind scope
-  diff_target_kind diff_base_revision diff_head_revision diff_content_digest recipe_json
-  target_id target_path target_snapshot_digest target_device target_inode target_volume_uuid target_revision
-  repository_generation scan_dir source_scopes_json handoff_claim_token handoff_status
-  cost_json completion_warnings_json seal_manifest_digest failure_message finalized_review_json
-  retained_source_digests_json retained_checkpoint_heads_json
-`);
-
-export function completionScan(
-  database: DatabaseSync,
-  id: string,
-): CompletionScan {
-  const row = database
-    .prepare(`SELECT ${fields} FROM scans WHERE id=?`)
-    .get(id);
-  if (!row) throw new Error("Codex Security scan not found.");
-  return parseJson(String(row.data)) as CompletionScan;
+export function completionScan(database: DatabaseSync, id: string) {
+  const scan: CompletionRow = readCompletion(database, id);
+  if (scan.mode === "deep" && scan.instruction_digest)
+    scan.worker_digests = workerDigests(database, id);
+  return scan;
 }
 
 const artifacts = {

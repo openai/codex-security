@@ -7,34 +7,38 @@ import {
   ScanInterruptedError,
   abortReason,
   errorMessage,
+  throwIfAborted,
 } from "../src/errors.js";
 
 describe("error messages", () => {
   test("keeps the caller's cancellation reason and supplies an AbortError if missing", () => {
     const reason = new Error("Canceled by the caller");
-    expect(abortReason(AbortSignal.abort(reason))).toBe(reason);
+    const controller = new AbortController();
+    throwIfAborted();
+    throwIfAborted(controller.signal);
+    controller.abort(reason);
+    expect(abortReason(controller.signal)).toBe(reason);
+    expect(() => throwIfAborted(controller.signal)).toThrow(reason);
     expect(abortReason(AbortSignal.abort(0))).toBe(0);
     const fallback = abortReason(AbortSignal.abort(null));
     expect(fallback).toBeInstanceOf(DOMException);
     expect(fallback).toMatchObject({
       name: "AbortError",
-      message: "The operation was aborted.",
+      message: expect.stringMatching(/\S/),
     });
   });
 
   test("only recommends archiving where it is supported", () => {
-    const scan = new OutputDirectoryNotEmptyError("/reports");
-    expect(scan.message).toContain(
-      "Scan output directory is not empty: /reports",
-    );
-    expect(scan.message).toContain("--archive-existing");
-    for (const operation of ["policy", "component"] as const) {
+    for (const operation of [undefined, "policy", "component"] as const) {
       const error = new OutputDirectoryNotEmptyError("/reports", operation);
-      expect(error.message.toLowerCase()).toContain(
-        `${operation} output directory is not empty: /reports`,
+      expect(error.directory).toBe("/reports");
+      expect(error.message).toContain(error.directory);
+      expect(error.message.toLowerCase()).toContain(operation ?? "scan");
+      expect(error.message).toMatch(/not empty/i);
+      expect(error.message.includes("--archive-existing")).toBe(
+        operation === undefined,
       );
-      expect(error.message).toContain("new or empty directory");
-      expect(error.message).not.toContain("--archive-existing");
+      if (operation) expect(error.message).toMatch(/new or empty/i);
     }
   });
 

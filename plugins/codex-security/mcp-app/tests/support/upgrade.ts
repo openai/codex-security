@@ -35,21 +35,19 @@ export function upgrade(seeds: readonly Seed[], query: string) {
   }
 }
 
-export function upgradeFiles(paths: string[], setup = "") {
-  for (const path of paths) {
-    const db = new DatabaseSync(path);
-    try {
-      db.exec(setup);
-      const foreignKeys = db.prepare("PRAGMA foreign_keys").get();
-      applyMigrations(db);
-      assert.deepEqual(db.prepare("PRAGMA foreign_keys").get(), foreignKeys);
-      assert.equal(
-        db.prepare("PRAGMA ignore_check_constraints").get()
-          ?.ignore_check_constraints,
-        0,
-      );
-    } finally {
-      db.close();
-    }
+export function upgradeFile(path: string, setup = "") {
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(setup);
+    const foreignKeys = db.prepare("PRAGMA foreign_keys").get();
+    applyMigrations(db);
+    assert.deepEqual(db.prepare("PRAGMA foreign_keys").get(), foreignKeys);
+    assert.equal(
+      db.prepare("PRAGMA ignore_check_constraints").get()
+        ?.ignore_check_constraints,
+      0,
+    );
+  } finally {
+    db.close();
   }
 }

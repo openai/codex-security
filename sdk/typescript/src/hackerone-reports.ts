@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { link, lstat, open, realpath, rmdir, unlink } from "node:fs/promises";
+import { link, lstat, open, rmdir, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { resolveExportFile } from "./artifact-export.js";
+import { exportCheckoutRoot, resolveExportFile } from "./artifact-export.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   type HostedScannerHttpOptions,
@@ -22,6 +22,7 @@ import {
 } from "./runtime.js";
 import { nullIfMissingFile } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
+import { cveIdSchema } from "./validation/package.js";
 import { parseJson } from "./value.js";
 
 // Windows ignores mkdir's mode. Create the staging directory with a protected
@@ -86,10 +87,6 @@ const scope = z.object({
   id,
   attributes: z.object({ asset_type: display(128) }).optional(),
 });
-const cve = z
-  .string()
-  .max(512)
-  .regex(/^CVE-[0-9]{4}-[0-9]{4,}$/u);
 const detail = z.object({
   id,
   type: z.literal("report"),
@@ -99,7 +96,7 @@ const detail = z.object({
     created_at: timestamp,
     submitted_at: timestamp,
     last_activity_at: timestamp,
-    cve_ids: z.array(cve).max(100).nullish(),
+    cve_ids: z.array(cveIdSchema.max(512)).max(100).nullish(),
   }),
   relationships: z.object({
     program: z.object({ data: z.object({ id, type: z.literal("program") }) }),
@@ -185,8 +182,8 @@ export async function exportHackerOneReports(options: {
     throw new CodexSecurityError("Choose a file for --output.");
   const ids = options.reportIds.split(",").map((item) => item.trim());
   if (
-    !id.safeParse(programId).success ||
-    !z.array(id).min(1).max(100).safeParse(ids).success ||
+    !id.validate(programId) ||
+    !z.array(id).min(1).max(100).validate(ids) ||
     new Set(ids).size !== ids.length
   )
     throw new CodexSecurityError(
@@ -202,10 +199,11 @@ export async function exportHackerOneReports(options: {
       "Set HACKERONE_API_USERNAME and HACKERONE_API_TOKEN to the authorized token identifier and value.",
     );
 
+  const root = await exportCheckoutRoot(dir, signal);
   let capture;
   if (options.capture !== undefined) {
     const path = resolveInputPath(options.capture, dir, environment);
-    capture = (await readUtf8InputFile(path, dir)).trim();
+    capture = (await readUtf8InputFile(path, [dir, root])).trim();
     if (!/^\S+$/u.test(capture))
       throw new CodexSecurityError(
         "The capture file must contain one signed capture ticket.",
@@ -213,7 +211,6 @@ export async function exportHackerOneReports(options: {
   }
   const requested = resolveInputPath(options.output, dir, environment);
   // Inspect link targets before resolving ".." can hide a checkout-owned link.
-  const root = await realpath(dir);
   await validateDirectoryLinks(requested, (link) => {
     if (isWithin(root, link))
       throw new CodexSecurityError(
@@ -222,7 +219,7 @@ export async function exportHackerOneReports(options: {
   });
   const output = await resolveParentTraversal(requested);
   requireModelSafeOutputDir(output);
-  const destination = await resolveExportFile(output, dir);
+  const destination = await resolveExportFile(output, root);
   await requireSecureOutputAncestry(destination);
   const parent = dirname(destination);
   const selected = await lstat(parent, { bigint: true });

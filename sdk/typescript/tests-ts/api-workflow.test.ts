@@ -1,5 +1,5 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { dirname, join, relative } from "node:path";
 import { Database } from "bun:sqlite";
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import type { ScanOptions } from "../src/index.js";
@@ -10,7 +10,7 @@ import {
 } from "../src/operation-telemetry.js";
 import { runWorkbench } from "../src/runtime.js";
 import * as ownerArtifacts from "../src/scan-owner-suggestions.js";
-import { copyCompletedScan } from "./plugin-root.js";
+import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import { BUNDLED_PLUGIN_VERSION } from "../src/version.js";
 import { readJson, writeJson } from "./support/json.js";
@@ -21,10 +21,8 @@ import {
 } from "./support/api-events.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { reseal, writePublicationFindings } from "./support/sealed-scan.js";
-import {
-  scanRegistrationArguments,
-  workbenchCommand,
-} from "./support/workbench-command.js";
+import { scanRegistrationArguments } from "./support/workbench-command.js";
+import { workbenchInProcess } from "./support/workbench-fixtures.js";
 import {
   FindingWorkflow,
   workflowDigest,
@@ -34,6 +32,23 @@ import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
 
 const temporaryDirectory = useTestDirectory(afterEach);
+
+async function writeScanDraft(root: string, scanId: string) {
+  const example = join(PLUGIN_ROOT, "examples", "legacy-completed-scan");
+  const manifest = join(root, "scan", "scan-manifest.json");
+  for (const name of ["findings.json", "coverage.json"]) {
+    const draft = await readJson<object>(join(example, name));
+    await writeJson(join(dirname(manifest), name), { ...draft, scanId });
+  }
+  await writeJson(manifest, {
+    scan: {
+      id: scanId,
+      scope: { includePaths: ["."], excludePaths: [] },
+      coverageRef: "coverage.json",
+    },
+  });
+  return manifest;
+}
 
 test.each(["model interruption", "lost receipt"] as const)(
   "recovers a workflow across clients after %s",
@@ -70,13 +85,9 @@ test.each(["model interruption", "lost receipt"] as const)(
 
     const ownerPath = join(scanDir, "owner-suggestions.json");
     const ownerError = "Synthetic owner failure";
-    using owner = spyOn(
-      ownerArtifacts,
-      "writeScanOwnerSuggestions",
-    ).mockImplementation(async () => {
-      if (lostReceipt) throw new Error(ownerError);
-      return ownerPath;
-    });
+    using owner = spyOn(ownerArtifacts, "writeScanOwnerSuggestions");
+    if (lostReceipt) owner.mockRejectedValue(new Error(ownerError));
+    else owner.mockResolvedValue(ownerPath);
     const lostReply = new Error("Receipt unavailable");
     const modelFailure = new Error("Scan stopped before writing findings");
     const registrations: string[] = [];
@@ -124,14 +135,7 @@ test.each(["model interruption", "lost receipt"] as const)(
           modelCalls++;
           expect(prompt).toContain(scanPrompt);
           if (phase === "interrupt") throw modelFailure;
-          await copyCompletedScan(root);
-          const path = join(scanDir, "scan-manifest.json");
-          const { scan } = await readJson<{
-            scan: { scope: unknown; coverageRef: string };
-          }>(path);
-          await writeJson(path, {
-            scan: { scope: scan.scope, coverageRef: scan.coverageRef },
-          });
+          await writeScanDraft(root, registrations.at(-1)!);
           return { events: completedEvents() };
         }, "thread-1"),
       });
@@ -142,13 +146,13 @@ test.each(["model interruption", "lost receipt"] as const)(
       });
     }
 
+    const telemetryContext = { operationId: "customer-batch:42" };
+    const saved = () => new FindingWorkflow(workflowId, environment).get();
     let original;
     if (lostReceipt) {
-      await expect(run("scan")).rejects.toBe(lostReply);
-      const interrupted = await new FindingWorkflow(
-        workflowId,
-        environment,
-      ).get();
+      await expect(run("scan", { telemetryContext })).rejects.toBe(lostReply);
+      const interrupted = await saved();
+      expect(interrupted?.scanId).toBe(registrations[0]);
       expect(interrupted?.artifactDigest).toBeUndefined();
     } else {
       await expect(run("interrupt")).rejects.toThrow(modelFailure.message);
@@ -169,9 +173,7 @@ test.each(["model interruption", "lost receipt"] as const)(
       lostReceipt ? ownerError : undefined,
     );
     expect(owner).toHaveBeenCalledTimes(1);
-    expect(
-      await new FindingWorkflow(workflowId, environment).get(),
-    ).toMatchObject({
+    expect(await saved()).toMatchObject({
       scanId,
       stages: { scan: { status: "completed" } },
     });
@@ -193,7 +195,21 @@ test.each(["model interruption", "lost receipt"] as const)(
     const reused = finished.find((event) => event.reusedResult);
     expect(reused).toMatchObject({ outcome: "completed", findingCount: 1 });
     expect(reused?.measurement).toBeUndefined();
-    expect(summarizeOperationTelemetry(events).reusedAttempts).toBe(1);
+    if (lostReceipt)
+      expect(reused?.operationId).toBe(telemetryContext.operationId);
+    expect(new Set(started.map((event) => event.operationId)).size).toBe(1);
+    const attempts = lostReceipt ? 2 : 3;
+    expect(summarizeOperationTelemetry(events)).toMatchObject({
+      operations: 1,
+      // A cached reload cannot turn the failed receipt write into a fresh success.
+      successfulOperations: lostReceipt ? 0 : 1,
+      attempts,
+      reusedAttempts: 1,
+    });
+    // A workflow retry starts fresh work. Only native resume is cumulative.
+    expect(new Set(started.map((event) => event.usageScopeId)).size).toBe(
+      attempts,
+    );
 
     if (!lostReceipt) {
       await expect(run("reload", { mode: "deep" })).rejects.toThrow(
@@ -204,23 +220,31 @@ test.each(["model interruption", "lost receipt"] as const)(
     await expect(
       run("reload", { knowledgeBaseSnapshot: await snapshot() }),
     ).rejects.toThrow("Use another --workflow-id.");
+    if (!lostReceipt) {
+      await writeFile(
+        join(repository, "changed.ts"),
+        "changed after completion",
+      );
+      await expect(run("reload")).rejects.toThrow(
+        /contents changed since the scan.*new workflow ID/s,
+      );
+      await rm(join(repository, "changed.ts"));
+      // Restoring the tree does not clear drift recorded during the scan.
+      using database = new Database(
+        join(environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+      );
+      database.run("UPDATE scans SET completion_warnings_json=? WHERE id=?", [
+        JSON.stringify([
+          "Directory contents changed while the scan was running; results were saved for the original snapshot.",
+        ]),
+        scanId,
+      ]);
+      await expect(run("reload")).rejects.toThrow(
+        /changed while the scan was running.*new workflow ID/s,
+      );
+    }
     expect(modelCalls).toBe(lostReceipt ? 1 : 2);
     expect(new Set(registrations).size).toBe(modelCalls);
-    await writeFile(join(repository, "changed.ts"), "changed after completion");
-    await expect(run("reload")).rejects.toThrow("new workflow ID");
-    await rm(join(repository, "changed.ts"));
-    // A checkout restored after a drift failure still cannot vouch for the
-    // source used while the original run was in progress.
-    using database = new Database(
-      join(environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
-    );
-    database.run("UPDATE scans SET completion_warnings_json=? WHERE id=?", [
-      JSON.stringify([
-        "Directory contents changed while the scan was running; results were saved for the original snapshot.",
-      ]),
-      scanId,
-    ]);
-    await expect(run("reload")).rejects.toThrow("new workflow ID");
   },
 );
 
@@ -274,6 +298,7 @@ test("only uses an exact legacy workflow binding and protects inputs before tool
     await expect(
       client.run(repository, {
         workflowId: "legacy",
+        telemetryContext: { operationId: "new-retry" },
         outputDir,
         knowledgeBasePaths: [knowledge],
       }),
@@ -281,25 +306,41 @@ test("only uses an exact legacy workflow binding and protects inputs before tool
   }
 });
 
-async function registeredWorkflow(differentDirectory = false) {
+async function registeredWorkflow(
+  execute: typeof runWorkbench,
+  options?: {
+    excludePaths?: string[];
+    linked?: boolean;
+    differentDirectory?: boolean;
+  },
+) {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
   await mkdir(repository);
+  if (options?.linked)
+    await symlink(repository, join(repository, "self"), "junction");
   const scanDir = join(root, "scan");
-  const localDir = differentDirectory ? join(root, "local") : scanDir;
+  const localDir = options?.differentDirectory ? join(root, "local") : scanDir;
   await mkdir(localDir, { mode: 0o700 });
   const environment = {
     PATH: process.env["PATH"],
     SystemRoot: process.env["SystemRoot"],
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
-  const workbench = workbenchCommand(environment);
+  const workbench = (args: readonly string[]) =>
+    execute({ pluginRoot: PLUGIN_ROOT, environment }, args);
   const registration = await workbench(
-    scanRegistrationArguments(repository, localDir),
+    scanRegistrationArguments(
+      repository,
+      localDir,
+      "standard",
+      options?.linked ? ["."] : [],
+      options?.excludePaths,
+    ),
   );
   const scanId = registration["scanId"] as string;
 
-  const workflow = new FindingWorkflow("workflow", environment);
+  const workflow = new FindingWorkflow("workflow", environment, execute);
   await workflow.bind({ repositoryPath: repository, scanId, scanDir });
   await workflow.begin("scan");
   return {
@@ -313,6 +354,77 @@ async function registeredWorkflow(differentDirectory = false) {
   };
 }
 
+test("workflow retry and replay reject a repository spelling that drops projected exclusions", async () => {
+  const excludePaths = ["self/private"];
+  const registered = [...excludePaths, "private"];
+  const { root, repository, scanId, environment, workflow, workbench } =
+    await registeredWorkflow(runWorkbench, {
+      excludePaths: registered,
+      linked: true,
+    });
+  const self = join(repository, "self");
+  const options = { workflowId: workflow.id, target: [self], excludePaths };
+  await using client = TestClient.withDependencies({
+    environment,
+    runWorkbench,
+  });
+  await expect(client.run(self, options)).rejects.toThrow("new workflow ID");
+  await writeScanDraft(root, scanId);
+  await workbench(["complete-scan", "--scan-id", scanId]);
+  expect(
+    (await client.run(repository, options)).manifest.scan.scope.excludePaths,
+  ).toEqual(registered);
+  await expect(client.run(self, options)).rejects.toThrow("new workflow ID");
+});
+
+test("a repository workflow cannot drop a previously registered case alias", async () => {
+  const { repository, environment, workflow } = await registeredWorkflow(
+    runWorkbench,
+    {
+      excludePaths: ["generated", "Generated"],
+    },
+  );
+  await using client = TestClient.withDependencies({
+    environment,
+    runWorkbench,
+  });
+  await expect(
+    client.run(repository, {
+      workflowId: workflow.id,
+      excludePaths: ["generated"],
+    }),
+  ).rejects.toThrow("new workflow ID");
+});
+
+test("reuses the stored workflow digest for prepared documents and relative output", async () => {
+  const { root, repository, scanDir, workflow } =
+    await registeredWorkflow(workbenchInProcess);
+  const source = join(root, "guidance.md");
+  await writeFile(source, "Review authentication.");
+  const snapshot = await readKnowledgeBaseSnapshot([source]);
+  const digest = workflowDigest({
+    config: {},
+    options: {
+      mode: "standard",
+      target: "repository",
+      outputDir: scanDir,
+      knowledgeBaseSnapshot: { documents: snapshot.documents },
+    },
+  });
+  await workflow.bind({ scanRequestDigest: digest });
+  const state = await workflow.bindScan(
+    repository,
+    {},
+    {
+      outputDir: relative(process.cwd(), scanDir),
+      telemetryContext: { operationId: "new-retry" },
+      knowledgeBasePaths: [source],
+      knowledgeBaseSnapshot: snapshot,
+    },
+  );
+  expect(state.scanRequestDigest).toBe(digest);
+});
+
 test("lost artifact binding cannot admit a re-sealed scan with fewer findings", async () => {
   const {
     root,
@@ -322,15 +434,8 @@ test("lost artifact binding cannot admit a re-sealed scan with fewer findings", 
     environment,
     workflow,
     workbench,
-  } = await registeredWorkflow();
-  await copyCompletedScan(root);
-  const manifest = join(scanDir, "scan-manifest.json");
-  const { scan } = await readJson<{
-    scan: { scope: unknown; coverageRef: string };
-  }>(manifest);
-  await writeJson(manifest, {
-    scan: { scope: scan.scope, coverageRef: scan.coverageRef },
-  });
+  } = await registeredWorkflow(runWorkbench);
+  const manifest = await writeScanDraft(root, scanId);
   await workbench(["complete-scan", "--scan-id", scanId]);
   expect((await workflow.get())?.artifactDigest).toBeUndefined();
 
@@ -473,7 +578,9 @@ test.each([
   "replays historical cost only for the bound scan: %s",
   async (scenario, saved, expected) => {
     const { root, repository, scanDir, scanId, environment, workflow } =
-      await registeredWorkflow(scenario === "different scan directory");
+      await registeredWorkflow(workbenchInProcess, {
+        differentDirectory: scenario === "different scan directory",
+      });
     await copyCompletedScan(root);
     await writePublicationFindings(scanDir, scanId, 1);
     const storedCost =
@@ -512,7 +619,7 @@ test.each([
       environment,
       runWorkbench: async (options, args, input) => {
         if (args[0] === "get-scan") expect(scenario).toBe("lost receipt");
-        return runWorkbench(options, args, input);
+        return workbenchInProcess(options, args, input);
       },
     });
     const onLifecycle = mock<NonNullable<ScanOptions["onLifecycle"]>>();
@@ -524,7 +631,8 @@ test.each([
       expect(onLifecycle).toHaveBeenCalledWith(
         expect.objectContaining({ scanId, status: "completed" }),
       );
-      await client.run(repository, options);
+      const replay = await client.run(repository, options);
+      expect(replay.toJSON()["cost"]).toEqual(expected);
     }
     expect(onLifecycle).toHaveBeenCalledTimes(
       scenario === "lost receipt" ? 1 : 0,
@@ -536,7 +644,7 @@ test.each(["failed", "canceled", "running"] as const)(
   "workflow recovery observes the previous %s scan before retry",
   async (status) => {
     const { repository, scanId, environment, workflow, workbench } =
-      await registeredWorkflow();
+      await registeredWorkflow(workbenchInProcess);
     if (status === "failed")
       await workbench([
         "fail-scan",
@@ -563,7 +671,7 @@ test.each(["failed", "canceled", "running"] as const)(
           ).toEqual(status === "running" ? [] : [[scanId, status]]);
           throw new Error("Synthetic stop before retry");
         }
-        return runWorkbench(options, args, input);
+        return workbenchInProcess(options, args, input);
       },
     });
     await expect(
@@ -595,7 +703,7 @@ test("a deep workflow ignores ambient and shipped default changes when checking 
       ) {
         throw new Error("Synthetic stop before scan");
       }
-      return runWorkbench(options, args, input);
+      return workbenchInProcess(options, args, input);
     },
   });
   const defaults = DEFAULT_DEEP_SCAN_SETTINGS as { workers: number };

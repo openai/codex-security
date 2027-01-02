@@ -1,5 +1,4 @@
 import {
-  canonicalNumber,
   validateExternalEvidence,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
@@ -36,12 +35,13 @@ import {
   hostedRepositoryUrl,
   type HostedScannerHttpOptions,
 } from "./hosted-scanner-http.js";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord, canonicalNumber, isRecord } from "./record.js";
 import { isSafeNonNegativeInteger } from "./value.js";
 import { checkSnykTokenOrigin, snykApiToken } from "./snyk-token-origin.js";
-import { regexes } from "zod/v4/core";
+import { z } from "zod";
 import {
   array,
+  isGuid,
   normalizeRecords,
   hostedRepositoryPath,
   repositoryFilePath,
@@ -59,10 +59,10 @@ export interface SnykIssuesFindings extends ExternalFindings {
 }
 export { isSnykRestFormat, SNYK_REST_ISSUES_FORMAT };
 const issueTimestamp = new RegExp(
-  regexes.datetime({ offset: true }).source,
+  z.regexes.datetime({ offset: true }).source,
   "i",
 );
-export const snykRestApiVersion = "2026-03-25";
+const snykRestApiVersion = "2026-03-25";
 const formatVersion = {
   format: SNYK_REST_ISSUES_FORMAT,
   apiVersion: snykRestApiVersion,
@@ -121,20 +121,25 @@ const openSourceProjects = new Set([
   "yarn",
   "yarn-workspace",
 ]);
+const scopeSchema = z.object({
+  apiOrigin: z.string(),
+  organizationId: z.string(),
+  projectId: z.string(),
+  product: z.enum(["open-source", "code"]),
+  sourceRepositoryUrl: z.string(),
+});
+type Scope = z.infer<typeof scopeSchema>;
+export type SnykIssuesProduct = Scope["product"];
+
 const issueTypes = {
   "open-source": "package_vulnerability",
   code: "code",
-} as const;
-export type SnykIssuesProduct = keyof typeof issueTypes;
+} as const satisfies Record<SnykIssuesProduct, string>;
 
-interface SnykScope {
-  organizationId: string;
-  projectId: string;
-  product: SnykIssuesProduct;
-  sourceRepositoryUrl: string;
-}
-
-export interface CollectSnykIssuesOptions extends Omit<SnykScope, "product"> {
+export interface CollectSnykIssuesOptions extends Omit<
+  Scope,
+  "apiOrigin" | "product"
+> {
   product?: SnykIssuesProduct;
   token?: string;
   apiOrigin?: string;
@@ -143,29 +148,30 @@ export interface CollectSnykIssuesOptions extends Omit<SnykScope, "product"> {
 
 type Resource = Record<string, unknown>;
 
-export interface SnykIssuesExport extends SnykScope {
-  format: typeof SNYK_REST_ISSUES_FORMAT;
-  apiVersion: typeof snykRestApiVersion;
-  apiOrigin: string;
-  complete: true;
-  projectJson: string;
-  targetJson: string;
+export const snykIssuesExportSchema = z.object({
+  format: z.literal(SNYK_REST_ISSUES_FORMAT),
+  apiVersion: z.literal(snykRestApiVersion),
+  ...scopeSchema.shape,
+  complete: z.literal(true),
+  projectJson: z.string(),
+  targetJson: z.string(),
+  pages: z.array(
+    z.object({
+      startingAfter: z.string().nullable(),
+      responseJson: z.string(),
+    }),
+  ),
+});
+type IssuesExport = z.infer<typeof snykIssuesExportSchema>;
+export interface SnykIssuesExport extends IssuesExport {
+  // Keep the cursor required and nullable in declarations emitted without strictNullChecks.
   pages: { startingAfter: string | null; responseJson: string }[];
 }
 
-function isUuid(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(value)
-  );
-}
-
 function uuid(value: unknown, label: string): string {
-  if (!isUuid(value)) throw new Error(`${label} must be a UUID.`);
+  if (!isGuid(value)) throw new Error(`${label} must be a UUID.`);
   return value.toLowerCase();
 }
-
-type Scope = SnykScope & { apiOrigin: string };
 
 function scope(
   input: Resource | CollectSnykIssuesOptions,
@@ -175,7 +181,7 @@ function scope(
   const apiOrigin = requiredText(origin, "Snyk API origin").replace(/\/$/u, "");
   if (!origins.has(apiOrigin))
     throw new Error("Select a documented Snyk regional HTTPS API origin.");
-  if (product !== "open-source" && product !== "code")
+  if (!scopeSchema.shape.product.validate(product))
     throw new Error("Snyk product must be open-source or code.");
   return {
     apiOrigin,
@@ -549,25 +555,18 @@ function pageLinkCursor(
 
 function nextCursor(value: unknown, endpoint: URL, current: string | null) {
   if (value === undefined) return null;
-  const links = record(value, "Snyk issue page links");
-  if (links["prev"] != null) {
-    if (current === null)
-      throw new Error("The first Snyk issue page has a previous page link.");
-    pageLinkCursor(
-      links["prev"],
-      endpoint,
-      "Snyk previous page link",
-      "ending_before",
-    );
-  }
+  const { prev, self, next } = record(value, "Snyk issue page links");
+  // Snyk can include prev on the first page. Check its scope without following it.
+  if (prev != null)
+    pageLinkCursor(prev, endpoint, "Snyk previous page link", "ending_before");
   if (
-    links["self"] != null &&
-    pageLinkCursor(links["self"], endpoint, "Snyk self page link") !== current
+    self != null &&
+    pageLinkCursor(self, endpoint, "Snyk self page link") !== current
   )
     throw new Error("Snyk self page link does not match the requested cursor.");
-  if (links["next"] == null) return null;
+  if (next == null) return null;
   return requiredText(
-    pageLinkCursor(links["next"], endpoint, "Snyk next page link"),
+    pageLinkCursor(next, endpoint, "Snyk next page link"),
     "Snyk next page starting_after cursor",
   );
 }
@@ -788,7 +787,7 @@ function linkedSnykIssue(issue: unknown, hosted: boolean) {
   if (
     !isRecord(issue) ||
     issue["type"] !== "issue" ||
-    (!hosted && !isUuid(issue["id"]))
+    (!hosted && !isGuid(issue["id"]))
   )
     return false;
   const attributes = issue["attributes"];
@@ -796,7 +795,7 @@ function linkedSnykIssue(issue: unknown, hosted: boolean) {
   const relationType = (name: string) => {
     const link = isRecord(links) ? links[name] : undefined;
     const resource = isRecord(link) ? link["data"] : undefined;
-    return isRecord(resource) && (hosted || isUuid(resource["id"]))
+    return isRecord(resource) && (hosted || isGuid(resource["id"]))
       ? resource["type"]
       : undefined;
   };
@@ -819,13 +818,13 @@ function linkedSnykResources(data: Resource, json: boolean, hosted = false) {
   const attributes = project?.["attributes"];
   const nativeProject =
     project?.["type"] === "project" &&
-    isUuid(project["id"]) &&
+    isGuid(project["id"]) &&
     isRecord(attributes) &&
     "origin" in attributes &&
     "type" in attributes;
   if (!nativeProject) {
     const target = originalSnykResource(data, "target", json);
-    if (target?.["type"] !== "target" || !isUuid(target["id"])) return false;
+    if (target?.["type"] !== "target" || !isGuid(target["id"])) return false;
   }
   if (!hosted) {
     // A project or target alone only identifies an unmarked row with the complete monitor scope.
@@ -1120,7 +1119,7 @@ export function normalizeSnykIssues(
       const product = asRecord(issue["attributes"])?.["type"];
       // A missing product cannot establish that this resource belongs to another selection.
       if (
-        isUuid(identifier) &&
+        isGuid(identifier) &&
         (!text(product) || product === issueTypes[source.product])
       ) {
         const id = identifier.toLowerCase();

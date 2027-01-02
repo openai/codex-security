@@ -15,17 +15,18 @@ async function* listEntries(
   method: string,
   params: JsonObject,
 ) {
-  let cursor: string | undefined;
-  do {
-    const { data, nextCursor } = await request(
-      method,
-      cursor === undefined ? params : { ...params, cursor },
-    );
+  const seen = new Set<string>();
+  while (true) {
+    const { data, nextCursor } = await request(method, params);
     if (Array.isArray(data)) {
       for (const row of data) if (isRecord(row)) yield row;
     }
-    cursor = typeof nextCursor === "string" ? nextCursor : undefined;
-  } while (cursor !== undefined);
+    if (typeof nextCursor !== "string") return;
+    if (seen.has(nextCursor))
+      throw new Error(`Codex repeated a pagination cursor for ${method}.`);
+    seen.add(nextCursor);
+    params = { ...params, cursor: nextCursor };
+  }
 }
 
 export async function daybreakFeatures(
@@ -88,8 +89,8 @@ function daybreakProgram(programs: unknown[]) {
 // just as native Codex exec does; the config key alone does not select a program.
 export async function appServerCyberAccessProgram(
   config: JsonObject,
-  model: string,
-  provider: string,
+  model: string | undefined,
+  provider: string | undefined,
   threadId: string,
   request: AppServerRequest,
   patchModel?: Record<string, unknown>,
@@ -119,6 +120,7 @@ export async function appServerCyberAccessProgram(
     }
   }
 
+  if (model === undefined) return undefined;
   const programs =
     patchModel?.["model"] === model
       ? asRecord(patchModel?.["availableAccessPrograms"])?.["cyber"]

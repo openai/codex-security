@@ -3,6 +3,7 @@ import { isUtf8 } from "node:buffer";
 import { spawnSync } from "node:child_process";
 import { createHash, type Hash } from "node:crypto";
 import {
+  type BigIntStats,
   closeSync,
   constants,
   lstatSync,
@@ -10,6 +11,7 @@ import {
   rmSync,
   writeFileSync,
   openSync,
+  readSync,
   readdirSync,
   readlinkSync,
 } from "node:fs";
@@ -21,57 +23,73 @@ import {
   checkoutGitFlags,
   decodeGitPath,
   encodeGitPath,
+  gitLine,
+  gitlinkEntries,
+  gitlinkQuery,
+  hasMetadata,
+  invalidComponent,
   offlineGitEnvironment,
+  scopedGitListing,
 } from "../helpers/inventory-git";
 import { fsPath } from "../helpers/helper-files";
-import { gitPathResolver, sameFile } from "../helpers/inventory-paths";
+import { gitPathResolver, inside, sameFile } from "../helpers/inventory-paths";
 import { compareCodePoints } from "../helpers/json";
 import { openScanReadRoot } from "../scan-read-root";
 
 const format = "codex-security-snapshot/v1";
+const windows = process.platform === "win32";
 const directoryFlags =
   constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
-export class UnreadableLocalFile extends Error {
+class UnreadableLocalFile extends Error {
   constructor(relative: string, cause?: unknown) {
     super("Could not read local file: " + relative, { cause });
   }
 }
 
-function field(hash: Hash | Buffer[], label: string, value: string | Buffer) {
+function fieldHeader(label: string, size: number) {
   // v1 uses a 32-bit label length and a 64-bit byte count, in network order.
   const header = Buffer.alloc(12 + label.length);
   header.writeUInt32BE(label.length);
   header.write(label, 4);
-  header.writeBigUInt64BE(BigInt(Buffer.byteLength(value)), 4 + label.length);
+  header.writeBigUInt64BE(BigInt(size), 4 + label.length);
+  return header;
+}
+
+function field(hash: Hash | Buffer[], label: string, value: string | Buffer) {
+  const header = fieldHeader(label, Buffer.byteLength(value));
   if (Array.isArray(hash)) hash.push(header, Buffer.from(value));
   else hash.update(header).update(value);
 }
+
+type ExpectedDigest = string | null | ((digest: string) => boolean);
 
 // Only a stored v1 digest can select an earlier serialization. New snapshots
 // and genuinely changed checkouts always use the current digest.
 async function matchSnapshot(
   current: string | undefined,
-  expected: string | null | undefined,
+  expected: ExpectedDigest | undefined,
   alternate: () => Promise<string | undefined>,
 ) {
-  if (current && expected != null && current !== expected) {
-    const previous = await alternate();
-    if (!previous || previous === expected) return previous;
-  }
-  return current;
+  if (!current || expected == null) return current;
+  const matches = (digest: string) =>
+    typeof expected === "function" ? expected(digest) : digest === expected;
+  if (matches(current)) return current;
+  const previous = await alternate();
+  return !previous || matches(previous) ? previous : current;
 }
 
-export async function fileHash(
+async function fileHash(
   reader: ReturnType<typeof openScanReadRoot>,
   name: string,
+  scratch?: Buffer,
 ) {
   const file = reader.openFile(name);
   if (!file) throw new UnreadableLocalFile(name);
   try {
     const hash = createHash("sha256");
     let size = 0n;
-    for (const chunk of file.chunks(Buffer.allocUnsafe(64 * 1024))) {
+    for (const chunk of file.chunks(scratch ?? Buffer.allocUnsafe(64 * 1024))) {
       size += BigInt(chunk.length);
       hash.update(chunk);
       await setImmediate();
@@ -113,6 +131,27 @@ function gitRecords(
   return decodeGitPath(result.stdout).split("\0");
 }
 
+export function inGitlink(
+  git: string,
+  root: string,
+  prefix: string,
+  onDiagnostic?: (error: Error) => void,
+  env?: NodeJS.ProcessEnv,
+  ignoreCase?: Buffer,
+) {
+  const query = gitlinkQuery(
+    root,
+    prefix,
+    () =>
+      ignoreCase ??
+      checkoutGit(git, root, ["config", "--bool", "core.ignorecase"], env)
+        .stdout,
+  );
+  return !query
+    .entries(gitRecords(git, root, query.args, env, onDiagnostic))
+    .next().done;
+}
+
 // A Git directory without a revision still has index entries and ignore rules.
 // Store the listed leaves separately so traversing a path does not add unlisted
 // parent directories to the snapshot.
@@ -123,58 +162,79 @@ export function gitSelection(
   retained: Iterable<string> = [],
   onDiagnostic?: (error: Error) => void,
 ) {
-  const entries = gitRecords(
+  const ignoreCase = checkoutGit(
     git,
     target,
-    ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
+    ["config", "--bool", "core.ignorecase"],
     env,
-    onDiagnostic,
+  ).stdout;
+  const fold = ignoreCase.toString().trim() === "true";
+  const root = checkoutGit(git, target, ["rev-parse", "--show-toplevel"], env);
+  if (root.status !== 0) throw new Error("Could not locate Git working tree.");
+  let repository = resolve(gitLine(root.stdout));
+  if (sameFile(repository, target)) repository = target;
+  else if (hasMetadata(target))
+    throw new Error("Could not inspect the nested Git working tree.");
+  let prefix = inside(repository, target);
+  let listing = scopedGitListing(
+    repository,
+    target,
+    prefix === "." ? "" : prefix,
+    ignoreCase,
   );
+  // Only an enclosing gitlink suspends the parent checkout's exclusions.
+  const scoped = prefix !== "." && listing.selected(prefix) !== undefined;
+  if (
+    scoped &&
+    inGitlink(git, repository, prefix, onDiagnostic, env, ignoreCase)
+  ) {
+    // Admission walks until the first file. Snapshots and replay need all
+    // leaves and nested checkout boundaries, even after a case-only rename.
+    const entries = onDiagnostic
+      ? []
+      : [...gitlinkEntries(target), ...retained];
+    const files = pathSelection(entries, gitPathResolver(target, ignoreCase));
+    files.nested.add(".");
+    return files;
+  }
+  // Without folding, start the ordinary listing at the selected directory:
+  // its ancestors may be searchable without being readable.
+  if (scoped && !fold) {
+    repository = target;
+    prefix = ".";
+    listing = scopedGitListing(target, target, "", ignoreCase);
+  }
+  const entries = gitRecords(git, repository, listing.args, env, onDiagnostic);
   if (!entries)
     throw new Error(
       "Could not inspect files in the selected Git working tree.",
     );
-  return pathSelection(
-    git,
-    target,
-    [...entries, ...retained],
-    env,
-    onDiagnostic,
-  );
+  for (const name of retained)
+    entries.push(prefix === "." ? name : prefix + "/" + name);
+  return pathSelection(entries, listing.selected, onDiagnostic);
 }
 
 function pathSelection(
-  git: string,
-  target: string,
   paths: readonly string[],
-  env?: NodeJS.ProcessEnv,
+  resolvePath: (raw: string) => string[] | undefined,
   onDiagnostic?: (error: Error) => void,
 ) {
   const names = new Set<string>();
   const directories = new Set<string>();
   const nested = new Set<string>();
-  const resolvePath = gitPathResolver(
-    target,
-    checkoutGit(git, target, ["config", "--bool", "core.ignorecase"], env)
-      .stdout,
-  );
   for (const raw of paths) {
     if (!raw) continue;
-    // Git reports a directly selected gitlink as "./". Keep that marker for
-    // admission without treating the directory itself as reviewable content.
-    if (onDiagnostic && raw === "./") {
-      nested.add(".");
-      continue;
-    }
-    let parts;
+    // Git reports a directly selected gitlink as "./".
+    let parts: string[] | undefined;
     try {
-      parts = resolvePath(raw);
+      parts = raw === "./" ? [] : resolvePath(raw);
     } catch (error) {
       if (!onDiagnostic || !(error instanceof Error && "syscall" in error))
         throw error;
       onDiagnostic(error);
       continue;
     }
+    if (!parts?.length) continue;
     const name = parts.join("/");
     names.add(name);
     // Untracked repositories end in a slash. Indexed gitlinks do not.
@@ -209,25 +269,90 @@ export type CheckoutReplay = {
   repositories: Map<string, NodeJS.ProcessEnv>;
 };
 
+// While hashing a later file, earlier entries or directories can change.
+// Keep only paths and a digest of their stat records to recheck the entire
+// inventory without keeping file descriptors or stat objects alive.
+class Versions {
+  constructor(readonly root: string) {}
+
+  private readonly paths: string[] = [];
+  private readonly digest = createHash("sha256");
+
+  private record(
+    hash: Hash,
+    { dev, ino, size, mtimeNs, ctimeNs }: BigIntStats,
+  ) {
+    hash.update([dev, ino, size, mtimeNs, ctimeNs].join(":") + "\0");
+  }
+
+  observe(path: string, info: BigIntStats) {
+    this.paths.push(path);
+    this.record(this.digest, info);
+  }
+
+  unchanged() {
+    const current = createHash("sha256");
+    for (const path of this.paths) {
+      const info = lstatSync(fsPath(join(this.root, path)), {
+        bigint: true,
+        throwIfNoEntry: false,
+      });
+      if (!info) return false;
+      this.record(current, info);
+    }
+    return current.digest().equals(this.digest.digest());
+  }
+}
+
 type DirectoryOptions = {
+  versions?: Versions;
   replay?: CheckoutReplay;
+  reviewedFiles?: Map<string, string>;
   retained?: readonly string[];
-  expected?: string | null;
+  expected?: ExpectedDigest;
   order?: "component" | "path";
 };
 
 // Private directories remain writable for cleanup. Git patches can change
 // file type and executable bits, but cannot describe other permissions.
-function snapshotMode(mode: number, original = mode) {
+function snapshotMode(
+  path: string,
+  mode: number,
+  original = mode,
+  link?: Buffer,
+) {
   const changed = original ^ mode;
-  const mask =
-    constants.S_IFMT |
-    ((mode & constants.S_IFMT) === constants.S_IFREG ? 0o100 : 0);
-  return String((changed & mask ? mode : original) & 0o7777);
+  const type = mode & constants.S_IFMT;
+  const mask = constants.S_IFMT | (type === constants.S_IFREG ? 0o100 : 0);
+  const permissions = (changed & mask ? mode : original) & 0o7777;
+  // Node.js reports no execute bits on Windows. Snapshots saved by the Python
+  // workbench have them for directories and names Windows runs directly.
+  // Treat absolute links as junctions without following their targets.
+  const executable =
+    windows &&
+    (type === constants.S_IFDIR ||
+      link?.indexOf(linkPrefix) === 0 ||
+      /\.(?:bat|cmd|com|exe)$/iu.test(path));
+  return String(executable ? permissions | 0o111 : permissions);
 }
 
+// The Python workbench also ordered Windows names without regard to case.
+function compareNames(a: string, b: string) {
+  return (
+    (windows && compareCodePoints(a.toLowerCase(), b.toLowerCase())) ||
+    compareCodePoints(a, b)
+  );
+}
+
+// Node.js removes this prefix from junctions and other absolute Windows links.
+// Saved snapshots include it.
+const linkPrefix = Buffer.from("\\\\?\\");
+
 function linkBytes(path: string) {
-  return readlinkSync(fsPath(path), { encoding: "buffer" });
+  const target = readlinkSync(fsPath(path), { encoding: "buffer" });
+  return windows && /^[a-z]:\\/iu.test(String(target))
+    ? Buffer.concat([linkPrefix, target])
+    : target;
 }
 
 export async function directoryContentDigest(
@@ -235,7 +360,14 @@ export async function directoryContentDigest(
   excluded: readonly string[] = [],
   mode: "checkout" | "source" | "evidence" = "checkout",
   git?: string,
-  { replay, expected, order, retained }: DirectoryOptions = {},
+  {
+    replay,
+    expected,
+    order,
+    retained,
+    reviewedFiles,
+    versions,
+  }: DirectoryOptions = {},
 ): Promise<string | undefined> {
   if (resolve(target) !== target) return;
   function inventory(path: string, child?: string) {
@@ -252,7 +384,14 @@ export async function directoryContentDigest(
       if (!retained) return gitSelection(git, path);
       // The ordinary digest already covers the Git selection. Hash just the
       // retained leaves here, respecting each nested repository's inventory.
-      if (path === target) return pathSelection(git, path, retained);
+      if (path === target) {
+        const ignoreCase = checkoutGit(git, path, [
+          "config",
+          "--bool",
+          "core.ignorecase",
+        ]).stdout;
+        return pathSelection(retained, gitPathResolver(path, ignoreCase));
+      }
       return gitSelection(
         git,
         path,
@@ -261,16 +400,27 @@ export async function directoryContentDigest(
       );
     }
   }
+  if (reviewedFiles)
+    for (const path of reviewedFiles.keys()) reviewedFiles.set(path, "");
+  const observed =
+    mode === "checkout" ? (versions ?? new Versions(target)) : undefined;
+  const subtree = versions ? relative(versions.root, target) : "";
+  if (!versions)
+    observed?.observe(".", lstatSync(fsPath(target), { bigint: true }));
   const scope = inventory(target);
-  if (order === "path" && !scope) return;
+  if (order && !scope) return;
+  // Match the released Git inventory even before a scan ID is known.
+  // Plain directories and retained patch paths still use component order.
+  order ??= scope && !retained ? "path" : "component";
   const directory = createHash("sha256");
   field(directory, "format", "codex-security-directory/v1");
-  // Earlier Git inventories sorted whole paths. Buffer only the encoded
-  // metadata for that retry, never the files themselves.
+  // Buffer only encoded metadata for the path sort, never file contents.
   const records: [string, Buffer][] = [];
+  const scratch = Buffer.allocUnsafe(64 * 1024);
   const reader = openScanReadRoot(target, true);
   try {
     if (!excluded.includes(target) && !(await visit(target, "", scope))) return;
+    if (!versions && observed && !observed.unchanged()) return;
     reader.verify();
   } finally {
     reader.close();
@@ -282,7 +432,8 @@ export async function directoryContentDigest(
     directoryContentDigest(target, excluded, mode, git, {
       replay,
       retained,
-      order: "path",
+      reviewedFiles,
+      order: "component",
     }),
   );
 
@@ -304,7 +455,7 @@ export async function directoryContentDigest(
       const entries = readdirSync(fsPath(parent), { encoding: "buffer" });
       if (process.platform === "win32" && entries.some((name) => !isUtf8(name)))
         return false;
-      for (const name of entries.map(decodeGitPath).sort(compareCodePoints)) {
+      for (const name of entries.map(decodeGitPath).sort(compareNames)) {
         const relative = prefix ? prefix + "/" + name : name;
         const local = relative.slice(base.length);
         if (selection && !selection.includes(local)) continue;
@@ -322,7 +473,13 @@ export async function directoryContentDigest(
         }
         let info;
         try {
-          info = lstatSync(fsPath(child));
+          if (observed) {
+            info = lstatSync(fsPath(child), { bigint: true });
+            observed.observe(
+              subtree ? join(subtree, relative) : relative,
+              info,
+            );
+          } else info = lstatSync(fsPath(child));
         } catch (error) {
           unreadable(error);
         }
@@ -331,15 +488,21 @@ export async function directoryContentDigest(
           continue;
         }
         const hash = order === "path" ? [] : directory;
+        const link = info.isSymbolicLink() ? linkBytes(child) : undefined;
         field(hash, "path", encodeGitPath(relative));
         field(
           hash,
           "mode",
-          snapshotMode(info.mode, replay?.modes.get(join(target, relative))),
+          snapshotMode(
+            name,
+            Number(info.mode),
+            replay?.modes.get(join(target, relative)),
+            link,
+          ),
         );
-        if (info.isSymbolicLink()) {
+        if (link) {
           field(hash, "kind", "symlink");
-          field(hash, "content", linkBytes(child));
+          field(hash, "content", link);
         } else if (info.isDirectory()) {
           field(hash, "kind", "directory");
           const nested = join(target, relative);
@@ -347,14 +510,19 @@ export async function directoryContentDigest(
           if (!(await visit(child, relative, selected, relative + "/")))
             return false;
         } else if (info.isFile()) {
-          const { size, digest } = await fileHash(reader, relative).catch(
-            unreadable,
-          );
+          const { size, digest } = await fileHash(
+            reader,
+            relative,
+            scratch,
+          ).catch(unreadable);
           field(hash, "kind", "file");
           field(hash, "size", String(size));
           field(hash, "content-sha256", digest);
+          if (reviewedFiles?.has(relative))
+            reviewedFiles.set(relative, digest.toString("hex"));
         } else throw new Error("Unsupported local file type: " + relative);
-        if (Array.isArray(hash)) records.push([relative, Buffer.concat(hash)]);
+        if (Array.isArray(hash))
+          records.push([relative.replaceAll("/", sep), Buffer.concat(hash)]);
       }
       return true;
     } finally {
@@ -369,6 +537,7 @@ export function checkoutGit(
   args: string[],
   env?: NodeJS.ProcessEnv,
   input?: Buffer,
+  output?: number,
 ) {
   const environment = {
     ...offlineGitEnvironment(),
@@ -388,13 +557,13 @@ export function checkoutGit(
           ? "/proc/self/fd/3"
           : "/dev/fd/3",
     );
-    const run = (argv: string[], data?: Buffer) =>
+    const run = (argv: string[], data?: Buffer, stdout?: number) =>
       spawnSync(git, [...base, ...argv], {
         env: environment,
         maxBuffer: Infinity,
         stdio: [
           data ? "pipe" : "ignore",
-          "pipe",
+          stdout ?? "pipe",
           data ? "pipe" : "ignore",
           ...(fd === undefined ? [] : [fd]),
         ],
@@ -406,29 +575,54 @@ export function checkoutGit(
       if (cfg.status !== 0) return cfg;
       args = config.command(cfg.stdout);
     }
-    return run(args, input);
+    return run(args, input, output);
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
 }
 
-function trackedHash(diff: Buffer, stable: boolean) {
-  // Drop Git's optional function label, never a source line or hunk coordinate.
-  // Use a byte-preserving encoding for non-UTF-8 changes.
-  if (stable && diff.includes("\n@@ ")) {
-    diff = Buffer.from(
-      diff.toString("latin1").replace(/(\n@@ [^\n]*? @@)[^\n]*/g, "$1"),
-      "latin1",
-    );
+function trackedHash(fd: number, stable: boolean, hash?: Hash) {
+  const raw = createHash("sha256");
+  const normalize = stable && hash !== undefined;
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  function* chunks(record?: Hash) {
+    let offset = 0;
+    for (;;) {
+      let n = 0;
+      while (n < buffer.length) {
+        const read = readSync(fd, buffer, n, buffer.length - n, offset + n);
+        if (!read) break;
+        n += read;
+      }
+      if (!n) break;
+      let part = buffer.subarray(0, n);
+      // Start the next read at the last newline, so Git's short hunk
+      // headers stay intact. Long source lines can span any number of reads.
+      if (normalize && n === buffer.length) {
+        const last = part.lastIndexOf(10);
+        if (last > 0) part = part.subarray(0, last);
+      }
+      offset += part.length;
+      record?.update(part);
+      // Drop the optional function label without decoding non-UTF-8 changes.
+      if (normalize && part.includes("\n@@ ")) {
+        part = Buffer.from(
+          part.toString("latin1").replace(/(\n@@ [^\n]*? @@)[^\n]*/g, "$1"),
+          "latin1",
+        );
+      }
+      yield part;
+    }
   }
-  const hash = createHash("sha256");
-  field(hash, "format", format);
-  field(hash, "tracked-diff", diff);
-  return hash;
-}
-
-function invalidComponent(name: string) {
-  return !name || name === "." || name === "..";
+  // v1 puts the normalized byte count before the patch. Read the same
+  // output twice, retaining a raw digest for the checkout change check.
+  let size = 0;
+  for (const part of chunks(raw)) size += part.length;
+  if (hash) {
+    hash.update(fieldHeader("tracked-diff", size));
+    for (const part of chunks()) hash.update(part);
+  }
+  return raw.digest("hex");
 }
 
 // Linux Git lists names in raw bytes. The snapshot uses byte order even for
@@ -466,26 +660,26 @@ async function appendUntracked(
   names: string[],
   git: string,
   replay?: CheckoutReplay,
-  order?: "path",
+  order?: "component",
 ) {
   if (!names.length) return true;
   const reader = openScanReadRoot(root, true);
-  const versions = [];
-  const keys = ["dev", "ino", "ctimeNs", "mtimeNs", "size"] as const;
-  const stat = (path: string) =>
-    lstatSync(fsPath(path), { bigint: true, throwIfNoEntry: false });
+  const versions = new Versions(root);
   try {
     for (const name of names) {
-      const path = join(root, name.replace(/\/$/u, ""));
-      const info = stat(path);
+      const local = name.replace(/\/$/u, "");
+      const path = join(root, local);
+      const info = lstatSync(fsPath(path), {
+        bigint: true,
+        throwIfNoEntry: false,
+      });
       if (!info) throw new Error("Could not read untracked file: " + name);
-      const { dev, ino, ctimeNs, mtimeNs, size } = info;
-      versions.push({ path, dev, ino, ctimeNs, mtimeNs, size });
+      versions.observe(local, info);
       field(hash, "untracked-path", encodeGitPath(name));
       field(
         hash,
         "untracked-mode",
-        snapshotMode(Number(info.mode), replay?.modes.get(path)),
+        snapshotMode(path, Number(info.mode), replay?.modes.get(path)),
       );
       if (info.isSymbolicLink()) {
         field(hash, "untracked-kind", "symlink");
@@ -494,6 +688,7 @@ async function appendUntracked(
       }
       if (info.isDirectory()) {
         const digest = await directoryContentDigest(path, [], "checkout", git, {
+          versions,
           replay,
           order,
         });
@@ -509,13 +704,7 @@ async function appendUntracked(
       field(hash, "untracked-size", String(contents.size));
       field(hash, "untracked-content-sha256", contents.digest);
     }
-    // Reading a later file can yield while an earlier one changes. Recheck
-    // every path together without keeping the file descriptors open.
-    for (const version of versions) {
-      const current = stat(version.path);
-      if (!current) return false;
-      for (const key of keys) if (current[key] !== version[key]) return false;
-    }
+    if (!versions.unchanged()) return false;
     reader.verify();
     return true;
   } finally {
@@ -524,42 +713,21 @@ async function appendUntracked(
 }
 
 export function checkSubmodules(git: string, root: string, pathspec: string) {
-  const records = gitRecords(git, root, [
-    "ls-files",
-    "--stage",
-    "-z",
-    "--",
+  const query = gitlinkQuery(
+    root,
     pathspec,
-  ]);
-  const invalid =
-    "Could not inspect Git submodules in the selected working tree.";
-  if (!records) throw new Error(invalid);
-  for (const record of records) {
-    if (!record.startsWith("160000 ")) continue;
-    const tab = record.indexOf("\t");
-    const id = record.split(" ")[1];
-    const parts = record.slice(tab + 1).split("/");
-    if (tab < 0 || parts.some(invalidComponent)) throw new Error(invalid);
-    let child = root;
-    if (
-      !parts.every((part) => {
-        child = join(child, part);
-        return lstatSync(fsPath(child), {
-          throwIfNoEntry: false,
-        })?.isDirectory();
-      }) ||
-      !readdirSync(fsPath(child)).length
-    )
-      continue;
+    () =>
+      checkoutGit(git, root, ["config", "--bool", "core.ignorecase"]).stdout,
+    true,
+  );
+  for (const { id, child } of query.entries(
+    gitRecords(git, root, query.args),
+  )) {
+    if (!readdirSync(fsPath(child)).length) continue;
     const name = relative(join(root, pathspec), child);
     const gitInfo = (field: string) => {
       const result = checkoutGit(git, child, ["rev-parse", field]);
-      return result.status === 0
-        ? decodeGitPath(result.stdout).replace(
-            process.platform === "win32" ? /\r?\n$/u : /\n$/u,
-            "",
-          )
-        : null;
+      return result.status === 0 ? gitLine(result.stdout) : null;
     };
     const top = gitInfo("--show-toplevel");
     if (!top || !sameFile(top, child))
@@ -594,13 +762,14 @@ export async function worktreeContentDigest(
   git: string,
   root: string,
   pathspec: string,
-  expected?: string | null,
+  expected?: ExpectedDigest,
   copy?: CheckoutReplay,
+  order?: "component",
 ) {
   const replay = copy?.repositories.get(root);
   if (copy && !replay) return;
-  const run = (args: string[], env?: NodeJS.ProcessEnv) =>
-    checkoutGit(git, root, args, { ...replay, ...env });
+  const run = (args: string[], env?: NodeJS.ProcessEnv, output?: number) =>
+    checkoutGit(git, root, args, { ...replay, ...env }, undefined, output);
   // A replay contains only files already checked in the original worktree.
   if (!replay) checkSubmodules(git, root, pathspec);
   const drivers = run(
@@ -618,7 +787,7 @@ export async function worktreeContentDigest(
     ":(top,glob,exclude)**/.svn",
     ":(top,glob,exclude)**/.svn/**",
   ];
-  function trackedDiff(stable: boolean) {
+  function trackedDiff(stable: boolean, hash?: Hash) {
     const config = stable
       ? [
           "-c",
@@ -643,21 +812,19 @@ export async function worktreeContentDigest(
           "--submodule=short",
         ]
       : [];
-    const temporary =
-      stable && (process.platform === "win32" || driverNames.length > 0)
-        ? mkdtempSync(join(resolve(tmpdir()), "codex-security-diff-"))
-        : undefined;
+    const temporary = mkdtempSync(
+      join(resolve(tmpdir()), "codex-security-diff-"),
+    );
+    let output;
     try {
-      // Override diff.orderFile with an empty file. Git for Windows rejects
-      // Node's null device path. Keep the usual POSIX path when no scratch
-      // directory is needed for driver configuration.
+      // Override diff.orderFile with an empty file on every platform.
       if (stable) {
-        const order = temporary ? join(temporary, "order") : "/dev/null";
-        if (temporary) writeFileSync(order, "", { mode: 0o600, flag: "wx" });
+        const order = join(temporary, "order");
+        writeFileSync(order, "", { mode: 0o600, flag: "wx" });
         display.push("-O", order);
       }
       // A private include avoids argv size limits and preserves driver-name bytes.
-      if (temporary && driverNames.length) {
+      if (stable && driverNames.length) {
         const file = join(temporary, "drivers");
         const text = driverNames
           .map((key) => {
@@ -671,7 +838,8 @@ export async function worktreeContentDigest(
         });
         config.push("-c", "include.path=" + file);
       }
-      return run(
+      output = openSync(join(temporary, "patch"), "wx+", 0o600);
+      const diff = run(
         [
           ...config,
           "--no-literal-pathspecs",
@@ -687,33 +855,41 @@ export async function worktreeContentDigest(
           ...paths,
         ],
         stable ? { GIT_DIFF_OPTS: "" } : undefined,
+        output,
       );
+      if (diff.status === 0) return trackedHash(output, stable, hash);
     } finally {
-      if (temporary) rmSync(temporary, { recursive: true, force: true });
+      if (output !== undefined) closeSync(output);
+      rmSync(temporary, { recursive: true, force: true });
     }
   }
   async function calculate(
     stable: boolean,
-    order?: "path",
+    order?: "component",
   ): Promise<string | undefined> {
-    const diff = trackedDiff(stable);
-    if (diff.status !== 0) return;
+    const hash = createHash("sha256");
+    field(hash, "format", format);
+    const diff = trackedDiff(stable, hash);
+    if (!diff) return;
     const names = untrackedNames(git, root, paths, replay);
     if (!names) return;
-    const hash = trackedHash(diff.stdout, stable);
     if (!(await appendUntracked(hash, root, names, git, copy, order))) return;
     // HEAD can stay put while reading untracked files yields to other writers.
-    const latest = trackedDiff(stable);
     if (
-      latest.status !== 0 ||
-      !latest.stdout.equals(diff.stdout) ||
+      trackedDiff(stable) !== diff ||
       !isDeepStrictEqual(untrackedNames(git, root, paths, replay), names)
     )
       return;
     const current = format + ":sha256:" + hash.digest("hex");
     return !order && names.some((name) => name.endsWith("/"))
-      ? matchSnapshot(current, expected, () => calculate(stable, "path"))
+      ? matchSnapshot(current, expected, () => calculate(stable, "component"))
       : current;
+  }
+  // A component-ordered launch snapshot can differ only inside a nested Git inventory.
+  if (order) {
+    if (untrackedNames(git, root, paths, replay)?.some((p) => p.endsWith("/")))
+      return calculate(true, order);
+    return;
   }
   // Older snapshots included display settings and hunk labels.
   return matchSnapshot(await calculate(true), expected, () => calculate(false));

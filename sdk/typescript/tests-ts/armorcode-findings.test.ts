@@ -82,6 +82,21 @@ const conflicts = [
   { ...equivalent, repository: { url: other } },
 ];
 
+test("ArmorCode maps INFO severity and lists each CWE once", () => {
+  const row = {
+    ...sast,
+    severity: "INFO",
+    cwe: ["20", 79, "CWE-129"],
+    cwesStrings: ["CWE-20", "CWE-79", "CWE-129"],
+  };
+  const [finding] = normalizeArmorCodeFindings([row]).findings;
+  expect(finding?.evidence).toMatchObject({
+    severity: "informational",
+    details: { weakness_ids: ["CWE-20", "CWE-79", "CWE-129"] },
+    source_data: row,
+  });
+});
+
 test("ArmorCode checks every repository field against the checkout", async () => {
   await using fixture = await checkout();
   await fixture.writeJson([equivalent]);
@@ -179,6 +194,7 @@ test.each(["local", "cloud"] as const)(
     const link = "https://armorcode.example/1";
     const scoped = "https://[fe80::1%25eth0]/finding/1";
     const future = "https://[vF.example]:service/finding/2";
+    const ipv6 = "https://[::1]:non-numeric/finding";
     const { findings, excluded } = normalizeArmorCodeFindings(
       [
         { id: 1, title: "Primary", findingUrl: link },
@@ -192,11 +208,12 @@ test.each(["local", "cloud"] as const)(
         { id: 9, title: "Scoped IPv6", findingUrl: scoped },
         { id: 10, title: "IPvFuture", url: future },
         { id: 11, title: "Bad host", url: "https://[example.test]/1" },
+        { id: 12, title: "IPv6 named port", url: ipv6 },
       ],
       target,
     );
     const urls = findings.map((f) => f.evidence.url);
-    expect(urls).toEqual([link, link, null, null, null, scoped, future]);
+    expect(urls).toEqual([link, link, null, null, null, scoped, future, ipv6]);
     expect(excluded.map((e) => e.position)).toEqual([6, 7, 8, 11]);
   },
 );
@@ -228,6 +245,19 @@ test.each(["local", "cloud"] as const)(
     expect(excluded.map(({ position }) => position)).toEqual([4]);
   },
 );
+
+test("ArmorCode excludes non-object rows without losing neighboring evidence", () => {
+  const row = { id: 42, title: "Retained", extra: { metric: 1 } };
+  expect(normalizeArmorCodeFindings([null, row, []])).toMatchObject({
+    read: 3,
+    excluded: [1, 3].map((position) => ({
+      position,
+      source_finding_id: null,
+      reason: "ArmorCode finding must be an object.",
+    })),
+    findings: [{ source_finding_id: "42", evidence: { source_data: row } }],
+  });
+});
 
 test("numeric and text aliases for the same ArmorCode ID exclude both rows", async () => {
   await using fixture = await checkout();

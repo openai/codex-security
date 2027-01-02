@@ -51,6 +51,9 @@ out=$(mktemp -d) &&
 ```
 
 Keep `--list-all` to fetch every page. Omit `--field-mask` to keep every field.
+The importer rejects responses that indicate another page or report more
+findings in `list.response.total_size` or `count_response.count` than appear in
+`list.objects`.
 [Endor CLI API](https://docs.endorlabs.com/developers-api/cli/commands/api)
 
 **Preview the report.**
@@ -68,6 +71,10 @@ New findings start as `not_assessed`. Upgrade recommendations, reachability
 and dismissals come from Endor.
 
 ## SARIF and repeat imports
+
+The importer checks the calendar day in `meta.update_time` before applying the
+UTC offset. An impossible date excludes that finding. A missing update time
+leaves the finding's update time unknown.
 
 Native JSON keeps vulnerability and malware advisory IDs and aliases. When
 Endor supplies only the fully qualified dependency name, the import preserves

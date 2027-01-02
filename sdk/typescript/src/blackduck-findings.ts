@@ -87,10 +87,7 @@ function retainedRepository(
   )
     throw new Error("Invalid retained Black Duck project-version URL.");
   const projectVersion = `${resource.base}/${resource.path}`;
-  const actual = occurrenceId(
-    scopedRow(data["row"], projectVersion, false),
-    projectVersion,
-  );
+  const actual = occurrenceId(scopedRow(data["row"], projectVersion, false));
   if (id !== actual)
     throw new Error(
       "Black Duck source finding ID contradicts the retained native occurrence.",
@@ -200,22 +197,20 @@ function scopedRow(
     .map((link) => projectReference(link["href"], "matched-files"));
   if (isRecord(meta) && meta["href"] !== undefined)
     matched.push(projectReference(meta["href"], "remediation"));
-  if (selected && !matched.length)
+  const projectVersion = scope ?? matched[0]?.scope;
+  if (!projectVersion || (selected && !matched.length))
     throw new Error(
       "Each selected Black Duck row must identify its project version with a remediation or matched-files link.",
     );
-  for (const reference of matched) {
-    if (scope !== undefined && scope !== reference.scope)
-      throw new Error(
-        "Black Duck rows must belong to the same project version and server as the collection or selection.",
-      );
-    scope = reference.scope;
-  }
+  if (matched.some((reference) => reference.scope !== projectVersion))
+    throw new Error(
+      "Black Duck rows must belong to the same project version and server as the collection or selection.",
+    );
   const vulnerability = row["vulnerabilityWithRemediation"];
   return {
     row,
     matched,
-    scope,
+    projectVersion,
     // Shape errors are row exclusions; project-scope errors abort the report.
     get vulnerability() {
       record(value, "Black Duck BOM component");
@@ -224,10 +219,12 @@ function scopedRow(
   };
 }
 
-function occurrenceId(
-  { row, vulnerability, matched }: ReturnType<typeof scopedRow>,
-  projectVersion: string,
-) {
+function occurrenceId({
+  row,
+  vulnerability,
+  matched,
+  projectVersion,
+}: ReturnType<typeof scopedRow>) {
   const resource = apiResource(row["componentVersion"], "componentVersion");
   const component = `${resource.base}/${resource.path}`;
   if (
@@ -397,17 +394,16 @@ export function normalizeBlackDuckFindings(
 
   const rows = items.map((value) => {
     const entry = scopedRow(value, scope, selected);
-    scope = entry.scope;
+    scope ??= entry.projectVersion;
     return entry;
   });
   if (!scope)
     throw new Error(
       "An empty Black Duck selection cannot identify a project version. Supply its complete collection envelope.",
     );
-  const projectVersion = scope;
   const result = normalizeRecords(
     rows,
-    ({ row, vulnerability }) => {
+    ({ row, vulnerability, projectVersion }) => {
       const advisory = requiredText(
         vulnerability["vulnerabilityName"],
         "Black Duck vulnerability name",
@@ -437,7 +433,7 @@ export function normalizeBlackDuckFindings(
         enrichment,
       );
     },
-    (entry) => occurrenceId(entry, projectVersion),
+    occurrenceId,
     target,
   );
   if (!selected) {

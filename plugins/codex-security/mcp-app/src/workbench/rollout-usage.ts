@@ -12,10 +12,9 @@ import {
   type Tokens,
 } from "./usage-values";
 
-export { usageCounts };
 type Payload = Record<string, unknown>;
 
-export function sessionParentThreadId(payload: Payload): string | undefined {
+function sessionParentThreadId(payload: Payload): string | undefined {
   const source = payload.source;
   const agent = isRecord(source) ? source.subagent : undefined;
   const spawn = isRecord(agent) ? agent.thread_spawn : undefined;
@@ -169,13 +168,22 @@ export async function readRolloutUsage(
       return;
     }
     const turn = payload.turn_id ?? undefined;
-    if (pastEnd(time, turn) || responseIds.has(id)) return;
+    if (pastEnd(time, turn)) return;
+    if (responseIds.has(id)) {
+      if (typeof turn === "string" && turn === current)
+        legacy.replayReceipt(usage);
+      return;
+    }
     const responses = (receipts ??= emptyTokens());
     if (current == null) {
       current = turn;
       if (typeof turn === "string") open.add(turn);
     }
     responseIds.add(id);
+    legacy.receipt(
+      usage,
+      time < startedAt && isRecord(payload.usage) ? payload.usage : undefined,
+    );
     addTokens(observed, usage);
     const turnUsage = usageCounts(payload.turn_token_usage);
     measure(turn, time);
@@ -224,18 +232,16 @@ export async function readRolloutUsage(
     }
     if (first) {
       const payload = sessionMetadata(event, threadId);
+      const parent = payload && sessionParentThreadId(payload);
       if (
         !payload ||
-        (parentThreadId !== undefined &&
-          sessionParentThreadId(payload) !== parentThreadId)
+        (parentThreadId !== undefined && parent !== parentThreadId)
       ) {
         warnings.add("thread_identity_mismatch");
         return result;
       }
-      boundary =
-        parentThreadId === undefined &&
-        !sessionParentThreadId(payload) &&
-        !truthy(payload.forked_from_id);
+      result.parentThreadId = parent;
+      boundary = !parent && !truthy(payload.forked_from_id);
       directControl =
         boundary &&
         isScanOwner &&
@@ -310,6 +316,7 @@ export async function readRolloutUsage(
       )
         break;
     } else if (type === "compacted") {
+      legacy.compacted();
       const time = timestamp(event.timestamp);
       if (
         time !== undefined &&

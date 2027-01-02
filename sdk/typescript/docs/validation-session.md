@@ -14,7 +14,7 @@ Your agent runs the model and traces dependency callers in a checkout. The CLI c
 
 To [resume a session](#inspect-the-evidence-and-plan-the-checks) with an existing version 2 SQLite file, use `cs validate session next --state run.sqlite` with the same file path.
 
-Give the agent the [investigation skill](validation-session/SKILL.md) once. Replace `checkout` with the path of the repository and choose a new state file. Keep the checkout at the same commit throughout the investigation. If you pass a subdirectory to `--repo`, trace and cite files relative to that directory.
+Give the agent the [investigation skill](validation-session/SKILL.md) once. Replace `checkout` with the path of the repository and choose a new state file. The resolved checkout path must be valid UTF-8. Keep the checkout at the same commit throughout the investigation. If you pass a subdirectory to `--repo`, trace and cite files relative to that directory.
 
 ```sh
 cs validate session skill > SKILL.md
@@ -107,7 +107,7 @@ Suppose line 1 of `app.js` imports `sample-codec@1.0.0` and line 2 calls `decode
 cs validate session record-claims --state run.sqlite --json-stdin < claims.json
 ```
 
-Save the assessment in `assessments.json`. Use the package scope ID from `next` and copy the returned `claims` array into `use.premises`. For PyPI, equivalent distribution names such as `Sample_Codec` and `sample-codec` share one scope. An assessment can also cite the source directly without a shared premise.
+Save the assessment in `assessments.json`. Use the package scope ID from `next` and copy the returned `claims` array into `use.premises`. For PyPI and crates.io, equivalent package names such as `Sample_Codec` and `sample-codec` share one scope. An assessment can also cite the source directly without a shared premise.
 
 ```json
 {

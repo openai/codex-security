@@ -18,11 +18,31 @@ import {
 
 type ArmorCodeFinding = Record<string, unknown>;
 
-function armorCodeId(value: unknown): string {
-  if (typeof value === "string")
-    return requiredText(value, "ArmorCode finding ID");
-  if (typeof value === "number" && Number.isSafeInteger(value))
-    return String(value);
+const idFields = ["source_finding_id", "findingId", "id", "finding_id"];
+
+function findingTitle(row: ArmorCodeFinding) {
+  return row["title"] ?? row["name"] ?? row["findingName"];
+}
+
+export function isArmorCodeFinding(row: ArmorCodeFinding): boolean {
+  return (
+    "scanType" in row &&
+    idFields.some((key) => key in row) &&
+    text(findingTitle(row)) !== null
+  );
+}
+
+function armorCodeId(row: unknown): string {
+  const finding = record(row, "ArmorCode finding");
+  for (const key of idFields) {
+    const value = finding[key];
+    if (value == null) continue;
+    if (typeof value === "string")
+      return requiredText(value, "ArmorCode finding ID");
+    if (typeof value === "number" && Number.isSafeInteger(value))
+      return String(value);
+    break;
+  }
   throw new Error("ArmorCode finding ID must be text or a safe integer.");
 }
 
@@ -107,9 +127,10 @@ export function normalizeArmorCodeFindings(
     sourceRepositoryUrl === undefined
       ? undefined
       : declaredScannerRepositoryUrl(sourceRepositoryUrl, "ArmorCode", target);
-  return normalizeRecords(
-    raw as ArmorCodeFinding[],
-    (finding) => {
+  return normalizeRecords<unknown>(
+    raw,
+    (value) => {
+      const finding = record(value, "ArmorCode finding");
       const description = text(
         finding["description"] ??
           finding["details"] ??
@@ -125,7 +146,10 @@ export function normalizeArmorCodeFindings(
         );
       const ruleIds = stringValues(finding["ruleId"]);
       const weaknessIds = [
-        ...stringValues(finding["cwe"]),
+        // ArmorCode repeats each CWE as a bare number and with its prefix.
+        ...stringValues(finding["cwe"]).map((cwe) =>
+          /^[1-9]\d*$/u.test(cwe) ? `CWE-${cwe}` : cwe,
+        ),
         ...stringValues(finding["cwesStrings"]),
       ];
       const repositoryUrl =
@@ -136,12 +160,11 @@ export function normalizeArmorCodeFindings(
         );
       const { url, findingUrl } = finding;
       const primary = scannerPrimaryUrl(url ?? findingUrl, "ArmorCode");
+      const severity = text(finding["severity"])?.toLowerCase();
       const base = {
-        title: requiredText(
-          finding["title"] ?? finding["name"] ?? finding["findingName"],
-          "ArmorCode finding title",
-        ),
-        severity: scannerSeverity(text(finding["severity"])?.toLowerCase()),
+        title: requiredText(findingTitle(finding), "ArmorCode finding title"),
+        severity:
+          severity === "info" ? "informational" : scannerSeverity(severity),
         description: isSast
           ? description
           : description && mitigation
@@ -189,13 +212,7 @@ export function normalizeArmorCodeFindings(
         { advisory_ids },
       );
     },
-    (finding) =>
-      armorCodeId(
-        finding["source_finding_id"] ??
-          finding["findingId"] ??
-          finding["id"] ??
-          finding["finding_id"],
-      ),
+    armorCodeId,
     target,
     { report },
   );

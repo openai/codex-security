@@ -21,17 +21,23 @@ import {
 import { CODEX_SECURITY_THREAD_SOURCES } from "./thread-source.js";
 import type { CodeownerIdentity } from "./codeowners.js";
 
-const text = z.string().refine((value) => value.trim().length > 0);
+const text = z
+  .string()
+  .refine((value) => value.trim().length > 0, "Value must not be blank.");
 const locationSchema = z
   .object({
     path: text,
-    startLine: z.number().int().positive().optional(),
-    endLine: z.number().int().positive().optional(),
+    startLine: z.int().positive().optional(),
+    endLine: z.int().positive().optional(),
   })
   .refine(
     ({ startLine, endLine }) =>
       endLine === undefined ||
       (startLine !== undefined && endLine >= startLine),
+    {
+      path: ["endLine"],
+      error: "When endLine is set, supply a startLine at or before endLine.",
+    },
   );
 const findingSchema = z.object({
   findingId: text,
@@ -81,7 +87,7 @@ function citation({
 }
 
 const decisionSchema = z.strictObject({
-  identityIndex: z.number().int().min(-1),
+  identityIndex: z.int().min(-1),
   reason: text,
   evidenceIds: z.array(text),
 });

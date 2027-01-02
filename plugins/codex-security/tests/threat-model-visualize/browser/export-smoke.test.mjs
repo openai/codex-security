@@ -83,7 +83,8 @@ test('inspector keyboard navigation preserves the selected route and detection b
     await rm(work, {recursive: true, force: true});
   });
   const input = fixture();
-  input.model.scenarios[0].title += ' ' + 'com.example.gateway.'.repeat(4);
+  input.model.nodes[0].description = 'Trace \x1b 🧪';
+  input.model.scenarios[0].title += ' ' + 'com.example.gateway.'.repeat(4) + '\x1b'.repeat(45);
   const htmlPath = buildExplorer(work, input, process.env.BROWSER_SMOKE_SKILL_DIR || undefined);
   const downloadPath = join(work, 'downloads');
   await mkdir(downloadPath);
@@ -136,6 +137,12 @@ test('inspector keyboard navigation preserves the selected route and detection b
   assert.equal(await visibleFocus(), 'close-inspector');
   await press(' ');
   assert.equal(await visibleFocus(), 'gateway');
+  await press('Enter');
+  await evaluate(`new Promise(resolve => {
+    window.addEventListener('hashchange', () => resolve(), {once: true});
+    location.hash = '#scenario=H1';
+  })`);
+  assert.equal(await evaluate('document.activeElement.dataset.scenario'), 'H1');
   await click('[data-scenario="H1"]');
   assert.equal(await evaluate(`['.workspace', '.rail button.active', '.detail-panel'].every(selector => {
     const element = document.querySelector(selector);
@@ -160,14 +167,16 @@ test('inspector keyboard navigation preserves the selected route and detection b
     assert.equal(await evaluate('document.activeElement.ariaPressed'), 'true');
     await click('[data-panel="path"]');
   }
-  await send('Emulation.clearDeviceMetricsOverride');
   await node('#route-select');
   await evaluate(`(() => {
     const select = document.querySelector('#route-select');
+    select.focus();
     select.value = 'alternate-route';
     select.dispatchEvent(new Event('change', {bubbles: true}));
   })()`);
   assert.equal(await evaluate('document.querySelector("#route-select").value'), 'alternate-route');
+  assert.equal(await visibleFocus(), 'route-select');
+  await send('Emulation.clearDeviceMetricsOverride');
   async function press(key, modifiers = 0) {
     for (const type of ['keyDown', 'keyUp'])
       await send('Input.dispatchKeyEvent', {type, key, code: key === ' ' ? 'Space' : key, modifiers, windowsVirtualKeyCode: {Tab: 9, ' ': 32}[key]});
@@ -208,6 +217,7 @@ test('inspector keyboard navigation preserves the selected route and detection b
   const [download] = await Promise.all([downloaded, click('#svg-download')]);
   const svgPath = join(downloadPath, 'threat-model-map.svg');
   const svg = await readFile(svgPath, 'utf8');
+  assert.ok(svg.includes('Trace \\u001b 🧪'));
   if (process.env.BROWSER_SMOKE_ARTIFACTS) {
     const artifacts = resolve(process.env.BROWSER_SMOKE_ARTIFACTS);
     await mkdir(artifacts, {recursive: true});
@@ -216,7 +226,15 @@ test('inspector keyboard navigation preserves the selected route and detection b
   }
   const exported = await evaluate(`(() => {
     const doc = new DOMParser().parseFromString(${JSON.stringify(svg)}, 'image/svg+xml');
-    return {error: doc.querySelector('parsererror')?.textContent, root: doc.documentElement.localName,
+    const map = document.importNode(doc.documentElement, true);
+    document.body.appendChild(map);
+    const width = map.viewBox.baseVal.width;
+    const overflow = [...map.querySelectorAll(':scope > text')].some(node => {
+      const box = node.getBBox();
+      return box.x + box.width > width;
+    });
+    map.remove();
+    return {overflow, error: doc.querySelector('parsererror')?.textContent, root: doc.documentElement.localName,
       viewport: !!doc.querySelector('#viewport'), transform: doc.querySelector('#viewport')?.getAttribute('transform'),
       interactive: doc.querySelectorAll('[role="button"], [tabindex]').length,
       gatewayName: doc.querySelector('[data-node="gateway"]')?.getAttribute('aria-label'),
@@ -225,6 +243,7 @@ test('inspector keyboard navigation preserves the selected route and detection b
       text: [...doc.querySelectorAll('text')].map(node => node.textContent).join(' ')};
   })()`);
   assert.equal(exported.error, undefined);
+  assert.equal(exported.overflow, false, 'Exported footer text must fit the map');
   assert.equal(exported.root, 'svg');
   assert.equal(exported.viewport, true);
   assert.equal(exported.transform, null, 'Downloaded map must remove the live zoom transform');

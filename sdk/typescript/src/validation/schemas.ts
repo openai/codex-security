@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { CodexSecurityError } from "../errors.js";
+import { unwrapJsonFence } from "../value.js";
 
 export const text = z.string().trim().min(1);
 export const nonempty = z.string().min(1);
@@ -11,9 +12,7 @@ export function fail(message: string): never {
 }
 
 export function parseModelJson<T>(raw: string, schema: z.ZodType<T>) {
-  // Some providers wrap their structured final message in a Markdown code block.
-  const fenced = /^\s*```(?:json)?\s*\n([\s\S]*?)\n```\s*$/iu.exec(raw);
-  return schema.parse(JSON.parse(fenced?.[1] ?? raw));
+  return schema.parse(JSON.parse(unwrapJsonFence(raw)));
 }
 
 // Charge the serialized value and the separator between array entries.

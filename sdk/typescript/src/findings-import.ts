@@ -1,4 +1,5 @@
 import { requireJsonNumber } from "./external-import-contract.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
 import { isRecord } from "./record.js";
 import { deriveFindingIdentity, hasRequiredFindingText } from "./contract.js";
 import { readFile } from "node:fs/promises";
@@ -61,14 +62,12 @@ export async function parseImportedFindings(
   try {
     // Exported findings files often start with a UTF-8 byte order mark, which
     // the CSV parser already skips.
-    payload = JSON.parse(
-      source.replace(/^\uFEFF/u, ""),
-      (_key, value: unknown) => {
-        if (typeof value === "number")
-          requireJsonNumber(value, "Findings JSON");
-        return value;
-      },
-    );
+    const json = source.replace(/^\uFEFF/u, "");
+    payload = JSON.parse(json, (_key, value: unknown) => {
+      if (typeof value === "number") requireJsonNumber(value, "Findings JSON");
+      return value;
+    });
+    assertUniqueJsonKeys(json);
   } catch (error) {
     throw new CodexSecurityError(
       `Findings JSON could not be parsed. ${errorMessage(error)}`,
@@ -91,9 +90,11 @@ export async function parseImportedFindings(
         scanId: "import",
         ...payload,
       };
-  const schema = JSON.parse(
+  const schema: unknown = JSON.parse(
     await readFile(join(pluginRoot, "schemas", "findings.schema.json"), "utf8"),
   );
+  if (!isRecord(schema))
+    throw new CodexSecurityError("Expected a findings schema object.");
   const validate = new Ajv2020({ strict: false }).compile<FindingsDocument>(
     schema,
   );

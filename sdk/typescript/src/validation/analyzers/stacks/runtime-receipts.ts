@@ -2,12 +2,10 @@ import { text, filePath, fail, digest } from "../../schemas.js";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { z } from "zod";
-import type { DependencyEvidenceRecord } from "../../evidence-sources.js";
 import type { JsonValue } from "../../../config.js";
-import {
-  dependencyRecordHash,
-  type DependencyAttemptStore,
-} from "../../attempt-store.js";
+import type { DependencyAttemptStore } from "../../attempt-store.js";
+import { dependencyRecordHash } from "../../record-hash.js";
+import type { DependencyEvidenceRecord } from "../../evidence-sources.js";
 import {
   dependencyGraphEvidenceFormat,
   sampledGraphMetadata,
@@ -39,33 +37,25 @@ export const runtimeEvidenceInputSchema = z
     resource: z.strictObject({ path: filePath, sha256: digest }).optional(),
   })
   .refine(
-    (input) => (input.result !== undefined) !== (input.resource !== undefined),
+    (
+      input,
+    ): input is typeof input &
+      (
+        | { result: JsonValue; resource?: undefined }
+        | { result?: undefined; resource: NonNullable<typeof input.resource> }
+      ) => (input.result !== undefined) !== (input.resource !== undefined),
     "Provide exactly one runtime result or resource.",
   );
-
-interface RuntimeReceiptRecord {
-  server: string;
-  tool: string;
-  arguments?: JsonValue;
-  scope?: JsonValue;
-  result: JsonValue;
-  resourceSha256?: string;
-}
-
-interface PreparedRuntimeEvidence {
-  sha256: string;
-  record: RuntimeReceiptRecord;
-}
 
 /** Capture the supplied original before opening the short state transaction. */
 export async function prepareRuntimeEvidence(
   raw: unknown,
   repository: string,
   signal?: AbortSignal,
-): Promise<PreparedRuntimeEvidence> {
+): Promise<DependencyEvidenceRecord> {
   const input = runtimeEvidenceInputSchema.parse(raw);
   signal?.throwIfAborted();
-  let result = input.result;
+  let result: JsonValue;
   if (input.resource) {
     const bytes = await readRegularInputFileBytes(
       resolve(input.resource.path),
@@ -78,8 +68,9 @@ export async function prepareRuntimeEvidence(
       throw new CodexSecurityError(
         "Runtime resource SHA-256 does not match its original bytes.",
       );
+    let rawResult: unknown;
     try {
-      result = JSON.parse(
+      rawResult = JSON.parse(
         new TextDecoder("utf-8", { fatal: true }).decode(bytes),
       );
     } catch (error) {
@@ -87,21 +78,35 @@ export async function prepareRuntimeEvidence(
         `Runtime resource is not UTF-8 JSON: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    result = evidenceJsonValue.parse(result);
+    result = evidenceJsonValue.parse(rawResult);
+  } else {
+    result = input.result;
   }
-  const record: RuntimeReceiptRecord = {
-    server: input.server,
-    tool: input.tool,
+  const { server, tool, scope } = input;
+  // Hash the supplied result before adding the host's wrapper and provenance.
+  const sha256 = dependencyRecordHash({
+    server,
+    tool,
     ...(input.arguments !== undefined && { arguments: input.arguments }),
-    ...(input.scope !== undefined && { scope: input.scope }),
-    result: result as JsonValue,
+    ...(scope !== undefined && { scope }),
+    result,
     ...(input.resource && { resourceSha256: input.resource.sha256 }),
+  });
+  return {
+    sha256,
+    server,
+    tool,
+    arguments: {
+      scope,
+      arguments: input.arguments,
+      provenance: "caller_imported",
+      verification: "unverified",
+    },
+    result: structuredRuntimeResult(result),
   };
-  const sha256 = dependencyRecordHash(record);
-  return { sha256, record };
 }
 
-export function structuredRuntimeResult(raw: unknown) {
+function structuredRuntimeResult(raw: unknown) {
   return isRecord(raw) &&
     ("structuredContent" in raw ||
       "structured_content" in raw ||
@@ -109,12 +114,6 @@ export function structuredRuntimeResult(raw: unknown) {
       "contents" in raw)
     ? raw
     : { structuredContent: raw };
-}
-
-function structuredResult(result: unknown) {
-  if (!isRecord(result)) return result;
-  const payload = readReceiptPayload(result, null);
-  return payload === undefined ? result : payload;
 }
 
 function stringValue(value: unknown): string | undefined {
@@ -288,15 +287,12 @@ export function readRuntimeStackCaptures(
   store: DependencyAttemptStore,
   receiptId: string,
 ): StackCapture[] {
-  const receipt = store.get<DependencyEvidenceRecord>("evidence", receiptId);
+  const receipt = store.get("evidence", receiptId);
   if (!receipt) fail("Unknown receipt " + receiptId);
   const original = receipt.result;
-  const value = structuredResult(original);
-  if (
-    isRecord(original) &&
-    isRecord(value) &&
-    value["format"] === dependencyGraphEvidenceFormat
-  )
+  const payload = readReceiptPayload(original, null);
+  const value = payload === undefined ? original : payload;
+  if (isRecord(value) && value["format"] === dependencyGraphEvidenceFormat)
     return [graphCapture(value, original)];
   return stacksSchema.parse(value).captures;
 }

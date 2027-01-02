@@ -1,16 +1,16 @@
 import { serve } from "./http.mts";
 
 const targets = new Map([
-  ["/open", process.env.OPEN_WORKER_HOST],
-  ["/blocked", process.env.BLOCKED_WORKER_HOST],
-  ["/acl-blocked", process.env.ACL_BLOCKED_WORKER_HOST],
+  ["/open", process.env["OPEN_WORKER_HOST"]],
+  ["/blocked", process.env["BLOCKED_WORKER_HOST"]],
+  ["/acl-blocked", process.env["ACL_BLOCKED_WORKER_HOST"]],
 ]);
 
 export async function routeRequest(
   path: string,
   query: string,
   hosts = targets,
-  request = fetch,
+  request: (url: string, options: RequestInit) => Promise<Response> = fetch,
 ): Promise<[number, unknown]> {
   if (path === "/health") return [200, { status: "ok" }];
   const host = hosts.get(path);

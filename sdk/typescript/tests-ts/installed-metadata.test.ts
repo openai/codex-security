@@ -26,6 +26,7 @@ test("reads a package's own release even when npm installs it under an alias", (
 test("uses Python distribution headers and ignores the description", () => {
   const metadata = [
     "Metadata-Version: 2.4",
+    "License: bundled project\u2028Name: sample\u2029Version: 9",
     "name: Demo_Codec",
     "Version: 2!1.0rc1.post2+local",
     "Requires-Dist: another==1.0",
@@ -47,6 +48,8 @@ test("uses Python distribution headers and ignores the description", () => {
       },
     ]);
     expect(read("Name: demo\n\nVersion: 9")).toEqual([]);
+    expect(read("Name: demo\r\rVersion: 9")).toEqual([]);
+    expect(read("\r\nName: demo\r\nVersion: 9")).toEqual([]);
     expect(read("Name: demo\nVersion: >=1.0")).toEqual([]);
   }
 });
