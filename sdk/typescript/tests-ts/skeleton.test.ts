@@ -15,12 +15,7 @@ import {
   CodexSecurity,
   type ScanOptions,
 } from "../src/index.js";
-import {
-  bashCommand,
-  gitText,
-  runCommand,
-  writeSource,
-} from "./support/shell.js";
+import { bashCommand, runCommand, writeSource } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { workflow, type WorkflowStep } from "./support/workflow.js";
 
@@ -219,21 +214,29 @@ describe("TypeScript package skeleton", () => {
     const requiredSteps = ci.jobs["eval-contracts"]!.steps!.filter(
       (step) => !step.if && !step["continue-on-error"],
     );
-    // Git's * spans directories, so this includes triage and the nested ZIP test.
-    const cwd = join(import.meta.dir, "../../..");
-    const tests = gitText(["ls-files", "evals/*/test[-_]*.m[jt]s"], { cwd });
-    const files = tests.trim().split("\n");
-    files.push("sdk/typescript/tests-ts/codex-dependency-pins.test.ts");
-
-    // Exercise discovery without loading the eval dependencies or calling a model.
+    // Exercise every naming pattern without spawning a process per tracked test.
+    const files = [
+      "evals/records/test_severity_agreement.mts",
+      "evals/new/test-example.mts",
+      "evals/new/test-example.mjs",
+      "evals/new/test_example.mjs",
+      "evals/triage-finding/scripts/test-example.mts",
+      "evals/triage-finding/sastbench/scripts/test-example.mts",
+      "evals/dependency-validation/upstream/fixtures/zip/test_catalog.mts",
+      "sdk/typescript/tests-ts/codex-dependency-pins.test.ts",
+    ];
     await using fixture = await scopedTemporaryDirectory("eval discovery ");
     const root = fixture.path;
     for (const file of files)
-      writeSource(root, file, `console.log(${JSON.stringify(file)})`);
+      writeSource(root, file, `console.log("ran ${file}")`);
     const manifest = "evals/triage-finding/package.json";
+    const cwd = join(import.meta.dir, "../../..");
     writeSource(root, manifest, await readFile(join(cwd, manifest)));
-    const live = "evals/records/dependency-severity.mts";
-    writeSource(root, live, 'throw Error("live eval")');
+    for (const excluded of [
+      "evals/records/dependency-severity.mts",
+      "evals/new/fixtures/test_example.mjs",
+    ])
+      writeSource(root, excluded, 'throw Error("unexpected eval")');
     const cli = "evals/dependency-validation/run.mjs";
     writeSource(root, cli, 'console.log(process.argv.slice(2).join(" "))');
 
@@ -246,7 +249,7 @@ describe("TypeScript package skeleton", () => {
       expect(result.status, result.stdout + result.stderr).toBe(0);
       output += result.stdout;
     }
-    for (const file of files) expect(output).toContain(file);
+    for (const file of files) expect(output).toContain(`ran ${file}`);
     expect(output).toContain(
       "contracts --cli sdk/typescript/bin/codex-security.mjs",
     );
