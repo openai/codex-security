@@ -383,7 +383,7 @@ export function repositoryOwner(
         row.target_inode !== inode ||
         (local.root !== null &&
           !predatesHistory(
-            (time) => owner.birthtimeNs <= time,
+            (time) => owner.birthtimeNs > 0n && owner.birthtimeNs <= time,
             [row.started_at],
           )))
     )
