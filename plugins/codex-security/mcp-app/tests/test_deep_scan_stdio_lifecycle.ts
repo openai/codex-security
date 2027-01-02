@@ -580,6 +580,13 @@ lifecycle(
       threadId,
     });
     const resume = { scanId, handoffClaimToken };
+    assert.match(
+      toolError(await first.call(contextTool, { scanId })),
+      /handoff has not been delivered/,
+    );
+    const context = await first.success(contextTool, resume);
+    assert.equal(context.scan.mode, "deep");
+    assert.equal(context.scan.scanId, scanId);
     const before = { model: "gpt-5.6-sol", reasoning_effort: "high" };
     const after = {
       model: "gpt-6.1-sol",
@@ -648,6 +655,16 @@ lifecycle(
     await expireCoordinator(fixture, scanId);
     await fixture.workerMode("complete");
     const next = await fixture.connect();
+    const { scan: restored } = (
+      await next.checkDiscoveryContext(resume, paused.progress.status)
+    ).structuredContent;
+    assert.equal(restored.scanId, scanId);
+    assert.equal(restored.mode, "deep");
+    assert.equal(restored.progress.phase, paused.progress.phase);
+    assert.deepEqual(
+      restored.progress.independentReviews,
+      paused.progress.independentReviews,
+    );
     const request = await next.start(resume, {
       [turnMetadata]: after,
       "codex/turn-service-tier": "fast",
@@ -663,6 +680,24 @@ lifecycle(
     assert.ok(report);
     assert.equal(JSON.parse(manifest).scan.status, "completed");
     assert.ok(JSON.parse(manifest).scan.artifacts.length);
+    // On a fresh host the owner can check status by ID, but the sealed
+    // report still needs the claim from the original handoff.
+    const reader = await fixture.connect();
+    const results = "get_codex_security_completed_scan";
+    await reader.checkDiscoveryContext({ scanId }, "complete");
+    assert.match(
+      toolError(await reader.call(results, { scanId })),
+      /current continuation claim/,
+    );
+    await reader.checkDiscoveryContext(resume, "complete");
+    const saved = await reader.success(results, resume);
+    assert.equal(saved.scanId, scanId);
+    assert.equal(saved.manifest.scan.status, "completed");
+    assert.deepEqual(
+      fixture.query("SELECT id FROM scans WHERE id <> ?", scanId),
+      {},
+    );
+    assert.deepEqual(await bytes(), [manifest, report]);
     const replay = await next.call(startTool, resume, {
       [turnMetadata]: after,
     });

@@ -40,30 +40,63 @@ test("packaged MCP and standalone reader select runtime instructions", async (t)
     ["standard-scan", undefined, "standard"],
     ["standard-scan", "desktop", "prompt_only"],
     ["diff-scan", undefined, "prompt_only"],
+    ["diff-scan", "desktop", "prompt_only"],
+    ["deep-scan", undefined, "deep"],
     ["deep-scan", "desktop", "deep"],
   ] as const) {
     const text = await instructions(topic, surface);
-    assert.match(text, /get_codex_security_scan_context/);
+    assert.equal(text.match(/get_codex_security_scan_context/g)?.length, 1);
+    const [resume, launch] = text.split("For a new scan without an ID,");
+    assert.match(resume, /scanId.*get_codex_security_scan_context/);
+    assert.match(resume, /status-only.*just `scanId`.*progress.*stop/);
+    assert.match(resume, /ID.*handoffClaimToken.*scan\.progress\.status/);
+    assert.match(resume, /Never start a replacement scan/);
+    assert.match(resume, /rejected.*stop/);
+    assert.match(
+      resume,
+      /Deep, workbench-backed Diff or explicitly requested Standard/,
+    );
+    assert.match(
+      resume,
+      /get_codex_security_completed_scan.*scanId.*handoffClaimToken.*validation/,
+    );
+    assert.match(
+      resume,
+      /validation\.retryable.*true.*user explicitly requests.*complete_codex_security_scan.*same identity/,
+    );
+    assert.match(resume, /Leave SDK completion to the SDK/);
+    assert.match(resume, /read fails.*stop.*validation/);
+    assert.match(resume, /scan\.mode.*scan\.progress\.phase.*rejoin/);
+    assert.match(resume, /Cancel only on explicit user request/);
+    assert.doesNotMatch(resume, /start_codex_security_/);
+    if (topic === "deep-scan") {
+      assert.match(
+        launch,
+        /start_codex_security_deep_scan\(\{ scanId, handoffClaimToken\? \}\)/,
+      );
+      assert.match(launch, /returnScanIdEarly: true/);
+    } else if (start === "prompt_only") {
+      assert.ok(launch.includes(`mode: "${topic.split("-")[0]}"`));
+    }
     assert.equal(text.includes("::code-comment"), surface === "desktop");
     assert.deepEqual(
-      new Set(text.match(/\bstart_codex_security_\w+_scan\b/g)),
+      new Set(launch.match(/\bstart_codex_security_\w+_scan\b/g)),
       new Set([`start_codex_security_${start}_scan`]),
     );
     for (const tool of [
       "record_codex_security_scan_draft",
       "complete_codex_security_scan",
     ])
-      assert.equal(text.includes(tool), topic !== "deep-scan", tool);
-    if (topic === "standard-scan") {
-      const args = surface ? [reader, topic, surface] : [reader, topic];
-      assert.equal(
-        execFileSync(process.execPath, args, { encoding: "utf8" }),
-        text,
-      );
-    }
+      assert.equal(launch.includes(tool), topic !== "deep-scan", tool);
+    const args = surface ? [reader, topic, surface] : [reader, topic];
+    assert.equal(
+      execFileSync(process.execPath, args, { encoding: "utf8" }),
+      text,
+    );
   }
   for (const stage of ["generate", "apply", "verify"]) {
     const text = await instructions(`workbench-${stage}`);
+    assert.doesNotMatch(text, /Never start a replacement scan/);
     assert.match(text, /set_codex_security_finding_remediation/);
     assert.deepEqual(
       text.toLowerCase().match(/^### (generate|apply|verify)\b/gm),
