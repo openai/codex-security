@@ -204,7 +204,6 @@ export async function restoreInstance(
         const members: Record<string, Member[]> = {};
         const store = new Store(stage);
         try {
-          store.enableHosted();
           store.db.exec("UPDATE worker_grants SET revoked=1");
           for (const id of boards) {
             members[id] = all<Member>(
@@ -285,6 +284,7 @@ export function reopenInstance(dir: string, reviewed: string) {
           throw new Error(
             "board " + id + " requires one owner or an empty list",
           );
+        if (owners) store.enableHosted();
       }
     });
   } finally {

@@ -25,7 +25,7 @@ import { exportBoard, importBoard } from "../../src/kanban/transfer.ts";
 import { acquireServerLock } from "../../src/kanban/register.ts";
 import { migrateLegacy } from "../../src/kanban/migration.ts";
 import { Store } from "../../src/kanban/store.ts";
-import { newId } from "../../src/kanban/types.ts";
+import { newId, openLocalBoard } from "../../src/kanban/index.ts";
 import { writeArchive } from "../../src/kanban/archive.ts";
 
 const entry = fileURLToPath(
@@ -168,6 +168,37 @@ test("cold restore fences serving, requires reviewed access, and revokes old cre
     store.close();
   }
   await assert.rejects(restoreInstance(dest, file), /fresh empty/);
+});
+
+test("a local instance stays local unless the operator assigns an owner", async (t) => {
+  const dir = directory(t);
+  const local = openLocalBoard({ dataDir: dir });
+  const { id } = await local.call("board-save", {
+    request_id: newId(),
+    board: { name: "Local", stages: [{ name: "Done", final: true }] },
+  });
+  local.close();
+  assert.ok(id);
+  const file = join(dir, "backup.zip");
+  await backupInstance(dir, file);
+  for (const hosted of [false, true]) {
+    const dest = directory(t);
+    await restoreInstance(dest, file);
+    const members = join(dest, "recovery-members.json");
+    if (hosted)
+      writeFileSync(
+        members,
+        JSON.stringify({ [id]: [{ ...employee, role: "owner" }] }),
+      );
+    reopenInstance(dest, members);
+    const open = () => openLocalBoard({ dataDir: dest });
+    if (hosted) assert.throws(open, /hosted/);
+    else {
+      const restored = open();
+      assert.equal((await restored.call("boards", {}))[0].id, id);
+      restored.close();
+    }
+  }
 });
 
 test("reject corrupt backups without publishing or extracting arbitrary files", async (t) => {
