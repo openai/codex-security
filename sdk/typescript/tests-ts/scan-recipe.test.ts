@@ -301,6 +301,8 @@ async function recordTurnUsage(
     timestamp,
   });
   using db = new Database(join(home, "state_5.sqlite"), { create: true });
+  // The workbench can be reading usage while the next turn is recorded.
+  db.run("PRAGMA busy_timeout = 5000");
   db.run(
     "CREATE TABLE IF NOT EXISTS threads (id, rollout_path, cwd, created_at)",
   );
