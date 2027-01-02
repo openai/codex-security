@@ -93,12 +93,8 @@ export async function dependencyScopeChanged(
   }
   // Supplied findings and progress logs can live alongside the source.
   if (findingInputs)
-    for (const entry of files.split("\0"))
-      if (
-        entry.startsWith("? ") &&
-        !findingInputs.has(join(repository, entry.slice(2)))
-      )
-        return true;
+    for (const [, path] of files.matchAll(/(?:^|\0)\? ([^\0]+)/gu))
+      if (!findingInputs.has(join(repository, path!))) return true;
   const changes = await git(
     "diff",
     // Without automatic refresh, --name-only reports stat-only changes.

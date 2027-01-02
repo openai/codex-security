@@ -189,15 +189,14 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
   git(repo, "-c", "commit.gpgSign=false", "commit", "-qm", "Add manifests");
   await run(["init", ...hypothesis, "--repo", repo]);
   await writeFile(join(repo, "worker", "package.json"), manifest("other"));
-  const search = (scope: { files: string[] } | { paths: string[] }) =>
+  const trace = (file?: string) =>
     run(["trace-code"], {
       package: "sample-codec",
-      ...scope,
+      ...(file ? { files: [file] } : { paths: ["."] }),
       source_only: true,
       max_hops: 0,
       time_budget_ms: 30000,
     });
-  const trace = (file: string) => search({ files: [file] });
   expect(await trace(" app/package.json")).toMatchObject({
     trace: [{ from: { name: " app/package.json" } }],
     coverage: { complete: true },
@@ -216,7 +215,7 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
   git(repo, "checkout", "-q", "--", "worker");
   git(repo, "sparse-checkout", "set", "--no-cone", "/app/");
   expect(git(repo, "status", "--short")).toBe("");
-  expect(await search({ paths: ["."] })).toMatchObject({
+  expect(await trace()).toMatchObject({
     trace: [],
     coverage: {
       complete: false,
