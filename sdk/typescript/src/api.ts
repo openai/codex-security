@@ -6727,9 +6727,6 @@ function incompleteScanTurn(message: string | null) {
   );
 }
 
-const RATE_LIMIT =
-  /\b(?:too many requests|rate[_ -]?limit(?:ed|[_ -]exceeded)?|ThrottlingException)\b/iu;
-
 function codexTurnError(error: unknown): CodexSecurityError {
   const message = errorMessage(error);
   const reason = connectionAdviceDetail(error).replace(
@@ -6738,15 +6735,19 @@ function codexTurnError(error: unknown): CodexSecurityError {
   );
   // Trust Codex's status before incidental retry text or a numeric request ID.
   const status =
-    /^(?:unexpected status |exceeded retry limit, last status: )?(401|403|429|5\d\d)\b/iu.exec(
+    /^(?:unexpected status |exceeded retry limit, last status: )?([45]\d\d)\b/iu.exec(
       reason,
     )?.[1];
   const classification = classifyConnectionFailure(error);
   const retryable = status
-    ? status === "429" || status.startsWith("5")
+    ? status === "408" || status === "429" || status.startsWith("5")
     : classification === "network_error" ||
       classification === "timeout" ||
-      (classification === "rate_limited" && RATE_LIMIT.test(reason)) ||
+      // Codex can pass through a 400 body naming an invalid rate_limit field.
+      (classification === "rate_limited" &&
+        /\b(?:too many requests|ThrottlingException|rate[_ -]?limit(?:ed|[_ -](?:reached|exceeded)))\b/iu.test(
+          reason,
+        )) ||
       /\b(?:experiencing high demand|model is at capacity|capacity is unavailable|hit your usage limit)\b/iu.test(
         reason,
       );
@@ -7704,8 +7705,14 @@ export function classifyConnectionFailure(
   ) {
     return "forbidden";
   }
-  if (RATE_LIMIT.test(message) || /\b429\b/u.test(message))
+  if (/\bThrottlingException\b/iu.test(message)) return "rate_limited";
+  if (
+    /\brate[_ -]?limit(?:ed|[_ -]exceeded)?\b|\b429\b|\btoo many requests\b/iu.test(
+      message,
+    )
+  ) {
     return "rate_limited";
+  }
   if (
     /\b401\b|\bunauthori[sz]ed\b|(?<![\w./\\-])(?:invalid[._ -](?:api[._ -]?key|authentication|token|credentials?)|(?:expired|revoked)[._ -](?:api[._ -]?key|token|credentials?)|(?:api[._ -]?key|token|credentials?)(?:[._ -]has)?[._ -](?:expired|been[._ -]revoked))(?!\.?[\w/\\-])/iu.test(
       message,

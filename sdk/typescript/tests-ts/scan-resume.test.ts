@@ -960,6 +960,9 @@ test("a new default Standard scan remains resumable after a network failure", as
 
 test.each([
   ["exceeded retry limit, last status: 429 Too Many Requests", true],
+  ["unexpected status 408 Request Timeout", true],
+  ["Rate limit reached for this model.", true],
+  ["ThrottlingException: retry later", true],
   ["You’ve hit your usage limit. Try again later.", true],
   [
     "We’re currently experiencing high demand, which may cause temporary errors.",
@@ -989,6 +992,15 @@ test.each([
   ["unexpected status 401 Unauthorized: Invalid token, request id: 429", false],
   [
     "Error running remote compact task: unexpected status 403 Forbidden: model is at capacity",
+    false,
+  ],
+  ["unexpected status 404 Not Found: Selected model is at capacity.", false],
+  [
+    "unexpected status 422 Unprocessable Entity: Invalid field rate_limit, expected an integer",
+    false,
+  ],
+  [
+    `{"error":{"message":"Invalid request: unsupported parameter 'rate_limit'","type":"provider_test"}}`,
     false,
   ],
   ["Invalid input on line 429", false],
