@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import type { ScanDraftInput } from "../src/artifact-scan-draft.js";
 import type { ScanUnion } from "../src/deep-scan/artifact-validation.js";
+import type { CodexWorkerExecutor } from "../src/deep-scan/types.js";
 import {
   captureDrafts,
   coordinatorFixture,
@@ -241,28 +242,20 @@ test("the next batch sees committed root locations, and reordered copies of a me
   assert.equal(drafts[0].reviewState.reviews.length, 3);
 });
 
-test("only dispatched comparisons create receipts and rejected reports retain usage", async () => {
-  // Three reports exceed the native input limit. Any pair fits in Unicode characters.
-  const reports = ["A", "B", "C"].map((title) => ({
-    ...base,
-    title,
-    remediation: (title === "A" ? "🔧" : "x").repeat(350_000),
-  }));
-  const pairs: string[][] = [];
-  const { fixture, store } = await coordinatorFixture({ maxDiscoveryRuns: 1 });
+async function compareBatches(
+  batches: Finding[][],
+  compareFindings: CodexWorkerExecutor["compareFindings"],
+) {
+  const { fixture, store } = await coordinatorFixture({
+    maxDiscoveryRuns: batches.length,
+  });
   const { drafts, onComplete } = captureDrafts();
+  let batch = 0;
   const terminal = await runCoordinator(
     fixture,
     store,
     {
-      async compareFindings(prompt, _cwd, _signal, _schema, telemetry) {
-        const rows: Report[] = JSON.parse(prompt.split("\n").at(-1)!);
-        pairs.push(rows.map(({ title }) => title).sort());
-        await telemetry?.onUsage?.(workerUsage(1));
-        if (pairs.length === 3)
-          return JSON.stringify({ uncertain: [77], defects: [] });
-        return JSON.stringify(uncertain(rows));
-      },
+      compareFindings,
       async run(request) {
         const { workerLabel } = await promptContext(request.promptPath);
         await recordCodexSecurityWorkerScanDraft(
@@ -274,7 +267,7 @@ test("only dispatched comparisons create receipts and rejected reports retain us
           },
           {
             ...standardScanDraft(fixture.run.scanId, undefined, workerLabel),
-            findings: reports,
+            findings: batches[batch++],
           },
         );
         return {};
@@ -283,16 +276,101 @@ test("only dispatched comparisons create receipts and rejected reports retain us
     { onComplete },
   );
   assert.equal(terminal?.status, "succeeded", terminal?.error);
+  const receipts = await workerReceipts(terminal.workerUsageDirectory!);
+  const comparisons = receipts.filter((r) => r.kind === "compare");
+  assert.equal(receipts.length, batches.length + comparisons.length);
+  return { draft: drafts[0], comparisons, terminal };
+}
+
+test("comparison dispatch counts Unicode characters in the full prompt", async () => {
+  const limit = 1 << 20;
+  async function run(padding: number) {
+    const reports = [
+      { ...base, remediation: "🌍" + "x".repeat(padding) },
+      alias,
+    ];
+    const sizes: number[] = [];
+    const { draft, comparisons } = await compareBatches(
+      [reports],
+      async (prompt) => {
+        sizes.push([...prompt].length);
+        return JSON.stringify(all(JSON.parse(prompt.split("\n").at(-1)!)));
+      },
+    );
+    assert.equal(comparisons.length, sizes.length);
+    assert.equal(draft.findings.length, sizes.length ? 1 : 2);
+    assert.deepEqual(
+      draft.findings.flatMap((f) =>
+        f.provenance.sourceFindings?.map((s) => s.finding),
+      ),
+      reports,
+    );
+    return { sizes, draft };
+  }
+
+  // Measure the rendered instructions and JSON so wording changes don't move the boundary.
+  const padding = limit - (await run(0)).sizes[0];
+  assert.deepEqual((await run(padding - 1)).sizes, [limit - 1]);
+  assert.deepEqual((await run(padding)).sizes, [limit]);
+  const above = await run(padding + 1);
+  assert.deepEqual(above.sizes, []);
+  assert.match(above.draft.scope?.limitations?.join(" ") ?? "", /1048576/);
+});
+
+test("an oversized retained report still lets a later duplicate end the scan", async () => {
+  const large = { ...base, title: "Large", summary: "x".repeat(1 << 20) };
+  const sent: string[][] = [];
+  const { draft, terminal, comparisons } = await compareBatches(
+    [
+      [large, read],
+      [alias, alias],
+    ],
+    async (prompt) => {
+      const rows: Report[] = JSON.parse(prompt.split("\n").at(-1)!);
+      sent.push(rows.map(({ title }) => title));
+      return JSON.stringify(all(rows));
+    },
+  );
+  assert.equal(terminal.terminalReason, "saturated");
+  assert.deepEqual(sent, [[alias.title, read.title]]);
+  assert.equal(comparisons.length, 1);
+  assert.deepEqual(sourceTitles(draft), [
+    [large.title],
+    [read.title, alias.title, alias.title],
+  ]);
+  const { sourceFindingIds, sourceFindings } = draft.findings[1].provenance;
+  assert.deepEqual(
+    sourceFindingIds,
+    sourceFindings?.map((s) => s.id),
+  );
+  assert.equal(new Set(sourceFindingIds).size, 3);
+});
+
+test("only dispatched comparisons create receipts and rejected reports retain usage", async () => {
+  // Three reports exceed the native input limit. Any pair fits in Unicode characters.
+  const reports = ["A", "B", "C"].map((title) => ({
+    ...base,
+    title,
+    remediation: (title === "A" ? "🔧" : "x").repeat(350_000),
+  }));
+  const pairs: string[][] = [];
+  const { draft, comparisons } = await compareBatches(
+    [reports],
+    async (prompt, _cwd, _signal, _schema, telemetry) => {
+      const rows: Report[] = JSON.parse(prompt.split("\n").at(-1)!);
+      pairs.push(rows.map(({ title }) => title).sort());
+      await telemetry?.onUsage?.(workerUsage(1));
+      if (pairs.length === 3)
+        return JSON.stringify({ uncertain: [77], defects: [] });
+      return JSON.stringify(uncertain(rows));
+    },
+  );
   assert.deepEqual(pairs.sort(), [
     ["A", "B"],
     ["A", "C"],
     ["B", "C"],
   ]);
-  assert.equal(drafts[0].findings.length, 3);
-  // One discovery and three pairwise comparisons.
-  const receipts = await workerReceipts(terminal.workerUsageDirectory!);
-  assert.equal(receipts.length, 4);
-  const comparisons = receipts.filter((r) => r.kind === "compare");
+  assert.equal(draft.findings.length, 3);
   assert.deepEqual(comparisons.map((r) => r.outcome).sort(), [
     "failed",
     "succeeded",
@@ -300,7 +378,7 @@ test("only dispatched comparisons create receipts and rejected reports retain us
   ]);
   assert.ok(comparisons.every((r) => r.usage?.total_tokens === 12));
   assert.match(
-    drafts[0].scope?.limitations?.join(" ") ?? "",
+    draft.scope?.limitations?.join(" ") ?? "",
     /Invalid Deep Scan report ID/,
   );
 });
