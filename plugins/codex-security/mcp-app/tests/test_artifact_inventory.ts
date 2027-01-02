@@ -443,14 +443,16 @@ test(
   "invalid filenames leave the last valid inventory available until a successful refresh",
   { skip: process.platform === "win32" },
   async () => {
-    const { scan, scanInventory, repoRoot, writeRepositoryFile } =
-      await createFixture();
+    const fixture = await createFixture(true);
+    const { scanInventory, repoRoot, writeRepositoryFile } = fixture;
+    const scan = diff(fixture.scan, "working_tree", fixture.commit());
     await writeRepositoryFile("a.ts", "");
-    await checkInventory(scan, ["./a.ts"]);
+    await checkInventory(scan, ["a.ts"]);
     const previous = await readFile(scanInventory);
     for (const name of ["bad\\name.ts", "bad\tname.ts"]) {
       await writeRepositoryFile(name, "");
       await assert.rejects(prepare(scan), /inventory row 2 has an unsafe/);
+      assert.deepEqual(await list(scan), { items: [{ path: "a.ts" }] });
       assert.deepEqual(await readFile(scanInventory), previous);
       assert.deepEqual(await readdir(path.dirname(scanInventory)), [
         "in_scope_files.txt",
@@ -458,7 +460,7 @@ test(
       await unlink(path.join(repoRoot, name));
     }
     await writeRepositoryFile("b.ts", "");
-    await checkInventory(scan, ["./a.ts", "./b.ts"]);
+    await checkInventory(scan, ["a.ts", "b.ts"]);
     assert.deepEqual(await readdir(path.dirname(scanInventory)), [
       "in_scope_files.txt",
     ]);

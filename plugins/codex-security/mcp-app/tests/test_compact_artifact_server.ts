@@ -619,8 +619,11 @@ test("worker notes identify each author and remain visible only within their boa
   await other.reject(post, reply, /ENOENT|not found|does not exist/);
 });
 test("a diff retains the selected changes and reads sealed artifacts after the checkout moves", async (t) => {
-  const { repo: repoRoot, connect } = await artifactFixture(t);
-  const tools = await connect();
+  const { root, repo: repoRoot, connect } = await artifactFixture(t);
+  // Exercise inventory staging beyond the Windows directory length limit.
+  let scanRoot = root;
+  while (scanRoot.length < 260) scanRoot = path.join(scanRoot, "nested-output");
+  const tools = await connect({ CODEX_SECURITY_SCAN_ROOT: scanRoot });
   const git = (...args: string[]) => fixtureGit(repoRoot, args);
   git("init", "-q");
   await writeFile(

@@ -1,6 +1,6 @@
 import * as z from "zod/v4";
 import { mkdtemp, rm } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, toNamespacedPath } from "node:path";
 import {
   artifactDestination,
   publishArtifact,
@@ -73,7 +73,8 @@ export async function prepareCodexSecurityReviewItems(
   const helper = join(context.pluginRoot, "mcp", "helpers.mjs");
   // The helper renames its own temporary file on success. Isolate both paths
   // so we can discard an interrupted write without touching the live inventory.
-  const staging = await mkdtemp(join(dirname(destination), ".inventory-"));
+  const prefix = join(dirname(destination), ".inventory-");
+  const staging = await mkdtemp(toNamespacedPath(prefix));
   try {
     const components = [
       ...inventoryComponents.slice(0, -1),
