@@ -13,6 +13,7 @@ import {
   advisoryKey,
   type InstalledPackage,
   packageKey,
+  packageLabel,
 } from "./validation/package.js";
 
 export type LeadRequest = (url: string, init: RequestInit) => Promise<Response>;
@@ -184,14 +185,6 @@ export interface InconclusiveComparison {
   affected: Parameters<typeof affectedByOsvEntry>[2];
 }
 
-// Keep the installed spelling in reports. PyPI reports have always used the
-// normalized distribution name.
-function packageLabel(pin: InstalledPackage) {
-  return pin.ecosystem === "PyPI"
-    ? packageKey(pin)
-    : `${pin.ecosystem}:${pin.name}`;
-}
-
 export async function matchDependencies(
   pins: InstalledPackage[],
   signal: AbortSignal,
@@ -325,7 +318,7 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
   const alerts = [];
   for (const group of releases.values()) {
     const { versions, copies } = group[0]!;
-    const label = packageLabel(copies[0]!);
+    const key = packageLabel(copies[0]!);
     const records = group.map((entry) => entry.advisory);
     const uncertain = copies.filter((pin) => pin.unverifiedPnpmRegistry);
     const registryNote = uncertain.length
@@ -343,10 +336,10 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
         copies,
         message: {
           text:
-            (advisories[0]!.summary || `${ruleId} affects ${label}`) +
+            (advisories[0]!.summary || `${ruleId} affects ${key}`) +
             registryNote,
         },
-        properties: { package: label, advisories },
+        properties: { package: key, advisories },
       });
     }
   }

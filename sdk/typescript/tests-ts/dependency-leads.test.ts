@@ -244,8 +244,8 @@ test("groups aliases only for the same resolved versions", async () => {
     { ...advisory("GHSA-1", ["1.0"]), summary: "Requires legacy mode" },
     advisory("PYSEC-2", ["2.0"]),
   ];
-  const match = (input: typeof records) =>
-    matchDependencies([old, next], new AbortController().signal, async () =>
+  const match = (input: typeof records, pins = [old, next]) =>
+    matchDependencies(pins, new AbortController().signal, async () =>
       osvArchive(...input),
     );
   const { matches, alerts } = await match(records);
@@ -269,11 +269,7 @@ test("groups aliases only for the same resolved versions", async () => {
 
   // One version can have multiple copies under different installed spellings.
   const alias = { ...old, name: "test-dep", locations: ["other/METADATA"] };
-  const { versionAlerts } = await matchDependencies(
-    [old, alias],
-    new AbortController().signal,
-    async () => osvArchive(...records),
-  );
+  const { versionAlerts } = await match(records, [old, alias]);
   expect(versionAlerts()).toMatchObject([
     { versions: ["1.0"], copies: [old, alias] },
   ]);

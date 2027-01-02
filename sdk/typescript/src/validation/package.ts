@@ -46,24 +46,22 @@ export type InstalledPackage = PackagePin & {
   lockfiles?: string[];
 };
 
-// All four registries ignore case. Only PyPI and crates.io fold separators.
-const caseInsensitive = new Map<string, { separator?: RegExp }>([
-  ["PyPI", { separator: /[-_.]+/gu }],
-  ["crates.io", { separator: /[-_]/gu }],
-  ["NuGet", {}],
-  ["Packagist", {}],
+// In these case-insensitive registries, each match is equivalent to one
+// hyphen. A hyphen matches only itself on NuGet and Packagist.
+const nameSeparators = new Map([
+  ["PyPI", /[-_.]+/gu],
+  ["crates.io", /[-_]/gu],
+  ["NuGet", /-/gu],
+  ["Packagist", /-/gu],
 ]);
 
-export function packageCaseFolding(ecosystem = "") {
-  return caseInsensitive.get(osvBaseEcosystem(ecosystem));
+export function nameSeparator(ecosystem = "") {
+  return nameSeparators.get(osvBaseEcosystem(ecosystem));
 }
 
 function canonicalName(name: string, ecosystem: string | undefined) {
-  const fold = packageCaseFolding(ecosystem);
-  if (!fold) return name;
-  return (
-    fold.separator ? name.replace(fold.separator, "-") : name
-  ).toLowerCase();
+  const separator = nameSeparator(ecosystem);
+  return separator ? name.replace(separator, "-").toLowerCase() : name;
 }
 
 // Match aliases without changing the installed names used in reports.
@@ -73,6 +71,11 @@ export function advisoryKey({ ecosystem, name }: DependencyPackage) {
 
 export function pythonName(name: string) {
   return canonicalName(name, "PyPI");
+}
+
+// Reports preserve the installed spelling except for PyPI distributions.
+export function packageLabel({ ecosystem, name }: DependencyPackage) {
+  return ecosystem + ":" + (ecosystem === "PyPI" ? pythonName(name) : name);
 }
 
 export function packageKey({ ecosystem, name }: DependencyPackage) {
@@ -102,14 +105,13 @@ export function matchesPackage(
   );
 }
 
-// A frame without an ecosystem can match another spelling in an ecosystem
-// that ignores case and an exact name in another ecosystem. Group those
-// candidates together to detect ambiguity.
+// A frame without an ecosystem can match both an alias and an exact name
+// in another registry. Group those candidates together to detect ambiguity.
 export function unqualifiedPackageKey(
   packages: Iterable<{ ecosystem: string; name: string | null } | undefined>,
 ) {
   const known = new Map<string, Set<string>>();
-  for (const ecosystem of caseInsensitive.keys())
+  for (const ecosystem of nameSeparators.keys())
     known.set(ecosystem, new Set());
   for (const pkg of packages) {
     if (!pkg?.name) continue;

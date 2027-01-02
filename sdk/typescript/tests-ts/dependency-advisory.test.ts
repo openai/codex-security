@@ -312,20 +312,18 @@ const caseAliases = [
 test.each(caseAliases)(
   "%s names ignore case but preserve punctuation",
   (ecosystem, name, alias) => {
-    const pkg = { ecosystem, name },
-      alternate = { ecosystem, name: alias };
+    const pkg = { ecosystem, name };
+    const bare = { name: alias };
+    const alternate = { ecosystem, ...bare };
     // Inventory and alert grouping must agree with advisory lookup.
     expect(packageKey(pkg)).toBe(packageKey(alternate));
     expect(matchesPackage(pkg, alternate)).toBe(true);
     expect(matchesPackage(alternate, pkg)).toBe(true);
-    expect(matchesPackage(pkg, { name: alias })).toBe(true);
-    expect(matchesPackage(pkg, { name: alias.replace(/[./]/u, "-") })).toBe(
-      false,
-    );
+    expect(matchesPackage(pkg, bare)).toBe(true);
+    const different = { name: alias.replace(/[./]/u, "-") };
+    expect(matchesPackage(pkg, different)).toBe(false);
     for (const other of ["npm", "Go", "Maven"])
-      expect(matchesPackage({ ecosystem: other, name }, { name: alias })).toBe(
-        false,
-      );
+      expect(matchesPackage({ ecosystem: other, name }, bare)).toBe(false);
     const events = [{ introduced: "0" }, { fixed: "2.5.14" }];
     const advisories = [pkg, alternate].map((entry, i) => ({
       id: "SAMPLE-" + i,
@@ -373,6 +371,10 @@ test.each([
 ] as const)(
   "inferred %s sinks cannot attribute shared aliases",
   (ecosystem, name, alias) => {
+    const vulnerable = {
+      package: { ecosystem, name },
+      vulnerable_functions: ["decode"],
+    };
     const sinks = (other: string) =>
       effectiveSinks({
         format: "codex-security.sinks/v2",
@@ -382,12 +384,7 @@ test.each([
             id,
             url: "https://example.invalid/advisory",
             affected: [{ package: { ecosystem: other, name: alias } }],
-            vulnerabilities: [
-              {
-                package: { ecosystem, name },
-                vulnerable_functions: ["decode"],
-              },
-            ],
+            vulnerabilities: [vulnerable],
           },
         ],
       });
