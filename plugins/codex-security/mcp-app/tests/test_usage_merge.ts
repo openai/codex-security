@@ -78,6 +78,7 @@ test("a missing worker receipt retains the saved cache writes by role", () => {
   });
   const initial = measured(1, 15);
   initial.coverageScope.push("worker-attempt:first");
+  initial.coverageScope.reverse();
   const replay = { usage: measured(2, 0) };
   const saved = merge({ usage: initial }, replay);
   assert.equal(saved.usage.coverage, "partial");

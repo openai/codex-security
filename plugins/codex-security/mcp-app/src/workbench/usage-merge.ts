@@ -110,7 +110,11 @@ function retainedRoles(selected: Fields, coverage: Fields) {
     !isRecord(saved) ||
     !isRecord(latest) ||
     !selected.coverageScope ||
-    !isDeepStrictEqual(selected.coverageScope, coverage.coverageScope)
+    !coverage.coverageScope ||
+    !isDeepStrictEqual(
+      new Set(strings(selected.coverageScope)),
+      new Set(strings(coverage.coverageScope)),
+    )
   )
     return;
   for (const role of ["parent", "workers"]) {
