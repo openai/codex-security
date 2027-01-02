@@ -292,7 +292,7 @@ function localArtifacts(
 
 /**
  * Read the direct dependencies that a checkout's own POMs declare. Remote
- * parents and imported BOMs are never downloaded. A dependency that takes its
+ * parents and BOMs are never downloaded. A dependency that takes its
  * version from one is returned as unresolved.
  */
 export function projectDependencies(projects: ReadonlyMap<string, Project>) {
@@ -309,23 +309,65 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
     const artifact = expand(field(element, "artifactId"));
     return group && artifact && group + ":" + artifact;
   };
+  // Both inheritance and version management distinguish type and classifier.
+  const key = (element: Element, expand: ReturnType<typeof interpolator>) =>
+    JSON.stringify([
+      name(element, expand),
+      expand(field(element, "type")) ?? "jar",
+      expand(field(element, "classifier")),
+    ]);
+  const releases = Map.groupBy(projects.values(), (project) => {
+    const { expand } = contexts.get(project)!;
+    return `${expand(project.group)}:${expand(project.artifact)}@${expand(project.version)}`;
+  });
+  const management = new Map(
+    Array.from(contexts, ([project, { chain, expand }]) => {
+      const managed = new Map<string, Element>();
+      for (const { managed: entries } of chain)
+        for (const entry of entries) {
+          const id = key(entry, expand);
+          if (!managed.has(id)) managed.set(id, entry);
+        }
+      const imports: (Project | undefined)[] = [];
+      for (const [id, entry] of managed) {
+        if (
+          expand(field(entry, "scope")) !== "import" ||
+          expand(field(entry, "type")) !== "pom"
+        )
+          continue;
+        managed.delete(id);
+        const release = `${name(entry, expand)}@${expand(field(entry, "version"))}`;
+        const boms = releases.get(release);
+        imports.push(
+          boms?.length === 1 && local.get(project)?.has(release + ":pom")
+            ? boms[0]
+            : undefined,
+        );
+      }
+      // An unread parent can manage a dependency ahead of every import.
+      if (chain.at(-1)!.parent) imports.unshift(undefined);
+      return [project, { managed, imports, expand }] as const;
+    }),
+  );
+  // A POM's own entries win, then its imports in order. Stop at a POM that is
+  // not in the build because it may manage the dependency at another version.
+  const managedBy = (project: Project, id: string) => {
+    const pending: (Project | undefined)[] = [project];
+    const seen = new Set<Project>();
+    while (pending.length) {
+      const next = pending.pop();
+      if (!next) return;
+      if (seen.has(next)) continue;
+      seen.add(next);
+      const { managed, imports, expand } = management.get(next)!;
+      const entry = managed.get(id);
+      if (entry) return { entry, expand };
+      pending.push(...imports.toReversed());
+    }
+  };
   const packages = new Map<string, PackagePin[]>();
   const unresolved = new Set<string>();
   for (const [project, { chain, expand }] of contexts) {
-    // Both inheritance and version management distinguish type and classifier.
-    const key = (element: Element, resolve = expand) =>
-      JSON.stringify([
-        name(element, resolve),
-        resolve(field(element, "type")) ?? "jar",
-        resolve(field(element, "classifier")),
-      ]);
-    const managed = new Map<string, Element>();
-    for (const { managed: entries } of chain)
-      for (const entry of entries) {
-        const id = key(entry);
-        if (!managed.has(id)) managed.set(id, entry);
-      }
-
     // Maven merges direct dependencies before expanding properties. The
     // nearest POM wins, and within a POM the last declaration wins.
     const literal = (value: string | undefined) => value || undefined;
@@ -343,10 +385,12 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
         );
         continue;
       }
-      const defaults = managed.get(key(dependency));
+      const defaults = managedBy(project, key(dependency, expand));
       const value = (name: string) =>
-        field(dependency, name) || field(defaults, name);
-      const version = expand(value("version"));
+        field(dependency, name)
+          ? expand(field(dependency, name))
+          : defaults?.expand(field(defaults.entry, name));
+      const version = value("version");
       // "[1.0]" requires exactly 1.0. Other ranges need a repository.
       const exact = version?.replace(pinned, "$1").trim();
       const [group, artifact] = dependencyName.split(":");
@@ -356,8 +400,9 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
         const type = extension(expand(field(dependency, "type") || "jar"));
         if (
           field(dependency, "classifier") ||
-          value("systemPath") ||
-          expand(value("scope")) === "system" ||
+          field(dependency, "systemPath") ||
+          field(defaults?.entry, "systemPath") ||
+          value("scope") === "system" ||
           !type ||
           !local.get(project)?.has(`${release.name}@${release.version}:${type}`)
         )

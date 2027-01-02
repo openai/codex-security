@@ -260,6 +260,136 @@ test("a redeclared dependency gets its missing version from management", async (
   expect(warnings[0]).toContain("org.example:codec");
 });
 
+const bomImport = (artifact: string, version = "1.0") =>
+  `<dependency><groupId>com.acme</groupId><artifactId>${artifact}</artifactId><version>${version}</version><type>pom</type><scope>import</scope></dependency>`;
+
+test("reads managed versions from BOMs in the same build", async () => {
+  const { declarations, warnings } = await inventory({
+    "pom.xml": pom(
+      "root",
+      modules("bom", "nested", "app") +
+        "<properties><revision>1.0</revision><v>9.0</v></properties>" +
+        managed(
+          bomImport("bom", "${revision}"),
+          bomImport("nested"),
+          dependency("own", "1.1"),
+        ),
+    ),
+    // A BOM uses its own properties, not those of the POM that imports it.
+    "bom/pom.xml": pom(
+      "bom",
+      "<packaging>pom</packaging>" +
+        "<properties><revision>1.0</revision><v>2.0</v></properties>" +
+        managed(
+          bomImport("nested"),
+          dependency("own", "7.0"),
+          dependency("codec", "${v}"),
+          dependency("typed", "3.0", "<type>test-jar</type>"),
+        ),
+    ).replace("<version>1.0</version>", "<version>${revision}</version>"),
+    "nested/pom.xml": pom(
+      "nested",
+      "<packaging>pom</packaging>" +
+        managed(dependency("codec", "7.0"), dependency("data", "4.0")),
+    ),
+    "app/pom.xml": pom(
+      "app",
+      parent() +
+        dependencies(
+          dependency("own"),
+          dependency("codec"),
+          dependency("data"),
+          dependency("typed"),
+          dependency("typed", "", "<type>test-jar</type>"),
+        ),
+    ),
+  });
+  expect(declarations.sort()).toEqual([
+    ["org.example:codec@2.0", ["app/pom.xml"]],
+    ["org.example:data@4.0", ["app/pom.xml"]],
+    ["org.example:own@1.1", ["app/pom.xml"]],
+    ["org.example:typed@3.0", ["app/pom.xml"]],
+  ]);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("org.example:typed");
+});
+
+const localBom = pom(
+  "bom",
+  "<packaging>pom</packaging>" + managed(dependency("codec", "2.0")),
+);
+const consumer = (imports: string, extra = "") =>
+  pom("app", extra + managed(imports) + dependencies(dependency("codec")));
+
+test.each<[string, string, Record<string, string>]>([
+  [
+    "an earlier remote BOM",
+    consumer(bomImport("remote") + bomImport("bom")),
+    { "bom/pom.xml": localBom },
+  ],
+  [
+    "a remote parent",
+    consumer(bomImport("bom"), parent("").replace("root", "remote")),
+    { "bom/pom.xml": localBom },
+  ],
+  [
+    "a remote BOM inside an earlier local BOM",
+    consumer(bomImport("outer") + bomImport("bom")),
+    {
+      "bom/pom.xml": localBom,
+      "outer/pom.xml": pom(
+        "outer",
+        "<packaging>pom</packaging>" + managed(bomImport("remote")),
+      ),
+    },
+  ],
+  [
+    "another BOM version",
+    consumer(bomImport("bom", "0.9")),
+    { "bom/pom.xml": localBom },
+  ],
+  [
+    "a cycle of BOMs",
+    consumer(bomImport("outer")),
+    {
+      "outer/pom.xml": pom(
+        "outer",
+        "<packaging>pom</packaging>" + managed(bomImport("outer")),
+      ),
+    },
+  ],
+])("does not guess a managed version past %s", async (_, app, boms) => {
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom("root", modules("app", "bom", "outer")),
+    "app/pom.xml": app,
+    "bom/pom.xml": pom("unused", "<packaging>pom</packaging>"),
+    "outer/pom.xml": pom("unused-outer", "<packaging>pom</packaging>"),
+    ...boms,
+  });
+  expect(pins).toEqual([]);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("org.example:codec");
+});
+
+test("a later remote BOM cannot replace a version from a local BOM", async () => {
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom("root", modules("app", "bom")),
+    "app/pom.xml": consumer(bomImport("bom") + bomImport("remote")),
+    "bom/pom.xml": localBom,
+  });
+  expect(pins).toEqual(["org.example:codec@2.0"]);
+  expect(warnings).toEqual([]);
+});
+
+test("does not import a BOM from an independent build", async () => {
+  const { pins, warnings } = await inventory({
+    "app/pom.xml": consumer(bomImport("bom")),
+    "bom/pom.xml": localBom,
+  });
+  expect(pins).toEqual([]);
+  expect(warnings[0]).toContain("org.example:codec");
+});
+
 test("only skips primary artifacts in the same explicit Maven build", async () => {
   const library = (artifact: string, body = "") =>
     pom(artifact, body).replace("com.acme", "org.example");
