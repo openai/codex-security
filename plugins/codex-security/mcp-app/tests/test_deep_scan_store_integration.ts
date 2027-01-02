@@ -1,3 +1,4 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import type { ScanDraftInput } from "../src/artifact-scan-draft.ts";
 import type { CoordinatorOptions } from "../src/deep-scan/coordinator.js";
 import { readJson, writeJsonLine } from "./support/json.ts";
@@ -18,7 +19,6 @@ import {
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { execFileSync } from "node:child_process";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { installedPlugin, viaCli } from "./support/commands.ts";
@@ -99,7 +99,7 @@ async function testJoiningCallerAdmission(
   const joiner = new WorkbenchDeepScanStore(viaCli(runWorkbench));
   const threadId = "admission-thread";
   const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
-  execFileSync("git", ["init", "-q", targetPath]);
+  fixtureGit(targetPath, ["init", "-q"]);
   await writeFile(
     path.join(targetPath, ".git", "info", "exclude"),
     "*.ignored\n",

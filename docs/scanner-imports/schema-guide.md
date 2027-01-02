@@ -13,7 +13,7 @@ under that key replaces evidence for its existing record. A source key that chan
 
 | Destination                | What identifies the record                                                                                                                                                                             |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Local workbench            | The checkout path, stored provider, source key and source finding ID. For a repeat import, reuse the exact repository path and source key in the preview.                                              |
+| Local workbench            | The checkout identity at its path, stored provider, source key and source finding ID. Repeat imports in the same checkout reuse the finding ID.                                                        |
 | Private Cloud inbox        | The importing owner, provider, source key and vendor occurrence ID. The suggested repository for assessment can change without creating another record. The receipt identifies the private import job. |
 | Cloud repository publisher | The destination repository, provider, source key and source finding ID.                                                                                                                                |
 
