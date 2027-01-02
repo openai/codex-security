@@ -1,11 +1,11 @@
-import type { HostDiagnosticBatch } from "../src/host-protocol.js";
 import * as severityDiagnostics from "../src/classify-severity-diagnostics.js";
 import { runCommand } from "./support/shell.js";
 import { defaultSeverityRubric } from "../src/default-severity-rubric.js";
+import { bundledSeverityRubric } from "../src/severity-rubric.js";
 import { expect, spyOn, test } from "bun:test";
 import { sha256 as hash } from "./support/finding-identity.js";
 import { expectCliExit } from "./support/cli-expect.js";
-import { PassThrough, Writable } from "node:stream";
+import { recordsHost, type HostFrame } from "./support/records-host.js";
 import {
   classifySeverityRecords,
   classifySeverityRecordsInputSchema,
@@ -307,52 +307,34 @@ const original = (code: string, ordinal?: number) =>
     ordinal,
   });
 
-type Frame = {
-  id: string;
-  method?: string;
-  params?: SeverityClassificationReviewRequest;
-  result?: unknown;
-  error?: { code: number };
-  cliDiagnostics?: HostDiagnosticBatch;
-};
-
 async function protocol(
-  reply: (frame: Frame) => object | null,
+  reply: (
+    frame: HostFrame<SeverityClassificationReviewRequest>,
+  ) => object | null,
   args: string[] = [],
 ) {
-  const stream = new PassThrough();
-  const frames: Frame[] = [];
-  const send = (message: object) =>
-    stream.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
-  const output = new Writable({
-    write(chunk, _encoding, callback) {
-      const frame = JSON.parse(String(chunk));
-      frames.push(frame);
-      if (frame.method === "review.run")
-        queueMicrotask(() => {
-          const response = reply(frame);
-          if (response === null) stream.end();
-          else send(response);
-        });
-      callback();
+  const host = recordsHost<SeverityClassificationReviewRequest>(
+    (frame, send, stream) => {
+      if (frame.method !== "review.run") return;
+      const response = reply(frame);
+      if (response === null) stream.end();
+      else send(response);
     },
-  });
+  );
   const status = main(
     ["classify-severity", "--records", ...args],
-    output,
+    host.output,
     capture().stream,
     {
       ...dependencies(),
-      recordsInput: stream,
+      recordsInput: host.input,
       now: () => timestamp,
     },
   );
   const params: ClassifySeverityRecordsInput = input();
   delete params.rubric;
-  send({ id: "run-one", method: "run", params });
-  const code = await status;
-  stream.destroy();
-  return { code, frames };
+  host.send({ id: "run-one", method: "run", params });
+  return { code: await status, frames: host.messages };
 }
 
 test.each([
@@ -383,7 +365,10 @@ test.each([
       result: {
         status: "completed",
         classificationRuns: runs,
-        rubric: { revision: 1, sha256: hash(defaultSeverityRubric) },
+        rubric: {
+          revision: bundledSeverityRubric.revision,
+          sha256: hash(defaultSeverityRubric),
+        },
         assessments: [{ id: "canonical-one", level: "high" }],
       },
     });

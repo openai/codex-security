@@ -8,7 +8,11 @@ import { runHostCli } from "./support/host-cli.mjs";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
-import { PassThrough, Writable } from "node:stream";
+import {
+  recordsHost,
+  type Respond,
+  type HostFrame,
+} from "./support/records-host.js";
 import type { Finding } from "../src/models.js";
 import {
   deduplicateRecords,
@@ -379,46 +383,12 @@ test("SDK aborts even while a host runner is stuck", async () => {
   ).rejects.toThrow("Canceled by host");
 });
 
-type Message = {
-  jsonrpc: string;
-  id: string | number | null;
-  method?: string;
-  params: DeduplicationReviewRequest;
-  result?: unknown;
-  error?: { code: number };
-};
-type Respond = (
-  message: Message,
-  send: (value: unknown) => void,
-  input: PassThrough,
-) => void;
+const fakeHost = recordsHost<DeduplicationReviewRequest>;
+const run = { id: "run-1", method: "run", params: input() };
 
-// Without a responder the first output frame stays blocked until its caller flushes it.
-function fakeHost(respond?: Respond) {
-  const input = new PassThrough();
-  const writing = Promise.withResolvers<() => void>();
-  const messages: Message[] = [];
-  const send = (value: unknown) => input.write(JSON.stringify(value) + "\n");
-  const output = new Writable({
-    write(chunk, _encoding, flush) {
-      const message = JSON.parse(chunk.toString()) as Message;
-      messages.push(message);
-      if (!respond) return writing.resolve(flush);
-      if (message.method) queueMicrotask(() => respond(message, send, input));
-      flush();
-    },
-  });
-  onTestFinished(() => {
-    input.destroy();
-    output.destroy();
-  });
-  return { input, output, messages, send, writing: writing.promise };
-}
-const run = { jsonrpc: "2.0", id: "run-1", method: "run", params: input() };
-
-const cancel = { jsonrpc: "2.0", method: "cancel", params: { id: run.id } };
+const cancel = { method: "cancel", params: { id: run.id } };
 async function conversation(
-  respond: Respond,
+  respond: Respond<DeduplicationReviewRequest>,
   command: "dedupe" | "validate" = "dedupe",
   params: unknown = pair(),
 ) {
@@ -482,7 +452,7 @@ test.each([
   async (_, first, second, correction, error) => {
     const replies = [first, { result: second }];
     const { code, methods, requests, final } = await conversation(
-      ({ id }, send) => send({ jsonrpc: "2.0", id, ...replies.shift() }),
+      ({ id }, send) => send({ id, ...replies.shift() }),
     );
     expect(methods).toEqual([
       "review.run",
@@ -495,8 +465,8 @@ test.each([
       supportsSubmissionValidation: true,
     });
     expect(followup.id).not.toBe(original.id);
-    expect(followup.params.requestId).toBe(original.params.requestId);
-    if (correction) expect(followup.params.prompt).toContain(correction);
+    expect(followup.params!.requestId).toBe(original.params!.requestId);
+    if (correction) expect(followup.params!.prompt).toContain(correction);
     expect(code).toBe(error ? 1 : 0);
     expect(final.result).toMatchObject(
       error
@@ -514,8 +484,7 @@ test.each([
 test("a review that did not advertise pending submissions rejects the envelope flag", async () => {
   expect(
     await conversation(
-      ({ id }, send) =>
-        send({ jsonrpc: "2.0", id, reviewPending: true, result: {} }),
+      ({ id }, send) => send({ id, reviewPending: true, result: {} }),
       "validate",
       {
         version: 1,
@@ -535,7 +504,6 @@ test("raw tool arguments cannot reopen a legacy host's finished review", async (
   expect(
     await conversation(({ id }, send) =>
       send({
-        jsonrpc: "2.0",
         id,
         result: { status: "pending_submission", submission: separate },
       }),
@@ -554,9 +522,7 @@ const rpcError = {
 };
 test("a host review error reports unresolved without replaying", async () => {
   expect(
-    await conversation(({ id }, send) =>
-      send({ jsonrpc: "2.0", id, error: rpcError }),
-    ),
+    await conversation(({ id }, send) => send({ id, error: rpcError })),
   ).toMatchObject({
     code: 1,
     methods: ["review.run"],
@@ -570,17 +536,13 @@ test("a host review error reports unresolved without replaying", async () => {
   });
 });
 
-const failures: [string, number, Respond][] = [
-  [
-    "wrong id",
-    -32600,
-    (_, send) => send({ jsonrpc: "2.0", id: "wrong", result: separate }),
-  ],
+const failures: [string, number, Respond<DeduplicationReviewRequest>][] = [
+  ["wrong id", -32600, (_, send) => send({ id: "wrong", result: separate })],
   [
     "duplicate response",
     -32600,
     ({ id }, send) => {
-      const reply = { jsonrpc: "2.0", id, result: separate };
+      const reply = { id, result: separate };
       send(reply);
       send(reply);
     },
@@ -589,10 +551,9 @@ const failures: [string, number, Respond][] = [
   [
     "both result and error",
     -32600,
-    ({ id }, send) =>
-      send({ jsonrpc: "2.0", id, result: separate, error: rpcError }),
+    ({ id }, send) => send({ id, result: separate, error: rpcError }),
   ],
-  ["missing result", -32600, ({ id }, send) => send({ jsonrpc: "2.0", id })],
+  ["missing result", -32600, ({ id }, send) => send({ id })],
   ["second run", -32600, (_, send) => send(run)],
   [
     "unknown cancel",
@@ -653,9 +614,9 @@ test("real CLI pipes exit after a fake-host run without local Codex or state wri
       "--records",
     ],
     run,
-    (message: Message, send) => {
+    (message: HostFrame<DeduplicationReviewRequest>, send) => {
       if (message.method !== "review.run") return;
-      const review = message.params;
+      const review = message.params!;
       expect(review.trustedInstructions).toContain("approved repository");
       expect(review).not.toHaveProperty("findingIds");
       const validate = ajv.compile(review.findingSchema as object);
@@ -664,7 +625,7 @@ test("real CLI pipes exit after a fake-host run without local Codex or state wri
       expect(validate({ ...findings[0], title: "" })).toBe(false);
       expect(findings[0]?.provenance?.["revision"]).toBe("synthetic-revision");
       expect(message.jsonrpc).toBe("2.0");
-      expect(message.id).toBe(message.params.requestId);
+      expect(message.id).toBe(review.requestId);
       const participants = findings.map((finding) =>
         finding.provenance!["source"]!.slice("synthetic/".length),
       );

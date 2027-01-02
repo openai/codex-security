@@ -1,4 +1,4 @@
-import { comparePythonVersions } from "./python-version.js";
+import { compareDigits, compareDotted, digits } from "./numeric-version.js";
 
 // One optional qualifier such as Final, jre8 or Q1.13, then an optional
 // build number as in 4.7.0-3 or 7.2.10.fp1-1.
@@ -38,7 +38,7 @@ function parseQualifier(text: string) {
   // where the build number sorts.
   if (label && buildDigits && (!qualifier || (separator === "." && !nonzero)))
     return;
-  const build = BigInt(buildDigits ?? 0);
+  const build = digits(buildDigits);
   let rank = qualifiers.indexOf(qualifier);
   if (rank < 0) rank = qualifiers.length;
   // In Final1 the alias disappears, leaving a number. Maven sorts that
@@ -46,7 +46,7 @@ function parseQualifier(text: string) {
   if (!qualifier && nonzero) rank = qualifiers.length + 1;
   // Keep numeric builds separate from numbered release aliases. Published
   // ranges can place 7.4.2-1 before 7.4.2-ga3 despite Maven's ordering.
-  if (!label && build !== 0n) rank = qualifiers.length + 2;
+  if (!label && build !== "0") rank = qualifiers.length + 2;
   // A zero serial disappears, so 1.0-rc.0 is the same release as 1.0-rc.
   const dotted = separator === "." && nonzero;
   return { qualifier, serial: serial || "0", build, rank, dotted };
@@ -72,10 +72,10 @@ export function compareMavenVersions(left: string, right: string) {
   const x = numbers(left);
   const y = numbers(right);
   if (!x || !y) return;
-  // Both ecosystems zero-pad dotted numeric release components. A different
+  // Maven zero-pads dotted numeric release components. A different
   // number settles the order before Maven reads the rest of either version,
   // as in the Jenkins releases 1183.v774b_0b_0a_a_451 and 1184.v85d16b_d851b_3.
-  const numeric = comparePythonVersions(x, y);
+  const numeric = compareDotted(x, y);
   if (numeric !== 0 || left === right) return numeric;
   const a = parseQualifier(left.slice(x.length));
   const b = parseQualifier(right.slice(y.length));
@@ -88,7 +88,5 @@ export function compareMavenVersions(left: string, right: string) {
   // Maven orders -rc-9 like -rc9, but -rc.1 sorts after both.
   if (a.dotted !== b.dotted) return a.dotted ? 1 : -1;
   // Zero-padded like the numeric core, so Q1.0 is Q1 and Q3 precedes Q3.5.
-  const serial = comparePythonVersions(a.serial, b.serial);
-  if (serial !== 0) return serial;
-  return a.build < b.build ? -1 : a.build > b.build ? 1 : 0;
+  return compareDotted(a.serial, b.serial) || compareDigits(a.build, b.build);
 }

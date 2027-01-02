@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { indexLeadReports, type LeadReport } from "../src/lead-reports.js";
+import { indexLeadReports } from "../src/lead-reports.js";
 import { checkLeadEvidence, sarifLeadContext } from "../src/sarif-leads.js";
 
 test("an uncited release can connect aliases, regardless of report order", () => {
@@ -9,23 +9,19 @@ test("an uncited release can connect aliases, regardless of report order", () =>
     ["CVE-B", "y"],
   ];
   for (const groups of [aliases, aliases.toReversed()]) {
-    const results = groups.map(([id], result) => ({ ruleId: id!, result }));
+    const results = groups.map((ids, result) => ({
+      ruleId: ids[0]!,
+      result,
+      match: { ids, copies: [] },
+    }));
     const inputs = indexLeadReports(
-      new Map<string, LeadReport>([
-        [
-          "osv",
-          {
-            hasScores: false,
-            matches: groups.map((ids) => ({ ids, copies: [] })),
-            runs: [results],
-          },
-        ],
-      ]),
+      new Map([["osv", { hasScores: false, runs: [results] }]]),
     );
-    const ends = [results[0]!, results[2]!].map((row) => ({
+    const ends = [results[0]!, results[2]!].map(({ result, ruleId }) => ({
       report: "osv",
       run: 0,
-      ...row,
+      result,
+      ruleId,
     }));
     expect(inputs.canChain).toBe(false);
     expect(() => inputs.resolveChain(ends)).toThrow("same advisory");

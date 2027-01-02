@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { constants, DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { migrationsThrough } from "./workbench-database-fixture.ts";
 import { importSource } from "./import-module.ts";
@@ -20,7 +21,7 @@ const { recordExternalFindingPublications, listExternalFindingPublications } =
     "src/workbench/external-finding-publications.ts",
   )) as typeof Publications;
 const temporary = testDirectories(test);
-const repository = join(process.cwd(), "synthetic-repository");
+const repository = await temporary.create("external-repository-");
 const created = "2026-01-01T00:00:00.123456Z";
 const updated = "2026-01-02T00:00:00.789012Z";
 
@@ -90,38 +91,6 @@ test("storing an empty selection validates its envelope without opening a write 
   );
 });
 
-test("external imports preserve incomplete evidence without creating assessed findings or scans", (t) => {
-  const database = open(t);
-  const input = batch();
-  const result = storeExternalFindings(database, input, created);
-  assert.deepEqual(result.counts, { created: 2, updated: 0, unchanged: 0 });
-  for (const [index, finding] of result.findings.entries()) {
-    const identity = [
-      repository,
-      input.provider,
-      input.sourceKey,
-      input.findings[index].source_finding_id,
-    ];
-    assert.deepEqual(finding, {
-      id: `ext_${hash("sha256", JSON.stringify(identity))}`,
-      repository,
-      provider: input.provider,
-      sourceKey: input.sourceKey,
-      sourceFindingId: input.findings[index].source_finding_id,
-      evidence: input.findings[index].evidence,
-      assessment: { state: "not_assessed" },
-      version: 1,
-      createdAt: created,
-      updatedAt: created,
-    });
-  }
-  for (const table of ["scans", "findings", "finding_occurrences"])
-    assert.equal(
-      database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()!.count,
-      0,
-    );
-});
-
 test("Tenzai key lookup stays within a source and rejects ambiguous stored UUIDs", (t) => {
   const database = open(t);
   const uuid = "a0000000-0000-4000-8000-000000000002";
@@ -161,6 +130,457 @@ test("Tenzai key lookup stays within a source and rejects ambiguous stored UUIDs
   );
   assert.equal(listExternalImports(database, { repository }).imports.length, 2);
 });
+
+test("rejecting checkout confirmation rolls back updates, new rows and import membership", (t) => {
+  const db = open(t);
+  const input = batch();
+  const first = storeExternalFindings(db, input, created);
+  const previous = listExternalImports(db, { repository });
+  const members = () =>
+    db
+      .prepare(
+        "SELECT * FROM external_finding_import_members ORDER BY import_id, position",
+      )
+      .all();
+  const before = members();
+  input.findings[0].evidence = { title: "Updated finding" };
+  input.findings.push({ source_finding_id: "third", evidence: {} });
+
+  assert.throws(
+    () =>
+      storeExternalFindings(db, input, updated, () => {
+        // The host decides after the entire batch is staged, while rollback is possible.
+        assert.equal(db.isTransaction, true);
+        assert.equal(listExternalImports(db, { repository }).imports.length, 2);
+        assert.equal(members().length, 5);
+        assert.equal(
+          listExternalFindings(db, { repository }).findings.length,
+          3,
+        );
+        throw new Error("Checkout changed");
+      }),
+    /Checkout changed/u,
+  );
+  assert.equal(db.isTransaction, false);
+  assert.deepEqual(listExternalImports(db, { repository }), previous);
+  assert.deepEqual(members(), before);
+  assert.deepEqual(
+    listExternalFindings(db, { repository, importId: first.importId }).findings,
+    first.findings,
+  );
+  assert.equal(listExternalFindings(db, { repository }).findings.length, 2);
+  assert.deepEqual(storeExternalFindings(db, input, updated).counts, {
+    created: 1,
+    updated: 1,
+    unchanged: 1,
+  });
+});
+
+async function checkoutPair(part: string, sameOrigin: boolean) {
+  const root = await temporary.create("external-checkout-");
+  const repository = join(root, "a");
+  const other = join(root, "b");
+  for (const directory of [repository, other]) {
+    const host = directory === repository || sameOrigin ? "a" : "b";
+    mkdirSync(join(directory, ".git"), { recursive: true });
+    writeFileSync(
+      join(directory, ".git", "config"),
+      `[remote "origin"]\nurl = https://${host}.example.test/team/project\n`,
+    );
+  }
+  function swap() {
+    const saved = join(root, "saved");
+    renameSync(join(repository, part), saved);
+    renameSync(join(other, part), join(repository, part));
+    renameSync(saved, join(other, part));
+  }
+  return { repository, swap };
+}
+
+function swapAtCommit(
+  t: TestContext,
+  db: DatabaseSync,
+  when: "before" | "after",
+  swap: () => void,
+) {
+  const exec = db.exec.bind(db);
+  const hook = t.mock.method(db, "exec", (sql: string) => {
+    if (sql !== "COMMIT") return exec(sql);
+    hook.mock.restore();
+    if (when === "before") swap();
+    exec(sql);
+    if (when === "after") swap();
+  });
+}
+
+const authorizers =
+  typeof DatabaseSync.prototype.setAuthorizer === "function"
+    ? [true, false]
+    : [false];
+for (const canReject of authorizers) {
+  for (const part of [".", ".git/config"]) {
+    const target = part === "." ? "the checkout" : part;
+    test(`replacing ${target} before COMMIT cannot redirect an import ${canReject ? "with" : "without"} SQLite authorization`, async (t) => {
+      const db = open(t);
+      if (!canReject)
+        Object.defineProperty(db, "setAuthorizer", { value: undefined });
+      const { repository, swap } = await checkoutPair(part, false);
+      const input = { ...batch(), repository };
+      swapAtCommit(t, db, "before", swap);
+      const save = () => storeExternalFindings(db, input, created, () => {});
+      if (canReject) assert.throws(save, /checkout changed/iu);
+      else save();
+      assert.equal(db.isTransaction, false);
+      assert.deepEqual(listExternalFindings(db, { repository }).findings, []);
+      assert.deepEqual(listExternalImports(db, { repository }).imports, []);
+      swap();
+      assert.equal(
+        listExternalImports(db, { repository }).imports.length,
+        canReject ? 0 : 1,
+      );
+      const retry = save();
+      assert.equal(
+        canReject ? retry.counts.created : retry.counts.unchanged,
+        2,
+      );
+    });
+  }
+}
+
+test(
+  "a swap after SQLite authorizes COMMIT leaves the committed batch with the original checkout",
+  {
+    skip: typeof DatabaseSync.prototype.setAuthorizer !== "function",
+  },
+  async (t) => {
+    const db = open(t);
+    const { repository, swap } = await checkoutPair(".", false);
+    const install = db.setAuthorizer.bind(db);
+    let swapped = false;
+    t.mock.method(
+      db,
+      "setAuthorizer",
+      (check: Parameters<typeof install>[0]) => {
+        if (!check) return install(null);
+        install((...args) => {
+          const decision = check(...args);
+          if (
+            args[0] === constants.SQLITE_TRANSACTION &&
+            args[1] === "COMMIT" &&
+            decision === constants.SQLITE_OK
+          ) {
+            // Force the last possible swap before SQLite receives the approval.
+            swap();
+            swapped = true;
+          }
+          return decision;
+        });
+      },
+    );
+    const stored = storeExternalFindings(
+      db,
+      { ...batch(), repository },
+      created,
+    );
+    assert.equal(swapped, true);
+    assert.equal(db.isTransaction, false);
+    assert.deepEqual(listExternalFindings(db, { repository }).findings, []);
+    assert.deepEqual(listExternalImports(db, { repository }).imports, []);
+    swap();
+    assert.deepEqual(
+      listExternalFindings(db, { repository, importId: stored.importId })
+        .findings,
+      stored.findings,
+    );
+  },
+);
+
+for (const part of [".", ".git"]) {
+  const target = part === "." ? "the checkout" : part;
+  test(`replacing ${target} with the same origin after COMMIT keeps evidence and receipts with the original checkout`, async (t) => {
+    const db = open(t);
+    const { repository, swap } = await checkoutPair(part, true);
+    const input = { ...batch(), repository };
+    const first = storeExternalFindings(db, input, created);
+    const { id, version } = first.findings[0];
+    const record = (receiptId: string) =>
+      recordExternalFindingPublications(
+        db,
+        {
+          repository,
+          cloudApiUrl: "https://service.example",
+          accountId: "account",
+          destinationId: "project",
+          entries: [{ id, version, receiptId, outcome: "created" }],
+        },
+        created,
+      ).recorded;
+    assert.equal(record("original"), 1);
+    const receipts = listExternalFindingPublications(db, { repository });
+
+    swapAtCommit(t, db, "after", swap);
+    const { importId } = storeExternalFindings(db, input, updated, () => {});
+    for (const selection of [{ repository }, { repository, id }]) {
+      assert.deepEqual(listExternalFindings(db, selection).findings, []);
+      assert.deepEqual(
+        listExternalFindingPublications(db, selection).publications,
+        [],
+      );
+    }
+    assert.deepEqual(listExternalImports(db, { repository }).imports, []);
+    for (const pin of [{ importId }, { findings: [{ id, version }] }]) {
+      const select = (ifCurrent = false) =>
+        listExternalFindings(db, { repository, ...pin, ifCurrent });
+      assert.throws(() => select(), /selected repository|missing/iu);
+      assert.deepEqual(select(true).findings, []);
+    }
+    assert.throws(() => record("replacement"), /No finding/u);
+
+    const other = { ...batch(), repository };
+    other.findings[0].evidence = { title: "Replacement evidence" };
+    const saved = storeExternalFindings(db, other, updated);
+    assert.equal(saved.counts.created, 2);
+    assert.notEqual(saved.findings[0].id, id);
+    swap();
+    assert.deepEqual(
+      listExternalFindings(db, { repository, importId }).findings,
+      first.findings,
+    );
+    assert.deepEqual(
+      listExternalFindingPublications(db, { repository }),
+      receipts,
+    );
+    assert.equal(storeExternalFindings(db, input, updated).counts.unchanged, 2);
+  });
+}
+
+test("restoring a gitfile restores its history without sharing it with a different pointer", async (t) => {
+  const db = open(t);
+  const repository = await temporary.create("external-gitfile-");
+  const marker = join(repository, ".git");
+  const saved = join(repository, "saved");
+  const original = "gitdir: ../worktrees/original\n";
+  writeFileSync(marker, original);
+  const input = { ...batch(), repository };
+  storeExternalFindings(db, input, created);
+  const read = () => listExternalFindings(db, { repository }).findings;
+  const history = read();
+  assert.equal(history.length, 2);
+
+  renameSync(marker, saved);
+  renameSync(saved, marker);
+  assert.deepEqual(read(), history);
+  writeFileSync(marker, "gitdir: ../worktrees/other\n");
+  assert.deepEqual(read(), []);
+  writeFileSync(marker, original);
+  assert.deepEqual(read(), history);
+  assert.equal(storeExternalFindings(db, input, updated).counts.unchanged, 2);
+});
+
+test("offline history cannot authorize a pinned selection or receipt write during a checkout swap", async (t) => {
+  const db = open(t);
+  const { repository } = await checkoutPair(".", true);
+  const { importId, findings } = storeExternalFindings(
+    db,
+    { ...batch(), repository },
+    created,
+  );
+  const { id, version } = findings[0];
+  const moved = repository + "-parked";
+  renameSync(repository, moved);
+  assert.deepEqual(listExternalFindings(db, { repository, id }).findings, [
+    findings[0],
+  ]);
+  for (const pin of [{ importId }, { findings: [{ id, version }] }]) {
+    const select = (ifCurrent = false) =>
+      listExternalFindings(db, { repository, ...pin, ifCurrent });
+    assert.throws(() => select(), /selected repository|missing/iu);
+    assert.deepEqual(select(true).findings, []);
+  }
+  assert.throws(
+    () =>
+      recordExternalFindingPublications(
+        db,
+        {
+          repository,
+          cloudApiUrl: "https://service.example",
+          accountId: "account",
+          destinationId: "project",
+          entries: [{ id, version, receiptId: "other", outcome: "created" }],
+        },
+        updated,
+      ),
+    /No finding/iu,
+  );
+  renameSync(moved, repository);
+  assert.deepEqual(
+    listExternalFindings(db, { repository, importId }).findings,
+    findings,
+  );
+  assert.deepEqual(
+    listExternalFindingPublications(db, { repository }).publications,
+    [],
+  );
+});
+
+for (const adopted of [false, true]) {
+  test(`a replacement cannot read or claim ${adopted ? "previously adopted" : "unbound"} path-only history`, async (t) => {
+    const { repository, swap } = await checkoutPair(".", true);
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    applyMigrations(db, migrationsThrough(95));
+    const input = { ...batch(), repository };
+    const ids = input.findings.map(
+      ({ source_finding_id, evidence }, position) => {
+        const identity = [
+          repository,
+          input.provider,
+          input.sourceKey,
+          source_finding_id,
+        ];
+        const id = `ext_${hash("sha256", JSON.stringify(identity))}`;
+        db.prepare(
+          "INSERT INTO external_source_reports VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
+        ).run(id, ...identity, JSON.stringify(evidence), created, created);
+        return { id, version: 1, position };
+      },
+    );
+    const importId = "legacy-import";
+    db.prepare(
+      "INSERT INTO external_finding_imports VALUES (?, ?, ?, ?, ?, NULL, ?)",
+    ).run(
+      importId,
+      repository,
+      created,
+      input.provider,
+      input.sourceKey,
+      '{"read":2,"excluded":[]}',
+    );
+    for (const entry of ids)
+      db.prepare(
+        "INSERT INTO external_finding_import_members VALUES (?, ?, ?, ?)",
+      ).run(importId, entry.position, entry.id, entry.version);
+    const { id, version } = ids[0];
+    db.prepare(
+      "INSERT INTO external_finding_publications VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+    ).run(
+      id,
+      version,
+      "https://service.example",
+      "account",
+      "project",
+      "legacy-receipt",
+      "created",
+      created,
+    );
+    const originalRows = () => [
+      db
+        .prepare(
+          "SELECT * FROM external_source_reports WHERE repository = ? ORDER BY id",
+        )
+        .all(repository),
+      db
+        .prepare("SELECT * FROM external_finding_imports WHERE repository = ?")
+        .all(repository),
+      db
+        .prepare(
+          "SELECT * FROM external_finding_import_members WHERE import_id = ?",
+        )
+        .all(importId),
+      db
+        .prepare(
+          "SELECT * FROM external_finding_publications WHERE finding_id = ?",
+        )
+        .all(id),
+    ];
+    const before = originalRows();
+    swap();
+    applyMigrations(db);
+    if (adopted) {
+      // A preview client could associate a path with whoever imported first.
+      const other = open(t);
+      storeExternalFindings(other, input, updated);
+      const key = other
+        .prepare("SELECT identity FROM external_finding_checkouts")
+        .get()!;
+      db.prepare(
+        "INSERT INTO external_finding_checkouts(path, identity, repository) VALUES (?, ?, ?)",
+      ).run(repository, String(key.identity), repository);
+    }
+    const read = () => listExternalFindings(db, { repository }).findings;
+    function inaccessible() {
+      assert.deepEqual(
+        listExternalFindings(db, { repository, id }).findings,
+        [],
+      );
+      assert.deepEqual(
+        listExternalFindingPublications(db, { repository }).publications,
+        [],
+      );
+      assert.deepEqual(
+        listExternalFindingPublications(db, { repository, id }).publications,
+        [],
+      );
+      for (const selection of [{ importId }, { findings: ids }]) {
+        const select = (ifCurrent = false) =>
+          listExternalFindings(db, { repository, ...selection, ifCurrent });
+        assert.throws(() => select(), /selected repository|missing/iu);
+        assert.deepEqual(select(true).findings, []);
+      }
+      assert.throws(
+        () =>
+          recordExternalFindingPublications(
+            db,
+            {
+              repository,
+              cloudApiUrl: "https://service.example",
+              accountId: "account",
+              destinationId: "project",
+              entries: [
+                { id, version, receiptId: "other", outcome: "created" },
+              ],
+            },
+            updated,
+          ),
+        /No finding/iu,
+      );
+      assert.deepEqual(originalRows(), before);
+    }
+    assert.deepEqual(read(), []);
+    assert.deepEqual(listExternalImports(db, { repository }).imports, []);
+    inaccessible();
+    const moved = repository + "-parked";
+    renameSync(repository, moved);
+    assert.deepEqual(read(), []);
+    assert.deepEqual(listExternalImports(db, { repository }).imports, []);
+    inaccessible();
+    assert.throws(
+      () => storeExternalFindings(db, input, updated),
+      /checkout/iu,
+    );
+    renameSync(moved, repository);
+
+    const fresh = { ...input, sourceKey: "different" };
+    assert.equal(storeExternalFindings(db, fresh, updated).counts.created, 2);
+    assert.equal(read().length, 2);
+    assert.equal(listExternalImports(db, { repository }).imports.length, 1);
+    inaccessible();
+    const save = () => storeExternalFindings(db, input, updated, () => {});
+    const replacement = save();
+    assert.equal(replacement.counts.created, 2);
+    assert.notEqual(replacement.findings[0].id, id);
+    assert.equal(save().counts.unchanged, 2);
+    inaccessible();
+    swap();
+    assert.deepEqual(read(), []);
+    inaccessible();
+    const original = save();
+    assert.equal(original.counts.created, 2);
+    assert.notEqual(original.findings[0].id, id);
+    assert.notEqual(original.findings[0].id, replacement.findings[0].id);
+    inaccessible();
+  });
+}
 
 test("mixed imports retain unchanged evidence bytes, update once and replay in caller order", (t) => {
   const database = open(t);
@@ -272,6 +692,7 @@ test("repository, provider and source namespaces keep distinct finding identitie
   const database = open(t);
   const input = batch();
   input.findings = input.findings.slice(0, 1);
+  mkdirSync(join(repository, "another"));
   const inputs = [
     input,
     { ...input, repository: join(repository, "another") },
@@ -323,11 +744,41 @@ test("reordering a scope's repository bindings keeps the same revision", (t) => 
   });
 });
 
-test("invalid batches and failed writes preserve all previously stored evidence", (t) => {
+test("external imports preserve unassessed and incomplete evidence even after failed writes", (t) => {
   const database = open(t);
   const input = batch();
-  storeExternalFindings(database, input, created);
+  const { provider, sourceKey } = input;
+  const result = storeExternalFindings(database, input, created);
+  assert.deepEqual(result.counts, { created: 2, updated: 0, unchanged: 0 });
+  const scope = database
+    .prepare("SELECT repository FROM external_finding_checkouts WHERE path = ?")
+    .get(repository)!;
+  assert.match(String(scope.repository), /^checkout:[a-f0-9]{64}$/u);
+  const expected = input.findings.map(
+    ({ source_finding_id: sourceFindingId, evidence }) => {
+      const identity = [scope.repository, provider, sourceKey, sourceFindingId];
+      return {
+        id: `ext_${hash("sha256", JSON.stringify(identity))}`,
+        repository,
+        provider,
+        sourceKey,
+        sourceFindingId,
+        evidence,
+        assessment: { state: "not_assessed" },
+        version: 1,
+        createdAt: created,
+        updatedAt: created,
+      };
+    },
+  );
+  assert.deepEqual(result.findings, expected);
+  for (const table of ["scans", "findings", "finding_occurrences"])
+    assert.equal(
+      database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()!.count,
+      0,
+    );
   const before = listExternalFindings(database, { repository });
+  assert.deepEqual(new Set(before.findings), new Set(expected));
   const beforeImports = listExternalImports(database, { repository });
   const duplicate = {
     ...input,

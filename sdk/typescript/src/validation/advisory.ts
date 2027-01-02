@@ -16,6 +16,7 @@ import {
 } from "./python-version.js";
 import { compareComposerVersions } from "./composer-version.js";
 import { compareMavenVersions, mavenVersionParts } from "./maven-version.js";
+import { compareDotted } from "./numeric-version.js";
 import { compareNugetVersions, nugetVersionMatches } from "./nuget-version.js";
 import { comparePubVersions } from "./pub-version.js";
 import { compareRubyVersions } from "./ruby-version.js";
@@ -280,7 +281,7 @@ async function lookupGithubAdvisories(
       throw new Error(
         `GitHub returned HTTP ${response.status}: ${await response.text()}`,
       );
-    const json = await response.json();
+    const json: unknown = await response.json();
     const records = z.array(githubAdvisory).parse(byCve ? json : [json]);
     const matches: Advisory[] = [];
     for (const record of records) {
@@ -744,9 +745,7 @@ function inRange(
     if (unranked) {
       const { numeric, qualifier } = mavenVersionParts(boundary)!;
       const numericOrder =
-        latestNumbers === undefined
-          ? 1
-          : comparePythonVersions(numeric, latestNumbers)!;
+        latestNumbers === undefined ? 1 : compareDotted(numeric, latestNumbers);
       if (numericOrder < 0) continue;
       if (numericOrder > 0) {
         latestNumbers = numeric;

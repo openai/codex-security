@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import { parse as parseToml } from "smol-toml";
-import type { PackagePin } from "./dependency-leads.js";
+import type { PackagePin } from "./validation/package.js";
 import { goModule, packageRelease } from "./installed-metadata.js";
 import { npmPackages, pnpmPackages } from "./locked-node.js";
 import { asRecord } from "./record.js";
