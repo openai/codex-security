@@ -1,4 +1,8 @@
-# Hosted Standard scans (protocol v2)
+# Hosted scans (protocols v2 and v3)
+
+Use v2 for Standard scans and [v3 for Deep scans](#deep-scans-v3).
+
+## Standard scans (v2)
 
 `codex-security scan --host` runs one Standard scan with your host’s executor
 over newline-delimited JSON-RPC on stdin and stdout. The only optional flag is
@@ -185,7 +189,7 @@ Committed diff scans still require a clean checkout.
 Every included path must exist at the frozen revision and resolve inside the
 repository before execution. A missing path, including one that exists only in
 the working tree, fails the whole request. Canonical path aliases are rejected
-with an actionable correction. Working-tree diffs, Deep, resume, mock, local
+with an actionable correction. In v2, working-tree diffs, Deep, resume, mock, local
 workflow and post-scan execution are unsupported in this API.
 
 The CLI verifies HEAD before path existence, registers the scan with its bundled
@@ -304,7 +308,7 @@ The execution response `result` has:
 A transport failure or mismatched receipt is not proof of non-acceptance. The
 CLI stops without resubmitting and leaves reconciliation to the host. The terminal
 result retains `execution` even when scanning fails or is canceled. The runtime's
-`hostProtocolVersion` identifies this protocol as version 2.
+`hostProtocolVersion` is 3 for bundles supporting both protocols.
 A package-exported example is available at
 `@openai/codex-security/schemas/hosted-scan-v2.fixture.json`. Its `response` is
 the executor's reply; `terminal` is the separate final scan receipt. The example
@@ -418,3 +422,138 @@ read during finalization.
 
 Verify the scope, revision and seals. Resolve each path inside the output
 directory and compare the size and SHA-256 of your copy with the receipt.
+
+## Deep scans (v3)
+
+Send the same `run` envelope and frozen repository, scope, model, identity,
+runtime paths and optional rubric as v2, with `version: 3` and `mode: "deep"`.
+Omit `scope` for the whole repository or supply the same canonical path list.
+Diff targets are unsupported in v3. The optional `deepScan` object uses the ordinary CLI defaults:
+
+```json
+{
+  "version": 3,
+  "mode": "deep",
+  "repository": "/workspace/repository",
+  "revision": "0123456789012345678901234567890123456789",
+  "outputDirectory": "/scan/output",
+  "stateDirectory": "/scan/state",
+  "model": "gpt-5.6-sol",
+  "reasoningEffort": "high",
+  "identity": {
+    "runId": "example-run",
+    "attemptId": "example-attempt",
+    "buildId": "runtime-build"
+  },
+  "deepScan": {
+    "workers": 4,
+    "subagents": 3,
+    "stopAfterNoNew": 4,
+    "stopAfterConsecutiveErrors": 3,
+    "maxDiscoveryRuns": 40,
+    "maxTimeHours": 96
+  }
+}
+```
+
+The CLI runs the Deep coordinator locally without local model inference. The
+coordinator owns discovery scheduling, comparison, stopping and finalization;
+the host owns each remote execution session. A v3 executor must implement both
+`run(request, options)` and `release(sessionId)`. These calls can overlap: keep
+reading the protocol while work runs, correlate every response by request ID,
+and preserve shared state and path bindings across all sessions.
+Use `HostedScanExecutor` for an SDK executor that handles both protocol versions;
+the existing `ScanExecutor` and `ScanExecutionRequest` types retain their v2 defaults.
+
+### Execution requests and session lifetime
+
+Each `execution.run` has its own `requestId` and retains the v2 frozen context,
+prompt, model and runtime fields. V3 adds:
+
+| Field             | Host behavior                                                                                          |
+| ----------------- | ------------------------------------------------------------------------------------------------------ |
+| `workerId`        | Use the coordinator’s worker ID across turns.                                                          |
+| `kind`            | Distinguish `discovery` from `comparison`.                                                             |
+| `subagents`       | Apply the requested subagent allowance, including zero.                                                |
+| `resumeSessionId` | Continue the indicated existing session instead of starting a new one.                                 |
+| `artifactContext` | Make the supplied worker artifact root and optional discovery board available at their supplied paths. |
+| `outputSchema`    | Apply the supplied output schema when present.                                                         |
+
+As soon as a session starts, send an `execution.progress` notification before
+waiting for the turn to finish:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "execution.progress",
+  "params": {
+    "requestId": "request-1",
+    "event": { "type": "session.started", "sessionId": "session-1" }
+  }
+}
+```
+
+In the SDK, call `options.onEvent` with the same `session.started` event. The
+coordinator needs that identity while the turn is active; returning it only in
+the final receipt is too late for session control. Continue sending ordinary
+progress/activity events with the originating request ID. Responses retain the
+same execution receipt shape as v2, with optional `turnId` for a particular turn.
+Each continuation returns a separate receipt and its recorded usage.
+
+`HostedScanExecutor` accepts these session notifications through
+`HostedScanExecutionEvent`. The scan's public `onEvent` callback and the Standard
+`ScanExecutionEvent` type continue to expose only progress and activity.
+
+Use a distinct session for each new worker and comparison. A continuation
+must use the requested session. The terminal receipt must agree with the
+session announced at startup. If its identity is uncertain, the host must
+reconcile that execution before releasing its resources.
+
+Keep a completed session available for continuation until the CLI requests
+release. A release can overlap another worker's execution or cleanup:
+
+```json
+{"jsonrpc":"2.0","id":"release-1","method":"execution.release","params":{"version":3,"sessionId":"session-1"}}
+{"jsonrpc":"2.0","id":"release-1","result":{"status":"completed","sessionId":"session-1"}}
+```
+
+Release acknowledges cleanup of that session, without another model turn.
+Session continuation belongs to the current invocation; it does not add a
+resume or replay operation for a completed or disconnected hosted scan.
+
+### Cancellation, receipts and acceptance
+
+The coordinator may send `execution.cancel` for one active request when its
+discovery budget or stopping condition is reached. Cancel that request and
+return its recorded outcome and usage; keep serving other requests, including
+comparison and release. In the SDK, this is the individual `run` call's
+AbortSignal. Run-level `cancel` aborts every active execution. The transport
+retains their receipts and allows session release after cancellation, while
+rejecting new execution work.
+
+V3 terminal results include `version: 3`, `mode: "deep"`, the resolved
+`deepScan` settings, `coordinatorStatus` when known, and `executions` in dispatch
+order. A response that arrives earlier does not move its receipt ahead of an
+earlier dispatch. Each `execution.run`, including a continuation or comparison,
+has a separate entry; release acknowledgments are not execution receipts. V2
+continues to return its single `execution` field.
+
+Usage is an opaque host observation and may lack model attribution. Preserve
+that uncertainty: absence is not zero, and the requested model is not evidence
+that unattributed usage belongs to that model. Host accounting remains
+authoritative.
+
+An `acceptance_unknown` outcome, lost connection, or mismatched receipt does not
+authorize replay. Retain the dispatch identities and known session identities,
+reconcile remote work, and collect usage before cleanup. The CLI does not
+resubmit the uncertain request or fall back to local inference. Deep results
+use the same sealed artifact validation and acceptance rules as Standard scans;
+coordinator success alone does not establish a completed scan.
+
+The package exports
+`@openai/codex-security/schemas/hosted-scan-v3.fixture.json` with synthetic
+parallel discovery requests, a continuation, comparison, early session
+progress, release, cancellation, and a final receipt. Its responses deliberately
+arrive out of order while terminal receipts remain in dispatch order. The
+cancellation message is an independent example, and artifact hashes and sizes
+are illustrative rather than receipts for real files.

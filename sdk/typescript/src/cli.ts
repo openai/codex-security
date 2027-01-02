@@ -6999,7 +6999,7 @@ export async function main(
       options: commandOptions({
         config: PROJECT_CONFIG_OPTION,
         host: optInFlag(
-          "Run a scan over JSON-RPC stdin/stdout (use alone or with --diff REF). The host supplies the diff head.",
+          "Run a Standard (v2) or Deep (v3) scan over JSON-RPC stdin/stdout (use alone for either mode). Only Standard accepts --diff REF with a host-supplied head.",
         ),
         workflowId:
           "Reuse completed work in the named local findings workflow.",

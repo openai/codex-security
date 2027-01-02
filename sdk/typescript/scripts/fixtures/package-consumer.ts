@@ -313,3 +313,17 @@ export function storage(key: () => Promise<string>) {
     process.env["CODEX_SECURITY_EMBEDDINGS_URL"],
   );
 }
+
+export async function hostedDeepTurn(
+  executor: sdk.HostedScanExecutor,
+  request: sdk.DeepScanExecutionRequest,
+  signal: AbortSignal,
+) {
+  return await executor.run(request, {
+    signal,
+    onEvent(event) {
+      if (event.type === "session.started") event.sessionId satisfies string;
+      else event.type satisfies "progress" | "activity";
+    },
+  });
+}

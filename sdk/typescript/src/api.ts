@@ -3,6 +3,7 @@ import type * as CodexSession from "../../../plugins/codex-security/scripts/code
 import type { WorkflowSource, WorkflowReviewBinding } from "./finding-store.js";
 import { preloadIntegrationClients } from "./integration-clients.js";
 import { windowsSandbox } from "./windows-sandbox.js";
+import { runHostedDeepScan } from "./hosted-deep-scan.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import type { ResolvedTarget } from "./target-schema.js";
 import { requireSelectedScan } from "./saved-scan.js";
@@ -12,7 +13,7 @@ import {
   explicitlyCanceled,
   hostedScanFailureStatus,
   ScanExecutionError,
-  type ScanExecutor,
+  type HostedScanExecutor,
   type ScanExecutionEvent,
   type ScanExecutionRequest,
 } from "./scan-executor.js";
@@ -824,7 +825,10 @@ interface ClientDependencies {
   ) => OperationTelemetry | null;
   /** Explicit hosted execution; never falls back to createCodex. */
   hostedScan?: {
-    executor: ScanExecutor;
+    executor: HostedScanExecutor;
+    deep?: {
+      onCoordinatorStatus(status: "succeeded" | "failed" | "canceled"): void;
+    };
     context: Pick<
       ScanExecutionRequest,
       | "repository"
@@ -2967,7 +2971,10 @@ export class CodexSecurity {
           savedProviderProfile.path,
         );
       }
-      let severityRubric: SeverityRubricSnapshot | undefined;
+      let severityRubric: SeverityRubricSnapshot | undefined =
+        this.#dependencies.hostedScan?.deep === undefined
+          ? undefined
+          : this.#dependencies.hostedScan.context.severityRubric;
       if (
         this.#dependencies.hostedScan === undefined &&
         options.resumeScanId === undefined
@@ -5249,7 +5256,7 @@ export class CodexSecurity {
       const model = scanModelConfiguration(session.effectiveConfig);
       return {
         environment,
-        // Hosted Standard scans do not launch a local Codex process.
+        // Hosted scans delegate inference to their executor.
         codexOptions: {},
         codex: {
           startThread: () => {
@@ -5283,6 +5290,20 @@ export class CodexSecurity {
                     requestMetadata: requestContext.attribution,
                   },
                 };
+                if (hosted.deep !== undefined) {
+                  return {
+                    events: runHostedDeepScan({
+                      context: request,
+                      executor: hosted.executor,
+                      signal: signal ?? new AbortController().signal,
+                      onCoordinatorStarted(coordinatorId) {
+                        id = coordinatorId;
+                      },
+                      onEvent: hosted.onEvent,
+                      onCoordinatorStatus: hosted.deep.onCoordinatorStatus,
+                    }),
+                  };
+                }
                 // A transport failure is terminal; only the host can reconcile
                 // whether remote execution was accepted.
                 let result;
@@ -5291,7 +5312,10 @@ export class CodexSecurity {
                     { ...request, runtime: structuredClone(request.runtime) },
                     {
                       signal: signal ?? new AbortController().signal,
-                      onEvent: hosted.onEvent,
+                      onEvent: (event) => {
+                        if (event.type !== "session.started")
+                          hosted.onEvent(event);
+                      },
                     },
                   );
                   // Persist dispatch before terminal handling, even if the executor rejects immediately.
@@ -5533,6 +5557,9 @@ export class CodexSecurity {
         bootstrapWorkspace: runtimeHome,
         configPath,
         credentialsAvailable: false,
+        ...(scanMode === "deep" && {
+          deepScanConfigPath: join(runtimeHome, "deep-scan-config.toml"),
+        }),
         environment,
         plugin: {
           ...metadata,

@@ -27,6 +27,7 @@ export const {
   DeepScanCoordinatorRegistry,
   WorkbenchDeepScanStore,
   DeepScanNonRetryableError,
+  HostedExecutionError,
   DeepScanRemoteCoordinator,
   codexWorkerTurnError,
   startOrJoinDeepScanCoordinator,
@@ -37,7 +38,7 @@ export const {
       export * from "./registry.ts";
       export { CodexSdkWorkerExecutor } from "./executor.ts";
       export { WorkbenchDeepScanStore } from "./store.ts";
-      export { codexWorkerTurnError } from "./errors.ts";
+      export { codexWorkerTurnError, HostedExecutionError } from "./errors.ts";
       export { recordCodexSecurityWorkerScanDraft } from "../artifact-scan-draft.ts";
     `,
     resolveDir: path.join(import.meta.dirname, "../src/deep-scan/"),

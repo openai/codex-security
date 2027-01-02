@@ -93,7 +93,7 @@ test("a canceled owner stage preserves the sealed base scan", async () => {
 
 async function fixture(
   additionalFiles: readonly string[] = [],
-): Promise<HostedScanInput> {
+): Promise<Extract<HostedScanInput, { version: 2 }>> {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
   const names = [

@@ -60,6 +60,7 @@ export interface CodexWorkerArtifactContext {
 /** Transport-neutral contract for one top-level Codex worker. */
 export interface CodexWorkerRequest extends WorkerTelemetryOptions {
   kind: "discovery";
+  workerId: string;
   promptPath: string;
   workingDirectory: string;
   subagents: number;
@@ -113,6 +114,8 @@ export interface CodexWorkerDiagnostic {
 
 export interface CodexWorkerExecutor {
   run(request: CodexWorkerRequest): Promise<CodexWorkerResult>;
+  /** Release a hosted session once its worker no longer needs continuations. */
+  releaseSession?(threadId: string): Promise<void>;
   watchParentTurn?(threadId: string): void;
   prepareParentTurn?(cwd: string, signal: AbortSignal): Promise<void>;
   readParentRefusal?(): Promise<string | undefined>;

@@ -46,6 +46,24 @@ export interface ScanExecutionRequest extends z.infer<
   };
 }
 
+/** One discovery turn or comparison in a hosted Deep scan. */
+export interface DeepScanExecutionRequest extends Omit<
+  ScanExecutionRequest,
+  "version"
+> {
+  version: 3;
+  workerId: string;
+  kind: "discovery" | "comparison";
+  subagents: number;
+  resumeSessionId?: string;
+  artifactContext?: {
+    root: string;
+    layout: "worker";
+    discoveryBoard?: { root: string; author: string };
+  };
+  outputSchema?: Record<string, unknown>;
+}
+
 const executionReceipt = z.strictObject({
   requestId: z.string().min(1),
   finalResponse: z.string().optional(),
@@ -75,6 +93,14 @@ export const ScanExecutionResultSchema = z.discriminatedUnion("status", [
     sessionId: sessionId.optional(),
   }),
 ]);
+const deepReceipt = { turnId: z.string().min(1).optional() };
+export const DeepScanExecutionResultSchema = z.discriminatedUnion("status", [
+  ScanExecutionResultSchema.options[0].extend(deepReceipt),
+  ScanExecutionResultSchema.options[1].extend(deepReceipt),
+]);
+export type DeepScanExecutionResult = z.infer<
+  typeof DeepScanExecutionResultSchema
+>;
 export type ScanExecutionResult = z.infer<typeof ScanExecutionResultSchema>;
 export type ScanExecutionEvent = z.infer<typeof ScanExecutionEventSchema>;
 
@@ -88,6 +114,18 @@ export const ScanExecutionEventSchema = z.discriminatedUnion("type", [
     activity: hostedActivitySchema,
   }),
 ]);
+
+export const HostedScanExecutionEventSchema = z.discriminatedUnion("type", [
+  ...ScanExecutionEventSchema.options,
+  z.strictObject({
+    type: z.literal("session.started"),
+    sessionId: z.string().min(1),
+  }),
+]);
+
+export type HostedScanExecutionEvent = z.infer<
+  typeof HostedScanExecutionEventSchema
+>;
 
 export interface HostedExecutionOptions<Request, Event, Receipt> {
   executor: {
@@ -105,6 +143,18 @@ export type ScanExecutionOptions<Receipt = ScanExecutionResult> =
   HostedExecutionOptions<ScanExecutionRequest, ScanExecutionEvent, Receipt>;
 type ScanExecutorContract = ScanExecutionOptions["executor"];
 export interface ScanExecutor extends ScanExecutorContract {}
+
+/** An executor supporting Standard and Deep requests. */
+export interface HostedScanExecutor {
+  run(
+    request: ScanExecutionRequest | DeepScanExecutionRequest,
+    options: {
+      signal: AbortSignal;
+      onEvent?: (event: HostedScanExecutionEvent) => void;
+    },
+  ): Promise<ScanExecutionResult | DeepScanExecutionResult>;
+  release?(sessionId: string): Promise<void>;
+}
 
 /** Carries the exact execution outcome even when finalization cannot complete. */
 export class ScanExecutionError extends CodexSecurityError {

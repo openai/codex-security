@@ -5,6 +5,8 @@ import {
   validatedFileDigests,
 } from "./contract.js";
 import { isRecord } from "./record.js";
+import { DeepScanSettingsSchema } from "./scan-settings.js";
+import { DEFAULT_DEEP_SCAN_SETTINGS } from "./deep-scan-defaults.js";
 import { VERSION } from "./version.js";
 import { notify } from "./value.js";
 import {
@@ -12,7 +14,11 @@ import {
   type HostedExecutionOptions,
   hostedScanFailureStatus,
   ScanExecutionError,
-  type ScanExecutor,
+  type HostedScanExecutor,
+  type DeepScanExecutionRequest,
+  type DeepScanExecutionResult,
+  DeepScanExecutionResultSchema,
+  HostedScanExecutionEventSchema,
   type ScanExecutionOptions,
   ScanExecutionResultSchema,
   type ScanExecutionRequest,
@@ -40,7 +46,7 @@ import {
 } from "./targets.js";
 import { relativeWithin } from "./trusted-executable.js";
 
-export const HostedScanInputSchema = hostedExecutionSchema.extend({
+const StandardHostedScanInputSchema = hostedExecutionSchema.extend({
   version: z.literal(2),
   baseRevision: hostedExecutionSchema.shape.revision.optional(),
   scope: z
@@ -55,7 +61,16 @@ export const HostedScanInputSchema = hostedExecutionSchema.extend({
   ownerSuggestions: z.boolean().optional(),
 });
 
-export type HostedScanInput = z.infer<typeof HostedScanInputSchema>;
+export const HostedScanInputSchema = z.discriminatedUnion("version", [
+  StandardHostedScanInputSchema,
+  StandardHostedScanInputSchema.omit({ baseRevision: true }).extend({
+    version: z.literal(3),
+    mode: z.literal("deep"),
+    deepScan: DeepScanSettingsSchema.default({}),
+  }),
+]);
+
+export type HostedScanInput = z.input<typeof HostedScanInputSchema>;
 export class HostedScanPreparationError extends Error {
   constructor(
     readonly reason:
@@ -244,8 +259,11 @@ function hostedScanEnvironment(stateDirectory: string): Record<string, string> {
   return environment;
 }
 
-export interface HostedScanOptions extends ScanExecutionOptions {
-  executor: ScanExecutor;
+export interface HostedScanOptions extends Omit<
+  ScanExecutionOptions,
+  "executor"
+> {
+  executor: HostedScanExecutor;
   /** @deprecated Automatic owner reports validate scan hints without additional inference. */
   ownerCodex?: {
     startThread(options: { model?: string; modelReasoningEffort?: string }): {
@@ -257,12 +275,15 @@ export interface HostedScanOptions extends ScanExecutionOptions {
   };
 }
 
-/** Run one hosted Standard scan. The host manages retries and reconciles its execution records. */
-export function runHostedScan(
-  value: HostedScanInput,
-  options: HostedScanOptions,
+/** Run one hosted scan. The host manages retries and reconciles its execution records. */
+export function runHostedScan<Input extends HostedScanInput>(
+  value: Input,
+  options: Input["version"] extends 2
+    ? ScanExecutionOptions & Pick<HostedScanOptions, "ownerCodex">
+    : HostedScanOptions,
 ) {
-  return runHostedScanInternal("sdk", value, options);
+  const hosted: HostedScanOptions = options;
+  return runHostedScanInternal("sdk", value, hosted);
 }
 
 /** @internal */
@@ -271,20 +292,35 @@ export async function runHostedScanInternal(
   value: unknown,
   options: Pick<HostedScanOptions, "signal" | "onEvent"> & {
     executor: HostedExecutionOptions<
-      ScanExecutionRequest,
+      ScanExecutionRequest | DeepScanExecutionRequest,
       unknown,
       unknown
-    >["executor"];
+    >["executor"] &
+      Pick<HostedScanExecutor, "release">;
     diff?: string;
   },
 ) {
   const input = HostedScanInputSchema.parse(value);
-  const baseRef = options.diff ?? input.baseRevision;
+  if (input.version === 3 && options.diff !== undefined)
+    throw new HostedScanPreparationError(
+      "scope_syntax",
+      "Hosted Deep scans do not support diff targets.",
+    );
+  if (input.version === 3 && options.executor.release === undefined)
+    throw new Error(
+      "Hosted Deep scans require an executor with session release support.",
+    );
+  const deepScan =
+    input.version === 3
+      ? { ...DEFAULT_DEEP_SCAN_SETTINGS, ...input.deepScan }
+      : undefined;
+  const baseRevision = input.version === 2 ? input.baseRevision : undefined;
+  const baseRef = options.diff ?? baseRevision;
   const excludePaths = normalizeHostedExclusions(input.scope?.excludePaths);
   const context = {
     repository: input.repository,
     revision: input.revision,
-    ...(input.baseRevision && { baseRevision: input.baseRevision }),
+    ...(baseRevision && { baseRevision }),
     scope: {
       paths: normalizeHostedPaths(input.scope?.paths),
       ...(excludePaths.length ? { excludePaths } : {}),
@@ -303,12 +339,32 @@ export async function runHostedScanInternal(
       "Hosted diff scans cannot be combined with a path scope.",
     );
   let execution: ScanExecutionResult | undefined;
+  const executions: DeepScanExecutionResult[] = [];
+  const sessions = new Map<string, DeepScanExecutionResult | null>();
+  let coordinatorStatus: "succeeded" | "failed" | "canceled" | undefined;
+  const executionFields = (): {
+    execution?: ScanExecutionResult;
+    executions?: DeepScanExecutionResult[];
+    mode?: "deep";
+    deepScan?: typeof deepScan;
+    coordinatorStatus?: typeof coordinatorStatus;
+  } =>
+    input.version === 3
+      ? {
+          mode: "deep",
+          deepScan,
+          executions,
+          ...(coordinatorStatus === undefined ? {} : { coordinatorStatus }),
+        }
+      : execution === undefined
+        ? {}
+        : { execution };
   let pluginVersion: string | undefined;
   let scanId: string | undefined;
   let stoppedStatus: "canceled" | "failed" | undefined;
   let outputDirectory = resolve(input.outputDirectory);
   const base = () => ({
-    version: 2 as const,
+    version: input.version,
     ...context,
     outputDirectory,
     ...(scanId === undefined ? {} : { scanId }),
@@ -318,7 +374,7 @@ export async function runHostedScanInternal(
       buildId: input.identity.buildId,
       ...(pluginVersion === undefined ? {} : { pluginVersion }),
     },
-    ...(execution === undefined ? {} : { execution }),
+    ...executionFields(),
   });
   try {
     context.repository = await prepareHostedRepository(context, options.signal);
@@ -328,7 +384,7 @@ export async function runHostedScanInternal(
         baseRef,
         options.signal,
       );
-      if (input.baseRevision && resolvedBase !== input.baseRevision)
+      if (baseRevision && resolvedBase !== baseRevision)
         throw new HostedScanPreparationError(
           "revision_mismatch",
           "Diff base does not match the frozen baseRevision.",
@@ -364,19 +420,92 @@ export async function runHostedScanInternal(
       environment: hostedScanEnvironment(input.stateDirectory),
       hostedScan: {
         context,
+        ...(input.version === 3
+          ? {
+              deep: {
+                onCoordinatorStatus(
+                  status: "succeeded" | "failed" | "canceled",
+                ) {
+                  coordinatorStatus = status;
+                },
+              },
+            }
+          : {}),
         executor: {
+          ...(options.executor.release && {
+            async release(id: string) {
+              // The host must reconcile uncertain work before freeing its session.
+              const owner = sessions.get(id);
+              if (owner && owner.status !== "acceptance_unknown")
+                await options.executor.release!(id);
+            },
+          }),
           async run(value, runOptions) {
             pluginVersion = value.runtime.pluginVersion;
-            execution = ScanExecutionResultSchema.parse(
-              await options.executor.run(value, {
+            if (value.version === 2) {
+              execution = ScanExecutionResultSchema.parse(
+                await options.executor.run(value, {
+                  ...runOptions,
+                  onEvent(event) {
+                    const parsed = ScanExecutionEventSchema.safeParse(event);
+                    if (parsed.success) runOptions.onEvent?.(parsed.data);
+                  },
+                }),
+              );
+              return execution;
+            }
+
+            // Reserve the receipt in dispatch order, before handing control to the host.
+            const receipt: DeepScanExecutionResult = {
+              requestId: value.requestId,
+              status: "acceptance_unknown",
+            };
+            executions.push(receipt);
+            if (value.resumeSessionId) {
+              receipt.sessionId = value.resumeSessionId;
+              sessions.set(value.resumeSessionId, receipt);
+            }
+            let conflict = false;
+            const bindSession = (id: string) => {
+              if (id === receipt.sessionId) return;
+              if (receipt.sessionId || sessions.has(id)) {
+                // Neither worker can safely release a disputed session.
+                sessions.set(id, null);
+                conflict = true;
+                return;
+              }
+              receipt.sessionId = id;
+              sessions.set(id, receipt);
+            };
+            let observing = true;
+            try {
+              const raw = await options.executor.run(value, {
                 ...runOptions,
                 onEvent(event) {
-                  const parsed = ScanExecutionEventSchema.safeParse(event);
-                  if (parsed.success) runOptions.onEvent?.(parsed.data);
+                  if (!observing) return;
+                  const parsed =
+                    HostedScanExecutionEventSchema.safeParse(event);
+                  if (!parsed.success) return;
+                  if (parsed.data.type === "session.started")
+                    bindSession(parsed.data.sessionId);
+                  if (!conflict) runOptions.onEvent?.(parsed.data);
                 },
-              }),
-            );
-            return execution;
+              });
+              const { sessionId, ...result } =
+                DeepScanExecutionResultSchema.parse(raw);
+              if (result.requestId !== receipt.requestId)
+                throw new Error(
+                  "Execution response does not match the active request.",
+                );
+              if (sessionId) bindSession(sessionId);
+              if (conflict)
+                throw new Error(
+                  "Execution response does not match the active session.",
+                );
+              return Object.assign(receipt, result);
+            } finally {
+              observing = false;
+            }
           },
         },
         onEvent,
@@ -395,7 +524,8 @@ export async function runHostedScanInternal(
         : context.scope.paths[0] === "."
           ? "repository"
           : context.scope.paths.map((path) => `./${path}`),
-      mode: "standard",
+      mode: input.version === 3 ? "deep" : "standard",
+      ...deepScan,
       excludePaths,
       outputDir: outputDirectory,
       signal: options.signal,
@@ -480,7 +610,11 @@ export async function runHostedScanInternal(
     let signal = options.signal;
     if (error instanceof ScanExecutionError) execution = error.result;
     else if (!(error instanceof ScanInterruptedError)) signal = undefined;
-    const status = hostedScanFailureStatus(error, signal, execution);
+    const status = executions.some(
+      (receipt) => receipt.status === "acceptance_unknown",
+    )
+      ? "acceptance_unknown"
+      : hostedScanFailureStatus(error, signal, execution);
     return {
       ...base(),
       // A late abort during cleanup cannot change an already committed failure.

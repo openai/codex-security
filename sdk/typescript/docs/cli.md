@@ -4860,7 +4860,7 @@ $env.config.completions.external.completer = {|place|
 
 ### Hosted Standard scan
 
-`cs scan --host` runs one scan over JSON-RPC with a host executor. Use `cs scan --diff origin/main --host` to review committed changes up to the host's frozen `revision`. Neither command performs local inference. See [the hosted scan protocol](hosted-scans.md) for requirements.
+`cs scan --host` runs a Standard (v2) or Deep (v3) scan over JSON-RPC with a host executor. Only Standard supports diffs. Use `cs scan --diff origin/main --host` to review committed changes up to the host's frozen `revision`. Neither command performs local inference. See [the hosted scan protocol](hosted-scans.md) for requirements.
 
 ## Containerized bulk scans
 

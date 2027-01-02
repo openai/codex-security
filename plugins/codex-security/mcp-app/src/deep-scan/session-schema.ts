@@ -9,5 +9,6 @@ export const sessionSchema = z.object({
 export type DeepSession = z.output<typeof sessionSchema>;
 export const engineInputSchema = sessionSchema.extend({
   scanId: z.string(),
+  hosted: z.boolean().exactOptional(),
   diagnosticsVersion: z.number().exactOptional(),
 });

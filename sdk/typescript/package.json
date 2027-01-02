@@ -34,6 +34,7 @@
       "default": "./dist/index.js"
     },
     "./schemas/project-config.schema.json": "./schemas/project-config.schema.json",
+    "./schemas/hosted-scan-v3.fixture.json": "./schemas/hosted-scan-v3.fixture.json",
     "./schemas/hosted-scan-v2.fixture.json": "./schemas/hosted-scan-v2.fixture.json",
     "./schemas/dependency-stack-inputs-v2.schema.json": "./schemas/dependency-stack-inputs-v2.schema.json",
     "./schemas/validation-report.schema.json": "./schemas/validation-report.schema.json",

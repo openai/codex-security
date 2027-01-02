@@ -89,6 +89,7 @@ export async function testWorkerCancellation() {
     const run = (controller: AbortController, onThreadStarted?: () => void) =>
       executor.run({
         kind: "discovery",
+        workerId: "discovery-test",
         promptPath,
         workingDirectory,
         subagents: 0,
