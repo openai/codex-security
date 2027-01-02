@@ -1,4 +1,5 @@
 import { expectCliExit } from "./support/cli-expect.js";
+import { addSubmodule } from "./support/multi-pass.js";
 import { runHostCli } from "./support/host-cli.mjs";
 import { execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -1137,7 +1138,7 @@ test("a changed checkout cannot produce accepted completed output", async () => 
 
 test
   .skipIf(process.platform === "win32")
-  .each(["paths", "diff", "reset", "wildcard"])(
+  .each(["paths", "diff", "reset", "wildcard", "nested"])(
   "a hosted scan follows safe.directory for a checkout of another account (%s)",
   async (scope) => {
     const input = await fixture();
@@ -1158,8 +1159,15 @@ test
     }
     if (scope === "wildcard") delete input.scope;
     const home = await temporaryDirectory();
-    await otherOwnerGit(home, repository);
     const config = join(home, ".gitconfig");
+    if (scope === "nested") {
+      delete input.scope;
+      input.baseRevision = input.revision;
+      await addSubmodule(repository);
+      input.revision = git(repository, "rev-parse", "HEAD");
+      git(home, "config", "--file", config, "safe.directory", "*");
+      await otherOwnerGit(home, join(repository, "dependency"));
+    } else await otherOwnerGit(home, repository);
     if (scope === "paths" || scope === "reset")
       git(home, "config", "--file", config, "safe.directory", repository);
     const grant =
@@ -1172,9 +1180,7 @@ test
         if (message.method !== "execution.run") return;
         // The executor keeps its own home directory and Git configuration.
         const keys = Object.keys(message.params.runtime.environment);
-        expect(keys.filter((key) => /^(HOME$|GIT_CONFIG)/iu.test(key))).toEqual(
-          [],
-        );
+        expect(keys.filter((key) => /^(HOME$|GIT_)/iu.test(key))).toEqual([]);
         await writeDraft(message.params);
         send({ id: message.id, result: receipt(message.params) });
       },
@@ -1191,7 +1197,7 @@ test
         },
       },
     );
-    if (scope === "reset" || scope === "wildcard") {
+    if (scope !== "paths" && scope !== "diff") {
       expect(code).not.toBe(0);
       expect(
         messages.some((message) => message.method === "execution.run"),
@@ -1202,6 +1208,36 @@ test
     expect(messages.at(-1).result.status).toBe("completed");
   },
 );
+
+test("hosted scopes and snapshots use the original commit", async () => {
+  const input = await fixture();
+  const { repository, revision } = input;
+  const path = "local.ts";
+  await appendFile(join(repository, path), "local");
+  git(repository, "add", path);
+  git(repository, "commit", "-qm", "add local file");
+  git(repository, "replace", revision, "HEAD");
+  git(repository, "update-ref", "HEAD", revision);
+
+  const executor = draftExecutor();
+  await expect(
+    runHostedScan({ ...input, scope: { paths: [path] } }, { executor }),
+  ).rejects.toMatchObject({ reason: "scope_missing" });
+  expect(executor.run).not.toHaveBeenCalled();
+
+  // A path present in the original commit is valid, but the staged file
+  // still makes this a worktree scan.
+  const result = await runHostedScan(input, { executor });
+  expect(result.status).toBe("completed");
+  const { scan } = await readJson<ScanManifest>(
+    join(result.outputDirectory, "scan-manifest.json"),
+  );
+  expect(scan.target).toMatchObject({
+    kind: "git_worktree",
+    revision,
+    snapshotDigest: expect.any(String),
+  });
+});
 
 test("a frozen diff base is sufficient and cannot be narrowed or overridden", async () => {
   const params = await fixture();

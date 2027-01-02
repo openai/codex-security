@@ -27,7 +27,7 @@ import { z } from "zod";
 import { CodexSecurity, type CodexSecuritySurface } from "./api.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { errorMessage, ScanInterruptedError } from "./errors.js";
-import { safeDirectory } from "./git-worktree.js";
+import { safeDirectory } from "./multi-pass/environment.js";
 import { runWorkbench } from "./runtime.js";
 import {
   abortable,
@@ -40,6 +40,7 @@ import {
   repositoryRevision,
   resolveGitRef,
   trustedGitCommand,
+  type GitEnvironment,
 } from "./targets.js";
 import { relativeWithin } from "./trusted-executable.js";
 
@@ -192,15 +193,17 @@ async function prepareHostedRepository(
   // Check HEAD with the same isolated configuration the workbench will use.
   // A missing ownership exception must fail before executor dispatch.
   const directory = await safeDirectory(repository, executable, caller, signal);
-  const ownership = {
+  const overrides = {
+    // Frozen paths and diffs refer to the original objects, even with refs/replace.
+    GIT_NO_REPLACE_OBJECTS: "1",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_COUNT: "1",
     GIT_CONFIG_KEY_0: "safe.directory",
     GIT_CONFIG_VALUE_0: directory,
   };
-  const isolated = { ...environment, ...ownership };
-  const head = await repositoryRevision(repository, signal, isolated);
+  const git = { sourceEnvironment: environment, overrides };
+  const head = await repositoryRevision(repository, signal, git);
   if (head !== input.revision)
     throw new HostedScanPreparationError(
       "revision_mismatch",
@@ -243,12 +246,12 @@ async function prepareHostedRepository(
         ...paths,
       ],
       signal,
-      { overrides: ownership },
+      git,
     );
     const tracked = new Set(listing.split("\0"));
     for (const path of paths) if (!tracked.has(path)) throw missingScope(path);
   }
-  return { repository, ownership };
+  return { repository, git };
 }
 
 function hostedScanEnvironment(stateDirectory: string): Record<string, string> {
@@ -345,15 +348,19 @@ export async function runHostedScanInternal(
     ...(execution === undefined ? {} : { execution }),
   });
   const environment = hostedScanEnvironment(input.stateDirectory);
-  let ownership: Record<string, string>;
+  let git: GitEnvironment;
   try {
-    ({ repository: context.repository, ownership } =
-      await prepareHostedRepository(context, environment, options.signal));
+    ({ repository: context.repository, git } = await prepareHostedRepository(
+      context,
+      environment,
+      options.signal,
+    ));
     if (baseRef !== undefined) {
       const resolvedBase = await resolveGitRef(
         context.repository,
         baseRef,
         options.signal,
+        git,
       );
       if (input.baseRevision && resolvedBase !== input.baseRevision)
         throw new HostedScanPreparationError(
@@ -390,6 +397,7 @@ export async function runHostedScanInternal(
     {
       environment,
       hostedScan: {
+        git,
         context,
         executor: {
           async run(value, runOptions) {
@@ -412,7 +420,10 @@ export async function runHostedScanInternal(
       // The executor has its own configuration, so its request omits this one.
       runWorkbench: (command, args, input) =>
         runWorkbench(
-          { ...command, environment: { ...command.environment, ...ownership } },
+          {
+            ...command,
+            environment: { ...command.environment, ...git.overrides },
+          },
           args,
           input,
         ),
@@ -459,14 +470,20 @@ export async function runHostedScanInternal(
     });
     const { target } = result.manifest.scan;
     if (baseRevision)
-      await validateCommittedDiffCheckout(context.repository, {
-        kind: "refs",
-        head: revision,
-      });
+      await validateCommittedDiffCheckout(
+        context.repository,
+        {
+          kind: "refs",
+          head: revision,
+        },
+        undefined,
+        git,
+      );
     if (
       (baseRevision ? target.headRevision : target.revision) !== revision ||
       // Owner cancellation cannot invalidate an already sealed base scan.
-      (await repositoryRevision(context.repository)) !== revision
+      (await repositoryRevision(context.repository, undefined, git)) !==
+        revision
     )
       throw new Error(
         "Checkout changed from the frozen revision during execution.",

@@ -7,7 +7,7 @@ import {
 } from "./exclusion-alias.js";
 import type { ResolvedTarget } from "./target-schema.js";
 import { localToolEnvironment } from "./codex-sdk-environment.js";
-import { safeDirectory, worktreeConfig } from "./git-worktree.js";
+import { worktreeConfig } from "./git-worktree.js";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
@@ -1072,23 +1072,25 @@ export async function validateCommittedDiffCheckout(
   repository: string,
   target: Pick<NormalizedTarget, "kind" | "head">,
   signal?: AbortSignal,
+  git?: GitEnvironment,
 ): Promise<void> {
   if (target.kind !== "refs") return;
 
-  const checkoutHead = await resolveGitRef(repository, "HEAD", signal);
+  const checkoutHead = await resolveGitRef(repository, "HEAD", signal, git);
   if (checkoutHead !== target.head) {
     throw new InvalidTargetError(
       `Committed-diff scans require the repository checkout to match the requested head revision. Checkout HEAD is ${checkoutHead}; requested head is ${target.head}. Check out the requested head and retry.`,
     );
   }
 
-  await requireCleanWorktree(repository, signal);
+  await requireCleanWorktree(repository, signal, undefined, git);
 }
 
 async function requireCleanWorktree(
   repository: string,
   signal?: AbortSignal,
   publishedRevision?: string,
+  git?: GitEnvironment,
 ): Promise<void> {
   // Inspect each populated checkout with its own filter settings. Git still
   // checks the recorded submodule revision in the parent.
@@ -1104,7 +1106,7 @@ async function requireCleanWorktree(
     signal,
     publishedRevision
       ? { overrides: { GIT_NO_REPLACE_OBJECTS: "1", GIT_OPTIONAL_LOCKS: "0" } }
-      : {},
+      : git,
   );
   if (status.length !== 0) {
     throw new InvalidTargetError(
@@ -1116,6 +1118,7 @@ async function requireCleanWorktree(
 
   const tracked = (
     await gitOutput(repository, ["ls-files", "-v", "--stage", "-z"], signal, {
+      ...git,
       encoding: "buffer",
     })
   )
@@ -1136,6 +1139,7 @@ async function requireCleanWorktree(
         ? dirtyPublishedSubmodule
         : "Committed-diff scans require a clean repository checkout. A tracked file marked assume-unchanged has changed on disk.",
       signal,
+      git,
     );
   }
   const paths: string[] = [];
@@ -1146,7 +1150,13 @@ async function requireCleanWorktree(
       throw new InvalidTargetError("Could not inspect the Git submodule path.");
     paths.push(path.toString());
   }
-  await requireCleanSubmodules(repository, paths, publishedRevision, signal);
+  await requireCleanSubmodules(
+    repository,
+    paths,
+    publishedRevision,
+    signal,
+    git,
+  );
 }
 
 const dirtyPublishedSubmodule =
@@ -1173,6 +1183,7 @@ export async function requireCleanSubmodules(
   paths: readonly string[],
   publishedParent: string | undefined,
   signal?: AbortSignal,
+  git?: GitEnvironment,
 ) {
   for (const name of paths) {
     const child = await directGitChild(repository, name);
@@ -1185,7 +1196,7 @@ export async function requireCleanSubmodules(
       continue;
     }
     requireDirectGitEntry(marker, metadata);
-    await requireGitRepository(child, signal);
+    await requireGitRepository(child, signal, git);
     let commit: string | undefined;
     if (publishedParent) {
       const link = await gitOutput(
@@ -1205,7 +1216,7 @@ export async function requireCleanSubmodules(
       if (link !== `160000 commit ${commit}\t${name}\0`)
         throw new InvalidTargetError(dirtyPublishedSubmodule);
     }
-    await requireCleanWorktree(child, signal, commit);
+    await requireCleanWorktree(child, signal, commit, git);
   }
 }
 
@@ -1214,6 +1225,7 @@ export async function verifyTrackedFiles(
   source: string | Buffer,
   message: string,
   signal?: AbortSignal,
+  git?: GitEnvironment,
 ): Promise<void> {
   // Git changes to the repository before resolving GIT_INDEX_FILE, even when TMPDIR is relative.
   const directory = await mkdtemp(
@@ -1236,7 +1248,14 @@ export async function verifyTrackedFiles(
           ...args,
         ],
         signal,
-        { input, overrides: { GIT_INDEX_FILE: join(directory, "index") } },
+        {
+          ...git,
+          input,
+          overrides: {
+            ...git?.overrides,
+            GIT_INDEX_FILE: join(directory, "index"),
+          },
+        },
       );
     if (typeof source === "string")
       await run(["read-tree", "--no-sparse-checkout", source]);
@@ -1269,14 +1288,14 @@ export function validateMode(target: NormalizedTarget, mode: ScanMode): void {
 export async function repositoryRevision(
   repository: string,
   signal?: AbortSignal,
-  sourceEnvironment?: NodeJS.ProcessEnv,
+  git?: GitEnvironment,
 ): Promise<string | null> {
   try {
     return await gitOutput(
       repository,
       ["rev-parse", "--verify", "HEAD^{commit}"],
       signal,
-      { sourceEnvironment },
+      git,
     );
   } catch {
     throwIfAborted(signal);
@@ -1287,6 +1306,7 @@ export async function repositoryRevision(
 async function requireGitRepository(
   repository: string,
   signal?: AbortSignal,
+  git?: GitEnvironment,
 ): Promise<void> {
   let root: string;
   try {
@@ -1294,6 +1314,7 @@ async function requireGitRepository(
       repository,
       ["rev-parse", "--show-toplevel"],
       signal,
+      git,
     );
   } catch (error) {
     throwIfAborted(signal);
@@ -1316,12 +1337,14 @@ export async function resolveGitRef(
   repository: string,
   ref: string,
   signal?: AbortSignal,
+  git?: GitEnvironment,
 ): Promise<string> {
   try {
     return await gitOutput(
       repository,
       ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`],
       signal,
+      git,
     );
   } catch (error) {
     throwIfAborted(signal);
@@ -1411,6 +1434,11 @@ export async function trustedGitCommand(
   return command;
 }
 
+export type GitEnvironment = Pick<
+  GitOptions,
+  "sourceEnvironment" | "overrides"
+>;
+
 type GitOptions = {
   input?: Buffer;
   overrides?: NodeJS.ProcessEnv;
@@ -1475,19 +1503,6 @@ export async function gitOutput(
   const env = localToolEnvironment({ ...command.environment, ...overrides });
   const config = worktreeConfig(args);
   if (config) {
-    // Keep the same ownership check for status and private index operations.
-    // A command-scope reset must also cancel an inherited file-based grant.
-    if (
-      Object.keys(sourceEnvironment).some((key) => /^GIT_CONFIG_/iu.test(key))
-    ) {
-      const directory = await safeDirectory(
-        repository,
-        command.executable,
-        sourceEnvironment,
-        signal,
-      );
-      base.push("-c", "safe.directory=", "-c", "safe.directory=" + directory);
-    }
     const cfg = await execFile(command.executable, [...base, ...config.query], {
       encoding: "buffer",
       signal,
