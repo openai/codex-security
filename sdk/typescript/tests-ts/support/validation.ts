@@ -104,6 +104,7 @@ export function createValidationFixtures() {
           process.env[name] === undefined ? [] : [[name, process.env[name]!]],
         ),
       ),
+      CODEX_HOME: join(root, "ambient"),
       CODEX_SECURITY_STATE_DIR: stateDirectory,
       OPENAI_API_KEY: "synthetic-validation-key",
       ...environmentOverrides,

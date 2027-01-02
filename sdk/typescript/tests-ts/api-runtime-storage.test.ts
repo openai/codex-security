@@ -20,7 +20,11 @@ import * as runtime from "../src/runtime.js";
 import { TestClient } from "./support/api-client.js";
 import { parse as parseToml } from "smol-toml";
 import { useTestDirectory } from "./support/temporary-directories.js";
-import { aclDescriptor, icacls } from "./support/windows-acl.js";
+import {
+  aclDescriptor,
+  icacls,
+  windowsCredentialDenials,
+} from "./support/windows-acl.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 
 const temporaryDirectory = useTestDirectory(afterEach);
@@ -453,9 +457,10 @@ test.each(["ready", "denied", "canceled"])(
             expect(options.env!["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"]).toBe(
               operation === "deep" ? workerFile : undefined,
             );
-            expect(dirname(dirname(workerFile!))).toBe(
-              options.env!["CODEX_HOME"]!,
-            );
+            const launchRoot = dirname(dirname(workerFile!));
+            expect(filesystem(options.configOverrides!)[launchRoot]).toEqual({
+              ".": "deny",
+            });
             expect(await readFile(workerFile!, "utf8")).not.toContain(
               "synthetic-client-secret",
             );
@@ -571,6 +576,15 @@ test.each(["directory", "zip"])(
     };
     using _temporaryRoot = spyOn(os, "tmpdir").mockReturnValue(temporary);
     using _install = stubPluginInstall();
+    // Native sandbox setup changes inherited ACLs on the runner. Keep the
+    // workspace and plugin operations real while isolating this storage test.
+    const runCommand = runtime.runCodexCommand;
+    using _logon = spyOn(runtime, "runCodexCommand").mockImplementation(
+      async (...args) =>
+        Array.isArray(args[1]) && args[1][0] === "sandbox"
+          ? { success: true, exitCode: 0, stdout: "", stderr: "" }
+          : runCommand(...args),
+    );
     const workspaces = new Map<number, string>();
     const zipInputs = new Set<string>();
     let defaultOutput = false;
@@ -600,7 +614,7 @@ test.each(["directory", "zip"])(
             TMP: temporary,
           },
           repositoryRevision: async () => "deadbeef",
-          createCodex: (options) => {
+          createCodex: async (options) => {
             const environment = options.env!;
             expect(environment["TEMP"]).toBe(temporary);
             expect(environment["TMP"]).toBe(temporary);
@@ -649,6 +663,11 @@ test.each(["directory", "zip"])(
                 ":workspace_roots": "write",
                 [repository]: { ".": "read" },
                 [environment["CODEX_HOME"]!]: { ".": "deny" },
+                [join(environment["CODEX_HOME"]!, "config.toml")]: {
+                  ".": "deny",
+                },
+                [await runtime.preparePrivateLaunchRoot([])]: { ".": "deny" },
+                ...windowsCredentialDenials(),
                 ...(movedArchive ? {} : { [plugin]: { ".": "read" } }),
               });
             }
