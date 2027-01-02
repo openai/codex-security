@@ -573,14 +573,14 @@ async function runCampaign(
       }
     }
     const receipt = history?.scan;
-    if (!receipt?.completed) {
+    if (!receipt) {
       pending.push(task);
       continue;
     }
     const { attempt } = receipt;
     const name = `attempt-${attempt}`;
     const artifactOutput = join(await ensureOutputDirectory(root), name);
-    const relocated = receipt.outputDir !== artifactOutput;
+    const relocated = receipt.completed && receipt.outputDir !== artifactOutput;
     const emitWarnings = (messages: string[]) => {
       warnings.push({ repository: task.id, warnings: messages });
       for (const warning of messages)
@@ -589,6 +589,7 @@ async function runCampaign(
     // Older receipts can use a parent alias. Accept it only when the
     // registration and sealed result at the current location still match.
     const saved =
+      receipt.completed &&
       receipt.matches &&
       !knowledgeByMode[task.mode]?.failure &&
       (!relocated ||
