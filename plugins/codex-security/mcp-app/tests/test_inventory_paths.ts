@@ -189,6 +189,24 @@ test("deep gitlink scopes fit the Windows command line", (t) => {
   assert.ok(git(...query.args).includes("\t" + name + "\0"));
 });
 
+test("scoped inventories include literal brackets in Git for Windows pathspecs", (t) => {
+  const { repo, git, gitlink } = gitFixture(t);
+  const name = "components/sub [1]";
+  gitlink(name);
+  gitlink("components/sub 1");
+  const query = gitlinkQuery(
+    repo,
+    name + "/src",
+    () => Buffer.from("true"),
+    true,
+  );
+  // Git for Windows normalizes backslashes before matching the glob.
+  const args = query.args.map((arg: string) => arg.replaceAll("\\", "/"));
+  const records = git(...args);
+  assert.ok(records.includes("\t" + name + "\0"));
+  assert.ok(!records.includes("\tcomponents/sub 1\0"));
+});
+
 test("scoped inventories include admitted gitlink descendants", async (t) => {
   const { repo, git, gitlink, inventory } = gitFixture(t);
   fs.mkdirSync(join(repo, "nested/src"), { recursive: true });
