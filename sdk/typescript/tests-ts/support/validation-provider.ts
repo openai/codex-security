@@ -55,11 +55,10 @@ const dispositions = {
   NOT_EXPLOITED: "not_applicable",
   UNAVAILABLE: "deferred",
 } as const;
-export type RuntimeVerdict = keyof typeof dispositions;
 
 export function runtimeAssessment(
   itemId: string,
-  verdict: RuntimeVerdict = "CONFIRMED",
+  verdict: keyof typeof dispositions = "CONFIRMED",
 ) {
   return assessment(itemId, {
     provider: "tenzai",

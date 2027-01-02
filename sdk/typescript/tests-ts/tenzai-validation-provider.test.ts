@@ -304,14 +304,12 @@ test.each([
   },
 );
 
-test("a running test can resume after the deadline with an empty organization ID", async () => {
+test.each(["INPROGRESS", "PAUSED"])("resume %s tests", async (status) => {
   const stateDirectory = await temporaryDirectory();
-  const first = await fixture(
-    { status: "INPROGRESS" },
-    { wait_minutes: 5, stateDirectory },
-  );
+  const first = await fixture({ status }, { wait_minutes: 5, stateDirectory });
   const pending = await first.validate();
 
+  expect(first.read.mock.calls.length).toBeGreaterThan(1);
   expect(pending.disposition).toBe("deferred");
   expect(pending.record?.verdict).toBe("UNAVAILABLE");
   expect(pending.unavailable).toContain("still running");
@@ -570,16 +568,23 @@ function selection(testId?: string) {
   };
 }
 
-test("a blocked test explains the problem and only the exact approval permits replacement", async () => {
-  const { checked, post, validate } = await fixture(blockedTest);
+const failures = [
+  [blockedTest, "Missing login credentials"],
+  [{ status: "TERMINATED", metadata: { completedAt: null } }, "TERMINATED"],
+] as const;
+test.each(failures)("require approval to replace %j", async (state, reason) => {
+  const { checked, post, validate } = await fixture(state);
   const blocked = await validate();
   const id = blocked.provenance.referenceId!;
   expect(blocked.record).toMatchObject({
     restartRequired: true,
     verdict: "INCONCLUSIVE",
+    terminalStatus: state.status,
   });
-  expect(blocked.report).toContain("Missing login credentials");
+  expect(blocked.report).toContain(reason);
   expect(blocked.report).toContain(`${finding().occurrenceId}@${id}`);
+  expect((await validate()).provenance.referenceId).toBe(id);
+  expect(post).toHaveBeenCalledTimes(1);
   const { selectedOccurrences } = selection();
   const poll = validate({ selectedOccurrences });
   selectedOccurrences.set(finding().occurrenceId, id);

@@ -1,7 +1,11 @@
 import { z } from "zod";
 import type { ProcessEnvironment } from "./runtime.js";
 import type { ValidationProviderSettings } from "./scan-settings.js";
-import { tenzaiEndpoint, tenzaiId } from "./tenzai-api.js";
+import {
+  tenzaiEndpoint,
+  tenzaiId,
+  tenzaiTerminalStatus,
+} from "./tenzai-api.js";
 import { compareTimestamps } from "./timestamps.js";
 import { assessmentStore } from "./validation-assessment-store.js";
 import {
@@ -28,9 +32,7 @@ const runtime = z.object({
     "INCONCLUSIVE",
     "UNAVAILABLE",
   ]),
-  terminalStatus: z
-    .enum(["SUCCESS", "FAILED", "ERROR", "CANCELED", "CANCELLED"])
-    .optional(),
+  terminalStatus: tenzaiTerminalStatus.optional(),
   freshness: z.object({
     stale: z.boolean(),
     validatedAt: z.iso.datetime({ offset: true }).optional(),

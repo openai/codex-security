@@ -8,6 +8,15 @@ import {
 import { isRecord } from "./record.js";
 import { requiredText, text } from "./scanner-import.js";
 
+export const tenzaiTerminalStatus = z.enum([
+  "SUCCESS",
+  "FAILED",
+  "ERROR",
+  "TERMINATED",
+  "CANCELED",
+  "CANCELLED",
+]);
+
 const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 // Tenzai console links encode the API UUID as 22 base62 characters.
