@@ -9,7 +9,7 @@ import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "scan-owners-");
 
-async function fixture(mode: ScanResult["mode"] = "repository") {
+async function fixture(mode: ScanResult["mode"]) {
   const root = await temporaryDirectory();
   const repository = join(root, "service");
   await mkdir(repository);
@@ -21,11 +21,8 @@ async function fixture(mode: ScanResult["mode"] = "repository") {
   git(root, "add", ".");
   git(root, "commit", "-qm", "Create service");
   const revision = git(root, "rev-parse", "HEAD");
-  const result = new ScanResult({
-    ...fakeResult(["high"]),
-    mode,
-    scanDir: await temporaryDirectory(),
-  });
+  const scanDir = await temporaryDirectory();
+  const result = new ScanResult({ ...fakeResult(["high"]), mode, scanDir });
   const target = result.manifest.scan.target;
   target.kind = "git_revision";
   target.revision = revision;
@@ -36,52 +33,28 @@ async function fixture(mode: ScanResult["mode"] = "repository") {
     title: "Handler",
     summary: "Handler issue.",
   });
-  const writer = {
-    restore: mock((name: string, bytes: Uint8Array) =>
-      writeFile(join(result.scanDir, name), bytes),
-    ),
+  const restore = mock((name: string, bytes: Uint8Array) =>
+    writeFile(join(scanDir, name), bytes),
+  );
+  const startThread = mock(() => {
+    throw new Error("Unexpected model turn");
+  });
+  const options = {
+    model: "recorded-model",
+    reasoningEffort: "recorded-effort",
+    environment: { ...process.env, CODEX_HOME: scanDir },
+    codex: { startThread },
   };
-  const codex = {
-    startThread: mock(() => {
-      throw new Error("Unexpected model turn");
-    }),
-  };
-  async function write() {
-    const before = structuredClone(result.findings);
-    const sealed = [
-      join(result.scanDir, "scan-manifest.json"),
-      join(result.scanDir, "findings.json"),
-    ];
-    await Promise.all(sealed.map((file) => writeFile(file, "Original bytes")));
-    const options = {
-      model: "recorded-model",
-      reasoningEffort: "recorded-effort",
-      environment: { ...process.env, CODEX_HOME: result.scanDir },
-      codex,
-    };
-    // Sealed scans already have a resolved model and never read ambient inference settings.
-    await writeFile(join(result.scanDir, "config.toml"), "invalid = [");
-    const path = await writeScanOwnerSuggestions(
-      repository,
-      result,
-      writer,
-      options,
-    );
-    expect(result.findings).toEqual(before);
-    expect(codex.startThread).not.toHaveBeenCalled();
-    expect(path).toBe(join(result.scanDir, "owner-suggestions.json"));
-    expect(writer.restore.mock.calls.map(([name]) => name)).toEqual([
-      "owner-suggestions.json",
-    ]);
-    for (const file of sealed)
-      expect(await readFile(file, "utf8")).toBe("Original bytes");
-    return JSON.parse(await readFile(path, "utf8"));
-  }
-  return { root, revision, target, writer, codex, write };
+  const write = (scan = result) =>
+    writeScanOwnerSuggestions(repository, scan, { restore }, options);
+  return { root, revision, result, restore, startThread, write };
 }
 
 test("uses the diff head and service path to resolve colliding CODEOWNERS entries", async () => {
-  const { root, revision, target, write } = await fixture("diff");
+  const { root, revision, result, restore, startThread, write } =
+    await fixture("diff");
+  const { scanDir } = result;
+  const { target } = result.manifest.scan;
   await writeFile(join(root, "handler.ts"), "export const root = 1;\n");
   await writeFile(
     join(root, "CODEOWNERS"),
@@ -92,7 +65,21 @@ test("uses the diff head and service path to resolve colliding CODEOWNERS entrie
   target.kind = "git_diff";
   target.baseRevision = revision;
   target.headRevision = git(root, "rev-parse", "HEAD");
-  expect(await write()).toMatchObject({
+  // Finalization must leave sealed bytes intact and ignore ambient inference settings.
+  const before = structuredClone(result.findings);
+  const sealed = ["scan-manifest.json", "findings.json"];
+  for (const file of sealed) await writeFile(join(scanDir, file), file);
+  await writeFile(join(scanDir, "config.toml"), "invalid = [");
+  const path = await write();
+  expect(startThread).not.toHaveBeenCalled();
+  expect(result.findings).toEqual(before);
+  for (const file of sealed)
+    expect(await readFile(join(scanDir, file), "utf8")).toBe(file);
+  expect(restore.mock.calls.map(([name]) => name)).toEqual([
+    "owner-suggestions.json",
+  ]);
+  expect(path).toBe(join(scanDir, "owner-suggestions.json"));
+  expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({
     schemaVersion: 2,
     model: "recorded-model",
     reasoningEffort: "recorded-effort",
@@ -108,25 +95,29 @@ test("uses the diff head and service path to resolve colliding CODEOWNERS entrie
   });
 });
 
-test("uncommitted targets and a moved checkout permit neither inference nor writes", async () => {
-  const { root, target, writer, codex, write } = await fixture();
+test("unfinished scans, worktree targets and moved revisions permit neither inference nor writes", async () => {
+  const { root, revision, result, restore, startThread, write } =
+    await fixture("repository");
+  const { target } = result.manifest.scan;
+  result.manifest.scan.status = "interrupted";
+  await expect(write()).rejects.toThrow("committed Git content");
+  result.manifest.scan.status = "completed";
   for (const kind of ["directory_snapshot", "git_worktree"] as const) {
     target.kind = kind;
     await expect(write()).rejects.toThrow("committed Git content");
   }
-  target.kind = "git_revision";
-  git(root, "commit", "--allow-empty", "-qm", "Moved checkout");
-  await expect(write()).rejects.toThrow("checkout does not match");
-  expect(codex.startThread).not.toHaveBeenCalled();
-  expect(writer.restore).not.toHaveBeenCalled();
-});
-
-test("working-tree diffs cannot use the committed owners even at the same head", async () => {
-  const { target, revision, writer, write } = await fixture("working_tree");
   target.kind = "git_diff";
   delete target.revision;
-  target.headRevision = revision;
-  target.baseRevision = revision;
-  await expect(write()).rejects.toThrow("committed Git content");
-  expect(writer.restore).not.toHaveBeenCalled();
+  target.headRevision = target.baseRevision = revision;
+  const working = new ScanResult({ ...result, mode: "working_tree" });
+  await expect(write(working)).rejects.toThrow("committed Git content");
+
+  target.kind = "git_revision";
+  target.revision = revision;
+  delete target.headRevision;
+  delete target.baseRevision;
+  git(root, "commit", "--allow-empty", "-qm", "Moved checkout");
+  await expect(write()).rejects.toThrow("checkout does not match");
+  expect(startThread).not.toHaveBeenCalled();
+  expect(restore).not.toHaveBeenCalled();
 });

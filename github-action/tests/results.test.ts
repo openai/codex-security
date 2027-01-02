@@ -1,17 +1,22 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, readFile, writeFile, rm, symlink, link, rename } from 'node:fs/promises';
+import fs, { chmod, cp, readFile, writeFile, rm, symlink, link, rename } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join, relative } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { analyzeResults, readReportFile, type ResultOptions } from '../src/results.ts';
+import { formatEstimatedCost } from '../src/reporting.ts';
 import { collectReports } from '../src/artifacts.ts';
-import { testDirectory, copyCompletedScan } from './fixtures.ts';
+import { testDirectory, scanFixture } from './fixtures.ts';
 
 const scannedSha = 'a'.repeat(40);
 
 async function fixture(t: TestContext) {
   const root = await testDirectory(t);
-  const value = await copyCompletedScan(root, scannedSha);
+  const value = await scanFixture(root, scannedSha);
+  await writeFile(join(root, 'scan-manifest.json'), JSON.stringify(value.manifest));
+  for (const name of ['findings.json', 'coverage.json'])
+    await cp(new URL(`../../plugins/codex-security/examples/legacy-completed-scan/${name}`, import.meta.url), join(root, name));
   const analyze = (overrides: Partial<ResultOptions> = {}) => analyzeResults({
     resultsDirectory: root, scannedSha, exitCode: 0, publishable: true,
     stdout: JSON.stringify(value), ...overrides,
@@ -36,6 +41,18 @@ test('usage and estimated cost are independent measurements', async t => {
     assert.equal(unpriced.scanStatus, 'completed');
     assert.deepEqual(unpriced.usage, measurement ?? undefined);
     assert.equal(unpriced.estimatedCost, undefined);
+  }
+});
+
+test('rounded, open and malformed price ranges use the available estimate', async t => {
+  const {value, analyze} = await fixture(t);
+  for (const [max, expected] of [
+    [0.125001, '$0.1250'],
+    [null, '$0.1250 (upper estimate unavailable)'],
+    [undefined, '$0.1000'],
+  ] as const) {
+    Object.assign(value, {cost: {estimatedUsd: 0.1, estimatedUsdRange: {min: 0.125, max}}});
+    assert.equal(formatEstimatedCost(await analyze()), expected);
   }
 });
 
@@ -309,7 +326,11 @@ test('invalid SARIF is omitted without changing a completed scan', async t => {
     assert.equal(result.reportStatus, 'partial');
     assert.equal(result.paths.sarifPath, '');
     assert.equal(result.sarifUploadReady, false);
-    assert.equal((await collectReports(result)).has('exports/results.sarif'), false);
+    assert.equal(result.sarifBytes, undefined);
+    if (report === invalid) {
+      assert.equal(result.policyStatus, 'passed');
+      assert.equal((await collectReports(result)).has('exports/results.sarif'), false);
+    }
   }
 });
 
@@ -354,6 +375,36 @@ test('SARIF preparation stages migrated bytes and preserves current exports', as
   assert.equal(await readFile(value.sarifPath, 'utf8'), current);
 });
 
+test('read-only fallback accepts only write permission errors and cannot migrate SARIF', async t => {
+  const {root, value, analyze} = await fixture(t);
+  const legacy = await readFile(value.sarifPath);
+  const {sarifBytes} = await analyze();
+  assert.ok(sarifBytes);
+
+  const {mock} = t.mock.method(fs, 'open');
+  syncBuiltinESMExports();
+  t.after(() => { mock.restore(); syncBuiltinESMExports(); });
+  const deny = (error: unknown) => mock.mockImplementationOnce(async () => { throw error; });
+
+  const errno = (code: string) => Object.assign(new Error(), {code});
+  for (const error of [null, {code: 'EACCES'}, errno('EIO')]) {
+    deny(error);
+    assert.equal((await analyze()).sarifUploadReady, false);
+  }
+  for (const code of ['EACCES', 'EPERM', 'EROFS']) {
+    const error = errno(code);
+    deny(error);
+    await assert.rejects(readReportFile(root, 'exports/results.sarif'), reason => reason === error);
+    deny(error);
+    assert.deepEqual((await analyze()).sarifBytes, sarifBytes);
+    assert.equal(mock.calls.at(-1)?.arguments[1], fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK | fs.constants.O_RDONLY);
+  }
+  await writeFile(value.sarifPath, legacy);
+  deny(errno('EROFS'));
+  assert.equal((await analyze()).sarifUploadReady, false);
+  assert.deepEqual(await readFile(value.sarifPath), legacy);
+});
+
 test('SARIF preparation never rewrites linked report files', async t => {
   const {root, value, analyze} = await fixture(t);
   const path = value.sarifPath;
@@ -373,11 +424,15 @@ test('review-based reports preserve manifest status and findings without a cover
   await rm(join(root, 'coverage.json'));
   delete value.coverage;
   delete value.manifest.scan.coverageRef;
+  value.manifest.scan.review = {excludedPaths: [], deferredCount: 2};
   Object.assign(value, {review: {excludedPaths: []}});
+  assert.equal((await analyze()).deferredCount, 2);
+  Object.assign(value, {review: {excludedPaths: [], deferredCount: 0}});
   for (const status of ['completed', 'failed', 'interrupted', 'canceled']) {
     value.manifest.scan.status = status;
     const result = await analyze();
     assert.equal(result.paths.coveragePath, '');
+    assert.equal(result.deferredCount, 0);
     assert.equal(result.paths.manifestPath, join(root, 'scan-manifest.json'));
     assert.equal(result.findings.length, 1);
     assert.equal(result.scanStatus, status === 'completed' ? 'completed' : 'failed');

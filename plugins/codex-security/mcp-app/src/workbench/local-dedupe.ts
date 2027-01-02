@@ -340,7 +340,6 @@ function embed(database: DatabaseSync, payload: EmbeddingBatch) {
     requireSqliteText([model, entry.cacheKey]);
     save.run(entry.findingId, model, stringifyJson(vector, 0), entry.cacheKey);
   }
-  return {};
 }
 
 export function localDedupe(
@@ -355,14 +354,15 @@ export function localDedupe(
       if (payload.action === "embed") return embed(database, payload);
       throw new LocalDedupeError("invalid_request");
     });
-    if ("cacheKeys" in result && result.cacheKeys instanceof Map) {
-      // Unsupported JSON object keys fail at the response boundary after commit.
-      for (const key of result.cacheKeys.keys())
-        if (key instanceof Uint8Array)
-          throw new TypeError("Finding cache keys cannot contain bytes.");
-      return { ...result, cacheKeys: Object.fromEntries(result.cacheKeys) };
-    }
-    return result;
+    if (!result) return {};
+    if ("error" in result) return result;
+    // Unsupported JSON object keys fail at the response boundary after commit.
+    const entries = result.cacheKeys.entries().map(([key, value]) => {
+      if (key instanceof Uint8Array)
+        throw new TypeError("Finding cache keys cannot contain bytes.");
+      return [String(key), value] as const;
+    });
+    return { ...result, cacheKeys: Object.fromEntries(entries) };
   } catch (error) {
     if (error instanceof LocalDedupeError || error instanceof SyntaxError)
       return { error: error.message };

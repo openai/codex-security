@@ -1,19 +1,23 @@
 import { rename, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { z } from "zod";
 import { sha256Text } from "../contract-values.js";
+import { hostedExecutionSchema } from "../scan-executor.js";
 import {
   checkout,
   type WorkspaceSource,
   type SubmoduleSnapshot,
 } from "./workspace.js";
 
-export interface SavedCheckout {
-  location: string;
-  dev: string;
-  ino: string;
-  tree: string;
-  patchDigest?: string;
-}
+const fileId = z.string().regex(/^-?\d+$/u);
+export const savedCheckout = z.object({
+  location: z.string().regex(/^(?:solver|review|judge|patch-[a-f0-9]{4})$/u),
+  dev: fileId,
+  ino: fileId,
+  tree: hostedExecutionSchema.shape.revision,
+  patchDigest: z.string().optional(),
+});
+export type SavedCheckout = z.infer<typeof savedCheckout>;
 
 export type StepSource = WorkspaceSource & { submodules: SubmoduleSnapshot };
 type Prepared = Awaited<ReturnType<typeof checkout>>;
@@ -41,10 +45,9 @@ export function stepWorkspaces(
   function directory(slot: number, location: string) {
     if (location === "solver" || location === "review")
       return join(root, location + "-" + slot);
-    if (location === "judge") return judgeDirectory;
-    if (/^patch-[a-f0-9]{4}$/u.test(location))
-      return join(judgeDirectory, location);
-    throw new Error("Invalid saved checkout location.");
+    return location === "judge"
+      ? judgeDirectory
+      : join(judgeDirectory, savedCheckout.shape.location.parse(location));
   }
 
   const open: StepWorkspaces["prepare"] = async (

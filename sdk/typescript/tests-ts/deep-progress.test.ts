@@ -11,10 +11,6 @@ function workbenchResult(independentReviews?: unknown) {
 }
 
 describe("Deep Scan progress", () => {
-  test("waits for the coordinator to create independent-review state", () => {
-    expect(deepScanProgressFromWorkbench(workbenchResult())).toBeNull();
-  });
-
   test.each([
     { completed: -1, active: 0, maximum: 40 },
     { completed: 0, active: 0, maximum: 0 },

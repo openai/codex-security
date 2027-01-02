@@ -1,12 +1,12 @@
 import type { WorkflowSource } from "../finding-store.js";
-import { nodeErrorCode } from "../record.js";
+import { canonicalDigest, nodeErrorCode } from "../record.js";
 import type { JsonObject } from "../config.js";
 import { configuredCodexHome } from "../auth.js";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexSecurityError } from "../errors.js";
 import type { FindingSearchScope } from "../finding-store.js";
-import { type FindingWorkflow, workflowDigest } from "../finding-workflow.js";
+import type { FindingWorkflow } from "../finding-workflow.js";
 import { CODEX_EXECUTABLE_VERSION } from "../version.js";
 import {
   codexSecurityCredentialHome,
@@ -33,7 +33,7 @@ export async function reviewSettingsDigest(
     configuredCodexHome(environment),
     codexSecurityCredentialHome(environment),
   ]);
-  return workflowDigest({
+  return canonicalDigest({
     configs: await Promise.all(
       [...homes].map(async (home) => {
         try {
@@ -65,7 +65,7 @@ export class CheckpointedReviewRunner {
     const current = await this.workflow.sourceSnapshot(this.source.repository, {
       privateStatePaths: this.source.privateStatePaths ?? [],
     });
-    if (workflowDigest(current) !== workflowDigest(this.source))
+    if (canonicalDigest(current) !== canonicalDigest(this.source))
       throw new CodexSecurityError(
         "Source changed during deduplication. Restart the workflow to review the changed inputs.",
       );
@@ -81,14 +81,14 @@ export class CheckpointedReviewRunner {
       model: review.model,
       effort: review.effort,
       settingsDigest: this.settingsDigest,
-      promptDigest: workflowDigest([
+      promptDigest: canonicalDigest([
         reviewSubmissionInstructions,
         sourceReviewInstructions,
         review.prompt,
       ]),
-      contractDigest: workflowDigest(review.schema),
+      contractDigest: canonicalDigest(review.schema),
     };
-    const key = workflowDigest(binding);
+    const key = canonicalDigest(binding);
     const saved = await this.workflow.getReview(key);
     if (saved !== null) {
       const result = review.validate(saved);

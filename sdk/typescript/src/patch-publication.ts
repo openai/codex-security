@@ -1,10 +1,16 @@
 import { asRecord } from "./record.js";
 import {
+  type GitRemote,
   isGitHubCloudHost,
   isGitHubSshOverHttps,
   isGitSsh,
   parseGitRemote,
 } from "./git-remote.js";
+import {
+  invalidGitHttpRemote,
+  gitTransportBytes,
+  isWindowsGitDrive,
+} from "./hosted-git-repository.js";
 
 export interface PatchReviewRequest {
   branch: string;
@@ -50,9 +56,10 @@ export function resolvePatchReviewPublisher(
 ): PatchReviewPublisher {
   if (!remote || /[\r\n]/u.test(remote))
     throw new Error("Expected a single push URL for origin.");
-  if (isGitLabRemote(remote, environment))
-    return createGitLabPatchPublisher({ project: remote, run });
-  const push = githubRepository(remote);
+  const destination = parsePublicationRemote(remote);
+  if (isGitLabRepository(destination, environment))
+    return createPatchPublisher(run, "glab", gitlabProjectUrl(destination));
+  const push = githubRepository(destination);
   if (push.host.startsWith("www."))
     throw new Error(
       "gh removes www. from the GitHub API host. Select the intended host without www. in origin.",
@@ -68,39 +75,38 @@ export function resolvePatchReviewPublisher(
     override === repo.transportHost + "/" + repo.project.toLowerCase();
   const matches = (repo: GitHubRepository) =>
     qualified(repo) || override === repo.project.toLowerCase();
+  const fork = Boolean(override && !matches(push));
   let upstream: GitHubRepository | undefined;
-  if (override && !matches(push)) {
-    // An explicit upstream must match the fetch URL on the push host.
-    upstream = fetchRemote ? githubRepository(fetchRemote) : undefined;
-    if (!upstream || upstream.host !== push.host || !matches(upstream))
+  // Consult the fetch URL only to bind an explicit upstream or confirm the host.
+  if (fork || (!ghHost && !qualified(push))) {
+    const fetch =
+      fetchRemote && githubRepository(parsePublicationRemote(fetchRemote));
+    if (!fetch || fetch.host !== push.host || (fork && !matches(fetch)))
       throw new Error(
-        "GH_REPO conflicts with the origin push and fetch destinations.",
+        fork
+          ? "GH_REPO conflicts with the origin push and fetch destinations."
+          : "The GitHub API host must match the origin fetch URL, GH_HOST, or a host-qualified GH_REPO.",
       );
+    if (fork) upstream = fetch;
   }
   const review = upstream ?? push;
-  if (!ghHost && !qualified(review)) {
-    if (
-      !upstream &&
-      (!fetchRemote || githubRepository(fetchRemote).host !== push.host)
-    )
-      throw new Error(
-        "The GitHub API host must match the origin fetch URL, GH_HOST, or a host-qualified GH_REPO.",
-      );
-    // Unlike a saved login, an enterprise environment token is not host-bound.
-    if (
-      !isGitHubCloudHost(review.host) &&
-      (environment["GH_ENTERPRISE_TOKEN"] ||
-        environment["GITHUB_ENTERPRISE_TOKEN"])
-    )
-      throw new Error(
-        "Set GH_HOST to the origin push host and HTTPS port to use an enterprise token. On retry, leave GH_REPO unchanged.",
-      );
-  }
-  return createGitHubPatchPublisher(run, review.qualified, upstream && push);
+  // Unlike a saved login, an enterprise environment token is not host-bound.
+  if (
+    !ghHost &&
+    !qualified(review) &&
+    !isGitHubCloudHost(review.host) &&
+    (environment["GH_ENTERPRISE_TOKEN"] ||
+      environment["GITHUB_ENTERPRISE_TOKEN"])
+  )
+    throw new Error(
+      "Set GH_HOST to the origin push host and HTTPS port to use an enterprise token. On retry, leave GH_REPO unchanged.",
+    );
+  return createPatchPublisher(run, "gh", review.qualified, upstream && push);
 }
 
 type GitHubRepository = ReturnType<typeof githubRepository>;
-const githubProject = /^[\w-]+\/[\w.-]+$/u;
+// Removing .git must not leave a dot segment as the repository name.
+const githubProject = /^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/u;
 
 // URL.host omits the default HTTPS port. Match it for HOST and HOST/OWNER/REPO.
 function normalizeGitHubSelection(value: string | undefined) {
@@ -109,20 +115,53 @@ function normalizeGitHubSelection(value: string | undefined) {
     .replace(/^([^:/]+|\[[^\]]+\]):443(?=$|\/[^/]+\/[^/]+$)/u, "$1");
 }
 
-function githubRepository(remote: string) {
+// Check the literal transport spelling before using URL's normalized host or path.
+function parsePublicationRemote(remote: string): GitRemote {
   const parsed = parseGitRemote(remote);
-  const project = parsed?.path.replace(/\/$/u, "").replace(/\.git$/iu, "");
-  if (
-    !parsed ||
-    !project ||
-    !githubProject.test(project) ||
-    parsed.url.search ||
-    parsed.url.hash ||
-    !(isGitSsh(parsed.url.protocol) || parsed.url.protocol === "https:")
-  )
+  if (!parsed)
     throw new Error("Expected a GitHub or GitLab repository URL for origin.");
+  const invalid = "Expected an unambiguous repository URL for origin.";
+  if (/[\x00-\x1f\x7f]/u.test(remote)) throw new Error(invalid);
+  if (parsed.scpStyle) {
+    // Git treats a leading bracketed login as the host. A bare IPv6
+    // host also starts with "[" but has no username. SCP path bytes
+    // are literal and must keep their meaning when passed as a URL.
+    if (
+      (remote.startsWith("[") && parsed.url.username !== "") ||
+      isWindowsGitDrive(remote) ||
+      parsed.path.startsWith(":") ||
+      /[%?#\\]/u.test(parsed.path) ||
+      /(?:^|\/)\.{1,2}(?:\/|$)/u.test(parsed.path)
+    )
+      throw new Error(invalid);
+    return parsed;
+  }
+  const address =
+    /^[a-z][a-z\d+.-]*:\/\/(?:([^/@?#]*)@)?([^/@?#]+)\/([^?#]*)$/u.exec(remote);
+  if (!address || /[\\ ]/u.test(remote)) throw new Error(invalid);
+  const [, user, host, path] = address;
+  if (isGitSsh(parsed.url.protocol) || parsed.url.protocol === "git:") {
+    // Git decodes the authority before splitting it into login, host and path.
+    const login = gitTransportBytes(user ?? "", false);
+    if (
+      /[/\\@:#?\x00-\x20\x7f]/u.test(login) ||
+      login.startsWith("[") ||
+      host!.includes("%") ||
+      path !== parsed.path
+    )
+      throw new Error(invalid);
+  } else if (invalidGitHttpRemote(remote)) throw new Error(invalid);
+  return parsed;
+}
+
+function githubRepository({ url, path }: GitRemote) {
+  const project = path.replace(/\/$/u, "").replace(/\.git$/iu, "");
+  if (
+    !githubProject.test(project) ||
+    !(isGitSsh(url.protocol) || url.protocol === "https:")
+  )
+    throw new Error("Expected an unambiguous repository URL for origin.");
   // Only HTTPS ports select the API endpoint. SSH ports select Git transport.
-  const { url } = parsed;
   const transportHost = (
     url.protocol === "https:" ? url.host : url.hostname
   ).toLowerCase();
@@ -140,6 +179,15 @@ function githubRepository(remote: string) {
     project,
     qualified: host + "/" + project,
   };
+}
+
+function gitlabProjectUrl({ url, path, scpStyle }: GitRemote) {
+  // glab authenticates separately. Never put HTTP userinfo in its argv.
+  const project =
+    url.protocol === "https:" || url.protocol === "http:"
+      ? url.origin + url.pathname
+      : url.href;
+  return scpStyle ? `${project}/${path}` : project;
 }
 
 function sameGitHubProject(
@@ -225,101 +273,48 @@ function existingReview(
   return "";
 }
 
-function createGitHubPatchPublisher(
+function createPatchPublisher(
   run: RunPatchReviewCommand,
+  command: "gh" | "glab",
   repository: string,
   fork?: GitHubRepository,
 ): PatchReviewPublisher {
-  return {
-    label: "Pull request",
-    findExisting: async (branch, commit) =>
-      existingReview(
-        await run("gh", [
-          "pr",
-          "list",
-          "--head",
-          branch,
-          "--state",
-          "all",
-          "--limit",
-          String(reviewPageSize),
-          "--json",
-          fork
-            ? "url,headRefOid,headRepositoryOwner,headRepository,state"
-            : "url,headRefOid,isCrossRepository,state",
-          "--repo",
-          repository,
-        ]),
-        commit,
-        false,
-        fork,
-      ),
-    createDraft: ({ branch, title, body }) =>
-      run("gh", [
-        "pr",
-        "create",
-        "--draft",
-        "--head",
-        fork ? fork.owner + ":" + branch : branch,
-        "--title",
-        title,
-        "--body",
-        body,
-        "--repo",
-        repository,
-      ]),
-  };
-}
+  const gitlab = command === "glab";
+  const review = (...args: string[]) =>
+    run(command, [gitlab ? "mr" : "pr", ...args, "--repo", repository]);
 
-export function createGitLabPatchPublisher({
-  project,
-  run,
-}: {
-  /** Review project URL, independent of the Git push destination. */
-  project: string;
-  run: RunPatchReviewCommand;
-}): PatchReviewPublisher {
-  const remote = parseGitRemote(project);
-  const repository = remote?.scpStyle
-    ? `${remote.url}/${remote.path}`
-    : project;
+  const limit = String(reviewPageSize);
+  const fields = fork
+    ? "url,headRefOid,headRepositoryOwner,headRepository,state"
+    : "url,headRefOid,isCrossRepository,state";
+  const filter = gitlab ? ["--all", "--source-branch"] : ["--head"];
+  const listOptions = gitlab
+    ? ["--per-page", limit, "--output", "json"]
+    : ["--state", "all", "--limit", limit, "--json", fields];
+
   return {
-    label: "Merge request",
-    findExisting: async (branch, commit) =>
-      existingReview(
-        await run("glab", [
-          "mr",
-          "list",
-          "--all",
-          "--source-branch",
-          branch,
-          "--per-page",
-          String(reviewPageSize),
-          "--output",
-          "json",
-          "--repo",
-          repository,
-        ]),
-        commit,
-        true,
-      ),
-    createDraft: ({ branch, title, body }) =>
-      run("glab", [
-        "mr",
+    label: gitlab ? "Merge request" : "Pull request",
+    async findExisting(branch, commit) {
+      const raw = await review("list", ...filter, branch, ...listOptions);
+      return existingReview(raw, commit, gitlab, fork);
+    },
+    createDraft({ branch, title, body }) {
+      const head = gitlab
+        ? [repository, "--source-branch", branch]
+        : [fork ? fork.owner + ":" + branch : branch];
+      const description = gitlab
+        ? ["--description", gitlabPatchDescription(body), "--yes"]
+        : ["--body", body];
+      return review(
         "create",
         "--draft",
         "--head",
-        repository,
-        "--source-branch",
-        branch,
+        ...head,
         "--title",
         title,
-        "--description",
-        gitlabPatchDescription(body),
-        "--yes",
-        "--repo",
-        repository,
-      ]),
+        ...description,
+      );
+    },
   };
 }
 
@@ -334,24 +329,23 @@ function gitlabPatchDescription(body: string): string {
 }
 
 export function isGitLabRemote(remote: string, environment: NodeJS.ProcessEnv) {
-  const host = remoteHost(remote);
+  return isGitLabRepository(parseGitRemote(remote), environment);
+}
+
+function isGitLabRepository(
+  parsed: GitRemote | undefined,
+  environment: NodeJS.ProcessEnv,
+) {
+  if (!parsed || (parsed.scpStyle && parsed.path.startsWith("/"))) return false;
+  const host = parsed.url.hostname.toLowerCase();
+  if (host === "gitlab.com") return true;
   const gitlabHost =
     environment["GITLAB_HOST"] ||
     environment["GITLAB_URI"] ||
     environment["GL_HOST"];
-  return (
-    host === "gitlab.com" ||
-    (host !== undefined &&
-      gitlabHost !== undefined &&
-      host ===
-        remoteHost(
-          gitlabHost.includes("://") ? gitlabHost : `https://${gitlabHost}`,
-        ))
+  if (!gitlabHost) return false;
+  const configured = new URL(
+    gitlabHost.includes("://") ? gitlabHost : `https://${gitlabHost}`,
   );
-}
-
-function remoteHost(remote: string): string | undefined {
-  const parsed = parseGitRemote(remote);
-  if (parsed?.scpStyle && parsed.path.startsWith("/")) return undefined;
-  return parsed?.url.hostname.toLowerCase();
+  return host === configured.hostname.toLowerCase();
 }
