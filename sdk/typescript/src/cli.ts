@@ -3779,7 +3779,7 @@ function handleDisconnectedResize(error: NodeJS.ErrnoException): void {
 export async function runCli(
   argv: readonly string[] = process.argv.slice(2),
 ): Promise<number> {
-  await useEnvironmentProxy(process.env);
+  await useEnvironmentProxy();
   let signInInterrupted = false;
   const exitCode = await main(
     argv,

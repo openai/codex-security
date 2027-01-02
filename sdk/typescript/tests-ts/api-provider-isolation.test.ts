@@ -1564,6 +1564,7 @@ test.each([
       HackerOne_Api_Username: "synthetic-identifier",
       OPENROUTER_API_KEY: "synthetic-openrouter-key",
       XAI_API_KEY: "synthetic-xai-key",
+      HTTPS_PROXY: "http://127.0.0.1:1",
       NO_PROXY: "example.invalid",
     };
     await mkdir(environment.CODEX_HOME, { mode: 0o700 });
@@ -1599,6 +1600,7 @@ test.each([
           repositoryRevision: async () => "deadbeef",
           createCodex: async (options) => {
             const worker = await workerRuntimeSettings(options.env!);
+            expect(options.env!["HTTPS_PROXY"]).toBe(environment.HTTPS_PROXY);
             const keys = Object.keys({ ...options.env, ...worker.environment });
             if (provider === "openai") {
               const key = "shell_environment_policy.set.EXPLICIT";

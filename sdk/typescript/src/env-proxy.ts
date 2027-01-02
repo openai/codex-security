@@ -1,38 +1,68 @@
+import { globalAgent } from "node:http";
+import { isIP } from "node:net";
+import { asRecord } from "./record.js";
 import { environmentEntry } from "./auth.js";
 import { errorMessage } from "./errors.js";
 import { CLI_NAME } from "./version.js";
 
-/** Read one scheme's proxy and the bypass list from the environment. */
-export function environmentProxy(
-  environment: NodeJS.ProcessEnv,
-  name: "HTTP_PROXY" | "HTTPS_PROXY",
-) {
-  const setting = (key: string) =>
+function setting(environment: NodeJS.ProcessEnv, key: string) {
+  return (
     environmentEntry(environment, key) ??
     environmentEntry(environment, key.toLowerCase()) ??
-    "";
-  const proxy = setting(name) || setting("ALL_PROXY");
-  const bypass = setting("NO_PROXY");
-  return {
-    uri:
-      proxy && !proxy.includes("://")
-        ? `http://${proxy}`
-        : proxy.replace(/^socks5h:/i, "socks5:"),
-    noProxy: bypass.split(/[,\s]/).includes("*") ? "*" : bypass,
-  };
+    ""
+  );
 }
 
-/** Node's fetch ignores proxy variables unless NODE_USE_ENV_PROXY is set. */
-export async function useEnvironmentProxy(environment: NodeJS.ProcessEnv) {
-  if (environment["NODE_USE_ENV_PROXY"] === "1") return;
-  const { uri, noProxy } = environmentProxy(environment, "HTTPS_PROXY");
-  if (!uri) return;
-  const { EnvHttpProxyAgent, setGlobalDispatcher } =
+function proxyUrl(environment: NodeJS.ProcessEnv, secure: boolean) {
+  return (
+    setting(environment, secure ? "HTTPS_PROXY" : "HTTP_PROXY") ||
+    setting(environment, "ALL_PROXY")
+  );
+}
+
+export async function environmentProxy(
+  environment: NodeJS.ProcessEnv,
+  secure: boolean,
+  trust?: { ca: string[] },
+) {
+  const { EnvHttpProxyAgent, Pool, buildConnector } =
     await import("undici/index.js");
+  const proxy = proxyUrl(environment, secure);
+  const uri =
+    proxy && !proxy.includes("://")
+      ? `http://${proxy}`
+      : proxy.replace(/^socks5h:/i, "socks5:");
+  const noProxy = setting(environment, "NO_PROXY");
+  // Empty values keep Undici from inheriting another scan's process settings.
+  return new EnvHttpProxyAgent({
+    httpProxy: secure ? "" : uri,
+    httpsProxy: secure ? uri : "",
+    noProxy,
+    ...(trust && { connect: trust, requestTls: trust }),
+    // Setting proxyTls also enables TLS on plain SOCKS proxies.
+    clientFactory(origin, options) {
+      if (origin.protocol !== "https:") return new Pool(origin, options);
+      const connect = buildConnector(trust ?? {});
+      return new Pool(origin, {
+        connect(options, callback) {
+          // Undici forces the proxy host into SNI. Keep the IP for SAN verification only.
+          if (isIP(options.hostname)) delete options.servername;
+          connect(options, callback);
+        },
+      });
+    },
+  });
+}
+
+export async function useEnvironmentProxy() {
+  if (!proxyUrl(process.env, true)) return;
+  // Node sets proxyEnv for both NODE_USE_ENV_PROXY and --use-env-proxy
+  // (including NODE_OPTIONS). Keep its HTTP and HTTPS routing together.
+  if ("options" in globalAgent && asRecord(globalAgent.options)?.["proxyEnv"])
+    return;
+  const { setGlobalDispatcher } = await import("undici/index.js");
   try {
-    setGlobalDispatcher(
-      new EnvHttpProxyAgent({ httpProxy: "", httpsProxy: uri, noProxy }),
-    );
+    setGlobalDispatcher(await environmentProxy(process.env, true));
   } catch (error) {
     // Offline commands still work with a proxy that only other tools support.
     process.stderr.write(

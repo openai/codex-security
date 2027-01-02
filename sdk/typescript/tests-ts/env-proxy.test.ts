@@ -24,7 +24,7 @@ test("the CLI sends its own HTTPS requests through the environment proxy", async
   proxy.listen(0, "127.0.0.1");
   await once(proxy, "listening");
 
-  const { stderr } = await runCommand(
+  const { status, stderr } = await runCommand(
     nodeCommand().command,
     [await buildNodeModule("src/cli.ts"), "dependency", "alerts", "."],
     {
@@ -39,25 +39,30 @@ test("the CLI sends its own HTTPS requests through the environment proxy", async
     },
   );
 
+  expect(status).toBe(2);
   expect(stderr).toContain("Could not load OSV advisories");
   expect([...tunnels]).toEqual([
     "osv-vulnerabilities.storage.googleapis.com:443",
   ]);
 });
 
-test("the CLI still runs with a proxy it cannot use", async () => {
-  const { status, stderr } = await runCommand(
-    nodeCommand().command,
-    [await buildNodeModule("src/cli.ts"), "--version"],
-    {
-      env: {
-        PATH: process.env["PATH"],
-        SystemRoot: process.env["SystemRoot"],
-        ALL_PROXY: "socks4://user:secret@127.0.0.1:1",
+test.each([undefined, "--use-env-proxy"])(
+  "leaves native proxy settings alone with NODE_OPTIONS=%p",
+  async (NODE_OPTIONS) => {
+    const { status, stderr } = await runCommand(
+      nodeCommand().command,
+      [await buildNodeModule("src/cli.ts"), "--version"],
+      {
+        env: {
+          PATH: process.env["PATH"],
+          SystemRoot: process.env["SystemRoot"],
+          NODE_OPTIONS,
+          ALL_PROXY: "socks4://user:secret@127.0.0.1:1",
+        },
       },
-    },
-  );
-  expect(status, stderr).toBe(0);
-  expect(stderr).toContain("Ignoring the proxy from HTTPS_PROXY or ALL_PROXY");
-  expect(stderr).not.toContain("secret");
-});
+    );
+    expect(status, stderr).toBe(0);
+    expect(stderr.includes("Ignoring the proxy")).toBe(!NODE_OPTIONS);
+    expect(stderr).not.toContain("secret");
+  },
+);
