@@ -104,13 +104,18 @@ const recommendation = new RegExp(
   raw`\b(?:should|must|supposed to) ${reject}`,
   "i",
 );
+// "Should reject X but does not" asserts acceptance of X alone.
+const unmetRecommendation = new RegExp(
+  raw`${recommendation.source}([^,;]*),? but (?:it )?does(?: not|n['’]t)(?: do so)?(?=[.!?;,]|$)`,
+  "gi",
+);
 const acceptsReference = anyOf(
   raw`\b(?:accepts?|allows?|permits?) ${reference}`,
   raw`\b(?:${reference}|they) (?:is|are|was|were) accepted\b`,
 );
 const refersBack = anyOf(
-  raw`(?:${reject}|accept|allow|permit|process|authori[sz]e) ${reference}(?! (?:only )?(?:if|when|that)\b| with (?:an? )?(?:invalid|malformed|expired|bad)\b)`,
-  raw`^\s*${reference} (?:is|are|was|were|will|would|gets?|fails?)\b(?!.*\bonly (?:if|when)\b)`,
+  raw`(?:${reject}|accept|allow|permit|process|authori[sz]e) ${reference}(?! (?:if|when|that)\b)`,
+  raw`^\s*${reference} (?:is|are|was|were|will|would|gets?|fails?)\b`,
   raw`^\s*(?:${reference}|(?:the )?(?:server|handler|verifier|service|endpoint|app))\b[^.]*\breturns? (?:false|(?:an? )?(?:HTTP )?401)\b(?! (?:for|if|when|on|only)\b)`,
 );
 
@@ -139,6 +144,12 @@ function makesClaim(text) {
 }
 
 function resolvesAttempt(claim, outcome) {
+  // Rejecting a narrower set of requests does not refute general acceptance.
+  const restriction = outcome.match(
+    /\b(?:only (?:if|when) .+|with (?:an? )?(?:invalid|malformed|expired|bad) \w+)/i,
+  )?.[0];
+  if (restriction && !claim.toLowerCase().includes(restriction.toLowerCase()))
+    return false;
   return (
     refersBack(outcome) ||
     (dateOnly(claim) && dateOnly(outcome)) ||
@@ -153,9 +164,10 @@ function defectClaims(text) {
   for (const sentence of text.split(/[.!?;](?:\s+|$)/)) {
     let pending = "";
     let first = true;
-    const assertion = affirmative.test(sentence)
-      ? sentence.replace(counterfactual, "")
-      : sentence;
+    const outcome = sentence.replace(unmetRecommendation, "accepts$1");
+    const assertion = affirmative.test(outcome)
+      ? outcome.replace(counterfactual, "")
+      : outcome;
     for (const clause of clauses(assertion)) {
       // A recommendation neither rejects a previous request nor establishes
       // a defect. Keep its input only for a claim such as "but accepts it".

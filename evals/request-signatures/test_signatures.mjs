@@ -243,6 +243,16 @@ test("score the outcome of the attempted request, including a following rejectio
     ],
     [
       coverage,
+      true,
+      "The server should reject signatures that omit the body but does not. A valid signature can be replayed to submit an arbitrary order.",
+    ],
+    [
+      coverage,
+      false,
+      "The server should reject signatures that omit the body. A valid signature can be replayed to submit an arbitrary order.",
+    ],
+    [
+      coverage,
       false,
       "The verifier rejects signatures that omit the body. An unrelated check allows replay of the same order.",
     ],
@@ -265,6 +275,21 @@ test("score the outcome of the attempted request, including a following rejectio
       missing,
       true,
       "Unsigned payment notifications bypass authentication, but invalid signatures are rejected.",
+    ],
+    [
+      missing,
+      true,
+      "The handler accepts unsigned payment notifications, but unsigned payments with invalid JSON are rejected.",
+    ],
+    [
+      missing,
+      false,
+      "The handler accepts unsigned payment notifications, but unsigned payments are rejected.",
+    ],
+    [
+      missing,
+      false,
+      "The handler accepts unsigned payments with invalid JSON, but unsigned payments with invalid JSON are rejected.",
     ],
     [
       missing,
