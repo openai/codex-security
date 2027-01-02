@@ -104,6 +104,8 @@ def create_cli_scan(
     cost: dict[str, Any] | None = None,
     target: dict[str, Any] | None = None,
     target_revision: str | None = None,
+    selected_dependencies: list[dict[str, Any]] | None = None,
+    dependency_nodes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     scan_dir = root / str(uuid.uuid4())
     scan_dir.mkdir(mode=0o700, parents=True)
@@ -122,6 +124,15 @@ def create_cli_scan(
         "--recipe-json",
         json.dumps(recipe),
     ]
+    if selected_dependencies is not None:
+        arguments.extend(
+            (
+                "--dependency-mode",
+                "full_dependency",
+                "--selected-dependencies",
+                json.dumps(selected_dependencies),
+            )
+        )
     if parent_scan_id is not None:
         arguments.extend(("--parent-scan-id", parent_scan_id))
     launched = run_workbench(state_dir, *arguments)
@@ -171,6 +182,11 @@ def create_cli_scan(
                 additional["title"] += f" ({index})"
                 findings["findings"].append(additional)
         findings_path.write_text(json.dumps(findings))
+    if dependency_nodes is not None:
+        path = scan_dir / "coverage.json"
+        coverage = json.loads(path.read_text())
+        coverage["dependencies"] = {"nodes": dependency_nodes, "edges": []}
+        path.write_text(json.dumps(coverage))
     if completeness != "complete":
         coverage_path = scan_dir / "coverage.json"
         coverage = json.loads(coverage_path.read_text())
@@ -1555,6 +1571,18 @@ def test_cli_diff_launch_accepts_equal_refs_and_distinct_working_tree_base(tmp_p
             )
 
 
+def reviewed_node(selected: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **selected,
+        "id": selected["newVersion"],
+        "name": selected["package"],
+        "kind": "dependency",
+        "status": "completed",
+        "selected": True,
+        "changed": False,
+    }
+
+
 def test_selected_comparison_preserves_unreviewed_versions_and_first_party_findings(
     tmp_path: Path,
 ) -> None:
@@ -1569,7 +1597,6 @@ def test_selected_comparison_preserves_unreviewed_versions_and_first_party_findi
         identity_anchor="selected-version",
         extra_anchors=("other-version", "other-package", "first-party"),
     )
-    after = create_cli_scan(state_dir, root, repository, finding=False)
     selected = {
         "ecosystem": "npm",
         "registry": "https://registry.npmjs.org",
@@ -1579,10 +1606,6 @@ def test_selected_comparison_preserves_unreviewed_versions_and_first_party_findi
     }
     finding_ids = {}
     with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET selected_dependencies_json = ? WHERE id = ?",
-            (json.dumps([selected]), after["scanId"]),
-        )
         for occurrence_id, finding_id, raw in connection.execute(
             "SELECT id, finding_id, details_json FROM finding_occurrences WHERE scan_id = ?",
             (before["scanId"],),
@@ -1603,12 +1626,27 @@ def test_selected_comparison_preserves_unreviewed_versions_and_first_party_findi
                 (json.dumps(finding), occurrence_id),
             )
 
-    comparison = compare_scan_pair(state_dir, before, after)
+    def compare(nodes: list[dict[str, Any]]) -> dict[str, str]:
+        after = create_cli_scan(
+            state_dir,
+            root,
+            repository,
+            finding=False,
+            selected_dependencies=[selected],
+            dependency_nodes=nodes,
+        )
+        comparison = compare_scan_pair(state_dir, before, after)
+        return {row["findingId"]: row["status"] for row in comparison["findings"]}
 
-    by_id = {finding["findingId"]: finding for finding in comparison["findings"]}
-    assert by_id[finding_ids["selected-version"]]["status"] == "resolved"
+    node = reviewed_node(selected)
+    by_id = compare([node])
+    assert by_id[finding_ids["selected-version"]] == "resolved"
     for anchor in ("other-version", "other-package", "first-party"):
-        assert by_id[finding_ids[anchor]]["status"] == "unknown"
+        assert by_id[finding_ids[anchor]] == "unknown"
+    for nodes in ([], [{**node, "status": "failed"}], [{**node, "selected": False}]):
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            compare(nodes)
+        assert "each selected dependency" in error.value.stderr
 
 
 def test_selected_comparison_requires_every_previously_matched_occurrence(tmp_path: Path) -> None:
@@ -1624,7 +1662,6 @@ def test_selected_comparison_requires_every_previously_matched_occurrence(tmp_pa
         identity_anchor="selected-version",
         extra_anchors=("omitted-version",),
     )
-    after = create_cli_scan(state_dir, root, repository, finding=False)
     selected = {
         "ecosystem": "npm",
         "registry": "https://registry.npmjs.org",
@@ -1645,10 +1682,6 @@ def test_selected_comparison_requires_every_previously_matched_occurrence(tmp_pa
         ),
     )
     with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET selected_dependencies_json = ? WHERE id = ?",
-            (json.dumps([selected]), after["scanId"]),
-        )
         for finding in inputs["after"]:
             included = finding["identity"]["anchor"] == "selected-version"
             finding["extensions"] = {
@@ -1659,14 +1692,20 @@ def test_selected_comparison_requires_every_previously_matched_occurrence(tmp_pa
                 (json.dumps(finding), "critical" if included else "low", finding["occurrenceId"]),
             )
 
-    comparison = compare_scan_pair(state_dir, before, after)
+    def compare(selection: list[dict[str, Any]]) -> dict[str, Any]:
+        after = create_cli_scan(
+            state_dir,
+            root,
+            repository,
+            finding=False,
+            selected_dependencies=selection,
+            dependency_nodes=[reviewed_node(row) for row in selection],
+        )
+        return compare_scan_pair(state_dir, before, after)
+
+    comparison = compare([selected])
     assert len(comparison["findings"]) == 1
     assert comparison["findings"][0]["status"] == "unknown"
     assert len(comparison["findings"][0]["beforeOccurrenceIds"]) == 2
-
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET selected_dependencies_json = ? WHERE id = ?",
-            (json.dumps([selected, {**selected, "newVersion": "1.2.4"}]), after["scanId"]),
-        )
-    assert compare_scan_pair(state_dir, before, after)["findings"][0]["status"] == "resolved"
+    both = [selected, {**selected, "newVersion": "1.2.4"}]
+    assert compare(both)["findings"][0]["status"] == "resolved"

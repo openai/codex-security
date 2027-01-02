@@ -312,8 +312,16 @@ def merge_dependency_findings(
         for upstream in upstream_findings:
             if not isinstance(upstream, dict):
                 raise ValueError("Cloud dependency findings must be objects.")
-            for impact in matches:
-                candidate = local_finding(package, upstream, impact)
+            # Sites in the same file and project can share a finding identity.
+            # A safe installation must not hide another that executes the hook.
+            candidates = [local_finding(package, upstream, impact) for impact in matches]
+            priority = {"affected": 0, "inconclusive": 1, "not_affected": 2}
+            for candidate in sorted(
+                candidates,
+                key=lambda row: priority[
+                    row["extensions"]["dependency"]["applicationImpact"]["status"]
+                ],
+            ):
                 identity = candidate["identity"]
                 key = (identity["anchor"], identity["instance"])
                 if key in seen:
@@ -371,6 +379,8 @@ def dependency_inventory(
             raise ValueError(
                 "Selected dependencies must identify resolved packages in this discovery."
             )
+        if len(results_by_identity) != len(result_entries):
+            raise ValueError("Duplicate dependency results for the same selected package version.")
         if not set(results_by_identity).issubset(selected):
             raise ValueError(
                 "Cloud dependency results contain packages outside the requested selection."
@@ -537,20 +547,11 @@ def dependency_inventory(
     }
 
 
-def defer_missing_selected_results(
-    coverage: dict[str, Any], discovery: dict[str, Any], results: dict[str, Any]
-) -> None:
-    """Keep requested packages without a result visible as incomplete work."""
-    if "selectedDependencies" not in discovery:
-        return
-    received = {
-        dependency_identity(entry)
-        for entry in require_entries(results, "packages", "Cloud dependency results")
-    }
+def defer_incomplete_selected_results(coverage: dict[str, Any]) -> None:
     missing = [
-        entry
-        for entry in require_entries(discovery, "selectedDependencies", "Dependency selection")
-        if dependency_identity(entry) not in received
+        node
+        for node in coverage["dependencies"]["nodes"]
+        if node.get("selected") and node["status"] != "completed"
     ]
     if not missing:
         return
@@ -565,7 +566,7 @@ def defer_missing_selected_results(
                     "id": review_id,
                     "reason": (
                         f"Selected dependency {dependency['package']} {dependency['newVersion']} "
-                        "has no published-artifact result."
+                        f"has no completed published-artifact result ({dependency['status']})."
                     ),
                 }
             )
@@ -662,7 +663,7 @@ def main() -> None:
             discovery = read_object(Path(arguments.discovery), "Local dependency discovery")
             coverage = read_object(Path(arguments.coverage), "Canonical coverage")
             coverage["dependencies"] = dependency_inventory(discovery, impacts, results)
-            defer_missing_selected_results(coverage, discovery, results)
+            defer_incomplete_selected_results(coverage)
             defer_unknown_prior_findings(coverage, results, impacts)
         merged, unmapped = merge_dependency_findings(findings, results, impacts, coverage)
         findings_path.write_text(

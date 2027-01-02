@@ -534,6 +534,7 @@ def compare_scans(
     comparable = after_coverage.get("completeness") == "complete"
     before_findings = _scan_findings(connection, before["id"])
     after_findings = _scan_findings(connection, after["id"])
+    reviewed = completed_selection(after, after_coverage)
     matches = json.loads(cached["result_json"]) if cached is not None else None
     saved_matches = matches["matches"] if matches is not None else []
     occurrences = {
@@ -615,11 +616,11 @@ def compare_scans(
         ):
             status = "unknown"
             item["reason"] = "The affected path was excluded or outside the later scope."
-        elif not all(selected_scan_covers_finding(after, row) for row in previous_rows):
+        elif reviewed is not None and not all(
+            finding_dependency(row) in reviewed for row in previous_rows
+        ):
             status = "unknown"
-            item["reason"] = (
-                "The later scan reviewed only selected dependencies; this finding was outside that selection."
-            )
+            item["reason"] = "The later selection did not complete review of this finding."
         elif after["dependency_scan_target"] == "malware":
             previous_details = json.loads(previous["details_json"])
             if (
@@ -1095,25 +1096,37 @@ def _matching_input(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def selected_scan_covers_finding(scan: sqlite3.Row, occurrence: sqlite3.Row) -> bool:
-    """Do not resolve omitted dependency versions or first-party issues by absence."""
-    selected_json = scan["selected_dependencies_json"]
-    if selected_json is None:
-        return True
+def completed_selection(
+    scan: sqlite3.Row, coverage: dict[str, Any]
+) -> set[tuple[str, str, str, str | None, str]] | None:
+    """Return None for unrestricted scans and no credit for a mismatched selection."""
+    if scan["selected_dependencies_json"] is None:
+        return None
+    selected = {dependency_identity(row) for row in json.loads(scan["selected_dependencies_json"])}
+    reviewed = set()
+    for node in coverage.get("dependencies", {}).get("nodes", []):
+        if node.get("selected"):
+            if node["kind"] != "dependency" or node["status"] != "completed":
+                return set()
+            identity = dependency_identity(node)
+            if identity in reviewed:
+                return set()
+            reviewed.add(identity)
+    return reviewed if reviewed == selected else set()
+
+
+def finding_dependency(occurrence: sqlite3.Row) -> tuple[str, str, str, None, str] | None:
+    """Match a prior upgrade to the installed version in a selected scan."""
     details = json.loads(occurrence["details_json"])
     extensions = details.get("extensions", {})
     dependency = extensions.get("dependency") if isinstance(extensions, dict) else None
     if not isinstance(dependency, dict):
-        return False
+        return None
     try:
-        identity = dependency_identity(dependency)
+        ecosystem, registry, package, _, version = dependency_identity(dependency)
     except ValueError:
-        return False
-    for selected in json.loads(selected_json):
-        selected_identity = dependency_identity(selected)
-        if identity[:3] == selected_identity[:3] and identity[4] == selected_identity[4]:
-            return True
-    return False
+        return None
+    return ecosystem, registry, package, None, version
 
 
 APPLICATION_IMPACT_SQL = """

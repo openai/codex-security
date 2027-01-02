@@ -1598,6 +1598,14 @@ def complete_scan_locked(
                 else None
             ),
         )
+        coverage = prepared[4]
+        if (
+            coverage["completeness"] == "complete"
+            and scan_history.completed_selection(scan, coverage) == set()
+        ):
+            raise ContractError(
+                "Complete coverage requires a completed review of each selected dependency."
+            )
         add_warning()
         wrote = True
         manifest, findings, _ = _write_prepared_scan_finalization(prepared)

@@ -224,6 +224,39 @@ def test_application_impact_is_per_finding_and_preserves_package_severity(
     assert assessment["limitations"][0] in markdown
 
 
+def test_affected_site_wins_over_safe_install_in_same_project(tmp_path: Path) -> None:
+    safe = local_impacts()["dependencies"][0]
+    safe["findingAssessments"] = [
+        {
+            "upstreamFindingId": "dep_1234567890abcdef",
+            "status": "not_affected",
+            "summary": "Scripts disabled.",
+            "evidence": [
+                {
+                    "path": "build.yml",
+                    "startLine": 11,
+                    "code": "npm ci --ignore-scripts",
+                    "explanation": "Disabled.",
+                }
+            ],
+        }
+    ]
+    exposed = deepcopy(safe)
+    exposed["anchorStartLine"] = 23
+    exposed["findingAssessments"][0].update(
+        status="affected",
+        summary="Hook runs.",
+        evidence=[
+            {"path": "build.yml", "startLine": 23, "code": "npm ci", "explanation": "Enabled."},
+        ],
+    )
+    for sites in ([safe, exposed], [exposed, safe]):
+        document, _ = run_reporting(tmp_path, impacts={"dependencies": sites})
+        (finding,) = document["findings"]
+        assert finding["extensions"]["dependency"]["applicationImpact"]["status"] == "affected"
+        assert finding["locations"][0]["startLine"] == 23
+
+
 @pytest.mark.parametrize("status", ["affected", "not_affected"])
 def test_application_impact_without_evidence_remains_inconclusive(
     tmp_path: Path, status: str
@@ -998,7 +1031,8 @@ def test_selected_inventory_keeps_supporting_graph_outside_artifact_coverage(
     assert "not selected" in markdown
 
 
-def test_selected_inventory_defers_missing_requested_results(tmp_path: Path) -> None:
+@pytest.mark.parametrize("status", [None, "failed", "partial", "not_scanned"])
+def test_selected_inventory_defers_incomplete_results(tmp_path: Path, status: str | None) -> None:
     discovery, impacts, results, coverage = graph_documents()
     selected = results["packages"][0]
     discovery["selectedDependencies"] = [
@@ -1007,7 +1041,7 @@ def test_selected_inventory_defers_missing_requested_results(tmp_path: Path) -> 
             for field in ("ecosystem", "registry", "package", "oldVersion", "newVersion")
         }
     ]
-    results["packages"] = []
+    results["packages"] = [] if status is None else [{**selected, "status": status}]
     coverage["completeness"] = "complete"
     coverage["deferred"] = []
 
@@ -1019,7 +1053,7 @@ def test_selected_inventory_defers_missing_requested_results(tmp_path: Path) -> 
     assert len(observed["deferred"]) == 1
     assert selected["package"] in observed["deferred"][0]["reason"]
     assert selected["newVersion"] in observed["deferred"][0]["reason"]
-    assert "no published-artifact result" in observed["deferred"][0]["reason"]
+    assert (status or "not_scanned") in observed["deferred"][0]["reason"]
     nodes = observed["dependencies"]["nodes"]
     assert any(node.get("selected") is False for node in nodes)
     _, repeated, _ = run_inventory_reporting(
@@ -1042,6 +1076,10 @@ def test_selected_inventory_rejects_unrequested_result_packages(tmp_path: Path) 
         run_inventory_reporting(tmp_path, documents=(discovery, impacts, results, coverage))
 
     assert "outside the requested selection" in error.value.stderr
+    results["packages"] = [{**selected, "status": "failed"}, selected]
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        run_inventory_reporting(tmp_path, documents=(discovery, impacts, results, coverage))
+    assert "Duplicate dependency results" in error.value.stderr
 
 
 def test_reporting_requires_discovery_and_coverage_together(tmp_path: Path) -> None:
