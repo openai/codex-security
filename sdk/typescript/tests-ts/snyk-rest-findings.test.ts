@@ -144,11 +144,12 @@ test("reports the last HTTP error when the retried Snyk cursor is still throttle
 });
 
 test.each([
-  ["uat", "api.eu.snyk.io"],
-  ["sat", "https://api.eu.snyk.io"],
+  ["uat", "https://api.eu.snyk.io", "api.eu.snyk.io"],
+  ["sat", "https://api.eu.snyk.io", "https://api.eu.snyk.io"],
+  ["sat", "https://api.snykgov.io", "api.snykgov.io"],
 ])(
-  "an explicit regional Snyk %s token only reaches its own API",
-  async (kind, host) => {
+  "an explicit regional Snyk %s token only reaches its own API at %s",
+  async (kind, apiOrigin, host) => {
     const payload = Buffer.from(JSON.stringify({ h: host })).toString(
       "base64url",
     );
@@ -159,17 +160,17 @@ test.each([
     ).rejects.toThrow("token's API host");
     expect(api.calls).toBeEmpty();
     await api.collect(
-      { ...options, token },
+      { ...options, apiOrigin, token },
       {
         SNYK_TOKEN: token,
-        SNYK_API: options.apiOrigin,
+        SNYK_API: apiOrigin,
         SNYK_CFG_ENDPOINT: "https://api.snyk.io",
       },
     );
     expect(api.tokens).toEqual([`token ${token}`, `token ${token}`]);
     expect(api.calls.map(({ origin }) => origin)).toEqual([
-      options.apiOrigin,
-      options.apiOrigin,
+      apiOrigin,
+      apiOrigin,
     ]);
   },
 );

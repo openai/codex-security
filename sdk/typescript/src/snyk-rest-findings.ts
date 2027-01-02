@@ -73,6 +73,7 @@ const origins = new Set([
   "https://api.us.snyk.io",
   "https://api.eu.snyk.io",
   "https://api.au.snyk.io",
+  "https://api.snykgov.io",
 ]);
 // Some project origins name a provider, while app integrations identify a deployment.
 const githubDeployments = ["github-cloud", "github-server"];
