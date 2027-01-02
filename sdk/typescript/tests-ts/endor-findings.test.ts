@@ -459,6 +459,7 @@ test("requires the vendor producer and excludes inconsistent rule and vendor ide
       { rule: { index: 1 } },
       { rule: { guid: "other" } },
       { ruleId: "absent" },
+      { locations: [null] },
     ].map((fields, i) => ({
       ...result,
       ...fields,
@@ -471,7 +472,12 @@ test("requires the vendor producer and excludes inconsistent rule and vendor ide
     "finding-example-1",
   ]);
   expect(output.excluded.map((row) => row.position)).toEqual([
-    1, 2, 3, 4, 5, 6, 7,
+    1, 2, 3, 4, 5, 6, 7, 8,
+  ]);
+  expect(output.excluded.map((row) => row.source_finding_id)).toEqual([
+    null,
+    "missing-project",
+    ...Array.from({ length: 6 }, (_, i) => "invalid-" + i),
   ]);
   run.tool.driver.rules.push(run.tool.driver.rules[0]!);
   expect(normalizeEndorSarif(sarif).excluded[0]!.reason).toContain(
