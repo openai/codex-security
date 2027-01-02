@@ -32,6 +32,7 @@ describe("scan import", () => {
     ["sync", undefined, 0],
     ["async", undefined, 0],
     ["async", "SIGINT", 130],
+    ["sync", "SIGTERM", 143],
     ["working", "SIGTERM", 143],
   ] as const)(
     "preserves the import outcome with %s diagnostics and %s",

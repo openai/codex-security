@@ -4000,33 +4000,29 @@ export async function main(
   const withTerminalSignal: typeof withSignal = (run) =>
     withTerminalErrorsHandled(errorOutput, () => withSignal(run));
   const runImport = (options: ImportScanOptions) =>
-    withTerminalSignal(async (signal): Promise<ScanOutcome> => {
+    withSignal(async (signal): Promise<ScanOutcome> => {
       try {
         const result = await (dependencies.importScan ?? importScan)(
           { ...options, signal },
           {
             environment: dependencies.environment,
-            onWarning: (warning) => {
-              errorOutput.write(
-                `${CLI_NAME}: warning: ${diagnosticValue(warning)}\n`,
-              );
-            },
+            onWarning: (warning) =>
+              writeCommandError(`warning: ${diagnosticValue(warning)}`),
           },
         );
         if ("dryRun" in result) return { exitCode: 0, data: { ...result } };
-        try {
-          errorOutput.write(
-            `Imported ${formatItemCount(result.findings.findings.length, "finding")} as scan ${result.manifest.scan.id}.\n` +
-              `Artifacts: ${result.scanDir}\n`,
-          );
-        } catch {}
+        writeOptionalDiagnostic(
+          errorOutput,
+          `Imported ${formatItemCount(result.findings.findings.length, "finding")} as scan ${result.manifest.scan.id}.\n` +
+            `Artifacts: ${result.scanDir}\n`,
+        );
         return { exitCode: 0, data: result.toJSON() };
       } catch (error) {
         const interrupted = interruptedExitCode(signal);
         const message = interrupted
           ? "Scan import canceled."
           : errorMessage(error);
-        errorOutput.write(`${CLI_NAME}: ${diagnosticValue(message)}\n`);
+        writeCommandError(diagnosticValue(message));
         return { exitCode: interrupted ?? 2, error: message };
       }
     });
@@ -4043,9 +4039,7 @@ export async function main(
         return result;
       } catch (error) {
         const interrupted = interruptedExitCode(signal);
-        errorOutput.write(
-          `${CLI_NAME}: ${interrupted ? canceled : diagnosticValue(error)}\n`,
-        );
+        writeCommandError(interrupted ? canceled : diagnosticValue(error));
         exitCode = interrupted ?? 2;
         throw error;
       }
@@ -4536,7 +4530,7 @@ export async function main(
           );
         } catch (error) {
           exitCode = interruptedExitCode(signal) ?? 2;
-          errorOutput.write(`${CLI_NAME}: ${diagnosticValue(error)}\n`);
+          writeCommandError(diagnosticValue(error));
           throw error;
         }
       });
@@ -6268,9 +6262,7 @@ export async function main(
           ? `${provider} import ${interrupted === 130 ? "canceled" : "terminated"}.`
           : message;
         const github = provider === "GitHub" || provider === "GitHub advisory";
-        errorOutput.write(
-          `${CLI_NAME}: ${github ? diagnostic : escapeTerminalText(diagnostic)}\n`,
-        );
+        writeCommandError(github ? diagnostic : escapeTerminalText(diagnostic));
         // GitHub code scanning reports an Incur error even without --full-output.
         if (provider !== "GitHub") {
           if (!fullOutput) return;
@@ -9811,7 +9803,7 @@ export async function main(
             const interrupted = interruptedExitCode(signal);
             if (interrupted) {
               exitCode = interrupted;
-              errorOutput.write(`${CLI_NAME}: Feedback upload canceled.\n`);
+              writeCommandError("Feedback upload canceled.");
             }
             throw error;
           }
