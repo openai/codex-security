@@ -4,6 +4,7 @@ import { runCodexSkillCommand } from "../../src/cli.js";
 import { capture } from "../cli-fixtures.js";
 import { inlineToml, type JsonObject } from "../../src/config.js";
 import { resolveCodexCommand } from "../../src/runtime.js";
+import { loopbackCodexEnvironment } from "./loopback-model.js";
 
 // App-server protocol tests inject a trusted fixture command. Production
 // runners start without a pinned command and must validate the installation.
@@ -46,19 +47,14 @@ export const nativeSkillArgs = [
 
 export function nativeSkillEnvironment(root: string) {
   return {
-    ...Object.fromEntries(
-      Object.entries(process.env).filter(([name]) =>
-        /^(path|systemroot|comspec|temp|tmp|tmpdir)$/iu.test(name),
-      ),
-    ),
-    CODEX_HOME: join(root, "ambient"),
+    ...loopbackCodexEnvironment(join(root, "ambient")),
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
     SYNTHETIC_NATIVE_CODEX: resolveCodexCommand({}).command,
   };
 }
 
 export async function runNativeSkill(
-  command: "patch" | "verify-fix",
+  command: "patch" | "verify-fix" | "assess-patch-risk",
   directory: string,
   environment: NodeJS.ProcessEnv,
   overrides: JsonObject = {},
@@ -80,7 +76,8 @@ export async function runNativeSkill(
       ]),
     ],
     {
-      command,
+      command: command === "assess-patch-risk" ? "patch" : command,
+      ...(command === "assess-patch-risk" && { telemetryCommand: command }),
       auth: options.auth ?? "auto",
       modelProvider: options.modelProvider,
       codexOverrides: overrides,
@@ -92,7 +89,7 @@ export async function runNativeSkill(
         prompt: "Synthetic finding",
         threadSource:
           command === "patch" ? "security_remediation" : "security_validation",
-        ...(command === "verify-fix" ? { sandbox: "read-only" as const } : {}),
+        ...(command !== "patch" && { sandbox: "read-only" as const }),
       },
     },
     { command: process.execPath },
