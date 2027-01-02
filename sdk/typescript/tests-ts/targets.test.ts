@@ -729,7 +729,7 @@ describe("scan target normalization", () => {
     await expect(check()).rejects.toThrow(/clean repository checkout/u);
   });
 
-  test("validates a populated submodule with its own Git settings", async () => {
+  async function submoduleCheckout(path: string) {
     const repo = await repository();
     const source = await repository("child");
     git(
@@ -739,15 +739,23 @@ describe("scan target normalization", () => {
       "submodule",
       "add",
       source,
-      "child",
+      path,
     );
     git(repo, "commit", "-m", "add child");
     const target = await normalizeTarget(
       repo,
       DiffTarget.refs({ base: "HEAD" }),
     );
-    await validateCommittedDiffCheckout(repo, target);
-    const child = join(repo, "child");
+    return {
+      repo,
+      child: join(repo, path),
+      check: () => validateCommittedDiffCheckout(repo, target),
+    };
+  }
+
+  test("validates a populated submodule with its own Git settings", async () => {
+    const { child, check } = await submoduleCheckout("child");
+    await check();
     const attributes = git(
       child,
       "rev-parse",
@@ -758,18 +766,14 @@ describe("scan target normalization", () => {
     await writeFile(attributes, "*.ts filter=fixture\n");
     git(child, "config", "filter.fixture.clean", "echo called > filter.result");
     await utimes(join(child, "src/app.ts"), new Date(0), new Date(0));
-    await expect(validateCommittedDiffCheckout(repo, target)).rejects.toThrow();
+    await expect(check()).rejects.toThrow();
     expect(existsSync(join(child, "filter.result"))).toBe(false);
     git(child, "config", "--unset", "filter.fixture.clean");
     git(child, "update-index", "--assume-unchanged", "src/app.ts");
     await writeFile(join(child, "src/app.ts"), "changed");
-    await expect(validateCommittedDiffCheckout(repo, target)).rejects.toThrow(
-      /assume-unchanged/u,
-    );
+    await expect(check()).rejects.toThrow(/assume-unchanged/u);
     git(child, "update-index", "--skip-worktree", "src/app.ts");
-    await expect(validateCommittedDiffCheckout(repo, target)).rejects.toThrow(
-      /full repository checkout/u,
-    );
+    await expect(check()).rejects.toThrow(/full repository checkout/u);
   });
 
   test.each([
@@ -778,36 +782,17 @@ describe("scan target normalization", () => {
   ])(
     "validates a submodule whose folder differs from Git's path in %s",
     async (_difference, recorded, stored) => {
-      const repo = await repository();
-      const child = join(repo, recorded, "child");
-      git(
-        repo,
-        "-c",
-        "protocol.file.allow=always",
-        "submodule",
-        "add",
-        await repository("child"),
+      const { repo, child, check } = await submoduleCheckout(
         `${recorded}/child`,
       );
-      git(repo, "commit", "-m", "add child");
       await rename(join(repo, recorded), join(repo, "moved"));
       await rename(join(repo, "moved"), join(repo, stored));
-      const target = await normalizeTarget(
-        repo,
-        DiffTarget.refs({ base: "HEAD" }),
-      );
-      // On disks that distinguish these names the tracked checkout is missing.
-      if (!existsSync(child)) {
-        await expect(
-          validateCommittedDiffCheckout(repo, target),
-        ).rejects.toThrow(/clean repository checkout/u);
-        return;
+      // Distinct spellings leave a missing checkout. Aliases must still detect edits.
+      if (existsSync(child)) {
+        await check();
+        await writeFile(join(child, "src/app.ts"), "changed");
       }
-      await validateCommittedDiffCheckout(repo, target);
-      await writeFile(join(child, "src/app.ts"), "changed");
-      await expect(validateCommittedDiffCheckout(repo, target)).rejects.toThrow(
-        /clean repository checkout/u,
-      );
+      await expect(check()).rejects.toThrow(/clean repository checkout/u);
     },
   );
 

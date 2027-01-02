@@ -4,7 +4,7 @@ import { requestMetadata } from "./support/request-metadata.js";
 import { codexWithRun, recordingCodex } from "./support/codex.js";
 import { createCliTest } from "./support/cli-run.js";
 import { nodeCommand } from "./support/shell.js";
-import { git } from "./git-fixture.js";
+import { git, initGitFixture } from "./git-fixture.js";
 import { commit } from "./support/multiscan.js";
 import { resolving } from "./support/promises.js";
 import { ok } from "node:assert/strict";
@@ -1888,34 +1888,20 @@ test.each(["outside", "inside"])(
   "rejects a parent linked to a folder %s the repository before reading a nested Git index",
   async (place) => {
     const { root, repository } = await fixture();
-    git(repository, "init", "-q");
-    const revision = commit(repository);
-    git(
-      repository,
-      "update-index",
-      "--add",
-      "--cacheinfo",
-      `160000,${revision},libs/payments`,
-    );
-    const linked = join(
-      place === "inside" ? repository : root,
-      "linked",
-      "payments",
-    );
-    await writeFile(join(repository, ".git", "info", "exclude"), "linked/\n");
-    await mkdir(linked, { recursive: true });
-    git(linked, "init", "-q");
-    // Reading this index would fail with a Git error instead of rejecting the link.
-    await writeFile(join(linked, ".git", "index"), "broken index");
+    const libs = join(repository, "libs");
+    const linked = join(place === "inside" ? repository : root, "linked");
+    initGitFixture(join(libs, "payments"), { "refund.ts": "" });
+    initGitFixture(repository, { ".gitignore": "linked/\n" });
+    await rename(libs, linked);
+    // Reading the nested index would produce a Git error instead.
+    await writeFile(join(linked, "payments/.git/index"), "broken index");
     await symlink(
-      dirname(linked),
-      join(repository, "libs"),
+      linked,
+      libs,
       process.platform === "win32" ? "junction" : "dir",
     );
     await expect(
-      planComponents(repository, {
-        codex: fakeCodex(() => ({ components: pair })),
-      }),
+      planFromProposal(repository, { components: pair }),
     ).rejects.toThrow("submodule path is linked");
   },
 );
@@ -1923,14 +1909,9 @@ test.each(["outside", "inside"])(
 test("honors nested checkout exclusions after a case-only rename", async () => {
   const { repository } = await fixture();
   const nested = join(repository, "Libs", "payments");
-  const tools = join(nested, "tools");
-  await mkdir(tools, { recursive: true });
-  await writeFile(join(tools, "build.ts"), "export {};\n");
-  await writeFile(join(nested, "refund.ts"), "export {};\n");
-  for (const directory of [tools, nested, repository]) {
-    git(directory, "init", "-q");
-    commit(directory);
-  }
+  initGitFixture(join(nested, "tools"), { "build.ts": "" });
+  initGitFixture(nested, { "refund.ts": "" });
+  initGitFixture(repository, {});
   await rename(join(repository, "Libs"), join(repository, "moved"));
   await rename(join(repository, "moved"), join(repository, "libs"));
   const otherPaths = async (exclude: string) => {

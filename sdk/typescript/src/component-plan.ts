@@ -76,25 +76,24 @@ export async function normalizeComponentPlan(
 }
 
 export async function planComponents(
-  repository: string,
+  root: string,
   options: ComponentPlanningOptions = {},
 ): Promise<ComponentPlan> {
-  const scope = await normalizeScanScope(
-    repository,
+  const { signal } = options;
+  const { repository, storedPath, excludePaths } = await normalizeScanScope(
+    root,
     "repository",
     options.excludePaths,
-    options.signal,
+    signal,
   );
-  repository = scope.repository;
-  // Git lists raw bytes. Match ancestors before requiring descendant names
-  // to be valid UTF-8, including any on-disk spellings from the scan scope.
-  const excluded = new Set(scope.excludePaths.map(pathBytes));
-  const skip = excluded.size
-    ? (path: string) => coveredPath(path, excluded)
-    : undefined;
-  const files = (
-    await inventoryFiles(repository, scope.storedPath, skip, options.signal)
-  ).sort();
+  // Match raw Git paths before decoding potentially invalid descendant names.
+  const excluded = new Set(excludePaths.map(pathBytes));
+  const files = await inventoryFiles(repository, {
+    excluded,
+    storedPath,
+    signal,
+  });
+  files.sort();
   if (files.length === 0)
     throw new Error("No files found to divide into components.");
   return withReadOnlyCodex(
@@ -110,8 +109,7 @@ export async function planComponents(
       threadSource: CODEX_SECURITY_THREAD_SOURCES.scan,
     },
     z.toJSONSchema(componentPlanSchema, { target: "openapi-3.0" }),
-    (startThread) =>
-      planBatches(repository, files, options.signal, startThread),
+    (startThread) => planBatches(repository, files, signal, startThread),
   );
 }
 
@@ -296,12 +294,19 @@ function pathBytes(path: string): string {
 
 async function inventoryFiles(
   repository: string,
-  storedPath: (parent: string, path: string) => string,
-  skip: ((pathBytes: string) => boolean) | undefined,
-  signal?: AbortSignal,
+  scope: {
+    excluded: ReadonlySet<string>;
+    storedPath: (parent: string, path: string) => string;
+    signal?: AbortSignal;
+  },
+  prefix = "",
 ): Promise<string[]> {
+  const { excluded, storedPath, signal } = scope;
   signal?.throwIfAborted();
-  if (skip?.(".")) return [];
+  if (excluded.has(".")) return [];
+  const skip = excluded.size
+    ? (path: string) => coveredPath(prefix + path, excluded)
+    : undefined;
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   if (
     await enclosingGitWorktreeRoot(repository, signal, {
@@ -347,14 +352,8 @@ async function inventoryFiles(
           !(await lstat(join(nested, ".git")).catch(nullIfMissingFile))
         )
           continue;
-        const skipChild =
-          skip && ((child: string) => skip(stored + "/" + child));
-        for (const file of await inventoryFiles(
-          nested,
-          storedPath,
-          skipChild,
-          signal,
-        ))
+        const childPrefix = prefix + stored + "/";
+        for (const file of await inventoryFiles(nested, scope, childPrefix))
           files.push(join(nested, file));
       }
     }
