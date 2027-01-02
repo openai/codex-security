@@ -858,7 +858,7 @@ export function localProvider(
     if (analyzer === "opengrep" && !scope.rules?.length) return undefined;
     const versionKey =
       analyzer === "manifest"
-        ? "manifest-declarations-v5"
+        ? "manifest-declarations-v6"
         : await opengrepVersion(signal).catch(() => undefined);
     signal.throwIfAborted();
     if (!versionKey) return undefined;

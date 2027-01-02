@@ -4,7 +4,7 @@
 
 Directory discovery collects every matching filename, including tracked files that match ignore rules, and analyzes files in batches of 16. Exact file lists use the same batch size; dependency manifests are inspected separately. Complete source batches stay cached until a file in the batch changes. Each source file has a 1 MiB limit.
 
-For npm dependencies, the graph records direct declarations and workspace ranges. It checks pnpm catalog references against the nearest `pnpm-workspace.yaml` within the checkout before recording a dependency. Unresolved catalogs, aliases and paths cannot establish the package identity. A declaration does not establish the installed version.
+For npm dependencies, the graph records direct declarations and workspace ranges, including ranges that repeat the package name such as `workspace:codec@^1` for `codec`. It resolves pnpm catalog references, including YAML aliases for catalog maps and versions, in the nearest `pnpm-workspace.yaml` within the checkout. Unresolved catalogs, aliases to other packages and paths cannot establish the package identity. The graph skips ambiguous selectors such as `workspace:3d-codec` because Yarn can resolve them to a directory. A declaration does not establish the installed version.
 
 Pass project, file and graph node names exactly as they appear in the checkout. Leading and trailing spaces are significant. Directory discovery treats dollar signs in operation names such as `api.$read` literally.
 

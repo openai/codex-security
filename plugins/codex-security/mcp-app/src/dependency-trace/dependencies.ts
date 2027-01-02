@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import { parseDocument } from "yaml";
+import { isAlias, isMap, isScalar, parseDocument } from "yaml";
 import { isRecord } from "../record.ts";
 import type { TraceEntity, TraceEvidence } from "./types.ts";
 
@@ -59,6 +59,38 @@ function declarationLine(contents: string, map: string, packageName: string) {
     : contents.slice(0, offset).split("\n").length;
 }
 
+function catalogEntry(
+  workspace: ReturnType<typeof parseDocument>,
+  name: string,
+  packageName: string,
+) {
+  function resolve(node: unknown) {
+    return isAlias(node) ? node.resolve(workspace) : node;
+  }
+  function get(map: unknown, name: string) {
+    if (!isMap(map)) return;
+    // pnpm reads mapping keys as strings, including numeric catalog names.
+    const entries = map.items.filter((pair) => {
+      const key = resolve(pair.key);
+      return isScalar(key) && String(key.value) === name;
+    });
+    if (entries.length !== 1) return;
+    const value = resolve(entries[0].value);
+    return isScalar(value) ? value.value : value;
+  }
+  const catalog = get(workspace.contents, "catalog");
+  const catalogs = get(workspace.contents, "catalogs");
+  if (catalog != null && get(catalogs, "default") != null) return;
+  const selected =
+    name === "default" && catalog != null ? catalog : get(catalogs, name);
+  return get(selected, packageName);
+}
+
+// Yarn can resolve a bare tag as a directory. Check the first range term
+// so a path like v8.js isn't mistaken for a version or wildcard.
+const workspaceRange =
+  /^(?:[*^~<>=]|v?\d+\.\d+\.\d+[-+]|(?:v?\d+|[xX])(?:\.(?:\d+|[xX*])){0,2}(?:$|[\s|]))/u;
+
 function npmDeclaration(
   contents: string,
   file: string,
@@ -85,14 +117,19 @@ function npmDeclaration(
         prettyErrors: false,
       });
       if (workspace.errors.length || workspace.warnings.length) continue;
-      const catalog = version.slice("catalog:".length) || "default";
-      let entry = workspace.getIn(["catalogs", catalog, packageName]);
-      if (catalog === "default")
-        entry ??= workspace.getIn(["catalog", packageName]);
+      const catalog = version.slice("catalog:".length).trim() || "default";
+      const entry = catalogEntry(workspace, catalog, packageName);
       if (typeof entry !== "string") continue;
       version = entry.trim();
     }
-    version = version.replace(/^workspace:(?=[*^~<>=\d][^@]*$)/u, "");
+    if (version.startsWith("workspace:")) {
+      const named = `workspace:${packageName}@`;
+      const prefix = version.startsWith(named) ? named : "workspace:";
+      version = version.slice(prefix.length).trimStart();
+      // pnpm treats an omitted range as "*".
+      if (version.includes("@") || (version && !workspaceRange.test(version)))
+        continue;
+    }
     // Aliases, paths, tarballs and URLs can name a different package.
     if (/[:/\\]|^\.{1,2}$|\.(?:tgz|tar(?:\.gz)?)$/iu.test(version)) continue;
     const line = declarationLine(contents, name, packageName);
