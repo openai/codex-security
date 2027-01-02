@@ -1096,6 +1096,13 @@ def _matching_input(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def require_selection_coverage(scan: sqlite3.Row, coverage: dict[str, Any]) -> None:
+    if coverage["completeness"] == "complete" and completed_selection(scan, coverage) == set():
+        raise ContractError(
+            "Complete coverage requires a completed review of each selected dependency."
+        )
+
+
 def completed_selection(
     scan: sqlite3.Row, coverage: dict[str, Any]
 ) -> set[tuple[str, str, str, str | None, str]] | None:
