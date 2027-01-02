@@ -54,7 +54,9 @@ A `.json` file can contain a single finding object, an array of findings or a sc
 cs validate findings.json --format md
 ```
 
-Each result uses the first available ID from `occurrenceId`, `findingId` and `id`. The CLI assigns `finding-1`, `finding-2` and so on by position when no ID is present. IDs must be unique across the batch. An empty array produces an empty report without a model call.
+The CLI skips `null` and blank fields when choosing the first available title (`title`, `summary`, `description`) and ID (`occurrenceId`, `findingId`, `id`). If no ID is present, the CLI assigns `finding-1`, `finding-2` and so on by position.
+
+IDs can be strings or integers from `-9007199254740991` through `9007199254740991`. Quote IDs outside this range to preserve them exactly. The CLI converts integer IDs to text and requires unique IDs across the batch, so `1` and `"1"` conflict. An empty array produces an empty report without a model call.
 
 You can also pass captured GitHub code scanning alerts and Continuum findings, including captures with patch or validation artifacts. The investigator receives the original evidence. If `cs scans show ID --json` sets `findingsTruncated` to `true`, use the scan’s full `findings.json` artifact or pass an explicit array of the findings you want to check.
 

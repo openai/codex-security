@@ -5,6 +5,7 @@ import { collectContinuumFinding } from "../src/continuum-collector.js";
 import { normalizeContinuumFindings } from "../src/continuum-findings.js";
 import { importGitHubCodeScanningAlerts } from "../src/github.js";
 import { normalizeGitHubCodeScanningAlerts } from "../src/github-findings.js";
+import { wireJson } from "../src/record.js";
 import { dependencies, type OnCodex } from "./cli-fixtures.js";
 import { initGitFixture } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -34,6 +35,14 @@ async function validate(document: unknown, onCodex: OnCodex) {
     dependencies({ currentDirectory: repo, onCodex }),
   );
   return { status, stdout: cli.stdout.text(), stderr: cli.stderr.text() };
+}
+
+async function expectInvalid(document: unknown, error: string) {
+  const investigate = mock(() => 1);
+  const { status, stderr } = await validate(document, investigate);
+  expect(status).toBe(2);
+  expect(stderr).toContain(error);
+  expect(investigate).not.toHaveBeenCalled();
 }
 
 async function checkFindings(document: unknown, rows: unknown[]) {
@@ -70,11 +79,7 @@ test("rejects a truncated scan preview before investigation and accepts an expli
     dependencies({ onWorkbench: () => ({ scan }) }),
   );
   expect(status, show.stderr.text()).toBe(0);
-  const investigate = mock(() => 1);
-  const preview = await validate(JSON.parse(show.stdout.text()), investigate);
-  expect(preview.status).toBe(2);
-  expect(preview.stderr).toContain("findings.json");
-  expect(investigate).not.toHaveBeenCalled();
+  await expectInvalid(JSON.parse(show.stdout.text()), "findings.json");
   expect(await checkFindings(findings, findings)).toMatchObject([
     { id: "one" },
   ]);
@@ -151,3 +156,40 @@ test("keeps Continuum artifacts and the source ID in a capture or its normalized
     ]);
   }
 });
+
+test("normalizes tracker IDs and blank fields only in the report", async () => {
+  const id = wireJson.rawJSON("30e-1");
+  const score = wireJson.rawJSON("6.9000000000000001");
+  const rows = [
+    {
+      id: 1,
+      title: "Weak generator",
+      description: null,
+      finding: { findingArn: 0, findingId: "nested", title: "Other" },
+    },
+    { id: null, title: " ", summary: "", description: "Unescaped input" },
+    { occurrenceId: "", findingId: 0, id: 2, title: null, summary: "Caller" },
+    { id: " 01 ", title: " Padded " },
+    { id, title: "Score", source_finding_id: "ref", evidence: score },
+  ];
+  expect(await checkFindings(rows, rows)).toMatchObject([
+    { id: "1", title: "Weak generator" },
+    { id: "finding-2", title: "Unescaped input" },
+    { id: "0", title: "Caller" },
+    { id: "01", title: "Padded" },
+    { id: "3", title: "Score" },
+  ]);
+});
+
+const row = (id?: unknown) => ({ id, title: "Unchecked input" });
+test.each([
+  [{ ...row(), summary: {} }, "Invalid finding"],
+  [row(2 ** 53), "safe integer"],
+  [row(wireJson.rawJSON("9007199254740990.75")), "safe integer"],
+  [
+    { ...importedAlert(), number: wireJson.rawJSON("12.0000000000000001") },
+    "Invalid GitHub alert",
+  ],
+  [[row(1), row("1")], "Duplicate finding ID: 1"],
+  [[row(), row("finding-1")], "Duplicate finding ID: finding-1"],
+] as const)("rejects invalid findings before investigation %#", expectInvalid);

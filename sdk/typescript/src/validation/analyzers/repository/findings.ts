@@ -7,7 +7,9 @@ import type { ScanTokenUsage } from "../../../cost-model.js";
 import { CodexSecurityError } from "../../../errors.js";
 import { prepareFindingPrompt } from "../../../finding-prompt.js";
 import { normalizeGitHubRecords } from "../../../github-findings.js";
-import { asRecord, isRecord } from "../../../record.js";
+import { parseHostedScannerJson } from "../../../hosted-scanner-http.js";
+import { asRecord, canonicalNumber, wireJson } from "../../../record.js";
+import { text } from "../../../scanner-import.js";
 import {
   dependencyExclusions,
   type dependencyScopeSchema,
@@ -19,19 +21,26 @@ import {
   firstPartyReportSchema,
   type FirstPartyReport,
 } from "../../report/schema.js";
-import { parseModelJson, text } from "../../schemas.js";
+import { parseModelJson } from "../../schemas.js";
 import {
   createFindingSourceCheck,
   readDependencyTarget,
 } from "../../source-identity.js";
 
-const finding = z.looseObject({
-  occurrenceId: text.optional(),
-  findingId: text.optional(),
-  id: text.optional(),
-  title: text.optional(),
-  summary: text.optional(),
-  description: text.nullish(),
+const optionalText = z.string().trim().nullish();
+const idField = z.preprocess((value) => {
+  if (!wireJson.isRawJSON(value)) return value;
+  const id = canonicalNumber(value.rawJSON);
+  const number = Number(id);
+  return Number.isSafeInteger(number) && String(number) === id ? id : value;
+}, optionalText);
+const finding = z.object({
+  occurrenceId: idField,
+  findingId: idField,
+  id: idField,
+  title: optionalText,
+  summary: optionalText,
+  description: optionalText,
 });
 
 export type FindingInput = { contents: string; json: boolean; path?: string };
@@ -40,70 +49,70 @@ function findingRows({ contents, json }: FindingInput): unknown[] {
   if (!json) return [{ description: contents }];
   let document: unknown;
   try {
-    document = JSON.parse(contents.replace(/^\uFEFF/u, ""));
+    document = parseHostedScannerJson(contents.replace(/^\uFEFF/u, ""));
   } catch {
     throw new CodexSecurityError("Expected valid JSON in the findings file.");
   }
   if (Array.isArray(document)) return document;
-  if (!isRecord(document) || !("findings" in document)) return [document];
-  if (document["findingsTruncated"] === true)
+  const report = evidenceObject(document);
+  if (!report || !("findings" in report)) return [document];
+  if (report["findingsTruncated"] === true)
     throw new CodexSecurityError(
       "This scan preview is truncated. Supply the full findings.json artifact or an explicit array of selected findings.",
     );
-  if (!Array.isArray(document["findings"]))
+  if (!Array.isArray(report["findings"]))
     throw new CodexSecurityError("Expected a findings array.");
-  return document["findings"];
+  return report["findings"];
 }
 
-function readFindings(inputs: FindingInput[]) {
+// A raw number is a JavaScript object, but cannot be a scanner envelope.
+function evidenceObject(value: unknown) {
+  return wireJson.isRawJSON(value) ? undefined : asRecord(value);
+}
+
+function findingMetadata(rows: unknown[]) {
   const ids = new Set<string>();
-  return inputs.flatMap(findingRows).map((row, index) => {
-    // Extract report metadata while keeping the original evidence for the model.
-    const record = asRecord(row);
-    const retained = asRecord(record?.["source_data"]);
-    const native = asRecord((retained ?? record)?.["finding"]);
+  return rows.map((row, index) => {
+    const record = evidenceObject(row);
+    const evidence = evidenceObject(record?.["evidence"]);
+    const retained = evidenceObject(record?.["source_data"]);
+    const native = evidenceObject((retained ?? record)?.["finding"]);
     let fields = row;
     if (record?.["source"] === "github-code-scanning") {
-      const { findings, excluded } = normalizeGitHubRecords(
-        [row],
-        "local",
-        true,
-      );
-      const alert = findings[0];
+      const {
+        findings: [alert],
+        excluded,
+      } = normalizeGitHubRecords([row], "local", true);
       if (!alert)
         throw new CodexSecurityError(
           `Invalid GitHub alert at index ${index}: ${excluded[0]!.reason}`,
         );
       fields = { id: alert.source_finding_id, title: alert.evidence.title };
-    } else if (
-      isRecord(record?.["evidence"]) &&
-      "source_finding_id" in record
-    ) {
-      fields = { ...record["evidence"], id: record["source_finding_id"] };
-    } else if (native?.["findingArn"]) {
+    } else if (record && evidence && "source_finding_id" in record) {
+      fields = { ...evidence, id: record["source_finding_id"] };
+    } else if (native && text(native["findingArn"])) {
       // Continuum wraps selected findings with artifacts and retains the
       // original finding under source_data in normalized evidence.
       fields = retained
         ? { findingId: native["findingId"], ...record }
         : native;
     }
-    const parsed = finding.safeParse(fields);
-    if (!parsed.success)
+    const { success, data } = finding.safeParse(fields);
+    if (!success)
       throw new CodexSecurityError(
-        `Invalid finding at index ${index}. Expected an object with text fields.`,
+        `Invalid finding at index ${index}. Expected an object with text fields and IDs that are strings or safe integers.`,
       );
-    const data = parsed.data;
-    const title = data.title ?? data.summary ?? data.description;
+    const title = data.title || data.summary || data.description;
     if (!title)
       throw new CodexSecurityError(
         `Finding at index ${index} needs a title, summary or description.`,
       );
     const id =
-      data.occurrenceId ?? data.findingId ?? data.id ?? `finding-${index + 1}`;
+      data.occurrenceId || data.findingId || data.id || `finding-${index + 1}`;
     if (ids.has(id))
       throw new CodexSecurityError(`Duplicate finding ID: ${id}`);
     ids.add(id);
-    return { id, title, data: row };
+    return { id, title };
   });
 }
 
@@ -143,7 +152,8 @@ export async function checkFindings(
     ...settings
   } = options;
   const { directory, signal } = settings;
-  const rows = readFindings(inputs);
+  const findings = inputs.flatMap(findingRows);
+  const rows = findingMetadata(findings);
   const target = await readDependencyTarget(directory, signal);
   if (!target)
     throw new CodexSecurityError(
@@ -166,7 +176,6 @@ export async function checkFindings(
   };
   // Share checkout searches across all supplied claims. The subject and source
   // locations come from the caller, so no advisory discovery or synthesis is needed.
-  const findings = rows.map(({ data }) => data);
   const artifacts = new Set(nonSourcePaths);
   const stacks = stackInput
     ? await (
