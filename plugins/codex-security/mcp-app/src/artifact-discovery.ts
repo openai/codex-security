@@ -57,13 +57,10 @@ export type DiscoveryCandidatesInput = Pick<
 export async function recordCodexSecurityDiscoveryCandidates(
   input: DiscoveryCandidatesInput,
   context: ArtifactContext,
+  withLedgerLock: (write: () => Promise<void>) => Promise<void> = (write) =>
+    write(),
 ) {
   const inventory = await readInventory(context, "discovery review inventory");
-  const destination = await artifactDestination(
-    context,
-    candidateLedgerPath,
-    discoveryLabel,
-  );
   // Bind the anchors to the rows sent to the worker across asynchronous Git reads.
   const candidates =
     context.mode === "diff"
@@ -100,7 +97,15 @@ export async function recordCodexSecurityDiscoveryCandidates(
       );
     },
   );
-  await replaceArtifactText(destination, rows.map(candidateLine).join(""));
+  const content = rows.map(candidateLine).join("");
+  await withLedgerLock(async () => {
+    const destination = await artifactDestination(
+      context,
+      candidateLedgerPath,
+      discoveryLabel,
+    );
+    await replaceArtifactText(destination, content);
+  });
   return { operation: "replace" as const, candidatesRecorded: rows.length };
 }
 

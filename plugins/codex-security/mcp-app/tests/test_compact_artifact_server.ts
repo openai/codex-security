@@ -935,11 +935,11 @@ test("a final draft can resolve a task from an overlapping progress save", async
   assert.deepEqual(scan.reviewState.deferred, []);
 });
 
-test("a second server waits for an earlier Standard draft before resolving its task", async (t) => {
-  const { root, state, repo, connect } = await artifactFixture(t);
-  const { withScanCompletionLock } = (await importSource(
-    "src/workbench/completion-lock.ts",
-  )) as typeof import("../src/workbench/completion-lock.ts");
+const { withScanCompletionLock } = (await importSource(
+  "src/workbench/completion-lock.ts",
+)) as typeof import("../src/workbench/completion-lock.ts");
+
+async function observeLock(root: string) {
   // Observe actual contention without changing the SQLite result.
   const observer = path.join(root, "observe-lock.cjs");
   await writeFile(
@@ -957,13 +957,24 @@ test("a second server waits for an earlier Standard draft before resolving its t
     };
     `,
   );
+  return (marker: string) => ({
+    NODE_OPTIONS: `--require ${JSON.stringify(observer.replaceAll("\\", "/"))}`,
+    WAIT_MARKER: marker,
+  });
+}
+
+async function waitingForLock<T>(marker: string, call: Promise<T>) {
+  while (!existsSync(marker))
+    assert.equal(await Promise.race([call, delay(20)]), undefined);
+  return { call };
+}
+
+test("a second server waits for an earlier Standard draft before resolving its task", async (t) => {
+  const { root, state, repo, connect } = await artifactFixture(t);
+  const observer = await observeLock(root);
   const marker = (complete: boolean) =>
     path.join(root, complete ? "waiting-final" : "waiting-progress");
-  const writer = (complete: boolean) =>
-    connect({
-      NODE_OPTIONS: `--require ${JSON.stringify(observer.replaceAll("\\", "/"))}`,
-      WAIT_MARKER: marker(complete),
-    });
+  const writer = (complete: boolean) => connect(observer(marker(complete)));
   const [first, second] = await Promise.all([writer(false), writer(true)]);
   const { scanDir, scanId, handoffClaimToken } = await first.call<ScanClaim>(
     "start_codex_security_standard_scan",
@@ -1002,9 +1013,7 @@ test("a second server waits for an earlier Standard draft before resolving its t
         }),
       },
     });
-    while (!existsSync(marker(complete)))
-      assert.equal(await Promise.race([call, delay(20)]), undefined);
-    return { call };
+    return waitingForLock(marker(complete), call);
   }
   // Hold publication until the first writer is staged and the second writer
   // has attempted to acquire the first writer's draft lock.
@@ -1373,8 +1382,10 @@ test("standard checkpoints assign and retain task identities through phase chang
   );
 });
 test("only the live continuation can read and update a deep scan's saved inventory and candidates", async (t) => {
-  const { repo, connect, state } = await artifactFixture(t);
-  const tools = await connect();
+  const { root, repo, connect, state } = await artifactFixture(t);
+  const marker = path.join(root, "waiting-ledger");
+  const observer = await observeLock(root);
+  const tools = await connect(observer(marker));
   const { claim, scanDir } = await startAppScan(tools, {
     targetPath: repo,
     scope: ".",
@@ -1495,23 +1506,54 @@ test("only the live continuation can read and update a deep scan's saved invento
     );
   }
   assert.equal(await readFile(ledger, "utf8"), afterValidation);
-  assert.deepEqual(await tools.call(assess, assessed), {
+
+  // Queue both servers before releasing the ledger. Either order must retain
+  // both changes because a deferred candidate still permits an attack path.
+  const otherMarker = path.join(root, "waiting-attack");
+  const other = await connect(observer(otherMarker));
+  await other.call(getContext, claim);
+  const deferred = { ...validation, disposition: "deferred" };
+  const revalidate = {
+    scanId,
+    validations: [
+      { candidateId, validation: deferred },
+      approved.validations[1],
+    ],
+  };
+  const writes = await withScanCompletionLock(state, scanId, () =>
+    Promise.all([
+      waitingForLock(marker, tools.call(validate, revalidate)),
+      waitingForLock(otherMarker, other.call(assess, assessed)),
+    ]),
+  );
+  const [, attack] = await Promise.all(writes.map(({ call }) => call));
+  assert.deepEqual(attack, {
     kind: "candidate_attack_paths",
     operation: "replace",
     rowsWritten: 1,
   });
   const saved = await readFile(ledger, "utf8");
   assert.deepEqual(await readJsonLines(ledger), [
-    { ...seededCandidate, validation, attack_path: attackPath },
+    { ...seededCandidate, validation: deferred, attack_path: attackPath },
     { ...second, validation: suppressed },
   ]);
 
-  withDatabase(state, (db) => {
-    db.prepare("UPDATE scans SET handoff_claim_token = ? WHERE id = ?").run(
-      randomUUID(),
-      scanId,
+  // The claim was valid before the writer queued. Change it before admission.
+  await rm(marker);
+  const pending = await withScanCompletionLock(state, scanId, async () => {
+    const queued = await waitingForLock(
+      marker,
+      tools.reject(validate, approved, /owned by a different continuation/),
     );
+    withDatabase(state, (db) => {
+      db.prepare("UPDATE scans SET handoff_claim_token = ? WHERE id = ?").run(
+        randomUUID(),
+        scanId,
+      );
+    });
+    return queued;
   });
+  await pending.call;
   for (const [name, args] of [
     [listItems, { scanId }],
     [listCandidates, { scanId }],
