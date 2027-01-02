@@ -6,7 +6,6 @@ import {
   type selectCommand,
   supportsJsonOutput,
 } from "./cli-integrations.js";
-import { wrapLine } from "./terminal-columns.js";
 import { CLI_NAME } from "./version.js";
 
 const COMMAND_GROUPS = {
@@ -80,7 +79,19 @@ export function formatCliHelp(
   const command = selected && "run" in selected ? selected : undefined;
   const width = columns > 0 ? columns : 80;
   function wrap(text: string, indent = 0) {
-    return wrapLine(text, width - indent).join("\n" + " ".repeat(indent));
+    // Keep shell arguments and filenames intact, even in narrow columns.
+    const next = indent > width / 2 ? 0 : indent;
+    const lines: string[] = [];
+    let line = "";
+    for (const word of text.split(/\s+/u)) {
+      if (line && indent + line.length + 1 + word.length > width) {
+        lines.push(line);
+        line = "";
+        indent = next;
+      }
+      line += line ? " " + word : word;
+    }
+    return [...lines, line].join("\n" + " ".repeat(next));
   }
   const sections: string[] = [];
   const descriptionColumn = (labels: string[]) =>

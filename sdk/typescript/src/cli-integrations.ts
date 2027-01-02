@@ -197,7 +197,7 @@ export function selectCommand(
   selected: CommandEntry;
   group: CommandGroup | undefined;
   selectedIndex: number;
-  unknownCommand: string | undefined;
+  unknownVerb: string | undefined;
   optionFields: Record<string, unknown> | undefined;
   dependencyReport: boolean;
 } {
@@ -206,7 +206,7 @@ export function selectCommand(
   let selected = entry;
   let group: CommandGroup | undefined;
   let selectedIndex = commandIndex;
-  let unknownCommand: string | undefined;
+  let unknownVerb: string | undefined;
   while (selected && "_group" in selected) {
     const nextIndex = firstNonGlobal(
       argv,
@@ -216,8 +216,7 @@ export function selectCommand(
     const token = argv[nextIndex];
     const next = token === undefined ? undefined : selected.commands.get(token);
     if (!next) {
-      if (selected !== entry && token && !token.startsWith("-"))
-        unknownCommand = commandPath + " " + token;
+      if (!selected.root) unknownVerb = token;
       group = selected;
       selected = selected.root;
       break;
@@ -241,7 +240,7 @@ export function selectCommand(
     selected,
     group,
     selectedIndex,
-    unknownCommand,
+    unknownVerb,
     optionFields,
     dependencyReport,
   };

@@ -496,6 +496,9 @@ describe("CLI help", () => {
       ["bogus", "--llms-full"],
       ["scans", "--json", "bogus", "--llms"],
       ["mcp", "bogus", "--llms-full"],
+      ["mcp", "bogus", "--help"],
+      ["skill", "bogus", "-h"],
+      ["patch", "run", "--bad", "--help"],
       ["info", "extra", "--help"],
       ["info", "extra", "--schema"],
       ["info", "extra", "--llms"],
@@ -813,6 +816,7 @@ describe("CLI help", () => {
       expect(login).toMatch(/^    codex-security login$/mu);
       const scan = await help(["scan", "--help"], columns);
       expect(scan).toMatch(/^  codex-security scan \.(?:\s+#.*)?$/mu);
+      expect(scan).toContain(`"model_reasoning_effort='high'"`);
       const root = await help(["--help"], columns);
       for (const text of [root, login, scan]) {
         expect(text).not.toMatch(/\u001b\[/u);

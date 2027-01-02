@@ -10072,15 +10072,16 @@ export async function main(
     commandPath,
     selected,
     selectedIndex,
-    unknownCommand,
+    unknownVerb,
     optionFields,
     dependencyReport,
   } = selection;
   const subcommand = selectedIndex === commandIndex ? undefined : following;
   const implicitMenu =
-    (command === undefined || (selection.group && !selected)) &&
     !argv.includes("--version") &&
-    firstNonGlobal(argv, selectedIndex + 1) === argv.length;
+    (command === undefined
+      ? firstNonGlobal(argv, 0) === argv.length
+      : selection.group && !selected && unknownVerb === undefined);
   const showMenu = !manifestRequested && (helpRequested || implicitMenu);
   type Protocol = (signal: AbortSignal) => Promise<number>;
   function selectProtocol(): Protocol | string | undefined {
@@ -10145,8 +10146,8 @@ export async function main(
       return "Select a command before --.";
     if (importArgs.error) return importArgs.error;
     if (frameworkFlags.argumentError) return frameworkFlags.argumentError;
-    if (inspection && unknownCommand)
-      return `Unknown command ${diagnosticValue(unknownCommand)}.`;
+    if (helpRequested && frameworkFlags.tokenError)
+      return frameworkFlags.tokenError;
     if (command === undefined) return frameworkFlags.tokenError;
     if (
       !entry ||
@@ -10159,18 +10160,13 @@ export async function main(
         return `Unknown command ${diagnosticValue(command)}. Use ${CLI_NAME} --help.`;
       return frameworkFlags.tokenError;
     }
-    if (
-      "_group" in entry &&
-      !entry.root &&
-      following &&
-      (helpRequested || !following.startsWith("-")) &&
-      selectedIndex === commandIndex
-    )
-      // Discovery otherwise widens an unknown path to its parent. Execution
-      // already reports unknown verbs with Incur's spelling suggestions.
-      return inspection
-        ? `Unknown command ${diagnosticValue(command + " " + following)}. Use ${CLI_NAME} ${command} --help.`
-        : undefined;
+    if (unknownVerb && (helpRequested || !unknownVerb.startsWith("-"))) {
+      // Discovery must not widen an unresolved path to its parent menu.
+      if (inspection)
+        return `Unknown command ${diagnosticValue(commandPath + " " + unknownVerb)}. Use ${CLI_NAME} ${commandPath} --help.`;
+      // Let Incur suggest spellings for top-level groups on execution.
+      if (selectedIndex === commandIndex) return;
+    }
     if (typeof protocol === "string") return protocol;
     const structuredOutput = frameworkFlags.formats.some(isJsonFormat);
     if (structuredOutput && !supportsJsonOutput(commandPath) && !inspection) {
