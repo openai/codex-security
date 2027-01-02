@@ -182,6 +182,13 @@ the workbench saves a warning. The host can still receive a completed report
 when HEAD matches the requested commit. Findings may reflect local edits.
 Committed diff scans still require a clean checkout.
 
+If another account owns a mounted checkout, add its canonical path with
+`git config --global --add safe.directory /path/to/repository` as the account
+that runs the CLI. The local workbench uses only an explicit exception for
+that checkout. Wildcards do not count. The executor receives no Git settings
+in `runtime.environment`. If it runs Git, trust the checkout there too.
+
+The host ignores local Git replacement objects when checking frozen revisions.
 Every included path must exist at the frozen revision and resolve inside the
 repository before execution. A missing path, including one that exists only in
 the working tree, fails the whole request. Canonical path aliases are rejected

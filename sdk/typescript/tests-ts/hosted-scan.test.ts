@@ -1,4 +1,5 @@
 import { expectCliExit } from "./support/cli-expect.js";
+import { addSubmodule } from "./support/multi-pass.js";
 import { runHostCli } from "./support/host-cli.mjs";
 import { execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -51,7 +52,7 @@ import {
   sdkNodeSearchPath,
 } from "../src/runtime.js";
 import { readSavedScanLifecycle } from "../src/saved-scan-bootstrap.js";
-import { git, initGitFixture } from "./git-fixture.js";
+import { git, initGitFixture, otherOwnerGit } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import {
   useTestDirectory,
@@ -1135,6 +1136,109 @@ test("a changed checkout cannot produce accepted completed output", async () => 
   expect(result.severityRubric).toEqual(severityRubric);
 });
 
+test
+  .skipIf(process.platform === "win32")
+  .each(["paths", "diff", "reset", "wildcard", "nested"])(
+  "a hosted scan follows safe.directory for a checkout of another account (%s)",
+  async (scope) => {
+    const input = await fixture();
+    const { repository } = input;
+    if (scope === "diff") {
+      delete input.scope;
+      input.baseRevision = input.revision;
+      // Force cleanliness verification to read the tree into a private index.
+      git(
+        repository,
+        "update-index",
+        "--assume-unchanged",
+        "service-b/index.ts",
+      );
+      git(repository, "rm", "-q", "service-a/index.ts");
+      git(repository, "commit", "-qm", "remove file");
+      input.revision = git(repository, "rev-parse", "HEAD");
+    }
+    if (scope === "wildcard") delete input.scope;
+    const home = await temporaryDirectory();
+    const config = join(home, ".gitconfig");
+    if (scope === "nested") {
+      delete input.scope;
+      input.baseRevision = input.revision;
+      await addSubmodule(repository);
+      input.revision = git(repository, "rev-parse", "HEAD");
+      git(home, "config", "--file", config, "safe.directory", "*");
+      await otherOwnerGit(home, join(repository, "dependency"));
+    } else await otherOwnerGit(home, repository);
+    if (scope === "paths" || scope === "reset")
+      git(home, "config", "--file", config, "safe.directory", repository);
+    const grant =
+      scope === "reset" ? "" : scope === "wildcard" ? "*" : repository;
+    const { messages, code, stderr } = await runHostCli(
+      process.execPath,
+      [join(import.meta.dirname, "../src/cli.ts"), "scan", "--host"],
+      { id: "run", method: "run", params: input },
+      async (message, send) => {
+        if (message.method !== "execution.run") return;
+        // The executor keeps its own home directory and Git configuration.
+        const keys = Object.keys(message.params.runtime.environment);
+        expect(keys.filter((key) => /^(HOME$|GIT_)/iu.test(key))).toEqual([]);
+        await writeDraft(message.params);
+        send({ id: message.id, result: receipt(message.params) });
+      },
+      {
+        env: {
+          GIT_CONFIG_COUNT: scope === "paths" ? "1" : "2",
+          GIT_CONFIG_KEY_0: "http.extraHeader",
+          GIT_CONFIG_VALUE_0: "synthetic-header",
+          GIT_CONFIG_KEY_1: "safe.directory",
+          GIT_CONFIG_VALUE_1: grant,
+          HOME: home,
+          PATH: [home, process.env["PATH"]].join(delimiter),
+          TMPDIR: process.env["TMPDIR"],
+        },
+      },
+    );
+    if (scope !== "paths" && scope !== "diff") {
+      expect(code).not.toBe(0);
+      expect(
+        messages.some((message) => message.method === "execution.run"),
+      ).toBe(false);
+      return;
+    }
+    expect(code, stderr || JSON.stringify(messages.at(-1))).toBe(0);
+    expect(messages.at(-1).result.status).toBe("completed");
+  },
+);
+
+test("hosted scopes and snapshots use the original commit", async () => {
+  const input = await fixture();
+  const { repository, revision } = input;
+  const path = "local.ts";
+  await appendFile(join(repository, path), "local");
+  git(repository, "add", path);
+  git(repository, "commit", "-qm", "add local file");
+  git(repository, "replace", revision, "HEAD");
+  git(repository, "update-ref", "HEAD", revision);
+
+  const executor = draftExecutor();
+  await expect(
+    runHostedScan({ ...input, scope: { paths: [path] } }, { executor }),
+  ).rejects.toMatchObject({ reason: "scope_missing" });
+  expect(executor.run).not.toHaveBeenCalled();
+
+  // A path present in the original commit is valid, but the staged file
+  // still makes this a worktree scan.
+  const result = await runHostedScan(input, { executor });
+  expect(result.status).toBe("completed");
+  const { scan } = await readJson<ScanManifest>(
+    join(result.outputDirectory, "scan-manifest.json"),
+  );
+  expect(scan.target).toMatchObject({
+    kind: "git_worktree",
+    revision,
+    snapshotDigest: expect.any(String),
+  });
+});
+
 test("a frozen diff base is sufficient and cannot be narrowed or overridden", async () => {
   const params = await fixture();
   params.baseRevision = params.revision;
@@ -1151,6 +1255,13 @@ test("a frozen diff base is sufficient and cannot be narrowed or overridden", as
   expect((await protocolError(params, "HEAD")).data).toEqual({
     reason: "revision_mismatch",
   });
+  // Even a local replacement of the wrong type must not hide the frozen base.
+  git(
+    params.repository,
+    "update-ref",
+    `refs/replace/${params.baseRevision}`,
+    "HEAD^{tree}",
+  );
   const executor = draftExecutor(({ runtime }) => {
     expect(runtime.environment["CODEX_SECURITY_POLICY_BASE"]).toBe(
       params.baseRevision,

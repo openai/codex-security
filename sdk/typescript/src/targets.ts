@@ -750,6 +750,7 @@ export async function normalizeScanScope(
   rawExclusions: readonly string[] | undefined,
   signal?: AbortSignal,
   repositorySpelling = repository,
+  git?: GitEnvironment,
 ) {
   const root = await normalizeRepository(repository, signal);
   const literal = normalizeExcludedPaths(rawExclusions);
@@ -796,6 +797,7 @@ export async function normalizeScanScope(
     target,
     signal,
     literal.length ? project : undefined,
+    git,
   );
   for (const normalized of resolved.paths) {
     if (normalizedScanRelativePath(normalized, true) === undefined)
@@ -957,6 +959,7 @@ async function resolveSourceTarget(
   target: ScanTarget,
   signal?: AbortSignal,
   project?: (candidate: string, selected: string, absolute: boolean) => void,
+  git?: GitEnvironment,
 ): Promise<ResolvedTarget> {
   throwIfAborted(signal);
   if (target === "repository") {
@@ -965,8 +968,8 @@ async function resolveSourceTarget(
 
   if (target instanceof DiffTarget) {
     requireValidDiffTarget(target);
-    await requireGitRepository(root, signal);
-    const base = await resolveGitRef(root, target.base, signal);
+    await requireGitRepository(root, signal, git);
+    const base = await resolveGitRef(root, target.base, signal, git);
     const kind = target.kind === "refs" ? "refs" : "working_tree";
     const head = kind === "refs" ? target.head : "HEAD";
     if (!isNonEmptyString(head)) {
@@ -978,7 +981,7 @@ async function resolveSourceTarget(
       kind,
       paths: [],
       base,
-      head: await resolveGitRef(root, head, signal),
+      head: await resolveGitRef(root, head, signal, git),
       baseRef: target.base,
       headRef: head,
     };
@@ -1072,23 +1075,25 @@ export async function validateCommittedDiffCheckout(
   repository: string,
   target: Pick<NormalizedTarget, "kind" | "head">,
   signal?: AbortSignal,
+  git?: GitEnvironment,
 ): Promise<void> {
   if (target.kind !== "refs") return;
 
-  const checkoutHead = await resolveGitRef(repository, "HEAD", signal);
+  const checkoutHead = await resolveGitRef(repository, "HEAD", signal, git);
   if (checkoutHead !== target.head) {
     throw new InvalidTargetError(
       `Committed-diff scans require the repository checkout to match the requested head revision. Checkout HEAD is ${checkoutHead}; requested head is ${target.head}. Check out the requested head and retry.`,
     );
   }
 
-  await requireCleanWorktree(repository, signal);
+  await requireCleanWorktree(repository, signal, undefined, git);
 }
 
 async function requireCleanWorktree(
   repository: string,
   signal?: AbortSignal,
   publishedRevision?: string,
+  git?: GitEnvironment,
 ): Promise<void> {
   // Inspect each populated checkout with its own filter settings. Git still
   // checks the recorded submodule revision in the parent.
@@ -1104,7 +1109,7 @@ async function requireCleanWorktree(
     signal,
     publishedRevision
       ? { overrides: { GIT_NO_REPLACE_OBJECTS: "1", GIT_OPTIONAL_LOCKS: "0" } }
-      : {},
+      : git,
   );
   if (status.length !== 0) {
     throw new InvalidTargetError(
@@ -1116,6 +1121,7 @@ async function requireCleanWorktree(
 
   const tracked = (
     await gitOutput(repository, ["ls-files", "-v", "--stage", "-z"], signal, {
+      ...git,
       encoding: "buffer",
     })
   )
@@ -1136,6 +1142,7 @@ async function requireCleanWorktree(
         ? dirtyPublishedSubmodule
         : "Committed-diff scans require a clean repository checkout. A tracked file marked assume-unchanged has changed on disk.",
       signal,
+      git,
     );
   }
   const paths: string[] = [];
@@ -1146,7 +1153,13 @@ async function requireCleanWorktree(
       throw new InvalidTargetError("Could not inspect the Git submodule path.");
     paths.push(path.toString());
   }
-  await requireCleanSubmodules(repository, paths, publishedRevision, signal);
+  await requireCleanSubmodules(
+    repository,
+    paths,
+    publishedRevision,
+    signal,
+    git,
+  );
 }
 
 const dirtyPublishedSubmodule =
@@ -1173,6 +1186,7 @@ export async function requireCleanSubmodules(
   paths: readonly string[],
   publishedParent: string | undefined,
   signal?: AbortSignal,
+  git?: GitEnvironment,
 ) {
   for (const name of paths) {
     const child = await directGitChild(repository, name);
@@ -1185,7 +1199,7 @@ export async function requireCleanSubmodules(
       continue;
     }
     requireDirectGitEntry(marker, metadata);
-    await requireGitRepository(child, signal);
+    await requireGitRepository(child, signal, git);
     let commit: string | undefined;
     if (publishedParent) {
       const link = await gitOutput(
@@ -1205,7 +1219,7 @@ export async function requireCleanSubmodules(
       if (link !== `160000 commit ${commit}\t${name}\0`)
         throw new InvalidTargetError(dirtyPublishedSubmodule);
     }
-    await requireCleanWorktree(child, signal, commit);
+    await requireCleanWorktree(child, signal, commit, git);
   }
 }
 
@@ -1214,6 +1228,7 @@ export async function verifyTrackedFiles(
   source: string | Buffer,
   message: string,
   signal?: AbortSignal,
+  git?: GitEnvironment,
 ): Promise<void> {
   // Git changes to the repository before resolving GIT_INDEX_FILE, even when TMPDIR is relative.
   const directory = await mkdtemp(
@@ -1236,7 +1251,14 @@ export async function verifyTrackedFiles(
           ...args,
         ],
         signal,
-        { input, overrides: { GIT_INDEX_FILE: join(directory, "index") } },
+        {
+          ...git,
+          input,
+          overrides: {
+            ...git?.overrides,
+            GIT_INDEX_FILE: join(directory, "index"),
+          },
+        },
       );
     if (typeof source === "string")
       await run(["read-tree", "--no-sparse-checkout", source]);
@@ -1269,12 +1291,14 @@ export function validateMode(target: NormalizedTarget, mode: ScanMode): void {
 export async function repositoryRevision(
   repository: string,
   signal?: AbortSignal,
+  git?: GitEnvironment,
 ): Promise<string | null> {
   try {
     return await gitOutput(
       repository,
       ["rev-parse", "--verify", "HEAD^{commit}"],
       signal,
+      git,
     );
   } catch {
     throwIfAborted(signal);
@@ -1285,6 +1309,7 @@ export async function repositoryRevision(
 async function requireGitRepository(
   repository: string,
   signal?: AbortSignal,
+  git?: GitEnvironment,
 ): Promise<void> {
   let root: string;
   try {
@@ -1292,6 +1317,7 @@ async function requireGitRepository(
       repository,
       ["rev-parse", "--show-toplevel"],
       signal,
+      git,
     );
   } catch (error) {
     throwIfAborted(signal);
@@ -1314,12 +1340,14 @@ export async function resolveGitRef(
   repository: string,
   ref: string,
   signal?: AbortSignal,
+  git?: GitEnvironment,
 ): Promise<string> {
   try {
     return await gitOutput(
       repository,
       ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`],
       signal,
+      git,
     );
   } catch (error) {
     throwIfAborted(signal);
@@ -1408,6 +1436,11 @@ export async function trustedGitCommand(
   if (!command) throw new Error("Git is not available on a trusted PATH.");
   return command;
 }
+
+export type GitEnvironment = Pick<
+  GitOptions,
+  "sourceEnvironment" | "overrides"
+>;
 
 type GitOptions = {
   input?: Buffer;

@@ -27,6 +27,8 @@ import { z } from "zod";
 import { CodexSecurity, type CodexSecuritySurface } from "./api.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { errorMessage, ScanInterruptedError } from "./errors.js";
+import { safeDirectory } from "./multi-pass/environment.js";
+import { runWorkbench } from "./runtime.js";
 import {
   abortable,
   DiffTarget,
@@ -37,6 +39,8 @@ import {
   nullIfMissingPath,
   repositoryRevision,
   resolveGitRef,
+  trustedGitCommand,
+  type GitEnvironment,
 } from "./targets.js";
 import { relativeWithin } from "./trusted-executable.js";
 
@@ -149,6 +153,7 @@ function scopeAlias(path: string) {
 
 // Leave room for Git, the checkout and quoting within Windows' 32K command line.
 function* scopeBatches(paths: readonly string[]) {
+  if (paths[0] === ".") return;
   // A tracked child proves its parents exist. Asking ls-tree for both
   // would also return unrelated siblings.
   const leaves = new Set(paths);
@@ -174,10 +179,32 @@ function* scopeBatches(paths: readonly string[]) {
 /** Validate every path at the frozen commit before registering a scan/executing. */
 async function prepareHostedRepository(
   input: Pick<ScanExecutionRequest, "repository" | "revision" | "scope">,
+  environment: NodeJS.ProcessEnv,
   signal?: AbortSignal,
 ) {
   const repository = await normalizeRepository(input.repository, signal);
-  if ((await repositoryRevision(repository, signal)) !== input.revision)
+  const { executable, environment: caller } = await trustedGitCommand(
+    repository,
+    true,
+    process.env,
+    [],
+    signal,
+  );
+  // Check HEAD with the same isolated configuration the workbench will use.
+  // A missing ownership exception must fail before executor dispatch.
+  const directory = await safeDirectory(repository, executable, caller, signal);
+  const overrides = {
+    // Frozen paths and diffs refer to the original objects, even with refs/replace.
+    GIT_NO_REPLACE_OBJECTS: "1",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "safe.directory",
+    GIT_CONFIG_VALUE_0: directory,
+  };
+  const git = { sourceEnvironment: environment, overrides };
+  const head = await repositoryRevision(repository, signal, git);
+  if (head !== input.revision)
     throw new HostedScanPreparationError(
       "revision_mismatch",
       "Checkout does not match the frozen revision.",
@@ -206,7 +233,6 @@ async function prepareHostedRepository(
       );
     if (target !== selected) throw scopeAlias(path);
   }
-  if (input.scope.paths[0] === ".") return repository;
   for (const paths of scopeBatches(input.scope.paths)) {
     const listing = await gitOutput(
       repository,
@@ -220,11 +246,12 @@ async function prepareHostedRepository(
         ...paths,
       ],
       signal,
+      git,
     );
     const tracked = new Set(listing.split("\0"));
     for (const path of paths) if (!tracked.has(path)) throw missingScope(path);
   }
-  return repository;
+  return { repository, git };
 }
 
 function hostedScanEnvironment(stateDirectory: string): Record<string, string> {
@@ -320,13 +347,20 @@ export async function runHostedScanInternal(
     },
     ...(execution === undefined ? {} : { execution }),
   });
+  const environment = hostedScanEnvironment(input.stateDirectory);
+  let git: GitEnvironment;
   try {
-    context.repository = await prepareHostedRepository(context, options.signal);
+    ({ repository: context.repository, git } = await prepareHostedRepository(
+      context,
+      environment,
+      options.signal,
+    ));
     if (baseRef !== undefined) {
       const resolvedBase = await resolveGitRef(
         context.repository,
         baseRef,
         options.signal,
+        git,
       );
       if (input.baseRevision && resolvedBase !== input.baseRevision)
         throw new HostedScanPreparationError(
@@ -361,8 +395,9 @@ export async function runHostedScanInternal(
       },
     },
     {
-      environment: hostedScanEnvironment(input.stateDirectory),
+      environment,
       hostedScan: {
+        git,
         context,
         executor: {
           async run(value, runOptions) {
@@ -381,6 +416,17 @@ export async function runHostedScanInternal(
         },
         onEvent,
       },
+      // Git in the workbench must accept the checkout that Git accepted above.
+      // The executor has its own configuration, so its request omits this one.
+      runWorkbench: (command, args, input) =>
+        runWorkbench(
+          {
+            ...command,
+            environment: { ...command.environment, ...git.overrides },
+          },
+          args,
+          input,
+        ),
       createCodex() {
         throw new Error("Local inference is unavailable in hosted mode.");
       },
@@ -424,14 +470,20 @@ export async function runHostedScanInternal(
     });
     const { target } = result.manifest.scan;
     if (baseRevision)
-      await validateCommittedDiffCheckout(context.repository, {
-        kind: "refs",
-        head: revision,
-      });
+      await validateCommittedDiffCheckout(
+        context.repository,
+        {
+          kind: "refs",
+          head: revision,
+        },
+        undefined,
+        git,
+      );
     if (
       (baseRevision ? target.headRevision : target.revision) !== revision ||
       // Owner cancellation cannot invalidate an already sealed base scan.
-      (await repositoryRevision(context.repository)) !== revision
+      (await repositoryRevision(context.repository, undefined, git)) !==
+        revision
     )
       throw new Error(
         "Checkout changed from the frozen revision during execution.",

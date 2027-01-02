@@ -410,6 +410,7 @@ import {
   normalizeScanScope,
   gitMarkerRoot,
   repositoryRevision,
+  type GitEnvironment,
   type NormalizedTarget,
   type ScanMode,
   validatedGitEnvironment,
@@ -824,6 +825,7 @@ interface ClientDependencies {
   ) => OperationTelemetry | null;
   /** Explicit hosted execution; never falls back to createCodex. */
   hostedScan?: {
+    git?: GitEnvironment;
     executor: ScanExecutor;
     context: Pick<
       ScanExecutionRequest,
@@ -6195,6 +6197,7 @@ export class CodexSecurity {
       frozen ? undefined : options.excludePaths,
       signal,
       options.repositorySpelling,
+      this.#dependencies.hostedScan?.git,
     );
     const excludePaths = frozen ?? localExclusions;
     throwIfAborted(signal);
@@ -6215,7 +6218,12 @@ export class CodexSecurity {
           "Custom validation is not supported for Deep scans.",
         );
     }
-    await validateCommittedDiffCheckout(repo, normalized, signal);
+    await validateCommittedDiffCheckout(
+      repo,
+      normalized,
+      signal,
+      this.#dependencies.hostedScan?.git,
+    );
     throwIfAborted(signal);
     const protectedRoot =
       protectedRoots?.[0] ??
