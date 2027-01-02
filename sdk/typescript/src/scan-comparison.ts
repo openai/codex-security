@@ -44,6 +44,7 @@ import {
   scanProviderAuth,
   loadCodexConfig,
   normalizeLegacyWindowsSandboxOverride,
+  providerEntry,
   resolveCodexProfile,
   resolveCommandAuthConfig,
   scanCyberAccessConfig,
@@ -643,8 +644,7 @@ export async function withReadOnlyCodex<T>(
     const git = await inspectTrustedExecutable("git", source, componentRoot);
     source = environmentWithGit(source, git);
   }
-  const homeConfig = await readCodexHomeConfig(source, options.signal);
-  const homeExecutionConfig = resolveCodexProfile(homeConfig);
+  const homeExecutionConfig = await readReviewConfig(source, options.signal);
   normalizeLegacyWindowsSandboxOverride(homeExecutionConfig);
   // Component helpers use the scan's provider, even if the user's default
   // Codex provider differs. Standalone comparisons inherit the home selection.
@@ -740,14 +740,12 @@ export async function withReadOnlyCodex<T>(
   }
   const launchHome = configuredCodexHome(environment);
   if (model === undefined && launchHome !== home) {
-    // The home of the stored login does not hold the caller's model.
-    const selected = await modelConfigurationForReview(
-      source,
+    const { model: fallback } = await readReviewConfig(
       environment,
       options.signal,
+      homeExecutionConfig,
     );
-    if (typeof selected["model"] === "string")
-      threadOptions.model = selected["model"];
+    if (typeof fallback === "string") threadOptions.model = fallback;
   }
   // Pin renewal to the shared file in the home actually used for this launch.
   if (await hasSharedLogin(launchHome)) {
@@ -1499,40 +1497,29 @@ export async function comparisonEnvironment(
   return environment;
 }
 
-/** @internal */
-export async function modelConfigurationForReview(
-  source: NodeJS.ProcessEnv,
-  effective: NodeJS.ProcessEnv,
-  signal?: AbortSignal,
-): Promise<JsonObject> {
-  const selected = resolveCodexProfile(
-    await readCodexHomeConfig(effective, signal),
-  );
-  if (configuredCodexHome(source) === configuredCodexHome(effective))
-    return selected;
-  const ambient = resolveCodexProfile(
-    await readCodexHomeConfig(source, signal),
-  );
-  const providerIdentity = (config: JsonObject) => {
-    const provider = config["model_provider"] ?? "openai";
-    const definitions = config["model_providers"];
-    const definition =
-      typeof provider === "string" &&
-      isRecord(definitions) &&
-      isRecord(definitions[provider])
-        ? definitions[provider]
-        : undefined;
-    return {
-      provider,
-      baseUrl: definition?.["base_url"],
-      wireApi: definition?.["wire_api"] ?? "responses",
-      openaiBaseUrl:
-        provider === "openai" ? config["openai_base_url"] : undefined,
-    };
+function providerIdentity(config: JsonObject) {
+  const provider = config["model_provider"] ?? "openai";
+  const definition = providerEntry(config, provider);
+  return {
+    provider,
+    baseUrl: definition?.["base_url"],
+    wireApi: definition?.["wire_api"] ?? "responses",
+    openaiBaseUrl:
+      provider === "openai" ? config["openai_base_url"] : undefined,
   };
-  // A managed sign-in home can contain only authentication/runtime settings.
-  // Keep compatible caller model choices without crossing provider namespaces.
+}
+
+/** @internal A stored login can inherit model settings only for the same provider and endpoint. */
+export async function readReviewConfig(
+  environment: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+  ambient?: JsonObject,
+) {
+  const selected = resolveCodexProfile(
+    await readCodexHomeConfig(environment, signal),
+  );
   if (
+    ambient &&
     isDeepStrictEqual(providerIdentity(ambient), providerIdentity(selected))
   ) {
     for (const key of ["model", "model_reasoning_effort"])

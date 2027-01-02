@@ -1,7 +1,7 @@
 import type { StoredFinding } from "./finding-schema.js";
 import { loadContractWithScanDirectory } from "../contract.js";
 import type { CodexSecuritySurface } from "../api.js";
-import { environmentEntry } from "../auth.js";
+import { configuredCodexHome, environmentEntry } from "../auth.js";
 import {
   bundledPluginRoot,
   type runWorkbench,
@@ -43,12 +43,8 @@ import {
 import { normalizeRepository } from "../targets.js";
 import { LocalDeduplication, type FindingEmbeddingBinding } from "./local.js";
 import type { EmbeddingUsageObserver } from "../server/embeddings.js";
-import { configuredCodexHome } from "../auth.js";
 import { CodexSecurityError } from "../errors.js";
-import {
-  comparisonEnvironment,
-  modelConfigurationForReview,
-} from "../scan-comparison.js";
+import { comparisonEnvironment, readReviewConfig } from "../scan-comparison.js";
 import { isDeepStrictEqual } from "node:util";
 import {
   savedSourceContext,
@@ -347,13 +343,13 @@ async function deduplicateResolvedScan(
           undefined,
           options.signal,
         );
+    const ambient =
+      configuredCodexHome(reviewEnvironment) === originalCodexHome
+        ? undefined
+        : await readReviewConfig(environment, options.signal);
     const reviewConfiguration = reviewer
       ? {}
-      : await modelConfigurationForReview(
-          environment,
-          reviewEnvironment,
-          options.signal,
-        );
+      : await readReviewConfig(reviewEnvironment, options.signal, ambient);
     const runner =
       dependencies.reviewRunner ??
       new CodexReviewRunner(

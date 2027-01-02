@@ -1052,42 +1052,32 @@ describe("semantic scan comparison", () => {
       const { environment, workingDirectory } = comparisonOptions(home);
       const stored = await prepareCodexSecurityCredentialHome(environment);
       await writeConfig(stored, { cli_auth_credentials_store: "file" });
-      await writeFile(
-        join(stored, "auth.json"),
-        JSON.stringify({ OPENAI_API_KEY: "synthetic" }),
-        { mode: 0o600 },
-      );
+      await signIn(join(stored, "auth.json"));
       const matching = command === "scans match";
-      const assessment = {
-        findingId: "finding",
-        decision: "assessed",
-        level: "medium",
-        rubricLabel: "MEDIUM",
-        rationale: "Synthetic assessment.",
-        confidence: "high",
-        reviewTrigger: "New evidence.",
-      };
-      const answer = matching ? noMatches : assessment;
-      const model = captureModel(home, answer, answer);
-      const review = async (selection: { model?: string }) => {
-        const options = { environment, workingDirectory, ...selection };
+      const answer = matching
+        ? noMatches
+        : {
+            findingId: "finding",
+            decision: "assessed",
+            level: "medium",
+            rubricLabel: "MEDIUM",
+            rationale: "Synthetic assessment.",
+            confidence: "high",
+            reviewTrigger: "New evidence.",
+          };
+      const child = captureModel(home, answer, answer);
+      for (const [index, model] of [undefined, "requested-model"].entries()) {
+        const options = { environment, workingDirectory, model };
         if (matching) await matchScanFindings(pair, options);
         else
           await classifySeverity(
             [{ findingId: "finding", title: "Synthetic", summary: "Example." }],
             { ...options, classificationRuns: 1 },
           );
-      };
-      await review({});
-      await review({ model: "requested-model" });
-      for (const [index, expected] of [
-        "caller-model",
-        "requested-model",
-      ].entries()) {
-        const { args, env } = await model.turn(index);
+        const { args, env } = await child.turn(index);
         expect(env["CODEX_HOME"]).toBe(stored);
         expect(args).toContain("--model");
-        expect(args[args.indexOf("--model") + 1]).toBe(expected);
+        expect(args[args.indexOf("--model") + 1]).toBe(model ?? "caller-model");
       }
     },
   );
