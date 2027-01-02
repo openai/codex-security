@@ -1,4 +1,4 @@
-import { isDeepStrictEqual } from "node:util";
+import { canonicalJson } from "./record.js";
 import type { CodexSecuritySurface } from "./api.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
@@ -52,7 +52,11 @@ function combine(records: SecurityEventBatch[]): SecurityEventBatch {
           const eventId = securityEventId(event);
           const previous =
             group.fresh.get(eventId) ?? group.history.get(eventId);
-          if (previous && !isDeepStrictEqual(previous, event))
+          if (
+            previous !== undefined &&
+            previous !== event &&
+            canonicalJson(previous) !== canonicalJson(event)
+          )
             throw new CodexSecurityError(
               `Conflicting event ${eventId} in group ${id}.`,
             );

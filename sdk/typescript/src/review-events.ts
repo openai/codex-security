@@ -14,7 +14,7 @@ import {
   runReadOnlyCodex,
   type ReadOnlyCodexOptions,
 } from "./scan-comparison.js";
-import { canonicalDigest, isRecord } from "./record.js";
+import { canonicalDigest, canonicalNumber, isRecord } from "./record.js";
 import type { ScanSettings } from "./scan-settings.js";
 import { CODEX_SECURITY_THREAD_SOURCES } from "./thread-source.js";
 
@@ -161,13 +161,27 @@ export const securityEventInputSchema = z.preprocess(
 );
 export type SecurityEventInput = z.infer<typeof securityEventInputSchema>;
 
+function parseEventJson(input: string): unknown {
+  const result: unknown = JSON.parse(
+    input,
+    (_key, value: unknown, context?: { source?: string }) => {
+      if (
+        typeof value === "number" &&
+        canonicalNumber(context!.source!) !== String(value)
+      )
+        throw new CodexSecurityError(
+          "Event number loses precision. Supply the exact value as a string.",
+        );
+      return value;
+    },
+  );
+  assertUniqueJsonKeys(input);
+  return result;
+}
+
 /** @internal Decode JSON input or newline-delimited native CEF without translating records. */
 export function parseSecurityEventInputText(input: string): unknown {
-  if (/^[{["]/.test(input.trimStart())) {
-    const value: unknown = JSON.parse(input);
-    assertUniqueJsonKeys(input);
-    return value;
-  }
+  if (/^[{["]/.test(input.trimStart())) return parseEventJson(input);
   // Remove only the final line terminator, retaining spaces inside CEF values.
   const lines = input.replace(/\r?\n$/, "").split(/\r?\n/);
   return lines.length === 1 ? lines[0] : lines;
@@ -323,7 +337,7 @@ async function screenEvents(
         ]),
       ]),
     })
-    .parse(await response.json());
+    .parse(parseEventJson(await response.text()));
   if (answer.type === "refusal")
     throw new CodexSecurityError(
       "Decisions refused the event screening request.",
@@ -397,7 +411,7 @@ export async function reviewSecurityEventsInternal(
       },
     );
     options.signal?.throwIfAborted();
-    const { observations } = observationsSchema.parse(JSON.parse(response));
+    const { observations } = observationsSchema.parse(parseEventJson(response));
     const newIds = new Set(evidence.eventReferences.events);
     const knownIds = new Set([
       ...newIds,

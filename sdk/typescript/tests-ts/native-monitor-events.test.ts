@@ -76,6 +76,15 @@ test.each([cloudtrail.Records[0], ocsf])(
   },
 );
 
+test("equivalent JSON zeros do not conflict on the same citation", async () => {
+  const event = { ...ocsf, metadata: { version: "1.1.0" } };
+  const { evidence } = await collect([
+    { ...event, cost: -0 },
+    { ...event, cost: 0 },
+  ]);
+  expect(evidence[0]!.groups[0]!.events).toHaveLength(1);
+});
+
 test("CloudTrail Records count as one input and changing native source flushes the window", async () => {
   const { evidence, results } = await collect([
     cloudtrail,

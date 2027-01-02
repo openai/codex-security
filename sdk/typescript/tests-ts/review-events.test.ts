@@ -184,6 +184,14 @@ test.each([-0.01, 1.01, NaN])(
 test.each([
   () => Response.json({ answers: [{ name: "route", type: "refusal" }] }),
   () => answer("routine", 2),
+  () =>
+    new Response(
+      '{"answers":[{"name":"route","type":"choice","choice":"investigate","choice":"routine","confidence":1}]}',
+    ),
+  () =>
+    new Response(
+      '{"answers":[{"name":"route","type":"choice","choice":"routine","confidence":0.94999999999999999}]}',
+    ),
   () => new Response("try later", { status: 429 }),
 ])(
   "a screening failure rejects the batch without starting a full review",
@@ -220,6 +228,16 @@ test.each([{ eventIds: ["absent", "grant"] }, { eventIds: ["assume"] }])(
     ).rejects.toThrow("cite supplied event IDs");
   },
 );
+test("a duplicate observations key cannot erase a page", async () => {
+  const codex = fakeReviewer();
+  codex.run.mockResolvedValue({
+    finalResponse: `{"observations":[${JSON.stringify(observation)}],"obser\\u0076ations":[]}`,
+  });
+  await expect(
+    reviewSecurityEventsInternal(batch, { codex }, "sdk"),
+  ).rejects.toThrow("Duplicate JSON key");
+});
+
 test("rejects ambiguous IDs before either model sees the batch", async () => {
   const request = mock(async () => answer("routine", 1));
   const groups = [

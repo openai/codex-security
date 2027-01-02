@@ -3260,10 +3260,10 @@ CloudTrail citations use `eventID`. OCSF uses `metadata.uid` or a hash of recurs
 key-sorted JSON when the UID is absent. Legacy custom events inside a group use `id`.
 
 For JSON input, send one value per invocation with no duplicate keys.
-A record matching both CloudTrail
-and OCSF is ambiguous. The reviewer rejects such records, JSON properties named
-`__proto__`, and integers outside JavaScript's safe range to prevent evidence
-loss. Encode large identifiers as strings.
+The CLI rejects numbers that would change value when reserialized. Encode
+precision-sensitive values as strings. Both the SDK and CLI reject records
+matching both CloudTrail and OCSF, properties named `__proto__`, and integers
+outside JavaScript's safe range.
 
 By default each nonempty group gets one read-only Codex review using your configured Codex authentication, including a ChatGPT sign-in. **Decisions screening requires an OpenAI API key in `OPENAI_API_KEY`.** Signing in to Codex with ChatGPT alone cannot authenticate the Decisions API call. This applies to both single-batch and live reviews.
 
