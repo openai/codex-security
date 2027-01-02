@@ -4,6 +4,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -23,7 +24,8 @@ interface Step {
   condition?: string;
   fetchDepth?: number;
   persistCredentials?: boolean;
-  env?: Record<string, string>;
+  continueOnError?: boolean;
+  env?: Record<string, string | Record<string, string>>;
   inputs?: Record<string, string | boolean>;
 }
 
@@ -37,8 +39,10 @@ const pipeline = parse(
   ),
 ) as {
   trigger: string;
+  parameters: { name: string; default: unknown; values?: string[] }[];
   resources: { repositories: { repository: string; trigger: string }[] };
   jobs: {
+    continueOnError?: boolean;
     variables: Record<string, string>;
     steps: (Step | Record<string, Step[]>)[];
   }[];
@@ -81,23 +85,26 @@ function runStep(
 ) {
   const directory = temporaryDirectories.create("codex azure example ");
   mkdirSync(join(directory, "repository with spaces"));
-  mkdirSync(join(directory, "scan"));
-  if (step !== scan) mkdirSync(join(directory, "reports"));
-  for (const file of scanFiles) {
-    writeFileSync(join(directory, "scan", file), "synthetic fixture");
+  if (step !== scan) {
+    mkdirSync(join(directory, "scan"));
+    mkdirSync(join(directory, "reports"));
   }
+  for (const file of scanFiles)
+    writeFileSync(join(directory, "scan", file), "synthetic fixture");
   // Git Bash accepts forward-slash drive paths on Windows.
   const root = directory.replaceAll("\\", "/");
+  const script = step.inputs?.["inlineScript"] ?? step.inputs?.["script"];
   const result = runWorkflowScript(
     directory,
-    step.inputs?.["inlineScript"] ?? step.inputs?.["script"],
+    // A restrictive parent umask would hide a missing umask in the scan step.
+    step === scan ? `umask 022\n${script}` : script,
     {
       ARGUMENTS_PATH: `${root}/arguments`,
       TARGET_DIRECTORY: `${root}/repository with spaces`,
       SCAN_DIRECTORY: `${root}/scan`,
       REPORT_DIRECTORY: `${root}/reports`,
       SCAN_MODE: "full",
-      BASE_REVISION: "HEAD^",
+      BASE_REVISION: "",
       FAIL_ON_SEVERITY: "none",
       ...overrides,
     },
@@ -107,8 +114,14 @@ function runStep(
 }
 
 test("runs a report-only full scan outside the target checkout", () => {
-  const result = runStep(scan);
+  const result = runStep(scan, { BASE_REVISION: "$(unused)" });
   expect(result.status).toBe(0);
+  if (process.platform !== "win32") {
+    const reports = join(result.directory, "reports");
+    expect(statSync(reports).mode & 0o777).toBe(0o700);
+    for (const name of ["scan.log", "result.json"])
+      expect(statSync(join(reports, name)).mode & 0o777).toBe(0o600);
+  }
   expect(result.stdout).toContain(
     "##vso[task.setvariable variable=scanExitCode]0\n",
   );
@@ -131,26 +144,111 @@ test("runs a report-only full scan outside the target checkout", () => {
   ]);
 });
 
-test("passes a diff revision literally, without evaluating shell syntax", () => {
-  const base = "revision with spaces; $(exit 99)";
-  const result = runStep(scan, { SCAN_MODE: "diff", BASE_REVISION: base });
-  expect(result.status).toBe(0);
+test("only binds the revision in the macro-free diff branch", () => {
+  const guard =
+    "${{ if and(eq(parameters.scanMode, 'diff'), not(contains(parameters.baseRevision, '$('))) }}";
+  expect(scan.env).toMatchObject({
+    [guard]: { BASE_REVISION: "${{ parameters.baseRevision }}" },
+    "${{ else }}": { BASE_REVISION: "" },
+  });
+  // The guard and its binding must be the only uses of the raw parameter.
+  expect(
+    JSON.stringify(pipeline).match(/parameters\.baseRevision/g),
+  ).toHaveLength(2);
+  expect(scan.env).not.toHaveProperty("BASE_REVISION");
+});
+
+test.each(["HEAD^", "a".repeat(40), "revision with spaces; `exit 99`"])(
+  "passes diff revision %s literally",
+  (base) => {
+    const result = runStep(scan, { SCAN_MODE: "diff", BASE_REVISION: base });
+    expect(result.status).toBe(0);
+    expect(argumentsFor(result.directory).slice(-2)).toEqual(["--diff", base]);
+  },
+);
+
+test("keeps the CLI diagnostic for an unknown ref", () => {
+  const base = "refs/heads/missing";
+  const message = `Unknown revision '${base}'\n`;
+  const result = runStep(scan, {
+    SCAN_MODE: "diff",
+    BASE_REVISION: base,
+    MOCK_EXIT_CODE: "2",
+    MOCK_STDERR: message,
+  });
+  expect(result.status).toBe(2);
   expect(argumentsFor(result.directory).slice(-2)).toEqual(["--diff", base]);
+  expect(readFileSync(join(result.directory, "reports/scan.log"), "utf8")).toBe(
+    message,
+  );
+});
+
+test("rejects a withheld or empty diff revision without invoking the CLI", () => {
+  const result = runStep(scan, { SCAN_MODE: "diff" });
+  const files = readdirSync(result.directory);
+  for (const path of ["arguments", "scan", "reports"])
+    expect(files).not.toContain(path);
+  expect(result.status).toBe(2);
+  expect(result.stdout).toBe("");
+  expect(result.stderr).toBe(
+    "Diff scans require a nonempty base revision without Azure macros.\n",
+  );
+});
+
+test("refuses an existing report directory before opening scan output", () => {
+  const reports = temporaryDirectories.create("azure existing ");
+  const log = join(reports, "scan.log");
+  writeFileSync(log, "previous diagnostic");
+  const result = runStep(scan, {
+    SCAN_MODE: "diff",
+    BASE_REVISION: "HEAD^",
+    REPORT_DIRECTORY: reports.replaceAll("\\", "/"),
+  });
+  expect(result.status).not.toBe(0);
+  expect(result.stdout).toBe("");
+  expect(readdirSync(result.directory)).not.toContain("arguments");
+  expect(readdirSync(reports)).toEqual(["scan.log"]);
+  expect(readFileSync(log, "utf8")).toBe("previous diagnostic");
 });
 
 const diagnostic = "##vso[task.setvariable variable=synthetic]unexpected\n";
 
-for (const status of [0, 1, 2, 130]) {
-  test(`keeps scan output out of the agent log and preserves exit ${status}`, () => {
+test.each([
+  ["full", "none", 0],
+  ["diff", "none", 0],
+  ["diff", "high", 1],
+  ["full", "high", 2],
+  ["full", "high", 130],
+] as const)(
+  "%s scan with threshold %s keeps diagnostics out of the agent log and returns %p",
+  (mode, threshold, status) => {
+    const base = "revision with spaces; `exit 99`";
     const result = runStep(scan, {
       MOCK_STDERR: diagnostic,
       MOCK_EXIT_CODE: String(status),
-      FAIL_ON_SEVERITY: "high",
+      SCAN_MODE: mode,
+      BASE_REVISION: base,
+      FAIL_ON_SEVERITY: threshold,
     });
     expect(result.status).toBe(status);
-    expect(argumentsFor(result.directory).slice(-2)).toEqual([
-      "--fail-on-severity",
+    expect(argumentsFor(result.directory)).toEqual([
+      "scan",
+      `${result.root}/repository with spaces`,
+      "--provider",
+      "amazon-bedrock",
+      "--model",
+      "example.model",
+      "--mode",
+      "standard",
+      "--effort",
       "high",
+      "--codex",
+      'responses_api_metadata.codex_security_integration="azure_pipelines"',
+      "--output-dir",
+      `${result.root}/scan`,
+      "--json",
+      ...(mode === "diff" ? ["--diff", base] : []),
+      ...(threshold === "none" ? [] : ["--fail-on-severity", threshold]),
     ]);
     expect(result.stdout).toBe(
       `##vso[task.setvariable variable=scanExitCode]${status}\n`,
@@ -161,8 +259,8 @@ for (const status of [0, 1, 2, 130]) {
       '{"mock":true}\n',
     );
     expect(readFileSync(join(reports, "scan.log"), "utf8")).toBe(diagnostic);
-  });
-}
+  },
+);
 
 function exportSarif(status: number) {
   const result = runStep(sarif, {
@@ -317,6 +415,24 @@ test("uses the explicit target resource and keeps setup separate from scanning",
     persistCredentials: false,
   });
   expect(scan.inputs?.["disableAutoCwd"]).toBe(true);
+  const threshold = pipeline.parameters.find(
+    ({ name }) => name === "failOnSeverity",
+  );
+  expect(threshold?.default).toBe("none");
+  expect(threshold?.values).toEqual([
+    "none",
+    "low",
+    "medium",
+    "high",
+    "critical",
+  ]);
+  expect(scan.env).toMatchObject({
+    BEDROCK_MODEL_ID: "$(bedrockModelId)",
+    SCAN_MODE: "${{ parameters.scanMode }}",
+    FAIL_ON_SEVERITY: "${{ parameters.failOnSeverity }}",
+  });
+  expect(job.continueOnError ?? false).toBe(false);
+  expect(scan.continueOnError ?? false).toBe(false);
   for (const step of steps) {
     expect(step.env ?? {}).not.toHaveProperty("SYSTEM_ACCESSTOKEN");
   }

@@ -183,10 +183,8 @@ async function fixture(
             { error: { message: "Readback unavailable" } },
             503,
           );
-        const report = [...reports.values()].find(
-          (item) =>
-            item.id === decodeURIComponent(url.pathname.split("/").at(-1)!),
-        );
+        const id = decodeURIComponent(url.pathname.split("/").at(-1)!);
+        const report = [...reports.values()].find((item) => item.id === id);
         if (report && state.materializeDefaults)
           return json(response, {
             ...report,
@@ -396,12 +394,16 @@ async function fixture(
       expect(failure.message).toContain("Readback unavailable");
       return failure;
     },
-    async verifyAcknowledged(prepared: PreparedExternalPublication, count = 1) {
+    async verifyAcknowledged(
+      prepared: PreparedExternalPublication,
+      count = 1,
+      postCount = 1,
+    ) {
       expect(prepared.preview.resumed).toBe(true);
       state.brokenReadback = false;
       const result = await prepared.publish();
       expect(result.verified).toBe(count);
-      expect(posts).toHaveLength(1);
+      expect(posts).toHaveLength(postCount);
       return result;
     },
     async verifyReplay(prepared: PreparedExternalPublication, count = 1) {

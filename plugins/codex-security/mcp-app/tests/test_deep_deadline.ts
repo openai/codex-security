@@ -42,14 +42,11 @@ for (const stage of [
     async (t) => {
       const deepScan = await createDeepScan(t);
       const { state, command, scanId, scanDir, db } = deepScan;
-      const {
-        scan: { contract },
-      } = await command("get-scan", { scanId });
       const manifestPath = join(scanDir, "scan-manifest.json");
       const findingsPath = join(scanDir, "findings.json");
       const parent = JSON.stringify({
         scan: {
-          target: { kind: contract.target.allowedKinds[0] },
+          target: { kind: "directory_snapshot" },
           mode: "deep_repository",
           scope: { includePaths: ["."], excludePaths: [] },
           reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
