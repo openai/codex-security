@@ -425,6 +425,7 @@ interface SelectedValidation {
 async function selectValidation(
   artifacts: ReturnType<typeof issueArtifacts>,
   findingId: string,
+  folded: boolean,
 ): Promise<SelectedValidation | undefined> {
   let issueFallback: SelectedValidation | undefined;
   const applicable: SelectedValidation[] = [];
@@ -436,9 +437,10 @@ async function selectValidation(
     const outcome = validationOutcome(perFinding ? member.artifact : artifact);
     if (perFinding || outcome.terminalStatus || outcome.verdict !== "UNKNOWN") {
       const results = validationBody(artifact)["perFindingResults"];
-      // A newer issue run supersedes earlier member results unless the
-      // bundle explicitly reports results only for other members.
+      // A folded duplicate follows the issue even when the run lists
+      // only the original findings. Keep member-specific results separate.
       const siblingOnly =
+        !folded &&
         !perFinding &&
         Array.isArray(results) &&
         results.length > 0 &&
@@ -738,6 +740,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
     const validation = await selectValidation(
       issueArtifacts(client, issueId, "VALIDATION_EVIDENCE"),
       findingId,
+      folded,
     );
     if (!validation) return;
     const { outcome, artifact, scope: resultScope } = validation;
