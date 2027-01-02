@@ -88,6 +88,15 @@ run `uv sync` inside the project. An installed copy counts toward the nearest
 `uv.lock` above it. Matching names and versions in other projects do not
 show which release this project installed.
 
+A fork can declare the same name and version as a PyPI release. When
+`direct_url.json` identifies a VCS checkout or an editable install, the scan
+skips that copy and warns by default. It still counts separate index installs,
+release archives, non-editable directories and public lockfile entries.
+Separate `.egg-info` metadata still counts, even if a build left it in an
+editable project's source tree. If a recorded origin is excluded, unreadable,
+conflicting or unrecognized, the scan skips that copy with a warning.
+Strict inventory fails on an unknown origin.
+
 To supply your own advisories, [pass a SARIF report with `--leads`](lead-scans.md#use-a-sarif-report).
 
 [`cs validate CVE-2019-10744`](validation.md#check-a-dependency) runs an

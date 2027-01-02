@@ -345,3 +345,32 @@ test("dependency alerts reports an OSV outage instead of an empty report", async
   expect(stdout.text()).toBe("");
   expect(stderr.text()).toContain("OSV advisories for npm (HTTP 503)");
 });
+
+test("dependency alerts skips Git and editable copies without an advisory request", async () => {
+  await using tmp = await scopedTemporaryDirectory("direct-url-");
+  const origins = {
+    codec: {
+      url: "https://example.org/fork/codec.git",
+      vcs_info: { vcs: "git", commit_id: "abc123" },
+    },
+    decoder: { url: "file:///home/dev/decoder", dir_info: { editable: true } },
+  };
+  for (const [name, origin] of Object.entries(origins)) {
+    const dir = join(
+      tmp.path,
+      ".venv/lib/site-packages",
+      `${name}-1.0.0.dist-info`,
+    );
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "METADATA"), `Name: ${name}\nVersion: 1.0.0\n`);
+    await writeJson(join(dir, "direct_url.json"), origin);
+  }
+
+  const deps = dependencies({ currentDirectory: tmp.path });
+  deps.requestLeadData = throwing("Unexpected OSV request");
+  const { runCli, stdout, stderr } = createCliTest(main);
+  expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
+  expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
+  expect(stderr.text()).toContain("codec@1.0.0");
+  expect(stderr.text()).toContain("decoder@1.0.0");
+});

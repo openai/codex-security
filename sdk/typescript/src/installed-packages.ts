@@ -1,6 +1,6 @@
 import { isUtf8 } from "node:buffer";
 import { readdir } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { basename, join, posix } from "node:path";
 import {
   packageKey,
   releaseKey,
@@ -9,7 +9,7 @@ import {
 } from "./validation/package.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
-import { installedMetadata } from "./installed-metadata.js";
+import { directUrlOrigin, installedMetadata } from "./installed-metadata.js";
 import {
   lockfileNames,
   lockfileParser,
@@ -56,6 +56,8 @@ interface MetadataFile {
   parse: ReturnType<typeof installedMetadata>;
   locked: boolean;
   project: boolean;
+  // A null path means the sidecar exists but cannot be read in this scope.
+  directUrl?: string | null;
   parts: string[];
 }
 
@@ -178,7 +180,22 @@ export async function installedPackages({
         process.platform === "win32"
           ? path
           : Buffer.from(path).toString("latin1");
+      // An external source can itself be the dist-info directory.
+      let directUrl: string | null | undefined;
+      if (
+        name === "METADATA" &&
+        (directory || basename(repository)).endsWith(".dist-info")
+      ) {
+        const sidecar = entries.find(
+          (entry) => entry.name === "direct_url.json",
+        );
+        if (sidecar) {
+          const relative = posix.join(directory, sidecar.name);
+          directUrl = sidecar.isFile() && !pruned(relative) ? relative : null;
+        }
+      }
       files.push({
+        directUrl,
         path,
         parse,
         locked: Boolean(lock) || project,
@@ -207,7 +224,8 @@ export async function installedPackages({
   const skipped: SkippedUvRelease[] = [];
   const malformed = new Set<string>();
   const projects = new Map<string, ReturnType<typeof parseProject>>();
-  async function read({ path, parse, locked, project }: MetadataFile) {
+  async function read(file: MetadataFile) {
+    const { path, parse, locked, project, directUrl } = file;
     const packages = await withRegularInputFile(
       join(repository, path),
       repository,
@@ -235,16 +253,39 @@ export async function installedPackages({
       },
     ).catch(unreadable);
 
-    return { path, packages, locked };
+    if (directUrl === undefined || !packages.length)
+      return { path, packages, locked };
+    const origin =
+      directUrl &&
+      (await withRegularInputFile(
+        join(repository, directUrl),
+        repository,
+        (file) => file.readFile({ encoding: "utf8", signal }),
+      ).catch(unreadable));
+    const direct =
+      typeof origin === "string" ? directUrlOrigin(origin) : "unknown";
+    return { path, packages, locked, direct };
   }
 
   const releases = new Map<string, InstalledPackage>();
+  const skippedCopies: InstalledPackage[] = [];
   function record({
+    direct,
     path,
     packages,
     locked,
   }: Awaited<ReturnType<typeof read>>) {
     for (const pin of packages) {
+      if (direct) {
+        const copy = `Skipped installed Python package ${pin.name}@${pin.version} at ${path}`;
+        if (direct === "unknown")
+          incomplete(
+            `${copy} because direct_url.json could not identify its origin.`,
+          );
+        else warn?.(`${copy} (${direct} in direct_url.json).`);
+        skippedCopies.push({ ...pin, locations: [path] });
+        continue;
+      }
       if (pin.roots) {
         pin.roots = pin.roots.filter((root) => !excluded(root));
         if (!pin.roots.length) continue;
@@ -316,7 +357,8 @@ export async function installedPackages({
     );
     if (message) incomplete(message);
   }
-  assignPythonSites(packages);
+  // A skipped copy can still own the code in a site with stale metadata.
+  assignPythonSites(packages.concat(skippedCopies));
   return packages;
 }
 

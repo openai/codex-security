@@ -5,6 +5,7 @@ import { normalizedScanRelativePath } from "./contract-values.js";
 import type { InstalledPackage, PackagePin } from "./validation/package.js";
 import { isPythonVersion } from "./validation/python-version.js";
 import { asRecord } from "./record.js";
+import { isNonEmptyString, parseJson } from "./value.js";
 
 const packageNames = {
   npm: /^(?:@[\w.~-]+\/)?[\w~-][\w.~-]*$/u,
@@ -38,6 +39,25 @@ function distribution(text: string): PackagePin[] {
   const name = /(?:^|\n)Name:([^\n]*)/iu.exec(headers)?.[1]?.trim();
   const version = /(?:^|\n)Version:([^\n]*)/iu.exec(headers)?.[1]?.trim();
   return packageRelease("PyPI", { name, version });
+}
+
+// PEP 610 requires exactly one origin. Conflicting entries cannot identify a release.
+export function directUrlOrigin(text: string) {
+  const {
+    vcs_info: vcs,
+    dir_info: directory,
+    archive_info: archive,
+  } = asRecord(parseJson(() => text.replace(/^\uFEFF/u, ""))) ?? {};
+  if ([vcs, directory, archive].filter((info) => info != null).length !== 1)
+    return "unknown";
+  if (isNonEmptyString(asRecord(vcs)?.["vcs"])) return "VCS checkout";
+  const dir = asRecord(directory);
+  if (dir?.["editable"] === true) return "editable install";
+  // Release wheels and non-editable build directories still count.
+  if (dir && (dir["editable"] === undefined || dir["editable"] === false))
+    return;
+  if (asRecord(archive)) return;
+  return "unknown";
 }
 
 export function goModule(pair: string): PackagePin | undefined {

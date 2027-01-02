@@ -641,6 +641,135 @@ test("resolves an installed wheel from its own file list before delegating", asy
   await expect(resolveDependencies(options)).rejects.toThrow("needs resolver");
 });
 
+const gitOrigin = {
+  url: "https://example.org/codec.git",
+  vcs_info: { vcs: "git", commit_id: "abc123" },
+};
+
+function pythonInventory(repository: string) {
+  const options = {
+    repository,
+    excludePaths: [],
+    signal: new AbortController().signal,
+  };
+  async function install(site: string, origin?: object, version = "1.0") {
+    const dir = `${site}/codec-${version}.dist-info`;
+    await writeFixture(
+      repository,
+      dir + "/METADATA",
+      `Name: codec\nVersion: ${version}`,
+    );
+    if (origin !== undefined)
+      await writeJson(join(repository, dir, "direct_url.json"), origin);
+    return dir;
+  }
+  function lock(source: string) {
+    return writeFixture(
+      repository,
+      "uv.lock",
+      `[[package]]
+name = "codec"
+version = "1.0"
+source = { ${source} }
+`,
+    );
+  }
+  return { install, lock, options };
+}
+
+test("a Git install cannot cover Git or private-index uv.lock entries", async () => {
+  await using tmp = await scopedTemporaryDirectory("uv-origin-");
+  const { install, lock, options } = pythonInventory(tmp.path);
+  await install(".venv/site-packages", gitOrigin);
+  const warnings: string[] = [];
+  const warn = (message: string) => warnings.push(message);
+  await lock('git = "https://example.org/codec.git"');
+  expect(await installedPackages({ ...options, warn })).toEqual([]);
+  expect(warnings.join("\n")).toContain("VCS checkout");
+  await lock('registry = "https://mirror.example/simple"');
+  expect(await installedPackages({ ...options, warn })).toEqual([]);
+  expect(warnings.join("\n")).toContain("mirror.example");
+  await expect(installedPackages(options)).rejects.toThrow("uv.lock");
+});
+
+test("only the index install supplies source for the same locked Python release", async () => {
+  await using tmp = await scopedTemporaryDirectory("python-copies-");
+  const { install, lock, options } = pythonInventory(tmp.path);
+  await lock('registry = "https://pypi.org/simple"');
+  const git = await install("fork", gitOrigin);
+  const index = await install("index");
+  const packages = await installedPackages(options);
+  expect(packages).toMatchObject([
+    {
+      name: "codec",
+      version: "1.0",
+      locations: [index + "/METADATA"],
+      lockfiles: ["uv.lock"],
+    },
+  ]);
+  const owns = (path: string) =>
+    ownsSource(packages[0]!, { repository: tmp.path, path });
+  expect(await owns("index/codec.py")).toBe(true);
+  expect(await owns("fork/codec.py")).toBe(false);
+  expect(
+    await installedPackages({
+      ...options,
+      repository: join(tmp.path, git),
+      external: true,
+    }),
+  ).toEqual([]);
+});
+
+test("release wheels and non-editable build directories still count", async () => {
+  await using tmp = await scopedTemporaryDirectory("python-archives-");
+  const { install, options } = pythonInventory(tmp.path);
+  const origins = [
+    { archive_info: {}, vcs_info: null },
+    { url: "https://example.org/codec-1.0-py3-none-any.whl", archive_info: {} },
+    { url: "file:///wheels/codec-1.0-py3-none-any.whl", archive_info: {} },
+    { url: "file:///opt/conda/conda-bld/codec/work/codec", dir_info: {} },
+  ];
+  for (const [index, origin] of origins.entries())
+    await install(String(index), origin);
+  const packages = await installedPackages(options);
+  expect(packages).toHaveLength(1);
+  expect(packages[0]!.locations).toHaveLength(origins.length);
+});
+
+test("a skipped Python copy still makes a shared installation ambiguous", async () => {
+  await using tmp = await scopedTemporaryDirectory("python-stale-");
+  const { install, options } = pythonInventory(tmp.path);
+  await install("site");
+  await install("site", gitOrigin, "2.0");
+  const packages = await installedPackages(options);
+  expect(packages).toMatchObject([{ version: "1.0" }]);
+  const file = { repository: tmp.path, path: "site/codec.py" };
+  expect(await ownsSource(packages[0]!, file)).toBe(false);
+});
+
+test("excluded and malformed origins do not establish an index release", async () => {
+  await using tmp = await scopedTemporaryDirectory("python-excluded-");
+  const { install, options } = pythonInventory(tmp.path);
+  const path = (await install("site", gitOrigin)) + "/direct_url.json";
+  async function unknownOrigin(excludePaths: string[]) {
+    const input = { ...options, excludePaths };
+    const warnings: string[] = [];
+    const warn = (message: string) => warnings.push(message);
+    expect(await installedPackages({ ...input, warn })).toEqual([]);
+    expect(warnings.join("\n")).toContain("could not identify");
+    await expect(installedPackages(input)).rejects.toThrow("direct_url.json");
+  }
+  await unknownOrigin([path]);
+  for (const text of [
+    "{malformed",
+    "null",
+    '{"url":"file:///codec","archive_info":{},"dir_info":{}}',
+  ]) {
+    await writeFile(join(tmp.path, path), text);
+    await unknownOrigin([]);
+  }
+});
+
 test("ties implementations to installed releases across vendor trees", async () => {
   await using tmp = await scopedTemporaryDirectory("source-ownership-");
   const repository = tmp.path;
