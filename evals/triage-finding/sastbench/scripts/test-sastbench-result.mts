@@ -54,7 +54,6 @@ test("SastBench accepts plain JSON or complete line-delimited blocks after malfo
   for (const output of [
     json,
     fenced.replaceAll("\n", "\r\n"),
-    fenced + "`",
     fenced.replaceAll("```", "````"),
     JSON.stringify(Array(32_000).fill({})) + "\n" + fenced,
     '{"nested":\n'.repeat(4000) + "{}" + "\n}".repeat(4000) + "\n" + fenced,
@@ -72,6 +71,12 @@ test("SastBench accepts plain JSON or complete line-delimited blocks after malfo
     "```json\ntruncated output\n".repeat(16_000),
   ])
     assert.throws(() => verdict(output), /parseable triage-finding/);
+});
+
+test("only SastBench accepts a longer closing fence", () => {
+  const output = fenced + "`";
+  assert.equal(verdict(output), "confirmed");
+  assert.throws(() => extractTriageResult(output), /parseable triage-finding/);
 });
 
 test("multiple verdict blocks earn no decision, even if identical", () => {
