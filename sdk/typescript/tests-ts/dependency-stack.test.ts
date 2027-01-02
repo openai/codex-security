@@ -35,6 +35,7 @@ import {
 import { readJsonLines, writeCompactJson, writeJson } from "./support/json.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { windowsCredentialDenials } from "./support/windows-acl.js";
 
 const cve = "CVE-2099-0001";
 const condition = "Caller controls the decoder input.";
@@ -233,12 +234,28 @@ test("trigger analysis checks quotations and addresses each supplied sink", asyn
   }
 });
 
-test("the stack process gets a private Codex home and can write only its workspace", async () => {
+test.each(["nested", "sibling", "symlink"] as const)(
+  "the stack process protects credential homes with a %s state directory",
+  checkStackProcess,
+);
+
+async function checkStackProcess(layout: "nested" | "sibling" | "symlink") {
   await using dir = await scopedTemporaryDirectory("stack-process-");
   const home = join(dir.path, "user");
   const work = join(dir.path, "work");
   const target = join(dir.path, "target");
   await Promise.all([home, work, target].map((path) => mkdir(path)));
+  // A sibling sharing the home's name prefix still needs its own deny rule.
+  const state =
+    layout === "nested"
+      ? join(home, "state", "plugins", "codex-security")
+      : join(dir.path, "user-state");
+  await mkdir(join(state, "codex-home"), { recursive: true, mode: 0o700 });
+  let stateDirectory = layout === "nested" ? undefined : state;
+  if (layout === "symlink") {
+    stateDirectory = join(home, "linked-state");
+    await symlink(state, stateDirectory, "junction");
+  }
   git(target, "init", "--quiet");
   await writeFile(
     join(home, "config.toml"),
@@ -278,6 +295,7 @@ test("the stack process gets a private Codex home and can write only its workspa
     {
       PATH: process.env["PATH"],
       CODEX_HOME: home,
+      ...(stateDirectory && { CODEX_SECURITY_STATE_DIR: stateDirectory }),
       SAMPLE_PROVIDER_TOKEN: "test",
     },
   );
@@ -285,7 +303,7 @@ test("the stack process gets a private Codex home and can write only its workspa
   const observed = JSON.parse(stdout.text());
   expect(observed.home).not.toBe(home);
   expect(observed.inherited).toBe(false);
-  expect(parseToml(observed.policy)).toMatchObject({
+  expect(parseToml(observed.policy)).toEqual({
     permissions: {
       dependency_investigation: {
         network: { enabled: false },
@@ -293,12 +311,19 @@ test("the stack process gets a private Codex home and can write only its workspa
           ":root": "read",
           [work]: { ".": "write" },
           [home]: { ".": "deny" },
+          ...((layout !== "nested" || process.platform === "win32") && {
+            [join(state, "codex-home")]: { ".": "deny" },
+          }),
+          ...(process.platform === "win32" && {
+            [join(home, "config.toml")]: { ".": "deny" },
+          }),
+          ...windowsCredentialDenials(),
           [dirname(observed.home)]: { ".": "deny" },
         },
       },
     },
   });
-});
+}
 
 test("invalid captures and catalogs fail before either analyzer starts", async () => {
   await using dir = await scopedTemporaryDirectory("stack-glob-");

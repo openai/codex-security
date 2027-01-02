@@ -745,19 +745,19 @@ export async function credentialDenials(
   roots: readonly string[],
   profile?: unknown,
 ) {
-  const paths = [...roots];
+  const paths = new Set(roots);
   for (const home of homes) {
-    for (const target of await credentialFilePaths(home, profile)) {
-      // A second mask inside a denied directory fails on Linux. Windows
-      // files moved into the home can retain their original permissions.
-      const covered =
-        process.platform === "win32"
-          ? paths.includes(target)
-          : paths.some((path) => isWithin(path, target));
-      if (!covered) paths.push(target);
-    }
+    for (const target of await credentialFilePaths(home, profile))
+      paths.add(target);
   }
-  return paths;
+  const denied = [...paths];
+  // Windows files moved into a home can retain their original permissions.
+  if (process.platform === "win32") return denied;
+  // A second mask inside a denied directory can fail on Linux.
+  return denied.filter(
+    (path) =>
+      !denied.some((parent) => parent !== path && isWithin(parent, path)),
+  );
 }
 
 /** A scoped "." keeps native permission paths literal, including glob characters. */
