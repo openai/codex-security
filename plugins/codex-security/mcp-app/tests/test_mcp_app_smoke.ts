@@ -1171,6 +1171,59 @@ test("workspace setup, prompt launch and inventory preserve literal scope and ta
   );
 });
 
+test("Rust guidance stays bound to the registered scope without running Git on context reads", async (t) => {
+  const { root, connect, repository } = await fixture(t);
+  const target = await repository();
+  const rust = path.join(target, "lib.RS");
+  await writeFile(rust, "pub fn f() {}");
+  const git = (...args: string[]) => fixtureGit(target, args);
+  git("init", "-q");
+  git("add", ".");
+  git("commit", "-qm", "fixture");
+  const server = await connect();
+  const skill = JSON.stringify(
+    path.join(pluginRoot, "skills", "unsafe-rust-review", "SKILL.md"),
+  );
+  assert.match(await readFile(JSON.parse(skill), "utf8"), /soundness/u);
+  const start = (scope: string) =>
+    server.call(startStandard, { targetPath: target, scope }, owner);
+  const narrow = await start("src");
+  const broad = await start(".");
+  assert.ok(!narrow.content[0].text.includes(skill));
+  assert.ok(broad.content[0].text.includes(skill));
+  await rm(rust);
+  await writeFile(path.join(target, "src", "later.rs"), "fn later() {}");
+  const marker = path.join(root, "monitor-ran");
+  if (!windows) {
+    const hook = path.join(root, "monitor");
+    await writeFile(hook, '#!/bin/sh\ntouch "$(dirname "$0")/monitor-ran"\n', {
+      mode: 0o700,
+    });
+    git("config", "core.fsmonitor", hook);
+  }
+  for (const [started, expected] of [
+    [narrow, false],
+    [broad, true],
+  ] as const) {
+    const { scanId, handoffClaimToken } = started.structuredContent;
+    for (const claim of [{ scanId, handoffClaimToken }, { scanId }]) {
+      const result = await server.call(getContext, claim, owner);
+      const { structuredContent: fields, content } = result;
+      assert.equal("reviewMethod" in fields, false);
+      assert.equal("reviewMethod" in fields.scan, false);
+      assert.equal(content[0].text.includes(skill), expected);
+      if (!expected)
+        assert.equal(
+          content[0].text,
+          ["Loaded Codex Security scan context.", fields.investigationPolicy]
+            .filter(Boolean)
+            .join("\n\n"),
+        );
+    }
+  }
+  assert.equal(existsSync(marker), false);
+});
+
 test("a headless standard scan joins with its owner, resumes its budget and conveys feedback to a later scan", async (t) => {
   const { connect, repository } = await fixture(t);
   const target = await repository();
@@ -1610,6 +1663,7 @@ async function appWorkspace(t: TestContext) {
 
 test("an app handoff reaches the owning thread, tracks progress and completes for the original snapshot", async (t) => {
   const { server, sessionId, target, stateDir } = await appWorkspace(t);
+  await writeFile(path.join(target, "src", "entry.rs"), "fn entry() {}");
   const { call, read, reject } = server;
   const started = await call(startScan, {
     model: "gpt-5.6-sol",
@@ -1667,6 +1721,7 @@ test("an app handoff reaches the owning thread, tracks progress and completes fo
     ...entitlements(deniedAccess),
   });
   const { scan, workspace } = delivered.structuredContent;
+  assert.match(delivered.content[0].text, /unsafe-rust-review/u);
   assert.equal(scan.handoffStatus, "delivered");
   assert.equal(scan.handoffClaimToken, undefined);
   assert.equal(workspace.results.handoffClaimToken, undefined);
@@ -1797,7 +1852,9 @@ test("an app handoff reaches the owning thread, tracks progress and completes fo
   await recordDraft(server, scanId, handoffClaimToken);
   await writeFile(path.join(target, "src/a.py"), "changed\n");
   const completed = await read(completeScan, claim);
-  const historical = await read(getContext, claim);
+  const history = await call(getContext, claim);
+  assert.equal(history.content[0].text, "Loaded Codex Security scan context.");
+  const historical = history.structuredContent;
   assert.equal(historical.investigationPolicy, undefined);
   assert.deepEqual(completed.scan.warnings, [
     "Directory contents changed while the scan was running; results were saved for the original snapshot.",

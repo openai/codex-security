@@ -289,6 +289,7 @@ async function transition(
           id,
           occurrenceId,
           false,
+          true,
         )?.();
         return begin && context
           ? { ...context, beganStandardReview: true }

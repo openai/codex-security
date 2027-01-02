@@ -1,5 +1,7 @@
+import { visitScopedPaths } from "../helpers/generate-inventory";
+import { findingPathMatcher } from "../finding-scope";
 import { lstatSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { compareCodePoints } from "../helpers/json";
 import { fsPath, resolvedPathText } from "../helpers/helper-files";
 import {
@@ -159,6 +161,40 @@ export function checkoutSnapshot(inspected: Inspection, order?: "component") {
             order,
           }),
   };
+}
+
+// Select once between snapshot checks. Context reads and workers must never
+// run repository commands or reselect a method from a later checkout.
+export async function selectReviewMethod(
+  repo: string,
+  paths: string[],
+  exclusions: string[],
+  diffPaths?: string[],
+): Promise<SourceScopes["reviewMethod"]> {
+  const rust = (path: string) => extname(path).toLowerCase() === ".rs";
+  try {
+    if (diffPaths) {
+      const included = findingPathMatcher({
+        includePaths: ["."],
+        excludePaths: exclusions,
+      });
+      if (diffPaths.some((path) => rust(path) && (!included || included(path))))
+        return "rust";
+    } else if (
+      await visitScopedPaths(
+        repo,
+        paths.length ? paths : ["."],
+        exclusions,
+        rust,
+        rust,
+      )
+    ) {
+      return "rust";
+    }
+  } catch {
+    // Supplemental guidance must not prevent the ordinary audit.
+    return "unavailable";
+  }
 }
 
 export async function captureTarget(

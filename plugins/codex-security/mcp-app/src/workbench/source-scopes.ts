@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
 import { lstatSync, readdirSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
@@ -27,6 +28,16 @@ export interface SourceScopes {
   scopes: SourceScope[];
   targetTree?: string;
   diffPaths?: string[];
+  reviewMethod?: "rust" | "unavailable";
+}
+
+export function registeredReviewMethod(db: DatabaseSync, scanId: string) {
+  const method = db
+    .prepare(
+      "SELECT CASE WHEN json_valid(source_scopes_json) THEN json_extract(source_scopes_json, '$.reviewMethod') END AS method FROM scans WHERE id=?",
+    )
+    .get(scanId)?.method;
+  return method === "rust" || method === "unavailable" ? method : undefined;
 }
 
 function parts(path: string) {

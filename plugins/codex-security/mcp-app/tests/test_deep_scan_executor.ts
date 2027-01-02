@@ -209,6 +209,47 @@ try {
       await check(t, testArtifactStartupTimeoutRemainsRetryable);
     }
   });
+  await test("only fresh and resumed Rust discovery receives the registered method", async () => {
+    await withWorkerFixture(async ({ root, markerPath }, prompt, output) => {
+      await writeFile(prompt, "Review.");
+      const skill = JSON.stringify(
+        path.join(root, "skills", "unsafe-rust-review", "SKILL.md"),
+      );
+      for (const reviewMethod of [undefined, "rust"] as const) {
+        const executor = new CodexSdkWorkerExecutor({
+          parentSandbox: trustedParentSandbox,
+          artifactContext: {
+            pluginRoot: root,
+            repoRoot: root,
+            scanId: randomUUID(),
+            reviewMethod,
+          },
+        });
+        for (const resumeThreadId of [undefined, "resume"]) {
+          await executor.run(
+            workerRequest(prompt, output, {
+              resumeThreadId,
+              continuationPrompt: "Continue.",
+              artifactContext: { root: output, layout: "worker" },
+            }),
+          );
+          const { argv, stdin } = await readJson(markerPath);
+          assert.equal(stdin.includes(skill), reviewMethod === "rust");
+          assertReadOnlyWorkerPolicy(argv);
+        }
+        await executor.compareFindings(
+          "Compare.",
+          output,
+          new AbortController().signal,
+          { type: "object" },
+        );
+        const { argv, stdin } = await readJson(markerPath);
+        assert.ok(!stdin.includes(skill));
+        assertReadOnlyWorkerPolicy(argv);
+      }
+    }, null);
+  });
+
   await test("fresh and resumed workers get only private scratch, never linked output or a shared leaf", async () => {
     await withWorkerFixture(async ({ root, markerPath }, prompt, output) => {
       const repoRoot = path.join(root, "target");

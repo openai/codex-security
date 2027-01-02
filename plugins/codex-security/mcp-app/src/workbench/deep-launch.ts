@@ -106,10 +106,10 @@ async function attemptLaunch<T extends SyncValue>(
     return admission;
 
   const selected = await launchTarget(db, inspected, before);
-  const { binding, identity } = selected;
+  const { binding } = selected;
   const previousSnapshot = await selected.previousDigest(terminal, ...match);
   const instructions = instructionDigest();
-  await recheckScanTarget(db, selected, async () =>
+  const { identity } = await recheckScanTarget(db, selected, async () =>
     launchTarget(db, await inspect(), before),
   );
   let scanDir: string | undefined;

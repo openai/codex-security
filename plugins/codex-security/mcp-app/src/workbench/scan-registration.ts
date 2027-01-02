@@ -148,6 +148,7 @@ export function validateRecipe(repository: string, recipe: unknown) {
     );
   return {
     files,
+    exclusions,
     recipe,
     target,
     paths,
@@ -202,7 +203,12 @@ export async function registerCliScan(path: string, args: Registration) {
           )
         : null;
     return retryScanStart(db, async () => {
-      const current = await recheckScanTarget(db, selected, inspect);
+      const current = await recheckScanTarget(
+        db,
+        selected,
+        inspect,
+        kind === "scan" ? selected.launch : null,
+      );
       return register(db, options, current, kind, instructions);
     });
   });

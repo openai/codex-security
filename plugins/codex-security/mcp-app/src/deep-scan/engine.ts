@@ -54,6 +54,7 @@ export function startDeepScanEngine(options: {
           includePaths: run.includePaths,
           excludePaths: run.excludePaths,
           filePaths: run.filePaths,
+          reviewMethod: run.reviewMethod,
         },
       }),
       pluginRoot,

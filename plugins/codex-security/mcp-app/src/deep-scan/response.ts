@@ -79,6 +79,7 @@ const runSchema = z.looseObject({ config: z.looseObject({}) }).pipe(
     filePaths: z.array(z.string()).optional(),
     scanId: requiredString,
     sdkOwnsCompletion: z.boolean().optional(),
+    reviewMethod: z.enum(["rust", "unavailable"]).optional(),
     serviceTier: optionalString,
     coordinatorGeneration: optionalValue(positiveInteger),
     discoveryStarted: z.boolean().optional(),

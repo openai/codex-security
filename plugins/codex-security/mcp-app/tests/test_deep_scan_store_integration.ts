@@ -37,6 +37,22 @@ const {
   saveScanDraftCheckpoint,
 } = await importDeepScanHost(engineDefine);
 
+test("Deep Scan retains the registered Rust method across coordinator reads", async (t) => {
+  const { targetPath, scanRoot, runWorkbench } =
+    await createWorkbenchFixture(t);
+  const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
+  const source = path.join(targetPath, "lib.rs");
+  await writeFile(source, "fn example() {}");
+  const threadId = "rust-review";
+  const created = await store.begin({ targetPath, scanRoot, threadId });
+  assert.equal(created.reviewMethod, "rust");
+  await rm(source);
+  assert.equal(
+    (await store.get(created.scanId, threadId)).reviewMethod,
+    "rust",
+  );
+});
+
 test(testCanonicalParentCheckpointsSurviveSuccessiveWrites);
 for (const scenario of [
   "fresh-empty",

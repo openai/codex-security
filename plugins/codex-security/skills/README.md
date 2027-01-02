@@ -9,6 +9,7 @@ When your reader opens one skill at a time, [security-references](security-refer
 - [security-scan](security-scan/SKILL.md) audits a repository or selected paths in a Standard scan. Start here for a general security review.
 - [security-diff-scan](security-diff-scan/SKILL.md) looks for vulnerabilities introduced or exposed by a PR, commit, branch diff, or local edits.
 - [deep-security-scan](deep-security-scan/SKILL.md) makes several passes over the same code and combines the findings in one report.
+- [unsafe-rust-review](unsafe-rust-review/SKILL.md) checks unsafe Rust operations and their safe callers for soundness. Standard, diff and Deep scans add these checks when the selected files include Rust source.
 
 ## Review a patch or skill
 

@@ -5,6 +5,7 @@ import type {
   PayloadCommand,
   ScanStartName,
 } from "./src/workbench/cli-options.js";
+import { reviewGuidance } from "./src/scan-guidance.js";
 import { CodexSecurityStdioTransport } from "./src/stdio-transport.js";
 import {
   readingAnnotations,
@@ -600,6 +601,7 @@ export function createCodexSecurityServer(): McpServer {
         [
           advisory,
           validationNotice(started.workspace),
+          reviewGuidance(PLUGIN_ROOT, started.reviewMethod),
           `${started.startDisposition === "created" ? "Started" : "Rejoined"} Standard scan ${scanId}. Use its target, scope and token for this review.`,
           typeof started.reviewerFeedbackPath === "string" &&
             `Read the saved reviewer feedback at ${started.reviewerFeedbackPath}.`,
@@ -1362,23 +1364,24 @@ export function createCodexSecurityServer(): McpServer {
       }
       const threadId = threadIdFromExtra(extra);
       const cached = authenticatedArtifactClaims.get(scanId);
-      const { beganStandardReview, ...scanContext } = handoffClaimToken
-        ? await workbench("mark-handoff-delivered", {
-            scanId,
-            claimToken: handoffClaimToken,
-            threadId,
-            returnContext: true,
-            occurrenceId,
-          })
-        : await workbench("get-scan", {
-            scanId,
-            occurrenceId,
-            modelThreadId: threadId ?? "",
-            contextClaimToken:
-              threadId && cached?.threadId === threadId
-                ? cached.claimToken
-                : "",
-          });
+      const { beganStandardReview, reviewMethod, ...scanContext } =
+        handoffClaimToken
+          ? await workbench("mark-handoff-delivered", {
+              scanId,
+              claimToken: handoffClaimToken,
+              threadId,
+              returnContext: true,
+              occurrenceId,
+            })
+          : await workbench("get-scan", {
+              scanId,
+              occurrenceId,
+              modelThreadId: threadId ?? "",
+              contextClaimToken:
+                threadId && cached?.threadId === threadId
+                  ? cached.claimToken
+                  : "",
+            });
       const scan = asRecord(scanContext.scan);
       if (
         handoffClaimToken &&
@@ -1401,6 +1404,8 @@ export function createCodexSecurityServer(): McpServer {
       const running = !occurrenceId && progress?.status === "running";
       if (running && progress.independentReviews)
         guidance = deepScanWaitGuidance;
+      if (running && !progress.independentReviews && reviewMethod)
+        guidance += "\n\n" + reviewGuidance(PLUGIN_ROOT, reviewMethod);
       if (running && scan?.includeDependencies === true) {
         scanContext.dependencyReviewGuidance = dependencyReviewGuidance;
         guidance += "\n\n" + dependencyReviewGuidance;
@@ -1979,7 +1984,8 @@ const startedScanSchema = z
   .refine(({ scan, workspace }) => scan.scanId === workspace.results.scanId);
 
 function promptOnlyScanResult(promptOnly: JsonObject) {
-  const start = startedScanSchema.safeParse(promptOnly).data;
+  const { reviewMethod, ...context } = promptOnly;
+  const start = startedScanSchema.safeParse(context).data;
   if (!start) {
     return toolErrorResult(
       "Codex Security prompt-only scan returned malformed context; no prompt-driven scan was started.",
@@ -1994,8 +2000,8 @@ function promptOnlyScanResult(promptOnly: JsonObject) {
       ? standardAccessGuidance
       : undefined;
   return scanActionResult(
-    modelScanContext(promptOnly),
-    `${advisory ? advisory + "\n" : ""}${startDisposition === "joined" ? "Rejoined" : "Started"} prompt-driven scan ${scanId}. Use the returned scanId and scanDir for every phase. Save progress and the final semantic draft with record_codex_security_scan_draft; the workbench writes the unsealed canonical files. Then call complete_codex_security_scan once to seal and index the completed findings.${validationNotice(promptOnly.workspace)}`,
+    modelScanContext(context),
+    `${advisory ? advisory + "\n" : ""}${startDisposition === "joined" ? "Rejoined" : "Started"} prompt-driven scan ${scanId}. Use the returned scanId and scanDir for every phase. Save progress and the final semantic draft with record_codex_security_scan_draft; the workbench writes the unsealed canonical files. Then call complete_codex_security_scan once to seal and index the completed findings.${validationNotice(context.workspace)}${reviewMethod ? "\n\n" + reviewGuidance(PLUGIN_ROOT, reviewMethod) : ""}`,
     scanId,
   );
 }

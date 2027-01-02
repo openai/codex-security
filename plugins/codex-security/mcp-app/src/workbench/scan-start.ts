@@ -20,6 +20,7 @@ import { withWorkbenchDatabase } from "./database";
 import {
   targetChanged,
   captureTarget,
+  selectReviewMethod,
   checkoutSnapshot,
 } from "./registration-target";
 import {
@@ -129,10 +130,20 @@ export async function launchTarget(
       .get(...params, identity.revision, digest);
     if (row) return checkoutSnapshot(checkout, "component")?.digest();
   };
-  return { binding, identity, scope, summary, previousDigest };
+  return {
+    repository: target.targetPath,
+    binding,
+    identity,
+    scope,
+    summary,
+    previousDigest,
+  };
 }
 
-type Selection = Pick<ScanRequest, "binding" | "scope" | "identity">;
+type Selection = Pick<
+  ScanRequest,
+  "repository" | "binding" | "scope" | "identity"
+>;
 
 function sameTarget(first: Selection, second: Selection) {
   return (
@@ -154,10 +165,23 @@ export async function recheckScanTarget<T extends Selection>(
   db: DatabaseSync,
   selected: T,
   inspect: () => Promise<T>,
+  selection: { paths: string[]; exclusions: string[] } | null = {
+    paths: [selected.scope],
+    exclusions: [],
+  },
 ) {
+  const method =
+    selection &&
+    (await selectReviewMethod(
+      selected.repository,
+      selection.paths,
+      selection.exclusions,
+      selected.identity.scopes.diffPaths,
+    ));
   transaction(db, "BEGIN IMMEDIATE", () => {});
   const current = await inspect();
   if (!sameTarget(selected, current)) throw new Error(targetChanged);
+  if (method) current.identity.scopes.reviewMethod = method;
   db.exec("PRAGMA busy_timeout=0");
   return current;
 }
@@ -223,7 +247,7 @@ function context(
   workspace: boolean,
   disposition: "created" | "joined",
 ) {
-  const load = scanContext(db, id, undefined, false);
+  const load = scanContext(db, id, undefined, false, !workspace);
   if (!load) throw new Error("Could not load the selected scan.");
   const config = db
     .prepare(
@@ -383,7 +407,7 @@ async function start(
   const inspect = async () =>
     launchTarget(db, await inspectSetup(setup, db), before);
   const selected = await inspect();
-  const { binding, scope, identity } = selected;
+  const { binding, scope } = selected;
   if (workspace && workspace.targetId !== binding.id)
     throw new Error(
       "The saved workspace no longer matches the selected repository target.",
@@ -404,7 +428,7 @@ async function start(
         )
       : undefined;
   const instructions = instructionDigest();
-  await recheckScanTarget(db, selected, inspect);
+  const { identity } = await recheckScanTarget(db, selected, inspect);
   let scanDir: string | undefined;
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {

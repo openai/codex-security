@@ -287,6 +287,34 @@ async function scopeCandidates(
   return indexed ?? listFiles(repo, scope, "scoped");
 }
 
+/** Stop at the first match. A filename filter can skip unrelated metadata reads. */
+export async function visitScopedPaths(
+  repo: string,
+  scopes: readonly string[],
+  exclusions: readonly string[],
+  visit: (name: string) => boolean | void,
+  candidate?: (path: string) => boolean,
+) {
+  const resolved = scopes.map((value) => scopePath(repo, value, true));
+  const excluded = exclusionMatcher(repo, exclusions);
+  for (const selected of resolved) {
+    for (const path of await scopeCandidates(repo, selected, excluded)) {
+      if (candidate && !candidate(path)) continue;
+      let name: string;
+      try {
+        if (!regular(path)) continue;
+        name = inside(repo, canonical(path));
+      } catch {
+        continue;
+      }
+      if (isSourceMetadata(name)) continue;
+      if (excluded?.(name)) continue;
+      if (visit(name)) return true;
+    }
+  }
+  return false;
+}
+
 function inventoryOutput(value: string): string {
   if (!value || value.includes("\0"))
     throw new Error("--out: expected an inventory file path");
@@ -533,22 +561,7 @@ export async function generateInventory(
       if (preview !== null) addPath(requests[index]!.path, preview);
   } else {
     const scopes = loadScopes(expandHome(options.scopesFile!, home));
-    const resolved = scopes.map((value) => scopePath(repo, value, true));
-    const excluded = exclusionMatcher(repo, exclusions);
-    for (const selected of resolved) {
-      for (const path of await scopeCandidates(repo, selected, excluded)) {
-        let name: string;
-        try {
-          if (!regular(path)) continue;
-          name = inside(repo, canonical(path));
-        } catch {
-          continue;
-        }
-        if (isSourceMetadata(name)) continue;
-        if (excluded?.(name)) continue;
-        addPath(name);
-      }
-    }
+    await visitScopedPaths(repo, scopes, exclusions, addPath);
   }
   if (inventory) {
     const lines = Array.from(paths.keys(), (path) =>

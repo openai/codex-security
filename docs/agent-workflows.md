@@ -60,6 +60,12 @@ An npm upgrade updates the copy bundled with the standalone CLI.
 | Track a validated finding                               | Give [`$track-findings`](../plugins/codex-security/skills/track-findings/SKILL.md) the finding and destination. See [plugin connectors](plugin-connectors.md).                                                                             | For completed scans, see [publishing to Linear](../sdk/typescript/docs/cli.md#publish-completed-scans-to-linear).     |
 | Inspect a downloaded skill                              | [Review the skill before installation](#review-a-skill-before-installation) in a trusted Codex chat.                                                                                                                                       | Use the interactive Codex CLI with the plugin enabled.                                                                |
 
+**Review unsafe Rust.** Ask [`$unsafe-rust-review`](../plugins/codex-security/skills/unsafe-rust-review/SKILL.md)
+to check unsafe operations and their safe callers. Standard, diff and Deep scans
+add these checks when the selected paths include Rust source, including deleted
+Rust files in a diff. The scan keeps its original permissions. When runtime
+validation is unavailable, the reviewer should identify any remaining proof gap.
+
 **Read a saved dependency alert.** Run `cs findings imported ./project --format json`
 to list the records saved for that checkout. Give the relevant record to
 `$resolve-dependency-alert` to check installed versions and upgrade options.

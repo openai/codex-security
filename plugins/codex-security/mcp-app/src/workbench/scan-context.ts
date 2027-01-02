@@ -11,6 +11,7 @@ import { readHistory } from "./database";
 import { findingPreviewLimit } from "./collection-filters";
 import { scanFindings } from "./finding-page";
 import { scanContract, scanRecipe, storedDiffTarget } from "./scan-contract";
+import { registeredReviewMethod } from "./source-scopes";
 import { scanReader } from "./completion-binding";
 import { scanFiles } from "./scan-files";
 import { scanProgressResult } from "./scan-progress";
@@ -204,6 +205,7 @@ export async function getScan(
         id,
         request.occurrenceId,
         request.includeCoverageDetails ?? false,
+        request.modelThreadId !== undefined,
       );
       if (!request.checkTarget || !load) return load;
       const check = prepareTargetCheck(database, id);
@@ -236,6 +238,7 @@ export function scanContext(
   scanId: string,
   occurrenceId?: string,
   includeCoverageDetails?: boolean,
+  forReview = false,
 ) {
   const saved = scanResult(
     database,
@@ -247,11 +250,16 @@ export function scanContext(
   const others = otherRunningDeepScans(database, scanId);
   const workspace = workspaceState(database, String(saved.scan.workspace_id));
   const { scan, recipe, load } = saved;
+  const reviewMethod =
+    forReview && !occurrenceId && scan.status === "running"
+      ? registeredReviewMethod(database, scanId)
+      : undefined;
   return async () => {
     const { results, coverage, reviewerFeedbackPath } = await load();
     const filesTotal = results.progress.coverage.filesTotal;
     const context = {
       otherRunningDeepScans: others,
+      ...(reviewMethod ? { reviewMethod } : {}),
       ...(reviewerFeedbackPath ? { reviewerFeedbackPath } : {}),
       ...(includeCoverageDetails !== undefined &&
       results.progress.status === "running" &&

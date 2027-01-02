@@ -1,3 +1,4 @@
+import { reviewGuidance } from "../scan-guidance.js";
 import {
   InvalidWorkerDraft,
   toolMessages,
@@ -81,6 +82,7 @@ import type {
   CodexWorkerResult,
   WorkerTelemetryOptions,
   DeepScanConfig,
+  DeepScanRunState,
 } from "./types.js";
 import type { WorkerFindingScope } from "../artifact-io.js";
 
@@ -99,6 +101,7 @@ export interface CodexSdkWorkerArtifactContext extends WorkerFindingScope {
   pluginRoot: string;
   repoRoot: string;
   scanId: string;
+  reviewMethod?: DeepScanRunState["reviewMethod"];
 }
 
 interface BoundCodexExecutable {
@@ -673,6 +676,13 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           (scratch
             ? `Use ${jsonForPrompt(scratch.writePath)} only for offline validation copies, builds and harnesses. Keep source and scan artifacts read-only, and delegated source reviews source-only. Check retained files against current source before reuse. Record commands, inputs and observed results in validation evidence, citing original source locations. Scratch is disposable.`
             : "No authorized scratch directory is available. Keep validation source-backed and record any runtime proof gap.");
+      if (discovery && artifactContext?.reviewMethod)
+        workerPrompt +=
+          "\n\n" +
+          reviewGuidance(
+            artifactContext.pluginRoot,
+            artifactContext.reviewMethod,
+          );
       // Each attempt replaces the previous temporary file. A worker's shell
       // policy may also hide the process environment reference.
       if (discovery && largeExclusions && includePathsFile)

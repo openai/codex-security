@@ -268,6 +268,43 @@ test("the parent binds artifact tools to a scan and hides worker-only operations
     /persisted scan is authoritative/,
   );
 });
+test("SDK path exclusions control Rust guidance without changing the model recipe", async (t) => {
+  const { root, repo, connect, workbench } = await artifactFixture(t);
+  const tools = await connect();
+  await writeFile(path.join(repo, "native.rs"), "fn native() {}");
+  for (const excludePaths of [[], ["native.rs"]]) {
+    const scanDir = path.join(root, "scan" + excludePaths.length);
+    await mkdir(scanDir, { mode: 0o700 });
+    const recipe = {
+      config: {},
+      mode: "standard",
+      repository: repo,
+      target: { kind: "paths", paths: ["src", "native.rs"] },
+      excludePaths,
+    };
+    const { scanId } = workbench([
+      "register-cli-scan",
+      "--repository",
+      repo,
+      "--scan-dir",
+      scanDir,
+      "--recipe-json",
+      JSON.stringify(recipe),
+    ]);
+    workbench(["set-scan-thread", "--scan-id", scanId, "--thread-id", owner]);
+    const { text, value } = await tools.reply(getContext, { scanId });
+    assert.equal(
+      text.includes("unsafe-rust-review"),
+      excludePaths.length === 0,
+    );
+    assert.equal("reviewMethod" in value, false);
+    assert.deepEqual(value.recipe, {
+      ...recipe,
+      scopeFilePaths: ["native.rs"],
+    });
+  }
+});
+
 test("Standard context omits lead inputs while the app retains the replay recipe", async (t) => {
   const { root, repo, connect, workbench } = await artifactFixture(t);
   const scanDir = path.join(root, "scan");
