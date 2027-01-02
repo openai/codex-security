@@ -1509,6 +1509,8 @@ export async function changedPaths(
     const result = await run(
       repo,
       [
+        // Without refresh, --raw reports every reinserted entry as modified.
+        ...(index ? ["-c", "diff.autoRefreshIndex=true"] : []),
         "diff",
         "--ignore-submodules=all",
         "--raw",

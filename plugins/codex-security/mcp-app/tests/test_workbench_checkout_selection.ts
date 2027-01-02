@@ -100,8 +100,10 @@ for (const flag of [
     else {
       git("config", "core.trustctime", "false");
       git("config", "core.checkStat", "minimal");
+      git("config", "diff.autoRefreshIndex", "false");
       git("update-index", "--" + flag, "src/file");
       assert.deepEqual(await capture(), clean);
+      assert.deepEqual(await diffPaths(gitPath, root, working), []);
       const { mtime } = statSync(path);
       writeFileSync(path, "modified\n");
       utimesSync(path, mtime, mtime);

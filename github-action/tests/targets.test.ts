@@ -1,6 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import childProcess, { execFileSync, type SpawnOptions } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { hash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { appendFile, realpath, writeFile, mkdir, symlink } from 'node:fs/promises';
@@ -83,13 +84,32 @@ test('private checkout verification compares materialized Git LFS files', async 
   await assert.rejects(resolveTarget(f.inputs(), f.event(head)), /local changes/);
 });
 
-test('populated submodules require a full checkout without hidden edits', async t => {
+async function withSubmodule(t: TestContext) {
   const f = await fixture(t);
   f.run('clone', '--quiet', '--local', '--no-hardlinks', '.', 'lib');
   f.run('update-index', '--add', '--cacheinfo', `160000,${f.base},lib`);
   f.run('commit', '-m', 'Add submodule');
   const event = f.event(f.run('rev-parse', 'HEAD'));
-  const target = () => resolveTarget(f.inputs(), event);
+  return { f, target: () => resolveTarget(f.inputs(), event) };
+}
+
+test('submodule inspection retains Git ownership checks', async t => {
+  const { f, target } = await withSubmodule(t);
+  const child = join(f.path, 'lib');
+  const {spawn} = childProcess;
+  // Simulate a separately owned submodule without changing the parent checkout.
+  const run = (file: string, args: string[], options: SpawnOptions) =>
+    spawn(file, args, options.cwd === child
+      ? {...options, env: {...options.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: '1'}}
+      : options);
+  const mocked = t.mock.method(childProcess, 'spawn', run as typeof spawn);
+  syncBuiltinESMExports();
+  t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
+  await assert.rejects(target(), /dubious ownership/);
+});
+
+test('populated submodules require a full checkout without hidden edits', async t => {
+  const { f, target } = await withSubmodule(t);
   f.run('-C', 'lib', 'update-index', '--assume-unchanged', 'src/app.ts');
   assert.equal((await target()).diffBase, f.base);
   await writeFile(join(f.path, 'lib/src/app.ts'), 'changed\n');
