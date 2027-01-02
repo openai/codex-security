@@ -17,6 +17,10 @@ import {
   writePrivateFile,
 } from "./workbench-command-fixture.ts";
 import assert from "node:assert/strict";
+import {
+  workerReceipts,
+  workerUsage,
+} from "./deep_scan_worker_usage_assertions.ts";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
@@ -673,6 +677,7 @@ for (const [evidence, matched, disposition] of [
     });
     const discover = executor.run.bind(executor);
     const reviews: string[] = [];
+    const reviewThread = randomUUID();
     executor.run = async (turn) => {
       const context = turn.artifactContext!;
       if (context.discoveryBoard) return discover(turn);
@@ -717,7 +722,16 @@ for (const [evidence, matched, disposition] of [
         { ...context, scanId, repoRoot },
         draft,
       );
-      return {};
+      if (evidence === "missing verdict") {
+        await turn.onThreadStarted?.(reviewThread);
+        await turn.onUsage?.(workerUsage(1), "review");
+        return {};
+      }
+      return {
+        threadId: reviewThread,
+        turnId: "review",
+        usage: workerUsage(1),
+      };
     };
     let writes = 0;
     const publish: typeof runWorkbench = async (args, input) => {
@@ -762,6 +776,16 @@ for (const [evidence, matched, disposition] of [
         evidence === "dependency only" ? 0 : 1,
       );
       assert.equal(code.reviewState.surfaces.length, passes);
+    }
+    if (evidence === "missing verdict" || evidence === "duplicate") {
+      const receipts = await workerReceipts(run.workerUsageDirectory!);
+      const review = receipts.find((r) => r.turnId === "review");
+      assert.equal(review?.threadId, reviewThread);
+      assert.equal(review?.usage?.total_tokens, 12);
+      assert.equal(
+        review?.outcome,
+        evidence === "duplicate" ? "succeeded" : "failed",
+      );
     }
     assert.equal(writes, evidence === "duplicate" ? 2 : 1);
     const { scan } = await command("complete-scan", { ...claim, threadId });

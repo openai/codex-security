@@ -76,7 +76,10 @@ export async function dependencyReview(
   pluginRoot: string,
   draft: ScanDraftInput,
   signal: AbortSignal,
-  execute: (request: CodexWorkerRequest) => Promise<CodexWorkerResult>,
+  execute: (
+    request: CodexWorkerRequest,
+    accept: (response: CodexWorkerResult) => Promise<ScanDraftInput>,
+  ) => Promise<ScanDraftInput>,
 ): Promise<AcceptedDiscovery | undefined> {
   const {
     scanId,
@@ -140,24 +143,30 @@ export async function dependencyReview(
         "Use record_codex_security_scan_draft with complete: true for this review. Submit only findings supported by your checks and your reviewState. The host keeps earlier results and publishes the report.",
       ].join("\n\n"),
     );
-    const response = await execute({
-      kind: "discovery",
-      promptPath,
-      // Usage tracking locates unregistered workers by the scan's shared directory.
-      workingDirectory: artifacts.deepRoot,
-      subagents: 0,
-      signal,
-      artifactContext: { root, layout: "worker" },
-    });
-    signal.throwIfAborted();
     const resultPath = join(root, "result.json");
-    const result = await validateWorkerResult(
-      artifacts,
-      resultPath,
-      run,
-      response,
+    const result = await execute(
+      {
+        kind: "discovery",
+        promptPath,
+        // Usage tracking locates unregistered workers by the scan's shared directory.
+        workingDirectory: artifacts.deepRoot,
+        subagents: 0,
+        signal,
+        artifactContext: { root, layout: "worker" },
+      },
+      async (response) => {
+        signal.throwIfAborted();
+        const report = await validateWorkerResult(
+          artifacts,
+          resultPath,
+          run,
+          response,
+        );
+        requireDependencyChainReview(parseScanDraft(report).reviewState);
+        signal.throwIfAborted();
+        return report;
+      },
     );
-    requireDependencyChainReview(parseScanDraft(result).reviewState);
     return {
       id: "dependency-review",
       scanVerdictId: dependencyChainReviewId,

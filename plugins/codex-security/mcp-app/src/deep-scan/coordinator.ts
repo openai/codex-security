@@ -5,6 +5,7 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import {
   createWorkerUsageReceipt,
   writeWorkerUsageReceipt,
+  type WorkerUsageReceipt,
 } from "./usage-receipt.js";
 import { mergeBatch } from "./iteration.js";
 import {
@@ -35,7 +36,7 @@ import {
   type ScanDraftInput,
 } from "../artifact-scan-draft.js";
 import type { DeepScanArtifacts } from "./artifacts.js";
-import { DeepScanWorkerRunner } from "./worker-runner.js";
+import { DeepScanWorkerRunner, recordWorkerUsage } from "./worker-runner.js";
 import type { AcceptedDiscovery, DiscoveryOutcome } from "./worker-runner.js";
 import {
   confirmedOwnershipChange,
@@ -902,10 +903,15 @@ export class DeepScanCoordinator {
       this.options.pluginRoot,
       draft,
       signal,
-      (request) =>
-        this.withUsage("discovery", signal, (telemetry) =>
-          this.options.executor.run({ ...request, ...telemetry }),
-        ),
+      (request, accept) =>
+        this.withUsage("discovery", signal, async (telemetry, receipt) => {
+          const response = await this.options.executor.run({
+            ...request,
+            ...telemetry,
+          });
+          recordWorkerUsage(receipt, response);
+          return accept(response);
+        }),
     );
     this.abortController.signal.throwIfAborted();
     this.log({
@@ -993,7 +999,10 @@ export class DeepScanCoordinator {
   private async withUsage<T>(
     kind: "compare" | "discovery",
     signal: AbortSignal,
-    run: (telemetry: WorkerTelemetryOptions) => Promise<T>,
+    run: (
+      telemetry: WorkerTelemetryOptions,
+      receipt: WorkerUsageReceipt,
+    ) => Promise<T>,
   ): Promise<T> {
     signal.throwIfAborted();
     const { scanId, workerUsageDirectory } = this.state;
@@ -1019,7 +1028,7 @@ export class DeepScanCoordinator {
     };
     await persist();
     try {
-      const result = await run({
+      const telemetry: WorkerTelemetryOptions = {
         attemptId,
         workerUsageDirectory,
         onThreadStarted: async (id) => {
@@ -1031,7 +1040,8 @@ export class DeepScanCoordinator {
           receipt.turnId = turnId;
           await persist();
         },
-      });
+      };
+      const result = await run(telemetry, receipt);
       receipt.outcome = "succeeded";
       return result;
     } catch (error) {

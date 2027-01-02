@@ -24,6 +24,7 @@ import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";
 import {
   createWorkerUsageReceipt,
   writeWorkerUsageReceipt,
+  type WorkerUsageReceipt,
 } from "./usage-receipt.js";
 import {
   isMissingWorkerResult,
@@ -363,9 +364,7 @@ export class DeepScanWorkerRunner {
           },
         });
         logStarted();
-        receipt.threadId = result.threadId ?? receipt.threadId;
-        receipt.turnId = result.turnId ?? receipt.turnId;
-        if (result.usage !== undefined) receipt.usage = result.usage;
+        recordWorkerUsage(receipt, result);
         if (terminalFailure) return await terminalFailure;
         if (signal.aborted) return await cancel(receipt.threadId);
         await persistUsage();
@@ -511,6 +510,15 @@ export class DeepScanWorkerRunner {
       }),
     });
   }
+}
+
+export function recordWorkerUsage(
+  receipt: WorkerUsageReceipt,
+  result: CodexWorkerResult,
+) {
+  receipt.threadId = result.threadId ?? receipt.threadId;
+  receipt.turnId = result.turnId ?? receipt.turnId;
+  if (result.usage !== undefined) receipt.usage = result.usage;
 }
 
 export function validateWorkerResult(
