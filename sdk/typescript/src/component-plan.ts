@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, posix } from "node:path";
@@ -86,8 +87,7 @@ export async function planComponents(
     options.excludePaths,
     signal,
   );
-  // Match raw Git paths before decoding potentially invalid descendant names.
-  const excluded = new Set(excludePaths.map(pathBytes));
+  const excluded = new Set(excludePaths);
   const files = await inventoryFiles(repository, {
     excluded,
     storedPath,
@@ -288,8 +288,15 @@ function directoryCounts(files: readonly string[]): Map<string, number> {
   return counts;
 }
 
-function pathBytes(path: string): string {
-  return Buffer.from(path).toString("latin1");
+// An excluded directory can contain names that are not valid UTF-8.
+// Only a complete, decodable prefix can match a configured exclusion.
+function gitPathPrefix(bytes: Buffer): string {
+  while (!isUtf8(bytes)) {
+    const slash = bytes.lastIndexOf("/");
+    if (slash < 0) return "";
+    bytes = bytes.subarray(0, slash);
+  }
+  return bytes.toString();
 }
 
 async function inventoryFiles(
@@ -330,12 +337,15 @@ async function inventoryFiles(
       { encoding: "buffer" },
     );
     const files: string[] = [];
-    const rootBytes = pathBytes(repository);
+    const rootBytes = Buffer.from(repository).toString("latin1");
     for (const entry of stdout.toString("latin1").split("\0").filter(Boolean)) {
       signal?.throwIfAborted();
       const path = entry.replace(/\/$/u, "");
-      if (skip?.(path)) continue;
       const bytes = Buffer.from(path, "latin1");
+      if (skip) {
+        const name = gitPathPrefix(bytes);
+        if (skip(name) || skip(storedPath(repository, name))) continue;
+      }
       const metadata = await lstat(
         Buffer.from(join(rootBytes, path), "latin1"),
       ).catch(nullIfMissingFile);
@@ -344,15 +354,13 @@ async function inventoryFiles(
         // Git reports a nested checkout as one entry. Keep exclusions relative
         // to the scan root while using the checkout's own index and ignore rules.
         const name = storedPath(repository, utf8.decode(bytes));
-        const stored = pathBytes(name);
-        if (skip?.(stored)) continue;
         const nested = await directGitChild(repository, name);
         if (
           !nested ||
           !(await lstat(join(nested, ".git")).catch(nullIfMissingFile))
         )
           continue;
-        const childPrefix = prefix + stored + "/";
+        const childPrefix = prefix + name + "/";
         for (const file of await inventoryFiles(nested, scope, childPrefix))
           files.push(join(nested, file));
       }
@@ -360,7 +368,7 @@ async function inventoryFiles(
     if (!files.length) return [];
     const { paths } = await normalizeTarget(repository, files, signal);
     // Git's spelling may differ from the canonical path after a rename.
-    return skip ? paths.filter((file) => !skip(pathBytes(file))) : [...paths];
+    return skip ? paths.filter((file) => !skip(file)) : [...paths];
   }
   const files: string[] = [];
   const pending = [""];
@@ -374,7 +382,7 @@ async function inventoryFiles(
       const name = utf8.decode(targetNameBytes(entry.name));
       if (name === ".git") continue;
       const path = directory ? `${directory}/${name}` : name;
-      if (skip?.(pathBytes(path))) continue;
+      if (skip?.(path)) continue;
       if (entry.isDirectory()) pending.push(path);
       else files.push(path);
     }

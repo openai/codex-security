@@ -1910,17 +1910,26 @@ test("honors nested checkout exclusions after a case-only rename", async () => {
   const { repository } = await fixture();
   const nested = join(repository, "Libs", "payments");
   initGitFixture(join(nested, "tools"), { "build.ts": "" });
-  initGitFixture(nested, { "refund.ts": "" });
+  initGitFixture(nested, { "refund.ts": "", "Private/package.json": "{}" });
   initGitFixture(repository, {});
-  await rename(join(repository, "Libs"), join(repository, "moved"));
-  await rename(join(repository, "moved"), join(repository, "libs"));
+  for (const [dir, name] of [
+    [nested, "Private"],
+    [repository, "Libs"],
+  ] as const) {
+    await rename(join(dir, name), join(dir, "moved"));
+    await rename(join(dir, "moved"), join(dir, name.toLowerCase()));
+  }
   const otherPaths = async (exclude: string) => {
     // Git must never open the excluded index, even before filtering the plan.
     await writeFile(join(repository, exclude, ".git", "index"), "broken index");
+    const { codex, calls } = recordingCodex({ components: pair });
     const plan = await planComponents(repository, {
-      excludePaths: [exclude],
-      codex: fakeCodex(() => ({ components: pair })),
+      excludePaths: [exclude, "libs/payments/private"],
+      codex,
     });
+    expect(JSON.parse(calls[0]!.prompt.split("\n").at(-1)!).manifests).toEqual([
+      "package.json",
+    ]);
     return plan.components.at(-1)!.paths;
   };
   expect(await otherPaths("libs/payments/tools")).toContain("libs");
