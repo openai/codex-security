@@ -400,7 +400,7 @@ import {
 } from "./workflow-receipts.js";
 import type { MultiPassPatchResult } from "./multi-pass/contracts.js";
 import type { MultiPassProgress } from "./multi-pass/controller.js";
-import type { MultiPassPatchInput } from "./multi-pass/patch.js";
+import type { MultiPassPatchInput, PatchGit } from "./multi-pass/patch.js";
 import type { PatchRole, RunPatchTurn } from "./multi-pass/turn.js";
 import {
   CodexSecurityError,
@@ -12578,15 +12578,10 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
   };
 }
 
-type PatchIndexGit = (
-  args: string[],
-  input?: string,
-  trim?: boolean,
-) => Promise<string>;
 async function withPatchIndex<T>(
   repository: string,
   dependencies: CliDependencies,
-  operation: (git: PatchIndexGit, worktree: PatchIndexGit) => Promise<T>,
+  operation: (git: PatchGit, worktree: PatchGit) => Promise<T>,
   privateGit?: PrivateGit,
 ): Promise<T> {
   const root = await mkdtemp(
@@ -12594,7 +12589,7 @@ async function withPatchIndex<T>(
   );
   try {
     const command =
-      (environment?: NodeJS.ProcessEnv): PatchIndexGit =>
+      (environment?: NodeJS.ProcessEnv): PatchGit =>
       (args, input, trim) =>
         dependencies.runRepositoryCommand("git", args, repository, {
           environment: {
@@ -12647,7 +12642,7 @@ function lfsDiff(...args: string[]) {
   ];
 }
 
-async function lfsPointers(run: PatchIndexGit, blobs: string[]) {
+async function lfsPointers(run: PatchGit, blobs: string[]) {
   const pointers = new Map<string, RegExpExecArray>();
   if (!blobs.length) return pointers;
   const sizes = await run(
@@ -12669,7 +12664,7 @@ async function lfsPointers(run: PatchIndexGit, blobs: string[]) {
 // The first LFS extension records the hash of the original working bytes.
 // If those bytes still match, retain HEAD's transformed pointer in the
 // snapshot without executing the extension. Keep any file mode change.
-async function preserveLfsExtensions(run: PatchIndexGit) {
+async function preserveLfsExtensions(run: PatchGit) {
   const diff = await run(
     lfsDiff("--cached", "--diff-filter=M"),
     undefined,
@@ -12703,8 +12698,7 @@ async function snapshotPatchTree(
   privateGit?: PrivateGit,
   localInputs?: { present: boolean },
 ): Promise<string> {
-  const sourcePathspecs = [
-    "--",
+  const paths = [
     ":/",
     ":(top,glob,exclude)**/.svn",
     ":(top,glob,exclude)**/.svn/**",
@@ -12727,7 +12721,8 @@ async function snapshotPatchTree(
             "ls-files",
             "--stage",
             "--full-name",
-            ...sourcePathspecs,
+            "--",
+            ...paths,
           ],
           repository,
           { trim: false, environment: { GIT_LITERAL_PATHSPECS: "0" } },
@@ -12738,8 +12733,7 @@ async function snapshotPatchTree(
           entries,
         );
       }
-      const { refreshPatchFiles, skipSparseFiles } =
-        await import("./multi-pass/patch.js");
+      const { refreshPatchFiles } = await import("./multi-pass/patch.js");
       if (privateGit) {
         // Let the original repository select untracked paths by its ignore
         // rules without asking it to convert any worktree contents.
@@ -12751,19 +12745,19 @@ async function snapshotPatchTree(
             "--others",
             "--exclude-standard",
             "--full-name",
-            ...sourcePathspecs,
+            "--",
+            ...paths,
           ],
           undefined,
           false,
         );
-        await skipSparseFiles(worktree, privateGit.sparse);
-        await refreshPatchFiles(worktree, sourcePathspecs.slice(1), "--update");
+        await refreshPatchFiles(worktree, paths, "--update", privateGit.sparse);
         if (others)
           await worktree(
             ["--literal-pathspecs", "add", "--force", "--pathspec-from-file=-"],
             others,
           );
-      } else await refreshPatchFiles(run, sourcePathspecs.slice(1), "--all");
+      } else await refreshPatchFiles(run, paths, "--all");
       await preserveLfsExtensions(run);
       // Check completeness against the final multi-pass tree before starting any roles.
       const flags = privateGit?.sparse.size ? ["--missing-ok"] : [];

@@ -45,23 +45,11 @@ export interface MultiPassPatchInput {
   signal: AbortSignal;
 }
 
-type PatchGit = (
+export type PatchGit = (
   args: string[],
   input?: string,
   trim?: boolean,
 ) => Promise<string>;
-
-/** Do not record files that a sparse checkout leaves out as deleted. */
-export async function skipSparseFiles(worktree: PatchGit, sparse: Set<string>) {
-  if (!sparse.size) return;
-  const missing = await worktree(["ls-files", "--deleted"], undefined, false);
-  const skipped = missing.split("\n").filter((path) => sparse.has(path));
-  if (skipped.length)
-    await worktree(
-      ["update-index", "--skip-worktree", "--stdin"],
-      skipped.join("\n") + "\n",
-    );
-}
 
 // git add can run status (and configured filters) inside a
 // submodule. Refresh gitlinks separately: update-index reads their commit
@@ -70,8 +58,19 @@ export async function refreshPatchFiles(
   worktree: PatchGit,
   paths: string[],
   mode: "--update" | "--all",
+  sparse?: ReadonlySet<string>,
   links?: string[],
 ) {
+  // Preserve omitted files without hiding edits made since the initial snapshot.
+  if (sparse?.size) {
+    const missing = await worktree(["ls-files", "--deleted"], undefined, false);
+    const skipped = missing.split("\n").filter((path) => sparse.has(path));
+    if (skipped.length)
+      await worktree(
+        ["update-index", "--skip-worktree", "--stdin"],
+        skipped.join("\n") + "\n",
+      );
+  }
   links ??= (
     await worktree(["ls-files", "--stage", "--full-name", "-z", "--", ...paths])
   )
@@ -221,10 +220,11 @@ export async function applyMultiPassWinner(
     await git(["ls-tree", "-r", "-z", commit]),
     signal,
   );
+  const links = submodules.paths;
   const unchanged = async (tree: string, checkSignal?: AbortSignal) =>
     (!snapshot || (await snapshot()) === tree) &&
     (await head()) === parent &&
-    (await fingerprintSubmodules(repository, submodules.paths, {
+    (await fingerprintSubmodules(repository, links, {
       signal: checkSignal,
     })) === submodules.fingerprint;
   const result = await run(commit, submodules);
@@ -235,8 +235,7 @@ export async function applyMultiPassWinner(
   let current = before;
   if (result.status === "already_fixed" && !snapshot) {
     await worktree(["read-tree", before]);
-    await skipSparseFiles(worktree, sparse);
-    await refreshPatchFiles(worktree, [":/"], "--update", submodules.paths);
+    await refreshPatchFiles(worktree, [":/"], "--update", sparse, links);
     current = await worktree(["write-tree"]);
   }
   if (current !== before || !(await unchanged(before, signal)))

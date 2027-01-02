@@ -36,6 +36,7 @@ import {
   FakeSignals,
 } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
+import { writeSource } from "./support/shell.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "patch test ");
@@ -130,6 +131,18 @@ async function fixture({ automaticModel = false } = {}) {
     };
   }
 
+  async function sparseBatch(omitted: string) {
+    const batch = await cli([finding, "Other path"], {
+      async runCodex(args, output) {
+        if (output!.command !== "verify-fix") return codex(args, output);
+        const { directory } = output!.appServer!;
+        expect(existsSync(join(directory, omitted))).toBe(true);
+        return reportVerification(output!, "fixed");
+      },
+    });
+    expect(batch.exitCode, batch.stderr).toBe(0);
+  }
+
   function remote() {
     const path = join(root, "remote.git");
     git(repository, "init", "--bare", "--quiet", "--template=", path);
@@ -144,6 +157,7 @@ async function fixture({ automaticModel = false } = {}) {
     signals,
     state,
     cli,
+    sparseBatch,
     codex,
     turns,
     remote,
@@ -1497,10 +1511,8 @@ test.each([true, false])(
 test("multi-pass keeps files left out of a sparse checkout", async () => {
   const f = await fixture();
   const repo = f.repository;
-  await mkdir(join(repo, "docs/module"), { recursive: true });
-  await mkdir(join(repo, "src"));
   for (const path of ["docs/é.txt", "docs/edited", "docs/old", "src/file"])
-    await writeFile(join(repo, path), "same\n");
+    writeSource(repo, path, "same\n");
   git(repo, "add", ".");
   const module = `160000,${git(repo, "rev-parse", "HEAD")},docs/module`;
   git(repo, "update-index", "--add", "--cacheinfo", module);
@@ -1516,9 +1528,8 @@ test("multi-pass keeps files left out of a sparse checkout", async () => {
   expect(existing.result.patches[0].status).toBe("already_fixed");
 
   git(repo, "config", "sparse.expectFilesOutsideOfPatterns", "true");
-  await mkdir(join(repo, "docs"));
-  await writeFile(join(repo, "docs/edited"), "local edit\n");
-  await writeFile(join(repo, "docs/old"), "same\n");
+  writeSource(repo, "docs/edited", "local edit\n");
+  writeSource(repo, "docs/old", "same\n");
   const apply = f.script.apply.bind(f.script);
   f.script.apply = async (directory) => {
     expect(existsSync(join(directory, "docs/é.txt"))).toBe(true);
@@ -1529,15 +1540,7 @@ test("multi-pass keeps files left out of a sparse checkout", async () => {
     // Git refuses to add this path if sparse rules apply to it.
     await writeFile(join(directory, "docs/new"), "new\n");
   };
-  const batch = await f.cli([finding, "Other path"], {
-    async runCodex(args, output) {
-      if (output!.command !== "verify-fix") return f.codex(args, output);
-      const { directory } = output!.appServer!;
-      expect(existsSync(join(directory, "docs/é.txt"))).toBe(true);
-      return reportVerification(output!, "fixed");
-    },
-  });
-  expect(batch.exitCode, batch.stderr).toBe(0);
+  await f.sparseBatch("docs/é.txt");
   expect(existsSync(join(repo, "docs/old"))).toBe(false);
 
   git(repo, "config", "--unset", "sparse.expectFilesOutsideOfPatterns");
@@ -1562,14 +1565,13 @@ test("a sparse partial clone requires the omitted HEAD blobs before multi-pass",
   const repo = f.repository;
   const source = repo + "-origin";
   await rename(repo, source);
-  await mkdir(join(source, "docs"));
-  await writeFile(join(source, "docs/file"), "not downloaded\n");
-  await writeFile(join(source, "visible"), "older\n");
+  writeSource(source, "docs/file", "not downloaded\n");
+  writeSource(source, "visible", "older\n");
   git(source, "add", ".");
   git(source, "commit", "-qm", "Add docs");
   const blob = git(source, "rev-parse", "HEAD:docs/file");
-  await writeFile(join(source, "docs/file"), "staged\n");
-  await writeFile(join(source, "visible"), "newer\n");
+  writeSource(source, "docs/file", "staged\n");
+  writeSource(source, "visible", "newer\n");
   git(source, "commit", "-qam", "Edit docs");
   git(source, "config", "uploadpack.allowFilter", "true");
   git(
@@ -1598,13 +1600,7 @@ test("a sparse partial clone requires the omitted HEAD blobs before multi-pass",
   git(repo, "show", "HEAD:docs/file");
   // A single repair still needs HEAD. A batch reads materialized files from disk.
   await refused([finding]);
-  const batch = await f.cli([finding, "Other path"], {
-    async runCodex(args, output) {
-      if (output!.command !== "verify-fix") return f.codex(args, output);
-      return reportVerification(output!, "fixed");
-    },
-  });
-  expect(batch.exitCode, batch.stderr).toBe(0);
+  await f.sparseBatch("docs/file");
   expect(missing()).toContain("?" + git(source, "rev-parse", "HEAD~1:visible"));
   expect(git(repo, "ls-files", "--stage")).toBe(staged);
 });
