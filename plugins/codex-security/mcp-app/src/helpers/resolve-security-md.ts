@@ -21,7 +21,7 @@ import {
   win32,
 } from "node:path";
 import { parseArgs } from "node:util";
-import { decodeGitPath, git } from "./inventory-git.ts";
+import { decodeGitPath, decodePaths, git } from "./inventory-git.ts";
 import {
   ancestors,
   inside as relativeScope,
@@ -205,10 +205,10 @@ function fileStat(path: Buffer): Stats | undefined {
 
 /** List Git-ignored paths, such as installed dependencies, relative to a directory. */
 async function ignoredPaths(
-  directory: Buffer,
+  root: string,
+  path: string,
   repositoryRoot: boolean,
 ): Promise<string[]> {
-  const path = decodePath(directory);
   // Git ignores everything below an ignored directory. List it when selected.
   // Ask from its parent. Its own rules, such as "*", can match "." instead.
   if (!repositoryRoot) {
@@ -222,7 +222,10 @@ async function ignoredPaths(
     ]);
     if (selected.status === 0) return [];
   }
-  const { status, stdout } = await git(path, [
+  // Keep the whole selected tree out of Git lookup, even for nested clones.
+  const { status, stdout } = await git(root, [
+    "-C",
+    path,
     "ls-files",
     "--others",
     "--ignored",
@@ -231,7 +234,7 @@ async function ignoredPaths(
     "-z",
   ]);
   // Without a usable repository, the inventory includes every policy.
-  return status === 0 ? decodeGitPath(stdout).split("\0").filter(Boolean) : [];
+  return status === 0 ? decodePaths(stdout) : [];
 }
 
 async function listSecurityMd(
@@ -248,18 +251,18 @@ async function listSecurityMd(
     const entries = readdirSync(directory, {
       encoding: "buffer",
       withFileTypes: true,
-    }).map((listed) => {
-      // Bun can return raw names even with withFileTypes enabled.
-      const raw = listed instanceof Uint8Array;
-      const bytes = raw ? Buffer.from(listed) : listed.name;
-      const listedDirectory = !raw && listed.isDirectory();
-      return { raw, bytes, name: decodePath(bytes), listedDirectory };
     });
-    // Only the rules of a nested repository apply to its files.
-    const repositoryRoot = entries.some(({ name }) => name === ".git");
+    // Bun can return raw names even with withFileTypes enabled.
+    const nameBytes = (entry: (typeof entries)[number]) =>
+      entry instanceof Uint8Array ? Buffer.from(entry) : entry.name;
+    const repositoryRoot = entries.some(
+      (entry) => nameBytes(entry).toString() === ".git",
+    );
     if (!ignored || repositoryRoot) {
-      const paths = new Set(await ignoredPaths(directory, repositoryRoot));
       const base = decodePath(directory);
+      const paths = new Set(
+        await ignoredPaths(decodePath(root), base, repositoryRoot),
+      );
       ignored = (source) => {
         const path = prefix ? source.slice(prefix.length + 1) : source;
         if (paths.has(path)) return true;
@@ -271,8 +274,12 @@ async function listSecurityMd(
         return sameFile(resolve(base, dir), resolve(base, dir.normalize()));
       };
     }
-    for (const { raw, bytes, name, listedDirectory } of entries) {
+    for (const listed of entries) {
+      const raw = listed instanceof Uint8Array;
+      const bytes = nameBytes(listed);
+      const name = decodePath(bytes);
       if (name === ".git") continue;
+      const listedDirectory = !raw && listed.isDirectory();
       if (!raw && !listedDirectory && name !== "SECURITY.md") continue;
       const path = appendPath(directory, bytes);
       const source = prefix === "" ? name : `${prefix}/${name}`;

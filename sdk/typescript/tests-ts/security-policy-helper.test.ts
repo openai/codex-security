@@ -294,6 +294,22 @@ test("an inventory leaves out Git-ignored dependencies", () => {
   ]);
 });
 
+posix("an inventory keeps Git lookup outside the selected folder", () => {
+  const { root } = fixture();
+  const nested = join(root, "shop");
+  write(nested, ".gitignore", "build/\n");
+  write(nested, "build/SECURITY.md", "ignored");
+  write(nested, "SECURITY.md", "app");
+  git(nested, "init", "-q");
+  write(root, "git", "#!/bin/sh\nexit 1\n");
+  chmodSync(join(root, "git"), 0o755);
+  const result = run(["--repo", root, "--list"], {
+    ...process.env,
+    PATH: root + ":" + process.env["PATH"],
+  });
+  expect(JSON.parse(success(result))).toEqual(["shop/SECURITY.md"]);
+});
+
 test("an inventory distinguishes separate directories with canonically equivalent names", () => {
   const { root } = fixture();
   git(root, "init", "-q");
