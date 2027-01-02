@@ -35,6 +35,7 @@ export function importedAlert(
   const url = `https://${host}/example/project/security/code-scanning/12`;
   return {
     source: "github-code-scanning",
+    githubHost: host,
     repository: "example/project",
     number: 12,
     url,

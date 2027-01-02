@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import {
   normalizeGitHubAdvisories,
   normalizeGitHubCodeScanningAlerts,
@@ -109,4 +110,62 @@ test("a global advisory in another checkout must retain its original scope", asy
   await expect(f.prepareNormalized(input)).rejects.toThrow(
     "Global advisory evidence cannot claim a source repository",
   );
+});
+
+test("retained code-scanning records cannot evade local checkout checks under a different provider", async () => {
+  await using f = await checkout("https://other.example.test/example/project");
+  const input = normalizeGitHubCodeScanningAlerts([importedAlert()], "local");
+  delete input.findings[0]!.evidence.details;
+  await expect(f.prepareNormalized(input)).rejects.toThrow(
+    "does not match a configured remote",
+  );
+  for (const provider of ["semgrep", "custom"]) {
+    await expect(
+      prepareNormalizedLocalImport(
+        input,
+        {
+          provider,
+          sourceKey: f.sourceKey,
+          repository: f.repository,
+        },
+        { environment: f.environment },
+      ),
+    ).rejects.toThrow("requires the github provider");
+  }
+  expect(await f.read()).toEqual([]);
+});
+
+test("refreshing a hostless export updates its local ID and keeps another host separate", async () => {
+  await using f = await checkout("https://github.com/example/project");
+  const old = importedAlert();
+  delete old.githubHost;
+  await f.writeJson([old]);
+  const [original] = (await (await f.prepare()).import()).findings;
+  expect((await (await f.prepare()).import()).counts.unchanged).toBe(1);
+
+  const second = "other.example.test";
+  f.git("remote", "add", "mirror", `https://${second}/example/project`);
+  const mirror = importedAlert(undefined, second);
+  const mismatch = normalizeGitHubCodeScanningAlerts([mirror], "local");
+  const projected = mismatch.findings[0]!;
+  projected.evidence.url = old.url;
+  await expect(f.prepareNormalized(mismatch)).rejects.toThrow("selected host");
+  projected.evidence.url = mirror.url;
+  projected.source_finding_id = original!.sourceFindingId;
+  await expect(f.prepareNormalized(mismatch)).rejects.toThrow(
+    "source finding ID",
+  );
+  await f.writeJson([importedAlert(), mirror]);
+  const updated = await (await f.prepare()).import();
+  expect(updated.counts).toEqual({ created: 1, updated: 1, unchanged: 0 });
+  const rows = await f.read();
+  expect(rows).toHaveLength(2);
+  expect(rows.find((row) => row.id === original!.id)).toMatchObject({
+    version: 2,
+    sourceFindingId: original!.sourceFindingId,
+    evidence: { source_data: { githubHost: "github.com" } },
+  });
+  expect(
+    rows.find((row) => row.id !== original!.id)?.sourceFindingId,
+  ).toStartWith(second + "/");
 });

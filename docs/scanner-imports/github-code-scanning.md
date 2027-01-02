@@ -17,6 +17,16 @@ source_key="${GH_HOST:-github.com}/$repo/code-scanning"
 **Saved report.** Set `report=/private/path/alerts.json` if you already have
 the collector's complete JSON array. Continue with [Preview the report](#preview-the-report).
 
+The collector saves the selected host in each record's `githubHost` field.
+The alert URL must match that host, including any explicit port. You can still
+import older records without `githubHost` locally. To publish those alerts to
+Cloud, collect them again from GitHub.
+
+If a private Cloud import was interrupted before the upgrade, check the
+original job's status in Cloud before resubmitting. A saved request without
+`githubHost` cannot resume, even if it has a job ID. Recollecting changes the
+evidence, so publishing the new report can start a second job.
+
 ### Export from GitHub
 
 Sign in to the selected host with `gh auth login`.
@@ -28,8 +38,9 @@ The command below selects open alerts on the default branch. For a different
 branch, add `--github-ref refs/heads/BRANCH` to the collector command. To
 include fixed and dismissed alerts, add `--github-state all`. For exact
 alerts across states, repeat `--github-alert NUMBER` and omit `--github-state`.
-The collector stops if alert details have a different number or a listed
-instance does not match the requested ref.
+Before combining a listed instance with the alert details, the collector
+checks that the supplied web and API links identify the selected GitHub
+host, repository and alert. It also checks the requested ref.
 
 Save the complete array without output filters, token limits or `--full-output`.
 Use a private temporary directory outside the checkout.
@@ -54,6 +65,15 @@ Check the repository, ref and alert numbers against your selection. The alert
 repository must match a comparable local Git remote when available, or the
 selected Cloud repository. If the preview matches,
 [save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
+
+Keep the `github` provider when importing normalized code-scanning evidence.
+If you include an alert link, it must identify the original host, repository
+and alert. GitHub source finding IDs must also match the selected ref. Existing
+opaque SDK IDs remain valid.
+
+If a Cloud upload is interrupted, a retry can follow a rename of the same
+connected repository on the same GitHub host. A change of host, explicit
+port or protocol stops the retry and leaves the saved request in place.
 
 ## Identity and evidence
 

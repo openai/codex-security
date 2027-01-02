@@ -439,6 +439,62 @@ test("external evidence requires the repository context appropriate to the discl
     ).toThrow(error);
 });
 
+test("code scanning binds the returned URL to the selected GitHub host and port", async () => {
+  const selected = "git.example.test:443";
+  for (const host of ["other.example.test:443", "git.example.test"]) {
+    const records = await importGitHubCodeScanningAlerts(
+      { repository: "example/project", alertNumbers: [12] },
+      {
+        environment: { GH_HOST: selected },
+        createGitHub: async () =>
+          githubClient(() =>
+            Response.json(importedAlert(undefined, host).alert),
+          ),
+      },
+    );
+    expect(records[0]?.githubHost).toBe(selected);
+    for (const target of ["cloud", "local"] as const) {
+      const result = alerts(records, target);
+      expect(result.findings).toHaveLength(0);
+      expect(result.excluded[0]?.reason).toContain("selected host");
+    }
+  }
+});
+
+test("a retained API URL cannot claim a different host than the alert's web link", () => {
+  const row = importedAlert();
+  row.alert.url =
+    "https://other.example.test/api/v3/repos/example/project/code-scanning/alerts/12";
+  for (const target of ["local", "cloud"] as const)
+    expect(alerts([row], target).excluded[0]?.reason).toContain(
+      "GitHub alert API URL",
+    );
+  delete row.githubHost;
+  expect(alerts([row], "local").excluded[0]?.reason).toContain(
+    "GitHub alert API URL",
+  );
+});
+
+test("GitHub API paths accept ASCII casing but not Unicode repository aliases", () => {
+  const row = importedAlert();
+  row.repository = "example/kit";
+  row.url = row.alert.html_url = row.url.replace("project", "kit");
+  row.alert.url =
+    "https://api.github.com/repos/Example/Kit/code-scanning/alerts/12";
+  expect(alerts([row]).findings).toHaveLength(1);
+  row.alert.url = row.alert.url.replace("Kit", "Kit");
+  expect(alerts([row]).excluded[0]?.reason).toContain("GitHub alert API URL");
+});
+
+test("older code-scanning exports keep their local identity but require recollection for Cloud", () => {
+  const row = importedAlert();
+  row.githubHost = "GitHub.Com";
+  expect(alerts([row]).findings[0]?.source_finding_id).toBe(mainId);
+  delete row.githubHost;
+  expect(alerts([row], "local").findings[0]?.source_finding_id).toBe(mainId);
+  expect(alerts([row]).excluded[0]?.reason).toContain("Collect it again");
+});
+
 test("GitHub collection preserves an explicit HTTPS default port through finding identity", async () => {
   const host = "git.example.test:443";
   const alert = importedAlert("refs/heads/main", host);

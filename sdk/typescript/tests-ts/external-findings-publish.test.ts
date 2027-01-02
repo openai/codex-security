@@ -5082,6 +5082,79 @@ test.each([
   },
 );
 
+test("Cloud rechecks the selected host on retained code-scanning records before uploading", async () => {
+  const input = normalizeGitHubCodeScanningAlerts([importedAlert()], "local");
+  const data = input.findings[0]!.evidence.source_data!;
+  const f = await hostedFixture("github");
+  const prepare = () => f.prepareNormalized(input);
+  const other = await hostedFixture("semgrep");
+  await expect(other.prepareNormalized(input)).rejects.toThrow(
+    "requires the github provider",
+  );
+  expect(other.posts).toHaveLength(0);
+  data["githubHost"] = "git.example.test";
+  await expect(prepare()).rejects.toThrow("selected host");
+  delete data["githubHost"];
+  await expect(prepare()).rejects.toThrow("Collect it again");
+  delete data["url"];
+  await expect(prepare()).rejects.toThrow("match the original alert");
+  expect(f.posts).toHaveLength(0);
+});
+
+test("GitHub checks the catalog again before uploading even without an import scope", async () => {
+  const f = await hostedFixture("github", [importedAlert()]);
+  const prepared = await f.prepareFile();
+  f.state.repositoryUrl = "https://other.example.test/example/project";
+  await expect(prepared.publish()).rejects.toThrow("repository changed");
+  expect(f.posts).toHaveLength(0);
+});
+
+test("a saved GitHub alert can follow a rename but cannot switch hosts or explicit ports", async () => {
+  const f = await hostedFixture("github", [importedAlert()]);
+  f.state.postBudget = 0;
+  const failure = await publicationFailure(await f.prepareFile());
+  expect(failure.result.status).toBe("interrupted");
+  expect(f.reports.size).toBe(0);
+  const path = await f.pendingPath();
+  const pending = await readFile(path);
+  f.state.postBudget = 1;
+  for (const origin of [
+    "https://other.example.test",
+    "https://github.com:443",
+    "http://github.com",
+  ]) {
+    f.state.repositoryUrl = origin + "/example/project";
+    await expect(f.prepareFile()).rejects.toThrow(cloudMismatch);
+    expect(f.posts).toHaveLength(1);
+    expect(await readFile(path)).toEqual(pending);
+  }
+  f.state.repositoryUrl = "https://GitHub.Com/example/renamed";
+  await f.verifyReplay(await f.prepareFile());
+});
+
+test("a private GitHub upload checks the catalog at confirmation and on retry", async () => {
+  const { f, inbox, uploads, jobs, prepareFile } = await privateUploadFixture(
+    [importedAlert()],
+    "github",
+  );
+  const prepared = await prepareFile();
+  const other = "https://other.example.test/example/project";
+  f.state.repositoryUrl = other;
+  await expect(prepared.publish()).rejects.toThrow("repository changed");
+  expect(uploads).toHaveLength(0);
+
+  f.state.repositoryUrl = exampleRepository;
+  await publicationFailure(await prepareFile());
+  expect(uploads).toHaveLength(1);
+  f.state.repositoryUrl = other;
+  await expect(prepareFile()).rejects.toThrow(cloudMismatch);
+  expect(jobs).toHaveLength(0);
+  inbox.recoverUpload = true;
+  f.state.repositoryUrl = otherRepository;
+  expect((await (await prepareFile()).publish()).counts.created).toBe(1);
+  expect(uploads).toHaveLength(1);
+});
+
 test("GitHub imports reject a different Cloud destination before uploading", async () => {
   const imported = importedAlert("refs/heads/main", "git.example.test");
   const f = await hostedFixture("github", [imported]);

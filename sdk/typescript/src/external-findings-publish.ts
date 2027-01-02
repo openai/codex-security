@@ -69,7 +69,11 @@ import { isWizPackageFinding } from "./wiz-findings.js";
 import { wizCsvRepositoryUrl, wizFindingRepository } from "./wiz-repository.js";
 import { getOpenGrepSourcePositions } from "./opengrep-findings.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
-import { retainedGitHubRepository } from "./github-findings.js";
+import {
+  checkGitHubCodeScanningProvider,
+  checkGitHubCodeScanningRetry,
+  retainedGitHubRepository,
+} from "./github-findings.js";
 import {
   normalizeSemgrepFindings,
   readSemgrepReport,
@@ -648,10 +652,11 @@ function checkFindingProvider(
       );
   }
   checkFormat(input.report?.["format"]);
-  for (const { source_finding_id, evidence } of input.findings) {
-    if (guardianFindingId.test(source_finding_id))
+  for (const finding of input.findings) {
+    checkGitHubCodeScanningProvider(provider, finding);
+    if (guardianFindingId.test(finding.source_finding_id))
       checkFormat(guardianSelectionFormat);
-    checkFormat(evidence.source_data?.["format"]);
+    checkFormat(finding.evidence.source_data?.["format"]);
   }
 }
 
@@ -1416,6 +1421,8 @@ async function preparePublicationInput(
       ({ repository }) => repository.reset_marker !== destination.reset_marker,
     );
   }
+  // GitHub uses the JSON catalog even when no import scope is advertised.
+  const recheckDestination = importScope !== undefined || provider === "github";
   async function confirmDestination() {
     const { destination: confirmed, settings: confirmedSettings } =
       await discoverDestination(settings);
@@ -1423,7 +1430,7 @@ async function preparePublicationInput(
       confirmed.id !== destination.id ||
       confirmed.repo_connector_id !== destination.repo_connector_id ||
       confirmed.reset_marker !== destination.reset_marker ||
-      (importScope &&
+      (recheckDestination &&
         catalogKey(confirmed.url) !== catalogKey(destination.url)) ||
       (importScope === "personal" &&
         confirmed.import_environment_id !== destination.import_environment_id)
@@ -1828,6 +1835,8 @@ async function preparePublicationInput(
         : projectedBlackDuckRepositoryUrl(finding, "cloud");
       const hasProjection =
         !!blackDuckUrl || checkmarx.projections.has(finding);
+      if (historical && provider === "github")
+        checkGitHubCodeScanningRetry(finding, destination.url);
       if (checkOnlyProjected && !hasProjection) continue;
       let urls = [
         blackDuckUrl,
@@ -1859,7 +1868,7 @@ async function preparePublicationInput(
           ),
         );
       } else if (provider === "github") {
-        if (!historical) urls.push(retainedGitHubRepository(finding));
+        if (!historical) urls.push(retainedGitHubRepository(finding, "cloud"));
         urls.push(dependabotRepository(finding));
       }
       for (const url of urls) requireDestination(id, url);
@@ -1965,7 +1974,7 @@ async function preparePublicationInput(
               "A repository submission is pending. Review its saved request before continuing.",
             );
           const currentSettings =
-            importScope && !active?.jobId
+            recheckDestination && !active?.jobId
               ? await confirmDestination()
               : settings;
           const checkpoint = active ?? {
@@ -2314,7 +2323,7 @@ async function preparePublicationInput(
         if (adoptStrictRepository) current.approvedRepositoryPlatform = "other";
         // Validate the entire saved envelope before resuming any uploads.
         const cached = acknowledgedReceipts(requests, current.receipts);
-        if (importScope && cached.length < requests.length)
+        if (recheckDestination && cached.length < requests.length)
           await confirmDestination();
         const acknowledged: AcknowledgedBatch[] = [];
         let verified = 0;
