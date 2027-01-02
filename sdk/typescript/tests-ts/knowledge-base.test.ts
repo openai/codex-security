@@ -764,10 +764,6 @@ test("reads UTF-16 text documents with a byte order mark", async () => {
     "café 🌲\r\n",
     "guide",
   ]);
-  await source(root, "little.txt", little.subarray(0, -1));
-  await expect(prepareKnowledgeBase([root])).rejects.toThrow(
-    "not valid UTF-16LE",
-  );
 });
 
 test("rejects empty, missing, and binary-only selections", async () => {
@@ -790,6 +786,8 @@ test("rejects empty, missing, and binary-only selections", async () => {
 });
 
 test.each([
+  ["truncated.txt", new Uint8Array([0xff, 0xfe, 0x61]), "not valid UTF-16LE"],
+  ["zero.md", Buffer.from("\uFEFFa\0b", "utf16le"), "contains binary data"],
   ["invalid.md", new Uint8Array([0xc3, 0x28]), "not valid UTF-8"],
   ["invalid.pdf", "not PDF", "Cannot extract text from knowledge base PDF"],
   [

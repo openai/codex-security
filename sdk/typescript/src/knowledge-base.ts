@@ -33,7 +33,7 @@ import {
   nullIfMissingFile,
 } from "./targets.js";
 import { isWindowsUnsafePathComponent } from "./windows-path.js";
-import { xmlEncoding } from "./xml-encoding.js";
+import { textEncoding, xmlEncoding } from "./xml-encoding.js";
 
 const DOCUMENT_EXTENSIONS = new Set([
   ".md",
@@ -299,10 +299,7 @@ async function isAppleDouble(path: string): Promise<boolean> {
 function decodeText(
   path: string,
   bytes: Uint8Array,
-  // Only XML can infer UTF-16 from a leading '<' without a byte order mark.
-  encoding = bytes[0] === 0xff || bytes[0] === 0xfe
-    ? xmlEncoding(bytes)
-    : "utf-8",
+  encoding = textEncoding(bytes),
 ) {
   const binary = `Knowledge base document contains binary data: ${path}`;
   if (encoding === "utf-8" && bytes.includes(0)) throw new Error(binary);
@@ -316,7 +313,7 @@ function decodeText(
     );
   }
   // UTF-32LE and other binary data can start like UTF-16.
-  if (text.includes("\0")) throw new Error(binary);
+  if (encoding !== "utf-8" && text.includes("\0")) throw new Error(binary);
   return text;
 }
 

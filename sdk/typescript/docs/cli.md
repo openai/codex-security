@@ -1008,12 +1008,13 @@ model call. Missing hints abstain; invalid hints produce per-finding owner error
 Use the separate `suggest-owners` command for explicit owner-only jobs.
 
 Repeat `--knowledge-base PATH` for context: text files (including JSON and
-SARIF), PDF, DOCX, or directories. Text can be UTF-8, or UTF-16 with a byte order
-mark as saved by `>` in Windows PowerShell 5.1. Directory traversal skips other
-binary files; explicit unsupported binary files are rejected. Supplying
-`--knowledge-base` replaces the configured context list. CLI context, prompt,
-and output paths resolve from the invocation directory. Bulk scans share this
-context with every repository. Select external documents directly. Links in a checkout
+SARIF), PDF, DOCX, or directories. Save text as UTF-8 or as UTF-16 with a byte
+order mark, as Windows PowerShell 5.1 does with `>`.
+Directory traversal skips other binary files. Selecting an unsupported binary
+file directly fails. Supplying `--knowledge-base`
+replaces the configured context list. CLI context, prompt, and output paths resolve
+from the invocation directory. Bulk scans share this context with every repository.
+Select external documents directly. Links in a checkout
 must stay inside it. For bulk scans with bare or separate Git storage, use
 canonical paths for shared documents and prompt files.
 
