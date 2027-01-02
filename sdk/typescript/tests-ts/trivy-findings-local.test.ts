@@ -380,8 +380,16 @@ test.each([
   ],
   ["git@bitbucket.org:example/app.git", "http://bitbucket.org/example/app"],
   [
+    "http://user@BITBUCKET.ORG/example/app.git",
+    "https://bitbucket.org/example/app",
+  ],
+  [
     "https://user@bitbucket.org/example/app.git",
     "https://bitbucket.org/example/app.git",
+  ],
+  [
+    "git@ssh.dev.azure.com:v3/example/My%20Project/app",
+    "https://dev.azure.com/example/My%20Project/_git/app",
   ],
   [
     "git@ssh.dev.azure.com:v3/example/project/app",
@@ -401,7 +409,7 @@ test.each([
   );
 });
 
-test("Azure SSH checkout paths retain dot segments and repository suffixes", async () => {
+test("Azure SSH checkout matching preserves the path Git sends", async () => {
   const ssh = "ssh://git@ssh.dev.azure.com/v3/example/";
   await using checkout = await trivyCheckout(ssh + "project/app");
   const prepare = () =>
@@ -409,12 +417,14 @@ test("Azure SSH checkout paths retain dot segments and repository suffixes", asy
       repositoryReport(".", "https://dev.azure.com/example/project/_git/app"),
     );
   expect((await prepare()).matchesRepositoryRemote).toBe(true);
-  for (const path of [
-    "other/../project/app",
-    "other/%2e%2e/project/app",
-    "project/app.git",
+  for (const remote of [
+    ssh + "other/../project/app",
+    ssh + "other/%2e%2e/project/app",
+    ssh + "project/app.git",
+    ssh + "project/app ",
+    "git@ssh.dev.azure.com:v3/example/project/%61pp",
   ]) {
-    checkout.git("remote", "set-url", "origin", ssh + path);
+    checkout.git("remote", "set-url", "origin", remote);
     await expect(prepare()).rejects.toThrow(mismatch);
   }
 });

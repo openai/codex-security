@@ -1,13 +1,10 @@
 import { posix, sep } from "node:path";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import type { ExternalFindings } from "./external-findings.js";
+import { azureReposHttpsUrl, isGitSsh, parseGitRemote } from "./git-remote.js";
 import {
-  azureReposHttpsUrl,
-  isGitHubCloudHost,
-  isGitSsh,
-  parseGitRemote,
-} from "./git-remote.js";
-import {
+  gitPathToHttpPath,
+  gitTransportBytes,
   hostedRepositoryUrlKey,
   isPublicGitHost,
   normalizeHostedGitRepositoryUrl,
@@ -94,15 +91,27 @@ function comparableHostedRemote(
   // Git dispatches mixed-case schemes to distinct remote helpers.
   if (!parsed.scpStyle && !remote.startsWith(prefix)) return undefined;
   const host = parsed.url.hostname.toLowerCase();
-  const githubUrl =
-    cloudRepositoryUrl ??
-    (isGitHubCloudHost(host) ? `https://${host}` : undefined);
-  const azure = azureReposHttpsUrl(parsed.url, parsed.path);
-  // Git passes SSH dot segments to upload-pack, but URL.pathname resolves them.
-  if (azure && /\/(?:\.|%2e){1,2}(?:\/|$)/iu.test(remote)) return undefined;
-  const normalized =
-    azure ??
-    normalizeHostedGitRepositoryUrl(remote, githubUrl, githubUrl !== undefined);
+  if (host === "ssh.dev.azure.com" && isGitSsh(parsed.url.protocol)) {
+    // Git uses the original SSH path. URL.pathname drops dot segments and
+    // trailing spaces, and SCP paths keep percent escapes literally.
+    const raw = parsed.scpStyle
+      ? parsed.path
+      : remote.slice(remote.indexOf("/", prefix.length) + 1);
+    const bytes = gitTransportBytes(raw, parsed.scpStyle);
+    if (bytes.startsWith("/") || /\/\.{1,2}(?:\/|$)/u.test(bytes))
+      return undefined;
+    const path = gitPathToHttpPath(bytes);
+    // Azure's generated SCP URLs use %20 for spaces.
+    return azureReposHttpsUrl(
+      parsed.url,
+      parsed.scpStyle ? path.replace(/%2520/gu, "%20") : path,
+    );
+  }
+  const normalized = normalizeHostedGitRepositoryUrl(
+    remote,
+    cloudRepositoryUrl,
+    cloudRepositoryUrl !== undefined,
+  );
   if (!/^https?:\/\//iu.test(normalized)) return undefined;
   const { hostname } = new URL(normalized);
   if (
@@ -111,8 +120,7 @@ function comparableHostedRemote(
     (!cloudRepositoryUrl || new URL(cloudRepositoryUrl).hostname !== host)
   )
     return undefined;
-  // Bitbucket Pipelines clones over http://, which the host redirects to HTTPS.
-  return normalized.replace(/^http:\/\/(?=bitbucket\.org\/)/u, "https://");
+  return normalized;
 }
 
 export function trivyRemoteKey(
@@ -125,12 +133,14 @@ export function trivyRemoteKey(
   const url = checkout
     ? normalized.replace(/^(https?:\/\/)[^/\\?#]*@/iu, "$1")
     : normalized;
-  return hostedRepositoryUrlKey(
+  const key = hostedRepositoryUrlKey(
     url,
     cloudRepositoryUrl !== undefined,
     false,
     cloudRepositoryUrl ? "cloud" : "local",
   );
+  // Bitbucket Pipelines clones over HTTP. Compare after normalizing the host and login.
+  return key.replace(/^http:\/\/(?=bitbucket\.org\/)/u, "https://");
 }
 
 const sshScheme = /^(?:ssh|git\+ssh|ssh\+git):\/\//u;
