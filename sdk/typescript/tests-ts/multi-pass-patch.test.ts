@@ -821,6 +821,7 @@ function savedScan(root: string, count: number) {
 
 async function stoppedBatch(
   status: Parameters<typeof reportVerification>[1] = "fixed",
+  flags: string[] = [],
 ) {
   const f = await fixture();
   let stop = true;
@@ -828,7 +829,7 @@ async function stoppedBatch(
     git: TestDependencies["runRepositoryCommand"] = runRepositoryCommand,
   ) => {
     f.turns.length = 0;
-    return f.cli(["--scan", "example"], {
+    return f.cli(["--scan", "example", ...flags], {
       ...savedScan(f.repository, 3),
       runRepositoryCommand: git,
       async runCodex(args, output) {
@@ -856,6 +857,23 @@ async function stoppedBatch(
   expect(stopped.result.patches).toHaveLength(2);
   return { ...f, run };
 }
+
+test("a retry that applies nothing on another tree keeps the stopped batch", async () => {
+  const flags = ["--allow-no-patch", "--candidates", "1", "--max-rounds", "1"];
+  const f = await stoppedBatch("fixed", flags);
+  const notes = join(f.repository, "notes");
+  await writeFile(notes, "other work");
+  f.script.confirmExistingFix = false;
+  const rejected = await f.cli(["--scan", "example", ...flags], {
+    ...savedScan(f.repository, 3),
+    runCodex: existingFixRun(f.codex),
+  });
+  expect(rejected.result.error.code).toBe("NO_PATCH_APPLIED");
+  await rm(notes);
+  const retry = await f.run();
+  expect(retry.exitCode, retry.stderr).toBe(0);
+  expect(f.turns).toHaveLength(7);
+});
 
 test("a stopped batch keeps the last applied patch when listing its files fails", async () => {
   const f = await stoppedBatch();

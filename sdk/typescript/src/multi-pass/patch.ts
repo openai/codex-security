@@ -33,6 +33,15 @@ import { readRegularInputFile } from "../prompt-files.js";
 import { writeAtomicJson } from "../publication-state.js";
 import { nullIfMissingFile, trustedGitCommand } from "../targets.js";
 
+export interface MultiPassPatchInput extends PatchSettings {
+  snapshotObjects?: string;
+  commit: string;
+  submodules: SubmoduleSnapshot;
+  index: number;
+  onProgress?: (event: MultiPassProgress) => void;
+  onCheckpoint?: (path: string) => void;
+}
+
 interface PatchSettings {
   repository: string;
   runtimeDigest: string;
@@ -42,15 +51,6 @@ interface PatchSettings {
   allowNoPatch?: boolean;
   maxRounds?: number;
   signal: AbortSignal;
-}
-
-export interface MultiPassPatchInput extends PatchSettings {
-  snapshotObjects?: string;
-  commit: string;
-  submodules: SubmoduleSnapshot;
-  index: number;
-  onProgress?: (event: MultiPassProgress) => void;
-  onCheckpoint?: (path: string) => void;
 }
 
 type PatchGit = (args: string[], input?: string) => Promise<string>;

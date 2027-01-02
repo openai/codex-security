@@ -14028,7 +14028,8 @@ async function runMultiPassPatches(
     base === head ||
     publication?.hasChanges === false
   ) {
-    await batch?.finish();
+    // A run with no accepted patches may be on a different local tree.
+    if (base) await batch?.finish();
     Object.assign(output, { applied: false, filesChanged: 0, files: [] });
     throw new PatchCommandError(
       "NO_PATCH_APPLIED",
