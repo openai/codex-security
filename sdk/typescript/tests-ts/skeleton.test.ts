@@ -15,7 +15,7 @@ import {
   CodexSecurity,
   type ScanOptions,
 } from "../src/index.js";
-import { bashCommand, runCommand } from "./support/shell.js";
+import { bashCommand, runCommand, writeSource } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { workflow, type WorkflowStep } from "./support/workflow.js";
 
@@ -210,27 +210,50 @@ describe("TypeScript package skeleton", () => {
     );
   });
 
-  test("requires the deterministic eval suites and their cross-project dependency pin", () => {
+  test("requires the deterministic eval suites and their cross-project dependency pin", async () => {
     const requiredSteps = ci.jobs["eval-contracts"]!.steps!.filter(
       (step) => !step.if && !step["continue-on-error"],
     );
-    expect(requiredSteps).toContainEqual(
-      expect.objectContaining({
-        "working-directory": "evals/triage-finding",
-        run: "node --run test:deterministic",
-      }),
-    );
-    const commands = requiredSteps.map((step) => step.run).join("\n");
-    for (const suite of [
-      "secret-discovery",
-      "standard-time-budget",
-      "encryption-pqc-audit",
-      "workflow-routing",
-    ]) {
-      expect(commands).toContain(`--test evals/${suite}/test_*.mts`);
+    // Exercise every naming pattern without spawning a process per tracked test.
+    const files = [
+      "evals/records/test_severity_agreement.mts",
+      "evals/new/test-example.mts",
+      "evals/new/test-example.mjs",
+      "evals/new/test_example.mjs",
+      "evals/triage-finding/scripts/test-example.mts",
+      "evals/triage-finding/sastbench/scripts/test-example.mts",
+      "evals/dependency-validation/upstream/fixtures/zip/test_catalog.mts",
+      "sdk/typescript/tests-ts/codex-dependency-pins.test.ts",
+    ];
+    await using fixture = await scopedTemporaryDirectory("eval discovery ");
+    const root = fixture.path;
+    for (const file of files)
+      writeSource(root, file, `console.log("ran ${file}")`);
+    const manifest = "evals/triage-finding/package.json";
+    const cwd = join(import.meta.dir, "../../..");
+    writeSource(root, manifest, await readFile(join(cwd, manifest)));
+    for (const excluded of [
+      "evals/records/dependency-severity.mts",
+      "evals/new/fixtures/test_example.mjs",
+    ])
+      writeSource(root, excluded, 'throw Error("unexpected eval")');
+    const cli = "evals/dependency-validation/run.mjs";
+    writeSource(root, cli, 'console.log(process.argv.slice(2).join(" "))');
+
+    let output = "";
+    for (const step of requiredSteps) {
+      if (!step.run?.match(/^(node|bun) /)) continue;
+      const result = await runCommand(bashCommand(), ["-e", "-c", step.run], {
+        cwd: join(root, step["working-directory"] ?? "."),
+      });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      output += result.stdout;
     }
-    expect(commands).toContain(
-      "bun test sdk/typescript/tests-ts/codex-dependency-pins.test.ts",
+    expect(output.match(/ran \S+/g)?.toSorted()).toEqual(
+      files.map((file) => `ran ${file}`).sort(),
+    );
+    expect(output).toContain(
+      "contracts --cli sdk/typescript/bin/codex-security.mjs",
     );
     const setup = requiredSteps.find(
       (step) => step.uses === "./.github/actions/setup-tools",
