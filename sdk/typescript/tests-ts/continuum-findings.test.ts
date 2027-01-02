@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { normalizeContinuumFindings } from "../src/continuum-findings.js";
-import type { ExternalFinding } from "../src/external-findings.js";
 import { projectStoredFinding } from "../src/stored-finding-projection.js";
 import {
   createAndReplayFinding,
@@ -191,7 +190,7 @@ test("an issue with linked dependency evidence retains its package and line rang
   });
 });
 
-test("local Continuum issue import keeps evidence and reprojects ranges for Cloud publication", async () => {
+test("local Continuum issues retain linked CWEs and reproject ranges and patches for Cloud", async () => {
   const small = patchArtifact("smallpatch", "+// café\n");
   const big = patchArtifact("bigpatch", "x".repeat(270_000));
   const artifacts = [
@@ -217,7 +216,10 @@ test("local Continuum issue import keeps evidence and reprojects ranges for Clou
   };
   const report = withIssue({
     issue: { ...issueRow.issue, artifacts },
-    findings: [issueRow.findings[0], detailed],
+    findings: [
+      { ...issueRow.findings[0], subCategory: "CWE-89: SQL Injection" },
+      detailed,
+    ],
   });
   await using fixture = await localReportFixture(
     "issues.json",
@@ -240,8 +242,11 @@ test("local Continuum issue import keeps evidence and reprojects ranges for Clou
   expect(stored.evidence.source_data?.["sourceRepositoryUrl"]).toBe(
     continuumRepository,
   );
+  const weaknesses = ["CWE-20", "CWE-89"];
+  expect(stored.evidence.details?.weakness_ids).toEqual(weaknesses);
   expect(stored.evidence.locations).toHaveLength(104);
   const cloud = projectStoredFinding(stored, []);
+  expect(cloud.findings[0]?.evidence.details?.weakness_ids).toEqual(weaknesses);
   expect(cloud.findings[0]?.evidence.locations).toHaveLength(100);
   expect(stored.evidence.source_data?.["patches"]).toEqual([big, small]);
   const { patch: _, ...descriptor } = big;
@@ -251,6 +256,9 @@ test("local Continuum issue import keeps evidence and reprojects ranges for Clou
   });
 
   const normalized = normalize(report);
+  expect(normalized.findings[0]?.evidence.details?.weakness_ids).toEqual(
+    weaknesses,
+  );
   normalized.findings[0]!.evidence.source_data!["sourceRepositoryUrl"] =
     "https://github.com/example/other";
   await expect(fixture.prepareNormalized(normalized)).rejects.toThrow(
@@ -506,32 +514,6 @@ test("reads the weakness Continuum names in subCategory for its own findings", (
   // Explicit IDs win, and other category text is not a weakness.
   expect(weaknesses({ ...native, cweIds: ["CWE-20"] })).toEqual(["CWE-20"]);
   expect(weaknesses({ ...native, subCategory: "Injection" })).toEqual([]);
-});
-
-test("a Continuum issue lists the weaknesses of its linked findings", async () => {
-  const [second, first] = issueRow.findings;
-  const report = withIssue({
-    findings: [{ ...second, subCategory: "CWE-89: SQL Injection" }, first],
-  });
-  const weaknesses = (finding?: Pick<ExternalFinding, "evidence">) =>
-    finding?.evidence.details?.weakness_ids;
-  const expected = ["CWE-20", "CWE-89"];
-  expect(weaknesses(normalize(report).findings[0])).toEqual(expected);
-
-  // A stored issue keeps them when it is published later.
-  await using fixture = await localReportFixture(
-    "issues.json",
-    { provider: "continuum", sourceKey: "continuum/example/project" },
-    { remote: continuumRepository },
-  );
-  await fixture.writeJson({
-    ...report,
-    sourceRepositoryUrl: continuumRepository,
-  });
-  const stored = await createAndReplayFinding(fixture);
-  expect(weaknesses(stored)).toEqual(expected);
-  const [published] = projectStoredFinding(stored, []).findings;
-  expect(weaknesses(published)).toEqual(expected);
 });
 
 test("Cloud limits the issue's unique CWEs but retains each finding's IDs", () => {
