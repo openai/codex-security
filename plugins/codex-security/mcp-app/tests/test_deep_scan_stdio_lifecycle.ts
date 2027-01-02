@@ -265,6 +265,7 @@ for (const expired of [false, true]) {
       const git = (...args: string[]) =>
         exec("git", ["-C", fixture.targetPath, ...args]);
       const marker = path.join(fixture.targetPath, ".git", "filter-ran");
+      const sparse = path.join(fixture.targetPath, "sparse.py");
       if (!expired) {
         await git("init", "-q");
         const dirty = path.join(fixture.targetPath, "other.py");
@@ -273,7 +274,8 @@ for (const expired of [false, true]) {
           path.join(fixture.targetPath, ".gitattributes"),
           "fixture.py filter=check\n",
         );
-        await git("add", "fixture.py", "other.py", ".gitattributes");
+        await writeFile(sparse, "# omitted");
+        await git("add", ".");
         await git(
           "-c",
           "user.name=Fixture",
@@ -284,6 +286,8 @@ for (const expired of [false, true]) {
           "-qm",
           "baseline",
         );
+        await git("update-index", "--skip-worktree", "sparse.py");
+        await rm(sparse);
         await writeFile(dirty, "# pre-existing edit");
       }
       const claimed = expired
@@ -334,13 +338,18 @@ for (const expired of [false, true]) {
           ),
           /no longer current/,
         );
-        const extra = path.join(fixture.targetPath, "changed.py");
-        await writeFile(extra, "# changed");
-        assert.match(
-          toolError(await next.call(startTool, resume)),
-          /checkout/i,
-        );
-        await rm(extra);
+        // Neither a new file nor materializing an omitted tracked file is safe.
+        for (const extra of [
+          path.join(fixture.targetPath, "changed.py"),
+          sparse,
+        ]) {
+          await writeFile(extra, "# omitted");
+          assert.match(
+            toolError(await next.call(startTool, resume)),
+            /checkout/i,
+          );
+          await rm(extra);
+        }
         const file = path.join(fixture.targetPath, "fixture.py");
         const original = await readFile(file);
         await git("update-index", "--assume-unchanged", "fixture.py");

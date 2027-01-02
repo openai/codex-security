@@ -224,7 +224,7 @@ export function prepareCheckoutSnapshot(
             expected,
           );
       if (!digest || !checkHead()) return;
-      if (validation?.fullCheckout || validation?.resume) {
+      if (validation?.fullCheckout && !validation.resume) {
         const tracked = checkoutGit(git, scan.path, ["ls-files", "-v", "-z"]);
         if (tracked.status !== 0) return;
         const entries = tracked.stdout.toString("latin1");
@@ -232,8 +232,7 @@ export function prepareCheckoutSnapshot(
           throw new Error(
             "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
           );
-        if (!validation.resume && /(?:^|\0)h /u.test(entries))
-          verifyAssumedUnchanged(git, scan.path);
+        if (/(?:^|\0)h /u.test(entries)) verifyAssumedUnchanged(git, scan.path);
       }
     }
     if (!digest || !verified()) return;
