@@ -629,6 +629,7 @@ function relatedDocx(children: string, extra = defaultPart) {
   const xml = `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${children}</Relationships>`;
   return zipSync({
     "word/document2.xml": strToU8(guide),
+    "urn:guide.xml": strToU8("<document>colon</document>"),
     "_rels/.rels": Buffer.from(xml, "utf16le"),
     ...extra,
   });
@@ -641,6 +642,7 @@ test("selects a renamed DOCX part over the default only when declared", async ()
     [docxRelationship("./docs/../word/document&#50;.xml"), "guide\n"],
     [docxRelationship("/WORD/Document2.XML"), "guide\n"],
     [strictMain, "guide\n"],
+    [docxRelationship("/urn:guide.xml"), "colon"],
     ["", "default"],
   ] as const) {
     const path = await document("guide.docx", relatedDocx(other + child));
@@ -669,6 +671,7 @@ test.each([
     `<other:Relationship xmlns:other="urn:other" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document2.xml"/>`,
   ],
   ["external mode", docxRelationship("word/document2.xml", "External")],
+  ["URI scheme", docxRelationship("urn:guide.xml")],
   ["URL", docxRelationship("https://example.org/word/document2.xml")],
   ["authority", docxRelationship("//example.org/word/document2.xml")],
   ["root escape", docxRelationship("../word/document2.xml")],

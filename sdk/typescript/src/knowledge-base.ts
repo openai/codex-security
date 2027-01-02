@@ -395,7 +395,8 @@ function docxDocumentPart(xml: string | undefined): string | undefined {
     if (
       (attributes["TargetMode"]?.value ?? "Internal") !== "Internal" ||
       !target ||
-      /[\\:?#\s]|\/\/|[./]$/u.test(target) ||
+      // Only a colon before the first slash can introduce a URI scheme.
+      /^[^/]*:|[\\?#\s]|\/\/|[./]$/u.test(target) ||
       /%(?:2e|2f|5c|00)|%(?![\da-f]{2})/iu.test(target)
     )
       throw new Error("Invalid DOCX document target.");
