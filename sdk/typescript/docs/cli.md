@@ -3684,7 +3684,8 @@ recorded budget stop requires no new model turn or input check.
 
 A Standard scan continues in its original Codex session with
 the same `--max-cost` limit and `--max-time` deadline. Only one CLI or SDK call
-can run it at a time. If the connection fails after the session is saved, the CLI
+can run it at a time. If the connection fails after the session is saved, or the
+provider reports a rate limit, a usage limit or a server error, the CLI
 prints the resume command. Work since the last checkpoint may need to be repeated.
 
 If the CLI reports that `scan-manifest.json` does not match the canonical

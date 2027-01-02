@@ -4711,7 +4711,7 @@ export class CodexSecurity {
             ? "Resume to save a new draft"
             : failure instanceof ConfigurationError
               ? "Retry after resolving the lead inputs"
-              : "Resume when connected";
+              : "Resume later";
           failure = new ScanInterruptedError(
             `${errorMessage(failure)}\n${next}: ${CLI_NAME} scans resume ${activeScan.id}`,
             scanDir,
@@ -6727,11 +6727,17 @@ function incompleteScanTurn(message: string | null) {
   );
 }
 
+// Codex's own messages for a provider that will accept the same session later.
+const PROVIDER_UNAVAILABLE =
+  /^(?:Error running remote compact task: )?unexpected status 5\d\d\b|\bexperiencing high demand\b|\bmodel is at capacity\b|\bcapacity is unavailable\b|\bhit your usage limit\b/iu;
+
 function codexTurnError(error: unknown): CodexSecurityError {
-  const classification = classifyConnectionFailure(error);
-  return classification === "network_error" || classification === "timeout"
-    ? new CodexConnectionError(errorMessage(error), { cause: error })
-    : new CodexSecurityError(errorMessage(error), { cause: error });
+  const message = errorMessage(error);
+  return ["network_error", "timeout", "rate_limited"].includes(
+    classifyConnectionFailure(error),
+  ) || PROVIDER_UNAVAILABLE.test(message)
+    ? new CodexConnectionError(message, { cause: error })
+    : new CodexSecurityError(message, { cause: error });
 }
 
 function isThreadStarted(
