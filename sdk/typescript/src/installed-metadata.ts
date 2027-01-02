@@ -7,31 +7,23 @@ import { isComposerRelease } from "./validation/composer-version.js";
 import { isPythonVersion } from "./validation/python-version.js";
 import { asRecord } from "./record.js";
 
-const packageNames = {
-  npm: /^(?:@[\w.~-]+\/)?[\w~-][\w.~-]*$/u,
-  "crates.io": /^[\w-]+$/u,
-  PyPI: /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/iu,
-  Packagist: /^[a-z0-9][\w.-]*\/[a-z0-9][\w.-]*$/iu,
-};
-
-const versionChecks = {
-  npm: semverValid,
-  "crates.io": semverValid,
-  PyPI: isPythonVersion,
-  Packagist: isComposerRelease,
-};
+const releaseChecks = {
+  npm: [/^(?:@[\w.~-]+\/)?[\w~-][\w.~-]*$/u, semverValid],
+  "crates.io": [/^[\w-]+$/u, semverValid],
+  PyPI: [/^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/iu, isPythonVersion],
+  Packagist: [/^[a-z0-9][\w.-]*\/[a-z0-9][\w.-]*$/iu, isComposerRelease],
+} as const;
 
 export function packageRelease(
-  ecosystem: keyof typeof packageNames,
+  ecosystem: keyof typeof releaseChecks,
   value: unknown,
 ): PackagePin[] {
   const pkg = asRecord(value);
   const name = pkg?.["name"];
   const version = pkg?.["version"];
-  if (typeof name !== "string" || !packageNames[ecosystem].test(name))
-    return [];
-  if (typeof version !== "string") return [];
-  if (!versionChecks[ecosystem](version)) return [];
+  const [pattern, valid] = releaseChecks[ecosystem];
+  if (typeof name !== "string" || !pattern.test(name)) return [];
+  if (typeof version !== "string" || !valid(version)) return [];
   return [{ ecosystem, name, version: version.trim() }];
 }
 

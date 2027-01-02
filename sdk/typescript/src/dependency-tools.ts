@@ -65,6 +65,10 @@ export interface DependencyResolution {
   run: LeadRun;
 }
 
+function supportsSource(pin: InstalledPackage) {
+  return pin.ecosystem !== "Packagist";
+}
+
 // External installations can fill gaps in the checkout's lockfiles. They
 // never contribute additional packages or versions to the advisory lookup.
 async function attachSources(
@@ -73,7 +77,9 @@ async function attachSources(
 ) {
   if (!dependencySources.length) return 0;
   const locked = new Map(
-    matches.filter((pin) => pin.lockfiles).map((pin) => [releaseKey(pin), pin]),
+    matches
+      .filter((pin) => pin.lockfiles && supportsSource(pin))
+      .map((pin) => [releaseKey(pin), pin]),
   );
   if (!locked.size) return 0;
   let external = 0;
@@ -427,7 +433,7 @@ function missingSources(
     .sort();
   const examples =
     names.slice(0, 3).join(", ") + (names.length > 3 ? ", …" : "");
-  const supported = missing.filter((pin) => pin.ecosystem !== "Packagist");
+  const supported = missing.filter(supportsSource);
   const absent = supported.filter((pin) => !pin.locations.length);
   const byEcosystem = Array.from(
     Map.groupBy(absent, (pin) => pin.ecosystem),

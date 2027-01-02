@@ -47,6 +47,51 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
   ]);
 });
 
+test("composer.lock reads Packagist releases, not branches or other repositories", () => {
+  const notify = "https://packagist.org/downloads/";
+  const lock = {
+    packages: [
+      { name: "lib/codec", version: "v1.2.3", "notification-url": notify },
+      { name: "lib/patched", version: "2.4.6-p1", "notification-url": notify },
+      {
+        name: "lib/older",
+        version: "1.0.0",
+        "notification-url": "http://packagist.org/downloads/",
+      },
+      { name: "lib/branch", version: "dev-main", "notification-url": notify },
+      { name: "lib/alias", version: "2.x-dev", "notification-url": notify },
+      {
+        name: "lib/mirror",
+        version: "1.0.0",
+        "notification-url": "https://repo.example.org/team/downloads/",
+      },
+      { name: "lib/unmarked", version: "1.0.0" },
+      {
+        name: "lib/local",
+        version: "1.0.0",
+        "notification-url": notify,
+        dist: { type: "path", url: "../lib" },
+      },
+    ],
+    "packages-dev": [
+      { name: "lib/runner", version: "10.0.0-RC1", "notification-url": notify },
+    ],
+  };
+  const parse = lockfileParser("api/composer.lock")!;
+  expect(parse("\uFEFF" + JSON.stringify(lock))).toEqual([
+    { ecosystem: "Packagist", name: "lib/codec", version: "v1.2.3" },
+    { ecosystem: "Packagist", name: "lib/patched", version: "2.4.6-p1" },
+    { ecosystem: "Packagist", name: "lib/older", version: "1.0.0" },
+    { ecosystem: "Packagist", name: "lib/runner", version: "10.0.0-RC1" },
+  ]);
+  // Composer writes null when it locks no development packages.
+  expect(parse('{"packages": [], "packages-dev": null}')).toEqual([]);
+  expect(() => parse('{"content-hash": "a"}')).toThrow("package lists");
+  expect(() => parse('{"packages": ["lib/codec"]}')).toThrow(
+    "Composer package",
+  );
+});
+
 test("go.mod honors excludes, local forks and version-specific replacements", () => {
   const mod = `
 module example.org/app
@@ -168,49 +213,4 @@ ${directive}`;
       { ecosystem: "Go", name: "example.org/lib", version: "v1.0.0" },
     ]);
   }
-});
-
-test("composer.lock reads Packagist releases, not branches or other repositories", () => {
-  const notify = "https://packagist.org/downloads/";
-  const lock = {
-    packages: [
-      { name: "lib/codec", version: "v1.2.3", "notification-url": notify },
-      { name: "lib/patched", version: "2.4.6-p1", "notification-url": notify },
-      {
-        name: "lib/older",
-        version: "1.0.0",
-        "notification-url": "http://packagist.org/downloads/",
-      },
-      { name: "lib/branch", version: "dev-main", "notification-url": notify },
-      { name: "lib/alias", version: "2.x-dev", "notification-url": notify },
-      {
-        name: "lib/mirror",
-        version: "1.0.0",
-        "notification-url": "https://repo.example.org/team/downloads/",
-      },
-      { name: "lib/unmarked", version: "1.0.0" },
-      {
-        name: "lib/local",
-        version: "1.0.0",
-        "notification-url": notify,
-        dist: { type: "path", url: "../lib" },
-      },
-    ],
-    "packages-dev": [
-      { name: "lib/runner", version: "10.0.0-RC1", "notification-url": notify },
-    ],
-  };
-  const parse = lockfileParser("api/composer.lock")!;
-  expect(parse("\uFEFF" + JSON.stringify(lock))).toEqual([
-    { ecosystem: "Packagist", name: "lib/codec", version: "v1.2.3" },
-    { ecosystem: "Packagist", name: "lib/patched", version: "2.4.6-p1" },
-    { ecosystem: "Packagist", name: "lib/older", version: "1.0.0" },
-    { ecosystem: "Packagist", name: "lib/runner", version: "10.0.0-RC1" },
-  ]);
-  // Composer writes null when it locks no development packages.
-  expect(parse('{"packages": [], "packages-dev": null}')).toEqual([]);
-  expect(() => parse('{"content-hash": "a"}')).toThrow("package lists");
-  expect(() => parse('{"packages": ["lib/codec"]}')).toThrow(
-    "Composer package",
-  );
 });

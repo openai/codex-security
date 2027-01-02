@@ -775,6 +775,11 @@ test("warns once for affected missing releases and fails before model work in st
 test("Packagist matches point to advisory export when source cannot be resolved", async () => {
   await using tmp = await scopedTemporaryDirectory("composer-lock-");
   await using output = await scopedTemporaryDirectory("composer-scan-");
+  await using external = await scopedTemporaryDirectory("composer-source-");
+  // An unrelated installation cannot supply Composer source.
+  const module = join(external.path, "node_modules", "codec");
+  await mkdir(module, { recursive: true });
+  await writeFile(join(module, "package.json"), "{}", { mode: 0 });
   const name = "lib/codec";
   await writeJson(join(tmp.path, "composer.lock"), {
     packages: [
@@ -788,6 +793,7 @@ test("Packagist matches point to advisory export when source cannot be resolved"
   const options: DependencyResolution = {
     repository: tmp.path,
     scanDir: output.path,
+    dependencySources: [external.path],
     scope: ".",
     excludePaths: [],
     signal: new AbortController().signal,
@@ -812,6 +818,7 @@ test("Packagist matches point to advisory export when source cannot be resolved"
     ...options,
     warn: (message) => warnings.push(message),
   });
+  expect(warnings).toHaveLength(1);
   expect(warnings[0]).toContain("Packagist:lib/codec@v1.2.3");
   expect(warnings[0]).toContain("dependency alerts");
   expect(warnings[0]).not.toContain("--dependency-source");
