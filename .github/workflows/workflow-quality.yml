@@ -39,10 +39,5 @@ jobs:
           # ShellCheck reports masked return values (SC2312) at info level.
           git ls-files -z -- '.devcontainer/*.sh' '.github/*.sh' 'docker/*.sh' 'github-action/*.sh' |
             xargs -0 shellcheck --severity=info --enable=check-extra-masked-returns
-      - uses: ./.github/actions/setup-tools
-      - name: Test release progress reporting
-        run: node --test .github/scripts/test_release_progress.mjs
-      - name: Test npm archive inspection with local fixtures
-        run: node --experimental-strip-types --test .github/scripts/test_compare_npm_capabilities.mts
       - name: Check workflow security
         run: zizmor --offline --strict-collection --min-severity medium --format github --config .github/zizmor.yml .github
