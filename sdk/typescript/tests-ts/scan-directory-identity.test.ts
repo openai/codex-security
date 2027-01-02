@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { Hash } from "node:crypto";
 import fs, {
   chmodSync,
   linkSync,
@@ -8,17 +9,61 @@ import fs, {
 } from "node:fs";
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { loadContract, readScanFile } from "../src/contract.js";
+import { setImmediate } from "node:timers/promises";
+import {
+  digestScanFiles,
+  loadContract,
+  readScanFile,
+} from "../src/contract.js";
 import { ContractValidationError } from "../src/errors.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { observeFile, renameOpenPath } from "./support/observe-file.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-directory-identity-",
 );
-afterEach(cleanup);
+
+const emptyRead = "closes an empty scan file before yielding the event loop";
+test(emptyRead, async () => {
+  if (runTestInSubprocess(import.meta.path, emptyRead)) return;
+  const scan = await temporaryDirectory();
+  await writeFile(join(scan, "empty.txt"), "");
+  let closedAtYield = false;
+  using file = observeFile("empty.txt", {
+    opened() {
+      void setImmediate().then(() => {
+        closedAtYield = file.closed;
+      });
+    },
+  });
+  await digestScanFiles(scan, ["empty.txt"], new Map());
+  expect(closedAtYield).toBe(true);
+});
+
+const digestFailure =
+  "hashes only the first receipt chunk and closes the artifact when the next read fails";
+test(digestFailure, async () => {
+  if (runTestInSubprocess(import.meta.path, digestFailure)) return;
+  const scan = await temporaryDirectory();
+  await writeFile(join(scan, "evidence.bin"), Buffer.alloc(128 * 1024));
+  using update = spyOn(Hash.prototype, "update");
+  const error = new Error("Synthetic read failure");
+  let reads = 0;
+  using evidence = observeFile("evidence.bin", {
+    reading() {
+      if (++reads === 2) throw error;
+      update.mockClear();
+    },
+  });
+  await expect(
+    digestScanFiles(scan, ["evidence.bin", "later.bin"], new Map()),
+  ).rejects.toThrow(error.message);
+  expect(update).toHaveBeenCalledTimes(1);
+  expect(evidence.closed).toBe(true);
+});
 
 const restoredRoot =
   "keeps a read inside the original scan when another directory takes its place during leaf lookups";
@@ -95,22 +140,18 @@ test.each(["after opening the root", "between documents"] as const)(
       blocked = !renameOpenPath(scan, join(root, "original"));
       if (!blocked) renameSync(replacement, scan);
     };
-    const opening =
+    using opening =
       when === "after opening the root"
         ? observeFile("scan-manifest.json", { opening: swap })
         : observeFile("scan-manifest.json", { closed: swap });
-    try {
-      const result = await loadContract(scan, {
-        pluginRoot: PLUGIN_ROOT,
-      }).catch((error) => error);
-      if (blocked)
-        expect(result.manifest.scan.target.displayName).toBe(originalName);
-      else expect(result).toBeInstanceOf(ContractValidationError);
-      expect(attempted).toBe(true);
-      expect(opening.closed).toBe(true);
-    } finally {
-      opening.restore();
-    }
+    const result = await loadContract(scan, {
+      pluginRoot: PLUGIN_ROOT,
+    }).catch((error) => error);
+    if (blocked)
+      expect(result.manifest.scan.target.displayName).toBe(originalName);
+    else expect(result).toBeInstanceOf(ContractValidationError);
+    expect(attempted).toBe(true);
+    expect(opening.closed).toBe(true);
   },
 );
 
@@ -127,7 +168,7 @@ test(parentReplacement, async () => {
   await writeFile(original, "original");
   linkSync(original, join(replacement, "report.md"));
   let replaced = false;
-  const opening = observeFile("report.md", {
+  using opening = observeFile("report.md", {
     opened() {
       if (renameOpenPath(parent, join(scan, "moved"))) {
         renameSync(replacement, parent);
@@ -135,18 +176,14 @@ test(parentReplacement, async () => {
       }
     },
   });
-  try {
-    const result = await readScanFile(
-      scan,
-      "artifacts/report.md",
-      "report",
-    ).catch((error) => error);
-    if (replaced) expect(result).toBeInstanceOf(ContractValidationError);
-    else expect(result).toEqual(Buffer.from("original"));
-    expect(opening.closed).toBe(true);
-  } finally {
-    opening.restore();
-  }
+  const result = await readScanFile(
+    scan,
+    "artifacts/report.md",
+    "report",
+  ).catch((error) => error);
+  if (replaced) expect(result).toBeInstanceOf(ContractValidationError);
+  else expect(result).toEqual(Buffer.from("original"));
+  expect(opening.closed).toBe(true);
 });
 
 const parentSwaps =
@@ -171,21 +208,19 @@ test.each(parentSwaps)(
       if (kind === "retained leaf") renameSync(join(moved, "report.md"), leaf);
       else writeFileSync(leaf, "replacement");
     };
-    const opening = observeFile("report.md", {
-      reading() {
-        if (attempted) return;
-        attempted = true;
-        blocked = !renameOpenPath(parent, moved);
-        if (!blocked) replace();
-      },
-    });
-    try {
+    {
+      using opening = observeFile("report.md", {
+        reading() {
+          if (attempted) return;
+          attempted = true;
+          blocked = !renameOpenPath(parent, moved);
+          if (!blocked) replace();
+        },
+      });
       const bytes = await readScanFile(scan, "artifacts/report.md", "report");
       expect(bytes.toString()).toBe("original");
       expect(attempted).toBe(true);
       expect(opening.closed).toBe(true);
-    } finally {
-      opening.restore();
     }
     if (blocked) {
       renameSync(parent, moved);

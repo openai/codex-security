@@ -1,4 +1,5 @@
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { createCliTest, failingOutput } from "./support/cli-run.js";
 import {
   copyFileSync,
   existsSync,
@@ -17,7 +18,7 @@ import {
 } from "../src/version.js";
 import { capture, dependencies, FakeSignals } from "./cli-fixtures.js";
 import { main } from "../src/cli.js";
-import { rejecting } from "./support/errors.js";
+import { rejecting, throwing } from "./support/errors.js";
 import { responding } from "./support/responses.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -32,34 +33,45 @@ const notice = {
 const info = ["info", "--json"];
 
 test("interactive update checks read the latest tag from the selected registry and keep JSON clean", async () => {
-  for (const registry of [undefined, "https://registry.example.test/npm"]) {
-    const environment = { npm_command: "exec", npm_config_registry: registry };
+  const environment: NodeJS.ProcessEnv = {
+    npm_command: "exec",
+    NPM_CONFIG_UPDATE_NOTIFIER: "true",
+  };
+  // Add competing settings in increasing order of precedence.
+  for (const key of [
+    undefined,
+    "Npm_Config_Registry",
+    "NPM_Config_Registry",
+    "NPM_CONFIG_REGISTRY",
+    "npm_config_registry",
+    "CODEX_SECURITY_NPM_REGISTRY",
+  ]) {
+    const registry = key
+      ? `https://registry.example.test/${key}`
+      : "https://registry.npmjs.org";
+    if (key) environment[key] = registry;
     const fetch = mock(async (_url: unknown) =>
       Response.json({ version: "0.2.0" }),
     );
-    const cli = createCliTest(main, { stderr: true });
     const deps = dependencies({
       environment,
       onUpdateCheck: (signal) =>
         checkForUpdate({ environment, currentVersion, fetch, signal }),
     });
-    expect(await cli.runCli(info, deps)).toBe(0);
+    const cli = await expectCliExit(0, info, deps, { stderr: true });
     expect(fetch.mock.lastCall?.[0]?.toString()).toBe(
-      (registry ?? "https://registry.npmjs.org") +
-        "/%40openai%2Fcodex-security/latest",
+      registry + "/%40openai%2Fcodex-security/latest",
     );
-    expect(JSON.parse(cli.stdout.text())).toHaveProperty("cliVersion");
-    expect(cli.stderr.text()).toContain("0.1.0 → 0.2.0");
-    expect(cli.stderr.text()).toContain(
-      "Run: npx @openai/codex-security@latest",
-    );
+    expect(JSON.parse(cli.stdout)).toHaveProperty("cliVersion");
+    expect(cli.stderr).toContain("0.1.0 → 0.2.0");
+    expect(cli.stderr).toContain("Run: npx @openai/codex-security@latest");
   }
 });
 
 test("finishing the command aborts the registry request without waiting for it to settle", async () => {
   let requestSignal: AbortSignal | undefined;
-  const cli = createCliTest(main, { stderr: true });
-  const code = await cli.runCli(
+  const cli = await expectCliExit(
+    0,
     info,
     dependencies({
       onUpdateCheck: (signal) =>
@@ -72,12 +84,12 @@ test("finishing the command aborts the registry request without waiting for it t
           },
         }),
     }),
+    { stderr: true },
   );
-  expect(code).toBe(0);
   expect(requestSignal?.aborted).toBe(true);
   expect(requestSignal?.reason.name).toBe("AbortError");
-  expect(JSON.parse(cli.stdout.text())).toHaveProperty("cliVersion");
-  expect(cli.stderr.text()).toBe("");
+  expect(JSON.parse(cli.stdout)).toHaveProperty("cliVersion");
+  expect(cli.stderr).toBe("");
 });
 
 test("update instructions follow the installation layout ahead of the invoking package manager", () => {
@@ -110,7 +122,9 @@ test("update instructions follow the installation layout ahead of the invoking p
       "D:/release/.install/node_modules/pkg",
       "D:/release/.install/node.exe",
     ),
-  ).toContain("download and extract");
+  ).toContain(
+    "download and extract the latest Codex Security CLI archive (npm-v",
+  );
 });
 
 test("project updates preserve dependency type, manager and pnpm workspace scope", async () => {
@@ -120,7 +134,7 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
   const manifest = join(project, "package.json");
   const marker = join(project, "manager-ran");
   const env = {
-    npm_config_user_agent: "yarn/1.22",
+    NPM_CONFIG_USER_AGENT: "yarn/1.22",
     PATH: project,
     UPDATE_MARKER: marker,
   };
@@ -132,8 +146,16 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
     { mode: 0o755 },
   );
 
+  expect(updateCommand({ Npm_Config_User_Agent: "bun/1.3" }, entrypoint)).toBe(
+    "bun add " + latest,
+  );
+  expect(
+    updateCommand({ ...env, npm_config_user_agent: "pnpm/11" }, entrypoint),
+  ).toBe("pnpm add " + latest);
   writeFileSync(join(project, "pnpm-workspace.yaml"), "packages: ['apps/*']");
   expect(updateCommand(env, entrypoint)).toBe("yarn add " + latest);
+  writeFileSync(join(project, "npm-shrinkwrap.json"), "{}");
+  expect(updateCommand(env, entrypoint)).toBe("npm install " + latest);
   writeFileSync(join(project, "pnpm-lock.yaml"), "");
   for (const [manager, category, command] of [
     [
@@ -164,6 +186,16 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
     installUpdate({ ...env, npm_command: "exec" }, entrypoint),
   ).rejects.toThrow("To use the latest version, npx " + latest);
   expect(existsSync(marker)).toBe(false);
+});
+
+test("project updates accept a leading UTF-8 BOM and still require valid JSON", async () => {
+  await using dir = await scopedTemporaryDirectory("project-update-");
+  const entrypoint = join(dir.path, "node_modules", name, "dist/version.js");
+  const manifest = join(dir.path, "package.json");
+  writeFileSync(manifest, '\uFEFF{"packageManager":"yarn@4.0.0"}');
+  expect(updateCommand({}, entrypoint)).toBe("yarn add " + latest);
+  writeFileSync(manifest, "\uFEFF{");
+  expect(() => updateCommand({}, entrypoint)).toThrow(SyntaxError);
 });
 
 test("global npm updates support nvm checkouts and isolate npm from the invoking project", async () => {
@@ -228,21 +260,19 @@ test("global npm updates support nvm checkouts and isolate npm from the invoking
 
 test("metadata takes precedence over an explicit update", async () => {
   for (const flag of ["--help", "--version", "--schema", "--llms"]) {
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(
-        ["--update", flag],
-        dependencies({
-          environment: { npm_command: "exec" },
-        }),
-      ),
-    ).toBe(0);
-    expect(stdout.text()).not.toBe("");
-    expect(stderr.text()).toBe("");
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      ["--update", flag],
+      dependencies({
+        environment: { npm_command: "exec" },
+      }),
+    );
+    expect(stdout).not.toBe("");
+    expect(stderr).toBe("");
   }
 });
 
-test("recognizes Windows globals through a linked Node directory", async () => {
+test("recognizes Windows globals in a linked Node directory or custom npm prefix", async () => {
   await using dir = await scopedTemporaryDirectory("linked-node-");
   const root = dir.path;
   const nodeDirectory = join(root, "Node Versions", "v22.20.0");
@@ -261,6 +291,16 @@ test("recognizes Windows globals through a linked Node directory", async () => {
     expect(updateCommand({}, join(nodeDirectory, "node_modules", "pkg"))).toBe(
       "npm install -g @openai/codex-security@latest",
     );
+
+    const entrypoint = join(root, "node_modules", name, "dist/version.js");
+    expect(updateCommand({}, entrypoint)).toBe("npm install " + latest);
+    writeFileSync(join(root, "codex-security.cmd"), "");
+    expect(updateCommand({}, entrypoint)).toBe("npm install -g " + latest);
+    await expect(installUpdate({}, entrypoint)).rejects.toThrow(
+      `Use the installation at ${JSON.stringify(root)} to run npm install -g ${latest}.`,
+    );
+    writeFileSync(join(root, "package.json"), "{}");
+    expect(updateCommand({}, entrypoint)).toBe("npm install " + latest);
   } finally {
     Object.defineProperties(process, { platform, execPath });
   }
@@ -308,11 +348,17 @@ test("only a strictly newer valid release produces a notice", async () => {
 test("disabled notices, noninteractive output and metadata skip registry calls", async () => {
   const check = mock(async () => notice);
   const deps = dependencies({ onUpdateCheck: check });
+  await using dir = await scopedTemporaryDirectory("offline-init-");
   await createCliTest(main).runCli(info, deps);
   const cli = createCliTest(main, { stderr: true });
   for (const args of [
     ["--help"],
     ["--version"],
+    ["init", join(dir.path, "config.yaml")],
+    ["init", join(dir.path, "config.json"), "--json"],
+    ["scan", "--dry-run=true"],
+    ["scan", "--dryRun"],
+    ["scan", "--dryRun=true"],
     ["scan", "--dry-run"],
     ["info", "--workers"],
   ])
@@ -321,6 +367,9 @@ test("disabled notices, noninteractive output and metadata skip registry calls",
     { CODEX_SECURITY_NO_UPDATE_NOTICE: "1" },
     { NO_UPDATE_NOTIFIER: "1" },
     { npm_config_update_notifier: "false" },
+    { NPM_CONFIG_UPDATE_NOTIFIER: "false" },
+    { Npm_Config_Update_Notifier: "false" },
+    { npm_config_update_notifier: "true", NPM_CONFIG_UPDATE_NOTIFIER: "false" },
     { CI: "true" },
   ]) {
     await cli.runCli(info, dependencies({ onUpdateCheck: check, environment }));
@@ -329,25 +378,15 @@ test("disabled notices, noninteractive output and metadata skip registry calls",
 });
 
 test("a failed registry lookup or banner write preserves command results and cancellation", async () => {
-  const cli = createCliTest(main, { stderr: true });
-  expect(
-    await cli.runCli(
-      info,
-      dependencies({ onUpdateCheck: rejecting("offline") }),
-    ),
-  ).toBe(0);
-  expect(JSON.parse(cli.stdout.text())).toHaveProperty("cliVersion");
-  expect(cli.stderr.text()).toBe("");
+  const offline = dependencies({ onUpdateCheck: rejecting("offline") });
+  const cli = await expectCliExit(0, info, offline, { stderr: true });
+  expect(JSON.parse(cli.stdout)).toHaveProperty("cliVersion");
+  expect(cli.stderr).toBe("");
   const stderr = capture(true);
   const write = stderr.stream.write;
-  let banners = 0;
-  stderr.stream.write = (chunk) => {
-    if (chunk.toString().includes("update available")) {
-      banners++;
-      throw new Error("banner failed");
-    }
-    return write(chunk);
-  };
+  const failBanner = mock(throwing("banner failed"));
+  stderr.stream.write = (chunk) =>
+    chunk.toString().includes("update available") ? failBanner() : write(chunk);
   const signals = new FakeSignals();
   const deps = dependencies({
     signals,
@@ -355,7 +394,10 @@ test("a failed registry lookup or banner write preserves command results and can
     onRun: () => signals.emit("SIGINT"),
   });
   const out = capture();
-  expect(await main(info, out.stream, stderr.stream, deps)).toBe(0);
+  const banner = failingOutput("async");
+  const tty = Object.assign(banner.stream, { isTTY: true });
+  expect(await main(info, out.stream, tty, deps)).toBe(0);
+  await banner.check();
   expect(JSON.parse(out.text())).toHaveProperty("cliVersion");
   const canceled = capture();
   expect(
@@ -366,19 +408,10 @@ test("a failed registry lookup or banner write preserves command results and can
     message: "Scan canceled by Ctrl-C.",
   });
   expect(signals.listeners.get("SIGINT")?.size ?? 0).toBe(0);
-  expect(banners).toBe(2);
-  expect(
-    await main(
-      info,
-      {
-        write() {
-          throw new Error("stdout failed");
-        },
-      },
-      stderr.stream,
-      deps,
-    ),
-  ).toBe(2);
+  expect(failBanner).toHaveBeenCalledTimes(1);
+  const failed = { write: throwing("stdout failed") };
+  expect(await main(info, failed, stderr.stream, deps)).toBe(2);
+  expect(failBanner).toHaveBeenCalledTimes(2);
   expect(stderr.text()).toContain("stdout failed");
   expect(stderr.text()).not.toContain("banner failed");
 });

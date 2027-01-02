@@ -1,11 +1,50 @@
+import { hostedReportSchema } from "../src/validation/report/schema.js";
+import {
+  report,
+  repositoryReport,
+} from "./support/dependency-report-fixtures.js";
 import { expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
-import { createInvestigationWorkspace } from "../src/exploitability/investigation-workspace.js";
+import { canonicalJson } from "../src/record.js";
+import { DependencyAttemptStore } from "../src/validation/attempt-store.js";
+import { toolRegistry } from "../src/validation/investigation-session.js";
+import { createInvestigationWorkspace } from "../src/validation/investigation-workspace.js";
 import { git } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
+
+test("tools must advertise object inputs and retain their full schema", () => {
+  const tool = { name: "example", description: "", run() {} };
+  expect(() =>
+    toolRegistry([{ ...tool, inputSchema: { type: "array" } }]),
+  ).toThrow("object input schema");
+  const inputSchema = { type: "object" as const, required: ["path"] };
+  expect(
+    toolRegistry([{ ...tool, inputSchema }]).definitions[0]?.inputSchema,
+  ).toBe(inputSchema);
+});
+
+test("graph replay preserves the serialized order used for receipt selections", () => {
+  const store = new DependencyAttemptStore(":memory:");
+  const answer = {
+    path: "app/package.json",
+    services: [],
+    complete: true,
+    receiptSelections: [
+      { receiptId: "receipt", textBlock: null, record: ["services"] },
+    ],
+    source: "catalog",
+  };
+  try {
+    store.set("graph-change", "0", { answer });
+    expect(JSON.stringify(store.get("graph-change", "0"))).toBe(
+      canonicalJson({ answer }),
+    );
+  } finally {
+    store.close();
+  }
+});
 
 const sharedWorkspace =
   "independent workspace connections retain source work and the original graph inputs";
@@ -65,6 +104,7 @@ test(sharedWorkspace, async () => {
     });
     return {
       ...workspace,
+      store,
       async [Symbol.asyncDispose]() {
         await workspace.close();
         store.close();
@@ -124,24 +164,24 @@ test(sharedWorkspace, async () => {
       },
     }),
   ).toMatchObject({ source_work: { page: { items: paths } } });
-  const saved = (await write(update, {
-    note: {
-      claim: "App declares codec",
-      question: "Which build?",
-      scope: "app",
-      evidence: [{ path: file, startLine: 1, endLine: 1 }],
-    },
-  })) as { note: { id: string } };
+  const note = {
+    claim: "App declares codec",
+    question: "Which build?",
+    scope: "app",
+    evidence: [{ path: file, startLine: 1, endLine: 1 }],
+  };
+  const saved = (await write(update, { note })) as { note: { id: string } };
   expect(await read(query, { note: saved.note })).toMatchObject({
     note: { value: { kind: "note", sources: [{ excerpt: manifest }] } },
   });
 
-  await write("trace-code", {
+  const trace = {
     package: "example-codec",
     files: paths,
     max_hops: 0,
     time_budget_ms: 25_000,
-  });
+  };
+  await write("trace-code", trace);
   await write("ingest-graph-evidence", {
     receiptId: receipt.sha256,
     textBlock: null,
@@ -153,5 +193,46 @@ test(sharedWorkspace, async () => {
   // The next connection recovers static facts without rescanning changed files.
   await writeFile(join(repository, file), "{}");
   expect(await read(query, {})).toEqual(graph);
+  // A fresh search reads the edited manifest without removing the earlier match.
+  expect(await read("trace-code", trace)).toMatchObject({
+    trace: [],
+  });
   expect(await read(query, { search: "example-codec" })).toEqual(facts);
+  // Hosted graph queries are read-only. The trace itself records the history note.
+  expect(b.store.values("search").at(-1)).toMatchObject({
+    tool: "trace-code",
+    details: expect.arrayContaining([
+      expect.stringContaining("working tree"),
+      expect.stringContaining("earlier"),
+    ]),
+  });
+
+  // Seal from the other connection after admission, during the citation and trace reads.
+  await writeFile(join(repository, file), manifest);
+  const snapshot = () => ({
+    claims: b.store.claims(),
+    changes: b.store.size("graph-change"),
+    searches: b.store.size("search"),
+  });
+  const completed = repositoryReport({
+    ...report([]),
+    target: { repository, sha: revision },
+  });
+  completed.vulnerabilities[0]!.result!.review.status = "not_reviewed";
+  const final = { report: hostedReportSchema.parse(completed) };
+  const before = snapshot();
+  const pending = [
+    write(update, { note: { ...note, claim: "New claim" } }),
+    write("trace-code", trace),
+  ];
+  b.store.set("investigation", "final", final);
+  for (const result of await Promise.allSettled(pending))
+    expect(result).toMatchObject({
+      status: "rejected",
+      reason: { message: "This investigation is finalized." },
+    });
+  expect(snapshot()).toEqual(before);
+  expect(await write(query, { note: saved.note })).toMatchObject({
+    note: { value: { sources: [{ excerpt: manifest }] } },
+  });
 });

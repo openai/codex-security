@@ -5,8 +5,29 @@ import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import { parse } from "yaml";
+import { isRecord } from "../../../sdk/typescript/src/record.ts";
+import { Ajv } from "ajv";
+import schema from "../schemas/triage-result-v0.schema.json" with { type: "json" };
 import triageIo from "../assertions/triage-io.mts";
 import type { AssertionContext, PromptfooTest } from "../types.ts";
+
+test("the triage skill examples form a valid result", () => {
+  const guide = readFileSync(
+    new URL(
+      "../../../plugins/codex-security/skills/triage-finding/references/triage-result-contract.md",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const [result, finding] = Array.from(
+    guide.matchAll(/^```json\s*([\s\S]*?)^```/gm),
+    (match): unknown => JSON.parse(match[1]),
+  );
+  assert.ok(isRecord(result) && Array.isArray(result.findings));
+  result.findings.push(finding);
+  const ajv = new Ajv();
+  assert.ok(ajv.validate(schema, result), ajv.errorsText());
+});
 
 function finding(input_id: string, verdict: string, rank: number | null) {
   return {
@@ -16,6 +37,7 @@ function finding(input_id: string, verdict: string, rank: number | null) {
     exploitability_stack_rank: {
       rank,
       rank_queue: rank === null ? null : verdict,
+      drivers: [],
     },
     affected_locations: [],
     reachable_path: [],
@@ -56,12 +78,22 @@ test("the benchmark label constrains the configured verdict even when the answer
   assert.equal(grade("positive").pass, true);
   rejects(grade("negative"), /must be not_actionable/);
   rejects(grade("positve"), /expected_binary_label/);
+  rejects(grade("positive", "confirmed, confirmed"), /must be confirmed/);
   rejects(
-    grade("negative", "confirmed, not_actionable"),
-    /must be not_actionable/,
+    grade("positive", "confirmed", result({ input_id: "input" })),
+    /expected verdict confirmed/,
+  );
+  rejects(
+    grade("positive", "confirmed", result(null)),
+    /finding must be an object/,
   );
   const fixed = finding("input", "not_actionable", null);
   assert.equal(grade("negative", "not_actionable", result(fixed)).pass, true);
+  for (const drivers of [null, undefined, "", 42, {}, ["priority"]]) {
+    const rank = { ...fixed.exploitability_stack_rank, drivers };
+    const answer = result({ ...fixed, exploitability_stack_rank: rank });
+    rejects(grade("negative", "not_actionable", answer), /drivers/);
+  }
   assert.throws(
     () => triageIo("no json", { vars }),
     /parseable triage-finding/,

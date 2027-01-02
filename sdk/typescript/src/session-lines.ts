@@ -1,4 +1,5 @@
 import { createReadStream } from "node:fs";
+import { readdir } from "node:fs/promises";
 import zlib from "node:zlib";
 import { createInterface } from "node:readline";
 import { pipeline, type Transform } from "node:stream";
@@ -6,15 +7,41 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { bundledPluginRoot } from "./runtime.js";
 import { parseJson } from "./value.js";
-import { asRecord } from "./record.js";
+import { asRecord, nodeErrorCode } from "./record.js";
+
+export async function* sessionFiles(directory: string): AsyncGenerator<string> {
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if (nodeErrorCode(error) === "ENOENT") return;
+    throw error;
+  }
+  for (const entry of entries) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      yield* sessionFiles(path);
+    } else if (
+      entry.isFile() &&
+      (entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.zst"))
+    ) {
+      yield path;
+    }
+  }
+}
 
 export function parseSessionLine(line: string | undefined) {
   if (!line?.trim()) return null;
   return asRecord(parseJson(() => line));
 }
 
+export type HeaderDamage = { error?: Error };
+
 /** Plain and cold compressed rollouts have the same newline-delimited format. */
-export async function* sessionLines(path: string): AsyncGenerator<string> {
+export async function* sessionLines(
+  path: string,
+  damage?: HeaderDamage,
+): AsyncGenerator<string> {
   const decompressor = path.endsWith(".zst")
     ? await sessionDecompressor()
     : null;
@@ -24,6 +51,10 @@ export async function* sessionLines(path: string): AsyncGenerator<string> {
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
   try {
     yield* lines;
+  } catch (error) {
+    const decodeError = decompressor?.decodeError;
+    if (!damage || !decodeError || error !== decodeError) throw error;
+    damage.error ??= decodeError;
   } finally {
     lines.close();
     stream.destroy();
@@ -56,13 +87,13 @@ export async function firstNativeSessionLine(
   }
 }
 
-async function sessionDecompressor(): Promise<Transform> {
+async function sessionDecompressor() {
   // Decode every concatenated frame and reject truncated tails. Native Node
   // Zstandard streams can finish successfully after only the first frame.
   const decoder = (await import(
     pathToFileURL(
       join(await bundledPluginRoot(), "mcp", "session-decompression.mjs"),
     ).href
-  )) as { createZstdDecompress: () => Transform };
+  )) as { createZstdDecompress: () => Transform & { decodeError?: Error } };
   return decoder.createZstdDecompress();
 }

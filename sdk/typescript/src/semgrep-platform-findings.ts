@@ -1,7 +1,5 @@
 import {
   DEFAULT_CLOUD_STRING_BYTES,
-  canonicalNumber,
-  validateExternalEvidence,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import type {
@@ -16,11 +14,11 @@ import {
   isPublicGitHost as publicGitHost,
   gitServiceHostname,
 } from "./hosted-git-repository.js";
-import { isGitHubCloudHost } from "./git-remote.js";
+import { isGitHubCloudHost, qualifiedBranch } from "./git-remote.js";
 import { position, weaknessIds } from "./native-json-findings.js";
 import {
+  normalizeScannerFindings,
   array,
-  normalizeRecords,
   record,
   relativePath,
   repositoryFilePath,
@@ -40,7 +38,7 @@ import {
   hostedNativeRepositoryUrl,
   hostedRepositoryUrl,
 } from "./hosted-scanner-http.js";
-import { isRecord } from "./record.js";
+import { canonicalNumber, isRecord } from "./record.js";
 import {
   declaredScannerRepositoryUrl,
   validScannerRepositoryUrl,
@@ -115,10 +113,6 @@ export function semgrepPlatformReportScope(
   };
 }
 
-export function semgrepPlatformReportRepository(input: ExternalFindings) {
-  return semgrepPlatformReportScope(input)?.url;
-}
-
 export interface SemgrepPlatformScope {
   deployment: string;
   project: { id: string; name: string; url: string };
@@ -172,7 +166,7 @@ function sourceLine(value: unknown, coerceStrings: boolean): number | null {
   return position(value, "Semgrep source line");
 }
 
-export function parseSemgrepResponse(json: string): Record<string, unknown> {
+function parseSemgrepResponse(json: string): Record<string, unknown> {
   return responseRecord(
     parseHostedScannerJson(json.replace(/^\uFEFF/u, "")),
     "Semgrep API response",
@@ -425,18 +419,19 @@ export function selectionRepository(
   return repository;
 }
 
-function repositoryWithOnlyAlias(
-  finding: Record<string, unknown>,
+interface PlatformRow {
+  finding: Record<string, unknown>;
+  selectable: boolean;
+  label: string | null;
+  /** The row identifies the repository by project ID or URL. */
+  identified: boolean;
+}
+
+function aliasNeedingWitness(
+  { label, identified }: PlatformRow,
   names: Pick<ReadonlySet<string>, "has">,
-): string | undefined {
-  const repo = record(
-    finding["repository"] ?? {},
-    "Semgrep finding repository",
-  );
-  const label = text(repo["name"]);
-  return label && !names.has(label) && repo["id"] == null && !text(repo["url"])
-    ? label
-    : undefined;
+) {
+  return label && !identified && !names.has(label) ? label : undefined;
 }
 
 function hasSemgrepScaEvidence(finding: Record<string, unknown>): boolean {
@@ -450,12 +445,14 @@ function hasSemgrepScaEvidence(finding: Record<string, unknown>): boolean {
 export function checkSemgrepPlatformRow(
   finding: Record<string, unknown>,
   scope: ResolvedScope,
-  aliases?: Pick<ReadonlySet<string>, "has">,
+  aliases?: "collect" | Pick<ReadonlySet<string>, "has">,
   repository = repositoryContext(scope.project.url),
   readId = semgrepPlatformId,
   repositoryUrl = hostedNativeRepositoryUrl,
   capture = false,
-) {
+): PlatformRow {
+  const repositoryMismatch =
+    "Semgrep finding repository does not match the selected project and ref.";
   const repo = responseRecord(
     finding["repository"] ?? (aliases ? {} : undefined),
     "Semgrep finding repository",
@@ -484,18 +481,13 @@ export function checkSemgrepPlatformRow(
       matchesQualifiedName(repository.name));
   if (!aliases) {
     readId(finding["id"]);
-    if (!selectionRepositoryMatches)
-      throw new Error(
-        "Semgrep finding repository does not match the selected project and ref.",
-      );
+    if (!selectionRepositoryMatches) throw new Error(repositoryMismatch);
   }
   if (
     repositoryId !== undefined &&
     repositoryId !== semgrepPlatformId(wireJson.rawJSON(scope.project.id))
   )
-    throw new Error(
-      "Semgrep finding repository does not match the selected project and ref.",
-    );
+    throw new Error(repositoryMismatch);
   const declaredProduct =
     scope.product === "sast" ? ["sast", "code"] : [scope.product];
   for (const product of [finding["issue_type"], finding["product"]]) {
@@ -527,23 +519,17 @@ export function checkSemgrepPlatformRow(
         : undefined,
     );
     if (repository.key(url) !== repository.key(scope.project.url))
-      throw new Error(
-        "Semgrep finding repository does not match the selected project and ref.",
-      );
+      throw new Error(repositoryMismatch);
   }
   // A verified ID or URL can identify a bulk row whose optional display name is blank.
-  const alias =
-    typeof name === "string" && (repositoryId !== undefined || hasUrl)
-      ? text(name)
-      : name;
-  if (
-    aliases &&
-    alias != null &&
-    !aliases.has(requiredText(alias, "Semgrep repository name"))
-  )
-    throw new Error(
-      "Semgrep finding repository does not match the selected project and ref.",
-    );
+  const identified = repositoryId !== undefined || hasUrl;
+  const alias = identified && typeof name === "string" ? text(name) : name;
+  const label =
+    aliases && alias != null
+      ? requiredText(alias, "Semgrep repository name")
+      : text(alias);
+  if (label && aliases && aliases !== "collect" && !aliases.has(label))
+    throw new Error(repositoryMismatch);
   if (
     (scope.product === "sast" &&
       !capture &&
@@ -551,7 +537,7 @@ export function checkSemgrepPlatformRow(
     (scope.product === "ai_sast" && hasSemgrepScaEvidence(finding))
   )
     throw new Error("Select Semgrep Code (SAST) findings.");
-  return (
+  const selectable =
     scope.product === "sast" &&
     repository.selectableProject &&
     // A replayable selection requires a repository on the native project response.
@@ -566,9 +552,12 @@ export function checkSemgrepPlatformRow(
     (!aliases ||
       hasUrl ||
       matchesQualifiedName(repositoryContext(scope.project.url).name) ||
-      normalizePlatformRows([{ finding, selectable: true }], scope, "local")
-        .excluded.length === 0)
-  );
+      normalizePlatformRows(
+        [{ finding, identified, label, selectable: true }],
+        scope,
+        "local",
+      ).excluded.length === 0);
+  return { finding, identified, label, selectable };
 }
 
 interface SemgrepSelectionInput {
@@ -614,13 +603,15 @@ function selectedRows(
   );
   requireSemgrepFullRef(scope.ref);
   const repository = repositoryFor(scope);
-  const wanted = new Set(
-    options.findingIds.map((id) =>
-      semgrepPlatformId(requiredText(id, "Selected Semgrep finding ID")),
-    ),
-  );
-  if (!wanted.size) throw new Error("Select at least one Semgrep finding ID.");
-  const selected = new Map<string, Record<string, unknown>>();
+  const selected = new Map<string, PlatformRow | undefined>();
+  for (const id of options.findingIds) {
+    const key = semgrepPlatformId(
+      requiredText(id, "Selected Semgrep finding ID"),
+    );
+    selected.set(key, undefined);
+  }
+  if (!selected.size)
+    throw new Error("Select at least one Semgrep finding ID.");
   const pages =
     typeof options.findingsResponses === "string"
       ? [options.findingsResponses]
@@ -630,14 +621,14 @@ function selectedRows(
       parseSemgrepResponse(page)["findings"],
       "Semgrep findings",
     );
-    const previousCount = selected.size;
+    let matched = false;
     for (const finding of findings) {
       if (!isRecord(finding)) continue;
       const id = semgrepPlatformIdOrUndefined(finding["id"]);
-      if (!id || !wanted.has(id)) continue;
-      if (selected.has(id))
+      if (!id || !selected.has(id)) continue;
+      if (selected.get(id))
         throw new Error(`Duplicate selected Semgrep finding ${id}.`);
-      checkSemgrepPlatformRow(
+      const row = checkSemgrepPlatformRow(
         finding,
         scope,
         undefined,
@@ -646,17 +637,14 @@ function selectedRows(
         repositoryUrl,
         true,
       );
-      selected.set(id, finding);
+      selected.set(id, row);
+      matched = true;
     }
     // The v1 findings endpoint returns a single product per response page.
-    if (
-      selected.size !== previousCount &&
-      findings.some(identifiesNonSastProduct)
-    )
+    if (matched && findings.some(identifiesNonSastProduct))
       throw new Error("Select Semgrep Code (SAST) findings.");
   }
-  const rows = Array.from(wanted, (id) => {
-    const value = selected.get(id);
+  const rows = Array.from(selected, ([id, value]) => {
     if (!value)
       throw new Error(
         `Selected Semgrep finding ${id} is missing from the supplied pages.`,
@@ -678,7 +666,7 @@ export function selectSemgrepPlatformFindings(
   return {
     format: semgrepSelectionFormat,
     ...scope,
-    findings: rows.map(stringifyHostedEvidence),
+    findings: rows.map(({ finding }) => stringifyHostedEvidence(finding)),
   };
 }
 
@@ -707,11 +695,7 @@ export function normalizeSelectedSemgrepPlatformFindings(
     hostedRepositoryUrl,
   );
   return {
-    ...normalizePlatformRows(
-      rows.map((finding) => ({ finding, selectable: true })),
-      scope,
-      "local",
-    ),
+    ...normalizePlatformRows(rows, scope, "local"),
     ...reportScope(semgrepSelectionFormat, scope),
   };
 }
@@ -786,7 +770,7 @@ function readScope(
     );
   if (mapping && projectUrl != null) {
     const key = native && repositoryContext(native, references, target).key;
-    if (key ? key(native!) !== key(mapping) : projectUrl !== mapping)
+    if (key ? key(native) !== key(mapping) : projectUrl !== mapping)
       throw new Error(
         "Semgrep project does not match its recorded source repository URL.",
       );
@@ -891,29 +875,16 @@ export function storedSemgrepCloudEvidence(
     "local",
   );
   if (sourceId(scope, row) !== finding.source_finding_id) return;
-  const selectable = checkSemgrepPlatformRow(row, scope, aliases, repository);
+  const checked = checkSemgrepPlatformRow(row, scope, aliases, repository);
   const projectNames =
     aliases &&
     projectAliases(scope.project.name, scope.project.url, references);
   const title = (target: ExternalImportTarget) =>
-    normalizePlatformRows(
-      [{ finding: row, selectable }],
-      scope,
-      target,
-      projectNames,
-    ).findings[0]?.evidence.title;
+    normalizePlatformRows([checked], scope, target, projectNames).findings[0]
+      ?.evidence.title;
   if (title("local") !== evidence.title) return;
   const cloud = title("cloud");
   if (cloud && cloud !== evidence.title) return { ...evidence, title: cloud };
-}
-
-/** Recheck the source repository when an SDK caller supplies normalized evidence directly. */
-export function semgrepPlatformFindingRepository(
-  finding: ExternalFinding,
-  provider: string,
-  references: SemgrepRepositoryReference = [],
-): string | undefined {
-  return semgrepPlatformFindingBinding(finding, provider, references)?.url;
 }
 
 export function platformLocationPath(value: unknown) {
@@ -947,10 +918,6 @@ function platformSeverity(
   return scannerSeverity(
     selectable && severity === "informational" ? null : severity,
   );
-}
-
-function qualifiedBranch(ref: string) {
-  return ref.startsWith("refs/") ? ref : `refs/heads/${ref}`;
 }
 
 function checkProjectedProduct(
@@ -1070,8 +1037,8 @@ export function semgrepPlatformFindingBinding(
     )
       throw new Error("The retained Semgrep finding representations disagree.");
   }
-  const selectable = checkSemgrepPlatformRow(row, scope, aliases, repository);
-  if (reportScope?.format === semgrepSelectionFormat && !selectable)
+  const checked = checkSemgrepPlatformRow(row, scope, aliases, repository);
+  if (reportScope?.format === semgrepSelectionFormat && !checked.selectable)
     throw new Error(
       "Semgrep finding does not belong to the selected project and ref.",
     );
@@ -1085,7 +1052,7 @@ export function semgrepPlatformFindingBinding(
     );
   const { name, url } = scope.project;
   let namedOnly =
-    aliases && repositoryWithOnlyAlias(row, projectAliases(name, url));
+    aliases && aliasNeedingWitness(checked, projectAliases(name, url));
   const raw = retained["repositoryWitnessJson"];
   // Only rely on the reader's platform hint when there is no independent proof.
   if (
@@ -1130,9 +1097,8 @@ export function semgrepPlatformFindingBinding(
       "The normalized finding does not match its original Semgrep repository and ref.",
     );
   const canonical = platformSourceData(
-    row,
+    checked,
     scope,
-    selectable,
     aliases !== undefined,
     namedOnly,
   );
@@ -1205,30 +1171,17 @@ export function normalizeSemgrepPlatformFindings(
   const rows = entries.map((value) => {
     const raw = requiredText(value, "Semgrep finding JSON");
     const finding = parseSemgrepResponse(raw);
-    const selectable = checkSemgrepPlatformRow(
-      finding,
-      scope,
-      aliases,
-      repository,
-    );
-    if (aliases) {
-      const repo = record(
-        finding["repository"] ?? {},
-        "Semgrep finding repository",
-      );
-      const label = text(repo["name"]);
-      if (label && (repo["id"] != null || text(repo["url"])))
-        verifiedLabels.add(label);
-    }
-    return { finding, selectable };
+    const row = checkSemgrepPlatformRow(finding, scope, aliases, repository);
+    if (aliases && row.label && row.identified) verifiedLabels.add(row.label);
+    return row;
   });
   if (aliases && !matchesNativeInteger(input["findingCount"], rows.length))
     throw new Error(
       "Incomplete Semgrep Platform export: finding count does not match.",
     );
   if (aliases) {
-    for (const { finding } of rows) {
-      const name = repositoryWithOnlyAlias(finding, projectNames);
+    for (const row of rows) {
+      const name = aliasNeedingWitness(row, projectNames);
       if (name && !verifiedLabels.has(name))
         throw new Error(
           "Semgrep finding repository lacks a matching project name, ID or URL.",
@@ -1265,23 +1218,17 @@ function reportScope(
 }
 
 function platformSourceData(
-  finding: Record<string, unknown>,
+  { finding, label, selectable }: PlatformRow,
   scope: ResolvedScope,
-  selectable: boolean,
   bulk: boolean,
-  namedOnly?: string | null,
+  namedOnly?: string,
 ) {
-  const repo = record(
-    finding["repository"] ?? {},
-    "Semgrep finding repository",
-  );
-  const label = text(repo["name"]);
   const { nativeProjectUrl, ...evidenceScope } = scope;
-  const nativeBulkScope =
-    !selectable ||
-    scope.sourceRepositoryUrl !== undefined ||
-    nativeProjectUrl !== undefined;
-  const needsBulkScope = bulk && nativeBulkScope;
+  const needsBulkScope =
+    bulk &&
+    (!selectable ||
+      scope.sourceRepositoryUrl !== undefined ||
+      nativeProjectUrl !== undefined);
   return {
     format: needsBulkScope ? semgrepPlatformFormat : semgrepSelectionFormat,
     ...evidenceScope,
@@ -1305,14 +1252,15 @@ function platformSourceData(
 
 // Selected rows and complete captures share their evidence projection and identity tuple.
 function normalizePlatformRows(
-  rows: { finding: Record<string, unknown>; selectable: boolean }[],
+  rows: PlatformRow[],
   scope: ResolvedScope,
   target: ExternalImportTarget,
   projectNames?: Pick<ReadonlySet<string>, "has">,
 ) {
-  return normalizeRecords(
+  return normalizeScannerFindings(
     rows,
-    ({ finding, selectable }) => {
+    (row) => {
+      const { finding, selectable } = row;
       const rule = responseRecord(finding["rule"] ?? {}, "Semgrep rule");
       const name = text(rule["name"]) ?? text(finding["rule_name"]);
       const description =
@@ -1326,19 +1274,16 @@ function normalizePlatformRows(
         scope.product,
         !!projectNames && !selectable,
       );
-      const namedOnly =
-        projectNames && repositoryWithOnlyAlias(finding, projectNames);
       const common = {
         description,
         severity: platformSeverity(finding["severity"], selectable),
         locations,
         branch: scope.ref,
         source_data: platformSourceData(
-          finding,
+          row,
           scope,
-          selectable,
           projectNames !== undefined,
-          namedOnly,
+          projectNames && aliasNeedingWitness(row, projectNames),
         ),
       };
       let messageTitle =
@@ -1383,35 +1328,29 @@ function normalizePlatformRows(
           });
         }
         const advisory = text(finding["vulnerability_identifier"]);
-        return validateExternalEvidence(
-          {
-            ...common,
-            title: requiredText(
-              name ?? advisory ?? packages[0]?.name ?? messageTitle,
-              "Semgrep finding title",
-            ),
-            advisory_ids: advisory ? [advisory] : [],
-            packages,
-          },
-          target,
-        );
-      }
-      return validateExternalEvidence(
-        {
+        return {
           ...common,
-          title: requiredText(name ?? messageTitle, "Semgrep finding title"),
-          details: {
-            kind: "sast",
-            repository: { url: scope.project.url },
-            scanner_origin: "Semgrep",
-            rule: name ? { id: name } : null,
-            source_status: text(finding["status"]),
-            weakness_ids: weaknessIds(rule["cwe_names"]),
-            code: { end_line: endLine },
-          },
+          title: requiredText(
+            name ?? advisory ?? packages[0]?.name ?? messageTitle,
+            "Semgrep finding title",
+          ),
+          advisory_ids: advisory ? [advisory] : [],
+          packages,
+        };
+      }
+      return {
+        ...common,
+        title: requiredText(name ?? messageTitle, "Semgrep finding title"),
+        details: {
+          kind: "sast",
+          repository: { url: scope.project.url },
+          scanner_origin: "Semgrep",
+          rule: name ? { id: name } : null,
+          source_status: text(finding["status"]),
+          weakness_ids: weaknessIds(rule["cwe_names"]),
+          code: { end_line: endLine },
         },
-        target,
-      );
+      };
     },
     ({ finding }) => sourceId(scope, finding),
     target,

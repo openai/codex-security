@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   copyFile,
+  cp,
   mkdir,
   readFile,
   symlink,
@@ -35,15 +36,44 @@ describe("CLI launcher", () => {
     expect(stderr).toBe("");
   });
 
+  test("the Daybreak launcher uses its installed package for standalone guidance", async () => {
+    await using temp = await scopedTemporaryDirectory("daybreak-launcher-");
+    const bin = join(temp.path, "bin");
+    await cp(join(packageRoot, "bin"), bin, { recursive: true });
+    await writeFile(
+      join(temp.path, "package.json"),
+      JSON.stringify({ name: "@openai/daybreak" }),
+    );
+    const launcher = join(bin, "codex-security.mjs");
+    const help = await runCommand("node", [
+      launcher,
+      "optimize-container",
+      "--help",
+    ]);
+    expect(help.status, help.stderr).toBe(0);
+    expect(help.stdout).toStartWith("daybreak optimize-container ");
+    const skill = await runCommand("node", [
+      launcher,
+      "optimize-container",
+      "--skill",
+    ]);
+    expect(skill.status, skill.stderr).toBe(0);
+    expect(skill.stdout).toContain("daybreak optimize-container --plan");
+    expect(skill.stdout).not.toContain("codex-security optimize-container");
+    const missing = await runCommand("node", [launcher, "--version"]);
+    expect(missing.status).toBe(2);
+    expect(missing.stderr).toContain("daybreak: Failed to start Daybreak:");
+  });
+
   test("maps unexpected source-entrypoint failures to exit 2", async () => {
     await using temp = await scopedTemporaryDirectory(
       "codex-security-cli-failure-",
     );
     const root = temp.path;
-    const preload = join(root, "unavailable-cwd.mjs");
+    const preload = join(root, "unavailable-argv.mjs");
     await writeFile(
       preload,
-      'Object.defineProperty(process, "cwd", { value() { throw new Error(process.env.TEST_DIAGNOSTIC); } });\n',
+      'Object.defineProperty(process.argv, "slice", { value() { throw new Error(process.env.TEST_DIAGNOSTIC); } });\n',
     );
     const { status, stdout, stderr } = await runCommand(
       process.execPath,
@@ -51,7 +81,7 @@ describe("CLI launcher", () => {
       {
         env: {
           ...process.env,
-          TEST_DIAGNOSTIC: `working directory is unavailable: ${SYNTHETIC_CREDENTIALS}`,
+          TEST_DIAGNOSTIC: `command arguments are unavailable: ${SYNTHETIC_CREDENTIALS}`,
         },
         timeout: 30_000,
       },
@@ -60,7 +90,7 @@ describe("CLI launcher", () => {
     expect(status, stderr).toBe(2);
     expect(stdout).toBe("");
     expect(stderr).toBe(
-      `working directory is unavailable: ${SYNTHETIC_CREDENTIALS}\n`,
+      `codex-security: command arguments are unavailable: ${SYNTHETIC_CREDENTIALS}\n`,
     );
   });
 

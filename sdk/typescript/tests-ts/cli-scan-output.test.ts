@@ -6,6 +6,7 @@ import { beforeAll, describe, expect, mock, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../src/cli.js";
+import type { JsonObject } from "../src/index.js";
 import type { ThreatModel } from "../src/models.js";
 import { ScanResult } from "../src/result.js";
 import {
@@ -13,18 +14,16 @@ import {
   fakePreflight,
   fakeResult,
   installStaleSkill,
+  savedRecipe,
 } from "./cli-fixtures.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { createCliTest, failingOutput } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
 
 type CliOptions = Parameters<typeof dependencies>[0];
 
-async function run(args: string[], options: CliOptions = {}, expectedExit = 0) {
-  const { runCli, stdout, stderr } = createCliTest(main);
-  expect(await runCli(args, dependencies(options)), stderr.text()).toBe(
-    expectedExit,
-  );
-  return { stdout: stdout.text(), stderr: stderr.text() };
+function run(args: string[], options: CliOptions = {}, expectedExit = 0) {
+  return expectCliExit(expectedExit, args, dependencies(options));
 }
 
 let validate: ValidateFunction;
@@ -51,7 +50,93 @@ async function scanJson(
   return data;
 }
 
+function expectFailureCodes(accepts: ValidateFunction, command: string) {
+  const status = "failed";
+  const message = "Failed";
+  for (const [code, allowed] of [
+    ["SCAN_FAILED", true],
+    ["SCAN_IMPORT_FAILED", command === "rerun"],
+    ["SCAN_REPLAY_UNAVAILABLE", command === "rerun"],
+    ["SCAN_RESUME_UNAVAILABLE", command === "resume"],
+    ["UNKNOWN", false],
+  ] as const) {
+    const error = { code, message };
+    expect(accepts({ status, ...error }), code).toBe(allowed);
+    expect(accepts({ ok: false, error, meta: {} }), code).toBe(allowed);
+  }
+  const code = "SCAN_FAILED";
+  expect(accepts({ status, message })).toBe(false);
+  expect(accepts({ status, code })).toBe(false);
+  expect(accepts({ code, message })).toBe(false);
+}
+
 describe("scan output schema", () => {
+  test("documents execution failures for new scans", () => {
+    expectFailureCodes(validate, "scan");
+  });
+
+  test.each([
+    ["rerun", "SCAN_REPLAY_UNAVAILABLE"],
+    ["resume", "SCAN_RESUME_UNAVAILABLE"],
+  ])(
+    "validates transformed scans %s output and errors",
+    async (verb, unavailable) => {
+      const command = ["scans", verb];
+      const schema = await run([...command, "--schema", "--json"]);
+      const accepts = new Ajv2020({ strict: false }).compile(
+        JSON.parse(schema.stdout).output,
+      );
+      expectFailureCodes(accepts, verb);
+      const saved = () => ({
+        ...savedRecipe(),
+        scanDir: join(tmpdir(), "saved-scan"),
+      });
+      async function output(flags: string[], options?: CliOptions, status = 0) {
+        const { stdout } = await run(
+          [...command, "scan-original", "--json", ...flags],
+          { onWorkbench: saved, ...options },
+          status,
+        );
+        const data = JSON.parse(stdout);
+        expect(accepts(data), JSON.stringify(accepts.errors)).toBe(true);
+        return data;
+      }
+      expect(await output([])).toHaveProperty("manifest");
+      const result = fakeResult(["high"]);
+      result.review.excludedPaths.push("vendor");
+      const scan = saved();
+      if (verb === "resume") scan.recipe.mode = "deep";
+      const full = await output(["--full-output"], {
+        result,
+        onWorkbench: ([action]): JsonObject => {
+          if (verb === "resume" && action === "get-cli-scan-resume")
+            return scan;
+          if (verb === "rerun" && action === "get-scan-recipe")
+            return { recipe: scan.recipe };
+          return {};
+        },
+      });
+      expect(full.ok).toBe(true);
+      expect(full.data.manifest).toEqual(result.manifest);
+      expect(full.data.findings).toEqual(result.findings);
+      expect(full.data.review).toEqual(result.review);
+      const count = await output(["--token-count"]);
+      expect(count).toBeGreaterThan(2);
+      const excerpt = await output(["--token-limit=2"]);
+      expect(excerpt).toContain(`showing tokens 0–2 of ${count}`);
+      const window = ["--full-output", "--token-limit=2"];
+      expect((await output(window)).data).toBe(excerpt);
+      const message = "Synthetic replay failure";
+      for (const [failure, code] of [
+        [{ onRun: throwing(message) }, "SCAN_FAILED"],
+        [{ onWorkbench: throwing(message) }, unavailable],
+      ] as const) {
+        const envelope = await output(window, failure, 2);
+        expect(envelope).toMatchObject({ ok: false, error: { code, message } });
+      }
+    },
+  );
+
   test("accepts caller options and rejects a nonnumeric cost limit", () => {
     expect(validateOptions({ dryRun: true })).toBe(true);
     expect(validateOptions({ maxCost: "not a number" })).toBe(false);
@@ -71,7 +156,10 @@ describe("scan output schema", () => {
   test(stale, async () => {
     await using temp = await scopedTemporaryDirectory("stale-skills-");
     if (
-      runTestInSubprocess(import.meta.path, stale, { XDG_DATA_HOME: temp.path })
+      runTestInSubprocess(import.meta.path, stale, {
+        XDG_DATA_HOME: temp.path,
+        npm_config_user_agent: "npm/11.0.0",
+      })
     )
       return;
     await installStaleSkill(
@@ -90,6 +178,9 @@ describe("scan output schema", () => {
     expect(envelope.ok).toBe(false);
     expect(envelope.meta.cta.description).toContain("Skills are out of date:");
 
+    expect(envelope.meta.cta.commands[0].command).toContain(
+      "npx @openai/codex-security@",
+    );
     const advisories = [importedAdvisory()];
     const imports = { importGitHubAdvisories: async () => advisories };
     const command = ["import", "github-advisories", "example/project"];
@@ -104,6 +195,35 @@ describe("scan output schema", () => {
       await scanJson(["--json", "--dry-run", "--token-count"]),
     ).toBeGreaterThan(0);
     expect(validate(-1)).toBe(false);
+  });
+
+  test("reports explicit dry-run settings without a project file", async () => {
+    await using temp = await scopedTemporaryDirectory("scan-preview-");
+    const scan = join(temp.path, "scan.md");
+    const validation = join(temp.path, "validation.md");
+    const post = join(temp.path, "post.md");
+    for (const file of [scan, validation, post]) {
+      await Bun.write(file, "Synthetic instruction");
+    }
+    const output = await scanJson([
+      temp.path,
+      "--dry-run",
+      "--json",
+      "--fail-on-severity=critical",
+      `--scan-prompt-file=${scan}`,
+      `--validation-prompt-file=${validation}`,
+      `--post-scan-prompt-file=${post}`,
+      "--cyber-access-program=standard",
+    ]);
+    expect(output).toMatchObject({
+      failOnSeverity: "critical",
+      scanPromptFile: scan,
+      validationPromptFile: validation,
+      postScanPromptFile: post,
+      cyberAccessProgram: "standard",
+    });
+    expect(validate({ ...output, postScanPromptFile: 1 })).toBe(false);
+    expect(validate({ ...output, cyberAccessProgram: false })).toBe(false);
   });
 
   test("accepts an optional positive time budget in a dry-run", async () => {
@@ -204,6 +324,53 @@ test("accepts token-truncated full-output data", async () => {
   expect(output.data).toContain("[truncated: showing tokens 2");
 });
 
+test("escapes controls only in terminal TOON scan output after pagination", async () => {
+  const result = fakeResult(["high"]);
+  const title = "C1\u009b0mMARK";
+  result.findings.findings[0]!.title = title;
+  async function scan(tty: boolean, ...flags: string[]) {
+    const args = ["scan", ...flags];
+    const deps = dependencies({ result });
+    return (await expectCliExit(0, args, deps, { stdout: tty })).stdout;
+  }
+  const toon = "--format=toon";
+  const piped = await scan(false, toon);
+  expect(piped).toContain(title);
+  expect(await scan(true, "--json")).toBe(await scan(false, "--json"));
+  const count = Number(await scan(false, toon, "--token-count"));
+  expect(Number(await scan(true, toon, "--token-count"))).toBe(count);
+
+  const window = ["--token-offset=1", `--token-limit=${count - 2}`];
+  expect(await scan(false, toon, ...window, "--full-output")).toContain(title);
+  for (const flags of [[], window, [...window, "--full-output"]]) {
+    const displayed = await scan(true, toon, ...flags);
+    expect(displayed).not.toContain("\u009b");
+    expect(displayed).toContain("C1\\u009b0mMARK");
+    if (flags.length === 0)
+      expect(displayed).toBe(piped.replace(title, '"C1\\u009b0mMARK"'));
+    else
+      expect(displayed).toContain(`showing tokens 1–${count - 1} of ${count}`);
+  }
+});
+
+test("quotes a filtered terminal TOON scan string as a single value", async () => {
+  const result = fakeResult();
+  result.ownerSuggestionsError = "first,\u009blast";
+  const args = [
+    "scans",
+    "rerun",
+    "scan-original",
+    "--format=toon",
+    "--filter-output=ownerSuggestionsError",
+  ];
+  const display = async (tty: boolean) => {
+    const deps = dependencies({ result, onWorkbench: () => savedRecipe() });
+    return (await expectCliExit(0, args, deps, { stdout: tty })).stdout;
+  };
+  expect(await display(false)).toBe(result.ownerSuggestionsError + "\n");
+  expect(await display(true)).toBe('"first,\\u009blast"\n');
+});
+
 async function runInvalid(args: string[]) {
   const onConfig = mock(throwing("Invalid arguments reached the scanner."));
   const output = await run(args, { onConfig }, 2);
@@ -212,13 +379,48 @@ async function runInvalid(args: string[]) {
 }
 
 describe("scan argument errors", () => {
+  const missingPatch = "--patch-severity requires --patch";
+
+  test("reports a missing --patch only on stderr in text mode", async () => {
+    const { stdout, stderr } = await runInvalid([
+      "scan",
+      "--patch-severity",
+      "high",
+    ]);
+    expect(stdout).toBe("");
+    expect(stderr).toContain(missingPatch);
+  });
+
+  test.each(["sync", "async"] as const)(
+    "keeps the argument exit status when stderr fails (%s)",
+    async (kind) => {
+      const { stdout } = createCliTest(main);
+      const stderr = failingOutput(kind);
+      const code = await main(
+        ["scan", "--dry-run", "--mode", "bogus", "--json", "--full-output"],
+        stdout.stream,
+        stderr.stream,
+        dependencies(),
+      );
+      await stderr.check();
+      expect(code).toBe(2);
+      expect(JSON.parse(stdout.text())).toMatchObject({
+        ok: false,
+        error: {
+          code: "SCAN_FAILED",
+          message: expect.stringContaining("--mode"),
+        },
+      });
+    },
+  );
+
   test.each([
     { args: ["--json", "--mode", "bogus"], message: "--mode" },
     { args: ["--format=json", "--max-cost", "0"], message: "--max-cost" },
     { args: ["--format", "jsonl", "--workers", "0"], message: "--workers" },
     {
       args: ["--json", "--patch-severity", "high"],
-      message: "requires --patch",
+      message: missingPatch,
     },
     { args: ["--json", "--path"], message: "Missing value" },
     { args: ["--json", "one", "two"], message: "Unexpected positional" },
@@ -271,18 +473,29 @@ describe("scan argument errors", () => {
     },
   );
 
-  test("prints concise flag names and accepted values for validation errors", async () => {
-    for (const [args, flag, detail] of [
-      [["--mode", "bogus"], "--mode", "standard"],
-      [["--max-cost", "0"], "--max-cost", ">0"],
-    ] as const) {
-      const { stdout, stderr } = await runInvalid(["scan", ...args]);
-      expect(stdout).toBe("");
-      expect(stderr).toContain(flag);
-      expect(stderr).toContain(detail);
-      expect(stderr).not.toContain("Details:");
-    }
-  });
+  test.each([
+    { args: ["--mode", "bogus"], detail: "standard" },
+    { args: ["--max-cost", "0"], detail: ">0" },
+    { args: ["--unknown-option"], detail: "Unknown flag" },
+    { args: ["--patch"], detail: "cannot be combined with --dry-run" },
+  ])(
+    "keeps $args errors readable with token controls",
+    async ({ args, detail }) => {
+      const command = ["scan", "--dry-run", ...args];
+      const plain = await runInvalid(command);
+      expect(plain.stdout).toBe("");
+      expect(plain.stderr).toContain(args[0]!);
+      expect(plain.stderr).toContain(detail);
+      expect(plain.stderr).not.toContain("Details:");
+      for (const flags of [
+        ["--token-count"],
+        ["--format=yaml", "--token-limit", "2"],
+        ["--format=toon", "--full-output", "--token-offset=300"],
+      ]) {
+        expect(await runInvalid([...command, ...flags])).toEqual(plain);
+      }
+    },
+  );
 
   test("uses the last output format and does not confuse import input with output", async () => {
     for (const args of [

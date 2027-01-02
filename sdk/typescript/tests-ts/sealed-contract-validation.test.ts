@@ -2,44 +2,58 @@ import { afterEach, expect, test } from "bun:test";
 import { cp, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
+  readThreatModelPath,
+  writeThreatModel,
+} from "../src/artifact-export.js";
+import {
   loadContract,
   readScanFile,
   requireScanFile,
 } from "../src/contract.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { writeJson } from "./support/json.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   trackingFixture,
   validateTrackingSource,
 } from "./support/tracking-fixture.js";
 
-const fixtures = createApiTestFixtures("sealed-contract-validation-");
-afterEach(fixtures.cleanup);
+const temporaryDirectory = useTestDirectory(
+  afterEach,
+  "sealed-contract-validation-",
+);
 const fixture = async (count = 1) =>
-  trackingFixture(await fixtures.temporaryDirectory(), count);
+  trackingFixture(await temporaryDirectory(), count);
 type Scan = Awaited<ReturnType<typeof fixture>>;
+
+const saveManifest = (scan: Scan) =>
+  writeJson(join(scan.scanDir, "scan-manifest.json"), scan.manifest);
 
 async function profiles(
   scan: Scan,
   tracking: string,
-  sdk: string,
+  sdk = tracking,
   pluginRoot = PLUGIN_ROOT,
 ) {
+  const { startedAt, completedAt, target } = scan.manifest.scan;
+  const input = JSON.stringify([startedAt, completedAt, target.remote]);
   const tracked = validateTrackingSource(scan.scanDir, { pluginRoot });
   if (tracking === "accept") {
     const ids = (await tracked).map(({ findingId }) => findingId);
     expect(ids).toEqual(
       scan.findings.findings.map(({ findingId }) => findingId),
     );
-  } else await expect(tracked).rejects.toThrow(tracking);
+  } else await expect(tracked, input).rejects.toThrow(tracking);
 
   const loaded = loadContract(scan.scanDir, { pluginRoot });
-  if (sdk === "accept") {
-    const contract = await loaded;
-    expect(contract.manifest).toEqual(scan.manifest);
-    expect(contract.findings).toEqual(scan.findings);
-  } else await expect(loaded).rejects.toThrow(sdk);
+  if (sdk !== "accept") {
+    await expect(loaded, input).rejects.toThrow(sdk);
+    return;
+  }
+  const contract = await loaded;
+  expect(contract.manifest).toEqual(scan.manifest);
+  expect(contract.findings).toEqual(scan.findings);
+  return contract.review;
 }
 
 async function artifact(scan: Scan, path: string) {
@@ -55,7 +69,7 @@ async function artifact(scan: Scan, path: string) {
 }
 
 async function customSchema(name: string) {
-  const pluginRoot = await fixtures.temporaryDirectory();
+  const pluginRoot = await temporaryDirectory();
   await cp(join(PLUGIN_ROOT, "schemas"), join(pluginRoot, "schemas"), {
     recursive: true,
   });
@@ -96,13 +110,15 @@ test.each(["deferred", "receiptRefs"])(
     await profiles(scan, field, field, custom.pluginRoot);
     Reflect.deleteProperty(target, field);
     await scan.save();
-    await profiles(scan, field, field);
-    await profiles(
+    await profiles(scan, field);
+    const review = await profiles(
       scan,
       "accept",
       field === "deferred" ? "accept" : "",
       custom.pluginRoot,
     );
+    if (field === "deferred")
+      expect(review).not.toHaveProperty("deferredCount");
   },
 );
 
@@ -115,7 +131,7 @@ test("tracking resolves receipt aliases and seals the original coverage and rece
   const surface = scan.coverage.surfaces[0]!;
   surface.receiptRefs = ["artifacts//./receipt.json/"];
   await scan.save();
-  await profiles(scan, "accept", "accept");
+  await profiles(scan, "accept");
   surface.receiptRefs = [".//./artifacts/receipt.json"];
   await scan.save();
   const path = join(scan.scanDir, "coverage.json");
@@ -144,36 +160,33 @@ test("normalization cannot turn traversal into a sealed receipt or authorize an 
   scan.manifest.scan.artifacts.pop();
   await scan.save();
   const unsealed = "missing from sealed artifacts";
-  await profiles(scan, unsealed, unsealed);
+  await profiles(scan, unsealed);
 });
 
 test.each([
-  ["\ufeff", "accept", safePath],
-  ["\u0085", safePath, "accept"],
-  ["artifacts/CON\u2028", "accept", pattern],
-  ["artifacts/x\u2029y", "accept", pattern],
-])(
-  "preserves historical tracking whitespace rules for %j",
-  async (path, tracking, sdk) => {
-    const scan = await fixture();
-    await artifact(scan, path);
-    if (path.startsWith("artifacts/"))
-      scan.coverage.surfaces[0]!.receiptRefs = [path];
-    await scan.save();
-    await profiles(scan, tracking, sdk);
-    if (path === "\ufeff") {
-      await expect(readScanFile(scan.scanDir, path, "file")).rejects.toThrow(
-        safePath,
-      );
-      await expect(requireScanFile(scan.scanDir, path, "file")).rejects.toThrow(
-        safePath,
-      );
-    }
-  },
-);
+  ["\ufeff", safePath],
+  ["\u0085", safePath],
+  ["artifacts/CON\u2028", pattern],
+  ["artifacts/x\u2029y", pattern],
+])("both readers reject invalid artifact path %j", async (path, reason) => {
+  const scan = await fixture();
+  await artifact(scan, path);
+  if (path.startsWith("artifacts/"))
+    scan.coverage.surfaces[0]!.receiptRefs = [path];
+  await scan.save();
+  await profiles(scan, reason);
+  if (path === "\ufeff") {
+    await expect(readScanFile(scan.scanDir, path, "file")).rejects.toThrow(
+      safePath,
+    );
+    await expect(requireScanFile(scan.scanDir, path, "file")).rejects.toThrow(
+      safePath,
+    );
+  }
+});
 
 test.each(["CON\u0131N$", "CON\u0130N$.txt", "CON.\u2028txt"])(
-  "tracking refuses historical reserved name %j before opening it",
+  "both readers refuse reserved name %j before opening it",
   async (component) => {
     const scan = await fixture();
     scan.manifest.scan.artifacts.push({
@@ -181,12 +194,8 @@ test.each(["CON\u0131N$", "CON\u0130N$.txt", "CON.\u2028txt"])(
       sha256: "0".repeat(64),
       mediaType: "text/plain",
     });
-    await writeJson(join(scan.scanDir, "scan-manifest.json"), scan.manifest);
-    await profiles(
-      scan,
-      safePath,
-      component.includes("\u2028") ? pattern : "expected a file",
-    );
+    await saveManifest(scan);
+    await profiles(scan, component.includes("\u2028") ? pattern : safePath);
   },
 );
 
@@ -200,12 +209,18 @@ const evidence = {
   explanation: "Example.",
 };
 
-test("tracking validates canonical evidence and fingerprints admitted by the SDK", async () => {
+test("both readers check evidence ranges while tracking requires distinct snippets and canonical fingerprints", async () => {
   const scan = await fixture();
   const finding = scan.findings.findings[0]!;
   finding.codeEvidence = [evidence, evidence];
   await scan.save();
   await profiles(scan, "duplicate code-evidence id", "accept");
+  finding.codeEvidence = [{ ...evidence, endLine: evidence.startLine - 1 }];
+  await scan.save();
+  await profiles(
+    scan,
+    "codeEvidence[0].endLine: expected an integer >= startLine.",
+  );
   finding.codeEvidence = [{ ...evidence, code: " \u001c" }];
   await scan.save();
   await profiles(scan, ".code: expected a non-empty string", "accept");
@@ -215,28 +230,28 @@ test("tracking validates canonical evidence and fingerprints admitted by the SDK
   await profiles(scan, "does not match derived fingerprint", "accept");
 });
 
-test("tracking requires distinct surfaces and resolved work with no active ID or candidate", async () => {
+test("both readers require distinct surfaces and resolved work with no active ID or candidate", async () => {
   const scan = await fixture();
   const { coverage } = scan;
   coverage.surfaces.push(coverage.surfaces[0]!);
   await scan.save();
-  await profiles(scan, "duplicate surface id", "accept");
+  await profiles(scan, "duplicate surface id");
   coverage.surfaces.pop();
   const resolved = { id: "task", reason: "Done" };
   coverage.resolvedDeferred = [resolved, resolved];
   await scan.save();
-  await profiles(scan, "duplicate resolved deferred id", "accept");
+  await profiles(scan, "duplicate resolved deferred id");
   coverage.deferred = [
     { id: "task", candidateId: "candidate", reason: "Pending" },
   ];
   for (const id of ["task", "candidate"]) {
     coverage.resolvedDeferred = [{ ...resolved, id }];
     await scan.save();
-    await profiles(scan, "deferred work is still active", "accept");
+    await profiles(scan, "deferred work is still active");
   }
   coverage.resolvedDeferred = [{ id: "finished", reason: " " }];
   await scan.save();
-  await profiles(scan, ".reason: expected a non-empty string", "accept");
+  await profiles(scan, ".reason: expected a non-empty string");
 });
 
 test("both readers require meaningful producer, revision and coverage labels", async () => {
@@ -252,27 +267,48 @@ test("both readers require meaningful producer, revision and coverage labels", a
     Reflect.set(object, key, " ");
     await scan.save();
     const reason = "." + key + ": expected a non-empty string";
-    await profiles(scan, reason, reason);
+    await profiles(scan, reason);
     Reflect.set(object, key, value);
   }
 });
 
-test("tracking uses the historical whitespace class for threat models", async () => {
+test("both readers apply the published whitespace pattern to threat models", async () => {
   const scan = await fixture();
   scan.manifest.scan.threatModel = { format: "markdown", content: "\u0085" };
   await scan.save();
-  await profiles(scan, "scan-manifest.json", "accept");
+  await profiles(scan, "accept");
   scan.manifest.scan.threatModel.content = "\ufeff";
   await scan.save();
-  await profiles(scan, "accept", "scan-manifest.json");
+  await profiles(scan, "scan-manifest.json");
 });
+
+test.each([
+  ["\u0085", "41"],
+  ["# Model", "41.0"],
+] as const)(
+  "saved Markdown %j matches its canonical projection with line %s",
+  async (content, line) => {
+    const scan = await fixture();
+    scan.manifest.scan.threatModel = { format: "markdown", content };
+    const finding = scan.findings.findings[0]!;
+    finding.locations = [{ path: evidence.path, startLine: 123456 }];
+    await scan.save(JSON.stringify(scan.findings).replace("123456", line));
+    const { manifest } = await loadContract(scan.scanDir, {
+      pluginRoot: PLUGIN_ROOT,
+    });
+    await writeThreatModel(scan.scanDir);
+    expect(await readThreatModelPath(scan.scanDir, { manifest })).toBe(
+      join(scan.scanDir, "threatmodel.md"),
+    );
+  },
+);
 
 test.each([
   ["evidence ID", "/findings/0/codeEvidence/0/id"],
   ["writeup path", "/findings/0/writeup/reportPath"],
   ["snapshot digest", "/scan/target/snapshotDigest"],
 ] as const)(
-  "only tracking accepts a final newline in %s",
+  "both readers reject a final newline in %s",
   async (field, path) => {
     const scan = await fixture();
     const finding = scan.findings.findings[0]!;
@@ -282,7 +318,7 @@ test.each([
       finding.writeup = { reportPath: "findings/proof/proof.md\n" };
     else scan.manifest.scan.target.snapshotDigest += "\n";
     await scan.save();
-    await profiles(scan, "accept", path);
+    await profiles(scan, path);
   },
 );
 
@@ -294,7 +330,7 @@ test.each(["ruleId", "anchor", "instance"] as const)(
     if (field === "ruleId") finding.ruleId = "proof\n";
     else finding.identity[field] = "proof\n";
     await scan.save();
-    await profiles(scan, pattern, pattern);
+    await profiles(scan, pattern);
   },
 );
 
@@ -315,39 +351,39 @@ test("tracking checks Unicode after discarding invalid legacy evidence and unkno
   expect(await readFile(file)).toEqual(raw);
   finding.codeEvidence = [{ ...evidence, code: "\ud800" }];
   await scan.save();
-  await profiles(scan, unicode, unicode);
+  await profiles(scan, unicode);
 });
 
 const remoteError = "expected a sanitized canonical absolute URL";
-test.each([
-  [" https://example.test/repo", "accept", remoteError],
-  ["\u00a0https://example.test/repo", remoteError, remoteError],
-  ["https://example.test ", remoteError, "accept"],
-  ["https://example.123/repo", "accept", remoteError],
-  ["file://localhost/repo", "accept", remoteError],
-  ["file://example.com:123/repo", "accept", remoteError],
-  ["https://exa%40mple.test/repo", "accept", remoteError],
-  ["ssh://exa\u00a0mple.test/repo", remoteError, "accept"],
-  ["ssh://exa\ufeffmple.test/repo", "accept", "accept"],
-  ["ssh://exa\uff20mple.test/repo", remoteError, "accept"],
-  ["ssh://exa\u2100mple.test/repo", remoteError, "accept"],
-  ["ssh://[fe80::1%25eth0]/repo", "accept", remoteError],
-  ["ssh://[fe80::1%]/repo", remoteError, remoteError],
-  ["ssh://[fe80::1%a%b]/repo", remoteError, remoteError],
-  ["ssh://[not-ip%zone]/repo", remoteError, remoteError],
-  ["ssh://[::1]suffix/repo", remoteError, remoteError],
-  ["ssh://[::1]:65535/repo", "accept", "accept"],
-  ["ssh://example.test:65536/repo", remoteError, remoteError],
-  ["ssh://example.test:+22/repo", remoteError, remoteError],
-])(
-  "preserves remote authority admission for %j",
-  async (remote, tracking, sdk) => {
-    const scan = await fixture();
+test("both readers validate the supplied remote authority", async () => {
+  const scan = await fixture();
+  for (const [remote, expected] of [
+    [" https://example.test/repo", remoteError],
+    ["\u00a0https://example.test/repo", remoteError],
+    ["https://example.test ", remoteError],
+    ["https://example.123/repo", remoteError],
+    ["file://localhost/repo", remoteError],
+    ["file://example.com:123/repo", remoteError],
+    ["https://exa%40mple.test/repo", remoteError],
+    ["ssh://exa\u00a0mple.test/repo", remoteError],
+    ["ssh://exa\ufeffmple.test/repo", remoteError],
+    ["ssh://exa\uff20mple.test/repo", remoteError],
+    ["ssh://exa\u2100mple.test/repo", remoteError],
+    ["ssh://[fe80::1%25eth0]/repo", remoteError],
+    ["ssh://[fe80::1%]/repo", remoteError],
+    ["ssh://[fe80::1%a%b]/repo", remoteError],
+    ["ssh://[not-ip%zone]/repo", remoteError],
+    ["ssh://[::1]suffix/repo", remoteError],
+    ["ssh://example.test:65536/repo", remoteError],
+    ["ssh://example.test:+22/repo", remoteError],
+    ["ssh://[::1]:65535/repo", "accept"],
+    ["https://example.test/org/repo", "accept"],
+  ] as const) {
     scan.manifest.scan.target.remote = remote;
-    await scan.save();
-    await profiles(scan, tracking, sdk);
-  },
-);
+    await saveManifest(scan);
+    await profiles(scan, expected);
+  }
+});
 
 test("a permissive remote schema still rejects credentials and nonempty query or fragment", async () => {
   const custom = await customSchema("scan-manifest");
@@ -364,35 +400,49 @@ test("a permissive remote schema still rejects credentials and nonempty query or
     ["https://example.test\t/repo", remoteError],
   ] as const) {
     scan.manifest.scan.target.remote = remote;
-    await scan.save();
+    await saveManifest(scan);
     await profiles(scan, expected, expected, custom.pluginRoot);
   }
 });
 
 const timestamp = 'must match format "date-time"';
-test.each([
-  ["2026-01-02T03:04:05+00:60", "accept"],
-  ["2026-01-02T03:04:05-23:60", timestamp],
-  ["2026-02-30T03:04:05+00:60", timestamp],
-])(
-  "tracking carries timezone minutes within valid dates: %s",
-  async (time, tracking) => {
-    const scan = await fixture();
-    scan.manifest.scan.startedAt = time;
-    await scan.save();
-    await profiles(scan, tracking, timestamp);
-  },
-);
+test("both readers check RFC 3339 calendar, clock and offset boundaries", async () => {
+  const scan = await fixture();
+  for (const [field, value, expected] of [
+    ["completedAt", "2026-02-30T18:00:00Z", timestamp],
+    ["completedAt", "0000-01-01T00:00:00Z", timestamp],
+    ["completedAt", "1900-02-29T00:00:00Z", timestamp],
+    ["completedAt", "2026-01-01T24:00:00Z", timestamp],
+    ["completedAt", "2026-01-01T00:00:60Z", timestamp],
+    ["completedAt", "2026-01-01T00:00:00+24:00", timestamp],
+    ["completedAt", "2026-01-01T00:00Z", timestamp],
+    ["completedAt", "2026-01-01T00:00:00Z\n", timestamp],
+    ["completedAt", "2026-05-31t18:09:00z", "accept"],
+    ["completedAt", "0001-01-01T00:00:00Z", "accept"],
+    ["completedAt", "2000-02-29T23:59:59.123456+23:59", "accept"],
+    ["startedAt", "2026-01-02T03:04:05+00:60", timestamp],
+    ["startedAt", "2026-01-02T03:04:05-23:60", timestamp],
+  ] as const) {
+    const original = scan.manifest.scan[field];
+    scan.manifest.scan[field] = value;
+    await saveManifest(scan);
+    await profiles(scan, expected);
+    scan.manifest.scan[field] = original;
+  }
+});
 
 test.each(["findings.json", "coverage.json"])(
-  "requires a seal for %s",
+  "requires exactly one seal for %s",
   async (path) => {
     const scan = await fixture();
-    scan.manifest.scan.artifacts = scan.manifest.scan.artifacts.filter(
-      (a) => a.path !== path,
-    );
+    const { artifacts } = scan.manifest.scan;
+    const seal = artifacts.find((a) => a.path === path)!;
+    scan.manifest.scan.artifacts = artifacts.filter((a) => a.path !== path);
     await scan.save();
-    await profiles(scan, "scan-manifest.json", "scan-manifest.json");
+    await profiles(scan, "scan-manifest.json");
+    scan.manifest.scan.artifacts.push(seal, seal);
+    await scan.save();
+    await profiles(scan, "schema validation failed");
   },
 );
 
@@ -400,7 +450,7 @@ test.each([
   ["locations", "startLine", "41.0"],
   ["codeEvidence", "endLine", "41e0"],
 ] as const)(
-  "tracking requires integer tokens at %s.%s",
+  "both readers require an integer value at %s.%s",
   async (group, field, token) => {
     const scan = await fixture();
     const finding = scan.findings.findings[0]!;
@@ -410,11 +460,10 @@ test.each([
     row[field] = 123456;
     await scan.save(JSON.stringify(scan.findings).replace("123456", token));
     row[field] = 41;
-    await profiles(
-      scan,
-      group + "[0]." + field + ": expected an integer JSON number",
-      "accept",
-    );
+    await profiles(scan, "accept");
+    row[field] = 41.5;
+    await scan.save();
+    await profiles(scan, "must be integer");
   },
 );
 
@@ -433,6 +482,6 @@ test("legacy finding details, Unicode paths and ordinary decimal values remain r
   finding.severity.scoringSystem = "Synthetic";
   const raw = JSON.stringify(scan.findings).replace('"score":5', '"score":5.0');
   await scan.save(raw);
-  await profiles(scan, "accept", "accept");
+  await profiles(scan, "accept");
   expect(await readFile(join(scan.scanDir, "findings.json"), "utf8")).toBe(raw);
 });

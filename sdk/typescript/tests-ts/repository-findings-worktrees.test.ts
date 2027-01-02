@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
 import type { JsonObject } from "../src/index.js";
+import { legacyFindings } from "./plugin-root.js";
 import { mockWorkbench, TestClient } from "./support/api-client.js";
 import {
   completedCodex,
@@ -33,7 +34,13 @@ test("matches a linked checkout in repository history and excludes an independen
     scanId: "other",
     occurrenceId: "other-occurrence",
   };
-  const merged = { ...current, knownScanIds: [linked.scanId, current.scanId] };
+  const merged = {
+    ...(await legacyFindings()).findings[0]!,
+    ...current,
+    status: "open" as const,
+    confirmedInLatestScan: true,
+    knownScanIds: [linked.scanId, current.scanId],
+  };
   const comparison = {
     matches: [
       {

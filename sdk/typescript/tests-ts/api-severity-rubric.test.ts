@@ -2,17 +2,13 @@ import { hash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { runWorkbench } from "../src/runtime.js";
 import { bundledSeverityRubric } from "../src/severity-rubric.js";
 import { TestClient } from "./support/api-client.js";
 import { codexFactory, preparedRuntime } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { useTestPython } from "./support/python.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
+import { workbenchInProcess } from "./support/workbench-fixtures.js";
 
-const pythonExecutable = useTestPython();
-
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 test.each([
   ["standard", "bundled"],
@@ -34,8 +30,6 @@ test.each([
       CODEX_SECURITY_ENABLE_REMOTE_SEVERITY_RUBRIC:
         source === "bundled" ? undefined : "1",
     };
-    const python = pythonExecutable();
-    if (!python) throw new Error("Python is required for this test.");
     const markdown = `Use this synthetic ${source} policy.`;
     const rubricPath = join(root, "policy.md");
     if (source === "custom file") await writeFile(rubricPath, markdown);
@@ -47,22 +41,21 @@ test.each([
             revision: source === "custom file" ? 1 : 7,
             sha256: hash("sha256", markdown),
           };
-    const config = {
-      name: "codex_security_default_severity_rubric",
-      value: { markdown, revision: 7 },
-    };
+    const remotePolicy = (markdown: string, revision: number) =>
+      Response.json({
+        name: "codex_security_default_severity_rubric",
+        value: { markdown, revision },
+      });
     using request = spyOn(globalThis, "fetch").mockResolvedValue(
-      Response.json(config),
+      remotePolicy(markdown, 7),
     );
-    const prompts: string[] = [];
-    const workflowId = "rubric-retry";
-    for (const attempt of [1, 2]) {
+    async function interruptedAttempt() {
+      const prompts: string[] = [];
       await using client = TestClient.withDependencies({
         environment,
         prepareRuntime: async () => preparedRuntime(home),
         prepareOutputDir: async () => mkdtemp(join(root, "scan-")),
-        resolvePluginPython: async () => python,
-        runWorkbench,
+        runWorkbench: workbenchInProcess,
         createCodex: codexFactory(async (prompt: string) => {
           prompts.push(prompt);
           throw new Error("Synthetic transport disconnected");
@@ -70,27 +63,22 @@ test.each([
       });
       await expect(
         client.run(repository, {
-          workflowId,
+          workflowId: "rubric-retry",
           mode,
           ...(source === "custom file" ? { rubricPath } : {}),
         }),
       ).rejects.toThrow("Synthetic transport disconnected");
-      expect(prompts).toHaveLength(attempt);
-      expect(prompts.at(-1)).toContain(
-        JSON.stringify({ severityRubric: expected }),
-      );
+      expect(prompts).toEqual([
+        expect.stringContaining(JSON.stringify({ severityRubric: expected })),
+      ]);
       expect(request).toHaveBeenCalledTimes(source === "remote" ? 1 : 0);
-      if (attempt === 1) {
-        if (source === "custom file") await rm(rubricPath);
-        request.mockResolvedValue(
-          Response.json({
-            ...config,
-            value: { markdown: "A newer policy for new scans.", revision: 8 },
-          }),
-        );
-        environment.CODEX_SECURITY_ENABLE_REMOTE_SEVERITY_RUBRIC = "1";
-      }
     }
+
+    await interruptedAttempt();
+    if (source === "custom file") await rm(rubricPath);
+    request.mockResolvedValue(remotePolicy("A newer policy for new scans.", 8));
+    environment.CODEX_SECURITY_ENABLE_REMOTE_SEVERITY_RUBRIC = "1";
+    await interruptedAttempt();
   },
-  60_000,
+  process.platform === "win32" ? 120_000 : 60_000,
 );

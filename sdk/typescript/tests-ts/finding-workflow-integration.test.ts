@@ -1,3 +1,4 @@
+import { hash } from "node:crypto";
 import { writePublicationFindings } from "./support/sealed-scan.js";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -22,7 +23,6 @@ import {
   CodexDeduplicationReviewer,
   type DuplicateDecision,
 } from "../src/deduplication/deduplication-reviewer.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
 import { DeduplicationReviewError } from "../src/errors.js";
 import {
   storedReviews,
@@ -30,7 +30,10 @@ import {
   workflowFixture,
 } from "./support/workflow-fixture.js";
 import { rejecting } from "./support/errors.js";
-import { readJson } from "./support/json.js";
+import {
+  workbenchInProcess,
+  workbenchMigrations,
+} from "./support/workbench-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
 
 async function fixture(count?: number) {
@@ -43,9 +46,10 @@ async function fixture(count?: number) {
       document.scanId,
       count,
     );
-  const runtime = { environment, pluginRoot: PLUGIN_ROOT };
+  // Faults and retries use the SQLite dispatcher. The terminated process,
+  // external directory and old review database still use the bundled helper.
   const workbench = (args: readonly string[], input?: string) =>
-    runWorkbench(runtime, args, input);
+    workbenchInProcess(value, args, input);
   const dedupe = (
     options: DeduplicateScanOptions,
     deps: Parameters<typeof deduplicateScanDirectoryInternal>[2],
@@ -53,7 +57,7 @@ async function fixture(count?: number) {
     deduplicateScanDirectoryInternal(
       scanDir,
       { repository, ...options },
-      { environment, ...deps },
+      { environment, runWorkbench: workbench, ...deps },
     );
   return { ...value, dedupe, workbench };
 }
@@ -132,20 +136,17 @@ test("completed workflows preserve refusal outcomes without caching a false verd
 
 type Checkpoint = { key: string; binding: JsonObject; result: unknown };
 const timestamp = "2026-08-01T00:00:00Z";
-async function restoreLegacyWorkflow(
+function restoreLegacyWorkflow(
   environment: NodeJS.ProcessEnv,
   state: WorkflowState,
   reviews: Checkpoint[] = [],
 ) {
-  const migrations = await readJson<
-    { version: number; statements: string[] }[]
-  >(join(PLUGIN_ROOT, "shared/workbench-migrations.json"));
   using db = openWorkflowStore(environment);
   db.exec(`DROP TABLE finding_workflow_reviews;
     DROP TABLE finding_workflows;
     DELETE FROM schema_migrations WHERE version IN (38, 39);`);
-  for (const { version, statements } of migrations)
-    if (version === 36 || version === 37) db.exec(statements.join("\n"));
+  for (const { statements } of workbenchMigrations(36, 37))
+    db.exec(statements.join("\n"));
   db.query("INSERT INTO finding_workflows VALUES (?, ?, ?, ?)").run(
     state.id,
     JSON.stringify(state),
@@ -168,9 +169,18 @@ async function restoreLegacyWorkflow(
 test("a terminated workflow resumes the unfinished stage and reuses the completed stage", async () => {
   const { environment } = await fixture();
   const path = new URL("../src/finding-workflow.ts", import.meta.url).href;
+  const publish = {
+    status: "completed",
+    result: {
+      scanId: "scan",
+      repositoryId: "repo",
+      findingCount: 1,
+      findingIds: ["first"],
+    },
+  };
   const source = `import { FindingWorkflow } from ${JSON.stringify(path)};
 const workflow = new FindingWorkflow("interrupted");
-await workflow.run("publish", async () => ({ findingIds: ["first"] }));
+await workflow.run("publish", async () => (${JSON.stringify(publish.result)}));
 await workflow.run("dedupe", async () => {
   setInterval(() => {}, 1000);
   process.stdout.write("ready");
@@ -190,15 +200,19 @@ await workflow.run("dedupe", async () => {
     await child.exited;
   }
   const workflow = new FindingWorkflow("interrupted", environment);
-  const publish = { status: "completed", result: { findingIds: ["first"] } };
   expect((await workflow.get())?.stages).toMatchObject({
     publish,
     dedupe: { status: "running" },
   });
-  expect(
-    (await workflow.run("publish", rejecting("Already published"))) as unknown,
-  ).toEqual(publish.result);
-  const result = { uniqueFindingIds: ["first"] };
+  expect(await workflow.run("publish", rejecting("Already published"))).toEqual(
+    publish.result,
+  );
+  const result = {
+    scanId: "scan",
+    uniqueFindingIds: ["first"],
+    duplicateGroups: [],
+    deduplicationStatus: "completed" as const,
+  };
   expect(await workflow.run("dedupe", async () => result)).toEqual(result);
   expect((await workflow.get())?.stages).toMatchObject({
     publish,
@@ -206,7 +220,7 @@ await workflow.run("dedupe", async () => {
   });
 });
 
-test("previewing a failed publication preserves its recorded failure until retry", async () => {
+test("a preview preserves a failed publication and a successful retry is reused", async () => {
   const { scanDir, environment, document } = await fixture();
   const options = {
     workflowId: "failed-publication",
@@ -224,7 +238,7 @@ test("previewing a failed publication preserves its recorded failure until retry
     publishScanToCustomInternal(scanDir, options, dependencies),
   ).rejects.toThrow("HTTP 503");
   const failure = (await workflow.get())?.stages.publish;
-  expect(failure).toMatchObject({
+  expect({ ...failure }).toMatchObject({
     status: "failed",
     error: expect.stringContaining("HTTP 503"),
   });
@@ -252,6 +266,36 @@ test("previewing a failed publication preserves its recorded failure until retry
     status: "completed",
     result: receipt,
   });
+  const reused = await publishScanToCustomInternal(scanDir, options, {
+    environment,
+    fetch: rejecting("A completed publication must reuse its saved receipt"),
+  });
+  expect(reused.telemetry).toMatchObject({
+    destination: "custom",
+    outcome: "completed",
+    attempted: false,
+    counts: {
+      selected: document.findings.length,
+      submitted: 0,
+      created: 0,
+      reused: document.findings.length,
+      acknowledged: 0,
+      failed: 0,
+    },
+  });
+  expect(reused.telemetry!.attemptId).not.toBe(receipt.telemetry!.attemptId);
+  using db = openWorkflowStore(environment);
+  for (const change of [
+    { findingIds: ids.map(() => "another-finding") },
+    { repositoryId: "another-repository" },
+  ]) {
+    db.query(
+      "UPDATE finding_workflows SET results_json = json_set(results_json, '$.publish', json(?)) WHERE id = ?",
+    ).run(JSON.stringify({ ...receipt, ...change }), options.workflowId);
+    await expect(
+      publishScanToCustomInternal(scanDir, options, dependencies),
+    ).rejects.toThrow("does not match the sealed scan");
+  }
   expect(posts).toBe(2);
 });
 
@@ -286,24 +330,6 @@ test("an external directory resumes deduplication without republishing and retai
     options,
     dependencies,
   );
-  const reused = await publishScanToCustomInternal(scanDir, options, {
-    environment,
-    fetch: rejecting("A completed publication must reuse its saved receipt"),
-  });
-  expect(reused.telemetry).toMatchObject({
-    destination: "custom",
-    outcome: "completed",
-    attempted: false,
-    counts: {
-      selected: document.findings.length,
-      submitted: 0,
-      created: 0,
-      reused: document.findings.length,
-      acknowledged: 0,
-      failed: 0,
-    },
-  });
-  expect(reused.telemetry!.attemptId).not.toBe(receipt.telemetry!.attemptId);
   const dedupe = () =>
     deduplicateScanDirectoryInternal(scanDir, options, dependencies);
   await expect(dedupe()).rejects.toThrow("Synthetic lookup failure");
@@ -558,7 +584,7 @@ async function groupWrite(withWorkflow = true) {
     workflowId: withWorkflow ? workflow.id : undefined,
     findingsUrl: "https://service.test",
   };
-  const run = (signal?: AbortSignal, runWorkbench?: typeof workbench) =>
+  const run = (signal?: AbortSignal, runWorkbench = workbench) =>
     dedupe({ ...options, signal }, { reviewer, runWorkbench, fetch });
   function expectWrites(count: number) {
     expect(post.mock.calls).toEqual(
@@ -576,6 +602,7 @@ async function groupWrite(withWorkflow = true) {
     workflow,
     stage,
     post,
+    fetch,
     pending,
     result,
     scanDir,
@@ -585,24 +612,51 @@ async function groupWrite(withWorkflow = true) {
   };
 }
 
-test.each([true, false])(
-  "cancellation after an acknowledged group write reaches the caller (workflow %j)",
-  async (withWorkflow) => {
-    const f = await groupWrite(withWorkflow);
-    const controller = new AbortController();
-    const error = new Error("Canceled after group write");
-    f.post.mockImplementationOnce(() => controller.abort(error));
-    await expect(f.run(controller.signal)).rejects.toBe(error);
-    if (withWorkflow) {
-      expect(await f.stage()).toEqual({
-        status: "completed",
-        result: f.result,
-      });
-      expect(await f.run()).toEqual(f.result);
-    }
-    f.expectWrites(1);
-  },
-);
+async function cancelAfterWrite(withWorkflow: boolean) {
+  const f = await groupWrite(withWorkflow);
+  const controller = new AbortController();
+  const error = new Error("Canceled after group write");
+  f.post.mockImplementationOnce(() => controller.abort(error));
+  await expect(f.run(controller.signal)).rejects.toBe(error);
+  f.expectWrites(1);
+  return f;
+}
+
+test("cancellation after an acknowledged write reaches the caller without a workflow", async () => {
+  await cancelAfterWrite(false);
+});
+
+test("an acknowledged group write survives cancellation and replay rejects unrelated, overlapping or misranked groups", async () => {
+  const f = await cancelAfterWrite(true);
+  const state = (await f.workflow.get())!;
+  expect(state.stages.dedupe).toEqual({
+    status: "completed",
+    result: f.result,
+  });
+  const requests = f.fetch.mock.calls.length;
+  expect(await f.run()).toEqual(f.result);
+
+  const members = f.result.duplicateGroups[0]!;
+  for (const groups of [
+    [members, ["outside", "unrelated"]],
+    [members, members.slice(0, 2)],
+    [[...members, ...members]],
+    [[...members, ""]],
+    // Same canonical ID and members, but a different first local finding.
+    [[members[0]!, ...members.slice(1).reverse()]],
+  ]) {
+    state.stages.dedupe = {
+      status: "failed",
+      error: "Interrupted",
+      result: { ...f.result, duplicateGroups: groups },
+      pendingWrite: { groups },
+    };
+    restoreLegacyWorkflow(f.environment, state);
+    await expect(f.run()).rejects.toThrow("sealed scan");
+  }
+  expect(f.fetch).toHaveBeenCalledTimes(requests);
+  f.expectWrites(1);
+});
 
 test("an interrupted request replays a legacy pending write and prepares only the scan-local representative for publication", async () => {
   const f = await groupWrite();
@@ -617,9 +671,8 @@ test("an interrupted request replays a legacy pending write and prepares only th
   expect(state.stages.dedupe).toMatchObject({ status: "failed", ...f.pending });
   // The old scan-ID workflow omitted the checkout path and stored only the global representative.
   delete state.repositoryPath;
-  delete (state.stages.dedupe.result as Partial<typeof f.result>)
-    .scanRepresentativeFindingIds;
-  await restoreLegacyWorkflow(f.environment, state);
+  delete state.stages.dedupe.result!.scanRepresentativeFindingIds;
+  restoreLegacyWorkflow(f.environment, state);
   expect(await f.run()).toEqual(f.result);
   const cached = await f.run();
   expect(cached).toEqual(f.result);
@@ -675,7 +728,7 @@ test("a prepared group survives failures recording, sending and completing the w
   f.expectWrites(3);
 });
 
-test("older workflow databases store and resume typed screening and pair decisions", async () => {
+test("the Node workbench stores and resumes typed screening and pair decisions on older workflow databases", async () => {
   const { environment, repository, document } = await fixture();
   const workflow = new FindingWorkflow("all-decisions", environment);
   await workflow.bind({});
@@ -697,8 +750,8 @@ test("older workflow databases store and resume typed screening and pair decisio
     args,
     input,
   ) => {
-    const result = await runWorkbench(options, args, input);
     const payload = input ? JSON.parse(input) : {};
+    const result = await runWorkbench(options, args, input);
     if (payload.action === "save-review") checkpoints.push(payload);
     return result;
   };
@@ -728,11 +781,7 @@ test("older workflow databases store and resume typed screening and pair decisio
   const screening = await first.screen(originals);
   const pair = await first.reviewPair(originals);
   expectRows(false);
-  await restoreLegacyWorkflow(
-    environment,
-    (await workflow.get())!,
-    checkpoints,
-  );
+  restoreLegacyWorkflow(environment, (await workflow.get())!, checkpoints);
   const resumed = await makeReviewer();
   expect(await resumed.screen(originals)).toEqual(screening);
   expect(await resumed.reviewPair(originals)).toEqual(pair);
@@ -826,3 +875,46 @@ test("source snapshots include revisions and ignored content without following d
     expect(await workflow.sourceSnapshot(repository)).toEqual(before);
   }
 });
+
+test("plain source snapshots ignore nested Git metadata and still track nested files", async () => {
+  const { environment, repository } = await fixture();
+  const nested = join(repository, "nested");
+  initGitFixture(nested, { "README.md": "initial\n" });
+  const workflow = new FindingWorkflow("nested-source", environment);
+  const snapshot = () =>
+    workflow.sourceSnapshot(repository, { gitDisabled: true });
+  const before = await snapshot();
+  expect(before["revision"]).toBe("unversioned");
+  expect(before["refsDigest"]).toBe(hash("sha256", ""));
+  await writeFile(join(nested, ".git", "runtime-cache"), "bookkeeping");
+  expect(await snapshot()).toEqual(before);
+  await writeFile(join(nested, "README.md"), "changed\n");
+  expect((await snapshot())["content"]).not.toBe(before["content"]);
+});
+
+test.skipIf(process.platform === "win32")(
+  "source snapshots bind non-UTF-8 packed refs unless Git is disabled",
+  async () => {
+    const { environment, repository } = await fixture();
+    initGitFixture(repository, { "README.md": "initial\n" });
+    const workflow = new FindingWorkflow("packed-refs", environment);
+    const initial = await workflow.sourceSnapshot(repository);
+    expect(initial["revision"]).toBe(git(repository, "rev-parse", "HEAD"));
+    const disabled = await workflow.sourceSnapshot(repository, {
+      gitDisabled: true,
+    });
+    await writeFile(
+      join(repository, ".git", "packed-refs"),
+      Buffer.from(
+        String(initial["revision"]) + " refs/heads/caf\xe9\n",
+        "latin1",
+      ),
+    );
+    const changed = await workflow.sourceSnapshot(repository);
+    expect(changed["revision"]).toBe(initial["revision"]);
+    expect(changed["refsDigest"]).not.toBe(initial["refsDigest"]);
+    expect(
+      await workflow.sourceSnapshot(repository, { gitDisabled: true }),
+    ).toEqual(disabled);
+  },
+);

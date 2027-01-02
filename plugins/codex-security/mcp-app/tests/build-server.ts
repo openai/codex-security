@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { after } from "node:test";
 import { join, resolve } from "node:path";
 import { build, type BuildOptions } from "esbuild";
+import { bundledMcpDefine } from "./import-module.ts";
+import { installedPlugin } from "./support/commands.ts";
 
 export const applicationRoot = resolve(import.meta.dirname, "..");
 
@@ -26,10 +28,11 @@ export async function buildTemporaryServer() {
   const serverPath = join(directory, "server.cjs");
   await buildServer(serverPath, {
     define: {
-      __dirname: JSON.stringify(applicationRoot),
-      "import.meta.url": "__filename",
+      // Compile the server from source with the same adjacent helpers as an installation.
+      __dirname: JSON.stringify(join(installedPlugin, "mcp")),
+      ...bundledMcpDefine("server"),
     },
     target: "node20",
   });
-  return { serverPath, pluginRoot: resolve(applicationRoot, "..") };
+  return { serverPath, pluginRoot: installedPlugin };
 }

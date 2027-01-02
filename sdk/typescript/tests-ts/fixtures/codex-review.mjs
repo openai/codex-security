@@ -3,7 +3,14 @@ import { createInterface } from "node:readline";
 import { send } from "./app-server-messages.mjs";
 
 const [transcript, script] = process.argv.slice(2);
-const { requestError, turns, stderr, exitBeforeReply } = JSON.parse(script);
+const {
+  requestError,
+  turns,
+  stderr,
+  exitBeforeReply,
+  ephemeral = true,
+  earlyTurnId,
+} = JSON.parse(script);
 const threadId = "review-thread";
 let turnNumber = 0;
 let turnId;
@@ -42,7 +49,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     else
       send({
         id,
-        result: { thread: { id: threadId, ephemeral: true, path: null } },
+        result: { thread: { id: threadId, ephemeral, path: null } },
       });
   } else if (method === "turn/start") {
     messages = turns[turnNumber++];
@@ -50,7 +57,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     turnId = "turn-" + turnNumber;
     send({
       method: "turn/started",
-      params: { threadId, turn: { id: turnId } },
+      params: { threadId, turn: { id: earlyTurnId ?? turnId } },
     });
     send({ id, result: { turn: { id: turnId } } });
     emitMessages();

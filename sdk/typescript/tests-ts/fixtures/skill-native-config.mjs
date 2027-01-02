@@ -42,11 +42,31 @@ await Promise.all([
       if (request.method === "thread/start") {
         observations.thread = request.params;
       }
+      if (
+        request.method === "model/list" &&
+        process.env.SYNTHETIC_PATCH_CANDIDATE
+      ) {
+        const candidate = JSON.parse(process.env.SYNTHETIC_PATCH_CANDIDATE);
+        if (candidate === "error") {
+          send({
+            id: request.id,
+            error: { code: -32601, message: "Catalog unavailable" },
+          });
+        } else {
+          const result = request.params.cursor
+            ? { data: [candidate].flat(), nextCursor: null }
+            : { data: [], nextCursor: "next" };
+          send({ id: request.id, result });
+        }
+        continue;
+      }
       if (request.method === "command/exec") {
         observations.sandbox = request.params.sandboxPolicy.type;
         send({ id: request.id, result: { exitCode: 0 } });
       } else if (request.method === "turn/start") {
         turnRequest = request;
+        observations.turnPermissions = request.params.permissions;
+        observations.turnSandbox = request.params.sandboxPolicy;
         child.stdin.write(
           JSON.stringify({
             id: "inspect-config",
@@ -107,9 +127,15 @@ await Promise.all([
             ...observations,
             inspection: response.result,
             config: initialConfig,
+            prompt: turnRequest.params.input[0].text,
             program: turnRequest.params.cyberAccessProgram ?? null,
             providerKey: process.env.SYNTHETIC_PROVIDER_KEY,
             providerHeader: process.env.SYNTHETIC_PROVIDER_HEADER,
+            privateAdapterToken:
+              !!process.env.CODEX_SECURITY_XAI_ADAPTER_TOKEN &&
+              !process.argv.some((arg) =>
+                arg.includes(process.env.CODEX_SECURITY_XAI_ADAPTER_TOKEN),
+              ),
           }),
         threadId,
       );

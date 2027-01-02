@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { PassThrough, Readable } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
+import { parseXML } from '@azure/core-xml';
 import { BlobClient } from '@azure/storage-blob';
 import archiver from 'archiver';
 import { uploadToBlobStorage } from '../node_modules/@actions/artifact/lib/internal/upload/blob-upload.js';
@@ -13,6 +14,15 @@ const require = createRequire(import.meta.url);
 const { compose } = require('readable-stream');
 const { codes: { ERR_MISSING_ARGS } } = require('readable-stream/lib/ours/errors.js');
 const uploadUrl = 'https://example.invalid/artifact';
+
+test('the storage XML parser leaves entities containing comment terminators unexpanded', async () => {
+  for (const ending of ['-->', '--!>']) {
+    // The storage validator counts angle brackets across the entire DTD, including comments.
+    const dtd = `<!DOCTYPE result [<!-- < --><!ENTITY end "${ending}"><!ENTITY label "report--!ok">]>`;
+    const xml = `${dtd}<result><entity>&end;</entity><literal>${ending}</literal><label>&label;</label></result>`;
+    assert.deepEqual(await parseXML(xml), { entity: '&end;', literal: ending, label: 'report--!ok' });
+  }
+});
 
 function mockUpload(t, implementation) {
   t.mock.method(BlobClient.prototype, 'getBlockBlobClient', () => ({

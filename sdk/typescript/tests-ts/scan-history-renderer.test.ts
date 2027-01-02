@@ -1,3 +1,4 @@
+import stringWidth from "string-width";
 import { join, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
@@ -16,8 +17,153 @@ const show = (fields: JsonObject) =>
   renderScanHistory({ ...scan, ...fields }, "show", plain);
 
 describe("scan history renderer", () => {
+  const showFinding = (validation?: unknown) =>
+    renderScanHistory(
+      { finding: { severity: "high", title: "Example", validation } },
+      "finding",
+      { ...plain, columns: 56 },
+    );
+
+  test("shows the recorded validation result and wraps evidence without terminal escapes", () => {
+    const output = showFinding({
+      method: "Isolated test",
+      result: "Reproduced",
+      summary: "Ran the saved test",
+      assertions: ["Destination changed"],
+      evidenceRefs: ["sink"],
+      evidence_refs: ["sink", "source"],
+      evidenceRef: "source",
+      evidence_ref: "guard",
+      evidence: [
+        "\x1b[31mObserved\x1b[0m the same result on both test runs",
+        "Exit code 1",
+      ],
+      counterEvidence: ["Control passed"],
+    });
+    expect(output).toContain("Reproduced");
+    expect(output).toContain("Ran the saved test");
+    expect(output).toContain("Destination changed");
+    expect(output).toContain("sink · source · guard");
+    expect(output).not.toContain("sink · sink");
+    expect(output.replace(/\s+/g, " ")).toContain(
+      "Observed the same result on both test runs",
+    );
+    expect(output).toContain("Exit code 1");
+    expect(output).toContain("Control passed");
+    expect(output).not.toContain("\x1b");
+    for (const line of output.split("\n")) {
+      expect(stringWidth(line)).toBeLessThanOrEqual(56);
+    }
+  });
+
+  test("distinguishes an unavailable validation method from a recorded blocker", () => {
+    for (const validation of [undefined, null, { method: "  " }]) {
+      const output = showFinding(validation);
+      expect(output).toContain("Unavailable in preview");
+      expect(output.toLowerCase()).not.toContain("blocked");
+    }
+    const blocked = showFinding({
+      status: "blocked",
+      conclusion: "Needs a runtime check",
+      rationale: "No local runner",
+      detail: "Remote access disabled",
+      evidence: "Runner unavailable",
+    });
+    expect(blocked).toContain("Unavailable in preview");
+    expect(blocked).toContain("blocked");
+    expect(blocked).toContain("Needs a runtime check");
+    expect(blocked).toContain("No local runner");
+    expect(blocked).toContain("Remote access disabled");
+    expect(blocked).toContain("Runner unavailable");
+    expect(blocked).toContain("report.md");
+  });
+
+  test("rejects the wrong history reply before rendering an empty page", () => {
+    expect(() => renderScanHistory({ scans: [] }, "compare", plain)).toThrow(
+      "findings",
+    );
+  });
+
+  test("uses the UTC day of a compact timestamp for linked findings", () => {
+    const entry = {
+      title: "Earlier finding",
+      severity: "low",
+      matches: [{ scanId: "earlier" }],
+      knownSince: "20260616T015959.999999+0200",
+    };
+    expect(show({ findings: [entry] })).toContain("Known since Jun 15, 2026");
+  });
+
+  test("keeps saved activity timestamps intact at the 24-hour cutoff", () => {
+    const running = {
+      ...scan,
+      progress: { status: "running" },
+      startedAt: "20260720T120000Z",
+      findingCount: 0,
+      recipeAvailable: true,
+      handoffStatus: "delivered",
+      continuationThreadId: "saved",
+    };
+    const list = (updatedAt: string) =>
+      renderScanHistory({ scans: [{ ...running, updatedAt }] }, "list", {
+        ...plain,
+        now: Date.parse("2026-07-24T12:00:00.000Z"),
+      });
+    const older = "20260723T105959.999999-0100";
+    const inactive = list(older);
+    expect(inactive).toContain(`Last activity: ${older}\n`);
+    expect(inactive).toContain(`scans resume ${scan.scanId}`);
+    expect(inactive).toMatch(/20260720\s/);
+    expect(list("20260723T140000.000001+0200")).not.toContain("Last activity:");
+    expect(list("2026-07-23T12:00:00.000001Z")).not.toContain("Last activity:");
+  });
+
+  test("incomplete historical evidence still shows the finding", () => {
+    const matches: JsonObject[] = [
+      { title: "Earlier" },
+      { scanId: "historic" },
+    ];
+    const entry = {
+      title: "Earlier finding",
+      severity: "low",
+      matches,
+      knownSince: "unknown",
+      locations: [],
+    };
+    const text = show({ findings: [entry] });
+    expect(text).toContain(entry.title);
+    expect(text).not.toContain("undefined");
+    expect(text).not.toContain("Known since");
+    const expanded = renderScanHistory({ ...scan, findings: [entry] }, "show", {
+      ...plain,
+      showLinkedFindings: true,
+    });
+    expect(expanded).toContain("↳ Earlier");
+    expect(expanded).toContain("historic");
+    expect(expanded).not.toContain("undefined");
+    const progress = { status: "running", coverage: { worklistRows: 10 } };
+    expect(show({ progress })).not.toContain("undefined");
+  });
+
+  test("unrecognized comparison outcomes do not hide findings", () => {
+    const entry = {
+      title: "Needs review",
+      severity: "low",
+      status: "future",
+      path: "a.ts",
+    };
+    const text = renderScanHistory({ findings: [entry] }, "compare", plain);
+    expect(text).toContain(entry.title);
+    expect(text).not.toContain("undefine");
+  });
+
   test("distinguishes recorded coverage from the saved recipe", () => {
-    const recipe = { target: { kind: "paths", paths: ["src"] } };
+    const recipe = {
+      target: { kind: "paths", paths: ["src"] },
+      leadSources: ["dependencies", "/data/re\u001b[2Jsults.sarif"],
+      leadWorkers: 2,
+      leadsSha256: "b".repeat(64),
+    };
     const text = show({
       recipe,
       coverage: {
@@ -37,6 +183,9 @@ describe("scan history renderer", () => {
       expect(output).toContain('SAVED SCOPE  {"kind":"paths","paths":["src"]}');
     }
     expect(historical).not.toContain("scoped paths:");
+    expect(historical).toContain("dependencies, /data/results.sarif");
+    expect(historical).toContain("Lead reviewer limit: 2");
+    expect(historical).toContain("sha256:" + recipe.leadsSha256);
   });
 
   test("orders severity totals and strips terminal controls from unknown labels", () => {
@@ -181,6 +330,15 @@ describe("scan history renderer", () => {
     expect(text).not.toContain("id-");
   });
 
+  const listedScans = (paths: string[]) =>
+    paths.map((targetPath, i) => ({
+      ...scan,
+      scanId: String(i + 1).repeat(36),
+      targetPath,
+      findingCount: 7,
+      startedAt: "2026-07-24T12:00:00Z",
+    }));
+
   test("switches multiple repositories to an aligned table at 97 columns", () => {
     const combining = "e\u0301".repeat(17);
     const joined = "界".repeat(8) + "👩‍💻";
@@ -191,13 +349,7 @@ describe("scan history renderer", () => {
       "中",
       long + joined,
     ];
-    const scans = names.map((name, i) => ({
-      ...scan,
-      scanId: String(i + 1).repeat(36),
-      targetPath: "/demo/" + name,
-      findingCount: 7,
-      startedAt: "2026-07-24T12:00:00Z",
-    }));
+    const scans = listedScans(names.map((name) => join(sep, "demo", name)));
     const list = (columns: number) =>
       renderScanHistory({ scans }, "list", {
         ...plain,
@@ -231,32 +383,37 @@ describe("scan history renderer", () => {
 
   test.each([
     [60, "repository"],
+    [96, "repository"],
+    [100, "repository"],
     [100, "scanRoot"],
   ] as const)(
-    "distinguishes same-named checkouts at %i columns in %s history",
+    "distinguishes linked checkouts at %i columns in %s history",
     (columns, filter) => {
       const root = join(sep, "demo");
-      const paths = [
-        join(root, "first", "service"),
-        join(root, "second", "service"),
-        join(root, "other", "utility"),
-      ];
-      const scans = paths.map((targetPath, i) => ({
-        ...scan,
-        scanId: String(i + 1).repeat(36),
-        targetPath,
-        findingCount: i,
-        startedAt: "2026-07-24",
-      }));
-      const output = renderScanHistory({ scans }, "list", {
-        ...plain,
-        columns,
-        [filter]: filter === "repository" ? paths[0] : join(root, "results"),
-      });
+      const current = join(root, "first", "service");
+      const linked = join(root, "second", "service");
+      const other = join(root, "other", "utility");
+      const list = (...paths: string[]) =>
+        renderScanHistory({ scans: listedScans(paths) }, "list", {
+          ...plain,
+          columns,
+          [filter]: filter === "repository" ? current : join(root, "results"),
+        });
 
-      expect(output).toContain(join("demo", "first", "service"));
-      expect(output).toContain(join("demo", "second", "service"));
-      expect(output).not.toContain(join("demo", "other", "utility"));
+      const output = list(current, linked, other);
+      expect(output.includes("REPOSITORY")).toBe(columns >= 97);
+      expect(output).toContain(current);
+      expect(output).toContain(linked);
+      expect(output).toContain("utility");
+      expect(output).not.toContain(other);
+      if (filter === "repository") {
+        expect(list(linked, other)).toContain(linked);
+        const single = list(linked, linked);
+        expect(single.split(linked)).toHaveLength(2);
+        expect(single.includes("FINDINGS STATUS")).toBe(columns >= 80);
+        expect(list(other)).toContain(other);
+        expect(list(current)).not.toContain(current);
+      }
     },
   );
 
@@ -285,7 +442,12 @@ describe("scan history renderer", () => {
       parentScanId: "87654321-abcd",
       progress: {
         status: "complete",
-        coverage: { closedRows: 12, worklistRows: 15, filesTotal: 9 },
+        coverage: {
+          closedRows: 12,
+          worklistRows: 15,
+          filesTotal: 9,
+          filesReviewed: 3,
+        },
       },
       sourceFileCountEstimated: true,
       coverage: {
@@ -338,6 +500,7 @@ describe("scan history renderer", () => {
       'trusted_paths=["src"]',
       "SOURCE FILES  9 in scope (estimated)",
       "SOURCE REVIEW TASKS  12 of 15 closed",
+      "FILES REVIEWED  3 (recorded paths only)",
       "DEFERRED REVIEW",
       "Review incomplete",
       "src/extract.py",
@@ -347,17 +510,49 @@ describe("scan history renderer", () => {
       expect(output).toContain(text);
   });
 
+  test("distinguishes deferred counts from unavailable review state", () => {
+    const coverage = {
+      mode: "repository",
+      includePaths: ["."],
+      excludePaths: [],
+    };
+    const render = (deferredCount: number) =>
+      show({ coverage: { ...coverage, deferredCount } });
+    expect(render(2)).toContain("2 items deferred");
+    expect(render(1)).toContain("1 item deferred");
+    expect(render(0)).toContain("None recorded");
+    expect(show({ coverage })).toContain("unavailable or unverifiable");
+  });
+
   test("distinguishes completion warnings from failures", () => {
     const text = show({ warnings: ["HEAD changed"] });
     expect(text).toContain("COMPLETE");
     expect(text).toContain("WARNING  HEAD changed");
     expect(text).not.toContain("ERROR");
-    expect(
-      show({
-        failureMessage: "Checkout disappeared",
-        progress: { status: "failed" },
-      }),
-    ).toMatch(/FAILED.*ERROR  Checkout disappeared/s);
+    const failed = show({
+      failureMessage: "Checkout disappeared",
+      progress: {
+        status: "failed",
+        phase: "threat_model",
+        coverage: {
+          filesTotal: 3,
+          filesReviewed: 0,
+          closedRows: 0,
+          worklistRows: 0,
+        },
+        lastObservedPhase: {
+          phase: "discovery",
+          observedAt: "2026-01-02T12:01:00Z",
+        },
+      },
+    });
+    expect(failed).toMatch(/FAILED.*ERROR  Checkout disappeared/s);
+    expect(failed).not.toContain("0 of 0 reviewed");
+    expect(failed).not.toContain("FILES REVIEWED");
+    expect(failed).toContain("3 files");
+    expect(failed).toContain(
+      "LAST REPORTED PHASE  discovery  ·  2026-01-02T12:01:00Z",
+    );
   });
 
   test("uses independent counts and singular nouns in match-all output", () => {
@@ -432,4 +627,22 @@ describe("scan history renderer", () => {
       /RELATED SCAN 87654321\s+↳ Reader\s+Independent fixes/,
     );
   });
+});
+
+test("narrow history wraps wide names but keeps scan IDs copyable", () => {
+  const scans = [
+    {
+      ...scan,
+      targetPath: "界".repeat(100),
+      findingCount: 5,
+      startedAt: "2026-07-24",
+    },
+  ];
+  for (const columns of [24, 32, 37, 40]) {
+    const list = renderScanHistory({ scans }, "list", { columns });
+    expect(list).toContain(scan.scanId);
+    for (const line of list.split("\n"))
+      if (line !== scan.scanId)
+        expect(stringWidth(line)).toBeLessThanOrEqual(columns);
+  }
 });

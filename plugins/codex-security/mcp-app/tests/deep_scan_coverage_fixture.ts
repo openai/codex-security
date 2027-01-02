@@ -1,23 +1,22 @@
-import { fixturePython } from "./support/python.ts";
+import { viaCli } from "./support/commands.ts";
+import {
+  createWorkbenchRunner,
+  createWorkerFixture,
+  pluginRoot,
+} from "./workbench-command-fixture.ts";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { TestContext } from "node:test";
-import { promisify } from "node:util";
 
 import type { JsonObject } from "../src/types.js";
 import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
-import { bundledMcpServerUrl, importModule } from "./import-module.ts";
+import { readJson } from "./support/json.ts";
+import { withDatabase } from "./support/workbench-database.ts";
+import { bundledMcpDefine, importPluginSource } from "./import-module.ts";
+import { engineDefine, importDeepScanHost } from "./import-deep-scan-host.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
-
-type FixtureRuntime = typeof import("../src/deep-scan/artifacts.js") &
-  typeof import("../src/deep-scan/coordinator.js") &
-  typeof import("../src/deep-scan/store.js") &
-  typeof import("../src/artifact-context.js") &
-  typeof import("../src/artifact-scan-draft.js");
 
 export type DiscoveryAttempt = (context: {
   resumed: boolean;
@@ -69,43 +68,77 @@ export async function readFixtureCoverage(
   scanDir: string,
   stateDir = path.resolve(scanDir, "../../../state"),
 ): Promise<PublishedCoverage> {
-  const { stdout } = await exec(fixturePython, [
-    "-c",
-    `import json,sys
-from pathlib import Path
-sys.path.insert(0,sys.argv[1])
-from workbench_test_support import read_review_state
-print(json.dumps(read_review_state(Path(sys.argv[2]),Path(sys.argv[3]))))`,
-    path.join(pluginRoot, "tests"),
-    stateDir,
+  const manifest = await readJson(scanDir, "scan-manifest.json");
+  const summary = manifest.scan;
+  if (summary.coverageRef) return readJson(scanDir, "coverage.json");
+  if (summary.reviewState) return summary.reviewState;
+  if (
+    !summary.preservedSources ||
+    (summary.status === "completed" && summary.mode === "deep_repository")
+  ) {
+    const { checkpoint } = await readJson(scanDir, "checkpoint-head.json");
+    return (await readJson(scanDir, "checkpoints", checkpoint)).reviewState;
+  }
+  const { workbenchCompletionBinding, completionScan, requestedFindingScope } =
+    await importPluginSource("src/workbench/completion-binding.ts");
+  const { addStoppedReview, captureSavedResults } =
+    await import("./support/saved-results.ts");
+  const { prepareScanFinalization } = await importPluginSource(
+    "src/scan-finalization.ts",
+  );
+  const { scan, workers } = withDatabase(stateDir, (db) => ({
+    scan: completionScan(db, summary.id),
+    workers: savedWorkers(db, summary.id),
+  }));
+  const binding = workbenchCompletionBinding(
+    scan,
+    summary.completedAt,
+    manifest,
+  );
+  const findingScope = requestedFindingScope(scan);
+  const { documents } = await captureSavedResults(
     scanDir,
-  ]);
-  return JSON.parse(stdout);
+    summary.id,
+    binding,
+    workers,
+    [],
+    {
+      frozenSourceDigests: summary.preservedSources,
+      checkpointHeads: { ...summary.preservedCheckpointHeads },
+      scanMode: scan.mode,
+      findingScope,
+    },
+  );
+  if (summary.status !== "completed")
+    addStoppedReview(documents[2], summary.status, scan.failure_message);
+  const prepared = await prepareScanFinalization(scanDir, {
+    completionBinding: { ...binding, status: summary.status },
+    expectedCoverageMode: binding.coverageMode,
+    draftDocuments: documents,
+    recoverUnsealed: true,
+    allowMissingWriteups: summary.status === "completed",
+    findingScope,
+  });
+  assert.ok(prepared);
+  assert.equal(prepared.coverage.deferred.length, summary.review.deferredCount);
+  return prepared.coverage;
 }
 
-const pluginRoot = fileURLToPath(new URL("../../", import.meta.url));
-const exec = promisify(execFile);
 const {
   archiveDirectory,
+  deepScanCommand,
+  savedWorkers,
   getCodexSecurityCompletedScan,
   DeepScanCoordinator,
   WorkbenchDeepScanStore,
   createScanArtifactContext,
   recordCodexSecurityScanDraftViaWorkbench,
   recordCodexSecurityWorkerScanDraft,
-} = (await importModule({
-  stdin: {
-    contents: [
-      'export { archiveDirectory } from "./src/deep-scan/artifacts.ts";',
-      'export { DeepScanCoordinator } from "./src/deep-scan/coordinator.ts";',
-      'export { WorkbenchDeepScanStore } from "./src/deep-scan/store.ts";',
-      'export { createScanArtifactContext } from "./src/artifact-context.ts";',
-      'export { getCodexSecurityCompletedScan, recordCodexSecurityWorkerScanDraft, recordCodexSecurityScanDraftViaWorkbench } from "./src/artifact-scan-draft.ts";',
-    ].join("\n"),
-    resolveDir: path.join(pluginRoot, "mcp-app"),
-  },
-  define: { "import.meta.url": JSON.stringify(bundledMcpServerUrl) },
-})) as FixtureRuntime;
+} = await importDeepScanHost({
+  ...engineDefine,
+  ...bundledMcpDefine("server"),
+});
+
 export async function writeReceipt(
   root: string,
   ref: string,
@@ -114,44 +147,6 @@ export async function writeReceipt(
   const file = path.join(root, ref);
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, contents);
-}
-
-export function createWorkbenchRunner(
-  root: string,
-  interruptFinalization: boolean,
-  signal?: AbortSignal,
-) {
-  return async (args: string[], input?: string | Buffer) => {
-    const workbenchPath = path.join(pluginRoot, "scripts", "workbench_db.py");
-    const command = [workbenchPath, ...args];
-    if (interruptFinalization && args[0] === "fail-scan") {
-      command.unshift(
-        "-c",
-        `
-import os, runpy, sys
-sys.path.insert(0, os.path.dirname(sys.argv[1]))
-import workbench_saved_results
-
-def interrupt_publication(*args, **kwargs):
-    raise OSError("Synthetic publication interruption.")
-
-workbench_saved_results._write_prepared_scan_finalization = interrupt_publication
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
-`,
-      );
-    }
-    const execution = exec(fixturePython, command, {
-      signal,
-      env: {
-        ...process.env,
-        CODEX_HOME: path.join(root, "codex-home"),
-        CODEX_SECURITY_STATE_DIR: path.join(root, "state"),
-      },
-    });
-    execution.child.stdin!.end(input);
-    return JSON.parse((await execution).stdout);
-  };
 }
 
 export async function publishCoverageFixture(
@@ -183,7 +178,16 @@ export async function publishCoverageFixture(
     outcome === "frozen recovery",
     workbenchAbort.signal,
   );
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  // Start with the fixture's CODEX_HOME. Use the same SQLite commands directly
+  // for worker state, and keep artifact publication and recovery in the bundle.
+  const cli = viaCli(runWorkbench);
+  const store = new WorkbenchDeepScanStore((name, fields) =>
+    name === "get-deep-scan" ||
+    name === "upsert-deep-scan-worker" ||
+    name === "record-deep-scan-iteration"
+      ? deepScanCommand(name, path.join(root, "state"), fields)
+      : cli(name, fields),
+  );
   let run = await store.begin({
     targetPath,
     scope: ".",
@@ -200,9 +204,8 @@ export async function publishCoverageFixture(
   }
   async function writeAttempt(index: number, output: string, resumed = false) {
     const attempt = ++attempts[index];
-    // A fresh thread starts with an empty output directory. A resumed thread
-    // continues writing the current result and its existing checkpoints.
-    if (attempt > 1 && !resumed) {
+    // Both fresh and resumed threads archive the previous result and checkpoints.
+    if (attempt > 1) {
       const archive = archivePath(output, attempt - 1);
       for (const [file, bytes] of rawSources) {
         if (!file.startsWith(output + path.sep)) continue;
@@ -245,72 +248,46 @@ export async function publishCoverageFixture(
       : undefined;
   }
   if (acceptedWorkers) {
-    const workers = [];
+    const workerIds = [];
     for (let index = 0; index < acceptedWorkers; index++) {
-      const workerRoot = path.join(
-        run.scanDir,
-        "artifacts",
-        "deep_discovery",
-        "workers",
-        `discovery-${String(index + 1).padStart(4, "0")}`,
+      const worker = await createWorkerFixture(
+        run,
+        `workers/discovery-${String(index + 1).padStart(4, "0")}`,
+        "discovery",
       );
-      const artifactDir = path.join(workerRoot, "output");
-      const worker = {
-        id: randomUUID(),
-        scanId: run.scanId,
-        kind: "discovery" as const,
-        promptPath: path.join(workerRoot, "prompt.md"),
-        artifactDir,
-        attempt: discovery[index].length,
-      };
+      worker.attempt = discovery[index].length;
       for (const _ of discovery[index]) {
-        const archive = await writeAttempt(index, artifactDir);
-        if (archive) await archiveDirectory(artifactDir, archive);
+        const archive = await writeAttempt(index, worker.artifactDir);
+        if (archive) await archiveDirectory(worker.artifactDir, archive);
       }
-      await writeFile(worker.promptPath, "Synthetic discovery prompt.\n");
       for (const status of ["queued", "running", "succeeded"] as const) {
         await store.updateWorker({
           ...worker,
           status,
           ...(status === "succeeded"
-            ? { resultManifestPath: path.join(artifactDir, "result.json") }
+            ? { resultManifestPath: worker.resultPath }
             : {}),
         });
       }
-      workers.push(worker);
+      workerIds.push(worker.id);
     }
-    const artifactDir = path.join(
-      run.scanDir,
-      "artifacts",
-      "deep_discovery",
+    const { id, scanId, resultPath } = await createWorkerFixture(
+      run,
+      "dedup/dedup-0001",
       "dedup",
-      "dedup-0001",
-      "output",
     );
-    const promptPath = path.join(path.dirname(artifactDir), "prompt.md");
-    await mkdir(artifactDir, { recursive: true });
-    await writeFile(promptPath, "Synthetic reducer prompt.\n");
-    const id = randomUUID();
-    const resultManifestPath = path.join(artifactDir, "result.json");
     // Legacy accepted reducers omitted coverage entirely.
-    const findings = acceptedFindings;
-    await writeFile(
-      resultManifestPath,
-      JSON.stringify({ scanId: run.scanId, findings }),
-    );
-    rawSources.set(
-      resultManifestPath,
-      await readFile(resultManifestPath, "utf8"),
-    );
+    const bytes = JSON.stringify({ scanId, findings: acceptedFindings });
+    await writeFile(resultPath, bytes);
+    rawSources.set(resultPath, bytes);
     await store.recordIteration({
       id,
-      scanId: run.scanId,
-      workerIds: workers.map((w) => w.id),
-      resultPath: resultManifestPath,
-      noNewStreak: findings.length ? 0 : workers.length,
+      scanId,
+      workerIds,
+      resultPath,
+      noNewStreak: acceptedFindings.length ? 0 : workerIds.length,
       consecutiveErrors: 0,
     });
-    run = await store.get(run.scanId, threadId);
   }
   let modelCalls = 0;
   const executor = {
@@ -381,7 +358,7 @@ export async function publishCoverageFixture(
       "accepted legacy sources should resume without new model work",
     );
   const accepted = await store.get(run.scanId, threadId);
-  for (const worker of (accepted.persistedWorkers ?? []).filter(
+  for (const worker of accepted.workers.filter(
     (worker) => worker.kind === "dedup",
   )) {
     assert.ok(worker.resultManifestPath);
@@ -451,12 +428,12 @@ export async function publishCoverageFixture(
   for (const [file, bytes] of rawSources)
     assert.equal(await readFile(file, "utf8"), bytes);
   return {
+    runWorkbench,
+    scanId: run.scanId,
     scanDir: run.scanDir,
     beforeCancellation,
     coverage: await readFixtureCoverage(run.scanDir),
-    workers: accepted.persistedWorkers!.filter(
-      (worker) => worker.kind === "discovery",
-    ),
+    workers: accepted.workers.filter((worker) => worker.kind === "discovery"),
     terminal,
   };
 }

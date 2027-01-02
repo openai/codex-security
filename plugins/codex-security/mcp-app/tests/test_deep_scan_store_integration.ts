@@ -1,45 +1,41 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
+import type { ScanDraftInput } from "../src/artifact-scan-draft.ts";
 import type { CoordinatorOptions } from "../src/deep-scan/coordinator.js";
-import { fixturePython } from "./support/python.ts";
 import { readJson, writeJsonLine } from "./support/json.ts";
 import {
-  createWorkbenchRunner,
   publishCoverageFixture,
   readFixtureCoverage,
   writeReceipt,
   type DiscoveryAttempt,
 } from "./deep_scan_coverage_fixture.ts";
 import { apiSurface, finding, reviewSurface } from "./scan-draft-fixture.ts";
-import { temporaryDirectory } from "./support/temporary-directories.ts";
+import {
+  createWorkbenchFixture,
+  type createWorkbenchRunner,
+  createWorkerFixture,
+  pluginRoot,
+  writePrivateFile,
+} from "./workbench-command-fixture.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { importModule } from "./import-module.ts";
+import { installedPlugin, viaCli } from "./support/commands.ts";
+import { engineDefine, importDeepScanHost } from "./import-deep-scan-host.ts";
 import {
   DeepScanCoordinator,
   DeepScanCoordinatorRegistry,
   FakeExecutor,
 } from "./deep_scan_coordinator_fixture.ts";
 
-const mcpAppRoot = path.resolve(import.meta.dirname, "..");
-const pluginRoot = path.resolve(mcpAppRoot, "..");
 const {
   WorkbenchDeepScanStore,
   startDeepScanEngine,
   createScanArtifactContext,
   recordCodexSecurityScanDraftViaWorkbench,
   saveScanDraftCheckpoint,
-} = await importModule({
-  stdin: {
-    contents: `export { WorkbenchDeepScanStore } from "./src/deep-scan/store.ts";
-export { startDeepScanEngine } from "./src/deep-scan/engine.ts";
-export { createScanArtifactContext } from "./src/artifact-context.ts";
-export { recordCodexSecurityScanDraftViaWorkbench, saveScanDraftCheckpoint } from "./src/artifact-scan-draft.ts";`,
-    resolveDir: mcpAppRoot,
-  },
-});
+} = await importDeepScanHost(engineDefine);
 
 test(testCanonicalParentCheckpointsSurviveSuccessiveWrites);
 for (const scenario of [
@@ -79,16 +75,17 @@ async function startCoordinator(
   const start = registry.start.bind(registry);
   registry.start = (options: CoordinatorOptions) =>
     start({ ...options, executor, heartbeatIntervalMs: 60_000 });
-  const { coordinator } = await startDeepScanEngine({
+  const { coordinator, joined } = await startDeepScanEngine({
     run,
     store,
     registry,
     runWorkbench,
-    pluginRoot,
-    pythonCommand: fixturePython,
+    pluginRoot: installedPlugin,
     parentSandbox: { filesystemDenies: [] },
     threadId,
   });
+  assert.equal(joined, false);
+  assert.ok("cancel" in coordinator);
   return coordinator;
 }
 
@@ -98,31 +95,64 @@ async function testJoiningCallerAdmission(
 ) {
   const { targetPath, scanRoot, openDatabase, runWorkbench } =
     await createWorkbenchFixture(t);
-  const owner = new WorkbenchDeepScanStore(runWorkbench);
-  const joiner = new WorkbenchDeepScanStore(runWorkbench);
+  const owner = new WorkbenchDeepScanStore(viaCli(runWorkbench));
+  const joiner = new WorkbenchDeepScanStore(viaCli(runWorkbench));
   const threadId = "admission-thread";
   const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
+  fixtureGit(targetPath, ["init", "-q"]);
+  await writeFile(
+    path.join(targetPath, ".git", "info", "exclude"),
+    "*.ignored\n",
+  );
+  await writeFile(path.join(targetPath, "cache.ignored"), "");
+  const source = path.join(targetPath, "fixture.py");
+  if (scenario !== "resumed-empty") await rm(source);
+  if (scenario === "fresh-empty") {
+    // Only host Git can identify the ignored file. The probe must exclude
+    // the unusable Git executable in this workbench's other saved target.
+    const historical = path.join(path.dirname(targetPath), "historical");
+    await mkdir(historical);
+    const name = process.platform === "win32" ? "git.exe" : "git";
+    await writeFile(path.join(historical, name), "", { mode: 0o755 });
+    const previous = await owner.begin({
+      targetPath: historical,
+      threadId: "other",
+      scanRoot,
+    });
+    await owner.claimCoordinator({
+      scanId: previous.scanId,
+      threadId: "other",
+    });
+    await owner.fail(previous.scanId, "Historical fixture", "interrupted");
+    const originalPath = process.env.PATH!;
+    const originalGit = process.env.CODEX_SECURITY_GIT;
+    t.after(() => {
+      process.env.PATH = originalPath;
+      if (originalGit !== undefined)
+        process.env.CODEX_SECURITY_GIT = originalGit;
+    });
+    delete process.env.CODEX_SECURITY_GIT;
+    process.env.PATH = historical + path.delimiter + originalPath;
+  }
   const created = await owner.begin({ targetPath, threadId, scanRoot });
   const lease = { scanId: created.scanId, threadId };
   // Admission uses the later claim, even if the owner entered discovery before it expired.
-  const discoveryProgress = {
-    scanId: created.scanId,
-    phase: "discovery",
-  } as const;
   const joined = await joiner.begin({ ...lease, scanRoot });
   assert.equal(joined.discoveryStarted, false);
   if (scenario !== "fresh-empty") {
     const claimed = await owner.claimCoordinator(lease);
     assert.equal(claimed.acquired, true);
-    await owner.updateProgress(discoveryProgress);
+    assert.equal("workbenchDatabasePath" in claimed.run, false);
+    assert.ok(claimed.workbenchDatabasePath);
+    await owner.startDiscovery(created.scanId);
     const observer = await joiner.claimCoordinator(lease);
     assert.equal(observer.acquired, false);
     assert.equal(observer.run.discoveryStarted, true);
     assert.equal(observer.run.dispatchedCount, 0);
     expireLease(openDatabase(), created.scanId);
   }
-  if (scenario !== "resumed-with-source")
-    await rm(path.join(targetPath, "fixture.py"));
+  if (scenario === "resumed-with-source") await writeFile(source, "");
+  if (scenario === "resumed-empty") await rm(source);
   const coordinator = await startCoordinator(
     joined,
     joiner,
@@ -142,16 +172,21 @@ async function testJoiningCallerAdmission(
       assert.ok(executor.discoveryCalls > 0, terminal?.error);
       assert.ok(persisted.dispatchedCount > 0);
       await assert.rejects(
-        owner.updateProgress(discoveryProgress),
+        owner.startDiscovery(created.scanId),
         /newer generation/,
       );
     } else {
       assert.equal(terminal?.status, "failed");
+      assert.ok(terminal.error);
       assert.match(terminal.error, /target is empty.*no security audit/iu);
       assert.equal(executor.discoveryCalls, 0);
       assert.equal(persisted.status, "failed");
-      assert.deepEqual(persisted.persistedWorkers, []);
+      assert.deepEqual(persisted.workers, []);
       assert.equal(persisted.dispatchedCount, 0);
+      for (const artifact of ["scan-manifest.json", "report.md"])
+        await assert.rejects(stat(path.join(created.scanDir, artifact)), {
+          code: "ENOENT",
+        });
     }
   } finally {
     coordinator.cancel("fixture cleanup");
@@ -178,7 +213,7 @@ async function testCoordinatorCommitResponseRecovery(
   const attempts = new Map<string, string[][]>();
   let failureWrites = 0;
   let committedManifest: string | undefined;
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
+  const loseReply = async (args: string[]) => {
     const result = await runWorkbench(args);
     if (args[0] === "fail-deep-scan") failureWrites += 1;
     if (args[0] === "finish-deep-scan") {
@@ -215,7 +250,8 @@ async function testCoordinatorCommitResponseRecovery(
     if (calls.length === 1 || args[0] === exhaustOperation)
       return JSON.parse('{"deepScan":');
     return result;
-  });
+  };
+  const store = new WorkbenchDeepScanStore(viaCli(loseReply));
 
   await writeConfig(
     "[deep_scan]\nworkers = 1\nstop_after_no_new = 1\nmax_discovery_runs = 1\n",
@@ -259,12 +295,11 @@ async function testCoordinatorCommitResponseRecovery(
     "replayed commits must not double-count discovery",
   );
   assert.equal(
-    persisted.persistedWorkers.filter(
-      (worker: { status: string }) => worker.status === "succeeded",
-    ).length,
+    persisted.workers.filter((worker) => worker.status === "succeeded").length,
     2,
   );
   if (!exhaustCommitRetries) {
+    assert.ok(terminal.manifestPath);
     assert.equal(
       await readFile(terminal.manifestPath, "utf8"),
       committedManifest,
@@ -273,51 +308,12 @@ async function testCoordinatorCommitResponseRecovery(
   }
 }
 
-async function createWorkbenchFixture(t: TestContext) {
-  const fixtureRoot = await temporaryDirectory("deep-store-");
-  let database: DatabaseSync | undefined;
-  t.after(async () => {
-    database?.close();
-    await rm(fixtureRoot, { recursive: true, force: true, maxRetries: 10 });
-  });
-  const targetPath = path.join(fixtureRoot, "target");
-  await mkdir(targetPath, { recursive: true });
-  await writeFile(path.join(targetPath, "fixture.py"), "print('fixture')\n");
-  const scanRoot = path.join(fixtureRoot, "scans");
-  return {
-    targetPath,
-    scanRoot,
-    openDatabase() {
-      return (database ??= new DatabaseSync(
-        path.join(fixtureRoot, "state", "workbench.sqlite3"),
-      ));
-    },
-    runWorkbench: createWorkbenchRunner(fixtureRoot, false),
-    async writeConfig(text: string) {
-      const directory = path.join(fixtureRoot, "codex-home", "codex-security");
-      await mkdir(directory, { recursive: true });
-      await writeFile(path.join(directory, "config.toml"), text);
-    },
-    async beginAndClaim(
-      store: InstanceType<typeof WorkbenchDeepScanStore>,
-      options: { threadId: string; scope?: string },
-    ) {
-      const run = await store.begin({ targetPath, ...options, scanRoot });
-      const claim = await store.claimCoordinator({
-        scanId: run.scanId,
-        threadId: options.threadId,
-      });
-      return { run, claim };
-    },
-  };
-}
-
 async function testFailedRetryRetainsBothThreadsAndProviderError(
   t: TestContext,
 ) {
   const { runWorkbench, beginAndClaim } = await createWorkbenchFixture(t);
   const registrations: string[][] = [];
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
+  const register = async (args: string[]) => {
     if (args[args.indexOf("--sdk-thread-id") + 1] === "first-attempt") {
       registrations.push([...args]);
       if (registrations.length === 1)
@@ -326,7 +322,8 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
         });
     }
     return runWorkbench(args);
-  });
+  };
+  const store = new WorkbenchDeepScanStore(viaCli(register));
 
   const threadId = "retry-owner";
   const { run } = await beginAndClaim(store, { threadId });
@@ -356,7 +353,6 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
     error: message,
   });
   assert.equal(failed.status, "canceled");
-  assert.equal(failed.consecutiveErrors, 1);
   const manifest = path.join(
     run.scanDir,
     "artifacts",
@@ -368,13 +364,14 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
     (await store.fail(run.scanId, message, "failed", manifest)).manifestPath,
     manifest,
   );
-  const resumed = await new WorkbenchDeepScanStore(runWorkbench).get(
+  const resumed = await new WorkbenchDeepScanStore(viaCli(runWorkbench)).get(
     run.scanId,
     threadId,
   );
-  assert.equal(resumed.persistedWorkers.length, 1);
-  assert.equal(resumed.persistedWorkers[0].threadId, "retry-attempt");
-  assert.equal(resumed.persistedWorkers[0].attempt, 2);
+  assert.equal(resumed.consecutiveErrors, 1);
+  assert.equal(resumed.workers.length, 1);
+  assert.equal(resumed.workers[0].threadId, "retry-attempt");
+  assert.equal(resumed.workers[0].attempt, 2);
   const { scan } = await runWorkbench(["get-scan", "--scan-id", run.scanId]);
   assert.deepEqual(scan.executionThreadIds, ["first-attempt", "retry-attempt"]);
   assert.deepEqual(scan.threadIds, [
@@ -383,18 +380,19 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
     "retry-attempt",
   ]);
   assert.equal(resumed.error, message);
-  assert.equal(resumed.persistedWorkers[0].error, message);
+  assert.equal(resumed.workers[0].error, message);
 }
 
 async function testLatePublicationFailure(t: TestContext, savedDraft: boolean) {
   const { runWorkbench, beginAndClaim } = await createWorkbenchFixture(t);
   let attempted = 0;
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
+  const loseReply = async (args: string[]) => {
     const result = await runWorkbench(args);
     if (args[0] === "record-deep-scan-publication-failure" && ++attempted === 1)
       throw new SyntaxError("reply lost after commit");
     return result;
-  });
+  };
+  const store = new WorkbenchDeepScanStore(viaCli(loseReply));
   const threadId = "owner";
   const { run, claim } = await beginAndClaim(store, { threadId });
   const { scanId } = run;
@@ -422,7 +420,7 @@ async function testLatePublicationFailure(t: TestContext, savedDraft: boolean) {
   await store.recordStoppedPublicationFailure(scanId, message, generation);
   assert.equal(attempted, 2);
   await runWorkbench(["get-scan", "--scan-id", scanId]);
-  const reloaded = await new WorkbenchDeepScanStore(runWorkbench).get(
+  const reloaded = await new WorkbenchDeepScanStore(viaCli(runWorkbench)).get(
     scanId,
     threadId,
   );
@@ -449,7 +447,7 @@ async function testCanonicalParentCheckpointsSurviveSuccessiveWrites(
   const { targetPath, scanRoot, runWorkbench } =
     await createWorkbenchFixture(t);
 
-  const run = await new WorkbenchDeepScanStore(runWorkbench).begin({
+  const run = await new WorkbenchDeepScanStore(viaCli(runWorkbench)).begin({
     targetPath,
     scope: ".",
     threadId: "canonical-checkpoint-owner",
@@ -541,7 +539,7 @@ async function testCancellationFreezesBothConcurrentParentDrafts(
     return rawRunWorkbench(args);
   };
 
-  const run = await new WorkbenchDeepScanStore(rawRunWorkbench).begin({
+  const run = await new WorkbenchDeepScanStore(viaCli(rawRunWorkbench)).begin({
     targetPath,
     scope: ".",
     threadId: "concurrent-draft-owner",
@@ -617,7 +615,7 @@ async function testReducerCommitAndFinishAgainstRealWorkbench(t: TestContext) {
   const { openDatabase, targetPath, scanRoot, writeConfig, runWorkbench } =
     await createWorkbenchFixture(t);
   const threadId = "deep-scan-store-integration-thread";
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
 
   await writeConfig(`[deep_scan]
 workers = 2
@@ -627,7 +625,7 @@ max_discovery_runs = 4
 max_time_hours = 2.5
 `);
 
-  const userContext = "Review cache\nsettings.";
+  const userContext = "Review cache\0settings.\nRésumé 😀";
   const run = await store.begin({
     userContext,
     model: "gpt-5.6-sol",
@@ -657,7 +655,7 @@ max_time_hours = 2.5
     threadId,
   });
   assert.equal(owned.run.coordinatorGeneration, 2);
-  const observer = new WorkbenchDeepScanStore(runWorkbench);
+  const observer = new WorkbenchDeepScanStore(viaCli(runWorkbench));
   const joined = await observer.begin({
     scanId: run.scanId,
     threadId,
@@ -686,19 +684,15 @@ max_time_hours = 2.5
   });
   let timeout;
   try {
-    const renewed = await Promise.race([
+    await Promise.race([
       heartbeat,
-      new Promise((_, reject) => {
+      new Promise<never>((_, reject) => {
         timeout = setTimeout(
           () => reject(new Error("heartbeat blocked by SQLite writer lock")),
           1_000,
         );
       }),
     ]);
-    assert.equal(
-      renewed.coordinatorGeneration,
-      owned.run.coordinatorGeneration,
-    );
     const lease = await readJson(
       run.scanDir,
       "artifacts",
@@ -707,7 +701,7 @@ max_time_hours = 2.5
     );
     assert.deepEqual(lease, {
       coordinatorGeneration: owned.run.coordinatorGeneration,
-      updatedAt: renewed.updatedAt,
+      updatedAt: new Date(lease.updatedAt).toISOString(),
     });
   } finally {
     clearTimeout(timeout);
@@ -778,7 +772,7 @@ max_time_hours = 2.5
   );
   const finish = {
     scanId: run.scanId,
-    reason: "saturated",
+    reason: "saturated" as const,
     manifestPath,
     stagedManifestPath,
     omittedWorkerIds: [late.id, other.id],
@@ -824,7 +818,7 @@ max_time_hours = 2.5
 async function testDeadlinePreservesValidWorkerCheckpoints(t: TestContext) {
   const { targetPath, runWorkbench, writeConfig, beginAndClaim } =
     await createWorkbenchFixture(t);
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
   const threadId = "deadline-checkpoint-owner";
   await writeConfig("[deep_scan]\nmax_time_hours = 1e-12\n");
   const { run } = await beginAndClaim(store, { threadId });
@@ -836,14 +830,15 @@ async function testDeadlinePreservesValidWorkerCheckpoints(t: TestContext) {
     await store.updateWorker({ ...worker, status: "running" });
     const context = {
       root: worker.artifactDir,
-      layout: "worker",
+      layout: "worker" as const,
       repoRoot: targetPath,
     };
     const receipt = "artifacts/review.md";
     await writePrivateFile(path.join(worker.artifactDir, receipt), label);
-    await saveScanDraftCheckpoint(context, {
+    const initial: ScanDraftInput = {
       scanId: run.scanId,
       complete: false,
+      // @ts-expect-error Recovery must skip this malformed saved threat model.
       threatModel: {},
       findings: [
         finding(label, "fixture.py"),
@@ -857,8 +852,9 @@ async function testDeadlinePreservesValidWorkerCheckpoints(t: TestContext) {
           { reason: "Check session expiry." },
         ],
       },
-    });
-    await saveScanDraftCheckpoint(context, {
+    };
+    await saveScanDraftCheckpoint(context, initial);
+    const followup: ScanDraftInput = {
       scanId: run.scanId,
       complete: false,
       findings: [],
@@ -867,7 +863,8 @@ async function testDeadlinePreservesValidWorkerCheckpoints(t: TestContext) {
         explicitExclusions: [],
         deferred: [{ reason: "Check session renewal." }],
       },
-    });
+    };
+    await saveScanDraftCheckpoint(context, followup);
     await store.updateWorker({ ...worker, status: "canceled" });
   }
   const coordinator = await startCoordinator(
@@ -953,32 +950,6 @@ async function createDiscovery(
     });
   }
   return started;
-}
-
-async function createWorkerFixture(
-  run: import("../src/deep-scan/types.js").DeepScanRunState,
-  label: string,
-  kind: "discovery" | "dedup",
-) {
-  const root = path.join(run.scanDir, "artifacts", "deep_discovery", label);
-  const artifactDir = path.join(root, "output");
-  const promptPath = path.join(root, "prompt.md");
-  await mkdir(artifactDir, { recursive: true });
-  await writeFile(promptPath, "fixture prompt\n");
-  return {
-    id: randomUUID(),
-    scanId: run.scanId,
-    kind,
-    artifactDir,
-    promptPath,
-    resultPath: path.join(artifactDir, "result.json"),
-    attempt: 1,
-  };
-}
-
-async function writePrivateFile(filePath: string, content: string) {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, content, { mode: 0o600 });
 }
 
 async function testReceiptRepairSurvivesStoppedRecovery(
@@ -1093,7 +1064,10 @@ async function testReceiptRepairSurvivesStoppedRecovery(
     beforeCancellation!.surfaces.map((s) => s.id).sort(),
   );
   assert.ok(surfaces.every((s) => s.disposition === "no_issue_found"));
-  assert.ok(coverage.deferred.every((row) => row.id === "scan-stopped"));
+  assert.deepEqual(
+    coverage.deferred.map((row) => row.id),
+    ["scan-stopped"],
+  );
   const evidence = new Set(
     await Promise.all(
       surfaces
@@ -1120,7 +1094,7 @@ async function testReplacementFailureDuringCancellation(t: TestContext) {
   let cancellation: Promise<void> | undefined;
   try {
     const threadId = "cancel-replacement-owner";
-    const store = new WorkbenchDeepScanStore(runWorkbench);
+    const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
     const { run, claim } = await beginAndClaim(store, { scope: ".", threadId });
     assert.equal(claim.acquired, true);
     const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
@@ -1177,12 +1151,13 @@ async function testReplacementFailureDuringCancellation(t: TestContext) {
       ),
       { force: true },
     );
-    const replacement = new WorkbenchDeepScanStore(runWorkbench);
+    const replacement = new WorkbenchDeepScanStore(viaCli(runWorkbench));
     const adopted = await replacement.claimCoordinator({
       scanId: run.scanId,
       threadId,
     });
     assert.equal(adopted.acquired, true);
+    assert.ok(claim.run.coordinatorGeneration !== undefined);
     assert.equal(
       adopted.run.coordinatorGeneration,
       claim.run.coordinatorGeneration + 1,

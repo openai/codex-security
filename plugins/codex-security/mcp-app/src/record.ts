@@ -1,3 +1,9 @@
+export const isArray: (value: unknown) => value is unknown[] = Array.isArray;
+
+export function isStringList(value: unknown): value is string[] {
+  return isArray(value) && value.every((item) => typeof item === "string");
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -22,4 +28,10 @@ export function canonicalJson(input: unknown): string {
         )
       : value;
   });
+}
+
+export function stringValues(value: unknown): string[] {
+  return (Array.isArray(value) ? value : [value]).filter(
+    (v): v is string => typeof v === "string",
+  );
 }

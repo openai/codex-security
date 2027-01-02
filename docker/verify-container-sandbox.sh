@@ -6,7 +6,8 @@ image=${1:?Usage: verify-container-sandbox.sh IMAGE}
 repository_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 apparmor_options=()
 
-if docker info --format '{{json .SecurityOptions}}' | grep -Fq '"name=apparmor"'; then
+security_options=$(docker info --format '{{json .SecurityOptions}}')
+if [[ $security_options == *'"name=apparmor"'* ]]; then
   sudo install -m 0644 "$repository_root/docker/codex-security.apparmor" \
     /etc/apparmor.d/codex-security-container
   sudo apparmor_parser -r -W /etc/apparmor.d/codex-security-container
@@ -18,45 +19,30 @@ if docker info --format '{{json .SecurityOptions}}' | grep -Fq '"name=apparmor"'
   fi
 fi
 
-docker run --rm -i \
-  --cap-drop ALL \
-  --security-opt no-new-privileges \
-  --security-opt "seccomp=$repository_root/docker/codex-security-seccomp.json" \
-  "${apparmor_options[@]}" \
-  --entrypoint /bin/sh "$image" -es <<'SH'
-unshare --user --map-root-user --net python3 - <<'PYTHON'
-import ctypes
-import errno
-import os
-import socket
-from unittest import TestCase
+# Compile on the native Linux runner. Keep the toolchain outside the image.
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+probe="$tmp/probe"
+native="$tmp/native"
+bundled="$repository_root/docker/codex-security-seccomp.json"
+jq -f "$repository_root/docker/native-seccomp.jq" "$bundled" > "$native"
+jq -e '(.archMap == null and .architectures == null) and
+  all(.syscalls[]; (.names | index("socketcall")) == null)' "$native" > /dev/null
+cc -static -Wall -Werror "$repository_root/docker/verify-container-sandbox.c" -o "$probe"
+chmod 0555 "$probe"
 
-check = TestCase()
-socket.socket(socket.AF_INET).close()
-try:
-    socket.socket(socket.AF_INET6).close()
-except OSError as exc:
-    if exc.errno != errno.EAFNOSUPPORT:
-        raise
-# A fresh user and network namespace grants CAP_NET_RAW only in this isolated namespace.
-socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP).close()
-packet_type = 10 | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC  # Linux SOCK_PACKET with flags
-check.assertRaises(PermissionError, socket.socket, socket.AF_INET, packet_type, 0)
-check.assertRaises(PermissionError, socket.socket, socket.AF_PACKET, socket.SOCK_DGRAM)
-for endpoint in socket.socketpair():
-    endpoint.close()
-socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE).close()
-
-check.assertRaises(PermissionError, socket.socket, socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_USERSOCK)
-check.assertRaises(PermissionError, socket.socketpair, socket.AF_TIPC, socket.SOCK_SEQPACKET)
-
-libc = ctypes.CDLL(None, use_errno=True)
-result = libc.ptrace(0, 0, None, None)  # PTRACE_TRACEME operates on the calling process.
-check.assertEqual((result, ctypes.get_errno()), (-1, errno.EPERM), "ptrace")
-for call in (libc.process_vm_readv, libc.process_vm_writev):
-    result = call(os.getpid(), None, 0, None, 0, 0)
-    check.assertEqual((result, ctypes.get_errno()), (-1, errno.EPERM), call.__name__)
-PYTHON
+for profile in "$bundled" "$native"; do
+  docker run --rm -i \
+    --mount "type=bind,src=$probe,dst=/tmp/verify-container-sandbox,readonly" \
+    --cap-drop ALL \
+    --security-opt no-new-privileges \
+    --security-opt "seccomp=$profile" \
+    "${apparmor_options[@]}" \
+    --entrypoint /bin/sh "$image" -es -- "${profile##*/}" <<'SH'
+ulimit -c 0
+unshare --user --map-root-user --net /tmp/verify-container-sandbox "$1"
 cd "$(dirname "$(readlink -f /usr/local/bin/codex-security)")"
-exec npm exec --offline -- codex sandbox /usr/bin/true
+codex=$(node -p "require.resolve(process.argv[1])" @openai/codex/bin/codex.js)
+exec node "$codex" sandbox /usr/bin/true
 SH
+done

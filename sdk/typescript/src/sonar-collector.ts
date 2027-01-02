@@ -3,7 +3,7 @@ import { dirname, resolve } from "node:path";
 import { promisify } from "node:util";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
-  boundSonarWorktree,
+  boundGitWorktree,
   sonarRepositoryForRemote,
   requireMatchingRepository,
 } from "./external-findings-local.js";
@@ -14,7 +14,9 @@ import { array, record, relativePath, requiredText } from "./scanner-import.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 import {
   completeSonarPages,
+  matchesSonarPage,
   mergeSonarIssueScope,
+  sonarPagingSchema,
   type SonarCapture,
 } from "./sonar-findings.js";
 import { gitOutput } from "./targets.js";
@@ -22,7 +24,6 @@ import {
   inspectTrustedExecutable,
   resolveTrustedExecutable,
 } from "./trusted-executable.js";
-import { isSafeNonNegativeInteger } from "./value.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -96,7 +97,7 @@ async function checkoutOrigin(
 ): Promise<string | undefined> {
   try {
     if (
-      !(await boundSonarWorktree(
+      !(await boundGitWorktree(
         options.cwd,
         protectedRoots,
         options.environment,
@@ -108,11 +109,7 @@ async function checkoutOrigin(
       options.cwd,
       ["remote", "get-url", "--", "origin"],
       options.signal,
-      undefined,
-      undefined,
-      "utf8",
-      protectedRoots,
-      options.environment,
+      { protectedRoots, sourceEnvironment: options.environment },
     );
     return sonarRepositoryForRemote(origin);
   } catch {
@@ -346,7 +343,7 @@ export async function collectSonarIssues(
   runSonar?: SonarCommand,
 ): Promise<SonarCapture> {
   const suppliedEnvironment = options.environment ?? process.env;
-  const environment: NodeJS.ProcessEnv = Object.create(null);
+  const environment = Object.create(null) as NodeJS.ProcessEnv;
   for (const name in suppliedEnvironment)
     environment[name] = suppliedEnvironment[name];
   options = { ...options, cwd: resolve(options.cwd), environment };
@@ -467,31 +464,26 @@ export async function collectSonarIssues(
     if (batch.size) query.set("issues", [...batch].join(","));
     else query.set("issueStatuses", "OPEN,CONFIRMED");
     const queryPages: Record<string, unknown>[] = [];
+    let first;
     for (let index = 1; ; index++) {
       options.signal?.throwIfAborted();
       query.set("p", String(index));
       const page = await get(issueSearchPath, query);
       const issues = array(page["issues"], "Sonar issues");
-      const paging = record(page["paging"], "Sonar paging");
-      const size = paging["pageSize"],
-        total = paging["total"];
-      if (
-        paging["pageIndex"] !== index ||
-        !isSafeNonNegativeInteger(size) ||
-        size === 0 ||
-        !isSafeNonNegativeInteger(total) ||
-        (!issues.length && index * size < total)
-      ) {
+      const { data: paging } = sonarPagingSchema.safeParse(
+        record(page["paging"], "Sonar paging"),
+      );
+      if (!paging || !matchesSonarPage(paging, index, issues.length, first))
         throw new CodexSecurityError(
-          `Incomplete pagination in Sonar issues page ${index}.`,
+          `Incomplete pagination in Sonar issues page ${index}. Check paging and issue counts.`,
         );
-      }
-      queryPages.push(page);
-      if (total > 10_000)
+      if (paging.total > 10_000)
         throw new CodexSecurityError(
           "Sonar issue search returns at most 10,000 results. Narrow the selection with --sonar-issue KEY or select a different branch or pull request.",
         );
-      if (index * size >= total) break;
+      first ??= paging;
+      queryPages.push(page);
+      if (index * paging.pageSize >= paging.total) break;
     }
 
     for (const { issues } of completeSonarPages(queryPages)) {
