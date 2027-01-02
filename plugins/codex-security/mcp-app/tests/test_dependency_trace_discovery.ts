@@ -175,6 +175,103 @@ async function submoduleFixture(t: TestContext) {
   return { root, name, sub };
 }
 
+test("an embedded checkout and a submodule with separate metadata own their manifests", async (t) => {
+  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  const root = await testDirectories(t).create("trace-embedded-");
+  fixtureGit(root, ["init", "-q"]);
+  await writeSources(root, {
+    ".gitignore": "Cargo.lock\n",
+    "Cargo.lock": "codec",
+  });
+  for (const name of ["embedded", "separate"]) {
+    const sub = join(root, name);
+    await writeSources(sub, {
+      "Cargo.lock": "codec",
+      ".gitignore": "requirements/\n",
+      "requirements/base.txt": "codec",
+      "requirements/local.txt": "codec",
+    });
+    fixtureGit(sub, [
+      "init",
+      "-q",
+      ...(name === "separate"
+        ? ["--separate-git-dir", join(root, ".metadata")]
+        : []),
+    ]);
+    fixtureGit(sub, ["add", "-f", "Cargo.lock", "requirements/base.txt"]);
+    if (name === "separate") {
+      fixtureGit(sub, [
+        "-c",
+        "commit.gpgSign=false",
+        "commit",
+        "-qm",
+        "Dependency",
+      ]);
+      fixtureGit(root, ["submodule", "add", "-q", "./local-repo", name]);
+    }
+  }
+  const provider = localProvider(root);
+  for (const path of [".", "embedded", "separate"]) {
+    const result = await provider.run(
+      { kind: "manifests", path, package: "codec" },
+      signal,
+    );
+    assert.equal(result.complete, true, result.reason);
+    const expected = path === "." ? ["embedded", "separate"] : [path];
+    assert.deepEqual(
+      result.textMatches?.map((hit) => hit.source).sort(),
+      expected.flatMap((dir) => [
+        dir + "/Cargo.lock",
+        dir + "/requirements/base.txt",
+      ]),
+    );
+  }
+});
+
+test("the parent match survives a deadline while checking a submodule", async (t) => {
+  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  const { root, name } = await submoduleFixture(t);
+  const checkout = openTraceCheckout(root);
+  const tracer = createDependencyTracer(root, createProvider(checkout), 1);
+  t.after(() => tracer.close());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const openFile = checkout.readRoot.openFile.bind(checkout.readRoot);
+  t.mock.method(checkout.readRoot, "openFile", (path: string) => {
+    if (path === name + "/.git") t.mock.timers.tick(5000);
+    return openFile(path);
+  });
+  const response = traceResponse(
+    await tracer.trace({ package: "codec", max_hops: 1, time_budget_ms: 5000 }),
+  );
+  assert.deepEqual(response.coverage.limits, ["time budget"]);
+  assert.deepEqual(
+    response.textMatches.map((hit) => hit.source),
+    ["requirements.txt"],
+  );
+});
+
+test("case-insensitive Git negations restore visible requirements", async (t) => {
+  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  const root = await testDirectories(t).create("trace-negation-");
+  fixtureGit(root, ["init", "-q"]);
+  fixtureGit(root, ["config", "core.ignorecase", "true"]);
+  await writeSources(root, {
+    ".gitignore": "*.txt\n!BASE.TXT\n!REQUIREMENTS.TXT\n",
+    "requirements/base.txt": "redis",
+    "requirements/local.txt": "redis",
+    "requirements.txt": "redis",
+  });
+  const result = await localProvider(root).run(
+    { kind: "manifests", path: ".", package: "redis" },
+    signal,
+  );
+  assert.equal(result.complete, true, result.reason);
+  assert.deepEqual(result.textMatches?.map((hit) => hit.source).sort(), [
+    "requirements.txt",
+    "requirements/base.txt",
+  ]);
+});
+
 test("initialized submodules use their own ignores, index and worktree for discovery", async (t) => {
   if (!rg || !(await available("git"))) return t.skip("rg and git required");
   const { root, name } = await submoduleFixture(t);
@@ -264,6 +361,23 @@ test("a conflicted parent index cannot cause a nested checkout to be searched tw
     ).length,
     1,
   );
+});
+
+test("a gitfile cannot borrow an ordinary sibling checkout's index", async (t) => {
+  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  const { root, sub, name } = await submoduleFixture(t);
+  const sibling = join(root, "ordinary");
+  await writeSources(sibling, { "private/dev-requirements.txt": "other" });
+  fixtureGit(sibling, ["init", "-q"]);
+  fixtureGit(sibling, ["add", "."]);
+  await rm(join(sub, ".git"));
+  await writeFile(join(sub, ".git"), `gitdir: ${join(sibling, ".git")}\n`);
+  const result = await localProvider(root).run(
+    { kind: "manifests", path: name, package: "codec" },
+    signal,
+  );
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.textMatches ?? [], []);
 });
 
 test("a redirected submodule cannot use a sibling's index to publish ignored files", async (t) => {

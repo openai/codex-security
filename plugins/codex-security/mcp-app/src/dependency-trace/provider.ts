@@ -209,7 +209,7 @@ function decodePaths(bytes: Buffer, include?: (path: string) => boolean) {
 }
 
 type GrepMode = "grep" | "files" | "discovery";
-type GitMode = "list" | "check-ignore" | "gitlinks";
+type GitMode = "list" | "check-ignore" | "gitlinks" | "untracked";
 
 async function invoke(
   tool: TrustedExecutable,
@@ -272,15 +272,20 @@ async function invoke(
       stop();
     }
   }
-  // A staged index can be large. Retain only gitlink records, even when
-  // a NUL-delimited record is split across stdout chunks.
+  // Keep only checkout boundaries from large Git listings. A NUL-delimited
+  // record may span stdout chunks.
   let partial = Buffer.alloc(0);
   child.stdout!.on("data", (chunk: Buffer) => {
-    if (mode !== "gitlinks") return collect(output, chunk);
+    if (mode !== "gitlinks" && mode !== "untracked")
+      return collect(output, chunk);
     const data = partial.length ? Buffer.concat([partial, chunk]) : chunk;
     let offset = 0;
     for (let end; (end = data.indexOf(0, offset)) !== -1; offset = end + 1) {
-      if (data.toString("ascii", offset, offset + 7) === "160000 ")
+      if (
+        mode === "gitlinks"
+          ? data.toString("ascii", offset, offset + 7) === "160000 "
+          : data[end - 1] === "/".charCodeAt(0)
+      )
         output.push(Buffer.from(data.subarray(offset, end + 1)));
     }
     partial = Buffer.from(data.subarray(offset));
@@ -329,7 +334,8 @@ async function invoke(
         stderr:
           Buffer.concat(errors).toString().trim() || "File discovery failed.",
       };
-    const index = mode === "list" || mode === "gitlinks";
+    const index =
+      mode === "list" || mode === "gitlinks" || mode === "untracked";
     if (!truncated && code !== 0 && !(mode && !index && code === 1))
       throw new Error(
         [
@@ -772,53 +778,66 @@ export function localProvider(
     );
   }
 
-  // A parent index records a submodule directory, never its files. Walk only
-  // gitlinks that intersect the requested scope, and keep each index and its
-  // ignore rules together. Never follow .gitmodules URLs or initialize a repo.
-  async function submodules(
+  // Git lists indexed submodules as gitlinks and untracked embedded
+  // repositories as directory entries with a trailing slash. Keep the
+  // listings separate so a filename can never impersonate an index record.
+  async function nestedCheckouts(
     git: TrustedExecutable,
     repository: string,
     path: string,
     signal: AbortSignal,
+    report: (error: unknown) => void,
   ) {
-    let ignoreCase: Buffer;
-    const query = gitlinkQuery(
-      repository,
-      checkoutPath(repository, path) || ".",
-      () => ignoreCase,
-      true,
-    );
-    const index = await gitQuery(
-      git,
-      repository,
-      query.args,
-      signal,
-      "gitlinks",
-    );
+    const scope = checkoutPath(repository, path) || ".";
+    const query = gitlinkQuery(repository, scope, () => config.stdout, true);
+    const [index, untracked, config] = await Promise.all([
+      gitQuery(git, repository, query.args, signal, "gitlinks"),
+      gitQuery(
+        git,
+        repository,
+        [
+          "--literal-pathspecs",
+          "ls-files",
+          "--others",
+          "--exclude-standard",
+          "-z",
+          "--",
+          scope,
+        ],
+        signal,
+        "untracked",
+      ),
+      gitQuery(
+        git,
+        repository,
+        ["config", "--bool", "core.ignorecase"],
+        signal,
+        "grep",
+      ),
+    ]);
     const links = decodePaths(index.stdout);
-    const problem = links.reason || index.stderr?.trim();
-    if (problem || index.truncated)
-      throw new Error(problem || "Could not list Git submodules.");
-    if (!links.paths.size) return [];
-    ({ stdout: ignoreCase } = await gitQuery(
-      git,
-      repository,
-      ["config", "--bool", "core.ignorecase"],
-      signal,
-      "grep",
-    ));
+    const embedded = decodePaths(untracked.stdout);
+    const problem = links.reason || embedded.reason || index.stderr?.trim();
+    if (problem || index.truncated || untracked.truncated)
+      throw new Error(problem || "Could not list nested checkouts.");
+    if (untracked.stderr?.trim()) report(new Error(untracked.stderr.trim()));
     const children = new Set(
       Array.from(query.entries([...links.paths]), ({ child }) => child),
     );
+    for (const name of embedded.paths) children.add(resolve(repository, name));
     // During a merge, different stages can contain overlapping gitlinks.
     // Only the nearest checkout can tell us which deeper links are active.
-    return [...children].filter((child) => {
+    const nearest = [...children].filter((child) => {
       if (child === repository || !isWithin(repository, child))
         throw new Error("Invalid submodule path.");
       for (let dir = dirname(child); dir !== repository; dir = dirname(dir))
         if (children.has(dir)) return false;
       return true;
     });
+    return {
+      children: new Set(nearest),
+      ignoreCase: config.stdout.toString().trim() === "true",
+    };
   }
 
   async function gitPath(
@@ -853,13 +872,19 @@ export function localProvider(
     if (!info && !readRoot.readDirectory(toRelative(child)).length) return;
     let metadata = marker;
     if (info?.isFile()) {
-      // An absorbed submodule's gitfile names a directory under its parent's
-      // Git metadata. A linked worktree can keep that metadata elsewhere.
+      // Absorbed submodules can live under a linked worktree's external
+      // metadata. Separate Git directories must stay inside the checkout.
+      // An ordinary sibling's .git has no core.worktree, so rev-parse
+      // alone would accept the caller's working directory for that index.
       const pointer = decodeUtf8(snapshot(marker)).replace(/[\r\n]+$/u, "");
       if (!pointer.startsWith("gitdir: "))
         throw new Error("Invalid Git metadata.");
       metadata = resolve(child, pointer.slice("gitdir: ".length));
-      if (!isWithin(modules, metadata))
+      if (
+        !isWithin(modules, metadata) &&
+        (!isWithin(root, metadata) ||
+          basename(metadata).toLowerCase() === ".git")
+      )
         throw new Error("Unexpected submodule Git directory.");
     }
     if (
@@ -886,79 +911,78 @@ export function localProvider(
     path: string;
     verify: () => void;
     walk: boolean;
+    ignoreCase: boolean;
+    children: Set<string>;
   };
 
-  async function discoveryRoots(
+  // Publish the parent's verified matches before inspecting its children.
+  // A failed child never falls back to the outer index or ignore rules.
+  async function* discoveryRoots(
     location: Awaited<ReturnType<typeof target>>,
     git: TrustedExecutable | undefined,
     signal: AbortSignal,
     report: (error: unknown) => undefined,
   ) {
-    const roots: SearchRoot[] = [];
-    // Keep failed and inactive gitlinks in this map. Their paths must never
-    // fall back to the parent repository's index or ignore rules.
-    const boundaries = new Map<string, SearchRoot | undefined>();
-    async function visit(
+    async function* visit(
       repository: string,
       git: TrustedExecutable | undefined,
       verify: () => void,
-      walk: boolean,
-    ) {
+      inheritedCase?: boolean,
+    ): AsyncGenerator<SearchRoot> {
       verify();
       const path = isWithin(repository, location.path)
         ? location.path
         : repository;
-      const children = git
-        ? await submodules(git, repository, path, signal)
-        : [];
+      const { children, ignoreCase } = git
+        ? await nestedCheckouts(git, repository, path, signal, report)
+        : { children: new Set<string>(), ignoreCase: false };
       verify();
-      const enclosing = children.some((child) => isWithin(child, path));
+      const enclosing = [...children].some((child) => isWithin(child, path));
       let ignoredChildren: Set<string> | undefined;
       if (!enclosing) {
-        // An explicit nested search must not bypass an ignored ancestor.
         const ignored =
           !!git &&
           path !== repository &&
           (await gitIgnoredPaths(git, repository, [path], signal)).has(path);
-        const context = {
+        // A parent walk is reusable only with the same ignore case rules.
+        yield {
           git,
           repository,
           path,
           verify,
-          walk: walk && !ignored,
+          walk: inheritedCase !== ignoreCase && !ignored,
+          children,
+          ignoreCase,
         };
-        roots.push(context);
-        boundaries.set(repository, context);
-        // Ripgrep descends into visible gitlinks. If this optimization fails,
-        // walk each verified checkout separately and retain the parent's hits.
-        if (git && !ignored && children.length)
+        if (git && !ignored && children.size)
           ignoredChildren = await gitIgnoredPaths(
             git,
             repository,
-            children,
+            [...children],
             signal,
           ).catch(report);
       }
-      if (!git || !children.length) return;
+      if (!git || !children.size) return;
       const metadata =
         git.environment.GIT_DIR ??
         (await gitPath(git, repository, "--absolute-git-dir", signal));
       const modules = join(metadata, "modules");
       for (const child of children) {
         signal.throwIfAborted();
-        boundaries.set(child, undefined);
         try {
           const nested = await checkoutTarget(checkout, toRelative(child));
           const tool = await submoduleGit(git, modules, child, signal);
           if (tool)
-            await visit(
+            yield* visit(
               child,
               tool,
               () => {
                 verify();
                 nested.verify();
               },
-              ignoredChildren?.has(child) ?? true,
+              ignoredChildren && !ignoredChildren.has(child)
+                ? ignoreCase
+                : undefined,
             );
         } catch (error) {
           report(
@@ -969,16 +993,15 @@ export function localProvider(
         }
       }
     }
-    await visit(root, git, location.verify, true);
-    function owner(file: string) {
-      if (boundaries.size === 1) return roots[0];
-      for (let current = file; current !== root; current = dirname(current)) {
-        if (boundaries.has(current)) return boundaries.get(current);
-        if (dirname(current) === current) return;
-      }
-      return boundaries.get(root);
+    yield* visit(root, git, location.verify);
+  }
+
+  function childCheckout({ repository, children }: SearchRoot, file: string) {
+    if (!children.size) return;
+    for (let dir = dirname(file); dir !== repository; dir = dirname(dir)) {
+      if (children.has(dir)) return dir;
+      if (dir === dirname(dir)) throw new Error("Invalid discovery path.");
     }
-    return { roots, owner };
   }
 
   // Git and ripgrep can disagree about case and configured ignore files.
@@ -1090,7 +1113,7 @@ export function localProvider(
 
   async function searchRequirements(
     paths: Set<string>,
-    { path, verify }: Awaited<ReturnType<typeof target>>,
+    { path, verify }: SearchRoot,
     needle: string,
     signal: AbortSignal,
     onMatch: (source: string) => void,
@@ -1138,7 +1161,7 @@ export function localProvider(
   // passing repository-controlled filenames back to ripgrep.
   async function searchTrackedFiles(
     paths: string[],
-    { path: dir, verify }: Awaited<ReturnType<typeof target>>,
+    { path: dir, verify }: SearchRoot,
     searchArgs: string[],
     onMatch: (path: string) => void,
     signal: AbortSignal,
@@ -1615,14 +1638,6 @@ export function localProvider(
           // Only the checkout root can be searched if the Git check fails.
           if (path !== root && gitUnavailable)
             return empty([...gaps].join(" "));
-          const checked = await discoveryRoots(
-            location,
-            git,
-            signal,
-            noteGap,
-          ).catch(noteGap);
-          if (!checked) return empty([...gaps].join(" "));
-          const { roots, owner } = checked;
           // A symbol search only scans supported source. Dependency discovery
           // reads known manifests and can point to imports in source files.
           const searchSources = scope.kind === "search";
@@ -1645,20 +1660,25 @@ export function localProvider(
             ...(symbolSearch ? [] : [MANIFEST_GLOB]),
             ...(searchSources ? [sourceGlob] : []),
           ];
+          // Share a ripgrep walk across visible checkouts. Hold child paths
+          // until the matching checkout has verified its own Git metadata.
+          const pending = new Map<string, string[]>();
           async function discover(
+            context: SearchRoot,
             args: string[],
             include?: (name: string) => boolean,
-            onMatch?: (name: string) => void,
           ) {
-            const paths = new Set<string>();
-            for (const { path, walk, verify } of roots) {
-              if (!walk) continue;
-              verify();
+            const { path, walk, verify, repository, git, ignoreCase } = context;
+            verify();
+            let candidates = pending.get(repository) ?? [];
+            pending.delete(repository);
+            if (walk) {
               const { stdout, truncated, stderr } = await grep(
                 [
                   "--null",
                   "--hidden",
                   ...(git ? ["--no-ignore-dot"] : []),
+                  ...(ignoreCase ? ["--ignore-file-case-insensitive"] : []),
                   "--glob",
                   "!.git",
                   ...args,
@@ -1674,30 +1694,23 @@ export function localProvider(
                 ? "File discovery did not finish."
                 : stderr || listing.reason;
               if (reason) gaps.add(reason);
-              for (const [context, files] of Map.groupBy(
-                listing.paths,
-                owner,
-              )) {
-                if (!context) continue;
-                context.verify();
-                const excluded = context.git
-                  ? await gitIgnoredPaths(
-                      context.git,
-                      context.repository,
-                      files,
-                      signal,
-                    ).catch(noteGap)
-                  : new Set<string>();
-                if (!excluded) continue;
-                context.verify();
-                for (const file of files) {
-                  if (excluded.has(file) || paths.has(file)) continue;
-                  paths.add(file);
-                  onMatch?.(file);
-                }
-              }
+              candidates = [...listing.paths];
             }
-            return paths;
+            const groups = Map.groupBy(candidates, (file) =>
+              childCheckout(context, file),
+            );
+            for (const [child, paths] of groups)
+              if (child) pending.set(child, paths);
+            const local = groups.get(undefined) ?? [];
+            if (!git || !local.length) return local;
+            const excluded = await gitIgnoredPaths(
+              git,
+              repository,
+              local,
+              signal,
+            ).catch(noteGap);
+            verify();
+            return excluded ? local.filter((file) => !excluded.has(file)) : [];
           }
 
           const result = complete([]);
@@ -1706,109 +1719,125 @@ export function localProvider(
           const omissionFor = supported
             ? discoveryScope?.createFilter(symbolSearch)
             : undefined;
-          const files = new Set<string>();
-          // Record verified hits before awaiting any other file. Only retained
-          // structural matches can launch an analyzer or a catalog lookup.
-          function record(file: string) {
+          function publishMatch(file: string) {
             const source = toRelative(file);
             const omission = omissionFor?.(source);
-            if (omission) return publish(omission);
+            if (omission) {
+              publish(omission);
+              return false;
+            }
             if (!terms) publish({ source, text: needle });
-            if (supported && (symbolSearch || isDependencyManifest(file)))
-              files.add(file);
+            return true;
           }
 
-          async function trackedIgnored() {
+          async function trackedIgnored(context: SearchRoot) {
             const paths = new Set<string>();
-            for (const context of roots) {
-              const { git, repository, path, verify } = context;
-              if (!git) continue;
-              verify();
-              const tracked = await listGitFiles(
-                git,
-                repository,
-                "--ignored",
-                [checkoutPath(repository, path) || "."],
-                signal,
-              ).catch(noteGap);
-              if (!tracked) continue;
-              verify();
-              const ignored = decodePaths(tracked.stdout, (name) => {
-                if (searchSources && isTraceSourceFile(name)) return true;
-                if (symbolSearch) return false;
-                const file = basename(name);
-                return (
-                  manifestNames.has(file) ||
-                  manifestWildcard.test(file) ||
-                  inRequirementsDirectory(toRelative(resolve(repository, name)))
-                );
-              });
-              const reason = tracked.truncated
-                ? "Tracked ignored file listing did not finish."
-                : tracked.stderr?.trim() || ignored.reason;
-              if (reason) gaps.add(reason);
-              for (const name of ignored.paths) {
-                const absolute = resolve(repository, name);
-                if (isWithin(path, absolute) && owner(absolute) === context)
-                  paths.add(absolute);
-              }
+            const { git, repository, path, verify } = context;
+            if (!git) return paths;
+            verify();
+            const tracked = await listGitFiles(
+              git,
+              repository,
+              "--ignored",
+              [checkoutPath(repository, path) || "."],
+              signal,
+            ).catch(noteGap);
+            if (!tracked) return paths;
+            verify();
+            const ignored = decodePaths(tracked.stdout, (name) => {
+              if (searchSources && isTraceSourceFile(name)) return true;
+              if (symbolSearch) return false;
+              const file = basename(name);
+              return (
+                manifestNames.has(file) ||
+                manifestWildcard.test(file) ||
+                inRequirementsDirectory(toRelative(resolve(repository, name)))
+              );
+            });
+            const reason = tracked.truncated
+              ? "Tracked ignored file listing did not finish."
+              : tracked.stderr?.trim() || ignored.reason;
+            if (reason) gaps.add(reason);
+            for (const name of ignored.paths) {
+              const absolute = resolve(repository, name);
+              if (isWithin(path, absolute) && !childCheckout(context, absolute))
+                paths.add(absolute);
             }
             return paths;
           }
-          verify();
-          const [direct, tracked] = await Promise.all([
-            discover(
-              [
+          const roots: {
+            context: SearchRoot;
+            structural: string[];
+            trackedSplit: Set<string>;
+          }[] = [];
+          for await (const context of discoveryRoots(
+            location,
+            git,
+            signal,
+            noteGap,
+          )) {
+            const structural: string[] = [];
+            const trackedSplit = new Set<string>();
+            roots.push({ context, structural, trackedSplit });
+            function record(file: string) {
+              if (
+                publishMatch(file) &&
+                supported &&
+                (symbolSearch || isDependencyManifest(file))
+              )
+                structural.push(file);
+            }
+            const [direct, tracked] = await Promise.all([
+              discover(context, [
                 "--files-with-matches",
                 ...globs.map((glob) => `--type-add=included:${glob}`),
                 "--type",
                 "included",
                 ...(terms ? ["--sort", "path"] : []),
                 ...searchArgs,
-              ],
-              undefined,
+              ]),
+              trackedIgnored(context),
+            ]);
+            context.verify();
+            for (const file of direct) {
+              tracked.delete(file);
+              record(file);
+            }
+            const candidates: string[] = [];
+            const namedRequirements = new Set<string>();
+            for (const absolute of tracked) {
+              if (extname(absolute).toLowerCase() !== ".txt")
+                candidates.push(absolute);
+              else if (manifestWildcard.test(basename(absolute)))
+                namedRequirements.add(absolute);
+              else trackedSplit.add(absolute);
+            }
+            // Keep named requirements in the primary lookup, even when
+            // the Git index supplied their names.
+            const namedGap = await searchRequirements(
+              namedRequirements,
+              context,
+              needle,
+              signal,
               record,
-            ),
-            trackedIgnored(),
-          ]);
-          verify();
-          const candidates: string[] = [];
-          const namedRequirements = new Set<string>();
-          const trackedSplit = new Set<string>();
-          for (const absolute of tracked) {
-            if (direct.has(absolute)) continue;
-            if (extname(absolute).toLowerCase() !== ".txt")
-              candidates.push(absolute);
-            else if (manifestWildcard.test(basename(absolute)))
-              namedRequirements.add(absolute);
-            else trackedSplit.add(absolute);
+            );
+            if (namedGap) gaps.add(namedGap);
+            const searchGap = await searchTrackedFiles(
+              candidates,
+              context,
+              searchArgs,
+              record,
+              signal,
+            ).catch(noteGap);
+            if (searchGap) gaps.add(searchGap);
+            context.verify();
           }
-          // Keep named requirements in the primary lookup even when Git
-          // supplied the filenames. Only split files need the extra walk.
-          const namedGap = await searchRequirements(
-            namedRequirements,
-            location,
-            needle,
-            signal,
-            record,
-          );
-          const searchGap = await searchTrackedFiles(
-            candidates,
-            location,
-            searchArgs,
-            record,
-            signal,
-          ).catch((error: Error) => {
-            signal.throwIfAborted();
-            return "Listed file lookup failed: " + error.message.slice(0, 500);
-          });
+          pending.clear();
           verify();
           const reason = [
             !supported &&
               "OpenGrep call matching requires a supported identifier.",
             ...gaps,
-            namedGap,
-            searchGap,
           ]
             .filter(Boolean)
             .join(" ");
@@ -1816,8 +1845,9 @@ export function localProvider(
             result.complete = false;
             result.reason = reason;
           }
+          const files = roots.flatMap(({ structural }) => structural);
           if (terms) {
-            result.next = sourceBatches(scope, [...files].map(toRelative));
+            result.next = sourceBatches(scope, files.map(toRelative));
             return result;
           }
           for (const file of files) {
@@ -1830,11 +1860,11 @@ export function localProvider(
               path: toRelative(file),
             });
           }
-          for (const [context, selected] of Map.groupBy(files, owner)) {
-            if (!context || gitUnavailable) continue;
+          for (const { context, structural } of roots) {
+            if (!structural.length || gitUnavailable) continue;
             context.verify();
             const catalogs = await adjacentCatalogs(
-              selected,
+              structural,
               context,
               signal,
             ).catch((error: Error) => {
@@ -1855,7 +1885,9 @@ export function localProvider(
           }
           if (
             symbolSearch ||
-            (!roots.some(({ walk }) => walk) && !trackedSplit.size)
+            !roots.some(
+              ({ context, trackedSplit }) => context.walk || trackedSplit.size,
+            )
           )
             return result;
 
@@ -1864,29 +1896,29 @@ export function localProvider(
             gaps.clear();
             // A positive glob would override ignores. List filenames only,
             // then check the checkout-relative directory before opening files.
-            const paths = await discover(
-              [
-                "--files",
-                "--type-add=textfile:*.txt",
-                "--type=textfile",
-                `--type-add=known:${MANIFEST_GLOB}`,
-                "--type-not=known",
-              ],
-              (name) => inRequirementsDirectory(toRelative(name)),
-            );
-            verify();
-            for (const tracked of trackedSplit) paths.add(tracked);
-            const splitGap = await searchRequirements(
-              paths,
-              location,
-              needle,
-              signal,
-              record,
-              trackedSplit,
-            );
-            const reason = [result.reason, ...gaps, splitGap]
-              .filter(Boolean)
-              .join(" ");
+            for (const { context, trackedSplit } of roots) {
+              const paths = await discover(
+                context,
+                [
+                  "--files",
+                  "--type-add=textfile:*.txt",
+                  "--type=textfile",
+                  `--type-add=known:${MANIFEST_GLOB}`,
+                  "--type-not=known",
+                ],
+                (name) => inRequirementsDirectory(toRelative(name)),
+              );
+              const splitGap = await searchRequirements(
+                new Set([...paths, ...trackedSplit]),
+                context,
+                needle,
+                signal,
+                publishMatch,
+                trackedSplit,
+              );
+              if (splitGap) gaps.add(splitGap);
+            }
+            const reason = [result.reason, ...gaps].filter(Boolean).join(" ");
             return { complete: !reason, ...(reason && { reason }) };
           }
           if (discovery) discovery.defer(finish);
