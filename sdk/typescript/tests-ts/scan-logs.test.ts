@@ -83,6 +83,24 @@ const desktop = {
 const allowMissingRoot = { allowMissingRoot: true };
 
 describe("saved scan logs", () => {
+  test("streams execution events without retaining a second copy", async () => {
+    const home = await temporaryHome();
+    const call = commandEvent("cat a.ts", "read", during);
+    await writeSession(home, "worker", [call]);
+    const events: Record<string, unknown>[] = [];
+    const logs = await readSavedScanLogs(
+      { scanId: "scan", executionThreadIds: ["worker"] },
+      home,
+      {
+        allowMissingRoot: true,
+        onExecutionEvent: (entry) => events.push(entry),
+      },
+    );
+    expect(events).toHaveLength(2);
+    expect(events[1]).toEqual({ threadId: "worker", event: call });
+    expect(logs.events).toEqual([]);
+  });
+
   const call = commandEvent('type "c:/WORK/repo/Src/A.ts"', "call-1", during);
   const observation = (threadId: string, event = call) => ({
     eventKey: observedEventKey(threadId, event)!,

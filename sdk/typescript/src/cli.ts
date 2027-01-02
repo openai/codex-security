@@ -11,6 +11,7 @@ import {
   skillAccessProgram,
 } from "./scan-cyber-access.js";
 import { explicitlyCanceled } from "./scan-executor.js";
+import { refreshObservedFiles } from "./saved-file-observations.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import {
   DUPLICATE_SIGNAL_WINDOW_MS,
@@ -4620,13 +4621,26 @@ export async function main(
               );
               scan["findingsTruncated"] = false;
             }
-            await showHistoryNavigation(
+            const observed = await refreshObservedFiles(
               scan,
+              [
+                codexSecurityCredentialHome(dependencies.environment),
+                configuredCodexHome(dependencies.environment),
+              ],
+              dependencies.runWorkbench,
+            ).catch((error: unknown) => {
+              errorOutput.write(
+                `Could not update observed files read: ${diagnosticLines(error)}\n`,
+              );
+              return scan;
+            });
+            await showHistoryNavigation(
+              observed,
               format,
               requestedId === "latest" ? "latest completed scan" : undefined,
             );
             return {
-              ...scan,
+              ...observed,
               ...(recipe === undefined ? {} : { recipe }),
               ...(parentScanId === undefined ? {} : { parentScanId }),
             };

@@ -12,6 +12,7 @@ import { findingPreviewLimit } from "./collection-filters";
 import { scanFindings } from "./finding-page";
 import { scanContract, scanRecipe, storedDiffTarget } from "./scan-contract";
 import { scanReader } from "./completion-binding";
+import { observedFileSummary } from "./observed-files";
 import { scanFiles } from "./scan-files";
 import { scanProgressResult } from "./scan-progress";
 import {
@@ -153,6 +154,7 @@ export function scanResult(
     contract,
     continuationThreadId: scan.continuation_thread_id,
     ...scanThreadFields(database, scanId),
+    observedFilesRead: observedFileSummary(database, scanId),
     failureMessage: scan.failure_message,
     lifecycle: parseJson(String(lifecycle.snapshot)),
     ...findings,

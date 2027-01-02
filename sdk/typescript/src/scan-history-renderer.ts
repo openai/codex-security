@@ -64,6 +64,7 @@ const historyViews = {
     progress,
     findings: historyFindings,
     coverage: savedScope.nullish(),
+    observedFilesRead: z.object({ count: z.number().nullable() }).optional(),
     severityCounts: record.nullish(),
     artifacts: z.record(z.string(), z.string()).nullish(),
     failureMessage: z.string().nullish(),
@@ -587,6 +588,13 @@ export function renderScanHistory(
     }
     if (typeof filesReviewed === "number" && filesReviewed > 0)
       field("FILES REVIEWED", `${filesReviewed} (recorded paths only)`);
+    const observed = result.observedFilesRead?.count;
+    field(
+      "FILES SHOWN TO MODEL",
+      observed == null
+        ? "unavailable"
+        : `${observed} (saved excerpts, best effort)`,
+    );
     if (recipe?.knowledgeBasePaths?.length)
       field(
         "KNOWLEDGE BASE",

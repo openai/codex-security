@@ -139,6 +139,47 @@ function insertScan(
     .run(id, workspace, target, id);
 }
 
+for (const [version, reader] of [
+  [58, 57],
+  [58, 72],
+  [73, 72],
+] as const) {
+  test(`observed file preview ${version} survives a version ${reader} database upgrade`, (t) => {
+    const db = memory(t, reader);
+    db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(version);
+    const observation = migrations.find((item) => item.version === 97)!;
+    db.exec(observation.statements.join("\n"));
+    db.prepare(
+      "INSERT INTO schema_migrations VALUES (?, ?, 'preview-time')",
+    ).run(version, observation.name);
+    insertScan(db);
+    db.exec(`
+      UPDATE scans SET observed_files_read_at = 'observed';
+      INSERT INTO scan_observed_files VALUES ('scan', 'example.py', 'worker', 'call');
+    `);
+    applyMigrations(db);
+    applyMigrations(db);
+    assertMigrationNames(db, 58, 97);
+    assert.equal(migrationRecord(db, 97)?.applied_at, "preview-time");
+    assert.equal(
+      storedValue(db, "scans", "observed_files_read_at"),
+      "observed",
+    );
+    assert.deepEqual(
+      { ...db.prepare("SELECT * FROM scan_observed_files").get() },
+      {
+        scan_id: "scan",
+        path: "example.py",
+        thread_id: "worker",
+        call_id: "call",
+      },
+    );
+    db.prepare(
+      "SELECT terminal_reviewed_surface_count FROM deep_scan_runs",
+    ).get();
+  });
+}
+
 test("preview fix decisions keep their original migration receipts across upgrades", (t) => {
   const db = memory(t, 90);
   const history = [89, 90].map((v) => migrationRecord(db, v));

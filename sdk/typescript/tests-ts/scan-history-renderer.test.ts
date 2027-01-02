@@ -17,6 +17,27 @@ const show = (fields: JsonObject) =>
   renderScanHistory({ ...scan, ...fields }, "show", plain);
 
 describe("scan history renderer", () => {
+  test.each([0, 3, null])(
+    "keeps observed files (%p) separate from review receipts",
+    (count) => {
+      const output = show({
+        progress: {
+          status: "complete",
+          coverage: { filesReviewed: 1, filesTotal: 20 },
+        },
+        observedFilesRead: {
+          count,
+          observedAt: count === null ? null : "2026-01-01T00:00:00Z",
+        },
+      });
+      expect(output).toContain(
+        `FILES SHOWN TO MODEL  ${count ?? "unavailable"}`,
+      );
+      expect(output).toContain("FILES REVIEWED  1");
+      expect(output).toContain("20 in scope");
+    },
+  );
+
   const showFinding = (validation?: unknown) =>
     renderScanHistory(
       { finding: { severity: "high", title: "Example", validation } },

@@ -34,6 +34,7 @@ interface ScanLogOptions {
   completedAt?: string | null;
   logCompletedAt?: string | null;
   allowMissingRoot?: boolean;
+  onExecutionEvent?: (entry: Record<string, unknown>) => void;
 }
 
 const scanSession = z.object({
@@ -88,9 +89,9 @@ export function savedScanLogBoundaries(scan: ScanLogSource) {
   };
 }
 
-function savedSessions(scan: ScanLogSource) {
+function savedSessions(scan: ScanLogSource, workersOnly: boolean) {
   const links = scan.rolloutSessions;
-  if (!scan.quotaPausedAt || !links) return links;
+  if (!workersOnly || !links) return links;
   // Recover only descendants of dedicated workers, even through expired logs.
   const workers = new Set(scan.executionThreadIds);
   const children = Map.groupBy(links, (link) => link.parentThreadId);
@@ -102,9 +103,13 @@ function savedSessions(scan: ScanLogSource) {
 export function readSavedScanLogs(
   scan: ScanLogSource,
   codexHome: string | readonly string[],
-  options: { allowMissingRoot?: boolean; includeSavedSessions?: boolean } = {},
+  options: Pick<ScanLogOptions, "allowMissingRoot" | "onExecutionEvent"> & {
+    includeSavedSessions?: boolean;
+  } = {},
 ) {
   const threadId = scan.continuationThreadId;
+  // Shared conversations and independent Deep comparisons cannot attribute a read.
+  const workersOnly = Boolean(scan.quotaPausedAt || options.onExecutionEvent);
   if (!threadId && !options.allowMissingRoot) {
     throw new CodexSecurityError(
       `No session is associated with scan ${scan.scanId}.`,
@@ -113,18 +118,22 @@ export function readSavedScanLogs(
   return readScanLogs({
     scanId: scan.scanId,
     // A shared Desktop continuation can contain unrelated turns during a pause.
-    ...(!scan.quotaPausedAt && {
+    ...(!workersOnly && {
       threadId: threadId ?? scan.threadIds?.[0],
       threadIds: scan.threadIds,
     }),
     executionThreadIds: scan.executionThreadIds ?? [],
     codexHome,
     allowMissingRoot: options.allowMissingRoot,
-    scanDirectory: scan.mode === "deep" ? scan.scanDir : undefined,
+    onExecutionEvent: options.onExecutionEvent,
+    scanDirectory:
+      scan.mode === "deep" && !options.onExecutionEvent
+        ? scan.scanDir
+        : undefined,
     startedAt: scan.lifecycle?.startedAt,
     ...savedScanLogBoundaries(scan),
     rolloutSessions: options.includeSavedSessions
-      ? savedSessions(scan)
+      ? savedSessions(scan, workersOnly)
       : undefined,
   });
 }
@@ -275,6 +284,7 @@ export async function readScanLogs(options: ScanLogOptions) {
   }
   for (const parentId of traversed) {
     for (const session of children.get(parentId) ?? []) {
+      if (options.onExecutionEvent && !inWindow(session)) continue;
       if (startsAfterCompletion(session.timestamp, endFor(parentId))) continue;
       if (recovered.has(parentId) && !selected(session.threadId))
         recovered.add(session.threadId);
@@ -297,11 +307,9 @@ export async function readScanLogs(options: ScanLogOptions) {
     }
     sessions.push(session);
   }
-  const { observedPaths, live } = await readActivityPaths(
-    homes,
-    options.scanId,
-    { includeLive: true },
-  );
+  const activities = options.onExecutionEvent
+    ? undefined
+    : await readActivityPaths(homes, options.scanId, { includeLive: true });
   const events: Record<string, unknown>[] = [];
   // Keep the preamble and both boundary turns, even if a scan starts or
   // finishes mid-turn. Another start ends an interrupted turn.
@@ -360,6 +368,12 @@ export async function readScanLogs(options: ScanLogOptions) {
         continue;
       if (taskEnded) inTurn = false;
       if (replaying) continue;
+      // The collector filters individual responses by timestamp. It never needs
+      // to retain a whole turn or the activity hints used by log exports.
+      if (options.onExecutionEvent) {
+        options.onExecutionEvent({ threadId, event });
+        continue;
+      }
       if (
         pendingTurn &&
         logStart !== undefined &&
@@ -383,12 +397,13 @@ export async function readScanLogs(options: ScanLogOptions) {
       }
       let paths: string[] | undefined;
       if (
-        observedPaths.size > 0 &&
+        activities &&
+        activities.observedPaths.size > 0 &&
         event["type"] === "response_item" &&
         isSessionToolCall(payload?.["type"])
       ) {
         const key = observedEventKey(threadId, event);
-        if (key) paths = observedPaths.get(key);
+        if (key) paths = activities.observedPaths.get(key);
       }
       events.push({ threadId, event, ...(paths && { paths }) });
     }
@@ -398,7 +413,7 @@ export async function readScanLogs(options: ScanLogOptions) {
     scanId: options.scanId,
     threadId: options.threadId ?? null,
     sessions: sessions.map(({ threadId, parentThreadId, path }) => {
-      const observed = live.get(threadId);
+      const observed = activities?.live.get(threadId);
       return {
         threadId,
         parentThreadId,

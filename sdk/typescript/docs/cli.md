@@ -1276,6 +1276,18 @@ the first recorded review. In JSON, use `progress.coverage.filesReviewed`.
 The source file count (`filesTotal`) comes from a separate inventory and may be
 an estimate. Avoid using these two counts to calculate a completion percentage.
 
+**Files shown to model** counts distinct repository paths identified in saved
+tool output from the scan's execution threads and their descendants. A partial
+read or search excerpt can count. Directory listings, opaque scripts, and
+ambiguous search output can leave files out. Use review receipts to check
+which reviews finished.
+
+The CLI and SDK save observations when a scan ends. `scans show` refreshes them
+from available local logs. Its JSON field `observedFilesRead` contains `count`
+and the measurement time `observedAt`. A null count means no measurement is
+available. Zero means the logs had no qualifying excerpts. Previously recorded
+paths survive log expiry, resumes, and upgrades from the preview.
+
 When a checkpoint is retained, `checkpoint-head.json` identifies the file in
 `checkpoints/`. In a retained draft or checkpoint, `reviewState.deferred` lists
 unfinished work and `reviewState.openQuestions` lists follow-up questions.

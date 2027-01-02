@@ -66,6 +66,8 @@
     "            THEN 'UPDATE schema_migrations SET version = 71'",
     "        WHEN version IN (48, 50, 63) AND name = 'persist scan log completion boundaries'",
     "            THEN 'UPDATE schema_migrations SET version = 64'",
+    "        WHEN version IN (58, 73) AND name = 'persist observed files from saved tool outputs'",
+    "            THEN 'UPDATE schema_migrations SET version = 97'",
     "        WHEN version IN (58, 59) AND name = 'record classification rubric provenance'",
     "            THEN 'UPDATE schema_migrations SET version = 60'",
     "        WHEN version IN (47, 48, 50, 52, 53, 54) AND name = 'freeze stopped scan checkpoint selections'",
@@ -170,6 +172,8 @@
     "FROM released JOIN json_each(:history) AS history",
     "    ON json_extract(history.value, '$.version') = released.version",
     "WHERE (EXISTS (SELECT 1 FROM schema_migrations WHERE name = 'persist repository identities')",
+    "    OR (released.version = 58 AND EXISTS (SELECT 1 FROM schema_migrations",
+    "        WHERE version = 97 AND name = 'persist observed files from saved tool outputs'))",
     "    OR EXISTS (SELECT 1 FROM pragma_table_info('scans') WHERE name = 'target_git_prefix'))",
     "    AND NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = released.version)",
     "    AND EXISTS (SELECT 1 FROM pragma_table_info(released.table_name) WHERE name = released.column_name);"

@@ -319,6 +319,109 @@ describe("CodexSecurity orchestration", () => {
   });
   afterAll(() => restoreScanLock());
 
+  test.each([false, true])(
+    "persists observed files when scan execution finishes (failed=%p)",
+    async (failed) => {
+      const { root, repository, codexHome, scanDir } = await scanDirectories();
+      const timestamp = "2026-07-26T12:01:00Z";
+      const rollout = await writeUsageSession(
+        codexHome,
+        "thread-1",
+        {},
+        {
+          cwd: repository,
+          timestamp,
+        },
+      );
+      await appendFile(
+        rollout,
+        [
+          {
+            type: "response_item",
+            timestamp,
+            payload: {
+              type: "function_call",
+              name: "exec_command",
+              call_id: "read-source",
+              arguments: JSON.stringify({
+                cmd: "cat src/example.ts",
+                workdir: repository,
+              }),
+            },
+          },
+          {
+            type: "response_item",
+            timestamp,
+            payload: {
+              type: "function_call_output",
+              call_id: "read-source",
+              output:
+                "Wall time: 0.01 seconds\nExit code: 0\nOutput:\nexport const example = 1;\n",
+            },
+          },
+        ]
+          .map((event) => JSON.stringify(event))
+          .join("\n") + "\n",
+      );
+      const observations: unknown[] = [];
+      await using client = TestClient.withDependencies({
+        ...scanRuntimeDependencies(codexHome, scanDir),
+        prepareRuntime: async () => ({
+          ...preparedRuntime(codexHome),
+          environment: { CODEX_CLI_PATH: process.execPath },
+        }),
+        runWorkbench: async (options, args, input) => {
+          if (args[0] === (failed ? "fail-scan" : "complete-scan")) {
+            return {
+              scan: {
+                scanId: "scan_example_001",
+                targetPath: repository,
+                lifecycle: {
+                  startedAt: "2026-07-26T12:00:00Z",
+                  finishedAt: "2026-07-26T12:05:00Z",
+                },
+                continuationThreadId: "thread-1",
+                executionThreadIds: ["thread-1"],
+                progress: {
+                  status: failed ? "failed" : "complete",
+                  updatedAt: "2026-07-26T12:05:00Z",
+                },
+              },
+            };
+          }
+          if (args[0] === "record-observed-files") {
+            expect(args).toEqual(["record-observed-files"]);
+            expect(options.signal).toBeUndefined();
+            observations.push(JSON.parse(input!));
+            return { count: 1, observedAt: timestamp };
+          }
+          return mockWorkbench(args, input);
+        },
+        createCodex: codexFactory(async () => {
+          if (!failed) await copyCompletedScan(root);
+          return { events: failed ? failedEvents() : completedEvents() };
+        }, "thread-1"),
+      });
+
+      const result = client.run(repository);
+      if (failed)
+        await expect(result).rejects.toThrow("Could not draft fixes.");
+      else expect(await result).toMatchObject({ threadId: "thread-1" });
+      expect(observations).toEqual([
+        {
+          scanId: "scan_example_001",
+          files: [
+            {
+              path: "src/example.ts",
+              threadId: "thread-1",
+              callId: "read-source",
+            },
+          ],
+        },
+      ]);
+    },
+  );
+
   test("points the workbench at the managed home while honoring an explicit usage database", async () => {
     const { root, repository, scanDir } = await scanDirectories();
     const state = join(root, "state");

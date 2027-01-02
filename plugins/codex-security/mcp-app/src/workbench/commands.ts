@@ -69,6 +69,7 @@ import {
   isCompletionCommand,
   stopScan,
 } from "./scan-completion";
+import { recordObservedFiles } from "./observed-files";
 import { readScanUsage } from "./scan-usage";
 import { finalizeScanUsage } from "./usage-completion";
 import { recoverResults } from "./scan-recovery";
@@ -202,6 +203,7 @@ export async function dispatchWorkbench(
     "list-external-finding-publications": () =>
       run(listExternalFindingPublications, historyLookup),
     "restore-cli-scan-archive": () => run(restoreArchive, deferred),
+    "record-observed-files": () => runTimestamped(recordObservedFiles),
     "local-dedupe": () => runTimestamped(localDedupe),
     "store-external-findings": () => runTimestamped(storeExternalFindings),
     "record-external-finding-publications": () =>

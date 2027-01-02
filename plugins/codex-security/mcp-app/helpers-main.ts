@@ -125,6 +125,8 @@ const directHelp: Record<string, string> = {
     "Usage: store-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.groups containing arrays of finding IDs.",
   "list-dedupe-groups":
     "Usage: list-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.findingId.",
+  "record-observed-files":
+    "Usage: record-observed-files\nReads stateDirectory, payload.scanId and payload.files from JSON on stdin.",
   "get-scan-progress":
     "Usage: get-scan-progress\nReads stateDirectory and payload.scanId from JSON on stdin. Returns current progress.",
   "severity-classification":

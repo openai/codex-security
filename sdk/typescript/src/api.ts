@@ -157,7 +157,8 @@ import {
 } from "./scan-measurement.js";
 import { ScanProgressTracker, type DeepScanProgress } from "./scan-progress.js";
 import { FindingUpdateTracker, type FindingUpdate } from "./finding-updates.js";
-import { findScanSession } from "./scan-logs.js";
+import { findScanSession, scanLogSource } from "./scan-logs.js";
+import { refreshObservedFiles } from "./saved-file-observations.js";
 import {
   DIRECT_DEEP_SCAN_CONTROL_USAGE,
   deepScanParentToolOverrides,
@@ -2383,12 +2384,34 @@ export class CodexSecurity {
         : signal.aborted
           ? ("interrupted" as const)
           : null;
+    // Completion and stop replies already carry the registered thread IDs and
+    // log boundaries. A second history lookup could pick up a later resume.
+    const observeFiles = async (
+      scanId: string,
+      settings: WorkbenchCommandOptions,
+      value: unknown,
+    ) => {
+      if (!scanSession) return;
+      try {
+        const scan = scanLogSource.safeParse(value).data;
+        if (scan?.scanId !== scanId) return;
+        await refreshObservedFiles(
+          scan,
+          [scanSession.runtime.codexHome],
+          (args, input) =>
+            workbench({ ...settings, signal: undefined }, args, input),
+        );
+      } catch (error) {
+        warnFailure("update observed files read", error);
+      }
+    };
     const finalizeScanUsage = async (
       scanId: string,
       workbenchOptions: WorkbenchCommandOptions,
       completedScan: unknown,
       turnStatus: "completed" | "failed" | "interrupted",
     ): Promise<void> => {
+      await observeFiles(scanId, workbenchOptions, completedScan);
       const usage = asRecord(asRecord(completedScan)?.["usage"]);
       const usageCompletion = asRecord(usage?.["completion"]);
       if (
@@ -3477,6 +3500,7 @@ export class CodexSecurity {
         );
         activeScan = null;
         const stopped = asRecord(completion["scan"]);
+        await observeFiles(scanId, workbenchOptions, stopped);
         notifyScanLifecycle(options, stopped);
         notifyCompletionWarnings(options, completion, undefined);
         const limit = asRecord(resumeRegistration["recipe"])?.["maxCostUsd"];
@@ -4735,7 +4759,7 @@ export class CodexSecurity {
           }).catch(() => undefined);
         }
         try {
-          await stopRegisteredScan(
+          const stopped = await stopRegisteredScan(
             workbench,
             activeScan,
             options,
@@ -4747,6 +4771,7 @@ export class CodexSecurity {
                 : undefined),
             observedPhase,
           );
+          await observeFiles(activeScan.id, activeScan.options, stopped);
           activeScan = null;
         } catch {}
       }
@@ -7463,7 +7488,7 @@ async function stopRegisteredScan(
   error: unknown,
   cost?: Readonly<ScanCost> | ReturnType<typeof measuredScanCost>,
   observedPhase?: ObservedScanPhase,
-): Promise<void> {
+) {
   const cleanupOptions = { ...activeScan.options, signal: undefined };
   const stopArgs = cost ? ["--cost-json", JSON.stringify(cost)] : [];
   if (observedPhase)
@@ -7486,7 +7511,7 @@ async function stopRegisteredScan(
       if (isRecord(results) && results["scanId"] === activeScan.id)
         notifyScanLifecycle(options, results, true);
       else observeSettledScan(options, activeScan);
-      return;
+      return results;
     } catch (cause) {
       // Older external workbenches can only persist cost on a failed scan.
       if (
@@ -7504,6 +7529,7 @@ async function stopRegisteredScan(
     ...stopArgs,
   ]);
   notifyScanLifecycle(options, failed["scan"], true);
+  return failed["scan"];
 }
 
 function observeSettledScan(
