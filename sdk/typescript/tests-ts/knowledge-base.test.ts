@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { git } from "./git-fixture.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import {
   chmod,
@@ -113,7 +113,7 @@ test.each(["linked", "initialized", "independent"] as const)(
     const directory = join(root, ".GIT"),
       marker = join(root, ".git");
     if (kind === "initialized") {
-      execFileSync("git", ["init", "--quiet", "--template=", root]);
+      git(root, "init", "--quiet", "--template=");
       await filesystem.rename(marker, directory);
     }
     const metadata = await source(
@@ -415,6 +415,14 @@ test.each([
     "Main-before Text-box guidance.\nMain-after\n",
   ],
   [
+    "stray text-box field markers and a repeated outer separator",
+    '<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:t>Hidden</w:t>' +
+      '<w:txbxContent><w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/></w:txbxContent>' +
+      '<w:t>Also hidden</w:t><w:fldChar w:fldCharType="separate"/><w:t>Keep </w:t>' +
+      '<w:fldChar w:fldCharType="separate"/><w:t>both</w:t><w:fldChar w:fldCharType="end"/></w:r></w:p>',
+    "Keep both\n",
+  ],
+  [
     "independent fields in sibling text boxes",
     "<w:p><w:r><w:t>Main-before </w:t></w:r>" +
       '<w:r><w:pict xmlns:v="urn:schemas-microsoft-com:vml"><v:rect id="TextBox1" style="width:180pt;height:72pt"><v:textbox><w:txbxContent>' +
@@ -542,25 +550,36 @@ test.each([
 
 test("rejects inconsistent DOCX sizes and truncated central directories", async () => {
   const xml = "<document>visible</document>";
+  const path = join(await temporaryDirectory(), "size.docx");
   for (const level of [0, 8] as const) {
     const archive = Buffer.from(
       zipSync({ "word/document.xml": strToU8(xml + " ") }, { level }),
     );
+    await writeFile(path, archive);
+    expect(await documents(path)).toEqual(["visible"]);
     const end = archive.length - 22;
     const central = archive.readUInt32LE(end + 16);
     // The prefix alone is valid XML, so a parser would accept truncated output.
-    for (const size of [xml.length, xml.length + 2, 25 * 1024 * 1024 + 1]) {
+    for (const size of [xml.length, xml.length + 2]) {
       const modified = Buffer.from(archive);
       modified.writeUInt32LE(size, central + 24);
       modified.writeUInt32LE(size, 22);
-      const path = await document("size.docx", modified);
+      await writeFile(path, modified);
       await expect(documents(path)).rejects.toThrow("Cannot extract text");
     }
     archive.writeUInt16LE(2, end + 8);
     archive.writeUInt16LE(2, end + 10);
-    const path = await document("count.docx", archive);
+    await writeFile(path, archive);
     await expect(documents(path)).rejects.toThrow("Cannot extract text");
   }
+});
+
+test("rejects a deflated DOCX part just over 25 MiB", async () => {
+  const part = Buffer.alloc(25 * 1024 * 1024 + 1, " ");
+  part.write("<document>visible</document>");
+  const archive = zipSync({ "word/document.xml": part }, { level: 1 });
+  const path = await document("oversized.docx", archive);
+  await expect(documents(path)).rejects.toThrow("Cannot extract text");
 });
 
 test("reads only the DOCX document part and rejects ambiguous or corrupt text", async () => {

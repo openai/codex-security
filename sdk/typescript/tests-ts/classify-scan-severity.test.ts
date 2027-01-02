@@ -25,6 +25,7 @@ import { classifySeverity } from "../src/classify-severity.js";
 import { Database } from "bun:sqlite";
 import { loadContract } from "../src/contract.js";
 import { defaultSeverityRubric } from "../src/default-severity-rubric.js";
+import { bundledSeverityRubric } from "../src/severity-rubric.js";
 import type { JsonObject } from "../src/config.js";
 import type { Finding, FindingsDocument } from "../src/models.js";
 import {
@@ -152,21 +153,6 @@ function assessment(finding: Finding, excluded = false) {
 function classifier(finding: Finding, excluded = false) {
   return jsonCodex(() => assessment(finding, excluded));
 }
-
-test("classifies and reads a saved scan with an embedded NUL in its ID", async () => {
-  const prefix = await fixture("imported");
-  prefix.environment["PATH"] = dirname(Bun.which("node")!);
-  const { scanId, classify, readClassification } = await fixture(
-    "imported\0scan",
-    prefix.environment,
-  );
-  const { scanId: classifiedScanId, ...classification } = await classify({
-    codex: recordingClassifier().codex,
-  });
-  expect(classifiedScanId).toBe(scanId);
-  expect(await readClassification(scanId)).toEqual(classification);
-  expect(await prefix.readClassification("imported")).toBeUndefined();
-});
 
 test("latest chooses the newest registered scan in the selected checkout while exact and prefix retain the earlier findings", async () => {
   const first = await savedFixture();
@@ -396,7 +382,9 @@ test("checkpoints each finding, resumes missing work, and reprocesses only the s
   calls.length = 0;
   expect((await classify(options)).assessments[0]!.decision).toBe("excluded");
   expect(calls).toEqual([]);
-  expect((await preparePublication()).issues).toHaveLength(1);
+  expect((await preparePublication()).issues).toMatchObject([
+    { findingId: findings[1]!.findingId, priority: 3 },
+  ]);
 
   control.failOn = findings[0]!.findingId;
   control.failOnRun = 2;
@@ -506,21 +494,22 @@ test("changed rubric, context, or evidence invalidates matching checkpoints", as
     query,
   } = await fixture();
   const { codex, calls } = recordingClassifier();
-  const options = { rubricPath, codex };
+  const options = { rubricPath, codex, classificationRuns: 1 };
+  const ids = findings.map(({ findingId }) => findingId).sort();
   await classify(options);
+  expect(calls.splice(0).sort()).toEqual(ids);
   const originalFindings = query("SELECT * FROM findings ORDER BY id");
-  calls.length = 0;
   await writeFile(rubricPath, "Assign Medium to bounded metadata reads.");
   await classify(options);
-  expect(calls).toHaveLength(6);
+  expect(calls.splice(0).sort()).toEqual(ids);
   const context = join(root, "context.md");
   await writeFile(context, "The system contains operational counters.");
   const withContext = { ...options, knowledgeBasePaths: [context] };
   await classify(withContext);
-  calls.length = 0;
+  expect(calls.splice(0).sort()).toEqual(ids);
   await writeFile(context, "The counters include protected metadata.");
   await classify(withContext);
-  expect(calls).toHaveLength(6);
+  expect(calls.splice(0).sort()).toEqual(ids);
 
   const findingPath = join(scanDirectory, "findings.json");
   const document = await readJson<FindingsDocument>(findingPath);
@@ -528,9 +517,8 @@ test("changed rubric, context, or evidence invalidates matching checkpoints", as
   await writeJson(findingPath, document);
   await reseal(scanDirectory);
   await expect(preparePublication()).rejects.toThrow("does not match");
-  calls.length = 0;
   await classify(withContext);
-  expect(calls).toEqual(Array(3).fill(findings[0]!.findingId));
+  expect(calls).toEqual([findings[0]!.findingId]);
   expect(query("SELECT * FROM findings ORDER BY id")).toEqual(originalFindings);
 });
 
@@ -546,69 +534,59 @@ test("classification refuses to store workflow state inside sealed scan artifact
   ).rejects.toThrow("outside");
 });
 
-test("publishes a saved assessment only until the selection is emptied", async () => {
-  const {
-    environment,
-    scanDirectory,
-    rubricPath,
-    findings,
-    scanId,
-    classify,
-    preparePublication,
-  } = await fixture();
+test("publication prefers explicit assessments, then the saved selection even when empty", async () => {
+  const f = await fixture();
+  const { scanDirectory, rubricPath, findings, preparePublication } = f;
+  const first = findings[0]!;
+  const second = findings[1]!;
   const before = await loadContract(scanDirectory, { pluginRoot: PLUGIN_ROOT });
-  const classification = await classify({
-    findingIds: [findings[1]!.findingId],
+  const classification = await classifySeverity([first], {
     rubricPath,
-    codex: classifier(findings[1]!),
+    codex: classifier(first),
   });
-  expect(classification.scanId).toBe(scanId);
-  expect(classification.assessments).toHaveLength(1);
-  const result = await publishScanInternal(
-    scanDirectory,
-    {
-      ...destination,
-      dryRun: true,
-    },
-    { environment },
-  );
-  expect(result.issues).toHaveLength(1);
-  expect(result.issues![0]).toMatchObject({
-    findingId: findings[1]!.findingId,
-    priority: 3,
-  });
-  expect(result.issues![0]!.title).toContain("[MEDIUM]");
-  expect(result.issues![0]!.description).toContain("**Severity:** HIGH");
-  expect(result.issues![0]!.description).toContain(
-    "Only bounded impact is established.",
-  );
+  async function checkOverride() {
+    expect((await preparePublication({ classification })).issues).toMatchObject(
+      [{ findingId: first.findingId, priority: 3 }],
+    );
+  }
+  await checkOverride();
   expect(
-    await loadContract(scanDirectory, { pluginRoot: PLUGIN_ROOT }),
-  ).toEqual(before);
-  await expect(
-    preparePublication({ findingIds: [findings[0]!.findingId] }),
-  ).rejects.toThrow("missing from");
-  await classify({ findingIds: [] });
-  expect((await preparePublication()).issues).toEqual([]);
-});
-
-test("publication accepts in-memory assessments and exact ID selections", async () => {
-  const { rubricPath, findings, preparePublication } = await fixture();
-  const classification = await classifySeverity([findings[0]!], {
-    rubricPath,
-    codex: classifier(findings[0]!),
-  });
-  expect((await preparePublication({ classification })).issues).toMatchObject([
-    { findingId: findings[0]!.findingId, priority: 3 },
-  ]);
-  const findingId = findings[1]!.findingId;
+    (await preparePublication()).issues.map((issue) => issue.findingId),
+  ).toEqual([first.findingId, second.findingId]);
   expect(
-    (await preparePublication({ findingIds: [findingId] })).issues,
-  ).toMatchObject([{ findingId, priority: 2 }]);
-  expect((await preparePublication()).issues).toHaveLength(2);
+    (await preparePublication({ findingIds: [second.findingId] })).issues,
+  ).toMatchObject([{ findingId: second.findingId, priority: 2 }]);
   await expect(
     preparePublication({ findingIds: ["not-in-scan"] }),
   ).rejects.toThrow("belong");
+
+  const saved = await f.classify({
+    findingIds: [second.findingId],
+    rubricPath,
+    codex: classifier(second),
+  });
+  expect(saved.scanId).toBe(f.scanId);
+  expect(saved.assessments.map((a) => a.findingId)).toEqual([second.findingId]);
+  await checkOverride();
+  const { issues } = await publishScanInternal(
+    scanDirectory,
+    { ...destination, dryRun: true },
+    { environment: f.environment },
+  );
+  expect(issues).toHaveLength(1);
+  const issue = issues![0]!;
+  expect(issue).toMatchObject({ findingId: second.findingId, priority: 3 });
+  expect(issue.title).toContain("[MEDIUM]");
+  expect(issue.description).toContain("**Severity:** HIGH");
+  expect(issue.description).toContain("Only bounded impact is established.");
+  await expect(
+    preparePublication({ findingIds: [first.findingId] }),
+  ).rejects.toThrow("missing from");
+  await f.classify({ findingIds: [] });
+  expect((await preparePublication()).issues).toEqual([]);
+  expect(
+    await loadContract(scanDirectory, { pluginRoot: PLUGIN_ROOT }),
+  ).toEqual(before);
 });
 
 test("failed or canceled reassessment leaves the last successful assessment intact", async () => {
@@ -718,8 +696,7 @@ test("default rubric replaces legacy inherited assessments and respects custom p
   const { rubricPath, scanId, classify, readClassification, query } =
     await fixture();
   const { codex, calls } = recordingClassifier();
-  const options = { codex };
-  await classify(options);
+  await classify({ codex });
   // Recreate the provenance emitted by the former no-rubric inheritance path.
   for (const table of [
     "scan_severity_assessments",
@@ -738,10 +715,10 @@ test("default rubric replaces legacy inherited assessments and respects custom p
     "existing-severity",
   ]);
   calls.length = 0;
-  const result = await classify(options);
+  const result = await classify({ codex });
   expect(calls).toHaveLength(6);
   expect(result.rubricSha256).toBe(sha256(defaultSeverityRubric));
-  expect(result.rubricRevision).toBe(1);
+  expect(result.rubricRevision).toBe(bundledSeverityRubric.revision);
   expect(result.assessments).toMatchObject([
     { source: "rubric", level: "medium" },
     { source: "rubric", level: "medium" },
@@ -752,16 +729,13 @@ test("default rubric replaces legacy inherited assessments and respects custom p
   });
   calls.length = 0;
   query("UPDATE scan_severity_classifications SET rubric_binding_json = NULL");
-  expect((await classify(options)).assessments).toEqual(result.assessments);
+  expect((await classify({ codex })).assessments).toEqual(result.assessments);
   expect(calls).toHaveLength(0);
-  const custom = await classify({
-    ...options,
-    rubricPath,
-  });
+  const custom = await classify({ codex, rubricPath });
   expect(calls).toHaveLength(6);
   expect(custom.rubricSha256).not.toBe(result.rubricSha256);
   calls.length = 0;
-  expect((await classify(options)).rubricSha256).toBe(result.rubricSha256);
+  expect((await classify({ codex })).rubricSha256).toBe(result.rubricSha256);
   expect(calls).toHaveLength(6);
 });
 
@@ -773,16 +747,14 @@ test("saved assessments bind their run count and invalidate changed or unrecorde
     [1, 2],
     [1, 0],
     [10, 20],
-  ]) {
+  ] as const) {
     calls.length = 0;
-    const result = await classify({
-      codex,
-      classificationRuns,
-    });
-    expect(calls).toHaveLength(expectedCalls!);
+    const result = await classify({ codex, classificationRuns });
+    expect(calls).toHaveLength(expectedCalls);
     expect(result.classificationRuns).toBe(classificationRuns);
-    const saved = await readClassification(scanId);
-    expect(saved?.classificationRuns).toBe(classificationRuns);
+    expect((await readClassification(scanId))?.classificationRuns).toBe(
+      classificationRuns,
+    );
   }
   for (const table of [
     "scan_severity_classifications",
@@ -800,19 +772,12 @@ test("saved assessments bind their run count and invalidate changed or unrecorde
   expect((await readClassification(scanId))?.classificationRuns).toBe(3);
   calls.length = 0;
   control.failOn = findings[1]!.findingId;
-  await expect(
-    classify({
-      codex,
-      classificationRuns: 1,
-    }),
-  ).rejects.toThrow("Interrupted model call");
+  const one = { codex, classificationRuns: 1 };
+  await expect(classify(one)).rejects.toThrow("Interrupted model call");
   await expect(readClassification(scanId)).rejects.toThrow("incomplete");
   calls.length = 0;
   control.failOn = "";
-  await classify({
-    codex,
-    classificationRuns: 1,
-  });
+  await classify(one);
   expect(calls).toEqual([findings[1]!.findingId]);
 });
 
@@ -914,43 +879,34 @@ test("retrying a failed result write needs no new model calls", async () => {
   );
 });
 
-test("saved severity replies must identify the requested scan and selected findings", async () => {
-  const { classify, readClassification } = await fixture();
-  const {
-    scanId,
-    assessments,
-    assessedAt,
-    classificationRuns,
-    rubricSha256,
-    knowledgeBaseSha256,
-  } = await classify({
+test("saved severity replies must retain the complete scan ID and selected findings", async () => {
+  const { scanId, classify, environment, readClassification } =
+    await fixture("imported\0scan");
+  environment["PATH"] = dirname(Bun.which("node")!);
+  const { scanId: returned, ...classification } = await classify({
     codex: recordingClassifier().codex,
     classificationRuns: 1,
   });
-  const binding = {
-    assessedAt,
-    classificationRuns: classificationRuns ?? null,
-    rubricSha256,
-    knowledgeBaseSha256,
-  };
-  const rows = assessments.map((item) => ({ ...item, ...binding }));
-  const saved = {
-    ...binding,
-    scanId,
-    assessments: rows,
-    findingIds: rows.map((row) => row.findingId),
-  };
-  const first = rows[0]!;
+  expect(returned).toBe(scanId);
+  expect(await readClassification(scanId)).toEqual(classification);
+  expect(await readClassification("imported")).toBeUndefined();
+
+  const saved = await runtime.runWorkbench(
+    { pluginRoot: PLUGIN_ROOT, environment },
+    ["read-severity-classification"],
+    JSON.stringify({ scanId }),
+  );
+  const first = (saved["assessments"] as JsonObject[])[0]!;
+  const id = classification.assessments[0]!.findingId;
   using workbench = spyOn(runtime, "runWorkbench");
-  workbench.mockResolvedValue({});
-  expect(await readClassification(scanId)).toBeUndefined();
-  workbench.mockResolvedValue({ ...saved, scanId: "other" });
+  workbench.mockResolvedValue({ ...saved, scanId: "imported" });
   await expect(readClassification(scanId)).rejects.toThrow("another scan");
-  for (const fields of [
-    { findingIds: [first.findingId, "other"] },
-    { findingIds: [first.findingId, first.findingId] },
+  const mismatches: JsonObject[] = [
+    { findingIds: [id, "other"] },
+    { findingIds: [id, id], assessments: [first] },
     { assessments: [first, first] },
-  ]) {
+  ];
+  for (const fields of mismatches) {
     workbench.mockResolvedValue({ ...saved, ...fields });
     await expect(readClassification(scanId)).rejects.toThrow("finding ID");
   }

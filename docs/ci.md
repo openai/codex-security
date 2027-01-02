@@ -3,7 +3,8 @@
 This guide covers CI for contributions to Codex Security. For scans in your own
 pipeline, see the [GitHub Action guide](../github-action/README.md). The
 [`node-ci`](../.github/workflows/node-ci.yml) workflow selects jobs from the full
-pull request diff. Static checks and the final `ci` gate always run; the
+pull request diff. Every source run requires static checks. The final `ci`
+gate also reports on PR edits. The
 [selection rules](../.github/scripts/select-ci-checks.mjs) determine which other
 jobs and version matrices run.
 
@@ -24,6 +25,30 @@ SDK shards wait for static checks and a successful package build on opening, reo
 
 The two Linux MCP jobs split the same test files as local MCP testing. Each starts the longest files first on its two Node workers. Refresh the slow-file estimates in [the MCP shard runner](../sdk/typescript/scripts/run-mcp-test-shard.mts) when shard durations drift apart.
 
+## Advisory SDK reports
+
+When the SDK test shards pass on a pull request, the **SDK review reports
+(advisory)** job compares GitHub's test merge with its first parent, the
+target branch revision used for the run. Open the Actions run summary for
+the results or download the `sdk-review-reports` artifact for details.
+GitHub retains the artifact for 14 days. This job is independent of the
+required `ci` check.
+
+- **Changed-line coverage.** `diff-cover` combines the six Linux shard
+  reports for `sdk/typescript/src/`. `coverage.txt` lists uncovered lines.
+  Only changed lines present in the coverage data count toward the percentage.
+  A missing shard or a diff with no measured lines produces no score.
+- **Public API changes.** API Extractor compares declarations for the package
+  root (`.`) and `./server`, including types referenced by public signatures.
+  Review `index.diff` and `server.diff` alongside the reports in `base/` and
+  `current/`. An empty diff means the signatures are unchanged. Reviewers
+  decide whether a change affects compatibility.
+
+PRs that skip the SDK shards also skip both reports. The
+[workflow](../.github/workflows/node-ci.yml) installs the
+[report tools](../sdk/reports/) separately from the SDK. No coverage threshold
+or checked-in API snapshot is required.
+
 ## Reusing checks after a PR edit
 
 Every push to `main`, nightly run, manual `node-ci` dispatch, and pull-request
@@ -32,7 +57,16 @@ successful CI for the exact main commit before publication. Editing a title or
 body leaves source CI running. CI checks that the source result matches the pull
 request, base, head, and test merge, waits if that check is still running, and
 reports the verified source result, including static-check results, through the
-required checks.
+required `ci` gate. If the source is still pending when the 40-minute classifier
+times out, the edit fails without starting another suite. Wait for the source
+to finish before retrying the edit.
+
+For fork PRs, GitHub can record a request for approval as attempt 1 and start
+the first jobs on attempt 2. CI verifies that the earlier attempt ended in
+`action_required` with zero jobs for each such run. If GitHub omits the PR
+association, CI also matches both repository IDs and the source branch to the
+live PR. The run title and every referenced workflow must still identify the
+same PR, target and test merge.
 
 In a GitHub stack, the run title names the stack's destination branch. Each PR
 above the bottom one targets the preceding branch, but GitHub builds its test
@@ -43,7 +77,9 @@ target branch always runs the full suite.
 If the PR event reports an older base, CI can verify the edit on a newer test
 merge whose first parent is the current tip of that same branch. A stale merge
 or a retarget with different parents needs a fresh PR event after the merge ref
-updates. Reopening the PR or pushing a commit starts one.
+updates. Reopening the PR or pushing a commit starts one. Rerunning an old
+event keeps the old merge.
+
 Only the original source run and an uninterrupted sequence of successful edits
 can carry a green result. When both stacked branches change together, GitHub
 can queue two source runs for the same preview. If the second is queued before
@@ -68,11 +104,7 @@ job named in the gate output.
 
 ## Diagnostics and local checks
 
-The workflow-selection and gate tests run without installing dependencies:
-
-```bash
-node --test .github/scripts/test-ci-selection.mjs .github/scripts/test-verify-pr-source.mjs .github/scripts/test-release-guide.mjs
-```
+Run `node --run test:workflows` at the repository root to test workflow selection, releases and npm archive inspection without installing dependencies.
 
 The [SDK testing guide](../sdk/typescript/TESTING.md) describes local behavioral
 tests. For CI edits, also run actionlint and the repository's configured zizmor
