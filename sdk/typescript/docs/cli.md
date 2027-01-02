@@ -1022,7 +1022,10 @@ For DOCX files, put guidance in the main document body (`word/document.xml`).
 The archive must contain exactly one such part with a valid checksum and an
 uncompressed size of at most 25 MiB.
 The loader reads UTF-8 and UTF-16 XML in that part and preserves ordinary and
-positional tabs between words.
+positional tabs between words. It also appends text from visible footnotes and
+endnotes referenced in the body when `word/footnotes.xml` or
+`word/endnotes.xml` is present and valid; unusable optional note parts are
+ignored.
 It skips runs marked hidden directly (`w:vanish`). Text hidden through a style
 can still appear. A document with no extractable text is rejected.
 
