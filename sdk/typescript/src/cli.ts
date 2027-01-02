@@ -4022,14 +4022,12 @@ export async function main(
         } catch {}
         return { exitCode: 0, data: result.toJSON() };
       } catch (error) {
-        const message = interruptedExitCode(signal)
+        const interrupted = interruptedExitCode(signal);
+        const message = interrupted
           ? "Scan import canceled."
           : errorMessage(error);
         errorOutput.write(`${CLI_NAME}: ${diagnosticValue(message)}\n`);
-        return {
-          exitCode: interruptedExitCode(signal) ?? 2,
-          error: message,
-        };
+        return { exitCode: interrupted ?? 2, error: message };
       }
     });
 
@@ -4044,10 +4042,11 @@ export async function main(
         if (frameworkFlags.filters.length) findingResult = result;
         return result;
       } catch (error) {
+        const interrupted = interruptedExitCode(signal);
         errorOutput.write(
-          `${CLI_NAME}: ${interruptedExitCode(signal) ? canceled : diagnosticValue(error)}\n`,
+          `${CLI_NAME}: ${interrupted ? canceled : diagnosticValue(error)}\n`,
         );
-        exitCode = interruptedExitCode(signal) ?? 2;
+        exitCode = interrupted ?? 2;
         throw error;
       }
     });
@@ -4481,8 +4480,9 @@ export async function main(
             );
           return result;
         } catch (error) {
-          if (signal.aborted) {
-            exitCode = signal.reason === "SIGINT" ? 130 : 143;
+          const interrupted = interruptedExitCode(signal);
+          if (interrupted) {
+            exitCode = interrupted;
             if (fullOutput && isJsonFormat(format)) {
               structuredError = true;
               return incurError(
@@ -5736,8 +5736,8 @@ export async function main(
         when: () => true,
       }),
       output: jsonDocument.optional(),
-      async run({ args, options, format, formatExplicit, error: incurError }) {
-        return await withTerminalErrorsHandled(errorOutput, async () => {
+      run({ args, options, format, formatExplicit, error: incurError }) {
+        return withTerminalSignal(async (signal) => {
           const writeDiagnostic = (message: string): void =>
             notify(() => errorOutput.write(message));
           const machineFormat = isJsonFormat(format);
@@ -5749,7 +5749,6 @@ export async function main(
             writeDiagnostic(
               `${CLI_NAME}: warning: Use --source-repository-url only after verifying that every finding belongs to the repository you specify.\n`,
             );
-          const { signal, removeSignals } = commandSignal(dependencies);
           const structured = formatExplicit && format !== "toon";
           const humanSummary = useDefaultOutput(format);
           const showFindings = (findings: ExternalFindings["findings"]) => {
@@ -6141,8 +6140,6 @@ export async function main(
               };
             else recordBatchFailure(format, "IMPORT_FAILED", message, failure);
             return structured ? failure : undefined;
-          } finally {
-            removeSignals();
           }
         });
       },
@@ -9811,8 +9808,9 @@ export async function main(
               signal,
             });
           } catch (error) {
-            if (signal.aborted) {
-              exitCode = signal.reason === "SIGINT" ? 130 : 143;
+            const interrupted = interruptedExitCode(signal);
+            if (interrupted) {
+              exitCode = interrupted;
               errorOutput.write(`${CLI_NAME}: Feedback upload canceled.\n`);
             }
             throw error;
