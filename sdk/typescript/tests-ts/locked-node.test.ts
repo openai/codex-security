@@ -3,6 +3,19 @@ import type { PackagePin } from "../src/validation/package.js";
 import { pnpmPackages, pnpmVersions } from "../src/locked-node.js";
 import { lockfileParser } from "../src/locked-packages.js";
 
+function expectTarball(name: string, resolved: string, matches: boolean) {
+  const version = "1.0.0";
+  const npm = JSON.stringify({
+    lockfileVersion: 3,
+    packages: { [`node_modules/${name}`]: { version, resolved } },
+  });
+  const pnpm = `packages:\n  '${name}@${version}': {resolution: {tarball: '${resolved}'}}`;
+  expect(lockfileParser("package-lock.json")!(npm), resolved).toEqual(
+    matches ? [{ ecosystem: "npm", name, version }] : [],
+  );
+  checkPnpmReleases(pnpm, name, matches ? [version] : []);
+}
+
 test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
   const lock = JSON.stringify({
     lockfileVersion: version,
@@ -64,36 +77,26 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
 
 test("npm and pnpm require the npmmirror CDN host and the locked release", () => {
   const cdn = "https://cdn.npmmirror.com/packages";
-  const version = "1.0.0";
   const tarball = "codec/1.0.0/codec-1.0.0.tgz";
   for (const [name, resolved, matches] of [
     ["codec", `${cdn}/${tarball}`, true],
     ["@lib/codec", `${cdn}/@lib/${tarball}?cache=1`, true],
     ["@lib/codec", `${cdn}/%40lib/${tarball}`, true],
     ["codec", `${cdn}/codec/1.0.0/codec%2D1.0.0.tgz`, true],
+    ["@lib/codec", `${cdn}/%40lib%2F${tarball}`, true],
     ["fork", `${cdn}/${tarball}`, false],
     ["codec", `${cdn}/codec/2.0.0/codec-2.0.0.tgz`, false],
     ["codec", `https://example.org/packages/${tarball}`, false],
     ["codec", `https://cdn.npmmirror.com:8443/packages/${tarball}`, false],
     ["codec", `https://cdn.npmmirror.com\\fork/packages/${tarball}`, false],
-  ] as const) {
-    const expected: PackagePin[] = matches
-      ? [{ ecosystem: "npm", name, version }]
-      : [];
-    const npm = JSON.stringify({
-      packages: { [`node_modules/${name}`]: { version, resolved } },
-    });
-    const pnpm = `packages:\n  '${name}@${version}': {resolution: {tarball: ${resolved}}}`;
-    expect(lockfileParser("package-lock.json")!(npm)).toEqual(expected);
-    expect(pnpmPackages(pnpm)).toEqual(expected);
-    expect(pnpmVersions(name, pnpm)).toEqual(matches ? [version] : []);
-  }
+  ] as const)
+    expectTarball(name, resolved, matches);
 });
 
 test("pnpm direct CDN installs need a matching URL key, version and tarball", () => {
   const name = "@lib/codec";
   const url =
-    "https://cdn.npmmirror.com/packages/%40lib/codec/1.0.0/codec-1.0.0.tgz";
+    "https://cdn.npmmirror.com/packages/%40lib%2fcodec/1.0.0/codec-1.0.0.tgz";
   const entry = `  '${name}@${url}':
     resolution: {tarball: ${url}}
     version: 1.0.0`;
@@ -246,6 +249,7 @@ test.each(["codec", "@lib/codec"])(
   "pnpm accepts only matching registry-relative tarballs for %s",
   (name) => {
     const encoded = name.replace("@", "%40");
+    const encodedScope = encoded.replace("/", "%2F");
     const lock = `packages:
   '${name}@1.0.0': {resolution: {tarball: '${name}/-/codec-1.0.0.tgz'}}
   '${name}@2.0.0': {resolution: {tarball: '${name}/-/codec-1.0.0.tgz'}}
@@ -255,15 +259,22 @@ test.each(["codec", "@lib/codec"])(
   '${name}@6.0.0': {resolution: {tarball: '${encoded}/download/${encoded}-6.0.0.tgz?cache=0'}}
   '${name}@7.0.0': {resolution: {tarball: '${name}/download/${name}-6.0.0.tgz'}}
   '${name}@8.0.0': {resolution: {tarball: '${name}/%2D/codec-8.0.0.tgz'}}
+  '${name}@9.0.0': {resolution: {tarball: '${encodedScope}/-/${encodedScope}-9.0.0.tgz'}}
+  '${name}@10.0.0': {resolution: {tarball: '${encodedScope}/download/${encodedScope}-10.0.0.tgz'}}
+  '${name}@11.0.0': {resolution: {tarball: '${encodedScope}/-/@fork%2fcodec-11.0.0.tgz'}}
 `;
-    checkPnpmReleases(
-      lock,
-      name,
-      ["1.0.0", "4.0.0+build", "5.0.0", "6.0.0", "8.0.0"],
-      {
-        unverifiedPnpmRegistry: true,
-      },
-    );
+    const valid = [
+      "1.0.0",
+      "4.0.0+build",
+      "5.0.0",
+      "6.0.0",
+      "8.0.0",
+      "9.0.0",
+      "10.0.0",
+    ];
+    checkPnpmReleases(lock, name, valid, {
+      unverifiedPnpmRegistry: true,
+    });
   },
 );
 
@@ -390,6 +401,17 @@ test("absolute registry tarballs must name the locked release", () => {
     ["@lib/codec", "mirror/@lib/codec/-/codec-1.0.0.tgz", true],
     ["@lib/codec", "%40lib/codec/-/@lib/codec-1.0.0.tgz", true],
     ["@lib/codec", "@lib/codec/-/codec-1.0.0.tgz", true],
+    ["@lib/codec", "@lib%2fcodec/-/codec-1.0.0.tgz", true],
+    ["@lib/codec", "mirror/%40lib%2Fcodec/-/@lib%2fcodec-1.0.0.tgz", true],
+    ["codec", "npm/codec/-/1.0.0/codec-1.0.0.tgz", true],
+    ["@lib/codec", "npm/%40lib%2Fcodec/-/1.0.0/codec-1.0.0.tgz", true],
+    ["@lib/codec", "@lib%2fcodec/-/1.0.0%2Fcodec-1.0.0.tgz", false],
+    ["codec", "codec/-/2.0.0/codec-1.0.0.tgz", false],
+    ["codec", "codec/-/1.0.0/codec-2.0.0.tgz", false],
+    ["codec", "codec/-/1.0.0/fork-1.0.0.tgz", false],
+    ["@lib/codec", "@fork%2fcodec/-/codec-1.0.0.tgz", false],
+    ["codec", "@lib%2fcodec/-/codec-1.0.0.tgz", false],
+    ["codec", "@fork%2f%2e/codec/-/codec-1.0.0.tgz", false],
     ["codec", "repository//codec/-/codec-1.0.0.tgz", true],
     ["codec", "@fork//codec/-/codec-1.0.0.tgz", false],
     ["codec", "@fork/./codec/-/codec-1.0.0.tgz", false],
@@ -403,20 +425,6 @@ test("absolute registry tarballs must name the locked release", () => {
     ["codec", "codec/-/codec-2.0.0.tgz", false],
     ["codec", "codec/-/codec-1.0.0.tgz/extra", false],
     ["codec", "x/-/anything", false],
-  ] as const) {
-    const resolved = `https://registry.example.org/${path}`;
-    const expected = matches
-      ? [{ ecosystem: "npm" as const, name, version: "1.0.0" }]
-      : [];
-    const lock = JSON.stringify({
-      lockfileVersion: 3,
-      packages: {
-        [`node_modules/${name}`]: { version: "1.0.0", resolved },
-      },
-    });
-    expect(lockfileParser("package-lock.json")!(lock)).toEqual(expected);
-    const pnpm = `packages:\n  '${name}@1.0.0': {resolution: {tarball: '${resolved}'}}`;
-    expect(pnpmPackages(pnpm)).toEqual(expected);
-    expect(pnpmVersions(name, pnpm)).toEqual(matches ? ["1.0.0"] : []);
-  }
+  ] as const)
+    expectTarball(name, `https://registry.example.org/${path}`, matches);
 });
