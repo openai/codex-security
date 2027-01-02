@@ -8,7 +8,7 @@ import type { JsonValue } from "./config.js";
 import { environmentEntry } from "./auth.js";
 import { inspectTrustedExecutable } from "./trusted-executable.js";
 import { access } from "node:fs/promises";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { isAbsolute, join, resolve, sep, toNamespacedPath } from "node:path";
 import {
   gitHistoryIdentity,
   gitMarkerRoot,
@@ -320,8 +320,8 @@ export async function readRegisteredScanAuthority(
   });
 }
 
-/** List output directories in the scan history, even if their files are gone. */
-export async function registeredScanDirectories(
+/** Include deleted outputs and the extended paths used by older Windows scans. */
+export async function registeredScanLookup(
   parent: string,
   environment: ProcessEnvironment,
 ) {
@@ -329,11 +329,13 @@ export async function registeredScanDirectories(
     if (!tableColumns(database, "scans").has("scan_dir")) return [];
     return readRows<{ scan_dir: string }>(
       database,
-      "SELECT scan_dir FROM scans WHERE instr(scan_dir, ?) = 1",
+      "SELECT scan_dir FROM scans WHERE instr(scan_dir, ?) = 1 OR instr(scan_dir, ?) = 1",
       parent + sep,
+      toNamespacedPath(parent) + sep,
     );
   });
-  return new Set(directories?.map((row) => row.scan_dir));
+  const paths = new Set(directories?.map((row) => row.scan_dir));
+  return (dir: string) => paths.has(dir) || paths.has(toNamespacedPath(dir));
 }
 
 export type RegisteredScan = { id: string; options: WorkbenchCommandOptions };

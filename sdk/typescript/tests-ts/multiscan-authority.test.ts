@@ -10,7 +10,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { join, toNamespacedPath } from "node:path";
 import { PLUGIN_ROOT as pluginRoot } from "./plugin-root.js";
 import {
   loadContract,
@@ -163,17 +163,34 @@ test("a new campaign skips only the recorded attempts of a deleted one", async (
       { attempt, outputDir: join(artifacts, `attempt-${attempt}`) },
     ]);
     await campaign.expectCompleted(1);
+    if (attempt === 1 && process.platform === "win32") {
+      using db = new Database(campaign.databasePath);
+      db.run("UPDATE scans SET scan_dir=? WHERE scan_dir=?", [
+        toNamespacedPath(campaign.scanDir),
+        campaign.scanDir,
+      ]);
+    }
     if (attempt === 2) await rename(options.outputDir, moved);
     else await rm(options.outputDir, { recursive: true });
   }
 
-  // Attempt 2 is back without its receipt, as after a crash.
+  // A crash after registration can leave an empty directory and no receipt.
   await rename(moved, options.outputDir);
-  await rm(ledger);
-  expect(await campaign.run()).toMatchObject({ completed: 0, failed: 1 });
-  expect(await results(ledger)).toMatchObject([
-    { attempt: 2, error: expect.stringContaining("--recover") },
-  ]);
+  const second = join(artifacts, "attempt-2");
+  for (const empty of [false, true]) {
+    if (empty) {
+      await rm(second, { recursive: true });
+      await mkdir(second);
+    }
+    await rm(ledger);
+    expect(await runMultiscan({ ...options, maxAttempts: 2 })).toMatchObject({
+      completed: 0,
+      failed: 1,
+    });
+    expect(await results(ledger)).toMatchObject([
+      { attempt: 2, error: expect.stringContaining("--recover") },
+    ]);
+  }
   expect(campaign.runs()).toBe(3);
 });
 

@@ -109,7 +109,7 @@ import { workflowDigest, scanRequestDigest } from "./finding-workflow.js";
 import type { ScanResult } from "./result.js";
 import {
   readRegisteredScanAuthority,
-  registeredScanDirectories,
+  registeredScanLookup,
   type RegisteredScanAuthority,
 } from "./saved-scan-bootstrap.js";
 import { explicitlyCanceled } from "./scan-executor.js";
@@ -662,7 +662,7 @@ async function runCampaign(
     return receiptTail;
   }
 
-  const registeredAttempts = await registeredScanDirectories(
+  const isRegistered = await registeredScanLookup(
     join(output, "artifacts"),
     options.environment ?? process.env,
   );
@@ -684,6 +684,13 @@ async function runCampaign(
       const history = receipts.get(task.id);
       let operationId = history?.scan?.operationId;
       let maxAttempt = history?.maxAttempt ?? 0;
+      const nextAttempt = () => {
+        if (maxAttempt === Number.MAX_SAFE_INTEGER)
+          throw new AttemptNumberExhaustedError(
+            `No more attempt numbers are available for ${task.id}. Start a separate campaign in a new --output-dir.`,
+          );
+        return ++maxAttempt;
+      };
       let recoveryAttempt = history?.scan?.attempt ?? 0;
       const artifactRoot = join(output, "artifacts", task.id);
       const attemptPath = (n: number) => join(artifactRoot, `attempt-${n}`);
@@ -834,24 +841,21 @@ async function runCampaign(
             resumeDir = undefined;
             options.signal?.throwIfAborted();
             const limits = reserveBudget();
-            const advance = () => {
-              if (maxAttempt === Number.MAX_SAFE_INTEGER)
-                throw new AttemptNumberExhaustedError(
-                  `No more attempt numbers are available for ${task.id}. Start a separate campaign in a new --output-dir.`,
-                );
-              attempt = ++maxAttempt;
-              scanDir = attemptPath(attempt);
-            };
-            advance();
+            attempt = nextAttempt();
+            scanDir = attemptPath(attempt);
             if (!options.recoverScan) await ensureOutputDirectory(artifactRoot);
             // A new checkout cannot reuse a deleted campaign's registered path.
-            // Leave existing directories for the usual recovery checks.
-            while (
-              registeredAttempts.has(scanDir) &&
-              !(await lstat(scanDir).catch(nullIfMissingFile))
-            ) {
+            while (isRegistered(scanDir)) {
               options.signal?.throwIfAborted();
-              advance();
+              // Registration can commit before the first artifact is written.
+              if (await lstat(scanDir).catch(nullIfMissingFile)) {
+                requiresRecovery = true;
+                throw new Error(
+                  `Bulk attempt directory is already registered: ${scanDir}.`,
+                );
+              }
+              attempt = nextAttempt();
+              scanDir = attemptPath(attempt);
             }
             progress(task.id, attempt, "started", {
               maxCostUsd: limits.maxCostUsd,
@@ -1002,10 +1006,13 @@ async function runCampaign(
             cost = error.costComplete ? error.cost : null;
             exhaustedBudget = true;
           }
-          requiresRecovery = error instanceof OutputDirectoryNotEmptyError;
-          failure = requiresRecovery
-            ? `Bulk attempt directory is not empty: ${scanDir}. Existing artifacts were preserved. Run the same bulk-scan command with --recover to recover interrupted scans or retry failed scans in new attempt directories.`
-            : errorMessage(error);
+          if (error instanceof OutputDirectoryNotEmptyError) {
+            requiresRecovery = true;
+            failure = `Bulk attempt directory is not empty: ${scanDir}. Existing artifacts were preserved.`;
+          } else failure = errorMessage(error);
+          if (requiresRecovery)
+            failure +=
+              " Run the same bulk-scan command with --recover to recover interrupted scans or retry failed scans in new attempt directories.";
         } finally {
           // A scoped receipt must durably record resolved aliases before
           // removing the checkout that resolved them.
