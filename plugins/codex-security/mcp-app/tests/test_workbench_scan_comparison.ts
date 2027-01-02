@@ -226,6 +226,14 @@ test(
     assert.equal(saved, fields.matchesJson);
     assert.deepEqual(result, await saveCli(fields));
     assert.equal(bytes(), saved);
+    await assert.rejects(
+      save({
+        ...pair,
+        matchesJson: fields.matchesJson.replace(/}$/, ',"ma\\u0074ches":[]}'),
+      }),
+      /valid JSON/,
+    );
+    assert.equal(bytes(), saved);
     const overwrite = db.prepare(
       "UPDATE scan_comparisons SET result_json=? WHERE before_scan_id=? AND after_scan_id=?",
     );
