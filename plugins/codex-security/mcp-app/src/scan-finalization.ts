@@ -405,7 +405,8 @@ export async function prepareScanFinalization(
         scan.coverageRef = coverageFile;
       populateManifest(manifest, binding);
     }
-    let findings = (await document(1, findingsFile)) as FindingsDocument;
+    const original = (await document(1, findingsFile)) as FindingsDocument;
+    let findings = original;
     if (
       !draft &&
       !scan.coverageRef &&
@@ -588,6 +589,8 @@ export async function prepareScanFinalization(
       findings,
       coverage,
       wasSealed,
+      // Recovery needs the authored spellings as well as the normalized view.
+      sealedFindings: wasSealed ? original : undefined,
       reportMarkdownBytes,
       warnings,
       identity,

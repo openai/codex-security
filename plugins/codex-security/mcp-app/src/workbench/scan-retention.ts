@@ -3,7 +3,7 @@ import { committedBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { basename } from "node:path";
 import {
-  canonicalManifestBytes,
+  canonicalManifestDigest,
   contractJson,
   parseContractJson,
 } from "../contract-json";
@@ -258,22 +258,16 @@ function verifySealedFindings(
     (row) => row.path === "findings.json",
   );
   if (digest === receipt?.sha256) return;
-  // Replaying checkpoints can serialize 8.0 as 8 and normalizes details such
-  // as an empty list. Keep the original spellings only if the normalized
-  // findings are identical and the sealed bytes did not change.
-  const bytes =
-    (completed || deep) &&
-    readCompletionFile(prepared.scanDir, "findings.json");
-  const original = bytes && parseContractJson(bytes);
+  // Prepared reports normalize empty fields. Legacy Deep reports can
+  // change decimal spelling only. In either case reproduce the sealed bytes.
+  const original = sealed.sealedFindings;
+  const expected = completed ? sealed.findings : original;
   if (
-    !bytes ||
     !receipt ||
-    !isDeepStrictEqual(
-      completed ? sealed.findings : original,
-      prepared.findings,
-    ) ||
-    hash("sha256", bytes) !== digest ||
-    !bytes.equals(canonicalManifestBytes(original))
+    !original ||
+    (!completed && !deep) ||
+    !isDeepStrictEqual(expected, prepared.findings) ||
+    canonicalManifestDigest(original) !== digest
   )
     throw new Error("Sealed findings changed after checkpoint selection.");
   Object.assign(prepared.findings, original);
@@ -315,11 +309,11 @@ export async function prepareRetention(
       : undefined;
   // A stop can replace the completed manifest before either database
   // transaction commits. Older selections have only the finalized review.
+  const pinnedDigest = retained?.completedFindingsDigest;
   const completedReport =
     !!sealed &&
     (retained
-      ? !!retained.completedFindingsDigest ||
-        scan.finalized_review_json !== null
+      ? !!pinnedDigest || scan.finalized_review_json !== null
       : sealed.status === "completed");
   const { completedAt, recover } = options;
   if (
@@ -401,9 +395,8 @@ export async function prepareRetention(
     const review = completed ? finalizedReview(scan, digest) : undefined;
     if (completed && scan.finalized_review_json !== null && !review) return;
     if (
-      retained?.completedFindingsDigest &&
-      existing.inputDigests.get("findings.json") !==
-        retained.completedFindingsDigest
+      pinnedDigest &&
+      existing.inputDigests.get("findings.json") !== pinnedDigest
     )
       throw new Error("Sealed findings changed after checkpoint selection.");
     sealedReport = existing;
@@ -563,7 +556,7 @@ export async function prepareRetention(
     return;
   let sources = scan.retained_source_digests_json;
   if (sources === null || (parent && (hasSeal || retained?.pendingOrder))) {
-    const metadata: Fields = {};
+    const metadata: Fields = { sources: body.preservedSources };
     if (isRecord(body.threatModel))
       metadata.threatModelSource =
         parent?.modelSource ??
@@ -577,11 +570,7 @@ export async function prepareRetention(
     if (sealed?.status === "completed")
       metadata.completedFindingsDigest =
         sealedReport?.inputDigests.get("findings.json");
-    sources = JSON.stringify(
-      Object.keys(metadata).length
-        ? { sources: body.preservedSources, ...metadata }
-        : body.preservedSources,
-    );
+    sources = JSON.stringify(metadata);
   }
   const heads = JSON.stringify(body.preservedCheckpointHeads);
   const stored = storedCompletionWarnings(scan.completion_warnings_json);

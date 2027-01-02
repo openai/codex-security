@@ -18,6 +18,7 @@ import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 const { dispatchWorkbench } = await importPluginSource(
   "src/workbench/commands.ts",
 );
+const { canonicalManifestBytes } = await importSource("src/contract-json.ts");
 const linux = {
   skip: process.platform !== "linux" || !existsSync("/usr/bin/flock"),
 };
@@ -529,9 +530,6 @@ test(
     assert.deepEqual(invoke("preserve-scan-results"), stopped);
     db.exec("UPDATE scans SET seal_manifest_digest=NULL");
     // A stopped manifest has no recorded digest until the transaction commits.
-    const { canonicalManifestBytes } = await importSource(
-      "src/contract-json.ts",
-    );
     const edited = await readJson(manifest);
     edited.scan.extensions.leadReview.dependencies.matched = 9;
     await writeFile(manifest, canonicalManifestBytes(edited));
@@ -586,7 +584,6 @@ async function replaceSealedFindings(
   path: string,
   findings: object,
 ) {
-  const { canonicalManifestBytes } = await importSource("src/contract-json.ts");
   const forged = canonicalManifestBytes(findings);
   const replacement = await readJson(manifest);
   replacement.scan.artifacts.find(
@@ -769,21 +766,18 @@ test(
     // A self-consistent replacement seal must not supersede the frozen row.
     const path = join(scanDir, "findings.json");
     const bytes = await readFile(path);
-    const edited = JSON.parse(bytes.toString());
     // A stopped draft has no prepared report to normalize against.
-    edited.findings[0].attackPath.assumptions = [];
-    await replaceSealedFindings(manifest, path, edited);
-    assert.throws(
-      () => invoke("preserve-scan-results"),
-      /changed|could not be published/,
-    );
-    delete edited.findings[0].attackPath.assumptions;
-    edited.findings[0].summary = "Replaced after publication.";
-    await replaceSealedFindings(manifest, path, edited);
-    assert.throws(
-      () => invoke("preserve-scan-results"),
-      /changed|could not be published/,
-    );
+    for (const field of ["assumptions", "summary"]) {
+      const edited = JSON.parse(bytes.toString());
+      if (field === "assumptions")
+        edited.findings[0].attackPath.assumptions = [];
+      else edited.findings[0].summary = "Replaced after publication.";
+      await replaceSealedFindings(manifest, path, edited);
+      assert.throws(
+        () => invoke("preserve-scan-results"),
+        /changed|could not be published/,
+      );
+    }
     assert.deepEqual(invoke("get-scan").scan.findings, []);
     await writeFile(path, bytes);
     await writeFile(manifest, original);
