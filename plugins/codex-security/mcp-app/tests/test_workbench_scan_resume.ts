@@ -96,6 +96,7 @@ test(
       dbPath,
       openDatabase,
       prepareRegistration,
+      registerScan,
       targetPath: repository,
     } = await createRepositoryHistory(t);
     const args = await prepareRegistration("output", {
@@ -141,6 +142,20 @@ test(
     await unlink(extra);
     await writeFile(join(repository, "fixture.py"), "edited");
     assert.match((await resume()).unavailable, /contents changed/);
+    // Bulk recovery prints the decoded JSON message on the terminal.
+    const file = Buffer.concat([
+      Buffer.from(join(repository, "bad\u202e\u2028")),
+      Buffer.of(0xff),
+    ]);
+    await writeFile(file, "before");
+    git("add", "bad*");
+    await writeFile(file, "changed");
+    git("config", "filter.broken.required", "true");
+    await writeFile(join(repository, ".gitattributes"), "bad* filter=broken\n");
+    const failure =
+      /Could not snapshot the selected working-tree changes: .*bad\\u202e\\u2028\\udcff.*'broken'/u;
+    await assert.rejects(registerScan("broken", {}), failure);
+    assert.match((await resume()).unavailable, failure);
     await rename(repository, repository + "-moved");
     await symlink(repository + "-moved", repository);
     assert.match((await resume()).unavailable, /replaced/);
@@ -148,6 +163,27 @@ test(
     await assert.rejects(resumeCliScan(db, scanId), /requires a running scan/);
   },
 );
+
+test("bulk recovery still rejects dirty submodules", linux, async (t) => {
+  const repo = await createRepositoryHistory(t);
+  const { targetPath, git, commit, command, registerStandard } = repo;
+  git("clone", "-q", targetPath, "lib");
+  git("add", "--no-warn-embedded-repo", "lib");
+  commit("-qm", "track submodule");
+  const { scanId } = await registerStandard("output");
+  await command("set-scan-thread", { scanId, threadId: "owner" });
+  await writeFile(join(targetPath, "lib/fixture.py"), "changed");
+  await assert.rejects(
+    command("get-cli-scan-resume", { scanId, allowUnavailable: true }),
+    /Dirty Git submodules/,
+  );
+  // A concurrent session change must not mask the submodule error.
+  const writer = new DatabaseSync(repo.dbPath);
+  t.after(() => writer.close());
+  const pending = resumeCliScan(repo.openDatabase(), scanId, true);
+  writer.exec("UPDATE scans SET continuation_thread_id='new-owner'");
+  await assert.rejects(pending, /Dirty Git submodules/);
+});
 
 test(
   "registration and resume preserve undecodable POSIX filename bytes",

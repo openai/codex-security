@@ -292,6 +292,7 @@ export async function inspectSetup(args: Setup, database?: DatabaseSync) {
       target.targetPath,
       ".",
       args.diffContentDigest,
+      { reportDiffError: true },
     );
     if (!digest)
       throw new Error("Cannot read the selected working-tree contents.");

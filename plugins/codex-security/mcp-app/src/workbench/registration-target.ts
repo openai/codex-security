@@ -146,14 +146,10 @@ export function checkoutSnapshot(inspected: Inspection, order?: "component") {
       revision,
     digest: (expected?: string) =>
       location
-        ? worktreeContentDigest(
-            git,
-            location.root,
-            location.prefix,
-            expected,
-            undefined,
+        ? worktreeContentDigest(git, location.root, location.prefix, expected, {
             order,
-          )
+            reportDiffError: true,
+          })
         : directoryContentDigest(targetPath, [], "checkout", git, {
             expected,
             order,

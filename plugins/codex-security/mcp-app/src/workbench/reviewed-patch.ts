@@ -384,7 +384,7 @@ export async function appliedDigest(
             replay: state,
             expected: base,
           })
-        : worktreeContentDigest(git, tree, scope, base, state);
+        : worktreeContentDigest(git, tree, scope, base, { copy: state });
     };
     if (
       (await replay(false)) !== base &&

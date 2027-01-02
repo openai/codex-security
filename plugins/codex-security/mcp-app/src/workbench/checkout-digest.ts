@@ -33,7 +33,7 @@ import {
 } from "../helpers/inventory-git";
 import { fsPath } from "../helpers/helper-files";
 import { gitPathResolver, inside, sameFile } from "../helpers/inventory-paths";
-import { compareCodePoints } from "../helpers/json";
+import { compareCodePoints, unicodeEscape } from "../helpers/json";
 import { openScanReadRoot } from "../scan-read-root";
 
 const format = "codex-security-snapshot/v1";
@@ -564,7 +564,7 @@ export function checkoutGit(
         stdio: [
           data ? "pipe" : "ignore",
           stdout ?? "pipe",
-          data ? "pipe" : "ignore",
+          data || stdout !== undefined ? "pipe" : "ignore",
           ...(fd === undefined ? [] : [fd]),
         ],
         input: data,
@@ -757,15 +757,21 @@ export function checkSubmodules(git: string, root: string, pathspec: string) {
   }
 }
 
+export class SnapshotDiffError extends Error {}
+
 /** Git must already have been selected outside every protected checkout. */
 export async function worktreeContentDigest(
   git: string,
   root: string,
   pathspec: string,
   expected?: ExpectedDigest,
-  copy?: CheckoutReplay,
-  order?: "component",
+  options: {
+    copy?: CheckoutReplay;
+    order?: "component";
+    reportDiffError?: boolean;
+  } = {},
 ) {
+  const { copy, order } = options;
   const replay = copy?.repositories.get(root);
   if (copy && !replay) return;
   const run = (args: string[], env?: NodeJS.ProcessEnv, output?: number) =>
@@ -858,6 +864,19 @@ export async function worktreeContentDigest(
         output,
       );
       if (diff.status === 0) return trackedHash(output, stable, hash);
+      // Remediation comparisons return no digest when Git cannot compare.
+      if (!options.reportDiffError) return;
+      // Keep terminal output on one line, including raw POSIX filename bytes.
+      const reason =
+        diff.stderr &&
+        decodeGitPath(diff.stderr)
+          .trim()
+          .replace(/\r?\n/gu, "; ")
+          .replace(/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/gu, unicodeEscape);
+      throw new SnapshotDiffError(
+        "Could not snapshot the selected working-tree changes" +
+          (reason ? ": " + reason : "."),
+      );
     } finally {
       if (output !== undefined) closeSync(output);
       rmSync(temporary, { recursive: true, force: true });
