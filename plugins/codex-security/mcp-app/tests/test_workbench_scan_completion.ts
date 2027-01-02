@@ -90,6 +90,38 @@ test(
   },
 );
 
+test(
+  "a prepared scan cannot gain unverified owners before indexing",
+  linux,
+  async (t) => {
+    const { registerDraft, command, git } = await createRepositoryHistory(t);
+    const { scanId, scanDir, manifest } = await registerDraft("prepared");
+    await command("prepare-scan-completion", { scanId });
+    const { canonicalManifestBytes } = await importSource(
+      "src/contract-json.ts",
+    );
+    const path = join(scanDir, "findings.json");
+    const edited = await readJson(path);
+    edited.findings[0].extensions = {
+      ownerSuggestion: {
+        revision: git("rev-parse", "HEAD").trim(),
+        suggestions: [{ owner: { handle: "forged" } }],
+      },
+    };
+    const bytes = canonicalManifestBytes(edited);
+    const replacement = await readJson(manifest);
+    replacement.scan.artifacts.find(
+      (row: { path: string }) => row.path === "findings.json",
+    ).sha256 = hash("sha256", bytes);
+    await writeFile(path, bytes);
+    await writeFile(manifest, canonicalManifestBytes(replacement));
+    await assert.rejects(
+      command("complete-scan", { scanId }),
+      /owner suggestions/i,
+    );
+  },
+);
+
 for (const candidate of [false, true])
   test(`an empty legacy coverage file keeps the registered inventory and ${candidate ? "candidate" : "finding"}`, async (t) => {
     const { registerDraft, openDatabase, state } =

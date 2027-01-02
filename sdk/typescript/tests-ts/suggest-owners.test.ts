@@ -877,7 +877,7 @@ test("scan fallback ranks up to three distinct authors by committer time for ran
         "-C",
         repo.path,
         "-c",
-        "user.name=" + author,
+        "user.name=" + author + i,
         "-c",
         "user.email=" + author + "@example.test",
         "commit",
@@ -894,6 +894,8 @@ test("scan fallback ranks up to three distinct authors by committer time for ran
       },
     );
   }
+  repo.write(".mailmap", "Other <other@example.test> <lee@example.test>\n");
+  repo.git("config", "mailmap.file", join(repo.path, ".mailmap"));
   const inputs = [
     [{ path }],
     [{ path, startLine: 1, endLine: 8 }],
@@ -906,8 +908,8 @@ test("scan fallback ranks up to three distinct authors by committer time for ran
   const report = await suggestOwnersFromScan(repo.path, inputs, { codex });
   for (const [index, kind] of ["history", "blame"].entries()) {
     expect(report.results[index]!.suggestions).toMatchObject(
-      ["lee", "zoe", "amy"].map((author) => ({
-        owner: { email: author + "@example.test" },
+      ["lee3", "zoe2", "amy1"].map((name) => ({
+        owner: { name, email: name.slice(0, -1) + "@example.test" },
         evidence: [{ kind, path }],
       })),
     );

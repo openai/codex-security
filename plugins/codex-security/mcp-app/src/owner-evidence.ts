@@ -81,15 +81,20 @@ export async function readOwnerRepository(
     );
   }
   await requireBoundMetadata(metadataDirectories, objectDirectories, signal);
-  // Blame otherwise reads an uncommitted .mailmap from the working directory.
+  // Use the scanned objects and raw authors even when Git has local overrides.
   const gitOutput = (encoding: BufferEncoding, ...args: string[]) =>
     run(
       gitDirectory,
       [
         `--git-dir=${gitDirectory}`,
         "--literal-pathspecs",
+        "--no-replace-objects",
         "-c",
         "core.bare=true",
+        "-c",
+        "mailmap.file=",
+        "-c",
+        "mailmap.blob=",
         "-c",
         "i18n.logOutputEncoding=UTF-8",
         ...args,
@@ -306,7 +311,9 @@ async function collectGitOwnerEvidence(
   const { git, revision, hasFile } = repository;
   const identityIndex = (name: string, email: string) => {
     const index = context.identities.findIndex(
-      (identity) => identity.email === email,
+      // Scans deduplicate by email after selecting the most recent citation.
+      (identity) =>
+        identity.email === email && (!scan || identity.name === name),
     );
     if (index !== -1) return index;
     return context.identities.push({ name, email }) - 1;

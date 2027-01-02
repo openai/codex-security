@@ -1,14 +1,18 @@
 import type { DatabaseSync } from "node:sqlite";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { realpath } from "node:fs/promises";
 import { errorMessage } from "../errors";
 import { localToolEnvironment } from "../codex-sdk-environment";
-import { offlineGitEnvironment } from "../helpers/inventory-git";
+import {
+  checkoutGitFlags,
+  offlineGitEnvironment,
+} from "../helpers/inventory-git";
 import { decodeUtf8 } from "../helpers/utf8";
 import type { Finding } from "../models";
 import { readOwnerRepository } from "../owner-evidence";
 import { ownerResult } from "../owner-report";
 import { asRecord } from "../record";
-import { checkoutGit } from "./checkout-digest";
 import type { CompletionScan } from "./completion-binding";
 import { scanCheckoutScope } from "./repository-scope";
 
@@ -30,16 +34,20 @@ export async function verifyOwners(
     if (!checkout)
       throw new Error("Could not verify the selected Git checkout.");
     const { git, root, relative } = checkout;
+    const env = localToolEnvironment(offlineGitEnvironment());
     const metadata = async (flag: string) => {
-      const result = checkoutGit(git, root, [
-        "rev-parse",
-        "--path-format=absolute",
-        flag,
-      ]);
-      if (result.status !== 0)
-        throw result.error ?? new Error(result.stderr.toString());
+      const { stdout } = await promisify(execFile)(
+        git,
+        [
+          ...checkoutGitFlags(root),
+          "rev-parse",
+          "--path-format=absolute",
+          flag,
+        ],
+        { env, signal, encoding: "buffer", maxBuffer: Infinity },
+      );
       return realpath(
-        decodeUtf8(result.stdout).replace(
+        decodeUtf8(stdout).replace(
           process.platform === "win32" ? /\r?\n$/u : /\n$/u,
           "",
         ),
@@ -47,7 +55,7 @@ export async function verifyOwners(
     };
     const repository = await readOwnerRepository(
       git,
-      localToolEnvironment(offlineGitEnvironment()),
+      env,
       await metadata("--absolute-git-dir"),
       await metadata("--git-common-dir"),
       signal,
