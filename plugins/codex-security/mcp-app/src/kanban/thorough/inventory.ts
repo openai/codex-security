@@ -231,6 +231,7 @@ export async function inventory(options: {
     await mkdir(root);
     dirs.add(root);
     const { parseFunctions, parsePython } = await import("./functions.ts");
+    let hasCitableSource = false;
     const write = async (e: Entry, bytes: Buffer) => {
       signal?.throwIfAborted();
       if (bytes.includes(0)) {
@@ -269,6 +270,7 @@ export async function inventory(options: {
           "Path collision or unrepresentable filename in snapshot.";
         return;
       }
+      hasCitableSource ||= /\S/.test(text);
       e.lines = text && !text.endsWith("\n") ? 1 : 0;
       for (let j = text.indexOf("\n"); j !== -1; j = text.indexOf("\n", j + 1))
         e.lines++;
@@ -327,6 +329,7 @@ export async function inventory(options: {
     const inv: Inventory = {
       plan: { ...identity, digest: hash.digest("hex") },
       files,
+      hasCitableSource,
       workingDirectory: cwd,
       reauthorize,
       dispose,

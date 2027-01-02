@@ -92,6 +92,17 @@ function movedToDone(c: BoardConnection, id: string): BoardConnection {
   };
 }
 
+test("only require a threat model citation when the scope has text to quote", async (t) => {
+  const f = await fixture(t, { "blank.js": " \n", "code.js": code });
+  const model = { markdown: "No operations.", evidence: [] };
+  const blank = await f.snapshot({ scope: ["blank.js"] });
+  await new Evidence(blank).model(model);
+  await assert.rejects(
+    new Evidence(await f.snapshot()).model(model),
+    /must cite/,
+  );
+});
+
 test("an empty tree reports its pending or held threat-model ticket as the only gap", async (t) => {
   const f = await fixture(t, {}),
     inv = await f.snapshot();

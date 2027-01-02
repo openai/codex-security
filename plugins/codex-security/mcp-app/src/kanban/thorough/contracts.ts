@@ -33,6 +33,7 @@ export interface Plan {
 export interface Inventory {
   readonly plan: Plan;
   readonly files: readonly Entry[];
+  readonly hasCitableSource: boolean;
   readonly workingDirectory: string;
   reauthorize(
     check: (path: string) => void,

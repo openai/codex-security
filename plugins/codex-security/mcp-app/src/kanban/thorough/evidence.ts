@@ -69,10 +69,7 @@ export class Evidence {
 
   async model(value: unknown) {
     const result = model.parse(value);
-    if (
-      !result.evidence.length &&
-      this.inv.files.some((e) => !e.unsupported && e.lines)
-    )
+    if (!result.evidence.length && this.inv.hasCitableSource)
       throw Error("A threat model must cite available source.");
     await this.citations(result.evidence);
     return result;
