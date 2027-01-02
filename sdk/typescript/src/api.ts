@@ -6197,6 +6197,7 @@ export class CodexSecurity {
       frozen ? undefined : options.excludePaths,
       signal,
       options.repositorySpelling,
+      this.#dependencies.hostedScan?.git,
     );
     const excludePaths = frozen ?? localExclusions;
     throwIfAborted(signal);

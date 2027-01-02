@@ -750,6 +750,7 @@ export async function normalizeScanScope(
   rawExclusions: readonly string[] | undefined,
   signal?: AbortSignal,
   repositorySpelling = repository,
+  git?: GitEnvironment,
 ) {
   const root = await normalizeRepository(repository, signal);
   const literal = normalizeExcludedPaths(rawExclusions);
@@ -796,6 +797,7 @@ export async function normalizeScanScope(
     target,
     signal,
     literal.length ? project : undefined,
+    git,
   );
   for (const normalized of resolved.paths) {
     if (normalizedScanRelativePath(normalized, true) === undefined)
@@ -957,6 +959,7 @@ async function resolveSourceTarget(
   target: ScanTarget,
   signal?: AbortSignal,
   project?: (candidate: string, selected: string, absolute: boolean) => void,
+  git?: GitEnvironment,
 ): Promise<ResolvedTarget> {
   throwIfAborted(signal);
   if (target === "repository") {
@@ -965,8 +968,8 @@ async function resolveSourceTarget(
 
   if (target instanceof DiffTarget) {
     requireValidDiffTarget(target);
-    await requireGitRepository(root, signal);
-    const base = await resolveGitRef(root, target.base, signal);
+    await requireGitRepository(root, signal, git);
+    const base = await resolveGitRef(root, target.base, signal, git);
     const kind = target.kind === "refs" ? "refs" : "working_tree";
     const head = kind === "refs" ? target.head : "HEAD";
     if (!isNonEmptyString(head)) {
@@ -978,7 +981,7 @@ async function resolveSourceTarget(
       kind,
       paths: [],
       base,
-      head: await resolveGitRef(root, head, signal),
+      head: await resolveGitRef(root, head, signal, git),
       baseRef: target.base,
       headRef: head,
     };

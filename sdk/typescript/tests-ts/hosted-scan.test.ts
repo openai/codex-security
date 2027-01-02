@@ -1255,6 +1255,13 @@ test("a frozen diff base is sufficient and cannot be narrowed or overridden", as
   expect((await protocolError(params, "HEAD")).data).toEqual({
     reason: "revision_mismatch",
   });
+  // Even a local replacement of the wrong type must not hide the frozen base.
+  git(
+    params.repository,
+    "update-ref",
+    `refs/replace/${params.baseRevision}`,
+    "HEAD^{tree}",
+  );
   const executor = draftExecutor(({ runtime }) => {
     expect(runtime.environment["CODEX_SECURITY_POLICY_BASE"]).toBe(
       params.baseRevision,
