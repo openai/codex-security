@@ -471,6 +471,17 @@ test("a retained API URL cannot claim a different host than the alert's web link
     );
 });
 
+test("GitHub API paths accept ASCII casing but not Unicode repository aliases", () => {
+  const row = importedAlert();
+  row.repository = "example/kit";
+  row.url = row.alert.html_url = row.url.replace("project", "kit");
+  row.alert.url =
+    "https://api.github.com/repos/Example/Kit/code-scanning/alerts/12";
+  expect(alerts([row]).findings).toHaveLength(1);
+  row.alert.url = row.alert.url.replace("Kit", "Kit");
+  expect(alerts([row]).excluded[0]?.reason).toContain("GitHub alert API URL");
+});
+
 test("older code-scanning exports keep their local identity but require recollection for Cloud", () => {
   const row = importedAlert();
   row.githubHost = "GitHub.Com";

@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { githubRepositoryParts, isGhsaId } from "./github-identifiers.js";
+import {
+  githubClaimKey as claim,
+  githubRepositoryParts,
+  isGhsaId,
+} from "./github-identifiers.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   type ExternalImportTarget,
@@ -110,12 +114,6 @@ function checkNativeClaims(
     throw new CodexSecurityError(
       "Dependabot alert number must match the alert URL.",
     );
-  // The server hostname may be internationalized. Repository paths are ASCII.
-  function claim(value: unknown) {
-    const raw = text(value);
-    if (raw && /^\p{ASCII}+$/u.test(raw.replace(/^https?:\/\/[^/]+/iu, "")))
-      return raw.toLowerCase();
-  }
   if (
     ("url" in alert && claim(alert["url"]) !== occurrence.apiUrl) ||
     ("html_url" in alert && claim(alert["html_url"]) !== occurrence.htmlUrl)

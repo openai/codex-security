@@ -19,6 +19,16 @@ export function githubRepositoryParts(
     return [match[1]!, match[2]!];
 }
 
+// GitHub hostnames can be internationalized. Repository paths must be ASCII
+// before case folding, or a name like Kit would match kit.
+export function githubClaimKey(value: unknown) {
+  if (
+    typeof value === "string" &&
+    /^\p{ASCII}+$/u.test(value.replace(/^https?:\/\/[^/]+/iu, ""))
+  )
+    return value.toLowerCase();
+}
+
 export function githubApiBase(host: string) {
   host = host.toLowerCase();
   return isGitHubCloudHost(host.replace(/:\d+$/u, ""))
@@ -72,7 +82,7 @@ export function checkCodeScanningApiUrl(
   const expected = `${githubApiBase(host)}/repos/${repository.toLowerCase()}/code-scanning/alerts/${number}`;
   if (
     typeof url !== "string" ||
-    url.split(/[?#]/u, 1)[0]!.replace(/\/$/u, "").toLowerCase() !== expected
+    githubClaimKey(url.split(/[?#]/u, 1)[0]!.replace(/\/$/u, "")) !== expected
   )
     throw new Error(
       "GitHub alert API URL does not match the selected host, repository and alert.",
