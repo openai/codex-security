@@ -2018,49 +2018,31 @@ function hostOperation(run: Parameters<typeof runHostProtocol>[2]["run"]) {
   return { label: "Scan", requestMethod: "execution.run", run };
 }
 
-test.each(["invalid", "truncated", "valid"])(
-  "decodes %s UTF-8 across host writes",
-  async (variant) => {
+test.each([
+  ["invalid", Buffer.from([0xc3, 0xff]), ""],
+  ["truncated", Buffer.from([0xc3]), ""],
+  ["valid", Buffer.from("é\u2028"), ""],
+  ["invalid escape before a line separator", Buffer.from("\u2028"), "\\"],
+  ["invalid escape before a paragraph separator", Buffer.from("\u2029"), "\\"],
+] as const)(
+  "host parses UTF-8 across separate writes (%s)",
+  async (variant, bytes, prefix) => {
     const input = new PassThrough();
     const output = capture();
     const run = mock(async () => ({ status: "completed" }));
     const finished = runHostProtocol(input, output.stream, hostOperation(run));
-    input.write('{"jsonrpc":"2.0","id":"');
-    input.write(Buffer.from([0xc3]));
+    input.write('{"jsonrpc":"2.0","id":"' + prefix);
+    input.write(bytes.subarray(0, 1));
     if (variant === "truncated") input.end();
     else {
-      input.write(Buffer.from([variant === "valid" ? 0xa9 : 0xff]));
-      input.write('\u2028","method":"run","params":{}}\r\n');
+      input.write(bytes.subarray(1));
+      input.write('","method":"run","params":{}}\r\n');
     }
     expect(await finished).toBe(variant === "valid" ? 0 : 2);
     expect(run).toHaveBeenCalledTimes(variant === "valid" ? 1 : 0);
     expect(JSON.parse(output.text())).toMatchObject(
       variant === "valid" ? { id: "é\u2028" } : { error: { code: -32700 } },
     );
-    input.destroy();
-  },
-);
-
-test.each([
-  ["line", "\u2028"],
-  ["paragraph", "\u2029"],
-] as const)(
-  "rejects an invalid escape before a literal %s separator",
-  async (_name, separator) => {
-    const input = new PassThrough();
-    const output = capture();
-    const run = mock(async () => ({ status: "completed" }));
-    const finished = runHostProtocol(input, output.stream, hostOperation(run));
-    input.write('{"jsonrpc":"2.0","id":"\\');
-    const bytes = Buffer.from(separator);
-    input.write(bytes.subarray(0, 1));
-    input.write(bytes.subarray(1));
-    input.write('","method":"run","params":{}}\n');
-    expect(await finished).toBe(2);
-    expect(run).not.toHaveBeenCalled();
-    expect(JSON.parse(output.text())).toMatchObject({
-      error: { code: -32700 },
-    });
     input.destroy();
   },
 );

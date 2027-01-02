@@ -175,17 +175,15 @@ export async function relayWindowsExecutor(
     }
   }
 
+  const inputs = [client.input, server.input];
   function onClose(this: Readable | Writable) {
     // At clean EOF, let jsonLines forward buffered messages this turn.
     // Still interrupt writes if the other side has stopped reading.
-    if (
-      (this === client.input && client.input.readableEnded) ||
-      (this === server.input && server.input.readableEnded)
-    )
+    if (inputs.some((input) => input === this && input.readableEnded))
       setImmediate(stopped.resolve);
     else stopped.resolve();
   }
-  const streams = [client.input, client.output, server.input, server.output];
+  const streams = [...inputs, client.output, server.output];
   for (const stream of streams)
     stream.on("error", stopped.reject).once("close", onClose);
   try {
