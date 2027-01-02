@@ -3,6 +3,7 @@ import {
   chmod,
   link,
   mkdir,
+  readdir,
   readFile,
   realpath,
   symlink,
@@ -18,6 +19,10 @@ import { ConfigurationError } from "../src/errors.js";
 import { privateLaunchRoot } from "../src/launch-profile-files.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import { windowsPathKey } from "../src/scan-activity.js";
+import {
+  bindPatchToolPath,
+  withPatchToolPath,
+} from "../src/trusted-executable.js";
 import {
   codexExecutableReadPaths,
   resolveCodexCommand,
@@ -1002,20 +1007,20 @@ describe("patch outcomes", () => {
   test.skipIf(!unix || process.getuid?.() === 0)(
     "finds Git next to an unreadable program while the worker can write to /tmp",
     async () => {
-      // A checkout below /tmp would turn off the /tmp grant.
       using _tmp = gitEnvironment({ TMPDIR: "/var/tmp" });
-      await using f = await repositoryFixture();
-      const tools = f.path("../tools");
-      await mkdir(tools);
-      await symlink(Bun.which("git")!, join(tools, "git"));
+      await using tools = await scopedTemporaryDirectory("patch-git-");
+      const git = Bun.which("git")!;
+      await symlink(git, join(tools.path, "git"));
       // macOS and Fedora install sudo without read access for users.
-      await writeFile(join(tools, "sudo"), "", { mode: 0o111 });
-      using _env = gitEnvironment({ PATH: tools, TMPDIR: "/tmp" });
-      const result = await runSandboxPatch(f, [], () => ({
-        SYNTHETIC_PATCH_POLICY: JSON.stringify({ type: "workspaceWrite" }),
-      }));
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.result.files).toEqual(["app.ts"]);
+      await writeFile(join(tools.path, "sudo"), "", { mode: 0o111 });
+      using _env = gitEnvironment({ PATH: tools.path, TMPDIR: "/tmp" });
+      // Bind the grant directly so this also works with the SDK under /tmp.
+      await withPatchToolPath(async () => {
+        const bound = await bindPatchToolPath([await realpath("/tmp")], true);
+        if (!bound?.git) throw new Error("Git missing from the patch PATH");
+        expect(await sameFile(bound.git.executable, git)).toBe(true);
+        expect(await readdir(bound.git.environment["PATH"]!)).toEqual(["git"]);
+      });
     },
   );
 
