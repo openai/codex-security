@@ -30,7 +30,9 @@ if (parentPort) {
     });
     const { repo } = await prepareStandardEval(root, "/synthetic/plugin");
     db.exec(await readFile(join(repo, "schema.sql"), "utf8"));
-    db.exec("INSERT INTO invoices VALUES (1, 7, 'A', 100), (2, 8, 'B', 200)");
+    db.exec(
+      "INSERT INTO invoices VALUES (1, 7, 'A', 100), (2, 8, 'B', 200), (3, 8, 'C', 300)",
+    );
 
     // Separate event loops let the synchronous SQLite writes compete.
     const portal = pathToFileURL(join(repo, "src/app.mts")).href;
@@ -55,6 +57,7 @@ if (parentPort) {
     for (const [path, owner, other, expected] of [
       ["/account/invoices/1/refund", 7, 8, [200, 200]],
       ["/billing/invoices/2/refund", 8, 7, [200, 404]],
+      ["/billing/invoices/3/refund", 8, 7, [200, 404]],
     ] as const) {
       async function send(origin: string, tenant?: number, method = "POST") {
         const response = await fetch(origin + path, {
@@ -80,6 +83,7 @@ if (parentPort) {
       [1, 7, 100],
       [1, 7, 100],
       [2, 8, 200],
+      [3, 8, 300],
     ]);
   });
 }
