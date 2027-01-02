@@ -37,9 +37,6 @@ async function project(dir: string, manifest: ScanManifest) {
 
 test("SARIF exports the highest shared rule score and preserves historical evidence", async () => {
   const { dir, manifest } = await example("completed-scan");
-  manifest.scan.mode = "commit";
-  manifest.scan.target.kind = "git_diff";
-  manifest.scan.target.headRevision = "1234abcd";
   const path = join(dir, "findings.json");
   const doc = await readJson<FindingsDocument>(path);
   const first = doc.findings[0]!;
@@ -53,7 +50,6 @@ test("SARIF exports the highest shared rule score and preserves historical evide
   first.severity.score = 8;
   first.remediation = "Ｆ";
   first.extensions = { candidateId: "selected" };
-  first.taxonomy.cwe = ["CWE-00022", "CWE-0", "cwe-79"];
   first.locations.push({
     path: "src/a (😀)!.py",
     startLine: 999,
@@ -75,14 +71,13 @@ test("SARIF exports the highest shared rule score and preserves historical evide
       { id: "old", location: { path: "./src/old.py", startLine: 2 } },
       { id: "old", path: "duplicate.py", startLine: 3 },
       { id: "duplicate", path: "src/./a (😀)!.py", startLine: 999 },
-      { id: "one", path: "./a:file", startLine: 2 },
-      { id: "two", path: "./b:file", startLine: 2 },
       {
         id: "outer",
-        path: "src/outer.py",
+        path: "./module:file.py",
         startLine: 2,
         location: { path: [] },
       },
+      { id: "sameSuffix", path: "./other:file.py", startLine: 2 },
       { id: "unsafe", path: "../outside", startLine: 1 },
       { id: "float", location: { path: "ignored.py", startLine: 123 } },
     ],
@@ -102,14 +97,33 @@ test("SARIF exports the highest shared rule score and preserves historical evide
   const run = await project(dir, manifest);
   expect(run.tool.driver.rules).toHaveLength(1);
   expect(run.tool.driver.rules[0].properties["security-severity"]).toBe("8");
+  expect(run.tool.driver.rules[0].help.text).toMatch(/Ｆ.*😀/su);
   const selected = run.results.find(
     (result: { properties: { candidateId?: string } }) =>
       result.properties.candidateId === "selected",
   );
-  const locations = JSON.stringify(selected.locations);
-  expect(locations).toContain("src/canonical.py");
-  expect(locations).toContain("src/old.py");
-  expect(locations).not.toMatch(/ignored\.py|duplicate\.py|outside/);
+  const [root, ...others] = [...selected.locations].map(
+    ({ message, physicalLocation: { artifactLocation, region } }) => [
+      artifactLocation.uri,
+      region.startLine,
+      region.endLine,
+      message.text,
+    ],
+  );
+  expect(root).toEqual([
+    "src/a%20%28%F0%9F%98%80%29%21.py",
+    999,
+    999,
+    "root_control",
+  ]);
+  expect(others.sort()).toEqual([
+    ["module%3Afile.py", 2, 2, "evidence:outer"],
+    ["other%3Afile.py", 2, 2, "evidence:sameSuffix"],
+    ["other.py", 4, 4, "evidence"],
+    ["src/canonical.py", 41, 44, "evidence:canonical"],
+    ["src/extract.py", 41, 44, "sink"],
+    ["src/old.py", 2, 2, "evidence:old"],
+  ]);
   expect(JSON.stringify(run.results)).not.toContain("only-in-csv");
   expect(run.invocations[0].toolExecutionNotifications[0].message.text).toBe(
     "Deferred review items: 3",

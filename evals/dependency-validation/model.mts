@@ -4,18 +4,18 @@ import {
 } from "../../sdk/typescript/dist/codex-sdk-environment.js";
 import { cp, mkdir, readFile, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { Codex, type Usage } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
+import { Codex, type Usage } from "../../sdk/typescript/scripts/eval-sdk.mjs";
 import { resolveCodexCommand } from "../../sdk/typescript/dist/runtime.js";
 import {
   preflightEval,
   runStructuredTurn,
+  skillEvalSettings,
 } from "../secret-discovery/harness.mts";
 import {
   configuredCodexHome,
   inlineToml,
   withEvalState,
 } from "../secret-discovery/runtime.mts";
-import { routingSettings } from "../workflow-routing/harness.mts";
 
 const plugin = join(import.meta.dirname, "../../plugins/codex-security");
 const skill = "skills/attack-path-analysis";
@@ -53,7 +53,7 @@ export async function withModel(
     configuredCodexHome(process.env),
     async ({ root, home, signal }) => {
       const codexPath = await realpath(resolveCodexCommand({}).command);
-      const settings = routingSettings(home, codexPath);
+      const settings = skillEvalSettings(home, codexPath);
       settings.configOverrides.push(
         "features.api_key_cyber_access_programs=true",
       );
