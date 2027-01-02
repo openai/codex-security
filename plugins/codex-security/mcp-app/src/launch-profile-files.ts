@@ -1,24 +1,38 @@
 import { execFileSync } from "node:child_process";
 import { rm, symlink } from "node:fs/promises";
 import { userInfo } from "node:os";
-import { join, parse } from "node:path";
+import { isAbsolute, join, parse } from "node:path";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { asRecord } from "./record.js";
 
-let accountHome: string | undefined;
-function osAccountHome(): string {
-  if (!process.versions["bun"]) return userInfo().homedir;
+function osAccountHome(): string | null {
+  if (!process.versions["bun"]) {
+    try {
+      return userInfo().homedir;
+    } catch (error) {
+      const info = asRecord(asRecord(error)?.["info"]);
+      if (info?.["syscall"] === "uv_os_get_passwd" && info["code"] === "ENOENT")
+        return null;
+      throw error;
+    }
+  }
   // Bun caches HOME at startup, even for userInfo(). Ask the same runtime
   // without home overrides, outside the checkout and without loading .env.
   // On Windows libuv restores USERPROFILE when spawning the child, so
   // remove it inside the child before Bun asks libuv for the home directory.
-  return (accountHome ??= JSON.parse(
+  return JSON.parse(
     execFileSync(
       process.execPath,
       [
         "--no-env-file",
         "-p",
-        'delete process.env.USERPROFILE; JSON.stringify(require("node:os").userInfo().homedir)',
+        `delete process.env.USERPROFILE;
+        let home = null;
+        try { home = require("node:os").userInfo().homedir; }
+        catch (error) {
+          if (error.syscall !== "uv_os_homedir" || error.code !== "ENOENT") throw error;
+        }
+        JSON.stringify(home)`,
       ],
       {
         cwd: parse(process.execPath).root,
@@ -27,11 +41,20 @@ function osAccountHome(): string {
         windowsHide: true,
       },
     ),
-  ) as string);
+  ) as string | null;
 }
 
+let accountHome: string | undefined;
 export function privateLaunchRoot() {
-  return join(osAccountHome(), ".codex-security-launches");
+  // Both Linux scanner images mount /state. All launches must deny the
+  // same directory even when a worker inherits a different HOME or none.
+  accountHome ??=
+    osAccountHome() ?? (process.platform === "linux" ? "/state" : undefined);
+  if (!accountHome || !isAbsolute(accountHome))
+    throw new CodexSecurityError(
+      "Private launches require an absolute home directory.",
+    );
+  return join(accountHome, ".codex-security-launches");
 }
 
 export function providerEnvironmentNames(providers: unknown): string[] {

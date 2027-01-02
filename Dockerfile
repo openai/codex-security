@@ -37,7 +37,7 @@ COPY --chmod=0555 docker/entrypoint.sh /usr/local/bin/codex-security-entrypoint
 COPY --chmod=0555 docker/git-credential.sh /usr/local/bin/codex-security-git-credential
 
 RUN groupadd --gid 10001 codex-security \
-    && useradd --uid 10001 --gid 10001 --no-create-home codex-security \
+    && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /state codex-security \
     && mkdir -p /input /output /state \
     && chown 10001:10001 /output /state
 

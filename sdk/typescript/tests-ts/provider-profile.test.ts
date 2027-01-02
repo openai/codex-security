@@ -38,6 +38,7 @@ import {
   runCodexCommand,
 } from "../src/runtime.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
+import { buildNodeModule } from "./support/test-subprocess.js";
 
 const temporaryDirectory = useTestDirectory(
   afterEach,
@@ -56,26 +57,52 @@ const config = {
 
 test("Bun and Node protect the same launch directory with a different HOME", async () => {
   const home = await temporaryDirectory();
-  const env = { ...process.env, HOME: home, USERPROFILE: home };
-  const options = { cwd: home, env, encoding: "utf8" as const };
-  const accountHome = JSON.parse(
-    execFileSync(
-      "node",
-      ["-p", 'JSON.stringify(require("node:os").userInfo().homedir)'],
-      options,
-    ),
-  );
-  const module = new URL("../src/launch-profile-files.ts", import.meta.url)
-    .href;
-  const root = execFileSync(
-    process.execPath,
-    [
-      "-e",
-      `import { privateLaunchRoot } from ${JSON.stringify(module)}; process.stdout.write(privateLaunchRoot());`,
-    ],
-    options,
-  );
-  expect(root).toBe(join(accountHome, ".codex-security-launches"));
+  const module = await buildNodeModule("src/launch-profile-files.ts");
+  const script = `
+    import assert from "node:assert/strict";
+    import { privateLaunchRoot } from ${JSON.stringify(pathToFileURL(module).href)};
+    if (process.versions.bun) {
+      const bun = process.execPath;
+      process.execPath = ${JSON.stringify(join(home, "missing-bun"))};
+      assert.throws(privateLaunchRoot, { code: "ENOENT" });
+      process.execPath = bun;
+    }
+    process.stdout.write(privateLaunchRoot());
+  `;
+  const args = ["--input-type=module", "-e", script];
+  const nodeRoot = execFileSync("node", args, { encoding: "utf8" });
+  const root = execFileSync(process.execPath, args, {
+    cwd: home,
+    env: { ...process.env, HOME: home, USERPROFILE: home },
+    encoding: "utf8",
+  });
+  expect(root).toBe(nodeRoot);
+  expect(root).not.toBe(join(home, ".codex-security-launches"));
+});
+
+test("a Linux user ID without an account entry uses the scanner state directory regardless of HOME", async () => {
+  const home = await temporaryDirectory();
+  const module = await buildNodeModule("src/launch-profile-files.ts");
+  const script = `
+    import assert from "node:assert/strict";
+    import os from "node:os";
+    import { syncBuiltinESMExports } from "node:module";
+    const info = { code: "ENOENT", syscall: "open" };
+    os.userInfo = () => {
+      throw Object.assign(new Error(info.syscall + " returned ENOENT"), { info });
+    };
+    syncBuiltinESMExports();
+    const { privateLaunchRoot } = await import(${JSON.stringify(pathToFileURL(module).href)});
+    assert.throws(privateLaunchRoot, { info });
+    info.syscall = "uv_os_get_passwd";
+    if (process.platform === "linux")
+      assert.equal(privateLaunchRoot(), "/state/.codex-security-launches");
+    else
+      assert.throws(privateLaunchRoot, /absolute home directory/);
+  `;
+  execFileSync("node", ["--input-type=module", "-e", script], {
+    env: { ...process.env, HOME: home, USERPROFILE: home },
+  });
 });
 
 test("private replay retains omitted nested settings and explicit resets", () => {

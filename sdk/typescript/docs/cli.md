@@ -221,7 +221,9 @@ even when it is blank. The same rule applies to `env_http_headers`.
 
 Local scans, validation, deduplication reviews, patching, patch risk assessments
 and fix verification block sandboxed shell access to `.codex-security-launches`
-in the OS account's home directory. The directory
+in the OS account's home directory. On Linux, a user ID without an account
+entry uses `/state/.codex-security-launches` regardless of `HOME`. Give that
+user write access to `/state` in the container. The launch directory
 must be writable and private. It holds Deep worker snapshots, validation
 homes, and the contents of profiles with literal credentials or other private
 settings. Native Codex looks up profiles by name, so the SDK links these files
