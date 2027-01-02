@@ -1,3 +1,4 @@
+import { storedCompletionWarnings } from "./scan-summary";
 import { committedBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { basename } from "node:path";
@@ -555,7 +556,7 @@ export async function prepareRetention(
           externalAggregate,
         ));
   const heads = JSON.stringify(body.preservedCheckpointHeads);
-  const stored = JSON.parse(String(scan.completion_warnings_json)) as string[];
+  const stored = storedCompletionWarnings(scan.completion_warnings_json);
   const warnings = stored.filter(
     (warning) => !warning.startsWith(publicationWarning),
   );
@@ -665,7 +666,7 @@ export async function publishAfterStop(
   } catch (error) {
     const scan = completionScan(db, id);
     const warnings = new Set<string>(
-      JSON.parse(String(scan.completion_warnings_json)),
+      storedCompletionWarnings(scan.completion_warnings_json),
     );
     warnings.add(publicationWarning + " " + (error as Error).message);
     db.prepare("UPDATE scans SET completion_warnings_json=? WHERE id=?").run(

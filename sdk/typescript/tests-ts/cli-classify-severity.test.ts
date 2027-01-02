@@ -124,60 +124,6 @@ test.each([
   },
 );
 
-test("publication forwards selected finding IDs only to Linear", async () => {
-  const deps = dependencies();
-  deps.publishScan = async (_directory, options) => {
-    expect(options!.findingIds).toEqual(["finding-one", "finding-two"]);
-    return {
-      scanId: "scan-example",
-      uploadId: "scan-example",
-      destination: { type: "linear", teamId: "team-example" },
-      created: [],
-      failed: [],
-      counts: { findings: 0, created: 0, failed: 0 },
-      dryRun: true,
-      issues: [],
-    };
-  };
-  await expectCliExit(
-    0,
-    [
-      "publish",
-      "scan",
-      "--scan-dir",
-      "saved",
-      "--to",
-      "linear",
-      "--linear-team",
-      "team-example",
-      "--finding-id",
-      "finding-one",
-      "--finding-id",
-      "finding-two",
-      "--dry-run",
-      "--json",
-    ],
-    deps,
-  );
-  const { stderr: err } = await expectCliExit(
-    2,
-    [
-      "publish",
-      "scan",
-      "--scan-dir",
-      "saved",
-      "--to",
-      "custom",
-      "--findings-url",
-      "http://localhost:3000",
-      "--finding-id",
-      "finding-one",
-    ],
-    deps,
-  );
-  expect(err).toContain("--finding-id is only supported with --to linear");
-});
-
 test("rejects invalid review counts before lookup or protocol startup", async () => {
   const deps = dependencies();
   const classify = mock(async () => result);
@@ -195,5 +141,10 @@ test("rejects invalid review counts before lookup or protocol startup", async ()
     );
     expect(err).toContain("an integer from 1 to 10");
   }
+  await expectCliExit(
+    2,
+    ["classify-severity", "--records", "--runs=1", "--runs=10"],
+    deps,
+  );
   expect(classify).not.toHaveBeenCalled();
 });

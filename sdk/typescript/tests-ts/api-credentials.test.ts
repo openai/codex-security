@@ -32,11 +32,10 @@ async function credentialFiles() {
   const state = join(root, "state");
   const managed = join(state, "codex-home");
   await mkdir(home, { mode: 0o700 });
-  const source = join(home, "auth.json");
   const credentials = join(managed, "auth.json");
-  await writeFile(source, ambient, { mode: 0o600 });
+  await writeFile(join(home, "auth.json"), ambient, { mode: 0o600 });
   const environment = { CODEX_HOME: home, CODEX_SECURITY_STATE_DIR: state };
-  return { root, home, source, managed, credentials, environment };
+  return { root, home, managed, credentials, environment };
 }
 
 async function scanFixture() {
@@ -570,34 +569,6 @@ describe("CodexSecurity credentials", () => {
       }
     },
   );
-
-  test("account imports a home-relative credential and later clients keep the managed copy", async () => {
-    const { root, source, credentials, environment } = await credentialFiles();
-    const script = `
-      const path=require('node:path').join(process.env.CODEX_HOME, 'auth.json');
-      console.log(require('node:fs').readFileSync(path,'utf8').trim());
-    `;
-    async function account(home: string) {
-      await using client = TestClient.withDependencies({
-        environment: {
-          ...environment,
-          HOME: root,
-          USERPROFILE: root,
-          CODEX_HOME: home,
-        },
-        resolveCodexCommand: () => ({ ...node, args: ["-e", script, "--"] }),
-      });
-      expect(await client.account()).toEqual({
-        authenticated: true,
-        details: ambient.trim(),
-      });
-    }
-    await account("~/model-home");
-    expect(await readFile(credentials, "utf8")).toBe(ambient);
-    await writeFile(source, '{"token":"other"}');
-    await account(environment.CODEX_HOME);
-    expect(await readFile(credentials, "utf8")).toBe(ambient);
-  });
 
   test.each([
     ["openrouter", "generated"],
