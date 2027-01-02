@@ -208,17 +208,14 @@ export function verifyAttribution(
     );
   if (!index.sinks.size) {
     if (use.verdict !== "ruled_out") return;
-    // The requested sinks take precedence over the proposed attribution.
-    // Without a filter, check repeated calls even if the proof omits the sink.
-    const operations = new Set(
+    // A caller cannot narrow the requested sinks. With neither a filter nor
+    // a named operation, conflicting copies cannot prove a fixed version.
+    const operations =
       index.packet.endpointScope?.sinks ??
-        [...indices]
-          .filter((i) => !mismatches.has(i))
-          .map((i) => stack.frames[i]!.name),
-    );
+      (use.proof.sink && [use.proof.sink.function]);
     let found = false;
     for (const [i, frame] of stack.frames.entries()) {
-      if (!operations.has(frame.name)) continue;
+      if (operations && !operations.includes(frame.name)) continue;
       if (frame.package && !matchesPackage(use.pkg, frame.package)) continue;
       if (
         !indices.has(i) ||
