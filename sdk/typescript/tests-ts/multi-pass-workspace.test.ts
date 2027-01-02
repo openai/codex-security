@@ -205,6 +205,7 @@ test("LF and CRLF edits give cached and fresh reviewers the configured CRLF file
 test.each([
   ["* text=auto\n", undefined],
   ["* text=auto ident\n", undefined],
+  ["* text=unknown\n", "true"],
   ["* eol=lf\n*.txt -eol\n", "true"],
   ["", "true"],
 ])(

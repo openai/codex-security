@@ -84,14 +84,14 @@ function keepsCrlf(path: string) {
     ["-C", source!, ...query],
     path + "\0",
   ).split("\0");
-  // Git still reads crlf, the old name of the text attribute.
-  const conversion = text === "unspecified" ? crlf : text;
-  // Only lf and crlf count as explicit eol values. Clearing an inherited
-  // setting with -eol leaves core.autocrlf in effect.
-  return (
-    conversion === "auto" ||
-    (conversion === "unspecified" && eol !== "lf" && eol !== "crlf")
-  );
+  // Git falls back to the legacy crlf attribute and then core.autocrlf
+  // when text has no recognized value. Only lf and crlf set an explicit eol.
+  for (const setting of [text, crlf]) {
+    if (setting === "auto") return true;
+    if (setting === "set" || setting === "unset" || setting === "input")
+      return false;
+  }
+  return eol !== "lf" && eol !== "crlf";
 }
 
 function blob(path: string, name: string, entry: BigIntStats) {
