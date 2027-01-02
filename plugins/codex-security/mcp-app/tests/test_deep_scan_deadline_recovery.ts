@@ -861,17 +861,22 @@ test(
   async (t) => {
     const f = await fixture(t);
     const w = await f.worker("ambiguous");
-    const ids = ["malformed", "stale"];
+    const owners = {
+      malformed: { scanReceiptRefs: "bad" },
+      stale: { scanReceiptRefs: ["artifacts/other.md"] },
+      unknown: "invalid",
+    };
+    const ids = Object.keys(owners);
     await writeDecisions(w.output, ids);
     await w.checkpoint(ids.map(candidate));
     await w.checkpoint([], {
-      surfaces: ids.map((id, i) => ({
+      surfaces: Object.entries(owners).map(([id, provenance]) => ({
         ...rejection(id),
-        provenance: { scanReceiptRefs: i ? ["artifacts/other.md"] : "bad" },
+        provenance,
       })),
     });
     const { anchors, review } = await f.finish();
-    assert.deepEqual(anchors, ["malformed", "parent", "stale"]);
+    assert.deepEqual(anchors, ["malformed", "parent", "stale", "unknown"]);
     for (const row of review.surfaces)
       assert.equal(row.disposition, "needs_follow_up");
   },

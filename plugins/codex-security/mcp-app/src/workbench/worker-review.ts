@@ -54,8 +54,9 @@ export function prepareWorkerReview(
         );
         row.disposition = "needs_follow_up";
       }
+      const { provenance } = row;
       const inherited = key === "surfaces" ? scanReceiptList(row) : [];
-      if (inherited?.length && Object.keys(row.provenance ?? {}).length === 1)
+      if (inherited?.length && Object.keys(provenance ?? {}).length === 1)
         delete row.provenance;
 
       // At the deadline, keep worker-only links in the original checkpoint.
@@ -100,8 +101,11 @@ export function prepareWorkerReview(
           const refPath = value.startsWith(active + "/")
             ? path + value.slice(active.length)
             : value;
+          const qualified = refPath.startsWith(prefix);
+          if (!qualified && provenance !== undefined && !isRecord(provenance))
+            throw new Error("invalid receipt provenance");
           const options =
-            refPath.startsWith(prefix) || shared.has(refPath)
+            qualified || shared.has(refPath)
               ? [refPath]
               : [path + "/" + refPath, refPath];
           const ref = options.find((name) => root.hasFile(name));
