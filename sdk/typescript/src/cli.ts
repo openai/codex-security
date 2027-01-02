@@ -11356,15 +11356,28 @@ async function selectSavedOccurrences(
       "No saved scan was found for this repository.",
     );
 
+  const openFindings = (identifier: readonly string[]) =>
+    workbenchFindings(
+      { allPages: true, status: "open", identifier },
+      dependencies,
+    );
+  let pendingRecurring: Set<string> | undefined;
   if (scanId === undefined) {
+    pendingRecurring = new Set();
     const remaining = new Set(identifiers);
     const scanIds = new Set<JsonValue | undefined>();
-    for await (const { occurrenceId, findingId, scanId } of workbenchFindings(
-      { status: "open" },
-      dependencies,
-    )) {
-      for (const id of [occurrenceId, findingId])
-        if (typeof id === "string" && remaining.delete(id)) scanIds.add(scanId);
+    for await (const finding of openFindings(identifiers)) {
+      const { occurrenceId, findingId, scanId, occurrenceCount } = finding;
+      for (const id of [occurrenceId, findingId]) {
+        if (typeof id !== "string" || !remaining.delete(id)) continue;
+        scanIds.add(scanId);
+        if (
+          typeof occurrenceId === "string" &&
+          typeof occurrenceCount === "number" &&
+          occurrenceCount > 1
+        )
+          pendingRecurring.add(occurrenceId);
+      }
       if (!remaining.size) break;
     }
     if (remaining.size > 0) {
@@ -11430,10 +11443,10 @@ async function selectSavedOccurrences(
     }
   }
 
-  const findings = savedOccurrences.parse(rows);
   const requested = new Set(identifiers);
   const meetsThreshold = severity && atOrAboveSeverity(severity);
-  const selected = findings.filter(
+  const findings = savedOccurrences.parse(rows);
+  let selected = findings.filter(
     (finding) =>
       (purpose === "history" ||
         asRecord(finding["triage"])?.["status"] !== "closed") &&
@@ -11442,6 +11455,26 @@ async function selectSavedOccurrences(
         (finding.findingId && requested.has(finding.findingId))) &&
       (!meetsThreshold || meetsThreshold(scoredOccurrence.parse(finding))),
   );
+
+  // The scan can now include a comparison saved after the global lookup.
+  // Its local triage alone cannot tell us whether the group is still open.
+  if (pendingRecurring) {
+    for (const { occurrenceId, matches } of selected)
+      if (Array.isArray(matches) && matches.length)
+        pendingRecurring.add(occurrenceId);
+  }
+  if (pendingRecurring?.size) {
+    for await (const { occurrenceId, scanId } of openFindings([
+      ...pendingRecurring,
+    ])) {
+      if (scanId !== scan.scanId || typeof occurrenceId !== "string") continue;
+      pendingRecurring.delete(occurrenceId);
+      if (!pendingRecurring.size) break;
+    }
+    selected = selected.filter(
+      (row) => !pendingRecurring.has(row.occurrenceId),
+    );
+  }
   for (const finding of selected) {
     if (!requested.size) break;
     requested.delete(finding.occurrenceId);

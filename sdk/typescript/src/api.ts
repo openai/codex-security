@@ -6361,6 +6361,8 @@ export class CodexSecurity {
 type FindingReader = (args: readonly string[]) => Promise<JsonObject>;
 
 export type FindingQuery = {
+  allPages?: true;
+  identifier?: readonly string[];
   scanId?: string;
   repository?: string;
   targetId?: string;
@@ -6413,7 +6415,7 @@ export async function readFindingPage(
 
 export async function* findingPages(
   workbench: FindingReader,
-  query: FindingQuery & { allPages?: true },
+  query: FindingQuery,
   lookup = true,
 ): AsyncGenerator<JsonObject[] | undefined> {
   while (true) {
@@ -6424,6 +6426,7 @@ export async function* findingPages(
     query = {
       ...query,
       allPages: undefined,
+      identifier: undefined,
       scanId: result.selected,
       offset: result.next,
     };

@@ -1373,7 +1373,17 @@ export async function runWorkbench(
   const bundle = requestPages ? await findBundledPluginRoot() : undefined;
   const streamPages =
     bundle !== undefined && (await sameFile(options.pluginRoot, bundle));
-  if (requestPages) args = [args[0]!, ...args.slice(2)];
+  // Only bundled snapshots support ID filtering. Older plugins receive
+  // ordinary pages and the CLI matches the requested IDs as it reads them.
+  const identifiers: string[] = [];
+  if (requestPages) {
+    const filters = [args[0]!];
+    for (let i = 2; i < args.length; i++) {
+      if (args[i] === "--identifier") identifiers.push(args[++i]!);
+      else filters.push(args[i]!);
+    }
+    args = filters;
+  }
   const findings: JsonObject[] = [];
   let lastPage: JsonObject | undefined;
   function readPage(line: string) {
@@ -1477,6 +1487,8 @@ export async function runWorkbench(
         input,
         confirmOutput: registrationHandshake,
         streamFindingPages: streamPages || undefined,
+        findingIdentifiers:
+          streamPages && identifiers.length ? identifiers : undefined,
       });
     }
     signal?.throwIfAborted();

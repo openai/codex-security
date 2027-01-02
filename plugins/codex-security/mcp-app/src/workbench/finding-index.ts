@@ -27,6 +27,7 @@ import {
 import { caseFold, folded, folderName, stripScanText } from "./scan-text";
 
 export type GlobalFindings = lists.Fields<typeof lists.globalFindings> & {
+  identifiers?: string[];
   repository?: string;
 };
 export type RepositoryList = lists.Fields<typeof lists.repositories>;
@@ -146,7 +147,16 @@ export async function listGlobalFindings(
           ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END,sort_order LIMIT 1)
       ) AS details ${source}`);
     const selected = [];
+    const ids = new Set(request.identifiers);
     for (const group of index.groups.values()) {
+      // Match the visible occurrence only after grouping. Triage on an
+      // earlier occurrence can still close the entire group.
+      if (
+        ids.size &&
+        !ids.has(group.latest.id) &&
+        !ids.has(group.latest.finding)
+      )
+        continue;
       const status = index.status(group);
       if (request.status && request.status !== status) continue;
       if (request.severity && request.severity !== group.latest.severity)
