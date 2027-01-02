@@ -90,11 +90,8 @@ function importBinding(
        ORDER BY identity = ? DESC LIMIT 1`,
     )
     .get(path, current.identity, deviceBound.identity, current.identity);
-  const key =
-    current.identity === deviceBound.identity ||
-    match?.identity === deviceBound.identity
-      ? deviceBound
-      : current;
+  const identity = match?.identity ?? current.identity;
+  const key = identity === deviceBound.identity ? deviceBound : current;
   return { ...key, match };
 }
 
@@ -116,12 +113,9 @@ export function findingRepository(
     return rows[0] ? String(rows[0].repository) : null;
   }
   const { configKey, match } = importBinding(db, path, selected);
-  if (
-    !match ||
-    (match.pending_config != null &&
-      !String(match.pending_config).startsWith(configKey + "/"))
-  )
-    return null;
+  if (!match) return null;
+  const pin = match.pending_config;
+  if (pin != null && !String(pin).startsWith(configKey + "/")) return null;
   return String(match.repository);
 }
 
@@ -143,7 +137,7 @@ export function importTransaction<T extends SyncValue>(
       );
   };
   let authorizing = false;
-  let result: { stored: T; repository: string; pin: string };
+  let result;
   let denied: unknown;
   try {
     result = transaction(db, "BEGIN IMMEDIATE", () => {
