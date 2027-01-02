@@ -1,4 +1,6 @@
 import { nonempty as text } from "./schemas.js";
+import SemVerRange from "semver/classes/range.js";
+import semverInc from "semver/functions/inc.js";
 import semverSatisfies from "semver/functions/satisfies.js";
 import semverValidRange from "semver/ranges/valid.js";
 import semverCompare from "semver/functions/compare.js";
@@ -910,23 +912,71 @@ export function affectedByOsvEntry(
 
 // GitHub's `= 12.0` names one release. Ordinary npm ranges keep their
 // wildcard semantics. Leave `>= 0` alone to include 0.0.0 prereleases.
-function githubNpmRange(range: string) {
-  return range
+function githubNpmIntervals(range: string) {
+  if (range.split(/,|\|\|/u).some((part) => !part.trim())) return;
+  const spec = range
     .replaceAll(",", " ")
     .replace(
       /([<>]=?|=)\s*([^\s<>=|]+)/gu,
       (term, op: string, bound: string) =>
         op === ">=" && bound === "0" ? term : op + semverBoundary(bound),
     );
+  // node-semver strips even malformed build metadata before parsing a range.
+  for (const bound of spec.split(/[\s<>=|~^]+/u))
+    if (bound.includes("+") && !semverValid(bound)) return;
+  try {
+    // Parsing the whole union would silently drop an empty interval.
+    return spec
+      .split("||")
+      .map((part) => new SemVerRange(part, { includePrerelease: true }));
+  } catch {
+    return;
+  }
 }
 
-// GitHub bounds describe one interval. A reversed pair cannot reopen it.
 function githubRange(
   ecosystem: string,
   version: string,
   range: string,
   patched?: string | null,
 ) {
+  const semver = semverEcosystems.has(ecosystem);
+  const compare = releaseComparator(ecosystem, semver);
+  if (!compare) return;
+  const boundary = (v: string) => (semver ? semverBoundary(v) : v);
+  // Each alternative must agree with the same reported fix.
+  const release = patched?.trim().match(/^(?:>=\s*)?([^\s,<>=|*]+)$/u)?.[1];
+  const fix = release ? compare(version, boundary(release)) : undefined;
+  const checkFix = (affected: boolean) => {
+    if (!patched) return affected;
+    if (fix === undefined || (affected ? fix >= 0 : fix < 0)) return;
+    return affected;
+  };
+
+  if (ecosystem === "npm") {
+    const intervals = githubNpmIntervals(range);
+    if (!intervals || !semverValid(version)) return;
+    const match = (interval: SemVerRange) => {
+      if (interval.test(version)) return checkFix(true);
+      // Test the first possible release. Strict bounds can leave no version
+      // between them, e.g. >1.2.0 and <1.2.1-0 when prereleases count.
+      let first = "0.0.0-0";
+      for (const bound of interval.set[0]!) {
+        if (bound.operator.startsWith("<") || bound.test(first)) continue;
+        first = bound.semver.version;
+        if (bound.operator === ">")
+          first = bound.semver.prerelease.length
+            ? `${first}.0`
+            : semverInc(first, "prepatch")!;
+      }
+      if (!interval.test(first)) return;
+      // Only releases past the interval can be in the gap before the fix.
+      return compare(version, first) === -1 ? false : checkFix(false);
+    };
+    return anyAffected(intervals.map(match));
+  }
+
+  // Other GitHub ranges describe a single interval.
   const bounds = new Map<string, string>();
   for (const term of range.split(",")) {
     const [, op, value] =
@@ -943,10 +993,7 @@ function githubRange(
     if (!patched && tag === movingTag(version)) return true;
     return semverValid(version) ? false : undefined;
   }
-  const semver = semverEcosystems.has(ecosystem);
-  const compare = releaseComparator(ecosystem, semver);
-  if (!compare || compare(version, version) === undefined) return;
-  const boundary = (v: string) => (semver ? semverBoundary(v) : v);
+  if (compare(version, version) === undefined) return;
   // GitHub uses >= 0 for all versions, including Go pseudo-versions.
   const first = exact ?? lower;
   const start = first && bounds.get(">=") !== "0" ? boundary(first) : undefined;
@@ -967,16 +1014,7 @@ function githubRange(
   }
   const order = end ? compare(version, end) : -1;
   if (order === undefined) return;
-  const affected = order < 0 || (order === 0 && !bounds.has("<"));
-  if (patched) {
-    // Do not clear a release in the gap between a reported upper bound
-    // and the first fix, or assert that a reported fix is vulnerable.
-    const release = /^(?:>=\s*)?([^\s,<>=|*]+)$/u.exec(patched.trim())?.[1];
-    if (!release) return;
-    const fix = compare(version, boundary(release));
-    if (fix === undefined || (affected ? fix >= 0 : fix < 0)) return;
-  }
-  return affected;
+  return checkFix(order < 0 || (order === 0 && !bounds.has("<")));
 }
 
 export function affectedByFrozenVersion(
@@ -1000,17 +1038,10 @@ export function affectedByFrozenVersion(
       // GitHub writes equality as `= 1.2.0`; PEP 440 spells it `==`.
       const spec = range.replace(/(^|,\s*)=(?!=)/gu, "$1==");
       matches.push(pythonRangeMatches(version, spec, "advisory"));
-    } else if (pkg.ecosystem === "npm")
-      matches.push(versionInRange("semver", version, githubNpmRange(range)));
-    else
-      matches.push(
-        githubRange(
-          pkg.ecosystem,
-          version,
-          range,
-          entry.first_patched_version ?? entry.patched_versions,
-        ),
-      );
+    } else {
+      const patched = entry.first_patched_version ?? entry.patched_versions;
+      matches.push(githubRange(pkg.ecosystem, version, range, patched));
+    }
   }
   return matches.length ? anyAffected(matches) : undefined;
 }

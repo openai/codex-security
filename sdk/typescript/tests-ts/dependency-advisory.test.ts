@@ -145,6 +145,7 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
       pip("build", ">= 1.0, = 1.2.0+cpu"),
       pip("other", "before the patch"),
       pip("app", "< 4.1.3.post1"),
+      ...githubRange("npm", "< 5.9.1", "5.9.2").vulnerabilities,
     ],
   };
   const { advisories } = await lookupDependencyAdvisory(
@@ -190,6 +191,9 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
   expect(check("1.2", "PyPI:build")).toMatchObject({ affected: false });
   expect(check("4.1.3rc1", "PyPI:app")).toMatchObject({ affected: true });
   expect(check("4.1.3.post1", "PyPI:app")).toMatchObject({ affected: false });
+  expect(check("5.9.0", "npm:example")).toMatchObject({ affected: true });
+  expect(check("5.9.1", "npm:example")).toMatchObject({ affected: null });
+  expect(check("5.9.2", "npm:example")).toMatchObject({ affected: false });
 });
 
 test.each(["not found", "unreachable"])(
@@ -1216,10 +1220,18 @@ test.each([
   ["> 0, <= 5.10.9", "0.9.0", "5.10.10"],
   ["= 12.0", "12.0.0", "12.0.1"],
   ["<= 1.1", "1.1.0", "1.1.1"],
+  ["< 1.2.0+build.01", "1.2.0-rc.1", "1.2.0"],
   ["< 0.70", "0.70.0-rc.1", "0.70.0"],
   [">= 6.0, < 7", "6.0.0", "7.0.0"],
   [">= 0, < 1.2", "0.0.0-canary.1", "1.2.0"],
+  [">= 1.2 < 2.0", "2.0.0-rc.1", "1.2.0-rc.1"],
+  ["> 1.2.0, < 1.2.1", "1.2.1-0", "1.2.1"],
+  ["> 1.2.0-rc, < 1.2.0-rc.1", "1.2.0-rc.0", "1.2.0"],
+  ["= 1.x, < 1.2", "1.2.0-rc.1", "1.2.0"],
+  [">= 1.2, >= 1.1, < 2.0", "1.2.0", "1.2.0-rc.1"],
+  ["= 1.2.0, < 2", "1.2.0", "1.2.1"],
   ["= 1.x || >= 3.0", "1.5.0", "2.0.0"],
+  ["= 1.x || = 3.0", "3.0.0", "3.0.1"],
 ])("fills in shortened GitHub npm bounds in %s", (range, vulnerable, safe) => {
   const affected = (version: string) =>
     affectedByFrozenVersion({ ecosystem: "npm", name: "example" }, version, [
@@ -1227,6 +1239,24 @@ test.each([
     ]);
   expect(affected(vulnerable)).toBe(true);
   expect(affected(safe)).toBe(false);
+});
+
+test.each([
+  { range: "< 1.02+foo+bar" },
+  { range: "< 2024+1" },
+  { range: "< 1.2.0+foo+bar" },
+  { range: "< 1.0 ||" },
+  { range: "< 1.0 || ," },
+  { range: ">= 2, < 2" },
+  { range: "< 0.0.0-0" },
+  { range: "< 0.0.0-0 || < 1.0" },
+  { range: "> 1.2.0, < 1.2.1-0" },
+  { range: "> 1.2.0-rc, < 1.2.0-rc.0" },
+  { range: "= 1.x", fix: "1.2.0" },
+])("GitHub npm bounds %j stay inconclusive", ({ range, fix }) => {
+  const pkg = { ecosystem: "npm", name: "example" };
+  const advisory = githubRange("npm", range, fix);
+  expect(affectedByFrozenVersion(pkg, "1.2.0", [advisory])).toBeUndefined();
 });
 
 test("ordinary npm constraints keep their partial-version semantics", () => {
