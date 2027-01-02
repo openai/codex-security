@@ -1,10 +1,8 @@
 import { posix, sep } from "node:path";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import type { ExternalFindings } from "./external-findings.js";
-import { azureReposHttpsUrl, isGitSsh, parseGitRemote } from "./git-remote.js";
+import { isGitSsh, parseGitRemote } from "./git-remote.js";
 import {
-  gitPathToHttpPath,
-  gitTransportBytes,
   hostedRepositoryUrlKey,
   isPublicGitHost,
   normalizeHostedGitRepositoryUrl,
@@ -79,48 +77,22 @@ function comparableHostedRemote(
   cloudRepositoryUrl?: string,
 ): string | undefined {
   if (/[?#\t\r\n]/u.test(remote)) return undefined;
-  let parsed;
-  try {
-    parsed = parseGitRemote(remote);
-  } catch {
-    // A checkout can have unrelated remotes with no comparable URL.
-    return undefined;
-  }
-  if (!parsed) return undefined;
-  const prefix = `${parsed.url.protocol}//`;
-  // Git dispatches mixed-case schemes to distinct remote helpers.
-  if (!parsed.scpStyle && !remote.startsWith(prefix)) return undefined;
-  const host = parsed.url.hostname.toLowerCase();
-  if (host === "ssh.dev.azure.com" && isGitSsh(parsed.url.protocol)) {
-    // Git uses the original SSH path. URL.pathname drops dot segments and
-    // trailing spaces, and SCP paths keep percent escapes literally.
-    const raw = parsed.scpStyle
-      ? parsed.path
-      : remote.slice(remote.indexOf("/", prefix.length) + 1);
-    const bytes = gitTransportBytes(raw, parsed.scpStyle);
-    if (bytes.startsWith("/") || /\/\.{1,2}(?:\/|$)/u.test(bytes))
-      return undefined;
-    const path = gitPathToHttpPath(bytes);
-    // Azure's generated SCP URLs use %20 for spaces.
-    return azureReposHttpsUrl(
-      parsed.url,
-      parsed.scpStyle ? path.replace(/%2520/gu, "%20") : path,
-    );
-  }
   const normalized = normalizeHostedGitRepositoryUrl(
     remote,
     cloudRepositoryUrl,
     cloudRepositoryUrl !== undefined,
+    { azureRepos: true },
   );
-  if (!/^https?:\/\//iu.test(normalized)) return undefined;
-  const { hostname } = new URL(normalized);
+  // Git dispatches mixed-case schemes to distinct remote helpers.
+  if (!/^https?:\/\//u.test(normalized)) return undefined;
+  const host = URL.parse(normalized)?.hostname;
   if (
-    !isPublicGitHost(hostname) &&
-    hostname !== "dev.azure.com" &&
-    (!cloudRepositoryUrl || new URL(cloudRepositoryUrl).hostname !== host)
+    host &&
+    (isPublicGitHost(host) ||
+      host === "dev.azure.com" ||
+      (cloudRepositoryUrl && new URL(cloudRepositoryUrl).hostname === host))
   )
-    return undefined;
-  return normalized;
+    return normalized;
 }
 
 export function trivyRemoteKey(

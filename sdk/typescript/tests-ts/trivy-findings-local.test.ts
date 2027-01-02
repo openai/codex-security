@@ -367,38 +367,24 @@ test("GitHub checkout URLs allow a single HTTPS login and known ssh aliases", as
     expect((await prepare(remote)).preview.findings).toHaveLength(1);
 });
 
+const gitlab = "https://gitlab.com/example/app";
+const bitbucket = "https://bitbucket.org/example/app";
+const azure = "https://dev.azure.com/example/project/_git/app";
+
 test.each([
-  ["https://gitlab.com/example/app.git", "https://gitlab.com/example/app"],
-  ["git@gitlab.com:example/app.git", "https://gitlab.com/example/app.git"],
-  [
-    "https://gitlab-ci-token:job@gitlab.com/example/app.git",
-    "https://gitlab.com/example/app.git",
-  ],
-  [
-    "ssh://git@bitbucket.org/example/app.git",
-    "https://bitbucket.org/example/app.git",
-  ],
+  [gitlab + ".git", gitlab],
+  ["git@gitlab.com:example/app.git", gitlab + ".git"],
+  ["https://gitlab-ci-token:job@gitlab.com/example/app.git", gitlab + ".git"],
+  ["ssh://git@bitbucket.org/example/app.git", bitbucket + ".git"],
   ["git@bitbucket.org:example/app.git", "http://bitbucket.org/example/app"],
-  [
-    "http://user@BITBUCKET.ORG/example/app.git",
-    "https://bitbucket.org/example/app",
-  ],
-  [
-    "https://user@bitbucket.org/example/app.git",
-    "https://bitbucket.org/example/app.git",
-  ],
+  ["http://user@BITBUCKET.ORG/example/app.git", bitbucket],
+  ["https://user@bitbucket.org/example/app.git", bitbucket + ".git"],
   [
     "git@ssh.dev.azure.com:v3/example/My%20Project/app",
     "https://dev.azure.com/example/My%20Project/_git/app",
   ],
-  [
-    "git@ssh.dev.azure.com:v3/example/project/app",
-    "https://dev.azure.com/example/project/_git/app",
-  ],
-  [
-    "https://example@dev.azure.com/example/project/_git/app",
-    "https://dev.azure.com/example/project/_git/app",
-  ],
+  ["git@ssh.dev.azure.com:v3/example/project/app", azure],
+  ["https://example@dev.azure.com/example/project/_git/app", azure],
 ])("checkout remote %s matches a report from %s", async (remote, source) => {
   await using checkout = await trivyCheckout(remote);
   const prepare = (url: string) =>
@@ -412,10 +398,7 @@ test.each([
 test("Azure SSH checkout matching preserves the path Git sends", async () => {
   const ssh = "ssh://git@ssh.dev.azure.com/v3/example/";
   await using checkout = await trivyCheckout(ssh + "project/app");
-  const prepare = () =>
-    checkout.fromFile(
-      repositoryReport(".", "https://dev.azure.com/example/project/_git/app"),
-    );
+  const prepare = () => checkout.fromFile(repositoryReport(".", azure));
   expect((await prepare()).matchesRepositoryRemote).toBe(true);
   for (const remote of [
     ssh + "other/../project/app",
@@ -423,6 +406,9 @@ test("Azure SSH checkout matching preserves the path Git sends", async () => {
     ssh + "project/app.git",
     ssh + "project/app ",
     "git@ssh.dev.azure.com:v3/example/project/%61pp",
+    "git@ssh.dev.azure.com:/v3/example/project/app",
+    "ssh://other@ssh.dev.azure.com/v3/example/project/app",
+    "ssh://git@ssh.dev.azure.com:2222/v3/example/project/app",
   ]) {
     checkout.git("remote", "set-url", "origin", remote);
     await expect(prepare()).rejects.toThrow(mismatch);

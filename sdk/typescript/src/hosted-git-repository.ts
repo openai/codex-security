@@ -4,7 +4,7 @@ import {
   cloudRepositoryUrlKey,
   repositoryAddressKey,
 } from "./external-import-contract.js";
-import { isGitHubCloudHost } from "./git-remote.js";
+import { azureReposHttpsUrl, isGitHubCloudHost } from "./git-remote.js";
 import {
   gitPathToHttpPath,
   gitServiceHostname,
@@ -85,23 +85,15 @@ function matchesHttpsHost(url: string | undefined, hostname: string): boolean {
 
 /** Standard public SSH aliases, plus a hosted SCM established by the caller. */
 export function normalizeHostedGitRepositoryUrl(
-  remote: string,
+  repository: string,
   source: string | undefined,
   trustedScm: boolean,
+  { azureRepos = false } = {},
 ): string {
   // A projected single-project report may retain only its SSH spelling.
-  return normalizeGitSshAlias(
-    remote,
-    (host) =>
-      (trustedScm || isPublicGitHost(gitServiceHostname(host))) &&
-      matchesHttpsHost(source ?? `https://${host}`, host),
-  );
-}
-
-function normalizeGitSshAlias(
-  repository: string,
-  isAliasHost: (host: string) => boolean,
-): string {
+  const isAliasHost = (host: string) =>
+    (trustedScm || isPublicGitHost(gitServiceHostname(host))) &&
+    matchesHttpsHost(source ?? `https://${host}`, host);
   const isGitSshUser = (username: string, hostname: string) =>
     (username === "git" && hostname === "github.com") ||
     (isAliasHost(hostname) &&
@@ -119,11 +111,20 @@ function normalizeGitSshAlias(
       isGitSshUser(user, hostname) && (url.port === "" || url.port === "22");
     const alternate =
       user === "git" && url.port === "443" && publicGitSsh443Host(hostname);
-    if (!standard && !alternate) return repository;
+    const azure = azureRepos && hostname === "ssh.dev.azure.com";
+    if (!standard && !alternate && !azure) return repository;
     const bytes = gitTransportBytes(path, scpStyle);
     if (/[?#\\]/u.test(bytes) || /(?:^|\/)\.{1,2}(?:\/|$)/u.test(bytes))
       return repository;
-    return `https://${alternate || hostname}/${gitPathToHttpPath(bytes)}`;
+    const name = gitPathToHttpPath(bytes);
+    if (azure) {
+      if (scpStyle && bytes.startsWith("/")) return repository;
+      url.username = user;
+      // Azure's generated SCP URLs use %20 for spaces.
+      const azurePath = scpStyle ? name.replace(/%2520/gu, "%20") : name;
+      return azureReposHttpsUrl(url, azurePath) ?? repository;
+    }
+    return `https://${alternate || hostname}/${name}`;
   };
   const scp = parseScpRemote(repository);
   if (scp) {
