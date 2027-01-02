@@ -548,29 +548,72 @@ test.each([
   expect(await documents(path)).toEqual([expected]);
 });
 
-test("extracts visible DOCX footnotes and endnotes", async () => {
+test("extracts visible DOCX notes and ignores unusable optional note parts", async () => {
   const ns =
     'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
-  const path = await document(
-    "notes.docx",
-    zipSync({
-      "word/document.xml": strToU8(
-        `<w:document ${ns}><w:body><w:p><w:r><w:t>Body text.</w:t></w:r></w:p></w:body></w:document>`,
-      ),
-      "word/footnotes.xml": strToU8(
-        `<w:footnotes ${ns}>` +
-          `<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:t>Ignored.</w:t></w:r></w:p></w:footnote>` +
-          `<w:footnote w:id="1"><w:p><w:r><w:t>Footnote one.</w:t></w:r></w:p></w:footnote>` +
-          `</w:footnotes>`,
-      ),
-      "word/endnotes.xml": strToU8(
-        `<w:endnotes ${ns}><w:endnote w:id="2"><w:p><w:r><w:t>Endnote two.</w:t></w:r></w:p></w:endnote></w:endnotes>`,
-      ),
-    }),
-  );
+  const body =
+    `<w:document ${ns}><w:body><w:p><w:r><w:t>Body text.</w:t>` +
+    `<w:footnoteReference w:id="1"/></w:r><w:r><w:endnoteReference w:id="2"/></w:r></w:p>` +
+    `<w:del><w:r><w:footnoteReference w:id="3"/></w:r></w:del>` +
+    `<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:endnoteReference w:id="4"/></w:r></w:p>` +
+    `</w:body></w:document>`;
+  const footnotes =
+    `<w:footnotes ${ns}>` +
+    `<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:t>Separator.</w:t></w:r></w:p></w:footnote>` +
+    `<w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:t>Continuation.</w:t></w:r></w:p></w:footnote>` +
+    `<w:footnote w:type="continuationNotice" w:id="5"><w:p><w:r><w:t>Notice.</w:t></w:r></w:p></w:footnote>` +
+    `<w:footnote w:type="normal" w:id="1"><w:p><w:r><w:t>Footnote one.</w:t></w:r></w:p></w:footnote>` +
+    `<w:footnote w:type="normal" w:id="3"><w:p><w:r><w:t>Deleted note.</w:t></w:r></w:p></w:footnote>` +
+    `<w:footnote w:type="normal" w:id="6"><w:p><w:r><w:t>Orphan note.</w:t></w:r></w:p></w:footnote>` +
+    `</w:footnotes>`;
+  const endnotes =
+    `<w:endnotes ${ns}>` +
+    `<w:endnote w:id="2"><w:p><w:r><w:t>Endnote two.</w:t></w:r></w:p></w:endnote>` +
+    `<w:endnote w:id="4"><w:p><w:r><w:t>Hidden note.</w:t></w:r></w:p></w:endnote>` +
+    `</w:endnotes>`;
+  const archive = (notes: string, includeEndnotes = false) =>
+    zipSync(
+      {
+        "word/document.xml": strToU8(body),
+        "word/footnotes.xml": strToU8(notes),
+        ...(includeEndnotes ? { "word/endnotes.xml": strToU8(endnotes) } : {}),
+      },
+      { level: 0 },
+    );
+  const path = join(await temporaryDirectory(), "notes.docx");
+  await writeFile(path, archive(footnotes, true));
   expect(await documents(path)).toEqual([
     "Body text.\n\nFootnote one.\n\nEndnote two.",
   ]);
+
+  const variants: Uint8Array[] = [archive("not XML")];
+  const badCrc = Buffer.from(archive(footnotes));
+  // Replace one character inside the note part without updating its CRC.
+  const badCrcIndex = badCrc.indexOf(Buffer.from("Footnote one."));
+  badCrc[badCrcIndex + 1] = "0".charCodeAt(0);
+  variants.push(badCrc);
+  const oversized = Buffer.from(
+    zipSync({
+      "word/document.xml": strToU8(body),
+      "word/footnotes.xml": strToU8(footnotes),
+    }),
+  );
+  const central = oversized.readUInt32LE(oversized.length - 22 + 16);
+  const name = Buffer.from("word/footnotes.xml");
+  let at = oversized.indexOf(name);
+  while (at >= 0) {
+    // Local header size is 8 bytes before the name; central directory is 22.
+    oversized.writeUInt32LE(
+      25 * 1024 * 1024 + 1,
+      at > central ? at - 22 : at - 8,
+    );
+    at = oversized.indexOf(name, at + 1);
+  }
+  variants.push(oversized);
+  for (const variant of variants) {
+    await writeFile(path, variant);
+    expect(await documents(path)).toEqual(["Body text.\n\n"]);
+  }
 });
 
 test("rejects inconsistent DOCX sizes and truncated central directories", async () => {
