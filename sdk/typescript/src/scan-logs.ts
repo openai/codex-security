@@ -190,10 +190,7 @@ export async function findScanSession(codexHome: string, threadId: string) {
   return null;
 }
 
-async function resolveLogs(
-  options: ScanLogOptions,
-  selection?: ExportWindow & { threadIds: ReadonlySet<string> },
-) {
+async function resolveLogs(options: ScanLogOptions, selection?: ExportWindow) {
   const logs = new Map<string, [SessionLog, ...SessionLog[]]>();
   const homes = new Set(
     typeof options.codexHome === "string"
@@ -255,7 +252,7 @@ async function resolveLogs(
     if (!copies) continue;
     // An expired parent leaves just the saved link. Each generation considered
     // for export must independently match both that parent and the scan window.
-    const exporting = selection?.threadIds.has(link.threadId);
+    const exporting = selection?.parents.has(link.threadId);
     const [session, ...rest] = (exporting ? copies : [copies[0]]).filter(
       (copy) => copy.parentThreadId === link.parentThreadId && inWindow(copy),
     );
@@ -309,7 +306,7 @@ async function resolveLogs(
   // Resolve ancestry through unselected and expired parents before narrowing.
   const related = registered.union(traversed).union(recovered);
   const included = selection
-    ? related.intersection(selection.threadIds)
+    ? related.intersection(selection.parents)
     : related;
   // A damaged header might belong to a missing owner or registered worker.
   if (damage.error && (!included.size || !included.isSubsetOf(logs)))
@@ -378,6 +375,15 @@ export async function* savedRollouts(
   selected: ReadonlySet<string>,
   signal?: AbortSignal,
 ) {
+  const parents = new Map<string, string | null>();
+  for (const { threadId, parentThreadId } of scan.rolloutSessions ?? [])
+    if (selected.has(threadId)) parents.set(threadId, parentThreadId);
+  for (const id of selected)
+    if (!parents.has(id))
+      throw new CodexSecurityError(
+        `Session ${id} is not indexed for scan ${scan.scanId}.`,
+      );
+
   if (!terminalScan(scan)) return;
   const options = savedLogOptions(scan);
   const start = options.startedAt;
@@ -387,12 +393,6 @@ export async function* savedRollouts(
     (time) => sessionStartedAt(time) !== null,
   );
   if (!start || !end || !(compareTimestamps(start, end) < 0)) return;
-  const parents = new Map(
-    scan.rolloutSessions?.map(({ threadId, parentThreadId }) => [
-      threadId,
-      parentThreadId,
-    ]),
-  );
   const window = { start, end, parents, signal };
   const { sessions } = await resolveLogs(
     {
@@ -402,7 +402,7 @@ export async function* savedRollouts(
       rolloutSessions: savedSessions(scan),
       logCompletedAt: end,
     },
-    { ...window, threadIds: selected },
+    window,
   );
   for (const session of sessions) {
     const records = exportRecords(session, window);
@@ -555,9 +555,9 @@ async function* scanRecords(
       }
       replaying = false;
     }
-    const atOrAfterEnd = timeOrder(timestamp, end) >= 0;
+    const endOrder = timeOrder(timestamp, end);
     if (starting) {
-      if (atOrAfterEnd) break;
+      if (endOrder >= 0) break;
       turn = {};
       // Another start interrupts the previous turn. Export undated turns only
       // when timestamps on both sides place them inside the scan.
@@ -568,8 +568,8 @@ async function* scanRecords(
     // A context or response item can identify a turn even when the previous
     // completion and the next start are missing.
     if (exporting && turn && typeof id === "string") {
-      // A later prompt cannot supply a missing ID for an interrupted turn.
-      if (!atOrAfterEnd) turn.id ??= id;
+      // An undated follow-up cannot identify an interrupted scan turn.
+      if (starting || endOrder < 0) turn.id ??= id;
       if (turn.id !== id) {
         turn = undefined;
         pending.length = 0;
@@ -579,7 +579,7 @@ async function* scanRecords(
     if (!turn && (exporting || message || event["type"] === "response_item")) {
       const order = timeOrder(timestamp, start);
       if (exporting && Number.isNaN(order)) continue;
-      if (order < 0 || atOrAfterEnd) continue;
+      if (order < 0 || endOrder >= 0) continue;
     }
     if (taskEnded) turn = undefined;
     if (start === undefined || (!starting && !pending.length)) {
@@ -591,7 +591,7 @@ async function* scanRecords(
     if (order >= 0) {
       // An undated start alone does not establish that a later prompt
       // belongs to the scan. A dated launching turn may span both bounds.
-      if (exporting && !beforeScan && atOrAfterEnd) break;
+      if (exporting && !beforeScan && endOrder >= 0) break;
       reachedScan = true;
       yield* pending;
       pending.length = 0;

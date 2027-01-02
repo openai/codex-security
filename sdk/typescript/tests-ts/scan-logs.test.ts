@@ -38,6 +38,7 @@ function parentScan() {
     scanId: "scan-1",
     continuationThreadId: "parent",
     executionThreadIds: ["parent"],
+    rolloutSessions: [{ threadId: "parent", parentThreadId: null }],
   };
 }
 
@@ -81,7 +82,7 @@ function legacyStart(turnId: string, timestamp: string) {
   };
 }
 
-function userMessage(turnId: string, timestamp: string) {
+function userMessage(turnId: string, timestamp?: string) {
   return {
     type: "response_item",
     timestamp,
@@ -683,33 +684,26 @@ describe("saved scan logs", () => {
     },
   );
 
-  test("a response item from a later turn ends an interrupted scan turn", async () => {
-    const home = await temporaryHome();
-    const scan = [
-      taskEvent("task_started", "scan", during),
-      userMessage("scan", later),
-    ];
-    await writeSession(home, "parent", [
-      ...scan,
-      userMessage("follow-up", later),
-      { ...legacyMessage("private reply"), timestamp: later },
-    ]);
-    expect(await exportedEvents(home)).toEqual(scan);
-  });
-
-  test("a turn ID first seen at the scan end cannot claim an interrupted turn", async () => {
-    const home = await temporaryHome();
-    const scan = [
-      taskEvent("task_started", undefined, during),
-      legacyMessage("scan reply"),
-    ];
-    await writeSession(home, "parent", [
-      ...scan,
-      userMessage("follow-up", finish),
-      { ...legacyMessage("private reply"), timestamp: later },
-    ]);
-    expect(await exportedEvents(home)).toEqual(scan);
-  });
+  const scanReply = legacyMessage("scan reply");
+  const lateReply = { ...scanReply, timestamp: later };
+  test.each([
+    { id: "scan", reply: userMessage("scan", later), followup: later },
+    { id: undefined, reply: scanReply, followup: finish },
+    { id: undefined, reply: lateReply, followup: undefined },
+    { id: undefined, reply: lateReply, followup: "invalid" },
+  ])(
+    "an interrupted turn excludes a later prompt %o",
+    async ({ id, reply, followup }) => {
+      const home = await temporaryHome();
+      const scan = [taskEvent("task_started", id, during), reply];
+      await writeSession(home, "parent", [
+        ...scan,
+        userMessage("follow-up", followup),
+        { ...legacyMessage("private reply"), timestamp: later },
+      ]);
+      expect(await exportedEvents(home)).toEqual(scan);
+    },
+  );
 
   test("an in-scan compaction cannot re-export an earlier prompt", async () => {
     const home = await temporaryHome();

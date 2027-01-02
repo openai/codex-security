@@ -218,6 +218,8 @@ async function interruptedScan(verifier = "verifier", turnId = "turn") {
     scanId,
     home,
     open,
+    select: (...threadIds: string[]) =>
+      exportScanSessions(scanId, { threadIds, environment: env }),
     path: threads[2]![1],
     task,
   };
@@ -233,15 +235,13 @@ test("an interrupted scan recovers a verifier after both parent logs expire", as
 });
 
 test("an interrupted scan exports only selected records and reports missing logs", async () => {
-  const { env, scanId, home, path, task } = await interruptedScan();
+  const { env, select, home, path, task } = await interruptedScan();
   const raw =
     '{ "type": "event_msg", "payload": { "value": 9007199254740993 } }\n';
   const expected = (await readFile(path, "utf8")) + raw;
   await appendFile(path, raw);
   await appendRecords(path, [{ ...task, timestamp: "2100-01-01T00:00:00Z" }]);
   await writeSessionEvents(home, "unrelated");
-  const select = (...threadIds: string[]) =>
-    exportScanSessions(scanId, { threadIds, environment: env });
   await expect(select("verifier", "unrelated")).rejects.toThrow("not indexed");
   expect(await select()).toEqual([]);
   expect(await select("worker")).toEqual([{ threadId: "worker", path: null }]);
@@ -280,7 +280,7 @@ test("an interrupted scan exports only selected records and reports missing logs
 });
 
 test("a selected worker skips copied turns even without parent metadata in the replay", async () => {
-  const { env, home, scanId, task } = await interruptedScan(
+  const { home, select, task } = await interruptedScan(
     childUuid7Thread,
     higherUuid7Turn,
   );
@@ -298,10 +298,7 @@ test("a selected worker skips copied turns even without parent metadata in the r
     });
     const header = await readFile(path, "utf8");
     await appendRecords(path, [...copied, ...owned]);
-    const [result] = await exportScanSessions(scanId, {
-      threadIds: [childUuid7Thread],
-      environment: env,
-    });
+    const [result] = await select(childUuid7Thread);
     expect(await readFile(result!.path!, "utf8")).toBe(
       header + owned.map((event) => JSON.stringify(event) + "\n").join(""),
     );
@@ -309,7 +306,7 @@ test("a selected worker skips copied turns even without parent metadata in the r
 });
 
 test("a worker-only export cannot claim a first-seen parent turn by its replay time", async () => {
-  const { env, home, scanId, task } = await interruptedScan();
+  const { home, select, task } = await interruptedScan();
   const parent = "worker";
   const turn_id = "parent-turn";
   const inherited = (timestamp: string) => [
@@ -337,20 +334,20 @@ test("a worker-only export cannot claim a first-seen parent turn by its replay t
   });
   const header = await readFile(path, "utf8");
   await appendRecords(path, inherited(task.timestamp));
-  const select = () =>
-    exportScanSessions(scanId, { threadIds: ["verifier"], environment: env });
-  expect(await select()).toEqual([{ threadId: "verifier", path: null }]);
+  expect(await select("verifier")).toEqual([
+    { threadId: "verifier", path: null },
+  ]);
 
   const owned = [task, legacyMessage("worker reply")];
   await appendRecords(path, owned);
-  const [result] = await select();
+  const [result] = await select("verifier");
   expect(await readFile(result!.path!, "utf8")).toBe(
     header + owned.map((event) => JSON.stringify(event) + "\n").join(""),
   );
 });
 
 test("a selected receiver's file excludes the sender's prompts and replies", async () => {
-  const { env, scanId, task, home } = await interruptedScan();
+  const { select, task, home } = await interruptedScan();
   const delivery = {
     type: "response_item",
     timestamp: task.timestamp,
@@ -374,10 +371,7 @@ test("a selected receiver's file excludes the sender's prompts and replies", asy
   };
   const ordinary = { ...delivery, metadata: { user_input_order: 2 } };
   await writeSessionEvents(home, "owner", [task, delivery, ordinary]);
-  const [result] = await exportScanSessions(scanId, {
-    environment: env,
-    threadIds: ["owner"],
-  });
+  const [result] = await select("owner");
   const contents = await readFile(result!.path!, "utf8");
   expect(contents).not.toContain("private prompt");
   expect(contents).not.toContain("private reply");
@@ -385,7 +379,7 @@ test("a selected receiver's file excludes the sender's prompts and replies", asy
 });
 
 test("conflicting records within the same scan make just that export unavailable", async () => {
-  const { env, scanId, task, home } = await interruptedScan();
+  const { select, task, home } = await interruptedScan();
   const metadata = { timestamp: task.timestamp };
   await writeSessionEvents(
     home,
@@ -397,19 +391,14 @@ test("conflicting records within the same scan make just that export unavailable
     ...metadata,
     archived: true,
   });
-  expect(
-    await exportScanSessions(scanId, {
-      environment: env,
-      threadIds: ["owner", "verifier"],
-    }),
-  ).toEqual([
+  expect(await select("owner", "verifier")).toEqual([
     { threadId: "owner", path: null },
     { threadId: "verifier", path: expect.any(String) },
   ]);
 });
 
 test("raw exports need a saved window and keep only turns that overlap it", async () => {
-  const { scanId, env, open } = await interruptedScan();
+  const { scanId, home, open, select } = await interruptedScan();
   const time = (second: number) => `2026-01-01T00:00:0${second}Z`;
   const event = (type: string, second?: number) => ({
     type: "event_msg",
@@ -421,7 +410,7 @@ test("raw exports need a saved window and keep only turns that overlap it", asyn
     event("user_message", 1),
     event("task_complete", 3),
   ];
-  const path = await writeSessionEvents(env.CODEX_HOME, "owner", scan);
+  const path = await writeSessionEvents(home, "owner", scan);
   const expected = await readFile(path, "utf8");
   await appendRecords(path, [
     { type: "turn_context", timestamp: time(4), payload: { private: true } },
@@ -429,7 +418,7 @@ test("raw exports need a saved window and keep only turns that overlap it", asyn
     event("user_message", 4),
   ]);
   using db = open();
-  const select = async (
+  const read = async (
     log: string | null,
     completion: string | null,
     updated = time(5),
@@ -441,17 +430,14 @@ test("raw exports need a saved window and keep only turns that overlap it", asyn
       updated,
       scanId,
     );
-    const [result] = await exportScanSessions(scanId, {
-      environment: env,
-      threadIds: ["owner"],
-    });
+    const [result] = await select("owner");
     return result!.path && readFile(result!.path, "utf8");
   };
-  expect(await select(null, null, "")).toBeNull();
-  expect(await select("invalid", time(2))).toBe(expected);
-  expect(await select(null, "invalid")).toBeNull();
-  expect(await select(null, null)).toBeNull();
-  expect(await select(time(2), time(5))).toBe(expected);
+  expect(await read(null, null, "")).toBeNull();
+  expect(await read("invalid", time(2))).toBe(expected);
+  expect(await read(null, "invalid")).toBeNull();
+  expect(await read(null, null)).toBeNull();
+  expect(await read(time(2), time(5))).toBe(expected);
 });
 
 test("canceling a session export removes its new private directory", async () => {

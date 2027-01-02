@@ -48,16 +48,6 @@ export async function exportScanSessions(
   const selected = new Set(options.threadIds);
   if (!selected.size) return [];
   const scan = await sessionSource(scanId, options);
-  const indexed = new Set(
-    scan.rolloutSessions?.map(({ threadId }) => threadId),
-  );
-  for (const id of selected) {
-    if (!indexed.has(id))
-      throw new CodexSecurityError(
-        `Session ${id} is not indexed for scan ${scanId}.`,
-      );
-  }
-
   const homes = [
     codexSecurityCredentialHome(environment),
     configuredCodexHome(environment),
