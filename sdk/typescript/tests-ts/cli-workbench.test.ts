@@ -525,25 +525,35 @@ describe("CLI workbench", () => {
     expect(onWorkbench).toHaveBeenCalledTimes(1);
   });
 
-  test.each([false, true])(
-    "keeps matching progress on stderr with TTY=%p",
-    async (isTTY) => {
+  test.each([
+    [false, 2, 3, 2, ""],
+    [true, 1, 1, 1, "Matching 1 finding against 1 known issue."],
+    [true, 1, 3, 1, "Matching 1 finding against 3 known issues."],
+    [true, 2, 1, 1, "Matching 2 findings against 1 known issue."],
+    [
+      true,
+      2,
+      3,
+      2,
+      "Matching 2 findings against 3 known issues (catalogue page 1/2).",
+    ],
+  ] as const)(
+    "keeps matching progress on stderr with TTY=%p, findings=%i, issues=%i",
+    async (isTTY, afterFindings, beforeIssues, pages, expected) => {
       const { stdout, stderr } = await expectCliExit(
         0,
         ["scans", "match", "before", "after", "--json"],
         dependencies({
           onWorkbench: (args): JsonObject =>
-            args[0] === "compare-scans"
-              ? { matchingInputs: { before: [], after: [] } }
-              : { summary: { persisting: 1 } },
+            args[0] === "compare-scans" ? pair : { summary: { persisting: 1 } },
           onMatch: async (_input, options) => {
             const progress = {
               phase: "catalogue" as const,
               beforeFindings: 10,
-              beforeIssues: 3,
-              afterFindings: 2,
+              beforeIssues,
+              afterFindings,
               page: 1,
-              pages: 2,
+              pages,
             };
             options?.onProgress?.(progress);
             options?.onProgress?.(progress);
@@ -555,9 +565,7 @@ describe("CLI workbench", () => {
       );
       expect(JSON.parse(stdout)).toEqual({ summary: { persisting: 1 } });
       if (isTTY) {
-        expect(stderr.match(/Matching 2 findings/g)).toHaveLength(1);
-        expect(stderr).toContain("3 known issues");
-        expect(stderr).toContain("catalogue page 1/2");
+        expect(stderr.match(/Matching .+/g)).toEqual([expected]);
         expect(stderr).toContain("selected finding evidence");
       } else {
         expect(stderr).toBe("");
