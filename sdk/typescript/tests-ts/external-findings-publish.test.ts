@@ -599,6 +599,32 @@ test.each(["complete", "conflict"])(
   },
 );
 
+test("a checkout change between batches stops new writes but preserves the first receipt", async () => {
+  const cloud = await fixture();
+  await using local = await storedPublicationFixture(cloud);
+  const original = join(local.root, "original");
+  const rows = Array.from({ length: 101 }, (_, i) => localFinding("row-" + i));
+  const imported = await local.store("wiz", selectedRows(...rows));
+  local.deps.fetch = async (url, init) => {
+    const response = await cloud.deps.fetch(url, init);
+    if (init.method === "POST" && cloud.posts.length === 1)
+      await fs.rename(local.repository, original);
+    return response;
+  };
+  const group = await local.group(imported.importId!);
+  await expect(group.publish(group.reviewId)).rejects.toThrow(
+    "Repository path changed",
+  );
+  expect(cloud.posts).toHaveLength(1);
+  await fs.rename(original, local.repository);
+  const retry = await local.group(group.selection);
+  expect((await retry.publish(group.reviewId)).verified).toBe(101);
+  expect(cloud.posts.map((body) => JSON.parse(body).items.length)).toEqual([
+    100, 1,
+  ]);
+  expect(await local.history()).toHaveLength(101);
+});
+
 test("a reset retains the saved request until SQLite records its accepted receipt", async () => {
   const cloud = await fixture();
   await using local = await storedPublicationFixture(cloud);

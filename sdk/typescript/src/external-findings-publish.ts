@@ -1252,7 +1252,7 @@ async function preparePublicationInput(
     environment,
     credentials: getCredentials,
     signal,
-    fetch: request,
+    fetch,
   } = context;
   const fileSource = fileSourceDeclaration(provider, declaredUrl, "cloud");
   const stored = workbench === "preview" ? undefined : workbench;
@@ -1327,6 +1327,11 @@ async function preparePublicationInput(
   // Older services recognize an exact v2 request for AWS. Only ask for v3
   // when publishing a provider introduced by that contract.
   const requestedJobVersion = String(providerJobVersion ?? 2);
+  // A previous batch, file upload or retry lookup can outlive the checkout.
+  async function request(url: string, init: RequestInit) {
+    if (init.method === "POST") await verifyState();
+    return fetch(url, init);
+  }
   async function sendRequest(
     endpoint: string,
     body?: FindingImportRequest,
