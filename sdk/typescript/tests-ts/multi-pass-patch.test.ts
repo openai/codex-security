@@ -1477,23 +1477,18 @@ test.each([
     const f = await fixture();
     if (publish) f.remote();
     const repo = f.repository;
-    await writeFile(join(repo, "legacy"), committed);
-    git(repo, "add", "legacy");
-    git(repo, "commit", "-qm", "Commit CRLF");
+    const file = join(repo, "value");
+    const fixed = "fixed\r\nsame\r\n";
+    await writeFile(file, committed);
+    git(repo, "commit", "-qam", "Commit CRLF");
     git(repo, "config", "core.autocrlf", "true");
     expect(git(repo, "status", "--porcelain")).toBe("");
-    const apply = f.script.apply.bind(f.script);
-    f.script.apply = async (directory) => {
-      await apply(directory);
-      await writeFile(join(directory, "legacy"), "fixed\r\nsame\r\n");
-    };
+    f.script.apply = (directory) => writeFile(join(directory, "value"), fixed);
     const { exitCode, stderr } = await runPatch(f, publish);
     expect(exitCode, stderr).toBe(0);
-    expect(await readFile(join(repo, "legacy"), "utf8")).toBe(
-      "fixed\r\nsame\r\n",
-    );
-    git(repo, "add", "legacy");
-    expect(git(repo, "show", ":legacy")).toBe(["fixed", "same"].join(ending));
+    expect(await readFile(file, "utf8")).toBe(fixed);
+    git(repo, "add", "value");
+    expect(git(repo, "show", ":value")).toBe(["fixed", "same"].join(ending));
     if (publish) expect(git(repo, "diff", "HEAD", "--name-only")).toBe("");
   },
 );
