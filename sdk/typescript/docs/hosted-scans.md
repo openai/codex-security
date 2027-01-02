@@ -345,6 +345,10 @@ blame/history for the affected source. Omit the hint when ownership is unclear.
 The scan collects hints within its session and budget. Findings take priority
 over optional hints.
 
+Use the original author email or its alias in the scan revision's committed
+`.mailmap`. The report shows the original author. The SDK ignores uncommitted
+and separately configured mailmaps.
+
 After sealing the scan, the SDK builds `owner-suggestions.json` without inference.
 CODEOWNERS declarations take precedence. Other hints must match an observed Git
 identity and supporting commit in the finding's evidence. Missing hints abstain;

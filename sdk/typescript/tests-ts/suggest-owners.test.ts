@@ -17,7 +17,11 @@ import { delimiter, join, relative } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { InvalidTargetError } from "../src/errors.js";
 import type { OwnerContext } from "../src/owner-evidence.js";
-import { suggestOwners, type OwnerFinding } from "../src/suggest-owners.js";
+import {
+  suggestOwners,
+  suggestOwnersFromScan,
+  type OwnerFinding,
+} from "../src/suggest-owners.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "owner-repository-");
@@ -424,6 +428,10 @@ exec "$REAL_GIT" "$@"
   },
 );
 
+function hint(commit: string, email = alex.email) {
+  return { commit, email, reason: "Authored this change" };
+}
+
 test("renamed-file hints require the cited author and original blame commit but display the checked-out line", async () => {
   const repo = await repository();
   const path = "record [1].ts";
@@ -441,11 +449,6 @@ test("renamed-file hints require the cited author and original blame commit but 
   repo.commitAll("Add decoy");
   const revision = repo.head();
   const { codex, calls } = ownerModel();
-  const hint = (commit: string, email = alex.email) => ({
-    email,
-    commit,
-    reason: "Authored this change",
-  });
   const result = new ScanResult({
     ...fakeResult(["high"]),
     scanDir: await temporaryDirectory(),
@@ -514,6 +517,48 @@ test("renamed-file hints require the cited author and original blame commit but 
     { status: "abstained", owner: null },
   ]);
   expect(calls).toHaveLength(0);
+});
+
+test("scan hints accept the author email Git shows through the committed mailmap", async () => {
+  const repo = await repository();
+  const commit = repo.head();
+  const mailmap = (email: string) =>
+    repo.write(".mailmap", `Alex Example <${email}> <${alex.email}>\n`);
+  mailmap("alex@current.example.test");
+  repo.commitAll("Map authors", blair);
+  const shown = repo.git("show", "-s", "--format=%aE", commit);
+  expect(shown).toBe("alex@current.example.test");
+  // Configured mappings can override the committed file, even in a bare Git command.
+  repo.git("config", "mailmap.file", join(repo.path, ".mailmap"));
+  repo.git("config", "mailmap.blob", "HEAD:.mailmap");
+  const dirty = "uncommitted@example.test";
+  mailmap(dirty);
+  const suggest = async (...emails: string[]) => {
+    const findings = emails.map((email) => ({
+      ...finding,
+      extensions: { ownerSuggestion: hint(commit, email) },
+    }));
+    const report = await suggestOwnersFromScan(repo.path, findings, {
+      model: "recorded-model",
+      reasoningEffort: "recorded-effort",
+    });
+    return report.results;
+  };
+  const accepted = { status: "identified", owner: alex };
+  const rejected = { status: "error", owner: null };
+  const results = await suggest(shown, alex.email, dirty, blair.email);
+  expect(results).toMatchObject([accepted, accepted, rejected, rejected]);
+
+  const blob = repo.git("rev-parse", "HEAD:.mailmap");
+  repo.git("replace", blob, repo.git("hash-object", "-w", ".mailmap"));
+  expect(await suggest(shown, dirty)).toMatchObject([accepted, rejected]);
+  repo.git("replace", "-d", blob);
+
+  // Keep the same bytes, but commit them as the target of a symlink.
+  repo.git("update-index", "--cacheinfo", `120000,${blob},.mailmap`);
+  repo.git("commit", "-qm", "Link mailmap");
+  const linked = await suggest(shown, alex.email);
+  expect(linked).toMatchObject([rejected, accepted]);
 });
 
 test("model decisions require an observed identity and its own citations; errors stay local", async () => {

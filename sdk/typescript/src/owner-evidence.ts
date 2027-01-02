@@ -98,15 +98,21 @@ export async function ownerRepository(
     );
   }
   await requireBoundMetadata(metadataDirectories, objectDirectories, signal);
-  // Blame otherwise reads an uncommitted .mailmap from the working directory.
+  // Keep raw authors in blame and history. Configured mailmaps can point to
+  // uncommitted files or other revisions even when running Git bare.
   const gitOutput = (encoding: BufferEncoding, ...args: string[]) =>
     run(
       gitDirectory,
       [
         `--git-dir=${gitDirectory}`,
         "--literal-pathspecs",
+        "--no-replace-objects",
         "-c",
         "core.bare=true",
+        "-c",
+        "mailmap.file=",
+        "-c",
+        "mailmap.blob=",
         "-c",
         "i18n.logOutputEncoding=UTF-8",
         ...args,
@@ -145,6 +151,20 @@ export async function ownerRepository(
     revision,
     hasFile,
     shallow,
+    mappedEmail: async (commit: string) => {
+      // Git would also parse the target text of a symlink as a mailmap blob.
+      if (!hasFile(".mailmap")) return;
+      const email = await git(
+        "-c",
+        `mailmap.blob=${revision}:.mailmap`,
+        "show",
+        "-s",
+        "--no-show-signature",
+        "--format=%aE",
+        commit,
+      );
+      return email.trim();
+    },
     // Keep the load lazy so failures remain inside per-finding error handling.
     codeowners: () => (codeowners ??= loadCodeowners()),
   };
