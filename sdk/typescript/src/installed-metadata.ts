@@ -1,4 +1,4 @@
-import { join, posix, sep } from "node:path";
+import { posix } from "node:path";
 import semverValid from "semver/functions/valid.js";
 import { parse as parseToml } from "smol-toml";
 import { normalizedScanRelativePath } from "./contract-values.js";
@@ -92,27 +92,16 @@ function goModules(text: string, vendor: string): Metadata[] {
   return pins;
 }
 
-// A dependency source can start inside a vendor tree or package cache.
-function metadataPath(relative: string, externalRoot?: string) {
-  return externalRoot
-    ? join(externalRoot, relative).split(sep).join("/")
-    : relative;
-}
-
-export function isVendoredCrate(relative: string, externalRoot?: string) {
-  return /(?:^|\/)vendor\/[^/]+\/Cargo\.toml$/u.test(
-    metadataPath(relative, externalRoot),
-  );
-}
+export const vendoredCrate = /(?:^|\/)vendor\/[^/]+\/Cargo\.toml$/u;
 
 export function installedMetadata(
   relative: string,
-  externalRoot?: string,
+  externalPath?: string,
 ): ((text: string) => Metadata[]) | undefined {
   if (/(?:^|\/)vendor\/modules\.txt$/u.test(relative))
     return (text) => goModules(text, posix.dirname(relative));
-  const path = metadataPath(relative, externalRoot);
-  if (externalRoot && path.endsWith("/go.mod")) return cachedGoModule(path);
+  const path = externalPath ?? relative;
+  if (externalPath && path.endsWith("/go.mod")) return cachedGoModule(path);
   if (
     /(?:^|\/)(?:node_modules|vendor)\/(?:@[^/]+\/)?[^@./][^/]*\/package\.json$/u.test(
       path,
@@ -127,7 +116,7 @@ export function installedMetadata(
   )
     return distribution;
   if (
-    isVendoredCrate(path) ||
+    vendoredCrate.test(path) ||
     /(?:^|\/)registry\/src\/[^/]+\/[^/]+\/Cargo\.toml$/u.test(path)
   )
     return (text) => packageRelease("crates.io", parseToml(text)["package"]);

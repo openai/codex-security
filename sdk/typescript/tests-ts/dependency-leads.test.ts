@@ -542,31 +542,7 @@ test("matches only installed copies and preserves every location for source revi
   await expect(resolveDependencies(options)).rejects.toThrow("npm:codec@1.0.0");
 });
 
-test("a Git fork cannot supply source for a locked crate, even when the selected directory is vendor", async () => {
-  await using tmp = await scopedTemporaryDirectory("cargo-source-");
-  const dir = "app/vendor/fork";
-  await writeFixture(
-    tmp.path,
-    dir + "/Cargo.toml",
-    '[package]\nname = "codec"\nversion = "1.2.0"',
-  );
-  await writeFixture(
-    tmp.path,
-    dir + "/.cargo-checksum.json",
-    '\uFEFF{"package":null}',
-  );
-  for (const root of ["app", "app/vendor", dir]) {
-    const packages = await installedPackages({
-      repository: join(tmp.path, root),
-      external: true,
-      excludePaths: [],
-      signal: new AbortController().signal,
-    });
-    expect(packages).toEqual([]);
-  }
-});
-
-test("only an explicit null checksum excludes a vendored copy of the same release", async () => {
+test("only an explicit null package checksum excludes a vendored crate from inventory and external sources", async () => {
   await using tmp = await scopedTemporaryDirectory("cargo-checksum-");
   const git = '{"package":null}';
   const keep = [
@@ -583,7 +559,7 @@ test("only an explicit null checksum excludes a vendored copy of the same releas
     ["registry/src/index/codec", git],
   ] as const;
   const fork = "app/vendor/fork";
-  for (const [dir, checksum] of [...keep, [fork, git] as const]) {
+  for (const [dir, checksum] of [...keep, [fork, "\uFEFF" + git] as const]) {
     await writeFixture(
       tmp.path,
       dir + "/Cargo.toml",
@@ -592,11 +568,12 @@ test("only an explicit null checksum excludes a vendored copy of the same releas
     if (checksum)
       await writeFile(join(tmp.path, dir, ".cargo-checksum.json"), checksum);
   }
+  const signal = new AbortController().signal;
   const warnings: string[] = [];
   const packages = await installedPackages({
     repository: tmp.path,
     excludePaths: ["vendor/excluded/.cargo-checksum.json"],
-    signal: new AbortController().signal,
+    signal,
     warn: (message) => warnings.push(message),
   });
   expect(packages).toHaveLength(1);
@@ -604,6 +581,17 @@ test("only an explicit null checksum excludes a vendored copy of the same releas
     keep.map(([dir]) => dir + "/Cargo.toml").sort(),
   );
   expect(warnings).toEqual([expect.stringContaining(fork + "/Cargo.toml")]);
+
+  // A dependency source can start above, at or inside the vendor directory.
+  for (const root of ["app", "app/vendor", fork]) {
+    const source = await installedPackages({
+      repository: join(tmp.path, root),
+      external: true,
+      excludePaths: [],
+      signal,
+    });
+    expect(source).toEqual([]);
+  }
 });
 
 test("keeps duplicate installations in stable order across directory and metadata reads", async () => {

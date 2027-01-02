@@ -178,15 +178,11 @@ test("dependency alerts skips only the Git copy of a vendored crate", async () =
     join(tmp.path, "Cargo.lock"),
     "[[package]]\n" + release + 'source = "sparse+https://index.crates.io/"\n',
   );
+  const crate = { name: "codec", ecosystem: "crates.io" };
   deps.requestLeadData = async () =>
     osvArchive({
       id: "GHSA-example",
-      affected: [
-        {
-          package: { name: "codec", ecosystem: "crates.io" },
-          versions: ["1.2.0"],
-        },
-      ],
+      affected: [{ package: crate, versions: ["1.2.0"] }],
     });
   const mixed = createCliTest(main);
   expect(await mixed.runCli(["dependency", "alerts"], deps)).toBe(0);

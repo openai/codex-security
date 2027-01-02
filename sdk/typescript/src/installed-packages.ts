@@ -1,6 +1,6 @@
 import { isUtf8 } from "node:buffer";
 import { readdir } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { join, posix, sep } from "node:path";
 import {
   packageKey,
   releaseKey,
@@ -9,7 +9,7 @@ import {
 } from "./validation/package.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
-import { installedMetadata, isVendoredCrate } from "./installed-metadata.js";
+import { installedMetadata, vendoredCrate } from "./installed-metadata.js";
 import {
   lockfileNames,
   lockfileParser,
@@ -19,6 +19,7 @@ import { parseProject, projectDependencies } from "./maven-project.js";
 import { withRegularInputFile } from "./prompt-files.js";
 import { asRecord } from "./record.js";
 import { isWithin } from "./trusted-executable.js";
+import { parseJson } from "./value.js";
 import { pythonVersionKey } from "./validation/python-version.js";
 
 export const mavenArchive = /\.(?:jar|war|ear|hpi|jpi)$/iu;
@@ -50,17 +51,6 @@ function isMetadataName(name: string) {
     name.endsWith(".pom") ||
     mavenArchive.test(name)
   );
-}
-
-// Cargo writes a null package checksum for Git sources. Missing or damaged
-// checksum files in trimmed vendor trees leave the manifest eligible.
-function hasNullPackageChecksum(bytes: Buffer) {
-  try {
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    return asRecord(JSON.parse(text))?.["package"] === null;
-  } catch {
-    return false;
-  }
 }
 
 interface MetadataFile {
@@ -130,7 +120,6 @@ export async function installedPackages({
   const pruned =
     process.platform === "win32" ? excluded : (path: string) => roots.has(path);
 
-  const externalRoot = external ? repository : undefined;
   const directories = [""];
   const files: MetadataFile[] = [];
   const unsupported: string[] = [];
@@ -182,7 +171,11 @@ export async function installedPackages({
         unsupported.push(path);
         continue;
       }
-      const parse = lock ?? installedMetadata(path, externalRoot);
+      // An external source can start inside a vendor tree or package cache.
+      const externalPath = external
+        ? join(repository, path).split(sep).join("/")
+        : undefined;
+      const parse = lock ?? installedMetadata(path, externalPath);
       if (!parse && !project && (external || !isMavenArtifact(path))) continue;
       // A cached POM alone is not an installed artifact.
       if (path.endsWith(".pom") && !sibling(name.slice(0, -4) + ".jar"))
@@ -195,10 +188,9 @@ export async function installedPackages({
           : Buffer.from(path).toString("latin1");
       files.push({
         path,
-        cargoChecksum:
-          name === "Cargo.toml" && isVendoredCrate(path, externalRoot)
-            ? sibling(".cargo-checksum.json")
-            : undefined,
+        cargoChecksum: vendoredCrate.test(externalPath ?? path)
+          ? sibling(".cargo-checksum.json")
+          : undefined,
         parse,
         locked: Boolean(lock) || project,
         project,
@@ -256,12 +248,18 @@ export async function installedPackages({
     ).catch(unreadable);
 
     if (cargoChecksum && packages.length) {
-      const bytes = await withRegularInputFile(
+      const checksum = await withRegularInputFile(
         join(repository, cargoChecksum),
         repository,
-        (file) => file.readFile({ signal }),
+        async (file) => {
+          const bytes = await file.readFile({ signal });
+          return parseJson(() =>
+            new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+          );
+        },
       ).catch(unreadable);
-      if (Buffer.isBuffer(bytes) && hasNullPackageChecksum(bytes))
+      // Cargo writes a null package checksum for Git sources.
+      if (asRecord(checksum)?.["package"] === null)
         return { path, packages: [], locked, skippedCrate: packages[0] };
     }
     return { path, packages, locked };
