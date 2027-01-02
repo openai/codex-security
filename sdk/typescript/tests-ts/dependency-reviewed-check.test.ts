@@ -1505,15 +1505,16 @@ importers:
     // Build reports also print versions that were requested but not selected.
     "gradle-dependencies.txt": `+--- test:helper:1.0.0
 |    \\--- test:fixture-parser:1.0.0 -> 4.2.1 (*)
-+--- test:fixture-parser -> 4.2.1
-\\--- test:fixture-parser:{strictly [1.0.0,5.0[; prefer 1.0.0} -> 4.2.1 (c)
++--- test:fixture-parser -> 4.2.4
+\\--- test:fixture-parser:{strictly [1.0.0,5.0[; prefer 1.0.0} -> 4.2.6 (c)
 +--- test:fixture-parser:1.0.0 (n)
 \\--- test:fixture-parser:1.0.0 FAILED
 `,
     "long/gradle-dependencies.txt": `test:fixture-parser:${longVersion} -> 4.2.1\n`,
     "maven-tree.txt": `+- test:helper:jar:1.0.0:compile
-|  \\- (test:fixture-parser:jar:1.0.0:compile - version managed from [${longVersion},2.0); omitted for conflict with 4.2.2)
+|  \\- (test:fixture-parser:jar:1.0.0:compile (optional) - version managed from [${longVersion},2.0); omitted for conflict with 4.2.2)
 \\- test:fixture-parser:jar:linux-x86_64:4.2.3:runtime
+test:fixture-parser:jar:4.2.5
 `,
     "importer/pnpm-lock.yaml":
       "  fixture-parser:\n    specifier: ^4.0.0\n    version: 4.0.4(helper@1.0.0)\n  helper:\n    version: 1.0.0\n",
@@ -1591,10 +1592,12 @@ dependencies:
     ["requirements.txt", 2, "PyPI", "4.0.9"],
     ["Gemfile.lock", 4, "RubyGems", "4.0.7"],
     ["native/Gemfile.lock", 3, "RubyGems", "4.2.0"],
+    ["native/Gemfile.lock", 3, "RubyGems", "4.2.0-x86_64-linux-gnu"],
     ["universal/Gemfile.lock", 2, "RubyGems", "4.2.0"],
     ["gradle.lockfile", 2, "Maven", "4.0.8", "test:fixture-parser"],
     ["gradle-dependencies.txt", 2, "Maven", "4.2.1", "test:fixture-parser"],
-    ["gradle-dependencies.txt", 6, "Maven", "4.2.1", "test:fixture-parser"],
+    ["gradle-dependencies.txt", 3, "Maven", "4.2.4", "test:fixture-parser"],
+    ["gradle-dependencies.txt", 6, "Maven", "4.2.6", "test:fixture-parser"],
     [
       "long/gradle-dependencies.txt",
       1,
@@ -1620,9 +1623,13 @@ dependencies:
       "version",
     );
   }
+  await verify(`${deployed} with Maven:test:fixture-parser@1.0.0`, {
+    scope: { ...f.scope, ecosystem: "Maven", component: "test:fixture-parser" },
+  });
   // Fields inside a coordinate cannot establish another package's version.
   for (const [path, endLine, component, version] of [
     ["maven-tree.txt", 3, "fixture-parser:jar", "4.2.3"],
+    ["maven-tree.txt", 4, "fixture-parser:jar", "4.2.5"],
     ["gradle-dependencies.txt", 2, "fixture-parser:1.0.0", "4.2.1"],
   ] as const)
     await expect(

@@ -259,8 +259,13 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
   const name = identifier(pkg.name, nameSeparator(pkg.ecosystem));
   const nuget = pkg.ecosystem === "NuGet";
   const exact = new RegExp(`^${name.source}$`, nuget ? "iu" : name.flags);
+  // Embedded components have no ecosystem. A group:artifact must start its
+  // coordinate, but an explicit package@version can have an ecosystem prefix.
+  const coordinate = pkg.name.includes(":")
+    ? `(?<!:)${name.source}`
+    : undefined;
   const inline = new RegExp(
-    name.source +
+    (coordinate ? `(?:${coordinate}|${name.source}(?=@))` : name.source) +
       (pkg.ecosystem === "PyPI" ? String.raw`(?:[ \t]*\[[\w., \t-]+\])?` : "") +
       String.raw`(?:\s*(?:@|==?|:)[ \t]*|\s+version\b\s*(?:[:=]\s*)?|[ \t]+(?=v?\d|\())` +
       String.raw`["']?(?:\((v?\d[^\s,()]*)\)|([^\s"',;=(){}\[\]]+))`,
@@ -271,37 +276,9 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
     String.raw`^"?${name.source}@.*:\r?\n[ \t]+version:?[ \t]+["']?([^\s"']+)`,
     name.flags + "gm",
   );
-  // A group:artifact match must not start inside another coordinate.
-  const coordinate = `(?<!:)(${name.source})`;
-  // Gradle prints `requested -> selected`, and marks what it did not resolve.
-  const requested = String.raw`${coordinate}(?::(?:\{[^{}\n]*\}|[^\s:{}]*))?[ \t]+`;
-  const unresolved = new RegExp(
-    String.raw`${requested}(?:->[ \t]+\S+[ \t]+)?(?:\(n\)|FAILED\b)`,
-    name.flags + "g",
-  );
-  const gradle = new RegExp(
-    String.raw`${requested}->[ \t]+(?:${name.source}:)?`,
-    name.flags + "g",
-  );
-  // Maven prints `type:version:scope`. A conflict names the selected version.
-  // Managed ranges can contain parentheses. Stop at a new coordinate or line.
-  const maven = new RegExp(
-    String.raw`${coordinate}(?::[\w.-]+){1,2}:([^\s:]+):(?:compile|provided|runtime|system|test)\b` +
-      String.raw`(?: - (?:[^:\n]*; )?omitted for conflict with ([^\s;)]+))?`,
-    name.flags + "g",
-  );
   return (quote: string, path?: string) => {
     if (pkg.ecosystem === "npm" && path?.endsWith("pnpm-lock.yaml"))
       return pnpmVersions(pkg.name, quote);
-    // Embedded components have no ecosystem, so match the group:artifact name.
-    if (pkg.name.includes(":"))
-      quote = quote
-        .replace(unresolved, "")
-        .replace(gradle, "$1:")
-        .replace(
-          maven,
-          (_, id, version, selected) => `${id}:${selected ?? version}`,
-        );
     const resolved = Array.from(quote.matchAll(yarn), (m) => m[1]!);
     const declarations: string[] = [];
     function collect(value: unknown, key = ""): void {
@@ -337,13 +314,41 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
     }
     // A resolved entry outranks a dependency requested by a sibling package.
     if (resolved.length) return resolved;
+    if (coordinate) {
+      // Gradle prints requested -> selected. Unresolved entries supply no pin.
+      const requested = String.raw`(${coordinate})(?::(?:\{[^{}\n]*\}|[^\s:{}]*))?[ \t]+`;
+      const unresolved = new RegExp(
+        String.raw`${requested}(?:->[ \t]+\S+[ \t]+)?(?:\(n\)|FAILED\b)`,
+        "gu",
+      );
+      const gradle = new RegExp(
+        String.raw`${requested}->[ \t]+(?:${name.source}:)?`,
+        "gu",
+      );
+      // Maven prints type[:classifier]:version:scope. Managed ranges before
+      // a conflict can contain parentheses. Stop at a new coordinate or line.
+      const maven = new RegExp(
+        String.raw`(${coordinate})(?::[\w.-]+){1,2}:([^\s:]+):(?:compile|provided|runtime|system|test)\b` +
+          String.raw`(?: (?:\(optional\) )?- (?:[^:\n]*; )?omitted for conflict with ([^\s;)]+))?`,
+        "gu",
+      );
+      quote = quote
+        .replace(unresolved, "")
+        .replace(gradle, "$1:")
+        .replace(
+          maven,
+          (_, id, version, selected) => `${id}:${selected ?? version}`,
+        );
+    }
     const pins = Array.from(
       quote.matchAll(inline),
       (m) => m[1] ?? m[2]!.replace(/[.:]$/u, ""),
     );
+    if (!pins.length) return declarations;
     // Bundler appends the platform of a native gem to its version.
-    if (pkg.ecosystem === "RubyGems") pins.push(...pins.map(stripGemPlatform));
-    return pins.length ? pins : declarations;
+    return pkg.ecosystem === "RubyGems"
+      ? pins.concat(pins.map(stripGemPlatform))
+      : pins;
   };
 }
 
