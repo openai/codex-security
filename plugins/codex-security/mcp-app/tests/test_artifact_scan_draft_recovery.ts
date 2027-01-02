@@ -2516,6 +2516,75 @@ test("saved draft digest preserves bytes and distinguishes missing from empty", 
 });
 
 for (const layout of ["standard", "diff", "worker"] as const) {
+  test(`${layout}: a saved candidate task cannot lose its owner`, async (t) => {
+    const f = await fixture(t, layout);
+    const task = { id: "slot", reason: "Check caller." };
+    const owned = { ...task, candidateId: "first" };
+    const write = (row: typeof task & { candidateId?: string | null }) =>
+      f.writeReviewState({ deferred: [row] });
+    await write(task);
+    await write(owned);
+    const before = await snapshotFiles(f.root);
+    const edit = { ...task, reason: "Check sink." };
+    await assert.rejects(write(edit), /belongs to another candidate/);
+    await assert.rejects(write({ ...edit, candidateId: null }), /candidateId/);
+    await assert.rejects(
+      write({ ...edit, candidateId: "other" }),
+      /belongs to another candidate/,
+    );
+    assert.deepEqual(await snapshotFiles(f.root), before);
+    const valid = { ...edit, candidateId: owned.candidateId };
+    await write(valid);
+    assert.deepEqual((await f.read()).deferred, [valid]);
+  });
+
+  for (const kind of ["generic", "named", "sibling"])
+    test(`${layout}: legacy candidate task collisions reserve ${kind} task IDs`, async (t) => {
+      const f = await fixture(t, layout);
+      const left = { id: "slot", candidateId: "left", reason: "Check caller." };
+      const right = { ...left, candidateId: "right", reason: "Check guard." };
+      // An authored task used the ID normally assigned to the second owner.
+      const fallback =
+        "deferred-" +
+        hash("sha256", JSON.stringify([right.id, right.candidateId]));
+      const third = {
+        id: fallback,
+        reason: "Check sink.",
+        ...(kind === "named" && { candidateId: "third" }),
+        ...(kind === "sibling" && { candidateId: right.candidateId }),
+      };
+      await f.writeReviewState({
+        deferred: kind === "sibling" ? [left] : [left, third],
+      });
+      const old = f.draft({
+        deferred: kind === "sibling" ? [right, third] : [right],
+      });
+      await f.checkpoint(old);
+      await utimes(
+        path.join(f.checkpoints, draftApi.scanDraftCheckpointName(old)),
+        1,
+        1,
+      );
+      const replay = async () =>
+        (await draftApi.recoverSavedDraft(f.context, [])).input.reviewState
+          .deferred;
+      const recovered = await replay();
+      assert.equal(
+        new Set(recovered.map((row: { id: string }) => row.id)).size,
+        3,
+      );
+      const guard = recovered.find(
+        (row: { reason: string }) => row.reason === right.reason,
+      );
+      assert.deepEqual(
+        new Set(recovered),
+        new Set([left, third, { ...right, id: guard.id }]),
+      );
+      const edit = { ...guard, reason: "Check new guard." };
+      await f.writeReviewState({ deferred: [edit] });
+      assert.deepEqual(new Set(await replay()), new Set([left, third, edit]));
+    });
+
   test(`${layout}: legacy candidate task collisions recover distinct editable IDs`, async (t) => {
     const f = await fixture(t, layout);
     const first = {

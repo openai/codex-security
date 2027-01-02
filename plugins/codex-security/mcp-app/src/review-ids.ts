@@ -166,7 +166,7 @@ export function validateTaskOwners(
       const task = submitted.get(id);
       if (!task) continue;
       const owner = task.candidateId;
-      if (candidateId && owner && owner !== candidateId)
+      if (typeof candidateId === "string" && owner !== candidateId)
         throw new Error(
           `scan draft: the task ID for reviewState.deferred[${tasks.indexOf(task)}] belongs to another candidate. Reuse this candidate's saved task ID or give new work an unused explicit ID.`,
         );
@@ -210,16 +210,17 @@ export function restoreTaskIds(sources: CanonicalDraft[]) {
     );
   }
   return repairTaskOwners(
-    sources.flatMap((source) => source.reviewState.deferred),
+    sources.map((source) => source.reviewState.deferred),
     "draft",
   );
 }
 
 // Draft recovery and deadline replay must agree on the identity of an edit.
 export function repairTaskOwners(
-  tasks: JsonObject[],
+  checkpoints: JsonObject[][],
   mode: "draft" | "deadline",
 ) {
+  const tasks = checkpoints.flat();
   const owners = new Map<string, string>();
   let conflict = false;
   for (const { id, candidateId } of tasks) {
@@ -232,20 +233,37 @@ export function repairTaskOwners(
       owners.set(id, candidateId);
   }
   if (!conflict) return false;
-  for (const row of tasks) {
-    const { id, candidateId } = row;
-    if (
-      typeof id !== "string" ||
-      typeof candidateId !== "string" ||
-      owners.get(id) === candidateId
-    )
-      continue;
-    const recovered =
-      "deferred-" + sha256Text(JSON.stringify([id, candidateId]));
-    // Drafts need a stable ID for future edits. At the deadline keep the
-    // usual display suffix unless the candidate already used its recovered ID.
+  const reserved = new Set(tasks.flatMap(coverageIds));
+  const assigned = new Set<string>();
+  const displaced = checkpoints.flatMap((rows) => {
+    const siblings = new Set(rows.map((row) => row.id));
+    return rows
+      .filter(
+        ({ id, candidateId }) =>
+          typeof id === "string" &&
+          typeof candidateId === "string" &&
+          owners.get(id) !== candidateId,
+      )
+      .map((row) => ({ row, siblings }));
+  });
+  const versions = Map.groupBy(displaced, ({ row }) =>
+    JSON.stringify([row.id, row.candidateId]),
+  );
+  for (const [key, copies] of versions) {
+    const { candidateId } = copies[0]!.row;
+    // An occupied ID can represent a saved edit, but two tasks present
+    // together in one checkpoint are independent even with the same owner.
+    const allocate = allocateReviewIds(
+      assigned,
+      (name) =>
+        reserved.has(name) &&
+        (owners.get(name) !== candidateId ||
+          copies.some(({ siblings }) => siblings.has(name))),
+    );
+    const recovered = allocate("deferred-" + sha256Text(key));
+    // Keep deadline display suffixes until a draft uses its recovered ID.
     if (mode === "draft" || owners.get(recovered) === candidateId)
-      row.id = recovered;
+      for (const { row } of copies) row.id = recovered;
   }
   return true;
 }

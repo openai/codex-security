@@ -86,7 +86,7 @@ export function deadlineHistory(
     };
   });
   repairTaskOwners(
-    history.flatMap((item) => item.deferred),
+    history.map((item) => item.deferred),
     "deadline",
   );
   // A local collision suffix must not overwrite a named surface in another checkpoint.
