@@ -11,7 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, extname, join, resolve } from "node:path";
+import { basename, extname, join, posix, resolve } from "node:path";
 import { addAbortSignal } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
@@ -361,17 +361,73 @@ async function extractPdf(
   }
 }
 
+const NOTE_KINDS = ["footnote", "endnote"] as const;
+type NoteKind = (typeof NOTE_KINDS)[number];
+
+function docxNoteParts(xml: string, directory: string) {
+  const parts = new Map<NoteKind, string | undefined>();
+  const parser = new SaxesParser({ xmlns: true });
+  const elements = ["Relationships", "Relationship"];
+  let depth = 0;
+  parser.on("doctype", () => {
+    throw new Error("Unexpected DOCTYPE in DOCX note relationships.");
+  });
+  parser.on("opentag", ({ uri, local, attributes }) => {
+    if (
+      uri !== "http://schemas.openxmlformats.org/package/2006/relationships" ||
+      local !== elements[depth]
+    )
+      throw new Error("Malformed DOCX note relationships.");
+    depth++;
+    if (local === "Relationships") return;
+    const type = attributes["Type"]?.value;
+    const kind = NOTE_KINDS.find(
+      (note) =>
+        type ===
+          `http://schemas.openxmlformats.org/officeDocument/2006/relationships/${note}s` ||
+        type ===
+          `http://purl.oclc.org/ooxml/officeDocument/relationships/${note}s`,
+    );
+    if (!kind) return;
+
+    // An ambiguous or invalid link invalidates only its own kind of note.
+    const target = attributes["Target"]?.value;
+    if (
+      parts.has(kind) ||
+      (attributes["TargetMode"]?.value ?? "Internal") !== "Internal" ||
+      !target ||
+      /[\\:?#\s]|\/\/|[./]$/u.test(target) ||
+      /%(?:00|2e|2f|5c)|%(?![\da-f]{2})/iu.test(target)
+    ) {
+      parts.set(kind, undefined);
+      return;
+    }
+    const name = target.startsWith("/")
+      ? posix.normalize(target.slice(1))
+      : posix.join(directory, target);
+    parts.set(kind, name.startsWith("../") ? undefined : name);
+  });
+  parser.on("closetag", () => {
+    depth--;
+  });
+  parser.write(xml).close();
+  return parts;
+}
+
 async function readDocxPart(
   bytes: Buffer,
   name: string,
   signal?: AbortSignal,
 ): Promise<Buffer> {
+  const key = (value: string) =>
+    value.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
+  const requested = key(name);
   const zip = await fromBufferPromise(bytes);
   try {
     let part: Entry | undefined;
     for await (const entry of zip.eachEntry()) {
       signal?.throwIfAborted();
-      if (entry.fileName !== name) continue;
+      if (key(entry.fileName) !== requested) continue;
       if (part) throw new Error(`Duplicate ${name}.`);
       if (entry.uncompressedSize > 25 * 1024 * 1024)
         throw new Error("DOCX document text exceeds 25 MiB.");
@@ -396,12 +452,17 @@ async function extractDocx(
   bytes: Buffer,
   signal?: AbortSignal,
 ): Promise<string> {
-  type Note = "footnote" | "endnote";
-  async function read(notes?: { kind: Note; ids: ReadonlySet<string> }) {
-    const partName = notes ? `word/${notes.kind}s.xml` : "word/document.xml";
-    const document = await readDocxPart(bytes, partName, signal);
+  async function readXml(part: string) {
+    const bytesForPart = await readDocxPart(bytes, part, signal);
     signal?.throwIfAborted();
-    const xml = decodeText(path, document, xmlEncoding(document));
+    return decodeText(path, bytesForPart, xmlEncoding(bytesForPart));
+  }
+
+  async function read(
+    partName: string,
+    notes?: { kind: NoteKind; ids: ReadonlySet<string> },
+  ) {
+    const xml = await readXml(partName);
     const references = {
       footnote: new Set<string>(),
       endnote: new Set<string>(),
@@ -440,7 +501,6 @@ async function extractDocx(
     const elements: {
       wordName?: string;
       hidden?: boolean;
-      deletedRow?: boolean;
       deletedBreak?: boolean;
       ignored?: boolean;
       layout: boolean;
@@ -518,7 +578,7 @@ async function extractDocx(
         parent?.wordName === "trPr" &&
         row?.wordName === "tr"
       )
-        row.deletedRow = true;
+        row.ignored = true;
       // A note part contributes only matching, referenced, normal notes.
       const note = notes && elements.length === 1;
       const ignored =
@@ -542,7 +602,6 @@ async function extractDocx(
         wordName,
         ignored,
         hidden: parent?.hidden,
-        deletedRow: parent?.deletedRow,
         layout: drawingLayout.get(uri)?.has(localName) ?? false,
       });
       // Hidden wrappers can contain field markers that delimit visible results.
@@ -568,7 +627,7 @@ async function extractDocx(
         wordName === "endnoteReference"
       ) {
         const id = noteId(attributes);
-        if (visible && !parent?.deletedRow && id)
+        if (visible && id)
           references[
             wordName === "footnoteReference" ? "footnote" : "endnote"
           ].add(id);
@@ -635,12 +694,25 @@ async function extractDocx(
   }
 
   try {
-    const body = await read();
+    const document = "word/document.xml";
+    const body = await read(document);
+    if (!body.footnote.size && !body.endnote.size) return body.text;
+
+    const { dir, base } = posix.parse(document);
+    let parts;
+    try {
+      const links = await readXml(posix.join(dir, "_rels", base + ".rels"));
+      parts = docxNoteParts(links, dir);
+    } catch {
+      signal?.throwIfAborted();
+      return body.text;
+    }
     const extras: string[] = [];
-    for (const kind of ["footnote", "endnote"] as const) {
-      if (!body[kind].size) continue;
+    for (const kind of NOTE_KINDS) {
+      const target = parts.get(kind);
+      if (!target || !body[kind].size) continue;
       try {
-        const part = await read({ kind, ids: body[kind] });
+        const part = await read(target, { kind, ids: body[kind] });
         if (kind === "footnote")
           for (const id of part.endnote) body.endnote.add(id);
         const text = part.text.trim();

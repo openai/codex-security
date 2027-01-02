@@ -1022,13 +1022,15 @@ For DOCX files, put guidance in the main document body (`word/document.xml`).
 The archive must contain exactly one such part with a valid checksum and an
 uncompressed size of at most 25 MiB.
 The loader reads UTF-8 and UTF-16 XML in that part and preserves ordinary and
-positional tabs between words. It appends referenced footnotes from
-`word/footnotes.xml`, then endnotes from `word/endnotes.xml`. Only visible
-references in the body or an included footnote count. The same checksum,
-size and uniqueness checks apply to each note part. If one fails, the
-loader skips that part and keeps the rest of the document.
-It skips runs marked hidden directly (`w:vanish`). Text hidden through a style
-can still appear. A document with no extractable text is rejected.
+positional tabs between words. It appends footnotes and then endnotes only
+when the document links to their parts in `word/_rels/document.xml.rels`.
+Only visible references in the body or an included footnote count. The same
+checksum, size and uniqueness checks apply to the relationships and note
+parts. Missing, external or ambiguous links and unusable note parts are
+skipped without discarding the body.
+It skips deleted table rows and runs marked hidden directly (`w:vanish`).
+Text hidden through a style can still appear. A document with no extractable
+text is rejected.
 
 If this changes a saved bulk scan’s knowledge-base digest, keep the original
 results and start a new campaign in a new `--output-dir` without `--recover`.

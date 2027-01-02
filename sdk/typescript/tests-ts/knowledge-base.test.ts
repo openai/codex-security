@@ -550,8 +550,19 @@ test.each([
 
 const wordNamespace =
   'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+const documentLinks = "word/_rels/document.xml.rels";
+const noteLink =
+  '<Relationship Id="foot" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>';
+const endLink =
+  '<Relationship Id="end" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/endnotes" Target="endnotes.xml"/>';
+function links(children: string) {
+  return strToU8(
+    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${children}</Relationships>`,
+  );
+}
 function withNotes(body: string, footnotes: string, endnotes?: string) {
   return zipSync({
+    [documentLinks]: links(noteLink + (endnotes === undefined ? "" : endLink)),
     "word/document.xml": strToU8(
       `<w:document ${wordNamespace}><w:body>${body}</w:body></w:document>`,
     ),
@@ -593,6 +604,46 @@ test("extracts visible DOCX notes once, skipping separators and orphan notes", a
   ]);
 });
 
+test("follows only the DOCX note parts linked to the document", async () => {
+  const body =
+    '<w:p><w:r><w:t>Body</w:t><w:footnoteReference w:id="1"/><w:endnoteReference w:id="2"/></w:r></w:p>';
+  const parts = unzipSync(
+    withNotes(
+      body,
+      '<w:footnote w:id="1"><w:p>Stale</w:p></w:footnote>',
+      '<w:endnote w:id="2"><w:p>End</w:p></w:endnote>',
+    ),
+  );
+  parts["notes/live.xml"] = strToU8(
+    `<w:footnotes ${wordNamespace}><w:footnote w:id="1"><w:p>Current</w:p></w:footnote></w:footnotes>`,
+  );
+  const path = join(await temporaryDirectory(), "linked.docx");
+  for (const target of ["../notes/live.xml", "/NOTES/Live.XML"]) {
+    parts[documentLinks] = links(
+      noteLink.replace("footnotes.xml", target) + endLink,
+    );
+    await writeFile(path, zipSync(parts));
+    expect(await documents(path)).toEqual(["Body\n\nCurrent\n\nEnd"]);
+  }
+  for (const child of [
+    "",
+    noteLink.replace("footnotes.xml", "missing.xml"),
+    noteLink.replace("footnotes.xml", "../../notes/live.xml"),
+    noteLink.replace("/>", ' TargetMode="External"/>'),
+    noteLink + noteLink.replace('Id="foot"', 'Id="other"'),
+  ]) {
+    parts[documentLinks] = links(child + endLink);
+    await writeFile(path, zipSync(parts));
+    expect(await documents(path)).toEqual(["Body\n\nEnd"]);
+  }
+  parts[documentLinks] = links(noteLink + "<broken>");
+  await writeFile(path, zipSync(parts));
+  expect(await documents(path)).toEqual(["Body\n"]);
+  delete parts[documentLinks];
+  await writeFile(path, zipSync(parts));
+  expect(await documents(path)).toEqual(["Body\n"]);
+});
+
 test("a damaged or duplicate note part leaves other DOCX text intact", async () => {
   const body =
     '<w:p><w:r><w:t>Body</w:t><w:footnoteReference w:id="1"/><w:endnoteReference w:id="2"/></w:r></w:p>';
@@ -627,7 +678,7 @@ test("only a successfully parsed DOCX footnote can reference an endnote", async 
     '<w:p><w:r><w:t>Body.</w:t><w:footnoteReference w:id="1"/><w:footnoteReference w:id="9"/></w:r></w:p>' +
     '<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:instrText> NOTE </w:instrText><w:footnoteReference w:id="7"/>' +
     '<w:fldChar w:fldCharType="separate"/><w:t>Result</w:t><w:fldChar w:fldCharType="end"/></w:r></w:p>' +
-    '<w:tbl><w:tr><w:trPr><w:del/></w:trPr><w:tc><w:p><w:r><w:footnoteReference w:id="8"/></w:r></w:p></w:tc></w:tr></w:tbl>';
+    '<w:tbl><w:tr><w:trPr><w:del/></w:trPr><w:tc><w:p><w:r><w:t>Withdrawn</w:t><w:footnoteReference w:id="8"/></w:r></w:p></w:tc></w:tr></w:tbl>';
   const footnotes =
     "<w:r><w:t>Loose.</w:t></w:r>" +
     '<w:footnote w:id="1"><w:p><w:r><w:t>Foot.</w:t><w:endnoteReference w:id="2"/></w:r></w:p></w:footnote>' +
@@ -644,7 +695,7 @@ test("only a successfully parsed DOCX footnote can reference an endnote", async 
     "Body.\nResult\n\nFoot.\n\nSecond foot.\n\nEnd via footnote.",
   ]);
   await writeFile(path, withNotes(body, footnotes + "<broken>", endnotes));
-  expect(await documents(path)).toEqual(["Body.\nResult\n\n"]);
+  expect(await documents(path)).toEqual(["Body.\nResult\n"]);
 });
 
 test("discards DOCX note references with an outer field instruction", async () => {
