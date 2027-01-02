@@ -324,7 +324,7 @@ export async function readRegisteredScanAuthority(
 export async function registeredScanDirectories(
   parent: string,
   environment: ProcessEnvironment,
-): Promise<string[]> {
+) {
   const directories = await readExistingSnapshot(environment, (database) => {
     if (!tableColumns(database, "scans").has("scan_dir")) return [];
     return readRows<{ scan_dir: string }>(
@@ -333,7 +333,7 @@ export async function registeredScanDirectories(
       parent + sep,
     );
   });
-  return directories?.map((row) => row.scan_dir) ?? [];
+  return new Set(directories?.map((row) => row.scan_dir));
 }
 
 export type RegisteredScan = { id: string; options: WorkbenchCommandOptions };

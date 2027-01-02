@@ -662,7 +662,10 @@ async function runCampaign(
     return receiptTail;
   }
 
-  const removedAttempts = await readRemovedAttempts(output, options);
+  const registeredAttempts = await registeredScanDirectories(
+    join(output, "artifacts"),
+    options.environment ?? process.env,
+  );
   let next = 0;
   const worker = async (
     security: Pick<CodexSecurity, "run" | "close">,
@@ -681,16 +684,6 @@ async function runCampaign(
       const history = receipts.get(task.id);
       let operationId = history?.scan?.operationId;
       let maxAttempt = history?.maxAttempt ?? 0;
-      const nextAttempt = () => {
-        do {
-          if (maxAttempt === Number.MAX_SAFE_INTEGER)
-            throw new AttemptNumberExhaustedError(
-              `No more attempt numbers are available for ${task.id}. Start a separate campaign in a new --output-dir.`,
-            );
-          maxAttempt += 1;
-        } while (removedAttempts.has(attemptPath(maxAttempt)));
-        return maxAttempt;
-      };
       let recoveryAttempt = history?.scan?.attempt ?? 0;
       const artifactRoot = join(output, "artifacts", task.id);
       const attemptPath = (n: number) => join(artifactRoot, `attempt-${n}`);
@@ -775,16 +768,16 @@ async function runCampaign(
         };
         try {
           // Looking up a sealed attempt needs no model budget.
-          const startAttempt = (saved?: ScanSettings) => {
+          const reserveBudget = (saved?: ScanSettings) => {
             const limits = saved
               ? batchScanBudget(pool && budget.maxCostUsd, saved)
               : budget;
             reservation = pool?.tryReserve(limits.maxCostUsd);
             if (pool && !reservation) throw new AttemptDeferred();
-            if (!saved) attempt = nextAttempt();
-            const maxCostUsd = reservation?.maxCostUsd ?? limits.maxCostUsd;
-            progress(task.id, attempt, "started", { maxCostUsd });
-            return { ...limits, maxCostUsd };
+            return {
+              ...limits,
+              maxCostUsd: reservation?.maxCostUsd ?? limits.maxCostUsd,
+            };
           };
           const recover = async (): Promise<BulkAttemptResult | undefined> => {
             if (!options.recoverScan) return;
@@ -800,7 +793,13 @@ async function runCampaign(
             const recovered = await options.recoverScan(scanDir, {
               ...options,
               scanId: registered.scanId,
-              startResume: startAttempt,
+              startResume(settings) {
+                const limits = reserveBudget(settings);
+                progress(task.id, attempt, "started", {
+                  maxCostUsd: limits.maxCostUsd,
+                });
+                return limits;
+              },
               pluginRoot:
                 options.config.pluginPath === undefined
                   ? undefined
@@ -841,13 +840,31 @@ async function runCampaign(
           if (!result) {
             resumeDir = undefined;
             options.signal?.throwIfAborted();
-            const limits = startAttempt();
-            scanDir = attemptPath(attempt);
-            options.signal?.throwIfAborted();
-            if (options.recoverScan === undefined) {
-              await ensureOutputDirectory(artifactRoot);
-              await validateOutputDir(scanDir);
+            const limits = reserveBudget();
+            const advance = () => {
+              if (maxAttempt === Number.MAX_SAFE_INTEGER)
+                throw new AttemptNumberExhaustedError(
+                  `No more attempt numbers are available for ${task.id}. Start a separate campaign in a new --output-dir.`,
+                );
+              attempt = ++maxAttempt;
+              scanDir = attemptPath(attempt);
+            };
+            advance();
+            if (!options.recoverScan) await ensureOutputDirectory(artifactRoot);
+            // A new checkout cannot reuse a deleted campaign's registered path.
+            // Leave existing directories for the usual recovery checks.
+            while (
+              registeredAttempts.has(scanDir) &&
+              !(await lstat(scanDir).catch(nullIfMissingFile))
+            ) {
+              options.signal?.throwIfAborted();
+              advance();
             }
+            progress(task.id, attempt, "started", {
+              maxCostUsd: limits.maxCostUsd,
+            });
+            options.signal?.throwIfAborted();
+            if (!options.recoverScan) await validateOutputDir(scanDir);
             requireKnowledge();
             if (!options.recoverScan) {
               const destination = join(checkoutRoot, task.id);
@@ -1661,25 +1678,6 @@ function attemptNumber(name: string) {
   if (!match) return;
   const attempt = Number(match[1]);
   return Number.isSafeInteger(attempt) ? attempt : undefined;
-}
-
-// A new checkout cannot take over the recorded path of an earlier one. Find the
-// recorded attempts whose directory is gone, so that new ones skip their numbers.
-async function readRemovedAttempts(
-  output: string,
-  { environment, signal }: MultiscanOptions,
-) {
-  const removed = new Set<string>();
-  for (const directory of await registeredScanDirectories(
-    join(output, "artifacts"),
-    environment ?? process.env,
-  )) {
-    signal?.throwIfAborted();
-    // Do not pass over an attempt that still has its directory. It may need --recover.
-    if (!(await lstat(directory).catch(nullIfMissingPath)))
-      removed.add(directory);
-  }
-  return removed;
 }
 
 async function readReceipts(

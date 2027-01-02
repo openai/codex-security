@@ -177,6 +177,22 @@ test("a new campaign skips only the recorded attempts of a deleted one", async (
   expect(campaign.runs()).toBe(3);
 });
 
+test("a new campaign ignores inaccessible attempts from other repositories", async () => {
+  const { options, root, expectCompleted } = await fixture();
+  await expectCompleted();
+  await rm(options.outputDir, { recursive: true });
+  await writeRepositoryTask(
+    options.inputPath,
+    "other",
+    await repository(root, "other"),
+  );
+  const artifacts = join(options.outputDir, "artifacts");
+  await mkdir(artifacts, { recursive: true });
+  const old = join(artifacts, "repo");
+  await symlink(old, old, "junction");
+  await expectCompleted();
+});
+
 test("concurrent campaigns retain independent invocation authority during reuse and recovery", async () => {
   const ambientState = process.env["CODEX_SECURITY_STATE_DIR"];
   const campaigns = await Promise.all([fixture(), fixture()]);
