@@ -191,10 +191,6 @@ export function createFindingSourceCheck(
 ) {
   const prefix = relative(repository, sourceRoot).split(sep).join("/");
   if (prefix) portableRelativePath(prefix, "Finding source root");
-  function gitPath(value: string) {
-    const path = portableRelativePath(value, "Finding evidence path");
-    return prefix ? `${prefix}/${path}` : path;
-  }
   return {
     prefix,
     async changed() {
@@ -213,12 +209,13 @@ export function createFindingSourceCheck(
         .split("\0")
         .some((path) => path && !nonSourcePaths.has(join(repository, path)));
     },
-    async bind(ranges: SourceRange[]) {
-      // Keep leading .. segments that climb above the checkout so the Git
-      // reader rejects them, even when the path names the checkout again.
-      const files = Map.groupBy(ranges, ({ path }) =>
-        path.startsWith("../") ? posix.join(prefix, path) : gitPath(path),
-      );
+    async verifyAndResolve(ranges: SourceRange[]) {
+      const files = Map.groupBy(ranges, ({ path }) => {
+        // Keep ascents above the checkout visible to the Git path check.
+        if (path.startsWith("../")) return posix.join(prefix, path);
+        const local = portableRelativePath(path, "Finding evidence path");
+        return prefix ? `${prefix}/${local}` : local;
+      });
       for (const [file, citations] of files) {
         const { bytes, path } = await readDependencyGitSource(
           repository,

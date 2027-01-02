@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdir, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { main } from "../src/cli.js";
 import * as targets from "../src/targets.js";
 import { dependencies, type OnCodex } from "./cli-fixtures.js";
@@ -82,6 +82,41 @@ test("nested findings use the caller's source root and share one Git blob across
     expect(
       calls.mock.calls.filter(([, args]) => args[0] === command),
     ).toHaveLength(1);
+});
+
+test("nested findings can cite shared code inside the checkout", async () => {
+  const { repo, validate } = await fixture();
+  const cite = (shared: string) =>
+    validate((_, output) => {
+      const citations = [evidence, { ...evidence, path: shared, endLine: 2 }];
+      output!.stdout.write(
+        JSON.stringify({
+          assessments: [{ ...assessment, evidence: citations }],
+        }),
+      );
+      return 0;
+    });
+
+  const result = await cite(`../../${path}`);
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout).vulnerabilities[0].evidence).toEqual([
+    { ...evidence, path: `${service}/${path}` },
+    { ...evidence, endLine: 2 },
+  ]);
+
+  for (const outside of [
+    `../../../${basename(repo)}/${path}`,
+    join(repo, path),
+  ]) {
+    const rejected = await cite(outside);
+    expect(rejected.status, outside).toBe(2);
+    expect(rejected.stderr).toContain("safe scan-relative POSIX path");
+  }
+
+  await writeFile(join(repo, path), "changed();\nlookup(id);\n");
+  const dirty = await cite(`../../${path}`);
+  expect(dirty.status).toBe(2);
+  expect(dirty.stderr).toContain("differs from Git commit");
 });
 
 test("a nested citation cannot borrow a line from the identically named root file", async () => {

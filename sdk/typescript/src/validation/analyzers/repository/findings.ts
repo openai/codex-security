@@ -241,7 +241,7 @@ ${instructions ? instructions + "\n" : ""}Findings (zero-based):\n${claims}`,
       "Expected one assessment per finding, with each index exactly once.",
     );
 
-  await source.bind(assessments.flatMap((item) => item.evidence));
+  await source.verifyAndResolve(assessments.flatMap((item) => item.evidence));
   if (
     assessments.some((item) => item.verdict !== "unknown") &&
     (changedBefore || (await source.changed()))

@@ -1,6 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { main } from "../src/cli.js";
 import { dependencies, type OnCodex } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
@@ -26,12 +26,11 @@ async function fixture() {
     args: string[],
     onCodex: OnCodex,
     environment?: NodeJS.ProcessEnv,
-    currentDirectory = repo,
   ) {
     const { stdout, stderr, runCli } = createCliTest(main);
     const status = await runCli(
       args,
-      dependencies({ currentDirectory, onCodex, environment }),
+      dependencies({ currentDirectory: repo, onCodex, environment }),
     );
     return { status, stdout: stdout.text(), stderr: stderr.text() };
   }
@@ -177,50 +176,6 @@ test("checks a scan export in one read-only run and attaches answers to the orig
       },
     ],
   });
-});
-
-test("evidence can come from shared code above the source root", async () => {
-  const { repo, input, run } = await fixture();
-  const service = join(repo, "services", "api");
-  await mkdir(service, { recursive: true });
-  await writeFile(
-    join(service, "route.js"),
-    'import { page } from "../../src.js";\n',
-  );
-  git(repo, "add", ".");
-  git(repo, "commit", "-qm", "Add service");
-  await writeJson(input, finding);
-  const cite = (path: string) =>
-    run(
-      ["validate", input, "--json"],
-      (_, output) => {
-        const route = { ...evidence, path: "route.js" };
-        const shared = { ...evidence, path };
-        output!.stdout.write(
-          JSON.stringify({
-            assessments: [{ ...assessment, evidence: [route, shared] }],
-          }),
-        );
-        return 0;
-      },
-      undefined,
-      service,
-    );
-  const result = await cite("../../src.js");
-  expect(result.status, result.stderr).toBe(0);
-  expect(JSON.parse(result.stdout).vulnerabilities[0].evidence).toEqual([
-    { ...evidence, path: "services/api/route.js" },
-    evidence,
-  ]);
-  // Git rejects paths that leave the checkout, even if they name it again.
-  for (const path of [
-    `../../../${basename(repo)}/src.js`,
-    join(repo, "src.js"),
-  ]) {
-    const outside = await cite(path);
-    expect(outside.status, path).toBe(2);
-    expect(outside.stderr).toContain("safe scan-relative POSIX path");
-  }
 });
 
 test("validate saves an HTML validation report for first-party findings", async () => {
