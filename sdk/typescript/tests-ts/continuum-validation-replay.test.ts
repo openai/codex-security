@@ -97,24 +97,11 @@ function scoringFixture() {
   };
 }
 
-test("a linked score skips empty signal slots but still validates explicit nulls", async () => {
+test("a sparse score reads preconditions before impact and refuses an explicit null signal", async () => {
   const { fake, score, signal } = scoringFixture();
   const signals = [signal];
   score.body.prevalidationSignals.signals = signals;
-  const expected = await validate(fake);
-  signals.length += 1;
-
-  const result = await validate(fake);
-  expect(result.disposition).toBe("reportable");
-  expect(result.record?.scoringArtifactId).toBe(scoreId);
-  expect(result.record?.reasons).toEqual(expected.record?.reasons);
-
-  signals[signals.length - 1] = null;
-  expect((await validate(fake)).record?.scoringArtifactId).toBeUndefined();
-});
-
-test("a launcher can derive impact after its preconditions are read", async () => {
-  const { fake, score, signal } = scoringFixture();
+  signals.length = 2;
   let measured = false;
   signal.preconditions = {
     get condition() {
@@ -135,10 +122,19 @@ test("a launcher can derive impact after its preconditions are read", async () =
   });
 
   const result = await validation.validate(finding, context);
-  expect(result.record?.reasons).toContainEqual({
-    basis: "GRAPH",
-    reason: "impact: true — impact",
-  });
+  expect(result.disposition).toBe("reportable");
+  expect(result.record?.scoringArtifactId).toBe(scoreId);
+  expect(result.record?.reasons).toEqual(
+    expect.arrayContaining([
+      { basis: "CODE", reason: "condition: true — condition" },
+      { basis: "GRAPH", reason: "impact: true — impact" },
+    ]),
+  );
+
+  signals[1] = null;
+  const invalid = (await validation.validate(finding, context)).record;
+  expect(invalid?.scoringPending).toBe(true);
+  expect(invalid?.scoringArtifactId).toBeUndefined();
 });
 
 test.each(["member", "failed issue", "sibling"])(

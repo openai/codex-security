@@ -141,6 +141,7 @@ export async function resolveDeepScanConfig(
 
 interface WorkerRuntime {
   config: JsonObject;
+  artifactEnvironmentId?: string;
   environment?: Record<string, string>;
   nativeProfile?: string;
 }
@@ -148,7 +149,7 @@ interface WorkerRuntime {
 export async function writeDeepScanConfig(
   destination: string,
   resolved: ResolvedDeepScanConfig,
-  { config, environment, nativeProfile }: WorkerRuntime,
+  { config, environment, nativeProfile, artifactEnvironmentId }: WorkerRuntime,
 ): Promise<void> {
   const [source, target] = await Promise.all([
     canonicalConfigPath(resolved.source),
@@ -158,10 +159,15 @@ export async function writeDeepScanConfig(
     throw new CodexSecurityError(
       "Deep Scan worker settings must be separate from the user's configuration.",
     );
+  // Only a live executor lease can route the artifact server off "local".
+  const { artifact_environment_id: _ignored, ...workerConfig } = config;
   await writeCodexConfig(destination, {
     ...resolved.document,
     worker_runtime: {
-      ...config,
+      ...workerConfig,
+      ...(artifactEnvironmentId && {
+        artifact_environment_id: artifactEnvironmentId,
+      }),
       ...(environment && { environment }),
       ...(nativeProfile && { native_profile: nativeProfile }),
     },
