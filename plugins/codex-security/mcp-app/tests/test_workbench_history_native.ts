@@ -1,4 +1,4 @@
-import { gitFixtureEnv } from "./support/git-fixture.mjs";
+import { fixtureGit, gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
@@ -709,19 +709,14 @@ test("local diffs use the names on disk after case-only renames", async (t) => {
   const { targetPath, registerDraft, command } =
     await createWorkbenchFixture(t);
   const tools = setupTools(targetPath);
-  const git = (...args: string[]) =>
-    execFileSync(tools.git, ["-C", targetPath, ...args]);
   const path = (name: string) => join(targetPath, name);
   mkdirSync(path("src"));
   writeFileSync(path("src/File.ts"), "original");
   // On a case-sensitive disk, Git sees a deleted file and a new one.
   const same = existsSync(path("Src/file.ts"));
-  git("init", "--quiet");
-  git("add", ".");
-  git(
-    ...["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid"],
-    ...["commit", "--no-gpg-sign", "-qm", "initial"],
-  );
+  fixtureGit(targetPath, ["init", "--quiet"]);
+  fixtureGit(targetPath, ["add", "."]);
+  fixtureGit(targetPath, ["commit", "--no-gpg-sign", "-qm", "initial"]);
   renameSync(path("src"), path("temp"));
   renameSync(path("temp"), path("Src"));
   renameSync(path("Src/File.ts"), path("temp"));

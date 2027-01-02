@@ -409,9 +409,7 @@ test("working-tree exclusions apply after a case-only rename", async () => {
   f.toolEnvironment["CODEX_SECURITY_LITERAL_EXCLUSIONS"] = "1";
   f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] =
     JSON.stringify(excludePaths);
-  const rows = f.rows("make-diff-rank-input", [
-    ...["--base", base, "--mode", "local-patch"],
-  ]);
+  const rows = f.rows(ranking, rankArgs(base, "local-patch"));
   expect(rows.map(({ path }) => path)).toEqual(
     same ? ["src/keep.ts"] : ["src/file.ts", "src/keep.ts"],
   );

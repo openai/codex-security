@@ -1471,18 +1471,15 @@ export function worktreeDiff(
   for (const [path, status] of current) tracked.set(path, status);
 
   const files = new Map<string, string>();
-  function deleted(path: string) {
-    // A deleted file can share its name with one that is still there.
-    if (!files.has(path)) files.set(path, "D");
-  }
   function select(path: string, status: string) {
     if (isSourceMetadata(path)) return;
-    if (status === "D") return deleted(path);
     const absolute = append(repo, path);
     try {
-      // Files below a directory that became a link are gone, even if staged.
-      if (linkedParent(repo, absolute)) {
-        if (status === "M") deleted(path);
+      if (status === "D" || linkedParent(repo, absolute)) {
+        // A linked parent removes a base file, even if changes were staged.
+        // Preserve any live replacement already selected under the same name.
+        const wasFile = status === "D" || status === "M";
+        if (wasFile && !files.has(path)) files.set(path, "D");
         return;
       }
       const entry = lstat(absolute);
