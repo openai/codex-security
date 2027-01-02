@@ -43,11 +43,15 @@ export function validateEvent(event: EventContext) {
   }
   return undefined;
 }
-export const isolatedGit = {GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0'};
-
-export const gitSettings = Object.entries({
-  'credential.helper': '', 'core.hooksPath': '/dev/null', 'core.fsmonitor': 'false', 'core.askPass': '/bin/false',
-});
+// Command-scope settings override local configuration for the Action and scan.
+export const isolatedGit = {
+  GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
+  GIT_CONFIG_COUNT: '4',
+  GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '',
+  GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',
+  GIT_CONFIG_KEY_2: 'core.fsmonitor', GIT_CONFIG_VALUE_2: 'false',
+  GIT_CONFIG_KEY_3: 'core.askPass', GIT_CONFIG_VALUE_3: '/bin/false',
+};
 
 export function safeDirectory(root: string) {
   // Git interprets a final /* as a wildcard that would also trust sibling repositories.
@@ -65,7 +69,6 @@ export function gitEnvironment(): NodeJS.ProcessEnv {
 type Checkout = {cwd: string; root: string};
 async function gitResult(checkout: Checkout, args: string[], acceptedExitCodes = [0]): Promise<ProcessResult> {
   const result = await runProcess('/usr/bin/git', [
-    ...gitSettings.flatMap(([key, value]) => ['-c', key + '=' + value]),
     '-c', 'safe.directory=' + safeDirectory(checkout.root),
     '-c', 'core.untrackedCache=false', '-c', 'core.warnAmbiguousRefs=true', ...args,
   ], { cwd: checkout.cwd, env: gitEnvironment(), timeoutMs: 30_000 });

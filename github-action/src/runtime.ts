@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { delimiter, isAbsolute, join, resolve, sep } from 'node:path';
 import { runProcess, safeLogLines, type ProcessOptions } from './process.ts';
-import { git, gitSettings, isolatedGit, safeDirectory } from './targets.ts';
+import { git, isolatedGit, safeDirectory } from './targets.ts';
 import { cleanupRuntime, MARKER, ROOT_PREFIX } from './runtime-cleanup.ts';
 export { cleanupRuntime } from './runtime-cleanup.ts';
 import runtimeManifest from '../runtime/package.json' with { type: 'json' };
@@ -61,18 +61,12 @@ export interface Runtime {
 export async function writeCheckoutTrust(home: string, repository: string) {
   const file = join(home, '.gitconfig');
   await writeFile(file, '[safe]\n\tdirectory =\n', {mode: 0o600, flag: 'wx'});
-  await git({cwd: home, root: repository}, ['config', '--file', file, '--add', 'safe.directory', safeDirectory(repository)]);
+  const directory = safeDirectory(repository);
+  if (directory) await git({cwd: home, root: repository}, ['config', '--file', file, '--add', 'safe.directory', directory]);
 }
 
 function gitConfig(home: string) {
-  const env: Record<string, string> = {
-    ...isolatedGit, GIT_CONFIG_GLOBAL: join(home, '.gitconfig'), GIT_CONFIG_COUNT: String(gitSettings.length),
-  };
-  for (const [i, [key, value]] of gitSettings.entries()) {
-    env[`GIT_CONFIG_KEY_${i}`] = key;
-    env[`GIT_CONFIG_VALUE_${i}`] = value;
-  }
-  return env;
+  return {...isolatedGit, GIT_CONFIG_GLOBAL: join(home, '.gitconfig')};
 }
 
 /** Deliberately construct a new environment: never copy process.env. */
@@ -85,12 +79,11 @@ export function runtimeEnvironment(paths: Pick<Runtime, 'root' | 'home' | 'codex
     XDG_CONFIG_HOME: join(paths.home, '.config'), XDG_CACHE_HOME: join(paths.home, '.cache'),
     CI: 'true', NO_COLOR: '1', TERM: 'dumb', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8',
     CODEX_SECURITY_NO_UPDATE_NOTICE: '1', NO_UPDATE_NOTIFIER: '1',
+    // Managed Node runtimes take precedence over PATH. Always select our launcher.
+    CODEX_MCP_NODE_PATH: join(paths.root, 'bin', 'node'),
     ...gitConfig(paths.home),
   };
-  if (paths.runnerTrackingId !== undefined) {
-    env.RUNNER_TRACKING_ID = paths.runnerTrackingId;
-    env.CODEX_MCP_NODE_PATH = join(paths.root, 'bin', 'node');
-  }
+  if (paths.runnerTrackingId !== undefined) env.RUNNER_TRACKING_ID = paths.runnerTrackingId;
   if (paths.runnerLibraryPath !== undefined) env.LD_LIBRARY_PATH = paths.runnerLibraryPath;
   if (credentials?.provider === 'amazon-bedrock') {
     Object.assign(env, credentials.environment);

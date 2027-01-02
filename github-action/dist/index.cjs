@@ -99799,13 +99799,20 @@ function validateEvent(event) {
   }
   return void 0;
 }
-var isolatedGit = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
-var gitSettings = Object.entries({
-  "credential.helper": "",
-  "core.hooksPath": "/dev/null",
-  "core.fsmonitor": "false",
-  "core.askPass": "/bin/false"
-});
+var isolatedGit = {
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_CONFIG_COUNT: "4",
+  GIT_CONFIG_KEY_0: "credential.helper",
+  GIT_CONFIG_VALUE_0: "",
+  GIT_CONFIG_KEY_1: "core.hooksPath",
+  GIT_CONFIG_VALUE_1: "/dev/null",
+  GIT_CONFIG_KEY_2: "core.fsmonitor",
+  GIT_CONFIG_VALUE_2: "false",
+  GIT_CONFIG_KEY_3: "core.askPass",
+  GIT_CONFIG_VALUE_3: "/bin/false"
+};
 function safeDirectory(root) {
   return root.endsWith("/*") ? "" : root;
 }
@@ -99821,7 +99828,6 @@ function gitEnvironment() {
 }
 async function gitResult(checkout, args, acceptedExitCodes = [0]) {
   const result = await runProcess("/usr/bin/git", [
-    ...gitSettings.flatMap(([key, value]) => ["-c", key + "=" + value]),
     "-c",
     "safe.directory=" + safeDirectory(checkout.root),
     "-c",
@@ -100004,19 +100010,11 @@ function scanCredentials(provider, source) {
 async function writeCheckoutTrust(home, repository) {
   const file = (0, import_node_path4.join)(home, ".gitconfig");
   await (0, import_promises3.writeFile)(file, "[safe]\n	directory =\n", { mode: 384, flag: "wx" });
-  await git({ cwd: home, root: repository }, ["config", "--file", file, "--add", "safe.directory", safeDirectory(repository)]);
+  const directory = safeDirectory(repository);
+  if (directory) await git({ cwd: home, root: repository }, ["config", "--file", file, "--add", "safe.directory", directory]);
 }
 function gitConfig(home) {
-  const env = {
-    ...isolatedGit,
-    GIT_CONFIG_GLOBAL: (0, import_node_path4.join)(home, ".gitconfig"),
-    GIT_CONFIG_COUNT: String(gitSettings.length)
-  };
-  for (const [i, [key, value]] of gitSettings.entries()) {
-    env[`GIT_CONFIG_KEY_${i}`] = key;
-    env[`GIT_CONFIG_VALUE_${i}`] = value;
-  }
-  return env;
+  return { ...isolatedGit, GIT_CONFIG_GLOBAL: (0, import_node_path4.join)(home, ".gitconfig") };
 }
 function runtimeEnvironment(paths, credentials) {
   const env = {
@@ -100036,12 +100034,11 @@ function runtimeEnvironment(paths, credentials) {
     LC_ALL: "C.UTF-8",
     CODEX_SECURITY_NO_UPDATE_NOTICE: "1",
     NO_UPDATE_NOTIFIER: "1",
+    // Managed Node runtimes take precedence over PATH. Always select our launcher.
+    CODEX_MCP_NODE_PATH: (0, import_node_path4.join)(paths.root, "bin", "node"),
     ...gitConfig(paths.home)
   };
-  if (paths.runnerTrackingId !== void 0) {
-    env.RUNNER_TRACKING_ID = paths.runnerTrackingId;
-    env.CODEX_MCP_NODE_PATH = (0, import_node_path4.join)(paths.root, "bin", "node");
-  }
+  if (paths.runnerTrackingId !== void 0) env.RUNNER_TRACKING_ID = paths.runnerTrackingId;
   if (paths.runnerLibraryPath !== void 0) env.LD_LIBRARY_PATH = paths.runnerLibraryPath;
   if (credentials?.provider === "amazon-bedrock") {
     Object.assign(env, credentials.environment);

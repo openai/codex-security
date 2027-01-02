@@ -89,7 +89,8 @@ names are case-insensitive. A `.git` suffix and trailing slash are optional.
 When `origin` has several active fetch URLs, each must identify the triggering repository.
 The Action reads the `repository` input as a literal checkout path, including spaces.
 The Action and scan trust the resolved checkout path even when another user
-owns it, as can happen in a job container. On self-hosted runners, use a fresh
+owns it, as can happen in a job container. A read-only checkout can still
+prevent the Codex sandbox from starting. On self-hosted runners, use a fresh
 checkout with a trusted owner. Local Git configuration can affect execution
 even when the origin and revision match. The scan uses a private Git
 configuration in its temporary home and leaves the runner's settings untouched.

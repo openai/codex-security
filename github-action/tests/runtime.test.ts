@@ -44,9 +44,12 @@ test('the CLI trusts only the literal checkout even when it strips Git variables
   const other = join(home, 'other');
   await initGitFixture(repository);
   await initGitFixture(other);
+  const env = {HOME: home, GIT_CONFIG_SYSTEM: join(home, 'system')};
+  await writeFile(env.GIT_CONFIG_SYSTEM, '[safe]\n directory = *\n');
+  assert.equal(checkOwnership(other, env), 'true\n');
   await writeCheckoutTrust(home, repository);
-  assert.equal(checkOwnership(repository, {HOME: home}), 'true\n');
-  assert.throws(() => checkOwnership(other, {HOME: home}), /dubious ownership/);
+  assert.equal(checkOwnership(repository, env), 'true\n');
+  assert.throws(() => checkOwnership(other, env), /dubious ownership/);
 });
 
 for (const useRunnerNpmConfig of [false, true]) test(`isolated installation through the npm shim (runner config: ${useRunnerNpmConfig})`, async t => {
@@ -86,7 +89,9 @@ NODE
   await writeFile(join(repository, 'tool'), '#!/bin/sh\nexit 18\n', {mode:0o755});
   await symlink(join(repository, 'tool'), join(root, 'npm'));
   process.env.PATH = [repository, binAlias, root, relative(process.cwd(), bin), ''].join(':');
-  process.env.RUNNER_TRACKING_ID = 'synthetic-first-job';
+  const tracking = useRunnerNpmConfig ? 'synthetic-first-job' : undefined;
+  if (tracking) process.env.RUNNER_TRACKING_ID = tracking;
+  else delete process.env.RUNNER_TRACKING_ID;
   const libraryPath = (process.env.LD_LIBRARY_PATH === undefined ? '' : process.env.LD_LIBRARY_PATH + ':') + '/synthetic-first-library';
   process.env.LD_LIBRARY_PATH = libraryPath;
   const captured = `${bin}:${process.cwd()}`;
@@ -121,7 +126,7 @@ NODE
   assert.ok(invocation.args.includes(`--userconfig=${useRunnerNpmConfig ? userConfig : '/dev/null'}`));
   assert.equal(invocation.env.NODE_EXTRA_CA_CERTS, useRunnerNpmConfig ? ca : undefined);
   assert.equal(invocation.env.PATH, `${join(runtime.root, 'bin')}:${captured}`);
-  assert.equal(invocation.env.RUNNER_TRACKING_ID, 'synthetic-first-job');
+  assert.equal(invocation.env.RUNNER_TRACKING_ID, tracking);
   assert.equal(invocation.env.LD_LIBRARY_PATH, libraryPath);
   const credentials = scanCredentials('openai', {OPENAI_API_KEY:'synthetic-scan-key'});
   const sandboxInvocation = JSON.parse(await readFile(join(repository, 'sandbox-invocation.json'), 'utf8'));
@@ -139,14 +144,14 @@ NODE
   assert.equal(scanEnv.PYTHON, undefined);
   assert.equal(fs.existsSync(join(runtime.root, 'bin', 'python3')), false);
   assert.equal(scanEnv.CODEX_MCP_NODE_PATH, join(runtime.root, 'bin', 'node'));
-  assert.equal(scanEnv.RUNNER_TRACKING_ID, 'synthetic-first-job');
+  assert.equal(scanEnv.RUNNER_TRACKING_ID, tracking);
   assert.equal(scanEnv.LD_LIBRARY_PATH, libraryPath);
   const cleared = Object.fromEntries(Object.entries(scanEnv).filter(([key]) => !key.startsWith('GIT_') && key !== 'RUNNER_TRACKING_ID'));
-  const child = await runProcess(join(runtime.root, 'bin', 'node'), ['-e', 'console.log(JSON.stringify(process.env))'],
+  const child = await runProcess(scanEnv.CODEX_MCP_NODE_PATH, ['-e', 'console.log(JSON.stringify(process.env))'],
     {cwd:root, env:cleared});
   assert.equal(child.exitCode, 0, child.stderr);
   const childEnv = JSON.parse(child.stdout);
-  assert.equal(childEnv.RUNNER_TRACKING_ID, 'synthetic-first-job');
+  assert.equal(childEnv.RUNNER_TRACKING_ID, tracking);
   assert.equal(childEnv.GIT_CONFIG_GLOBAL, join(runtime.home, '.gitconfig'));
   assert.equal(childEnv.GIT_CONFIG_NOSYSTEM, '1');
   await initGitFixture(repository);
@@ -299,17 +304,19 @@ const paths = {root:'/private', home:'/private/home', codexHome:'/private/codex'
 
 test('installer and scanner exclude inherited credentials and unsafe configuration', t => {
   const untrusted = ['INPUT_GITHUB_TOKEN','GITHUB_TOKEN','ACTIONS_RUNTIME_TOKEN','GITHUB_OUTPUT','NODE_OPTIONS',
-    'NODE_PATH','NPM_CONFIG_REGISTRY','AWS_SECRET_ACCESS_KEY','CODEX_CLI_PATH','CODEX_MCP_NODE_PATH','OPENAI_BASE_URL','HTTPS_PROXY',
+    'NODE_PATH','NPM_CONFIG_REGISTRY','AWS_SECRET_ACCESS_KEY','CODEX_CLI_PATH','OPENAI_BASE_URL','HTTPS_PROXY',
     'AWS_REGION','AWS_UNRELATED_SECRET','CODEX_API_KEY','OPENROUTER_API_KEY','FIREWORKS_API_KEY'];
   preserveEnvironment(t);
   for (const name of untrusted) process.env[name] = 'untrusted';
-  process.env.OPENAI_API_KEY = 'untrusted';
+  process.env.OPENAI_API_KEY = process.env.CODEX_MCP_NODE_PATH = 'untrusted';
   const install = runtimeEnvironment(paths);
   const scan = runtimeEnvironment(paths, scanCredentials('openai', {OPENAI_API_KEY:'scan-only-key'}));
   for (const name of untrusted) {
     assert.equal(install[name], undefined, name);
     assert.equal(scan[name], undefined, name);
   }
+  assert.equal(install.CODEX_MCP_NODE_PATH, '/private/bin/node');
+  assert.equal(scan.CODEX_MCP_NODE_PATH, '/private/bin/node');
   assert.equal(install.HOME, paths.home);
   assert.equal(install.CODEX_HOME, paths.codexHome);
   assert.equal(install.OPENAI_API_KEY, undefined);
@@ -326,7 +333,7 @@ test('per-scan runner settings distinguish supplied, empty and unset values', ()
   assert.equal(first.RUNNER_TRACKING_ID, 'first');
   assert.equal(first.CODEX_MCP_NODE_PATH, '/private/bin/node');
   assert.equal(second.RUNNER_TRACKING_ID, undefined);
-  assert.equal(second.CODEX_MCP_NODE_PATH, undefined);
+  assert.equal(second.CODEX_MCP_NODE_PATH, '/private/bin/node');
   assert.equal(first.LD_LIBRARY_PATH, '');
   assert.equal(second.LD_LIBRARY_PATH, undefined);
 });

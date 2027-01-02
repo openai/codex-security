@@ -171,8 +171,8 @@ export function workerGitEnvironment(root: string) {
     GIT_ICASE_PATHSPECS: "1",
     GIT_CONFIG_GLOBAL: path.join(root, "operator.gitconfig"),
     GIT_CONFIG_COUNT: "1",
-    GIT_CONFIG_KEY_0: "safe.directory",
-    GIT_CONFIG_VALUE_0: root,
+    GIT_CONFIG_KEY_0: "core.hooksPath",
+    GIT_CONFIG_VALUE_0: "/dev/null",
   };
 }
 
@@ -201,7 +201,7 @@ export function workerRuntimeEnvironment(root: string) {
 export function workerScanEnvironment(root: string) {
   return {
     HOME: path.join(root, "scan home"),
-    GIT_CONFIG_VALUE_0: path.join(root, "scan checkout"),
+    GIT_CONFIG_GLOBAL: path.join(root, "scan home", ".gitconfig"),
     PATH: path.join(root, "scan tools"),
     NODE_OPTIONS: "--stack-trace-limit=21",
     NODE_DEBUG: "synthetic-scan-debug",
