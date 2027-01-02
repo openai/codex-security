@@ -14,6 +14,7 @@ import {
 } from "./api.js";
 import { configuredCodexHome } from "./auth.js";
 import {
+  componentPlanSchema,
   normalizeComponentPlan,
   planComponents,
   type ComponentPlan,
@@ -45,7 +46,12 @@ import {
   formatItemCount,
   type DeepScanProgress,
 } from "./scan-progress.js";
-import { SCAN_SEVERITIES, type ScanSettings } from "./scan-settings.js";
+import {
+  pickScanSettings,
+  SCAN_SEVERITIES,
+  ScanSettingsSchema,
+  type ScanSettings,
+} from "./scan-settings.js";
 import {
   BATCH_COST_EXHAUSTED,
   BatchCostPool,
@@ -85,6 +91,8 @@ export interface ComponentScanOptions {
   matchFindings?: typeof matchScanFindingsInternal;
   onPlan?: (components: ComponentReceipt[]) => void;
   onScanEvent?: (event: ComponentScanEvent) => void;
+  /** @internal The CLI only needs activity and session events for navigable details. */
+  includeSessionDetails?: boolean;
   onWarning?: (message: string) => void;
   onComplete?: (result: ComponentScanResult) => void;
   onDeduplicationStarted?: () => void;
@@ -162,9 +170,68 @@ export interface ComponentScanResult {
   policyFailed?: boolean;
 }
 
+const componentSettings = ScanSettingsSchema.omit({ outputDir: true }).keyof()
+  .options;
+
+// Reused ScanOptions and JavaScript callers can supply mock even though the
+// component API omits it. Neither planning nor matching has a mock runtime.
+function rejectComponentMock(scanOptions: ScanOptions | undefined): void {
+  if (scanOptions?.mock)
+    throw new ConfigurationError(
+      "Component scans and matching do not support mock mode.",
+    );
+}
+
+function captureMatchingOptions(input: MatchingOptions) {
+  const { config, environment } = input;
+  const onWarning = input.onWarning?.bind(input);
+  return {
+    surface: input.surface,
+    repository: input.repository,
+    config: config && {
+      pluginPath: config.pluginPath,
+      codexOverrides: structuredClone(config.codexOverrides),
+      pythonPath: config.pythonPath,
+    },
+    signal: input.signal,
+    environment: environment && { ...environment },
+    matchFindings: input.matchFindings,
+    onWarning: (message: string) => notify(() => onWarning?.(message)),
+    onDeduplicationStarted: input.onDeduplicationStarted?.bind(input),
+  };
+}
+
 export async function runComponentScans(
-  options: ComponentScanOptions,
+  input: ComponentScanOptions,
 ): Promise<ComponentScanResult> {
+  // Read each supported option once before yielding. Object spread skips
+  // inherited getters, including the caller's cost limits and policy.
+  const { scanOptions } = input;
+  rejectComponentMock(scanOptions);
+  const { components } = input;
+  const options: ComponentScanOptions = {
+    ...captureMatchingOptions(input),
+    outputDir: input.outputDir,
+    components:
+      components === undefined
+        ? undefined
+        : componentPlanSchema.shape.components.parse(components),
+    auto: input.auto,
+    planOnly: input.planOnly,
+    workers: input.workers,
+    maxTotalCostUsd: input.maxTotalCostUsd,
+    scanOptions: structuredClone(
+      pickScanSettings(scanOptions ?? {}, componentSettings),
+    ),
+    createSecurity: input.createSecurity,
+    planComponents: input.planComponents,
+    onPlan: input.onPlan?.bind(input),
+    onScanEvent: input.onScanEvent?.bind(input),
+    includeSessionDetails: input.includeSessionDetails,
+    onComplete: input.onComplete?.bind(input),
+    onProgress: input.onProgress?.bind(input),
+  };
+  const onMeasurement = scanOptions?.onMeasurement?.bind(scanOptions);
   const workers = options.workers ?? 4;
   if (!Number.isSafeInteger(workers) || workers < 1)
     throw new Error("Component workers must be a positive integer.");
@@ -204,8 +271,6 @@ export async function runComponentScans(
       throw new OutputDirectoryNotEmptyError(error.directory, "component");
     throw error;
   });
-  const onWarning = (message: string): void =>
-    notify(() => options.onWarning?.(message));
   const plan = await normalizeComponentPlan(
     repository,
     options.auto
@@ -216,7 +281,7 @@ export async function runComponentScans(
           excludePaths: options.scanOptions?.excludePaths,
           config: options.config,
           environment,
-          onWarning,
+          onWarning: options.onWarning,
           signal: options.signal,
         })
       : { components: options.components },
@@ -248,6 +313,7 @@ export async function runComponentScans(
   let next = 0;
   const settled = await Promise.allSettled(
     Array.from({ length: Math.min(workers, receipts.length) }, async () => {
+      if (options.signal?.aborted) return;
       const security = (
         options.createSecurity ??
         ((config) =>
@@ -264,9 +330,12 @@ export async function runComponentScans(
         while (!options.signal?.aborted) {
           const receipt = receipts[next++];
           if (receipt === undefined) return;
+          // Cost and usage events may share objects with a later measurement.
           const emit = (event: ComponentScanUpdate): void =>
             notify(() =>
-              options.onScanEvent?.({ ...event, componentId: receipt.id }),
+              options.onScanEvent?.(
+                structuredClone({ ...event, componentId: receipt.id }),
+              ),
             );
           const observers: ScanOptions =
             options.onScanEvent === undefined
@@ -277,8 +346,10 @@ export async function runComponentScans(
                   onProgress: (value) => emit({ type: "progress", value }),
                   onDeepProgress: (value) =>
                     emit({ type: "deep-progress", value }),
-                  onActivity: (value) => emit({ type: "activity", value }),
-                  onSessionEvent: (value) => emit({ type: "session", value }),
+                  ...(options.includeSessionDetails !== false && {
+                    onActivity: (value) => emit({ type: "activity", value }),
+                    onSessionEvent: (value) => emit({ type: "session", value }),
+                  }),
                   onCost: (value) => emit({ type: "cost", value }),
                   onUsage: (value) => emit({ type: "usage", value }),
                   onUsageObservation: (value) =>
@@ -324,7 +395,7 @@ export async function runComponentScans(
                 reservation?.record(measurement.cost);
                 receipt.measurement = measurement;
                 cost = measurement.cost;
-                notify(() => options.scanOptions?.onMeasurement?.(measurement));
+                notify(() => onMeasurement?.(structuredClone(measurement)));
                 emit({ type: "measurement", value: measurement });
               },
             });
@@ -386,8 +457,8 @@ export async function runComponentScans(
   const { findings, matches, uncertain, related, error, skipped } =
     await matchComponents(
       unmatched,
-      { ...options, repository, environment, onWarning },
-      options.maxTotalCostUsd !== undefined,
+      { ...options, repository, environment },
+      pool !== undefined,
     );
   const deduplication: ComponentDeduplicationSummary = {
     status: skipped ? "skipped" : error === undefined ? "completed" : "failed",
@@ -444,7 +515,7 @@ export async function runComponentScans(
     renderReport(summary, receipts, findings),
     { flag: "wx", mode: 0o600 },
   );
-  notify(() => options.onComplete?.(summary));
+  notify(() => options.onComplete?.(structuredClone(summary)));
   options.signal?.throwIfAborted();
   if (failed?.status === "rejected") throw failed.reason;
   return summary;
@@ -497,6 +568,15 @@ export async function resumeComponentMatching(
   },
   options: MatchingOptions,
 ): Promise<ScanComparisonResult & { findings: CombinedFinding[] }> {
+  const { scanOptions } = options;
+  rejectComponentMock(scanOptions);
+  options = {
+    ...captureMatchingOptions(options),
+    scanOptions: {
+      auth: scanOptions?.auth,
+      cyberAccessProgram: scanOptions?.cyberAccessProgram,
+    },
+  };
   options.signal?.throwIfAborted();
   if (
     saved?.documentType !== "codex-security.component-findings" ||
@@ -737,5 +817,5 @@ async function writeJson(path: string, value: unknown): Promise<void> {
 }
 
 function copyReceipt(receipt: ComponentReceipt): ComponentReceipt {
-  return { ...receipt, paths: [...receipt.paths] };
+  return structuredClone(receipt);
 }

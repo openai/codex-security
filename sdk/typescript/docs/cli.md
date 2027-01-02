@@ -1543,6 +1543,9 @@ From TypeScript, use `runComponentScans({ repository, outputDir, components })`.
 Use `auto: true`, `planOnly: true`, and `scanOptions.auth` for the corresponding
 planning and authentication choices. Custom `createSecurity` clients receive
 absolute targets; saved plans and component receipts retain relative paths.
+Component scans and resumed matching reject `mock: true` in `scanOptions` before
+starting work. For a synthetic Standard scan, use
+`security.run(repository, { mock: true })`.
 
 #### Resume skipped component matching
 
@@ -2349,8 +2352,13 @@ cost estimate is partial. The report retains accepted findings and lists
 unvalidated candidates for follow-up. Check `scan.review.deferredCount` and
 `scan.scope.limitations` in `scan-manifest.json`.
 
-A cost-stopped scan records `scan.status: "failed"` in the manifest and
-`executionSuccessful: false` in SARIF. An empty findings list is inconclusive.
+A cost stop before sealing records `scan.status: "failed"` in the manifest
+and `executionSuccessful: false` in SARIF. An empty findings list is inconclusive.
+
+If Deep Scan already sealed a completed report before an interruption, recovery
+verifies and publishes that report even if prior spending exceeds the current
+limit. The scan keeps its completed status. The command exits with code 2 for
+the overrun without starting another model turn.
 
 When a worker turn fails with a known policy refusal or an
 exhausted usage limit, Deep Scan stops retries and replacements, cancels active

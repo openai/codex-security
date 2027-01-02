@@ -56,6 +56,7 @@ async function resumePublication(scan: ResumeScan): Promise<
       sealedProducerVersion?: string;
       review?: Record<string, unknown>;
       pendingBudgetStop?: boolean;
+      budgetStopLimitUsd?: number;
     }
   | undefined
 > {
@@ -67,7 +68,11 @@ async function resumePublication(scan: ResumeScan): Promise<
     return;
   const dir = String(scan.scan_dir);
   const stop = pendingBudgetStop(scan);
-  if (stop?.documents) return { pendingBudgetStop: true };
+  const stopping = stop && {
+    pendingBudgetStop: true,
+    budgetStopLimitUsd: stop.maxCostUsd,
+  };
+  if (stop?.documents) return stopping;
   const path = "scan-manifest.json";
   const bytes = readCompletionFile(dir, path);
   const resumeDraft = () => (matchesPendingDraft(scan, bytes) ? {} : undefined);
@@ -117,7 +122,7 @@ async function resumePublication(scan: ResumeScan): Promise<
   }
   return {
     sealedProducerVersion: prepared.manifest.scan.producer.version,
-    ...(stop && { pendingBudgetStop: true }),
+    ...stopping,
     review,
   };
 }
@@ -269,10 +274,14 @@ export async function resumeCliScan(
     }
   }
   return {
-    ...(publication?.pendingBudgetStop && { pendingBudgetStop: true }),
+    ...(publication?.pendingBudgetStop && {
+      pendingBudgetStop: true,
+      budgetStopLimitUsd: publication.budgetStopLimitUsd,
+    }),
     ...(publication?.sealedProducerVersion && {
       sealedProducerVersion: publication.sealedProducerVersion,
     }),
+    ...(scan.mode === "deep" && { supportsBudgetStopLimit: true }),
     contract: scanContract(scan),
     lifecycle: parseJson(String(scan.snapshot)),
     recipe,

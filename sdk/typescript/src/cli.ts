@@ -7848,6 +7848,8 @@ export async function main(
           }
           const result = await runComponentScans({
             surface: "cli",
+            includeSessionDetails:
+              dashboard !== null && process.stdin.isTTY === true,
             repository,
             outputDir: settings.outputDir,
             ...(options.auto ? { auto: true } : { components }),

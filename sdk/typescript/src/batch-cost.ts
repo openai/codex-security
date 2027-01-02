@@ -12,12 +12,19 @@ export function batchScanBudget(
     ScanSettings,
     "maxCostUsd" | "postScanPrompt" | "postScanPromptFile"
   >,
+  perScanLimit?: number,
 ): {
   maxCostUsd?: number;
   skipFindingMatching?: true;
   ownerSuggestions?: false;
+  onBudgetApproaching?: undefined;
 } {
-  if (share === undefined) return { maxCostUsd: settings.maxCostUsd };
+  // A saved approval never overrides a tighter limit on this invocation.
+  const limits = [share, settings.maxCostUsd, perScanLimit].filter(
+    (limit) => limit !== undefined,
+  );
+  const maxCostUsd = limits.length ? Math.min(...limits) : undefined;
+  if (share === undefined) return { maxCostUsd };
   if (
     settings.postScanPrompt !== undefined ||
     settings.postScanPromptFile !== undefined
@@ -26,9 +33,11 @@ export function batchScanBudget(
       "--max-total-cost cannot cover a post-scan prompt. Remove the post-scan prompt and run it separately.",
     );
   return {
-    maxCostUsd: Math.min(share, settings.maxCostUsd ?? share),
+    maxCostUsd,
     skipFindingMatching: true,
     ownerSuggestions: false,
+    // A single-scan approval cannot increase its batch reservation.
+    onBudgetApproaching: undefined,
   };
 }
 

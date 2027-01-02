@@ -257,7 +257,10 @@ export const commands = {
   "finalize-scan-usage": command("scan-id thread-id turn-id", "turn-status", {
     choices: { "turn-status": ["completed", "interrupted", "failed"] },
   }),
-  "complete-budget-exhausted-scan": command("scan-id cost-json", "message"),
+  "complete-budget-exhausted-scan": command(
+    "scan-id cost-json",
+    "message max-cost-usd",
+  ),
   "cancel-scan": longCommand(
     "scan-id",
     "thread-id cost-json observed-phase phase-observed-at",

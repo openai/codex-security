@@ -119,12 +119,14 @@ const schemas = {
   "complete-budget-exhausted-scan": z.strictObject({
     scanId: z.string(),
     costJson: z.string(),
+    maxCostUsd: z.number().positive().optional(),
     message: z.string().optional(),
   }),
 };
 export type CompletionCommand = keyof typeof schemas;
 type Request = z.infer<(typeof schemas)["complete-scan"]> & {
   message?: string;
+  maxCostUsd?: number;
 };
 
 function authorize(db: DatabaseSync, req: Request) {
@@ -270,7 +272,14 @@ async function sealScanLocked(
   const receipt = parseScanCost(req.costJson);
   const budget =
     exhausted && !pending
-      ? budgetDraft(scan, run, receipt.cost, req.message, manifest)
+      ? budgetDraft(
+          scan,
+          run,
+          receipt.cost,
+          req.message,
+          manifest,
+          req.maxCostUsd,
+        )
       : undefined;
   // A saved stop owns both the evidence and the outcome on every retry.
   const stop = pending ?? budget;
@@ -521,6 +530,7 @@ async function sealScanLocked(
           prepared.findings,
           cost!,
           stop.warning,
+          stop.maxCostUsd,
         );
         transaction(db, "BEGIN IMMEDIATE", () => {
           current();

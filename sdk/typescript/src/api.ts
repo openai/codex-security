@@ -2366,7 +2366,7 @@ export class CodexSecurity {
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
     let observedPhase: ObservedScanPhase | undefined;
-    let activeScan: RegisteredScan | null = null;
+    let activeScan: (RegisteredScan & { resume?: JsonObject }) | null = null;
     let stopHeadDriftMonitor: (() => void) | undefined;
     const prepareArtifactRestorer =
       this.#dependencies.prepareScanArtifactRestorer ??
@@ -3443,7 +3443,11 @@ export class CodexSecurity {
       );
       if (targetKind === "git_revision")
         targetInstructions.push("Omit scan.target.snapshotDigest.");
-      activeScan = { id: scanId, options: workbenchOptions };
+      activeScan = {
+        id: scanId,
+        options: workbenchOptions,
+        resume: resumeRegistration,
+      };
       if (options.validationPrompt !== undefined) {
         // Bind after registration, which can archive the previous scan directory.
         validationInput = {
@@ -3479,13 +3483,16 @@ export class CodexSecurity {
         const stopped = asRecord(completion["scan"]);
         notifyScanLifecycle(options, stopped);
         notifyCompletionWarnings(options, completion, undefined);
-        const limit = asRecord(resumeRegistration["recipe"])?.["maxCostUsd"];
+        const limit =
+          resumeRegistration["budgetStopLimitUsd"] ??
+          asRecord(resumeRegistration["recipe"])?.["maxCostUsd"];
         const cost = recoveredScanCost.safeParse(stopped?.["cost"]).data;
         if (
           typeof limit !== "number" ||
           !Number.isFinite(limit) ||
           limit < 0 ||
-          !cost
+          !cost ||
+          cost.estimatedUsd <= limit
         )
           throw new IncompleteScanError(
             "The workbench did not return the recorded scan cost and limit.",
@@ -4622,12 +4629,15 @@ export class CodexSecurity {
           const completion = await workbench(
             { ...activeScan.options, signal: undefined },
             [
-              "complete-budget-exhausted-scan",
+              ...budgetStopCommand(
+                activeScan.resume,
+                failure,
+                verifiedCost.estimatedUsd,
+              ),
               "--scan-id",
               activeScan.id,
               "--cost-json",
               JSON.stringify(measuredScanCost(snapshot.measurement)),
-              `--message=${failure.message}`,
             ],
           );
           if (terminalTurnStatus !== null)
@@ -4637,8 +4647,8 @@ export class CodexSecurity {
               completion["scan"],
               terminalTurnStatus,
             );
-          // Older workbenches may seal a completed report. Preserve its saved
-          // lifecycle, but the SDK still fails the run for exceeding the limit.
+          // Publication preserves the saved lifecycle. The SDK still fails
+          // the invocation for exceeding its limit.
           activeScan = null;
           notifyScanLifecycle(options, completion["scan"]);
           runPostScan = null;
@@ -4649,7 +4659,10 @@ export class CodexSecurity {
             failure.message,
           );
           await finishBudgetRecovery(completion["scan"], snapshot.usage);
-        } catch {}
+        } catch (error) {
+          if (options.resumeScanId !== undefined && activeScan !== null)
+            warnFailure("confirm publication after the cost stop", error);
+        }
       }
       if (activeScan !== null && scanTurnStatus !== null) {
         try {
@@ -7453,6 +7466,34 @@ function validationBinding(
 interface ObservedScanPhase {
   phase: ScanProgress["phase"];
   observedAt: string;
+}
+
+function budgetStopCommand(
+  resume: JsonObject | undefined,
+  failure: ScanCostLimitExceededError,
+  estimatedUsd: number,
+) {
+  // Resume verified the existing seal. Recheck and index it without replacing
+  // the manifest with a failed draft or starting another turn.
+  if (typeof resume?.["sealedProducerVersion"] === "string")
+    return ["complete-scan"];
+
+  const message = `--message=${failure.message}`;
+  const command = "complete-budget-exhausted-scan";
+  // New scans already registered their limit with the workbench.
+  if (!resume) return [command, message];
+  if (resume["supportsBudgetStopLimit"] === true)
+    return [command, "--max-cost-usd", String(failure.maxCostUsd), message];
+
+  // Older helpers can only publish a budget draft above the saved approval.
+  // Otherwise use their normal failure path to retain the saved findings.
+  const approved = asRecord(resume["recipe"])?.["maxCostUsd"];
+  if (
+    approved === undefined ||
+    (typeof approved === "number" && estimatedUsd <= approved)
+  )
+    return ["fail-scan", message];
+  return [command, message];
 }
 
 async function stopRegisteredScan(

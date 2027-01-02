@@ -672,10 +672,7 @@ async function runCampaign(
       const knowledge = knowledgeByMode[task.mode];
       const scanSettings = options.scanOptionsByMode?.[task.mode];
       const scoped = isScoped(task, options);
-      const budget = batchScanBudget(pool?.share, {
-        ...options,
-        maxCostUsd: options.maxCostUsd ?? scanSettings?.maxCostUsd,
-      });
+      const perScanLimit = options.maxCostUsd ?? scanSettings?.maxCostUsd;
       const history = receipts.get(task.id);
       let operationId = history?.scan?.operationId;
       let maxAttempt = history?.maxAttempt ?? 0;
@@ -771,9 +768,11 @@ async function runCampaign(
         try {
           // Looking up a sealed attempt needs no model budget.
           const startAttempt = (saved?: ScanSettings) => {
-            const limits = saved
-              ? batchScanBudget(pool && budget.maxCostUsd, saved)
-              : budget;
+            const limits = batchScanBudget(
+              pool?.share,
+              saved ?? options,
+              perScanLimit,
+            );
             reservation = pool?.tryReserve(limits.maxCostUsd);
             if (pool && !reservation) throw new AttemptDeferred();
             if (!saved) attempt = nextAttempt();

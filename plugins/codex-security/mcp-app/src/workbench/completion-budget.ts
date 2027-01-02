@@ -2,6 +2,7 @@ import type { SQLOutputValue } from "node:sqlite";
 import { isUtf8 } from "node:buffer";
 import { hash } from "node:crypto";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
+import { assertUniqueJsonKeys } from "../json-keys";
 import { join } from "node:path";
 import { findingCandidateId } from "../artifact-scan-draft";
 import { normalizedScanRelativePath } from "../contract-values";
@@ -65,6 +66,7 @@ function candidates(dir: string, inputDigests: Map<string, string>) {
       let row: unknown;
       try {
         row = parseJson(line);
+        assertUniqueJsonKeys(line);
         requireFiniteNumbers(row);
       } catch (cause) {
         throw new Error(
@@ -118,6 +120,7 @@ export function budgetDraft(
   measured: Row | undefined,
   message: string | undefined,
   manifest: Row | undefined,
+  stopLimit?: number,
 ) {
   if (!measured)
     throw new Error(
@@ -138,7 +141,17 @@ export function budgetDraft(
     throw new Error(
       "Budget-exhausted scan completion requires a Deep Scan launch recipe.",
     );
-  const { maxCostUsd } = recipe;
+  // A temporary reservation can stop a run earlier. It never authorizes
+  // spending or changes the launch recipe or its request digest.
+  const approved = recipe.maxCostUsd;
+  if (
+    stopLimit !== undefined &&
+    approved !== undefined &&
+    ((typeof approved !== "number" && typeof approved !== "bigint") ||
+      stopLimit > approved)
+  )
+    throw new Error("A budget stop cannot increase the approved cost limit.");
+  const maxCostUsd = stopLimit ?? approved;
   const price = measured.estimatedUsd;
   if (
     (typeof maxCostUsd !== "number" && typeof maxCostUsd !== "bigint") ||
@@ -272,6 +285,7 @@ export function budgetDraft(
   };
   return {
     warning,
+    maxCostUsd: stopLimit,
     inputDigests,
     documents: [
       { ...manifest, scan: updated },
