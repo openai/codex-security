@@ -5,6 +5,7 @@ import {
   type ReviewClaim,
 } from "./support/dependency-review-fixture.js";
 import { byteBudget } from "../src/validation/schemas.js";
+import { bundledCodexToolsDirectory } from "../src/codex-sdk-environment.js";
 import { expect, test } from "bun:test";
 import { git as runGit, initGitFixture } from "./git-fixture.js";
 import { readFile, writeFile } from "node:fs/promises";
@@ -923,7 +924,8 @@ test("caller scope narrows discovery and reaches both agents and the empty repor
     expect(report.searches).toHaveLength(1);
     const search = report.searches[0]!;
     expect(search.tool).toBe("trace-code");
-    if (Bun.which("rg")) {
+    const bundled = bundledCodexToolsDirectory();
+    if (Bun.which("rg") || (bundled && Bun.which("rg", { PATH: bundled }))) {
       expect(search.completeness).toBe("complete");
       expect(search.result).toBe(scope ? "matches" : "no_match");
       if (!scope)
