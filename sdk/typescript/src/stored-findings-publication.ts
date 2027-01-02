@@ -10,14 +10,18 @@ import {
   distinctSourceRepositories,
   recordExternalFindingPublications,
   selectLocalExternalFindings,
+  selectLocalImportRepository,
+  snapshotLocalFindingSelection,
   type LocalExternalFindingSelection,
   type LocalFindingReceipt,
   type LocalExternalImportDependencies,
   type StoredExternalFinding,
 } from "./external-findings-local.js";
 import {
+  bindPublicationState,
   cloudReviewDigest,
   prepareNormalizedPublication,
+  publicationContext,
   type WorkbenchPublication,
   type ExternalPublicationDependencies,
   type ExternalPublicationPreview,
@@ -32,6 +36,7 @@ import {
   type ExternalSourceRepository,
 } from "./external-findings.js";
 import { projectStoredFinding } from "./stored-finding-projection.js";
+import { resolveInputPath } from "./runtime.js";
 
 type Dependencies = ExternalPublicationDependencies &
   LocalExternalImportDependencies;
@@ -68,6 +73,7 @@ function cloudSelection(
   rows: StoredExternalFinding[],
   sourceRepositories: readonly ExternalSourceRepository[],
   inspectorMap: ReadonlyMap<string, string> | undefined,
+  retainedTraceCounts: Map<string, number>,
   metadata?: Metadata,
 ): ExternalFindings {
   const selected: ExternalFindings = {
@@ -81,6 +87,7 @@ function cloudSelection(
         : undefined),
   };
   const nextPosition = sourcePositionCounter(selected.excluded);
+  let positioned = selected.read;
   for (const row of rows) {
     const projection = projectStoredFinding(
       row,
@@ -88,17 +95,22 @@ function cloudSelection(
       inspectorMap,
     );
     selected.findings.push(...projection.findings);
-    selected.read += projection.read;
-    const positions = Array.from({ length: projection.read }, nextPosition);
-    for (const item of projection.excluded)
+    const retained = projection.read - projection.excluded.length;
+    if (retained > 1) retainedTraceCounts.set(row.sourceFindingId, retained);
+    // Each row's exclusions are in trace order. Translate only as far as
+    // the next exclusion, skipping positions reserved by the saved import.
+    for (const item of projection.excluded) {
+      while (++positioned < selected.read + item.position) nextPosition();
       selected.excluded.push({
         ...item,
-        position: positions[item.position - 1]!,
+        position: nextPosition(),
         source_finding_id: row.sourceFindingId,
         ...(projection.read > 1 && {
           reason: `Retained trace ${item.position} in ${JSON.stringify(row.sourceFindingId)} (position in stored selection order): ${item.reason}`,
         }),
       });
+    }
+    selected.read += projection.read;
   }
   // A native source may account for additional input observations, and an agent
   // report may count a grouped occurrence once before its traces are expanded.
@@ -111,6 +123,7 @@ function receiptRecorder(
   rows: StoredExternalFinding[],
   dependencies: Dependencies,
   localId: (cloudId: string) => string,
+  verifyRepository: (repository: string) => Promise<void>,
 ): WorkbenchPublication["record"] {
   const repository = rows[0]!.repository;
   const pins = new Map(
@@ -153,7 +166,8 @@ function receiptRecorder(
           outcome: item.outcome,
           cloudFindingId: item.canonical_finding_id,
         });
-    if (entries.length)
+    if (entries.length) {
+      await verifyRepository(repository);
       await recordExternalFindingPublications(
         {
           repository,
@@ -164,6 +178,7 @@ function receiptRecorder(
         },
         dependencies,
       );
+    }
   };
 }
 
@@ -202,7 +217,13 @@ function prepareSource(
   }
   const sourceRepositories = distinctSourceRepositories(references);
   return prepareNormalizedPublication(
-    cloudSelection(rows, sourceRepositories, inspectorProjectMap, metadata),
+    cloudSelection(
+      rows,
+      sourceRepositories,
+      inspectorProjectMap,
+      workbench.retainedTraceCounts,
+      metadata,
+    ),
     { ...options, inspectorProjectMap },
     { ...dependencies, sourceRepositories },
     workbench,
@@ -235,12 +256,29 @@ export async function prepareStoredImportPublication(
 
 async function prepareGroups(
   selection: LocalExternalFindingSelection,
-  options: { repository: string },
-  dependencies: Dependencies,
+  { repository: destination }: { repository: string },
+  supplied: Dependencies,
   requirePublishable = false,
 ) {
-  const { importId } = selection;
-  const stored = await selectLocalExternalFindings(selection, dependencies);
+  const selected = snapshotLocalFindingSelection(selection);
+  // Use the same state for selection and receipts even if the caller reuses
+  // its settings for another publication while the workbench is reading.
+  const dependencies = {
+    ...publicationContext(supplied),
+    runWorkbench: supplied.runWorkbench,
+  };
+  // A prepared group can outlive the checkout that supplied its cached rows.
+  selected.repository = resolveInputPath(
+    selected.repository,
+    process.cwd(),
+    dependencies.environment,
+  );
+  const [verifyRepository, verifyStateDirectory] = await Promise.all([
+    selectLocalImportRepository(selected.repository, dependencies.signal),
+    bindPublicationState(dependencies),
+  ]);
+  const stored = await selectLocalExternalFindings(selected, dependencies);
+  const { importId } = selected;
   const groups: StoredFindingsPublicationGroup[] = [];
   const excluded: StoredFindingsPublication["excluded"] = [];
   const bySource = Map.groupBy(stored.findings, ({ provider, sourceKey }) =>
@@ -259,19 +297,30 @@ async function prepareGroups(
       continue;
     }
     const findings = rows.map(({ id, version }) => ({ id, version }));
+    await verifyRepository(repository);
     const localSourceIds = new Map<string, string>();
     const localId = (id: string) => localSourceIds.get(id) ?? id;
     let prepared: PreparedExternalPublication;
     try {
       prepared = await prepareSource(
         rows,
-        { ...options, provider, sourceKey },
+        { repository: destination, provider, sourceKey },
         dependencies,
         {
           checkout: repository,
+          async verifyState() {
+            await verifyStateDirectory();
+            await verifyRepository(repository);
+          },
           findings,
           localSourceIds,
-          record: receiptRecorder(rows, dependencies, localId),
+          retainedTraceCounts: new Map(),
+          record: receiptRecorder(
+            rows,
+            dependencies,
+            localId,
+            verifyRepository,
+          ),
         },
         importId === undefined ? undefined : stored,
       );

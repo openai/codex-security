@@ -1,4 +1,5 @@
 import { delimiter, isAbsolute, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { isNumberObject } from "node:util/types";
 import { z } from "zod";
 import {
@@ -16,11 +17,12 @@ import {
 } from "../runtime.js";
 import { checkEmittedJsonNumber } from "../record.js";
 import { FindingsError } from "./errors.js";
-import type {
-  EmbeddedFinding,
-  FindingNeighborhood,
-  FindingSearchScope,
-  FindingStoreCommands,
+import {
+  embeddingNorm,
+  type EmbeddedFinding,
+  type FindingNeighborhood,
+  type FindingSearchScope,
+  type FindingStoreCommands,
 } from "../finding-store.js";
 import type { FindingsStore } from "./storage.js";
 
@@ -30,7 +32,15 @@ const database = z.object({ databasePath: id });
 const inserted = z.object({ findingIds: z.array(id) });
 const selection = z.object({ findingId: id });
 const submission = z.object({
-  entries: z.array(z.object({ finding: selection })),
+  entries: z.array(
+    z.object({
+      finding: serviceFinding,
+      embedding: z.object({
+        model: z.string(),
+        vector: z.custom((v) => Array.isArray(v) && !!embeddingNorm(v)),
+      }),
+    }),
+  ),
 });
 const groups = z.object({ groups: z.array(z.array(id)) });
 const pagination = z.object({ limit: count, offset: count });
@@ -49,12 +59,7 @@ const replies: {
 } = {
   "database-info": (body) => (database.validate(body) ? body : undefined),
   "store-findings": (body, input) =>
-    inserted.validate(body) &&
-    submission.validate(input) &&
-    body.findingIds.length === input.entries.length &&
-    input.entries.every(
-      (entry, i) => entry.finding.findingId === body.findingIds[i],
-    )
+    inserted.validate(body) && isDeepStrictEqual(body.findingIds, input)
       ? body
       : undefined,
   "store-dedupe-groups": (body, input) =>
@@ -86,6 +91,17 @@ const replies: {
     return body;
   },
 };
+
+// Validate the actual wire snapshot before writing. Only IDs are needed later.
+function submissionIds(input: string) {
+  const request: unknown = JSON.parse(input);
+  if (!submission.validate(request))
+    throw new FindingsError(
+      "invalid_request",
+      "Each stored entry must contain a complete finding and a comparable embedding.",
+    );
+  return request.entries.map(({ finding }) => finding.findingId);
+}
 
 function storedField(_key: string, value: unknown) {
   if (isNumberObject(value)) value = +value;
@@ -145,6 +161,7 @@ export class SqliteFindingsStore implements FindingsStore {
       payload,
       command === "store-findings" ? storedField : undefined,
     );
+    const ids = command === "store-findings" ? submissionIds(input) : undefined;
     const options = await (this.options ??= this.resolveOptions().catch(
       (error: unknown) => {
         this.options = undefined;
@@ -156,7 +173,7 @@ export class SqliteFindingsStore implements FindingsStore {
     if (error === undefined) {
       // Reading the caller's object again can rerun getters or observe later edits.
       const request: unknown =
-        input === undefined ? undefined : JSON.parse(input);
+        ids ?? (input === undefined ? undefined : JSON.parse(input));
       const reply = replies[command](result, request);
       if (reply) return reply;
       throw new FindingsError(

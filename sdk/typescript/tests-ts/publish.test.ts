@@ -525,6 +525,31 @@ async function publicationEventsFile(handoffFile: string): Promise<string> {
 }
 
 describe("skip-recorded publication", () => {
+  test("a progress callback cannot redirect Linear history outside the locked store", async () => {
+    let recordedIn: string | undefined;
+    const injected = dependencies(preparedPublication(), {
+      inspectPublicationStore: async () => [],
+      recordPublishedIssues: async (_scan, issues, environment) => {
+        recordedIn = environment["CODEX_SECURITY_STATE_DIR"];
+        return [...issues];
+      },
+    });
+    const environment = injected.environment!;
+    const selected = environment["CODEX_SECURITY_STATE_DIR"]!;
+    await publishScanInternal(
+      "scan",
+      {
+        ...OPTIONS,
+        skipExisting: true,
+        onProgress() {
+          environment["CODEX_SECURITY_STATE_DIR"] = join(selected, "other");
+        },
+      },
+      injected,
+    );
+    expect(recordedIn).toBe(selected);
+  });
+
   test("forwards cancellation into read-only history inspection", async () => {
     const publication = preparedPublication();
     const controller = new AbortController();
@@ -716,6 +741,30 @@ describe("direct Linear API publication", () => {
     await expect(run()).rejects.toThrow("could not be saved");
     await expect(run()).rejects.toThrow("without a usable issue ID");
     expect(createIssue).toHaveBeenCalledTimes(1);
+  });
+
+  test("competing publishers with skipExisting share the recorded Linear issue", async () => {
+    const createIssue = mock(async () => ({
+      success: true,
+      issueId: issue.id,
+      issue: Promise.resolve(issue),
+    }));
+    let recorded: PublishedScanIssue[] = [];
+    const injected = dependencies(preparedPublication(), {
+      linearClient: recoveryClient({ createIssue }),
+      inspectPublicationStore: async () => recorded,
+      recordPublishedIssues: async (_scan, issues) => {
+        recorded = [...issues];
+        return recorded;
+      },
+    });
+    const run = () =>
+      publishScanInternal("scan", { ...options, skipExisting: true }, injected);
+    const results = await Promise.all([run(), run()]);
+    expect(createIssue).toHaveBeenCalledTimes(1);
+    expect(recorded).toMatchObject([{ issueIdentifier: issue.identifier }]);
+    expect(results.flatMap((result) => result.created)).toEqual(recorded);
+    expect(results.flatMap((result) => result.skipped!)).toEqual(recorded);
   });
 
   test("retries verify an acknowledged issue without creating it again", async () => {

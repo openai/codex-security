@@ -202,14 +202,6 @@ function protectArchivePaths(
   }
 }
 
-function confirmChange(dir: string) {
-  const before = lstatSync(dir, { bigint: true });
-  confirmTransaction("Scan registration canceled before changing the output.");
-  const after = lstatSync(dir, { bigint: true });
-  if (before.dev !== after.dev || before.ino !== after.ino)
-    throw new Error("Scan output changed before it could be archived.");
-}
-
 function archiveDestination(dir: string) {
   // Reserve eight suffix bytes to keep legacy archive names compatible.
   const short = Buffer.byteLength(basename(dir) + ".previous-") + 8 > 255;
@@ -237,6 +229,18 @@ export function archiveTransaction<T extends SyncValue>(
   const { scanDir: dir, archiveExisting } = args;
   let moved: string | undefined;
   let undoResume: (() => void) | undefined;
+  let confirmed = false;
+  function confirmChange() {
+    if (!args.confirmOutput || confirmed) return;
+    const before = lstatSync(dir, { bigint: true });
+    confirmTransaction(
+      "Scan registration canceled before changing the output.",
+    );
+    const after = lstatSync(dir, { bigint: true });
+    if (before.dev !== after.dev || before.ino !== after.ino)
+      throw new Error("Scan output changed before it could be archived.");
+    confirmed = true;
+  }
   function archive() {
     let sibling = args.archivedScanDir;
     if (sibling !== undefined) {
@@ -271,7 +275,7 @@ export function archiveTransaction<T extends SyncValue>(
         throw new Error(
           "The archived scan directory is required to preserve existing scan artifacts.",
         );
-      if (args.confirmOutput) confirmChange(dir);
+      confirmChange();
       requireScanDirectory(dir);
       sibling = archiveDestination(dir);
       try {
@@ -298,7 +302,7 @@ export function archiveTransaction<T extends SyncValue>(
   function submit() {
     const result = register(archive);
     if (resume) {
-      if (args.confirmOutput && !moved) confirmChange(dir);
+      confirmChange();
       undoResume = registerResumeIdentity(db, dir, resume);
     }
     return result;

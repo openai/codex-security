@@ -61,6 +61,7 @@ import {
   requireSafeJsonInteger,
   repositoryUrlKey,
   validateExternalEvidence,
+  validateExternalEvidenceFields,
 } from "./external-import-contract.js";
 import type {
   ExternalFindingEvidence,
@@ -876,7 +877,15 @@ async function localContext<Mode extends "read" | "import">(
   const state = await resolveState();
   function protect(paths: readonly string[]) {
     const roots = [...new Set(paths)];
-    requireOutputOutsideRepositories(roots, state.canonical, "runtime");
+    // Compare POSIX bytes on both sides so a literal U+FFFD checkout
+    // cannot be confused with a different directory under a state alias.
+    requireOutputOutsideRepositories(
+      state.raw === undefined
+        ? roots
+        : roots.map((root) => Buffer.from(root).toString("latin1")),
+      state.raw ?? state.canonical,
+      "runtime",
+    );
     return roots;
   }
   const gitRoots = await abortable(
@@ -993,7 +1002,11 @@ async function prepareCustomLocalImport(
   if (settings.sourceRepositoryUrl !== undefined)
     urls.add(settings.sourceRepositoryUrl);
   for (const finding of current.findings) {
-    finding.evidence = validateExternalEvidence(finding.evidence, "local");
+    // The snapshot already checked every emitted number and owns plain JSON.
+    finding.evidence = validateExternalEvidenceFields(
+      finding.evidence,
+      "local",
+    );
     const repository = finding.evidence.details?.repository;
     if (repository) urls.add(repository.url);
   }
@@ -1141,7 +1154,7 @@ export async function prepareCrowdStrikeCloudReport(
     context.repository,
     context.options.protectedRoot,
     context.options.environment,
-    dependencies.signal,
+    context.options.signal,
   );
   if (!root)
     throw new CodexSecurityError(
@@ -1153,7 +1166,7 @@ export async function prepareCrowdStrikeCloudReport(
     declared,
     references,
     context,
-    dependencies.signal,
+    context.options.signal,
     prefix,
   );
   if (!source)
@@ -1205,7 +1218,6 @@ export async function prepareLocalImport(
   fetchRemotes?: readonly ConfiguredFetchRemote[],
 ): Promise<PreparedLocalExternalImport> {
   requireIdentity(options.sourceKey, "Source key");
-  const parsedSources = distinctSourceRepositories(parsedInput ?? []);
   const { provider, sourceRepositoryUrl } = options;
   // Snyk REST binds declarations with its own SCM rules below.
   const normalizedSource =
@@ -1259,15 +1271,30 @@ export async function prepareLocalImport(
     dependencies,
     "import",
   );
+  // SDK replay has no file-reader references. Recover the native claims
+  // retained in the rows without treating opaque SDK metadata as a binding.
+  const parsedSources = distinctSourceRepositories(
+    parsedInput ??
+      (provider === "wiz" || provider === "endor" || provider === "snyk"
+        ? current.findings.flatMap((row) =>
+            localFindingRepositories(provider, row, true),
+          )
+        : []),
+  );
   const references = [...readerSources, ...parsedSources];
   if (needsCheckout(provider)) {
+    // File readers validated the evidence. For normalized input the snapshot
+    // checked emitted numbers, leaving fields and source context to validate.
+    if (parsedInput === undefined)
+      for (const { evidence } of current.findings)
+        validateExternalEvidenceFields(evidence, "local");
     const local = checkoutReaders[provider];
     const source = await local.checkout(
       current,
       options.sourceRepositoryUrl,
       references,
       { repository: context.repository, sourceKey: options.sourceKey },
-      dependencies.signal,
+      context.options.signal,
     );
     const matches = (options: CheckoutOptions) =>
       source
@@ -1958,21 +1985,29 @@ export async function readLocalExternalFindings(
   return { repository: selectedPath, findings };
 }
 
+/** @internal Own the caller's version pins before resolving any paths. */
+export function snapshotLocalFindingSelection(
+  selection: LocalExternalFindingSelection,
+): LocalExternalFindingSelection {
+  const { repository, importId, findings } = selection;
+  if (importId !== undefined && findings === undefined)
+    return { repository, importId, ifCurrent: selection.ifCurrent };
+  if (findings !== undefined && importId === undefined)
+    return {
+      repository,
+      findings: findings.map(({ id, version }) => ({ id, version })),
+    };
+  throw new CodexSecurityError(
+    "Select one import ID or a list of versioned findings.",
+  );
+}
+
 /** Read the precise versions selected by the caller or captured by an earlier import. */
 export async function selectLocalExternalFindings(
   selection: LocalExternalFindingSelection,
   dependencies: LocalExternalImportDependencies = {},
 ): Promise<SelectedLocalExternalFindings> {
-  const { repository, importId, findings } = selection;
-  let pins: LocalFindingPins;
-  if (importId !== undefined && findings === undefined)
-    pins = { importId, ifCurrent: selection.ifCurrent };
-  else if (findings !== undefined && importId === undefined)
-    pins = { findings: findings.map(({ id, version }) => ({ id, version })) };
-  else
-    throw new CodexSecurityError(
-      "Select one import ID or a list of versioned findings.",
-    );
+  const { repository, ...pins } = snapshotLocalFindingSelection(selection);
   const context = await localContext(repository, dependencies, "read");
   const read = context.prepare("read-external-findings", pins);
   const selected = selectionReply.parse(await read());

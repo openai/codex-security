@@ -577,7 +577,10 @@ test.each([
     f.deps.prepareLocalExternalImport = async (file, options, settings) => {
       expect(file).toBe(f.file);
       expect(options.repository).toBe(f.repository);
-      expect(settings?.environment).toBe(f.deps.environment);
+      expect(settings?.environment === f.deps.environment).toBe(false);
+      expect(settings?.environment?.["CODEX_SECURITY_STATE_DIR"]).toBe(
+        f.deps.environment["CODEX_SECURITY_STATE_DIR"],
+      );
       interrupt(settings);
       return await prepareLocalExternalImport(file, options, settings);
     };

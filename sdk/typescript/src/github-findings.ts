@@ -18,7 +18,8 @@ import {
 } from "./github-dependabot-findings.js";
 import { asRecord } from "./record.js";
 import {
-  calendarTimestampSeconds,
+  sourceFindingId,
+  sourceUpdatedAt,
   exclusionReason,
   parseJsonOrJsonl,
   readScannerText,
@@ -46,11 +47,7 @@ function sourceUrl(value: string): {
 }
 
 function sourceTimestamp(value: unknown): number | null {
-  if (value == null) return null;
-  const seconds = calendarTimestampSeconds(value);
-  if (!Number.isFinite(seconds) || seconds < 0)
-    throw new Error("GitHub updated_at is not a valid timestamp.");
-  return Math.floor(seconds);
+  return sourceUpdatedAt(value, "GitHub updated_at is not a valid timestamp.");
 }
 
 function codeScanningPrefix(
@@ -103,6 +100,11 @@ function codeScanningFinding(record: Record<string, unknown>): {
   if (!ref)
     throw new Error(
       "GitHub code-scanning evidence requires the selected instance ref.",
+    );
+  // UTF-8 hashing would alias malformed refs with a literal replacement character.
+  if (!ref.isWellFormed())
+    throw new Error(
+      "GitHub code-scanning instance ref must contain valid Unicode.",
     );
   const location = asRecord(instance?.["location"]);
   const tool = asRecord(alert["tool"]);
@@ -353,7 +355,8 @@ export function normalizeGitHubRecords(
         exported = capture.record;
         if (capture.invalid) throw capture.invalid;
       }
-      const { source_finding_id: id, evidence: mapped } = mapRecord(exported);
+      const { source_finding_id, evidence: mapped } = mapRecord(exported);
+      const id = sourceFindingId(source_finding_id, target);
       const evidence = validateExternalEvidence(mapped, target);
       if (identities.has(id))
         throw new CodexSecurityError(

@@ -473,14 +473,22 @@ for (const adopted of [false, true]) {
       "created",
       created,
     );
+    // Compare all the data stored at version 95, even if later migrations
+    // add columns for reviewed imports.
     const originalRows = () => [
       db
         .prepare(
-          "SELECT * FROM external_source_reports WHERE repository = ? ORDER BY id",
+          `SELECT id, repository, provider, source_key, source_finding_id,
+             evidence_json, version, created_at, updated_at
+           FROM external_source_reports WHERE repository = ? ORDER BY id`,
         )
         .all(repository),
       db
-        .prepare("SELECT * FROM external_finding_imports WHERE repository = ?")
+        .prepare(
+          `SELECT id, repository, created_at, provider, source_key,
+             provenance_json, selection_json
+           FROM external_finding_imports WHERE repository = ?`,
+        )
         .all(repository),
       db
         .prepare(
@@ -495,6 +503,15 @@ for (const adopted of [false, true]) {
     ];
     const before = originalRows();
     swap();
+    applyMigrations(db, migrationsThrough(96));
+    assert.deepEqual(
+      db
+        .prepare(
+          "SELECT path, identity, repository, pending_config FROM external_finding_checkouts",
+        )
+        .all(),
+      [],
+    );
     applyMigrations(db);
     if (adopted) {
       // A preview client could associate a path with whoever imported first.
@@ -569,6 +586,12 @@ for (const adopted of [false, true]) {
     const replacement = save();
     assert.equal(replacement.counts.created, 2);
     assert.notEqual(replacement.findings[0].id, id);
+    applyMigrations(db);
+    assert.deepEqual(
+      listExternalFindings(db, { repository, importId: replacement.importId })
+        .findings,
+      replacement.findings,
+    );
     assert.equal(save().counts.unchanged, 2);
     inaccessible();
     swap();

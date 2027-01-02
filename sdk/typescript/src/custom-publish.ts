@@ -60,9 +60,17 @@ export async function publishScanToCustom(
 /** @internal */
 export async function publishScanToCustomInternal(
   scanDirectory: string,
-  options: PublishScanToCustomOptions,
+  selection: PublishScanToCustomOptions,
   dependencies: CustomPublicationDependencies = {},
 ): Promise<CustomPublicationResult> {
+  const options = {
+    findingsUrl: selection.findingsUrl,
+    workflowId: selection.workflowId,
+    expectedScanId: selection.expectedScanId,
+    dryRun: selection.dryRun,
+    signal: selection.signal,
+    onTelemetry: selection.onTelemetry,
+  };
   return recordPublication("custom", options, (telemetry) =>
     publishScanToCustomAttempt(scanDirectory, options, dependencies, telemetry),
   );

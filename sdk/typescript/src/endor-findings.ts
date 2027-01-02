@@ -5,12 +5,12 @@ import {
 import type { ExternalFindings } from "./external-findings.js";
 import { asRecord } from "./record.js";
 import {
-  calendarTimestampSeconds,
   locationLine,
   normalizeScannerFindings,
   array,
   normalizeRecords,
   scannerJsonReader,
+  sourceUpdatedAt,
   record,
   relativePath,
   reportableScannerSeverity,
@@ -197,7 +197,6 @@ export function normalizeEndorObjects(
           }))
         : [];
       const context = record(finding["context"] ?? {}, "Endor context");
-      const updated = text(meta["update_time"]);
       // Native uploads require all enrichment fields the worker will derive.
       const requiredIds = nativeUpload ? [...advisories] : vulnerabilityIds;
       const requiredPackages = nativeUpload || bareName ? packages : [];
@@ -229,9 +228,10 @@ export function normalizeEndorObjects(
               "Endor source code version",
             )["sha"],
           ),
-          source_updated_at: updated
-            ? Math.floor(calendarTimestampSeconds(updated))
-            : null,
+          source_updated_at: sourceUpdatedAt(
+            text(meta["update_time"]),
+            "Invalid Endor update_time.",
+          ),
           advisory_ids: requiredIds,
           packages: requiredPackages,
           locations,

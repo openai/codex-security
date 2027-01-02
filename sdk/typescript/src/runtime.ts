@@ -75,7 +75,7 @@ import {
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { privateLaunchRoot } from "./launch-profile-files.js";
-import { openSqliteDatabase, sqliteBusy } from "./sqlite.js";
+import { openSqliteDatabase, openSqliteLock, sqliteBusy } from "./sqlite.js";
 import {
   unsupportedWorkbenchResponse,
   workbenchArgs,
@@ -391,7 +391,12 @@ export async function acquireScanExecutionLock(
 ): Promise<() => void> {
   const directory = join(stateDirectory, "scan-locks");
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  requirePrivateOutputDirectory(await stat(directory), directory);
+  const metadata = await lstat(directory);
+  if (!metadata.isDirectory())
+    throw new OutputDirectoryError(
+      "Expected a non-symlink scan lock directory.",
+    );
+  requirePrivateOutputDirectory(metadata, directory);
   const identity = createHash("sha256").update(scanDirectory).digest("hex");
   return acquireSqliteExecutionLock(
     join(directory, `${identity}.sqlite3`),
@@ -403,10 +408,8 @@ export async function acquireSqliteExecutionLock(
   path: string,
   busyMessage: string,
 ): Promise<() => void> {
-  const database = openSqliteDatabase(path);
+  const database = openSqliteLock(path);
   try {
-    if (process.platform !== "win32") await chmod(path, 0o600);
-    database.exec("PRAGMA busy_timeout = 0");
     // The lock stores no data. Avoid leaving a journal after a crash.
     database.exec("PRAGMA journal_mode = MEMORY");
     database.exec("BEGIN EXCLUSIVE");
@@ -1892,23 +1895,30 @@ export async function resolveWorkbenchStateDirectory(input: string): Promise<{
   stateDirectory: string;
   raw?: string;
 }> {
-  const path = resolve(expandHome(input));
-  requireModelSafeOutputDir(path);
-  for (const ancestor of pathAncestors(path)) {
-    const bytes = await realpath(ancestor, { encoding: "buffer" }).catch(
+  if (process.platform === "win32") {
+    const canonical = await canonicalizeModelSafePath(input);
+    return { canonical, stateDirectory: canonical };
+  }
+  if (!input.isWellFormed())
+    throw new OutputDirectoryError(
+      `Output paths must use valid UTF-8: ${input}`,
+    );
+  const alias = resolve(expandHome(input));
+  requireModelSafeOutputDir(alias);
+  // SQLite can use a Unicode alias for a POSIX directory whose name is not
+  // UTF-8. Resolve its bytes before decoding, including any missing suffix.
+  for (const prefix of pathAncestors(alias)) {
+    const bytes = await realpath(prefix, { encoding: "buffer" }).catch(
       nullIfMissingFile,
     );
     if (!bytes) continue;
-    const suffix = relative(ancestor, path);
+    const suffix = relative(prefix, alias);
     const canonical = join(bytes.toString(), suffix);
     requireModelSafeOutputDir(canonical);
     if (isUtf8(bytes)) return { canonical, stateDirectory: canonical };
-
-    // A POSIX alias may be the only Unicode spelling SQLite can open. Keep
-    // its exact target for comparison, including any not-yet-created suffix.
     return {
       canonical,
-      stateDirectory: path,
+      stateDirectory: alias,
       raw: join(
         bytes.toString("latin1"),
         Buffer.from(suffix).toString("latin1"),
@@ -1916,7 +1926,7 @@ export async function resolveWorkbenchStateDirectory(input: string): Promise<{
     };
   }
   throw new OutputDirectoryError(
-    `Unable to resolve workbench state directory: ${path}`,
+    `Cannot resolve workbench state directory: ${alias}`,
   );
 }
 

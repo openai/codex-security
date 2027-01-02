@@ -53,7 +53,8 @@ import { normalizeContinuumFindings } from "./continuum-findings.js";
 import { readCheckmarxFindings } from "./checkmarx-findings.js";
 import { normalizeInspectorFindings } from "./inspector-findings.js";
 import { asRecord, isRecord } from "./record.js";
-import { readWizSelection } from "./wiz-findings.js";
+import { wizCsvFormat } from "./wiz-csv.js";
+import { isWizPackageFinding, readWizSelection } from "./wiz-findings.js";
 import { wizFindingRepository } from "./wiz-repository.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
@@ -171,15 +172,31 @@ export function fileSourceDeclaration(
 export function localFindingRepositories(
   provider: Provider,
   finding: ExternalFinding,
+  nativeOnly = false,
 ): ExternalSourceRepository[] {
   const { evidence } = finding;
   if (provider === "snyk")
     return snykRepositoryUrls(evidence.source_data, {
       normalizeGitRemote: false,
     }).map((url) => ({ url }));
-  if (provider === "endor")
-    return endorRepositoryUrls(evidence.source_data).map((url) => ({ url }));
+  if (provider === "endor") {
+    const data = evidence.source_data;
+    if (
+      nativeOnly &&
+      (asRecord(data?.["documentContext"])?.["version"] !== "2.1.0" ||
+        asRecord(data?.["driverContext"])?.["name"] !== "endorctl" ||
+        !isRecord(data?.["result"]))
+    )
+      return [];
+    return endorRepositoryUrls(data).map((url) => ({ url }));
+  }
   if (provider === "wiz") {
+    if (
+      nativeOnly &&
+      evidence.source_data?.["format"] !== wizCsvFormat &&
+      !isWizPackageFinding(evidence.source_data)
+    )
+      return [];
     const repository = wizFindingRepository(evidence);
     return repository ? [repository] : [];
   }

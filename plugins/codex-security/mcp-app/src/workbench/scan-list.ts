@@ -84,7 +84,7 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     target_id: request.targetId,
     mode: request.mode,
   })) {
-    if (value) {
+    if (value !== undefined) {
       filters.push(`scans.${column} = ?`);
       values.push(value);
     }

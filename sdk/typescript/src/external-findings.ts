@@ -67,21 +67,34 @@ export interface ExternalImportSummary extends Pick<
   report?: ExternalFindings["report"];
 }
 
+export function identityProblem(value: unknown, target: ExternalImportTarget) {
+  if (
+    typeof value !== "string" ||
+    !value.trim() ||
+    value.includes("\0") ||
+    (target === "cloud" && Buffer.byteLength(value) > 512)
+  )
+    return target === "cloud"
+      ? "must contain 1–512 UTF-8 bytes and no NUL characters."
+      : "must be nonempty and contain no NUL characters.";
+  if (!value.isWellFormed()) return "must contain valid Unicode.";
+}
+
 export function requireIdentity(
   value: unknown,
   field: string,
+  target: ExternalImportTarget = "local",
 ): asserts value is string {
-  if (typeof value !== "string" || !value.trim() || value.includes("\0"))
-    throw new CodexSecurityError(
-      `${field} must be nonempty and contain no NUL characters.`,
-    );
-  if (!value.isWellFormed())
-    throw new CodexSecurityError(`${field} must contain valid Unicode.`);
+  const problem = identityProblem(value, target);
+  if (problem) throw new CodexSecurityError(`${field} ${problem}`);
 }
 
 /** Assign one-based source positions while retaining earlier exclusions. */
-export function sourcePositionCounter(excluded: ExternalFindings["excluded"]) {
-  const skipped = new Set(excluded.map(({ position }) => position));
+export function sourcePositionCounter(
+  excluded: ExternalFindings["excluded"],
+  skipped = new Set<number>(),
+) {
+  for (const { position } of excluded) skipped.add(position);
   let position = 0;
   return () => {
     do {

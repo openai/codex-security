@@ -936,6 +936,29 @@ test("Wiz Cloud binding accepts GitHub case aliases while preserving exact evide
   });
 });
 
+test("Wiz JSONL file publication checks a retained branch host before source lookup", async () => {
+  const source = "https://other.example.test/example/project";
+  const row = {
+    source_finding_id: "retained-branch",
+    evidence: {
+      title: "Vulnerable package",
+      severity: "high",
+      source_data: {
+        vulnerableAsset: {
+          nativeType: "github#repositoryBranch",
+          cloudProviderURL: source + "/tree/main",
+        },
+      },
+    },
+  };
+  const f = await cloudFixture(row, "https://git.example.test/example/project");
+  await expect(f.prepareFile()).rejects.toThrow("does not match");
+  expect(f.state.sourceLookups).toBeEmpty();
+  expect(f.posts).toBeEmpty();
+  f.state.repositoryUrl = source;
+  expect((await (await f.prepareFile()).publish()).verified).toBe(1);
+});
+
 test("a raw or normalized Wiz selection must bind the same GitHub repository before source lookup", async () => {
   const url = "https://example.ghe.com/team/project";
   const f = await cloudFixture({}, url);

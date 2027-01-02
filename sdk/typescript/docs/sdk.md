@@ -1066,10 +1066,12 @@ writes. The CLI exits 2 in that case. When Cloud preparation throws
 `NoPublishableFindingsError`, inspect its `selection` for the read count,
 exclusions and scanner diagnostics. A clean empty report needs no upload.
 
-File imports forward repository references from the reader automatically. With
-`prepareNormalizedLocalImport()`, supply additional known references in the
-third argument's `sourceRepositories` when they are absent from
-`evidence.details.repository.url`. For a known GitHub custom host, include
+File imports forward repository references from the reader automatically.
+When replaying normalized findings, `prepareNormalizedLocalImport()` also
+checks repository claims preserved in native Wiz package and CSV records,
+Endor SARIF, and Snyk exports against the checkout's fetch remotes. Supply
+additional known references in the third argument's `sourceRepositories`
+when the findings do not retain them. For a known GitHub custom host, include
 `platform: "github"`, for example `{ sourceRepositories: [{ url:
 "https://git.example.test/example/project", platform: "github" }] }`. Named Wiz
 reports carry this platform in their repository inventory. If you export only the

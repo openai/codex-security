@@ -123,6 +123,7 @@ export async function collectSemgrepPlatformFindings(
   const verified = {
     has: (label: string) => names.has(label) || witnessed.get(label) === true,
   };
+  const findings: string[] = [];
   async function readPage(page: number, collecting = true) {
     endpoint.searchParams.set("page", String(page));
     const document = await get(new URL(endpoint));
@@ -136,31 +137,26 @@ export async function collectSemgrepPlatformFindings(
       );
       if (collecting && label && !witnessed.get(label))
         witnessed.set(label, identified);
-      const raw = stringifyHostedResponse(finding);
-      return {
-        key:
-          semgrepPlatformIdOrUndefined(finding["id"]) ??
-          stringifyHostedEvidence(finding),
-        raw,
-      };
+      if (collecting) findings.push(stringifyHostedResponse(finding));
+      return (
+        semgrepPlatformIdOrUndefined(finding["id"]) ??
+        stringifyHostedEvidence(finding)
+      );
     });
   }
 
-  const pageId = (batch: Awaited<ReturnType<typeof readPage>>) =>
-    stableId("page", batch.map((row) => row.key).sort());
-  const findings: string[] = [];
+  const pageId = (keys: string[]) => stableId("page", keys.sort());
   const previousKeys = new Set<string>();
   let firstPage: string | undefined;
   for (let page = 0; ; page++) {
     const batch = await readPage(page);
     // Compare only with prior pages; same-page ambiguities are reported per finding on import.
-    if (batch.some((row) => previousKeys.has(row.key)))
+    if (batch.some((key) => previousKeys.has(key)))
       throw new Error(
         "Semgrep Platform repeated findings across pages; retry the collection.",
       );
-    for (const row of batch) findings.push(row.raw);
     if (batch.length < pageSize) break;
-    for (const row of batch) previousKeys.add(row.key);
+    for (const key of batch) previousKeys.add(key);
     if (page === 0) firstPage = pageId(batch);
   }
   // A name-only finding can precede the row that binds this label to the project.

@@ -8,7 +8,8 @@ import {
 import type { ImportedRepositoryReference } from "./external-import-models.js";
 import { asRecord, canonicalJson, isArray } from "./record.js";
 import {
-  calendarTimestampSeconds,
+  sourceFindingId,
+  sourceUpdatedAt,
   exclusionReason,
   parseJsonOrJsonl,
   readScannerText,
@@ -22,21 +23,6 @@ import type {
   ExternalFindings as VendorFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-
-function sourceFindingId(value: unknown, target: ExternalImportTarget): string {
-  const id = text(value);
-  if (
-    !id ||
-    id.includes("\0") ||
-    (target === "cloud" && Buffer.byteLength(id) > 512)
-  )
-    throw new Error(
-      target === "cloud"
-        ? "Source finding id must contain 1–512 UTF-8 bytes and no NUL characters."
-        : "Source finding id must be nonempty and contain no NUL characters.",
-    );
-  return id;
-}
 
 /** Distinguish original Wiz package records from opaque SDK asset metadata. */
 export function isWizPackageFinding(
@@ -141,22 +127,18 @@ type InputRecord = {
 
 type RepositoryMetadata = Required<ImportedRepositoryReference>;
 
-type InventoryRepository = RepositoryMetadata & { platform: string | null };
+type InventoryEntry = RepositoryMetadata & { platform: string | null };
+
 type FindingInput = {
   records: InputRecord[];
-  repositories: Map<string, InventoryRepository>;
+  repositories: Map<string, InventoryEntry>;
 };
 
 // Wiz's documented inventory platform establishes custom GitHub host semantics.
 // Keep this context separate from the repository metadata published as evidence.
-function matchesInventory(
-  url: string,
-  inventory: InventoryRepository,
-): boolean {
-  if (url === inventory.url) return true;
-  const key =
-    inventory.platform === "GITHUB" ? cloudRepositoryUrlKey : repositoryUrlKey;
-  return key(url) === key(inventory.url);
+function matchesInventory(value: string, { platform, url }: InventoryEntry) {
+  const key = platform === "GITHUB" ? cloudRepositoryUrlKey : repositoryUrlKey;
+  return value === url || key(value) === key(url);
 }
 
 function sourceRepository(
@@ -183,12 +165,7 @@ function sourceRepository(
 }
 
 function updatedAt(value: unknown, field: string): number | null {
-  const timestamp = text(value);
-  if (!timestamp) return null;
-  const seconds = calendarTimestampSeconds(timestamp);
-  if (!Number.isFinite(seconds) || seconds < 0)
-    throw new Error(`Wiz ${field} is not a valid timestamp.`);
-  return Math.floor(seconds);
+  return sourceUpdatedAt(text(value), `Wiz ${field} is not a valid timestamp.`);
 }
 
 // Empty code and configuration strings are meaningful vendor evidence.
@@ -340,53 +317,40 @@ function records(payload: unknown): FindingInput {
       "Wiz repository inventory has another page. Finish the selected inventory before publishing.",
     );
   if (Array.isArray(inventory?.["nodes"])) {
-    const entries = inventory["nodes"].flatMap((entry) => {
+    // A later platform hint can establish GitHub case rules. Defer comparing
+    // differing spellings until all hints are known.
+    const aliases: { id: string; url: string }[] = [];
+    for (const entry of inventory["nodes"]) {
       const node = asRecord(entry);
       const repository = asRecord(node?.["repository"]);
       const id = text(repository?.["id"]);
       const url = text(repository?.["url"]);
-      return id && url
-        ? [
-            {
-              id,
-              name: text(repository?.["name"]),
-              url,
-              platform: text(node?.["platform"]),
-            },
-          ]
-        : [];
-    });
-    // Resolve provider hints before comparing URLs, so duplicate row order cannot
-    // discard a known platform or reject a case variant before its GITHUB hint.
-    for (const entry of entries) {
-      const previous = repositories.get(entry.id);
-      if (
-        previous?.platform &&
-        entry.platform &&
-        previous.platform !== entry.platform
-      )
+      if (!id || !url) continue;
+      const name = text(repository?.["name"]);
+      const platform = text(node?.["platform"]);
+      const previous = repositories.get(id);
+      if (!previous) {
+        repositories.set(id, { id, name, url, platform });
+        continue;
+      }
+      if (previous.platform && platform && previous.platform !== platform)
         throw new Error(
-          `Repository inventory contains conflicting platforms for ${JSON.stringify(entry.id)}.`,
+          `Repository inventory contains conflicting platforms for ${JSON.stringify(id)}.`,
         );
-      repositories.set(entry.id, {
-        ...entry,
-        // Equivalent inventory aliases must produce the same evidence when the
-        // export reorders its rows. Keep a stable supplied URL and nonempty name.
-        url: previous && previous.url < entry.url ? previous.url : entry.url,
-        name:
-          previous?.name && (!entry.name || previous.name < entry.name)
-            ? previous.name
-            : entry.name,
-        platform: entry.platform ?? previous?.platform ?? null,
-      });
+      previous.platform ??= platform;
+      // Keep the same supplied URL and nonempty name regardless of input order.
+      if (name && (!previous.name || name < previous.name))
+        previous.name = name;
+      if (url !== previous.url) {
+        aliases.push({ id, url: url < previous.url ? previous.url : url });
+        if (url < previous.url) previous.url = url;
+      }
     }
-    for (const entry of entries) {
-      const resolved = repositories.get(entry.id)!;
-      if (!matchesInventory(entry.url, resolved))
+    for (const { id, url } of aliases)
+      if (!matchesInventory(url, repositories.get(id)!))
         throw new Error(
-          `Repository inventory contains conflicting URLs for ${JSON.stringify(entry.id)}.`,
+          `Repository inventory contains conflicting URLs for ${JSON.stringify(id)}.`,
         );
-    }
   }
   const collections = {
     vulnerabilityFindings: "sca",

@@ -12,9 +12,10 @@ import {
   writeAtomicJson,
 } from "./publication-state.js";
 export { writeAtomicJson } from "./publication-state.js";
-import { readFile, rm } from "node:fs/promises";
+import { constants, readFile, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { nullIfMissingFile } from "./targets.js";
+import { abortable, nullIfMissingFile } from "./targets.js";
+import { isDeepStrictEqual } from "node:util";
 import { isProxy } from "node:util/types";
 import {
   continuumRowErrors,
@@ -46,6 +47,7 @@ import { cloudBaseUrl, cloudFindingsUrl } from "./cloud-endpoint.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   codexSecurityStateDirectory,
+  resolveWorkbenchStateDirectory,
   validatePreparedOutputDir,
 } from "./runtime.js";
 import {
@@ -129,6 +131,8 @@ import {
   validateSourceRecords,
   cloneImportPreview,
   importSummary,
+  identityProblem,
+  requireIdentity,
   snapshotNormalizedFindings,
   type ExternalFinding,
   type ExternalFindings,
@@ -141,7 +145,6 @@ import {
   scannerImportMediaType,
   checkScannerImportMedia,
   validateExternalEvidence,
-  validateExternalReport,
   validateImportReceipt,
   validateRepositories,
   validateSourceReports,
@@ -174,6 +177,8 @@ export interface ExternalPublicationOptions extends LocalExternalImportOptions {
 
 /** Optional transport, account, cancellation, and progress hooks. */
 export interface ExternalPublicationDependencies {
+  /** @internal The CLI's --yes cannot approve a different selection for a pending upload. */
+  unattended?: boolean;
   /** Directory FCS scanned. Defaults to the working directory for file and SDK imports. */
   sourceCheckout?: string;
   /** Independently verified source repositories supplied by the reader. */
@@ -225,7 +230,9 @@ export class ExternalPublicationError extends CodexSecurityError {
 }
 
 const savedMetadata = z.object({
+  apiBaseUrl: z.string().optional(),
   accountId: z.string(),
+  destinationUrl: z.string().optional(),
   trivyRepositoryUrl: z.string().min(1).optional(),
   // Match each receipt to its request under the publication lock.
   receipts: z.array(z.unknown()).optional(),
@@ -333,9 +340,12 @@ type RecordPublicationReceipts = (
 /** @internal Keep a stored submission scoped to the finding versions that were approved. */
 export interface WorkbenchPublication {
   checkout: string;
+  verifyState: () => Promise<void>;
   findings: readonly StoredFindingVersion[];
   /** Original IDs by projected Cloud ID, for local exclusions and receipts. */
   localSourceIds: Map<string, string>;
+  /** Verified grouped occurrences occupy multiple slots in stored selection order. */
+  retainedTraceCounts: Map<string, number>;
   record: RecordPublicationReceipts;
 }
 
@@ -344,20 +354,10 @@ type BeforeRetire = (
   acknowledged: AcknowledgedBatch[],
 ) => Promise<void>;
 
-// The transport comes from discovery and the saved checkpoint, never from caller metadata.
-type PrivatePreview = ExternalPublicationPreview & {
-  privateImport: NonNullable<ExternalPublicationPreview["privateImport"]>;
-  requests: [];
-};
 type PublicationPlan = {
+  preview: ExternalPublicationPreview;
   publish(beforeRetire?: BeforeRetire): Promise<ExternalPublicationResult>;
-} & (
-  | { transport: "private"; preview: PrivatePreview }
-  | {
-      transport: "repository";
-      preview: ExternalPublicationPreview & { privateImport?: never };
-    }
-);
+};
 
 // Limit read concurrency to avoid one network round trip per finding in series.
 // Wait for the entire batch on failure so callers never outlive their read tasks.
@@ -434,22 +434,40 @@ function repositorySelection(
   severities: readonly string[] | undefined,
   sourcePositions: PublicationSelection["sourcePositions"],
   localSourceIds?: ReadonlyMap<string, string>,
+  retainedTraceCounts?: ReadonlyMap<string, number>,
 ): ExternalFindings {
   const findings = repositoryFindings(report, severities);
   if (findings.length === report.findings.length) return report;
   const excluded = [...report.excluded];
-  const nextPosition = sourcePositionCounter(excluded);
+  const occupied = new Set<number>();
+  // A caller can add typed findings to a native reader's selection. Reserve
+  // the surviving native positions before assigning any new ones.
+  if (
+    sourcePositions &&
+    report.findings.some((f) => !sourcePositions.has(f.source_finding_id))
+  )
+    for (const f of report.findings)
+      for (const row of sourcePositions.get(f.source_finding_id) ?? [])
+        occupied.add(row);
+  const nextPosition = sourcePositionCounter(excluded, occupied);
+  const order = retainedTraceCounts
+    ? " (position in stored selection order)"
+    : "";
   function exclude(position: number, id: string | null, severity: string) {
     excluded.push({
       position,
       source_finding_id: id && (localSourceIds?.get(id) ?? id),
-      reason: `The repository publisher does not accept severity ${JSON.stringify(severity)}. A local import or an available private inbox can retain this finding.`,
+      reason: `The repository publisher does not accept severity ${JSON.stringify(severity)}${order}. A local import or an available private inbox can retain this finding.`,
     });
   }
   // Serialized OpenGrep selections retain every trace but lose the reader's
   // position map. All these traces have unknown severity, so the remaining
   // source rows are provably excluded even when their individual IDs are lost.
-  if (!sourcePositions && isCompleteUnscoredOpenGrepReport(report)) {
+  if (
+    !sourcePositions &&
+    !retainedTraceCounts &&
+    isCompleteUnscoredOpenGrepReport(report)
+  ) {
     const [only] = report.findings;
     const id =
       only && report.findings.length === 1 ? only.source_finding_id : null;
@@ -458,11 +476,15 @@ function repositorySelection(
   } else {
     const retained = new Set(findings);
     for (const finding of report.findings) {
-      const position = nextPosition();
-      if (retained.has(finding)) continue;
       const { source_finding_id, evidence } = finding;
-      for (const row of sourcePositions?.get(source_finding_id) ?? [position])
-        exclude(row, source_finding_id, evidence.severity);
+      const positions = sourcePositions?.get(source_finding_id);
+      const count =
+        positions?.length ?? retainedTraceCounts?.get(source_finding_id) ?? 1;
+      const rejected = !retained.has(finding);
+      for (let i = 0; i < count; i++) {
+        const position = positions?.[i] ?? nextPosition();
+        if (rejected) exclude(position, source_finding_id, evidence.severity);
+      }
     }
   }
   return {
@@ -488,6 +510,13 @@ function wireFinding({ source_finding_id, evidence }: ExternalFinding) {
   return { source_finding_id, evidence };
 }
 
+// A pending batch owns each occurrence independently of its position,
+// request boundaries and checkout-local IDs. Keep private evidence out of
+// checkpoints by retaining only the digest of each normalized finding.
+function findingDigest(finding: ExternalFinding) {
+  return hash("sha256", canonicalJson(wireFinding(finding)));
+}
+
 function submissionFindings(
   requests: readonly FindingImportRequest[],
 ): ExternalFinding[] {
@@ -496,6 +525,53 @@ function submissionFindings(
 
 async function readOptionalFile(path: string): Promise<string | undefined> {
   return (await readFile(path, "utf8").catch(nullIfMissingFile)) ?? undefined;
+}
+
+// A different checkpoint may veto an unattended duplicate. It can never
+// supply request IDs, receipts or approval for the current selection.
+function pendingUpload(bytes: string, privateJob: boolean) {
+  try {
+    if (privateJob) {
+      const saved = parsePrivateCheckpoint(bytes);
+      if (!saved || saved.receipt) return;
+      return {
+        ...saved,
+        destinationUrl: saved.approvedRepositoryUrl,
+      };
+    }
+    const input = asRecord(JSON.parse(bytes));
+    const batches = input?.["requests"];
+    if (!Array.isArray(batches) || !savedMetadata.validate(input)) return;
+    const requests = batches.map(validateImportRequest);
+    const first = requests[0];
+    if (!first) return;
+    return {
+      accountId: input.accountId,
+      apiBaseUrl: input.apiBaseUrl,
+      repository: first.repository,
+      source: first.source,
+      destinationUrl:
+        input.destinationUrl ??
+        input.approvedRepositoryUrl ??
+        input.trivyRepositoryUrl,
+      // Include acknowledged batches until verification retires the file.
+      findingDigests: submissionFindings(requests).map(findingDigest),
+    };
+  } catch {
+    // Unrelated malformed checkpoints are not approvals. The exact checkpoint
+    // is always read and checked separately before replay.
+    return;
+  }
+}
+
+class PendingUploadError extends CodexSecurityError {
+  constructor(otherAccount: boolean) {
+    super(
+      otherAccount
+        ? "This upload is pending under another Cloud account. Switch back to resume it, or run without --yes to review and confirm a new upload."
+        : "This upload is pending for a different selection. Resume it with the original checkout and input, or run without --yes to review and confirm a new upload.",
+    );
+  }
 }
 
 export function externalPublicationStateDirectory(
@@ -648,11 +724,52 @@ function checkFindingProvider(
       );
   }
   checkFormat(input.report?.["format"]);
-  for (const { source_finding_id, evidence } of input.findings) {
-    if (guardianFindingId.test(source_finding_id))
+  checkTrivyReportProvider(provider, input.report);
+  for (const finding of input.findings) {
+    if (guardianFindingId.test(finding.source_finding_id))
       checkFormat(guardianSelectionFormat);
-    checkFormat(evidence.source_data?.["format"]);
+    checkFormat(finding.evidence.source_data?.["format"]);
+    checkRetainedTrivyProvider(provider, finding);
   }
+}
+
+/** @internal Capture the destination and login settings before file or workbench reads. */
+export function publicationContext(
+  dependencies: ExternalPublicationDependencies,
+) {
+  let onProgress: ExternalPublicationDependencies["onProgress"];
+  notify(() => {
+    onProgress = dependencies.onProgress?.bind(dependencies);
+  });
+  return {
+    onProgress,
+    unattended: dependencies.unattended,
+    sourceRepositories: snapshotSourceRepositories(
+      dependencies.sourceRepositories,
+    ),
+    sourceCheckout: dependencies.sourceCheckout,
+    environment: { ...(dependencies.environment ?? process.env) },
+    credentials: dependencies.credentials,
+    fetch: dependencies.fetch ?? globalThis.fetch,
+    signal: dependencies.signal,
+  };
+}
+
+/** @internal Pin the private environment copy used for checkpoints and receipts. */
+export async function bindPublicationState({
+  environment,
+  signal,
+}: ReturnType<typeof publicationContext>) {
+  const configured = codexSecurityStateDirectory(environment);
+  const resolveState = () => resolveWorkbenchStateDirectory(configured);
+  const selected = await abortable(resolveState, signal);
+  environment["CODEX_SECURITY_STATE_DIR"] = selected.stateDirectory;
+  return async () => {
+    if (!isDeepStrictEqual(selected, await resolveState()))
+      throw new CodexSecurityError(
+        "The publication state directory changed after preview. Review the destination again.",
+      );
+  };
 }
 
 export async function prepareExternalPublication(
@@ -662,9 +779,8 @@ export async function prepareExternalPublication(
 ): Promise<PreparedExternalPublication> {
   const settings = snapshotImportOptions(options);
   requireCloudReader(settings);
-  const readerSources = snapshotSourceRepositories(
-    dependencies.sourceRepositories,
-  );
+  const context = publicationContext(dependencies);
+  const { sourceRepositories: readerSources } = context;
   const provider = EXTERNAL_FINDINGS_PROVIDERS[settings.provider];
   let input: PreparePublicationInput;
   let fileRepositories: (() => readonly ExternalSourceRepository[]) | undefined;
@@ -736,6 +852,7 @@ export async function prepareExternalPublication(
     input = normalizedPublicationInput(parsed.findings, provider);
     if (
       provider === "endor" ||
+      provider === "wiz" ||
       (provider === "continuum" && parsed.findings.report)
     )
       fileRepositories = () => parsed.sourceRepositories ?? [];
@@ -743,8 +860,7 @@ export async function prepareExternalPublication(
   return preparePublicationInput(
     input,
     { ...settings, provider },
-    dependencies,
-    readerSources,
+    context,
     undefined,
     settings.sourceRepositoryUrl,
     fileRepositories,
@@ -774,8 +890,7 @@ export async function prepareNormalizedPublication(
   return preparePublicationInput(
     normalizedPublicationInput(input, settings.provider),
     settings,
-    dependencies,
-    snapshotSourceRepositories(dependencies.sourceRepositories),
+    publicationContext(dependencies),
     workbench,
     settings.provider === "crowdstrike" || settings.provider === "tenable"
       ? settings.sourceRepositoryUrl
@@ -935,14 +1050,10 @@ function publicationIdentity(
 }
 
 function validatePublicationFindings(parsed: ExternalFindings) {
-  validateExternalReport(parsed.report);
   const ids = new Set<string>();
   for (const finding of parsed.findings) {
     const id = finding.source_finding_id;
-    if (!id.trim() || id.includes("\0") || Buffer.byteLength(id) > 512)
-      throw new CodexSecurityError(
-        "Source finding id must contain 1–512 UTF-8 bytes and no NUL characters.",
-      );
+    requireIdentity(id, "Source finding id", "cloud");
     if (ids.has(id))
       throw new CodexSecurityError(
         `Duplicate source finding id ${JSON.stringify(id)}.`,
@@ -962,6 +1073,10 @@ function normalizedPublicationInput(
     "cloud",
     provider,
   );
+  // A caller can reuse a preview as input. Discovery and the saved
+  // checkpoint determine these fields anew for each publication.
+  if ("privateImport" in current) delete current.privateImport;
+  if ("cloudUrl" in current) delete current.cloudUrl;
   validateSourceEnvelope(current);
   if (current.snykRestContext !== undefined) {
     if (provider !== "snyk")
@@ -1069,14 +1184,11 @@ function hostedPublicationFindings(
 }
 
 function withReceipts(
-  { transport, preview, publish }: PublicationPlan,
+  { preview, publish }: PublicationPlan,
   record: RecordPublicationReceipts | undefined,
 ): PreparedExternalPublication {
   return {
-    preview:
-      transport === "private"
-        ? structuredClone(preview)
-        : cloneImportPreview(preview),
+    preview: cloneImportPreview(preview),
     async publish() {
       if (!record) return publish();
       let recorded = false;
@@ -1130,12 +1242,18 @@ async function preparePublicationInput(
     repository,
     inspectorProjectMap,
   }: NormalizedExternalPublicationOptions,
-  dependencies: ExternalPublicationDependencies,
-  readerSources: readonly ExternalSourceRepository[],
+  context: ReturnType<typeof publicationContext>,
   workbench?: WorkbenchPublication | "preview",
   declaredUrl?: string,
   fileRepositories?: () => readonly ExternalSourceRepository[],
 ): Promise<PreparedExternalPublication> {
+  const {
+    sourceRepositories: readerSources,
+    environment,
+    credentials: getCredentials,
+    signal,
+    fetch,
+  } = context;
   const fileSource = fileSourceDeclaration(provider, declaredUrl, "cloud");
   const stored = workbench === "preview" ? undefined : workbench;
   const record = stored?.record;
@@ -1146,19 +1264,14 @@ async function preparePublicationInput(
   ) {
     const event: ExternalPublicationProgress = { phase, completed };
     if (total !== undefined) event.total = total;
-    notify(() => dependencies.onProgress?.(event));
+    notify(() => context.onProgress?.(event));
   }
-  if (
-    !sourceKey.trim() ||
-    sourceKey.includes("\0") ||
-    Buffer.byteLength(sourceKey) > 512
-  ) {
+  const problem = identityProblem(sourceKey, "cloud");
+  if (problem)
     throw new CodexSecurityError(
-      "The source key must contain 1–512 UTF-8 bytes and no NUL characters. Use a stable scanner organization/project/branch namespace across imports.",
+      `The source key ${problem} Use a stable scanner organization/project/branch namespace across imports.`,
     );
-  }
-  const environment = dependencies.environment ?? process.env;
-  dependencies.signal?.throwIfAborted();
+  signal?.throwIfAborted();
   progress("reading");
   const trivyReportUrls =
     provider === "trivy" && typeof supplied !== "function"
@@ -1171,23 +1284,18 @@ async function preparePublicationInput(
   const catalogKey = trivyReportUrls
     ? (url: string) => cloudSourceKey(url, "github")
     : cloudRepositoryUrlKey;
-  const state = externalPublicationStateDirectory(environment);
-  function checkSelection(input: PublicationSelection) {
-    const parsed = input.current;
-    checkTrivyReportProvider(provider, parsed.report);
-    for (const finding of parsed.findings)
-      checkRetainedTrivyProvider(provider, finding);
-    if (!parsed.findings.length) throw new NoPublishableFindingsError(parsed);
+  function requireFindings({ current }: PublicationSelection) {
+    if (!current.findings.length) throw new NoPublishableFindingsError(current);
   }
-  if (typeof supplied !== "function") checkSelection(supplied);
+  if (typeof supplied !== "function") requireFindings(supplied);
   const crowdstrike =
     provider === "crowdstrike" && typeof supplied !== "function"
       ? await prepareCrowdStrikeCloudReport(
           supplied.current,
           declaredUrl,
           readerSources,
-          stored?.checkout ?? dependencies.sourceCheckout ?? process.cwd(),
-          dependencies,
+          stored?.checkout ?? context.sourceCheckout ?? process.cwd(),
+          context,
           stored?.localSourceIds,
         )
       : undefined;
@@ -1206,10 +1314,12 @@ async function preparePublicationInput(
   const cloudApiUrl = `${apiBaseUrl}/external`;
   // Validate the configured return destination before authentication or uploads.
   cloudFindingsUrl(environment, repository);
-  const getCredentials = dependencies.credentials;
+  const verifyState =
+    stored?.verifyState ?? (await bindPublicationState(context));
+  const state = externalPublicationStateDirectory(environment);
   const credentials =
     getCredentials == null
-      ? await readCloudCredentials(environment, dependencies.signal)
+      ? await readCloudCredentials(environment, signal)
       : snapshotCloudCredentials(await getCredentials());
   const mediaType = scannerImportMediaType(provider);
   const jobVersionHeader = "Codex-Security-Private-Import-Job-Version";
@@ -1217,34 +1327,34 @@ async function preparePublicationInput(
   // Older services recognize an exact v2 request for AWS. Only ask for v3
   // when publishing a provider introduced by that contract.
   const requestedJobVersion = String(providerJobVersion ?? 2);
+  // A previous batch, file upload or retry lookup can outlive the checkout.
+  async function request(url: string, init: RequestInit) {
+    if (init.method === "POST") await verifyState();
+    return fetch(url, init);
+  }
   async function sendRequest(
     endpoint: string,
     body?: FindingImportRequest,
   ): Promise<Response> {
-    dependencies.signal?.throwIfAborted();
+    signal?.throwIfAborted();
     // Allow upload and response transport around the server's publication budget.
     const timeout = AbortSignal.timeout(body ? 60_000 : 30_000);
     const repositoryCatalog = endpoint.startsWith("/repositories?");
-    const response = await (dependencies.fetch ?? globalThis.fetch)(
-      `${cloudApiUrl}${endpoint}`,
-      {
-        method: body ? "POST" : "GET",
-        headers: {
-          Authorization: `Bearer ${credentials.access_token}`,
-          "ChatGPT-Account-ID": credentials.account_id,
-          Accept: mediaType,
-          ...(repositoryCatalog
-            ? { [jobVersionHeader]: requestedJobVersion }
-            : {}),
-          ...(body ? { "Content-Type": mediaType } : {}),
-        },
-        ...(body ? { body: JSON.stringify(body) } : {}),
-        redirect: "error",
-        signal: dependencies.signal
-          ? AbortSignal.any([dependencies.signal, timeout])
-          : timeout,
+    const response = await request(`${cloudApiUrl}${endpoint}`, {
+      method: body ? "POST" : "GET",
+      headers: {
+        Authorization: `Bearer ${credentials.access_token}`,
+        "ChatGPT-Account-ID": credentials.account_id,
+        Accept: mediaType,
+        ...(repositoryCatalog
+          ? { [jobVersionHeader]: requestedJobVersion }
+          : {}),
+        ...(body ? { "Content-Type": mediaType } : {}),
       },
-    );
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
     if (!response.ok) {
       const payload = asRecord(await response.json().catch(() => undefined));
       const retryAfter = response.headers.get("Retry-After");
@@ -1370,7 +1480,7 @@ async function preparePublicationInput(
   const { importScope, canStartJob, repositorySeverities } = settings;
   const deferred = typeof supplied === "function";
   const resolved = deferred ? await supplied(destination) : supplied;
-  if (deferred) checkSelection(resolved);
+  if (deferred) requireFindings(resolved);
   const report: ExternalFindings & Partial<SnykIssuesFindings> =
     crowdstrike?.report ?? resolved.current;
   const source = { provider, source_key: sourceKey };
@@ -1397,15 +1507,83 @@ async function preparePublicationInput(
         ? [workbench.checkout, workbench.findings]
         : []),
   ]);
+  let selectedDigests: Set<string> | undefined;
+  async function checkPendingUpload() {
+    if (!context.unattended) return;
+    const entries = await readdir(state, { withFileTypes: true }).catch(
+      nullIfMissingFile,
+    );
+    for (const entry of entries ?? []) {
+      const match = /^([a-f0-9]{64})\.(pending|private-import)\.json$/u.exec(
+        entry.name,
+      );
+      if (!match || !entry.isFile() || match[1] === key) continue;
+      const bytes = await readFile(join(state, entry.name), {
+        encoding: "utf8",
+        flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+        signal,
+      }).catch(nullIfMissingFile);
+      if (bytes == null) continue;
+      const saved = pendingUpload(bytes, match[2] === "private-import");
+      if (
+        !saved ||
+        (saved.apiBaseUrl !== undefined && saved.apiBaseUrl !== apiBaseUrl) ||
+        saved.source.provider !== source.provider ||
+        saved.source.source_key !== source.source_key
+      )
+        continue;
+      // A repository can have different catalog IDs across accounts. An
+      // explicit ID cannot disambiguate an older checkpoint without a URL.
+      const { repository: target, destinationUrl: url } = saved;
+      if (
+        target.id !== destination.id &&
+        url &&
+        catalogKey(url) !== catalogKey(destination.url)
+      )
+        continue;
+      // Exact replay uses the original key and pins. Reject the entire new
+      // selection on any overlap. Older private files contain only a single
+      // report digest, so they cannot establish that a subset is disjoint.
+      const selected = (selectedDigests ??= new Set(
+        parsed.findings.map(findingDigest),
+      ));
+      if (
+        !saved.findingDigests ||
+        saved.findingDigests.some((digest) => selected.has(digest))
+      )
+        throw new PendingUploadError(
+          saved.accountId !== credentials.account_id,
+        );
+    }
+  }
+  // Serialize discovery of competing submissions and the first durable
+  // checkpoint. The exact selection lock still protects network retries.
+  async function beginSubmission(path: string, value: unknown) {
+    const lock = hash(
+      "sha256",
+      canonicalJson(["pending-accounts", apiBaseUrl, source]),
+    );
+    await withImportLock(state, lock, signal, async () => {
+      await checkPendingUpload();
+      await verifyState();
+      await writeAtomicJson(path, value);
+    });
+  }
   const pendingPath = join(state, key + ".pending.json");
-  const underPublishLock = <T>(operation: () => Promise<T>) =>
-    withImportLock(state, key, dependencies.signal, operation);
+  const underPublishLock = async <T>(operation: () => Promise<T>) => {
+    await verifyState();
+    // Either lock can outlive the checkout or state directory we reviewed.
+    return withImportLock(state, key, signal, async () => {
+      await verifyState();
+      return operation();
+    });
+  };
   const removePending = () => rm(pendingPath, { force: true });
   const privateClient = privateImportClient(
     apiBaseUrl,
     credentials,
-    dependencies.fetch ?? globalThis.fetch,
-    dependencies.signal,
+    request,
+    signal,
   );
   const scopedSemgrepReport =
     provider === "semgrep" &&
@@ -1450,13 +1628,14 @@ async function preparePublicationInput(
     if (
       !isRecord(input) ||
       input["accountId"] !== credentials.account_id ||
+      (input["apiBaseUrl"] !== undefined &&
+        input["apiBaseUrl"] !== apiBaseUrl) ||
       !Array.isArray(input["requests"]) ||
       input["requests"].length === 0
     )
       throw new Error("Saved import account or requests do not match.");
     const requests = input["requests"].map(validateImportRequest);
     const actual = submissionFindings(requests);
-    for (const finding of actual) checkRetainedTrivyProvider(provider, finding);
     if (
       requests.some(
         (batch) =>
@@ -1558,6 +1737,7 @@ async function preparePublicationInput(
   const readPrivate = async () =>
     parsePrivateCheckpoint(await readOptionalFile(privatePath));
   const privateSaved = await readPrivate();
+  if (!saved && !privateSaved) await checkPendingUpload();
   if (
     (importScope === "workspace" && saved) ||
     (importScope === "personal" && privateSaved)
@@ -1927,9 +2107,8 @@ async function preparePublicationInput(
       resumed,
       requests: [],
       privateImport,
-    } satisfies PrivatePreview;
+    };
     return {
-      transport: "private",
       preview,
       publish: () =>
         underPublishLock(async () => {
@@ -1970,6 +2149,7 @@ async function preparePublicationInput(
               : settings;
           const checkpoint = active ?? {
             ...binding,
+            findingDigests: parsed.findings.map(findingDigest),
             sourceCheckpoint,
             approvedRepositoryUrl: destination.url,
             approvedRepositoryPlatform:
@@ -2021,7 +2201,7 @@ async function preparePublicationInput(
             const savedReceipt =
               checkpoint.receipt ?? checkpoint.previousReceipt;
             if (savedReceipt) acknowledge(savedReceipt);
-            if (!active) await writeAtomicJson(privatePath, checkpoint);
+            if (!active) await beginSubmission(privatePath, checkpoint);
             if (!checkpoint.fileId) {
               progress("uploading");
               checkpoint.fileId = await privateClient.upload({
@@ -2056,6 +2236,7 @@ async function preparePublicationInput(
             await writeAtomicJson(privatePath, checkpoint);
             return result;
           } catch (error) {
+            if (error instanceof PendingUploadError) throw error;
             result.status = "interrupted";
             result.error = errorMessage(error);
             if (
@@ -2098,6 +2279,7 @@ async function preparePublicationInput(
       severities,
       resolved.sourcePositions,
       crowdstrike?.localSourceIds,
+      stored?.retainedTraceCounts,
     );
     const ready = direct.findings.length;
     if (!ready) throw new NoPublishableFindingsError(direct);
@@ -2191,7 +2373,9 @@ async function preparePublicationInput(
             hasRetainedSemgrepScope(finding.evidence.source_data?.["finding"])),
       );
     const submission: SavedSubmission = {
+      apiBaseUrl,
       accountId: credentials.account_id,
+      destinationUrl: destination.url,
       ...(trivyReportUrls && { trivyRepositoryUrl: trivyTarget }),
       requests,
       receipts: saved?.receipts,
@@ -2218,7 +2402,7 @@ async function preparePublicationInput(
       resumed: saved !== undefined,
       requests,
     };
-    return { transport: "repository", preview, publish };
+    return { preview, publish };
 
     async function publish(beforeRetire?: BeforeRetire) {
       progress("waiting");
@@ -2320,7 +2504,8 @@ async function preparePublicationInput(
         let verified = 0;
         try {
           if (!pending || adoptProjectMap || adoptStrictRepository) {
-            await writeAtomicJson(pendingPath, current);
+            if (!pending) await beginSubmission(pendingPath, current);
+            else await writeAtomicJson(pendingPath, current);
             pending = current;
           }
           progress("uploading", 0, ready);
@@ -2387,6 +2572,7 @@ async function preparePublicationInput(
           await removePending();
           return completed;
         } catch (error) {
+          if (error instanceof PendingUploadError) throw error;
           if (error instanceof CloudImportError && error.status === 409) {
             try {
               await beforeRetire?.(
@@ -2414,7 +2600,7 @@ async function preparePublicationInput(
           );
         }
       }).catch((error: unknown) => {
-        if (acquired || !dependencies.signal?.aborted) throw error;
+        if (acquired || !signal?.aborted) throw error;
         const message = saved
           ? `Publication canceled while waiting. Repeat the same command to resume the saved request. Saved submission: ${pendingPath}`
           : "Publication canceled while waiting. No resumable request was saved by this invocation.";

@@ -223,6 +223,11 @@ const checkpointSchema = z.object({
   accountId: z.string(),
   contextVersion: z.string(),
   sha256: z.string(),
+  findingDigests: z
+    .array(z.string().regex(/^[a-f0-9]{64}$/u))
+    .min(1)
+    .optional()
+    .catch(undefined),
   source: jobSchema.shape.source,
   repository: z.object({ id: z.string(), repo_connector_id: z.string() }),
   uploadRequestId: z.uuid(),

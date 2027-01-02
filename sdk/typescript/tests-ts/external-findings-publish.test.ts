@@ -41,7 +41,7 @@ import { runInNewContext } from "node:vm";
 import * as fs from "node:fs/promises";
 import { writeCompactJson } from "./support/json.js";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { DatabaseSync as Database } from "node:sqlite";
 import { sqliteBusy } from "../src/sqlite.js";
@@ -599,6 +599,32 @@ test.each(["complete", "conflict"])(
   },
 );
 
+test("a checkout change between batches stops new writes but preserves the first receipt", async () => {
+  const cloud = await fixture();
+  await using local = await storedPublicationFixture(cloud);
+  const original = join(local.root, "original");
+  const rows = Array.from({ length: 101 }, (_, i) => localFinding("row-" + i));
+  const imported = await local.store("wiz", selectedRows(...rows));
+  local.deps.fetch = async (url, init) => {
+    const response = await cloud.deps.fetch(url, init);
+    if (init.method === "POST" && cloud.posts.length === 1)
+      await fs.rename(local.repository, original);
+    return response;
+  };
+  const group = await local.group(imported.importId!);
+  await expect(group.publish(group.reviewId)).rejects.toThrow(
+    "Repository path changed",
+  );
+  expect(cloud.posts).toHaveLength(1);
+  await fs.rename(original, local.repository);
+  const retry = await local.group(group.selection);
+  expect((await retry.publish(group.reviewId)).verified).toBe(101);
+  expect(cloud.posts.map((body) => JSON.parse(body).items.length)).toEqual([
+    100, 1,
+  ]);
+  expect(await local.history()).toHaveLength(101);
+});
+
 test("a reset retains the saved request until SQLite records its accepted receipt", async () => {
   const cloud = await fixture();
   await using local = await storedPublicationFixture(cloud);
@@ -660,6 +686,260 @@ test("identical evidence at a later local version cannot inherit an earlier rece
   await expect(current.publish(original.reviewId)).rejects.toThrow("changed");
   expect(await local.history()).toEqual([]);
   expect(cloud.posts).toHaveLength(1);
+});
+
+test("--yes cannot start a second private job for a reimport in a replacement checkout", async () => {
+  const { f, inbox, deps, uploads, jobs } = await privateUploadFixture(
+    [],
+    "wiz",
+  );
+  await using local = await storedPublicationFixture(f, deps.fetch);
+  await using other = await localFindingsFixture({
+    remote: f.state.repositoryUrl,
+  });
+  const { repository } = local;
+  const save = () => local.store("wiz", selectedRows(localFinding()));
+  const prepare = (importId: string) =>
+    prepareStoredFindingsPublication({ repository, importId }, options, {
+      ...local.deps,
+      unattended: true,
+    });
+  const a = await save();
+  const first = (await prepare(a.importId!)).groups[0]!;
+  const failure = await publicationFailure({
+    preview: first.preview,
+    publish: () => first.publish(first.reviewId),
+  });
+  const path = failure.result.savedSubmission!;
+  const bytes = await readFile(path, "utf8");
+  const original = join(local.root, "original");
+  await fs.rename(repository, original);
+  await fs.rename(other.repository, repository);
+  const b = await save();
+  expect(b.findings[0]!.id).not.toBe(a.findings[0]!.id);
+  await expect(prepare(b.importId!)).rejects.toThrow("checkout");
+  expect(await readFile(path, "utf8")).toBe(bytes);
+  expect(await local.history()).toEqual([]);
+  expect(uploads).toHaveLength(1);
+  expect(jobs).toHaveLength(0);
+  await fs.rename(repository, other.repository);
+  await fs.rename(original, repository);
+  inbox.recoverUpload = true;
+  const retry = (await prepare((await save()).importId!)).groups[0]!;
+  expect(retry.preview.resumed).toBe(true);
+  expect((await retry.publish(first.reviewId)).status).toBe("complete");
+  expect(uploads).toHaveLength(1);
+  expect(jobs).toHaveLength(1);
+  expect(await local.history()).toMatchObject([{ id: a.findings[0]!.id }]);
+  // Completed jobs no longer veto a separate selection.
+  await fs.rename(repository, original);
+  await fs.rename(other.repository, repository);
+  expect((await prepare(b.importId!)).groups[0]!.preview.resumed).toBe(false);
+});
+
+test("--yes checks private inbox overlap after reordering or splitting a report in a replacement checkout", async () => {
+  const { f, inbox, deps, uploads, jobs } = await privateUploadFixture(
+    [],
+    "wiz",
+  );
+  await using local = await storedPublicationFixture(f, deps.fetch);
+  await using other = await localFindingsFixture({
+    remote: f.state.repositoryUrl,
+  });
+  const { repository } = local;
+  const cli = {
+    ...f.cliDeps,
+    cloudFetch: deps.fetch,
+    environment: local.deps.environment,
+    currentDirectory: () => repository,
+  };
+  async function publish(ids: string[], exit = 2) {
+    const saved = await local.store(
+      "wiz",
+      selectedRows(...ids.map((id) => localFinding(id))),
+    );
+    return runJson(
+      [
+        "publish",
+        "findings",
+        "--to",
+        "cloud",
+        "--repository",
+        options.repository,
+        "--import-id",
+        saved.importId!,
+        "--yes",
+        "--format",
+        "json",
+      ],
+      cli,
+      exit,
+    );
+  }
+
+  const { accountId, accessToken } = f.state;
+  const interrupted = await publish(["one", "two"]);
+  expect(interrupted.status).toBe("interrupted");
+  const path = interrupted.savedSubmission;
+  const bytes = await readFile(path, "utf8");
+  await fs.rename(repository, join(local.root, "original"));
+  await fs.rename(other.repository, repository);
+  for (const ids of [["two", "one"], ["two"]]) {
+    expect((await publish(ids)).error).toContain("checkout");
+  }
+  await f.signIn("second-account", "second-token");
+  expect((await publish(["new", "one"])).error).toContain(
+    "another Cloud account",
+  );
+  expect(await readFile(path, "utf8")).toBe(bytes);
+
+  // A legacy whole-file hash cannot rule out overlap, even for a new finding.
+  const legacy = JSON.parse(bytes);
+  expect(legacy.findingDigests).toEqual([
+    expect.stringMatching(/^[a-f0-9]{64}$/u),
+    expect.stringMatching(/^[a-f0-9]{64}$/u),
+  ]);
+  expect(bytes).not.toContain("Example vulnerable package");
+  expect(bytes).not.toContain(accessToken);
+  delete legacy.findingDigests;
+  await writeFile(path, JSON.stringify(legacy));
+  for (const id of ["one", "new"]) {
+    expect((await publish([id])).error).toContain("another Cloud account");
+  }
+  expect(await readFile(path, "utf8")).toBe(JSON.stringify(legacy));
+  expect(await local.history()).toEqual([]);
+  expect(uploads).toHaveLength(1);
+  expect(jobs).toHaveLength(0);
+
+  await writeFile(path, bytes);
+  inbox.interruptUpload = false;
+  expect((await publish(["new"], 0)).status).toBe("complete");
+  expect(await local.history()).toMatchObject([
+    { accountId: "second-account" },
+  ]);
+  // A terminal receipt for the separate upload must not veto another selection.
+  await f.signIn(accountId, accessToken);
+  expect((await publish(["new"], 0)).status).toBe("complete");
+  expect(uploads).toHaveLength(3);
+  for (const upload of uploads.slice(1)) {
+    expect(JSON.parse(upload.bytes).findings).toMatchObject([
+      { source_finding_id: "new" },
+    ]);
+  }
+  expect(jobs).toHaveLength(2);
+  expect(await readFile(path, "utf8")).toBe(bytes);
+});
+
+test("--yes checks pending repository evidence across reader modes even for an older checkpoint", async () => {
+  const f = await fixture();
+  await using local = await storedPublicationFixture(f);
+  const row = localFinding();
+  const a = await local.store("wiz", selectedRows(row));
+  const group = await local.group(a.importId!);
+  const path = await f.loseResponse({
+    preview: group.preview,
+    publish: () => group.publish(group.reviewId),
+  });
+  const prepare = (
+    finding = row,
+    environment: NodeJS.ProcessEnv = local.deps.environment,
+  ) =>
+    prepareNormalizedExternalPublication(
+      selectedRows(finding),
+      {
+        repository: options.repository,
+        provider: "wiz",
+        sourceKey: "selected",
+      },
+      { ...local.deps, environment, unattended: true },
+    );
+  await expect(prepare()).rejects.toThrow("checkout");
+  expect(
+    (
+      await prepare(row, {
+        ...local.deps.environment,
+        CODEX_SECURITY_CLOUD_BASE_URL:
+          "https://other.example.test/backend-api/aardvark",
+      })
+    ).preview.resumed,
+  ).toBe(false);
+  const { accountId, requests } = JSON.parse(await readFile(path, "utf8"));
+  const legacy = JSON.stringify({ accountId, requests });
+  await writeFile(path, legacy);
+  await expect(prepare()).rejects.toThrow("checkout");
+  expect((await prepare(localFinding("another"))).preview.resumed).toBe(false);
+  expect(await readFile(path, "utf8")).toBe(legacy);
+  expect(f.posts).toHaveLength(1);
+});
+
+test.each(["selection", "pending-account"])(
+  "stored publication rejects a checkout replaced while waiting for the %s lock",
+  async (lock) => {
+    const cloud = await fixture();
+    await using local = await storedPublicationFixture(cloud);
+    const stored = await local.store("wiz", selectedRows(localFinding()));
+    const first = await local.group(stored.importId!);
+    const path = await cloud.loseResponse({
+      preview: first.preview,
+      publish: () => first.publish(first.reviewId),
+    });
+    const original = await readFile(path, "utf8");
+    // Retries need the selection lock. New selections for this source also
+    // wait for the shared lock protecting pending submissions across accounts.
+    const selection = basename(path, ".pending.json") + ".lock.sqlite";
+    const directory = dirname(path);
+    const account = (await readdir(directory)).find(
+      (name) => name.endsWith(".lock.sqlite") && name !== selection,
+    );
+    const next =
+      lock === "selection"
+        ? stored
+        : await local.store("wiz", selectedRows(localFinding("other")));
+    const prepared = await local.group(next.importId!);
+    using guard = new Database(
+      join(directory, lock === "selection" ? selection : account!),
+    );
+    guard.exec("BEGIN EXCLUSIVE");
+    const { result } = await startWaiting(() =>
+      prepared.publish(prepared.reviewId),
+    );
+    await fs.rename(local.repository, join(local.root, "original"));
+    await mkdir(local.repository);
+    guard.exec("ROLLBACK");
+    await expect(result).rejects.toThrow("Repository path changed");
+    expect(cloud.posts).toHaveLength(1);
+    expect(await readFile(path, "utf8")).toBe(original);
+    expect(
+      (await readdir(directory)).filter((name) =>
+        name.endsWith(".pending.json"),
+      ),
+    ).toEqual([basename(path)]);
+  },
+);
+
+test("--yes rechecks pending evidence under the lock when another publisher uses different pins", async () => {
+  const f = await fixture();
+  await using local = await storedPublicationFixture(f);
+  const row = localFinding();
+  const stored = await local.store("wiz", selectedRows(row));
+  const prepared = (
+    await prepareStoredFindingsPublication(
+      { repository: local.repository, importId: stored.importId! },
+      options,
+      { ...local.deps, unattended: true },
+    )
+  ).groups[0]!;
+  const direct = await prepareNormalizedExternalPublication(
+    selectedRows(row),
+    { repository: options.repository, provider: "wiz", sourceKey: "selected" },
+    local.deps,
+  );
+  const pending = await f.loseResponse(direct);
+  const bytes = await readFile(pending, "utf8");
+  await expect(prepared.publish(prepared.reviewId)).rejects.toThrow("checkout");
+  expect(f.posts).toHaveLength(1);
+  expect(await readFile(pending, "utf8")).toBe(bytes);
+  expect(await local.history()).toEqual([]);
 });
 
 test("stored findings recover a private inbox upload and retain its job receipt", async () => {
@@ -1282,7 +1562,7 @@ async function privateUploadFixture<
       const path = pathname.replace("/backend-api/aardvark", "");
       const headers = new Headers(init.headers);
       if (
-        headers.get("Authorization") !== "Bearer synthetic-token" ||
+        headers.get("Authorization") !== `Bearer ${f.state.accessToken}` ||
         headers.get("ChatGPT-Account-ID") !== f.state.accountId
       )
         return new Response(null, { status: 401 });
@@ -4674,6 +4954,46 @@ test.each([1, 2, "both"])("catalog match on page %p", async (page) => {
   expect(f.posts).toHaveLength(0);
 });
 
+test("repository URLs and IDs share the same resumable destination", async () => {
+  const f = await fixture();
+  const first = await f.prepareFile({
+    ...options,
+    repository: `${f.destination().url}.git`,
+  });
+  expect(first.preview.destination.id).toBe(options.repository);
+  await f.loseResponse(first);
+  await f.verifyReplay(await f.prepareFile());
+});
+
+test("scanner discovery keeps the deployment paired with its credentials while reading the file", async () => {
+  const f = await fixture();
+  const origin = "https://cloud.example.test";
+  const deps = {
+    environment: {
+      ...f.deps.environment,
+      CODEX_SECURITY_CLOUD_BASE_URL: origin,
+    },
+    credentials: async () => ({
+      account_id: f.state.accountId,
+      access_token: "synthetic-token",
+    }),
+    fetch: (url: string, init: RequestInit) => {
+      expect(new URL(url).origin).toBe(origin);
+      return f.deps.fetch(url, init);
+    },
+  };
+  const preparing = prepareExternalPublication(f.file, options, deps);
+  deps.environment.CODEX_SECURITY_CLOUD_BASE_URL = "https://other.example.test";
+  deps.credentials = async () => ({
+    account_id: "another-account",
+    access_token: "another-token",
+  });
+  const { preview } = await preparing;
+  expect(preview.cloudApiUrl).toBe(`${origin}/external`);
+  expect(preview.accountId).toBe(f.state.accountId);
+  expect(f.state.catalogReads).toBeGreaterThan(0);
+});
+
 test("Cloud deployment routing covers every request and isolates saved retries", async () => {
   const f = await fixture();
   const cloudBase = "https://cloud.example.test/pilot/backend-api/aardvark";
@@ -6591,6 +6911,140 @@ for (const [provider, jobVersion, raw, sourceData, sourceRepositoryUrl, id] of [
       },
     ]);
   });
+
+test("--yes respects another account's pending private upload but ignores terminal receipts", async () => {
+  const { f, inbox, uploads, jobs, deps } = await privateUploadFixture(
+    [normalized()],
+    "wiz",
+  );
+  const cli = { ...f.cliDeps, cloudFetch: deps.fetch };
+  const publish = [...f.command, "--yes"];
+  const { accountId, accessToken } = f.state;
+  const { savedSubmission } = await runJson(publish, cli, 2);
+  const saved = await readFile(savedSubmission, "utf8");
+  expect(saved).not.toContain(accessToken);
+  await f.signIn("second-account", "second-token");
+  inbox.interruptUpload = false;
+  expect(await runJson(publish, cli, 2)).toMatchObject({
+    status: "failed",
+    error: expect.stringContaining("another Cloud account"),
+  });
+  expect(await readFile(savedSubmission, "utf8")).toBe(saved);
+  expect(uploads).toHaveLength(1);
+  expect(jobs).toHaveLength(0);
+  await f.signIn(accountId, accessToken);
+  expect((await runJson(publish, cli)).status).toBe("complete");
+  expect(uploads).toEqual([uploads[0]!, uploads[0]!]);
+  await f.signIn("second-account", "second-token");
+  expect((await runJson(publish, cli)).status).toBe("complete");
+  expect(uploads[2]!.id).not.toBe(uploads[0]!.id);
+});
+
+test("an older checkpoint protects only its upload and each account can resume its own approval", async () => {
+  const first = await fixture();
+  const pending = await first.loseResponse(await first.prepareFile());
+  const legacy = JSON.parse(await readFile(pending, "utf8"));
+  delete legacy.destinationUrl;
+  await writeFile(pending, JSON.stringify(legacy));
+  await writeFile(
+    join(dirname(pending), "b".repeat(64) + ".pending.json"),
+    "unrelated malformed data",
+  );
+  const second = await fixture();
+  second.environment.CODEX_SECURITY_STATE_DIR =
+    first.environment.CODEX_SECURITY_STATE_DIR;
+  await second.signIn("second-account", "second-token");
+  const publish = [...second.command, "--yes"];
+  const refused = await runJson(publish, second.cliDeps, 2);
+  expect(refused.error).toContain("another Cloud account");
+  expect(second.posts).toHaveLength(0);
+
+  await writeFile(second.file, JSON.stringify([normalized("different")]));
+  expect((await runJson(publish, second.cliDeps)).status).toBe("complete");
+  await writeFile(second.file, JSON.stringify([normalized()]));
+  second.state.loseResponse = true;
+  const approved = await runJson(
+    second.command,
+    {
+      ...second.cliDeps,
+      externalPublicationPrompt: {
+        isInteractive: () => true,
+        confirm: async () => true,
+      },
+    },
+    2,
+  );
+  expect(approved.status).toBe("interrupted");
+  expect(approved.savedSubmission).not.toBe(pending);
+  expect(second.posts[1]).not.toBe(first.posts[0]);
+  expect((await runJson(publish, second.cliDeps)).status).toBe("complete");
+  expect(second.posts[2]).toBe(second.posts[1]);
+  await first.verifyReplay(await first.prepareFile());
+});
+
+test("--yes recognizes the same repository URL across accounts with different catalog IDs", async () => {
+  const first = await fixture([normalized("other"), normalized()]);
+  const pending = await first.loseResponse(await first.prepareFile());
+  const second = await fixture(
+    undefined,
+    exampleRepository + ".git",
+    "other-connector",
+  );
+  second.environment.CODEX_SECURITY_STATE_DIR =
+    first.environment.CODEX_SECURITY_STATE_DIR;
+  second.state.repositoryId = "second-repository";
+  await second.signIn("second-account", "second-token");
+  const publish = (repository: string, exit = 0) =>
+    runJson(
+      [
+        ...second.command.map((arg) =>
+          arg === options.repository ? repository : arg,
+        ),
+        "--yes",
+      ],
+      second.cliDeps,
+      exit,
+    );
+  expect((await publish(exampleRepository, 2)).error).toContain(
+    "another Cloud account",
+  );
+  const bytes = await readFile(pending, "utf8");
+  const { accountId, requests } = JSON.parse(bytes);
+  await writeFile(pending, JSON.stringify({ accountId, requests }));
+  expect((await publish(second.state.repositoryId, 2)).error).toContain(
+    "another Cloud account",
+  );
+  await writeFile(pending, bytes);
+  expect(second.posts).toHaveLength(0);
+  second.state.repositoryUrl = otherRepository;
+  expect((await publish(otherRepository)).status).toBe("complete");
+  await first.verifyReplay(await first.prepareFile(), 2);
+});
+
+test("--yes rechecks account ownership when another submission starts during discovery", async () => {
+  const first = await fixture();
+  const second = await fixture();
+  second.environment.CODEX_SECURITY_STATE_DIR =
+    first.environment.CODEX_SECURITY_STATE_DIR;
+  await second.signIn("second-account", "second-token");
+  const prepared = await first.prepareFile();
+  const result = await runJson(
+    [...second.command, "--yes"],
+    {
+      ...second.cliDeps,
+      async cloudFetch(url, init) {
+        if (new URL(url).pathname.endsWith("/source_reports"))
+          await first.loseResponse(prepared);
+        return second.deps.fetch(url, init);
+      },
+    },
+    2,
+  );
+  expect(result.error).toContain("another Cloud account");
+  expect(first.posts).toHaveLength(1);
+  expect(second.posts).toHaveLength(0);
+  await first.verifyReplay(await first.prepareFile());
+});
 
 test("a private dry run shows the reviewed bytes and a changed inbox needs fresh approval", async () => {
   const { f, inbox, uploads, deps, prepareFile } = await privateUploadFixture(
