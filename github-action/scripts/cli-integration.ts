@@ -85,7 +85,7 @@ try {
     const values: Values = {'fail-on-severity': policy};
     if (policy === 'high') Object.assign(values, {paths, 'cyber-access-program': 'standard'});
     const stdout = run([...scan(values, resultsDirectory), '--mock'], exitCode);
-    const report = asRecord(asRecord(JSON.parse(stdout))?.data);
+    const report = asRecord(JSON.parse(stdout).data);
     assert.ok(report);
     assert.equal(asRecord(report.turn)?.mock, true);
     assert.equal(report.sarifPath, join(resultsDirectory, 'exports/results.sarif'));

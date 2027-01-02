@@ -100426,8 +100426,8 @@ async function analyzeResults(options) {
     errors: [],
     sarifUploadReady: false
   };
-  function fail(message2 = "CLI did not return a usable JSON scan result. See the CLI diagnostics.") {
-    result.errors.push(message2);
+  function fail(message = "CLI did not return a usable JSON scan result. See the CLI diagnostics.") {
+    result.errors.push(message);
     return result;
   }
   let output;
@@ -100436,10 +100436,9 @@ async function analyzeResults(options) {
   } catch {
     return fail();
   }
-  const message = asRecord(output?.error)?.message;
-  if (typeof message === "string") result.errors.push(message);
-  const value = asRecord(output?.data);
-  if (!value) return result.errors.length ? result : fail();
+  const { ok, error: cliError, data: value } = output ?? {};
+  if (isRecord(cliError) && typeof cliError.message === "string") result.errors.push(cliError.message);
+  if (!isRecord(value)) return result.errors.length ? result : fail();
   const { manifest, findings, coverage, warnings = [] } = value;
   if (!isRecord(manifest) || !isRecord(manifest.scan) || !isRecord(manifest.scan.target) || typeof manifest.scan.status !== "string" || !isRecord(findings) || !Array.isArray(findings.findings) || !isRecord(value.review ?? coverage) || coverage != null && !isRecord(coverage) || !Array.isArray(warnings) || !warnings.every((item) => typeof item === "string")) return fail();
   if (value.scanDir !== options.resultsDirectory) return fail("CLI report directory does not match the private output directory.");
@@ -100470,7 +100469,7 @@ async function analyzeResults(options) {
     result.estimatedCostRange = { ...range2, min: range2.min, max: range2.max };
   result.reportIdentity = { id, status, target };
   result.paths = reportPaths(options.resultsDirectory, coverage != null);
-  if (!options.executionFailed && output?.ok === true && status === "completed" && !warnings.length && (options.exitCode === 0 || options.exitCode === 1)) {
+  if (ok === true && !options.executionFailed && status === "completed" && !warnings.length && (options.exitCode === 0 || options.exitCode === 1)) {
     result.scanStatus = "completed";
     result.policyStatus = options.exitCode === 1 ? "failed" : "passed";
   } else if (!result.errors.length) result.errors.push("CLI did not complete successfully. See the CLI diagnostics.");

@@ -476,7 +476,9 @@ test('exit 2 fails the step even when finalized reports were retained', async (t
   assert.equal(result.outputs['exit-code'], '2');
   assert.match(result.logs, /::error::Scan could not complete/);
   assert.equal(result.outputs['policy-status'], 'not-evaluated'); assert.equal(result.outputs['sarif-upload-ready'], 'false');
+  assert.equal(result.outputs['report-status'], 'partial');
   assert.equal(result.outputs['high-count'], '1'); assert.ok(result.outputs['json-path']);
+  assert.match(result.logs, /^::warning .*title=HIGH/m);
   assert.ok(result.args.includes('--full-output'));
   assert.match(result.summary, /absence of findings is inconclusive/);
   assert.match(result.summary, /Synthetic cost limit reached/);

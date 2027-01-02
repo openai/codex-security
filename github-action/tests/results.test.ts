@@ -162,19 +162,18 @@ test('termination without a success or policy exit retains findings but blocks p
   }
 });
 
-test('a failure envelope keeps retained reports without completing the scan, even at exit zero', async t => {
-  const {root, value: {sarifPath: _, ...data}, analyze} = await fixture(t);
+test('a failed scan exposes only returned reports and blocks upload even at exit zero', async t => {
+  const {root, value, analyze} = await fixture(t);
   const error = {code: 'SCAN_FAILED', message: 'Synthetic runtime failure.'};
-  for (const exitCode of [2, 0]) {
-    const result = await analyze({exitCode, stdout: JSON.stringify({ok: false, error, data})});
-    assert.equal(result.scanStatus, 'failed');
-    assert.equal(result.policyStatus, 'not-evaluated');
-    assert.equal(result.reportStatus, 'partial');
-    assert.equal(result.sarifUploadReady, false);
-    assert.equal(result.paths.jsonPath, join(root, 'findings.json'));
-    assert.equal(result.findings.length, data.findings.findings.length);
-    assert.deepEqual(result.errors, [error.message]);
-  }
+  const result = await analyze({stdout: JSON.stringify({ok: false, error, data: value})});
+  assert.equal(result.scanStatus, 'failed');
+  assert.equal(result.policyStatus, 'not-evaluated');
+  assert.equal(result.reportStatus, 'ready');
+  assert.equal(result.sarifUploadReady, false);
+  assert.equal(result.paths.jsonPath, join(root, 'findings.json'));
+  assert.equal(result.findings.length, value.findings.findings.length);
+  assert.deepEqual(result.errors, [error.message]);
+
   const {paths, counts, errors} = await analyze({exitCode: 2, stdout: JSON.stringify({ok: false, error})});
   assert.equal(paths.jsonPath, '');
   assert.equal(counts, undefined);
