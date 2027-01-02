@@ -3,7 +3,7 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import type { Finding as CliFinding, FindingLocation, SeverityLevel } from '../../plugins/codex-security/mcp-app/src/models.ts';
 import type { Target } from './targets.ts';
-import { asRecord, isRecord } from './json.ts';
+import { asRecord, isRecord, parseUniqueJson } from './json.ts';
 import { safeSourcePath, parseSarif } from './sarif.ts';
 
 export const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 } satisfies Record<SeverityLevel, number>;
@@ -157,7 +157,7 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
   }
 
   let value;
-  try { value = asRecord(JSON.parse(options.stdout)); } catch { return fail(); }
+  try { value = asRecord(parseUniqueJson(options.stdout)); } catch { return fail(); }
   if (!value) return fail();
   if (value.status === 'failed') return fail(typeof value.message === 'string' ? value.message : undefined);
 

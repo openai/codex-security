@@ -232,19 +232,57 @@ test("rollout ownership, response receipts and late legacy classifications match
       tokens(10, 2, 12, 3, 2),
     );
   }
+  const doubled = { ...usage(20, 6, 4), output_tokens: 4, total_tokens: 24 };
   await check(
     [
       meta,
       task("one"),
       original,
       counter(first),
-      ...turn("one", [
-        original,
-        counter({ ...usage(20, 6, 4), output_tokens: 4, total_tokens: 24 }),
-      ]),
+      ...turn("one", [original, counter(doubled)]),
     ],
     tokens(20, 4, 24, 6, 4),
   );
+
+  // Both terminal events can be followed by receipts. A restart can replay
+  // the first response and its counter before the new response arrives.
+  const completion = { completedTurnId: "one" };
+  const interrupted = [
+    meta,
+    task("one"),
+    task("one", "turn_aborted"),
+    original,
+  ];
+  const resumed = receipt(
+    "one",
+    { response_id: "resumed", usage: first, turn_token_usage: doubled },
+    after,
+  );
+  await check(
+    [
+      ...interrupted,
+      receipt("other"),
+      receipt("one", { thread_id: "other", response_id: "foreign" }),
+      ...turn("one", replay, after),
+      resumed,
+    ],
+    tokens(20, 4, 24, 6, 4),
+    ["turn_interrupted"],
+    { ...completion, updated: "2026-06-01T00:00:00.000002+00:00" },
+  );
+  // Neither an intervening turn nor a successful completion permits reopening.
+  for (const boundary of [
+    [task("other")],
+    [task("one", "task_complete")],
+    turn("one", replay),
+  ]) {
+    await check(
+      [...interrupted, ...boundary, ...turn("one", [resumed])],
+      tokens(10, 2, 12, 3, 2),
+      ["turn_interrupted"],
+      completion,
+    );
+  }
 
   // After a reset, omitted reads may no longer fit alongside reported writes.
   await check(

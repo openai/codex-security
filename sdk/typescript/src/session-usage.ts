@@ -1,6 +1,6 @@
 import { splitCommand } from "./command-words.js";
-import { parseJson } from "./value.js";
-import { createHash } from "node:crypto";
+import { parseSessionLine } from "./session-lines.js";
+import { createHash, type Hash } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -24,6 +24,7 @@ import {
   sessionOwnsTurn,
   sessionParentThreadId,
   sessionStartedAt,
+  sessionWorkingDirectory,
 } from "./scan-sessions.js";
 import {
   scanProgressUpdatesFromText,
@@ -103,6 +104,9 @@ export function createMessageProjections() {
 
 export class SessionUsage {
   offset = 0;
+  ownerHash?: Hash;
+  ownerBytes = 0;
+  headerDigest?: string;
   decoder = new StringDecoder("utf8");
   pendingLine: string[] = [];
   unreadable = false;
@@ -141,6 +145,15 @@ export class SessionUsage {
     if (observeEvents) this.events = [];
   }
 
+  checkReplayOwner(replay: SessionUsage): boolean {
+    // Missing and short logs can recover. A different header means the
+    // tracked subtotal can no longer be confirmed at this path.
+    if (replay.headerDigest === undefined && !replay.unreadable) return false;
+    if (replay.headerDigest === this.headerDigest) return true;
+    this.unreadable = true;
+    return false;
+  }
+
   recordActivity(value: ScanActivity, source?: SessionActivity["source"]) {
     if (value.kind === "message" || value.kind === "reasoning") {
       const key = `${value.kind}:${value.description}`;
@@ -158,24 +171,31 @@ export function readSessionEvent(
   session: SessionUsage,
   observers?: SessionObservers,
 ): void {
-  if (line.length === 0) return;
-  const event = parseJson(() => line);
-  if (!isRecord(event) || !isRecord(event["payload"])) return;
-  const eventPosition = ++session.eventPosition;
-  const payload = event["payload"];
-  if (event["type"] === "session_meta") {
-    if (session.threadId !== null) {
-      session.replaying = payload["id"] !== session.threadId;
-      session.firstReplayCounter = session.replaying;
-      if (session.replaying) return;
-    } else {
-      if (typeof payload["id"] === "string") session.threadId = payload["id"];
-      if (typeof payload["cwd"] === "string")
-        session.workingDirectory = payload["cwd"];
-      session.startedAt = sessionStartedAt(payload["timestamp"]);
-      session.parentThreadId = sessionParentThreadId(payload);
+  const event = parseSessionLine(line);
+  if (!event) return;
+  const payload = asRecord(event["payload"]);
+  const header = event["type"] === "session_meta";
+  if (session.threadId === null) {
+    // Match log discovery. A later header may be copied from another thread.
+    if (!header || typeof payload?.["id"] !== "string") {
+      session.unreadable = true;
+      return;
     }
-    session.events?.push({ position: eventPosition, value: event });
+    session.threadId = payload["id"];
+    session.headerDigest = digest(line);
+    session.workingDirectory = sessionWorkingDirectory(payload["cwd"]);
+    session.startedAt = sessionStartedAt(payload["timestamp"]);
+    session.parentThreadId = sessionParentThreadId(payload);
+  }
+  if (header) {
+    session.replaying = payload?.["id"] !== session.threadId;
+    session.firstReplayCounter = session.replaying;
+  }
+  if (!payload) return;
+  const eventPosition = ++session.eventPosition;
+  if (header) {
+    if (!session.replaying)
+      session.events?.push({ position: eventPosition, value: event });
     return;
   }
   if (

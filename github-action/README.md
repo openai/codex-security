@@ -468,6 +468,7 @@ A dry run checks local setup and requires `fail-on-severity: none`.
 Use the [required PR check](#scan-pull-requests) to handle skipped scan jobs as
 well as the Action's own results.
 
+The CLI result and required JSON reports must use unique object keys.
 The Action checks that required JSON reports identify the same scan as the CLI
 result. It verifies the saved manifest's target and status and checks that the
 saved finding count matches the CLI result.

@@ -57,6 +57,7 @@ import { readThreatModelPath } from "./artifact-export.js";
 import { scanSkillConfig } from "./scan-skill-paths.js";
 import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
 import { asRecord, isRecord } from "./record.js";
+import { parseUniqueJson } from "./json-keys.js";
 import {
   FindingPatchSchema,
   hasPatchEvidence,
@@ -1776,7 +1777,7 @@ export class CodexSecurity {
       let outcome: PatchOutcome;
       try {
         outcome = patchOutcomeFromResponse(
-          patchResponseSchema.parse(JSON.parse(turn.finalResponse)),
+          patchResponseSchema.parse(parseUniqueJson(turn.finalResponse)),
         );
       } catch (error) {
         // Explain invalid paths without echoing the model's response.

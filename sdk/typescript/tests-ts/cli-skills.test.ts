@@ -1278,8 +1278,17 @@ process.stdout.write(JSON.stringify({
     }
   });
 
+  test("preserves a Unicode character split between string chunks", async () => {
+    const line = jsonLines([completedMessage("answer", "🔒")]);
+    const split = line.indexOf("🔒") + 1;
+    const result = await readSkillCommandOutput(
+      Readable.from([line.slice(0, split), line.slice(split)]),
+    );
+    expect(result.message).toBe("🔒");
+  });
+
   test("reads the last large response across UTF-8 boundaries and retains the retry diagnostic", async () => {
-    const message = "Café 🔒" + "x".repeat(16 * 1024 * 1024);
+    const message = "Café\u2028🔒\u2029" + "x".repeat(16 * 1024 * 1024);
     const retry = "Reconnecting... 2/5";
     async function* events() {
       // An oversized malformed line preceded the valid transcript.

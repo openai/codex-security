@@ -1,13 +1,14 @@
 import { createReadStream } from "node:fs";
 import { readdir } from "node:fs/promises";
 import zlib from "node:zlib";
-import { createInterface } from "node:readline";
+import { jsonLines } from "./json-lines.js";
 import { pipeline, type Transform } from "node:stream";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { bundledPluginRoot } from "./runtime.js";
 import { parseJson } from "./value.js";
 import { asRecord, nodeErrorCode } from "./record.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
 
 export async function* sessionFiles(directory: string): AsyncGenerator<string> {
   let entries;
@@ -31,8 +32,15 @@ export async function* sessionFiles(directory: string): AsyncGenerator<string> {
 }
 
 export function parseSessionLine(line: string | undefined) {
-  if (!line?.trim()) return null;
-  return asRecord(parseJson(() => line));
+  if (!line) return null;
+  const event = asRecord(parseJson(() => line));
+  if (!event) return null;
+  // Skipping a conflicting header can turn copied history into owned activity.
+  assertUniqueJsonKeys(line, "Saved session contains duplicate JSON keys.");
+  // Empty placeholders carry no history. A live writer can still append its header.
+  if (event["type"] === undefined && Object.keys(event).length === 0)
+    return null;
+  return event;
 }
 
 export type HeaderDamage = { error?: Error };
@@ -48,15 +56,13 @@ export async function* sessionLines(
   const file = createReadStream(path);
   const stream =
     decompressor !== null ? pipeline(file, decompressor, () => {}) : file;
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
   try {
-    yield* lines;
+    yield* jsonLines(stream);
   } catch (error) {
     const decodeError = decompressor?.decodeError;
     if (!damage || !decodeError || error !== decodeError) throw error;
     damage.error ??= decodeError;
   } finally {
-    lines.close();
     stream.destroy();
   }
 }

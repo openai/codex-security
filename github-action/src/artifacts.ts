@@ -1,7 +1,7 @@
 import { mkdtemp, chmod, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { asRecord } from './json.ts';
+import { asRecord, parseUniqueJson } from './json.ts';
 import { type Finding, type ReportName, readFinding, readReportFile, type ScanResults } from './results.ts';
 import type { Inputs } from './inputs.ts';
 
@@ -21,7 +21,7 @@ export async function collectReports(result: ScanResults): Promise<Map<ReportNam
     let document;
     let annotations;
     try {
-      document = asRecord(JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(data)));
+      document = asRecord(parseUniqueJson(new TextDecoder('utf-8', {fatal: true}).decode(data)));
       if (name === 'findings.json' && Array.isArray(document?.findings))
         annotations = document.findings.map(item => annotation(readFinding(item)));
     } catch (error) {

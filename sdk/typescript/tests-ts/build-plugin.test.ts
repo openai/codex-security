@@ -167,6 +167,8 @@ describe("bundled plugin build", () => {
       "shared",
       "plugin-files.json",
       "scripts/codex_profile.mjs",
+      "scripts/json-lines.mjs",
+      "scripts/json-lines.d.mts",
       "scripts/codex_profile.d.mts",
       "scripts/codex_session.mjs",
       "scripts/codex_session.d.mts",

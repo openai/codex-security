@@ -1,3 +1,4 @@
+import { parseUniqueJson } from "./json-keys.js";
 import { nodeErrorCode } from "./record.js";
 import { readFile } from "node:fs/promises";
 import { join, posix, win32 } from "node:path";
@@ -189,9 +190,11 @@ function parseRemediationResults(
   operation: "Verification" | "Patch",
 ): unknown {
   try {
-    return JSON.parse(response);
-  } catch {
-    throw new CodexSecurityError(`${operation} results were not valid JSON.`);
+    return parseUniqueJson(response);
+  } catch (cause) {
+    throw new CodexSecurityError(`${operation} results were not valid JSON.`, {
+      cause,
+    });
   }
 }
 

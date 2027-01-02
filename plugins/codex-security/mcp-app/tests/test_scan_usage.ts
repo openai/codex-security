@@ -1,6 +1,7 @@
 import { hash } from "node:crypto";
 import assert from "node:assert/strict";
 import {
+  appendFile,
   mkdir,
   rename,
   rm,
@@ -9,10 +10,11 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
 import { replaceEnvironment } from "./support/environment.ts";
-import { writeJson, writeJsonLine } from "./support/json.ts";
+import { jsonLines, writeJson, writeJsonLine } from "./support/json.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
 import {
   createDeepScan,
@@ -421,6 +423,11 @@ test("state discovery selects numeric versions and literal explicit paths", asyn
   }
 });
 
+function savedUsage(db: DatabaseSync, scanId: string) {
+  const row = db.prepare("SELECT cost_json FROM scans WHERE id=?").get(scanId);
+  return JSON.parse(String(row!.cost_json)).usage;
+}
+
 test("completion usage is tied to its turn, retryable when missing, and immutable after collection", async (t) => {
   const { state, request, command, openDatabase } =
     await createWorkbenchFixture(t);
@@ -445,13 +452,7 @@ test("completion usage is tied to its turn, retryable when missing, and immutabl
   t.after(replaceEnvironment({ CODEX_STATE_DB: path }));
   const finalize = (changes = {}) =>
     finalizeScanUsage(db, state, { ...turn, scanId, ...changes });
-  const saved = () =>
-    JSON.parse(
-      String(
-        db.prepare("SELECT cost_json FROM scans WHERE id=?").get(scanId)!
-          .cost_json,
-      ),
-    ).usage;
+  const saved = () => savedUsage(db, scanId);
   await assert.rejects(
     finalize({ turnId: "other" }),
     /different completion turn/,
@@ -508,6 +509,80 @@ test("completion usage is tied to its turn, retryable when missing, and immutabl
   await finalize();
   assert.deepEqual(saved(), usage);
 });
+
+for (const [when, beforeAbort, expected] of [
+  ["only after restart", false, 12],
+  ["before and after restart", true, 24],
+] as const) {
+  test(`resumed turn saves receipts ${when}`, async (t) => {
+    const { state, registerDraft, command, openDatabase } =
+      await createWorkbenchFixture(t);
+    const { scanId } = await registerDraft("resumed");
+    const turn = { threadId: "owner", turnId: "turn" };
+    const owner = { scanId, threadId: turn.threadId };
+    await command("set-scan-thread", owner);
+    const index = join(state, "state.sqlite");
+    t.after(replaceEnvironment({ CODEX_STATE_DB: index }));
+    const timestamp = new Date().toISOString();
+    const { scan } = await command("complete-scan", { scanId, ...turn });
+    assert.equal(scan.usage.completion.finalized, false);
+
+    // Index the rollout after completion so a saved subtotal cannot mask a loss.
+    const path = join(state, "owner.jsonl");
+    openSessionIndex(t, index)
+      .prepare("INSERT INTO threads(id,rollout_path) VALUES (?,?)")
+      .run(owner.threadId, path);
+    const task = (type: string, turn_id = turn.turnId) => ({
+      timestamp,
+      type: "event_msg",
+      payload: { type, turn_id },
+    });
+    const receipt = (response_id: string, turn_id = turn.turnId) => ({
+      timestamp,
+      type: "token_usage_record",
+      payload: {
+        thread_id: owner.threadId,
+        turn_id,
+        response_id,
+        usage: counts(12),
+      },
+    });
+    await writeFile(
+      path,
+      jsonLines([
+        { type: "session_meta", payload: { id: owner.threadId } },
+        task("task_started"),
+        ...(beforeAbort ? [receipt("first")] : []),
+        task("turn_aborted"),
+        task("task_started"),
+        receipt("resumed"),
+        task("task_complete"),
+      ]),
+    );
+    const live = await command("read-scan-usage", owner);
+    assert.equal(live.totalTokens, expected);
+    // Even with identical timestamps the next start closes this turn's window.
+    await appendFile(
+      path,
+      jsonLines([
+        task("task_started", "other"),
+        receipt("unrelated", "other"),
+        receipt("too-late"),
+      ]),
+    );
+    const db = openDatabase();
+    const finalize = () => command("finalize-scan-usage", { scanId, ...turn });
+    const result = await finalize();
+    const usage = savedUsage(db, scanId);
+    assert.equal(usage.totalTokens, expected);
+    assert.equal(usage.coverage, "partial");
+    assert.deepEqual(usage.warnings, ["turn_interrupted"]);
+    assert.deepEqual(usage.completion, { ...turn, finalized: true });
+    assert.deepEqual(result.scan.usage, usage);
+    assert.deepEqual((await finalize()).scan.usage, usage);
+    assert.deepEqual(savedUsage(db, scanId), usage);
+  });
+}
 
 test("worker attempts resolve saved receipt directory gaps", async () => {
   const saved = {

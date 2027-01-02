@@ -12,7 +12,7 @@ const sdkTest = /^sdk\/typescript\/tests-ts\/.*\.m?ts$/;
 const actionFiles =
   /^(?:action\.yml|github-action\/(?:README\.md|(?:runtime\/)?package(?:-lock)?\.json|dist\/(?:index|post)\.cjs|(?:src|scripts|tests)\/[^/]+\.(?:mjs|ts)))$/;
 const actionSource =
-  /^(?:sdk\/typescript\/src\/git-remote|plugins\/codex-security\/mcp-app\/src\/models)\.ts$/;
+  /^(?:sdk\/typescript\/src\/git-remote|plugins\/codex-security\/mcp-app\/src\/(?:models|json-keys))\.ts$/;
 const evalFiles =
   /^evals\/(?:(?:dependency-validation|package-application-mapping)\/.+|standard-time-budget\/(?:[^/]+\.mts|experiment\.json|README\.md)|triage-finding\/(?:package\.json|pnpm-lock\.yaml|README\.md|(?:assertions|scripts)\/[^/]+\.mts))$/;
 

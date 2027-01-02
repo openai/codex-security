@@ -1,5 +1,6 @@
 import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { DuplicateJsonKey } from "./json-keys.js";
 import {
   firstNativeSessionLine,
   type HeaderDamage,
@@ -17,6 +18,7 @@ import {
   sessionOwnsTurn,
   sessionParentThreadId,
   sessionStartedAt,
+  sessionWorkingDirectory,
 } from "./scan-sessions.js";
 import { compareTimestamps } from "./timestamps.js";
 import { archiveSource } from "./scan-archive-path.js";
@@ -145,8 +147,7 @@ function sessionIdentity(
     startedAt: sessionStartedAt(metadata["timestamp"]),
     timestamp:
       typeof metadata["timestamp"] === "string" ? metadata["timestamp"] : null,
-    workingDirectory:
-      typeof metadata["cwd"] === "string" ? metadata["cwd"] : null,
+    workingDirectory: sessionWorkingDirectory(metadata["cwd"]),
     path,
   };
 }
@@ -320,23 +321,26 @@ export async function readScanLogs(options: ScanLogOptions) {
     let inTurn = false;
     let first = true;
     for await (const event of sessionEvents(session.path)) {
+      // Reopening the path can reach another rollout. Only later headers
+      // on this stream can represent copied history from a different owner.
       if (first) {
-        first = false;
         if (!isDeepStrictEqual(sessionIdentity(session.path, event), session))
           throw new CodexSecurityError(
             "Saved log ownership changed during export.",
           );
+        first = false;
       }
       const payload = asRecord(event["payload"]);
-      if (event["type"] === "session_meta" && payload)
-        replaying = payload["id"] !== threadId;
+      if (event["type"] === "session_meta")
+        replaying = payload?.["id"] !== threadId;
       const message = event["type"] === "event_msg" ? payload : undefined;
       const taskEnded =
         message?.["type"] === "task_complete" ||
         message?.["type"] === "turn_aborted";
       const timestamp = event["timestamp"];
       if (message?.["type"] === "task_started") {
-        if (replaying && !sessionOwnsTurn(session, message)) continue;
+        if (replaying && !sessionOwnsTurn(session, message, timestamp))
+          continue;
         if (startsAfterCompletion(timestamp, end)) break;
         replaying = false;
         inTurn = true;
@@ -429,10 +433,15 @@ async function extendsSessionLog(
 }
 
 async function firstSessionEvent(path: string, damage: HeaderDamage) {
-  const event = parseSessionLine(await firstNativeSessionLine(path));
-  if (event) return event;
-  // Also handles metadata split across frames and malformed prefix lines.
-  for await (const event of sessionEvents(path, damage)) return event;
+  try {
+    const event = parseSessionLine(await firstNativeSessionLine(path));
+    if (event) return event;
+    // Also handles metadata split across frames and malformed prefix lines.
+    for await (const event of sessionEvents(path, damage)) return event;
+  } catch (error) {
+    if (!(error instanceof DuplicateJsonKey)) throw error;
+    damage.error ??= error;
+  }
 }
 
 async function* sessionEvents(path: string, damage?: HeaderDamage) {

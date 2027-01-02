@@ -692,6 +692,11 @@ describe("saved scan logs", () => {
         { type: "session_meta", payload: { id: "parent", timestamp: start } },
         turn(Date.parse(start) / 1_000),
         legacyMessage("private"),
+        {
+          ...turn(Math.floor(Date.parse(startedAt) / 1_000)),
+          timestamp: "2026-08-11T12:02:00.100Z",
+        },
+        legacyMessage("before worker start"),
         ...owned,
       ],
       { parent: "parent", timestamp: startedAt },
