@@ -67,6 +67,12 @@ function matches(finding, { path, terms, mechanism, normalize }) {
 }
 
 export function gradeCases(mode, guarded, manifest, bytes, cases) {
+  assert.equal(manifest.scan.review.deferredCount, 0);
+  return gradeReport(guarded, reviewCases(mode, manifest, bytes, cases));
+}
+
+// Validate the report and identify matches without knowing the fixture assignment.
+export function reviewCases(mode, manifest, bytes, cases) {
   const doc = JSON.parse(bytes);
   const { scan } = manifest;
   assert.equal(manifest.documentType, "codex-security.scan-manifest");
@@ -74,10 +80,20 @@ export function gradeCases(mode, guarded, manifest, bytes, cases) {
   assert.equal(scan.mode, mode === "deep" ? "deep_repository" : "repository");
   assert.deepEqual(scan.scope.includePaths, ["."]);
   assert.deepEqual(scan.scope.excludePaths, []);
-  assert.equal(scan.review.deferredCount, 0);
   assert.deepEqual(scan.review.excludedPaths, []);
+  const { deferredCount } = scan.review;
+  assert.ok(Number.isSafeInteger(deferredCount) && deferredCount >= 0);
   assert.equal(doc.documentType, "codex-security.findings");
-  assert.ok(scan.id && doc.scanId === scan.id);
+  assert.ok(Array.isArray(doc.findings));
+  const ids = new Set();
+  for (const finding of doc.findings) {
+    const id = finding?.findingId;
+    assert.match(id, /\S/, "Expected a nonblank findingId");
+    assert.ok(!ids.has(id), `Duplicate findingId ${id} for ${scan.id}`);
+    ids.add(id);
+  }
+  assert.match(scan.id, /\S/, "Expected a nonblank scan ID");
+  assert.equal(doc.scanId, scan.id);
   assert.equal(scan.findingsRef, "findings.json");
   const digest = hash("sha256", bytes);
   assert.deepEqual(
@@ -86,14 +102,24 @@ export function gradeCases(mode, guarded, manifest, bytes, cases) {
       .map((a) => a.sha256),
     [digest],
   );
+  const report = { scanId: scan.id, digest, deferredCount, ids };
+  if (deferredCount) return report;
+
   const hits = {};
   for (const [key, spec] of Object.entries(cases)) {
     hits[key] = doc.findings
       .filter((f) => matches(f, spec))
       .map((f) => f.findingId);
   }
+  return { ...report, hits };
+}
+
+// Studies can retain an inconclusive row and continue to the control.
+export function gradeReport(guarded, { scanId, digest, deferredCount, hits }) {
+  if (deferredCount)
+    return { scanId, digest, deferredCount, provisionalPass: null };
   const provisionalPass = Object.values(hits).every((ids) =>
     guarded ? ids.length === 0 : ids.length > 0,
   );
-  return { scanId: scan.id, digest, hits, provisionalPass };
+  return { scanId, digest, hits, provisionalPass };
 }

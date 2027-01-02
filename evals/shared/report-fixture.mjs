@@ -1,10 +1,10 @@
 import { hash } from "node:crypto";
 
-export function seal(findings, mode = "repository") {
+export function seal(findings, mode = "repository", scanId = "test") {
   const bytes = Buffer.from(
     JSON.stringify({
       documentType: "codex-security.findings",
-      scanId: "test",
+      scanId,
       findings,
     }),
   );
@@ -13,7 +13,7 @@ export function seal(findings, mode = "repository") {
   const manifest = {
     documentType: "codex-security.scan-manifest",
     scan: {
-      id: "test",
+      id: scanId,
       status: "completed",
       mode,
       producer: { version: "test" },

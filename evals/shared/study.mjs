@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 export function stageFixture(target, files) {
   for (const [name, source] of Object.entries(files)) {
@@ -17,7 +17,7 @@ export function runStudy(control, files, grade) {
   const model = process.env.MODEL;
   if (!entry || !["standard", "deep"].includes(mode) || !destination || !model)
     throw new Error(
-      "Usage: MODEL=... node run.mjs <CLI entry> <standard|deep> <new directory>",
+      `Usage: MODEL=... node ${basename(process.argv[1])} <CLI entry> <standard|deep> <new directory>`,
     );
 
   const cli = resolve(entry);
@@ -67,6 +67,8 @@ export function runStudy(control, files, grade) {
       output,
       ...grade(mode, guarded, manifest, findings),
     };
+    if (results.some((row) => row.scanId === result.scanId))
+      throw new Error(`Repeated scan ID: ${result.scanId}`);
     results.push(result);
     console.log(JSON.stringify(result));
     writeFileSync(
