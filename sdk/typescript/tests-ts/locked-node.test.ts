@@ -73,22 +73,27 @@ test("npm v1 reads a release from a registry tarball URL in the version", () => 
   const lock = JSON.stringify({
     lockfileVersion: 1,
     dependencies: {
-      esprima: {
-        version: "https://registry.npmjs.org/esprima/-/esprima-4.0.0.tgz",
-      },
+      esprima: tarball("esprima/-/esprima-4.0.0.tgz"),
       "@lib/codec": {
         version: "http://example.org/npm/@lib/codec/-/codec-2.0.0-rc.1.tgz",
       },
-      fetch: {
-        version: "https://registry.npmjs.org/@lib/fetch/-/fetch-2.6.7.tgz",
+      fetch: tarball("@lib/fetch/-/fetch-2.6.7.tgz"),
+      "@lib/cdn": {
+        version:
+          "https://cdn.npmmirror.com/packages/@lib%2Fcdn/1.2.3/cdn-1.2.3.tgz",
       },
       "@lib/mirror": tarball("@lib/mirror/download/@lib/mirror-1.2.3.tgz"),
       scoped: tarball("@lib/%2e/parser/-/parser-1.0.0.tgz"),
       repeated: tarball("@lib/tool/-/@lib/tool-1.2.3.tgz"),
       encoded: tarball("%40scope%2Fmod/-/%40scope%2Fmod-1.2.3.tgz"),
+      same: tarball(
+        "@lib%2Fcodec/-/codec-1.2.3.tgz",
+        "https://example.org/@lib%2Fcodec/-/codec-1.2.3.tgz",
+      ),
       prefix: tarball("@tenant%2Froot/mod/-/mod-1.2.3.tgz"),
       wrongScope: tarball("%40scope%2Fmod/-/%40fork%2Fmod-1.2.4.tgz"),
       conflicting: tarball("@lib/tool/-/@fork/tool-1.2.4.tgz"),
+      traversal: tarball("mod/@fork%2F../-/mod-1.0.0.tgz"),
       malformed: tarball("%%34%30lib/tool/-/tool-1.2.5.tgz"),
       ambiguous: tarball("@fork//codec/-/codec-1.0.0.tgz"),
       invalid: { version: "https://bad host/invalid/-/invalid-1.0.0.tgz" },
@@ -101,10 +106,12 @@ test("npm v1 reads a release from a registry tarball URL in the version", () => 
     { ecosystem: "npm", name: "esprima", version: "4.0.0" },
     { ecosystem: "npm", name: "@lib/codec", version: "2.0.0-rc.1" },
     { ecosystem: "npm", name: "@lib/fetch", version: "2.6.7" },
+    { ecosystem: "npm", name: "@lib/cdn", version: "1.2.3" },
     { ecosystem: "npm", name: "@lib/mirror", version: "1.2.3" },
     { ecosystem: "npm", name: "@lib/parser", version: "1.0.0" },
     { ecosystem: "npm", name: "@lib/tool", version: "1.2.3" },
     { ecosystem: "npm", name: "@scope/mod", version: "1.2.3" },
+    { ecosystem: "npm", name: "@lib/codec", version: "1.2.3" },
   ]);
 });
 
