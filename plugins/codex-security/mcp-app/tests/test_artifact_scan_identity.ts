@@ -1799,7 +1799,7 @@ test("numbered candidates distinguish titles and locations independent of order"
   });
   const anchor = (...rows: object[]) =>
     draftApi.buildFindings(rows)[0].identity.anchor;
-  const ids = ["7", "#2", " Finding #3 ", "xss-1", "候选-1", "w1-CAND-1"];
+  const ids = ["7", "#2", " [Finding #3] ", "xss-1", "候选-1", "w1-CAND-1"];
   for (const id of ids)
     assert.notEqual(anchor(row(id)), anchor(row(id, "Search")));
   const hashed = ["candidate-df40069928449289", "candidate-4006992844928912"];
@@ -1809,6 +1809,7 @@ test("numbered candidates distinguish titles and locations independent of order"
   const first = row("CAND-001");
   const second = row("CAND-002");
   assert.notEqual(anchor(first), anchor(second));
+  assert.notEqual(anchor(row("CAND-١")), anchor(row("CAND-٢")));
   assert.equal(anchor(second), anchor(second, first));
   const at = (...locations: object[]) => anchor({ ...first, locations });
   const a = { path: "a.ts", startLine: 1 };

@@ -3085,9 +3085,12 @@ function reconcileStandardCandidates(
               !other.identity &&
               other.ruleId === row.ruleId &&
               findingIdentityCandidate(other) === wrong &&
-              other.provenance.workerId === row.provenance.workerId &&
+              isDeepStrictEqual(
+                other.provenance.workerId,
+                row.provenance.workerId,
+              ) &&
               !trackingId(other) &&
-              matchesAnchor(candidateAnchor(other)) &&
+              candidateAnchors(other).some(matchesAnchor) &&
               retainsFinding(row, other),
           ));
       if (
@@ -3371,9 +3374,10 @@ export function preserveFindingDetails(
     provenance[field] = values;
   }
   if (!containsSavedFinding(current, previous)) {
+    const original = savedRevision(provenance, previous);
     provenance.previousFindings = exactUnion(
       asArray(provenance.previousFindings),
-      [savedRevision(provenance, previous)],
+      [original],
     );
   }
 }
@@ -3910,16 +3914,18 @@ function buildScope(
 
 // Counters can refer to a different bug in the next scan, even within one
 // worker. Bind them to the evidence so an old dismissal cannot follow them.
-function candidateAnchor(row: JsonObject) {
+function candidateAnchors(row: JsonObject): [string, ...string[]] {
   const id = findingIdentityCandidate(row);
-  if (!id) return row.title as string;
+  if (!id) return [row.title as string];
   const counter =
-    /^(?:\P{N}*|.*(?:candidate|cand|finding)[^\p{L}\p{N}]*)\p{N}+\s*$/iu;
+    /^(?:\P{N}*|.*(?:candidate|cand|finding)[^\p{L}\p{N}]*)\p{N}+[^\p{L}\p{N}]*$/iu;
   // The normalizer generates candidate-<16 hex digits>.
-  if (!counter.test(id) || /^candidate-[0-9a-f]{16}$/iu.test(id)) return id;
+  if (!counter.test(id) || /^candidate-[0-9a-f]{16}$/iu.test(id)) return [id];
   const sites = locationKeys(row.locations as Finding["locations"]);
-  const digest = sha256Text(JSON.stringify([row.title, sites]));
-  return `${id}-${digest.slice(0, 16)}`;
+  const anchor = (...extra: string[]) =>
+    `${id}-${sha256Text(JSON.stringify([row.title, sites, ...extra])).slice(0, 16)}`;
+  // The ASCII slug drops non-ASCII digits. Keep the old digest for replay only.
+  return /(?![0-9])\p{N}/u.test(id) ? [anchor(id), anchor()] : [anchor()];
 }
 
 export function buildFindings<Row extends JsonObject>(
@@ -3933,7 +3939,7 @@ export function buildFindings<Row extends JsonObject>(
     const supplied = finding.identity as Finding["identity"] | undefined;
     const anchor =
       supplied === undefined
-        ? semanticIdentifier(candidateAnchor(finding), fallback)
+        ? semanticIdentifier(candidateAnchors(finding)[0], fallback)
         : supplied.anchor;
     const key = `${finding.ruleId}\0${anchor}`;
     counts.set(key, (counts.get(key) ?? 0) + 1);

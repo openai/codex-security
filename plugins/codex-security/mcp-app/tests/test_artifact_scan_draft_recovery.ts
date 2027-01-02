@@ -480,19 +480,21 @@ test("a conflicting checkpoint cannot vouch for its own revised evidence", async
 });
 
 const movedDrafts = ["relocated", "hoisted", "unsourced", "unrelated"];
-const retitled = ["retitled", "reportId", "ledgerRowId"];
-for (const variant of ["current", "legacy", ...retitled, ...movedDrafts])
+const retitled = ["retitled", "reportId", "ledgerRowId", "worker"];
+const archived = ["legacy", "unicode"];
+for (const variant of ["current", ...archived, ...retitled, ...movedDrafts])
   test(`task reassigned to a numbered candidate: ${variant} evidence`, async (t) => {
     const f = await fixture(t, "standard");
     const task = (candidateId: string) => ({
       deferred: [{ id: "review", ...generic, candidate: { candidateId } }],
     });
-    const saves = ["CAND-001", "CAND-003"];
+    const next = variant === "unicode" ? "CAND-٣" : "CAND-003";
+    const saves = ["CAND-001", next];
     const moved = movedDrafts.includes(variant);
     const source = { id: "source:0", finding: findingFor("source") };
     const tracking = variant === "reportId" || variant === "ledgerRowId";
     const revised = retitled.includes(variant) || moved;
-    if (revised) saves.push("CAND-003", "CAND-001");
+    if (revised) saves.push(next, "CAND-001");
     const published: FixtureFinding[] = [];
     for (const [i, id] of saves.entries()) {
       const title = i < 2 ? "Missing check" : "Missing owner check";
@@ -500,11 +502,15 @@ for (const variant of ["current", "legacy", ...retitled, ...movedDrafts])
       if (variant === "hoisted" || (variant === "unsourced" && i < 2))
         row.provenance.sourceFindings = [source];
       if (moved && i >= 2) row.locations[0]!.startLine = 2;
+      if (variant === "worker") row.provenance.workerId = { id: "reviewer" };
       if (tracking && i >= 2) row.extensions = { [variant]: "detail" };
       const review = i === 0 ? task(id) : {};
       const draft = { ...f.draft(review), findings: [row] };
-      if (variant === "legacy") {
-        published.push({ ...row, identity: { anchor: id.toLowerCase() } });
+      if (archived.includes(variant)) {
+        // Earlier numbered anchors hashed only the title and source ranges.
+        const anchor =
+          id === "CAND-٣" ? "cand---3c364284cc4b0193" : id.toLowerCase();
+        published.push({ ...row, identity: { anchor } });
         await f.checkpoint(draft);
         const projection = f.draft({ ...review, mode: "repository" });
         await f.checkpoint({ ...projection, findings: published });
@@ -522,12 +528,12 @@ for (const variant of ["current", "legacy", ...retitled, ...movedDrafts])
         findings: rows,
       });
       await assert.rejects(
-        f.writeReviewState(task("CAND-003")),
+        f.writeReviewState(task(next)),
         /ambiguous saved candidate identity/,
       );
       return;
     }
-    await f.writeReviewState(task("CAND-003"));
+    await f.writeReviewState(task(next));
     const { findings } = await readJson(f.findingsPath);
     assert.equal(findings.length, 1);
     const title = revised ? "Missing owner check" : "Missing check";
