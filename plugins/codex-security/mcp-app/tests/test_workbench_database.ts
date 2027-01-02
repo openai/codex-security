@@ -1,13 +1,15 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { replaceEnvironment } from "./support/environment.ts";
 import { workbenchPath } from "./support/commands.ts";
 import { backfillTargets } from "../src/workbench/repository-migrations.ts";
-const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 import { createHash } from "node:crypto";
+import { statSync } from "node:fs";
 import { chmod, mkdir, readFile, stat, symlink } from "node:fs/promises";
 import { join, normalize } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { after, test, type TestContext } from "node:test";
+import { test, type TestContext } from "node:test";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
 import {
   applyMigrations,
@@ -16,11 +18,12 @@ import {
   openRaw,
 } from "./workbench-database-fixture.ts";
 import { upgradeFile } from "./support/upgrade.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import workbenchMigrations from "../../shared/workbench-migrations.json" with { type: "json" };
 import type * as Database from "../src/workbench/database.ts";
 import type * as Migrations from "../src/workbench/migrations.ts";
 
+const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 const { openWorkbenchDatabase, databaseInfo } = (await importSource(
   "src/workbench/database.ts",
   {
@@ -38,8 +41,7 @@ const historicalRepositoryMigrations: readonly Migrations.Migration[] =
       "utf8",
     ),
   );
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 
 function memory(t: TestContext, version?: number) {
   const database = openRaw(t);
@@ -294,6 +296,30 @@ test("opens a private WAL database at the configured state path", async () => {
   if (process.platform !== "win32")
     assert.equal((await stat(override)).mode & 0o777, 0o755);
 });
+
+test(
+  "a new workbench database is private when SQLite first opens it",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const state = await temporary.create("workbench-creation-");
+    await chmod(state, 0o755);
+    const mask = process.umask(0o022);
+    t.after(() => process.umask(mask));
+    t.mock.method(
+      process.getBuiltinModule("node:sqlite"),
+      "DatabaseSync",
+      function (path: string) {
+        assert.equal(statSync(path).mode & 0o777, 0o600);
+        throw new Error("connection failed");
+      },
+    );
+    await assert.rejects(databaseInfo(state), /connection failed/);
+    assert.equal(
+      statSync(join(state, "workbench.sqlite3")).mode & 0o777,
+      0o600,
+    );
+  },
+);
 
 test("log completion migration leaves legacy terminal boundaries unknown", (t) => {
   const database = memory(t, 49);
@@ -610,13 +636,19 @@ test("configured directory links create missing destinations privately", async (
 test(
   "an ASCII state alias opens its raw-byte POSIX target without changing a sibling database",
   { skip: process.platform === "win32" },
-  async () => {
+  async (t) => {
     const directory = await temporary.create("workbench-raw-target-");
     const target = Buffer.concat([
       Buffer.from(directory + "/state-"),
       Buffer.from([0xff]),
     ]);
-    await mkdir(target);
+    try {
+      await mkdir(target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EILSEQ")
+        return t.skip("Filesystem rejects non-UTF-8 directory names");
+      throw error;
+    }
     const alias = join(directory, "alias");
     await symlink(target, alias);
     const sibling = join(directory, "state-\ufffd");
@@ -989,7 +1021,11 @@ test("recorded additive migrations restore missing columns and configured error 
   database.exec(`INSERT INTO deep_scan_runs (scan_id, schema_version, workflow_version, status, phase,
     workers, subagents, stop_after_no_new, max_discovery_runs, created_at, updated_at)
     VALUES ('scan', 1, 'v1', 'running', 'discovery', 1, 0, 7, 10, 'created', 'updated')`);
-  for (const version of [27, 28, 31, 32, 47, 54, 55, 58, 59, 60, 61])
+  database.exec(`INSERT INTO deep_scan_workers (id, scan_id, kind, status,
+    prompt_path, artifact_dir, error_message, created_at, updated_at)
+    VALUES ('worker', 'scan', 'discovery', 'canceled', 'prompt', 'dir',
+      'coordinator_shutdown: cli_interrupted', 'created', 'updated')`);
+  for (const version of [27, 28, 31, 32, 47, 54, 55, 58, 59, 60, 61, 94])
     database
       .prepare("INSERT INTO schema_migrations VALUES (?, ?, 'original')")
       .run(
@@ -1010,6 +1046,11 @@ test("recorded additive migrations restore missing columns and configured error 
       .some((column) => column.name === "rubric_binding_json"),
   );
   assertRow(database, "workspaces", { deep_scan_config_json: null });
+  assertRow(database, "deep_scan_workers", {
+    error_message: "coordinator_shutdown: cli_interrupted",
+    stop_reason: null,
+    recovered_at: null,
+  });
   assertRow(database, "deep_scan_runs", {
     service_tier: null,
     terminal_reviewed_surface_count: null,
@@ -1313,34 +1354,31 @@ test("repairs completion sequences without losing recorded order or fractional p
   assert.equal(next.get()!.completion_sequence, 9007199254741000n);
 });
 
-test("partial target schemas are repaired even when a checkout is missing", (t) => {
+test("history repairs a lost workspace column and a dangling target without the checkout", (t) => {
   const database = memory(t, 72);
   database.exec(`
     INSERT INTO security_targets (id, current_path, display_name, created_at, updated_at)
       VALUES ('unscanned','/synthetic/repository','repository','created','updated');
+    INSERT INTO workspaces (id, target_path, created_at, updated_at)
+      VALUES ('workspace','/synthetic/repository','created','updated');
     ALTER TABLE workspaces DROP COLUMN target_id;
     DROP INDEX scans_by_target;
     DELETE FROM schema_migrations WHERE version=16;
   `);
-  function applyAndCheck() {
-    applyMigrations(database);
-    assertMigrationNames(database, 16, 67);
-    assert.ok(
-      database
-        .prepare("SELECT 1 FROM sqlite_master WHERE name='scans_by_target'")
-        .get(),
-    );
-    assert.ok(
-      database
-        .prepare(
-          "SELECT 1 FROM pragma_table_info('workspaces') WHERE name='target_id'",
-        )
-        .get(),
-    );
-  }
-  applyAndCheck();
-  database.exec("DELETE FROM security_targets");
-  applyAndCheck();
+  applyMigrations(database);
+  assertMigrationNames(database, 16, 67);
+  const binding =
+    "workspaces JOIN security_targets ON target_id=security_targets.id";
+  assertRow(database, binding, { target_id: "unscanned" });
+  assertRow(database, "pragma_index_info('scans_by_target') WHERE seqno=0", {
+    name: "target_id",
+  });
+
+  database.exec(
+    "PRAGMA foreign_keys=OFF; DELETE FROM security_targets; PRAGMA foreign_keys=ON",
+  );
+  applyMigrations(database);
+  assertRow(database, binding, { current_path: "/synthetic/repository" });
 });
 
 test("Node installs additive evidence columns without overwriting partially recorded values", (t) => {
@@ -1375,6 +1413,67 @@ test("Node installs additive evidence columns without overwriting partially reco
     "0",
   );
 });
+
+test("Python session previews free slots 83 and 84 and retain only explicit links", (t) => {
+  const db = memory(t, 82);
+  insertScan(db);
+  db.exec(`
+    INSERT INTO schema_migrations VALUES (83,'retain scan rollout session identities','preview'),
+      (84,'retain scan rollout session identities','preview');
+    CREATE TABLE scan_rollout_sessions (scan_id, thread_id, parent_thread_id, recorded);
+    INSERT INTO scan_rollout_sessions VALUES ('scan','inferred','owner',0);
+    CREATE TABLE scan_session_links (
+      scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+      thread_id TEXT NOT NULL, parent_thread_id TEXT,
+      validator INTEGER NOT NULL CHECK (validator IN (0, 1)),
+      PRIMARY KEY (scan_id, thread_id)
+    );
+    INSERT INTO scan_session_links VALUES ('scan','child','owner',1);
+  `);
+  applyMigrations(db);
+  db.exec("INSERT INTO scan_session_links VALUES ('scan','next','owner')");
+  applyMigrations(db);
+  assertMigrationNames(db, 83, 84, 87, 94, 95);
+  assert.equal(storedValue(db, "legacy_scan_session_links", "validator"), 1);
+  const links = db.prepare(
+    "SELECT scan_id, thread_id, parent_thread_id FROM scan_session_links ORDER BY thread_id",
+  );
+  assert.deepEqual(links.all().map(Object.values), [
+    ["scan", "child", "owner"],
+    ["scan", "next", "owner"],
+  ]);
+});
+
+for (const preview of [86, 92, 94]) {
+  test(`session preview ${preview} coexists with worker recovery and instruction digests`, (t) => {
+    const db = memory(t, preview === 94 ? 93 : 94);
+    insertScan(db);
+    db.exec("UPDATE scans SET instruction_digest='original'");
+    const sessions = migrations.find(({ version }) => version === 95)!;
+    db.exec(sessions.statements.join("\n"));
+    db.exec("INSERT INTO scan_session_links VALUES ('scan','worker','owner')");
+    db.prepare(
+      "INSERT OR REPLACE INTO schema_migrations VALUES (?, ?, 'preview')",
+    ).run(preview, sessions.name);
+    // Reopening with the earlier preview could leave both receipts.
+    if (preview === 92)
+      db.exec(
+        "UPDATE schema_migrations SET name='retain scan session relationships' WHERE version=86",
+      );
+    applyMigrations(db);
+    applyMigrations(db);
+    assertMigrationNames(db, 86, 92, 93, 94, 95);
+    assert.equal(migrationRecord(db, 95)?.applied_at, "preview");
+    db.prepare("SELECT stop_reason, recovered_at FROM deep_scan_workers");
+    assert.equal(storedValue(db, "scans", "instruction_digest"), "original");
+    assert.equal(
+      storedValue(db, "scan_session_links", "parent_thread_id"),
+      "owner",
+    );
+    db.exec("DELETE FROM scans WHERE id='scan'");
+    assert.equal(rowCount(db, "scan_session_links"), 0);
+  });
+}
 
 test("dependency review previews preserve the opt-in without skipping the macOS backfill", (t) => {
   const database = memory(t, 83);
@@ -1544,12 +1643,11 @@ test("Node repository migration-label collisions roll back without changing stor
 });
 
 test("database-info upgrades a linked repository's stored43 history without losing scan visibility", async (t) => {
-  const prior = process.env.CODEX_SECURITY_GIT;
-  process.env.CODEX_SECURITY_GIT = "/usr/bin/git";
-  t.after(() => {
-    if (prior === undefined) delete process.env.CODEX_SECURITY_GIT;
-    else process.env.CODEX_SECURITY_GIT = prior;
-  });
+  const git =
+    process.platform === "win32"
+      ? join(process.env.ProgramFiles!, "Git", "cmd", "git.exe")
+      : "/usr/bin/git";
+  t.after(replaceEnvironment({ CODEX_SECURITY_GIT: git }));
   const directory = await temporary.create("workbench-linked-upgrade-");
   const databasePath = join(directory, "workbench.sqlite3");
   const repository = join(directory, "repository");
@@ -1560,29 +1658,9 @@ test("database-info upgrades a linked repository's stored43 history without losi
   database.exec(
     "INSERT INTO scan_progress (scan_id,updated_at) VALUES ('scan','updated')",
   );
-  execFileSync("git", ["init", "-q", repository]);
-  execFileSync("git", [
-    "-C",
-    repository,
-    "-c",
-    "user.name=Fixture",
-    "-c",
-    "user.email=fixture@example.invalid",
-    "commit",
-    "-q",
-    "--allow-empty",
-    "-m",
-    "fixture",
-  ]);
-  execFileSync("git", [
-    "-C",
-    repository,
-    "worktree",
-    "add",
-    "-q",
-    "--detach",
-    linked,
-  ]);
+  fixtureGit(directory, ["init", "-q", repository]);
+  fixtureGit(repository, ["commit", "--allow-empty", "-qm", "fixture"]);
+  fixtureGit(repository, ["worktree", "add", "-q", "--detach", linked]);
   const timestamp = new Date().toISOString();
   const metadata = await stat(repository, { bigint: true });
   database
@@ -1605,7 +1683,11 @@ test("database-info upgrades a linked repository's stored43 history without losi
     .prepare("INSERT INTO schema_migrations VALUES (?,?,?)")
     .run(migration.version, migration.name, "original");
   backfillTargets(database);
-  const details = gitGeneration(repository, "/usr/bin/git", "/usr/bin/stat");
+  const details = gitGeneration(
+    repository,
+    git,
+    process.platform === "linux" ? "/usr/bin/stat" : undefined,
+  );
   assert.ok(details);
   database
     .prepare("UPDATE security_targets SET repository_identity=?")

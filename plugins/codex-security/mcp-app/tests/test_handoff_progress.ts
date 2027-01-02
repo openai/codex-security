@@ -1,16 +1,15 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { after, test, type TestContext } from "node:test";
+import { test, type TestContext } from "node:test";
 import {
   migrations,
   migrationsThrough,
   open,
 } from "./workbench-database-fixture.ts";
 import { upgradeFile } from "./support/upgrade.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 
 async function history(t: TestContext, version: number, foreignKeys = false) {
   const dir = await temporary.create("workbench-repair-");

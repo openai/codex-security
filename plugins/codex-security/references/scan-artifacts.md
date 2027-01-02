@@ -30,13 +30,13 @@ Follow `artifact-storage.md` for storage selection, file authoring and shared th
 
 ### Compact Deep And Workbench-Backed Diff Discovery
 
-Workbench-owned and SDK-owned Standard scans submit findings and coverage through the bound `record_codex_security_scan_draft` tool. SDK scans without the bound tool use the [file handoff](../skills/security-scan/references/sdk-files.md). Workbench-backed diff scans use the compact artifacts described below.
+Workbench-owned and SDK-owned Standard scans submit findings and coverage through the bound `record_codex_security_scan_draft` tool. SDK scans without the bound tool use the file handoff in `$codex-security:security-scan` at `references/sdk-files.md`. Workbench-backed diff scans use the compact artifacts described below.
 
 Deep Scan runs Standard audits. Each worker saves findings and pending review work with `complete: false`, then submits its final result through `record_codex_security_scan_draft`. Worker checkpoints survive retries, cancellation and failure.
 
 After each batch the host compares the repairs described in the reports. It checks disputed pairs that share an assigned repair, or cite overlapping code when a repair could not be assigned. It merges such a pair only when one narrow edit covers both reports in full and each supplies supporting code. A finding with an additional faulty operation or insufficient evidence stays separate. Each original finding and its citations stay in the saved union. The host records comparison failures and keeps unresolved reports. It writes the parent’s unsealed `scan-manifest.json` and `findings.json` with the accepted results and their review state. If the deadline arrives before a worker finishes, the parent retains the reason and any saved findings or pending review. See `scan-contract.md` for field definitions.
 
-The [compact diff phase contracts](../skills/security-diff-scan/references/compact-phases.md) describe the candidate batch tools. The tools maintain one shared `<discovery_dir>/candidate_ledger.jsonl`. Retain optional validation PoCs, crafted inputs, or logs under `<discovery_dir>/validation_artifacts/<candidate_id>/` and reference them from the validation record.
+The compact diff phase contracts in `$codex-security:security-diff-scan` at `references/compact-phases.md` describe the candidate batch tools. The tools maintain one shared `<discovery_dir>/candidate_ledger.jsonl`. Retain optional validation PoCs, crafted inputs, or logs under `<discovery_dir>/validation_artifacts/<candidate_id>/` and reference them from the validation record.
 
 The changed-file worklist, per-finding receipts and phase reports below serve standalone or legacy workflows. Standard and Deep scans assemble validated findings directly.
 

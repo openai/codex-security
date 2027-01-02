@@ -1,13 +1,15 @@
 import type { AgentType, McpServerConfig } from "add-mcp";
+import { z } from "incur";
+import { isUtf8 } from "node:buffer";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, realpath, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { splitCommand } from "./command-words.js";
 import { editMcpConfig } from "./cli-mcp-config.js";
 import { readUtf8File } from "./utf8.js";
-import { nullIfMissingFile } from "./targets.js";
+import { nullIfMissingFile, pathAncestors } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 
 // These CLI aliases are accepted by add-mcp in addition to its exported agent IDs.
@@ -29,14 +31,43 @@ const agentAliases: Readonly<Record<string, AgentType>> = {
   "pi-agent": "pi",
 };
 
-type Launcher = {
-  command?: string | undefined;
-  exec?: string | undefined;
-  package?: string | undefined;
-  arg?: string[] | undefined;
-};
+export const mcpRegistrationOptions = z.object({
+  agent: z
+    .array(z.string().min(1))
+    .optional()
+    .describe("Select an agent. Repeat for additional agents."),
+  all: z
+    .boolean()
+    .optional()
+    .describe("Register all compatible clients in the selected scope."),
+  exec: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Executable name or path, passed literally."),
+  package: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Run this npm package with npx."),
+  arg: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "Argument passed literally to --exec or --package. Repeat in order; use --arg=VALUE for flags.",
+    ),
+  command: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      "Launcher command line or HTTP(S) URL. For literal arguments use --exec and --arg.",
+    ),
+});
 
-function mcpServerConfig(options: Launcher): McpServerConfig {
+type McpOptions = z.infer<typeof mcpRegistrationOptions>;
+
+function mcpServerConfig(options: McpOptions): McpServerConfig {
   const { command, exec, package: pkg, arg = [] } = options;
   if ([command, exec, pkg].filter((value) => value !== undefined).length > 1)
     throw new Error("Choose one of --exec, --package or --command.");
@@ -52,53 +83,61 @@ function mcpServerConfig(options: Launcher): McpServerConfig {
   const value = command.trim();
   if (!value) throw new Error("--command requires a launcher.");
   if (/^https?:\/\//i.test(value)) return { url: value, type: "http" };
-  // Preserve an existing literal path with spaces. Otherwise a path starts
-  // a command line and can be followed by positional arguments or flags.
+  // An existing path can contain literal quotes or spaces.
   const isPath = /^(?:\/|~(?:\/|$)|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/u.test(value);
   const windowsRelative =
     process.platform === "win32" && /^\.{1,2}\\/u.test(value);
-  const argsAt = isPath ? value.search(/\s/u) : 0;
-  if (argsAt === -1 || ((isPath || windowsRelative) && existsSync(value)))
+  if ((isPath || windowsRelative) && existsSync(value))
     return { command: value, args: [] };
-  const words = value.slice(argsAt).trim();
-  // Quotes group launcher words. Keep backslashes literal, including in
-  // unquoted Windows paths that occur alongside a quoted argument.
-  const tokens = splitCommand(words, "literal");
-  if (!tokens?.length)
+  // Quotes can group a path segment inside the executable name. Parse
+  // the whole command line and keep Windows backslashes literal.
+  const tokens = splitCommand(value, "literal");
+  if (!tokens?.[0])
     throw new Error(
       "Invalid --command quoting. Use --exec and --arg for literal values.",
     );
-  return isPath
-    ? { command: value.slice(0, argsAt), args: tokens }
-    : { command: tokens[0]!, args: tokens.slice(1) };
+  return { command: tokens[0], args: tokens.slice(1) };
 }
 
-async function checkProjectConfig(root: string, file: string) {
-  if (!isWithin(root, file))
+async function realpathUtf8(path: string) {
+  // Keep the identity of the resolved path when converting it to a string.
+  const bytes = await realpath(path, { encoding: "buffer" });
+  if (!isUtf8(bytes))
+    throw new Error(
+      `Resolved MCP configuration path must be valid UTF-8: ${path}`,
+    );
+  return bytes.toString("utf8");
+}
+
+async function resolveConfig(file: string, root?: string) {
+  if (root && !isWithin(root, file))
     throw new Error(`Project configuration must stay inside ${root}: ${file}`);
-  for (let path = file; path !== root; path = dirname(path)) {
-    let entry = await lstat(path).catch(nullIfMissingFile);
-    if (entry?.isSymbolicLink()) {
-      const target = await realpath(path);
-      if (!isWithin(root, target))
-        throw new Error(
-          `Project configuration resolves outside ${root}: ${path}`,
-        );
-      if (path === file) entry = await stat(target);
-    }
-    if (path === file && entry && (!entry.isFile() || entry.nlink !== 1))
+  let resolved: string | undefined;
+  for (const path of pathAncestors(file)) {
+    if (path === root) break;
+    const entry = await lstat(path).catch(nullIfMissingFile);
+    if (!entry || (resolved && !entry.isSymbolicLink())) continue;
+    const target = await realpathUtf8(path);
+    // Use the closest existing ancestor as the edit key for new files too.
+    resolved ??= join(target, relative(path, file));
+    if (!root) return resolved;
+    if (!isWithin(root, target))
+      throw new Error(
+        `Project configuration resolves outside ${root}: ${path}`,
+      );
+    if (path !== file) continue;
+    const info = await stat(target);
+    if (!info.isFile() || info.nlink !== 1)
       throw new Error(
         `Project configuration must be a regular file with one link: ${path}`,
       );
   }
+  return resolved ?? file;
 }
 
 export async function registerMcp(
   cliName: string,
-  options: Launcher & {
-    agent?: string[] | undefined;
-    all?: boolean | undefined;
-  },
+  options: McpOptions,
   local: boolean,
 ) {
   const requested = options.agent ?? [];
@@ -114,7 +153,7 @@ export async function registerMcp(
     detectProjectAgents,
     upsertServer,
   } = await import("add-mcp");
-  const cwd = await realpath(process.cwd());
+  const cwd = await realpathUtf8(".");
   const all = getAgentTypes();
   const targets = new Set<AgentType>();
   const ampDir = join(homedir(), ".config", "amp");
@@ -179,12 +218,11 @@ export async function registerMcp(
         ? join(ampDir, "settings.json")
         : (agent.resolveConfigPath?.(agent, { local, cwd }) ??
           (local ? join(cwd, agent.localConfigPath!) : agent.configPath));
-    if (local) await checkProjectConfig(cwd, path);
-    const resolved = (await realpath(path).catch(nullIfMissingFile)) ?? path;
+    const resolved = await resolveConfig(path, local ? cwd : undefined);
     const pending = edits.get(resolved);
     const original = pending
       ? pending.original
-      : await readUtf8File(path).catch(nullIfMissingFile);
+      : await readUtf8File(resolved).catch(nullIfMissingFile);
     const text = editMcpConfig(
       pending?.text ?? original,
       agent,

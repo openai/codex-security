@@ -9,6 +9,7 @@ import {
   pairKey,
   screeningPairSlot,
   type DeduplicationReviewer,
+  type GroupingDecision,
   type ScreeningResult,
 } from "./deduplication-reviewer.js";
 
@@ -42,7 +43,7 @@ async function runQueued(
   // Pop the fixed batch in input order without shifting every remaining job.
   pending.reverse();
   let failure: { error: unknown } | undefined;
-  await new Promise<void>((resolve) => {
+  await new Promise<void>((resolve, reject) => {
     let running = 0;
     async function run(job: Job): Promise<void> {
       try {
@@ -63,7 +64,7 @@ async function runQueued(
         const job = ready.shift() ?? pending.pop();
         if (job === undefined) break;
         running++;
-        void run(job);
+        void run(job).catch(reject);
       }
       // An active producer can still enqueue work. After failure, drain active
       // jobs so successful reviews can finish saving their checkpoints.
@@ -247,10 +248,12 @@ export class FindingDeduplicator<
       concurrency,
       this.signal,
     );
-    const pairs = new Map<
-      string,
-      { ids: [string, string]; approvalsNeeded: number }
-    >();
+    type Pair = {
+      ids: [string, string];
+      screeningApprovalsNeeded: number;
+      verdict?: GroupingDecision["decision"];
+    };
+    const pairs = new Map<string, Pair>();
     const ready: Job[] = [];
     const pending: Job[] = [];
     // Freeze records, insertion order, and the last nominating anchor's pair
@@ -266,10 +269,12 @@ export class FindingDeduplicator<
           neighbor.findingId,
         ];
         const key = pairKey(ids);
-        // Reserve one approval for the final pair review.
-        const pair = pairs.get(key) ?? { ids, approvalsNeeded: 1 };
+        const pair: Pair = pairs.get(key) ?? {
+          ids,
+          screeningApprovalsNeeded: 0,
+        };
         pair.ids = ids;
-        pair.approvalsNeeded++;
+        pair.screeningApprovalsNeeded++;
         pairs.set(key, pair);
         return pair;
       });
@@ -289,14 +294,14 @@ export class FindingDeduplicator<
           // DISTINCT decision leaves its nomination outstanding.
           const { decision } = screening.decisions[screeningPairSlot(index)]!;
           if (decision !== "SAME") continue;
-          pair.approvalsNeeded--;
-          if (pair.approvalsNeeded !== 1) continue;
+          pair.screeningApprovalsNeeded--;
+          if (pair.screeningApprovalsNeeded !== 0) continue;
           ready.push(async () => {
             try {
               const result = await this.reviewer.reviewPair(
                 pair.ids.map((id) => findings.get(id)!),
               );
-              if (result.decision === "SAME") pair.approvalsNeeded--;
+              pair.verdict = result.decision;
             } catch (error) {
               recordRefusal(error, pair.ids);
             }
@@ -311,7 +316,7 @@ export class FindingDeduplicator<
     const rejected: [string, string][] = [];
     for (const pair of pairs.values()) {
       this.signal?.throwIfAborted();
-      if (pair.approvalsNeeded === 0) supported.push(pair.ids);
+      if (pair.verdict === "SAME") supported.push(pair.ids);
       else rejected.push(pair.ids);
     }
 

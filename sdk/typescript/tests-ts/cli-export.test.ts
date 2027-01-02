@@ -9,6 +9,7 @@ import fs, {
   lstat,
   mkdir,
   readFile,
+  readdir,
   realpath,
   rm,
   stat,
@@ -47,22 +48,47 @@ const temporaryDirectory = useTestDirectory(
 );
 
 describe("CLI", () => {
+  test("exports a legacy scan directory without workbench access or artifact changes", async () => {
+    const directory = await copyCompletedScan(await temporaryDirectory());
+    const snapshot = async () => {
+      const files = new Map<string, Buffer>();
+      for (const file of await readdir(directory))
+        files.set(file, await readFile(join(directory, file)));
+      return files;
+    };
+    const before = await snapshot();
+    const deps = dependencies();
+    deps.createSecurity = mustNotInitializeCodex;
+    deps.exportFindings = runArtifactExport;
+    deps.runWorkbench = mock(async () => {
+      throw new Error("Synthetic workbench history is unavailable");
+    });
+
+    const args = ["export", directory, "--export-format=json", "--output=-"];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { stdout } = await expectCliExit(0, args, deps);
+      expect(before.get("findings.json")).toEqual(Buffer.from(stdout));
+      expect(await snapshot()).toEqual(before);
+    }
+    expect(deps.runWorkbench).not.toHaveBeenCalled();
+  });
+
   test.each([
-    ["unlisted, absent report", 0],
-    ["sealed report", 0],
-    ["historical sealedAt", 0],
-    ["incomplete scan marked completed", 2],
-    ["missing sealed report", 2],
-    ["modified sealed report", 2],
-    ["missing coverage", 2],
-    ["modified findings", 2],
-    ["unindexed findings", 2],
-    ["invalid UTF-8 with a matching seal", 2],
-    ["invalid identity", 2],
-    ["unsealed manifest", 2],
+    ["unlisted, absent report", ""],
+    ["sealed report", ""],
+    ["historical sealedAt", ""],
+    ["incomplete scan marked completed", "incomplete scan as completed"],
+    ["missing sealed report", "artifacts[2]: expected a file"],
+    ["modified sealed report", "artifacts[2]: sealed artifact changed"],
+    ["missing coverage", "coverage.json: expected a file"],
+    ["modified findings", "artifacts[0]: sealed artifact changed"],
+    ["unindexed findings", "/scan/artifacts"],
+    ["invalid UTF-8 with a matching seal", "findings.json: unreadable JSON"],
+    ["invalid identity", "does not match derived fingerprint identity"],
+    ["unsealed manifest", "JSON export requires a sealed scan"],
   ] as const)(
     "CLI directory JSON stdout preserves the sealed bytes with %s",
-    async (scenario, status) => {
+    async (scenario, error) => {
       const directory = await copyCompletedScan(await temporaryDirectory());
       const findingsPath = join(directory, "findings.json");
       const reportPath = join(directory, "report.md");
@@ -97,12 +123,17 @@ describe("CLI", () => {
       if (scenario === "modified findings")
         await writeJson(findingsPath, findings);
 
-      const expected = status === 0 ? bytes : Buffer.alloc(0);
       const args = ["export", directory, "--export-format=json", "--output=-"];
       if (scenario === "sealed report" || scenario === "modified sealed report")
         args.push("--python", join(directory, "missing-python"));
-      const { stdout } = await expectCliExit(status, args);
-      expect(Buffer.from(stdout)).toEqual(expected);
+      const { stdout, stderr } = await expectCliExit(error ? 2 : 0, args);
+      if (error) {
+        expect(stdout).toBe("");
+        expect(stderr).toContain(error);
+      } else {
+        expect(stderr).toBe("");
+        expect(Buffer.from(stdout)).toEqual(bytes);
+      }
     },
   );
 
@@ -236,13 +267,28 @@ describe("CLI", () => {
       "--export-format",
       "json",
     ];
+    const path = join(scanDir, "findings.json");
+    const original = await readFile(path);
     for (const output of [[], ["--output", "saved.json"]]) {
       await expectCliExit(0, [...args, ...output], deps);
       expect(
         await readFile(join(directory, output[1] ?? "findings.json")),
-      ).toEqual(await readFile(join(scanDir, "findings.json")));
+      ).toEqual(original);
     }
     expect(link).toHaveBeenCalledTimes(1);
+
+    // Replace the scan after Workbench validation. Both seals are valid and the IDs match.
+    const findings = JSON.parse(original.toString()) as FindingsDocument;
+    findings.findings[0]!.summary = "A different assessment.";
+    await writeJson(path, findings);
+    await reseal(scanDir);
+    const rejected = await expectCliExit(
+      2,
+      [...args, "--output", "saved.json"],
+      deps,
+    );
+    expect(rejected.stderr).toContain("manifest changed after completion");
+    expect(await readFile(join(directory, "saved.json"))).toEqual(original);
   });
 
   test.each(["json", "html"])("preserves %s by default", async (format) => {

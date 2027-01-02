@@ -1,3 +1,4 @@
+import { storedCompletionWarnings } from "./scan-summary";
 import { hash } from "node:crypto";
 import { join, relative, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -10,6 +11,11 @@ import {
 import { contractJson, parseContractJson } from "../contract-json";
 import { deriveFindingIdentity, safeRelativePath } from "../contract-values";
 import { restorePublicationIdentity } from "../deep-scan/artifact-validation";
+import {
+  changedFieldsSchema,
+  findingPreviewSchema,
+  type findingUpdateSchema,
+} from "../finding-update-schema";
 import { hasFindingLocations } from "../finding-scope";
 import { compareCodePoints } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
@@ -25,8 +31,8 @@ import {
   verifyManifestBinding,
   type CompletionScan,
 } from "./completion-binding";
-import { scanFindingLimit } from "./finding-page";
-import { locationLimit } from "./finding-result";
+import { findingPreviewLimit } from "./collection-filters";
+import { locationLimit, previewPath, previewText } from "./finding-text";
 import { latestResult } from "./reducer-selection";
 import { parseRecipe } from "./scan-metadata";
 import { resolveScanId } from "./scan-thread";
@@ -54,21 +60,27 @@ function supportsFeed(scan: CompletionScan, checkpoint = false) {
   return recipe._codexSecurityHostedScanId == null;
 }
 
-function preview(
-  finding: Pick<
-    Finding,
-    "title" | "summary" | "severity" | "validation" | "locations"
-  >,
-) {
+type Preview = z.infer<typeof findingPreviewSchema>;
+type Update = z.infer<typeof findingUpdateSchema>;
+
+// Older occurrence indexes contain just the fields used by the preview.
+const indexedPreview = z.object({
+  title: z.string(),
+  summary: z.string(),
+  severity: z.object({ level: z.string() }),
+  validation: z.object({ summary: z.string().nullish() }).nullish(),
+  locations: z.array(z.object({ path: z.string(), startLine: z.int() })),
+});
+
+function preview(finding: z.infer<typeof indexedPreview>): Preview {
   return {
-    title: truncateUtf8(finding.title, 512),
-    summary: truncateUtf8(finding.summary, 2000),
+    ...previewText(finding),
     severity: finding.severity.level,
     validation: truncateUtf8(finding.validation?.summary ?? "", 3000),
     locations: finding.locations
       .slice(0, locationLimit)
       .map(({ path, startLine }) => ({
-        file: truncateUtf8(path, 2048),
+        file: previewPath(path),
         line: startLine,
       })),
   };
@@ -78,14 +90,14 @@ type Entry = {
   cursor: number;
   finding_id: string;
   candidate_id: string | null;
-  kind: "reviewed" | "updated" | "withdrawn" | "finalized";
+  kind: Update["kind"];
   preview_json: string;
   fields_json: string;
   changed_json: string | null;
 };
 
 function fieldHashes(finding: Finding) {
-  const fields: Record<string, string> = Object.create(null);
+  const fields = Object.create(null) as Record<string, string>;
   for (let [name, value] of Object.entries(finding)) {
     if (["findingId", "occurrenceId", "fingerprints"].includes(name)) continue;
     // Appending an old revision does not change the current assessment.
@@ -124,7 +136,9 @@ function* changes(
     if (stage === "retained" && old?.kind !== "withdrawn") continue;
     const fields = fieldHashes(finding);
     const observed = old && old.kind !== "withdrawn";
-    const prior = observed ? JSON.parse(old.fields_json) : {};
+    const prior: unknown = observed ? JSON.parse(old.fields_json) : {};
+    if (!isRecord(prior))
+      throw new Error("Invalid saved finding field hashes.");
     const changed = observed
       ? [...new Set([...Object.keys(prior), ...Object.keys(fields)])]
           .filter((key) => prior[key] !== fields[key])
@@ -254,6 +268,7 @@ function checkpoint(
   const surfaces = asRecord(draft.reviewState)?.surfaces;
   if (Array.isArray(surfaces))
     for (const row of surfaces) {
+      if (!isRecord(row) || typeof row.candidateId !== "string") continue;
       if (
         row.disposition === "rejected" ||
         row.disposition === "not_applicable"
@@ -353,15 +368,17 @@ function update(
     "cursor" | "finding_id" | "kind" | "preview_json" | "changed_json"
   >,
 ) {
-  return {
+  const event: Update = {
     cursor: row.cursor,
     findingId: row.finding_id,
     kind: row.kind,
-    ...JSON.parse(row.preview_json),
-    ...(row.changed_json
-      ? { changedFields: JSON.parse(row.changed_json) }
-      : {}),
+    ...findingPreviewSchema.parse(JSON.parse(row.preview_json)),
   };
+  if (row.changed_json)
+    event.changedFields = changedFieldsSchema.parse(
+      JSON.parse(row.changed_json),
+    );
+  return event;
 }
 
 // Pre-journal scans lack a record of validation status. A pinned digest is
@@ -403,8 +420,8 @@ function indexedUpdates(
     )
     .all(scanId, limit, after)
     .map((row, index) => {
-      let finding = JSON.parse(String(row.details_json));
-      if (!Object.keys(finding).length) {
+      let finding: unknown = JSON.parse(String(row.details_json));
+      if (isRecord(finding) && !Object.keys(finding).length) {
         // The oldest occurrence index stored the preview in separate columns.
         finding = {
           title: row.title,
@@ -418,6 +435,8 @@ function indexedUpdates(
             .all(row.id, locationLimit),
         };
       }
+      if (!indexedPreview.validate(finding))
+        throw new Error("Invalid indexed finding preview.");
       return {
         cursor: after + index + 1,
         findingId: row.finding_id,
@@ -445,10 +464,10 @@ const pageRequest = z.strictObject({
     .int()
     .positive()
     .max(
-      scanFindingLimit,
-      `Finding updates limit cannot exceed ${scanFindingLimit}.`,
+      findingPreviewLimit,
+      `Finding updates limit cannot exceed ${findingPreviewLimit}.`,
     )
-    .default(scanFindingLimit),
+    .default(findingPreviewLimit),
 });
 
 export async function listFindingUpdates(db: DatabaseSync, request: unknown) {
@@ -469,9 +488,9 @@ export async function listFindingUpdates(db: DatabaseSync, request: unknown) {
       )
       .all(id, after, limit + 1) as Entry[];
     if (scan.status === "complete" && rows.length <= limit) {
-      const replay = JSON.parse(String(scan.completion_warnings_json)).some(
-        (warning: string) => warning.startsWith(finalWarning),
-      );
+      const replay = storedCompletionWarnings(
+        scan.completion_warnings_json,
+      ).some((warning) => warning.startsWith(finalWarning));
       if (
         !rows.length &&
         !db

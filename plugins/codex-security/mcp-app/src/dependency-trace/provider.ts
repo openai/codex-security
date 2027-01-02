@@ -1,3 +1,4 @@
+import * as z from "zod/v4";
 import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
 import { webcrypto } from "node:crypto";
@@ -27,6 +28,7 @@ import {
   type TrustedExecutable,
 } from "../trusted-executable.ts";
 import { catalogEvidence, catalogNames, maxCatalogBytes } from "./catalog.ts";
+import { asRecord } from "../record.ts";
 import { configIdentity } from "./rule-config.ts";
 import type { DiscoveryScope } from "./discovery-scope.ts";
 import {
@@ -57,10 +59,23 @@ function checkoutPath(root: string, file: string) {
 }
 
 class OpenGrepOutputLimitError extends Error {}
-const PROJECT_CONFIG_GLOB =
-  "{*.yaml,*.yml,*.json,*.toml,*.tf,*.hcl,BUILD,BUILD.bazel,*.bzl,Dockerfile,Dockerfile.*,*.Dockerfile,Containerfile,Containerfile.*}";
-const MANIFEST_GLOB =
-  "{package.json,package-lock.json,npm-shrinkwrap.json,pnpm-lock.yaml,yarn.lock,bun.lock,Cargo.toml,Cargo.lock,go.mod,go.sum,pyproject.toml,uv.lock,poetry.lock,Pipfile,Pipfile.lock,requirements*.txt,setup.cfg,setup.py,Dockerfile,*.Dockerfile,Containerfile,*.Containerfile,BUILD,BUILD.bazel,MODULE.bazel,MODULE.bazel.lock,WORKSPACE,WORKSPACE.bazel,*.bzl,Gemfile,Gemfile.lock,pom.xml,build.gradle,build.gradle.kts,gradle.lockfile}";
+const CONTAINER_CONFIG_PATTERNS =
+  "Dockerfile,Dockerfile.*,*.Dockerfile,Containerfile,Containerfile.*";
+const PROJECT_CONFIG_GLOB = `{*.yaml,*.yml,*.json,*.toml,*.tf,*.hcl,BUILD,BUILD.bazel,*.bzl,${CONTAINER_CONFIG_PATTERNS}}`;
+// Discovery yields text leads. isDependencyManifest selects files for structural analysis.
+const MANIFEST_GLOB = `{${[
+  "package.json,package-lock.json,npm-shrinkwrap.json,pnpm-lock.yaml,yarn.lock,bun.lock",
+  "Cargo.toml,Cargo.lock,go.mod,go.sum",
+  "pyproject.toml,uv.lock,poetry.lock,pdm.lock,pylock.toml,Pipfile,Pipfile.lock,requirements*.txt,setup.cfg,setup.py",
+  CONTAINER_CONFIG_PATTERNS,
+  "*.Containerfile",
+  "BUILD,BUILD.bazel,MODULE.bazel,MODULE.bazel.lock,WORKSPACE,WORKSPACE.bazel,*.bzl",
+  "Gemfile,Gemfile.lock,*.gemspec",
+  "pom.xml,build.gradle,build.gradle.kts,gradle.lockfile,libs.versions.toml",
+  "*.csproj,*.fsproj,*.vbproj,Directory.Packages.props,Directory.Build.props,packages.config,packages.lock.json",
+  "composer.json,composer.lock,mix.exs,mix.lock",
+  "pubspec.yaml,pubspec.lock,Package.swift,Package.resolved",
+].join(",")}}`;
 const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const languages: Record<string, string> = {
   ".go": "go",
@@ -91,9 +106,33 @@ function empty(reason: string): ScopeResult {
   return { evidence: [], next: [], complete: false, reason };
 }
 
+const position = z.object({
+  line: z.int().positive(),
+  col: z.int().positive(),
+  offset: z.int().nonnegative(),
+});
+const nativeOutput = z.object({
+  results: z.array(
+    z.object({
+      path: z.string(),
+      check_id: z.string(),
+      start: position,
+      end: position,
+      extra: z.object({
+        metadata: z.record(z.string(), z.unknown()).optional(),
+        metavars: z
+          .record(z.string(), z.object({ abstract_content: z.string() }))
+          .optional(),
+      }),
+    }),
+  ),
+  errors: z.array(z.unknown()),
+  paths: z.object({ scanned: z.array(z.string()).optional() }).optional(),
+});
+
 function nativeDiagnostics(stdout: string): string {
   try {
-    const parsed = JSON.parse(stdout);
+    const parsed = asRecord(JSON.parse(stdout));
     if (Array.isArray(parsed?.errors) && parsed.errors.length > 0)
       return JSON.stringify(parsed.errors);
   } catch {
@@ -203,7 +242,8 @@ async function invoke(
       });
       source.pipe(child.stdin!);
     }
-    const [code] = await once(child, "close");
+    await once(child, "close");
+    const code = child.exitCode;
     signal.throwIfAborted();
     if (inputError) throw inputError;
     if (truncated && !mode)
@@ -475,18 +515,22 @@ async function findProjectReferences(
       ? "Project reference output exceeded the byte limit."
       : undefined;
     for (const row of stdout.toString().split("\n").slice(0, -1)) {
-      const { type, data } = JSON.parse(row);
-      if (type !== "match") continue;
-      if (
-        typeof data.path.text !== "string" ||
-        typeof data.lines.text !== "string"
-      ) {
+      const result = asRecord(JSON.parse(row));
+      if (result?.type !== "match") continue;
+      const data = asRecord(result.data);
+      const path = asRecord(data?.path)?.text;
+      const text = asRecord(data?.lines)?.text;
+      if (typeof path !== "string" || typeof text !== "string") {
         reason ??= "A matching path or line was not UTF-8.";
         continue;
       }
-      if (!component.test(data.lines.text)) continue;
+      if (!component.test(text)) continue;
+      if (typeof data?.line_number !== "number") {
+        reason ??= "A matching line had no line number.";
+        continue;
+      }
       references.push({
-        path: checkoutPath(root, data.path.text),
+        path: checkoutPath(root, path),
         line: data.line_number,
       });
     }
@@ -532,6 +576,21 @@ export function localProvider(
   function snapshot(path: string, maxBytes = MAX_SOURCE_BYTES) {
     const handle = readRoot.openFile(toRelative(path));
     if (!handle) throw new Error("Scan file disappeared while opening.");
+    return snapshotFile(handle, maxBytes);
+  }
+
+  function pnpmWorkspace(path: string) {
+    for (let dir = dirname(path); ; dir = dirname(dir)) {
+      const handle = readRoot.openFile(
+        toRelative(join(dir, "pnpm-workspace.yaml")),
+      );
+      if (handle)
+        return snapshotFile(handle, MAX_SOURCE_BYTES).toString("utf8");
+      if (dir === root) return;
+    }
+  }
+
+  function snapshotFile(handle: ScanFile, maxBytes: number) {
     try {
       const size = Number(handle.stat().size);
       if (size > maxBytes)
@@ -572,9 +631,11 @@ export function localProvider(
   }
 
   async function checkoutGit() {
-    const metadata = await lstat(join(root, ".git")).catch((error) => {
-      if (error.code !== "ENOENT") throw error;
-    });
+    const metadata = await lstat(join(root, ".git")).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      },
+    );
     if (!metadata) return undefined;
     const git = await tool("git");
     if (!git)
@@ -797,7 +858,7 @@ export function localProvider(
     if (analyzer === "opengrep" && !scope.rules?.length) return undefined;
     const versionKey =
       analyzer === "manifest"
-        ? "manifest-declarations-v3"
+        ? "manifest-declarations-v5"
         : await opengrepVersion(signal).catch(() => undefined);
     signal.throwIfAborted();
     if (!versionKey) return undefined;
@@ -846,7 +907,8 @@ export function localProvider(
       ruleExecution = {
         id: configIdentity([identity.sha256, engine, taint]).sha256,
         configSha256: identity.sha256,
-        config: JSON.parse(identity.text),
+        // Snapshot precisely the serialized executedConfig sent to the engine.
+        config: JSON.parse(identity.text) as ReturnType<typeof executedConfig>,
         engine: engine!,
         taintIntrafile: taint,
       };
@@ -882,20 +944,9 @@ export function localProvider(
         directory,
         signal,
       );
-      const output = JSON.parse(stdout.toString()) as {
-        results: {
-          path: string;
-          check_id: string;
-          start: { line: number; col: number; offset: number };
-          end: { line: number; col: number; offset: number };
-          extra: {
-            metadata?: Record<string, unknown>;
-            metavars?: Record<string, { abstract_content: string }>;
-          };
-        }[];
-        errors: unknown[];
-        paths?: { scanned?: string[] };
-      };
+      const output: unknown = JSON.parse(stdout.toString());
+      if (!nativeOutput.validate(output))
+        throw new Error("Invalid OpenGrep result.");
       const byFile = new Map<string, typeof output.results>();
       for (const finding of output.results) {
         const path = resolve(directory, finding.path);
@@ -917,6 +968,11 @@ export function localProvider(
         const fileEntity = { kind: "file", name: file };
         const callers = new Map<number, string>();
         for (const finding of findings) {
+          if (
+            finding.start.offset > finding.end.offset ||
+            finding.end.offset > contents.length
+          )
+            throw new Error("Invalid OpenGrep result range.");
           const name = finding.extra.metavars?.["$CALLER"]?.abstract_content;
           if (name && identifier.test(name))
             callers.set(finding.start.offset, name);
@@ -1339,6 +1395,7 @@ export function localProvider(
             "Call and flow matching requires a supported source file and sink symbol.",
           );
         const contents = snapshot(path);
+        let usedWorkspace = false;
         const result =
           analyzer === "manifest"
             ? complete(
@@ -1346,13 +1403,18 @@ export function localProvider(
                   contents.toString("utf8"),
                   file,
                   scope.package,
+                  () => {
+                    usedWorkspace = true;
+                    return pnpmWorkspace(path);
+                  },
                 ),
               )
             : (await scanCalls(scope, [{ file, contents }], signal))[0];
         if (!result.complete) return result;
-        const fingerprint = await snapshotFingerprint(scope, signal, analyzer, [
-          contents,
-        ]);
+        // A package.json fingerprint alone cannot cover edits to the catalog.
+        const fingerprint = usedWorkspace
+          ? undefined
+          : await snapshotFingerprint(scope, signal, analyzer, [contents]);
         readRoot.verify();
         return { ...result, fingerprint };
       } catch (error) {

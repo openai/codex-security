@@ -4,7 +4,6 @@ import {
   collectSemgrepPlatformFindings,
   type SemgrepPlatformOptions,
 } from "../src/semgrep-platform-collector.js";
-import { main } from "../src/cli.js";
 import {
   normalizeSelectedSemgrepPlatformFindings,
   normalizeSemgrepPlatformFindings,
@@ -15,7 +14,6 @@ import { selectLocalExternalFindings } from "../src/external-findings-local.js";
 import { normalizeSemgrepFindings } from "../src/semgrep-findings.js";
 import { dependencies } from "./cli-fixtures.js";
 import { expectCliExit } from "./support/cli-expect.js";
-import { createCliTest } from "./support/cli-run.js";
 import { projectedSemgrepSarif } from "./support/semgrep-import-fixtures.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
 
@@ -34,19 +32,21 @@ const fullPage = Array.from({ length: 3000 }, (_, index) => ({
 }));
 
 /** Serve a project lookup followed by consecutive findings responses. */
-function responses(...pages: Response[]) {
+function responses(...pages: (Response | readonly unknown[])[]) {
   const pending = [Response.json({ project }), ...pages];
   return {
     environment,
     fetch: async () => {
       const next = pending.shift();
       if (!next) throw new Error("Unexpected additional request");
-      return next;
+      return next instanceof Response
+        ? next
+        : Response.json({ findings: next });
     },
   };
 }
 
-function collectPages(...pages: Response[]) {
+function collectPages(...pages: Parameters<typeof responses>) {
   return collectSemgrepPlatformFindings(options, responses(...pages));
 }
 
@@ -364,6 +364,7 @@ test("retries the throttled page in scope, then rechecks page zero for offset dr
   const name = "display";
   const initial = [{ id: 1, repository: { name } }, ...fullPage.slice(1)];
   const witness = { id: 3001, repository: { name, id: project.id } };
+  const remainder = [witness, { id: 3002, repository: { name } }];
   const report = await collectSemgrepPlatformFindings(options, {
     environment,
     fetch: async (endpoint, init) => {
@@ -395,22 +396,28 @@ test("retries the throttled page in scope, then rechecks page zero for offset dr
           headers: { "Retry-After": "0" },
         });
       return Response.json({
-        findings: page === "1" ? [witness] : initial,
+        findings: page === "1" ? remainder : initial,
       });
     },
   });
   expect(pages).toEqual(["0", "1", "1", "0"]);
-  expect(report.findingCount).toBe(3001);
-  expect(JSON.parse(report.findings[3000]!)).toEqual(witness);
+  expect(report.findingCount).toBe(3002);
+  expect(report.findings.slice(3000).map((row) => JSON.parse(row))).toEqual(
+    remainder,
+  );
   expect(report.repositoryAliases).toEqual([name]);
 
+  await expect(
+    collectPages(fullPage, [], [...fullPage.slice(1), { id: 3001 }]),
+  ).rejects.toThrow(/changed across pages/);
+  // The page fingerprint compares IDs, so a new alias needs its own check.
   await expect(
     collectPages(
       Response.json({ findings: fullPage }),
       Response.json({ findings: [] }),
-      Response.json({ findings: [...fullPage.slice(1), { id: 3001 }] }),
+      Response.json({ findings: initial }),
     ),
-  ).rejects.toThrow(/changed across pages/);
+  ).rejects.toThrow("repository does not match");
 });
 
 test("rejects a substituted project and unreadable API rows before returning an export", async () => {
@@ -420,9 +427,9 @@ test("rejects a substituted project and unreadable API rows before returning an 
       fetch: projectFetch({ ...project, name: "another-project" }, [native]),
     }),
   ).rejects.toThrow("different project");
-  await expect(
-    collectPages(Response.json({ findings: [{ id: 7 }, 42] })),
-  ).rejects.toThrow("Semgrep finding must be an object");
+  await expect(collectPages([{ id: 7 }, 42])).rejects.toThrow(
+    "Semgrep finding must be an object",
+  );
 });
 
 test("an explicit SDK token respects the configured Semgrep origin", async () => {
@@ -448,23 +455,14 @@ test("an explicit SDK token respects the configured Semgrep origin", async () =>
 test("rejects failed, overlapping or wrong-scope pages without returning a partial report", async () => {
   for (const [second, error] of [
     [new Response("rate limited", { status: 429 }), /HTTP 429/],
-    [Response.json({ findings: [{ id: 3000 }] }), /repeated/],
+    [[{ id: 3000 }], /repeated/],
+    [[{ id: 3001, ref: "refs/heads/main" }], /ref/],
     [
-      Response.json({ findings: [{ id: 3001, ref: "refs/heads/main" }] }),
-      /ref/,
-    ],
-    [
-      Response.json({
-        findings: [
-          { id: 3001, repository: { url: "https://github.com/other/service" } },
-        ],
-      }),
+      [{ id: 3001, repository: { url: "https://github.com/other/service" } }],
       /repository/i,
     ],
   ] as const) {
-    await expect(
-      collectPages(Response.json({ findings: fullPage }), second),
-    ).rejects.toThrow(error);
+    await expect(collectPages(fullPage, second)).rejects.toThrow(error);
   }
 });
 
@@ -652,11 +650,11 @@ test("cross-page ID-less findings compare original numeric values and member ord
   ];
   const collect = (score: string) =>
     collectPages(
-      Response.json({ findings: first }),
+      first,
       new Response(
         `{"findings":[{"rule_name":"example.rule","vendor":{"score":${score}}},{"id":3001}]}`,
       ),
-      Response.json({ findings: first }),
+      first,
     );
   await expect(collect("1.0")).rejects.toThrow(
     /repeated findings across pages/,
@@ -669,7 +667,7 @@ test("keeps unrelated valid findings on a page with missing or duplicate source 
     id,
     rule_name: "example.rule",
   }));
-  const saved = await collectPages(Response.json({ findings }));
+  const saved = await collectPages(findings);
   expect(saved.findingCount).toBe(4);
   const result = normalizeSemgrepFindings(saved, {}, "local");
   expect(result.findings).toHaveLength(1);
@@ -871,85 +869,73 @@ test("a collected alternate SSH endpoint binds the escaped checkout path", async
   await expect(fixture.prepare()).rejects.toThrow(/does not match/);
 });
 
-const cliArgs = [
+const semgrepArgs = (alias: boolean) => [
   "import",
   "semgrep",
   options.project,
-  "--semgrep-deployment",
+  alias ? "--semgrep-deployment" : "--deployment",
   options.deployment,
-  "--semgrep-ref",
+  alias ? "--semgrep-ref" : "--ref",
   options.ref,
   "--semgrep-product",
   "ai_sast",
-  "--format",
-  "json",
 ];
+const cliArgs = [...semgrepArgs(true), "--format", "json"];
 
-test("CLI emits a replayable report for the requested product", async () => {
-  const fetch = mock(projectFetch({ ...project, url: null }, [native]));
-  const flags = cliArgs.map((flag) =>
-    flag
-      .replace("--semgrep-deployment", "--deployment")
-      .replace("--semgrep-ref", "--ref"),
-  );
-  const cli = await expectCliExit(
-    0,
-    [...flags, "--source-repository-url", url],
-    {
-      ...dependencies({ environment }),
-      hostedScannerFetch: fetch,
-    },
-  );
-  expect(cli.stderr).toBe("");
-  const report = JSON.parse(cli.stdout);
-  expect(report).toMatchObject({
-    project: { id: "77", name: project.name, url },
-    ref: options.ref,
-    product: "ai_sast",
-    sourceRepositoryUrl: url,
-    findingCount: 1,
-  });
-  expect(fetch.mock.calls[1]![0].searchParams.get("issue_type")).toBe(
-    "ai_sast",
-  );
-  expect(report.findings.map((raw: string) => JSON.parse(raw))).toEqual([
-    native,
-  ]);
-});
-
-test("CLI escapes human-readable output while retaining native JSON and YAML", async () => {
+test("CLI exports the requested scope for replay and escapes terminal output", async () => {
   const alias = "display\u001b[2Jname\u009b2J\u202e";
-  const row = { id: 42, repository: { id: project.id, name: alias } };
+  const row = { ...native, repository: { id: project.id, name: alias } };
+  const fetch = mock(projectFetch({ ...project, url: null }, [row]));
+
   for (const [format, tty] of [
+    ["json", false],
+    ["json", true],
+    ["yaml", false],
     [undefined, true],
     ["toon", true],
     ["toon", false],
     ["md", true],
     ["md", false],
-    ["json", true],
-    ["yaml", false],
   ] as const) {
-    const cli = createCliTest(main, { stdout: tty });
-    const args =
-      format === undefined ? cliArgs.slice(0, -2) : cliArgs.with(-1, format);
-    const code = await cli.runCli(args, {
-      ...dependencies({ environment }),
-      hostedScannerFetch: responses(Response.json({ findings: [row] })).fetch,
-    });
-    expect(code).toBe(0);
-    const output = cli.stdout.text();
-    if (format === undefined || format === "md" || (format === "toon" && tty)) {
-      expect(output).not.toContain("\u001b");
-      expect(output).not.toContain("\u009b");
-      expect(output).not.toContain("\u202e");
-      expect(output).toContain("\\u009b2J\\u202e");
-    } else if (format === "toon") {
-      expect(output).toContain("name\u009b2J\u202e");
-    } else {
-      const report = format === "json" ? JSON.parse(output) : parseYaml(output);
+    const flags = [...semgrepArgs(tty), "--source-repository-url", url];
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      format ? [...flags, "--format", format] : flags,
+      {
+        ...dependencies({ environment }),
+        hostedScannerFetch: fetch,
+      },
+      { stdout: tty },
+    );
+    expect(stderr).toBe("");
+    if (format === "json" || format === "yaml") {
+      const report = format === "json" ? JSON.parse(stdout) : parseYaml(stdout);
+      const batch = normalizeSemgrepPlatformFindings(report);
+      expect(batch.semgrepPlatformScope).toEqual({
+        deployment: options.deployment,
+        projectId: "77",
+        ref: options.ref,
+        product: "ai_sast",
+      });
+      expect(batch.findings[0]?.evidence.source_data).toMatchObject({
+        sourceRepositoryUrl: url,
+        project: { name: project.name, url: null },
+      });
+      expect(report.project.url).toBe(url);
       expect(report.repositoryAliases).toEqual([alias]);
-      expect(JSON.parse(report.findings[0]).repository.name).toBe(alias);
+      expect(report.findings.map((raw: string) => JSON.parse(raw))).toEqual([
+        row,
+      ]);
+    } else if (format === "toon" && !tty) {
+      expect(stdout).toContain("name\u009b2J\u202e");
+    } else {
+      expect(stdout).not.toMatch(/[\u001b\u009b\u202e]/u);
+      expect(stdout).toContain("\\u009b2J\\u202e");
     }
+  }
+  for (const [endpoint] of fetch.mock.calls) {
+    if (endpoint.pathname.endsWith("/findings"))
+      expect(endpoint.searchParams.get("issue_type")).toBe("ai_sast");
   }
 });
 

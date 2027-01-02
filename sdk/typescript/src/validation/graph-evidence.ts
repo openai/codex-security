@@ -146,7 +146,12 @@ const traceScope = z.looseObject({
   textMatches: z
     .array(z.looseObject({ ...traceLocation, text: z.string() }))
     .optional(),
-  ruleExecution: z.looseObject({ id: z.string() }).optional(),
+  ruleExecution: z
+    .looseObject({
+      id: z.string(),
+      config: z.looseObject({ rules: z.array(z.looseObject({})) }),
+    })
+    .optional(),
 });
 export const graphChangeSchema = z.union([
   z.strictObject({
@@ -196,12 +201,10 @@ export function createDependencyGraphEvidenceTools(
   getRecord?: (id: string) => DependencyEvidenceRecord | undefined,
   signal?: AbortSignal,
 ) {
-  const tools = graph.tools
-    .filter((tool) => tool.name !== resolveServices)
-    .map((tool) => ({
-      ...tool,
-      run: (input: unknown) => graph.call(tool.name, input, signal),
-    }));
+  const tools = graph.tools.map((tool) => ({
+    ...tool,
+    run: (input: unknown) => graph.call(tool.name, input, signal),
+  }));
   function serviceSearch(response: Record<string, unknown>): SearchSummary {
     const result = asRecord(response["service_resolution"]);
     return {

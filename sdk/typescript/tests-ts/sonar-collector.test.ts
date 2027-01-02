@@ -37,11 +37,11 @@ const issue = (key: string) => ({
   type: "VULNERABILITY",
   rule: "test:S1",
 });
-function page(key: string, index = 1, total = 1) {
+function page(key: string, index = 1, total = 1, pageSize = 1) {
   return {
     issues: [issue(key)],
     components: [{ key: project + ":source.ts", path: "source.ts" }],
-    paging: { pageIndex: index, pageSize: 1, total },
+    paging: { pageIndex: index, pageSize, total },
   };
 }
 
@@ -240,24 +240,38 @@ function exactIssuePage(
   };
 }
 
-test("a large exact selection retains each query's native pages for offline replay", async () => {
+test("collection snapshots the caller inputs and retains every batch for offline replay", async () => {
   await using f = await checkout();
   const session = sonarSession(f, { pages: exactIssuePage });
-  const capture = await session.collect({
+  const options = {
+    cwd: f.repository,
     project,
     branch: "main",
-    issueKeys: largeSelection,
-  });
+    issueKeys: [...largeSelection],
+    sourceRepositoryUrl: repositoryUrl,
+    environment: { ...f.environment, PATH: process.env["PATH"] },
+  };
+  const collection = collectSonarIssues(options, session.run);
+  options.cwd = join(f.repository, "absent");
+  options.project = "another-project";
+  options.branch = "another-branch";
+  options.issueKeys.fill("B");
+  options.sourceRepositoryUrl += "-other";
+  options.environment.PATH = "";
+  const capture = await collection;
+  expect(capture).toMatchObject({ project, branch: "main", repositoryUrl });
   const firstPages = session.queries.filter((query) => query.get("p") === "1");
   expect(capture.queryPageCounts).toEqual([2, 1]);
   expect(
     firstPages.flatMap((query) => query.get("issues")!.split(",")),
   ).toEqual(largeSelection);
   expect(session.queries).toHaveLength(3);
-  for (const query of session.queries)
+  for (const query of session.queries) {
+    expect(query.get("branch")).toBe("main");
     expect(`${server}/api/issues/search?${query}`.length).toBeLessThanOrEqual(
       8_000,
     );
+  }
   const path = join(f.repository, "selection.json");
   await writeFile(path, JSON.stringify(capture));
   const replay = await readSonarFindings(path, repositoryUrl, "local");
@@ -288,29 +302,6 @@ test("multiple exact-key queries reject missing, foreign, and duplicate keys in 
       session.collect({ project, branch: "main", issueKeys: largeSelection }),
     ).rejects.toThrow(error);
   }
-});
-
-test("SDK collection keeps the checkout and issue selection supplied when the call started", async () => {
-  await using f = await checkout();
-  const session = sonarSession(f);
-  const options = {
-    cwd: f.repository,
-    project,
-    branch: "trunk",
-    issueKeys: ["A"],
-    sourceRepositoryUrl: repositoryUrl,
-    environment: { ...f.environment, PATH: process.env["PATH"] },
-  };
-  const collection = collectSonarIssues(options, session.run);
-  options.cwd = join(f.repository, "absent");
-  options.project = "another-project";
-  options.branch = "another-branch";
-  options.issueKeys[0] = "B";
-  options.sourceRepositoryUrl += "-other";
-  options.environment.PATH = "";
-  const capture = await collection;
-  expect(capture).toMatchObject({ project, branch: "trunk", repositoryUrl });
-  expect(session.queries.map((query) => query.get("issues"))).toEqual(["A"]);
 });
 
 test("a supplied source repository must agree with checkout discovery and selected project metadata before issue search", async () => {
@@ -493,7 +484,12 @@ test("stops at the first incomplete or out-of-window page", async () => {
   for (const [pages, error] of [
     [[page("A", 1, 10_001)], "--sonar-issue"],
     [[page("A", 1, 2), page("B", 2, 1)], "paging"],
+    [[page("A", 1, 2), page("B", 2, 3)], "paging"],
     [[page("A", 2, 2)], "Incomplete pagination"],
+    [[{ ...page("A"), paging: null }], "Sonar paging must be an object"],
+    [[page("A", 1, 2, 0)], "Incomplete pagination"],
+    [[page("A", 1, 3, 2)], "Incomplete pagination"],
+    [[page("A", 1, 1.5)], "Incomplete pagination"],
     [[{ ...page("A", 1, 2), issues: [] }], "Incomplete pagination"],
   ] as const) {
     const session = sonarSession(f, { pages: [...pages] });
@@ -752,32 +748,31 @@ esac
   },
 );
 
-test.each(["checkout", "metadata"])(
-  "excludes Git in a separate caller %s from the SDK lookup",
-  async (kind) => {
-    await using f = await checkout();
-    const { root } = f;
-    const caller = join(root, "caller");
-    const metadata = join(root, "caller.git");
-    f.git("init", "--quiet", "--separate-git-dir", metadata, caller);
-    const bin = join(kind === "checkout" ? caller : metadata, "bin");
+test("excludes Git in both the caller checkout and its separate Git directory", async () => {
+  await using f = await checkout();
+  const { root } = f;
+  const caller = join(root, "caller");
+  const metadata = join(root, "caller.git");
+  f.git("init", "--quiet", "--separate-git-dir", metadata, caller);
+  const bins = [caller, metadata].map((root) => join(root, "bin"));
+  for (const bin of bins) {
     await mkdir(bin);
     if (process.platform === "win32")
       await copyFile(process.execPath, join(bin, "git.exe"));
     else
       await writeFile(join(bin, "git"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-    using _current = spyOn(process, "cwd").mockReturnValue(caller);
-    const session = sonarSession(f);
-    const capture = await collectSonarIssues(
-      {
-        cwd: f.repository,
-        environment: {
-          ...f.environment,
-          PATH: [bin, process.env["PATH"]].join(delimiter),
-        },
+  }
+  using _current = spyOn(process, "cwd").mockReturnValue(caller);
+  const session = sonarSession(f);
+  const capture = await collectSonarIssues(
+    {
+      cwd: f.repository,
+      environment: {
+        ...f.environment,
+        PATH: [...bins, process.env["PATH"]].join(delimiter),
       },
-      session.run,
-    );
-    expect(capture.repositoryUrl).toBe(repositoryUrl);
-  },
-);
+    },
+    session.run,
+  );
+  expect(capture.repositoryUrl).toBe(repositoryUrl);
+});

@@ -1,26 +1,19 @@
-import { lstatSync, statSync } from "node:fs";
-import { join, relative, sep } from "node:path";
+import { statSync } from "node:fs";
+import { relative, sep } from "node:path";
 import { fsPath } from "../helpers/helper-files.js";
-import { ancestors, sameFile } from "../helpers/inventory-paths.js";
-import { decodeGitPath } from "../helpers/inventory-git.js";
-import { checkoutGit, gitSelection } from "../workbench/checkout-digest.js";
+import { ancestors, inside, sameFile } from "../helpers/inventory-paths.js";
+import { gitLine, hasMetadata } from "../helpers/inventory-git.js";
+import {
+  checkoutGit,
+  gitSelection,
+  inGitlink,
+} from "../workbench/checkout-digest.js";
 
 export type Inventory = {
   root: string;
+  repository: string;
   files: ReturnType<typeof gitSelection>;
 };
-
-// Empty .git placeholders occur in directory fixtures. A gitfile, dangling
-// marker or partial checkout, on the other hand, can hide real exclusions.
-function hasMetadata(path: string) {
-  const marker = join(path, ".git");
-  const info = lstatSync(fsPath(marker), { throwIfNoEntry: false });
-  if (!info) return false;
-  if (!info.isDirectory()) return true;
-  return ["HEAD", "config", "objects"].some((name) =>
-    lstatSync(fsPath(join(marker, name)), { throwIfNoEntry: false }),
-  );
-}
 
 export function inventoryFor(
   git: string,
@@ -34,25 +27,15 @@ export function inventoryFor(
     if (!parent) return;
     const local = relative(parent.root, path).split(sep).join("/");
     if (!parent.files.names.has(local)) return parent;
-    // A directory replacing a tracked file is still filtered by the outer
-    // listing. A deinitialized gitlink hides all children from that listing.
-    const staged = checkoutGit(git, parent.root, [
-      "ls-files",
-      "--stage",
-      "-z",
-      "--",
-      local.isWellFormed() ? local : ".",
-    ]);
-    if (staged.status !== 0)
-      throw new Error("Could not inspect the indexed directory.");
-    const gitlink = decodeGitPath(staged.stdout)
-      .split("\0")
-      .some(
-        (record) =>
-          record.startsWith("160000 ") &&
-          record.slice(record.indexOf("\t") + 1) === local,
-      );
-    return gitlink ? undefined : parent;
+    // Use the known checkout even when Git discovery would stop at a mount.
+    return inGitlink(
+      git,
+      parent.repository,
+      inside(parent.repository, path),
+      report,
+    )
+      ? undefined
+      : parent;
   }
 
   const probe = (directory: string, args: string[]) => {
@@ -72,12 +55,7 @@ export function inventoryFor(
   };
   const result = git && probe(path, ["rev-parse", "--show-toplevel"]);
   const root =
-    result && result.status === 0
-      ? decodeGitPath(result.stdout).replace(
-          process.platform === "win32" ? /\r?\n$/u : /\n$/u,
-          "",
-        )
-      : undefined;
+    result && result.status === 0 ? gitLine(result.stdout) : undefined;
   if (
     !root &&
     git &&
@@ -119,8 +97,7 @@ export function inventoryFor(
     [],
     report,
   );
-  // As when reached through its parent, enumerate a deinitialized gitlink
-  // directly because the enclosing index cannot list its children.
+  // The enclosing index cannot list a deinitialized gitlink's children.
   if (!marked && files.nested.has(".")) return;
-  return { root: path, files };
+  return { root: path, repository: root, files };
 }

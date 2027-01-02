@@ -63,55 +63,41 @@ async function replay(
 
 describe("CLI workbench", () => {
   test("findings list pages a saved scan without imposing the repository status filter", async () => {
-    const result = await readHistory(
-      [
-        "findings",
-        "list",
-        "--scan",
-        "01234567",
-        "--query",
-        "api",
-        "--severity",
-        "high",
-        "--offset",
-        "4",
-        "--limit",
-        "2",
+    const filters = [
+      "--query",
+      "api",
+      "--severity",
+      "high",
+      "--offset",
+      "4",
+      "--limit",
+      "2",
+    ];
+    const page = {
+      scanId: "01234567-1234-4234-8234-123456789abc",
+      findings: [
+        { occurrenceId: "old", title: "api", triage: { status: "closed" } },
+        { occurrenceId: "new", title: "api", triage: { status: "open" } },
       ],
+      offset: 4,
+      limit: 2,
+      nextOffset: 6,
+    };
+    const result = await readHistory(
+      ["findings", "list", "--scan", "01234567", ...filters],
       {
         onWorkbench: (args) => {
           expect(args).toEqual([
             "list-findings",
             "--scan-id",
             "01234567",
-            "--query",
-            "api",
-            "--severity",
-            "high",
-            "--offset",
-            "4",
-            "--limit",
-            "2",
+            ...filters,
           ]);
-          return {
-            findingsPage: {
-              scanId: "01234567-1234-4234-8234-123456789abc",
-              findings: [],
-              offset: 4,
-              limit: 2,
-              nextOffset: null,
-            },
-          };
+          return { findingsPage: structuredClone(page) };
         },
       },
     );
-    expect(result).toEqual({
-      scanId: "01234567-1234-4234-8234-123456789abc",
-      findings: [],
-      offset: 4,
-      limit: 2,
-      nextOffset: null,
-    });
+    expect(result).toEqual(page);
     expect(
       await historyError(["findings", "list", ".", "--scan", "01234567"], {}),
     ).toContain("repository argument");
@@ -136,8 +122,15 @@ describe("CLI workbench", () => {
     ).toThrow("invalid scan resume");
   });
 
-  test("finding pages reject invalid envelopes, rows and cursors before rendering", async () => {
+  test("distinguishes an empty final page from invalid envelopes, rows and cursors", async () => {
     const scanId = "01234567-1234-4234-8234-123456789abc";
+    const args = ["findings", "list", "--scan", scanId, "--offset", "4"];
+    const empty = { scanId, findings: [], offset: 4, nextOffset: null };
+    expect(
+      await readHistory(args, {
+        onWorkbench: () => ({ findingsPage: structuredClone(empty) }),
+      }),
+    ).toEqual(empty);
     const replies: [JsonObject, string][] = [
       [{ findings: [] }, "unavailable"],
       [{ findingsPage: { findings: [] } }, "invalid scan ID"],
@@ -161,12 +154,9 @@ describe("CLI workbench", () => {
       ],
     ];
     for (const [reply, reason] of replies)
-      expect(
-        await historyError(
-          ["findings", "list", "--scan", scanId, "--offset", "4"],
-          { onWorkbench: () => reply },
-        ),
-      ).toContain(reason);
+      expect(await historyError(args, { onWorkbench: () => reply })).toContain(
+        reason,
+      );
   });
 
   test("pins a resolved prefix across pages and preserves partial history rows", async () => {
@@ -269,14 +259,20 @@ describe("CLI workbench", () => {
       expect(tty).toContain(text);
   });
 
-  test("findings show returns only the requested occurrence and prints its saved decision", async () => {
+  test("findings show previews the selected occurrence without inferring runtime reproduction", async () => {
     const finding = {
       title: "Example",
       occurrenceId: "occ_a",
       scanId: "scan",
       targetPath: "/repo",
       severity: "high",
+      confidence: { level: "high" },
       triage: { status: "closed", note: "Reviewed earlier" },
+      validation: {
+        method: "Static source review",
+        disposition: "confirmed",
+        limitations: ["No runtime available"],
+      },
     };
     const deps = {
       onWorkbench: (args: readonly string[]) => {
@@ -290,6 +286,11 @@ describe("CLI workbench", () => {
       stdout: true,
     });
     expect(tty).toContain("Reviewed earlier");
+    expect(tty).toContain("VALIDATION PREVIEW");
+    expect(tty).toContain("Static source review");
+    expect(tty).toContain("confirmed");
+    expect(tty).toContain("No runtime available");
+    expect(tty.toLowerCase()).not.toContain("reproduced");
     expect(
       await historyError(["findings", "show", "different"], {
         onWorkbench: () => ({ finding }),

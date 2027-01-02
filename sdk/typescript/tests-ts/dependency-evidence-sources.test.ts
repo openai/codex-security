@@ -118,9 +118,9 @@ test("an investigator can cite only completed calls to its selected evidence too
     result: call.result,
     sha256: expect.stringMatching(/^[a-f0-9]{64}$/u),
   });
-  expect(record({ ...call, arguments: { service: "other" } })?.sha256).not.toBe(
-    captured!.sha256,
-  );
+  const other = record({ ...call, arguments: { service: "other" } });
+  expect(other?.sha256).toMatch(/^[a-f0-9]{64}$/u);
+  expect(other?.sha256).not.toBe(captured?.sha256);
   for (const item of [
     { ...call, server: "other" },
     { ...call, tool: "unlisted" },

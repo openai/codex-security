@@ -7,12 +7,13 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { delimiter, dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { delimiter, dirname, join, relative } from "node:path";
 import { strToU8, zipSync } from "fflate";
 import { expect, mock, spyOn, test } from "bun:test";
 import { main } from "../src/cli.js";
 import { CodexSecurity } from "../src/api.js";
-import { FindingWorkflow } from "../src/finding-workflow.js";
+import { FindingWorkflow, scanRequestDigest } from "../src/finding-workflow.js";
 import { ScanResult } from "../src/index.js";
 import * as runtime from "../src/runtime.js";
 import { runWorkbench } from "../src/runtime.js";
@@ -79,6 +80,94 @@ test("rejects a different HEAD and a dirty workflow checkout before preparing th
     "diff-validation",
   );
 });
+
+test.each([false, true])(
+  "validation preserves exclusions through absolute linked targets (self-link %s)",
+  async (self) => {
+    await using dir = await scopedTemporaryDirectory("validation-scope-");
+    const repository = join(dir.path, "work", "repository");
+    const linked = join(self ? repository : dir.path, "linked");
+    const src = join(repository, "src");
+    await mkdir(src, { recursive: true });
+    await symlink(repository, linked, "junction");
+    await symlink(src, join(repository, "alias"), "junction");
+    let scope;
+    await expectCliExit(
+      2,
+      [
+        "scan",
+        linked,
+        "--path",
+        join(linked, "alias"),
+        "--exclude-path",
+        "alias/skip",
+        "--validate",
+        "--json",
+      ],
+      {
+        ...dependencies(),
+        createSecurity: (config) => {
+          const client = new TestClient(config, {
+            environment: { CODEX_SECURITY_STATE_DIR: join(dir.path, "state") },
+          });
+          client.run = async (repo, options = {}) => {
+            expect(repo).toBe(await realpath(repository));
+            // Existing workflow bindings use the caller's absolute target.
+            expect(scanRequestDigest(config, options)).toBe(
+              scanRequestDigest(config, {
+                ...options,
+                repositorySpelling: undefined,
+                target: [join(linked, "alias")],
+              }),
+            );
+            scope = await client.preflight(repo, options);
+            throw new Error("stop after preflight");
+          };
+          return client;
+        },
+      },
+    );
+    expect(scope).toMatchObject({
+      target: { paths: ["src"] },
+      excludePaths: ["alias/skip", "src/skip"],
+    });
+  },
+);
+
+test.skipIf(process.platform === "win32")(
+  "home-relative targets resolve links before parent traversal",
+  async () => {
+    await using dir = await scopedTemporaryDirectory("linked-scope-");
+    const repository = join(dir.path, "repo");
+    const sub = join(repository, "src", "sub");
+    await mkdir(sub, { recursive: true });
+    await symlink(sub, join(repository, "alias"));
+    const fromHome = relative(await realpath(homedir()), repository);
+    const cli = await expectCliExit(
+      0,
+      [
+        "scan",
+        repository + "/src/..",
+        "--path",
+        `~/${fromHome}/alias/..`,
+        "--exclude-path",
+        "generated",
+        "--dry-run",
+        "--json",
+      ],
+      {
+        ...dependencies(),
+        createSecurity: (config) =>
+          new TestClient(config, {
+            environment: { CODEX_SECURITY_STATE_DIR: join(dir.path, "state") },
+          }),
+      },
+    );
+    expect(JSON.parse(cli.stdout)).toMatchObject({
+      target: { paths: ["src"] },
+    });
+  },
+);
 
 async function validationFixture(root: string) {
   const repository = join(root, "repository");

@@ -107,6 +107,41 @@ test("OSV-Scanner exposes aliases on the resolved SARIF rule", async () => {
   expect(await resolve("scanner")).toHaveLength(2);
 });
 
+test("a Flawfinder report that links to the CWE taxonomy supplies its inline results", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
+  const file = join(tmp.path, "flawfinder.sarif");
+  const cwe = { name: "CWE", guid: "ffc64c90-42b6-44ce-8beb-f6b7dae649e5" };
+  const taxonomies = [
+    { location: { uri: "https://example.com/CWE.sarif" }, guid: cwe.guid },
+  ];
+  const target = { id: "CWE-78", toolComponent: cwe };
+  const rules = [
+    { id: "FF1044", relationships: [{ target, kinds: ["relevant"] }] },
+  ];
+  const read = async (externalPropertyFileReferences: object) => {
+    await writeJson(file, {
+      version: "2.1.0",
+      runs: [
+        {
+          tool: {
+            driver: { name: "Flawfinder", rules, supportedTaxonomies: [cwe] },
+          },
+          results: [{ ruleId: "FF1044", message: { text: "Check system()." } }],
+          externalPropertyFileReferences,
+        },
+      ],
+    });
+    return prepareScanLeads({ leadSources: [file] }, tmp.path);
+  };
+  const leads = (await read({ taxonomies }))!;
+  const [report] = leads.supplied.values();
+  expect(leads.preview.leadSources[0]!.alerts).toBe(1);
+  expect(report!.runs[0]![0]).toMatchObject({ ruleId: "FF1044", result: 0 });
+
+  const results = [{ location: { uri: "results.sarif" } }];
+  await expect(read({ taxonomies, results })).rejects.toThrow("self-contained");
+});
+
 test("a link from another run preserves result positions without exposing suppressed alerts", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
   const file = join(tmp.path, "linked.sarif");
@@ -412,25 +447,16 @@ test.each([false, true])(
       locations: [prefix + "node_modules/signer/package.json"],
       source: signer.path,
     };
+    const matched = [
+      { ...alert, match: { copies: [copy], ids: [ruleId, alias.ruleId] } },
+      { ...second, match: { copies: [signerCopy], ids: [second.ruleId] } },
+    ];
     const warnings: string[] = [];
     const rows = await reviewLeads({
       inputs: indexLeadReports(
         new Map([
-          [
-            report,
-            {
-              hasScores: false,
-              runs: [[alert, second]],
-              matches: [
-                { copies: [copy], ids: [ruleId, alias.ruleId] },
-                { copies: [signerCopy], ids: [second.ruleId] },
-              ],
-            },
-          ],
-          [
-            "unmatched.sarif",
-            { hasScores: false, runs: [[alert]], matches: [] },
-          ],
+          [report, { hasScores: false, runs: [matched] }],
+          ["unmatched.sarif", { hasScores: false, runs: [[alert]] }],
           ["supplied.sarif", { sha256: "a".repeat(64), runs: [[alias]] }],
         ]),
       ),
@@ -512,15 +538,21 @@ test.each([false, true])(
       },
     });
     expect(warnings[0]).toContain("lost connection");
-    expect(rows[0]?.provenance?.["lead"]).toMatchObject({
-      ruleId,
+    expect(rows[0]?.provenance?.["lead"]).toEqual({
+      ...alert,
       versions: ["1.0.0"],
+      report,
+      run: 0,
+      advisoryIds: [ruleId, "GHSA-EXAMPLE"],
+      advisoryAliasGroups: [[ruleId, "GHSA-EXAMPLE"]],
       implementations: [{ version: "1.0.0", path: source }],
       cveIds: [ruleId, second.ruleId],
       chainDescription,
       chain: [
         {
           ...second,
+          versions: ["2.0.0"],
+          advisoryIds: [second.ruleId],
           report,
           run: 0,
           implementations: [{ version: "2.0.0", path: signer.path }],

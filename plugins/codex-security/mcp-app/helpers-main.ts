@@ -1,5 +1,6 @@
 import {
   commands,
+  isCommand,
   payloadKey,
   workbenchHelpers,
 } from "./src/workbench/cli-options";
@@ -9,6 +10,7 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SealedContractError } from "./src/contract-values.js";
 export {
+  createDraftDigest,
   parseCanonicalScanDraft,
   parseCurrentFindings,
 } from "./src/artifact-scan-draft.js";
@@ -60,6 +62,7 @@ import { decodePosixBytes } from "./src/helpers/posix-path";
 export { decodePosixBytes };
 import {
   normalizeCandidateBatch,
+  type CandidateNormalizationInput,
   normalizeCandidatesCommand,
 } from "./src/helpers/normalize-candidates";
 import { validateScanContractCommand } from "./src/helpers/validate-scan-contract.js";
@@ -136,6 +139,7 @@ function workbenchHelp(command: string) {
   if (Object.hasOwn(directHelp, command)) return directHelp[command];
   if (command === "database-info")
     return "Usage: database-info (reads a JSON absolute state-directory string from stdin)";
+  if (!isCommand(command)) throw new Error(`Unknown command: ${command}`);
   const spec = commands[command];
   const required = spec.required.map(payloadKey);
   if (command === "save-artifact" || command === "save-scan-artifact")
@@ -165,8 +169,11 @@ lazyCommands.set("collect-checkmarx", async (args) => {
   const modulePath = entryPath.endsWith(".ts")
     ? "./src/helpers/checkmarx/collect.ts"
     : "./collect-checkmarx.mjs";
-  const module = await import(modulePath);
-  const { collectCheckmarxCommand } = module.default ?? module;
+  type Collector = typeof import("./src/helpers/checkmarx/collect");
+  const module = (await import(modulePath)) as
+    Collector | { default: Collector };
+  const { collectCheckmarxCommand } =
+    "default" in module ? module.default : module;
   return collectCheckmarxCommand(args);
 });
 if (
@@ -175,7 +182,10 @@ if (
   realpathSync(invokedPath) === realpathSync(entryPath)
 ) {
   if (isMainThread) void runHelper().catch(reportError);
-  else parentPort!.postMessage(normalizeCandidateBatch(workerData));
+  else
+    parentPort!.postMessage(
+      normalizeCandidateBatch(workerData as CandidateNormalizationInput),
+    );
 }
 
 async function runHelper(): Promise<void> {
@@ -254,7 +264,8 @@ async function runHelper(): Promise<void> {
       console.log(workbenchHelp(command));
       return;
     }
-    const input = decodeUtf8(readFileSync(0));
+    // PowerShell can prefix piped input with a BOM; 5.1 can add two.
+    const input = decodeUtf8(readFileSync(0)).replace(/^\uFEFF+/u, "");
     let result: unknown;
     if (command === "workbench-cli") {
       const { workbenchCli } = await import("./src/workbench/cli");

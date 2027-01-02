@@ -39,6 +39,13 @@ over inclusions. The agent can still read excluded files as context for in-scope
 code, but findings located only in excluded paths are filtered from the results.
 Repeat `--exclude-path PATH` on `scan` to replace the configured list for one run.
 
+For new local repository and path scans, the saved scope also records the
+spelling on disk when the filesystem treats two names as the same entry.
+If `alias` links to `src`, selecting `--path alias --exclude-path alias/skip`
+also saves `src/skip` as an exclusion. Selecting `--path src` directly with
+that same exclusion leaves `src/skip` in scope. Hosted and resumed scans use
+their registered exclusions without expanding aliases.
+
 ```sh
 # Inspect the settings and where each one came from.
 codex-security info -c codex-security.yaml --json
@@ -497,6 +504,13 @@ ranges. Zero subagents is valid, and discovery time cannot exceed 96 hours.
 resets when new findings appear.
 `max_discovery_runs` includes failures. On resume, runs interrupted by
 coordinator shutdown no longer count toward the limit.
+
+`stop_after_consecutive_errors` (default 3) limits consecutive failed workers
+and consecutive failed draft submissions within each attempt. At the submission
+limit, the host stops the worker and checks for a complete draft. If another
+attempt is needed and available, a confirmed input validation error triggers
+an immediate correction. Storage and transport failures use the usual retry
+delay.
 
 `scan.max_time_minutes` accepts positive fractional minutes: an optional advisory
 allowance in Standard, or the enforced discovery limit in Deep (default and

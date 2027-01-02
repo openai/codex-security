@@ -54,6 +54,11 @@ test('a fresh publisher rejects revision mismatches and selects the exact artifa
   assert.equal(action(publish, 'actions/checkout'), undefined);
   const verify = publish.steps[0];
   assert.equal(scan.outputs['artifact-id'], '${{ steps.sarif.outputs.artifact-id }}');
+  assert.equal(scan.outputs['scanned-sha'], '${{ steps.security.outputs.scanned-sha }}');
+  assert.equal(scan.outputs['analysis-ref'], '${{ steps.security.outputs.analysis-ref }}');
+  assert.equal(verify.env.SCANNED_SHA, '${{ needs.scan.outputs.scanned-sha }}');
+  assert.equal(verify.env.ANALYSIS_REF, '${{ needs.scan.outputs.analysis-ref }}');
+  assert.equal(verify.env.ARTIFACT_ID, '${{ needs.scan.outputs.artifact-id }}');
   const expected = {GITHUB_SHA:'a'.repeat(40), GITHUB_REF:'refs/heads/main'};
   const matching = {...expected, SCANNED_SHA:expected.GITHUB_SHA, ANALYSIS_REF:expected.GITHUB_REF, ARTIFACT_ID:'123'};
   assert.equal(run(verify.run, matching).status, 0);

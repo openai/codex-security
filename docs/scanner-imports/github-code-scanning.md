@@ -67,6 +67,9 @@ A GitHub dismissal applies to the entire alert, even when a selected ref's
 instance is open or fixed. A GitHub connection in Codex can select records.
 The CLI collector authenticates separately with `gh`.
 
+When `updated_at` is present, the importer checks its `YYYY-MM-DD` date
+before applying the offset. An invalid date excludes only that alert.
+
 ## Use the SDK
 
 To collect with the SDK, use credentials from `gh` or supply `githubHost` and
@@ -113,11 +116,12 @@ import {
   importGitHubCodeScanningAlerts,
 } from "@openai/codex-security";
 
+const githubToken = process.env["GH_TOKEN"];
 const findings = await importGitHubCodeScanningAlerts({
   repository: "example/repository",
   alertNumbers: [12, 18], // Omit for all open alerts on the default branch.
   githubHost: "github.com",
-  githubToken: process.env["GH_TOKEN"],
+  ...(githubToken ? { githubToken } : {}),
 });
 
 const security = new CodexSecurity();

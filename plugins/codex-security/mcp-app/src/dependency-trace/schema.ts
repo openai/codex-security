@@ -73,23 +73,17 @@ export type TraceRequest = z.output<typeof traceInputSchema>;
 
 const graphName = path.max(4096);
 const optionalGraphName = graphName.optional();
-export const serviceInputSchema = z
-  .strictObject({
-    project: optionalGraphName.describe(
-      "Checkout-relative project directory or build file. With paths, provide context for the catalog lookup. On its own, search local configuration for references to the project.",
-    ),
-    paths: z
-      .array(graphName)
-      .min(1)
-      .max(64)
-      .optional()
-      .describe(
-        "Checkout-relative consumer or launch files to resolve through the configured service catalogs.",
-      ),
-  })
-  .refine(({ project, paths }) => project || paths, {
-    error: "Supply paths to resolve or a project to search.",
-  });
+export const serviceInputSchema = z.union([
+  z.strictObject({ project: graphName }),
+  z.strictObject({
+    paths: z.array(graphName).min(1).max(64),
+    project: optionalGraphName,
+  }),
+]);
+export const serviceAnswerSchema = z.object({
+  project: optionalGraphName,
+  path: graphName,
+});
 
 export const graphQuerySchema = z.strictObject({
   node: optionalGraphName.describe(

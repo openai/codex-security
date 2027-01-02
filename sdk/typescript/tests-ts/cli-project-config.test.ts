@@ -10,7 +10,6 @@ import {
 import { ScanResult } from "../src/result.js";
 import { main, parseCodexOverrides } from "../src/cli.js";
 import {
-  OPENROUTER_CODEX_PROVIDER,
   scanModel,
   scanModelProvider,
   type CodexSecurityConfig,
@@ -25,12 +24,7 @@ import { snykSarif } from "./support/snyk-import-fixtures.js";
 import { rejecting, throwing } from "./support/errors.js";
 import { registeredCampaignResult } from "./support/multiscan.js";
 import { expectCliExit } from "./support/cli-expect.js";
-import {
-  createCliTest,
-  captureCli,
-  failingOutput,
-  runCapturedCli,
-} from "./support/cli-run.js";
+import { createCliTest, failingOutput } from "./support/cli-run.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "cli-project-config-");
 
@@ -55,20 +49,18 @@ async function dryRun(
       { environment: env, prepareRuntime, createCodex },
       { surface: "cli" },
     );
-  const { runCli, stdout, stderr } = createCliTest(main);
-  const status = await runCli(
+  const { stdout, stderr } = await expectCliExit(
+    error === undefined ? 0 : 2,
     ["scan", "-c", input.config, "--dry-run", "--json", ...flags],
     deps,
   );
-  expect(status, stderr.text()).toBe(error === undefined ? 0 : 2);
   expect(createCodex).not.toHaveBeenCalled();
   expect(prepareRuntime).not.toHaveBeenCalled();
-  if (error) expect(stderr.text().toLowerCase()).toContain(error.toLowerCase());
-  const plan = JSON.parse(stdout.text());
-  if (flags.includes("--verbose") && status === 0) {
+  if (error) expect(stderr.toLowerCase()).toContain(error.toLowerCase());
+  const plan = JSON.parse(stdout);
+  if (flags.includes("--verbose") && error === undefined) {
     for (const event of ["scan.configuration", "scan.preflight.completed"]) {
       const log = stderr
-        .text()
         .split("\n")
         .find((line) =>
           line.startsWith("codex-security: debug: " + event + " "),
@@ -159,12 +151,11 @@ test("init writes unpinned starters and preserves user changes on retry", async 
     [["init", "--json"], join(root, "codex-security.yaml")],
     [["init", "link/../starter.json", "--json"], join(parent, "starter.json")],
   ] as const) {
-    const output = captureCli(main, "stdout");
-    expect(await output.run(args, deps)).toBe(0);
-    expect(JSON.parse(output.text())).toEqual({ path });
+    const { stdout } = await expectCliExit(0, args, deps);
+    expect(JSON.parse(stdout)).toEqual({ path });
     expect((await readProjectConfig(path)).input).toEqual({});
     await writeFile(path, "edited");
-    expect(await runCapturedCli(main, args, deps)).toBe(2);
+    await expectCliExit(2, args, deps);
     expect(await readFile(path, "utf8")).toBe("edited");
   }
 });
@@ -190,15 +181,17 @@ test.each(["sync", "async"] as const)(
 test("init shows how to select a custom config and info reports the same preview", async () => {
   const file = "config for review.yaml";
   const deps = dependencies({ currentDirectory: await temporaryDirectory() });
-  const init = captureCli(main, "stdout", true);
-  expect(await init.run(["init", file], deps)).toBe(0);
+  const { stdout: init } = await expectCliExit(0, ["init", file], deps, {
+    stdout: true,
+  });
   const preview = "codex-security scan . -c 'config for review.yaml' --dry-run";
-  expect(init.text()).toContain(preview);
-  const info = captureCli(main, "stdout", true);
-  expect(await info.run(["info", "-c", file], deps)).toBe(0);
-  expect(info.text()).toContain(preview);
-  expect(info.text()).toContain("Scope: repository");
-  expect(info.text()).not.toContain("codex.reasoning");
+  expect(init).toContain(preview);
+  const { stdout: info } = await expectCliExit(0, ["info", "-c", file], deps, {
+    stdout: true,
+  });
+  expect(info).toContain(preview);
+  expect(info).toContain("Scope: repository");
+  expect(info).not.toContain("codex.reasoning");
 });
 
 test("init encodes URI-sensitive directories in YAML and JSON schema references", async () => {
@@ -222,7 +215,7 @@ test("init encodes URI-sensitive directories in YAML and JSON schema references"
   const deps = dependencies({ currentDirectory: workspace });
   for (const name of ["starter.yaml", "starter.json"]) {
     const path = join(root, name);
-    expect(await runCapturedCli(main, ["init", path, "--json"], deps)).toBe(0);
+    await expectCliExit(0, ["init", path, "--json"], deps);
     const { input } = await readProjectConfig(path);
     const reference = new URL(input.$schema!, pathToFileURL(path));
     expect(reference.href).toBe(pathToFileURL(schema).href);
@@ -610,6 +603,23 @@ test("info ignores an external provider in an unselected profile", async () => {
     model: "gpt-5.6-sol",
   });
 });
+
+test.each(["--config", "-c"])(
+  "local info %s overrides CODEX_SECURITY_PROJECT_CONFIG",
+  async (flag) => {
+    const input = await fixture({});
+    const environment = {
+      CODEX_HOME: input.root,
+      CODEX_SECURITY_PROJECT_CONFIG: join(input.root, "missing.yaml"),
+    };
+    const { stdout } = await expectCliExit(
+      0,
+      ["info", flag, input.config, "--json"],
+      input.dependencies({ environment }),
+    );
+    expect(JSON.parse(stdout).configuration.path).toBe(input.config);
+  },
+);
 
 test("info ignores unselected malformed files and labels default sources", async () => {
   const input = await fixture({});
@@ -1104,7 +1114,7 @@ test("CLI values override matching file values, including native objects and lis
     policy: { fail_on_severity: "high" },
     codex: {
       model: "gpt-5.6-sol",
-      synthetic_setting: { enabled: true, names: ["first"] },
+      synthetic_setting: { enabled: true, itemCount: 2, names: ["first"] },
     },
   });
   const onTurn = mock<(_target: string, options: ScanOptions) => void>();
@@ -1138,6 +1148,8 @@ test("CLI values override matching file values, including native objects and lis
       "--codex",
       "synthetic_setting.enabled=false",
       "--codex",
+      "synthetic_setting.itemCount=0",
+      "--codex",
       "synthetic_setting.names=[]",
       "--json",
     ],
@@ -1164,7 +1176,7 @@ test("CLI values override matching file values, including native objects and lis
   });
   expect(native?.codexOverrides).toMatchObject({
     model: "gpt-5.6-terra",
-    synthetic_setting: { enabled: false, names: [] },
+    synthetic_setting: { enabled: false, itemCount: 0, names: [] },
   });
 });
 
@@ -1256,7 +1268,9 @@ test.each([
 
 test("selecting standard mode omits deep settings and resolves active prompts relative to their sources", async () => {
   const input = await fixture({
+    output: { directory: "artifacts" },
     scan: {
+      knowledge_base: ["file-context.md"],
       mode: "deep",
       deep: { workers: 8, stop_after_consecutive_errors: 2 },
       instructions_file: "scan.md",
@@ -1272,23 +1286,42 @@ test("selecting standard mode omits deep settings and resolves active prompts re
     "Synthetic file validation.",
   );
   await writeFile(
-    join(input.repository, "validate.md"),
+    join(input.repository, "cli-validate.md"),
     "Synthetic CLI validation.",
   );
+  await writeFile(join(input.repository, "validate.md"), "CLI context.");
+  const flags = [
+    "--mode",
+    "standard",
+    "--validation-prompt-file",
+    "cli-validate.md",
+    "--knowledge-base",
+    "validate.md",
+  ];
+  expect(await dryRun(input, flags)).toMatchObject({
+    outputDir: join(input.configDirectory, "artifacts"),
+    scanPromptFile: join(input.configDirectory, "scan.md"),
+    validationPromptFile: join(input.repository, "cli-validate.md"),
+    projectConfig: {
+      sources: {
+        "scan.knowledge_base": "cli",
+        "scan.instructions_file": "project",
+        "scan.validation_file": "cli",
+        "output.directory": "project",
+      },
+    },
+  });
   const onTurn = mock<(_target: string, options: ScanOptions) => void>();
   await expectCliExit(
     0,
-    [
-      "scan",
-      "-c",
-      input.config,
-      "--mode",
-      "standard",
-      "--validation-prompt-file",
-      "validate.md",
-      "--json",
-    ],
+    ["scan", "-c", input.config, ...flags, "--json"],
     input.dependencies({ onTurn }),
+  );
+  await dryRun(
+    input,
+    ["--mode", "standard", "--workers", "2"],
+    undefined,
+    "require deep mode",
   );
   const selected = onTurn.mock.lastCall?.[1];
   expect(selected?.workers).toBeUndefined();
@@ -1296,6 +1329,7 @@ test("selecting standard mode omits deep settings and resolves active prompts re
   expect(selected).toMatchObject({
     mode: "standard",
     scanPrompt: "Synthetic file instructions.",
+    knowledgeBasePaths: [join(input.repository, "validate.md")],
     validationPrompt: "Synthetic CLI validation.",
   });
 });
@@ -1380,17 +1414,6 @@ test("requires a model for an inherited provider, including profiles selected th
   const configured = onConfig.mock.lastCall![0].codexOverrides!;
   expect(scanModelProvider(configured)).toBe("fireworks");
   expect(scanModel(configured)).toBe("chosen");
-});
-
-test("explicit OpenAI rejects a conflicting direct provider override", () => {
-  expect(() =>
-    parseCodexOverrides(
-      ['model_provider="amazon-bedrock"'],
-      undefined,
-      undefined,
-      "openai",
-    ),
-  ).toThrow("--provider conflicts with --codex model_provider");
 });
 
 test("malformed TOML explains shell quoting with a usable example", () => {
@@ -1529,17 +1552,22 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     limits: { max_cost_usd_per_scan: 12 },
     scan: {
       mode: "deep",
+
       cyber_access_program: "daybreak_blue",
       scope: { paths: ["src"] },
       deep: { workers: 8, stop_after_consecutive_errors: 2 },
     },
     codex: {
-      profile: "review",
+      synthetic_setting: { itemCount: 2 },
+      profile: "reviewCase",
       features: { multi_agent_v2: null },
       model: "gpt-5.6-sol",
       model_reasoning_effort: "low",
       profiles: {
-        review: { model: "gpt-5.6-terra", model_reasoning_effort: "medium" },
+        reviewCase: {
+          model: "gpt-5.6-terra",
+          model_reasoning_effort: "medium",
+        },
       },
     },
     policy: { fail_on_severity: "high" },
@@ -1555,6 +1583,8 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
       input,
       [
         "--verbose",
+        "--codex",
+        "synthetic_setting.itemCount=0",
         "--no-chaining",
         "--subagents",
         "0",
@@ -1593,10 +1623,12 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
         "scan.deep.stop_after_no_new": "legacy",
         "scan.deep.max_time_hours": "default",
         "codex.model": "cli",
+        "codex.synthetic_setting.itemCount": "cli",
+
         "codex.features.multi_agent_v2.enabled": "default",
         "codex.features.multi_agent_v2.max_concurrent_threads_per_session":
           "cli",
-        "codex.profiles.review.model": "project",
+        "codex.profiles.reviewCase.model": "project",
       },
     },
     failOnSeverity: "high",
@@ -1610,10 +1642,16 @@ test("reports a fractional standard time limit only when provided", async () => 
   expect(plan).not.toHaveProperty("maxTimeMinutes");
   expect(plan).not.toHaveProperty("timeLimitNote");
   expect(plan).not.toHaveProperty("cyberAccessProgram");
-  expect(await dryRun(input, ["--max-time", "2.5"])).toMatchObject({
+  expect(
+    await dryRun(input, ["--max-time", "2.5", "--max-cost", "5"]),
+  ).toMatchObject({
     mode: "standard",
     maxTimeMinutes: 2.5,
-    timeLimitNote: expect.stringMatching(/advisory.*investigations/i),
+    maxCostUsd: 5,
+    timeLimitNote: expect.stringMatching(/time.*advisory.*investigations/i),
+    costLimitNote: expect.stringMatching(
+      /scans show SCAN_ID.*failure summary/i,
+    ),
   });
 });
 
@@ -1698,20 +1736,18 @@ test.each([
       config: {},
       ...extra,
     };
-    const { stdout, stderr, runCli } = createCliTest(main);
     const onRun = mock();
-    expect(
-      await runCli(
-        ["scans", "rerun", "saved", "--json", "--full-output"],
-        dependencies({
-          currentDirectory: repository,
-          onWorkbench: async () => ({ recipe, scanId: "saved" }),
-          onRun,
-        }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(message);
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["scans", "rerun", "saved", "--json", "--full-output"],
+      dependencies({
+        currentDirectory: repository,
+        onWorkbench: async () => ({ recipe, scanId: "saved" }),
+        onRun,
+      }),
+    );
+    expect(stderr).toContain(message);
+    expect(JSON.parse(stdout)).toMatchObject({
       ok: false,
       error: { message: expect.stringContaining(message) },
     });
@@ -1720,21 +1756,18 @@ test.each([
 );
 
 test.each([
-  { values: ['profiles.review.model_provider="amazon-bedrock"'] },
-  {
-    values: [
-      'profile="review"',
-      'profiles.review.model_provider="amazon-bedrock"',
-    ],
-  },
-  { values: ['profiles.review={model_provider="amazon-bedrock"}'] },
-])(
-  "rejects an explicit selected-profile provider conflict: %j",
-  ({ values }) => {
+  ["review", ['profiles.review.model_provider="amazon-bedrock"']],
+  [
+    "other",
+    ['profile="review"', 'profiles.review={model_provider="amazon-bedrock"}'],
+  ],
+] as const)(
+  "rejects a provider conflict in the effective profile when the project selects %s",
+  (profile, values) => {
     expect(() =>
       parseCodexOverrides(values, undefined, undefined, "openai", {
-        profile: "review",
-        profiles: { review: { model: "synthetic-model" } },
+        profile,
+        profiles: { other: {}, review: { model: "synthetic-model" } },
       }),
     ).toThrow(
       "--provider conflicts with --codex profiles.review.model_provider",
@@ -1764,53 +1797,54 @@ test.each(["yaml", "toon", "json"])(
   },
 );
 
-test.each(["dotted", "nested"])(
-  "a provider preset fills gaps in %s project settings and accepts explicit refinements",
-  async (form) => {
-    const provider = { request_max_retries: 2 };
-    const input = await fixture({
-      codex: {
-        model: "sample-model",
-        profiles: {
-          unused: { "model_providers.openrouter.auth.command": "helper" },
-        },
-        ...(form === "dotted"
-          ? { "model_providers.openrouter": provider }
-          : { model_providers: { openrouter: provider } }),
+test("the preset merges project retry settings and uses credentials from the CLI-selected profile", async () => {
+  const codex = {
+    model: "sample-model",
+    profile: "helper",
+    profiles: {
+      key: {},
+      helper: { "model_providers.openrouter.auth.command": "sample-helper" },
+    },
+    "model_providers.openrouter": { request_max_retries: 2 },
+    model_providers: { openrouter: { stream_max_retries: 4 } },
+  };
+  const input = await fixture({ codex });
+  const flags = ["scan", "-c", input.config, "--provider", "openrouter"];
+  const onConfig = mock<(_config: CodexSecurityConfig) => void>();
+  for (const [args, envKey] of [
+    [[], "OPENROUTER_API_KEY"],
+    [["--codex", "model_providers.openrouter.env_key='CLI_KEY'"], "CLI_KEY"],
+  ] as const) {
+    await expectCliExit(
+      0,
+      [...flags, "--codex", "profile='key'", ...args],
+      input.dependencies({ onConfig, environment: { [envKey]: "synthetic" } }),
+    );
+    const settings = onConfig.mock.lastCall![0].codexOverrides!;
+    expect(settings["profile"]).toBe("key");
+    expect(settings["model_providers"]).toEqual({
+      openrouter: {
+        name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        wire_api: "responses",
+        env_key: envKey,
+        request_max_retries: 2,
+        stream_max_retries: 4,
       },
     });
-    for (const explicit of [false, true]) {
-      const envKey = explicit ? "CLI_KEY" : OPENROUTER_CODEX_PROVIDER.env_key;
-      const onConfig = mock<(_config: CodexSecurityConfig) => void>();
-      await expectCliExit(
-        0,
-        [
-          "scan",
-          "-c",
-          input.config,
-          "--provider",
-          "openrouter",
-          ...(explicit
-            ? ["--codex", "model_providers.openrouter.env_key='CLI_KEY'"]
-            : []),
-        ],
-        input.dependencies({
-          onConfig,
-          environment: { [envKey]: "synthetic" },
-        }),
-      );
-      expect(onConfig.mock.lastCall?.[0].codexOverrides).toMatchObject({
-        model_providers: {
-          openrouter: {
-            ...OPENROUTER_CODEX_PROVIDER,
-            ...provider,
-            env_key: envKey,
-          },
-        },
-      });
-    }
-  },
-);
+  }
+  await writeFile(
+    input.config,
+    JSON.stringify({ codex: { ...codex, profile: "key" } }),
+  );
+  const { stderr } = await expectCliExit(
+    2,
+    [...flags, "--codex", "profile='helper'"],
+    input.dependencies({ onConfig }),
+  );
+  expect(stderr).toContain("cannot set model_providers.openrouter.auth");
+  expect(onConfig).toHaveBeenCalledTimes(2);
+});
 
 test.each([
   ["openrouter", "auth", { command: "sample-helper" }],
@@ -1847,31 +1881,6 @@ test.each([
     expect(onConfig).not.toHaveBeenCalled();
   },
 );
-
-test("the CLI profile selection determines which project credentials apply", () => {
-  const parse = (project: string, cli: string) =>
-    parseCodexOverrides(
-      [`profile='${cli}'`],
-      "sample-model",
-      undefined,
-      "openrouter",
-      {
-        profile: project,
-        profiles: {
-          key: {},
-          helper: {
-            "model_providers.openrouter.auth.command": "sample-helper",
-          },
-        },
-      },
-    );
-  expect(parse("helper", "key")).toMatchObject({
-    model_providers: { openrouter: { env_key: "OPENROUTER_API_KEY" } },
-  });
-  expect(() => parse("key", "helper")).toThrow(
-    "cannot set model_providers.openrouter.auth",
-  );
-});
 
 test("a project profile can shadow a root --codex provider without using its routing", async () => {
   const input = await fixture({

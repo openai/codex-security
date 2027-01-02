@@ -82,11 +82,15 @@ async function selectedFixture(remote?: string, report = selectRow({})) {
 function normalizedProject(url: string, id?: string) {
   const selection = selectedRepository(url, url);
   if (id) selection.project.id = id;
-  return normalizeSemgrepFindings(
+  const batch = normalizeSemgrepFindings(
     selection,
     { sourceRepositoryUrl: url },
     "local",
   );
+  expect(
+    batch.findings.map((row) => row.evidence.details?.repository?.url),
+  ).toEqual([url]);
+  return batch;
 }
 
 test("Semgrep message titles stay intact by default and fall back above 512 Cloud bytes", () => {
@@ -696,10 +700,17 @@ test("every selected native project must have an independent reference when supp
     ...normalizedProject(secondUrl, "78").findings,
   ];
   await using fixture = await selectionFixture();
-  await expect(mixedPreview(fixture, rows, url)).rejects.toThrow(
+  await expect(prepareMixed(fixture, rows, url)).rejects.toThrow(
     "reader's source repository",
   );
-  expect(await mixedPreview(fixture, rows, url, secondUrl)).toHaveLength(2);
+  const expected = structuredClone(rows);
+  const unbound = await prepareMixed(fixture, rows, url, secondUrl);
+  expect(unbound.matchesRepositoryRemote).toBe(false);
+  expect(unbound.preview.findings).toEqual(expected);
+  fixture.git("remote", "add", "origin", url);
+  await expectRemoteMismatch(fixture, rows, url, secondUrl);
+  fixture.git("remote", "add", "other", secondUrl);
+  await expectRemoteMatch(fixture, rows, url, secondUrl);
 });
 
 const rowWithRepository = (id: string, url: string) => ({
@@ -717,11 +728,9 @@ test("ordinary and Platform findings retain a shared GitHub Enterprise reader hi
   const rows = [other, ...normalizedProject(native).findings];
   const source = { url: native, platform: "github" as const };
   await using fixture = await selectionFixture(native);
-  expect(await mixedPreview(fixture, rows, source)).toHaveLength(2);
+  await expectRemoteMatch(fixture, rows, source);
   other.evidence.details.repository.url += "-other";
-  await expect(mixedPreview(fixture, rows, source)).rejects.toThrow(
-    "configured remote",
-  );
+  await expectRemoteMismatch(fixture, rows, source);
 });
 
 test("ordinary rows require their own checkout match even with a shared Platform URL", async () => {
@@ -736,19 +745,15 @@ test("ordinary rows require their own checkout match even with a shared Platform
   ordinary.source_finding_id = "ordinary";
   delete ordinary.evidence.source_data;
   const rows = [hosted, ordinary];
-  expect(await mixedPreview(fixture, [hosted])).toHaveLength(1);
-  await expect(mixedPreview(fixture, rows)).rejects.toThrow(
-    "configured remote",
-  );
+  await expectRemoteMatch(fixture, [hosted]);
+  await expectRemoteMismatch(fixture, rows);
   delete ordinary.evidence.details!.repository;
-  await expect(mixedPreview(fixture, rows, web)).rejects.toThrow(
-    "configured remote",
-  );
+  await expectRemoteMismatch(fixture, rows, web);
   fixture.git("remote", "add", "web", web);
-  expect(await mixedPreview(fixture, rows, web)).toHaveLength(2);
+  await expectRemoteMatch(fixture, rows, web);
 });
 
-async function mixedPreview(
+function prepareMixed(
   fixture: Awaited<ReturnType<typeof selectionFixture>>,
   findings: ReturnType<typeof normalizedProject>["findings"],
   ...sources: (string | ExternalSourceRepository)[]
@@ -756,11 +761,22 @@ async function mixedPreview(
   const sourceRepositories = sources.map((source) =>
     typeof source === "string" ? { url: source } : source,
   );
-  const result = await fixture.prepareNormalized(
+  return fixture.prepareNormalized(
     { read: findings.length, findings, excluded: [] },
     { sourceRepositories },
   );
-  return result.preview.findings;
+}
+
+function expectRemoteMismatch(...args: Parameters<typeof prepareMixed>) {
+  return expect(prepareMixed(...args)).rejects.toThrow("configured remote");
+}
+
+async function expectRemoteMatch(...args: Parameters<typeof prepareMixed>) {
+  const [, rows] = args;
+  const expected = structuredClone(rows);
+  const result = await prepareMixed(...args);
+  expect(result.matchesRepositoryRemote).toBe(true);
+  expect(result.preview.findings).toEqual(expected);
 }
 
 const blackDuckId = "blackduck-bom:" + "a".repeat(64);
@@ -780,18 +796,18 @@ test("a projected Black Duck row and a hosted Platform row validate their own re
   const { findings } = normalizedProject(native);
   findings.push(projectedBlackDuck(projected));
   await using fixture = await selectionFixture(ssh);
-  const prepare = (reference: string) =>
-    mixedPreview(fixture, findings, ssh, reference);
-  await expect(prepare(projected)).rejects.toThrow("configured remote");
+  await expectRemoteMismatch(fixture, findings, ssh, projected);
   fixture.git("remote", "add", "projected", projected);
-  expect(await prepare(projected)).toHaveLength(2);
+  await expectRemoteMatch(fixture, findings, ssh, projected);
   for (const wrong of [
     projected + "-other",
     "deploy@gitlab.com:example/project.git",
   ])
-    await expect(prepare(wrong)).rejects.toThrow("Reader repository");
+    await expect(prepareMixed(fixture, findings, ssh, wrong)).rejects.toThrow(
+      "Reader repository",
+    );
   fixture.git("remote", "remove", "origin");
-  await expect(prepare(projected)).rejects.toThrow("configured remote");
+  await expectRemoteMismatch(fixture, findings, ssh, projected);
 });
 
 test("a selected project preserves an ordinary row's shared SARIF provenance", async () => {
@@ -801,15 +817,11 @@ test("a selected project preserves an ordinary row's shared SARIF provenance", a
   const ordinary = projectedSemgrepSarif(native, projected);
   await using fixture = await selectionFixture(projected);
   fixture.git("remote", "add", "platform", "https::" + native);
-  const prepare = (findings: typeof hosted, url: string) =>
-    mixedPreview(fixture, findings, url);
   const reference = native.replace("git.example.test", "GIT.EXAMPLE.TEST");
-  expect(await prepare(hosted, reference)).toHaveLength(1);
-  await expect(prepare([...hosted, ordinary], reference)).rejects.toThrow(
-    "configured remote",
-  );
+  await expectRemoteMatch(fixture, hosted, reference);
+  await expectRemoteMismatch(fixture, [...hosted, ordinary], reference);
   fixture.git("remote", "set-url", "platform", native);
-  expect(await prepare([...hosted, ordinary], native)).toHaveLength(2);
+  await expectRemoteMatch(fixture, [...hosted, ordinary], native);
 });
 
 test("mixed Semgrep imports preserve each reader's SSH alias semantics", async () => {
@@ -818,18 +830,14 @@ test("mixed Semgrep imports preserve each reader's SSH alias semantics", async (
   const alias = "ssh://git@github.com/ex%61mple/project";
   await using fixture = await selectionFixture(url);
   const combined = [...findings, ordinary];
-  expect(await mixedPreview(fixture, combined, url)).toHaveLength(2);
-  expect(await mixedPreview(fixture, combined, url, alias)).toHaveLength(2);
-  await expect(mixedPreview(fixture, [ordinary], url, alias)).rejects.toThrow(
-    "configured remote",
-  );
+  await expectRemoteMatch(fixture, combined, url);
+  await expectRemoteMatch(fixture, combined, url, alias);
+  await expectRemoteMismatch(fixture, [ordinary], url, alias);
   delete ordinary.evidence.details!.repository;
-  await expect(mixedPreview(fixture, combined, alias)).rejects.toThrow(
-    "configured remote",
-  );
-  expect(await mixedPreview(fixture, combined, url, alias)).toHaveLength(2);
+  await expectRemoteMismatch(fixture, combined, alias);
+  await expectRemoteMatch(fixture, combined, url, alias);
   fixture.git("remote", "add", "encoded", alias);
-  expect(await mixedPreview(fixture, combined, alias)).toHaveLength(2);
+  await expectRemoteMatch(fixture, combined, alias);
 });
 
 test("projected SARIF provenance keeps literal SSH fetch paths", async () => {
@@ -840,7 +848,7 @@ test("projected SARIF provenance keeps literal SSH fetch paths", async () => {
   await using fixture = await selectionFixture(url);
   fixture.git("remote", "add", "other", other);
   const rows = [...normalizedProject(url).findings, ordinary];
-  await expect(mixedPreview(fixture, rows, url, other)).rejects.toThrow(
+  await expect(prepareMixed(fixture, rows, url, other)).rejects.toThrow(
     "supply the projected Semgrep SARIF repository",
   );
 });
@@ -856,9 +864,7 @@ test("a hosted alias stays separate from a different SARIF fetch path in a mixed
     projectedSemgrepSarif(encoded),
     projectedBlackDuck(projected),
   ];
-  expect(
-    await mixedPreview(fixture, rows, ssh, encoded, projected),
-  ).toHaveLength(3);
+  await expectRemoteMatch(fixture, rows, ssh, encoded, projected);
 });
 
 test("a shared reader reference still checks the projected SSH account", async () => {
@@ -873,7 +879,7 @@ test("a shared reader reference still checks the projected SSH account", async (
   ];
   await using fixture = await selectionFixture();
   await expect(
-    mixedPreview(fixture, rows, "ssh://git@github.com/ex%61mple/project"),
+    prepareMixed(fixture, rows, "ssh://git@github.com/ex%61mple/project"),
   ).rejects.toThrow("Reader repository");
 });
 
@@ -893,27 +899,27 @@ test("a redundant Platform alias retains a projected row's checkout account", as
     "encoded",
     "https://github.com/ex%61mple/project",
   );
-  await expect(
-    mixedPreview(fixture, rows, url, "ssh://git@github.com/ex%61mple/project"),
-  ).rejects.toThrow("configured remote");
+  await expectRemoteMismatch(
+    fixture,
+    rows,
+    url,
+    "ssh://git@github.com/ex%61mple/project",
+  );
 });
 
 test("shared Platform aliases preserve the ordinary Black Duck SSH account check", async () => {
-  const native = "https://github.com/example/project";
-  const { findings } = normalizedProject(native);
-  const projected = projectedBlackDuck(native);
-  await using fixture = await selectionFixture(native);
+  const projected = projectedBlackDuck(url);
+  const rows = [...normalizedProject(url).findings, projected];
+  await using fixture = await selectionFixture(url);
   const git = "git@github.com:example/project.git";
   const deploy = "deploy@github.com:example/project.git";
-  const prepare = (rows: typeof findings, urls: string[]) =>
-    mixedPreview(fixture, rows, ...urls);
-  await expect(prepare([projected], [git, deploy])).rejects.toThrow(
+  await expect(prepareMixed(fixture, [projected], git, deploy)).rejects.toThrow(
     "Reader repository",
   );
-  expect(await prepare([...findings, projected], [git])).toHaveLength(2);
-  await expect(
-    prepare([...findings, projected], [git, deploy]),
-  ).rejects.toThrow("Reader repository");
+  await expectRemoteMatch(fixture, rows, git);
+  await expect(prepareMixed(fixture, rows, git, deploy)).rejects.toThrow(
+    "Reader repository",
+  );
   Object.assign(projected.evidence.source_data, {
     runContext: {
       versionControlProvenance: [git, deploy].map((repositoryUri) => ({
@@ -921,9 +927,9 @@ test("shared Platform aliases preserve the ordinary Black Duck SSH account check
       })),
     },
   });
-  await expect(
-    prepare([...findings, projected], [git, deploy]),
-  ).rejects.toThrow("Reader repository");
+  await expect(prepareMixed(fixture, rows, git, deploy)).rejects.toThrow(
+    "Reader repository",
+  );
 });
 
 test("only the hosted reader needs to recognize GitLab's alternate SSH address", async () => {
@@ -932,9 +938,7 @@ test("only the hosted reader needs to recognize GitLab's alternate SSH address",
   const hosted = normalizedProject(web).findings;
   await using fixture = await selectionFixture(web);
   for (const row of [projectedBlackDuck(web), projectedSemgrepSarif(web)]) {
-    expect(
-      await mixedPreview(fixture, [...hosted, row], ssh, web),
-    ).toHaveLength(2);
+    await expectRemoteMatch(fixture, [...hosted, row], ssh, web);
   }
 });
 
@@ -945,19 +949,15 @@ test("a projected SARIF repository cannot be replaced by another row's matching 
   delete ordinary.evidence.details!.repository;
   const rows = [...normalizedProject(a).findings, ordinary];
   await using fixture = await selectionFixture(a);
-  await expect(mixedPreview(fixture, rows, a)).rejects.toThrow(
-    /repository|remote/i,
+  await expect(prepareMixed(fixture, rows, a)).rejects.toThrow(
+    "supply the projected Semgrep SARIF repository",
   );
-  await expect(mixedPreview(fixture, rows, a, b)).rejects.toThrow(
-    /repository|remote/i,
-  );
-  await expect(mixedPreview(fixture, rows)).rejects.toThrow(
-    "configured remote",
-  );
+  await expectRemoteMismatch(fixture, rows, a, b);
+  await expectRemoteMismatch(fixture, rows);
   fixture.git("remote", "add", "sarif", b);
-  expect(await mixedPreview(fixture, rows)).toHaveLength(2);
-  await expect(mixedPreview(fixture, rows, a)).rejects.toThrow(
-    /repository|remote/i,
+  await expectRemoteMatch(fixture, rows);
+  await expect(prepareMixed(fixture, rows, a)).rejects.toThrow(
+    "supply the projected Semgrep SARIF repository",
   );
-  expect(await mixedPreview(fixture, rows, a, b)).toHaveLength(2);
+  await expectRemoteMatch(fixture, rows, a, b);
 });
