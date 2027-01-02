@@ -395,6 +395,21 @@ test.each([
   );
 });
 
+test("invalid HTTPS logins cannot match by dropping the login", async () => {
+  await using checkout = await trivyCheckout(gitlab);
+  for (const user of ["job%0a", "job%00"]) {
+    checkout.git(
+      "remote",
+      "set-url",
+      "origin",
+      `https://${user}@gitlab.com/example/app.git`,
+    );
+    await expect(
+      checkout.fromFile(repositoryReport(".", gitlab)),
+    ).rejects.toThrow(mismatch);
+  }
+});
+
 test("Azure SSH checkout matching preserves the path Git sends", async () => {
   const ssh = "ssh://git@ssh.dev.azure.com/v3/example/";
   await using checkout = await trivyCheckout(ssh + "project/app");

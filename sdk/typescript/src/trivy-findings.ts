@@ -4,6 +4,7 @@ import type { ExternalFindings } from "./external-findings.js";
 import { isGitSsh, parseGitRemote } from "./git-remote.js";
 import {
   hostedRepositoryUrlKey,
+  invalidGitHttpRemote,
   isPublicGitHost,
   normalizeHostedGitRepositoryUrl,
 } from "./hosted-git-repository.js";
@@ -101,7 +102,8 @@ export function trivyRemoteKey(
   checkout = false,
 ): string {
   const normalized = comparableHostedRemote(remote, cloudRepositoryUrl);
-  if (!normalized) return remote;
+  if (!normalized || (checkout && invalidGitHttpRemote(normalized)))
+    return remote;
   const url = checkout
     ? normalized.replace(/^(https?:\/\/)[^/\\?#]*@/iu, "$1")
     : normalized;
