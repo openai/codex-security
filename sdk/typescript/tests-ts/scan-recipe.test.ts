@@ -570,7 +570,13 @@ async function writeExampleSarif(root: string) {
   return file;
 }
 
-async function reviewSarif({ canceled = false } = {}) {
+async function leadRuntime(home: string) {
+  const runtime = preparedRuntime(home);
+  runtime.plugin.version = (await pluginMetadata(PLUGIN_ROOT)).version;
+  return runtime;
+}
+
+async function reviewSarif({ canceled = false, retry = false } = {}) {
   const { root, repository, home, scanDir, environment } = await directories();
   const workbench = workbenchCommand(environment);
   const file = await writeExampleSarif(root);
@@ -581,15 +587,19 @@ async function reviewSarif({ canceled = false } = {}) {
     "\n".repeat(40) + finding.codeEvidence[0]!.code + "\n".repeat(4),
   );
   const ruleId = "example.synthetic-rule";
-  const runtime = preparedRuntime(home);
-  runtime.plugin.version = (await pluginMetadata(PLUGIN_ROOT)).version;
+  const runtime = await leadRuntime(home);
   const controller = new AbortController();
   let turns = 0;
+  let writes = 0;
   await using client = TestClient.withDependencies({
     environment,
     prepareRuntime: async () => runtime,
-    runWorkbench: (options, args, input) => {
+    runWorkbench: async (options, args, input) => {
       options.signal?.throwIfAborted();
+      if (retry && args[0] === "write-scan-draft") {
+        if (++writes === 1) throw new Error("Draft write failed");
+        if (writes === 2) return { status: "checkpoint_conflict" };
+      }
       return workbench(args, input);
     },
     createCodex: ({ env, configOverrides }) =>
@@ -602,9 +612,23 @@ async function reviewSarif({ canceled = false } = {}) {
           "features.multi_agent_v2.max_concurrent_threads_per_session=1",
         );
         const call = toolServer(configOverrides!)!;
-        await call("submit_lead_findings", {
+        const lead = {
+          report: "report.sarif",
+          run: 0,
+          result: 0,
+          ruleId,
+          finding,
+        };
+        const submit = () => call("submit_lead_findings", { findings: [lead] });
+        if (retry) {
+          await expect(submit()).rejects.toThrow("Draft write failed");
+          await expect(submit()).rejects.toThrow("checkpoint");
+        }
+        expect(await submit()).toEqual({ accepted: 1 });
+        // A hard exit here cannot run SDK cleanup.
+        expect(await readJson(join(scanDir, "findings.json"))).toMatchObject({
           findings: [
-            { report: "report.sarif", run: 0, result: 0, ruleId, finding },
+            { title: finding["title"], provenance: { lead: { ruleId } } },
           ],
         });
         await recordTurnUsage(home, "reviewer", scanDir);
@@ -661,6 +685,8 @@ async function reviewSarif({ canceled = false } = {}) {
 
 test("SARIF alone runs one reviewer, saves only cited findings and charges one session", () =>
   reviewSarif());
+test("a SARIF reviewer can retry a failed or conflicting checkpoint before acceptance", () =>
+  reviewSarif({ retry: true }));
 test("a canceled scan keeps the submitted findings of a SARIF review", () =>
   reviewSarif({ canceled: true }));
 
@@ -807,8 +833,7 @@ async function scanBanner({
   const deadline = new Date(expiry).toISOString();
   const turns: string[] = [];
   const rollouts = new Map<string, string>();
-  const runtime = preparedRuntime(home);
-  runtime.plugin.version = (await pluginMetadata(PLUGIN_ROOT)).version;
+  const runtime = await leadRuntime(home);
   await using client = TestClient.withDependencies({
     environment,
     now: () => clock,
@@ -1091,8 +1116,7 @@ for (const kind of ["SARIF", "dependency", "matching dependency"])
           ruleId: "example.synthetic-rule",
           finding: ordinary,
         };
-    const runtime = preparedRuntime(home);
-    runtime.plugin.version = (await pluginMetadata(PLUGIN_ROOT)).version;
+    const runtime = await leadRuntime(home);
     let resumeScanId: string | undefined;
     let finishing = false;
     let reviewed = Promise.withResolvers<void>();

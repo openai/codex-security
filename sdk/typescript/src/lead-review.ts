@@ -111,7 +111,7 @@ interface Review {
   excludePaths: readonly string[];
   context: string;
   kind: "standalone" | "review" | "chain";
-  onAccepted?(findings: DraftFinding[]): void;
+  checkpoint?(findings: DraftFinding[]): Promise<void>;
 }
 
 // The draft permits a leading "./" on either kind of citation.
@@ -226,6 +226,7 @@ async function validateSubmission(review: Review, args: unknown) {
 
 export async function prepareLeadReview(review: Review) {
   let findings: DraftFinding[] | undefined;
+  let saving = false;
   const bridge = await startLeadTools(review.signal, {
     name: "submit_lead_findings",
     description:
@@ -233,9 +234,15 @@ export async function prepareLeadReview(review: Review) {
     inputSchema: z.toJSONSchema(submission),
     async run(args) {
       const checked = await validateSubmission(review, args);
-      if (findings) throw new Error("Lead findings already accepted.");
-      findings = checked;
-      review.onAccepted?.(checked);
+      if (findings || saving)
+        throw new Error("Lead findings already accepted.");
+      saving = true;
+      try {
+        await review.checkpoint?.(checked);
+        findings = checked;
+      } finally {
+        saving = false;
+      }
       return { accepted: checked.length };
     },
   });

@@ -59,13 +59,11 @@ inventory locations and unresolved source locations need no overlap.
 For a chain with source locations, the reviewer must correct code evidence
 that names a missing file or a line past the end of a readable file.
 
-If the review is interrupted, the earlier findings stay saved and the
-report marks lead review incomplete. A scan that stops early, for example
-at `--max-cost`, also keeps the findings that a lead reviewer has already
-submitted. If a connection drops, `scans resume` runs the lead review
-again. An empty submission on resume keeps the earlier findings.
-Some findings can repeat a Standard finding because the full check for
-duplicates needs another model turn.
+Codex saves findings before confirming a submission. If the scan stops,
+including at `--max-cost`, the report marks lead review incomplete.
+After a disconnect, `scans resume` runs the reviewer again. An empty
+submission keeps earlier findings. Until the duplicate check runs, a
+lead can repeat a Standard finding.
 
 You can also ask Codex to check existing findings directly.
 

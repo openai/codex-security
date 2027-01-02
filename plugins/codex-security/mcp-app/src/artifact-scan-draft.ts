@@ -3261,7 +3261,9 @@ function mergeSavedFindings(
       assigned.add(target);
       continue;
     }
-    const previous = available
+    // A matched lead can belong to a Standard row already assigned to
+    // its own checkpoint. Require the exact saved lead in that row's history.
+    const previous = (finding.provenance.lead ? findings : available)
       .values()
       .flatMap((row) => asArray(row.provenance.previousFindings))
       .filter(isObject)

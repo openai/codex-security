@@ -3937,7 +3937,14 @@ export class CodexSecurity {
 
         leadTeam = await startLeadTeam(leads, reports, {
           pluginRoot: shellPluginRoot,
-          standardScanDir: scanDir,
+          draft: {
+            scanDir,
+            scanId,
+            signal,
+            customValidation: validationInput !== undefined,
+            workbench: (args, input) =>
+              workbench(workbenchOptions, args, input),
+          },
           repository: repo,
           scanDir: work,
           scope: reviewTarget,
@@ -4254,14 +4261,7 @@ export class CodexSecurity {
         },
         onFinalize: async (usage) => {
           if (leadTeam) {
-            reportChanged = await leadTeam.finish({
-              scanDir,
-              scanId,
-              signal,
-              customValidation: validationInput !== undefined,
-              workbench: (args, input) =>
-                workbench(workbenchOptions, args, input),
-            });
+            reportChanged = await leadTeam.finish();
             checkOpen();
           }
           if (validationInput) {
@@ -4567,7 +4567,6 @@ export class CodexSecurity {
           ? hostedScanFailureStatus(failure, callerCancellation)
           : "failed";
       this.#activeOperation!.failureStatus = failureStatus;
-      const stoppedTeam = leadTeam;
       if (leadTeam) {
         await leadTeam
           .close()
@@ -4678,21 +4677,6 @@ export class CodexSecurity {
         } catch (cleanupError) {
           warnFailure("finalize scan token usage", cleanupError);
         }
-      }
-      // Checkpoint accepted leads before a disconnect can leave this scan
-      // running for resume. The next reviewer may submit an empty batch.
-      if (activeScan && stoppedTeam) {
-        scanProgressTracker?.stop();
-        const cleanupOptions = { ...activeScan.options, signal: undefined };
-        await stoppedTeam
-          .saveStopped({
-            scanDir,
-            scanId: activeScan.id,
-            workbench: (args, input) => workbench(cleanupOptions, args, input),
-          })
-          .catch((cause: unknown) =>
-            warnFailure("save the lead findings", cause),
-          );
       }
       const rejectedSeal =
         scanTurnStatus !== null && isNonCanonicalManifestError(failure);
