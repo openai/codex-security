@@ -364,13 +364,7 @@ export async function runPatchStep(
   const host = await patchHost(repository, environment, signal);
   const submodules = await snapshotSubmodules(
     repository,
-    await sourceGit(
-      { ...host, signal, repository },
-      "ls-tree",
-      "-r",
-      "-z",
-      input.revision,
-    ),
+    await sourceGit(host.source, "ls-tree", "-r", "-z", input.revision),
     signal,
   );
   // A role sees local submodule files, but the exported tree stores only
@@ -432,15 +426,7 @@ export async function runPatchStep(
     await validatePending(run, root);
     const completed = await advance(
       run,
-      {
-        root,
-        repository,
-        commit: input.revision,
-        submodules,
-        signal,
-        git: host.git,
-        environment: host.environment,
-      },
+      { ...host.source, root, commit: input.revision, submodules },
       step,
     );
     if (completed) run.slots = {};

@@ -58,8 +58,7 @@ export async function otherOwnerGit(directory: string, repository: string) {
     `#!/bin/sh
 export GIT_CONFIG_NOSYSTEM=1
 repo=${quote(repository)}
-[ "$(pwd -P)" = "$repo" ] && export GIT_TEST_ASSUME_DIFFERENT_OWNER=1
-for arg do
+for arg in "$(pwd -P)" "$@"; do
   [ "$arg" = "$repo" ] && export GIT_TEST_ASSUME_DIFFERENT_OWNER=1
 done
 # Neither role Git nor the workbench should inherit unrelated caller settings.

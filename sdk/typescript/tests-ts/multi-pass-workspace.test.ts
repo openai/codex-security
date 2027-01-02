@@ -131,9 +131,9 @@ test("solvers, reviewers and judges can read the history of a shallow clone", as
     });
 });
 
-test.skipIf(process.platform === "win32").each(["file", "environment"])(
-  "roles can start from a checkout of another account that safe.directory trusts (%s)",
-  async (setting) => {
+test.skipIf(process.platform === "win32")(
+  "roles honor explicit safe.directory and resets for a checkout of another account",
+  async () => {
     const source = await fixture();
     const root = await temporaryDirectory();
     const config = join(root, "gitconfig");
@@ -148,29 +148,21 @@ test.skipIf(process.platform === "win32").each(["file", "environment"])(
     source.environment["GIT_CONFIG_GLOBAL"] = config;
     await expect(proposal(source)).rejects.toThrow("dubious ownership");
 
-    if (setting === "file")
-      git(
-        root,
-        "config",
-        "--file",
-        config,
-        "--add",
-        "safe.directory",
-        source.repository,
-      );
-    else
-      Object.assign(source.environment, {
-        GIT_CONFIG_COUNT: "2",
-        GIT_CONFIG_KEY_0: "http.extraHeader",
-        GIT_CONFIG_VALUE_0: "synthetic-header",
-        GIT_CONFIG_KEY_1: "safe.directory",
-        GIT_CONFIG_VALUE_1: source.repository,
-      });
+    const add = (path: string) =>
+      git(root, "config", "--file", config, "--add", "safe.directory", path);
+    add(source.repository);
     expect(await proposal(source)).toContain("+new\n");
-    if (setting === "file") {
-      git(root, "config", "--file", config, "--add", "safe.directory", "");
-      await expect(proposal(source)).rejects.toThrow("dubious ownership");
-    }
+    add("");
+    await expect(proposal(source)).rejects.toThrow("dubious ownership");
+
+    Object.assign(source.environment, {
+      GIT_CONFIG_COUNT: "2",
+      GIT_CONFIG_KEY_0: "http.extraHeader",
+      GIT_CONFIG_VALUE_0: "synthetic-header",
+      GIT_CONFIG_KEY_1: "safe.directory",
+      GIT_CONFIG_VALUE_1: source.repository,
+    });
+    expect(await proposal(source)).toContain("+new\n");
   },
 );
 

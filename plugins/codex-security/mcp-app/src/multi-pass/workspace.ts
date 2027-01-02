@@ -86,11 +86,12 @@ function gitEnvironment(environment: NodeJS.ProcessEnv) {
   return env;
 }
 
-function localGit(
-  source: Pick<WorkspaceSource, "git" | "environment" | "signal">,
-  cwd: string,
-  metadata?: string,
-) {
+type GitSource = Pick<
+  WorkspaceSource,
+  "repository" | "git" | "environment" | "signal"
+>;
+
+function localGit(source: GitSource, cwd: string, metadata?: string) {
   const env = gitEnvironment(source.environment);
   return async (...args: string[]) => {
     source.signal.throwIfAborted();
@@ -157,24 +158,11 @@ async function readShallowFile(path: string, signal: AbortSignal) {
 }
 
 // Only the two source reads may use the caller's ownership exceptions.
-export async function sourceGit(
-  source: Pick<
-    WorkspaceSource,
-    "git" | "environment" | "signal" | "repository"
-  >,
-  ...args: string[]
-) {
-  const directory = await safeDirectory(
-    source.repository,
-    source.git,
-    source.environment,
-    source.signal,
-  );
-  return localGit(source, source.repository)(
-    "-c",
-    "safe.directory=" + directory,
-    ...args,
-  );
+export async function sourceGit(source: GitSource, ...args: string[]) {
+  const { repository, git, environment, signal } = source;
+  const directory = await safeDirectory(repository, git, environment, signal);
+  const run = localGit(source, repository);
+  return run("-c", "safe.directory=" + directory, ...args);
 }
 
 async function gitHistory(source: WorkspaceSource) {
