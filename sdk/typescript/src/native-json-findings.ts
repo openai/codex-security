@@ -42,16 +42,13 @@ export function messageText(value: unknown, origin: string): string | null {
   return text(value);
 }
 
+export function weaknessId(label: string) {
+  return /^(CWE-\d+)(?::|$)/u.exec(label)?.[1];
+}
+
 export function weaknessIds(value: unknown): string[] {
   const labels = typeof value === "string" ? [value] : strings(value);
-  return [
-    ...new Set(
-      labels.flatMap((label) => {
-        const match = /^(CWE-\d+)(?::|$)/u.exec(label);
-        return match ? [match[1]!] : [];
-      }),
-    ),
-  ];
+  return [...new Set(labels.map(weaknessId).filter((id) => id !== undefined))];
 }
 
 export function position(value: unknown, label: string): number {

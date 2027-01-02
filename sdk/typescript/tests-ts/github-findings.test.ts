@@ -283,32 +283,24 @@ test("maps the selected instance and applies repository-wide dismissal", () => {
   });
 });
 
-test("reads the CWE tags of CodeQL and Semgrep rules", () => {
-  const imported = importedAlert();
-  imported.alert.rule.tags = [
+test("counts each CodeQL and Semgrep CWE once at the Cloud limit", () => {
+  const row = importedAlert();
+  const others = Array.from({ length: 97 }, (_, i) => `CWE-${2000 + i}`);
+  row.alert.rule.tags = [
     "security",
+    "CWE-089: SQL Injection",
     "external/cwe/cwe-089",
     "external/cwe/cwe-1004",
     "CWE-79: Improper Neutralization of Input",
     "CWE-89: SQL Injection",
     "OWASP-A03:2021 - Injection",
     "LOW CONFIDENCE",
+    ...others,
   ];
-  const { evidence } = alerts([imported]).findings[0]!;
-  expect(evidence.details?.weakness_ids).toEqual([
-    "CWE-89",
-    "CWE-1004",
-    "CWE-79",
-  ]);
-});
-
-test("equivalent padded CWE tags count once toward the Cloud limit", () => {
-  const row = importedAlert();
-  const others = Array.from({ length: 99 }, (_, i) => `CWE-${1000 + i}`);
-  row.alert.rule.tags = ["CWE-079: XSS", "external/cwe/cwe-079", ...others];
+  const expected = ["CWE-89", "CWE-1004", "CWE-79", ...others];
   for (const target of ["local", "cloud"] as const) {
     const { evidence } = alerts([row], target).findings[0]!;
-    expect(evidence.details?.weakness_ids).toEqual(["CWE-79", ...others]);
+    expect(evidence.details?.weakness_ids).toEqual(expected);
   }
 });
 
