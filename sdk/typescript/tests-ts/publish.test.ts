@@ -289,7 +289,7 @@ function preparedPublication(
 function toolEvent(
   issue: PreparedPublicationIssue,
   options: {
-    status?: "completed" | "failed";
+    status?: "completed" | "failed" | "in_progress";
     error?: string;
     identifier?: string;
     url?: string;
@@ -299,11 +299,13 @@ function toolEvent(
   const url = options.url ?? `https://linear.app/example/issue/${identifier}`;
   const status = options.status ?? "completed";
   const response: { result?: unknown; error?: { message: string } } =
-    status === "failed"
-      ? { error: { message: options.error ?? "Issue creation failed." } }
-      : { result: { content: [], structured_content: { identifier, url } } };
+    status === "in_progress"
+      ? {}
+      : status === "failed"
+        ? { error: { message: options.error ?? "Issue creation failed." } }
+        : { result: { content: [], structured_content: { identifier, url } } };
   return {
-    type: "item.completed",
+    type: status === "in_progress" ? "item.started" : "item.completed",
     item: {
       id: `tool-${issue.findingId}`,
       type: "mcp_tool_call",
@@ -329,8 +331,10 @@ function issueEvent(...args: Parameters<typeof toolEvent>) {
 function issueEventWithResult(
   issue: PreparedPublicationIssue,
   result: unknown,
+  status: "completed" | "failed" = "completed",
 ) {
   const event = toolEvent(issue);
+  event.item.status = status;
   event.item.result = result;
   return JSON.stringify(event);
 }
@@ -944,6 +948,13 @@ describe("direct Linear API publication", () => {
         .filter((e) => e.type === "issue_completed")
         .map((e) => e.issueIdentifier ?? e.error),
     ).toEqual([...diagnostics, "SEC-7"]);
+    expect(
+      progress.flatMap((event) =>
+        event.type === "issue_completed" && event.indeterminate
+          ? [event.findingId]
+          : [],
+      ),
+    ).toEqual(failures.slice(0, 5).map((failure) => failure.findingId));
     const handoffs = await retainedRecords(injected);
     expect(handoffs).toHaveLength(7);
     for (const failure of failures) {
@@ -1516,6 +1527,12 @@ describe("connected Linear publication", () => {
     status: "failed",
     error: "Mutation denied",
   });
+  const appFailure = (text: string) =>
+    issueEventWithResult(
+      issue,
+      { content: [{ type: "text", text }] },
+      "failed",
+    );
   const missing = "without a valid created issue identifier";
   const duplicate = "attempted to create more than one";
   const conflict = "conflicting Linear issue";
@@ -1598,6 +1615,19 @@ describe("connected Linear publication", () => {
       "Mutation denied",
     ],
     [
+      "connector call with no completion",
+      [],
+      [issueEvent(issue, { status: "in_progress" })],
+      "did not report",
+    ],
+    ["gateway error", [], [appFailure("502 Bad Gateway")], "502 Bad Gateway"],
+    [
+      "service outage",
+      [],
+      [appFailure("503 Service Unavailable")],
+      "503 Service Unavailable",
+    ],
+    [
       "connector call that lost its answer",
       [handoffRecord(single, issue, { error: "502 Bad Gateway" })],
       [
@@ -1620,6 +1650,24 @@ describe("connected Linear publication", () => {
       expect(receipt.failed[0]!.error.toLowerCase()).not.toContain(entityId);
     },
   );
+
+  test.each([
+    appFailure("tool call error: Mutation denied"),
+    appFailure("500 issues per team limit exceeded"),
+    issueEvent(issue, {
+      status: "failed",
+      error:
+        "tool call error: Client error: unexpected server response: HTTP 400: Bad request",
+    }),
+    issueEvent(issue, {
+      status: "failed",
+      error:
+        "tool call error: tool call failed for `codex_apps/linear_save_issue`\n\nCaused by:\n    Mcp error: -32602: Invalid request",
+    }),
+  ])("keeps explicit rejections definitive (%#)", async (stdout) => {
+    const result = await publish(single, OPTIONS, { invocation: { stdout } });
+    expect(result.counts).toEqual({ findings: 1, created: 0, failed: 1 });
+  });
 
   test("UUID, URL, unowned and failed-event claims reserve their identities across findings", async () => {
     const publication = preparedPublication(8);
@@ -2709,7 +2757,7 @@ describe("connected Linear publication", () => {
     const created = ["SEC-901", "SEC-902"];
     const errors = [
       "The connected Linear project rejected this finding.",
-      "Codex did not create a Linear issue for this finding.",
+      "Codex did not report a created Linear issue for this finding.",
     ];
     expect(result.created.map((i) => i.issueIdentifier)).toEqual(created);
     expect(result.failed.map((f) => f.error)).toEqual(errors);
@@ -2799,7 +2847,7 @@ describe("connected Linear publication", () => {
         findingId: issue.findingId,
         ...(index === 2
           ? { issueIdentifier: "SEC-3" }
-          : { error: CLAIM_COLLISION_ERROR }),
+          : { error: CLAIM_COLLISION_ERROR, indeterminate: true }),
         completed: index + 1,
         total: 3,
       })),
@@ -2835,6 +2883,8 @@ describe("connected Linear publication", () => {
       {
         invocation: {
           stdout: [
+            issueEvent(publication.issues[1]!, { status: "in_progress" }),
+            issueEvent(publication.issues[0]!, { status: "in_progress" }),
             issueEvent(publication.issues[0]!),
             issueEvent(publication.issues[1]!, {
               status: "failed",
