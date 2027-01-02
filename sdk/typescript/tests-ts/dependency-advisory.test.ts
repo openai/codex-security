@@ -1140,6 +1140,7 @@ test("a frozen PyPI version list only excludes releases it can compare", () => {
     "==0.8.*",
     "0.8.*",
     "0.8.x",
+    "0.8-x",
     "python-3.10-v0.8.1",
     "package-2.1-lib-0.8.1",
     "release-0-8-1-v2.1",
