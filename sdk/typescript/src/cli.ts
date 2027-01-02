@@ -10117,6 +10117,8 @@ export async function main(
         value === undefined ? undefined : reviewRunsOption.parse(Number(value));
       return (signal) =>
         runHostRecordsProtocol(commandPath, input, output, {
+          lineFeedOnly:
+            dependencies.environment["CODEX_SECURITY_RECORDS_FRAMING"] === "lf",
           signal,
           classificationRuns,
           diagnostics:

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import Ajv2020 from "ajv/dist/2020.js";
 import type { ValidateFunction } from "ajv/dist/2020.js";
 import { z } from "zod";
+import { InvalidSubmission } from "./review.js";
 import { isRecord } from "../record.js";
 import type { FindingNeighborhood } from "../finding-store.js";
 import { CodexSecurityError } from "../errors.js";
@@ -40,12 +41,30 @@ export type ImportedFinding = Pick<
 let schema: FindingSchema | undefined;
 
 // Read the bundled schema and compile each variant only when first used.
-function findingValidator<T>(getSchema: () => FindingSchema) {
+function lazyValidator<T>(getSchema: () => FindingSchema) {
   let validate: ValidateFunction<T> | undefined;
-  return z.custom<T>((value) => {
-    validate ??= new Ajv2020({ strict: false }).compile<T>(getSchema());
-    return validate(value);
-  });
+  return () =>
+    (validate ??= new Ajv2020({ strict: false }).compile<T>(getSchema()));
+}
+
+function findingValidator<T>(getSchema: () => FindingSchema) {
+  const validator = lazyValidator<T>(getSchema);
+  return z.custom<T>((value) => validator()(value));
+}
+
+function requiredFinding<T>(getSchema: () => FindingSchema, message: string) {
+  const validator = lazyValidator<T>(getSchema);
+  return (value: unknown): T => {
+    const validate = validator();
+    if (validate(value)) return value;
+    // Read the first error before the cached validator checks another record.
+    const issue = validate.errors?.[0];
+    throw new InvalidSubmission(
+      message,
+      issue &&
+        `${issue.instancePath || "/"}: ${issue.message ?? "invalid value"}`,
+    );
+  };
 }
 
 export function findingSchema(): FindingSchema {
@@ -80,14 +99,10 @@ function serviceFindingSchema() {
   };
 }
 
-const nativeFinding = findingValidator<Finding>(findingSchema);
-export function requireFinding(value: unknown): Finding {
-  if (!nativeFinding.validate(value))
-    throw new Error(
-      "Record must satisfy the Finding schema, including provenance.",
-    );
-  return value;
-}
+export const requireFinding = requiredFinding<Finding>(
+  findingSchema,
+  "Record must satisfy the Finding schema, including provenance.",
+);
 
 /** Imports retain their source evidence even when no scanner classified or located it. */
 export function importedFindingSchema(): FindingSchema {
@@ -104,16 +119,10 @@ export function importedFindingSchema(): FindingSchema {
   };
 }
 
-const importedFinding = findingValidator<ImportedFinding>(
+export const requireImportedFinding = requiredFinding<ImportedFinding>(
   importedFindingSchema,
+  "Record must satisfy the imported finding schema, including source provenance.",
 );
-export function requireImportedFinding(value: unknown): ImportedFinding {
-  if (!importedFinding.validate(value))
-    throw new Error(
-      "Record must satisfy the imported finding schema, including source provenance.",
-    );
-  return value;
-}
 
 // z.record skips "__proto__", a supported opaque ID. Check every own value in place.
 export function findingIdMap<T>(schema: z.ZodType<T, T>) {

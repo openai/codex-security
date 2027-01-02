@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { Writable } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { runHostProtocol } from "../../src/host-protocol.js";
 
@@ -8,6 +8,21 @@ const scenario = process.argv[2];
 if (scenario === "cli") {
   const { main } = await import(new URL("cli.js", import.meta.url).href);
   await main(process.argv.slice(3));
+} else if (scenario === "silent-idle") {
+  const input = new PassThrough({ emitClose: false });
+  const done = runHostProtocol(input, process.stdout, {
+    label: "Records",
+    requestMethod: "review.run",
+    async run() {
+      throw new Error("Unexpected run");
+    },
+  });
+  input.destroy();
+  const code = await done;
+  process.stderr.write(
+    JSON.stringify({ code, listeners: input.listenerCount("data") }) + "\n",
+  );
+  process.exitCode = code;
 } else if (scenario === "output") {
   const state = process.argv[3];
   const output = new Writable({

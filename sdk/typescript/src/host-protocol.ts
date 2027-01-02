@@ -1,7 +1,13 @@
-import { createInterface } from "node:readline";
-import { isErrored, type Readable, Transform, Writable } from "node:stream";
+import { isErrored, type Readable, Writable } from "node:stream";
 import { finished } from "node:stream/promises";
+import {
+  hostFrames,
+  observeDestroyed,
+  guardLateDestroyError,
+} from "./host-streams.js";
+import type { ReviewFeedback } from "./review-feedback.js";
 import { z } from "zod";
+import { duplicateJsonKey } from "./json-keys.js";
 
 const rpcId = z.union([z.string(), z.int()]);
 const envelope = z.strictObject({ jsonrpc: z.literal("2.0") });
@@ -19,9 +25,6 @@ const progress = envelope.extend({
   params: z.strictObject({ requestId: z.string(), event: z.unknown() }),
 });
 const success = envelope.extend({ id: rpcId, result: z.unknown() });
-const acceptsPendingReview = z.object({
-  supportsSubmissionValidation: z.literal(true),
-});
 const response = z.union([
   success,
   success.extend({ reviewPending: z.literal(true) }),
@@ -34,6 +37,23 @@ const response = z.union([
     }),
   }),
 ]);
+const validationHeader = z.object({
+  id: rpcId,
+  method: z.literal("review.validate"),
+});
+const validationEnvelope = envelope.extend({
+  ...validationHeader.shape,
+  params: z.unknown().optional(),
+});
+const validationParams = z.strictObject({
+  requestId: z.string(),
+  result: z.unknown(),
+});
+type Validation = {
+  id: z.infer<typeof rpcId>;
+  params: z.infer<typeof validationParams>;
+};
+
 /** Only the host can mark the RPC envelope. Model-controlled results remain plain JSON. */
 export class PendingReviewSubmission {
   constructor(readonly submission: unknown) {}
@@ -54,7 +74,7 @@ export type HostExecute = (
   id: string,
   request: unknown,
   onProgress?: (event: unknown) => void,
-  method?: string,
+  review?: { method?: string; validate?: (value: unknown) => void },
 ) => Promise<unknown>;
 
 /** One bidirectional run, shared with dedupe. This transport never replays. */
@@ -66,6 +86,7 @@ export async function runHostProtocol(
     requestMethod: string;
     takeDiagnostics?: TakeHostDiagnostics;
     progressMethod?: string;
+    feedback?: ReviewFeedback;
     /** Scan cancellation must retain the host's eventual receipt and usage. */
     awaitCancellationReceipt?: boolean;
     errorData?: (error: unknown) => object | undefined;
@@ -87,13 +108,18 @@ export async function runHostProtocol(
       void finished(stream, { readable: false, cleanup: true }).catch(() => {});
     return 2;
   }
+  const { feedback } = operation;
+  let validationIds: Set<string | number> | undefined;
+  let writingValidation = false;
+  let queuedValidation: Validation | undefined;
+  let rejectedByHost = false;
   const controller = new AbortController();
   let runId: string | number | undefined;
   let state: "open" | "responding" | "finished" = "open";
   let pending:
     | {
         id: string;
-        acceptsPendingReview: boolean;
+        validate?: (value: unknown) => void;
         resolve(value: unknown): void;
         reject(error: Error): void;
         onProgress?: (event: unknown) => void;
@@ -113,37 +139,8 @@ export async function runHostProtocol(
     complete(2);
     stream?.destroy();
   };
-  // readline alone silently substitutes U+FFFD in request IDs and paths.
-  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  const decode = (chunk?: Buffer) => {
-    try {
-      return decoder.decode(chunk, { stream: chunk !== undefined });
-    } catch {
-      fail(-32700, "Invalid UTF-8.");
-      return "";
-    }
-  };
-  const decoded = new Transform({
-    transform(chunk: Buffer, _encoding, done) {
-      // Deliver each complete record before decoding the next. An invalid
-      // suffix must not discard a receipt that arrived in the same read.
-      let start = 0;
-      for (let i = 0; i < chunk.length; i++) {
-        if (chunk[i] !== 10 && chunk[i] !== 13) continue;
-        this.push(decode(chunk.subarray(start, i + 1)));
-        start = i + 1;
-      }
-      done(null, decode(chunk.subarray(start)));
-    },
-    flush: (done) => done(null, decode()),
-  });
   let activeRun: Promise<void> | undefined;
-  const lines = createInterface({
-    input: decoded,
-    crlfDelay: Infinity,
-    terminal: false,
-  });
-  const send = async (message: object, onFlushed?: () => void) => {
+  const encode = (message: object) => {
     // Optional metadata rides the required write. It never opens another
     // process or stream and cannot hold the protocol open at exit.
     let diagnostics: HostDiagnosticBatch | undefined;
@@ -153,7 +150,10 @@ export async function runHostProtocol(
     const frame = diagnostics
       ? { ...message, cliDiagnostics: diagnostics }
       : message;
-    const line = `${JSON.stringify(frame)}\n`;
+    return `${JSON.stringify(frame)}\n`;
+  };
+  const send = async (message: object | string, onFlushed?: () => void) => {
+    const line = typeof message === "string" ? message : encode(message);
     if (stream) {
       if (!stream.writable) throw new Error("Host output is closed.");
       await new Promise<void>((resolve, reject) => {
@@ -174,41 +174,74 @@ export async function runHostProtocol(
   const fail = (
     code: number,
     message: string,
-    canWrite = true,
-    data?: object,
+    {
+      canWrite = true,
+      data,
+      validationId,
+    }: {
+      canWrite?: boolean;
+      data?: object;
+      validationId?: string | number;
+    } = {},
   ) => {
     if (state !== "open") {
       if (!canWrite) stopOutput();
       return;
     }
     state = "responding";
+    data ??= feedback?.transportError(code, message, pending !== undefined);
     const error = new Error(message);
     controller.abort(error);
     pending?.reject(error);
     pending = undefined;
     // A peer that stopped reading cannot receive an error. Unblock both the
     // request write and completion instead of waiting for a write callback.
-    if (!canWrite || outputBlocked()) return stopOutput();
+    if (!canWrite || (outputBlocked() && !writingValidation && !rejectedByHost))
+      return stopOutput();
     const finish = () => complete(2);
-    void send({
-      jsonrpc: "2.0",
-      id: runId ?? null,
-      error: { code, message, ...(data === undefined ? {} : { data }) },
-    }).then(finish, finish);
+    const reply = (id: string | number | null) => {
+      let line: string;
+      try {
+        line = encode({ jsonrpc: "2.0", id, error: { code, message, data } });
+      } catch {
+        // JSON.parse can accept deeper diagnostic trees than JSON.stringify.
+        line = encode({
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: -32603,
+            message: "Host could not serialize error data.",
+            data: feedback?.withoutDiagnostics(data),
+          },
+        });
+      }
+      return send(line);
+    };
+    // The writable preserves frame order, including a receipt already in flight.
+    void (async () => {
+      for (const id of new Set([queuedValidation?.id, validationId]))
+        if (id !== undefined && id !== runId) await reply(id);
+      await reply(runId ?? null);
+    })().then(finish, finish);
   };
   const disconnected = () => {
     // Stdin EOF does not close stdout. If a terminal response is already being
     // written, its callback decides whether delivery succeeded.
+    // After a final validation reply the review may still be completing.
+    // The next execute call checks for EOF before starting a follow-up.
+    if (feedback?.enabled && !pending) return;
     fail(-32000, "Host disconnected before the run completed.");
   };
   const inputError = (error: Error) => fail(-32000, error.message);
-  const outputError = (error: Error) => fail(-32000, error.message, false);
+  const outputError = (error: Error) =>
+    fail(-32000, error.message, { canWrite: false });
   const outputClosed = () => outputError(new Error("Host output is closed."));
   const interrupted = () => {
     if (state !== "open") stopOutput();
     else fail(-32800, `${operation.label} canceled.`);
   };
   const canceled = () => {
+    if (rejectedByHost && !outputBlocked()) return;
     if (
       !operation.awaitCancellationReceipt ||
       state !== "open" ||
@@ -224,15 +257,53 @@ export async function runHostProtocol(
         params: { requestId: pending.id },
       }).catch(outputError);
   };
-  input.on("error", inputError);
-  input.on("close", disconnected);
-  // Detach on first delivery because destroying native stdout can emit close again.
-  stream?.once("close", outputClosed).once("finish", outputClosed);
-  lines.on("close", disconnected);
-  lines.on("error", inputError);
-  output.on?.("error", outputError);
-  signal?.addEventListener("abort", interrupted, { once: true });
-  lines.on("line", (line) => {
+  const checkSubmission = ({ id, params }: Validation) => {
+    const reject = (message: string) =>
+      fail(-32600, message, { validationId: id });
+    if (!feedback || !pending?.validate || pending.id !== params.requestId)
+      return reject("Validation does not match the active review.");
+    if (!validationIds) {
+      void send({
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32601,
+          message: "Review validation was not advertised.",
+        },
+      }).catch(outputError);
+      return;
+    }
+    if (validationIds.has(id)) return reject("Validation ID was already used.");
+    if (writingValidation) {
+      if (queuedValidation)
+        return reject(
+          "Wait for the validation response before sending another request.",
+        );
+      queuedValidation = { id, params };
+      return;
+    }
+    validationIds.add(id);
+    try {
+      const result = feedback.validate(pending.validate, params.result);
+      const receipt = encode({ jsonrpc: "2.0", id, result });
+      writingValidation = true;
+      void send(receipt).then(() => {
+        writingValidation = false;
+        const next = queuedValidation;
+        queuedValidation = undefined;
+        if (next && state === "open") checkSubmission(next);
+      }, outputError);
+    } catch (error) {
+      const failure = feedback.failure(error);
+      fail(failure.code, failure.data.message, {
+        data: failure.data,
+        validationId: id,
+      });
+    }
+  };
+  const frames = hostFrames(feedback?.lineFeedOnly ?? false, (line) => {
+    if (line === undefined)
+      return fail(-32700, "Invalid UTF-8 or oversized JSON frame.");
     let message: unknown;
     try {
       message = JSON.parse(line);
@@ -240,6 +311,15 @@ export async function runHostProtocol(
       fail(-32700, "Invalid JSON.");
       return;
     }
+    const header =
+      feedback && runId !== undefined
+        ? validationHeader.safeParse(message).data
+        : undefined;
+    if (header && validationIds && feedback) feedback.enabled = true;
+    if (feedback && duplicateJsonKey(line) !== undefined)
+      return fail(-32600, "Duplicate JSON key in deduplication frame.", {
+        validationId: header?.id,
+      });
     const cancel = cancellation.safeParse(message);
     if (cancel.success) {
       if (runId === undefined || cancel.data.params.id !== runId)
@@ -258,7 +338,10 @@ export async function runHostProtocol(
       activeRun = operation
         .run(
           run.data.params,
-          (id, params, onProgress, method = operation.requestMethod) => {
+          (id, params, onProgress, review) => {
+            const { method = operation.requestMethod, validate } = review ?? {};
+            if (input.destroyed || input.readableEnded)
+              fail(-32000, "Host disconnected before the run completed.");
             if (state !== "open" || controller.signal.aborted)
               return Promise.reject(controller.signal.reason);
             if (pending)
@@ -269,15 +352,17 @@ export async function runHostProtocol(
                 resolve,
                 reject,
                 onProgress,
-                acceptsPendingReview:
-                  method === "review.run" &&
-                  acceptsPendingReview.safeParse(params).success,
+                validate,
               };
+              const advertise =
+                feedback?.lineFeedOnly === true && validate !== undefined;
+              if (advertise) validationIds ??= new Set();
               void send({
                 jsonrpc: "2.0",
                 id,
                 method,
                 params,
+                ...(advertise ? { capabilities: { reviewValidation: 1 } } : {}),
               }).catch(outputError);
             });
           },
@@ -300,15 +385,19 @@ export async function runHostProtocol(
               complete(code),
             ).catch(() => complete(2));
           },
-          (error: unknown) =>
+          (error: unknown) => {
+            const failure = feedback?.enabled
+              ? feedback.failure(error)
+              : undefined;
             fail(
-              -32602,
-              error instanceof Error
-                ? error.message
-                : "Invalid run parameters.",
-              true,
-              operation.errorData?.(error),
-            ),
+              failure?.code ?? -32602,
+              failure?.data.message ??
+                (error instanceof Error
+                  ? error.message
+                  : "Invalid run parameters."),
+              { data: failure?.data ?? operation.errorData?.(error) },
+            );
+          },
         );
       return;
     }
@@ -326,12 +415,27 @@ export async function runHostProtocol(
       } catch {}
       return;
     }
+    if (header) {
+      if (header.id === runId)
+        return fail(-32600, "Validation ID conflicts with the active run.");
+      const frame = validationEnvelope.safeParse(message);
+      if (!frame.success)
+        return fail(-32600, "Malformed validation request.", {
+          validationId: header.id,
+        });
+      const params = validationParams.safeParse(frame.data.params);
+      if (!params.success)
+        return fail(-32602, "Invalid validation parameters.", {
+          validationId: header.id,
+        });
+      return checkSubmission({ id: header.id, params: params.data });
+    }
     const reply = response.safeParse(message);
     if (
       !reply.success ||
       !pending ||
       reply.data.id !== pending.id ||
-      ("reviewPending" in reply.data && !pending.acceptsPendingReview)
+      ("reviewPending" in reply.data && !pending.validate)
     ) {
       fail(
         -32600,
@@ -339,17 +443,35 @@ export async function runHostProtocol(
       );
       return;
     }
+    if (queuedValidation && !("error" in reply.data))
+      return fail(-32600, "Final response overtook pending validation.");
     const execution = pending;
     pending = undefined;
-    if ("error" in reply.data)
-      execution.reject(new Error(reply.data.error.message));
-    else if ("reviewPending" in reply.data)
+    if ("error" in reply.data) {
+      const { error } = reply.data;
+      execution.reject(new Error(error.message));
+      const data = feedback?.rejection(error);
+      if (data) {
+        rejectedByHost = true;
+        fail(error.code, error.message, { data });
+      }
+    } else if ("reviewPending" in reply.data)
       execution.resolve(new PendingReviewSubmission(reply.data.result));
     else execution.resolve(reply.data.result);
   });
+  const onEnd = () => {
+    frames.end();
+    disconnected();
+  };
+  input.on("error", inputError);
+  const stopInput = observeDestroyed(input, disconnected);
+  const stopStream = stream && observeDestroyed(stream, outputClosed, true);
+  stream?.once("finish", outputClosed);
+  output.on?.("error", outputError);
+  signal?.addEventListener("abort", interrupted, { once: true });
   if (signal?.aborted) interrupted();
-  else input.pipe(decoded);
-  if (input.readableEnded || input.destroyed) disconnected();
+  else if (input.readableEnded || input.destroyed) disconnected();
+  else input.on("end", onEnd).on("data", frames.push);
   try {
     const code = await completion;
     // A rejected execution can still be saving terminal status and usage.
@@ -366,16 +488,14 @@ export async function runHostProtocol(
     }
     return code;
   } finally {
-    lines.removeAllListeners("line");
-    lines.removeListener("close", disconnected);
-    lines.removeListener("error", inputError);
-    lines.close();
-    input.unpipe(decoded);
-    decoded.destroy();
+    stopInput();
+    stopStream?.();
+    input.off("end", onEnd).off("data", frames.push);
     input.pause();
-    input.removeListener("error", inputError);
-    input.removeListener("close", disconnected);
-    stream?.off("close", outputClosed).off("finish", outputClosed);
+    guardLateDestroyError(input);
+    guardLateDestroyError(stream);
+    input.off("error", inputError);
+    stream?.off("finish", outputClosed);
     output.off?.("error", outputError);
     signal?.removeEventListener("abort", interrupted);
   }

@@ -1,6 +1,16 @@
 import type { ReviewRequest, ReviewRunner } from "../record-review.js";
 import type { DeduplicationReviewStage } from "../errors.js";
 
+/** Invalid model data can be corrected. Validator failures must propagate. */
+export class InvalidSubmission extends Error {
+  constructor(
+    message: string,
+    readonly detail?: string,
+  ) {
+    super(message);
+  }
+}
+
 export interface DeduplicationReviewAttribution {
   version: 1;
   beneficiaryObservationIds: string[];

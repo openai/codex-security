@@ -516,6 +516,7 @@ test("screening binds recommendations to exact host slots in both the tool schem
       return assertContract(review, { decisions }, [
         { decisions: { "pair-1": recommend } },
         { decisions: { ...decisions, "pair-3": recommend } },
+        { decisions: { ...decisions, ["__proto__"]: recommend } },
         {
           decisions: {
             ...decisions,
@@ -573,6 +574,8 @@ test("records pair reviews require a complete merged finding belonging to this p
         { ...result, canonicalFindingId: null },
         { ...result, mergedFinding: null },
         { ...result, decision: "DISTINCT" },
+        { ...result, unexpected: true },
+        { ...distinct, unexpected: true },
       ]);
     },
   });
