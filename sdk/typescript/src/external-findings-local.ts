@@ -661,37 +661,29 @@ export async function configuredFetchRemotes(
     );
   const remoteNames = await readGitRemoteNames(readGit, signal);
   if (remoteNames === undefined) return [];
-  const readUrls = async (name: string, ...options: string[]) => {
+  const remotes: ConfiguredFetchRemote[] = [];
+  // Sonar and Checkmarx bind only the first fetch URL, after Git rewrites.
+  const firstUrlOnly = provider === "sonar" || provider === "checkmarx";
+  const options = firstUrlOnly ? [] : ["--all"];
+  for (const name of remoteNames.split("\n").filter(Boolean)) {
+    let urls: string;
     try {
-      return await readGit(["remote", "get-url", ...options, "--", name]);
+      urls = await readGit(["remote", "get-url", ...options, "--", name]);
     } catch (error) {
       signal?.throwIfAborted();
       if (!/^(?:error|fatal): No such remote /mu.test(errorMessage(error)))
         throw error;
-      // Git also lists a remote for a setting such as `prune` in the user's own
-      // config. Without a URL there, the checkout does not have this remote.
+      // Git lists names from global settings such as remote.origin.prune.
+      // Ignore them only when the effective configuration has no fetch URL.
       const keys = await readGit(["config", "--null", "--name-only", "--list"]);
       if (keys.split("\0").includes(`remote.${name}.url`)) throw error;
-      return undefined;
+      continue;
     }
-  };
-  const remotes: ConfiguredFetchRemote[] = [];
-  const firstUrlOnly = provider === "sonar" || provider === "checkmarx";
-  for (const name of remoteNames.split("\n").filter(Boolean)) {
-    if (firstUrlOnly) {
-      // Git fetches from only the first URL, after insteadOf rewrites.
-      const url = await readUrls(name);
-      if (url === undefined) continue;
-      if (/[\r\n]/u.test(url))
-        throw new CodexSecurityError(
-          "A configured Git remote URL contains a line break. Configure each fetch URL as a separate Git value.",
-        );
-      remotes.push({ name, url });
-    } else {
-      const urls = await readUrls(name, "--all");
-      for (const url of urls?.split(/\r?\n/u) ?? [])
-        remotes.push({ name, url });
-    }
+    if (firstUrlOnly && /[\r\n]/u.test(urls))
+      throw new CodexSecurityError(
+        "A configured Git remote URL contains a line break. Configure each fetch URL as a separate Git value.",
+      );
+    for (const url of urls.split(/\r?\n/u)) remotes.push({ name, url });
   }
   return remotes;
 }
