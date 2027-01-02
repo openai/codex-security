@@ -1,10 +1,14 @@
 ## continue-scan
 
-With a supplied `scanId`, first call `get_codex_security_scan_context` with that ID and the issued `handoffClaimToken` when present. Never start a replacement scan. If context is missing, malformed or rejected, report the problem and stop. Follow `scan.progress.status`.
+With a supplied `scanId`, first call `get_codex_security_scan_context`. Never start a replacement scan. If context is missing, malformed or rejected, report the problem and stop.
 
-- Completed: for Deep, workbench-backed Diff or explicitly requested Standard results, first call `get_codex_security_completed_scan({ scanId, handoffClaimToken? })`. Return the saved results including any supplemental `validation`. Only if `validation.retryable` is true and the user explicitly requests validation resumption, call `complete_codex_security_scan` with the same identity. Leave SDK completion to the SDK. Stop without restarting the scan.
-- For a running scan, answer a status request with saved progress and stop. To continue, use the skill for the bound mode (`scan.mode`) and resume the saved phase (`scan.progress.phase`) with the same identity, configuration, target and scope. For Deep, rejoin the coordinator by ID in the owning thread.
-- For a terminal failure or cancellation, report the saved outcome and stop. Cancel only on explicit user request.
+For a status-only request, pass just `scanId`. A `handoffClaimToken` records delivery and can advance a Standard scan out of preflight. Report saved progress or the lookup error and stop.
+
+Otherwise pass the ID and any issued `handoffClaimToken`. Follow `scan.progress.status`.
+
+- If `running`, use the skill for the bound mode (`scan.mode`) and resume the saved phase (`scan.progress.phase`) with the same identity, configuration, target and scope. For Deep, rejoin the coordinator by ID in the owning thread. Cancel only on explicit user request.
+- If `complete`, read Deep, workbench-backed Diff or explicitly requested Standard results with `get_codex_security_completed_scan({ scanId, handoffClaimToken? })`. If the read fails, report the error and stop. Include the saved results and any supplemental `validation`. Only if `validation.retryable` is true and the user explicitly requests a validation retry, call `complete_codex_security_scan` with the same identity and report the updated assessment. Leave SDK completion to the SDK.
+- If `failed` or `canceled`, report the saved outcome and stop.
 
 ## standard-scan-headless
 

@@ -47,10 +47,9 @@ test("packaged MCP and standalone reader select runtime instructions", async (t)
     const text = await instructions(topic, surface);
     assert.equal(text.match(/get_codex_security_scan_context/g)?.length, 1);
     const [resume, launch] = text.split("For a new scan without an ID,");
-    assert.match(
-      resume,
-      /scanId.*get_codex_security_scan_context.*handoffClaimToken/,
-    );
+    assert.match(resume, /scanId.*get_codex_security_scan_context/);
+    assert.match(resume, /status-only.*just `scanId`.*progress.*stop/);
+    assert.match(resume, /ID.*handoffClaimToken.*scan\.progress\.status/);
     assert.match(resume, /Never start a replacement scan/);
     assert.match(resume, /rejected.*stop/);
     assert.match(
@@ -66,7 +65,7 @@ test("packaged MCP and standalone reader select runtime instructions", async (t)
       /validation\.retryable.*true.*user explicitly requests.*complete_codex_security_scan.*same identity/,
     );
     assert.match(resume, /Leave SDK completion to the SDK/);
-    assert.match(resume, /status request.*progress.*stop/);
+    assert.match(resume, /read fails.*stop.*validation/);
     assert.match(resume, /scan\.mode.*scan\.progress\.phase.*rejoin/);
     assert.match(resume, /Cancel only on explicit user request/);
     assert.doesNotMatch(resume, /start_codex_security_/);
