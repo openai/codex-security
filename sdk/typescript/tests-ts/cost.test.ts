@@ -105,6 +105,29 @@ test("warning-only budget measurements keep the reason for partial coverage in t
   });
 });
 
+test.each([true, false])(
+  "a cheaper turn is covered only by its own session receipts (parent=%p)",
+  async (parent) => {
+    const observed: Array<[number, boolean]> = [];
+    const tracker = costTracker(await codexHome(), {
+      model: "gpt-6-astra",
+      maxCostUsd: 5,
+      readBudgetUsage: async () => ({
+        usage: tokenUsage(basicUsage(1_100_000, 0)),
+        parentUsage: tokenUsage(basicUsage(parent ? 1_100_000 : 100_000, 0)),
+        models: new Map([["gpt-6-luna", tokenUsage(basicUsage(1_000_000, 0))]]),
+        complete: true,
+        coverageScope: ["thread:standard", "thread:worker"],
+      }),
+      onCost: (cost, complete) => observed.push([cost.estimatedUsd, complete]),
+    });
+    tracker.start("standard");
+    await tracker.stop(basicUsage(1_000_000, 0));
+    // A stale parent counter cannot be covered by unrelated worker tokens.
+    expect(observed.at(-1)).toEqual(parent ? [1.1, true] : [10, false]);
+  },
+);
+
 test("compares the indexed worker at its own price against a larger SDK receipt", async () => {
   const observed: Array<[number, boolean]> = [];
   const tracker = costTracker(await codexHome(), {

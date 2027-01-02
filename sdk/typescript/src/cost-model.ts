@@ -139,6 +139,18 @@ export function subtractTokenUsage(
   });
 }
 
+// When checking a subset of a total, only subtract recorded writes.
+// Inherited prefixes use a more conservative bound in subtractTokenUsage.
+export function subtractRecordedUsage(
+  total: ScanTokenUsage,
+  receipt: ScanTokenUsage,
+) {
+  const writes = receipt.cache_write_input_tokens;
+  return writes > total.cache_write_input_tokens
+    ? null
+    : subtractTokenUsage(total, receipt, writes);
+}
+
 export function providerModelPricing(
   model: string,
   context?: ScanPricingContext | string | null,
@@ -245,15 +257,12 @@ export function estimateScanCostByModel(
   const others: { model: string; cost: ScanCost | null }[] = [];
   for (const [name, tokens] of models ?? []) {
     if (name === model || tokens?.total_tokens === 0) continue;
-    // Disjoint models share no writes. Remove only the writes this model reported.
-    rest =
-      rest &&
-      tokens &&
-      subtractTokenUsage(rest, tokens, tokens.cache_write_input_tokens);
+    // Counters that disagree with the total cannot be split reliably.
+    rest = tokens && subtractRecordedUsage(rest, tokens);
+    if (!rest) return total;
     others.push({ model: name, cost: estimateScanCost(name, tokens, context) });
   }
-  // Counters that disagree with the total cannot be split reliably.
-  if (!others.length || rest === null) return total;
+  if (!others.length) return total;
   const own = estimateScanCost(model, rest, context);
   if (own === null) return total;
   const priced = others.flatMap(({ cost }) => cost ?? []);
