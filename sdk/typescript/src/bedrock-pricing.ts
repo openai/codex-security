@@ -76,6 +76,9 @@ function card(slug: string, ...offers: ReturnType<typeof offer>[]) {
 const foundationModelPriceList =
   "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261222182239/index.json";
 
+const sol56 = [[5.5, 0.55, 6.875, 33], 49.5] as const;
+const gov54: Prices = [3.375, 0.3375, 3.375, 20.25];
+
 function daybreak6(short: Prices, longOutput: number) {
   return {
     source: foundationModelPriceList,
@@ -92,10 +95,10 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
   "openai.gpt-5.4": card(
     "54",
     offer({ regional: usMantle, us: usGeo }, [2.75, 0.275, 2.75, 16.5], 24.75),
-    offer({ regional: ["us-gov-west-1"] }, [3.375, 0.3375, 3.375, 20.25]),
+    offer({ regional: ["us-gov-west-1"] }, gov54),
     offer(
       { regional: ["us-gov-east-1"] },
-      [3.375, 0.3375, 3.375, 20.25],
+      gov54,
       undefined,
       foundationModelPriceList,
     ),
@@ -106,7 +109,7 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
   ),
   "openai.gpt-daybreak-blue-5.6-sol": {
     source: foundationModelPriceList,
-    offers: [offer({ regional: ["us-east-2"] }, [5.5, 0.55, 6.875, 33], 49.5)],
+    offers: [offer({ regional: ["us-east-2"] }, ...sol56)],
   },
   "openai.gpt-5.6-cyber": card(
     "56-cyber",
@@ -139,7 +142,7 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
   "openai.gpt-5.6-sol": {
     source: foundationModelPriceList,
     offers: [
-      offer({ regional: usEast, us: usGeo }, [5.5, 0.55, 6.875, 33], 49.5),
+      offer({ regional: usEast, us: usGeo }, ...sol56),
       offer({ global: gpt56Global }, [5, 0.5, 6.25, 30], 45),
     ],
   },
