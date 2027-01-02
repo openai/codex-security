@@ -539,9 +539,16 @@ async function extractDocx(
       else if (localName === "tab" || localName === "ptab") append("\t");
       else if (localName === "noBreakHyphen") append("-");
       else if (wordName === "sym") {
-        const font = wordAttribute(attributes, "font", true);
         const char = wordAttribute(attributes, "char", true);
-        append(docxSymbol(font, char));
+        if (!/^[\da-f]{4}$/iu.test(char)) return;
+        const code = Number.parseInt(char, 16);
+        if (code >= 0x100 && code < 0xd800)
+          return append(String.fromCharCode(code));
+        // Word can move symbol font characters to the private range F000-F0FF.
+        const index = code >= 0xf000 && code <= 0xf0ff ? code - 0xf000 : code;
+        const font = wordAttribute(attributes, "font", true);
+        if (font === "Symbol") append(SYMBOL[index] ?? "");
+        else if (font === "Wingdings") append(WINGDINGS[index] ?? "");
       }
     });
     parser.on("closetag", ({ name, attributes, isSelfClosing }) => {
@@ -622,17 +629,6 @@ const WINGDINGS = symbolFont(
   [0xf3, "⬄"],
   [0xfb, "✗✓☒☑"],
 );
-
-function docxSymbol(font: string, char: string): string {
-  if (!/^[\da-f]{4}$/iu.test(char)) return "";
-  const code = Number.parseInt(char, 16);
-  if (code >= 0x100 && code < 0xd800) return String.fromCharCode(code);
-  // Word can move symbol font characters to the private range F000-F0FF.
-  const index = code >= 0xf000 && code <= 0xf0ff ? code - 0xf000 : code;
-  if (font === "Symbol") return SYMBOL[index] ?? "";
-  if (font === "Wingdings") return WINGDINGS[index] ?? "";
-  return "";
-}
 
 function decodeXml(value: string): string {
   const entities: Record<string, string> = {
