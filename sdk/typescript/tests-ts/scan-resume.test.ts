@@ -1977,40 +1977,61 @@ test.each([
       progress: { status },
       findingCount,
     });
+    if (status === "failed") {
+      const listed = async () =>
+        (await f.scanCommand("list-findings"))["findingsPage"];
+      const retained = await listed();
+      expect(retained).toMatchObject({
+        total: 1,
+        findings: [
+          { findingId: expect.any(String), occurrenceId: expect.any(String) },
+        ],
+      });
+      const retry = await f.resume(noLaunch(f));
+      expect(JSON.parse(retry.output).code).toBe("SCAN_RESUME_UNAVAILABLE");
+      await f.scanCommand("recover-scan-results");
+      expect(await listed()).toEqual(retained);
+    }
   },
 );
 
-test("a resumed Deep Scan rechecks a usage index behind the final receipt", async () => {
-  const f = await interruptedScan({ settings: { maxCostUsd: 6 } });
-  let finished = false;
-  let reads = 0;
-  const deps = resumeDependencies(
-    f,
-    () =>
-      resumingCodex(f.threadId, async () => {
-        await finishDiscovery(f, true);
-        finished = true;
-        return completed(f);
-      }),
-    {},
-    {
-      runWorkbench: async (options, args, input) => {
-        if (args[0] !== "read-scan-usage")
-          return runWorkbench(options, args, input);
-        if (!finished) return measuredScanUsage(0, 0, 0);
-        return ++reads === 1
-          ? measuredScanUsage(1, 0, 1)
-          : measuredScanUsage(10, 2, 3, 1);
+test.each([
+  { staleReads: 1, code: 0, status: "complete", findingCount: 1 },
+  { staleReads: 2, code: 2, status: "running", findingCount: 0 },
+])(
+  "a resumed Deep Scan with $staleReads stale usage reads stays $status",
+  async ({ staleReads, code, status, findingCount }) => {
+    const f = await interruptedScan({ settings: { maxCostUsd: 6 } });
+    let finished = false;
+    let reads = 0;
+    const deps = resumeDependencies(
+      f,
+      () =>
+        resumingCodex(f.threadId, async () => {
+          await finishDiscovery(f, true);
+          finished = true;
+          return completed(f);
+        }),
+      {},
+      {
+        runWorkbench: async (options, args, input) => {
+          if (args[0] !== "read-scan-usage")
+            return runWorkbench(options, args, input);
+          if (!finished) return measuredScanUsage(0, 0, 0);
+          return ++reads <= staleReads
+            ? measuredScanUsage(1, 0, 1)
+            : measuredScanUsage(10, 2, 3, 1);
+        },
       },
-    },
-  );
-  const { code, error } = await f.resume(deps);
-  expect(code, error).toBe(0);
-  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
-    progress: { status: "complete" },
-    findingCount: 1,
-  });
-});
+    );
+    const result = await f.resume(deps);
+    expect(result.code, result.error).toBe(code);
+    expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+      progress: { status },
+      findingCount,
+    });
+  },
+);
 
 test("missing session logs leave the scan running without exposing the output directory", async () => {
   const f = await interruptedScan();

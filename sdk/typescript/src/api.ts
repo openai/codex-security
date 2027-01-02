@@ -4357,7 +4357,7 @@ export class CodexSecurity {
             asRecord(resumeRegistration?.["recipe"])?.["maxCostUsd"] !==
               undefined
           ) {
-            snapshot = await tracker.stop().catch(trackingFailed);
+            snapshot = await tracker.refresh().catch(trackingFailed);
             throwIfAborted(signal, scanDir);
             savedLimitUnverified = snapshot.cost === null;
           }
@@ -4736,13 +4736,14 @@ export class CodexSecurity {
           runPostScan = null;
         }
       }
-      // A resumed Deep Scan persists its own terminal status. If its cost cannot
-      // be checked against its saved limit, save it here: lost usage stays lost.
+      // A resumed Deep Scan normally owns its terminal status. Retain its
+      // findings only if cleanup still cannot verify the saved limit. A
+      // recovered total or a failed read leaves the scan resumable.
       if (
         activeScan !== null &&
         (options.resumeScanId === undefined ||
           releaseStandardScan !== undefined ||
-          savedLimitUnverified)
+          (savedLimitUnverified && snapshot?.cost === null))
       ) {
         if (validationInput && customValidation.status !== "complete") {
           await writeCustomValidationStatus(validationInput, {
