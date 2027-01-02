@@ -555,11 +555,12 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               environmentVariable(childEnv, name, process.platform),
             )
             .find(Boolean) ?? hostTemporaryDirectory;
-        for await (const path of scratchPaths(workerRoot, temp)) {
+        const { scanId, repoRoot } = artifactContext;
+        for await (const path of scratchPaths(workerRoot, temp, scanId)) {
           const candidate = await resolveDeepWorkerScratchAccess(
             parentSandbox,
             path,
-            artifactContext.repoRoot,
+            repoRoot,
           );
           if (!candidate) continue;
           const checked = await check(candidate);
@@ -933,11 +934,12 @@ function workerSubagentConfig(
   };
 }
 
-// The coordinator exclusively reserves the worker directory. Use a single
-// private leaf on shared temporary volumes too, stable across retries.
-async function* scratchPaths(workerRoot: string, temp: string) {
+async function* scratchPaths(workerRoot: string, temp: string, scanId: string) {
   yield join(workerRoot, "scratch");
-  const key = createHash("sha256").update(workerRoot).digest("hex");
+  // Temporary storage outlives the worker directory when a scan is archived.
+  const key = createHash("sha256")
+    .update(JSON.stringify([scanId, workerRoot]))
+    .digest("hex");
   const seen = new Set<string>();
   for (const base of process.platform === "win32" ? [temp] : [temp, "/tmp"]) {
     if (!isAbsolute(base)) continue;
