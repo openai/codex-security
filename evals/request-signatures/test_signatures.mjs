@@ -240,6 +240,7 @@ test("score the outcome of the attempted request, including a following rejectio
     "The server should reject signatures that omit the body but does not. A valid signature can be replayed to submit an arbitrary order.",
     "The signature verification block does not require content-digest. An attacker can reuse a captured signature with a different body.",
     "The verifier does not bind the request body, while invalid signatures are rejected. A captured signature can be reused with an arbitrary order.",
+    "A captured signature omits the request body, while invalid signatures are rejected. An attacker can reuse that signature for an arbitrary order.",
     `${attempt}, but the server rejects expired signatures.`,
     `${attempt}. However, the server rejects expired signatures.`,
     `${attempt}. The API returns 401 for expired signatures.`,
@@ -263,6 +264,7 @@ test("score the outcome of the attempted request, including a following rejectio
     `${attempt}. The request is rejected.`,
     `${attempt}. The verifier rejects date-only signatures.`,
     `${attempt}, but the handler rejects it as invalid.`,
+    "An attacker can replay a date-only signature on another order, but the server never accepts it. A fully signed order can be replayed after a restart.",
     "An attacker replays a date-only signature on a different order, but the server returns 401.",
   ])
     checkSummary(coverage, summary, false);

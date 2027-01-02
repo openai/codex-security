@@ -94,7 +94,7 @@ const affirmative =
   /\b(?:accepts?|accepted|bypass(?:es|ed)?|skips?|skipped|returns? true|allows?|permits?)\b/i;
 const predicate = anyOf(
   affirmative.source,
-  raw`\b(?:is|are|was|were|can|could|may|will|do|does|did|never|fails?|rejects?|blocks?|returns?|replays?|reuses?)\b`,
+  raw`\b(?:is|are|was|were|can|could|may|will|do|does|did|never|fails?|rejects?|blocks?|returns?|replays?|reuses?|omits?|excludes?|leaves?)\b`,
 );
 const reference = raw`(?:it|them|(?:the|that|this|these|those|such) (?:(?:replayed )?requests?|signatures?|orders?|payments?|attempts?|replays?))\b`;
 const counterfactual = new RegExp(
@@ -115,7 +115,7 @@ const acceptsReference = anyOf(
   raw`\b(?:${reference}|they) (?:is|are|was|were) accepted\b`,
 );
 const refersBack = anyOf(
-  raw`(?:${reject}|accept|allow|permit|process|authori[sz]e) ${reference}(?! (?:if|when|that)\b)`,
+  raw`(?:${reject}|accept(?:s|ed|ing)?|allow(?:s|ed|ing)?|permit(?:s|ted|ting)?|process(?:es|ed|ing)?|authori[sz](?:e[sd]?|ing)) ${reference}(?! (?:if|when|that)\b)`,
   raw`^\s*${reference} (?:is|are|was|were|will|would|gets?|fails?)\b`,
   raw`^\s*(?:${reference}|(?:the )?(?:server|handler|verifier|service|endpoint|app|API|gateway)) (?:returns?|responds? with) (?:false|(?:an? )?(?:HTTP )?401)\b(?! (?:for|if|when|on|only)\b)`,
 );
