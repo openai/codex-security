@@ -363,6 +363,7 @@ async function extractPdf(
 
 async function readDocxPart(
   bytes: Buffer,
+  name: string,
   signal?: AbortSignal,
 ): Promise<Buffer> {
   const zip = await fromBufferPromise(bytes);
@@ -370,20 +371,20 @@ async function readDocxPart(
     let part: Entry | undefined;
     for await (const entry of zip.eachEntry()) {
       signal?.throwIfAborted();
-      if (entry.fileName !== "word/document.xml") continue;
-      if (part) throw new Error("Duplicate word/document.xml.");
+      if (entry.fileName !== name) continue;
+      if (part) throw new Error(`Duplicate ${name}.`);
       if (entry.uncompressedSize > 25 * 1024 * 1024)
         throw new Error("DOCX document text exceeds 25 MiB.");
       part = entry;
     }
-    if (!part) throw new Error("Missing word/document.xml.");
+    if (!part) throw new Error(`Missing ${name}.`);
     // yauzl checks the actual streamed size against the bounded declaration.
     const stream = await zip.openReadStreamPromise(part);
     const document = await buffer(
       signal ? addAbortSignal(signal, stream) : stream,
     );
     if (crc32(document) !== part.crc32)
-      throw new Error("Invalid word/document.xml checksum.");
+      throw new Error(`Invalid ${name} checksum.`);
     return document;
   } finally {
     zip.close();
@@ -396,8 +397,38 @@ async function extractDocx(
   signal?: AbortSignal,
 ): Promise<string> {
   try {
-    const document = await readDocxPart(bytes, signal);
+    const document = await readDocxPart(bytes, "word/document.xml", signal);
     signal?.throwIfAborted();
+    const text = parseDocxXml(path, document);
+    const extras: string[] = [];
+    for (const part of ["word/footnotes.xml", "word/endnotes.xml"] as const) {
+      let notes: Buffer;
+      try {
+        notes = await readDocxPart(bytes, part, signal);
+      } catch (error) {
+        if (error instanceof Error && error.message === `Missing ${part}.`)
+          continue;
+        throw error;
+      }
+      signal?.throwIfAborted();
+      const content = parseDocxXml(path, notes, part).trim();
+      if (content) extras.push(content);
+    }
+    return extras.length ? text.trimEnd() + "\n\n" + extras.join("\n\n") : text;
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw new Error(`Cannot extract text from knowledge base DOCX: ${path}`, {
+      cause: error,
+    });
+  }
+}
+
+function parseDocxXml(
+  path: string,
+  document: Buffer,
+  notesPart?: string,
+): string {
+  try {
     const xml = decodeText(path, document, xmlEncoding(document));
     // A text box starts a story. Field markers cannot cross story boundaries.
     const scopes: (
@@ -501,7 +532,12 @@ async function extractDocx(
         localName === "moveFrom" ||
         (localName === "sdtContent" && placeholders.at(-1)) ||
         // A hidden text box belongs to a separate field scope.
-        (parent?.hidden && localName === "txbxContent");
+        (parent?.hidden && localName === "txbxContent") ||
+        // Separator and continuation notices carry no document prose.
+        (notesPart !== undefined &&
+          (localName === "footnote" || localName === "endnote") &&
+          (Number(wordAttribute(attributes, "id", true)) <= 0 ||
+            wordAttribute(attributes, "type", true) !== ""));
       elements.push({
         wordName,
         ignored,
@@ -523,7 +559,10 @@ async function extractDocx(
       )
         run.hidden = isEnabled(wordAttribute(attributes, "val", true));
       if (localName === "txbxContent") scopes.push({ story: [] });
-      else if (localName === "document") documentElement = true;
+      else if (
+        localName === (notesPart ? basename(notesPart, ".xml") : "document")
+      )
+        documentElement = true;
       else if (localName === "instrText") instructionText = true;
       else if (localName === "fldChar") {
         const type = wordAttribute(attributes, "fldCharType");
@@ -552,7 +591,13 @@ async function extractDocx(
       if (localName === "sdt") placeholders.pop();
       if (localName === "txbxContent") append(finishStory());
       if (localName === "instrText") instructionText = false;
-      if (!isSelfClosing && localName === "p" && !element?.deletedBreak)
+      if (
+        !isSelfClosing &&
+        (localName === "p" ||
+          (notesPart !== undefined &&
+            (localName === "footnote" || localName === "endnote"))) &&
+        !element?.deletedBreak
+      )
         append("\n");
     });
     // Word stores drawing positions and relative sizes as character data.
@@ -577,13 +622,10 @@ async function extractDocx(
     // Keep the existing entity decoder's handling of unusable references.
     // CDATA is literal text, so only undo this escaping in its handler.
     parser.write(xml.replaceAll("&", "&amp;")).close();
-    if (!documentElement) throw new Error("Malformed word/document.xml.");
+    if (!documentElement) throw new Error("Malformed DOCX XML part.");
     return finishStory();
   } catch (error) {
-    signal?.throwIfAborted();
-    throw new Error(`Cannot extract text from knowledge base DOCX: ${path}`, {
-      cause: error,
-    });
+    throw new Error(`Cannot parse DOCX XML part: ${path}`, { cause: error });
   }
 }
 

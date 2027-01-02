@@ -548,6 +548,31 @@ test.each([
   expect(await documents(path)).toEqual([expected]);
 });
 
+test("extracts visible DOCX footnotes and endnotes", async () => {
+  const ns =
+    'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+  const path = await document(
+    "notes.docx",
+    zipSync({
+      "word/document.xml": strToU8(
+        `<w:document ${ns}><w:body><w:p><w:r><w:t>Body text.</w:t></w:r></w:p></w:body></w:document>`,
+      ),
+      "word/footnotes.xml": strToU8(
+        `<w:footnotes ${ns}>` +
+          `<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:t>Ignored.</w:t></w:r></w:p></w:footnote>` +
+          `<w:footnote w:id="1"><w:p><w:r><w:t>Footnote one.</w:t></w:r></w:p></w:footnote>` +
+          `</w:footnotes>`,
+      ),
+      "word/endnotes.xml": strToU8(
+        `<w:endnotes ${ns}><w:endnote w:id="2"><w:p><w:r><w:t>Endnote two.</w:t></w:r></w:p></w:endnote></w:endnotes>`,
+      ),
+    }),
+  );
+  expect(await documents(path)).toEqual([
+    "Body text.\n\nFootnote one.\n\nEndnote two.",
+  ]);
+});
+
 test("rejects inconsistent DOCX sizes and truncated central directories", async () => {
   const xml = "<document>visible</document>";
   const path = join(await temporaryDirectory(), "size.docx");
