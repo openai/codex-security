@@ -38,6 +38,7 @@ export interface CompletedCreateEvidence extends CreateEvidence {
 export interface FailedCreateEvidence extends CreateEvidence {
   status: "failed";
   error: string;
+  possibleMutation: boolean;
 }
 
 export type PublicationEventEvidence =
@@ -95,14 +96,14 @@ export function collectPublicationEvents(
     if (item["status"] === "completed") {
       evidence.push(completed);
     } else {
-      const error = item["error"];
+      const message = asRecord(item["error"])?.["message"];
+      const error = typeof message === "string" ? message : failureMessage;
       evidence.push({
         ...completed,
         status: "failed",
-        error:
-          isRecord(error) && typeof error["message"] === "string"
-            ? error["message"]
-            : failureMessage,
+        error,
+        // Codex adds this prefix when it sent the call and got no result.
+        possibleMutation: error.startsWith("tool call error:"),
       });
     }
   }

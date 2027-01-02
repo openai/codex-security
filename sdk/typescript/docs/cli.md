@@ -3199,7 +3199,8 @@ the CLI also skips occurrences with a recorded success for the
 same team and project. This includes issues the plugin created or reused.
 The CLI checks local history only. Two concurrent publishers can create
 duplicate issues before either receives an acknowledgment. After an interrupted
-or concurrent run, check Linear for an existing issue before retrying. If the
+or concurrent run, or when Linear's answer to a create request is lost, check
+Linear for an existing issue before retrying. If the
 publisher reports a replaced or missing handoff, review the recovery file at
 the path in the diagnostic alongside the connector events. Verified issues may
 already be recorded even when publication returns an indeterminate outcome.

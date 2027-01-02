@@ -1597,6 +1597,18 @@ describe("connected Linear publication", () => {
       [failed],
       "Mutation denied",
     ],
+    [
+      "connector call that lost its answer",
+      [handoffRecord(single, issue, { error: "502 Bad Gateway" })],
+      [
+        issueEvent(issue, {
+          status: "failed",
+          error:
+            "tool call error: tool call failed for `codex_apps/linear_save_issue`: 502 Bad Gateway",
+        }),
+      ],
+      "502 Bad Gateway",
+    ],
   ])(
     "retains an indeterminate publication for %s",
     async (_name, records, events, error) => {

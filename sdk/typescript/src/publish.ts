@@ -1359,7 +1359,7 @@ function mayHaveCreatedIssue(item: PublicationEvidence): boolean {
   return (
     item.resolution.claims.length > 0 ||
     (item.source === "event"
-      ? item.status === "completed"
+      ? item.status === "completed" || item.possibleMutation
       : item.possibleMutation === true)
   );
 }
