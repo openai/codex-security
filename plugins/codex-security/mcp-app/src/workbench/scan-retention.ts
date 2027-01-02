@@ -310,6 +310,8 @@ export async function prepareRetention(
   // A stop can replace the completed manifest before either database
   // transaction commits. Older selections have only the finalized review.
   const pinnedDigest = retained?.completedFindingsDigest;
+  if (pinnedDigest && !sealed)
+    throw new Error("Sealed findings changed after checkpoint selection.");
   const completedReport =
     !!sealed &&
     (retained

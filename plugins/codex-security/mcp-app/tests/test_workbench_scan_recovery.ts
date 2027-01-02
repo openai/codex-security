@@ -607,6 +607,8 @@ for (const mode of ["standard", "diff", "deep"] as const)
           ? await inlineDeep(t, details)
           : await typedScan(t, details, mode === "diff");
       const path = join(scanDir, "findings.json");
+      const manifest = join(scanDir, "scan-manifest.json");
+      const draft = await readFile(manifest);
       invoke("prepare-scan-completion");
       const sealed = await readFile(path);
       // Preparation can write the report and crash before recording its review.
@@ -629,8 +631,13 @@ for (const mode of ["standard", "diff", "deep"] as const)
       db.exec("DELETE FROM finding_occurrences");
       if (mode === "standard") {
         // Even equivalent details must not replace the selected bytes.
-        const manifest = join(scanDir, "scan-manifest.json");
         const original = await readFile(manifest);
+        await writeFile(manifest, draft);
+        assert.throws(
+          () => invoke("recover-scan-results"),
+          /Sealed findings changed/,
+        );
+        await writeFile(manifest, original);
         const edited = JSON.parse(sealed.toString());
         edited.findings[0].validation.evidence = ["Log"];
         await replaceSealedFindings(manifest, path, edited);
