@@ -79,15 +79,15 @@ function advisoryDetails(details: model.Advisory[]) {
     ${group("Advisory sources", list(sources))}</details>`;
 }
 
-function outcome(section: model.Section) {
+function outcome(section: model.Section, resultId: string) {
   const { result, resultFindingIds, incomplete } = section;
   if (incomplete)
-    return `<p><strong>${incomplete.heading}</strong> · ${prose(incomplete.reason)}</p>`;
+    return `<p id="${resultId}"><strong>${incomplete.heading}</strong> · ${prose(incomplete.reason)}</p>`;
   if (!result) return "";
   const links = resultFindingIds?.map(
     (id) => `<a href="#${id}">${findingNumber(id)}</a>`,
   );
-  return `<section class="aggregate-result">
+  return `<section class="aggregate-result" id="${resultId}">
     <h3>Overall result — ${labels[result.verdict]}</h3>${para(result.reason)}
     ${result.questions.length ? "<h4>Open questions</h4>" + list(result.questions.map(prose)) : ""}
     <p>${result.review.status === "approved" ? "Independently reviewed" : "Not independently reviewed"}${result.review.reason ? " · " + prose(result.review.reason) : ""}</p>
@@ -198,6 +198,8 @@ function conditions(f: model.Finding) {
 
 function sectionBody(section: model.Section, i: number, index: string[]) {
   const id = "check-" + (i + 1);
+  const resultId = id + "-result";
+  const resultHtml = outcome(section, resultId);
   const { firstParty, prepared, title, observations } = section;
   if (firstParty) {
     const { result, evidence, coverage } = firstParty;
@@ -205,7 +207,7 @@ function sectionBody(section: model.Section, i: number, index: string[]) {
     index.push(
       indexLink(key, result.verdict, title, evidence.map(model.rangeLabel)),
     );
-    return `<h2 id="${key}">${esc(title)}</h2>${outcome(section)}
+    return `<h2 id="${key}">${esc(title)}</h2>${resultHtml}
       <h3>Coverage</h3>${list(coverage.map(prose))}
       <h3>Evidence</h3>${list(evidence.map((c) => code(model.rangeLabel(c)) + " — " + prose(c.reason)))}`;
   }
@@ -251,7 +253,7 @@ function sectionBody(section: model.Section, i: number, index: string[]) {
       <h3>${esc(label)} — ${labels[state]}</h3>
       <p>${esc(join([f.analyzer === "stacks" ? "Stacks analyzer" : "Repository analyzer", site, component, ...scope]))}</p>
       ${audit.decision(f)}${callPath(path, f.id)}${conditions(f)}${audit.findingAudit(f)}
-      <p class="back"><a href="#index">Back to index</a> · <a href="#${id}">Overall result</a></p>
+      <p class="back"><a href="#index">Back to index</a> · <a href="#${resultId}">${section.incomplete?.heading ?? "Overall result"}</a></p>
     </article>`;
   });
   const details = model.sectionAdvisories(section);
@@ -261,7 +263,7 @@ function sectionBody(section: model.Section, i: number, index: string[]) {
     : "No dependency use was reviewed.";
   return `<h2${findings.length ? "" : ` id="${emptyId}"`}>${prose(heading === title ? title : title + " · " + heading)}</h2>
     ${details.map((a) => (a.summary !== heading ? para(a.summary) : "") + para(a.overview)).join("")}
-    ${advisoryDetails(details)}${outcome(section)}
+    ${advisoryDetails(details)}${resultHtml}
     ${section.analyses.map((a) => para(join([a.analyzer === "repository" ? "Repository analyzer" : "Stacks analyzer", a.status, a.reason]))).join("")}
     ${findings.length || observations.length ? para(summary) : ""}
     <a href="#${id}-scope">Limitations and search coverage</a>

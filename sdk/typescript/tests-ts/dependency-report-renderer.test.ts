@@ -285,6 +285,11 @@ describe("call site report", () => {
     expect(attributes(html, ".aggregate-result a", "href")).toEqual([
       "#use-1-2",
     ]);
+    const [resultId] = attributes(html, ".aggregate-result", "id");
+    expect(resultId).toBeTruthy();
+    expect(attributes(panel(html, "use-1-2"), "a", "href")).toContain(
+      "#" + resultId,
+    );
     expect(attributes(html, "a[data-entry]", "href")).toEqual([
       "#use-1-2",
       "#use-1-1",
