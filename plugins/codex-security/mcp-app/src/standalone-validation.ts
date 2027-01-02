@@ -41,8 +41,7 @@ export const validationProviderFromConfiguration: (
 ) => unknown = unavailable;
 export const assessPluginFindings: (...args: unknown[]) => Promise<never> =
   unavailable;
-// Source-only builds can read the protected cache written by the packaged SDK.
-// Require explicit refresh for versions before the scoring, migration and duplicate fixes.
+// Match the packaged SDK so source-only builds can read its protected cache.
 export const continuumAssessmentVersion = 8;
 
 export async function savedValidationAssessments(

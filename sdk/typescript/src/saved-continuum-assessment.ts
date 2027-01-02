@@ -84,9 +84,7 @@ export const workbenchPoll = z.object({
 export type WorkbenchPoll = z.infer<typeof workbenchPoll>;
 const cached = z.object({
   sealManifestDigest: z.string().optional(),
-  schemaVersion: z
-    .literal([2, 3, 4, 5, 6, 7, continuumAssessmentVersion])
-    .optional(),
+  schemaVersion: z.int().min(2).max(continuumAssessmentVersion).optional(),
   configuration: z.unknown(),
   repositoryPath: z.string(),
   result: z.object({ provider: z.literal("continuum") }),

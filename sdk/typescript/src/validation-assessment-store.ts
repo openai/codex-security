@@ -17,9 +17,8 @@ import {
 } from "./runtime.js";
 import { nullIfMissingFile } from "./targets.js";
 
-// Earlier assessments could infer a match from issue membership or keywords.
-// Before version 8, a duplicate of an open issue was saved as discarded.
-// Require explicit refresh for versions before these fixes.
+// Older assessments could infer a match from membership or keywords, or
+// discard open duplicates. Require an explicit refresh before using them.
 export const continuumAssessmentVersion = 8;
 const versions = { continuum: continuumAssessmentVersion, tenzai: 1 };
 type Provider = keyof typeof versions;

@@ -302,42 +302,34 @@ describe("Continuum validation provider", () => {
     expect(result.report).not.toContain("proved a related flaw");
   });
 
+  const { issueId } = recorded;
   const open = "DUPLICATE_OF_OPEN_ISSUE";
   const closed = "DUPLICATE_OF_CLOSED_ISSUE";
-  const duplicate = { duplicateOfIssueId: recorded.issueId };
-  const created = { createdIssueId: recorded.issueId };
-  const merged = {
-    mergedIntoIssueId: recorded.issueId,
-    duplicateOfIssueId: "old",
-  };
+  const duplicate = { duplicateOfIssueId: issueId };
+  const created = { createdIssueId: issueId };
+  const merged = { mergedIntoIssueId: issueId, duplicateOfIssueId: "old" };
+  const folded = { verdict: "EXPLOITABLE", resultScope: "issue", issueId };
+  const unlinked = { verdict: "UNAVAILABLE", issueUnlinked: true };
+  const discarded = { verdict: "DISCARDED" };
+  const declined = { verdict: "NOT_PURSUED" };
   test.each([
-    ["DISCARDED", open, duplicate, "EXPLOITABLE", "reportable"],
-    ["DISCARDED", closed, duplicate, "DISCARDED", "not_applicable"],
-    ["NOT_PURSUED", open, duplicate, "NOT_PURSUED", "not_applicable"],
-    ["DISCARDED", open, created, "UNAVAILABLE", "deferred"],
-    ["DISCARDED", open, merged, "UNAVAILABLE", "deferred"],
+    ["DISCARDED", open, duplicate, "reportable", folded],
+    ["DISCARDED", closed, duplicate, "not_applicable", discarded],
+    ["NOT_PURSUED", open, duplicate, "not_applicable", declined],
+    ["DISCARDED", open, created, "deferred", unlinked],
+    ["DISCARDED", open, merged, "deferred", unlinked],
   ] as const)(
-    "a %s finding with reason %s and links %j has the verdict %s",
-    async (status, discardReason, links, verdict, disposition) => {
+    "%s with reason %s and links %j is %s",
+    async (status, discardReason, links, disposition, expected) => {
       const fake = structuredClone(recorded);
-      Object.assign(fake.findings[finding.findingId], {
-        status,
-        discardReason,
-        createdIssueId: undefined,
-        ...links,
-      });
+      const current = { ...receipt, status, discardReason, ...links };
+      fake.findings[current.findingId] = current;
       fake.issue.findingIds = ["original"];
       const result = await provider(transport(fake)).validate(finding, context);
       expect(result.disposition).toBe(disposition);
-      expect(result.record).toMatchObject({ verdict });
-      if (disposition === "reportable")
-        expect(result.record).toMatchObject({
-          issueId: recorded.issueId,
-          resultScope: "issue",
-        });
-      else if (disposition === "deferred")
-        expect(result.record?.issueUnlinked).toBe(true);
-      else expect(result.record?.issueId).toBeUndefined();
+      expect(result.record).toMatchObject(expected);
+      if (disposition === "not_applicable")
+        expect(result.record?.issueId).toBeUndefined();
     },
   );
 
