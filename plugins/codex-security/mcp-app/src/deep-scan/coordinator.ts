@@ -886,8 +886,8 @@ export class DeepScanCoordinator {
   // never finished left others so the user can still review them.
   private noteUnmergedFindings(result: ScanUnion, outputs: string[]) {
     const { scanDir, workersRoot } = this.artifacts;
-    const notes: string[] = [];
     for (const output of outputs) {
+      let note: string;
       const worker = `Discovery worker ${basename(dirname(output))} stopped before finishing its review.`;
       try {
         if (!isWithin(workersRoot, output))
@@ -904,21 +904,17 @@ export class DeepScanCoordinator {
         );
         const count = this.scopedFindings(draft).length;
         if (!count) continue;
-        notes.push(
+        note =
           count === 1
-            ? `${worker} Its 1 saved finding was not merged into this report. Review it in ${saved.path}.`
-            : `${worker} Its ${count} saved findings were not merged into this report. Review them in ${saved.path}.`,
-        );
+            ? `Its 1 saved finding was not merged into this report. Review it in ${saved.path}.`
+            : `Its ${count} saved findings were not merged into this report. Review them in ${saved.path}.`;
       } catch (error) {
         this.logFailure("unfinished_worker_unreadable", error);
-        notes.push(`${worker} Its saved results could not be read.`);
+        note = "Its saved results could not be read.";
       }
+      result.scope ??= {};
+      (result.scope.limitations ??= []).push(`${worker} ${note}`);
     }
-    if (notes.length)
-      result.scope = {
-        ...result.scope,
-        limitations: [...(result.scope?.limitations ?? []), ...notes],
-      };
   }
 
   private async mergeAcceptedBatch(

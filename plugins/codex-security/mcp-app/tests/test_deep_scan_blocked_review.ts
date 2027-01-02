@@ -102,16 +102,11 @@ const critical = {
   severity: { level: "critical" as const },
   provenance: { source: "local_plugin", candidateId: "login-query" },
 };
-type Save = {
-  complete: boolean;
-  findings?: (typeof critical)[];
-  rejected?: boolean;
-  raw?: string;
-};
+const partial = workerDraft([critical]);
 
 // The first worker saves its drafts and never finishes. Its sibling does.
 async function unfinishedWorker(
-  attempts: (Save | undefined)[],
+  attempts: readonly (ReturnType<typeof workerDraft> | string | undefined)[],
   {
     sibling = [] as (typeof critical)[],
     stopAfterNoNew = 5,
@@ -140,35 +135,16 @@ async function unfinishedWorker(
             if (!signal.aborted) await once(signal, "abort");
             throw signal.reason;
           }
-          const save: Save | undefined = first
-            ? attempts[attempt++]
-            : { complete: true, findings: sibling };
-          if (save?.raw !== undefined)
+          const save = first ? attempts[attempt++] : workerDraft(sibling);
+          if (typeof save === "string")
             await writeFile(
               join(workingDirectory, "checkpoint-head.json"),
-              save.raw,
+              save,
             );
           else if (save)
             await recordCodexSecurityWorkerScanDraft(
               { ...artifactContext!, scanId, repoRoot: targetPath },
-              {
-                ...empty,
-                scanId,
-                complete: save.complete,
-                findings: save.findings ?? [],
-                reviewState: {
-                  ...empty.reviewState,
-                  surfaces: save.rejected
-                    ? [
-                        {
-                          label: "Login query",
-                          disposition: "rejected",
-                          candidateId: "login-query",
-                        },
-                      ]
-                    : [],
-                },
-              },
+              { ...save, scanId, complete: !first },
             );
           if (first) throw new Error("The context window is full.");
           return { threadId: "sibling" };
@@ -190,7 +166,7 @@ for (const [reason, stopAfterNoNew] of [
   test(`a ${reason} scan says where an unfinished worker left findings without reporting them`, async () => {
     // The last attempt can end before it saves anything.
     const { drafts, run, scanDir } = await unfinishedWorker(
-      [{ complete: false, findings: [critical] }, undefined],
+      [partial, undefined],
       { sibling: reason === "capped" ? [reported] : [], stopAfterNoNew },
     );
     const terminal = await run();
@@ -216,7 +192,7 @@ for (const [reason, stopAfterNoNew] of [
 for (const changed of [false, true]) {
   test(`a resumed scan ${changed ? "flags a changed checkpoint" : "links to the saved findings"}`, async () => {
     const { drafts, run, store, scanDir } = await unfinishedWorker([
-      { complete: false, findings: [critical, reported] },
+      workerDraft([critical, reported]),
     ]);
     const interrupted = await run({
       async onComplete() {
@@ -256,17 +232,22 @@ for (const changed of [false, true]) {
   });
 }
 
-const silent: [string, Save[]][] = [
-  ["saved no findings", [{ complete: false }]],
-  [
-    "later rejected its finding",
-    [
-      { complete: false, findings: [critical] },
-      { complete: false, rejected: true },
+const rejected = workerDraft([], {
+  reviewState: {
+    ...empty.reviewState,
+    surfaces: [
+      {
+        label: "Login query",
+        disposition: "rejected",
+        candidateId: "login-query",
+      },
     ],
-  ],
-];
-for (const [name, attempts] of silent) {
+  },
+});
+for (const [name, attempts] of [
+  ["saved no findings", [empty]],
+  ["later rejected its finding", [partial, rejected]],
+] as const) {
   test(`an unfinished worker that ${name} adds no note`, async () => {
     const { drafts, run } = await unfinishedWorker(attempts);
     const terminal = await run();
@@ -286,7 +267,7 @@ for (const [name, raw] of [
   ],
 ] as const) {
   test(`an unfinished worker's ${name} cannot change the scan result`, async () => {
-    const { drafts, run } = await unfinishedWorker([{ complete: false, raw }], {
+    const { drafts, run } = await unfinishedWorker([raw], {
       sibling: [reported],
     });
     const terminal = await run();
@@ -299,10 +280,9 @@ for (const [name, raw] of [
 }
 
 test("the time limit still leaves saved findings to the workbench", async () => {
-  const { drafts, run } = await unfinishedWorker(
-    [{ complete: false, findings: [critical] }],
-    { maxDiscoveryRuns: 4 },
-  );
+  const { drafts, run } = await unfinishedWorker([partial], {
+    maxDiscoveryRuns: 4,
+  });
   const terminal = await run({ discoveryTimeoutMs: 1_000 });
   assert.equal(terminal.status, "succeeded", terminal.error);
   assert.equal(drafts[0].scope?.limitations, undefined);
