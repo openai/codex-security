@@ -91,6 +91,8 @@ export interface ComponentScanOptions {
   matchFindings?: typeof matchScanFindingsInternal;
   onPlan?: (components: ComponentReceipt[]) => void;
   onScanEvent?: (event: ComponentScanEvent) => void;
+  /** @internal The CLI only needs activity and session events for navigable details. */
+  includeSessionDetails?: boolean;
   onWarning?: (message: string) => void;
   onComplete?: (result: ComponentScanResult) => void;
   onDeduplicationStarted?: () => void;
@@ -225,6 +227,7 @@ export async function runComponentScans(
     planComponents: input.planComponents,
     onPlan: input.onPlan?.bind(input),
     onScanEvent: input.onScanEvent?.bind(input),
+    includeSessionDetails: input.includeSessionDetails,
     onComplete: input.onComplete?.bind(input),
     onProgress: input.onProgress?.bind(input),
   };
@@ -304,7 +307,7 @@ export async function runComponentScans(
       status: "pending",
       outputDir: join(output, `component-${index + 1}`),
     }));
-  notify(() => options.onPlan?.(structuredClone(receipts)));
+  notify(() => options.onPlan?.(receipts.map(copyReceipt)));
   const results = new Map<string, ScanResult>();
   const parentAttemptId = randomUUID();
   let next = 0;
@@ -343,8 +346,10 @@ export async function runComponentScans(
                   onProgress: (value) => emit({ type: "progress", value }),
                   onDeepProgress: (value) =>
                     emit({ type: "deep-progress", value }),
-                  onActivity: (value) => emit({ type: "activity", value }),
-                  onSessionEvent: (value) => emit({ type: "session", value }),
+                  ...(options.includeSessionDetails !== false && {
+                    onActivity: (value) => emit({ type: "activity", value }),
+                    onSessionEvent: (value) => emit({ type: "session", value }),
+                  }),
                   onCost: (value) => emit({ type: "cost", value }),
                   onUsage: (value) => emit({ type: "usage", value }),
                   onUsageObservation: (value) =>
@@ -360,7 +365,7 @@ export async function runComponentScans(
             if (reservation !== undefined)
               receipt.maxCostUsd = reservation.maxCostUsd;
             receipt.status = "started";
-            notify(() => options.onProgress?.(structuredClone(receipt)));
+            notify(() => options.onProgress?.(copyReceipt(receipt)));
             const result = await security.run(repository, {
               ...options.scanOptions,
               ...budget,
@@ -428,7 +433,7 @@ export async function runComponentScans(
           const { measurement } = receipt;
           if (cost && (!measurement || measurement.coverage === "complete"))
             receipt.cost = cost;
-          notify(() => options.onProgress?.(structuredClone(receipt)));
+          notify(() => options.onProgress?.(copyReceipt(receipt)));
         }
       } finally {
         await security.close();
@@ -445,7 +450,7 @@ export async function runComponentScans(
       receipt.error = canceled
         ? "Scan canceled."
         : "Component scan did not finish.";
-      notify(() => options.onProgress?.(structuredClone(receipt)));
+      notify(() => options.onProgress?.(copyReceipt(receipt)));
     }
   }
   const unmatched = unmatchedFindings(receipts, results);
@@ -809,4 +814,8 @@ async function writeJson(path: string, value: unknown): Promise<void> {
     flag: "wx",
     mode: 0o600,
   });
+}
+
+function copyReceipt(receipt: ComponentReceipt): ComponentReceipt {
+  return structuredClone(receipt);
 }

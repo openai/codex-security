@@ -3015,7 +3015,12 @@ test("a component cannot raise its own invocation limit", async () => {
     components: pair.slice(0, 1),
     maxTotalCostUsd: 0.005,
     scanOptions,
+    includeSessionDetails: false,
+    onScanEvent() {},
     createSecurity: client(async (repo, options) => {
+      expect(options.onMeasurement).toBeFunction();
+      expect(options.onActivity).toBeUndefined();
+      expect(options.onSessionEvent).toBeUndefined();
       expect(options.maxCostUsd).toBe(0.005);
       expect(options.onBudgetApproaching).toBeUndefined();
       return completed(repo, options);
