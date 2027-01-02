@@ -64,20 +64,19 @@ function isReleasePull(pull) {
   );
 }
 
-function hasBreakingFooter(body) {
+function hasBreakingFooter(body, isCommit = false) {
   if (!body?.includes("BREAKING")) return false;
-  // A footer can be followed by a separate sign-off or co-author block.
-  // A fenced example can illustrate a footer without contributing markers.
-  const trailers = [];
-  let start = true;
-  let inTrailers = false;
+  // Git's %B includes the subject. Only a PR body can start with a footer.
+  let start = !isCommit;
+  let trailer = null;
+  let breaking = false;
   let fence = "";
-  for (const line of body.trimEnd().split(/\r?\n/u)) {
+  for (const line of body.split(/\r?\n/u)) {
     const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
     if (fence) {
       if (delimiter?.[1].startsWith(fence) && !delimiter[2].trim()) fence = "";
-      // Indent literal content so it can supply a value but never a new marker.
-      else if (inTrailers) trailers.push(" " + line);
+      // A fenced migration can supply a value but never a new marker.
+      else if (trailer === "breaking" && line.trim()) breaking = true;
       continue;
     }
     if (delimiter && (delimiter[1][0] === "~" || !delimiter[2].includes("`"))) {
@@ -88,16 +87,21 @@ function hasBreakingFooter(body) {
       start = true;
       continue;
     }
-    if (start) {
-      inTrailers =
-        /^BREAKING[ -]CHANGE:(?:[ \t]|$)/u.test(line) ||
-        /^[\w-]+(?::[ \t]+| #)\S/u.test(line);
-      if (!inTrailers) trailers.length = 0;
-      start = false;
-    }
-    if (inTrailers) trailers.push(line);
+    if (!start && !trailer) continue;
+    const marker = /^BREAKING[ -]CHANGE:(?:[ \t]|$)/u.exec(line);
+    if (marker) {
+      trailer = "breaking";
+      breaking ||= !!line.slice(marker[0].length).trim();
+    } else if (/^[\w-]+(?::[ \t]+| #)\S/u.test(line)) {
+      // A sign-off can follow a footer but cannot be its description.
+      trailer = "other";
+    } else if (start) {
+      trailer = null;
+      breaking = false;
+    } else if (trailer === "breaking") breaking = true;
+    start = false;
   }
-  return /^BREAKING[ -]CHANGE:\s+\S/mu.test(trailers.join("\n"));
+  return breaking;
 }
 
 export function isBreakingChange(change) {
@@ -428,7 +432,7 @@ export async function readReleaseHistory(repo, mainSha, github) {
     };
     change.breaking =
       isBreakingChange({ ...change, body: pull?.body }) ||
-      hasBreakingFooter(body);
+      hasBreakingFooter(body, true);
     const key = pull ? `pr-${pull.number}` : sha;
     if (changes.has(key)) {
       changes.get(key).breaking ||= change.breaking;
