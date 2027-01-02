@@ -271,7 +271,11 @@ test("rollout ownership, response receipts and late legacy classifications match
     { ...completion, updated: "2026-06-01T00:00:00.000002+00:00" },
   );
   // Neither an intervening turn nor a successful completion permits reopening.
-  for (const boundary of [[task("other")], turn("one", replay)]) {
+  for (const boundary of [
+    [task("other")],
+    [task("one", "task_complete")],
+    turn("one", replay),
+  ]) {
     await check(
       [...interrupted, ...boundary, ...turn("one", [resumed])],
       tokens(10, 2, 12, 3, 2),

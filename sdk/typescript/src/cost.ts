@@ -2179,7 +2179,7 @@ export class ScanCostTracker {
           collectionErrors.push(error);
         }
         if (
-          archive.headerDigest === tracked.headerDigest &&
+          tracked.checkReplayOwner(archive) &&
           archive.eventPosition >= tracked.eventPosition
         ) {
           session = archive;
@@ -2196,8 +2196,8 @@ export class ScanCostTracker {
           // usage and decoder so a failed read cannot replace authoritative state.
           await readSessionUsage(path, replay, undefined, session.offset);
           if (
-            replay.offset === session.offset &&
-            replay.headerDigest === session.headerDigest
+            session.checkReplayOwner(replay) &&
+            replay.offset === session.offset
           ) {
             session.events = replay.events;
             if (this.#timer === null)

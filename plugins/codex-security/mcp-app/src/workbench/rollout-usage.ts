@@ -261,9 +261,12 @@ export async function readRolloutUsage(
     if (!isRecord(payload)) continue;
     const message = type === "event_msg" ? payload.type : undefined;
     const turn = payload.turn_id ?? undefined;
-    // A closed turn accepts only explicitly bound late receipts. A same-ID
-    // restart after an abort goes through the usual start and replay handling.
-    if (completionEnd) {
+    // Keep late receipts bound to the closed turn. A same-ID restart is
+    // valid after an abort only until a successful completion arrives.
+    if (
+      completionEnd &&
+      !(message === "task_complete" && turn === completedTurnId)
+    ) {
       if (message === "task_started") {
         if (completionEnd !== "turn_aborted" || turn !== completedTurnId) break;
         completionEnd = undefined;

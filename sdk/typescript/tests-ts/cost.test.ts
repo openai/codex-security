@@ -595,8 +595,8 @@ test.each(["missing", "short"])(
   },
 );
 
-test.each(["refresh", "stop"] as const)(
-  "bills worker usage written during event replay on %s",
+test.each(["refresh", "stop", "replace"] as const)(
+  "tracks worker usage when a rollout changes during event replay (%s)",
   async (operation) => {
     const home = await codexHome();
     const parent = await writeRollout(home, scanThreadId, [
@@ -619,8 +619,15 @@ test.each(["refresh", "stop"] as const)(
       onSessionEvent({ threadId, event }) {
         if (threadId === "worker") events.push(event);
         // Parent delivery occurs between worker discovery and raw event replay.
-        if (threadId === scanThreadId && event["type"] === "response_item")
-          appendFileSync(worker, all.subarray(split));
+        if (threadId !== scanThreadId || event["type"] !== "response_item")
+          return;
+        if (operation === "replace")
+          writeFileSync(
+            worker,
+            jsonLines([{ ...meta, payload: { id: "other" } }, finalUsage]) +
+              "\n",
+          );
+        else appendFileSync(worker, all.subarray(split));
       },
     });
     jest.useFakeTimers();
@@ -634,7 +641,14 @@ test.each(["refresh", "stop"] as const)(
         expect(events).toEqual([meta, firstUsage]);
         expect(observations.at(-1)?.tokensUpdatedAt).toBe(firstUsage.timestamp);
       }
-      expect((await tracker.stop()).cost?.inputTokens).toBe(5010);
+      const stopped = await tracker.stop();
+      if (operation === "replace") {
+        expect(stopped.measurement.usage?.input_tokens).toBe(52);
+        expect(stopped.measurement.coverage).toBe("partial");
+        expect(events).toEqual([]);
+        return;
+      }
+      expect(stopped.cost?.inputTokens).toBe(5010);
       expect(observations.at(-1)).toMatchObject({
         tokensUpdatedAt: finalUsage.timestamp,
         accountRateLimits: [

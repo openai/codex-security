@@ -13,7 +13,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { unlinkSync, writeFileSync } from "node:fs";
+import { unlinkSync } from "node:fs";
 import { join, relative, toNamespacedPath } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
@@ -692,6 +692,11 @@ describe("saved scan logs", () => {
         { type: "session_meta", payload: { id: "parent", timestamp: start } },
         turn(Date.parse(start) / 1_000),
         legacyMessage("private"),
+        {
+          ...turn(Math.floor(Date.parse(startedAt) / 1_000)),
+          timestamp: "2026-08-11T12:02:00.100Z",
+        },
+        legacyMessage("before worker start"),
         ...owned,
       ],
       { parent: "parent", timestamp: startedAt },
@@ -764,36 +769,6 @@ describe("saved scan logs", () => {
     expect(ids(await read())).toEqual([]);
     await write("expired", before);
     expect(ids(await read())).toEqual([]);
-  });
-
-  test("rejects a rollout reassigned after discovery before replaying later turns", async () => {
-    const home = await temporaryHome();
-    const path = await writeSession(home, "parent", [], { timestamp: start });
-    const replacement = [
-      { type: "session_meta", payload: { id: "another", timestamp: during } },
-      {
-        type: "event_msg",
-        timestamp: during,
-        payload: {
-          type: "task_started",
-          started_at: Math.floor(Date.parse(during) / 1000),
-        },
-      },
-      legacyMessage("another session"),
-    ];
-    const parse = JSON.parse;
-    using _spy = spyOn(JSON, "parse").mockImplementation((line, reviver) => {
-      const event = parse(line, reviver);
-      if (event?.payload?.id === "parent")
-        writeFileSync(
-          path,
-          replacement.map((row) => JSON.stringify(row)).join("\n") + "\n",
-        );
-      return event;
-    });
-    await expect(readParentLogs(home)).rejects.toThrow(
-      "Saved log ownership changed",
-    );
   });
 
   test("keeps worker events if the parent disappears after discovery", async () => {

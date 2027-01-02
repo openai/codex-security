@@ -145,6 +145,15 @@ export class SessionUsage {
     if (observeEvents) this.events = [];
   }
 
+  checkReplayOwner(replay: SessionUsage): boolean {
+    // Missing and short logs can recover. A different header means the
+    // tracked subtotal can no longer be confirmed at this path.
+    if (replay.headerDigest === undefined) return false;
+    if (replay.headerDigest === this.headerDigest) return true;
+    this.unreadable = true;
+    return false;
+  }
+
   recordActivity(value: ScanActivity, source?: SessionActivity["source"]) {
     if (value.kind === "message" || value.kind === "reasoning") {
       const key = `${value.kind}:${value.description}`;
@@ -724,7 +733,7 @@ function readResponseProgress(
     const content = payload["content"];
     if (!Array.isArray(content)) return;
     const updates = scanProgressUpdatesFromText(sessionContentText(content));
-    if (updates.length === 0) return;
+    if (!updates.length) return;
     const message = content
       .filter(isRecord)
       .map((part) => (typeof part["text"] === "string" ? part["text"] : ""))
