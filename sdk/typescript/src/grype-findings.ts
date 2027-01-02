@@ -88,12 +88,14 @@ function rootKey(path: string, windows: boolean) {
     : path;
 }
 
-function archiveBoundary(path: string, end: number) {
-  return !path[end] || path[end] === ":" || path.startsWith("!/", end);
+function archiveBoundary(path: string, end: number, java = true) {
+  return (
+    !path[end] || (java && path[end] === ":") || path.startsWith("!/", end)
+  );
 }
 
-function namesArchive(path: string, outer: string) {
-  return path.startsWith(outer) && archiveBoundary(path, outer.length);
+function namesArchive(path: string, outer: string, java = true) {
+  return path.startsWith(outer) && archiveBoundary(path, outer.length, java);
 }
 
 // A relative outer can itself contain "!/", but it must begin before
@@ -110,7 +112,7 @@ function relativeArchiveEnd(path: string, outer: string, first: number) {
 // Find the longest relative metadata prefix ending at an absolute filename.
 // KMP failure links avoid rescanning prefixes at every literal "!/" in a
 // filename. Only the portion that fits in the outer name can match.
-function relativeVirtualEnd(path: string, outer: string) {
+function suffixEnd(path: string, outer: string) {
   const prefix = "/" + path.slice(0, outer.length - 1);
   const fallback = new Uint32Array(prefix.length);
   function advance(length: number, char: string) {
@@ -123,11 +125,17 @@ function relativeVirtualEnd(path: string, outer: string) {
   for (let i = 0; i < outer.length; i++) length = advance(length, outer[i]!);
   while (length > 1) {
     const end = length - 1;
-    if (archiveBoundary(path, end))
-      return relative(path.slice(0, end)) ? end : 0;
+    if (archiveBoundary(path, end)) return end;
     length = fallback[length - 1]!;
   }
   return 0;
+}
+
+// Only a repository-relative name can identify a virtual path's owner.
+// A native full path can instead shorten a known file outside the checkout.
+function relativeVirtualEnd(path: string, outer: string) {
+  const end = suffixEnd(path, outer);
+  return end && relative(path.slice(0, end)) ? end : 0;
 }
 
 function parseSource(source: unknown) {
@@ -162,57 +170,56 @@ function parseSource(source: unknown) {
     }
     return name.slice(start);
   }
-  function native(
+  function native(value: unknown, windowsNames: boolean) {
+    const name = text(value) ?? "";
+    return windowsNames ? windowsName(name) : name;
+  }
+
+  // Normalize only the filesystem part of a path. A known outer filename can
+  // contain literal archive markers. Count those in the same spelling used
+  // for matching, then take the member verbatim from the original name.
+  function splitArchive(
     value: unknown,
     windowsNames: boolean,
-    boundary?: RegExp,
-    known: string[] = [],
+    boundary: RegExp,
+    known: string[],
   ) {
-    let name = text(value) ?? "";
-    if (windowsNames) name = windowsName(name);
-    if (!local) return name;
-    // Full, access and virtual paths can include literal archive members.
-    if (!boundary) return filesystemPath(name);
-    let end = name.search(boundary);
-    if (end < 0) return filesystemPath(name);
-    // A normalized view can establish a longer literal outer. Count its
-    // markers, then splice the unchanged member from the original spelling.
-    if (/\/(?:\.\/|\/)/u.test(name.slice(end))) {
-      const clean = filesystemPath(name);
-      const localName = unroot(clean);
-      const key = rootKey(localName, windowsNames);
-      const absolute = windowsPath.test(key) || key.startsWith("/");
-      const first = key.search(boundary);
-      let longest =
-        fileTarget && namesArchive(key, fileTarget) ? fileTarget.length : 0;
-      for (const outer of known) {
-        if (!outer) continue;
-        const parent = rootKey(outer, windowsNames);
-        if (namesArchive(key, parent))
-          longest = Math.max(longest, parent.length);
-        else if (namesArchive(key, "/" + parent))
-          longest = Math.max(longest, parent.length + 1);
-        else if (!checkout && parent.search(boundary) >= 0) {
-          const rooted = windowsPath.test(parent) || parent.startsWith("/");
-          if (rooted && !absolute)
-            longest = Math.max(longest, relativeVirtualEnd(key, parent));
-          if (!rooted && absolute)
-            longest = Math.max(longest, relativeArchiveEnd(key, parent, first));
-        }
-      }
-      const stop = clean.length - localName.length + longest;
-      let literals = clean.slice(0, stop).match(boundary)?.length ?? 0;
-      if (literals) {
-        end = name.length;
-        for (const marker of name.matchAll(boundary)) {
-          if (literals-- > 0) continue;
-          end = marker.index;
-          break;
-        }
+    const name = native(value, windowsNames);
+    if (!local) return { name };
+    const clean = filesystemPath(name);
+    if (name.search(boundary) < 0) return { name: clean };
+
+    const localName = unroot(clean);
+    const key = rootKey(localName, windowsNames);
+    const absolute = windowsPath.test(key) || key.startsWith("/");
+    const first = key.search(boundary);
+    let longest = 0;
+    for (const outer of known) {
+      if (!outer) continue;
+      const parent = rootKey(outer, windowsNames);
+      if (namesArchive(key, parent)) longest = Math.max(longest, parent.length);
+      else if (namesArchive(key, "/" + parent))
+        longest = Math.max(longest, parent.length + 1);
+      else if (!checkout) {
+        const rooted = windowsPath.test(parent) || parent.startsWith("/");
+        if (rooted && !absolute)
+          longest = Math.max(longest, relativeVirtualEnd(key, parent));
+        if (!rooted && absolute)
+          longest = Math.max(longest, relativeArchiveEnd(key, parent, first));
       }
     }
-    return filesystemPath(name.slice(0, end)) + name.slice(end);
+    const outer =
+      clean.slice(0, clean.length - localName.length) + key.slice(0, longest);
+    const literals = outer.match(boundary)?.length ?? 0;
+    const end =
+      name.matchAll(boundary).drop(literals).next().value?.index ?? name.length;
+    const member = name.slice(end);
+    return {
+      name: filesystemPath(name.slice(0, end)) + member,
+      member: longest ? member : undefined,
+    };
   }
+
   function location(
     value: unknown,
     java: boolean,
@@ -221,54 +228,43 @@ function parseSource(source: unknown) {
     metadata: string,
   ) {
     const { path, accessPath, fullPath } = record(value, "Grype location");
-    const raw = unroot(native(path, windowsNames));
+    const physical = native(path, windowsNames);
+    const raw = unroot(local ? filesystemPath(physical) : physical);
     const boundary = java ? javaBoundary : memberBoundary;
     const known = [raw, declaredFile ?? ""];
-    const fullName = native(fullPath, windowsNames, boundary, known);
+    const { name: fullName, member: fullMember } = splitArchive(
+      fullPath,
+      windowsNames,
+      boundary,
+      known,
+    );
     const full = unroot(fullName);
-    let access = native(accessPath, windowsNames, boundary, known);
+    const accessParts = splitArchive(accessPath, windowsNames, boundary, known);
+    let access = accessParts.name;
     // Drive and UNC paths are absolute, even for symlinks. A single "/"
     // may be scan-relative, so strip it only with resolved-path evidence.
     const resolved = checkout && relative(raw);
+    const scanRelative = resolved && namesArchive(access, "/" + resolved, java);
     if (windows && windowsPath.test(access)) access = unroot(access);
-    else if (resolved && !namesArchive(access, "/" + resolved)) {
+    else if (resolved && !scanRelative) {
       const unrooted = unroot(access);
       if (namesArchive(unrooted, resolved)) access = unrooted;
     }
     const suffixOf = archivePaths(raw, access, java, windowsNames);
-    // A symlink's declared name can itself contain a literal "!/".
-    function targetMember(value: string) {
-      if (!declaredFile) return;
-      const key = rootKey(value, windowsNames);
-      if (
-        raw.length > declaredFile.length &&
-        namesArchive(key, rootKey(raw, windowsNames))
-      )
-        return;
-      if (namesArchive(key, declaredFile))
-        return key.slice(declaredFile.length);
-      // A relative symlink name can itself contain a literal "!/".
-      if (fileTarget && key.includes("!/")) {
-        const end = relativeVirtualEnd(key, fileTarget);
-        if (end) return key.slice(end);
-      }
-      if (!fileTarget && (key.startsWith("/") || windowsPath.test(key))) {
-        const end = relativeArchiveEnd(key, declaredFile, key.search(boundary));
-        if (end) return key.slice(end);
-      }
-    }
-    const member = targetMember(full) ?? suffixOf(full);
+    const member = fullMember ?? suffixOf(full);
     const fullOuter = full.slice(0, full.length - member.length);
     // For a Unix symlink, the resolved path can be outside the checkout.
     // The full name can independently confirm the access path's outer file.
     if (
       full !== fullName &&
       fullOuter &&
-      !(resolved && namesArchive(access, "/" + resolved)) &&
+      !scanRelative &&
       namesArchive(unroot(access), fullOuter)
     )
       access = unroot(access);
-    const tail = targetMember(access) ?? suffixOf(access, member, full);
+    const tail = scanRelative
+      ? access.slice(resolved.length + 1)
+      : (accessParts.member ?? suffixOf(access, member, full));
     // Without accessPath, fullPath can name the symlink's outer file.
     let file = access
       ? access.slice(0, access.length - tail.length)
@@ -318,9 +314,9 @@ function parseSource(source: unknown) {
         (windowsPath.test(virtual) || values.some(windowsLocation)));
     const file =
       type === "file"
-        ? fileTarget || relative(native(root, windowsNames))
+        ? fileTarget || relative(filesystemPath(native(root, windowsNames)))
         : null;
-    const metadata = native(virtual, windowsNames, javaBoundary);
+    const metadata = filesystemPath(native(virtual, windowsNames));
     const rows = values
       .map((value) => location(value, java, windowsNames, file, metadata))
       .filter((v) => v !== undefined);
@@ -381,7 +377,9 @@ function parseSource(source: unknown) {
       return rootKey(unc ? s : s.replace(/^\.?\//u, ""), windowsNames);
     }
     const known = rows.flatMap((row) => [row.outer, row.raw, row.file]);
-    const full = unroot(native(virtual, windowsNames, javaBoundary, known));
+    const full = unroot(
+      splitArchive(virtual, windowsNames, javaBoundary, known).name,
+    );
     const path = name(full);
     // A virtual path still distinguishes installations when the locations
     // can't prove its owner. Never project it as a checkout file.
@@ -446,6 +444,7 @@ function parseSource(source: unknown) {
       // Keep unrelated siblings, and interpret legacy separators only after
       // the longest known prefix (which can contain a literal colon).
       const tail = path.slice(boundary);
+      if (!tail) return { rows, unresolved: null };
       const others: typeof rows = [];
       let selected: (typeof rows)[number] | undefined;
       let best = { parent: "", end: 0 };
@@ -490,7 +489,7 @@ function extendMember(member: string, tail: string, java: boolean) {
 // Match a known parent before converting the remaining legacy suffix.
 // A colon after a modern delimiter in either spelling can be literal.
 function memberPrefix(entry: string, tail: string, java: boolean) {
-  if (namesArchive(tail, entry) && (java || tail[entry.length] !== ":"))
+  if (namesArchive(tail, entry, java))
     return { parent: modernMember(entry), end: entry.length };
   if (!java || !(entry.startsWith(":") || tail.startsWith(":"))) return;
   let end = 0;
@@ -581,7 +580,9 @@ function archivePaths(
   const separator = java ? javaBoundary : memberBoundary;
   return (path: string, member = "", full = "") => {
     if (!path) return "";
-    let name = nameOf(path);
+    const name = nameOf(path);
+    const first = name.search(separator);
+    if (first < 0) return "";
     // The literal outer filename may end in the same bytes as the member.
     if (resolved.endsWith(name)) return "";
     if (!literal && member) {
@@ -598,20 +599,16 @@ function archivePaths(
       }
       if (sameTail) return member;
     }
+    // The checkout can contain a literal "!/", or the full name can
+    // omit the resolved root (including in an image with no checkout).
     if (literal || resolved.search(separator) >= 0) {
       const start = name.indexOf(resolved);
-      if (start >= 0) name = name.slice(start + resolved.length);
-      else {
-        // With a checkout-relative name, match the full resolved suffix after
-        // the root. The first separator can itself belong to the filename.
-        const [, next] = name.matchAll(separator);
-        const offset = resolved.indexOf(name.slice(0, next?.index));
-        if (offset >= 0 && name.startsWith(resolved.slice(offset)))
-          name = name.slice(resolved.length - offset);
-      }
+      const end =
+        start >= 0
+          ? start + resolved.length
+          : 1 + suffixEnd(name.slice(1), resolved);
+      if (end > 1 && archiveBoundary(name, end, java)) return name.slice(end);
     }
-    const first = name.search(separator);
-    if (first < 0) return "";
     // A colon before !/ is a member boundary only after a known outer name.
     const outer = name.slice(0, first);
     const known =

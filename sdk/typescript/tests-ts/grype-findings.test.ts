@@ -472,20 +472,41 @@ test("an outer location and its known member prefixes identify one virtual membe
   expect(ids[0]).not.toBe(ids[1]);
 });
 
+function archiveReport(
+  target: string,
+  locations: object[],
+  prefix: string,
+  members = ["a.jar", "b.jar"],
+) {
+  return {
+    source: { type: "file", target },
+    matches: members.map((member) =>
+      match({
+        type: "java-archive",
+        name: "parser",
+        locations,
+        metadata: { virtualPath: prefix + member },
+      }),
+    ),
+  };
+}
+
+function archiveIds(report: ReturnType<typeof archiveReport>) {
+  return normalizeGrypeFindings(report).findings.map(
+    (row) => row.source_finding_id,
+  );
+}
+
 test("absolute Java metadata identifies the complete relative file without inventing checkout paths", () => {
   const path = "dist/app.war";
   const ids = (prefix: string, paths = [path], target = path) => {
-    const { findings } = normalizeGrypeFindings({
-      source: { type: "file", target },
-      matches: ["a.jar", "b.jar"].map((member) =>
-        match({
-          type: "java-archive",
-          name: "parser",
-          locations: paths.map((path) => ({ path })),
-          metadata: { virtualPath: prefix + path + "!/lib/" + member },
-        }),
+    const { findings } = normalizeGrypeFindings(
+      archiveReport(
+        target,
+        paths.map((path) => ({ path })),
+        prefix + path + "!/lib/",
       ),
-    });
+    );
     for (const row of findings) expect(row.evidence.locations).toEqual([]);
     return findings.map((row) => row.source_finding_id);
   };
@@ -516,17 +537,14 @@ test.each([
   "relative Java metadata for %s identifies the absolute file %s",
   (target, path) => {
     const ids = (outer: string, paths: string[] = [path]) =>
-      normalizeGrypeFindings({
-        source: { type: "file", target },
-        matches: ["a.jar", "A.jar"].map((member) =>
-          match({
-            type: "java-archive",
-            name: "parser",
-            locations: paths.map((path) => ({ path })),
-            metadata: { virtualPath: outer + "!/lib/" + member },
-          }),
+      archiveIds(
+        archiveReport(
+          target,
+          paths.map((path) => ({ path })),
+          outer + "!/lib/",
+          ["a.jar", "A.jar"],
         ),
-      }).findings.map((row) => row.source_finding_id);
+      );
     const expected = ids(path);
     expect(expected).toHaveLength(2);
     const relative = target.replaceAll("\\", "/");
@@ -556,47 +574,43 @@ test.each([
   async (root, path) => {
     await using fixture = await local();
     const target = root + path;
-    const scan = (locations: object[], outer = target) => ({
-      source: { type: "file", target },
-      matches: ["A.jar", "a.jar"].map((member) =>
-        match({
-          type: "java-archive",
-          name: "parser",
-          locations,
-          metadata: { virtualPath: outer + "!/lib/" + member },
-        }),
-      ),
-    });
+    const scan = (locations: object[], outer = target) =>
+      archiveReport(target, locations, outer + "!/lib/", ["A.jar", "a.jar"]);
     const absolute = [{ path: target }];
     const original = scan(absolute);
-    const ids = (r: ReturnType<typeof scan>) =>
-      normalizeGrypeFindings(r).findings.map((row) => row.source_finding_id);
-    const expected = ids(original);
+    const expected = archiveIds(original);
     expect(expected).toHaveLength(2);
-    expect(ids(scan([{ path }, ...absolute, { path: "./" + path }]))).toEqual(
-      expected,
-    );
+    expect(
+      archiveIds(scan([{ path }, ...absolute, { path: "./" + path }])),
+    ).toEqual(expected);
     const aliases = scan([{ path }]);
     const resolved = root.replace("checkout", "cache") + "linked.war";
     const link = { path: resolved, accessPath: target };
     const copies = [link, { path: resolved }, ...absolute];
-    expect(ids(scan(copies))).toEqual(expected);
-    expect(ids(scan(copies.toReversed(), resolved))).toEqual(expected);
+    expect(archiveIds(scan(copies))).toEqual(expected);
+    expect(archiveIds(scan(copies.toReversed(), resolved))).toEqual(expected);
     expect(
-      ids(scan([{ ...link, fullPath: target }, { path: resolved }])),
+      archiveIds(scan([{ ...link, fullPath: target }, { path: resolved }])),
     ).toEqual(expected);
     const conflicts = [
       link,
       { path: resolved, accessPath: root + "other.war" },
     ];
-    expect(ids(scan(conflicts))).not.toEqual(expected);
-    expect(ids(scan(conflicts.toReversed()))).toEqual(ids(scan(conflicts)));
+    expect(archiveIds(scan(conflicts))).not.toEqual(expected);
+    expect(archiveIds(scan(conflicts.toReversed()))).toEqual(
+      archiveIds(scan(conflicts)),
+    );
     const competing = [link, { path: root + "other.war", accessPath: target }];
-    expectSeparate(ids(scan(competing)), expected);
-    expect(ids(scan(competing.toReversed()))).toEqual(ids(scan(competing)));
-    expect(ids(scan([{ path: resolved }]))).not.toEqual(expected);
+    expectSeparate(archiveIds(scan(competing)), expected);
+    expect(archiveIds(scan(competing.toReversed()))).toEqual(
+      archiveIds(scan(competing)),
+    );
+    expect(archiveIds(scan([{ path: resolved }]))).not.toEqual(expected);
     expect(
-      ids({ ...aliases, matches: [...aliases.matches, ...original.matches] }),
+      archiveIds({
+        ...aliases,
+        matches: [...aliases.matches, ...original.matches],
+      }),
     ).toEqual(expected);
     const relativeLink = scan([{ path: resolved, accessPath: path }]);
     for (const report of [
@@ -616,7 +630,7 @@ test.each([
       ),
       scan(absolute, path),
     ])
-      expect(ids(report)).toEqual(expected);
+      expect(archiveIds(report)).toEqual(expected);
 
     await fixture.writeJson(original);
     expect((await (await fixture.prepare()).import()).counts.created).toBe(2);
@@ -635,20 +649,22 @@ test.each([
     expect((await replay.import()).counts.unchanged).toBe(2);
 
     const conflict = { path, accessPath: "/other/" + path };
-    expect(ids(scan([conflict]))).not.toEqual(expected);
+    expect(archiveIds(scan([conflict]))).not.toEqual(expected);
     const disputed = [conflict, { path, accessPath: target }];
-    expect(ids(scan(disputed))).not.toEqual(expected);
-    expect(ids(scan(disputed.toReversed()))).toEqual(ids(scan(disputed)));
-    expectSeparate(ids(scan([{ path }, { path: "app.war" }])), expected);
+    expect(archiveIds(scan(disputed))).not.toEqual(expected);
+    expect(archiveIds(scan(disputed.toReversed()))).toEqual(
+      archiveIds(scan(disputed)),
+    );
+    expectSeparate(archiveIds(scan([{ path }, { path: "app.war" }])), expected);
     for (const outer of [
       "other/" + path,
       "dist/App.war",
       "other.war!/" + path,
       "\\dist\\app.war",
     ])
-      expectSeparate(ids(scan(absolute, outer)), expected);
+      expectSeparate(archiveIds(scan(absolute, outer)), expected);
     expectSeparate(
-      ids(scan([...absolute, { path: "/other/" + path }], path)),
+      archiveIds(scan([...absolute, { path: "/other/" + path }], path)),
       expected,
     );
   },
@@ -763,17 +779,14 @@ test.each(["/checkout/", "C:/checkout/", "//host/share/checkout/", "C:/dir!/"])(
     const target = root + "app.war";
     const redundant = root + ".//./app.war";
     const ids = (file: string, location: object, outer: string) =>
-      normalizeGrypeFindings({
-        source: { type: "file", target: file },
-        matches: ["a.jar", "b.jar", "./a.jar", "/a.jar"].map((member) =>
-          match({
-            type: "java-archive",
-            name: "parser",
-            locations: [location],
-            metadata: { virtualPath: outer + "!/lib/" + member },
-          }),
-        ),
-      }).findings.map((row) => row.source_finding_id);
+      archiveIds(
+        archiveReport(file, [location], outer + "!/lib/", [
+          "a.jar",
+          "b.jar",
+          "./a.jar",
+          "/a.jar",
+        ]),
+      );
     const expected = ids(target, { path: target }, target);
     expect(expected).toHaveLength(4);
     expect(ids(redundant, { path: "app.war" }, target)).toEqual(expected);
@@ -836,34 +849,83 @@ test.each([
 ] as const)(
   "extended Windows names identify the same members of %s",
   async (target, extended) => {
-    await using fixture = await local();
-    const scan = (path: string, outer: string = target) => ({
-      source: { type: "file", target: outer },
-      matches: ["a.jar", "b.jar"].map((member) =>
-        match({
-          name: "parser",
-          type: "java-archive",
-          locations: [{ path }],
-          metadata: { virtualPath: outer + "!/lib/" + member },
-        }),
-      ),
-    });
-    const ids = (r: ReturnType<typeof scan>) =>
-      normalizeGrypeFindings(r).findings.map((f) => f.source_finding_id);
+    const scan = (path: string, outer: string = target) =>
+      archiveReport(outer, [{ path }], outer + "!/lib/");
     const original = scan(target);
-    const expected = ids(original);
+    const expected = archiveIds(original);
     expect(expected).toHaveLength(2);
-    expect(ids(scan(target, extended))).toEqual(expected);
-    expectSeparate(ids(scan(extended.replace("app.war", "App.war"))), expected);
-    await fixture.writeJson(original);
-    expect((await (await fixture.prepare()).import()).counts.created).toBe(2);
-    await fixture.writeJson(scan(extended));
-    const next = await fixture.prepare();
-    expect((await next.import()).counts.updated).toBe(2);
-    const replay = await fixture.prepareNormalized(next.preview);
-    expect((await replay.import()).counts.unchanged).toBe(2);
+    expect(archiveIds(scan(target, extended))).toEqual(expected);
+    expectSeparate(
+      archiveIds(scan(extended.replace("app.war", "App.war"))),
+      expected,
+    );
+    await expectMemberReplay(original, scan(extended));
   },
 );
+
+async function expectMemberReplay(
+  original: ReturnType<typeof archiveReport>,
+  equivalent: ReturnType<typeof archiveReport>,
+) {
+  await using fixture = await local();
+  await fixture.writeJson(original);
+  const first = await fixture.prepare();
+  expect(first.preview.excluded).toEqual([]);
+  expect((await first.import()).counts.created).toBe(2);
+  const saved = await fixture.read();
+  expect(saved).toHaveLength(2);
+  expect(new Set(saved.map((row) => row.sourceFindingId)).size).toBe(2);
+  await fixture.writeJson(equivalent);
+  const next = await fixture.prepare();
+  expect((await next.import()).counts.updated).toBe(2);
+  const replay = await fixture.prepareNormalized(next.preview);
+  expect((await replay.import()).counts.unchanged).toBe(2);
+  expect(await fixture.read()).toHaveLength(2);
+}
+
+test("case folding a UNC share preserves literal Java members on first save and replay", async () => {
+  const path = "//host/İstanbul/app.war";
+  const scan = (separator: string) =>
+    archiveReport(path, [{ path }], path + separator + "lib/", [
+      "a.jar",
+      "./a.jar",
+    ]);
+  await expectMemberReplay(scan(":"), scan("!/"));
+});
+
+test.each(["dist!/app.war", "dir:foo!/app.war"])(
+  "a shortened full path keeps %s outside the checkout",
+  (name) => {
+    const path = "/cache/" + name;
+    const id = (outer: string) =>
+      project(
+        {
+          type: "java-archive",
+          locations: [{ path, fullPath: outer + "!/lib/a.jar" }],
+        },
+        "/checkout",
+      ).source_finding_id;
+    expect(id(name)).toBe(id(path));
+    expect(id("/" + name)).toBe(id(path));
+  },
+);
+
+test("a virtual path naming only the outer file preserves its known member", () => {
+  const path = "app.war";
+  const location = { path, fullPath: path + "!/lib/parser.jar" };
+  expect(jar(location, path).source_finding_id).toBe(
+    jar(location).source_finding_id,
+  );
+});
+
+test("a colon in a non-Java checkout alias stays in the filename", () => {
+  const path = "dist/package";
+  const accessPath = "/dist/package:copy";
+  expect(
+    project({ type: "npm", locations: [{ path, accessPath }] }, "/checkout")
+      .evidence.locations,
+  ).toEqual([{ path: "dist/package:copy", line: null }]);
+});
 
 test("an unresolved virtual path distinguishes members without claiming a checkout path", async () => {
   await using fixture = await local();
