@@ -751,6 +751,8 @@ test("reads UTF-16 text documents with a byte order mark", async () => {
   await source(root, "guide.md", "guide");
   await source(root, "little.txt", little);
   await source(root, "big.custom", Buffer.from(little).swap16());
+  // An XML-like prefix on a binary file is not a UTF-16 byte order mark.
+  await source(root, "sample.bin", new Uint8Array([0x3c, 0, 0x41, 0x42]));
   // The UTF-32LE byte order mark starts with the UTF-16LE one.
   await source(
     root,

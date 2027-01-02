@@ -296,9 +296,14 @@ async function isAppleDouble(path: string): Promise<boolean> {
   }
 }
 
-function decodeText(path: string, bytes: Uint8Array) {
-  // Windows PowerShell 5.1 redirection saves text as UTF-16 with a BOM.
-  const encoding = xmlEncoding(bytes);
+function decodeText(
+  path: string,
+  bytes: Uint8Array,
+  // Only XML can infer UTF-16 from a leading '<' without a byte order mark.
+  encoding = bytes[0] === 0xff || bytes[0] === 0xfe
+    ? xmlEncoding(bytes)
+    : "utf-8",
+) {
   const binary = `Knowledge base document contains binary data: ${path}`;
   if (encoding === "utf-8" && bytes.includes(0)) throw new Error(binary);
   let text: string;
@@ -403,7 +408,7 @@ async function extractDocx(
   try {
     const document = await readDocxPart(bytes, signal);
     signal?.throwIfAborted();
-    const xml = decodeText(path, document);
+    const xml = decodeText(path, document, xmlEncoding(document));
     // A text box starts a story. Field markers cannot cross story boundaries.
     const scopes: (
       { story: string[] } | { literal: string[]; result?: string[] }
