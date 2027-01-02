@@ -425,6 +425,7 @@ test("Yarn Classic uses the public tarball for aliases and checks its version", 
   const lock = `# yarn lockfile v1
 
 "alias@npm:@lib/codec", "@lib/codec@^1.0.0":
+# Public tarball
   "resolved" "https://registry.yarnpkg.com/%40lib%2fcodec/-/codec-1.2.3.tgz#abc"
   "version" "1.2.3"
   dependencies:
@@ -439,7 +440,12 @@ codec@^1:
   resolved "https://registry.yarnpkg.com/codec/-/codec-1.2.3.tgz"
 
 "local@file:./local":
+  resolved "file:local"
+
+conflict@^1:
   version "1.2.3"
+  resolved "https://registry.npmjs.org/conflict/-/conflict-1.2.3.tgz"
+  resolved https://private.example/conflict/-/conflict-1.2.3.tgz
 `;
   for (const text of [lock, lock.replaceAll("\n", "\r\n")])
     expect(lockfileParser("web/yarn.lock")!(text)).toEqual([
@@ -472,6 +478,7 @@ test("Yarn does not infer public npm releases from a filename or protocol", () =
   const warnings: string[] = [];
   const parse = lockfileParser("web/yarn.lock", (m) => warnings.push(m))!;
   const lock = yarnLock([
+    "https://registry.npmjs.org/mod/-/1.2.3/mod-1.2.3.tgz",
     "https://registry.npmjs.org/mod%2F-%2Fmod-1.2.3.tgz",
     "https://registry.npmjs.org/mod%2F-/mod-1.2.3.tgz",
     "https://registry.npmjs.org/mod/-%2fmod-1.2.3.tgz",

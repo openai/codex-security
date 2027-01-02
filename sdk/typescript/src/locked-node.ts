@@ -205,15 +205,23 @@ export function yarnPackages(text: string, warn?: Warn) {
   }
   const pins: PackagePin[] = [];
   let skipped = 0;
-  for (const entry of text.trimStart().split(/\n(?=\S)/u)) {
+  for (const entry of text.trimStart().split(/\n(?=[^\s#])/u)) {
     if (entry.startsWith("#")) continue;
-    // npm 7 can quote the field names when it updates a Yarn Classic lock.
-    const version = /^  (?:"version"|version) "([^"]+)"$/mu.exec(entry)?.[1];
-    if (!/^[^\r\n]+:(?:\r?\n|$)/u.test(entry) || !version)
+    if (!/^[^\r\n]+:(?:\r?\n|$)/u.test(entry))
       throw new Error("Expected a Yarn Classic package entry.");
-    const url = /^  (?:"resolved"|resolved) "([^"]+)"$/mu.exec(entry)?.[1];
-    if (!url) continue; // Local directories have no tarball.
-    const pin = yarnRelease(url, version);
+    // npm can quote the keys or omit the version of a local dependency.
+    const [version, anotherVersion] = entry.matchAll(
+      /^  (?:"version"|version) ("?)([^"\s]+)\1[ \t]*$/gmu,
+    );
+    const [url, anotherUrl] = entry.matchAll(
+      /^  (?:"resolved"|resolved) ("?)([^"\s]+)\1[ \t]*$/gmu,
+    );
+    if (!url) continue;
+    const pin =
+      version &&
+      !anotherVersion &&
+      !anotherUrl &&
+      yarnRelease(url[2]!, version[2]!);
     if (pin) pins.push(pin);
     else skipped++;
   }
@@ -234,17 +242,9 @@ function yarnRelease(url: string, version: string) {
       tarball.origin !== "https://registry.yarnpkg.com")
   )
     return;
-  // decodeURI leaves %2F escaped. Expand the scope separator first so
-  // double-encoded text cannot create a new path boundary.
-  const encoded = tarball.pathname
-    .replaceAll("%40", "@")
-    .replace(/(\/@[^/]+?)%2f/giu, "$1/");
-  let path;
-  try {
-    path = decodeURI(encoded).slice(1);
-  } catch {
-    return;
-  }
+  const path = registryPath(tarball.pathname)
+    .replace(/(\/@[^/]+?)%2f/giu, "$1/")
+    .slice(1);
   const name = path.split("/-/", 1)[0]!;
   if (matchesNpmTarball(path, name, version))
     return packageRelease("npm", { name, version })[0];

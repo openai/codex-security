@@ -1644,13 +1644,17 @@ installed and vendored packages and exact versions from the files below.
 It searches hidden and Git-ignored directories, skips excluded paths and
 ignores directory symlinks.
 
-| Ecosystem | Installed or vendored metadata                                                                                                                              | Additional versions                                                                    |
-| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| npm       | `package.json` in `node_modules` or `vendor`, including scoped and nested packages                                                                          | `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, Yarn Classic `yarn.lock` |
-| PyPI      | `METADATA` in `*.dist-info` or `*.egg-info`, or `PKG-INFO` in `*.egg-info`                                                                                  | PyPI releases in `uv.lock`, `poetry.lock` and `Pipfile.lock`                           |
-| Go        | Vendored packages in `vendor/modules.txt`                                                                                                                   | `go.mod` requirements, accounting for exclusions and versioned replacements            |
-| crates.io | `Cargo.toml` in vendored crates or a local `registry/src` tree                                                                                              | crates.io releases in `Cargo.lock`                                                     |
-| Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | Direct dependencies in the project’s `pom.xml` files                                   |
+| Ecosystem | Installed or vendored metadata                                                                                                                              | Additional versions                                                         |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| npm       | `package.json` in `node_modules` or `vendor`, including scoped and nested packages                                                                          | `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`   |
+| PyPI      | `METADATA` in `*.dist-info` or `*.egg-info`, or `PKG-INFO` in `*.egg-info`                                                                                  | PyPI releases in `uv.lock`, `poetry.lock` and `Pipfile.lock`                |
+| Go        | Vendored packages in `vendor/modules.txt`                                                                                                                   | `go.mod` requirements, accounting for exclusions and versioned replacements |
+| crates.io | `Cargo.toml` in vendored crates or a local `registry/src` tree                                                                                              | crates.io releases in `Cargo.lock`                                          |
+| Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | Direct dependencies in the project’s `pom.xml` files                        |
+
+Only Yarn Classic lockfiles with public npm or Yarn registry tarballs are
+supported. See [dependency scans](dependency-scans.md#export-matches-for-review)
+for source requirements.
 
 Codex also reads Maven descriptors in WAR, EAR, and Jenkins plugin archives
 (`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`. In an EAR, it
