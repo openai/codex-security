@@ -660,12 +660,11 @@ export async function configuredFetchRemotes(
       signal,
     );
   const remoteNames = await readGitRemoteNames(readGit, signal);
-  if (remoteNames === undefined) return [];
   const remotes: ConfiguredFetchRemote[] = [];
   // Sonar and Checkmarx bind only the first fetch URL, after Git rewrites.
   const firstUrlOnly = provider === "sonar" || provider === "checkmarx";
   const options = firstUrlOnly ? [] : ["--all"];
-  for (const name of remoteNames.split("\n").filter(Boolean)) {
+  for (const name of remoteNames ?? []) {
     let urls: string;
     try {
       urls = await readGit(["remote", "get-url", ...options, "--", name]);

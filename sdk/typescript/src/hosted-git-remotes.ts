@@ -110,9 +110,10 @@ async function emptyLegacyRemotes(
 export async function readGitRemoteNames(
   readGit: (args: readonly string[]) => Promise<string>,
   signal?: AbortSignal,
-): Promise<string | undefined> {
+): Promise<string[] | undefined> {
   try {
-    return await readGit(["remote"]);
+    const names = await readGit(["remote"]);
+    return names.split("\n").filter(Boolean);
   } catch (error) {
     signal?.throwIfAborted();
     const message = gitFatalMessage(error).trimEnd();
@@ -173,7 +174,7 @@ export async function readHostedGitRemotes(
     const end = entry.indexOf("\n");
     if (end >= 0) settings.set(entry.slice(0, end), entry.slice(end + 1));
   }
-  const listed = new Set(remoteNames.split("\n").filter(Boolean));
+  const listed = new Set(remoteNames);
   const unlistedDefaults = new Set<string>();
   for (const [key, remote] of settings) {
     if (key.startsWith("branch.") && remote && !listed.has(remote))

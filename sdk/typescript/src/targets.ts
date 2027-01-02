@@ -1343,6 +1343,14 @@ export function gitFatalMessage(error: unknown): string {
     : "";
 }
 
+// Git writes remote names and URLs to binary stdout even on Windows.
+// A CR before the final LF belongs to the name or URL.
+function gitOutputText(stdout: Buffer | string, command?: string) {
+  const newline =
+    process.platform === "win32" && command !== "remote" ? /\r?\n$/u : /\n$/u;
+  return stdout.toString().replace(newline, "");
+}
+
 /** Read-only identity for matching saved history with an already selected host Git. */
 export async function gitHistoryIdentity(
   repository: string,
@@ -1370,11 +1378,7 @@ export async function gitHistoryIdentity(
       );
       // Lossy decoding can make distinct checkouts appear identical.
       if (!isUtf8(stdout)) return null;
-      const newline =
-        process.platform === "win32" && args[0] !== "remote"
-          ? /\r?\n$/u
-          : /\n$/u;
-      const value = stdout.toString().replace(newline, "");
+      const value = gitOutputText(stdout, args[0]);
       return value || (allowEmpty ? "" : null);
     } catch {
       throwIfAborted(signal);
@@ -1499,14 +1503,7 @@ export async function gitOutput(
     throw new Error(
       "Configure a valid UTF-8 Git fetch URL before binding this checkout.",
     );
-  // Git writes remote names and URLs to binary stdout even on Windows. Only the
-  // final LF is a delimiter; a preceding CR belongs to the configured value.
-  return stdout
-    .toString()
-    .replace(
-      process.platform === "win32" && args[0] !== "remote" ? /\r?\n$/u : /\n$/u,
-      "",
-    );
+  return gitOutputText(stdout, args[0]);
 }
 
 export function unavailableGitMarkerPath(

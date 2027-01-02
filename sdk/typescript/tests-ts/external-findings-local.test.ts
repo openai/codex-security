@@ -1349,20 +1349,19 @@ describe("local normalized scanner findings", () => {
   });
 
   test("ignores global settings of a remote that the checkout does not have", async () => {
-    const { environment, git, match, prepareSonar, root } = await fixture();
-    git("remote", "add", "upstream", githubUrl);
-    git("config", "--global", "remote.origin.prune", "true");
-    expect((await match(githubUrl)).matchesRepositoryRemote).toBe(true);
-    const sonar = await prepareSonar({ url: githubUrl });
+    const f = await fixture();
+    f.git("remote", "add", "upstream", githubUrl);
+    f.git("config", "--global", "remote.origin.prune", "true");
+    expect((await f.match(githubUrl)).matchesRepositoryRemote).toBe(true);
+    const sonar = await f.prepareSonar({ url: githubUrl });
     expect(sonar.matchesRepositoryRemote).toBe(true);
-    await expect(match(githubUrl + "-other")).rejects.toThrow(mismatch);
+    await expect(f.match(githubUrl + "-other")).rejects.toThrow(mismatch);
 
     // A global URL can name another repository. Only git config reads GIT_CONFIG.
-    git("config", "--global", "remote.origin.url", githubUrl + "-other");
-    const empty = join(root, "empty.gitconfig");
-    await writeFile(empty, "");
-    Object.assign(environment, { GIT_CONFIG: empty });
-    await expect(match(githubUrl)).rejects.toThrow("No such remote 'origin'");
+    f.git("config", "--global", "remote.origin.url", githubUrl + "-other");
+    const config = join(f.repository, ".git", "config");
+    Object.assign(f.environment, { GIT_CONFIG: config });
+    await expect(f.match(githubUrl)).rejects.toThrow("No such remote 'origin'");
   });
 
   test("refuses a remote whose name is not valid UTF-8", async () => {
