@@ -2066,7 +2066,12 @@ export class ScanCostTracker {
             this.#sessions.set(path, session);
           }
           try {
-            await readSessionUsage(path, session, observers, undefined, true);
+            await readSessionUsage(
+              path,
+              session,
+              observers,
+              path.endsWith(".zst") ? "header" : undefined,
+            );
           } catch (error) {
             if (session.threadId !== null) unreadable.set(session, error);
             else if (isRecord(error) && typeof error["syscall"] === "string") {
@@ -2166,6 +2171,8 @@ export class ScanCostTracker {
       const observe =
         !unreadable.has(tracked) &&
         (blockingReadError === undefined || observeHealthySessions);
+      const replayEvents =
+        this.#options.onSessionEvent !== undefined && !session.events;
       if (observe && path.endsWith(".zst") && !tracked.compressedRead) {
         // The metadata pass associates this archive with the scan. A full read
         // starts at the beginning, including when retrying a partial decode.
@@ -2187,16 +2194,21 @@ export class ScanCostTracker {
         }
       } else if (
         observe &&
-        this.#options.onSessionEvent !== undefined &&
-        session.events === undefined
+        (replayEvents || (this.#timer === null && !path.endsWith(".zst")))
       ) {
-        const replay = new SessionUsage(false, true);
+        // At stop, even a shorter or equal-size replacement can have a new
+        // owner. Read only the header unless we also need the raw events.
+        const replay = new SessionUsage(false, replayEvents);
         try {
-          // Replay raw events only through the tracked snapshot. Keep its progress,
-          // usage and decoder so a failed read cannot replace authoritative state.
-          await readSessionUsage(path, replay, undefined, session.offset);
+          await readSessionUsage(
+            path,
+            replay,
+            undefined,
+            replayEvents ? session.offset : "header",
+          );
           if (
             session.checkReplayOwner(replay) &&
+            replayEvents &&
             replay.offset === session.offset
           ) {
             session.events = replay.events;
@@ -2866,11 +2878,11 @@ async function readSessionUsage(
   path: string,
   session: SessionUsage,
   observers?: SessionObservers,
-  throughOffset?: number | "file-size",
-  metadataOnly = false,
+  throughOffset?: number | "file-size" | "header",
 ): Promise<void> {
   if (session.unreadable) return;
-  if (path.endsWith(".zst")) {
+  if (path.endsWith(".zst") || throughOffset === "header") {
+    const metadataOnly = throughOffset === "header";
     if (session.compressedRead) return;
     if (metadataOnly && session.threadId !== null) return;
     try {

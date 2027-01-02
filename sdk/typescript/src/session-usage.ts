@@ -148,7 +148,7 @@ export class SessionUsage {
   checkReplayOwner(replay: SessionUsage): boolean {
     // Missing and short logs can recover. A different header means the
     // tracked subtotal can no longer be confirmed at this path.
-    if (replay.headerDigest === undefined) return false;
+    if (replay.headerDigest === undefined && !replay.unreadable) return false;
     if (replay.headerDigest === this.headerDigest) return true;
     this.unreadable = true;
     return false;
