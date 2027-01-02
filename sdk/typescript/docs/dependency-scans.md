@@ -33,7 +33,7 @@ it saves the version and advisory together so you can check that comparison.
 ## Export matches for review
 
 If the checkout contains a recognized but unsupported lockfile such as
-`poetry.lock` or `yarn.lock`, `cs dependency alerts` warns on stderr. An
+`pdm.lock` or `bun.lock`, `cs dependency alerts` warns on stderr. An
 empty SARIF report does not rule out vulnerabilities in releases listed only
 in those files.
 
@@ -70,6 +70,12 @@ had readable source. By default, the scan warns once and skips matches without
 source. Use `--on-lead-resolution-failure=fail` to stop before Standard starts
 if any match lacks source.
 
+For Yarn Classic (`yarn.lock`), Codex checks releases whose resolved tarball
+comes from `registry.yarnpkg.com` or `registry.npmjs.org` over HTTPS and
+matches the locked version. The tarball identifies the package even when
+it has an alias. Yarn 2 and later can resolve the same `npm:` reference
+through a private registry. Codex warns and skips those lockfiles.
+
 For a relative pnpm tarball path such as `codec/download/codec-1.0.0.tgz`,
 Codex checks the locked name and version against public npm advisories when
 both match the path. To establish the public npm source, `resolution.registry`
@@ -79,14 +85,17 @@ The alert flags the version if any copy with a relative tarball lacks this
 evidence. Check the project's registry and confirm the installed package
 matches the public release before acting on the advisory.
 
-`uv.lock` records the index that each release came from. Only releases from PyPI
-are checked, because a private index can reuse a public package name. If your
-project locks through a mirror or a company index, a warning counts the skipped
-releases and names the index. With `--on-lead-resolution-failure=fail`, the
-scan stops if any of these releases remain unchecked. For a trusted project,
-run `uv sync` inside the project. An installed copy counts toward the nearest
-`uv.lock` above it. Matching names and versions in other projects do not
-show which release this project installed.
+For `uv.lock`, `poetry.lock` and `Pipfile.lock`, Codex checks only PyPI
+releases. A private index can reuse a public package name. Poetry omits
+the source for PyPI releases. For Pipenv, a package must name a unique
+index or omit the index when the lockfile has just one source.
+
+A warning counts releases skipped because the index is private, mirrored
+or unknown. With `--on-lead-resolution-failure=fail`, the scan stops if any
+remain unchecked. For a trusted project, install its dependencies inside
+the project and scan again. An installed copy counts toward the nearest
+supported Python lockfile above it. Matching names and versions in other
+projects do not show which release this project installed.
 
 To supply your own advisories, [pass a SARIF report with `--leads`](lead-scans.md#use-a-sarif-report).
 

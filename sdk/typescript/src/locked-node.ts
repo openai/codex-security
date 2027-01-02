@@ -195,6 +195,61 @@ export function pnpmVersions(name: string, excerpt: string) {
 
 type Warn = (message: string) => void;
 
+export function yarnPackages(text: string, warn?: Warn) {
+  // Yarn 2+ uses the project's configured registry for npm: resolutions.
+  if (/^__metadata:/mu.test(text)) {
+    warn?.(
+      "Skipped unsupported Yarn 2+ lockfile. Versions listed only there were not checked.",
+    );
+    return [];
+  }
+  const pins: PackagePin[] = [];
+  let skipped = 0;
+  for (const entry of text.trimStart().split(/\n(?=[^\s#])/u)) {
+    if (entry.startsWith("#")) continue;
+    if (!/^[^\r\n]+:(?:\r?\n|$)/u.test(entry))
+      throw new Error("Expected a Yarn Classic package entry.");
+    // npm can quote the keys or omit the version of a local dependency.
+    const [version, anotherVersion] = entry.matchAll(
+      /^  (?:"version"|version) ("?)([^"\s]+)\1[ \t]*$/gmu,
+    );
+    const [url, anotherUrl] = entry.matchAll(
+      /^  (?:"resolved"|resolved) ("?)([^"\s]+)\1[ \t]*$/gmu,
+    );
+    if (!url) continue;
+    const pin =
+      version &&
+      !anotherVersion &&
+      !anotherUrl &&
+      yarnRelease(url[2]!, version[2]!);
+    if (pin) pins.push(pin);
+    else skipped++;
+  }
+  if (skipped)
+    warn?.(
+      `Skipped ${skipped} Yarn resolution${skipped === 1 ? "" : "s"} without a matching public npm tarball.`,
+    );
+  return distinctReleases(pins);
+}
+
+// An alias or resolution can change the package named in the key. Only
+// trust the tarball path on Yarn Classic's public registries.
+function yarnRelease(url: string, version: string) {
+  const tarball = URL.parse(url);
+  if (
+    !tarball ||
+    (tarball.origin !== "https://registry.npmjs.org" &&
+      tarball.origin !== "https://registry.yarnpkg.com")
+  )
+    return;
+  const path = registryPath(tarball.pathname)
+    .replace(/(\/@[^/]+?)%2f/giu, "$1/")
+    .slice(1);
+  const name = path.split("/-/", 1)[0]!;
+  if (matchesNpmTarball(path, name, version))
+    return packageRelease("npm", { name, version })[0];
+}
+
 export function pnpmPackages(text: string, shard = false, warn?: Warn) {
   // pnpm 11 can prepend an environment lockfile for config dependencies.
   // Both YAML documents have their own packages section.

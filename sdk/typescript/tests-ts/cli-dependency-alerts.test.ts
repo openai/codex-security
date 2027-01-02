@@ -34,6 +34,13 @@ test("dependency alerts exports locked releases without inference or source gran
   decoder@1.0.0: {resolution: {integrity: sha512-test}}
   decoder@1.0.0: {resolution: {integrity: sha512-test}, dev: true}`,
   );
+  await writeFile(
+    join(repository, "sub project", "yarn.lock"),
+    `"alias@npm:decoder":
+  version "1.0.0"
+  resolved "https://registry.yarnpkg.com/decoder/-/decoder-1.0.0.tgz"
+`,
+  );
   const deps = dependencies({ currentDirectory: tmp.path });
   deps.createSecurity = throwing("Unexpected inference");
   deps.requestLeadData = async (url) => {
@@ -71,6 +78,7 @@ test("dependency alerts exports locked releases without inference or source gran
       lockfiles: [
         "sub project/package-lock.json",
         "sub project/pnpm-lock.yaml",
+        "sub project/yarn.lock",
       ],
     },
   ]);
@@ -222,6 +230,43 @@ test("dependency alerts names uv releases it skipped until they are installed", 
   expect(found.stderr).not.toContain("Skipped");
 });
 
+test("private Poetry and unresolved Pipenv indexes need evidence from their own project", async () => {
+  await using tmp = await scopedTemporaryDirectory("python-index-");
+  await writeFile(
+    join(tmp.path, "poetry.lock"),
+    `[[package]]
+name = "codec"
+version = "1.2.3"
+[package.source]
+type = "legacy"
+url = "https://mirror.example/simple"
+`,
+  );
+  await mkdir(join(tmp.path, "sub"));
+  await writeJson(join(tmp.path, "sub/Pipfile.lock"), {
+    _meta: { sources: [{ name: "public", url: "https://pypi.org/simple" }] },
+    default: { codec: { version: "==1.2.3", index: "missing" } },
+  });
+  const options = {
+    repository: tmp.path,
+    excludePaths: [],
+    signal: new AbortController().signal,
+  };
+  const warnings: string[] = [];
+  const warn = (message: string) => warnings.push(message);
+  expect(await installedPackages({ ...options, warn })).toEqual([]);
+  expect(warnings).toEqual([
+    expect.stringContaining("mirror.example, unknown"),
+  ]);
+
+  const dist = join(tmp.path, "sub", "codec-1.2.3.dist-info");
+  await mkdir(dist);
+  await writeFile(join(dist, "METADATA"), "Name: codec\nVersion: 1.2.3\n");
+  await expect(installedPackages(options)).rejects.toThrow(
+    "in poetry.lock because",
+  );
+});
+
 test("an unresolved Go workspace replacement warns in alerts and fails strict inventory", async () => {
   await using tmp = await scopedTemporaryDirectory("go-workspace-");
   await mkdir(join(tmp.path, "api"));
@@ -304,16 +349,12 @@ test("dependency alerts reports a skipped oversized Maven library in SARIF and o
 test("dependency alerts summarizes unsupported lockfiles without changing SARIF", async () => {
   await using tmp = await scopedTemporaryDirectory("unsupported-lockfiles-");
   for (const lockfile of [
-    "yarn.lock",
     "bun.lock",
     "bun.lockb",
-    "poetry.lock",
-    "Pipfile.lock",
     "pdm.lock",
     "pylock.toml",
     "gradle.lockfile",
     "Gemfile.lock",
-    "composer.lock",
     "packages.lock.json",
   ])
     await writeFile(join(tmp.path, lockfile), "");
@@ -323,7 +364,7 @@ test("dependency alerts summarizes unsupported lockfiles without changing SARIF"
   expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
   expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
   expect(stderr.text()).toContain(
-    "11 unsupported dependency lockfiles: Gemfile.lock, Pipfile.lock, bun.lock.",
+    "7 unsupported dependency lockfiles: Gemfile.lock, bun.lock, bun.lockb.",
   );
   expect(stderr.text()).toContain(
     "Versions listed only there were not checked",

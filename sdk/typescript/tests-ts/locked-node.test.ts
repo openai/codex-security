@@ -420,3 +420,89 @@ test("absolute registry tarballs must name the locked release", () => {
     expect(pnpmVersions(name, pnpm)).toEqual(matches ? ["1.0.0"] : []);
   }
 });
+
+test("Yarn Classic uses the public tarball for aliases and checks its version", () => {
+  const lock = `# yarn lockfile v1
+
+"alias@npm:@lib/codec", "@lib/codec@^1.0.0":
+# Public tarball
+  "resolved" "https://registry.yarnpkg.com/%40lib%2fcodec/-/codec-1.2.3.tgz#abc"
+  "version" "1.2.3"
+  dependencies:
+    "version" "^9.0.0"
+
+codec@^1:
+  version "1.2.3"
+  resolved "https://registry.npmjs.org/codec/-/codec-1.2.3.tgz"
+
+"other@npm:codec@^1":
+  version "1.2.3"
+  resolved "https://registry.yarnpkg.com/codec/-/codec-1.2.3.tgz"
+
+"local@file:./local":
+  resolved "file:local"
+
+conflict@^1:
+  version "1.2.3"
+  resolved "https://registry.npmjs.org/conflict/-/conflict-1.2.3.tgz"
+  resolved https://private.example/conflict/-/conflict-1.2.3.tgz
+`;
+  for (const text of [lock, lock.replaceAll("\n", "\r\n")])
+    expect(lockfileParser("web/yarn.lock")!(text)).toEqual([
+      { ecosystem: "npm", name: "@lib/codec", version: "1.2.3" },
+      { ecosystem: "npm", name: "codec", version: "1.2.3" },
+    ]);
+});
+
+function yarnLock(urls: string[]) {
+  return urls
+    .map((url, i) => `alias${i}@^1:\n  version "1.2.3"\n  resolved "${url}"`)
+    .join("\n");
+}
+
+test("Yarn decodes registry names and versions without losing neighboring releases", () => {
+  const lock = yarnLock([
+    "https://registry.npmjs.org/%6Dod/-/%6Dod-1.2.3.tgz",
+    "https://registry.npmjs.org/@bad%%32fmod/-/mod-1.2.3.tgz",
+    "https://registry.npmjs.org/other/-/other-1.%32.3.tgz",
+    "https://registry.npmjs.org/%40lib%2Fmod/%2D/%40lib%2Fmod-1.2.3.tgz",
+  ]);
+  expect(lockfileParser("yarn.lock")!(lock)).toEqual([
+    { ecosystem: "npm", name: "mod", version: "1.2.3" },
+    { ecosystem: "npm", name: "other", version: "1.2.3" },
+    { ecosystem: "npm", name: "@lib/mod", version: "1.2.3" },
+  ]);
+});
+
+test("Yarn does not infer public npm releases from a filename or protocol", () => {
+  const warnings: string[] = [];
+  const parse = lockfileParser("web/yarn.lock", (m) => warnings.push(m))!;
+  const lock = yarnLock([
+    "https://registry.npmjs.org/mod/-/1.2.3/mod-1.2.3.tgz",
+    "https://registry.npmjs.org/mod%2F-%2Fmod-1.2.3.tgz",
+    "https://registry.npmjs.org/mod%2F-/mod-1.2.3.tgz",
+    "https://registry.npmjs.org/mod/-%2fmod-1.2.3.tgz",
+    "https://registry.npmjs.org/@lib%252fmod/-/mod-1.2.3.tgz",
+    "https://registry.npmjs.org.example/codec/-/codec-1.2.3.tgz",
+    "https://registry.yarnpkg.com@mirror.example/codec/-/codec-1.2.3.tgz",
+    "https://registry.npmjs.org/codec/-/codec-2.0.0.tgz",
+    "https://registry.npmjs.org/codec/-/fork-1.2.3.tgz",
+    "https://registry.npmjs.org/fork?path=/codec/-/codec-1.2.3.tgz",
+    "https://example.org/fork.git#abc",
+  ]);
+  expect(parse(lock)).toEqual([]);
+  expect(warnings).toEqual([expect.stringContaining("web/yarn.lock")]);
+  expect(
+    parse(`__metadata:
+  version: 8
+"codec@npm:^1":
+  version: 1.2.3
+  resolution: "codec@npm:1.2.3"
+"fork@npm:^1":
+  version: 1.2.3
+  resolution: "fork@npm:1.2.3::__archiveUrl=https%3A%2F%2Fprivate.example%2Ffork.tgz"
+`),
+  ).toEqual([]);
+  expect(warnings[1]).toContain("web/yarn.lock");
+  expect(() => parse("<<<<<<< HEAD")).toThrow();
+});
