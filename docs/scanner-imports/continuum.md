@@ -136,8 +136,8 @@ signals whose subject is the issue. Conflicting issue-level verdicts appear as
 
 For issues with structured details, `details.weakness_ids` lists distinct CWEs
 in the order of the issue's `findingIds`. Cloud shows the first 100. Each linked
-finding keeps all its IDs in `source_data.findings`. Cloud omits linked CWEs
-if adding them would displace evidence or patches.
+finding keeps all its IDs in `source_data.findings`. If space is tight, Cloud
+omits the summary first, then the linked IDs to preserve evidence and patches.
 
 In Cloud, up to 100 locations are navigable. If the full linked evidence exceeds
 the Cloud record size limit, publication tries to keep each linked finding's

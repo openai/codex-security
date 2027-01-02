@@ -512,11 +512,14 @@ function addIssueWeaknesses(
   });
   if (!weaknesses.size) return evidence;
   const ids = [...weaknesses];
+  const source = { source_data: { ...source_data, findings } };
   const weakness_ids = target === "cloud" ? ids.slice(0, 100) : ids;
-  return validateEnrichedExternalEvidence({ ...evidence }, target, {
-    ...(details && { details: { ...details, weakness_ids } }),
-    source_data: { ...source_data, findings },
-  });
+  return validateEnrichedExternalEvidence(
+    { ...evidence },
+    target,
+    details ? { ...source, details: { ...details, weakness_ids } } : undefined,
+    source,
+  );
 }
 
 function issueEvidenceBody(artifact: Record<string, unknown>) {

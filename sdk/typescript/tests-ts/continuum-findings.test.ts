@@ -559,6 +559,20 @@ test("linked CWEs cannot displace validation at the Cloud issue limit", () => {
   const stored = local(report).findings[0]!;
   expect(stored.evidence.details?.weakness_ids).toEqual(ids);
   expect(publishStoredCapture(stored).findings[0]!.evidence).toEqual(original);
+
+  // Make room for the linked IDs, but not a second copy in the summary.
+  const linkedBytes = Buffer.byteLength(`,"cweIds":${JSON.stringify(ids)}`);
+  finding.validation.evidence[31]!.snippet =
+    finding.validation.evidence[31]!.snippet.slice(0, -linkedBytes);
+  const partial = project();
+  expect(partial.details?.weakness_ids).toEqual([]);
+  expect(partial.source_data?.["findings"]).toMatchObject([
+    { cweIds: ids },
+    {},
+  ]);
+  expect(
+    publishStoredCapture(local(report).findings[0]!).findings[0]!.evidence,
+  ).toEqual(partial);
 });
 
 test("an inferred weakness cannot exclude a Cloud finding at its evidence limit", () => {
