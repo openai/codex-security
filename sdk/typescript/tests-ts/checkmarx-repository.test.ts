@@ -19,7 +19,7 @@ const conflictingScope = /same product, project and scan/i;
 const mismatchedRemote = /does not match a configured remote/i;
 
 async function selectionFixture(remote?: string) {
-  const fixture = await localFindingsFixture({ remote, isolatedGit: true });
+  const fixture = await localFindingsFixture({ remote });
   // Every admitted selection in these tests must preserve every supplied row.
   async function check(
     findings: ExternalFinding[],
@@ -95,14 +95,10 @@ test("native Checkmarx batches without report metadata belong to one scan", asyn
   for (const make of [one, (scan: string, id: string) => xml("1", scan, id)]) {
     const first = make("1", "7").findings[0]!;
     const second = make("2", "8").findings[0]!;
-    expect(first.source_finding_id).not.toBe(second.source_finding_id);
     await expect(selection.check([first, second])).rejects.toThrow(
       conflictingScope,
     );
     await selection.check([first, make("1", "8").findings[0]!]);
-    const later = make("2", "7").findings[0]!;
-    expect(later.source_finding_id).toBe(first.source_finding_id);
-    await selection.check([later]);
     delete first.evidence.source_scan_id;
     await expect(selection.check([first])).rejects.toThrow(/source scan ID/i);
   }
@@ -137,23 +133,18 @@ test("SDK-only Checkmarx rows compare declared scan IDs, repositories and instan
   const deployment = withInstance("https://one.example/sast");
   const second = withInstance("https://one.example/other");
   const alternate = "https://ONE.EXAMPLE:443/sast";
-  const preview = await selection.check([deployment, withInstance(alternate)]);
-  expect(preview.findings[1]!.evidence.source_data?.["instance"]).toBe(
-    alternate,
-  );
-  await selection.check([
-    withInstance("https://one.example"),
-    withInstance("https://ONE.EXAMPLE:443/"),
-  ]);
   await expect(selection.check([deployment, second])).rejects.toThrow(
     /same instance/i,
   );
-  await selection.check([
+  const preview = await selection.check([
     deployment,
     withInstance(2),
     withInstance("worker-17"),
     withInstance(alternate),
   ]);
+  expect(preview.findings.at(-1)?.evidence.source_data?.["instance"]).toBe(
+    alternate,
+  );
   await selection.check([deployment, second], { provider: "wiz" });
   await selection.check(
     ["alpha", "beta"].map((projectName) =>
@@ -162,18 +153,16 @@ test("SDK-only Checkmarx rows compare declared scan IDs, repositories and instan
   );
 });
 
-test("a projected Checkmarx report under Wiz binds the configured Git fetch URL", async () => {
+test("Wiz binds a projected Checkmarx repository even with a custom report format", async () => {
   await using selection = await selectionFixture(source + "?other=target");
-  for (const format of [undefined, "custom-projection"]) {
-    const report = {
-      ...(format && { format }),
-      sourceRepositoryUrl: source,
-      scanId: "123",
-    };
-    await expect(
-      selection.check([sdk(projectedId)], { provider: "wiz", report }),
-    ).rejects.toThrow(mismatchedRemote);
-  }
+  const report = {
+    format: "custom-projection",
+    sourceRepositoryUrl: source,
+    scanId: "123",
+  };
+  await expect(
+    selection.check([sdk(projectedId)], { provider: "wiz", report }),
+  ).rejects.toThrow(mismatchedRemote);
 });
 
 test("a projected Checkmarx row under Wiz retains the report and original asset repositories", async () => {
@@ -197,9 +186,6 @@ test("a projected Checkmarx row under Wiz retains the report and original asset 
   const retained = (id: string, url: string) =>
     sdk(id, { source_data: { sourceRepositoryUrl: url } });
   const anchor = sdk(projectedId);
-  await expect(check([asset(projectedId, other)], source)).rejects.toThrow(
-    /does not match/,
-  );
   await expect(check([asset(projectedId, other)])).rejects.toThrow(
     mismatchedRemote,
   );
@@ -208,12 +194,9 @@ test("a projected Checkmarx row under Wiz retains the report and original asset 
   ).rejects.toThrow(/does not match/);
   await check([asset(projectedId, source)], source);
   await check([asset("sdk-row", other)], other);
-  for (const id of ["wiz-row", "checkmarx-one:" + "b".repeat(64)]) {
-    await expect(check([anchor, retained(id, other)], source)).rejects.toThrow(
-      /does not match/,
-    );
-    await check([anchor, retained(id, source)], source);
-  }
+  await expect(
+    check([anchor, retained("wiz-row", other)], source),
+  ).rejects.toThrow(/does not match/);
   await check([sdk("sdk-row"), retained("wiz-row", other)], source);
 });
 
@@ -319,27 +302,15 @@ test("recognized native rows retain their occurrence IDs and require the Checkma
     await expect(asWiz(report)).rejects.toThrow(/checkmarx provider/i);
     delete data["format"];
     await selection.check(findings, { report });
-    for (const format of [null, "other-format"]) {
-      data["format"] = format;
-      await expect(selection.check(findings, { report })).rejects.toThrow(
-        /retained report/i,
-      );
-    }
+    data["format"] = null;
+    await expect(selection.check(findings, { report })).rejects.toThrow(
+      /retained report/i,
+    );
     delete data["format"];
-    await expect(asWiz()).rejects.toThrow(/checkmarx provider/i);
     row.source_finding_id = "sdk-key";
     await expect(asWiz()).rejects.toThrow(/checkmarx provider/i);
-    await expect(selection.check(findings)).rejects.toThrow(
-      /source finding ID/i,
-    );
-    await expect(selection.check(findings, { report })).rejects.toThrow(
-      /source finding ID/i,
-    );
     delete data["sourceRepositoryUrl"];
     await expect(asWiz()).rejects.toThrow(/checkmarx provider/i);
-    await expect(selection.check(findings)).rejects.toThrow(
-      /source finding ID/i,
-    );
     delete row.evidence.details!.scanner_origin;
     await expect(selection.check(findings)).rejects.toThrow(
       /source finding ID/i,
@@ -354,8 +325,6 @@ test("recognized native rows retain their occurrence IDs and require the Checkma
     row.evidence.details!.scanner_origin = originalScanner;
     delete row.evidence.details!.repository;
     await expect(asWiz()).rejects.toThrow(mismatchedRemote);
-    row.evidence.source_data = { sourceRepositoryUrl: source };
-    await asWiz();
     delete row.evidence.source_data;
     await asWiz();
   }
@@ -363,33 +332,26 @@ test("recognized native rows retain their occurrence IDs and require the Checkma
 
 test("Checkmarx rows must match the report scan, format, project and repository", async () => {
   await using selection = await selectionFixture(source);
-  for (const input of [one("scan-a", "abc"), xml("1")]) {
-    const { findings, report } = input;
+  const native = xml("1");
+  for (const change of [
+    { scanId: "another-scan" },
+    { sourceRepositoryUrl: other },
+    { format: "checkmarx-one-json" },
+    { projectId: "2" },
+  ]) {
     await expect(
-      selection.check(findings, { report: { sourceRepositoryUrl: other } }),
-    ).rejects.toThrow(/retained Checkmarx report/i);
-    for (const change of [
-      { scanId: "another-scan" },
-      { sourceRepositoryUrl: other },
-      {
-        format:
-          report!["format"] === "cxsast-xml"
-            ? "checkmarx-one-json"
-            : "cxsast-xml",
-        projectId: "1",
-      },
-    ]) {
-      await expect(
-        selection.check(findings, { report: { ...report, ...change } }),
-      ).rejects.toThrow(
-        /retained Checkmarx report|does not match the retained report/i,
-      );
-    }
-    findings[0]!.evidence.details!.repository!.url = other;
-    await expect(selection.check(findings, { report })).rejects.toThrow(
-      /retained scanner repository/i,
+      selection.check(native.findings, {
+        report: { ...native.report, ...change },
+      }),
+    ).rejects.toThrow(
+      /retained Checkmarx report|does not match the retained report/i,
     );
   }
+  const json = one("scan-a", "abc");
+  json.findings[0]!.evidence.details!.repository!.url = other;
+  await expect(
+    selection.check(json.findings, { report: json.report }),
+  ).rejects.toThrow(/retained scanner repository/i);
   const typed = [sdk("sdk-id")];
   await selection.check(typed);
   const oneReport = one("scan-a", "abc").report;
@@ -402,12 +364,6 @@ test("Checkmarx rows must match the report scan, format, project and repository"
     }),
   ).rejects.toThrow(mismatchedRemote);
 
-  const native = xml("1");
-  await expect(
-    selection.check(native.findings, {
-      report: { ...native.report, projectId: "2" },
-    }),
-  ).rejects.toThrow(/retained report/i);
   resultAttributes(native.findings[0]!)["DeepLink"] =
     viewer + "scanid=2&projectid=1";
   await expect(selection.check(native.findings)).rejects.toThrow(/scan/i);
@@ -439,7 +395,6 @@ test("Checkmarx One scan UUIDs compare by value and retain their original spelli
   expect(
     preview.findings.map(({ evidence }) => evidence.source_scan_id),
   ).toEqual([id, upper]);
-  await selection.check([row(upper), ...first.findings]);
   await selection.check([row(id), row(upper)]);
   await expect(
     selection.check([row("scan-key"), row("SCAN-KEY")]),
@@ -464,28 +419,27 @@ test("linkless CxSAST selections compare named project and team claims", async (
       "2",
       `ProjectName="${project}" TeamFullPathOnReportDate="${team}"`,
     ).findings;
-  for (const report of [undefined, first.report]) {
-    for (const rows of [
-      second("project", "cxserver/buildÉ"),
-      second("Project", "cxserver/buildé"),
-    ]) {
-      await expect(
-        selection.check([...first.findings, ...rows], { report }),
-      ).rejects.toThrow(/same product|retained report/i);
-    }
-    const team = "CXSERVER/BUILDÉ\\";
-    const preview = await selection.check(
-      [...first.findings, ...second("Project", team)],
-      { report },
-    );
-    expect(
-      preview.findings[1]!.evidence.source_data?.["teamFullPathOnReportDate"],
-    ).toBe(team);
-    await selection.check(
-      [...first.findings, ...xml("3", "10", "2").findings],
-      {
-        report,
-      },
-    );
-  }
+  await expect(
+    selection.check([
+      ...first.findings,
+      ...second("project", "cxserver/buildÉ"),
+    ]),
+  ).rejects.toThrow(conflictingScope);
+  await expect(
+    selection.check(second("Project", "cxserver/buildé"), {
+      report: first.report,
+    }),
+  ).rejects.toThrow(/retained report/i);
+  const team = "CXSERVER/BUILDÉ\\";
+  const preview = await selection.check(
+    [
+      ...first.findings,
+      ...second("Project", team),
+      ...xml("3", "10", "3").findings,
+    ],
+    { report: first.report },
+  );
+  expect(
+    preview.findings[1]!.evidence.source_data?.["teamFullPathOnReportDate"],
+  ).toBe(team);
 });

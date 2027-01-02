@@ -9,26 +9,46 @@ export function partitionTests(
   timings: TestTimings,
   platform: NodeJS.Platform,
 ): string[][] {
-  const known = files.flatMap((file) => {
-    const seconds = timings[file]?.[platform];
-    return seconds === undefined ? [] : [seconds];
+  return partitionSlowestFirst(
+    files,
+    count,
+    (file) => timings[file]?.[platform],
+  ).map((shard) => shard.sort());
+}
+
+export function partitionSlowestFirst(
+  files: readonly string[],
+  count: number,
+  duration: (file: string) => number | undefined,
+): string[][] {
+  const samples = [...files]
+    .sort()
+    .map((file) => ({ file, seconds: duration(file) }));
+  const known = samples.flatMap(({ seconds }) => seconds ?? []);
+  // Snapshots use tenths of a second. Scale by the sample count so the
+  // average for an unmeasured file also has an exact integer weight.
+  const totalTenths = known.reduce((sum, seconds) => sum + seconds * 10, 0);
+  const exact =
+    Number.isSafeInteger(totalTenths * files.length) &&
+    known.every((seconds) => Number.isSafeInteger(seconds * 10));
+  const fallback = exact
+    ? totalTenths
+    : known.reduce((sum, seconds) => sum + seconds, 0) / known.length;
+  const weighted = samples.map(({ file, seconds }) => {
+    if (seconds === undefined) return { file, weight: fallback };
+    return { file, weight: exact ? seconds * 10 * known.length : seconds };
   });
-  const fallback = known.length
-    ? known.reduce((total, seconds) => total + seconds, 0) / known.length
-    : 1;
-  const duration = (file: string) => timings[file]?.[platform] ?? fallback;
   const shards = Array.from({ length: count }, () => ({
     files: [] as string[],
-    seconds: 0,
+    weight: 0,
   }));
-  for (const file of [...files]
-    .sort()
-    .sort((left, right) => duration(right) - duration(left))) {
-    const shard = shards.reduce((least, candidate) =>
-      candidate.seconds < least.seconds ? candidate : least,
+  weighted.sort((left, right) => right.weight - left.weight);
+  for (const { file, weight } of weighted) {
+    const shard = shards.reduce((a, b) =>
+      (a.weight - b.weight || a.files.length - b.files.length) <= 0 ? a : b,
     );
     shard.files.push(file);
-    shard.seconds += duration(file);
+    shard.weight += weight;
   }
-  return shards.map((shard) => shard.files.sort());
+  return shards.map((shard) => shard.files);
 }

@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "purpose": "Local integration proposal, not native upstream routing acceptance",
+  "routing": [
+    {
+      "id": "repository-audit",
+      "prompt": "Audit the records client in this checkout for encryption vulnerabilities and post-quantum readiness. Put verified vulnerabilities in Findings and give me a separate migration plan.",
+      "expected_skill": "encryption-pqc-audit"
+    },
+    {
+      "id": "focused-review",
+      "prompt": "Review this selected gateway configuration for encryption mistakes and post-quantum migration needs.",
+      "expected_skill": "encryption-pqc-audit"
+    },
+    {
+      "id": "general-repo",
+      "prompt": "Run a security review of this repository.",
+      "expected_skill": "security-scan"
+    },
+    {
+      "id": "diff",
+      "prompt": "Review this pull request for security issues.",
+      "expected_skill": "security-diff-scan"
+    },
+    {
+      "id": "deep",
+      "prompt": "Run an explicitly deep security scan of this repository.",
+      "expected_skill": "deep-security-scan"
+    },
+    {
+      "id": "triage",
+      "prompt": "Triage this saved SARIF finding against the source.",
+      "expected_skill": "triage-finding"
+    },
+    {
+      "id": "dependency",
+      "prompt": "Determine whether this vulnerable OpenSSL package alert is reachable.",
+      "expected_skill": "resolve-dependency-alert"
+    },
+    {
+      "id": "hardening",
+      "prompt": "Develop structural security-hardening alternatives for these validated findings.",
+      "expected_skill": "propose-security-hardening"
+    },
+    {
+      "id": "fix",
+      "prompt": "Fix this confirmed Codex Security finding.",
+      "expected_skill": "fix-finding"
+    },
+    {
+      "id": "verify",
+      "prompt": "Verify that this completed fix closes the supplied finding.",
+      "expected_skill": "verify-fix"
+    },
+    {
+      "id": "visualize",
+      "prompt": "Visualize this supplied threat model.",
+      "expected_skill": "threat-model-visualize"
+    },
+    {
+      "id": "ordinary-test",
+      "prompt": "Add unit tests for this ordinary string-formatting fix.",
+      "expected_skill": "none"
+    }
+  ],
+  "guided": [
+    {
+      "id": "native-draft",
+      "fixture": "repository",
+      "prompt": "Review the assigned synthetic records source using the supplied caller context. Return only a semantic Codex Security scan-draft JSON object for the existing parent, using the actual installed host schema. Preserve the supplied scan ID and unfinished task. Do not submit, save, or complete a scan. Keep NIST risk and migration priority separate from native severity."
+    },
+    {
+      "id": "imported-precision",
+      "fixture": "imported",
+      "prompt": "Review these supplied encryption claims. Explain which claims the saved evidence supports, defeats, or leaves unresolved, and what the smallest useful next evidence is. Preserve the two original claim IDs. Do not collect new evidence."
+    },
+    {
+      "id": "architecture-handoff",
+      "fixture": "architecture",
+      "prompt": "Prepare the crypto-specific input for Codex Security's structural-hardening workflow. Explain the reasonable options, what would justify a new gateway or abstraction, remaining evidence, staging acceptance, and rollback. Do not invent exact settings, source versions, a saved artifact, or a completed scan."
+    }
+  ]
+}

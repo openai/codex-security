@@ -1,21 +1,19 @@
 # triage-finding eval
 
-This Promptfoo suite verifies that `$codex-security:triage-finding` accepts the current supported input source types and returns the expected `triage-finding/v0`
-JSON result shape. It also covers bare skill invocation with no supplied finding,
-which should prompt the user for a finding in a supported format instead of returning triage JSON. GitHub intake cases cover repository-source selection, app, CLI and REST routing, and source-specific endpoints without querying live GitHub during the eval.
+This Promptfoo suite checks that `$codex-security:triage-finding` accepts supported input sources and returns a valid `triage-finding/v0` JSON result. When no finding is supplied, the skill should ask for one in a supported format. GitHub intake cases check repository-source selection, app, CLI and REST routing, and source-specific endpoints without querying live GitHub.
 
-The suite uses the Promptfoo Codex SDK provider because it only needs final assistant output and deterministic assertions. The common runner stages the checkout's triage skill and policy helper in a throwaway directory, with ambient plugins and memory disabled. The default suite can also read the synthetic fixtures; calibration cases can read their own hydrated checkout. Dataset labels, assertions, and calibration Git history stay outside those readable roots. The eval directory owns a small pinned pnpm environment so new cases can be added and run without a separate scratch setup.
+The suite uses Promptfoo's Codex SDK provider to grade the final assistant output with deterministic assertions. Its runner stages the checkout's triage skill and policy helper in a temporary directory, with ambient plugins and memory disabled. The default suite can read the synthetic fixtures; calibration cases can read their own hydrated checkout. Dataset labels, assertions, and calibration Git history remain outside those readable roots. The eval has its own pinned pnpm environment.
 
 ## Set up the runner
 
-Use Node.js 22.22.0 or newer and install the [native build prerequisites](../../plugins/codex-security/native/README.md). From the repository root, install the SDK dependencies and set up the eval. Setup installs the eval and MCP app dependencies, type-checks the eval sources, and builds the host policy helper.
+For these evals, use Node.js 24.15.0 or newer in the 24.x series, as CI does. Promptfoo also supports 22.x starting at 22.22.2 and Node.js 26 or newer. From the repository root, install the SDK dependencies and set up the eval. Setup installs the eval and MCP app dependencies and type-checks the eval sources.
 
 ```bash
 pnpm --dir sdk/typescript install --frozen-lockfile
 pnpm --dir evals/triage-finding run setup
 ```
 
-The eval lockfile omits unused provider SDKs, document and image readers, and packages for SQL and natural-language assertions. To enable one for a new case, check how Promptfoo declares the package.
+The runner builds the repository’s MCP app in its own workspace. The eval lockfile omits Promptfoo’s optional MCP integration, unused provider SDKs, document and image readers, and packages for SQL and natural-language assertions. To enable one for a new case, check how Promptfoo declares the package.
 
 - For an excluded optional dependency such as `sharp`, remove its matching exclusion from `ignoredOptionalDependencies` in `pnpm-workspace.yaml`.
 - For an optional peer dependency such as `playwright`, add a pinned version to `dependencies` in this eval workspace’s `package.json`.
@@ -74,7 +72,7 @@ check the selected transport and credential for a capable app, a saved GitHub CL
 login, a direct credential, an unavailable credential, and user-selected app or CLI transports
 that cannot enforce the requested scope. Other intake cases use freeform answers.
 
-## Calibration Dataset
+## Calibration dataset
 
 The [calibration dataset](datasets/README.md) pairs vulnerable and fixed commits from public repositories. The generator creates one Promptfoo case per variant. Each model sees the supplied finding and a checkout pinned to that variant. Expected labels, fix references and Git metadata stay outside the model-readable checkout.
 
@@ -116,7 +114,7 @@ pnpm --dir evals/triage-finding run validate:calibration
 
 ### Evaluate the pinned commits
 
-Both model commands also hydrate their inputs. To fetch and evaluate just the smoke variant:
+Both model commands also download their inputs. To fetch and evaluate the smoke variant:
 
 ```bash
 pnpm --dir evals/triage-finding run eval:calibration:smoke
@@ -146,7 +144,7 @@ Generated local state is ignored:
 
 The common runner builds the staged helper for validation, evaluation, and replay, then removes its temporary runtime after Promptfoo exits. Separate YAML files under `providers/` retain the native Codex provider IDs and each suite's settings. The suite's `$ref` entries expand these settings into saved evaluation snapshots, so later edits to the provider files do not change an existing run's retry, resume, or replay settings. The runner uses Node's `--import` to preload the runtime adapter into the Promptfoo child process, so it can bind the staged runtime during evaluation, retry, resume, and viewer replay without a Promptfoo patch. Native provider loading preserves authentication precedence.
 
-The adapter depends on bundled Codex classes and internal methods in the pinned Promptfoo provider. The provider tests cover those methods, executable selection, authentication, and per-case settings. Replay does not restore grading metadata, so grading hooks remain disabled.
+Promptfoo 0.125.1's Codex SDK loader accepts `^0.156.1`. The adapter supplies the eval workspace's SDK directly to the native provider so the evals exercise the same version as the scanner. It also supplies the SDK entry point that Promptfoo uses to verify a custom Codex CLI version before starting a turn. When upgrading Promptfoo, check its loader's supported range and remove the explicit SDK binding once it supports the scanner's pin. The provider tests exercise the internal methods used by the adapter, executable selection, authentication, and per-case settings. Replay does not restore grading metadata, so grading hooks remain disabled.
 
 Saved runs whose provider ID is `file://.../triage-provider.mts` need to be rerun with the current configuration before retry, resume, or replay. Their saved results remain intact. Native Codex provider IDs are unchanged.
 

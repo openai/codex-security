@@ -1,36 +1,45 @@
+import type { z } from "zod";
+import {
+  sessionSchema,
+  type engineInputSchema,
+} from "./deep-scan/session-schema.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { isAbsolute, join, resolve } from "node:path";
 import type { CodexOptions } from "@openai/codex-sdk";
 import { parse } from "smol-toml";
 import {
+  isBundledExecutable,
   nativeCodexLaunch,
-  resolveBundledCodexExecutable,
 } from "./codex-sdk-environment.js";
-import { CodexSecurityError } from "./errors.js";
+import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   deepMerge,
   inlineToml,
+  isConfigTable,
+  isJsonSetting,
   type JsonObject,
   type JsonValue,
 } from "./config.js";
-import { isRecord } from "./record.js";
+import { asRecord, isArray, isRecord } from "./record.js";
+import { notify } from "./value.js";
 import {
+  captureCommandOutput,
   executablePathForSpawn,
-  isDisconnectedChildStdin,
   PLUGIN_NAME,
   runCodexCommand,
   type CodexCommand,
+  type PluginInstall,
 } from "./runtime.js";
-import { resolveTrustedExecutable } from "./trusted-executable.js";
+import { isWithin, resolveTrustedExecutable } from "./trusted-executable.js";
 import {
   nativePermissionPreflight,
   nativeProfileClient,
+  preflightConfigOverrides,
   withCodexPreflightLock,
 } from "./provider-profile.js";
 
-export type DeepScanDiagnostic = Readonly<Record<string, string | number>>;
+type DiagnosticFields = Record<string, string | number | boolean>;
+export type DeepScanDiagnostic = Readonly<DiagnosticFields>;
 
 export interface DirectDeepScanOptions {
   onDiagnostic?: (event: DeepScanDiagnostic) => void;
@@ -44,23 +53,13 @@ export interface DirectDeepScanOptions {
   signal: AbortSignal;
 }
 
-// The stock SDK emits one flag per leaf, including literal dotted keys in order.
-function sdkConfigFlags(config: JsonObject, prefix = ""): string[] {
-  return Object.entries(config).flatMap(([key, value]) => {
-    const path = prefix ? `${prefix}.${key}` : key;
-    return isRecord(value) && Object.keys(value).length
-      ? sdkConfigFlags(value, path)
-      : [`${path}=${inlineToml(value)}`];
-  });
-}
-
 // An older custom launcher must start in the caller's directory. Only use
 // supplied routing when its app-server cannot read the scan at startup.
 function suppliedParentRouting(
   overrides: readonly string[],
 ): JsonObject | undefined {
   try {
-    const config: JsonObject = Object.create(null);
+    const config: JsonObject = { __proto__: null };
     for (const override of overrides) {
       const equals = override.indexOf("=");
       const key = override.slice(0, equals).trim();
@@ -75,7 +74,7 @@ function suppliedParentRouting(
             ? codeModeTable(next)
             : next;
         table = table[part] = Object.assign(
-          Object.create(null),
+          { __proto__: null },
           isRecord(child) ? child : {},
         );
       }
@@ -130,14 +129,13 @@ export async function readDeepScanParentConfig(
     plugin?: { marketplacePath: string; pluginName: string };
     pluginServers?: Record<string, unknown>;
   },
-): Promise<JsonObject | undefined> {
+): Promise<Record<string, unknown> | undefined> {
   const { codexOptions } = options;
   const config = codexOptions.config ?? {};
-  // The provider-profile launcher emits whole top-level tables instead.
-  const overrides =
-    codexOptions.nativeProfile === undefined
-      ? sdkConfigFlags(config)
-      : (await nativeProfileClient()).profileConfigOverrides(config);
+  const overrides = await preflightConfigOverrides(
+    config,
+    codexOptions.nativeProfile !== undefined,
+  );
   const { command, environment } = await deepScanLaunch(options);
   const configOverrides = [
     ...overrides,
@@ -182,68 +180,119 @@ export async function readDeepScanParentConfig(
         context: "parent-config",
         plugin: options.plugin,
       },
-      (
-        config: JsonObject,
-        hasEmptyCatalog: (server: string) => Promise<boolean>,
-      ) => inspectFilteredPeers(config, options.pluginServers, hasEmptyCatalog),
+      (config, hasEmptyCatalog) =>
+        inspectFilteredPeers(config, options.pluginServers, hasEmptyCatalog),
     ),
   );
 }
 
-function isBundledExecutable(command: string): boolean {
-  try {
-    return (
-      realpathSync.native(command) ===
-      realpathSync.native(resolveBundledCodexExecutable())
-    );
-  } catch {
-    return false; // An installation may supply only an external launcher.
+const bareNamespace = normalizedServerName(PLUGIN_NAME);
+const prefixedNamespace = `mcp__${bareNamespace}`;
+
+/**
+ * @internal The managed Windows executor replaces "local", the default for
+ * stdio MCP. A native registration takes precedence over the plugin and must
+ * supply its entire transport. Keep the launcher, allowlist and tool policy.
+ */
+export function windowsDeepScanServer(
+  config: Record<string, unknown>,
+  pluginServers: Record<string, unknown>,
+  { installedRoot, marketplaceName }: PluginInstall,
+  environmentId: string,
+): JsonObject | undefined {
+  const server = pluginServers[PLUGIN_NAME];
+  const plugin = asRecord(config["plugins"])?.[
+    `${PLUGIN_NAME}@${marketplaceName}`
+  ];
+  if (
+    asRecord(config["features"])?.["plugins"] === false ||
+    asRecord(plugin)?.["enabled"] === false ||
+    Object.hasOwn(asRecord(config["mcp_servers"]) ?? {}, PLUGIN_NAME) ||
+    !isConfigTable(server) ||
+    server["enabled"] === false ||
+    server["environment_id"] !== undefined ||
+    typeof server["command"] !== "string" ||
+    (server["cwd"] !== undefined && typeof server["cwd"] !== "string")
+  )
+    return;
+  const cwd = resolve(installedRoot, server["cwd"] ?? ".");
+  if (!isWithin(installedRoot, cwd)) return;
+  let command = server["command"];
+  if (!isAbsolute(command) && /[\\/]/u.test(command)) {
+    if (command === "./scripts/launch_codex_security_mcp_sdk")
+      command += ".cmd";
+    command = resolve(installedRoot, command);
+    if (!isWithin(installedRoot, command)) return;
   }
+  return {
+    [PLUGIN_NAME]: { ...server, command, cwd, environment_id: environmentId },
+  };
 }
 
-async function inspectFilteredPeers(
-  config: JsonObject,
-  pluginServers: Record<string, unknown> | undefined,
-  hasEmptyCatalog: (server: string) => Promise<boolean>,
-): Promise<JsonObject> {
-  const configured = isRecord(config["mcp_servers"])
-    ? config["mcp_servers"]
-    : {};
-  const owner = configured[PLUGIN_NAME];
-  if (
-    isRecord(owner) &&
-    (owner["command"] ||
-      owner["url"] ||
-      Array.isArray(owner["omit_tools_from"]))
-  )
-    return config;
-  const servers = { ...pluginServers, ...configured };
-  const registration = servers[PLUGIN_NAME];
-  if (!isRecord(registration) || registration["enabled"] === false)
-    return config;
-  const routing = { ...configured };
+function* competingPeers(servers: Record<string, unknown>) {
   for (const [name, settings] of Object.entries(servers)) {
     if (
       name === PLUGIN_NAME ||
       !isRecord(settings) ||
-      settings["enabled"] === false ||
-      !["codex_security", "mcp__codex_security"].includes(
-        normalizedServerName(name),
-      )
+      settings["enabled"] === false
     )
       continue;
-    if (
-      ![settings["enabled_tools"], settings["disabled_tools"]].some(
-        (tools) => Array.isArray(tools) && tools.length > 0,
-      )
-    )
+    const normalized = normalizedServerName(name);
+    if (normalized !== bareNamespace && normalized !== prefixedNamespace)
       continue;
-    if (await hasEmptyCatalog(name)) {
+    const enabled = settings["enabled_tools"];
+    if (Array.isArray(enabled) && !enabled.length) continue;
+    const disabled = settings["disabled_tools"];
+    const filtered =
+      Array.isArray(enabled) ||
+      (Array.isArray(disabled) && disabled.length > 0);
+    yield { name, filtered };
+  }
+}
+
+function parentRegistrations(
+  config: Record<string, unknown>,
+  pluginServers?: Record<string, unknown>,
+) {
+  // Native registrations take precedence over the selected plugin's entries.
+  const configured = isRecord(config["mcp_servers"])
+    ? config["mcp_servers"]
+    : {};
+  const servers = { ...pluginServers, ...configured };
+  const ownerConfig = servers[PLUGIN_NAME];
+  if (!isRecord(ownerConfig) || ownerConfig["enabled"] === false) return;
+  const omitted = ownerConfig["omit_tools_from"];
+  if (Array.isArray(omitted) && omitted.includes("direct")) return;
+  // Only edit a native transport or an existing omission leaf in place.
+  // Adding an owner here would shadow the plugin's transport and policy.
+  const editable =
+    Object.hasOwn(configured, PLUGIN_NAME) &&
+    (Array.isArray(omitted) ||
+      typeof ownerConfig["command"] === "string" ||
+      typeof ownerConfig["url"] === "string");
+  return { configured, peers: competingPeers(servers), omitted, editable };
+}
+
+async function inspectFilteredPeers(
+  config: Record<string, unknown>,
+  pluginServers: Record<string, unknown> | undefined,
+  hasEmptyCatalog: (server: string) => Promise<boolean>,
+): Promise<Record<string, unknown>> {
+  const registrations = parentRegistrations(config, pluginServers);
+  if (!registrations || registrations.editable) return config;
+  const { configured, peers } = registrations;
+  const routing = { ...configured };
+  for (const { name, filtered } of peers) {
+    if (filtered && (await hasEmptyCatalog(name))) {
       // This view is used only to select a namespace. Never change the peer's config.
       routing[name] = { enabled_tools: [] };
     }
   }
   return { ...config, mcp_servers: routing };
+}
+
+function isJsonArray(value: unknown): value is JsonValue[] {
+  return isArray(value) && value.every(isJsonSetting);
 }
 
 function normalizedServerName(server: string): string {
@@ -252,7 +301,7 @@ function normalizedServerName(server: string): string {
 
 /** Keep direct dispatch scoped to the original SDK coordinator turn and MCP server. */
 export function deepScanParentToolOverrides(
-  config: JsonObject,
+  config: Record<string, unknown>,
   pluginServers: Record<string, unknown>,
 ): string[] {
   const features = config["features"] ?? {};
@@ -262,33 +311,16 @@ export function deepScanParentToolOverrides(
     return [];
   const direct =
     (isRecord(mode) ? mode["direct_only_tool_namespaces"] : undefined) ?? [];
-  if (!Array.isArray(direct)) return [];
+  if (!isJsonArray(direct)) return [];
 
   const owner = PLUGIN_NAME;
-  const bare = "codex_security";
-  const prefixed = "mcp__codex_security";
-  let required = [prefixed, bare];
+  let required = [prefixedNamespace, bareNamespace];
   const overrides: string[] = [];
-  const configured = config["mcp_servers"];
-  // Native registrations take precedence over the selected plugin's entries.
-  const servers: Record<string, unknown> = {
-    ...pluginServers,
-    ...(isRecord(configured) ? configured : {}),
-  };
-  const ownerConfig = servers[owner];
-  if (!isRecord(ownerConfig) || ownerConfig["enabled"] === false) return [];
-  const omitted = ownerConfig["omit_tools_from"];
-  if (Array.isArray(omitted) && omitted.includes("direct")) return [];
-  // A raw transport or an existing omission leaf can be updated in place.
-  // Adding a new registration would shadow a plugin's transport and policy.
-  if (
-    isRecord(configured) &&
-    Object.hasOwn(configured, owner) &&
-    (Array.isArray(omitted) ||
-      typeof ownerConfig["command"] === "string" ||
-      typeof ownerConfig["url"] === "string")
-  ) {
-    if (omitted != null && !Array.isArray(omitted)) return [];
+  const registrations = parentRegistrations(config, pluginServers);
+  if (!registrations) return [];
+  const { peers, omitted, editable } = registrations;
+  if (editable) {
+    if (omitted != null && !isJsonArray(omitted)) return [];
     const surfaces = omitted ?? [];
     if (surfaces.includes("code_mode") && surfaces.includes("deferred"))
       return [];
@@ -306,27 +338,16 @@ export function deepScanParentToolOverrides(
       enabled && (!Array.isArray(selected) || selected.includes(server));
     return omitPrefix || name.startsWith("mcp__") ? name : `mcp__${name}`;
   }
-  const occupied = new Set(
-    Object.entries(servers)
-      .filter(
-        ([server, settings]) =>
-          server !== owner &&
-          isRecord(settings) &&
-          settings["enabled"] !== false &&
-          (!Array.isArray(settings["enabled_tools"]) ||
-            settings["enabled_tools"].length > 0),
-      )
-      .map(([server]) => namespace(server)),
-  );
+  const occupied = new Set(Array.from(peers, ({ name }) => namespace(name)));
   const current = namespace(owner);
   if (occupied.has(current)) {
     const excluded = isRecord(mode) ? mode["excluded_tool_namespaces"] : null;
-    const routed = Array.isArray(excluded) ? [...direct, ...excluded] : direct;
+    const routed = isArray(excluded) ? [...direct, ...excluded] : direct;
     // Moving the owner also renames its peers. Keep names that the caller
     // explicitly routed or excluded from Code Mode.
     if (
-      current === bare ||
-      occupied.has(bare) ||
+      current === bareNamespace ||
+      occupied.has(bareNamespace) ||
       routed.some(
         (name) =>
           name === current ||
@@ -339,11 +360,11 @@ export function deepScanParentToolOverrides(
     overrides.push(
       `features.non_prefixed_mcp_tool_names=${inlineToml({
         enabled: true,
-        server_names: [...(Array.isArray(selected) ? selected : []), owner],
+        server_names: [...(isJsonArray(selected) ? selected : []), owner],
       })}`,
     );
-    required = [bare];
-  } else if (occupied.has(prefixed) || occupied.has(bare)) {
+    required = [bareNamespace];
+  } else if (occupied.size) {
     required = [current];
   }
   if (!required.every((name) => direct.includes(name))) {
@@ -369,20 +390,12 @@ export async function* runDeepScan(
   type: string;
   [key: string]: unknown;
 }> {
-  const native = await import(
-    pathToFileURL(
-      join(options.pluginRoot, "mcp", "permission-profile-preflight.mjs"),
-    ).href
-  );
-  const profile = await import(
-    pathToFileURL(join(options.pluginRoot, "scripts", "codex_profile.mjs")).href
-  );
+  const native = await nativePermissionPreflight(options.pluginRoot);
+  const profile = await nativeProfileClient(options.pluginRoot);
   const configured = options.codexOptions;
   const { command, environment } = await deepScanLaunch(options);
-  const session = (await withCodexPreflightLock(
-    environment,
-    options.signal,
-    () =>
+  const session = sessionSchema.parse(
+    await withCodexPreflightLock(environment, options.signal, () =>
       native.prepareCliDeepScanSession({
         codexPath: command.command,
         commandArgs: command.args,
@@ -399,12 +412,8 @@ export async function* runDeepScan(
           options.prompt +
           "\n\nThe host runs this Deep Scan coordinator directly and owns finalization. This saved request supplies context for later follow-up; do not start a replacement scan.",
       }),
-  )) as {
-    threadId: string;
-    model: string;
-    reasoningEffort?: string;
-    permissionProfile: unknown;
-  };
+    ),
+  );
   yield { type: "thread.started", thread_id: session.threadId };
   options.signal.throwIfAborted();
   const node = process.versions["bun"]
@@ -412,22 +421,32 @@ export async function* runDeepScan(
     : undefined;
   if (node === null)
     throw new CodexSecurityError("Node.js is not available on PATH.");
+  const request: z.input<typeof engineInputSchema> = {
+    ...session,
+    scanId: options.scanId,
+  };
+  if (options.onDiagnostic) request.diagnosticsVersion = 1;
   const output = await runEngine(
     node?.executable ?? process.execPath,
     [join(options.pluginRoot, "mcp", "server.mjs"), "--deep-scan-engine"],
     node?.environment ?? environment,
-    JSON.stringify({
-      scanId: options.scanId,
-      ...session,
-      ...(options.onDiagnostic && { diagnosticsVersion: 1 }),
-    }),
+    JSON.stringify(request),
     options.signal,
     options.onDiagnostic,
   );
-  const completed = JSON.parse(output);
+  let completed: unknown;
+  try {
+    completed = JSON.parse(output);
+  } catch (cause) {
+    throw new CodexSecurityError(errorMessage(cause), { cause });
+  }
+  if (!isRecord(completed))
+    throw new CodexSecurityError(
+      "Deep Scan engine returned an invalid completion.",
+    );
   if (
-    completed.scanId !== options.scanId ||
-    completed.manifestPath !== join(options.scanDir, "scan-manifest.json")
+    completed["scanId"] !== options.scanId ||
+    completed["manifestPath"] !== join(options.scanDir, "scan-manifest.json")
   ) {
     throw new CodexSecurityError(
       "Deep Scan engine returned results for a different scan.",
@@ -459,44 +478,29 @@ function runEngine(
   if (onDiagnostic) {
     child.on("message", (message) => {
       if (!isRecord(message) || typeof message["event"] !== "string") return;
-      const fields: Record<string, string | number> = {};
+      const fields: DiagnosticFields = {};
       for (const [name, value] of Object.entries(message)) {
         if (
           /^[a-zA-Z][a-zA-Z0-9]*$/u.test(name) &&
-          (typeof value === "number" || typeof value === "string")
+          (typeof value === "number" ||
+            typeof value === "string" ||
+            typeof value === "boolean")
         )
           fields[name] = value;
       }
-      try {
-        void Promise.resolve(onDiagnostic(fields)).catch(() => {});
-      } catch {
-        // The optional diagnostic sink cannot stop the scan.
-      }
+      notify(() => onDiagnostic(fields));
     });
   }
   // EOF requests graceful coordinator/worker cleanup on Windows as well as Unix.
   // Keep the control pipe open until completion or explicit cancellation.
   const cancel = () => child.stdin.end();
-  let stdout = "";
-  let stderr = "";
-  let processError: Error | undefined;
-  child.stdout.setEncoding("utf8").on("data", (chunk) => {
-    stdout += chunk;
-  });
-  child.stderr.setEncoding("utf8").on("data", (chunk) => {
-    stderr += chunk;
-  });
-  child.once("error", (error) => {
-    processError = error;
-  });
-  child.stdin.on("error", (error: NodeJS.ErrnoException) => {
-    if (!isDisconnectedChildStdin(error)) processError = error;
-  });
+  const output = captureCommandOutput(child);
   const result = new Promise<string>((resolve, reject) => {
     child.once("close", (code) => {
       signal.removeEventListener("abort", cancel);
+      const { stdout, stderr, error } = output;
       if (signal.aborted) reject(signal.reason);
-      else if (processError) reject(processError);
+      else if (error) reject(error);
       else if (code !== 0)
         reject(
           new CodexSecurityError(

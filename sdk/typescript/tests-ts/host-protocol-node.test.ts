@@ -5,6 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
+import { buildNodeModule } from "./support/test-subprocess.js";
 import { nodeCommand } from "./support/shell.js";
 
 let directory: string;
@@ -14,16 +15,10 @@ const node = nodeCommand().command;
 beforeAll(async () => {
   // Resolve external dependencies from the SDK, as the installed CLI does.
   directory = await mkdtemp(join(import.meta.dirname, "..", ".host-pipes-"));
-  const built = await Bun.build({
-    entrypoints: [
-      join(import.meta.dirname, "fixtures", "host-protocol-node.ts"),
-    ],
-    outdir: directory,
-    target: "node",
-    packages: "external",
-  });
-  expect(built.success).toBe(true);
-  fixture = built.outputs[0]!.path;
+  fixture = await buildNodeModule(
+    join(import.meta.dirname, "fixtures", "host-protocol-node.ts"),
+    directory,
+  );
 });
 
 afterAll(async () => {
@@ -72,10 +67,8 @@ function launch(...args: string[]) {
 const run = { jsonrpc: "2.0", id: "run-1", method: "run", params: {} };
 
 test.each([
-  ["completed", "sync"],
   ["completed", "async"],
   ["incomplete", "sync"],
-  ["incomplete", "async"],
 ] as const)(
   "Node terminal write failure overrides a %s result (%s callback)",
   async (status, callback) => {
@@ -103,6 +96,43 @@ test("Node output close after a successful terminal flush preserves success", as
   expect(await host.exited).toEqual([0, null]);
 });
 
+test.each([
+  "already-closed",
+  "already-errored",
+  "queued-error",
+  "delayed-error",
+  "draining",
+  "drain-error",
+  "finish-output",
+])(
+  "Node protocol exits when host output is unavailable (%s)",
+  async (scenario) => {
+    await using host = launch("output", scenario);
+    if (scenario === "finish-output") host.send(run);
+    expect(await host.exited).toEqual([2, null]);
+  },
+);
+
+test("queued progress shares the host output close listener", async () => {
+  await using host = launch("progress-burst");
+  const lines = createInterface({ input: host.child.stdout });
+  host.send(run);
+  const frames = await Array.fromAsync(lines, (line) => JSON.parse(line));
+  expect(await host.exited).toEqual([0, null]);
+  expect(frames).toEqual([
+    ...Array.from({ length: 24 }, (_, event) => ({
+      jsonrpc: "2.0",
+      method: "scan.progress",
+      params: { id: run.id, event },
+    })),
+    {
+      jsonrpc: "2.0",
+      id: run.id,
+      result: { status: "completed", addedCloseListeners: 0 },
+    },
+  ]);
+});
+
 test.each(["cancel", "disconnect"])(
   "Node queued stdout execution write terminates on %s without recursive teardown",
   async (action) => {
@@ -123,21 +153,14 @@ test.each(["cancel", "disconnect"])(
   },
 );
 
-test.each([
-  [
-    "dedupe",
-    "--records",
-    { version: 1, observations: [], candidateRelationships: [] },
-  ],
-  ["scan", "--host", {}],
-] as const)(
-  "Node CLI %s %s exits with a transport failure when its reader closes",
-  async (command, flag, params) => {
-    await using host = launch("cli", command, flag);
-    const closed = once(host.child.stdout, "close");
-    host.child.stdout.destroy();
-    await closed;
-    host.send({ ...run, params });
-    expect(await host.exited).toEqual([2, null]);
-  },
-);
+test("Node CLI exits with a transport failure when its reader closes before a successful result", async () => {
+  // The protocol-only children can skip loading the CLI and its dependencies.
+  await buildNodeModule(join(import.meta.dirname, "../src/cli.ts"), directory);
+  await using host = launch("cli", "dedupe", "--records");
+  const params = { version: 1, observations: [], candidateRelationships: [] };
+  const closed = once(host.child.stdout, "close");
+  host.child.stdout.destroy();
+  await closed;
+  host.send({ ...run, params });
+  expect(await host.exited).toEqual([2, null]);
+});

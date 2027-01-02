@@ -32,6 +32,7 @@ Follow returned cursors with the same filters and sort order when a complete lis
 
 Keep these records separate in the answer:
 
+- **Confidence:** Read the grouped finding’s own confidence. Show **Unassessed** for `null` or `unassessed`. Older responses also use `low` with the exact rationale “The legacy commit scan does not provide normalized finding confidence.” Treat only that combination as unassessed. Preserve other low scores. If a partial response omits confidence, report it as unknown. Never infer the group’s confidence from a visible observation’s source. Keep unassessed findings in severity counts and lists when excluding low confidence.
 - **Assignment:** the recorded assignee, never the commit author or a suggested owner. An assignment object with empty members means unassigned; `assignment: null` means the source does not supply assignment. Do not infer a team.
 - **Issue validation:** the recorded validation status, report, and receipts.
 - **Proposed patch:** patch information and recorded patch PR links. The PR being reviewed is not a patch PR. A patch can exist without a completed check.

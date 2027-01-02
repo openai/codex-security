@@ -1,11 +1,10 @@
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import Papa from "papaparse";
-import { text } from "./scanner-import.js";
+import { scannerPrimaryUrl, text } from "./scanner-import.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
-import type { ExternalFindingEvidence } from "./external-import-models.js";
 import type { ExternalFinding } from "./external-findings.js";
 
-const profile = "wiz-code-vulnerability-csv";
+export const wizCsvFormat = "wiz-code-vulnerability-csv";
 const requiredHeaders = [
   "ID",
   "Name",
@@ -20,14 +19,6 @@ const requiredHeaders = [
 export function readWizCsv(
   contents: string,
 ): Record<string, string>[] | undefined {
-  // JSONL can retain CSV column names in its evidence. Recognize the first
-  // JSON value before interpreting all of its quoted records as CSV.
-  try {
-    JSON.parse(contents.trimStart().split(/\r?\n/u, 1)[0]!);
-    return undefined;
-  } catch {
-    // A CSV header is not a JSON value.
-  }
   // Read arrays so duplicate headers cannot be silently renamed, and unknown
   // columns (including object-prototype names) remain ordinary source data.
   const parsed = Papa.parse<string[]>(contents, {
@@ -48,46 +39,11 @@ export function readWizCsv(
   });
 }
 
-function repositoryUrl(row: Record<string, unknown>): string {
-  if (text(row["CloudPlatform"])?.trim().toLowerCase() !== "github")
-    throw new Error(
-      "Wiz CSV imports require GitHub repository-branch findings. Workload and other provider CSV reports need an explicit normalized JSONL mapping.",
-    );
-  const value = text(row["CloudProviderURL"]);
-  const url = value ? new URL(value) : undefined;
-  const origin = value?.match(/^(https?:\/\/[^/?#]+)/iu)?.[1];
-  const path = url?.pathname.match(/^\/([^/]+)\/([^/]+)\/tree\/(.+)$/u);
-  if (
-    !url ||
-    !origin ||
-    !["http:", "https:"].includes(url.protocol) ||
-    url.username ||
-    url.password ||
-    !path
-  )
-    throw new Error("Wiz CSV finding requires a GitHub repository-branch URL.");
-  // URL.origin removes explicit default ports, which the Cloud contract keeps.
-  return `${origin}/${path[1]}/${path[2]}`;
-}
-
-/** Keep repository binding available after a normalized JSONL round trip. */
-export function wizCsvRepositoryUrl(
-  evidence: ExternalFindingEvidence,
-): string | undefined {
-  const source = evidence.source_data;
-  if (source?.["format"] !== profile) return undefined;
-  const row = source["row"];
-  if (!row || typeof row !== "object" || Array.isArray(row))
-    throw new Error("Wiz CSV source evidence is missing its original row.");
-  return repositoryUrl(row as Record<string, unknown>);
-}
-
 export function wizCsvFinding(
   row: Record<string, unknown>,
   sourceFindingId: string,
   target: ExternalImportTarget = "cloud",
 ): ExternalFinding {
-  repositoryUrl(row);
   const name = text(row["Name"]);
   const packageName = text(row["DetailedName"]);
   if (!name || !packageName || !text(row["AssetID"]))
@@ -112,7 +68,7 @@ export function wizCsvFinding(
           .join(" "),
         description: text(row["Description"]),
         severity: severity === "none" ? "unknown" : severity,
-        url: text(row["WizURL"]),
+        url: scannerPrimaryUrl(row["WizURL"], "Wiz"),
         advisory_ids: [name],
         packages: [
           {
@@ -130,7 +86,7 @@ export function wizCsvFinding(
         source_scan_id: null,
         source_updated_at: null,
         image_digests: [],
-        source_data: { format: profile, row },
+        source_data: { format: wizCsvFormat, row },
       },
       target,
     ),
