@@ -1365,11 +1365,14 @@ describe("local normalized scanner findings", () => {
   });
 
   test("refuses a remote whose name is not valid UTF-8", async () => {
-    const { match, repository } = await fixture();
+    const { git, match, repository } = await fixture();
+    // Lossy decoding would look up the URL-less replacement character twice.
+    git("config", "--global", "remote.origin.prune", "true");
+    git("config", "remote.\ufffd.prune", "true");
     const section = `[remote "\xff"]\n\turl = ${githubUrl}\n`;
     const config = join(repository, ".git", "config");
     await appendFile(config, Buffer.from(section, "latin1"));
-    await expect(match(githubUrl + "-other")).rejects.toThrow("No such remote");
+    await expect(match(githubUrl + "-other")).rejects.toThrow("valid UTF-8");
   });
 
   test("reads the URL of a remote whose name ends with a carriage return", async () => {

@@ -1474,7 +1474,6 @@ export async function gitOutput(
     signal,
   );
   throwIfAborted(signal);
-  const remoteUrl = args[0] === "remote" && args[1] === "get-url";
   const base = ["-c", "core.fsmonitor=false", "-C", workingDirectory];
   const env = localToolEnvironment({ ...command.environment, ...overrides });
   const config = worktreeConfig(args);
@@ -1488,7 +1487,8 @@ export async function gitOutput(
     args = config.command(cfg.stdout);
   }
   const result = execFile(command.executable, [...base, ...args], {
-    encoding: remoteUrl ? "buffer" : encoding,
+    // Remote names are passed back to Git. Lossy decoding can select a different remote.
+    encoding: args[0] === "remote" ? "buffer" : encoding,
     signal,
     env,
     maxBuffer: Infinity,
@@ -1497,11 +1497,20 @@ export async function gitOutput(
     result.child.stdin?.on("error", () => {}); // Git may close the pipe on failure.
     result.child.stdin?.end(input);
   }
-  const { stdout } = await result;
+  const { stdout } = await result.catch((error: unknown) => {
+    // Git diagnostics stay UTF-8 text even when stdout needs byte validation.
+    if (error instanceof Error) {
+      if ("stderr" in error && Buffer.isBuffer(error.stderr))
+        error.stderr = error.stderr.toString("utf8");
+      if ("stdout" in error && Buffer.isBuffer(error.stdout))
+        error.stdout = error.stdout.toString("utf8");
+    }
+    throw error;
+  });
   if (encoding === "buffer") return stdout;
   if (Buffer.isBuffer(stdout) && !isUtf8(stdout))
     throw new Error(
-      "Configure a valid UTF-8 Git fetch URL before binding this checkout.",
+      "Configure a valid UTF-8 Git remote name and fetch URL before binding this checkout.",
     );
   return gitOutputText(stdout, args[0]);
 }

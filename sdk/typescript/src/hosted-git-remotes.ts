@@ -137,29 +137,17 @@ export async function readHostedGitRemotes(
   signal?: AbortSignal,
   literalTrivySources?: ReadonlySet<string>,
 ): Promise<string[] | undefined> {
-  const readGit = (args: readonly string[]) => {
-    return abortable(async () => {
-      try {
-        const output = await gitOutput(repository, args, signal, {
-          overrides: { LC_ALL: "C" },
-          encoding: "buffer",
-          protectedRoots,
-          sourceEnvironment: environment,
-        });
-        // Keep a byte per character until Git's record boundaries and config keys have been matched.
-        return output.toString("latin1").replace(/\n$/u, "");
-      } catch (error) {
-        // The SDK exposes Git's original UTF-8 diagnostics on command errors.
-        if (error instanceof Error) {
-          if ("stderr" in error && Buffer.isBuffer(error.stderr))
-            error.stderr = error.stderr.toString("utf8");
-          if ("stdout" in error && Buffer.isBuffer(error.stdout))
-            error.stdout = error.stdout.toString("utf8");
-        }
-        throw error;
-      }
+  const readGit = (args: readonly string[]) =>
+    abortable(async () => {
+      const output = await gitOutput(repository, args, signal, {
+        overrides: { LC_ALL: "C" },
+        encoding: "buffer",
+        protectedRoots,
+        sourceEnvironment: environment,
+      });
+      // Keep a byte per character until Git's record boundaries and config keys have been matched.
+      return output.toString("latin1").replace(/\n$/u, "");
     }, signal);
-  };
 
   const remoteNames = await readGitRemoteNames(readGit, signal);
   if (remoteNames === undefined) return;
