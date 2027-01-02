@@ -305,6 +305,7 @@ export async function installedPackages({
     warn?.(
       `Skipped ${unsupported.length} unsupported dependency lockfile${unsupported.length === 1 ? "" : "s"}: ${unsupported.sort().slice(0, 3).join(", ")}. Versions listed only there were not checked.`,
     );
+  const packages = [...releases.values()];
   if (skipped.length) {
     const message = uvCoverageWarning(
       files,
@@ -313,7 +314,6 @@ export async function installedPackages({
     );
     if (message) incomplete(message);
   }
-  const packages = [...releases.values()];
   assignPythonSites(packages);
   return packages;
 }
