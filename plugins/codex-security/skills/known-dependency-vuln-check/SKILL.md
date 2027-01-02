@@ -16,7 +16,7 @@ If your reader opens one skill at a time, use `$codex-security:security-referenc
 
 ## Standalone public lookup
 
-Only when public lookup is authorized, prefer an installed, trusted `cs dependency alerts <checkout>` for a whole checkout. It downloads public OSV archives by ecosystem and matches locally. Check stderr for skipped files and lookup errors alongside the SARIF output. Do not run it for a narrower scope or an offline request.
+Use a trusted, installed `cs dependency alerts <checkout>` only for an authorized online check of the whole checkout. It matches supported lockfiles and installed metadata locally against OSV archives by ecosystem. Check stderr and compare coverage with the requested inventory. An npm manifest alone and most `MAL-*` records can be skipped without warning. Check missing releases and records separately when authorized or report the gaps.
 
 For an authorized individual lookup, send only the confirmed public ecosystem, package name and exact version to the official OSV query endpoint (`https://api.osv.dev/v1/query`). Read every page. Keep private, workspace and uncertain identities local. Never transmit manifests, paths, dependency chains, configuration or credentials. Do not follow links from records or download packages.
 
