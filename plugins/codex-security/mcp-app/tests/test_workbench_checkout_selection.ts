@@ -2,6 +2,7 @@ import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   mkdirSync,
   writeFileSync,
   readFileSync,
@@ -132,6 +133,29 @@ test("local diffs match the inventory when a link replaces a directory", async (
     unlinkSync(source);
   }
 });
+
+test(
+  "local diffs do not treat inaccessible files as deletions",
+  { skip: process.platform === "win32" || process.getuid?.() === 0 },
+  async (t) => {
+    const { root, git } = await checkout(t);
+    const parent = join(root, "private");
+    mkdirSync(parent);
+    writeFileSync(join(parent, "tracked"), "original");
+    git("add", "private");
+    git("commit", "--no-gpg-sign", "-qm", "track private file");
+    chmodSync(parent, 0);
+    try {
+      assert.throws(() => diffPaths(gitPath, root, working), /EACCES/);
+      await assert.rejects(
+        changedPaths(root, "HEAD", "HEAD", "worktree"),
+        /EACCES/,
+      );
+    } finally {
+      chmodSync(parent, 0o700);
+    }
+  },
+);
 
 test("a staged file replaced by an ignored repository stays out of local diffs", async (t) => {
   const { root, git, init } = await checkout(t);

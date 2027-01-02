@@ -1475,15 +1475,14 @@ export function worktreeDiff(
     if (isSourceMetadata(path)) return;
     const absolute = append(repo, path);
     try {
-      if (status === "D" || linkedParent(repo, absolute)) {
-        // A linked parent removes a base file, even if changes were staged.
-        // Preserve any live replacement already selected under the same name.
-        const wasFile = status === "D" || status === "M";
-        if (wasFile && !files.has(path)) files.set(path, "D");
+      // Git can report a deletion when it cannot search a parent. Let
+      // inventoryEntry distinguish missing or linked paths from access errors.
+      const entry = inventoryEntry(repo, absolute);
+      if (status === "D" || !entry) {
+        if ((status === "D" || status === "M") && !files.has(path))
+          files.set(path, "D");
         return;
       }
-      const entry = lstat(absolute);
-      if (!entry.isFile() && !entry.isDirectory()) return;
       const stored = inside(repo, canonical(absolute));
       if (isSourceMetadata(stored)) return;
       if (entry.isDirectory()) return stored;
