@@ -6,6 +6,10 @@ import { resolveCodexProfile, type JsonObject } from "./config.js";
 import { CodexSecurityError, IncompleteScanError } from "./errors.js";
 import { readRegularInputFile } from "./prompt-files.js";
 import type { NormalizedTarget } from "./targets.js";
+import {
+  parseDependencyIdentities,
+  type DependencyIdentity,
+} from "./dependency-selection.js";
 
 export const DEPENDENCY_GRAPH_FILE = "dependency-resolver-output.json";
 export const DEPENDENCY_CALCULATION_MODEL = "gpt-5.6-luna";
@@ -88,17 +92,32 @@ export function parseDependencyDepthCounts(value: unknown): number[] {
   return value["depthCounts"];
 }
 
+export function parseDependencyInventory(
+  value: unknown,
+): DependencyIdentity[] | undefined {
+  if (!isRecord(value) || value["dependencies"] === undefined) return undefined;
+  try {
+    return parseDependencyIdentities(value["dependencies"]);
+  } catch (error) {
+    throw new IncompleteScanError(
+      "Dependency calculation returned an invalid selectable dependency inventory.",
+      { cause: error },
+    );
+  }
+}
+
 export async function saveDependencyGraphSetup(
   graphPath: string,
   setup: DependencyGraphSetup,
   depthCounts: number[],
   graph: string,
   signal: AbortSignal,
+  dependencies?: DependencyIdentity[],
 ): Promise<void> {
   const graphDigest = hash("sha256", graph);
   await writeFile(
     `${graphPath}.setup.json`,
-    `${JSON.stringify({ ...setup, depthCounts, graphDigest })}\n`,
+    `${JSON.stringify({ ...setup, depthCounts, graphDigest, dependencies })}\n`,
     {
       mode: 0o600,
       flag: "wx",
@@ -127,7 +146,15 @@ export async function reusableDependencyGraph(
       "Saved dependency graph does not match its setup.",
     );
   }
-  return { depthCounts: parseDependencyDepthCounts(saved), graph };
+  const dependencies = parseDependencyInventory(saved);
+  return {
+    graph,
+    result: {
+      ...(dependencies === undefined ? {} : { dependencies }),
+      depthCounts: parseDependencyDepthCounts(saved),
+      dependencyGraphPath: graphPath,
+    },
+  };
 }
 
 export async function stageDependencyGraph(

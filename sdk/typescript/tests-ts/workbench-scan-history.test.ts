@@ -94,7 +94,7 @@ import workbench_scan_history as history
 connection = sqlite3.connect(':memory:')
 connection.row_factory = sqlite3.Row
 connection.executescript('''
-CREATE TABLE scans (id TEXT PRIMARY KEY, target_id TEXT, target_path TEXT, status TEXT, started_at TEXT);
+CREATE TABLE scans (id TEXT PRIMARY KEY, target_id TEXT, target_path TEXT, status TEXT, started_at TEXT, dependency_scan_target TEXT, selected_dependencies_json TEXT);
 CREATE TABLE finding_occurrences (id TEXT PRIMARY KEY, finding_id TEXT, scan_id TEXT);
 CREATE TABLE finding_triage (occurrence_id TEXT, status TEXT, close_reason TEXT);
 CREATE TABLE finding_locations (occurrence_id TEXT, relative_path TEXT, role TEXT, sort_order INTEGER);
@@ -105,7 +105,7 @@ for index, (scan, repository) in enumerate([
     ('unrelated-before', 'unrelated'), ('unrelated-after', 'unrelated'),
     ('before', 'selected'), ('after', 'selected')
 ]):
-    connection.execute('INSERT INTO scans VALUES (?, NULL, ?, ?, ?)',
+    connection.execute('INSERT INTO scans (id, target_path, status, started_at) VALUES (?, ?, ?, ?)',
                        (scan, str(Path(sys.argv[2]) / repository), 'complete', str(index)))
 connection.executemany('INSERT INTO finding_occurrences VALUES (?, ?, ?)', [
     ('unrelated-first', 'unrelated-identity-a', 'unrelated-before'),
@@ -133,7 +133,7 @@ connection = sqlite3.connect(':memory:')
 connection.row_factory = sqlite3.Row
 connection.executescript('''
 PRAGMA foreign_keys = ON;
-CREATE TABLE scans (id TEXT PRIMARY KEY, target_path TEXT, target_id TEXT, status TEXT, dependency_scan_target TEXT);
+CREATE TABLE scans (id TEXT PRIMARY KEY, target_path TEXT, target_id TEXT, status TEXT, dependency_scan_target TEXT, selected_dependencies_json TEXT);
 CREATE TABLE finding_occurrences (
     id TEXT PRIMARY KEY, finding_id TEXT, scan_id TEXT, title TEXT, severity TEXT
 );
@@ -428,7 +428,7 @@ import workbench_scan_history as history
 connection = sqlite3.connect(':memory:')
 connection.row_factory = sqlite3.Row
 connection.executescript('''
-CREATE TABLE scans (id TEXT PRIMARY KEY, target_path TEXT, target_id TEXT, status TEXT, dependency_scan_target TEXT);
+CREATE TABLE scans (id TEXT PRIMARY KEY, target_path TEXT, target_id TEXT, status TEXT, dependency_scan_target TEXT, selected_dependencies_json TEXT);
 CREATE TABLE finding_occurrences (
     id TEXT PRIMARY KEY, finding_id TEXT, scan_id TEXT, title TEXT, severity TEXT
 );

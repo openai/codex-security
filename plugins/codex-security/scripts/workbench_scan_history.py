@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dependency_scan_reporting import dependency_identity
 from finalize_scan_contract import ContractError, _prepare_scan_finalization
 from report_projection import SEVERITY_ORDER
 from workbench_constants import ARTIFACTS, FINDINGS_PAGE_MAX
@@ -533,6 +534,7 @@ def compare_scans(
     comparable = after_coverage.get("completeness") == "complete"
     before_findings = _scan_findings(connection, before["id"])
     after_findings = _scan_findings(connection, after["id"])
+    reviewed = completed_selection(after, after_coverage)
     matches = json.loads(cached["result_json"]) if cached is not None else None
     saved_matches = matches["matches"] if matches is not None else []
     occurrences = {
@@ -614,6 +616,11 @@ def compare_scans(
         ):
             status = "unknown"
             item["reason"] = "The affected path was excluded or outside the later scope."
+        elif reviewed is not None and not all(
+            finding_dependency(row) in reviewed for row in previous_rows
+        ):
+            status = "unknown"
+            item["reason"] = "The later selection did not complete review of this finding."
         elif after["dependency_scan_target"] == "malware":
             previous_details = json.loads(previous["details_json"])
             if (
@@ -1089,6 +1096,58 @@ def _matching_input(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def require_selection_coverage(scan: sqlite3.Row, coverage: dict[str, Any]) -> None:
+    if coverage["completeness"] == "complete" and completed_selection(scan, coverage) == set():
+        raise ContractError(
+            "Complete coverage requires a completed review of each selected dependency."
+        )
+
+
+def completed_selection(
+    scan: sqlite3.Row, coverage: dict[str, Any]
+) -> set[tuple[str, str, str, str | None, str]] | None:
+    """Return None for unrestricted scans and no credit for a mismatched selection."""
+    if scan["selected_dependencies_json"] is None:
+        return None
+    selected = {dependency_identity(row) for row in json.loads(scan["selected_dependencies_json"])}
+    reviewed = set()
+    for node in coverage.get("dependencies", {}).get("nodes", []):
+        if node.get("selected"):
+            if node["kind"] != "dependency" or node["status"] != "completed":
+                return set()
+            identity = dependency_identity(node)
+            if identity in reviewed:
+                return set()
+            reviewed.add(identity)
+    return reviewed if reviewed == selected else set()
+
+
+def finding_dependency(occurrence: sqlite3.Row) -> tuple[str, str, str, None, str] | None:
+    """Match a prior upgrade to the installed version in a selected scan."""
+    details = json.loads(occurrence["details_json"])
+    extensions = details.get("extensions", {})
+    dependency = extensions.get("dependency") if isinstance(extensions, dict) else None
+    if not isinstance(dependency, dict):
+        return None
+    try:
+        ecosystem, registry, package, _, version = dependency_identity(dependency)
+    except ValueError:
+        return None
+    return ecosystem, registry, package, None, version
+
+
+APPLICATION_IMPACT_SQL = """
+    CASE WHEN json_type(occurrences.details_json, '$.extensions.dependency') = 'object'
+    THEN CASE
+        WHEN json_extract(occurrences.details_json, '$.extensions.dependency.applicationImpact.status')
+            IN ('affected', 'not_affected', 'inconclusive')
+        THEN json_extract(occurrences.details_json, '$.extensions.dependency.applicationImpact.status')
+        ELSE 'inconclusive'
+    END
+    ELSE NULL END
+"""
+
+
 def finding_occurrence_rows(
     connection: sqlite3.Connection,
     scan_id: str,
@@ -1098,9 +1157,14 @@ def finding_occurrence_rows(
     query: str | None = None,
     severity: str | None = None,
     status: str | None = None,
+    application_impact: str | None = None,
 ) -> list[sqlite3.Row]:
     conditions, values = finding_occurrence_conditions(
-        scan_id, query=query, severity=severity, status=status
+        scan_id,
+        query=query,
+        severity=severity,
+        status=status,
+        application_impact=application_impact,
     )
     return connection.execute(
         f"""
@@ -1113,6 +1177,7 @@ def finding_occurrence_rows(
             occurrences.confidence,
             occurrences.remediation,
             occurrences.details_json,
+            {APPLICATION_IMPACT_SQL} AS application_impact,
             occurrences.created_at
         FROM finding_occurrences AS occurrences
         LEFT JOIN finding_triage AS triage ON triage.occurrence_id = occurrences.id
@@ -1140,12 +1205,16 @@ def finding_occurrence_conditions(
     query: str | None,
     severity: str | None,
     status: str | None,
+    application_impact: str | None = None,
 ) -> tuple[str, list[str]]:
     conditions = ["occurrences.scan_id = ?"]
     values = [scan_id]
     if severity is not None:
         conditions.append("occurrences.severity = ?")
         values.append(severity)
+    if application_impact is not None:
+        conditions.append(f"({APPLICATION_IMPACT_SQL}) = ?")
+        values.append(application_impact)
     if status is not None:
         conditions.append("COALESCE(triage.status, 'open') = ?")
         values.append(status)
