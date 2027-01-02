@@ -1039,20 +1039,18 @@ private to you by default.
 suffix, such as `results.previous-ab12cd34` for an output directory named
 `results`. If adding the suffix exceeds the filesystem's filename limit on POSIX,
 the archive uses a short sibling name starting with `.previous-` and a hash of the
-original filename. Both the configured output directory and `--output-dir` support
-this option. Use `--dry-run` to preview the move. The summary shows the saved
-directory. Use `scans` to list saved runs and `findings` to list their findings.
-You can export the archived results by the original scan ID.
+original filename. This works with configured output and `--output-dir`.
+Preview the move with `--dry-run`. The summary shows the archive directory.
+Use `scans` to list runs, `findings` to list findings, and the original scan ID
+to export archived results.
 
-If you deleted the results, use `--archive-existing` to reuse the empty directory.
-The previous scan stays in history, but you can no longer export its files by ID.
-If the results are temporarily unavailable, wait for them to return. If you moved
-them, restore them to the output directory before archiving.
+After deleting results, use `--archive-existing` to reuse the empty directory.
+The scan stays in history without exportable files. Wait for temporarily
+unavailable results or restore moved files before archiving.
 
-The CLI checks sibling archives for the previous scan ID in `scan-manifest.json`
-or, if that file is missing, in `findings.json`. It refuses reuse if the ID matches
-or it cannot read the ID from an existing file. If both files are missing, the CLI
-cannot detect a move.
+The CLI checks sibling archives for the previous scan ID in `scan-manifest.json`,
+falling back to `findings.json` only if the manifest is missing. A matching or
+unreadable ID blocks reuse. Without either file, the CLI cannot detect a move.
 
 Scans also attempt to write SARIF to `<scan-dir>/exports/results.sarif`. If that
 optional export fails, the scan can still complete. Use the

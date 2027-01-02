@@ -98,7 +98,10 @@ export function rebaseArchivePath(dir: string, archive: string, path: string) {
 }
 
 // A manual move leaves the database pointing at the empty output directory.
-function checkMovedResults(dir: string, scanId: string) {
+function checkMovedResults(db: DatabaseSync, dir: string, scanId: string) {
+  const artifacts = db.prepare("SELECT 1 FROM scan_artifacts WHERE scan_id=?");
+  if (!artifacts.get(scanId)) return;
+
   const parent = dirname(dir);
   for (const entry of readdirSync(parent, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
@@ -287,14 +290,8 @@ export function archiveTransaction<T extends SyncValue>(
       protectArchivePaths(db, dir, sibling, args.configuredState, fresh);
     if (fresh) return sibling;
     if (!sibling) {
-      if (
-        previous &&
-        !occupied &&
-        db
-          .prepare("SELECT 1 FROM scan_artifacts WHERE scan_id=? LIMIT 1")
-          .get(previous.id)
-      )
-        checkMovedResults(dir, String(previous.id));
+      if (previous && !occupied)
+        checkMovedResults(db, dir, String(previous.id));
       if (args.confirmOutput) confirmChange(dir);
       requireScanDirectory(dir);
       sibling = archiveDestination(dir);

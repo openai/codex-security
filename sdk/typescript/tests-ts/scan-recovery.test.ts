@@ -58,7 +58,7 @@ async function startDraftScan() {
   await copyRegisteredDraft(scanDir, scanId);
   const run = (command: string, ...args: string[]) =>
     workbench([command, "--scan-id", scanId, ...args]);
-  return { ...f, scanId, run };
+  return { ...f, scanId, run, args };
 }
 
 test("preserves recorded artifact paths when archiving a completed scan", async () => {
@@ -78,10 +78,7 @@ test("preserves recorded artifact paths when archiving a completed scan", async 
   const archived = scanDir + ".previous-fixture";
   await rename(scanDir, archived);
   await mkdir(scanDir, { mode: 0o700 });
-  const registration = [
-    ...scanRegistrationArguments(fixture.repository, scanDir),
-    "--archive-existing",
-  ];
+  const registration = [...fixture.args, "--archive-existing"];
 
   const refusesReuse = () =>
     expect(fixture.workbench(registration)).rejects.toThrow(archived);
@@ -115,15 +112,13 @@ test("preserves recorded artifact paths when archiving a completed scan", async 
 });
 
 test("--archive-existing reuses an output directory after its results were deleted", async () => {
-  const fixture = await startDraftScan();
-  await fixture.run("complete-scan");
-  const { repository, scanDir, scanId, workbench } = fixture;
+  const { scanDir, scanId, workbench, run, args } = await startDraftScan();
+  await run("complete-scan");
   await rm(scanDir, { recursive: true });
   await copyCompletedScanFixture(scanDir + ".previous-other", "completed-scan");
   await mkdir(scanDir + ".previous-notes", { mode: 0o700 });
   await mkdir(scanDir, { mode: 0o700 });
 
-  const args = scanRegistrationArguments(repository, scanDir);
   await expect(workbench(args)).rejects.toThrow("--archive-existing");
   const next = await workbench([...args, "--archive-existing"]);
   const archived = next["archivedScanDir"] as string;
