@@ -554,7 +554,7 @@ export async function mergeBatch(
       ),
       priorTargets,
       records,
-      repairs ?? new Map(),
+      repairs ?? new Map<number, number[] | undefined>(),
       sources,
       compare,
       (error) => {
