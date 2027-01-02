@@ -535,6 +535,9 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       if (
         artifactServer &&
         artifactContext &&
+        // command/exec is local-only. The shared Windows executor disables
+        // local execution, so it cannot verify a scratch grant.
+        !runtimeSettings.artifactEnvironmentId &&
         discovery?.artifactContext?.layout === "worker" &&
         (parentSandbox.filesystemRootWritable ||
           parentSandbox.filesystemWriteRules)

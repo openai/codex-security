@@ -263,6 +263,50 @@ try {
     }, null);
   });
 
+  await test("a worker on the shared Windows executor cannot use a local scratch probe", async () => {
+    await withWorkerFixture(async ({ root, markerPath }, prompt, output) => {
+      const repoRoot = path.join(root, "target");
+      const config = path.join(root, "deep.toml");
+      await mkdir(repoRoot);
+      await writeFile(prompt, "Review.");
+      await writeFile(
+        config,
+        stringifyToml({
+          worker_runtime: { artifact_environment_id: "windows" },
+        }),
+      );
+      const restore = replaceEnvironment({
+        CODEX_SECURITY_CONFIG_PATH: path.join(root, "config.toml"),
+        CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: config,
+      });
+      try {
+        const executor = new CodexSdkWorkerExecutor({
+          parentSandbox: {
+            filesystemDenies: [],
+            filesystemWriteRules: [{ path: root, access: "write" }],
+          },
+          artifactContext: { pluginRoot: root, repoRoot, scanId: randomUUID() },
+        });
+        for (const resumeThreadId of [undefined, "resume"]) {
+          await executor.run(
+            workerRequest(prompt, output, {
+              resumeThreadId,
+              artifactContext: { root: output, layout: "worker" },
+            }),
+          );
+          const { argv, stdin } = await readJson(markerPath);
+          assertReadOnlyWorkerPolicy(argv);
+          assert.match(stdin, /No authorized scratch directory/u);
+          await assert.rejects(fs.stat(path.join(root, "scratch")), {
+            code: "ENOENT",
+          });
+        }
+      } finally {
+        restore();
+      }
+    }, null);
+  });
+
   await test("a completed probe denial retries private temporary storage before falling back to read-only", async () => {
     await withWorkerFixture(async ({ root, markerPath }, prompt, workers) => {
       const output = path.join(workers, "worker-one", "output");
