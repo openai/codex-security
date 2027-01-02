@@ -286,12 +286,11 @@ export async function writeExportFile(
       } else await rename(stage, destination);
     } finally {
       try {
-        if (
-          same(
-            await file.stat(metadata),
-            await lstat(stage, metadata).catch(missing),
-          )
-        )
+        const identity = await file.stat(metadata);
+        // On Windows, unlinking an open staging name can leave the published
+        // hard link locked against a later replacement.
+        if (process.platform === "win32" && noClobber) await file.close();
+        if (same(identity, await lstat(stage, metadata).catch(missing)))
           await unlink(stage);
       } finally {
         await file.close();

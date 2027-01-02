@@ -56,9 +56,7 @@ test.each([
     const override = result.launch.args.findLast((arg: string) =>
       arg.startsWith("model_providers="),
     );
-    if (explicit)
-      expect(parseToml(override)["model_providers"]).toEqual(expected);
-    else expect(override).toBeUndefined();
+    expect(override).toBeUndefined();
     expect(result.requests.map((request) => request.method)).not.toContain(
       "account/login/start",
     );

@@ -19,25 +19,10 @@ import {
   withCheckout,
   withJudge,
 } from "../src/multi-pass/workspace.js";
-import { gitText } from "./support/shell.js";
+import { git } from "./git-fixture.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "multi pass role ");
-
-function git(cwd: string, ...args: string[]) {
-  return gitText(
-    ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args],
-    {
-      cwd,
-      env: {
-        ...process.env,
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: "/dev/null",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  ).trim();
-}
 
 async function fixture(
   format = "sha1",
@@ -99,7 +84,7 @@ async function reviewCachedAndFresh(
   return patch;
 }
 
-test("solvers and judges can read the history of a shallow clone", async () => {
+test("solvers, reviewers and judges can read the history of a shallow clone", async () => {
   const source = await fixture();
   git(source.repository, "commit", "--allow-empty", "-qm", "latest");
   const clone = join(await temporaryDirectory(), "clone");
@@ -113,16 +98,37 @@ test("solvers and judges can read the history of a shallow clone", async () => {
   );
   source.repository = clone;
   source.commit = git(clone, "rev-parse", "HEAD");
-  await withCheckout(source, undefined, async (repo) => {
+  const checkHistory = async (repo: string) => {
     expect(git(repo, "log", "--format=%s")).toBe("latest");
-  });
+  };
+  await reviewCachedAndFresh(
+    { ...source },
+    async (repo) => {
+      await checkHistory(repo);
+      await writeFile(join(repo, "target.txt"), "new");
+    },
+    checkHistory,
+  );
   const linked = join(dirname(clone), "linked");
   git(clone, "worktree", "add", "--quiet", "--detach", linked);
-  source.repository = linked;
-  await withJudge(source, {}, async (directory, _patches, base) => {
-    const [, ...command] = base.inspection_command.split(" ");
-    expect(git(directory, ...command)).toContain(base.tree);
-  });
+  const cached = { ...source, cache: {} };
+  await withCheckout(
+    cached,
+    undefined,
+    async (repo, capture) => {
+      await checkHistory(repo);
+      expect(await capture()).toBe("");
+    },
+    "solver",
+    1,
+  );
+  for (const workspace of [cached, { ...source, repository: linked }])
+    await withJudge(workspace, {}, async (directory, _patches, base) => {
+      const [, ...command] = base.inspection_command.split(" ");
+      expect(git(directory, ...command)).toBe(
+        `MULTI_PASS_PATCH_TREE base ${base.tree}`,
+      );
+    });
 });
 
 test.each(["symlink", "dangling symlink", "hard link", "directory"])(

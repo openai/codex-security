@@ -16,7 +16,7 @@ import { dependencies } from "./cli-fixtures.js";
 import { copyCredentialTestPlugin } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import { nativeLogin, signIn } from "./support/native-login.js";
-import { captureCli } from "./support/cli-run.js";
+import { createCliTest } from "./support/cli-run.js";
 import { nativeSkillEnvironment } from "./support/native-skill.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
@@ -161,7 +161,7 @@ describe.each(["linked", "copied"])("with a %s Codex login", (kind) => {
       const { environment, home, login, codexLogin, ready } = await imported();
       const logout = operation === "logout";
       const before = await read(codexLogin);
-      const cli = captureCli(main, "stderr");
+      const { runCli, stderr } = createCliTest(main);
       const deps = dependencies({
         environment,
         // Native login and logout both revoke the login that they find here.
@@ -170,15 +170,16 @@ describe.each(["linked", "copied"])("with a %s Codex login", (kind) => {
           return 0;
         },
       });
-      const code = await cli.run([logout ? "logout" : "login"], deps);
-      expect(code, cli.text()).toBe(0);
+      const code = await runCli([logout ? "logout" : "login"], deps);
+      expect(code, stderr.text()).toBe(0);
       expect(await read(codexLogin)).toBe(before);
       for (const name of await readdir(home))
         if (name.endsWith(".json"))
           expect(await read(join(home, name))).not.toContain("token");
       // Only a cancelled sign-in can import the Codex login again.
       expect(await ready()).toBe(!logout);
-      if (logout) expect(cli.text()).toContain("Codex keeps its own sign-in");
+      if (logout)
+        expect(stderr.text()).toContain("Codex keeps its own sign-in");
       else expect(await tokenIn(login)).toBe("token-1");
     },
   );

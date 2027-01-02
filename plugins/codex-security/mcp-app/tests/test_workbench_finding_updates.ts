@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importPluginSource } from "./import-module.ts";
@@ -124,27 +124,12 @@ test(
   "hosted scans have no local feed and only hosted Standard preserves the first thread",
   linux,
   async (t) => {
-    const { command, targetPath, scanRoot } = await createRepositoryHistory(t);
+    const { command, registerScan } = await createRepositoryHistory(t);
     for (const kind of ["refs", "repository"]) {
-      const scanDir = join(scanRoot, kind);
-      await mkdir(scanDir, { recursive: true, mode: 0o700 });
-      const { scanId } = await command(
-        "register-cli-scan",
-        {
-          repository: targetPath,
-          scanDir,
-          registrationJsonStdin: true,
-        },
-        JSON.stringify({
-          hosted: true,
-          recipe: {
-            repository: targetPath,
-            mode: "standard",
-            config: {},
-            target: { kind, paths: [], base: "HEAD", head: "HEAD" },
-          },
-        }),
-      );
+      const { scanId } = await registerScan(kind, {
+        hosted: true,
+        recipe: { target: { kind, paths: [], base: "HEAD", head: "HEAD" } },
+      });
       await assert.rejects(command(list, { scanId }), /available for local/);
       await command("set-scan-thread", { scanId, threadId: "first" });
       const { threadId } = await command("set-scan-thread", {

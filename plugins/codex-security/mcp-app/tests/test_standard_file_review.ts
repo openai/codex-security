@@ -1,5 +1,5 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import fs, { existsSync } from "node:fs";
 import {
@@ -30,8 +30,7 @@ const { scanWriteCommand } = await importPluginSource(
 
 async function setup(t: TestContext, gitRepo = true, subdirectory = false) {
   const f = await createWorkbenchFixture(t);
-  const git = (...args: string[]) =>
-    execFileSync("git", args, { cwd: f.targetPath });
+  const git = (...args: string[]) => fixtureGit(f.targetPath, args);
   if (gitRepo) {
     git("init", "-q");
     git("config", "core.autocrlf", "false");
@@ -41,16 +40,7 @@ async function setup(t: TestContext, gitRepo = true, subdirectory = false) {
   await mkdir(src, { recursive: true });
   function commit() {
     git("add", ".");
-    git(
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=test@example.invalid",
-      "commit",
-      "--no-gpg-sign",
-      "-qm",
-      "Review inputs",
-    );
+    git("commit", "--no-gpg-sign", "-qm", "Review inputs");
   }
   async function register(...excludePaths: string[]) {
     if (gitRepo) commit();

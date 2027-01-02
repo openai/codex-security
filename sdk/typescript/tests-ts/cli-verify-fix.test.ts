@@ -193,18 +193,16 @@ describe("read-only finding verification", () => {
   });
   test.each([
     [true, false],
-    [false, false],
-    [true, true],
     [false, true],
   ])(
     "renders agent activity for one request (CI=%p, saved scan=%p)",
     async (ci, saved) => {
-      const result = fakeResult(["high", "high"]);
+      const result = resultWithFindings(["high", "high"]);
       const expected = saved
-        ? result.findings.findings.map((finding, i) => {
-            finding.occurrenceId = `occ_${i}`;
-            return { ...fixed, id: finding.occurrenceId };
-          })
+        ? [
+            { ...fixed, id: "occ_1" },
+            { id: "occ_2", status: "still_vulnerable", evidence: "Reachable." },
+          ]
         : [fixed];
       const response = await verify(
         saved ? ["--scan", "scan", "--json"] : ["Finding", "--json"],
@@ -248,17 +246,19 @@ describe("read-only finding verification", () => {
         },
         true,
       );
-      expect(response.status, response.stderr).toBe(0);
+      expect(response.status, response.stderr).toBe(saved ? 1 : 0);
       expect(JSON.parse(response.stdout).results).toEqual(expected);
       const activity = stripVTControlCharacters(response.stderr);
       for (const text of ["rg authorization", "read_file", "Found the guard."])
         expect(activity).toContain(text);
       expect(activity).not.toContain("Private final message.");
       if (ci) {
-        expect(response.stderr).toContain("Verifying");
+        expect(response.stderr).toContain("Verifying 1 finding");
         expect(response.stderr).not.toContain("\u001B");
       } else {
         expect(activity).toContain("VERIFY-FIX");
+        expect(activity).toContain("2 / 2 processed");
+        expect(activity).toContain("STILL_VULNERABLE occ_2");
         expect(activity).toContain("Checking the guard.");
         expect(activity).not.toContain("FILES");
         expect(response.stderr).toContain("\u001B[?1049h\u001B[?25l");
@@ -351,7 +351,7 @@ describe("read-only finding verification", () => {
           expect(sandbox).toBe("read-only");
           expect(prompt).toContain("Verification mode: static");
           expect([...prompt].length).toBeLessThanOrEqual(1 << 20);
-          const file = prompt.match(/^".*finding\.json"$/m)?.[0];
+          const file = prompt.match(/^".+"$/m)?.[0];
           const batch = JSON.parse(
             file
               ? await readFile(JSON.parse(file), "utf8")

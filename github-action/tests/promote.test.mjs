@@ -4,7 +4,13 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { distributionFiles, promote, record } from '../scripts/promote.mjs';
+import { promote, record } from '../scripts/promote.mjs';
+
+// The release job commits six files and attaches the manifest and SBOM.
+const published = [
+  'package.json', 'package-lock.json', 'runtime/package.json', 'runtime/package-lock.json',
+  'dist/index.cjs', 'dist/post.cjs', 'build/release-manifest.json', 'build/sbom.cdx.json',
+];
 
 const context = {
   RELEASE_VERSION: '99.1.2',
@@ -21,7 +27,7 @@ async function fixture(t) {
   await mkdir(target);
   const payload = join(root, 'distribution.json');
   const source = join(root, 'source');
-  for (const name of distributionFiles) {
+  for (const name of published) {
     const path = join(source, name);
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, `\uFEFFverified ${name} 🚀\r\n`);
@@ -33,15 +39,14 @@ async function fixture(t) {
 test('promotes the independently verified payload on a failed-job retry', async t => {
   const { source, target, payload, digest } = await fixture(t);
   const retry = { ...context, GITHUB_RUN_ATTEMPT: '3', VERIFIED_RUN_ATTEMPT: '2' };
+  await mkdir(join(target, 'dist'));
+  await writeFile(join(target, 'dist/post.cjs'), 'previous cleanup');
   await promote(digest, payload, target, retry);
-  for (const name of distributionFiles) {
-    assert.deepEqual(await readFile(join(target, name)), await readFile(join(source, name)));
+  for (const name of published) {
+    assert.deepEqual(await readFile(join(target, name)), await readFile(join(source, name)), name);
   }
-  assert.equal(await record(target, payload, retry), digest);
-});
-
-test('rejects invalid UTF-8 in a built file before recording its digest', async t => {
-  const { source } = await fixture(t);
+  assert.equal(await record(target, undefined, retry), digest);
+  // The verifier must also refuse a digest for malformed UTF-8.
   await writeFile(join(source, 'dist/index.cjs'), Buffer.from([0xff]));
   await assert.rejects(record(source, undefined, context), { code: 'ERR_ENCODING_INVALID_ENCODED_DATA' });
 });
@@ -76,7 +81,7 @@ test('rejects invalid file contents before replacing any checkout files', async 
     const bytes = JSON.stringify(document);
     await writeFile(payload, bytes);
     const digest = createHash('sha256').update(bytes).digest('hex');
-    await assert.rejects(promote(digest, payload, target, context));
+    await assert.rejects(promote(digest, payload, target, context), /Invalid encoding for build\/sbom\.cdx\.json/);
     assert.equal(await readFile(first, 'utf8'), 'original');
   }
 });
