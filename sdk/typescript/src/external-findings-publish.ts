@@ -95,7 +95,11 @@ import {
   hostedRepositoryUrlKey,
   normalizeHostedGitRepositoryUrl,
 } from "./hosted-git-repository.js";
-import { trivyRemoteKey, trivyRepositoryUrl } from "./trivy-findings.js";
+import {
+  trivyRemoteKey,
+  trivyRepositoryUrl,
+  trivySourcePositions,
+} from "./trivy-findings.js";
 import { hostedRepositoryUrl } from "./hosted-scanner-http.js";
 import { endorRepositoryUrls } from "./endor-findings.js";
 import {
@@ -986,7 +990,10 @@ function normalizedPublicationInput(
   checkFindingProvider(current, provider);
   return {
     current,
-    sourcePositions: getOpenGrepSourcePositions(ownData(input, "findings")),
+    sourcePositions:
+      provider === "trivy"
+        ? trivySourcePositions(current)
+        : getOpenGrepSourcePositions(ownData(input, "findings")),
   };
 }
 

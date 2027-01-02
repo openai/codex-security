@@ -8,6 +8,7 @@ import {
 import { normalizeEndorFindings } from "./endor-findings.js";
 import {
   validateExternalEvidence,
+  validateExternalEvidenceJson,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import type { StoredExternalFinding } from "./external-findings-local.js";
@@ -44,18 +45,27 @@ function* nativeReaders(
     isRecord(data["result"]) &&
     typeof data["scanRoot"] === "string"
   ) {
+    // Cloud can trim typed locations, but must keep the native matches.
+    // A saved JSON round trip has already expanded any shared packages.
+    validateExternalEvidenceJson(data, "cloud");
     const root = data["scanRoot"];
+    const additional = data["additional_matches"];
+    const matches = [data, ...(Array.isArray(additional) ? additional : [])];
     const input = {
       ...data["report"],
-      Results: [
-        {
-          ...data["result"],
-          Vulnerabilities: [data["vulnerability"]],
-          Packages: data["package"] ? [data["package"]] : [],
-        },
-      ],
+      Results: matches.filter(isRecord).map((match) => ({
+        ...(isRecord(match["result"]) ? match["result"] : {}),
+        Vulnerabilities: [match["vulnerability"]],
+        Packages: match["package"] ? [match["package"]] : [],
+      })),
     };
-    yield (target) => normalizeTrivyFindings(input, target, root);
+    yield (target) => {
+      const projected = normalizeTrivyFindings(input, target, root);
+      // Publish the complete reviewed occurrence or report why it cannot fit.
+      const [excluded] = projected.excluded;
+      if (excluded) throw new Error(excluded.reason);
+      return projected;
+    };
   }
   const url = data["sourceRepositoryUrl"];
   if (typeof url !== "string") return;

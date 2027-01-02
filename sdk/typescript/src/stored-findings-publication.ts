@@ -13,6 +13,7 @@ import {
   type LocalExternalFindingSelection,
   type LocalFindingReceipt,
   type LocalExternalImportDependencies,
+  type SelectedLocalExternalFindings,
   type StoredExternalFinding,
 } from "./external-findings-local.js";
 import {
@@ -31,6 +32,7 @@ import {
   type ExternalFindings,
   type ExternalSourceRepository,
 } from "./external-findings.js";
+import { trivySourcePositions } from "./trivy-findings.js";
 import { projectStoredFinding } from "./stored-finding-projection.js";
 
 type Dependencies = ExternalPublicationDependencies &
@@ -39,7 +41,6 @@ type Reference = Pick<
   StoredExternalFinding,
   "id" | "version" | "provider" | "sourceKey" | "sourceFindingId"
 >;
-type Metadata = Pick<ExternalFindings, "read" | "excluded" | "report">;
 
 export interface StoredFindingsPublicationGroup {
   /** Prepare this selection again to resume the same reviewed source in another process. */
@@ -68,7 +69,7 @@ function cloudSelection(
   rows: StoredExternalFinding[],
   sourceRepositories: readonly ExternalSourceRepository[],
   inspectorMap: ReadonlyMap<string, string> | undefined,
-  metadata?: Metadata,
+  metadata?: SelectedLocalExternalFindings,
 ): ExternalFindings {
   const selected: ExternalFindings = {
     read: metadata?.excluded.length ?? 0,
@@ -81,6 +82,10 @@ function cloudSelection(
         : undefined),
   };
   const nextPosition = sourcePositionCounter(selected.excluded);
+  const trivy =
+    rows[0]?.provider === "trivy" && metadata
+      ? trivySourcePositions(metadata)
+      : undefined;
   for (const row of rows) {
     const projection = projectStoredFinding(
       row,
@@ -88,6 +93,13 @@ function cloudSelection(
       inspectorMap,
     );
     selected.findings.push(...projection.findings);
+    if (trivy) {
+      const positions = trivy.get(row.sourceFindingId)!;
+      for (const item of projection.excluded)
+        for (const position of positions)
+          selected.excluded.push({ ...item, position });
+      continue;
+    }
     selected.read += projection.read;
     const positions = Array.from({ length: projection.read }, nextPosition);
     for (const item of projection.excluded)
@@ -172,7 +184,7 @@ function prepareSource(
   options: { repository: string; provider: Provider; sourceKey: string },
   dependencies: Dependencies,
   workbench: WorkbenchPublication,
-  metadata?: Metadata,
+  metadata?: SelectedLocalExternalFindings,
 ) {
   const references = [...(dependencies.sourceRepositories ?? [])];
   let inspectorProjectMap: Map<string, string> | undefined;
@@ -241,6 +253,7 @@ async function prepareGroups(
 ) {
   const { importId } = selection;
   const stored = await selectLocalExternalFindings(selection, dependencies);
+  const skipped = new Set(stored.excluded.map((item) => item.position));
   const groups: StoredFindingsPublicationGroup[] = [];
   const excluded: StoredFindingsPublication["excluded"] = [];
   const bySource = Map.groupBy(stored.findings, ({ provider, sourceKey }) =>
@@ -323,9 +336,12 @@ async function prepareGroups(
     const accepted = new Set(
       projected.findings.map((f) => localId(f.source_finding_id)),
     );
-    const reasons = new Map(
-      projected.excluded.map((f) => [f.source_finding_id, f.reason]),
-    );
+    // An invalid input row can share an ID with a saved occurrence. Only a
+    // new Cloud exclusion explains why that stored version was left out.
+    const reasons = new Map<string | null, string>();
+    for (const item of projected.excluded)
+      if (!skipped.has(item.position))
+        reasons.set(item.source_finding_id, item.reason);
     for (const row of rows) {
       if (!accepted.has(row.sourceFindingId))
         excluded.push({

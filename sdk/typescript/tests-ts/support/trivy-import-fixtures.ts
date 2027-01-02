@@ -83,3 +83,26 @@ export function trivyReportWithManyLocations() {
   report.Results.push(repeated);
   return report;
 }
+
+export function trivyReportWithTwoVersions() {
+  const report = trivyReport();
+  const result = report.Results[0]!;
+  const [vuln] = result.Vulnerabilities;
+  const [pkg] = result.Packages;
+  const PkgID = "@example/package@2.0.0";
+  const identifier = { PURL: "pkg:npm/%40example/package@2.0.0", UID: "2" };
+  result.Vulnerabilities.push({
+    ...vuln!,
+    PkgID,
+    PkgIdentifier: identifier,
+    InstalledVersion: "2.0.0",
+  });
+  result.Packages.push({
+    ...pkg!,
+    ID: PkgID,
+    Version: "2.0.0",
+    Identifier: identifier,
+    Locations: [{ StartLine: 40, EndLine: 45 }],
+  });
+  return report;
+}

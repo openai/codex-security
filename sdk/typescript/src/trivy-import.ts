@@ -97,6 +97,7 @@ export function isTrivyReportHeader(report: Record<string, unknown>): boolean {
     Object.keys(report).every(
       (field) =>
         trivyHeaderFields.includes(field) ||
+        field === "trivySourceIds" ||
         ["ArtifactName", "Trivy", "Metadata", "Results"].includes(field),
     )
   );

@@ -101,6 +101,7 @@ import { normalizeInspectorFindings } from "../src/inspector-findings.js";
 import {
   trivyReport,
   trivyReportWithManyLocations,
+  trivyReportWithTwoVersions,
   trivyRepositoryHeader,
 } from "./support/trivy-import-fixtures.js";
 import {
@@ -108,6 +109,7 @@ import {
   type LocalExternalFindingSelection,
   type StoredExternalFinding,
 } from "../src/external-findings-local.js";
+import { prepareStoredImportPublication } from "../src/stored-findings-publication.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
 import {
   collectSelectedSemgrepGuardianFindings,
@@ -6163,6 +6165,127 @@ test("repository severity exclusions identify every original OpenGrep trace", as
     expect(selection.excluded[2]).toEqual(parsed.excluded[0]);
   }
   expect(f.posts).toHaveLength(0);
+});
+
+test("repository severity exclusions identify every affected version in a Trivy report", async () => {
+  const report = trivyReportWithTwoVersions();
+  const { Vulnerabilities } = report.Results[0]!;
+  const other = { ...Vulnerabilities[0]!, VulnerabilityID: "CVE-2099-0002" };
+  Vulnerabilities.splice(1, 0, other);
+  for (const row of Vulnerabilities) row.Severity = "LOW";
+  const f = await trivyCloud(report);
+  f.state.catalogHeaders["Codex-Security-Repository-Import-Severities"] =
+    "high";
+  const parsed = normalizeTrivyFindings(report, "cloud", ".");
+  const [versions, single] = parsed.findings;
+  await using local = await storedPublicationFixture(f);
+  const { importId } = await local.store("trivy", parsed);
+  for (const load of [
+    f.fileImport,
+    () => f.selected(structuredClone(parsed)),
+    () => f.selected(JSON.parse(JSON.stringify(parsed))),
+    () =>
+      prepareStoredImportPublication(
+        { repository: local.repository, importId: importId! },
+        options,
+        local.deps,
+      ),
+  ]) {
+    const failure = await load().catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(NoPublishableFindingsError);
+    const { selection, summary } = failure as NoPublishableFindingsError;
+    expect(summary).toContain("3 read, 3 excluded");
+    expect(
+      selection.excluded.map((row) => [row.position, row.source_finding_id]),
+    ).toEqual([
+      [1, versions!.source_finding_id],
+      [2, single!.source_finding_id],
+      [3, versions!.source_finding_id],
+    ]);
+  }
+  // The last version cannot be assigned to the other advisory, even if both IDs remain.
+  const first = versions!.source_finding_id;
+  const second = single!.source_finding_id;
+  for (const ids of [
+    [first, second, second],
+    [first, first, first],
+  ]) {
+    parsed.report!["trivySourceIds"] = ids;
+    const missing = "Missing Trivy source positions";
+    await expect(f.selected(parsed)).rejects.toThrow(missing);
+    await expect(local.store("trivy", parsed)).rejects.toThrow(missing);
+  }
+  expect(f.posts).toHaveLength(0);
+});
+
+test("Cloud cannot publish only the smaller sibling of a stored critical Trivy match", async () => {
+  const report = trivyReportWithTwoVersions();
+  const rows = report.Results[0]!.Vulnerabilities;
+  // The location limit can be projected away. Report the remaining size error.
+  report.Results[0]!.Packages[1]!.Locations = Array.from(
+    { length: 100 },
+    (_, i) => ({ StartLine: i + 40, EndLine: i + 40 }),
+  );
+  Object.assign(rows[1]!, {
+    Severity: "CRITICAL",
+    Custom: "x".repeat(270 * 1024),
+  });
+  rows.splice(1, 0, { ...rows[0]!, VulnerabilityID: "CVE-2099-0002" });
+  const f = await trivyCloud(report);
+  await using local = await storedPublicationFixture(f);
+  const parsed = normalizeTrivyFindings(report, "local", ".");
+  const [group, other] = parsed.findings;
+  expect(group!.evidence.severity).toBe("critical");
+  const { importId } = await local.store("trivy", parsed);
+  for (const { preview } of [
+    await f.fileImport(),
+    await local.group(importId!),
+  ]) {
+    expect(preview.read).toBe(3);
+    expect(preview.findings).toEqual([other!]);
+    expect(preview.excluded).toEqual(
+      [1, 3].map((position) => ({
+        position,
+        source_finding_id: group!.source_finding_id,
+        reason: expect.stringContaining("256 KiB"),
+      })),
+    );
+  }
+  expect(f.posts).toHaveLength(0);
+});
+
+test("stored Trivy exclusions distinguish a rejected input row from its oversized siblings", async () => {
+  const report = trivyReportWithTwoVersions();
+  const rows = report.Results[0]!.Vulnerabilities;
+  const invalid = { ...rows[0]!, PrimaryURL: "https://user@example.invalid" };
+  for (const row of rows)
+    Object.assign(row, { Custom: "x".repeat(150 * 1024) });
+  rows.push(invalid);
+  const cloud = await trivyCloud(report);
+  await using local = await storedPublicationFixture(cloud);
+  for (const position of [3, 1]) {
+    const saved = await local.store(
+      "trivy",
+      normalizeTrivyFindings(report, "local", "."),
+    );
+    expect(saved.excluded).toMatchObject([
+      { position, reason: expect.stringMatching(/credential/i) },
+    ]);
+    const result = await local.prepare({
+      repository: local.repository,
+      importId: saved.importId!,
+    });
+    expect(result.groups).toHaveLength(0);
+    expect(result.excluded).toMatchObject([
+      {
+        id: saved.findings[0]!.id,
+        version: saved.findings[0]!.version,
+        reason: expect.stringContaining("256 KiB"),
+      },
+    ]);
+    rows.reverse();
+  }
+  expect(cloud.state.catalogReads).toBe(0);
 });
 
 test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading", async () => {
