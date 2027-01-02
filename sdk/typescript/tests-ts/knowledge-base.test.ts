@@ -389,6 +389,15 @@ test.each([
     "Access reviews run quarterly.\nAside\nRecord each review.\nFramed note\nNext paragraph\n",
   ],
   [
+    "a drop cap in a field result spanning paragraphs",
+    '<w:p><w:pPr><w:framePr w:dropCap="drop"/></w:pPr>' +
+      '<w:r><w:fldChar w:fldCharType="begin"/><w:instrText> REF rule </w:instrText>' +
+      '<w:fldChar w:fldCharType="separate"/><w:t>A</w:t></w:r></w:p>' +
+      '<w:p><w:r><w:t>ccess</w:t><w:fldChar w:fldCharType="end"/></w:r></w:p>' +
+      "<w:p><w:r><w:t>Void</w:t></w:r></w:p>",
+    "Access\nVoid\n",
+  ],
+  [
     "drop caps at table and cell boundaries",
     '<w:p><w:pPr><w:framePr w:dropCap="drop"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>' +
       '<w:tbl><w:tr><w:tc><w:p><w:pPr><w:framePr w:dropCap="drop"/></w:pPr><w:r><w:t>B</w:t></w:r></w:p></w:tc>' +

@@ -399,10 +399,38 @@ async function extractDocx(
     const document = await readDocxPart(bytes, signal);
     signal?.throwIfAborted();
     const xml = decodeText(path, document, xmlEncoding(document));
+    // Defer paragraph breaks until we know which field results are visible.
+    type Frame = "initial" | "ordinary";
+    type Run = string | { frame?: Frame } | null | Run[];
+    const render = (runs: Run[]) => {
+      const paragraphs: string[] = [];
+      let initial: number | undefined;
+      let line = "";
+      const stack = [runs.values()];
+      while (stack.length) {
+        const { value, done } = stack.at(-1)!.next();
+        if (done) stack.pop();
+        else if (Array.isArray(value)) stack.push(value.values());
+        else if (typeof value === "string") line += value;
+        else if (value === null) initial = undefined;
+        else {
+          // Skip ordinary frames. An unpaired initial keeps its own paragraph.
+          if (value.frame === "initial") initial = paragraphs.length;
+          else if (!value.frame && initial !== undefined) {
+            line = paragraphs.splice(initial, 1)[0] + line;
+            initial = undefined;
+          }
+          paragraphs.push(line);
+          line = "";
+        }
+      }
+      paragraphs.push(line);
+      return paragraphs.join("\n");
+    };
     // A text box starts a story. Field markers cannot cross story boundaries.
-    const scopes: (
-      { story: string[] } | { literal: string[]; result?: string[] }
-    )[] = [{ story: [] }];
+    const scopes: ({ story: Run[] } | { literal: Run[]; result?: Run[] })[] = [
+      { story: [] },
+    ];
     const parser = new SaxesParser();
     const positions = new Set(["align", "posOffset"]);
     const drawingLayout = new Map([
@@ -432,8 +460,7 @@ async function extractDocx(
       wordName?: string;
       hidden?: boolean;
       deletedBreak?: boolean;
-      frame?: "initial" | "ordinary";
-      start?: { target: string[]; index: number };
+      frame?: Frame;
       ignored?: boolean;
       layout: boolean;
     }[] = [];
@@ -458,26 +485,21 @@ async function extractDocx(
     };
     const isEnabled = (value: string) =>
       !["0", "false", "off"].includes(value.trim());
-    const output = () => {
+    const append = (value: Run) => {
       const scope = scopes.at(-1)!;
-      if ("story" in scope) return scope.story;
-      return scope.result ?? (instructionText ? undefined : scope.literal);
+      if ("story" in scope) scope.story.push(value);
+      else if (scope.result) scope.result.push(value);
+      else if (!instructionText) scope.literal.push(value);
     };
-    const append = (value: string) => output()?.push(value);
     const finishStory = () => {
       let scope = scopes.pop()!;
       while (!("story" in scope)) {
         // Unclosed fields retain ordinary runs as well as results.
-        append(scope.literal.join("") + (scope.result?.join("") ?? ""));
+        append(scope.literal);
+        if (scope.result) append(scope.result);
         scope = scopes.pop()!;
       }
-      return scope.story.join("");
-    };
-    // A content control can wrap the next paragraph without starting a new story.
-    const initials = new WeakMap<string[], { index: number; text: string }>();
-    const clearInitial = () => {
-      const target = output();
-      if (target) initials.delete(target);
+      return render(scope.story);
     };
     parser.on("attribute", ({ name, value }) => {
       if (name !== "xmlns" && !name.startsWith("xmlns:")) return;
@@ -510,11 +532,9 @@ async function extractDocx(
         (localName === "sdtContent" && placeholders.at(-1)) ||
         // A hidden text box belongs to a separate field scope.
         (parent?.hidden && localName === "txbxContent");
-      const target = wordName === "p" ? output() : undefined;
       elements.push({
         wordName,
         ignored,
-        start: target && { target, index: target.length },
         hidden: parent?.hidden,
         layout: drawingLayout.get(uri)?.has(localName) ?? false,
       });
@@ -525,7 +545,7 @@ async function extractDocx(
         placeholders[placeholders.length - 1] = isEnabled(
           wordAttribute(attributes, "val"),
         );
-      if (wordName === "tbl") clearInitial();
+      if (wordName === "tbl") append(null);
       if (wordName === "framePr" && parent?.wordName === "pPr") {
         const paragraph = elements.at(-3);
         if (paragraph?.wordName === "p") {
@@ -552,7 +572,7 @@ async function extractDocx(
         else if (type === "separate") scope.result ??= [];
         else if (type === "end") {
           scopes.pop();
-          if (scope.result) append(scope.result.join(""));
+          if (scope.result) append(scope.result);
         }
       } else if (localName === "br" || localName === "cr") append("\n");
       else if (localName === "tab" || localName === "ptab") append("\t");
@@ -571,31 +591,13 @@ async function extractDocx(
       if (localName === "sdt") placeholders.pop();
       if (localName === "txbxContent") append(finishStory());
       if (localName === "instrText") instructionText = false;
-      if (element?.wordName === "tc") clearInitial();
-      // Keep the initial's break until a non-frame paragraph can accept it.
-      if (element?.start) {
-        const { target, index } = element.start;
-        if (
-          element.frame === "initial" &&
-          target === output() &&
-          !element.deletedBreak
-        ) {
-          const text = target.splice(index).join("");
-          initials.set(target, { index, text });
-          target.push(text + "\n");
-          return;
-        }
-        const initial = initials.get(target);
-        if (!element.frame && initial) {
-          initials.delete(target);
-          if (!isSelfClosing) {
-            target.splice(index, 0, initial.text);
-            target.splice(initial.index, 1);
-          }
-        }
-      }
-      if (!isSelfClosing && localName === "p" && !element?.deletedBreak)
-        append("\n");
+      if (
+        element?.wordName === "tc" ||
+        (element?.wordName === "p" && isSelfClosing)
+      )
+        append(null);
+      else if (!isSelfClosing && localName === "p" && !element?.deletedBreak)
+        append({ frame: element?.frame });
     });
     // Word stores drawing positions and relative sizes as character data.
     const appendCharacters = (value: string) => {
