@@ -611,6 +611,13 @@ test.each([
     "Require MFA.\n\n",
   ],
   [
+    "a field separator between discarded text and a matching visible fallback",
+    '<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>' +
+      alternates([mfaBox, '<w:fldChar w:fldCharType="separate"/>'], mfaBox) +
+      '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>',
+    "Require MFA.\n\n",
+  ],
+  [
     "alternatives that label the same text box differently",
     `<w:p>${alternates([accessBox("Read")], accessBox("Write"))}</w:p>`,
     "Read access: Admins\nWrite access: Admins\n\n",

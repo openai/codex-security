@@ -487,8 +487,12 @@ async function extractDocx(
       { target, start }: Branch,
       alternatives: Alternatives,
     ) => {
-      // Leave a branch alone when a field starts or ends partway through it.
-      if (output() !== target) return;
+      // A field boundary can discard earlier text. Never use it to suppress
+      // a matching fallback in the new output.
+      if (output() !== target) {
+        alternatives.clear();
+        return;
+      }
       // Avoid copying or hashing nested text until another branch has the
       // same length. A Set avoids a linear search through many such choices.
       const branch = target.splice(start).reduce((all, part) => all + part, "");
