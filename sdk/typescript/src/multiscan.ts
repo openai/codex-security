@@ -571,7 +571,7 @@ async function runCampaign(
       }
     }
     const receipt = history?.scan;
-    if (!receipt || knowledgeByMode[task.mode]?.failure) {
+    if (!receipt) {
       pending.push(task);
       continue;
     }
@@ -588,7 +588,7 @@ async function runCampaign(
         `The output directory for completed bulk scan ${task.id} has moved. Move it back to reuse the result or use --recover to authorize a new scan that may incur charges.`,
       );
     const rejected = moved || !receipt.matches;
-    if (rejected || !receipt.completed) {
+    if (rejected || !receipt.completed || knowledgeByMode[task.mode]?.failure) {
       if (rejected) rejectedCompleted.add(artifactOutput);
       pending.push(task);
       continue;

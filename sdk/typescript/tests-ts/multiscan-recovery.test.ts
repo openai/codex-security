@@ -654,29 +654,34 @@ describe("multiscan", () => {
     expect(await readFile(ledger)).toEqual(original);
   });
 
-  test.each([false, true])(
-    "a moved campaign requires --recover (stale registration=%p)",
-    async (stale) => {
+  test.each(["fresh", "stale registration", "missing knowledge"] as const)(
+    "a moved campaign requires --recover (%s)",
+    async (scenario) => {
       const { paths, source } = await repositoryFixture("one");
       await appendFile(paths.input, `two,${source.path},${source.revision}\n`);
       const run = mock(completeRun);
-      const bulk = bulkCli(paths, run);
-      const { summary } = await bulk();
+      const document = join(paths.root, "context.md");
+      const flags =
+        scenario === "missing knowledge" ? ["--knowledge-base", document] : [];
+      if (flags.length) await writeFile(document, "Original");
+      const { summary } = await bulkCli(paths, run, flags)();
       expect(summary.completed).toBe(2);
       const original = await readFile(summary.resultsPath);
       const moved = { ...paths, output: join(paths.root, "moved") };
-      const resume = bulkCli(moved, run);
-      if (stale) {
+      const resume = bulkCli(moved, run, flags);
+      if (scenario === "stale registration") {
         expect((await resume()).summary.completed).toBe(2);
         await rename(moved.output, join(paths.root, "previous"));
       }
       await rename(paths.output, moved.output);
+      if (flags.length) await rm(document);
       run.mockClear();
 
       expect((await resume([], 2)).stderr).toContain("--recover");
       expect(run).not.toHaveBeenCalled();
       const ledger = join(moved.output, "results.jsonl");
       expect(await readFile(ledger)).toEqual(original);
+      if (flags.length) await writeFile(document, "Original");
       expect((await resume(["--recover"])).summary.completed).toBe(2);
       expect((await resume()).summary.skipped).toBe(2);
       expect(run).toHaveBeenCalledTimes(2);
