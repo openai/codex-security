@@ -85,6 +85,17 @@ test("a missing worker receipt retains the saved cache writes by role", () => {
   assert.deepEqual(saved.usage.warnings, ["usage_scope_incomplete"]);
   assert.deepEqual(saved.usage.byRole, initial.byRole);
   assert.deepEqual(merge(parseScanCost(encodeScanCost(saved)), replay), saved);
+  // An exact receipt, even an explicit zero, is stronger than an omission.
+  for (const writes of [0, 15]) {
+    const exact = measured(1, writes);
+    exact.cacheWriteInputTokensReported =
+      exact.byRole.workers.cacheWriteInputTokensReported = true;
+    const retained = merge({ usage: exact }, replay);
+    assert.deepEqual(retained.usage.byRole, exact.byRole);
+    const changed = measured(3, 0);
+    changed.cachedInputTokens = changed.byRole.workers.cachedInputTokens = 1;
+    assert.ok(!("byRole" in merge({ usage: exact }, { usage: changed }).usage));
+  }
   const shifted = measured(3, 0);
   Object.assign(shifted.byRole.parent, counts(200));
   Object.assign(shifted.byRole.workers, counts(50));

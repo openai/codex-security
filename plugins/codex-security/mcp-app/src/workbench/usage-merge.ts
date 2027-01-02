@@ -85,6 +85,12 @@ function mergeCoverage(previous: Fields, observed: Fields): Fields {
 const total = (value: Fields) =>
   "totalTokens" in value ? count(value.totalTokens) : -1;
 
+function sameUsage(a: Fields, b: Fields) {
+  return tokenFields.every(
+    (key) => key === "cacheWriteInputTokens" || a[key] === b[key],
+  );
+}
+
 export function compareTokenQuality(a: Fields, b: Fields) {
   const quality =
     total(a) - total(b) ||
@@ -93,15 +99,12 @@ export function compareTokenQuality(a: Fields, b: Fields) {
   if (quality || a.cacheWriteInputTokensReported !== false) return quality;
   // Partial counts for the same usage are lower bounds. If another counter
   // changed, let the timestamps resolve the correction instead.
-  const sameUsage = tokenFields.every(
-    (key) => key === "cacheWriteInputTokens" || a[key] === b[key],
-  );
-  return sameUsage
+  return sameUsage(a, b)
     ? count(a.cacheWriteInputTokens) - count(b.cacheWriteInputTokens)
     : 0;
 }
 
-// A missing receipt can weaken a write minimum without changing which
+// A missing receipt can weaken a write count without changing which
 // tokens belong to each role. A matching scan total alone cannot prove that.
 function retainedRoles(selected: Fields, coverage: Fields) {
   const saved = selected.byRole;
@@ -125,8 +128,7 @@ function retainedRoles(selected: Fields, coverage: Fields) {
       !isRecord(a) ||
       !isRecord(b) ||
       a.threadCount !== b.threadCount ||
-      a.totalTokens !== b.totalTokens ||
-      a.cacheWriteInputTokensReported !== false ||
+      !sameUsage(a, b) ||
       compareTokenQuality(a, b) <= 0
     )
       return;
@@ -231,9 +233,11 @@ export function mergeScanUsageFields(
       if (field in coverage) usage[field] = coverage[field];
       else delete usage[field];
     }
-    const roles = tokenFields.every((key) => usage[key] === coverage[key])
-      ? coverage.byRole
-      : retainedRoles(selected, coverage);
+    const roles =
+      retainedRoles(selected, coverage) ??
+      (tokenFields.every((key) => usage[key] === coverage[key])
+        ? coverage.byRole
+        : undefined);
     if (roles) usage.byRole = roles;
     else delete usage.byRole;
   }
