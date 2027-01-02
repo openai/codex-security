@@ -302,6 +302,16 @@ test("reads the CWE tags of CodeQL and Semgrep rules", () => {
   ]);
 });
 
+test("equivalent padded CWE tags count once toward the Cloud limit", () => {
+  const row = importedAlert();
+  const others = Array.from({ length: 99 }, (_, i) => `CWE-${1000 + i}`);
+  row.alert.rule.tags = ["CWE-079: XSS", "external/cwe/cwe-079", ...others];
+  for (const target of ["local", "cloud"] as const) {
+    const { evidence } = alerts([row], target).findings[0]!;
+    expect(evidence.details?.weakness_ids).toEqual(["CWE-79", ...others]);
+  }
+});
+
 test("preserves the original alert and CodeQL IDs when Semgrep IDs exceed the Cloud limit", () => {
   const extension = { pad: "" };
   const row = alertWith({ extension });

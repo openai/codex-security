@@ -118,10 +118,10 @@ function codeScanningFinding(record: Record<string, unknown>): MappedFinding {
   const codeql = new Set<string>();
   const tags = strings(rule?.["tags"]).map((tag) => {
     const match = /^external\/cwe\/cwe-(\d+)$/iu.exec(tag);
-    if (!match) return tag;
-    const id = `CWE-${match[1]!.replace(/^0+(?=\d)/u, "")}`;
-    codeql.add(id);
-    return id;
+    const label = match ? `CWE-${match[1]}` : tag;
+    const normalized = label.replace(/^CWE-0+(?=\d)/u, "CWE-");
+    if (match) codeql.add(normalized);
+    return normalized;
   });
   const ids = weaknessIds(tags);
   const path = text(location?.["path"]);
