@@ -431,7 +431,10 @@ async function extractDocx(
     const elements: {
       wordName?: string;
       hidden?: boolean;
-      joinNext?: boolean;
+      deletedBreak?: boolean;
+      frame?: "initial" | "ordinary";
+      start?: { target: string[]; index: number };
+      initial?: { target: string[]; index: number; text: string };
       ignored?: boolean;
       layout: boolean;
     }[] = [];
@@ -456,12 +459,12 @@ async function extractDocx(
     };
     const isEnabled = (value: string) =>
       !["0", "false", "off"].includes(value.trim());
-    const append = (value: string) => {
+    const output = () => {
       const scope = scopes.at(-1)!;
-      if ("story" in scope) scope.story.push(value);
-      else if (scope.result) scope.result.push(value);
-      else if (!instructionText) scope.literal.push(value);
+      if ("story" in scope) return scope.story;
+      return scope.result ?? (instructionText ? undefined : scope.literal);
     };
+    const append = (value: string) => output()?.push(value);
     const finishStory = () => {
       let scope = scopes.pop()!;
       while (!("story" in scope)) {
@@ -482,16 +485,15 @@ async function extractDocx(
       const uri = namespace(name);
       const wordName = wordNamespaces.has(uri) ? localName : undefined;
       const parent = elements.at(-1);
-      const deletedMark = wordName === "del" && parent?.wordName === "rPr";
-      const dropCap =
-        wordName === "framePr" &&
-        ["drop", "margin"].includes(wordAttribute(attributes, "dropCap", true));
-      if (deletedMark || dropCap) {
-        // The paths are p/pPr/rPr/del and p/pPr/framePr.
-        const [paragraph, properties] = elements.slice(deletedMark ? -3 : -2);
-        if (paragraph?.wordName === "p" && properties?.wordName === "pPr")
-          paragraph.joinNext = true;
-      }
+      const paragraph = elements.at(-3);
+      // A deletion in paragraph mark properties joins this paragraph to the next.
+      if (
+        wordName === "del" &&
+        parent?.wordName === "rPr" &&
+        elements.at(-2)?.wordName === "pPr" &&
+        paragraph?.wordName === "p"
+      )
+        paragraph.deletedBreak = true;
       const ignored =
         parent?.ignored ||
         // Paragraph tab stops use w:tab elements inside w:tabs.
@@ -503,14 +505,25 @@ async function extractDocx(
         (localName === "sdtContent" && placeholders.at(-1)) ||
         // A hidden text box belongs to a separate field scope.
         (parent?.hidden && localName === "txbxContent");
+      const target = wordName === "p" ? output() : undefined;
       elements.push({
         wordName,
+        start: target && { target, index: target.length },
         ignored,
         hidden: parent?.hidden,
         layout: drawingLayout.get(uri)?.has(localName) ?? false,
       });
       // Hidden wrappers can contain field markers that delimit visible results.
       if (ignored || (parent?.hidden && wordName !== "fldChar")) return;
+      if (wordName === "tbl" && parent?.initial) delete parent.initial;
+      if (wordName === "framePr" && parent?.wordName === "pPr") {
+        const paragraph = elements.at(-3);
+        if (paragraph?.wordName === "p") {
+          const drop = wordAttribute(attributes, "dropCap", true);
+          paragraph.frame =
+            drop === "drop" || drop === "margin" ? "initial" : "ordinary";
+        }
+      }
       if (localName === "sdt") placeholders.push(false);
       else if (localName === "showingPlcHdr" && placeholders.length)
         placeholders[placeholders.length - 1] = isEnabled(
@@ -553,7 +566,31 @@ async function extractDocx(
       if (localName === "sdt") placeholders.pop();
       if (localName === "txbxContent") append(finishStory());
       if (localName === "instrText") instructionText = false;
-      if (!isSelfClosing && localName === "p" && !element?.joinNext)
+      // A drop cap belongs to the next non-frame paragraph in this container.
+      // Leave its break intact if the cell or field ends before the anchor.
+      const parent = elements.at(-1);
+      if (element?.start && parent) {
+        const { target, index } = element.start;
+        if (
+          element.frame === "initial" &&
+          target === output() &&
+          !element.deletedBreak
+        ) {
+          const text = target.splice(index).join("");
+          parent.initial = { target, index, text };
+          target.push(text + "\n");
+          return;
+        }
+        if (!element.frame && parent.initial) {
+          const initial = parent.initial;
+          delete parent.initial;
+          if (!isSelfClosing && target === initial.target) {
+            target.splice(index, 0, initial.text);
+            target.splice(initial.index, 1);
+          }
+        }
+      }
+      if (!isSelfClosing && localName === "p" && !element?.deletedBreak)
         append("\n");
     });
     // Word stores drawing positions and relative sizes as character data.
