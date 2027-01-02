@@ -22,6 +22,15 @@ const { registerCliScan } = (await importSource(
 )) as typeof import("../src/workbench/scan-registration.ts");
 const linux = { skip: process.platform !== "linux" };
 
+function standardRecipe(repository: string) {
+  return {
+    repository,
+    mode: "standard",
+    config: {},
+    target: { kind: "repository", paths: [] },
+  };
+}
+
 test(
   "overlapping CLI registrations share a target without losing either scan",
   linux,
@@ -35,6 +44,7 @@ test(
       outputs.map((args) => registerCliScan(dbPath, args)),
     );
     assert.equal(first.targetId, second.targetId);
+    assert.equal(first.canSaveTimeBudgetStart, undefined);
     assert.notEqual(first.scanId, second.scanId);
     assert.equal(
       openDatabase().prepare("SELECT count(*) AS n FROM scans").get()!.n,
@@ -96,6 +106,7 @@ test(
       captureTarget(inspected, []),
       /changed while the scan was starting/,
     );
+    const revision = git("rev-parse", "HEAD").trim();
     const cases = [
       { target: { kind: "paths", paths: ["renamed.py"] } },
       { mode: "deep" },
@@ -113,17 +124,16 @@ test(
       },
     ];
     for (const [index, entry] of cases.entries()) {
-      if (entry.target?.kind === "working_tree") {
+      const workingTree = entry.target?.kind === "working_tree";
+      if (workingTree) {
         await writeFile(raw, "edited");
         await writeFile(join(repository, "renamed.py"), "local changes");
         await writeFile(join(repository, "new-λ.py"), "untracked");
       }
       const registration = {
         recipe: {
-          repository,
-          mode: "standard",
+          ...standardRecipe(repository),
           config: { model: "configured" },
-          target: { kind: "repository", paths: [] },
           maxTimeMinutes: 5,
           scopeFilePaths: ["invented"],
           excludePaths: ["ignored"],
@@ -136,69 +146,83 @@ test(
         reasoningEffort: "high",
         packageVersion: "22.0",
       };
-      const scanDir = join(scanRoot, "node" + index),
-        reference = join(scanRoot, "reference" + index);
+      const scanDir = join(scanRoot, String(index));
       await mkdir(scanDir, { recursive: true, mode: 0o700 });
-      await mkdir(reference, { mode: 0o700 });
       const scanId = randomUUID();
-      const actual = await registerCliScan(dbPath, {
-        repository,
-        scanDir,
-        registration: JSON.stringify({ ...registration, scanId }),
-      });
+      const payload = JSON.stringify({ ...registration, scanId });
+      const diff = workingTree || entry.target?.kind === "refs";
+      // Keep the packaged stdin boundary for the dirty tree with a non-UTF-8 path.
+      const actual = workingTree
+        ? await command(
+            "register-cli-scan",
+            { repository, scanDir, registrationJsonStdin: true },
+            payload,
+          )
+        : await registerCliScan(dbPath, {
+            repository,
+            scanDir,
+            registration: payload,
+          });
       assert.ok("scanId" in actual);
-      const expected = await command(
-        "register-cli-scan",
-        { repository, scanDir: reference, registrationJsonStdin: true },
-        JSON.stringify(registration),
-      );
       const query = openDatabase()
-        .prepare(`SELECT s.*, w.thread_id AS workspace_owner,
+        .prepare(`SELECT s.model, s.reasoning_effort, s.user_context, s.target_id, s.instruction_digest,
+        s.diff_content_digest, s.recipe_json, s.source_scopes_json, w.thread_id AS workspace_owner,
         w.user_context AS workspace_context, w.diff_content_digest AS workspace_digest
         FROM scans s JOIN workspaces w ON w.id=s.workspace_id WHERE s.id=?`);
-      query.setReadBigInts(true);
-      const snapshot = (id: string) => {
-        const row = query.get(id)!;
-        assert.equal(row.workspace_owner, null);
-        assert.equal(row.workspace_context, null);
-        assert.equal(row.workspace_digest, row.diff_content_digest);
-        if (entry.target?.kind === "working_tree")
-          assert.ok(row.workspace_digest);
-        for (const key of [
-          "id",
-          "workspace_id",
-          "scan_dir",
-          "created_at",
-          "started_at",
-          "updated_at",
-        ])
-          delete row[key];
-        row.recipe_json = String(row.recipe_json).replace(id, "scan-id");
-        return row;
-      };
-      const row = snapshot(scanId);
-      assert.deepEqual(row, snapshot(expected.scanId));
-      if (entry.mock || entry.import)
-        assert.equal(row.instruction_digest, null);
+      const row = query.get(scanId)!;
+      const importedOrMock = entry.import || entry.mock;
+      assert.equal(row.model, importedOrMock ? null : "configured");
+      assert.equal(row.reasoning_effort, "high");
+      assert.equal(row.user_context, "context é");
+      assert.equal(row.workspace_owner, null);
+      assert.equal(row.workspace_context, null);
+      assert.equal(row.workspace_digest, row.diff_content_digest);
+      if (workingTree) assert.ok(row.workspace_digest);
+      if (importedOrMock) assert.equal(row.instruction_digest, null);
       else
         assert.match(String(row.instruction_digest), /^sha256:[a-f0-9]{64}$/);
-      if (
-        entry.target?.kind === "refs" ||
-        entry.target?.kind === "working_tree"
-      ) {
-        const { diffPaths } = JSON.parse(String(row.source_scopes_json));
-        assert.ok(diffPaths.includes("source-\udcff.ts"));
-        await command("get-scan", { scanId, checkTarget: true });
-      }
-      assert.deepEqual(actual.contract, expected.contract);
-      assert.equal(actual.phase, expected.phase);
+
+      const recipe = JSON.parse(String(row.recipe_json));
+      assert.equal(
+        recipe._codexSecurityHostedScanId ?? null,
+        entry.hosted ? scanId : null,
+      );
+      const paths = entry.target?.kind === "paths" ? ["renamed.py"] : [];
+      assert.deepEqual(recipe.scopeFilePaths ?? [], paths);
+      const mode = diff ? "diff" : (entry.mode ?? "standard");
+      assert.partialDeepStrictEqual(actual, {
+        scanId,
+        targetId: row.target_id,
+        targetRevision: revision,
+        lifecycle: {
+          scanId,
+          status: "running",
+          mode: entry.import ? "import" : mode,
+          surface: "sdk",
+          packageVersion: "22.0",
+        },
+      });
+      const standardPhase = paths.length ? "threat_model" : "preflight";
+      assert.equal(
+        actual.phase,
+        mode === "standard" ? standardPhase : undefined,
+      );
       assert.equal(
         actual.canSaveTimeBudgetStart,
-        expected.canSaveTimeBudgetStart,
+        mode === "deep" ? undefined : true,
       );
-      assert.equal(actual.targetId, expected.targetId);
-      assert.equal(actual.scanId, scanId);
-      assert.ok(actual.lifecycle);
+      assert.deepEqual(actual.contract.scope.filePaths, paths);
+      assert.deepEqual(actual.contract.scope.requiredExcludePaths, ["ignored"]);
+      if (diff) {
+        const { diffPaths } = JSON.parse(String(row.source_scopes_json));
+        assert.deepEqual(diffPaths.sort(), [
+          "fixture.py",
+          ...(workingTree ? ["new-λ.py"] : []),
+          "renamed.py",
+          "source-\udcff.ts",
+        ]);
+        await command("get-scan", { scanId, checkTarget: true });
+      }
     }
   },
 );
@@ -215,12 +239,7 @@ test(
     } = await createWorkbenchFixture(t);
     const scanDir = join(scanRoot, "fresh");
     await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    const recipe = {
-      repository,
-      mode: "standard",
-      target: { kind: "repository", paths: [] },
-      config: {},
-    };
+    const recipe = standardRecipe(repository);
     const register = (value: unknown, output = scanDir) =>
       registerCliScan(dbPath, {
         repository,
@@ -299,12 +318,7 @@ test(
     const scanDir = join(scanRoot, "result");
     const archivedScanDir = scanDir + ".previous-client";
     await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    const recipeJson = JSON.stringify({
-      repository,
-      mode: "standard",
-      config: {},
-      target: { kind: "repository", paths: [] },
-    });
+    const recipeJson = JSON.stringify(standardRecipe(repository));
     const args = { repository, scanDir, recipeJson };
     const { scanId } = await command("register-cli-scan", args);
     openDatabase()

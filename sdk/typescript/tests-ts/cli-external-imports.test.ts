@@ -45,6 +45,24 @@ test("publish validation names the missing CLI options and preserves machine err
   }
 });
 
+test("a missing report is diagnosed before checking the local repository", async () => {
+  const cli = await expectCliExit(
+    2,
+    [
+      "publish",
+      "findings",
+      "--to",
+      "local",
+      "--repository",
+      import.meta.path,
+      "--source-key",
+      "example/project",
+    ],
+    dependencies(),
+  );
+  expect(cli.stderr).toContain("Provide a report file with --source-key");
+});
+
 test("a closed diagnostic pipe preserves the Sonar error envelope", async () => {
   const stdout = capture();
   const stderr = new Writable({
