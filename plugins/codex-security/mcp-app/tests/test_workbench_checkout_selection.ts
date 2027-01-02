@@ -197,9 +197,14 @@ test(
       const before = await snapshot();
       assert.ok(before);
       assert.notEqual(before, readable);
-      assert.equal(await snapshot(), before);
+      // The directory's mode still counts even when we cannot list it.
+      chmodSync(locked, 0o100);
+      const searchable = await snapshot();
+      assert.notEqual(searchable, before);
+      writeFileSync(join(locked, "private"), "changed");
+      assert.equal(await snapshot(), searchable);
       writeFileSync(join(root, "app.py"), "after");
-      assert.notEqual(await snapshot(), before);
+      assert.notEqual(await snapshot(), searchable);
       await assert.rejects(snapshot("source"), /EACCES/);
       await assert.rejects(snapshot("evidence"), /EACCES/);
       chmodSync(root, 0);

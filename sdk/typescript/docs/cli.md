@@ -2440,7 +2440,9 @@ from locations where you want findings reported.
 Record each checkout's commit and local changes before scanning, and keep the
 checkouts unchanged while a scan or resume is active. A non-Git parent is recorded
 as one directory snapshot, rather than one pinned revision per child repository.
-The snapshot leaves out the contents of directories that cannot be read.
+If permissions prevent listing a subdirectory, the snapshot records its path
+and permissions. It cannot detect changes inside, even to tracked files in a
+child repository. The scan root and individual files must still be readable.
 Use the saved scan ID when inspecting results and logs:
 
 ```bash
