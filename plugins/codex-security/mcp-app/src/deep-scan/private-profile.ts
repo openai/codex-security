@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { lstat, realpath } from "node:fs/promises";
+import { basename, dirname, join, relative } from "node:path";
 import { stringify } from "smol-toml";
+import {
+  privateLaunchRoot,
+  linkPrivateProfile,
+} from "../launch-profile-files.js";
 import { isRecord } from "../record.js";
 import { writeWorkerProfile } from "./artifacts.js";
 
@@ -85,13 +90,37 @@ export function takePrivateProfile(
   return overlay;
 }
 
+// Only SDK snapshots live in the per-user directory denied to every launch.
+// Other hosts can supply snapshot paths in locations unsuitable for credentials.
+export async function sdkWorkerProfileDirectory(snapshot: string) {
+  const directory = dirname(await realpath(snapshot));
+  if (!basename(directory).startsWith("worker-")) return;
+  const root = privateLaunchRoot();
+  const expected = join(await realpath(dirname(root)), basename(root));
+  const parent = dirname(directory);
+  if (parent === expected) return directory;
+  // NTFS preserves the original casing. Verify the actual directory instead
+  // of accepting a case-sensitive sibling or following a junction.
+  if (process.platform === "win32" && relative(expected, parent) === "") {
+    const metadata = await lstat(expected);
+    if (
+      metadata.isDirectory() &&
+      !metadata.isSymbolicLink() &&
+      (await realpath(expected)) === parent
+    )
+      return directory;
+  }
+}
+
 export async function createTemporaryProfile(
   home: string,
   settings: Record<string, unknown>,
   role: "worker" | "parent",
+  directory = home,
 ) {
   const name = `codex_security_${role}_${randomUUID()}`;
   const path = join(home, name + ".config.toml");
-  await writeWorkerProfile(path, stringify(settings));
-  return { name, path };
+  const target = join(directory, basename(path));
+  await writeWorkerProfile(target, stringify(settings));
+  return { name, path, cleanup: await linkPrivateProfile(path, target) };
 }

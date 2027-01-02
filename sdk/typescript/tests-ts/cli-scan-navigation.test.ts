@@ -4,7 +4,6 @@ import { Writable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
 import { parse as parseYaml } from "yaml";
-import { estimateTokenCount, sliceByTokens } from "tokenx";
 import { main } from "../src/cli.js";
 import { ScanResult } from "../src/result.js";
 import type { JsonObject } from "../src/config.js";
@@ -293,43 +292,46 @@ describe("scan navigation", () => {
   );
 
   test.each(["json", "jsonl", "yaml", "toon", "md"])(
-    "pages escaped fields of a full %s result",
+    "pages the escaped label inside a full %s result",
     async (format) => {
-      const scan = {
-        ...completed,
-        title: "Status",
-        label: "\u007f".repeat(6),
-        note: "final field",
-      };
+      const scan = { ...completed, label: "\u007f\u007f", note: "final" };
       const deps = dependencies({ onWorkbench: () => ({ scan }) });
-      const run = async (...flags: string[]) => {
-        const cli = await expectCliExit(
-          0,
-          [
-            "scans",
-            "show",
-            completedId,
-            "--format",
-            format,
-            "--filter-output",
-            "title,label,note",
-            ...flags,
-          ],
-          deps,
+      const args = [
+        "scans",
+        "show",
+        completedId,
+        "--format",
+        format,
+        format === "toon"
+          ? "--filter-output=label,note"
+          : "--filter-output=label",
+        "--full-output",
+      ];
+      const count = await expectCliExit(0, [...args, "--token-count"], deps);
+      const { stdout: page } = await expectCliExit(
+        0,
+        [...args, format === "toon" ? "--token-limit=4" : "--token-limit=2"],
+        deps,
+      );
+      if (format === "md") {
+        expect(count.stdout).toBe("4\n");
+        expect(page).toContain(
+          "\n\\u007f\n[truncated: showing tokens 0–2 of 4]",
         );
-        return cli.stdout.trimEnd();
-      };
-      const text = await run();
-      const total = estimateTokenCount(text);
-      expect(await run("--full-output", "--token-count")).toBe(String(total));
-      const page = await run("--full-output", "--token-limit", "3");
-      expect(page).toContain("nextOffset");
-      expect(page).toContain(`0–3 of ${total}`);
-      expect(page).not.toContain("final field");
-      if (format === "json" || format === "jsonl" || format === "yaml") {
-        const envelope = parseYaml(page);
-        expect(envelope.data).toStartWith(sliceByTokens(text, 0, 3));
-        expect(envelope.meta.nextOffset).toBe(3);
+        expect(page).toMatch(/nextOffset\s*\|\s*2\s*\|/u);
+      } else if (format === "toon") {
+        expect(count.stdout).toBe("10\n");
+        expect(page).toContain(
+          JSON.stringify(
+            'label: "\\u007f\n[truncated: showing tokens 0–4 of 10]',
+          ),
+        );
+        expect(page).toContain("nextOffset: 4\n");
+      } else {
+        expect(count.stdout).toBe("5\n");
+        const data = '"\\u007f\n[truncated: showing tokens 0–2 of 5]';
+        const envelope = format === "yaml" ? parseYaml(page) : JSON.parse(page);
+        expect(envelope).toMatchObject({ data, meta: { nextOffset: 2 } });
       }
     },
   );

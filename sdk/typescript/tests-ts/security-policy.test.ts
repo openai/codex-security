@@ -594,7 +594,7 @@ test("does not silently drop inherited policies when Git is unavailable", async 
   if (runTestInSubprocess(import.meta.path, name)) return;
   const checkout = await fixture();
   const standalone = await fixture();
-  execFileSync("git", ["init", "--quiet", checkout.repository]);
+  policyGit(checkout.repository, "init", "--quiet");
   policyGit(
     standalone.repository,
     "init",
