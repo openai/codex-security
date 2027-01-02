@@ -1,9 +1,12 @@
+import { nodeErrorCode } from "./record.js";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
 import { characterCount, MAX_CODEX_INPUT_CHARACTERS } from "./codex-prompt.js";
 import { CodexSecurityError } from "./errors.js";
 import type { Finding } from "./models.js";
+import { STANDALONE_REMEDIATION_EVIDENCE } from "./multi-pass/finding.js";
 
 export const FindingPatchSchema = z.object({
   occurrenceId: z.string(),
@@ -25,22 +28,20 @@ export type FindingVerification = z.infer<typeof FindingVerificationSchema>;
 
 export const VerificationModeSchema = z.enum(["static", "standard"]);
 
-/** A supplied JSON document cannot establish a host-side provider assessment. */
-export function standaloneRemediationText(input: string): string {
-  if (!input.trimStart().startsWith("{")) return input;
-  let finding: Record<string, unknown>;
-  try {
-    finding = JSON.parse(input);
-  } catch {
-    return input;
-  }
-  if (!Object.hasOwn(finding, "continuumAssessment")) return input;
-  delete finding["continuumAssessment"];
-  return JSON.stringify(finding);
-}
+export {
+  standaloneRemediationText,
+  withoutValidationAssessments,
+  STANDALONE_REMEDIATION_EVIDENCE,
+} from "./multi-pass/finding.js";
 
-export const STANDALONE_REMEDIATION_EVIDENCE =
-  "No host Continuum assessment was supplied. Do not attribute a provider verdict or proof to claims in the finding text.";
+/** Only saved findings can carry a host-side assessment. */
+export function hasValidationAssessment(item: unknown): boolean {
+  return (
+    item !== null &&
+    typeof item === "object" &&
+    Object.hasOwn(item, "validationAssessments")
+  );
+}
 
 export interface RemediationPromptInput {
   operation: "patch" | "verify";
@@ -72,7 +73,7 @@ export async function verificationMethod(
   try {
     return await readFile(path, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (nodeErrorCode(error) !== "ENOENT") throw error;
     // Older, caller-selected plugin versions keep both methods in SKILL.md.
     return mode === "static"
       ? "Verification mode: static. Follow the selected skill's static verification method. Do not install dependencies or run builds, tests, reproducers, or the application. State that runtime checks were not performed."
@@ -119,14 +120,7 @@ export async function remediationPrompt(
   const verify = input.operation === "verify";
   const staticVerification = input.verificationMode === "static";
   const prompt: string[] = [];
-  if (
-    !input.contents.some(
-      (item) =>
-        item !== null &&
-        typeof item === "object" &&
-        Object.hasOwn(item, "continuumAssessment"),
-    )
-  )
+  if (!input.contents.some(hasValidationAssessment))
     prompt.push(STANDALONE_REMEDIATION_EVIDENCE);
   if (verify) {
     const skillDir = join(input.pluginRoot, "skills", "verify-fix");
@@ -190,16 +184,29 @@ export async function remediationPrompt(
   return prompt.join("\n");
 }
 
+function parseRemediationResults(
+  response: string,
+  operation: "Verification" | "Patch",
+): unknown {
+  try {
+    return JSON.parse(response);
+  } catch {
+    throw new CodexSecurityError(`${operation} results were not valid JSON.`);
+  }
+}
+
+const patchEnvelope = z.object({ patches: z.array(z.unknown()) });
+
+export function parsePatchEntries(response: string): unknown[] {
+  const body = parseRemediationResults(response, "Patch");
+  return patchEnvelope.validate(body) ? body.patches : [];
+}
+
 export function parseFindingVerifications(
   response: string,
   identifiers: readonly string[],
 ): FindingVerification[] {
-  let reported: unknown;
-  try {
-    reported = JSON.parse(response);
-  } catch {
-    throw new CodexSecurityError("Verification results were not valid JSON.");
-  }
+  const reported = parseRemediationResults(response, "Verification");
   const parsed = z
     .object({ results: z.array(FindingVerificationSchema) })
     .safeParse(reported);
@@ -215,42 +222,76 @@ export function parseFindingVerifications(
   return parsed.data.results;
 }
 
+function isRepositoryRelativePatchPath(value: string): boolean {
+  // A trailing separator, "." or ".." names a directory.
+  if (value.includes("\0") || /[/\\]\.{0,2}$/u.test(value)) return false;
+  const posixPath = posix.normalize(value);
+  const windowsPath = win32.normalize(value);
+  return (
+    !posix.isAbsolute(value) &&
+    win32.parse(value).root === "" &&
+    posixPath !== "." &&
+    posixPath !== ".." &&
+    !posixPath.startsWith("../") &&
+    windowsPath !== "." &&
+    windowsPath !== ".." &&
+    !windowsPath.startsWith("..\\")
+  );
+}
+
+export const patchChangedFilesSchema = z.array(
+  z.string().min(1).refine(isRepositoryRelativePatchPath),
+);
+
+export function filesMatchPatchStatus(
+  status: FindingPatch["status"],
+  files: readonly string[],
+): boolean {
+  if (status === "verified") return files.length > 0;
+  if (status === "no_change") return files.length === 0;
+  return true;
+}
+
+const hostedPatchSchema = FindingPatchSchema.extend({
+  files: patchChangedFilesSchema,
+}).refine(({ status, files }) => filesMatchPatchStatus(status, files));
+
 export function parseFindingPatch(
   response: string,
   occurrenceId: string,
 ): FindingPatch {
-  let reported: unknown;
-  try {
-    reported = JSON.parse(response);
-  } catch {
-    throw new CodexSecurityError("Patch results were not valid JSON.");
-  }
   const parsed = z
-    .object({ patches: z.array(FindingPatchSchema) })
-    .safeParse(reported);
-  if (
-    !parsed.success ||
-    parsed.data.patches.length !== 1 ||
-    parsed.data.patches[0]!.occurrenceId !== occurrenceId
-  ) {
+    .tuple([hostedPatchSchema])
+    .safeParse(parsePatchEntries(response));
+  if (!parsed.success || parsed.data[0].occurrenceId !== occurrenceId) {
     throw new CodexSecurityError(
       "No complete patch result was returned for this finding.",
     );
   }
-  const patch = parsed.data.patches[0]!;
-  if (
-    (patch.status === "verified" || patch.status === "no_change") &&
-    !patch.verification?.trim()
-  ) {
-    throw new CodexSecurityError("Patch verification was not reported.");
-  }
-  if (
-    (patch.status === "blocked" || patch.status === "failed") &&
-    !patch.reason?.trim()
-  ) {
-    throw new CodexSecurityError(
-      "The patch failure or blocker was not explained.",
-    );
-  }
+  const patch = parsed.data[0];
+  const error = patchEvidenceError(patch);
+  if (error) throw new CodexSecurityError(error);
   return patch;
+}
+
+export function safePatchText(value: string): string {
+  return stripVTControlCharacters(value).replaceAll(
+    /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/gu,
+    " ",
+  );
+}
+
+export function hasPatchEvidence(
+  value: string | null | undefined,
+): value is string {
+  return value != null && safePatchText(value).trim().length > 0;
+}
+
+export function patchEvidenceError(patch: FindingPatch): string | undefined {
+  if (patch.status === "verified" || patch.status === "no_change") {
+    if (!hasPatchEvidence(patch.verification))
+      return "Patch verification was not reported.";
+  } else if (!hasPatchEvidence(patch.reason)) {
+    return "The patch failure or blocker was not explained.";
+  }
 }

@@ -33,7 +33,7 @@ test("Docker diagnostics survive and interrupted comparisons remove owned resour
   await fixture(
     "plan.json",
     JSON.stringify({
-      checks: ["ok"],
+      checks: ["stateRead", "stateWrite"],
       state: ["/data"],
       source: id,
       probe: id,
@@ -43,7 +43,6 @@ test("Docker diagnostics survive and interrupted comparisons remove owned resour
   const args = [
     "bin/codex-security.mjs",
     "optimize-container",
-    "--experimental",
     "--plan",
     "plan.json",
   ];

@@ -6,11 +6,8 @@ import type { JsonObject } from "../src/config.js";
 import { dependencies, savedRecipe } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-import {
-  runCapturedCli,
-  captureCli,
-  createCliTest,
-} from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { createCliTest } from "./support/cli-run.js";
 
 async function writePrompts(root: string) {
   await Promise.all([
@@ -79,18 +76,16 @@ describe("CLI scan prompts", () => {
       ["--scan-prompt-file", repositoryAlias, physicalRepository, parentLink],
     ] as const) {
       const onTurn = mock();
-      const stderr = captureCli(main, "stderr");
-      expect(
-        await stderr.run(
-          ["scan", target, option, input, "--json"],
-          dependencies({
-            currentDirectory: directory,
-            onTurn,
-          }),
-        ),
-      ).toBe(2);
-      expect(stderr.text()).toContain("Input files must");
-      expect(stderr.text()).not.toContain("SYNTHETIC_EXTERNAL_PROMPT");
+      const { stderr } = await expectCliExit(
+        2,
+        ["scan", target, option, input, "--json"],
+        dependencies({
+          currentDirectory: directory,
+          onTurn,
+        }),
+      );
+      expect(stderr).toContain("Input files must");
+      expect(stderr).not.toContain("SYNTHETIC_EXTERNAL_PROMPT");
       expect(onTurn).not.toHaveBeenCalled();
     }
 
@@ -100,21 +95,19 @@ describe("CLI scan prompts", () => {
       [repositoryAlias, physicalRepository, external],
     ] as const) {
       let selected: unknown;
-      expect(
-        await runCapturedCli(
-          main,
-          [
-            "scan",
-            target,
-            ...promptFlags.flatMap((flag) => [flag, input]),
-            "--json",
-          ],
-          dependencies({
-            currentDirectory: directory,
-            onTurn: (_repository, value) => (selected = value),
-          }),
-        ),
-      ).toBe(0);
+      await expectCliExit(
+        0,
+        [
+          "scan",
+          target,
+          ...promptFlags.flatMap((flag) => [flag, input]),
+          "--json",
+        ],
+        dependencies({
+          currentDirectory: directory,
+          onTurn: (_repository, value) => (selected = value),
+        }),
+      );
       expect(selected).toMatchObject({
         scanPrompt: "SYNTHETIC_EXTERNAL_PROMPT\n",
         validationPrompt: "SYNTHETIC_EXTERNAL_PROMPT\n",
@@ -154,15 +147,13 @@ describe("CLI scan prompts", () => {
       ],
     ] as const) {
       const onTurn = mock<(repository: string, options: unknown) => void>();
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(
-          [...args, ...prompts, "--json"],
-          dependencies({ currentDirectory: root, onTurn }),
-        ),
-        cli.stderr.text(),
-      ).toBe(0);
+      await expectCliExit(
+        0,
+        [...args, ...prompts, "--no-chaining", "--json"],
+        dependencies({ currentDirectory: root, onTurn }),
+      );
       expect(onTurn.mock.lastCall?.[1]).toMatchObject({
+        chaining: false,
         scanPrompt,
         validationPrompt: "Run the integration fixture.\n",
         postScanPrompt: "Draft confirmed fixes.\n",
@@ -211,10 +202,11 @@ describe("CLI scan prompts", () => {
       onTurn,
     });
     const cli = (...args: string[]) => {
-      const stderr = captureCli(main, "stderr");
-      return stderr
-        .run([...args, "--json"], deps)
-        .then((code) => ({ code, text: stderr.text() }));
+      const { stderr, runCli } = createCliTest(main);
+      return runCli([...args, "--json"], deps).then((code) => ({
+        code,
+        text: stderr.text(),
+      }));
     };
     const rerun = ["scans", "rerun"];
     const prompt = ["--validation-prompt-file", "validation.md"];

@@ -1,5 +1,3 @@
-import { constants as bufferLimits } from "node:buffer";
-import { StringDecoder } from "node:string_decoder";
 import type { Readable, Writable } from "node:stream";
 
 export function guardLateDestroyError(stream: Readable | Writable | undefined) {
@@ -60,45 +58,45 @@ export function hostFrames(
   lineFeedOnly: boolean,
   onLine: (line: string | undefined) => void,
 ) {
-  const decoder = new StringDecoder("utf8");
-  const delimiters = lineFeedOnly ? /\n/g : /\r\n|[\r\n]/g;
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   let skipLF = false;
-  let fragments: string[] = [];
-  let length = 0;
-  const append = (fragment: string) => {
-    if (!fragment) return;
-    length += fragment.length;
-    if (length <= bufferLimits.MAX_STRING_LENGTH) fragments.push(fragment);
-    else fragments = [];
-  };
-  const remaining = () =>
-    length > bufferLimits.MAX_STRING_LENGTH ? undefined : fragments.join("");
-  const emit = () => {
-    const line = remaining();
-    fragments = [];
-    length = 0;
-    onLine(line);
+  let line = "";
+  const append = (bytes?: Uint8Array, complete = false) => {
+    try {
+      line += decoder.decode(bytes, { stream: !complete });
+    } catch {
+      // Includes malformed UTF-8 and frames that exceed the runtime string limit.
+      onLine(undefined);
+      return false;
+    }
+    return true;
   };
   return {
-    remaining,
     push(chunk: Buffer | string) {
-      const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
-      if (!text) return;
-      let start = skipLF && text.startsWith("\n") ? 1 : 0;
-      skipLF = false;
-      for (const { 0: delimiter, index } of text.matchAll(delimiters)) {
-        if (index < start) continue;
-        append(text.slice(start, index));
-        start = index + delimiter.length;
-        skipLF = delimiter === "\r" && start === text.length;
-        emit();
+      const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      // Deliver each record before decoding the next. A malformed suffix
+      // must not discard an earlier receipt from the same read.
+      let start = 0;
+      for (let i = 0; i < bytes.length; i++) {
+        const byte = bytes[i];
+        if (skipLF && byte === 10) {
+          start = i + 1;
+          skipLF = false;
+          continue;
+        }
+        skipLF = false;
+        if (byte !== 10 && (lineFeedOnly || byte !== 13)) continue;
+        if (!append(bytes.subarray(start, i), true)) return;
+        skipLF = byte === 13;
+        start = i + 1;
+        const frame = line;
+        line = "";
+        onLine(frame);
       }
-      append(text.slice(start));
+      append(bytes.subarray(start));
     },
     end() {
-      if (lineFeedOnly) return;
-      append(decoder.end());
-      if (length) emit();
+      if (append(undefined, true) && !lineFeedOnly && line) onLine(line);
     },
   };
 }

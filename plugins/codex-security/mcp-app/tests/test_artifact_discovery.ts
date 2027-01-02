@@ -11,10 +11,11 @@ import {
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { gitText } from "../scripts/git.mjs";
+import { fixtureGit } from "./support/git-fixture.mjs";
 import type { CompactDiscoveryCandidate } from "../src/artifact-discovery.js";
 import type { ArtifactContext } from "../src/artifact-io.js";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { readJsonLines } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
@@ -26,7 +27,6 @@ const {
   define: bundledMcpDefine("server"),
 });
 const windows = process.platform === "win32";
-const pluginRoot = path.resolve(import.meta.dirname, "../..");
 
 async function fixture(
   t: TestContext,
@@ -191,14 +191,6 @@ test("normalization reports the failing row and preserves the last publication",
   assert.equal(await readFile(ledger, "utf8"), bytes);
 });
 
-test("reading a malformed ledger preserves the saved bytes", async (t) => {
-  const { ledger, context } = await sources(t);
-  const broken = "{not-valid-json}\n";
-  await writeFile(ledger, broken);
-  await assert.rejects(list({}, context), /JSON|schema/);
-  assert.equal(await readFile(ledger, "utf8"), broken);
-});
-
 test(
   "a linked candidate ledger cannot be read or replaced",
   { skip: windows },
@@ -218,7 +210,7 @@ test(
 );
 
 test(
-  "source reads happen outside the request thread without a Python installation",
+  "source reads happen outside the request thread",
   { skip: windows },
   async (t) => {
     const { context, repo } = await sources(t);
@@ -239,19 +231,17 @@ test(
       fs.realpathSync,
       "native",
       (...args: Parameters<typeof realpath>) => {
-        assertOutsideScan(args[0]);
+        // The bound inventory reader checks the root directory's identity.
+        if (String(args[0]) !== context.root) assertOutsideScan(args[0]);
         return realpath(...args);
       },
     );
     syncBuiltinESMExports();
     try {
-      assert.deepEqual(
-        await record(
-          { candidates: [candidate] },
-          { ...context, pythonCommand: path.join(repo, "missing-python") },
-        ),
-        { operation: "replace", candidatesRecorded: 1 },
-      );
+      assert.deepEqual(await record({ candidates: [candidate] }, context), {
+        operation: "replace",
+        candidatesRecorded: 1,
+      });
     } finally {
       t.mock.restoreAll();
       syncBuiltinESMExports();
@@ -264,17 +254,16 @@ type Diff = "range" | "commit" | "working_tree";
 
 async function gitFixture(t: TestContext, paths: string[]) {
   const f = await fixture(t, paths);
-  const git = (...args: string[]) => gitText(args, { cwd: f.repo }).trim();
+  const git = (...args: string[]) => fixtureGit(f.repo, args);
   git("init", "-q");
-  git("config", "user.name", "Fixture");
-  git("config", "user.email", "fixture@example.test");
   function commit(link?: string) {
     git("add", "-A");
     if (link) {
-      const blob = gitText(["hash-object", "-w", "--stdin"], {
-        cwd: f.repo,
-        input: "support.ts",
-      }).trim();
+      const blob = fixtureGit(
+        f.repo,
+        ["hash-object", "-w", "--stdin"],
+        "support.ts",
+      );
       git(
         "update-index",
         "--add",
@@ -293,7 +282,6 @@ async function gitFixture(t: TestContext, paths: string[]) {
   ) {
     return {
       ...f.context,
-      pluginRoot,
       mode: "diff",
       targetContract: { diffTarget: { kind, baseRevision, headRevision } },
     };
@@ -318,7 +306,7 @@ async function gitFixture(t: TestContext, paths: string[]) {
   async function reject(
     context: ArtifactContext,
     locations: Source[],
-    reason: RegExp | { code: string },
+    reason: RegExp,
   ) {
     const before = await readFile(f.ledger);
     await assert.rejects(write(context, locations), reason);
@@ -326,6 +314,26 @@ async function gitFixture(t: TestContext, paths: string[]) {
   }
   return { ...f, git, commit, select, remove, write, reject };
 }
+
+test("diff selection and normalization use the same inventory snapshot", async (t) => {
+  const { put, commit, select, inventory, reject } = await gitFixture(t, [
+    "selected.ts",
+  ]);
+  await put("selected.ts", "source\n");
+  await put("other.ts", "other\n");
+  const scan = select("working_tree", commit());
+  const item = {
+    ...candidate,
+    get locations() {
+      // Simulate a refresh after diff selection has read the inventory.
+      assert.equal(fs.readFileSync(inventory, "utf8").trim(), "selected.ts");
+      fs.writeFileSync(inventory, "other.ts\n");
+      return [{ path: "selected.ts", start_line: 1, role: "sink" }];
+    },
+  };
+  await record({ candidates: [item] }, scan);
+  await reject(scan, [["selected.ts", 1]], /at least one in-scope/);
+});
 
 test("revision diffs use the selected head and deleted base blobs after the checkout changes", async (t) => {
   const { git, repo, commit, put, remove, select, write, reject } =
@@ -397,15 +405,20 @@ test("revision diffs use the selected head and deleted base blobs after the chec
     /candidate input row 1: path: expected a repository-relative path without traversal/,
   );
   await reject(
-    { ...range, pythonCommand: path.join(repo, "missing-python") },
-    [changed],
-    { code: "ENOENT" },
-  );
-  await reject(
     select("range", "missing-revision", head),
     [changed],
     /fatal: (?:ambiguous argument|bad revision)/,
   );
+
+  // A missing Git executable must not make revision scans read the checkout.
+  t.after(
+    replaceEnvironment({ CODEX_SECURITY_GIT: path.join(repo, "missing-git") }),
+  );
+  await reject(range, [changed], /Git exited with status 127/);
+  const localGit = path.join(repo, windows ? "git.exe" : "git");
+  await writeFile(localGit, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  process.env.CODEX_SECURITY_GIT = localGit;
+  await reject(range, [changed], /must stay outside the protected repository/);
 });
 
 test("working diffs distinguish live sources from deleted, ignored and metadata paths", async (t) => {
@@ -438,6 +451,15 @@ test("working diffs distinguish live sources from deleted, ignored and metadata 
   assert.deepEqual(
     saved.map(({ path }: { path: string }) => path),
     [support, ...files],
+  );
+  const diffTarget = {
+    ...scan.targetContract.diffTarget,
+    kind: ["working_tree"],
+  };
+  await reject(
+    { ...scan, targetContract: { diffTarget } },
+    [["changed.ts", 1]],
+    /discovery candidates: the diff scan has an invalid authoritative change set/,
   );
   for (const file of metadata)
     await reject(

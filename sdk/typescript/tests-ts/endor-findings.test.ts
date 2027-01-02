@@ -13,6 +13,20 @@ function project(input: unknown) {
   return findings[0]!;
 }
 
+test("Endor SARIF cannot return a partial batch when reading an ID exhausts the stack", () => {
+  const input = endorSarif();
+  const results = input.runs[0]!.results;
+  const other = structuredClone(results[0]!);
+  results.push(other);
+  const overflow = new RangeError("Maximum call stack size exceeded");
+  Object.defineProperty(other.properties, "finding-uuid", {
+    get() {
+      throw overflow;
+    },
+  });
+  expect(() => normalizeEndorSarif(input, "local")).toThrow(overflow);
+});
+
 test("Endor JSON preserves the complete source, UUID, severity, aliases and repository manifests", () => {
   const input = endorFinding();
   input.meta.update_time = "2026-01-01T00:00:00.123456789Z";
@@ -136,6 +150,21 @@ test("recognizes complete empty Endor responses including omitted protobuf objec
       }).source_finding_id,
     ).toBe(item.uuid);
   }
+});
+
+test("checks both Endor counts when the response has no page cursor", () => {
+  const objects = [endorFinding()];
+  const report = (total_size: number, count: string) => ({
+    list: { objects, response: { total_size } },
+    count_response: { count },
+  });
+  expect(() => normalizeEndorFindings(report(2, "1"))).toThrow(
+    "complete export",
+  );
+  expect(() => normalizeEndorFindings(report(1, "2"))).toThrow(
+    "complete export",
+  );
+  expect(project(report(1, "1"))).toEqual(project(objects));
 });
 
 test.each([
@@ -264,6 +293,25 @@ test("the source UUID survives reorder, changed diagnosis and commit without mut
       },
     },
   ]);
+});
+
+test("Endor checks the reported day before applying the UTC offset", () => {
+  const rows = [
+    { name: "invalid", update_time: "2026-02-29T00:30:00+02:00" },
+    { name: "leap", update_time: "2024-02-29T23:30:00.123456789-02:00" },
+    { name: "undated" },
+  ].map((meta) => ({ ...endorFinding(), uuid: meta.name, meta }));
+
+  for (const mode of ["local", "cloud", "native-upload"] as const) {
+    const { findings, excluded } = normalizeEndorObjects(rows, mode);
+    expect(excluded).toMatchObject([
+      { position: 1, source_finding_id: "invalid" },
+    ]);
+    expect(findings.map(({ evidence }) => evidence.source_updated_at)).toEqual([
+      Date.UTC(2024, 2, 1, 1, 30) / 1000,
+      null,
+    ]);
+  }
 });
 
 test("returns a valid row among duplicates, masked fields and malformed timestamps", () => {
@@ -411,6 +459,7 @@ test("requires the vendor producer and excludes inconsistent rule and vendor ide
       { rule: { index: 1 } },
       { rule: { guid: "other" } },
       { ruleId: "absent" },
+      { locations: [null] },
     ].map((fields, i) => ({
       ...result,
       ...fields,
@@ -423,7 +472,12 @@ test("requires the vendor producer and excludes inconsistent rule and vendor ide
     "finding-example-1",
   ]);
   expect(output.excluded.map((row) => row.position)).toEqual([
-    1, 2, 3, 4, 5, 6, 7,
+    1, 2, 3, 4, 5, 6, 7, 8,
+  ]);
+  expect(output.excluded.map((row) => row.source_finding_id)).toEqual([
+    null,
+    "missing-project",
+    ...Array.from({ length: 6 }, (_, i) => "invalid-" + i),
   ]);
   run.tool.driver.rules.push(run.tool.driver.rules[0]!);
   expect(normalizeEndorSarif(sarif).excluded[0]!.reason).toContain(
@@ -431,6 +485,27 @@ test("requires the vendor producer and excludes inconsistent rule and vendor ide
   );
   run.tool.driver.name = "other";
   expect(() => normalizeEndorSarif(sarif)).toThrow("endorctl");
+});
+
+test("Endor excludes a SARIF row if a caller-provided location list fails during projection", () => {
+  class Locations<T> extends Array<T> {
+    override map(): never {
+      throw new Error("location projection failed");
+    }
+  }
+  const input = endorSarif();
+  const result = input.runs[0]!.results[0]!;
+  result.locations = new Locations(...result.locations);
+
+  const { findings, excluded } = normalizeEndorSarif(input);
+  expect(findings).toEqual([]);
+  expect(excluded).toEqual([
+    {
+      position: 1,
+      source_finding_id: result.properties["finding-uuid"],
+      reason: "location projection failed",
+    },
+  ]);
 });
 
 test("Endor SARIF selects exact rule IDs and original indexes within each run", () => {

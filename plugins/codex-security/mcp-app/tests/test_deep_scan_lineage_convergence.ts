@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { writeJson } from "./support/json.ts";
 import {
-  iterationInputs,
   coordinatorFixture,
   captureDrafts,
   FakeExecutor,
@@ -50,14 +49,7 @@ try {
     ],
   );
 
-  store.run = {
-    ...store.run,
-    status: "running",
-    terminalReason: undefined,
-    manifestPath: undefined,
-    persistedWorkers: structuredClone([...store.workers.values()]),
-    persistedDedupInputs: store.iterations.flatMap(iterationInputs),
-  };
+  await store.reopen();
   const replacement = new FakeExecutor();
   const resumed = await runCoordinator(fixture, store, replacement, {
     run: store.run,

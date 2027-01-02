@@ -1,0 +1,4 @@
+interface:
+  display_name: "Chain Findings"
+  short_description: "Check whether security findings combine into an attack"
+  default_prompt: "Use $chain-findings to check these findings against the repository. Show how each step enables the next, what the attacker gains, and which fixes break the chain."

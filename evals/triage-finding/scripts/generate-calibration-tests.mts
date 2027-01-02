@@ -5,9 +5,10 @@ import type { CalibrationCase, CalibrationVariant } from "../types.ts";
 import fs from "node:fs";
 import { hash } from "node:crypto";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { stringify } from "yaml";
 
-export const DEFAULT_DATASET = path.join(
+const DEFAULT_DATASET = path.join(
   import.meta.dirname,
   "..",
   "datasets",
@@ -21,33 +22,46 @@ const DEFAULT_OUTPUT = path.join(
 );
 const DEFAULT_REPO_ROOT = "evals/triage-finding/artifacts/calibration-repos";
 
-function parseArgs(argv: string[]) {
-  const args = {
-    dataset: DEFAULT_DATASET,
-    output: DEFAULT_OUTPUT,
-    repoRoot: DEFAULT_REPO_ROOT,
-    caseId: null as string | null,
-    variantId: null as string | null,
+interface CalibrationOptions {
+  datasetPath?: string;
+  repoRoot?: string;
+  caseId?: string | null;
+  variantId?: string | null;
+}
+
+export function calibrationArgs(
+  command: "generate" | "hydrate",
+  args = process.argv.slice(2),
+) {
+  const hydrate = command === "hydrate";
+  const { values } = parseArgs({
+    args,
+    options: {
+      dataset: { type: "string", default: DEFAULT_DATASET },
+      "repo-root": { type: "string" },
+      case: { type: "string" },
+      variant: { type: "string" },
+      "dry-run": { type: "boolean" },
+      output: { type: "string" },
+    },
+  });
+  if (hydrate && values.output !== undefined)
+    throw new Error("--output is only available when generating tests");
+  if (!hydrate && values["dry-run"] !== undefined)
+    throw new Error("--dry-run is only available when hydrating repositories");
+  const root =
+    values["repo-root"] ??
+    (hydrate
+      ? path.join(import.meta.dirname, "..", "artifacts", "calibration-repos")
+      : DEFAULT_REPO_ROOT);
+  return {
+    datasetPath: hydrate ? path.resolve(values.dataset) : values.dataset,
+    output: values.output ?? DEFAULT_OUTPUT,
+    dryRun: values["dry-run"] ?? false,
+    repoRoot: hydrate ? path.resolve(root) : root,
+    caseId: values.case ?? null,
+    variantId: values.variant ?? null,
   };
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (arg === "--dataset") {
-      args.dataset = argv[++index];
-    } else if (arg === "--output") {
-      args.output = argv[++index];
-    } else if (arg === "--repo-root") {
-      args.repoRoot = argv[++index];
-    } else if (arg === "--case") {
-      args.caseId = argv[++index];
-    } else if (arg === "--variant") {
-      args.variantId = argv[++index];
-    } else {
-      throw new Error(`Unknown argument: ${arg}`);
-    }
-  }
-
-  return args;
 }
 
 export function variantCaseId(
@@ -64,14 +78,11 @@ function evidenceTerms(testCase: CalibrationCase) {
   return [...new Set(terms)];
 }
 
-export function findingInput(
-  testCase: CalibrationCase,
-  variant: CalibrationVariant,
-) {
+function findingInput(testCase: CalibrationCase, id: string) {
   const finding = testCase.finding;
   const lines = [
     `Source type: ${testCase.source_type}`,
-    `1. input_id: ${variantCaseId(testCase, variant)}`,
+    `1. input_id: ${id}`,
     `   title: ${finding.title}`,
   ];
 
@@ -98,16 +109,14 @@ export function findingInput(
 }
 
 function buildPromptfooTest(
-  testCase: CalibrationCase,
-  variant: CalibrationVariant,
+  { testCase, variant, id }: ReturnType<typeof selectedVariants>[number],
   repoRoot: string,
 ) {
-  const generatedCaseId = variantCaseId(testCase, variant);
   const terms = evidenceTerms(testCase);
   return {
     description: `calibration ${variant.variant_id}: ${testCase.case_id}`,
     metadata: {
-      case_id: generatedCaseId,
+      case_id: id,
       suite: "calibration-oss",
       calibration_case_id: testCase.case_id,
       calibration_variant: variant.variant_id,
@@ -115,17 +124,17 @@ function buildPromptfooTest(
       expected_binary_label: variant.expected_binary_label,
     },
     vars: {
-      case_id: generatedCaseId,
-      calibration_repo: generatedCaseId,
+      case_id: id,
+      calibration_repo: id,
       calibration_repo_root:
         repoRoot === DEFAULT_REPO_ROOT ? "" : path.resolve(repoRoot),
       source_type_under_test: testCase.source_type,
-      expected_ids: generatedCaseId,
+      expected_ids: id,
       expected_source_types: testCase.source_type,
       expected_verdicts: variant.expected_verdict,
       expected_binary_label: variant.expected_binary_label,
       expected_evidence_terms: terms.join(", "),
-      finding_input: findingInput(testCase, variant),
+      finding_input: findingInput(testCase, id),
       eval_instructions: `This is an automated OSS calibration eval. Do not ask follow-up questions.
 Inspect only the supplied repository checkout, the named anchor locations and the smallest related static evidence needed for the verdict.
 Do not spawn subagents, run tests, run builds, start applications, run exploit PoCs, modify files, or search for unrelated vulnerabilities.
@@ -135,22 +144,28 @@ The JSON block must conform to schema_version "triage-finding/v0" and include so
   };
 }
 
-export function selectedVariants(
-  dataset: { cases: CalibrationCase[] },
-  args: { caseId?: string | null; variantId?: string | null },
-) {
+export function selectedVariants(args: CalibrationOptions) {
+  const dataset: { cases: CalibrationCase[] } = JSON.parse(
+    fs
+      .readFileSync(args.datasetPath ?? DEFAULT_DATASET, "utf8")
+      .replace(/^\uFEFF/u, ""),
+  );
   const variants = [];
   for (const testCase of dataset.cases) {
-    if (args.caseId && testCase.case_id !== args.caseId) {
+    if (args.caseId != null && testCase.case_id !== args.caseId) {
       continue;
     }
 
     for (const variant of testCase.variants) {
-      if (args.variantId && variant.variant_id !== args.variantId) {
+      if (args.variantId != null && variant.variant_id !== args.variantId) {
         continue;
       }
 
-      variants.push({ testCase, variant });
+      variants.push({
+        testCase,
+        variant,
+        id: variantCaseId(testCase, variant),
+      });
     }
   }
   if (variants.length === 0) {
@@ -159,35 +174,15 @@ export function selectedVariants(
   return variants;
 }
 
-export function readCalibrationDataset(filename: string): {
-  cases: CalibrationCase[];
-} {
-  return JSON.parse(fs.readFileSync(filename, "utf8").replace(/^\uFEFF/u, ""));
-}
-
-export function generateTests(
-  options: {
-    datasetPath?: string;
-    repoRoot?: string;
-    caseId?: string | null;
-    variantId?: string | null;
-  } = {},
-) {
-  const dataset = readCalibrationDataset(
-    options.datasetPath ?? DEFAULT_DATASET,
-  );
-  return selectedVariants(dataset, options).map(({ testCase, variant }) =>
-    buildPromptfooTest(
-      testCase,
-      variant,
-      options.repoRoot ?? DEFAULT_REPO_ROOT,
-    ),
+export function generateTests(options: CalibrationOptions = {}) {
+  return selectedVariants(options).map((row) =>
+    buildPromptfooTest(row, options.repoRoot ?? DEFAULT_REPO_ROOT),
   );
 }
 
 if (isMain(import.meta.url)) {
-  const args = parseArgs(process.argv.slice(2));
-  const tests = generateTests({ ...args, datasetPath: args.dataset });
+  const args = calibrationArgs("generate");
+  const tests = generateTests(args);
   fs.mkdirSync(path.dirname(args.output), { recursive: true });
   fs.writeFileSync(args.output, stringify(tests));
   console.log(`wrote ${tests.length} calibration tests to ${args.output}`);

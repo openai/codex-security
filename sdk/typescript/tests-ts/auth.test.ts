@@ -11,14 +11,13 @@ import {
 } from "../src/auth.js";
 import { PluginBootstrapError } from "../src/index.js";
 import { runCodexCommand } from "../src/runtime.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-auth-",
   false,
 );
-
-afterEach(cleanup);
 
 const node = nodeCommand();
 function command(script: string) {
@@ -138,7 +137,9 @@ describe("Codex authentication process boundary", () => {
     await expect(loginApiKey(echo, {}, " ")).rejects.toBeInstanceOf(
       PluginBootstrapError,
     );
-    await expect(loginApiKey(echo, {}, "secret-key")).resolves.toMatchObject({
+    await expect(
+      loginApiKey(echo, {}, "secret-key\r\n"),
+    ).resolves.toMatchObject({
       success: true,
       stdout: '["login","--with-api-key"]\nsecret-key\n',
     });

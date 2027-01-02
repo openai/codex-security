@@ -1,0 +1,262 @@
+import { expect, test } from "bun:test";
+import { rm, writeFile } from "node:fs/promises";
+import tenzai from "../../../examples/tenzai/findings.json";
+import { listLocalFindingPublications } from "../src/external-findings-local.js";
+import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { importedAlert } from "./support/github-import-fixtures.js";
+import { opengrepJson } from "./support/opengrep-import-fixtures.js";
+import { createPublicationFixture } from "./support/publication-fixture.js";
+import { row, selection } from "./support/tenable.js";
+
+const publication = createPublicationFixture();
+const remote = "https://github.com/example/project";
+const finding = importedAlert();
+const sourceKey = "example/application/test";
+
+async function fixture(
+  local: Awaited<ReturnType<typeof localFindingsFixture>>,
+  provider?: "tenzai" | "opengrep" | "github",
+  report: unknown = [finding],
+) {
+  const cloud = await publication(report, remote);
+  const environment = {
+    ...local.environment,
+    CODEX_HOME: cloud.environment.CODEX_HOME,
+  };
+  function invoke(args: string[], exit = 0, cwd = local.repository) {
+    return expectCliExit(exit, args, {
+      ...cloud.cliDeps,
+      currentDirectory: () => cwd,
+      environment,
+    });
+  }
+  async function run(args: string[], exit = 0, cwd = local.repository) {
+    const { stdout, stderr } = await invoke(
+      [...args, "--format", "json"],
+      exit,
+      cwd,
+    );
+    if (exit !== 0 && !stdout) return { error: stderr };
+    return JSON.parse(stdout);
+  }
+  const file = [
+    cloud.file,
+    ...(provider ? ["--provider", provider] : []),
+    "--source-key",
+    sourceKey,
+    "--source-repository-url",
+    remote,
+  ];
+  const importFile = ["publish", "findings", ...file, "--to", "local"];
+  const save = () => run([...importFile, "--repository", ".", "--yes"]);
+  const saved = await save();
+  expect(saved.importId).toEqual(expect.any(String));
+  const upload = [
+    "publish",
+    "findings",
+    "--to",
+    "cloud",
+    "--repository",
+    "repo-example",
+  ];
+  const publish = [...upload, "--import-id", saved.importId];
+  const history = () =>
+    listLocalFindingPublications(
+      { repository: local.repository },
+      { environment },
+    );
+  const previewFile = () => run([...upload, ...file, "--dry-run"]);
+  return {
+    previewFile,
+    history,
+    cloud,
+    previewText: async () => (await invoke([...publish, "--dry-run"])).stderr,
+    run,
+    save,
+    saved,
+    publish,
+  };
+}
+
+test("the CLI publishes an auto-detected import after the export is removed and records the receipt", async () => {
+  await using local = await localFindingsFixture({ remote });
+  const { cloud, history, run, saved, publish } = await fixture(local);
+  await rm(cloud.file);
+  expect(cloud.state.catalogReads).toBe(0);
+  expect(await run([...publish, "--dry-run"])).toMatchObject({
+    dryRun: true,
+    importId: saved.importId,
+    source: { provider: "github", source_key: sourceKey },
+    destination: { id: "repo-example" },
+    findings: [{ evidence: { source_data: finding } }],
+  });
+  expect(await run(publish, 2)).toMatchObject({
+    importId: saved.importId,
+    error: expect.stringContaining("confirmation"),
+  });
+  expect(cloud.posts).toHaveLength(0);
+  expect(await history()).toEqual([]);
+  const result = await run([...publish, "--yes"]);
+  expect(result).toMatchObject({ status: "complete", verified: 1 });
+  expect(cloud.posts).toHaveLength(1);
+  expect(await history()).toMatchObject([
+    {
+      id: saved.findings[0].id,
+      version: 1,
+      receiptId: result.receipts[0].id,
+      outcome: "created",
+      destinationId: "repo-example",
+    },
+  ]);
+});
+
+test("auto-detected Tenable evidence survives a local import and removal of the export", async () => {
+  await using local = await localFindingsFixture({ remote });
+  const { cloud, history, previewFile, run, saved, publish } = await fixture(
+    local,
+    undefined,
+    {
+      ...selection,
+      repository_url: remote,
+      findings: [row],
+    },
+  );
+  expect(cloud.state.catalogReads).toBe(0);
+  cloud.state.mediaType =
+    "application/vnd.openai.codex-security.scanner-imports.v1+json";
+  cloud.state.catalogHeaders["Codex-Security-Import-Scope"] = "personal";
+  const fresh = await previewFile();
+  expect(fresh).toMatchObject({
+    source: { provider: "tenable", source_key: sourceKey },
+    findings: [
+      {
+        source_finding_id: row.finding_id,
+        evidence: {
+          source_data: {
+            repository_url: remote,
+            asset: selection.asset,
+            finding: row,
+          },
+        },
+      },
+    ],
+  });
+  await rm(cloud.file);
+  const replay = await run([...publish, "--dry-run"]);
+  expect(replay.importId).toBe(saved.importId);
+  expect(replay.source).toEqual(fresh.source);
+  expect(replay.findings).toEqual(fresh.findings);
+  expect(cloud.posts).toHaveLength(0);
+  expect(await history()).toEqual([]);
+  expect(await run([...publish, "--yes"])).toMatchObject({ verified: 1 });
+  expect(cloud.posts).toHaveLength(1);
+  expect(await history()).toMatchObject([
+    { id: saved.findings[0].id, version: saved.findings[0].version },
+  ]);
+});
+
+test("a saved batch with no eligible Cloud rows reports the original exclusions before discovery", async () => {
+  await using local = await localFindingsFixture({ remote });
+  const { cloud, run, publish } = await fixture(local, undefined, {
+    ...selection,
+    repository_url: remote,
+    findings: [{ ...row, finding_id: "x".repeat(513) }],
+  });
+  expect(await run([...publish, "--dry-run"], 2)).toMatchObject({
+    status: "failed",
+    read: 1,
+    ready: 0,
+    excluded: [{ position: 1, reason: expect.stringContaining("512") }],
+  });
+  expect(cloud.state.catalogReads).toBe(0);
+  expect(cloud.posts).toHaveLength(0);
+});
+
+test("saved OpenGrep previews retain the scanner's incomplete coverage warning", async () => {
+  await using local = await localFindingsFixture({ remote });
+  const { cloud, previewText } = await fixture(
+    local,
+    "opengrep",
+    opengrepJson(),
+  );
+  const text = await previewText();
+  expect(text).toContain("Reader: OpenGrep");
+  expect(text).toContain("Scan coverage may be incomplete");
+  expect(text).toContain(opengrepJson().errors[0]!.message);
+  expect(cloud.posts).toHaveLength(0);
+});
+
+test("saved GitHub alerts keep the GitHub provider when OpenGrep produced the alert", async () => {
+  await using local = await localFindingsFixture({ remote });
+  const alert = importedAlert();
+  alert.alert.tool.name = "OpenGrep";
+  const { previewText } = await fixture(local, "github", [alert]);
+  const text = await previewText();
+  expect(text).toContain("Source: github");
+  expect(text).not.toContain("Reader: OpenGrep");
+});
+
+test("stored CLI uploads reject a different checkout or superseded finding version before contacting Cloud", async () => {
+  await using local = await localFindingsFixture({ remote });
+  await using other = await localFindingsFixture({ remote });
+  const { cloud, run, save, publish } = await fixture(local);
+  const command = [...publish, "--yes"];
+  expect(await run(command, 2, other.repository)).toMatchObject({
+    status: "failed",
+  });
+  await writeFile(
+    cloud.file,
+    JSON.stringify([
+      {
+        ...finding,
+        alert: {
+          ...finding.alert,
+          state: "dismissed",
+          dismissed_reason: "wont fix",
+        },
+      },
+    ]),
+  );
+  expect((await save()).counts.updated).toBe(1);
+  expect(await run(command, 2)).toMatchObject({
+    error: expect.stringContaining("changed"),
+  });
+  expect(cloud.state.catalogReads).toBe(0);
+  expect(cloud.posts).toHaveLength(0);
+});
+
+test("the CLI cannot mix an import ID with a file or reader options", async () => {
+  await using local = await localFindingsFixture({ remote });
+  const { cloud, run, publish } = await fixture(local);
+  const localArgs = publish.map((arg) => (arg === "cloud" ? "local" : arg));
+  expect(await run([...localArgs, "--yes"], 2)).toMatchObject({
+    error: expect.stringContaining("--import-id requires --to cloud"),
+  });
+  for (const extra of [
+    [cloud.file],
+    ["--provider", "tenzai"],
+    ["--source-key", sourceKey],
+    ["--source-repository-url", remote],
+    ["--inspector-project-arn", "project"],
+    ["--trivy-scan-root", "."],
+  ]) {
+    const args = [...publish];
+    args.splice(2, 0, ...extra);
+    expect(await run([...args, "--yes"], 2)).toMatchObject({
+      error: expect.stringContaining("--import-id"),
+    });
+  }
+  expect(cloud.state.catalogReads).toBe(0);
+  expect(cloud.posts).toHaveLength(0);
+});
+
+test("saved uploads reject local-only providers before contacting Cloud", async () => {
+  await using local = await localFindingsFixture({ remote });
+  const { run, publish, cloud } = await fixture(local, "tenzai", tenzai);
+  expect(await run([...publish, "--yes"], 2)).toMatchObject({
+    error: expect.stringContaining("does not support provider"),
+  });
+  expect(cloud.state.catalogReads).toBe(0);
+  expect(cloud.posts).toHaveLength(0);
+});

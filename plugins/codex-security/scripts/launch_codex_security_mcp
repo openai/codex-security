@@ -10,8 +10,28 @@ fi
 
 launcher_dir=$(CDPATH= cd "$(command -p dirname "$0")" && pwd)
 server_path=$launcher_dir/../mcp/server.mjs
+sqlite_feature=DatabaseSync
 if [ "${1:-}" = "--helper" ]; then
   server_path=$launcher_dir/../mcp/helpers.mjs
+  if [ "${2:-}" = snapshot-sqlite ] && [ "$#" -eq 4 ]; then
+    sqlite_feature=backup
+  fi
+  if [ "${2:-}" = collect-checkmarx ]; then
+    unset NODE_OPTIONS NODE_PATH NODE_COMPILE_CACHE NODE_V8_COVERAGE NODE_DEBUG
+    # Node initializes OpenSSL providers before the helper can check paths.
+    unset OPENSSL_CONF OPENSSL_CONF_INCLUDE OPENSSL_MODULES OPENSSL_ENGINES
+    # Node resets inherited signal dispositions at startup. A noninteractive
+    # shell cannot trap a signal inherited as ignored. Probe in a child shell
+    # before the background pipeline itself starts ignoring interrupts.
+    _CODEX_COLLECTOR_IGNORED=$(/bin/sh -c '
+      for sig in HUP INT; do
+        caught=
+        trap "caught=1" "$sig"
+        kill -s "$sig" "$$"
+        if [ -z "$caught" ]; then printf "SIG%s " "$sig"; fi
+      done')
+    export _CODEX_COLLECTOR_IGNORED
+  fi
 fi
 launch_node() {
   node_command=$1
@@ -58,47 +78,40 @@ case "${CODEX_CLI_PATH:-}" in
   */*) codex_resources=${CODEX_CLI_PATH%/*} ;;
 esac
 
+# Collection passes credentials to the caller-selected runtime. Never probe
+# another executable when that selection is missing or unavailable.
+if [ "${1:-}" = "--helper" ] && [ "${2:-}" = collect-checkmarx ]; then
+  case "${CODEX_MCP_NODE_PATH:-}" in
+    /*) launch_node "$CODEX_MCP_NODE_PATH" "$@" ;;
+    *) echo "Set CODEX_MCP_NODE_PATH to a trusted absolute Node.js executable." >&2; exit 1 ;;
+  esac
+fi
+
 # An explicitly selected runtime remains authoritative.
 if [ -n "${CODEX_MCP_NODE_PATH:-}" ] && [ -x "$CODEX_MCP_NODE_PATH" ]; then
   launch_node "$CODEX_MCP_NODE_PATH" "$@"
 fi
 
-first_node=
-select_node() {
-  selected_node=$1
-  if [ -z "$first_node" ]; then
-    first_node=$1
-  fi
-  # Database helpers need SQLite.
+probe_node() {
   # Capture output without opening a writable file for read-only callers.
-  if _sqlite_probe_output=$("$1" -e '
-    if (process.platform === "linux") {
-      try { require("node:sqlite"); } catch { process.exitCode = 78; }
-    } else if (process.platform === "darwin") {
-      require("node:sqlite");
-    }
-  ' </dev/null 2>&1); then
-    return 0
-  elif [ "$?" -ne 78 ]; then
-    return 1
-  fi
+  _sqlite_probe_output=$("$1" -e '
+    if ((process.platform === "linux" || process.platform === "darwin") &&
+        typeof process.getBuiltinModule?.("node:sqlite")?.[process.argv[1]] !== "function")
+      process.exitCode = process.platform === "linux" ? 78 : 1;
+  ' "$sqlite_feature" </dev/null 2>&1)
+}
 
-  # This Linux runtime can still run helpers without SQLite. Prefer a system
-  # installation if available, without expanding discovery into the caller's PATH.
-  for system_candidate in /usr/local/bin/node /usr/bin/node /bin/node; do
-    if [ -n "${_CODEX_SECURITY_SDK_NODE_SEARCH_PATH+x}" ]; then
-      case ":$_CODEX_SECURITY_SDK_NODE_SEARCH_PATH:" in
-        *":${system_candidate%/*}:"*) ;;
-        *) continue ;;
-      esac
-    fi
-    if [ -x "$system_candidate" ] &&
-      _sqlite_probe_output=$("$system_candidate" -e 'require("node:sqlite")' </dev/null 2>&1); then
-      selected_node=$system_candidate
-      break
-    fi
-  done
-  return 0
+first_node=
+linux_node=
+try_node() {
+  [ -x "$1" ] || return 0
+  if [ -z "$first_node" ]; then first_node=$1; fi
+  if probe_node "$1"; then
+    launch_node "$@"
+  elif [ "$?" -eq 78 ] && [ -z "$linux_node" ]; then
+    # This Linux runtime can still run helpers that do not need SQLite.
+    linux_node=$1
+  fi
 }
 
 for candidate in \
@@ -107,9 +120,7 @@ for candidate in \
   "$codex_resources/cua_node/bin/node" \
   "$cache_root/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node"
 do
-  if [ -n "$candidate" ] && [ -x "$candidate" ] && select_node "$candidate"; then
-    launch_node "$selected_node" "$@"
-  fi
+  try_node "$candidate" "$@"
 done
 
 remaining_path=${PATH-}
@@ -117,17 +128,31 @@ if [ -n "${CODEX_SECURITY_PLUGIN_ROOT:-}" ] && [ -n "${_CODEX_SECURITY_SDK_NODE_
   # Only Node lookup uses the SDK-inspected fallback directories.
   remaining_path=${remaining_path:+$remaining_path:}$_CODEX_SECURITY_SDK_NODE_SEARCH_PATH
 fi
-while [ -n "$remaining_path" ]; do
+# After a Linux runtime reports missing SQLite, only try managed and system
+# executables. Never expand the search into the caller's PATH.
+while [ -z "$linux_node" ] && [ -n "$remaining_path" ]; do
   path_entry=${remaining_path%%:*}
-  node_path=${path_entry:-.}/node
-  if [ -x "$node_path" ] && select_node "$node_path"; then
-    launch_node "$selected_node" "$@"
-  fi
+  try_node "${path_entry:-.}/node" "$@"
   case "$remaining_path" in
     *:*) remaining_path=${remaining_path#*:} ;;
     *) break ;;
   esac
 done
+
+if [ -n "$linux_node" ]; then
+  for system_candidate in /usr/local/bin/node /usr/bin/node /bin/node; do
+    if [ -n "${_CODEX_SECURITY_SDK_NODE_SEARCH_PATH+x}" ]; then
+      case ":$_CODEX_SECURITY_SDK_NODE_SEARCH_PATH:" in
+        *":${system_candidate%/*}:"*) ;;
+        *) continue ;;
+      esac
+    fi
+    if [ -x "$system_candidate" ] && probe_node "$system_candidate"; then
+      launch_node "$system_candidate" "$@"
+    fi
+  done
+  launch_node "$linux_node" "$@"
+fi
 
 if [ -n "$first_node" ]; then
   # Helpers that do not use SQLite can still run with the original default.

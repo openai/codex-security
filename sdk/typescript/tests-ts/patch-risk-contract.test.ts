@@ -6,7 +6,7 @@ import { afterEach, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { runCommand } from "./support/shell.js";
 import { windowsHelperFixture } from "./windows-helper-command.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   hasWindowsLoopbackShare,
   windowsLoopbackPath,
@@ -22,15 +22,14 @@ const source = new URL(
 const { validatePatchRiskAssessment: errors } = (await import(source.href)) as {
   validatePatchRiskAssessment(input: unknown): string[];
 };
-const { temporaryDirectory, cleanup } = createApiTestFixtures("patch-risk-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "patch-risk-");
 
 function validateText(input: string | Buffer, cwd = PLUGIN_ROOT, args = ["-"]) {
   return spawnSync(node, [helper, "validate-patch-risk-assessment", ...args], {
     cwd,
     encoding: "utf8",
     input,
-    env: { ...process.env, PATH: "", PYTHON: join(cwd, "unavailable-python") },
+    env: { ...process.env, PATH: "" },
     maxBuffer: Infinity,
   });
 }
@@ -91,6 +90,17 @@ test("human review can accept critical impact up to high regression likelihood",
   }
 });
 
+test("strong protection requires successful checks even with human review", () => {
+  const value = assessment();
+  value.regressionProtection.exactHeadChecksPassed = false;
+  expect(errors(value).join()).toContain("strong regression protection");
+  value.regressionProtection.exactHeadChecksPassed = true;
+  value.validation.push({ ...value.validation[0]!, status: "skipped" });
+  expect(errors(value).join()).toContain("strong regression protection");
+  value.regressionProtection.rating = "partial";
+  expect(errors(value)).toEqual([]);
+});
+
 test("each auto-merge gate reports its own failed requirement", () => {
   const value = assessment();
   value.workflowLabel = "auto_merge_candidate";
@@ -117,9 +127,9 @@ test("each auto-merge gate reports its own failed requirement", () => {
   for (const [field, change] of Object.entries(cases)) {
     const candidate = structuredClone(value);
     change(candidate);
-    expect(errors(candidate)).toContain(
-      "auto_merge_candidate gate failed: " + field,
-    );
+    const failures = errors(candidate);
+    expect(failures).toContain("auto_merge_candidate gate failed: " + field);
+    expect(failures.join()).not.toContain("strong regression protection");
   }
 });
 
@@ -179,6 +189,10 @@ test("established defects require a revision or block", () => {
       ],
     },
     {
+      regressionProtection: {
+        ...failure.regressionProtection,
+        rating: "partial",
+      },
       validation: [
         ...failure.validation,
         { ...failure.validation[0], status: "failed" },
@@ -212,6 +226,7 @@ test("keeps all merge errors in their established order", () => {
   payload.unknowns = [unknown];
   payload.materialBoundaries[0]!.result = "unresolved";
   payload.validation[0]!.status = "failed";
+  payload.regressionProtection.rating = "partial";
   payload.evidencePlan = [step];
   const result = validateText(JSON.stringify(payload));
   expect(result.status).toBe(1);
@@ -279,7 +294,7 @@ test("escapes terminal controls in syntax and filesystem errors", () => {
   }
 });
 
-test("the installed helper reads a literal file from another directory without Python", async () => {
+test("the installed helper reads a literal file from another directory", async () => {
   const outside = await temporaryDirectory();
   const marked =
     "\uFEFF" + JSON.stringify(assessment(), null, 2).replaceAll("\n", "\r\n");
@@ -433,4 +448,15 @@ test("supports documented help, positional arguments, and parser exit statuses",
     expect(validateText("", PLUGIN_ROOT, args).status).toBe(2);
   }
   expect(validateText("", PLUGIN_ROOT, ["--", "-h"]).status).toBe(1);
+});
+
+test("does not let a second status erase failed verification", () => {
+  const input = JSON.stringify(assessment());
+  const ambiguous = input.replace(
+    '"status":"passed"',
+    String.raw`"status":"failed","stat\u0075s":"passed"`,
+  );
+  expect(ambiguous).not.toBe(input);
+  expect(validateText(ambiguous).status).toBe(1);
+  expect(validateText(input).status).toBe(0);
 });

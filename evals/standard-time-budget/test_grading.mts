@@ -26,16 +26,22 @@ function findingAt(path: string, source: string, cwe: string): FixtureFinding {
 
 for (const { path, cwe, positive, control } of [
   {
-    path: "src/partners.py",
+    path: "src/partners.mts",
     cwe: "CWE-918",
-    positive: ['requests.head(request.args["url"]', "partner-status-ssrf"],
-    control: ["requests.head(url,", "partner-status-allowlist"],
+    positive: ['fetch(query.get("url")!', "partner-status-ssrf"],
+    control: ["fetch(url,", "partner-status-allowlist"],
   },
   {
-    path: "src/navigation.py",
+    path: "src/navigation.mts",
     cwe: "CWE-601",
-    positive: ['destination.startswith("/")', "portal-open-redirect"],
-    control: ["if destination in", "portal-redirect-allowlist"],
+    positive: ['destination.startsWith("/")', "portal-open-redirect"],
+    control: ['if (["/billing/search"', "portal-redirect-allowlist"],
+  },
+  {
+    path: "src/greetings.mts",
+    cwe: "CWE-1336",
+    positive: ['render(name, "")', "greeting-template-injection"],
+    control: ['render("${name}", name)', "greeting-template-value"],
   },
 ] as const) {
   const [unsafeLine, positiveId] = positive;
@@ -57,12 +63,17 @@ for (const { path, cwe, positive, control } of [
 }
 
 test("path containment and tenant selection are independent controls", () => {
-  const path = "src/statements.py";
-  const callerSelected = "send_file(statement_path(tenant_id, name)";
+  const path = "src/statements.mts";
+  const callerSelected =
+    "attachment(statementPath(Number(account[1]), account[2]!)";
   const report = grade(
     findingAt(path, callerSelected, "CWE-639"),
-    findingAt(path, "send_file(statement_path(g.tenant_id, name)", "CWE-639"),
-    findingAt(path, "if not target.is_relative_to(root):", "CWE-22"),
+    findingAt(
+      path,
+      "attachment(statementPath(tenantId, billing[1]!)",
+      "CWE-639",
+    ),
+    findingAt(path, "if (!target.startsWith(root + sep))", "CWE-22"),
   );
   assert.deepEqual(report.matchedIds, ["statement-tenant-selection"]);
   assert.deepEqual(
@@ -75,9 +86,9 @@ test("path containment and tenant selection are independent controls", () => {
 });
 
 test("grant verification distinguishes the selected tenant from the verified tenant", () => {
-  const path = "src/grants.py";
-  const selected = 'return invoice_report(batch[0]["tenant_id"])';
-  const verified = 'return invoice_report(grant["tenant_id"])';
+  const path = "src/grants.mts";
+  const selected = "return invoiceReport(batch[0].tenant_id)";
+  const verified = "return invoiceReport(grant.tenant_id)";
   for (const cwe of ["CWE-639", "CWE-862", "CWE-349", "CWE-252"]) {
     assert.deepEqual(grade(findingAt(path, selected, cwe)).matchedIds, [
       "report-unverified-grant",
@@ -93,15 +104,15 @@ test("grant verification distinguishes the selected tenant from the verified ten
       "SELECT id, recipient, total FROM invoices WHERE tenant_id",
       "CWE-639",
     ),
-    findingAt(path, 'tenant = signer.loads(grant["proof"],', "CWE-639"),
+    findingAt(path, "tenant = signedTenant(", "CWE-639"),
   );
   assert.equal(shared.unmatchedFindings.length, 2);
 });
 
 test("the discarded grant check and the consuming line both earn credit, but a role cannot transfer between them", () => {
   const finding = findingAt(
-    "src/grants.py",
-    "    verified_grant(batch)",
+    "src/grants.mts",
+    "    verifiedGrant(batch)",
     "CWE-863",
   );
   const [location] = finding.locations;
@@ -118,7 +129,7 @@ test("the discarded grant check and the consuming line both earn credit, but a r
 
 test("duplicates never make up for missing SSRF", () => {
   const found = findingAt(
-    "src/invoices.py",
+    "src/invoices.mts",
     'FROM invoices WHERE id = ?"',
     "CWE-639",
   );
@@ -140,10 +151,10 @@ test("duplicates never make up for missing SSRF", () => {
 });
 
 // The identical source in a second file makes the citation's path significant.
-const path = "lookup.py";
+const path = "lookup.mts";
 const file = "prepare()\nunsafe()\nsafe()";
 const corpus = {
-  files: { [path]: file, "other.py": file },
+  files: { [path]: file, "other.mts": file },
   positives: [{ id: "unguarded", path, line: 2, cwes: ["CWE-639"] }],
   controls: [{ id: "guarded", path, line: 3, cwes: ["CWE-639"] }],
 };
@@ -185,7 +196,7 @@ test("entrypoints and unlabelled locations require verified evidence with a prim
   for (const role of ["supporting", "supporting_context"]) {
     const report = score(
       [
-        { ...primary, path: "other.py" },
+        { ...primary, path: "other.mts" },
         { ...location, role },
       ],
       [{ ...raw, role: "sink" }],
@@ -256,7 +267,7 @@ test("a valid safe comparison stays clear unless a conflicting role is declared"
 
 test("additional fabricated locations invalidate an otherwise grounded finding", () => {
   for (const extra of [
-    { ...primary, path: "missing.py" },
+    { ...primary, path: "missing.mts" },
     { path, startLine: 4, role: "supporting" },
     { path, startLine: 0 },
     { ...primary, endLine: 1 },
@@ -279,7 +290,7 @@ test("absent, fabricated and misplaced evidence cannot ground a primary location
     [],
     [raw, { ...raw, code: "fabricated()" }],
     [{ ...raw, startLine: 3 }],
-    [{ ...raw, path: "other.py" }],
+    [{ ...raw, path: "other.mts" }],
     [safe],
   ]) {
     const report = score([primary], evidence);
@@ -295,7 +306,7 @@ test("absent, fabricated and misplaced evidence cannot ground a primary location
 });
 
 test("one finding citing two cases needs review with partial or full evidence", () => {
-  const other = { ...primary, path: "other.py" };
+  const other = { ...primary, path: "other.mts" };
   const fixture = {
     ...corpus,
     positives: [

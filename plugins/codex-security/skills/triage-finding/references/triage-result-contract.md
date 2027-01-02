@@ -13,6 +13,8 @@ If the user supplies a valid `codex-security.findings` artifact, use it as an in
 
 ## Top-Level JSON
 
+Fill this template with at least one entry from the next section.
+
 ```json
 {
   "schema_version": "triage-finding/v0",
@@ -57,7 +59,7 @@ Each entry in `findings` must use this shape:
   "reachable_path": ["step 1", "step 2"],
   "boundary_assessment": {
     "product_surface": "hosted service, CLI, library API, local developer UI, MCP/tooling, example/demo, test/fixture, docs, generated, vendored, or unknown",
-    "source_trust": "untrusted, trusted_operator, trusted_developer_config, local_only, or unknown",
+    "source_trust": "untrusted",
     "boundary_crossed": true,
     "policy_basis": "SECURITY.md, package/deploy evidence, product docs, code comments, or unknown"
   },
@@ -80,6 +82,8 @@ Each entry in `findings` must use this shape:
   "fix_finding_handoff": "prompt-ready summary for confirmed findings"
 }
 ```
+
+Set `source_trust` to one of `untrusted`, `trusted_operator`, `trusted_developer_config`, `local_only`, or `unknown`.
 
 Required source type values:
 

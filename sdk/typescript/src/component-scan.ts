@@ -6,18 +6,19 @@ import { basename, join, relative, resolve, sep } from "node:path";
 import {
   CodexSecurity,
   DEFAULT_DEPENDENCIES,
-  scanCodexHome,
   scanHelperEnvironment,
   type CodexSecuritySurface,
   type ScanAuthentication,
   type ScanLifecycle,
   type ScanOptions,
 } from "./api.js";
+import { configuredCodexHome } from "./auth.js";
 import {
   normalizeComponentPlan,
   planComponents,
   type ComponentPlan,
   type ComponentPlanningOptions,
+  type PlannedComponent,
 } from "./component-plan.js";
 import { mergedCodexConfig, type CodexSecurityConfig } from "./config.js";
 import type {
@@ -90,10 +91,8 @@ export interface ComponentScanOptions {
   onProgress?: (component: ComponentReceipt) => void;
 }
 
-export interface ComponentReceipt {
+export interface ComponentReceipt extends PlannedComponent {
   id: string;
-  name: string;
-  paths: string[];
   maxCostUsd?: number;
   status: "pending" | "started" | "completed" | "failed";
   outputDir: string;
@@ -176,7 +175,7 @@ export async function runComponentScans(
       "--max-total-cost requires --component or --components-file because automatic planning calls an unmetered model.",
     );
   const pool =
-    options.planOnly || options.maxTotalCostUsd === undefined
+    options.maxTotalCostUsd === undefined
       ? undefined
       : new BatchCostPool(
           options.maxTotalCostUsd,
@@ -214,6 +213,7 @@ export async function runComponentScans(
           auth,
           surface: options.surface ?? "sdk",
           cyberAccessProgram: options.scanOptions?.cyberAccessProgram,
+          excludePaths: options.scanOptions?.excludePaths,
           config: options.config,
           environment,
           onWarning,
@@ -233,16 +233,15 @@ export async function runComponentScans(
   if (options.planOnly) return base;
 
   const { maxCostUsd } = budget;
-  const receipts: ComponentReceipt[] = plan.components.map(
-    (component, index) => ({
+  const receipts: (ComponentReceipt & { operationId: string })[] =
+    plan.components.map((component, index) => ({
       ...component,
       id: `component-${index + 1}`,
       operationId: randomUUID(),
       ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
       status: "pending",
       outputDir: join(output, `component-${index + 1}`),
-    }),
-  );
+    }));
   notify(() => options.onPlan?.(receipts.map(copyReceipt)));
   const results = new Map<string, ScanResult>();
   const parentAttemptId = randomUUID();
@@ -318,7 +317,7 @@ export async function runComponentScans(
               outputDir: receipt.outputDir,
               signal: options.signal,
               telemetryContext: {
-                operationId: receipt.operationId!,
+                operationId: receipt.operationId,
                 parentAttemptId,
               },
               onMeasurement: (measurement) => {
@@ -355,8 +354,6 @@ export async function runComponentScans(
             receipt.error = errorMessage(error);
             if (!receipt.notStarted && !options.signal?.aborted) {
               const path = await readThreatModelPath(receipt.outputDir, {
-                pythonPath: options.config?.pythonPath,
-                protectedRoot,
                 signal: options.signal,
               });
               if (path !== null) receipt.threatModelPath = path;
@@ -385,9 +382,10 @@ export async function runComponentScans(
       notify(() => options.onProgress?.(copyReceipt(receipt)));
     }
   }
+  const unmatched = unmatchedFindings(receipts, results);
   const { findings, matches, uncertain, related, error, skipped } =
     await matchComponents(
-      unmatchedFindings(receipts, results),
+      unmatched,
       { ...options, repository, environment, onWarning },
       options.maxTotalCostUsd !== undefined,
     );
@@ -419,10 +417,7 @@ export async function runComponentScans(
     reportPath: join(output, "report.md"),
     ...(retryPlanPath === undefined ? {} : { retryPlanPath }),
     findingCount: findings.length,
-    sourceFindingCount: findings.reduce(
-      (total, finding) => total + finding.sources.length,
-      0,
-    ),
+    sourceFindingCount: unmatched.length,
     deduplication,
     ...(failureSeverity === undefined
       ? {}
@@ -459,19 +454,21 @@ function unmatchedFindings(
   receipts: ComponentReceipt[],
   results: Map<string, ScanResult>,
 ): CombinedFinding[] {
-  return receipts.flatMap((receipt) =>
-    (results.get(receipt.id)?.findings.findings ?? []).map((finding) => ({
+  return receipts.flatMap((receipt) => {
+    const result = results.get(receipt.id);
+    if (result === undefined) return [];
+    return result.findings.findings.map((finding) => ({
       finding,
       sources: [
         {
           componentId: receipt.id,
-          scanId: receipt.scanId!,
+          scanId: result.manifest.scan.id,
           occurrenceId: finding.occurrenceId,
           scanDir: receipt.outputDir,
         },
       ],
-    })),
-  );
+    }));
+  });
 }
 
 type MatchingOptions = Pick<
@@ -557,7 +554,7 @@ async function matchingEnvironment(options: MatchingOptions) {
     const source = environment ?? process.env;
     const configuration = await mergedCodexConfig(
       options.config ?? {},
-      scanCodexHome(source),
+      configuredCodexHome(source),
     );
     environment = scanHelperEnvironment(source, auth, configuration);
   }
@@ -582,7 +579,7 @@ async function matchComponents(
   );
   if (capped && components.size > 1)
     return { ...matching, findings, skipped: true };
-  const [first, ...remaining] = components.values();
+  const [first = [], ...remaining] = components.values();
   // Only confirmed matches link components. Occurrence IDs are unique across
   // the document, even when finding IDs repeat or contain separators.
   const componentFindings = (group: CombinedFinding[]): Finding[] =>
@@ -590,7 +587,7 @@ async function matchComponents(
       ...finding,
       findingId: finding.occurrenceId,
     }));
-  const previous = first === undefined ? [] : componentFindings(first);
+  const previous = componentFindings(first);
   const groups = new Map<string, string[]>();
   let error: string | undefined;
   try {
@@ -678,44 +675,40 @@ function mergeFindingGroups(
   }));
 }
 
+// Component labels and model output belong to a single line of prose.
+// Preserve the original text in the structured artifacts.
+function reportText(text: string): string {
+  return text.replace(/[\r\n]+/gu, " ").replace(/[\\`*_\[\]<>~&|]/gu, "\\$&");
+}
+
 function renderReport(
   summary: ComponentScanResult,
   receipts: ComponentReceipt[],
   findings: CombinedFinding[],
 ): string {
-  return [
+  const { deduplication, completed, failed, notStarted } = summary;
+  const intro = [
     "# Component scan report",
-    "",
-    `${summary.completed} complete, ${formatComponentFailures(summary.failed, summary.notStarted)}. ${formatItemCount(findings.length, "finding group")}.`,
-    ...(summary.deduplication?.status === "skipped"
-      ? [
-          "",
-          "Cross-component matching skipped under the total cost limit. Findings are listed separately. To match them later at additional cost, use resumeComponentMatching() in the SDK with the saved findings.json.",
-        ]
-      : []),
-    ...(summary.deduplication?.status === "failed"
-      ? ["", `Cross-component matching failed: ${summary.deduplication.error}`]
-      : []),
-    ...(summary.deduplication?.uncertainPairs
-      ? [
-          "",
-          `Kept ${formatItemCount(summary.deduplication.uncertainPairs, "possible duplicate pair")} separate. See findings.json.`,
-        ]
-      : []),
-    "",
+    `${completed} complete, ${formatComponentFailures(failed, notStarted)}. ${formatItemCount(findings.length, "finding group")}.`,
+    deduplication?.status === "skipped" &&
+      "Cross-component matching skipped under the total cost limit. Findings are listed separately. To match them later at additional cost, use resumeComponentMatching() in the SDK with the saved findings.json.",
+    deduplication?.status === "failed" &&
+      `Cross-component matching failed: ${reportText(deduplication.error ?? "Unknown error")}`,
+    deduplication?.uncertainPairs &&
+      `Kept ${formatItemCount(deduplication.uncertainPairs, "possible duplicate pair")} separate. See findings.json.`,
     "Coverage applies only to the selected components. See each scan for exclusions and deferred work.",
-    ...(summary.retryPlanPath === undefined
-      ? []
-      : [
-          "",
-          "[Retry plan for unfinished components](./retry-components.json)",
-        ]),
+    summary.retryPlanPath !== undefined &&
+      "[Retry plan for unfinished components](./retry-components.json)",
+  ];
+  return [
+    intro.filter(Boolean).join("\n\n"),
     "",
     "## Components",
     "",
     ...receipts.map((receipt) => {
+      const label = reportText(JSON.stringify(receipt.name));
       if (receipt.notStarted)
-        return `- ${JSON.stringify(receipt.name)}: not started — ${receipt.error}`;
+        return `- ${label}: not started — ${reportText(receipt.error ?? "Unknown error")}`;
       const modelLink = receipt.threatModelPath
         ? ` · [Threat model](./${receipt.id}/${relative(receipt.outputDir, receipt.threatModelPath).split(sep).join("/")})`
         : "";
@@ -723,14 +716,14 @@ function renderReport(
         receipt.deferredCount === undefined
           ? ""
           : ` ${formatItemCount(receipt.deferredCount, "deferred review item")}.`;
-      return `- ${JSON.stringify(receipt.name)}: ${receipt.status}.${deferred} [Scan files](./${receipt.id}/)${modelLink}${receipt.error ? ` — ${receipt.error}` : ""}`;
+      return `- ${label}: ${receipt.status}.${deferred} [Scan files](./${receipt.id}/)${modelLink}${receipt.error ? ` — ${reportText(receipt.error)}` : ""}`;
     }),
     "",
     "## Findings",
     "",
     ...findings.map(
       ({ finding, sources }) =>
-        `- ${finding.severity.level}: ${finding.title} (${sources.map(({ componentId }) => `[${componentId}](./${componentId}/report.md)`).join(", ")})`,
+        `- ${finding.severity.level}: ${reportText(finding.title ?? finding.occurrenceId ?? "Untitled finding")} (${sources.map(({ componentId }) => `[${componentId}](./${componentId}/report.md)`).join(", ")})`,
     ),
     "",
   ].join("\n");

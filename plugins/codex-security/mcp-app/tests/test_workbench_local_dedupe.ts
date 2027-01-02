@@ -1,18 +1,17 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { after, test, type TestContext } from "node:test";
+import { test, type TestContext } from "node:test";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
 import { applyMigrations, openRaw } from "./workbench-database-fixture.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import type * as Local from "../src/workbench/local-dedupe.ts";
 import type { Finding } from "../src/workbench/findings.ts";
 
 const { localDedupe } = (await importSource("src/workbench/local-dedupe.ts", {
   define: bundledMcpDefine("server"),
 })) as typeof Local;
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 const timestamp = "2026-01-01T00:00:00Z";
 const space = "synthetic-space";
 
@@ -287,6 +286,17 @@ test("malformed UTF-8 TEXT is rejected before committing new findings", async (t
   );
 });
 
+test("preparation rolls back when a stored document names a different finding", async (t) => {
+  const { database, prepare } = await fixture(t);
+  prepared(prepare([finding("old")]));
+  database
+    .prepare("UPDATE findings SET details_json = ? WHERE id = 'old'")
+    .run('{"findingId":"new"}');
+  const before = snapshot(database);
+  assert.deepEqual(prepare([finding("new")]), { error: "finding_not_indexed" });
+  assert.deepEqual(snapshot(database), before);
+});
+
 test("preparation indexes legacy missing bodies and invalidates changed local vectors", async (t) => {
   const { database, prepare, embed } = await fixture(t);
   const original = finding("legacy");
@@ -415,7 +425,10 @@ test("a changed document rejects an in-flight embedding and retains the previous
 
 test("vectors preserve boolean and integer components and support the smallest and largest finite norms", async (t) => {
   const { database, prepare, embed } = await fixture(t);
-  const first = prepared(prepare([finding("one")]));
+  const first = prepared(prepare([finding("one"), finding("two")]));
+  const { findPotentialDuplicates } = (await importSource(
+    "src/workbench/duplicates.ts",
+  )) as typeof import("../src/workbench/duplicates.ts");
   const saved = entry(first, "one");
   for (const [vector, stored] of [
     [[true, 9007199254740993n], "[true,9007199254740993]"],
@@ -427,7 +440,12 @@ test("vectors preserve boolean and integer components and support the smallest a
     ],
   ] as const) {
     assert.deepEqual(
-      embed([{ ...saved, embedding: { model: "synthetic", vector } }]),
+      embed(
+        [saved, entry(first, "two")].map((row) => ({
+          ...row,
+          embedding: { model: "synthetic", vector },
+        })),
+      ),
       {},
     );
     assert.equal(
@@ -436,6 +454,14 @@ test("vectors preserve boolean and integer components and support the smallest a
         .get()!.vector_json,
       stored,
     );
+    const result = findPotentialDuplicates(
+      database,
+      "one",
+      undefined,
+      first.cacheKeys,
+    );
+    assert.ok("potentialDuplicates" in result);
+    assert.deepEqual(result.potentialDuplicates, [finding("two")]);
   }
   const before = snapshot(database);
   assert.throws(

@@ -2,15 +2,9 @@ import { randomUUID } from "node:crypto";
 import type { Readable } from "node:stream";
 import { z } from "zod";
 import type { createSeverityDiagnostics } from "./classify-severity-diagnostics.js";
-import {
-  classifySeverityRecords,
-  type ClassifySeverityRecordsInput,
-} from "./classify-severity-records.js";
+import { classifySeverityRecordsInternal } from "./classify-severity-records.js";
 import { missingSubmissionPrompt } from "./deduplication/deduplication-prompts.js";
-import {
-  runRecords,
-  type DeduplicateRecordsInput,
-} from "./deduplication/records.js";
+import { runRecords } from "./deduplication/records.js";
 import { ReviewFeedback } from "./review-feedback.js";
 import {
   InvalidSubmission,
@@ -21,10 +15,7 @@ import {
   runHostProtocol,
   type HostExecute,
 } from "./host-protocol.js";
-import {
-  validateRecords,
-  type ValidateRecordsInput,
-} from "./validation-records.js";
+import { validateRecordsInternal } from "./validation-records.js";
 
 const missingSubmission = z.strictObject({
   status: z.literal("missing_submission"),
@@ -87,6 +78,12 @@ const labels = {
   "classify-severity": "Records processing",
 };
 
+export function isRecordCommand(
+  command: string,
+): command is keyof typeof labels {
+  return Object.hasOwn(labels, command);
+}
+
 /** Adapt record reviews to the shared host transport without replaying work. */
 export function runHostRecordsProtocol(
   command: keyof typeof labels,
@@ -114,7 +111,7 @@ export function runHostRecordsProtocol(
       run: async (params, execute, signal) => {
         if (command === "dedupe")
           return runRecords(
-            params as DeduplicateRecordsInput,
+            params,
             (request, validate) =>
               runDeduplicationReview(request, validate, execute),
             signal,
@@ -127,12 +124,12 @@ export function runHostRecordsProtocol(
         if (command === "validate")
           return {
             status: "completed",
-            result: await validateRecords(params as ValidateRecordsInput, {
+            result: await validateRecordsInternal(params, {
               signal,
               reviewRunner,
             }),
           };
-        return classifySeverityRecords(params as ClassifySeverityRecordsInput, {
+        return classifySeverityRecordsInternal(params, {
           classificationRuns: options.classificationRuns,
           ...(options.diagnostics
             ? { onDiagnostic: options.diagnostics.emit }
