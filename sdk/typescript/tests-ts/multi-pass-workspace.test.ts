@@ -111,11 +111,24 @@ test("solvers, reviewers and judges can read the history of a shallow clone", as
   );
   const linked = join(dirname(clone), "linked");
   git(clone, "worktree", "add", "--quiet", "--detach", linked);
-  source.repository = linked;
-  await withJudge(source, {}, async (directory, _patches, base) => {
-    const [, ...command] = base.inspection_command.split(" ");
-    expect(git(directory, ...command)).toContain(base.tree);
-  });
+  const cached = { ...source, cache: {} };
+  await withCheckout(
+    cached,
+    undefined,
+    async (repo, capture) => {
+      await checkHistory(repo);
+      expect(await capture()).toBe("");
+    },
+    "solver",
+    1,
+  );
+  for (const workspace of [cached, { ...source, repository: linked }])
+    await withJudge(workspace, {}, async (directory, _patches, base) => {
+      const [, ...command] = base.inspection_command.split(" ");
+      expect(git(directory, ...command)).toBe(
+        `MULTI_PASS_PATCH_TREE base ${base.tree}`,
+      );
+    });
 });
 
 test.each(["symlink", "dangling symlink", "hard link", "directory"])(

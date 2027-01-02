@@ -16,7 +16,7 @@ import type {
   ImportedPackage,
   Provider,
 } from "./external-import-models.js";
-import { isRecord } from "./record.js";
+import { isArray, isRecord } from "./record.js";
 import {
   linkedIssueIds,
   issueEvidenceDescriptor,
@@ -457,7 +457,7 @@ function issueFindingEvidence(
 ) {
   const dependencyFields = (row: Record<string, unknown>) => ({
     cveId: text(row["cveId"]),
-    affectedPackages: Array.isArray(row["affectedPackages"])
+    affectedPackages: isArray(row["affectedPackages"])
       ? row["affectedPackages"]
       : [],
   });
@@ -821,7 +821,7 @@ export function normalizeContinuumFindings(
         ...new Set(strings(all.map((item) => item["cveId"]))),
       ];
       const packages = all.flatMap((item) =>
-        Array.isArray(item["affectedPackages"]) ? item["affectedPackages"] : [],
+        isArray(item["affectedPackages"]) ? item["affectedPackages"] : [],
       );
       const packageFinding = advisoryIds.length > 0 || packages.length > 0;
       const posture =
