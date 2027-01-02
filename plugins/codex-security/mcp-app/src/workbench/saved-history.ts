@@ -13,11 +13,11 @@ import {
   workbenchDatabasePath,
 } from "./database";
 import { openFindingCount } from "./finding-groups";
-import { findingProjection } from "./finding-index";
+import { findingProjection, latestRepositoryScan } from "./finding-index";
 import { indexedFindingPage } from "./finding-page";
 import { checkoutFailure } from "./scan-target";
 import { decodedRows } from "./sqlite-rows";
-import { registerScanTime } from "./scan-summary";
+import { latestActivity, registerScanTime } from "./scan-summary";
 import { folderName } from "./scan-text";
 import { transaction } from "./transaction";
 
@@ -152,39 +152,42 @@ function project(
   }
   if (request.view === "scans" || request.view === "repositories") {
     registerScanTime(db, decoder);
-    const scans = db
-      .prepare(
-        `
-      SELECT s.id AS scanId, s.target_id AS targetId, s.mode,
+    const query = db.prepare(`
+      SELECT s.id AS scanId, s.target_id AS targetId, s.mode, s.completion_sequence,
         CASE WHEN s.canceled_at IS NOT NULL THEN 'canceled' ELSE s.status END AS status,
-        s.started_at AS startedAt, s.updated_at AS updatedAt,
+        s.started_at AS startedAt, s.updated_at AS updatedAt, p.updated_at AS progressAt,
         (SELECT count(*) FROM finding_occurrences WHERE scan_id=s.id) AS findingCount
-      FROM scans s WHERE s.id IN (SELECT value FROM json_each(?))
-      ORDER BY scan_time(CAST(s.started_at AS BLOB)) DESC, s.id DESC`,
-      )
-      .all(JSON.stringify(ids))
-      .map(({ targetId, ...scan }) => ({
+      FROM scans s LEFT JOIN scan_progress p ON p.scan_id=s.id
+      WHERE s.id IN (SELECT value FROM json_each(?))
+      ORDER BY scan_time(CAST(s.started_at AS BLOB)) DESC, s.id DESC`);
+    query.setReadBigInts(true);
+    const scans = query.all(JSON.stringify(ids));
+    const updated = (scan: (typeof scans)[number]) =>
+      latestActivity(String(scan.updatedAt), String(scan.progressAt));
+    const name = (scan: (typeof scans)[number]) =>
+      folderName(allowed.get(String(scan.scanId))!.targetPath);
+    if (request.view === "scans")
+      return scans.map((scan) => ({
         scanId: String(scan.scanId),
         startedAt: scan.startedAt,
-        updatedAt: scan.updatedAt,
+        updatedAt: updated(scan),
         status: scan.status,
         mode: scan.mode,
-        findingCount: scan.findingCount,
-        repositoryId: digest(String(targetId)),
-        repositoryName: folderName(
-          allowed.get(String(scan.scanId))!.targetPath,
-        ),
+        findingCount: Number(scan.findingCount),
+        repositoryId: digest(String(scan.targetId)),
+        repositoryName: name(scan),
       }));
-    if (request.view === "scans") return scans;
-    return [...Map.groupBy(scans, (s) => s.repositoryId)].map(([id, rows]) => ({
-      id,
-      name: rows[0].repositoryName,
-      scanCount: rows.length,
-      latestScan: { updatedAt: rows[0].updatedAt },
-      openFindingsCount: openFindingCount(db, {
-        allowedScanIds: rows.map((row) => row.scanId),
+    return [...Map.groupBy(scans, (s) => String(s.targetId))].map(
+      ([id, rows]) => ({
+        id: digest(id),
+        name: name(rows[0]),
+        scanCount: rows.length,
+        latestScan: { updatedAt: updated(rows.reduce(latestRepositoryScan)) },
+        openFindingsCount: openFindingCount(db, {
+          allowedScanIds: rows.map((row) => String(row.scanId)),
+        }),
       }),
-    }));
+    );
   }
 
   // Use indexed text and scan-relative locations only. Never call the

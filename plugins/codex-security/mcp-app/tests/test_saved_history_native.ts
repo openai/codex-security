@@ -42,23 +42,25 @@ async function fixture(t: TestContext) {
     },
   );
   const approved = join(profile, "approved checkout");
-  function scan(id: string, folder: string, stamp: string) {
-    mkdirSync(folder);
+  function scan(id: string, folder: string, stamp: string, target = id) {
+    if (id === target) {
+      mkdirSync(folder);
+      db.prepare(
+        "INSERT INTO security_targets(id,current_path,display_name,created_at,updated_at) VALUES(?,?,?,?,?)",
+      ).run(id, folder, basename(folder), stamp, stamp);
+      db.prepare(
+        "INSERT INTO workspaces(id,target_id,created_at,updated_at) VALUES(?,?,?,?)",
+      ).run(id, id, stamp, stamp);
+    }
     const { dev, ino } = statSync(folder, { bigint: true });
-    db.prepare(
-      "INSERT INTO security_targets(id,current_path,display_name,created_at,updated_at) VALUES(?,?,?,?,?)",
-    ).run(id, folder, basename(folder), stamp, stamp);
-    db.prepare(
-      "INSERT INTO workspaces(id,target_id,created_at,updated_at) VALUES(?,?,?,?)",
-    ).run(id, id, stamp, stamp);
     db.prepare(
       `INSERT INTO scans(id,workspace_id,target_id,target_path,target_device,target_inode,
       target_revision,repository_generation,scope,mode,scan_dir,status,phase,started_at,completed_at,created_at,updated_at)
       VALUES(?,?,?,?,?,?,'unversioned','linked','.','standard',?,'complete','reporting',?,?,?,?)`,
     ).run(
       id,
-      id,
-      id,
+      target,
+      target,
       folder,
       dev,
       ino,
@@ -173,6 +175,33 @@ test("excluded linked scans cannot change history, even with a match, a decision
   assert.throws(() =>
     read({ view: "findings", repositoryId: hash("sha256", b) }),
   );
+});
+
+test("repository activity follows the latest approved completion across overlapping scans", async (t) => {
+  const { db, read, access, scan, approved } = await fixture(t);
+  scan(b, approved, later, a);
+  const finished = "2026-01-03T00:00:00Z";
+  db.prepare(
+    "UPDATE scans SET completed_at=?,updated_at=?,completion_sequence=3 WHERE id=?",
+  ).run(finished, finished, a);
+  access.authorize = () => ({ generation: "linked" });
+  const latest = () => read({ view: "repositories" })[0].latestScan.updatedAt;
+  assert.equal(read({ view: "scans" })[0].scanId, b);
+  assert.equal(
+    read({ view: "findings" }).findings[0].confirmedInLatestScan,
+    true,
+  );
+  assert.equal(latest(), finished);
+  const activity = "2026-01-04T00:00:00Z";
+  db.prepare("UPDATE scan_progress SET updated_at=? WHERE scan_id=?").run(
+    activity,
+    a,
+  );
+  assert.equal(latest(), activity);
+  db.prepare(
+    "UPDATE scans SET status='failed',completed_at=NULL,completion_sequence=NULL WHERE id=?",
+  ).run(b);
+  assert.equal(latest(), later);
 });
 
 test("saved reads require current consent and do not migrate or open scan artifacts", async (t) => {

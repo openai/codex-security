@@ -2,7 +2,7 @@ import * as lists from "./collection-filters";
 import { lstatSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { expandHome } from "../helpers/resolve-security-md";
-import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue, StatementSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { findingSearch, previewText } from "./finding-text";
 import { decodedRows, iterateRows } from "./sqlite-rows";
@@ -234,6 +234,20 @@ type Repository = {
   duplicateName?: boolean;
 };
 
+// The newest start wins unless it completed. Then prefer the last
+// completion among completed scans, independent of subsequent edits.
+export function latestRepositoryScan(
+  current: Record<string, SQLOutputValue>,
+  next: Record<string, SQLOutputValue>,
+) {
+  return current.status === "complete" &&
+    next.status === "complete" &&
+    (next.completion_sequence as bigint) >
+      (current.completion_sequence as bigint)
+    ? next
+    : current;
+}
+
 function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
   registerScanTime(database, decoder);
   // SQLite converts JSON arguments to UTF-8, replacing malformed UTF-16.
@@ -251,7 +265,7 @@ function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
     ORDER BY scan_time(CAST(scans.started_at AS BLOB)) DESC NULLS LAST, scans.id DESC, targets.id`);
   rows.setReadBigInts(true);
   const repositories = new Map<string, Repository>();
-  const sequence = new Map<string, bigint>();
+  const latest = new Map<string, Record<string, SQLOutputValue>>();
   const activity = new Map<string, string>();
   const names = new Map<string, number>();
   for (const row of decodedRows(rows, decoder)) {
@@ -277,17 +291,12 @@ function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
     const updated = scanStartKey(summary.updatedAt) ?? "";
     if (updated > (activity.get(id) ?? "")) activity.set(id, updated);
     repository.scanCount++;
-    const previous = sequence.get(id);
-    // The newest start wins unless it completed. Then prefer the last
-    // completion among completed scans, independent of subsequent edits.
-    if (
-      repository.latestScan === null ||
-      (previous !== undefined &&
-        row.status === "complete" &&
-        (row.completion_sequence as bigint) > previous)
-    ) {
-      if (row.status === "complete")
-        sequence.set(id, row.completion_sequence as bigint);
+    const previous = latest.get(id);
+    if (!previous || latestRepositoryScan(previous, row) === row) {
+      latest.set(id, {
+        status: row.status,
+        completion_sequence: row.completion_sequence,
+      });
       repository.latestScan = summary;
     }
   }
