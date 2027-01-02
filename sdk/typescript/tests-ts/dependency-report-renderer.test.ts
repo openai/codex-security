@@ -575,18 +575,18 @@ test("a captured stack keeps sparse original indices and jumps only to a unique 
     noMatch: 0,
     noCoverage: 0,
   };
-  const frame = (index: number, version: string) => ({
+  const frame = (index: number, version: string, pkg = "sample-codec") => ({
     receiptId: "capture",
     selection: { record: ["stack", "frames", index] },
     result: {
       name: "decode",
-      package: { name: "sample-codec", version },
+      package: { name: pkg, version },
       binary: "bin<worker>",
       offset: 0,
     },
   });
   const receipts = analysis.evidence!.receipts;
-  receipts["capture"] = {
+  const capture = {
     server: "stack-packet",
     tool: "capture",
     id: "obs",
@@ -602,6 +602,7 @@ test("a captured stack keeps sparse original indices and jumps only to a unique 
     labels: { env: "worker" },
     query: { coverage: "partial", selectors: { zone: "west" } },
   };
+  receipts["capture"] = capture;
   receipts["old"] = frame(3, "1.0");
   receipts["new"] = frame(1, "2.0");
   const html = renderDependencyReport(raw);
@@ -635,4 +636,16 @@ test("a captured stack keeps sparse original indices and jumps only to a unique 
   const ambiguous = renderDependencyReport(raw);
   expect(ambiguous).not.toContain("Jump to sink");
   expect(text(ambiguous)).toContain("does not identify a single sink frame");
+
+  // Without a catalog, a name alone cannot bind an unknown assessment.
+  capture.sinkMatches = [];
+  receipts["old"] = frame(3, "1.0", "other-codec");
+  expect(renderDependencyReport(raw)).toContain("Jump to sink");
+  receipts["new"] = frame(1, "2.0", "other-codec");
+  expect(renderDependencyReport(raw)).not.toContain("Jump to sink");
+  receipts["new"] = { ...frame(1, "2.0"), result: { name: "decode" } };
+  receipts["capture"] = { ...capture, leads: [{ rawIndex: 1, sinkId: "new" }] };
+  expect(
+    attributes(renderDependencyReport(raw), "details.frame", "data-role"),
+  ).toEqual(["call", "lead"]);
 });

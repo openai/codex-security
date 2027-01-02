@@ -40,9 +40,13 @@ function capturedPath(
   const leads = new Set(a.leads.map((m) => m.rawIndex));
   const sink = finding.item.proof?.sink;
   const selected = a.frames.filter(
-    ({ frame }) =>
+    ({ frame, rawIndex }) =>
       sink &&
       frame.name === sink.function &&
+      // Unknown assessments may cite a frame without verifying its package.
+      (finding.item.verdict !== "unknown" ||
+        matches.has(rawIndex) ||
+        frame.package?.name === finding.item.component) &&
       (!frame.package?.version ||
         !finding.item.version ||
         frame.package.version === finding.item.version),

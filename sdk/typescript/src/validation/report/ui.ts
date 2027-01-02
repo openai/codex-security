@@ -25,6 +25,8 @@ article, .advisory { margin-top: 1.5rem; border-top: 1px solid #adb8c3; }
 details { padding: .45em .65em; border-left: .2em solid #adb8c3; }
 pre { white-space: pre-wrap; padding: .65em; background: #f3f6fa; }
 code { font: .94em/1.5 ui-monospace, monospace; }
+.code-row > [aria-hidden] { user-select: none; }
+.frame :target { scroll-margin-top: 3em; }
 [data-related] { background: #dbeafe; }
 [data-highlighted] { background: #fff1bb; font-weight: bold; }
 :target, :focus-visible { outline: 2px solid #075699; outline-offset: 2px; }
