@@ -23,10 +23,12 @@ With a resolved dependency and a second distinct lead, the CLI saves both review
 fresh reviewer to check for [attack chains](lead-scans.md#check-for-chains).
 This uses more of the scan's time and cost budget.
 
-On Desktop, enabling **Dependencies** includes this chain check in the
-Standard scan's attack-path review. The report explains how the issues
-connect or why the reviewer ruled out a chain. If a check is blocked, the
-report names the path that remains unverified and what evidence is missing.
+On Desktop, a full-repository Standard scan checks for chains during its
+attack-path review when **Dependencies** is enabled. In apps that offer
+**Dependencies** with Deep Scan, the review runs after Deep Scan merges
+its code findings. The report explains how issues connect or why the
+reviewer ruled out a chain. For blocked checks, the report names the
+unverified path and the missing evidence.
 If the scanner can't tell whether an advisory applies to an installed version,
 it saves the version and advisory together so you can check that comparison.
 
@@ -97,9 +99,15 @@ runs a first-party assessment of each reported issue.
 
 ## Start a scan from an app
 
-In SDK builds, an app can check the input schema of `start_codex_security_scan`
-for `includeDependencies`. Set it to `true` to include dependency review in a
-full-repository Standard scan. Omit it to keep the default scan behavior.
+Check `inputSchema.properties.includeDependencies` on the
+`start_codex_security_scan` tool. If present, the option supports saved
+full-repository Standard scans. Offer it for full-repository Deep scans only
+when the property's `x-review-modes` includes `deep`. Older plugins may
+support only Standard. Omit the option to keep the default scan behavior.
+
+Pass `includeDependencies: true` at app launch. For Deep scans, hand the
+returned scan ID to `start_codex_security_deep_scan` as usual. The CLI's
+`--include-dependencies` option still applies to local Standard scans only.
 
 The SDK downloads public OSV archives by ecosystem and matches versions
 locally. The scan reviews matches alongside the code audit. An advisory match

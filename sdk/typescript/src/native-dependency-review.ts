@@ -15,7 +15,7 @@ import { nullIfMissingFile } from "./targets.js";
 
 const fullScan = z.object({
   includeDependencies: z.literal(true),
-  mode: z.literal("standard"),
+  mode: z.enum(["standard", "deep"]),
   scope: z.literal("."),
   progress: z.object({ status: z.literal("running") }),
   scanDir: z.string().min(1),

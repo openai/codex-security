@@ -29,6 +29,9 @@ const {
   scanUnionToDraft,
 } = await importSource("src/deep-scan/artifact-validation.ts");
 const { mergeBatch } = await importSource("src/deep-scan/iteration.ts");
+const { includeDependencyEvidence } = await importSource(
+  "src/deep-scan/dependency-review.ts",
+);
 after(() => temporaryDirectories.cleanup());
 
 type Finding = ScanDraftInput["findings"][number];
@@ -161,6 +164,32 @@ async function merge(
     },
   );
 }
+
+test("a matched advisory adds its summary once and keeps the code finding's identity", async () => {
+  const result = empty();
+  await merge(result, { code: [lookup] });
+  allocatePublicationIdentities(result.findings);
+  const before = scanUnionToDraft(result).findings[0]!;
+  const id = "dependency-review";
+  const review = standardScanDraft(result.scanId, undefined, id);
+  const summary = "The lookup passes user input to CVE-2099-1234.";
+  review.findings = [
+    { ...lookup, summary },
+    { ...lookup, summary },
+  ];
+  await merge(result, { [id]: review.findings });
+  allocatePublicationIdentities(result.findings);
+  const draft = scanUnionToDraft(result);
+  includeDependencyEvidence(draft, {
+    id,
+    result: review,
+    attempt: 1,
+    resultPath: "",
+  });
+  assert.equal(draft.findings.length, 1);
+  assert.deepEqual(draft.findings[0]!.identity, before.identity);
+  assert.equal(draft.findings[0]!.summary, before.summary + "\n\n" + summary);
+});
 
 test("the next batch sees committed root locations, and reordered copies of a merged source saturate without another model call", async () => {
   const first = {

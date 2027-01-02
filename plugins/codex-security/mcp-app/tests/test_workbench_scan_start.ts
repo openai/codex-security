@@ -236,9 +236,14 @@ test(
 );
 
 test("a saved scan keeps its dependency review choice on retry", async (t) => {
-  const fixture = await createWorkbenchFixture(t);
-  for (const selected of [true, false]) {
-    const { args } = await saveSetup(fixture);
+  for (const [mode, selected] of [
+    ["standard", true],
+    ["standard", false],
+    ["deep", true],
+    ["deep", false],
+  ] as const) {
+    const fixture = await createWorkbenchFixture(t);
+    const { args } = await saveSetup(fixture, { mode });
     const launch = (includeDependencies: boolean) =>
       fixture.command("start-scan", { ...args, includeDependencies });
     const { results } = await launch(selected);
@@ -248,21 +253,20 @@ test("a saved scan keeps its dependency review choice on retry", async (t) => {
   }
 });
 
-test("native dependency review requires full Standard scope", async (t) => {
+test("native dependency review requires a full repository", async (t) => {
   const fixture = await createWorkbenchFixture(t);
   const { targetPath, openDatabase, scanRoot } = fixture;
   await writePrivateFile(join(targetPath, "src", "fixture.ts"), "export {}");
-  for (const [mode, scope] of [
-    ["deep", "."],
-    ["standard", "src"],
-  ]) {
-    const { args } = await saveSetup(fixture, { scope, mode });
-    await assert.rejects(
-      fixture.command("start-scan", { ...args, includeDependencies: true }),
-      /full-repository Standard/,
-    );
-    await assertNoLaunch(openDatabase(), scanRoot, targetPath);
-  }
+  const { args } = await saveSetup(fixture, { scope: "src" });
+  await assert.rejects(
+    fixture.command("start-scan", { ...args, includeDependencies: true }),
+    /full-repository/,
+  );
+  await assert.rejects(
+    saveSetup(fixture, { scope: "src", mode: "deep" }),
+    /repository-wide/,
+  );
+  await assertNoLaunch(openDatabase(), scanRoot, targetPath);
 });
 
 test(

@@ -479,6 +479,13 @@ test("the managed launcher exposes the intended stdio catalog without a system r
   assert.deepEqual(tool(requestInput).inputSchema.required, ["questions"]);
   assert.deepEqual(tool(startStandard).inputSchema.required, ["targetPath"]);
   assert.deepEqual(tool(startScan).inputSchema.required, ["sessionId"]);
+  assert.deepEqual(
+    fields(startScan).includeDependencies?.["x-review-modes"],
+    tool(startScan).annotations.openWorldHint
+      ? ["standard", "deep"]
+      : undefined,
+  );
+  assert.equal(fields(startDeep).includeDependencies, undefined);
   const recover = "recover_codex_security_scan_results";
   for (const name of [
     listScans,

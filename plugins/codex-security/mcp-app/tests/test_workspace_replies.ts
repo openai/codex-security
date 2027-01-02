@@ -81,6 +81,26 @@ test("cancellation reports the requested scan while displaying its replacement",
   });
 });
 
+test("only Standard assigns dependency review to the calling conversation", async (t) => {
+  const { call } = await connect(t);
+  for (const mode of ["standard", "deep"]) {
+    workbench.run = async () => ({
+      scan: {
+        scanId,
+        mode,
+        includeDependencies: true,
+        progress: { status: "running" },
+      },
+    });
+    const reply = await call("get_codex_security_scan_context", { scanId });
+    assert.notEqual(reply.isError, true);
+    assert.equal(
+      Object.hasOwn(reply.structuredContent ?? {}, "dependencyReviewGuidance"),
+      mode === "standard",
+    );
+  }
+});
+
 test("a pending confirmation is separate from a started workspace", async (t) => {
   const { call } = await connect(t);
   const pending = {

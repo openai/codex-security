@@ -75,6 +75,7 @@ const runSchema = z.looseObject({ config: z.looseObject({}) }).pipe(
     ),
     config: configSchema,
     includePaths: z.array(z.string()).optional(),
+    includeDependencies: z.boolean().optional(),
     excludePaths: z.array(z.string()).optional(),
     filePaths: z.array(z.string()).optional(),
     scanId: requiredString,

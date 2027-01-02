@@ -5,8 +5,13 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import {
   createWorkerUsageReceipt,
   writeWorkerUsageReceipt,
+  type WorkerUsageReceipt,
 } from "./usage-receipt.js";
 import { mergeBatch } from "./iteration.js";
+import {
+  dependencyReview,
+  includeDependencyEvidence,
+} from "./dependency-review.js";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   createDeepScanArtifacts,
@@ -31,7 +36,7 @@ import {
   type ScanDraftInput,
 } from "../artifact-scan-draft.js";
 import type { DeepScanArtifacts } from "./artifacts.js";
-import { DeepScanWorkerRunner } from "./worker-runner.js";
+import { DeepScanWorkerRunner, recordWorkerUsage } from "./worker-runner.js";
 import type { AcceptedDiscovery, DiscoveryOutcome } from "./worker-runner.js";
 import {
   confirmedOwnershipChange,
@@ -50,6 +55,7 @@ import type {
   DeepScanStore,
   DeepScanTerminalReason,
   PersistedDeepScanWorker,
+  WorkerTelemetryOptions,
 } from "./types.js";
 import { replaceableFailureKinds } from "./types.js";
 
@@ -383,17 +389,32 @@ export class DeepScanCoordinator {
           "Deep Scan aggregate does not match its authoritative scan identity.",
         );
       }
-      await this.options.onComplete?.(draft, this.abortController.signal, {
-        coordinatorGeneration: this.state.coordinatorGeneration,
-        resultPath: loopResult.resultPath ?? null,
-      });
+      const manifestPath = join(this.state.scanDir, "scan-manifest.json");
+      // A new coordinator can take over after the reviewed draft was committed
+      // but before finish. The saved reducer contains only the code findings.
+      const publishedReview =
+        this.state.includeDependencies &&
+        this.state.manifestPath === manifestPath;
+      if (!publishedReview) {
+        const finalDraft = this.state.includeDependencies
+          ? await this.reviewDependencies(draft, loopResult.result)
+          : draft;
+        await this.options.onComplete?.(
+          finalDraft,
+          this.abortController.signal,
+          {
+            coordinatorGeneration: this.state.coordinatorGeneration,
+            resultPath: loopResult.resultPath ?? null,
+          },
+        );
+      }
       if (this.canceled || this.externallyFailed) return;
       await this.checkParentRefusal();
       this.abortController.signal.throwIfAborted();
       const completed = await this.options.store.finish({
         scanId: this.state.scanId,
         reason: loopResult.reason,
-        manifestPath: join(this.state.scanDir, "scan-manifest.json"),
+        manifestPath,
         omittedWorkerIds: [],
       });
       if (this.canceled || this.externallyFailed) return;
@@ -873,9 +894,46 @@ export class DeepScanCoordinator {
     }
   }
 
+  private async reviewDependencies(draft: ScanDraftInput, result?: ScanUnion) {
+    const signal = this.discoverySignal;
+    this.log({ event: "dependency_review_started", scanId: draft.scanId });
+    const review = await dependencyReview(
+      this.state,
+      this.artifacts,
+      this.options.pluginRoot,
+      draft,
+      signal,
+      (request, accept) =>
+        this.withUsage("discovery", signal, async (telemetry, receipt) => {
+          const response = await this.options.executor.run({
+            ...request,
+            ...telemetry,
+          });
+          recordWorkerUsage(receipt, response);
+          return accept(response);
+        }),
+    );
+    this.abortController.signal.throwIfAborted();
+    this.log({
+      event: "dependency_review_finished",
+      scanId: draft.scanId,
+      count: review?.result.findings.length ?? 0,
+    });
+    if (!review || !result) return draft;
+    // Merge against the original repair groups before projecting public identities.
+    const { stop } = await this.mergeAcceptedBatch(result, [review], signal);
+    if (stop) throw stop;
+    const findings = this.scopedFindings(result);
+    allocatePublicationIdentities(findings);
+    const merged = scanUnionToDraft({ ...result, findings });
+    includeDependencyEvidence(merged, review);
+    return merged;
+  }
+
   private async mergeAcceptedBatch(
     result: ScanUnion,
     batch: AcceptedDiscovery[],
+    signal = this.abortController.signal,
   ) {
     let stop: DeepScanNonRetryableError | undefined;
     const counts = await mergeBatch(
@@ -885,7 +943,7 @@ export class DeepScanCoordinator {
       async (prompt, schema, read) => {
         if (stop) throw stop;
         try {
-          return await this.compareReports(prompt, schema, read);
+          return await this.compareReports(prompt, schema, read, signal);
         } catch (error) {
           // Finish checkpointing accepted workers before stopping discovery.
           if (error instanceof DeepScanNonRetryableError) stop = error;
@@ -908,10 +966,11 @@ export class DeepScanCoordinator {
     prompt: string,
     schema: Record<string, unknown>,
     read: (response: string) => T,
+    signal: AbortSignal,
   ): Promise<T> {
     const { executor } = this.options;
-    if (!executor.compareFindings)
-      throw new Error("No Deep Scan finding comparison executor");
+    const compare = executor.compareFindings?.bind(executor);
+    if (!compare) throw new Error("No Deep Scan finding comparison executor");
     // Split oversized comparisons before recording an attempt. Codex rejects
     // these locally before a model turn can produce a usage receipt.
     if (prompt.length > MAX_CODEX_INPUT_CHARACTERS) {
@@ -924,12 +983,33 @@ export class DeepScanCoordinator {
           `Input exceeds the maximum length of ${MAX_CODEX_INPUT_CHARACTERS} characters (actual ${characters})`,
         );
     }
+    return this.withUsage("compare", signal, async (telemetry) =>
+      read(
+        await compare(
+          prompt,
+          this.artifacts.deepRoot,
+          signal,
+          schema,
+          telemetry,
+        ),
+      ),
+    );
+  }
+
+  private async withUsage<T>(
+    kind: "compare" | "discovery",
+    signal: AbortSignal,
+    run: (
+      telemetry: WorkerTelemetryOptions,
+      receipt: WorkerUsageReceipt,
+    ) => Promise<T>,
+  ): Promise<T> {
+    signal.throwIfAborted();
     const { scanId, workerUsageDirectory } = this.state;
-    const signal = this.abortController.signal;
     const startedAt = new Date(this.clock.now()).toISOString();
     const attemptId = randomUUID();
     const receipt = createWorkerUsageReceipt(
-      { scanId, workerId: attemptId, kind: "compare", attemptId, attempt: 1 },
+      { scanId, workerId: attemptId, kind, attemptId, attempt: 1 },
       startedAt,
     );
     const persist = async () => {
@@ -948,26 +1028,20 @@ export class DeepScanCoordinator {
     };
     await persist();
     try {
-      const report = await executor.compareFindings(
-        prompt,
-        this.artifacts.deepRoot,
-        signal,
-        schema,
-        {
-          attemptId,
-          workerUsageDirectory,
-          onThreadStarted: async (id) => {
-            receipt.threadId = id;
-            await persist();
-          },
-          onUsage: async (usage, turnId) => {
-            receipt.usage = usage;
-            receipt.turnId = turnId;
-            await persist();
-          },
+      const telemetry: WorkerTelemetryOptions = {
+        attemptId,
+        workerUsageDirectory,
+        onThreadStarted: async (id) => {
+          receipt.threadId = id;
+          await persist();
         },
-      );
-      const result = read(report);
+        onUsage: async (usage, turnId) => {
+          receipt.usage = usage;
+          receipt.turnId = turnId;
+          await persist();
+        },
+      };
+      const result = await run(telemetry, receipt);
       receipt.outcome = "succeeded";
       return result;
     } catch (error) {

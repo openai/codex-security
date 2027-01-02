@@ -968,7 +968,7 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
     ),
   );
   for (const patch of [
-    { mode: "deep" },
+    { mode: "diff" },
     { scope: "subdir" },
     { includeDependencies: false },
   ]) {
@@ -1025,6 +1025,17 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
   expect(
     await readJson(join(failed.scanDir, "dependency-review", "index.json")),
   ).toMatchObject({ error: expect.stringContaining("503") });
+});
+
+test("a Deep rejoin reuses the saved advisory matches", async () => {
+  await using root = await scopedTemporaryDirectory("native-deep-review-");
+  const { scan, signal, index } = await nativeReview(root.path);
+  const request = mock(async () => codecArchive("npm"));
+  const deep = { ...scan, mode: "deep" };
+  await prepareDependencyReview(deep, signal, request);
+  await prepareDependencyReview(deep, signal, request);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(await readJson(index)).toMatchObject({ matched: 1 });
 });
 
 test("canceling native dependency preparation leaves the scan ready to retry", async () => {

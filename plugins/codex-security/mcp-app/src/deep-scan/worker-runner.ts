@@ -24,6 +24,7 @@ import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";
 import {
   createWorkerUsageReceipt,
   writeWorkerUsageReceipt,
+  type WorkerUsageReceipt,
 } from "./usage-receipt.js";
 import {
   isMissingWorkerResult,
@@ -43,6 +44,8 @@ import type {
 
 export interface AcceptedDiscovery {
   id: string;
+  /** Only the host's final review can supply a scan-wide verdict. */
+  scanVerdictId?: string;
   resultPath: string;
   result: ScanDraftInput;
   attempt: number;
@@ -95,6 +98,19 @@ async function matchesCheckpoint(root: string, dir: string, scanId: string) {
   }
 }
 
+export async function falsePositiveFeedbackPath(scanDir: string) {
+  const path = join(
+    scanDir,
+    "artifacts",
+    "01_context",
+    "false_positive_feedback.json",
+  );
+  return fs.stat(path).then(
+    (metadata) => (metadata.isFile() ? path : undefined),
+    () => undefined,
+  );
+}
+
 /** Owns prompt rendering, retries, validation, and persistence for each worker. */
 export class DeepScanWorkerRunner {
   constructor(private readonly options: DeepScanWorkerRunnerOptions) {}
@@ -110,16 +126,7 @@ export class DeepScanWorkerRunner {
     const promptPath = join(workerRoot, "prompt.md");
     const resultPath = join(artifactDir, "result.json");
     await fs.mkdir(artifactDir, { recursive: true });
-    const feedbackPath = join(
-      artifacts.scanDir,
-      "artifacts",
-      "01_context",
-      "false_positive_feedback.json",
-    );
-    const feedback = await fs.stat(feedbackPath).then(
-      (metadata) => (metadata.isFile() ? feedbackPath : undefined),
-      () => undefined,
-    );
+    const feedback = await falsePositiveFeedbackPath(artifacts.scanDir);
     const basePrompt = renderDiscoveryPrompt(
       {
         scanId: run.scanId,
@@ -357,22 +364,13 @@ export class DeepScanWorkerRunner {
           },
         });
         logStarted();
-        receipt.threadId = result.threadId ?? receipt.threadId;
-        receipt.turnId = result.turnId ?? receipt.turnId;
-        if (result.usage !== undefined) receipt.usage = result.usage;
+        recordWorkerUsage(receipt, result);
         if (terminalFailure) return await terminalFailure;
         if (signal.aborted) return await cancel(receipt.threadId);
         await persistUsage();
         validating = result;
         // Keep the validation promise boundary so a pending abort can precede acceptance.
-        draft = await validateDiscoveryArtifacts(
-          artifacts,
-          resultPath,
-          scanId,
-          run,
-        ).catch((cause) => {
-          throw withWorkerDiagnostics(cause, result, artifactDir);
-        });
+        draft = await validateWorkerResult(artifacts, resultPath, run, result);
         // Give pending cancellation a turn after validation. Once acceptance
         // begins, a failed write must not dispatch a replacement worker.
         await Promise.resolve();
@@ -512,6 +510,31 @@ export class DeepScanWorkerRunner {
       }),
     });
   }
+}
+
+export function recordWorkerUsage(
+  receipt: WorkerUsageReceipt,
+  result: CodexWorkerResult,
+) {
+  receipt.threadId = result.threadId ?? receipt.threadId;
+  receipt.turnId = result.turnId ?? receipt.turnId;
+  if (result.usage !== undefined) receipt.usage = result.usage;
+}
+
+export function validateWorkerResult(
+  artifacts: DeepScanArtifacts,
+  resultPath: string,
+  run: DeepScanRunState,
+  response: CodexWorkerResult,
+) {
+  return validateDiscoveryArtifacts(
+    artifacts,
+    resultPath,
+    run.scanId,
+    run,
+  ).catch((cause) => {
+    throw withWorkerDiagnostics(cause, response, dirname(resultPath));
+  });
 }
 
 /**

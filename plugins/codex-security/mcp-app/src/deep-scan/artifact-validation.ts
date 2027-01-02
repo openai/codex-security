@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { dirname, join, posix, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { workerAttemptsPath } from "../workbench/worker-archives.js";
+import { dependencyChainReviewId } from "../workbench/dependency-chain-review.js";
 import { asRecord } from "../record.js";
 import type { JsonObject } from "../types.js";
 import { artifactSource, type WorkerFindingScope } from "../artifact-io.js";
@@ -207,7 +208,7 @@ export function scanCoverage(
 // Recovery has already resolved receipt paths against the saved worker or
 // archive. Live reduction still needs to qualify worker-relative paths.
 export function projectAcceptedReview(
-  worker: Pick<AcceptedDiscovery, "id" | "attempt">,
+  worker: Pick<AcceptedDiscovery, "id" | "attempt" | "scanVerdictId">,
   coverage: ScanDraftInput["reviewState"],
   artifactPrefix?: string,
   additionalModel?: ScanDraftInput["threatModel"],
@@ -244,7 +245,10 @@ export function projectAcceptedReview(
   };
   const surfaceIds = new Map<string | undefined, string>();
   const surfaces = coverage.surfaces.map((surface, index) => {
-    const id = `${prefix}-surface-${index + 1}`;
+    const id =
+      surface.id && surface.id === worker.scanVerdictId
+        ? surface.id
+        : `${prefix}-surface-${index + 1}`;
     if (!surfaceIds.has(surface.id)) surfaceIds.set(surface.id, id);
     const receipts = surface.receiptRefs ?? [];
     const scanRefs = new Set(
@@ -274,11 +278,21 @@ export function projectAcceptedReview(
     explicitExclusions: coverage.explicitExclusions.map(project),
     deferred: coverage.deferred.map((item, index) => ({
       ...project(item),
-      id: `${prefix}-deferred-${index + 1}`,
+      id:
+        item.id && item.id === worker.scanVerdictId
+          ? item.id
+          : `${prefix}-deferred-${index + 1}`,
       ...(item.surfaceIds === undefined
         ? {}
         : {
-            surfaceIds: item.surfaceIds.map((id) => surfaceIds.get(id) ?? id),
+            // A dangling worker reference cannot claim the scan-level verdict.
+            surfaceIds: item.surfaceIds.map(
+              (id) =>
+                surfaceIds.get(id) ??
+                (id === dependencyChainReviewId && id !== worker.scanVerdictId
+                  ? `${prefix}-${id}`
+                  : id),
+            ),
           }),
     })),
     ...(coverage.resolvedDeferred === undefined
