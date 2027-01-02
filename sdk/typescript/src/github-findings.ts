@@ -94,7 +94,11 @@ function codeScanningSource(record: Record<string, unknown>) {
   return { alert, number, prefix, url, repository };
 }
 
-function codeScanningFinding(record: Record<string, unknown>) {
+function codeScanningFinding(record: Record<string, unknown>): {
+  source_finding_id: string;
+  evidence: Record<string, unknown>;
+  extra: Record<string, unknown> | undefined;
+} {
   const { alert, number, prefix, url, repository } = codeScanningSource(record);
   const rule = asRecord(alert["rule"]);
   const instance = asRecord(alert["most_recent_instance"]);
@@ -135,8 +139,8 @@ function codeScanningFinding(record: Record<string, unknown>) {
     code: path ? { end_line: location?.["end_line"] ?? null } : null,
   };
   return {
-    id: prefix + hash("sha256", ref),
-    base: {
+    source_finding_id: prefix + hash("sha256", ref),
+    evidence: {
       title:
         text(rule?.["name"]) ??
         text(rule?.["description"]) ??
@@ -155,10 +159,9 @@ function codeScanningFinding(record: Record<string, unknown>) {
       details,
     },
     // Keep the CodeQL IDs and original alert if extra IDs exceed Cloud limits.
-    extra:
-      ids.size > codeql.size
-        ? { details: { ...details, weakness_ids: [...ids] } }
-        : undefined,
+    extra: ids.size
+      ? { details: { ...details, weakness_ids: [...ids] } }
+      : undefined,
   };
 }
 
@@ -213,7 +216,11 @@ function fixedVersions(value: string): string[] {
   return versions.every((version) => validSemver(version)) ? versions : [value];
 }
 
-function advisoryFinding(record: Record<string, unknown>) {
+function advisoryFinding(record: Record<string, unknown>): {
+  source_finding_id: string;
+  evidence: Record<string, unknown>;
+  extra?: never;
+} {
   const { advisory, id, selection, url, host, repository } =
     advisorySource(record);
   const vulnerabilities =
@@ -251,8 +258,8 @@ function advisoryFinding(record: Record<string, unknown>) {
   });
   const cwes = Array.isArray(advisory["cwes"]) ? advisory["cwes"] : [];
   return {
-    id: advisorySourceId(host, selection, repository.name, id),
-    base: {
+    source_finding_id: advisorySourceId(host, selection, repository.name, id),
+    evidence: {
       title: text(advisory["summary"]) ?? id,
       severity: scannerSeverity(text(advisory["severity"])),
       description: text(advisory["description"]),
@@ -317,11 +324,7 @@ export function retainedGitHubRepository(
   return native;
 }
 
-function mapRecord(input: unknown): {
-  id: string;
-  base: Record<string, unknown>;
-  extra?: Record<string, unknown>;
-} {
+function mapRecord(input: unknown) {
   const record = asRecord(input);
   if (!record) throw new Error("GitHub finding must be an object.");
   if (record["source"] === "github-code-scanning")
@@ -358,7 +361,11 @@ export function normalizeGitHubRecords(
         exported = capture.record;
         if (capture.invalid) throw capture.invalid;
       }
-      const { id, base, extra } = mapRecord(exported);
+      const {
+        source_finding_id: id,
+        evidence: base,
+        extra,
+      } = mapRecord(exported);
       const evidence = validateEnrichedExternalEvidence(base, target, extra);
       if (identities.has(id))
         throw new CodexSecurityError(

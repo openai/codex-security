@@ -283,6 +283,19 @@ test("maps the selected instance and applies repository-wide dismissal", () => {
   });
 });
 
+test("keeps first-seen order when every Semgrep ID also has a CodeQL tag", () => {
+  const row = importedAlert();
+  row.alert.rule.tags = [
+    "CWE-79: XSS",
+    "external/cwe/cwe-089",
+    "external/cwe/cwe-079",
+  ];
+  expect(alerts([row]).findings[0]?.evidence.details?.weakness_ids).toEqual([
+    "CWE-79",
+    "CWE-89",
+  ]);
+});
+
 test("counts each CodeQL and Semgrep CWE once at the Cloud limit", () => {
   const row = importedAlert();
   const others = Array.from({ length: 97 }, (_, i) => `CWE-${2000 + i}`);
