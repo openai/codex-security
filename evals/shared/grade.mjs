@@ -68,11 +68,11 @@ function matches(finding, { path, terms, mechanism, normalize }) {
 
 export function gradeCases(mode, guarded, manifest, bytes, cases) {
   assert.equal(manifest.scan.review.deferredCount, 0);
-  return gradeReport(mode, guarded, manifest, bytes, cases);
+  return gradeReport(guarded, reviewCases(mode, manifest, bytes, cases));
 }
 
-// Studies can retain an inconclusive row and continue to the control.
-export function gradeReport(mode, guarded, manifest, bytes, cases) {
+// Validate the report and identify matches without knowing the fixture assignment.
+export function reviewCases(mode, manifest, bytes, cases) {
   const doc = JSON.parse(bytes);
   const { scan } = manifest;
   assert.equal(manifest.documentType, "codex-security.scan-manifest");
@@ -101,8 +101,8 @@ export function gradeReport(mode, guarded, manifest, bytes, cases) {
       .map((a) => a.sha256),
     [digest],
   );
-  const report = { scanId: scan.id, digest };
-  if (deferredCount) return { ...report, deferredCount, provisionalPass: null };
+  const report = { scanId: scan.id, digest, deferredCount, ids };
+  if (deferredCount) return report;
 
   const hits = {};
   for (const [key, spec] of Object.entries(cases)) {
@@ -110,8 +110,15 @@ export function gradeReport(mode, guarded, manifest, bytes, cases) {
       .filter((f) => matches(f, spec))
       .map((f) => f.findingId);
   }
+  return { ...report, hits };
+}
+
+// Studies can retain an inconclusive row and continue to the control.
+export function gradeReport(guarded, { scanId, digest, deferredCount, hits }) {
+  if (deferredCount)
+    return { scanId, digest, deferredCount, provisionalPass: null };
   const provisionalPass = Object.values(hits).every((ids) =>
     guarded ? ids.length === 0 : ids.length > 0,
   );
-  return { ...report, hits, provisionalPass };
+  return { scanId, digest, hits, provisionalPass };
 }

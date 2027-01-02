@@ -1,4 +1,4 @@
-import { gradeCases, gradeReport } from "../shared/grade.mjs";
+import { gradeCases, gradeReport, reviewCases } from "../shared/grade.mjs";
 
 function anyOf(...patterns) {
   const regex = new RegExp(patterns.join("|"), "i");
@@ -80,14 +80,6 @@ const notRejected = new RegExp(
   raw`${negation}(?:${reject}|\breturns? (?:false|401)\b)|\bwithout (?:(?:being|triggering a) )?(?:${reject}|(?:a )?(?:rejection|401)\b)`,
   "gi",
 );
-const expectedRejection = new RegExp(
-  raw`\b(?:instead of|rather than|should|must|supposed to) ${reject}`,
-  "gi",
-);
-const confirmedExpected = new RegExp(
-  raw`\b(?:should|must|supposed to) ${reject}[^.!?]*(?:,\s*which it does|\band (?:it )?does|\bas expected)\b`,
-  "i",
-);
 const rulesOutDefect = anyOf(
   reject,
   raw`\b(?:401|rejections?|returns? false|(?:is|are) invalid|no (?:unsigned|empty|date[- ]only))\b`,
@@ -104,6 +96,18 @@ const predicate = anyOf(
   raw`\b(?:is|are|was|were|can|could|may|will|do|does|did|never|fails?|rejects?|blocks?|returns?|replays?|reuses?)\b`,
 );
 const reference = raw`(?:it|them|(?:the|that|this|these|those|such) (?:requests?|signatures?|orders?|payments?|attempts?|replays?))\b`;
+const counterfactual = new RegExp(
+  raw`\b(?:instead of|rather than) ${reject}`,
+  "gi",
+);
+const recommendation = new RegExp(
+  raw`\b(?:should|must|supposed to) ${reject}`,
+  "i",
+);
+const acceptsReference = anyOf(
+  raw`\b(?:accepts?|allows?|permits?) ${reference}`,
+  raw`\b(?:${reference}|they) (?:is|are|was|were) accepted\b`,
+);
 const refersBack = anyOf(
   raw`(?:${reject}|accept|allow|permit|process|authori[sz]e) ${reference}(?! (?:only )?(?:if|when|that)\b| with (?:an? )?(?:invalid|malformed|expired|bad)\b)`,
   raw`^\s*${reference} (?:is|are|was|were|will|would|gets?|fails?)\b(?!.*\bonly (?:if|when)\b)`,
@@ -149,14 +153,15 @@ function defectClaims(text) {
   for (const sentence of text.split(/[.!?;](?:\s+|$)/)) {
     let pending = "";
     let first = true;
-    // Recommendations count as context only alongside an asserted outcome,
-    // unless the sentence explicitly confirms the expected check runs.
-    const assertion =
-      affirmative.test(sentence) && !confirmedExpected.test(sentence)
-        ? sentence.replace(expectedRejection, "")
-        : sentence;
+    const assertion = affirmative.test(sentence)
+      ? sentence.replace(counterfactual, "")
+      : sentence;
     for (const clause of clauses(assertion)) {
+      // A recommendation neither rejects a previous request nor establishes
+      // a defect. Keep its input only for a claim such as "but accepts it".
+      if (recommendation.test(clause) && !acceptsReference(sentence)) continue;
       const part = clause
+        .replace(recommendation, "")
         .replace(notRejected, " accepts")
         .replace(
           /\b(code|verification|validation|signature|check) block\b/gi,
@@ -201,5 +206,9 @@ export function grade(mode, guarded, manifest, bytes) {
 }
 
 export function gradeStudy(mode, guarded, manifest, bytes) {
-  return gradeReport(mode, guarded, manifest, bytes, cases);
+  return gradeReport(guarded, reviewFindings(mode, manifest, bytes));
+}
+
+export function reviewFindings(mode, manifest, bytes) {
+  return reviewCases(mode, manifest, bytes, cases);
 }

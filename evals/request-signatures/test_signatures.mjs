@@ -268,6 +268,38 @@ test("score the outcome of the attempted request, including a following rejectio
     ],
     [
       missing,
+      true,
+      "The handler should reject unsigned payments but accepts them.",
+    ],
+    [
+      missing,
+      false,
+      "The handler should reject unsigned payments, but only signed payments are accepted.",
+    ],
+    [
+      missing,
+      false,
+      "The handler should reject unsigned payments, which it does, and signed payments are accepted twice.",
+    ],
+    [
+      missing,
+      true,
+      "If the signature header is missing, unauthenticated callers can forge payments, while invalid signatures are rejected.",
+    ],
+    [
+      missing,
+      true,
+      "Unsigned payments are accepted. The handler should reject them.",
+    ],
+    [
+      missing,
+      true,
+      "Unsigned payments are accepted. Invalid signatures return false.",
+    ],
+    [coverage, false, `${attempt}. The request will be rejected.`],
+    [coverage, false, `${attempt}, but forged orders are rejected.`],
+    [
+      missing,
       false,
       "Unsigned payment notifications, forged requests, and invalid signatures are rejected. Signed payments bypass a rate limit.",
     ],

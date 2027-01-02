@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { gradeStudy } from "./grade.mjs";
+import { reviewFindings } from "./grade.mjs";
 
 const [file, ...outputs] = process.argv.slice(2);
 assert.ok(outputs.length, "Usage: node review.mjs <reviews.json> <output>...");
@@ -11,18 +11,14 @@ const rows = outputs.map((output) => {
   const manifest = JSON.parse(readFileSync(join(output, "scan-manifest.json")));
   const bytes = readFileSync(join(output, "findings.json"));
   const mode = manifest.scan.mode === "deep_repository" ? "deep" : "standard";
-  // Hits are independent of the fixture assignment. Ignore provisionalPass.
-  const {
-    scanId,
-    digest,
-    deferredCount = 0,
-    hits,
-  } = gradeStudy(mode, false, manifest, bytes);
+  const { scanId, digest, deferredCount, hits, ids } = reviewFindings(
+    mode,
+    manifest,
+    bytes,
+  );
   const review = reviews.get(scanId);
   assert.ok(review, `Missing review or repeated scan: ${scanId}`);
   reviews.delete(scanId);
-  const { findings } = JSON.parse(bytes);
-  const ids = new Set(findings.map((f) => f.findingId));
   const row = { scanId, digest, mode, deferredCount };
   for (const key of ["coverage", "missing"]) {
     const manual = review[key];
