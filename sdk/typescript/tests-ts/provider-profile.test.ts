@@ -57,36 +57,25 @@ const config = {
 
 test("Bun and Node protect the same launch directory with a different HOME", async () => {
   const home = await temporaryDirectory();
-  const env = { ...process.env, HOME: home, USERPROFILE: home };
-  const options = { cwd: home, env, encoding: "utf8" as const };
-  const built = await buildNodeModule("src/launch-profile-files.ts");
-  const nodeRoot = execFileSync(
-    "node",
-    [
-      "--input-type=module",
-      "-e",
-      `import { privateLaunchRoot } from ${JSON.stringify(pathToFileURL(built).href)}; process.stdout.write(privateLaunchRoot());`,
-    ],
-    { encoding: "utf8" },
-  );
-  const module = new URL("../src/launch-profile-files.ts", import.meta.url)
-    .href;
-  const root = execFileSync(
-    process.execPath,
-    [
-      "-e",
-      `
-        import assert from "node:assert/strict";
-        import { privateLaunchRoot } from ${JSON.stringify(module)};
-        const bun = process.execPath;
-        process.execPath = ${JSON.stringify(join(home, "missing-bun"))};
-        assert.throws(privateLaunchRoot, { code: "ENOENT" });
-        process.execPath = bun;
-        process.stdout.write(privateLaunchRoot());
-      `,
-    ],
-    options,
-  );
+  const module = await buildNodeModule("src/launch-profile-files.ts");
+  const script = `
+    import assert from "node:assert/strict";
+    import { privateLaunchRoot } from ${JSON.stringify(pathToFileURL(module).href)};
+    if (process.versions.bun) {
+      const bun = process.execPath;
+      process.execPath = ${JSON.stringify(join(home, "missing-bun"))};
+      assert.throws(privateLaunchRoot, { code: "ENOENT" });
+      process.execPath = bun;
+    }
+    process.stdout.write(privateLaunchRoot());
+  `;
+  const args = ["--input-type=module", "-e", script];
+  const nodeRoot = execFileSync("node", args, { encoding: "utf8" });
+  const root = execFileSync(process.execPath, args, {
+    cwd: home,
+    env: { ...process.env, HOME: home, USERPROFILE: home },
+    encoding: "utf8",
+  });
   expect(root).toBe(nodeRoot);
   expect(root).not.toBe(join(home, ".codex-security-launches"));
 });
