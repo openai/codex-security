@@ -123,6 +123,19 @@ async function snapshot(path: string) {
   return files;
 }
 
+test("an existing coverage gap warns once without a duplicate limitation", async (t) => {
+  const { directory } = await fixture(t);
+  const path = join(directory, "scan-manifest.json");
+  const manifest = await readJson(path);
+  const gap = "Changes inside submodules were not reviewed: vendor/lib.";
+  const notes = ["Other limitation", gap];
+  manifest.scan.scope.limitations = notes;
+  await writeJson(path, manifest);
+  const result = await prepareScanFinalization(directory, { coverageGap: gap });
+  assert.deepEqual(result.warnings, [gap]);
+  assert.deepEqual(result.manifest.scan.scope.limitations, notes);
+});
+
 test("inline review defaults only an omitted scan mode", async (t) => {
   const { directory } = await fixture(t);
   const path = join(directory, "scan-manifest.json");
