@@ -531,7 +531,7 @@ test.each(["missing", "duplicate", "wrong index", "wrong GUID"])(
     }
     const output = normalizeSemgrepSarif(input);
     expect(output.findings).toEqual([]);
-    expect(output.excluded).toHaveLength(1);
+    expect(output.excluded).toMatchObject([{ position: 1 }]);
   },
 );
 

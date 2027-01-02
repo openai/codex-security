@@ -221,7 +221,8 @@ function validator<K extends keyof ImportModels>(
         normalizeEvidenceDetails(input.evidence, target);
       if (model === "request" && "items" in input && Array.isArray(input.items))
         for (const item of input.items)
-          normalizeEvidenceDetails(item?.evidence, target);
+          if (isRecord(item))
+            normalizeEvidenceDetails(item["evidence"], target);
     }
     if (!check(input))
       throw new Error(
@@ -457,7 +458,7 @@ function validateRawEvidence(
     ancestors.length = depth;
     if (ancestors.includes(value)) continue;
     ancestors[depth] = value;
-    for (const child of Object.values(value)) {
+    for (const child of Object.values(value) as unknown[]) {
       if (target === "cloud" && depth >= 20)
         throw new CloudEvidenceDepthError();
       if (typeof child === "number") evidenceNumber(child);

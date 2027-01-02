@@ -7,7 +7,11 @@ import { importPluginSource } from "./import-module.ts";
 import type { TestContext } from "node:test";
 import type { Finding } from "../src/models.ts";
 import type { ScanDocuments } from "../src/workbench/completion-parent.ts";
-import { fixture, type draftFixture } from "./scan-draft-recovery-fixture.ts";
+import {
+  fixture,
+  submittedDraft,
+  type draftFixture,
+} from "./scan-draft-recovery-fixture.ts";
 
 const { prepareScanFinalization } = await importPluginSource(
   "src/scan-finalization.ts",
@@ -29,31 +33,12 @@ type EvidenceProvenance = {
   originalCandidates: Record<string, unknown>[];
 };
 
-type IdentityFields = Pick<
-  Finding,
-  | "title"
-  | "summary"
-  | "locations"
-  | "severity"
-  | "extensions"
-  | "occurrenceId"
-  | "fingerprints"
-  | "identity"
-  | "findingId"
->;
-
-type FinalizedFinding = IdentityFields & {
-  provenance?: Partial<Finding["provenance"] & EvidenceProvenance> & {
-    candidateId?: string;
-  };
+type FinalizedFinding = Finding & {
+  provenance: Partial<EvidenceProvenance> & { candidateId?: string };
 };
-
-export type RecoveredFinding = IdentityFields & {
-  candidateId: string | null;
-  workerMetadata: unknown;
-  preservedIdentity?: unknown;
-  evidenceProvenance?: EvidenceProvenance;
-};
+export type RecoveredFinding = Awaited<
+  ReturnType<typeof recoverAndFinalize>
+>["recovered"][number];
 export type DraftFixture = ReturnType<typeof draftFixture>;
 export const finding = (
   title: string,
@@ -107,20 +92,54 @@ export const savedWorker = (
 export async function recoverAndFinalize(
   normal: DraftFixture,
   recovered: DraftFixture,
-  { workers = [], provenanceDetails = false }: RecoveryOptions = {},
-): Promise<{
-  normal: RecoveredFinding[];
-  recovered: RecoveredFinding[];
-  warnings: unknown[];
-  recoveredCoverage: Record<string, unknown>;
-}> {
+  options: RecoveryOptions = {},
+) {
   const published = await Promise.all([
     readJson(normal.root, "scan-manifest.json"),
     readJson(normal.root, "findings.json"),
     readJson(normal.root, "coverage.json"),
   ]);
-  const { target, scope } = published[0].scan;
-  const scanId = normal.context.scanId!;
+  const { finalize, recover } = stoppedScan(
+    recovered,
+    published[0].scan,
+    published[2].mode,
+    options.provenanceDetails,
+  );
+  const result = await recover(options.workers ?? []);
+  return { ...result, normal: await finalize(normal.root, published) };
+}
+
+export async function stoppedWorker(t: TestContext, paths?: string[]) {
+  const recovered = await fixture(t, "deep");
+  if (paths)
+    Object.assign(recovered.context.targetContract!.scope as object, {
+      requiredIncludePaths: paths,
+    });
+  const { draft } = await submittedDraft(
+    recovered.context,
+    recovered.draft({}, true),
+  );
+  const { recover } = stoppedScan(
+    recovered,
+    draft.manifest.scan,
+    draft.reviewState.mode,
+  );
+  return {
+    recovered,
+    recover: (worker: Record<string, unknown>) => recover([worker]),
+  };
+}
+
+function stoppedScan(
+  recovered: DraftFixture,
+  {
+    target,
+    scope,
+  }: { target: Record<string, unknown>; scope: Record<string, unknown> },
+  coverageMode: string,
+  provenanceDetails = false,
+) {
+  const scanId = recovered.context.scanId!;
   const completed = {
     status: "failed",
     producer: { name: "codex-security-plugin", version: "0.1.0" },
@@ -133,24 +152,9 @@ export async function recoverAndFinalize(
     target,
     scope,
     allowedTargetKinds: [target.kind],
-    coverageMode: published[2].mode,
+    coverageMode,
   };
   const warnings: string[] = [];
-  const merge = (diagnostics: string[], frozen = {}) =>
-    mergeSavedResults(recovered.root, scanId, binding, workers, diagnostics, {
-      scanMode: normal.context.mode,
-      ...frozen,
-    });
-  const recovery = await merge(warnings);
-  const { preservedSources, preservedCheckpointHeads } = recovery[0].scan;
-  assert.deepEqual(
-    await merge([], {
-      frozenSourceDigests: preservedSources,
-      checkpointHeads: { ...preservedCheckpointHeads },
-    }),
-    recovery,
-    "Frozen recovery changed the retained documents",
-  );
   async function finalize(dir: string, documents: ScanDocuments) {
     Object.assign(documents[0].scan, completed, { id: scanId });
     for (const document of documents.slice(1)) document.scanId = scanId;
@@ -162,9 +166,9 @@ export async function recoverAndFinalize(
     assert.ok(prepared);
     warnings.push(...prepared.warnings);
     const rows: FinalizedFinding[] = prepared.findings.findings;
-    return rows.map((row): RecoveredFinding => {
+    return rows.map((row) => {
       // Interrupted and published writes can have different revision histories.
-      const { provenance = {}, ...finding } = row;
+      const { provenance, ...finding } = row;
       const {
         sourceFindingIds = [],
         sourceFindings = [],
@@ -187,12 +191,30 @@ export async function recoverAndFinalize(
       };
     });
   }
-  return {
-    normal: await finalize(normal.root, published),
-    recovered: await finalize(recovered.root, recovery),
-    warnings,
-    recoveredCoverage: recovery[2],
-  };
+  async function recover(workers: Record<string, unknown>[]) {
+    const merge = (diagnostics: string[], frozen = {}) =>
+      mergeSavedResults(recovered.root, scanId, binding, workers, diagnostics, {
+        scanMode: recovered.context.mode,
+        ...frozen,
+      });
+    const recovery = await merge(warnings);
+    const { preservedSources, preservedCheckpointHeads } = recovery[0].scan;
+    assert.deepEqual(
+      await merge([], {
+        frozenSourceDigests: preservedSources,
+        checkpointHeads: { ...preservedCheckpointHeads },
+      }),
+      recovery,
+      "Frozen recovery changed the retained documents",
+    );
+
+    return {
+      recovered: await finalize(recovered.root, recovery),
+      warnings,
+      recoveredCoverage: recovery[2] as Record<string, unknown>,
+    };
+  }
+  return { recover, finalize };
 }
 
 export async function dateDraftFiles(

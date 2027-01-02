@@ -62,14 +62,26 @@ test(
     await mkdir(plain);
     const unborn = targetPath + "-unborn";
     git("init", "-q", unborn);
+    for (const path of [plain, unborn, targetPath, subdir, linked, bare]) {
+      const { target } = inspectTarget(path);
+      assert.equal(
+        target.targetMetadata.reviewChangesSupported,
+        path === targetPath || path === linked,
+        path,
+      );
+      if (path === linked || path === unborn)
+        assert.deepEqual(
+          target,
+          await command("inspect-target", { targetPath: path }),
+        );
+    }
+
     const metadata = (path: string) =>
       inspectTarget(path).target.targetMetadata;
-    assert.equal(metadata(plain).reviewChangesSupported, false);
     const empty = metadata(unborn);
     assert.equal(empty.isWorktree, true);
     assert.equal(empty.hasHead, false);
     assert.equal(metadata(bare).isWorktree, false);
-    assert.equal(metadata(subdir).reviewChangesSupported, false);
 
     const first = {
       targetPath,
