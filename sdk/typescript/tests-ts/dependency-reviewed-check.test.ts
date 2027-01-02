@@ -1732,6 +1732,10 @@ test("a fixed-version exclusion must match the cited dependency copy", async () 
   await using f = await fixture({
     "package-lock.json":
       '{"packages":{"node_modules/fixture-parser":{"version":"1.0.0"},"node_modules/helper":{"version":"2.0.0"}}}',
+    "workspace/package-lock.json":
+      '{"lockfileVersion":3,"packages":{"fixture-parser":{"version":"2.0.0"},"node_modules/fixture-parser":{"link":true,"resolved":"fixture-parser"}}}',
+    "installed/package-lock.json":
+      '{"lockfileVersion":3,"packages":{"node_modules/alias":{"name":"fixture-parser","version":"2.0.0"}}}',
     "alias/package-lock.json":
       '{"packages":{"node_modules/fixture-parser":{"name":"helper","version":"2.0.0"}}}',
     "fixed.lock": "fixture-parser@2.0.0",
@@ -1782,11 +1786,17 @@ test("a fixed-version exclusion must match the cited dependency copy", async () 
     [vulnerable, incidental],
     [vulnerable, patched],
     [{ ...vulnerable, path: "alias/package-lock.json" }],
+    [{ ...incidental, path: "workspace/package-lock.json" }],
+    [{ ...vulnerable, path: "workspace/package-lock.json" }],
   ])
     await expect(
       verify({ ...excluded, evidence: [app, ...pins] }),
     ).rejects.toThrow("verified fixed");
-  for (const pin of [patched, incidental])
+  for (const pin of [
+    patched,
+    incidental,
+    { ...patched, path: "installed/package-lock.json" },
+  ])
     await verify({ ...excluded, evidence: [app, pin] });
   await verify({
     ...excluded,

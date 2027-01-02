@@ -36,6 +36,7 @@ import {
 export type { Claim, VerifiedUse, VerifiedDisposition };
 import { z } from "zod";
 import { parse as parseToml } from "smol-toml";
+import { lockfileParser } from "../../../locked-packages.js";
 import type { DependencyAttemptStore } from "../../attempt-store.js";
 import { dependencyRecordHash } from "../../record-hash.js";
 import {
@@ -304,8 +305,21 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
       // Cargo and Poetry use TOML. A JSON excerpt may be a single member.
       if (/^\s*name\s*=/mu.test(text)) collect(parseToml(text));
       else if (text.startsWith('"')) collect(JSON.parse(`{${text}}`));
-      else if (start >= 0 && end > start)
-        collect(JSON.parse(text.slice(start, end + 1)));
+      else if (start >= 0 && end > start) {
+        const json = text.slice(start, end + 1);
+        const data: unknown = JSON.parse(json);
+        // A complete npm lock can include workspaces and a legacy graph.
+        // Only its installed entries identify registry releases.
+        if (
+          pkg.ecosystem === "npm" &&
+          isRecord(data) &&
+          "lockfileVersion" in data
+        )
+          return lockfileParser("package-lock.json")!(json)
+            .filter((pin) => pin.name === pkg.name)
+            .map((pin) => pin.version);
+        collect(data);
+      }
     } catch {
       // Partial excerpts can still contain inline pins.
     }
