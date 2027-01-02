@@ -16,6 +16,7 @@ import { addAbortSignal } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
+import type { TextItem } from "pdfjs-dist/types/src/display/api.js";
 import { SaxesParser } from "saxes";
 import { fromBufferPromise, type Entry } from "yauzl";
 import {
@@ -310,6 +311,23 @@ function decodeText(path: string, bytes: Uint8Array, encoding = "utf-8") {
   }
 }
 
+// PDF.js starts a new run when the font changes, even inside a word.
+function continuesWord(left: TextItem, right: TextItem): boolean {
+  // Bidi reordering means touching runs need not be adjacent in the text.
+  if (left.dir !== "ltr" || right.dir !== "ltr") return false;
+  const [a, b, , , x, y] = left.transform;
+  const [nextA, nextB, , , nextX, nextY] = right.transform;
+  // An angled form label can touch a word's endpoint. Allow less than a
+  // tenth of a unit of sideways drift per unit along the baseline.
+  const forward = a * nextA + b * nextB;
+  if (Math.abs(a * nextB - b * nextA) >= forward / 10) return false;
+  // Follow the text direction so rotated pages work too.
+  const scale = left.width / Math.hypot(a, b);
+  const gap = Math.hypot(nextX - x - a * scale, nextY - y - b * scale);
+  // Approximate PDF.js's spacing threshold using the smaller run's height.
+  return gap < Math.min(left.height, right.height) / 10;
+}
+
 async function extractPdf(
   path: string,
   bytes: Uint8Array,
@@ -337,14 +355,15 @@ async function extractPdf(
         const content = await page.getTextContent();
         signal?.throwIfAborted();
         const parts: string[] = [];
+        let wordEnd: TextItem | undefined;
         for (const item of content.items) {
           if (!("str" in item)) continue;
-          // Separate runs when the PDF supplies no whitespace, including across forms.
-          if (/^\S/u.test(item.str) && /\S$/u.test(parts.at(-1) ?? "")) {
+          const text = item.hasEOL ? item.str + "\n" : item.str;
+          if (!text) continue;
+          if (wordEnd && /^\S/u.test(text) && !continuesWord(wordEnd, item))
             parts.push(" ");
-          }
-          if (item.str) parts.push(item.str);
-          if (item.hasEOL) parts.push("\n");
+          parts.push(text);
+          wordEnd = /\S$/u.test(text) ? item : undefined;
         }
         pages.push(parts.join(""));
       }

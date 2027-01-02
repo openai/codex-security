@@ -316,6 +316,39 @@ test("preserves PDF line breaks and separates words in a form", async () => {
   ]);
 });
 
+test("keeps an angled form label separate at a touching endpoint", async () => {
+  const path = await document(
+    "labels.pdf",
+    pdfContent(
+      "BT /F1 12 Tf 72 720 Td (one) Tj ET q 0.6 -0.8 0.8 0.6 92.016 720 cm /Word Do Q",
+      "BT /F1 12 Tf (two) Tj ET",
+    ),
+  );
+  expect(await documents(path)).toEqual(["one two"]);
+});
+
+const upright = "1 0 0 1 72 720";
+test.each([
+  [upright, "(Call get) Tj /F2 12 Tf (User) Tj", "Call getUser"],
+  ["0 1 -1 0 72 72", "(Call get) Tj /F2 12 Tf (User) Tj", "Call getUser"],
+  // The second label starts at the end of "one" but runs down the page.
+  [upright, "(one) Tj /F2 12 Tf 0 -1 1 0 92.016 720 Tm (two) Tj", "one two"],
+  [upright, "(Always ) Tj /F2 12 Tf (call) Tj", "Always call"],
+  [upright, "[(Always) -150] TJ /F2 12 Tf (call) Tj", "Always call"],
+  // The same 0.9 point gap is significant for the smaller font.
+  [upright, "[(get) -75] TJ /F2 12 Tf (User) Tj", "getUser"],
+  [upright, "[(get) -75] TJ /F2 6 Tf (User) Tj", "get User"],
+])(
+  "separates PDF words but not a word that changes font at %s: %s",
+  async (matrix, text, expected) => {
+    const font =
+      "/F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>";
+    const stream = `BT /F1 12 Tf ${matrix} Tm ${text} ET`;
+    const path = await document("guide.pdf", pdfContent(stream, "", font));
+    expect(await documents(path)).toEqual([expected]);
+  },
+);
+
 test.each([
   ["90ms-RKSJ-H", "Japan1", "8ac7979d8ed2", "管理者"],
   ["UniJIS-UTF16-H", "Japan1", "7ba174068005", "管理者"],
