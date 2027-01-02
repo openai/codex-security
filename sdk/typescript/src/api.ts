@@ -4336,7 +4336,7 @@ export class CodexSecurity {
             customValidation.status = "complete";
           }
           budgetAbortController.abort();
-          const snapshot = await tracker.stop(usage).catch((error: unknown) => {
+          const trackingFailed = (error: unknown) => {
             if (options.maxCostUsd !== undefined) {
               runPostScan = null;
               throw error;
@@ -4345,14 +4345,24 @@ export class CodexSecurity {
             // The parent receipt cannot establish a total across workers.
             // The tracker retains the observed subtotal in its measurement.
             return { usage: null, cost: null, measurement: latestMeasurement };
-          });
+          };
+          let snapshot = await tracker.stop(usage).catch(trackingFailed);
           throwIfAborted(signal, scanDir);
+          // The usage index may lag the final receipt. Recheck before ending
+          // a resumed Deep Scan. A recovery-only limit must remain retryable.
+          if (
+            mode === "deep" &&
+            maxCostUsd !== undefined &&
+            snapshot.cost === null &&
+            asRecord(resumeRegistration?.["recipe"])?.["maxCostUsd"] !==
+              undefined
+          ) {
+            snapshot = await tracker.stop().catch(trackingFailed);
+            throwIfAborted(signal, scanDir);
+            savedLimitUnverified = snapshot.cost === null;
+          }
           if (maxCostUsd !== undefined && snapshot.cost === null) {
             runPostScan = null;
-            // A bulk recovery can set a limit for itself only. Then a later
-            // recovery can still complete the scan.
-            savedLimitUnverified =
-              asRecord(registration["recipe"])?.["maxCostUsd"] !== undefined;
             throw new IncompleteScanError(
               "Could not verify the requested scan cost limit because scan-owned token usage is incomplete.",
             );

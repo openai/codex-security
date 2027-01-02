@@ -1980,6 +1980,38 @@ test.each([
   },
 );
 
+test("a resumed Deep Scan rechecks a usage index behind the final receipt", async () => {
+  const f = await interruptedScan({ settings: { maxCostUsd: 6 } });
+  let finished = false;
+  let reads = 0;
+  const deps = resumeDependencies(
+    f,
+    () =>
+      resumingCodex(f.threadId, async () => {
+        await finishDiscovery(f, true);
+        finished = true;
+        return completed(f);
+      }),
+    {},
+    {
+      runWorkbench: async (options, args, input) => {
+        if (args[0] !== "read-scan-usage")
+          return runWorkbench(options, args, input);
+        if (!finished) return measuredScanUsage(0, 0, 0);
+        return ++reads === 1
+          ? measuredScanUsage(1, 0, 1)
+          : measuredScanUsage(10, 2, 3, 1);
+      },
+    },
+  );
+  const { code, error } = await f.resume(deps);
+  expect(code, error).toBe(0);
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "complete" },
+    findingCount: 1,
+  });
+});
+
 test("missing session logs leave the scan running without exposing the output directory", async () => {
   const f = await interruptedScan();
   await rm(f.sessionPath);
