@@ -56,8 +56,14 @@ test("SastBench accepts plain JSON or complete line-delimited blocks after malfo
     fenced.replaceAll("\n", "\r\n"),
     fenced.replaceAll("```", "````"),
     JSON.stringify(Array(32_000).fill({})) + "\n" + fenced,
-    '{"nested":\n'.repeat(4000) + "{}" + "\n}".repeat(4000) + "\n" + fenced,
+    '{"schema_version":"other","nested":\n'.repeat(4000) +
+      "{}" +
+      "\n}".repeat(4000) +
+      "\n" +
+      fenced,
+    '{"schema_version":"triage-finding/v0","example":{bad}}\n' + fenced,
     "Example: " + json + "\n" + fenced,
+    "```sample```\n" + fenced,
     fenced + "\n" + json + " (example)",
     "```typescript\n{}\n```\n" + fenced.replace("```json", "```"),
     truncated + "\n```\n" + fenced,
@@ -90,6 +96,7 @@ test("multiple verdict blocks earn no decision, even if identical", () => {
   );
   for (const output of [
     fenced + "\n" + fenced,
+    "```sample```\n" + closed + "\n" + fenced,
     fenced + "\n" + closed,
     closed + "\n" + fenced,
     fenced + "\n" + closed + "`",
@@ -109,6 +116,7 @@ test("multiple verdict blocks earn no decision, even if identical", () => {
     fenced + "\n" + dismissal.replace("schema_version", "schema\\u005fversion"),
     json + "\n" + closed,
     closed + "\n" + json,
+    fenced + "\n" + answer({ ...dismissed, evidence: ["line\u2028```sample"] }),
     fenced + "\n" + multiline,
     multiline + "\n" + fenced,
     fenced + "\nSummary\n" + multiline,

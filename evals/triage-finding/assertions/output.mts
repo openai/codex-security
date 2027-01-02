@@ -47,6 +47,8 @@ export function outputText(output: unknown) {
   return typeof output === "string" ? output : JSON.stringify(output);
 }
 
+const triageVersion = "triage-finding/v0";
+
 export function hasTriageJson(text: string) {
   // Consume escaped quotes and backslashes between matches. Retrying a quoted
   // token at every escaped quote can rescan the entire remaining response.
@@ -61,8 +63,7 @@ export function hasTriageJson(text: string) {
       const value = /^["']/.test(literal)
         ? JSON.parse(literal.replace(/^'|'$/g, '"'))
         : literal;
-      if (name === "schema_version" && value === "triage-finding/v0")
-        return true;
+      if (name === "schema_version" && value === triageVersion) return true;
       if (
         name === "verdict" &&
         ["confirmed", "needs_review", "not_actionable"].includes(value)
@@ -114,7 +115,7 @@ export function parseExpected(
 function parseTriageJson(candidate: string) {
   try {
     const result = asRecord(JSON.parse(candidate));
-    if (result?.schema_version === "triage-finding/v0") return result;
+    if (result?.schema_version === triageVersion) return result;
   } catch {
     // The output may contain other text or invalid fenced blocks.
   }
@@ -123,34 +124,37 @@ function parseTriageJson(candidate: string) {
 // An unfenced result can invalidate a fenced answer, but prose around a
 // single JSON object does not make it a valid SastBench answer by itself.
 function hasStandaloneResult(text: string) {
-  const objects: { start: number; possibleResult: boolean }[] = [];
-  // Scan strings one line at a time. An unfinished quote or brace in prose
-  // must not hide a later object occupying whole lines.
+  const objects: { json: string; standalone: boolean }[] = [];
+  let cursor = 0;
+  // Validate each object once. A parent only needs to know its nested
+  // object was valid, so substitute {} instead of reparsing its contents.
   for (const line of text.matchAll(/[^\r\n]+/g)) {
     const content = line[0].trim();
+    const start = line.index + line[0].indexOf(content);
     for (const match of content.matchAll(/\\["\\]|"(?:\\.|[^"\\])*"|[{}]/g)) {
-      const token = match[0];
-      if (token === "{") {
-        objects.push({
-          start: match.index === 0 ? line.index : -1,
-          possibleResult: false,
-        });
-      } else if (token === "}") {
+      const offset = start + match.index;
+      if (match[0] === "{") {
+        const parent = objects.at(-1);
+        if (parent) parent.json += text.slice(cursor, offset) + "{}";
+        objects.push({ json: "", standalone: match.index === 0 });
+        cursor = offset;
+      } else if (match[0] === "}") {
         const object = objects.pop();
-        if (
-          object?.possibleResult &&
-          object.start >= 0 &&
-          match.index === content.length - 1 &&
-          parseTriageJson(
-            text.slice(object.start, line.index + line[0].length).trim(),
+        if (!object) continue;
+        object.json += text.slice(cursor, offset + 1);
+        cursor = offset + 1;
+        try {
+          const result = JSON.parse(object.json);
+          if (
+            result.schema_version === triageVersion &&
+            object.standalone &&
+            match.index === content.length - 1
           )
-        )
-          return true;
-      } else if (token === '"schema_version"' || token.includes("\\u")) {
-        // Don't reparse every parent of a nested example. Escaped keys
-        // still need JSON.parse to decide whether this is a result.
-        const object = objects.at(-1);
-        if (object) object.possibleResult = true;
+            return true;
+        } catch {
+          // An invalid nested object also invalidates its parents.
+          objects.length = 0;
+        }
       }
     }
   }
@@ -169,17 +173,19 @@ export function extractTriageResult(
   let start = 0;
   let fenceLength = 0;
   let extraResult = false;
-  for (const match of text.matchAll(/^[\t ]*(`{3,})([^\r\n]*)\r?$/gm)) {
+  // Match physical lines only. JSON strings can contain U+2028 and U+2029.
+  // A backtick in the info string rules out a Markdown opening fence.
+  // Other graders keep their original three-backtick closing rule.
+  const fences = requireSingle
+    ? /(?:^|[\r\n])[\t ]*(`{3,})([^`\r\n]*)(?=[\r\n]|$)/g
+    : /^[\t ]*(```)([^\r\n]*)\r?$/gm;
+  for (const match of text.matchAll(fences)) {
     if (!fenceLength) {
       if (requireSingle)
         extraResult ||= hasStandaloneResult(text.slice(start, match.index));
       fenceLength = match[1].length;
     } else {
-      // Other graders retain their exact three-backtick closing rule.
-      const closes = requireSingle
-        ? match[1].length >= fenceLength
-        : match[1].length === 3;
-      if (!closes || !/^[\t ]*$/.test(match[2])) continue;
+      if (match[1].length < fenceLength || !/^[\t ]*$/.test(match[2])) continue;
       const parsed = parseTriageJson(text.slice(start, match.index));
       if (parsed) {
         if (!requireSingle) return parsed;
