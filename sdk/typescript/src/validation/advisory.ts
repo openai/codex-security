@@ -956,7 +956,7 @@ function githubRange(
   if (ecosystem === "npm") {
     const intervals = githubNpmIntervals(range);
     if (!intervals || !semverValid(version)) return;
-    function match(interval: SemVerRange) {
+    const match = (interval: SemVerRange) => {
       if (interval.test(version)) return checkFix(true);
       // Test the first possible release. Strict bounds can leave no version
       // between them, e.g. >1.2.0 and <1.2.1-0 when prereleases count.
@@ -971,8 +971,8 @@ function githubRange(
       }
       if (!interval.test(first)) return;
       // Only releases past the interval can be in the gap before the fix.
-      return semverCompare(version, first) < 0 ? false : checkFix(false);
-    }
+      return compare(version, first) === -1 ? false : checkFix(false);
+    };
     return anyAffected(intervals.map(match));
   }
 
