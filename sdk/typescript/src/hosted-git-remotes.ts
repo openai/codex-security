@@ -110,9 +110,10 @@ async function emptyLegacyRemotes(
 export async function readGitRemoteNames(
   readGit: (args: readonly string[]) => Promise<string>,
   signal?: AbortSignal,
-): Promise<string | undefined> {
+): Promise<string[] | undefined> {
   try {
-    return await readGit(["remote"]);
+    const names = await readGit(["remote"]);
+    return names.split("\n").filter(Boolean);
   } catch (error) {
     signal?.throwIfAborted();
     const message = gitFatalMessage(error).trimEnd();
@@ -136,38 +137,17 @@ export async function readHostedGitRemotes(
   signal?: AbortSignal,
   literalTrivySources?: ReadonlySet<string>,
 ): Promise<string[] | undefined> {
-  const readGit = (args: readonly string[]) => {
-    const overrides: NodeJS.ProcessEnv = { LC_ALL: "C" };
-    // GIT_CONFIG redirects only git config; read the same configuration as git remote.
-    if (args[0] === "config")
-      for (const name of Object.keys(environment ?? process.env))
-        if (
-          (process.platform === "win32" ? name.toUpperCase() : name) ===
-          "GIT_CONFIG"
-        )
-          overrides[name] = undefined;
-    return abortable(async () => {
-      try {
-        const output = await gitOutput(repository, args, signal, {
-          overrides,
-          encoding: "buffer",
-          protectedRoots,
-          sourceEnvironment: environment,
-        });
-        // Keep a byte per character until Git's record boundaries and config keys have been matched.
-        return output.toString("latin1").replace(/\n$/u, "");
-      } catch (error) {
-        // The SDK exposes Git's original UTF-8 diagnostics on command errors.
-        if (error instanceof Error) {
-          if ("stderr" in error && Buffer.isBuffer(error.stderr))
-            error.stderr = error.stderr.toString("utf8");
-          if ("stdout" in error && Buffer.isBuffer(error.stdout))
-            error.stdout = error.stdout.toString("utf8");
-        }
-        throw error;
-      }
+  const readGit = (args: readonly string[]) =>
+    abortable(async () => {
+      const output = await gitOutput(repository, args, signal, {
+        overrides: { LC_ALL: "C" },
+        encoding: "buffer",
+        protectedRoots,
+        sourceEnvironment: environment,
+      });
+      // Keep a byte per character until Git's record boundaries and config keys have been matched.
+      return output.toString("latin1").replace(/\n$/u, "");
     }, signal);
-  };
 
   const remoteNames = await readGitRemoteNames(readGit, signal);
   if (remoteNames === undefined) return;
@@ -182,7 +162,7 @@ export async function readHostedGitRemotes(
     const end = entry.indexOf("\n");
     if (end >= 0) settings.set(entry.slice(0, end), entry.slice(end + 1));
   }
-  const listed = new Set(remoteNames.split("\n").filter(Boolean));
+  const listed = new Set(remoteNames);
   const unlistedDefaults = new Set<string>();
   for (const [key, remote] of settings) {
     if (key.startsWith("branch.") && remote && !listed.has(remote))

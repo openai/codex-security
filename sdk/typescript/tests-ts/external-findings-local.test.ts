@@ -1348,6 +1348,43 @@ describe("local normalized scanner findings", () => {
     await expect(match(githubUrl + "-other")).rejects.toThrow(mismatch);
   });
 
+  test("ignores global settings of a remote that the checkout does not have", async () => {
+    const f = await fixture();
+    f.git("remote", "add", "upstream", githubUrl);
+    f.git("config", "--global", "remote.origin.prune", "true");
+    expect((await f.match(githubUrl)).matchesRepositoryRemote).toBe(true);
+    const sonar = await f.prepareSonar({ url: githubUrl });
+    expect(sonar.matchesRepositoryRemote).toBe(true);
+    await expect(f.match(githubUrl + "-other")).rejects.toThrow(mismatch);
+
+    // A global URL can name another repository. Only git config reads GIT_CONFIG.
+    f.git("config", "--global", "remote.origin.url", githubUrl + "-other");
+    const config = join(f.repository, ".git", "config");
+    Object.assign(f.environment, { GIT_CONFIG: config });
+    await expect(f.match(githubUrl)).rejects.toThrow("No such remote 'origin'");
+  });
+
+  test("refuses a remote whose name is not valid UTF-8", async () => {
+    const { git, match, repository } = await fixture();
+    // Lossy decoding would look up the URL-less replacement character twice.
+    git("config", "--global", "remote.origin.prune", "true");
+    git("config", "remote.\ufffd.prune", "true");
+    const section = `[remote "\xff"]\n\turl = ${githubUrl}\n`;
+    const config = join(repository, ".git", "config");
+    await appendFile(config, Buffer.from(section, "latin1"));
+    await expect(match(githubUrl + "-other")).rejects.toThrow("valid UTF-8");
+  });
+
+  test("reads the URL of a remote whose name ends with a carriage return", async () => {
+    const { git, match, repository } = await fixture();
+    for (const name of ["origin", "upstream"])
+      git("config", "--global", `remote.${name}.prune`, "true");
+    const config = join(repository, ".git", "config");
+    await appendFile(config, `[remote "origin\r"]\n\turl = ${githubUrl}\n`);
+    expect((await match(githubUrl)).matchesRepositoryRemote).toBe(true);
+    await expect(match(githubUrl + "-other")).rejects.toThrow(mismatch);
+  });
+
   test.each(["HOME", "GIT_CONFIG_GLOBAL"])(
     "isolates concurrent injected %s configurations without redirecting the selected repository",
     async (setting) => {

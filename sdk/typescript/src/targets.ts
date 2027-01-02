@@ -80,6 +80,8 @@ export const UNSUPPORTED_GIT_ENVIRONMENT: ReadonlySet<string> = new Set([
 const GIT_REPOSITORY_ENVIRONMENT = new Set([
   ...UNSUPPORTED_GIT_ENVIRONMENT,
   "GIT_CEILING_DIRECTORIES",
+  // Redirects only git config; read the same configuration as other commands.
+  "GIT_CONFIG",
   "GIT_DISCOVERY_ACROSS_FILESYSTEM",
   "GIT_GRAFT_FILE",
   "GIT_IMPLICIT_WORK_TREE",
@@ -1341,6 +1343,14 @@ export function gitFatalMessage(error: unknown): string {
     : "";
 }
 
+// Git writes remote names and URLs to binary stdout even on Windows.
+// A CR before the final LF belongs to the name or URL.
+function gitOutputText(stdout: Buffer | string, command?: string) {
+  const newline =
+    process.platform === "win32" && command !== "remote" ? /\r?\n$/u : /\n$/u;
+  return stdout.toString().replace(newline, "");
+}
+
 /** Read-only identity for matching saved history with an already selected host Git. */
 export async function gitHistoryIdentity(
   repository: string,
@@ -1368,11 +1378,7 @@ export async function gitHistoryIdentity(
       );
       // Lossy decoding can make distinct checkouts appear identical.
       if (!isUtf8(stdout)) return null;
-      const newline =
-        process.platform === "win32" && args[0] !== "remote"
-          ? /\r?\n$/u
-          : /\n$/u;
-      const value = stdout.toString().replace(newline, "");
+      const value = gitOutputText(stdout, args[0]);
       return value || (allowEmpty ? "" : null);
     } catch {
       throwIfAborted(signal);
@@ -1468,7 +1474,6 @@ export async function gitOutput(
     signal,
   );
   throwIfAborted(signal);
-  const remoteUrl = args[0] === "remote" && args[1] === "get-url";
   const base = ["-c", "core.fsmonitor=false", "-C", workingDirectory];
   const env = localToolEnvironment({ ...command.environment, ...overrides });
   const config = worktreeConfig(args);
@@ -1482,7 +1487,8 @@ export async function gitOutput(
     args = config.command(cfg.stdout);
   }
   const result = execFile(command.executable, [...base, ...args], {
-    encoding: remoteUrl ? "buffer" : encoding,
+    // Remote names are passed back to Git. Lossy decoding can select a different remote.
+    encoding: args[0] === "remote" ? "buffer" : encoding,
     signal,
     env,
     maxBuffer: Infinity,
@@ -1491,20 +1497,22 @@ export async function gitOutput(
     result.child.stdin?.on("error", () => {}); // Git may close the pipe on failure.
     result.child.stdin?.end(input);
   }
-  const { stdout } = await result;
+  const { stdout } = await result.catch((error: unknown) => {
+    // Git diagnostics stay UTF-8 text even when stdout needs byte validation.
+    if (error instanceof Error) {
+      if ("stderr" in error && Buffer.isBuffer(error.stderr))
+        error.stderr = error.stderr.toString("utf8");
+      if ("stdout" in error && Buffer.isBuffer(error.stdout))
+        error.stdout = error.stdout.toString("utf8");
+    }
+    throw error;
+  });
   if (encoding === "buffer") return stdout;
   if (Buffer.isBuffer(stdout) && !isUtf8(stdout))
     throw new Error(
-      "Configure a valid UTF-8 Git fetch URL before binding this checkout.",
+      "Configure a valid UTF-8 Git remote name and fetch URL before binding this checkout.",
     );
-  // Git writes remote URLs to binary stdout even on Windows. Only the final LF
-  // is a delimiter; a preceding CR belongs to the configured URL.
-  return stdout
-    .toString()
-    .replace(
-      process.platform === "win32" && !remoteUrl ? /\r?\n$/u : /\n$/u,
-      "",
-    );
+  return gitOutputText(stdout, args[0]);
 }
 
 export function unavailableGitMarkerPath(

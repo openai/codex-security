@@ -660,22 +660,29 @@ export async function configuredFetchRemotes(
       signal,
     );
   const remoteNames = await readGitRemoteNames(readGit, signal);
-  if (remoteNames === undefined) return [];
   const remotes: ConfiguredFetchRemote[] = [];
+  // Sonar and Checkmarx bind only the first fetch URL, after Git rewrites.
   const firstUrlOnly = provider === "sonar" || provider === "checkmarx";
-  for (const name of remoteNames.split(/\r?\n/u).filter(Boolean)) {
-    if (firstUrlOnly) {
-      // Git fetches from only the first URL, after insteadOf rewrites.
-      const url = await readGit(["remote", "get-url", "--", name]);
-      if (/[\r\n]/u.test(url))
-        throw new CodexSecurityError(
-          "A configured Git remote URL contains a line break. Configure each fetch URL as a separate Git value.",
-        );
-      remotes.push({ name, url });
-    } else {
-      const urls = await readGit(["remote", "get-url", "--all", "--", name]);
-      for (const url of urls.split(/\r?\n/u)) remotes.push({ name, url });
+  const options = firstUrlOnly ? [] : ["--all"];
+  for (const name of remoteNames ?? []) {
+    let urls: string;
+    try {
+      urls = await readGit(["remote", "get-url", ...options, "--", name]);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!/^(?:error|fatal): No such remote /mu.test(errorMessage(error)))
+        throw error;
+      // Git lists names from global settings such as remote.origin.prune.
+      // Ignore them only when the effective configuration has no fetch URL.
+      const keys = await readGit(["config", "--null", "--name-only", "--list"]);
+      if (keys.split("\0").includes(`remote.${name}.url`)) throw error;
+      continue;
     }
+    if (firstUrlOnly && /[\r\n]/u.test(urls))
+      throw new CodexSecurityError(
+        "A configured Git remote URL contains a line break. Configure each fetch URL as a separate Git value.",
+      );
+    for (const url of urls.split(/\r?\n/u)) remotes.push({ name, url });
   }
   return remotes;
 }
