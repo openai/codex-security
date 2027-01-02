@@ -113,7 +113,7 @@ export async function prepareScanPublication(
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       expectedScanId: options.expectedScanId,
     });
-  const { chainMarkdown } = await contractHelper();
+  const { chainMarkdown, pathText } = await contractHelper();
   const uploadedAt = options.uploadedAt ?? new Date().toISOString();
   const scanId = contract.manifest.scan.id;
   let classification: SeverityClassification | undefined;
@@ -179,6 +179,7 @@ export async function prepareScanPublication(
           finding,
           uploadedAt,
           chainMarkdown(finding),
+          pathText,
           assessment,
         ),
         ...(priority === undefined ? {} : { priority }),
@@ -192,6 +193,7 @@ function renderFindingDescription(
   finding: Finding,
   uploadedAt: string,
   chains: string,
+  pathText: (path: string) => string,
   assessment?: SeverityAssessment,
 ): string {
   const { scan } = contract.manifest;
@@ -257,6 +259,8 @@ function renderFindingDescription(
     }
   }
 
+  const { inBlock } = formatProse(lines);
+  const displayPath = inBlock ? (value: string) => value : pathText;
   lines.push(
     "",
     "---",
@@ -273,7 +277,7 @@ function renderFindingDescription(
     "",
     "## Scanned code",
     "",
-    `**Repository:** ${scan.target.displayName}`,
+    `**Repository:** ${displayPath(scan.target.displayName)}`,
     ...field("Remote", scan.target.remote),
     ...field(
       scan.target.kind === "git_revision" ? "Revision" : "Base revision",
@@ -282,8 +286,8 @@ function renderFindingDescription(
     ...field("Diff base revision", scan.target.baseRevision),
     ...field("Diff head revision", scan.target.headRevision),
     ...field("Snapshot digest", scan.target.snapshotDigest),
-    `**Scanned scope:** ${scan.scope.includePaths.join(", ") || "entire repository"}`,
-    ...field("Excluded scope", scan.scope.excludePaths),
+    `**Scanned scope:** ${scan.scope.includePaths.map(displayPath).join(", ") || "entire repository"}`,
+    ...field("Excluded scope", scan.scope.excludePaths.map(displayPath)),
     `**Scan mode:** ${scanMode(contract.mode)}`,
     `**Started:** ${scan.startedAt}`,
     `**Completed:** ${scan.completedAt}`,
@@ -296,6 +300,62 @@ function renderFindingDescription(
     ),
   );
   return `${lines.join("\n")}\n`;
+}
+
+// Fields share one Markdown document. A fence can start in a field with
+// no identifiers and extend through the remediation or even the metadata.
+function formatProse(fields: string[]) {
+  let fence = "";
+  for (const [index, field] of fields.entries()) {
+    if (!fence) fields[index] = escapeProse(field);
+    for (const line of field.split(/\r\n?|\n/u)) {
+      const [, marker, info = ""] =
+        /^ {0,3}(`{3,}|~{3,})(.*)/su.exec(line) ?? [];
+      if (fence) {
+        if (marker?.startsWith(fence) && /^[ \t]*$/u.test(info)) fence = "";
+      } else if (marker && (marker[0] === "~" || !info.includes("`"))) {
+        fence = marker;
+      } else if (
+        /```|~~~|^ {0,3}<(?:pre\b|script\b|style\b|textarea\b|[!?])/iu.test(
+          line,
+        )
+      ) {
+        // Don't guess where nested fences or raw HTML end.
+        return { inBlock: true };
+      }
+    }
+  }
+  return { inBlock: Boolean(fence) };
+}
+
+function escapeProse(field: string): string {
+  if (!field.includes("_")) return field;
+  const lines = field.split(/(?<=[\r\n])/u);
+  for (const [index, line] of lines.entries()) {
+    // Set aside simple code spans and links. Other markup can extend
+    // across lines, so leave the rest of this field untouched.
+    if (/``|~~~|\\`|[<|]/u.test(line)) break;
+    const parts = line.split(
+      /(`[^`]+`|\[[^\[\]`]*\](?:\([^`()]*\)|(?![(:]))|(?::\/\/|www\.)[^\s`]*)/iu,
+    );
+    const indented = /^[\s>]| {4}|\t/u.test(line);
+    for (let i = 0; i < parts.length; i += 2) {
+      const prose = parts[i]!;
+      if (/[\[`]/u.test(prose)) return lines.join("");
+      if (!indented) parts[i] = prose.replace(/\S+/gu, escapeIdentifier);
+    }
+    lines[index] = parts.join("");
+  }
+  return lines.join("");
+}
+
+function escapeIdentifier(word: string): string {
+  if (word.includes("@")) return word;
+  // Prefer italics for _word_ unless it is a path or member name.
+  return word.replace(
+    /(?<![\\\p{L}\p{N}_])(__|(?<=[./])_)[\p{L}\p{N}][\p{L}\p{N}_]*\1(?![\p{L}\p{N}_])/gu,
+    (name) => name.replaceAll("_", "\\_"),
+  );
 }
 
 function field(label: string, value: string | readonly string[] | undefined) {

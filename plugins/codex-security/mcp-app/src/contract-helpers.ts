@@ -49,6 +49,7 @@ export interface ContractHelpers {
   requireSealedScanFile: ScanFileReader<string>;
   readSealedScanFile: ScanFileReader<Buffer>;
   chainMarkdown(finding: Finding): string;
+  pathText(path: string): string;
   readThreatModelExport(
     directory: string,
     signal?: AbortSignal,

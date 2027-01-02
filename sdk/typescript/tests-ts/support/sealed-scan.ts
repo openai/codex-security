@@ -4,6 +4,7 @@ import type {
   CoverageDocument,
   FindingsDocument,
   ScanManifest,
+  ScanScope,
 } from "../../src/models.js";
 import { readJson, writeJson } from "./json.js";
 import { setFindingIdentity, sha256 } from "./finding-identity.js";
@@ -23,6 +24,7 @@ export async function writePublicationFindings(
   scanDirectory: string,
   scanId: string,
   count: number,
+  scope?: Pick<ScanScope, "includePaths" | "excludePaths">,
 ) {
   const manifest = await readJson<ScanManifest>(
     join(scanDirectory, "scan-manifest.json"),
@@ -33,7 +35,8 @@ export async function writePublicationFindings(
   const coverage = await readJson<CoverageDocument>(coveragePath);
   manifest.scan.id = scanId;
   findings.scanId = scanId;
-  coverage.scanId = scanId;
+  Object.assign(manifest.scan.scope, scope);
+  Object.assign(coverage, { scanId }, scope);
   const example = findings.findings[0]!;
   findings.findings = Array.from({ length: count }, (_, index) => {
     const finding = structuredClone(example);
