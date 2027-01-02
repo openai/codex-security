@@ -9,7 +9,7 @@ import {
 import {
   daybreakAccountType,
   daybreakFeatures,
-  modelCyberAccessPrograms,
+  modelCyberAccess,
   type AppServerRequest,
 } from "./cli-daybreak.js";
 import {
@@ -33,7 +33,7 @@ import {
   providerPreflightCommand,
   workspacePolicyConfig,
 } from "./provider-profile.js";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord, isRecord, nodeErrorCode } from "./record.js";
 import {
   cleanupSdkDirectory,
   expandHome,
@@ -177,11 +177,37 @@ async function catalogProgram(
   request: AppServerRequest,
   warn: ScanCyberAccessOptions["onWarning"],
   workflow: ScanCyberAccessOptions["workflow"] = "scan",
+  retryMissing = false,
 ): Promise<CyberAccessProgram> {
-  const lookup = modelCyberAccessPrograms(model, request);
-  const programs = await (workflow === "skill"
+  const lookup = modelCyberAccess(model, request);
+  let access = await (workflow === "skill"
     ? lookup.catch(() => undefined)
     : lookup);
+  // A failed refresh can return bundled models without program metadata.
+  // Reuse this authenticated connection so an uncached catalog can recover
+  // before the scan pins Standard for all workers.
+  if (
+    workflow === "scan" &&
+    retryMissing &&
+    !access?.programs?.length &&
+    access?.availability !== "modelReadRequired"
+  ) {
+    access = await modelCyberAccess(model, request).catch((error: unknown) => {
+      // A disconnect on this optional read preserves the original fallback.
+      // Cancellation and RPC errors still stop the scan.
+      if (nodeErrorCode(error) !== "CODEX_PREFLIGHT_DISCONNECTED") throw error;
+      return undefined;
+    });
+  }
+  if (access?.availability === "modelReadRequired") {
+    notify(() =>
+      warn?.(
+        "The API key lacks api.model.read. Requesting Standard. To let Codex discover available Daybreak programs, enable Models read permission for this key.",
+      ),
+    );
+    return "standard";
+  }
+  const programs = access?.programs;
   if (programs?.includes("daybreakBlue")) return "daybreak_blue";
   if (programs?.includes("standard")) return "standard";
   if (programs?.includes("daybreakRed"))
@@ -272,11 +298,6 @@ async function readWorkspaceCatalog(
   if (requiresStandard(accountType, settings, enabled))
     return { program: "standard" as const };
   if (typeof settings["model"] === "string") model = settings["model"];
-  if (!apiKey && !masked)
-    return {
-      program: await catalogProgram(model, request, onWarning, workflow),
-    };
-
   const layers = ((response["layers"] ?? []) as ConfigLayer[]).filter(
     ({ config, disabledReason }) => !disabledReason && isRecord(config),
   );
@@ -294,6 +315,20 @@ async function readWorkspaceCatalog(
     typeof file === "string"
       ? resolve(cwd, expandHome(file, environment))
       : undefined;
+  const retryMissing =
+    !catalogFile &&
+    (accountType !== "apiKey" || enabled("api_key_model_discovery") !== false);
+  if (!apiKey && !masked)
+    return {
+      program: await catalogProgram(
+        model,
+        request,
+        onWarning,
+        workflow,
+        retryMissing,
+      ),
+    };
+
   const required = openAiProvider(policy["modelProviders"]);
   const provider = required ?? openAiProvider(settings["model_providers"]);
   const nativeUrl = provider?.["model_catalog_url"];
@@ -302,7 +337,7 @@ async function readWorkspaceCatalog(
     // A private provider URL cannot be passed through app-server argv.
     if (!catalogFile && (route.privateRoute || catalogUrl !== nativeUrl))
       return { program: fallbackProgram(model, onWarning, workflow) };
-    return { model, catalogFile };
+    return { model, catalogFile, retryMissing };
   }
   const store = policy["cliAuthCredentialsStore"];
   if (
@@ -330,7 +365,7 @@ async function readWorkspaceCatalog(
     projectConfig["model_providers"] = {
       openai: { model_catalog_url: catalogUrl },
     };
-  return { model, projectConfig, apiKey };
+  return { model, projectConfig, apiKey, retryMissing };
 }
 
 /** Discover the selected model's programs using the scan's identity before its first turn. */
@@ -454,6 +489,7 @@ export async function resolveScanCyberAccessProgram(
         request,
         options.onWarning,
         options.workflow,
+        workspace.retryMissing,
       );
     if ("catalogFile" in workspace) {
       if (workspace.catalogFile)

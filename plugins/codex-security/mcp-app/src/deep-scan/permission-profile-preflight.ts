@@ -1035,15 +1035,25 @@ function codexExecutableExitError(
       : signal !== null
         ? `was terminated before ${operation} completed by signal ${signal}`
         : `exited before ${operation} completed`;
-  return new Error(codexExecutableFailureMessage(options, detail));
+  return transportError(options, detail);
 }
 
 function codexExecutableStdioError(options: RuntimeConfigReadOptions): Error {
-  return new Error(
-    codexExecutableFailureMessage(
-      options,
-      "could not exchange app-server JSON-RPC over stdio",
-    ),
+  return transportError(
+    options,
+    "could not exchange app-server JSON-RPC over stdio",
+  );
+}
+
+function transportError(
+  options: RuntimeConfigReadOptions,
+  detail: string,
+): Error {
+  return Object.assign(
+    new Error(codexExecutableFailureMessage(options, detail)),
+    {
+      code: "CODEX_PREFLIGHT_DISCONNECTED",
+    },
   );
 }
 
