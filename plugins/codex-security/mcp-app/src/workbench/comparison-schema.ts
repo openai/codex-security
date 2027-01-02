@@ -1,31 +1,34 @@
 import { z } from "zod";
+import { hasRequiredFindingText } from "../contract-values.ts";
 
-export function comparisonSchemaFor(reason: z.ZodString, pairId = z.string()) {
+const text = z
+  .string()
+  .refine((value) => hasRequiredFindingText(value) && value.isWellFormed());
+const confidence = z.literal("high");
+export const matchIds = {
+  beforeOccurrenceIds: z.array(z.string()).min(1),
+  afterOccurrenceIds: z.array(z.string()).min(1),
+};
+
+function pairs(reason: z.ZodString, id = z.string()) {
   const pair = z.strictObject({
-    beforeOccurrenceId: pairId,
-    afterOccurrenceId: pairId,
+    beforeOccurrenceId: id,
+    afterOccurrenceId: id,
     reason,
   });
-  return z.strictObject({
-    matches: z.array(
-      z.strictObject({
-        beforeOccurrenceIds: z.array(z.string()).min(1),
-        afterOccurrenceIds: z.array(z.string()).min(1),
-        confidence: z.literal("high"),
-        reason,
-      }),
-    ),
-    uncertain: z.array(pair),
-    related: z.array(pair).exactOptional(),
-  });
+  return { uncertain: z.array(pair), related: z.array(pair).exactOptional() };
 }
 
-export const comparisonSchema = comparisonSchemaFor(
-  z
-    .string()
-    .min(1)
-    .refine((value) => value.trim().length > 0),
-);
+const reason = text.min(1).refine((value) => value.trim().length > 0);
+export const comparisonSchema = z.strictObject({
+  matches: z.array(z.strictObject({ ...matchIds, confidence, reason })),
+  ...pairs(reason),
+});
+// Saved matches allow extensions and diagnose missing confidence or reason before bad IDs.
+export const savedComparison = z.strictObject({
+  matches: z.array(z.looseObject({ confidence, reason: text, ...matchIds })),
+  ...pairs(text, text),
+});
 export type Comparison = z.infer<typeof comparisonSchema>;
 
 export function comparisonIssue(

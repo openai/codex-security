@@ -2084,11 +2084,19 @@ describe("semantic scan comparison", () => {
     }
     for (const reason of ["\u001c\u0085", "\ud800"]) {
       const result = withMatches({ ...match(), reason });
-      expect(await compare(result)).toEqual(result);
+      await expect(compare(result)).rejects.toThrow("invalid match result");
       await expect(validateSaved(input, result)).rejects.toThrow(
         /high confidence/,
       );
     }
+  });
+
+  test("a repeated matches key cannot erase confirmed matches", async () => {
+    const raw = JSON.stringify(withMatches(match())).replace(
+      /}$/,
+      ',"ma\\u0074ches":[]}',
+    );
+    await expect(compare(raw)).rejects.toThrow("invalid JSON");
   });
 
   test("an incomplete saved match reports missing confidence and reason first", async () => {

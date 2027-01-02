@@ -6,6 +6,7 @@ import {
 import { workbenchArgs } from "./workbench-arguments.js";
 import { existsSync } from "node:fs";
 import { isArray, isRecord } from "./record.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
 import { notify } from "./value.js";
 import { dirname, join } from "node:path";
 import {
@@ -461,6 +462,7 @@ export async function matchScanFindingsInternal(
       let response: unknown;
       try {
         response = JSON.parse(finalResponse);
+        assertUniqueJsonKeys(finalResponse);
       } catch (error) {
         throw new CodexSecurityError("Scan comparison returned invalid JSON.", {
           cause: error,

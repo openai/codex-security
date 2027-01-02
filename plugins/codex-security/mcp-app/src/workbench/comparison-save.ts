@@ -1,12 +1,12 @@
-import { z } from "zod";
 import {
   comparisonIssue,
-  comparisonSchemaFor,
+  matchIds,
+  savedComparison,
   type Comparison,
 } from "./comparison-schema";
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { hasRequiredFindingText } from "../contract-values";
+import { assertUniqueJsonKeys } from "../json-keys";
 import { parseJsonNumbers, rawJsonNumber } from "../helpers/json";
 import { isRecord } from "../record";
 import { databaseDecoder } from "./database";
@@ -23,6 +23,7 @@ export function parseComparisons(beforeScanId: string, matchesJson: string) {
         throw new SyntaxError();
       return rawJsonNumber(token);
     });
+    assertUniqueJsonKeys(matchesJson);
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
     throw new Error("Scan comparison matches must be a valid JSON object.");
@@ -45,15 +46,6 @@ export function parseComparisons(beforeScanId: string, matchesJson: string) {
   return { batch: false, comparisons: new Map([[beforeScanId, payload]]) };
 }
 
-const text = z
-  .string()
-  .refine((value) => hasRequiredFindingText(value) && value.isWellFormed());
-const stored = comparisonSchemaFor(text, text);
-// Saved matches allow extensions and report missing confidence or reason before bad IDs.
-const { confidence, reason, ...ids } = stored.shape.matches.element.shape;
-const savedComparison = stored.extend({
-  matches: z.array(z.looseObject({ confidence, reason, ...ids })),
-});
 const errors = {
   matches: "Scan comparison matches must identify distinct scan findings.",
   uncertain:
@@ -76,7 +68,7 @@ export function validateComparison(
     const [kind, , field] = issues[0]!.path;
     if (kind === "uncertain" || kind === "related")
       throw new Error(errors[kind]);
-    if (field !== undefined && Object.hasOwn(ids, field))
+    if (field !== undefined && Object.hasOwn(matchIds, field))
       throw new Error(errors.matches);
     throw new Error(
       "Scan comparison matches must have high confidence and a reason.",
