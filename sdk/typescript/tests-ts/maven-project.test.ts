@@ -563,3 +563,42 @@ test("reports a missing module POM without guessing from matching coordinates el
   expect(warnings).toHaveLength(1);
   expect(warnings[0]).toContain("build/pom.xml: lib");
 });
+
+test("decodes Maven entities in parent paths and project and vendored POMs", async () => {
+  const developers =
+    "<developers><developer><name>Jos&eacute; &amp; S&oslash;ren</name></developer></developers>";
+  const { pins, warnings } = await inventory({
+    "café/pom.xml": pom("root", managed(dependency("codec", "1.2"))),
+    "child/pom.xml": pom(
+      "child",
+      parent("../caf&eacute;/pom.xml") +
+        developers +
+        dependencies(dependency("codec")),
+    ),
+    "vendor/lib/pom.xml": pom("lib", developers),
+  });
+  expect(pins).toEqual(["com.acme:lib@1.0", "org.example:codec@1.2"]);
+  expect(warnings).toEqual([]);
+});
+
+test("an unknown entity invalidates project and vendored POMs", async () => {
+  const bad = "<name>&constructor;</name>";
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom("app", bad + dependencies(dependency("codec", "1.0"))),
+    "vendor/lib/pom.xml": pom("lib", bad),
+  });
+  expect(pins).toEqual([]);
+  expect(warnings).toEqual(["Could not parse 1 dependency lockfile: pom.xml."]);
+});
+
+test.each(["&nbsp;1.0", "&#160;1.0", "\u00a01.0"])(
+  "a version with a nonbreaking space (%s) is not an exact release",
+  async (version) => {
+    const { pins, warnings } = await inventory({
+      "pom.xml": pom("app", dependencies(dependency("codec", version))),
+      "vendor/lib/pom.xml": pom("lib", "").replace("1.0", version),
+    });
+    expect(pins).toEqual([]);
+    expect(warnings.join(" ")).toContain("org.example:codec");
+  },
+);

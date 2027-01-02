@@ -1658,6 +1658,10 @@ reads JARs directly under `lib` and WAR and JAR modules at the root. It
 scans those modules and their nested libraries before reading JARs directly
 under WebLogic's `APP-INF/lib`.
 
+Project and vendored POMs can use Maven's built-in named entities, such as
+`&eacute;` and `&oslash;`. Codex rejects unknown entity references and never
+loads an external DTD.
+
 For a project's own `pom.xml`, Codex resolves properties, `dependencyManagement`
 and parent POMs that are in the checkout. It checks inherited direct
 dependencies using each child's overrides. It supports exact parent versions

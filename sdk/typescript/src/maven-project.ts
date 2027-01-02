@@ -1,7 +1,7 @@
 import { posix } from "node:path";
 import { SaxesParser } from "saxes";
 import type { PackagePin } from "./validation/package.js";
-import { mavenRelease } from "./installed-maven.js";
+import { mavenEntities, mavenRelease, trimPom } from "./installed-maven.js";
 import { compareMavenVersions } from "./validation/maven-version.js";
 
 interface Element {
@@ -27,12 +27,13 @@ interface Project {
 const child = (element: Element | undefined, name: string) =>
   element?.children.find((entry) => entry.name === name);
 const field = (element: Element | undefined, name: string) =>
-  child(element, name)?.text.trim() ?? "";
+  child(element, name)?.text ?? "";
 
 export function parseProject(path: string, text: string): Project {
   const document: Element = { name: "", text: "", children: [] };
   const open = [document];
   const parser = new SaxesParser();
+  parser.ENTITIES = mavenEntities;
   parser.on("opentag", ({ name }) => {
     const element = { name, text: "", children: [] };
     open.at(-1)!.children.push(element);
@@ -43,7 +44,10 @@ export function parseProject(path: string, text: string): Project {
   };
   parser.on("text", append);
   parser.on("cdata", append);
-  parser.on("closetag", () => void open.pop());
+  parser.on("closetag", () => {
+    const element = open.pop()!;
+    element.text = trimPom(element.text);
+  });
   parser.write(text).close();
 
   const project = child(document, "project");
@@ -58,12 +62,12 @@ export function parseProject(path: string, text: string): Project {
     modules:
       child(project, "modules")
         ?.children.filter(({ name }) => name === "module")
-        .map(({ text }) => text.trim()) ?? [],
+        .map(({ text }) => text) ?? [],
     parent,
     properties: new Map(
       child(project, "properties")?.children.map(({ name, text }) => [
         name,
-        text.trim(),
+        text,
       ]),
     ),
     profileProperties: new Set(
@@ -97,13 +101,13 @@ function parentVersionMatches(version: string, wanted: string) {
   if (version === wanted) return true;
   const compare = (bound: string) =>
     version === bound ? 0 : compareMavenVersions(version, bound);
-  const exact = pinned.exec(wanted)?.[1]?.trim();
+  const exact = trimPom(pinned.exec(wanted)?.[1] ?? "");
   if (exact) return compare(exact) === 0;
   const range = /^(\[|\()([^,[\]()]*),([^,[\]()]*)(\]|\))$/u.exec(wanted);
   if (!range) return false;
-  const [, opening, min, max, closing] = range;
-  const lower = min!.trim() ? compare(min!.trim()) : 1;
-  const upper = max!.trim() ? compare(max!.trim()) : -1;
+  const [, opening, min, max, closing] = range.map(trimPom);
+  const lower = min ? compare(min) : 1;
+  const upper = max ? compare(max) : -1;
   return (
     lower !== undefined &&
     upper !== undefined &&
@@ -123,7 +127,7 @@ function lineage(
   for (;;) {
     const { path, parent } = chain.at(-1)!;
     if (!parent) return chain;
-    const relative = child(parent, "relativePath")?.text.trim() ?? "../pom.xml";
+    const relative = child(parent, "relativePath")?.text ?? "../pom.xml";
     const next = relativeProject(projects, path, relative);
     const group = field(parent, "groupId");
     const artifact = field(parent, "artifactId");
@@ -348,7 +352,7 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
         field(dependency, name) || field(defaults, name);
       const version = expand(value("version"));
       // "[1.0]" requires exactly 1.0. Other ranges need a repository.
-      const exact = version?.replace(pinned, "$1").trim();
+      const exact = version && trimPom(version.replace(pinned, "$1"));
       const [group, artifact] = dependencyName.split(":");
       const [release] = mavenRelease(group, artifact, exact);
       if (!release) unresolved.add(dependencyName);
