@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import {
+  dependencyScanJobId,
   getDependencyScan,
   prepareDependencyScanSubmission,
 } from "./src/dependency-scans.js";
@@ -97,7 +98,7 @@ const submitDependencyScanSchema = {
   scanId: z.string().uuid().optional(),
 };
 const getDependencyScanSchema = {
-  jobId: z.string().regex(/^dps_[A-Za-z0-9_-]+$/),
+  jobId: z.string().regex(dependencyScanJobId),
 };
 const scanModeSchema = z.enum([
   "diff",
@@ -799,11 +800,6 @@ export function createCodexSecurityServer(): McpServer {
           }
           const result = await submitPreparedRequest();
           if (scanId !== undefined) {
-            if (typeof result.jobId !== "string") {
-              throw new Error(
-                "Dependency scanning returned an invalid job identifier.",
-              );
-            }
             await runWorkbench([
               "bind-dependency-job",
               "--scan-id",
@@ -816,7 +812,7 @@ export function createCodexSecurityServer(): McpServer {
           }
           return scanActionResult(
             result,
-            `Submitted Codex Security dependency scan ${String(result.jobId)}.`,
+            `Submitted Codex Security dependency scan ${result.jobId}.`,
           );
         } catch (error) {
           return toolErrorResult(
@@ -3138,33 +3134,18 @@ function selectedDependencyScanModelSettings(
   scan: JsonObject | undefined,
   requested: z.infer<typeof dependencyScanModelSettingsSchema> | undefined,
 ): z.infer<typeof dependencyScanModelSettingsSchema> | undefined {
+  const saved = scan?.modelSettings;
   const configured =
-    process.env.CODEX_SECURITY_DEPENDENCY_MODEL_SETTINGS?.trim();
-  if (configured) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(configured);
-    } catch {
-      throw new Error("Configured dependency scan model settings are invalid.");
-    }
-    const result = dependencyScanModelSettingsSchema.safeParse(parsed);
-    if (!result.success) {
-      throw new Error("Configured dependency scan model settings are invalid.");
-    }
-    return result.data;
-  }
-
-  if (scan?.modelSettings !== undefined && scan.modelSettings !== null) {
-    const result = dependencyScanModelSettingsSchema.safeParse(
-      scan.modelSettings,
+    process.env.CODEX_SECURITY_DEPENDENCY_MODEL_SETTINGS?.trim() ?? "";
+  if (saved == null && !configured) return requested;
+  try {
+    return dependencyScanModelSettingsSchema.parse(
+      saved ?? JSON.parse(configured),
     );
-    if (!result.success) {
-      throw new Error("Saved dependency scan model settings are invalid.");
-    }
-    return result.data;
+  } catch {
+    const source = saved == null ? "Configured" : "Saved";
+    throw new Error(`${source} dependency scan model settings are invalid.`);
   }
-
-  return requested;
 }
 
 function isJsonObject(value: unknown): value is JsonObject {
