@@ -486,7 +486,7 @@ describe("one-shot scan events", () => {
       for (const message of [
         "Reconnecting... 2/10 (Rate limit reached for org-private. Please try again in 1.2s.)",
         "Reconnecting... 3/10 (Rate limit reached. Please try again in 999999s.)",
-        "Reconnecting... 4/10",
+        "Reconnecting... 4/10 (unexpected status 503 Service Unavailable, request id: job-401)",
         "Reconnecting... 5/10 (429 rate limit reached org-private)",
         "Reconnecting... 6/10 (error sending request for url (https://example.test/v1?error=invalid.api.key))",
         "Reconnecting... 7/10 (error sending request for url (https://example.test/v1#model.not.found))",
@@ -515,6 +515,7 @@ describe("one-shot scan events", () => {
   test.each([
     "Reconnecting... 1/5 (401 invalid API key org-private)",
     "Reconnecting... 1/5 (403 model access denied org-private)",
+    "Reconnecting... 1/5 (unexpected status 403 Forbidden: no access to the rate limit tier)",
     "Reconnecting... 1/5 (error sending request for url (https://example.test/v1) error=invalid.api.key)",
   ])("stops the stream on definitive denial %s", async (message) => {
     const onReconnect = mock();

@@ -4711,7 +4711,7 @@ export class CodexSecurity {
             ? "Resume to save a new draft"
             : failure instanceof ConfigurationError
               ? "Retry after resolving the lead inputs"
-              : "Resume when connected";
+              : "Resume later";
           failure = new ScanInterruptedError(
             `${errorMessage(failure)}\n${next}: ${CLI_NAME} scans resume ${activeScan.id}`,
             scanDir,
@@ -6727,11 +6727,36 @@ function incompleteScanTurn(message: string | null) {
   );
 }
 
+// A retry can wrap the same status as the final error. Its body and request
+// ID can contain unrelated codes, including 401 and 403.
+function codexStatus(message: string) {
+  if (reconnectAttempt(message) || waitingForNetwork(message))
+    message = message.slice(message.indexOf("(") + 1);
+  return /^(?:Error running remote compact task: )?(?:unexpected status |exceeded retry limit, last status: )?([45]\d\d)\b/iu.exec(
+    message,
+  )?.[1];
+}
+
+// A bare rate_limit can be the rejected parameter in a 400 response.
+const RATE_LIMIT =
+  /\b(?:too many requests|ThrottlingException|rate[_ -]?limit(?:ed|[_ -](?:reached|exceeded)))\b/iu;
+
 function codexTurnError(error: unknown): CodexSecurityError {
+  const message = errorMessage(error);
+  const reason = connectionAdviceDetail(error);
+  const status = codexStatus(reason);
   const classification = classifyConnectionFailure(error);
-  return classification === "network_error" || classification === "timeout"
-    ? new CodexConnectionError(errorMessage(error), { cause: error })
-    : new CodexSecurityError(errorMessage(error), { cause: error });
+  const retryable = status
+    ? status === "408" || status === "429" || status.startsWith("5")
+    : classification === "network_error" ||
+      classification === "timeout" ||
+      (classification === "rate_limited" && RATE_LIMIT.test(reason)) ||
+      /\b(?:experiencing high demand|model is at capacity|capacity is unavailable|hit your usage limit)\b/iu.test(
+        reason,
+      );
+  return retryable
+    ? new CodexConnectionError(message, { cause: error })
+    : new CodexSecurityError(message, { cause: error });
 }
 
 function isThreadStarted(
@@ -6791,14 +6816,17 @@ async function readCodexTurn(options: {
       if (terminalFailure) options.onTurnStatus?.("failed", message, refused);
       await options.onEvent(event);
       if (message === undefined) return;
-      if (terminalFailure) throw codexTurnError(message);
+      const reconnect = reconnectAttempt(message);
+      if (
+        terminalFailure ||
+        (reconnect === null && !waitingForNetwork(message))
+      )
+        throw codexTurnError(message);
       const classification = classifyConnectionFailure(message);
       if (classification === "unauthorized" || classification === "forbidden") {
         throw new CodexSecurityError(message);
       }
-      const reconnect = reconnectAttempt(message);
       if (reconnect !== null) options.onReconnect?.(message, reconnect);
-      else if (!waitingForNetwork(message)) throw codexTurnError(message);
     },
   });
 }
@@ -7664,7 +7692,7 @@ export function classifyConnectionFailure(
   | "network_error"
   | "timeout"
   | "unknown" {
-  const message = connectionAdviceDetail(error);
+  let message = connectionAdviceDetail(error);
   if (/\b(?:sqlite3?|database|workbench)\b/iu.test(message)) {
     return "unknown";
   }
@@ -7681,13 +7709,9 @@ export function classifyConnectionFailure(
     return "forbidden";
   }
   if (/\bThrottlingException\b/iu.test(message)) return "rate_limited";
-  if (
-    /\brate[_ -]?limit(?:ed|[_ -]exceeded)?\b|\b429\b|\btoo many requests\b/iu.test(
-      message,
-    )
-  ) {
+  message = codexStatus(message) ?? message;
+  if (RATE_LIMIT.test(message) || /\b429\b/u.test(message))
     return "rate_limited";
-  }
   if (
     /\b401\b|\bunauthori[sz]ed\b|(?<![\w./\\-])(?:invalid[._ -](?:api[._ -]?key|authentication|token|credentials?)|(?:expired|revoked)[._ -](?:api[._ -]?key|token|credentials?)|(?:api[._ -]?key|token|credentials?)(?:[._ -]has)?[._ -](?:expired|been[._ -]revoked))(?!\.?[\w/\\-])/iu.test(
       message,

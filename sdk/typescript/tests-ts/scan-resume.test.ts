@@ -958,28 +958,88 @@ test("a new default Standard scan remains resumable after a network failure", as
   });
 });
 
-test.each(["access", "local"])(
-  "a Standard resume %s failure stops the scan",
-  async (kind) => {
+test.each([
+  ["exceeded retry limit, last status: 429 Too Many Requests", true],
+  ["unexpected status 408 Request Timeout", true],
+  ["Rate limit reached for this model.", true],
+  ["ThrottlingException: retry later", true],
+  ["You’ve hit your usage limit. Try again later.", true],
+  [
+    "We’re currently experiencing high demand, which may cause temporary errors.",
+    true,
+  ],
+  ["Selected model is at capacity. Please try a different model.", true],
+  ["Policy-restricted capacity is unavailable. Please try again later.", true],
+  ["unexpected status 503 Service Unavailable: upstream error", true],
+  [
+    "Error running remote compact task: unexpected status 502 Bad Gateway: upstream error",
+    true,
+  ],
+  [
+    {
+      type: "error",
+      message:
+        "unexpected status 503 Service Unavailable: upstream busy, request id: job-403",
+    },
+    true,
+  ],
+  ["AccessDeniedException: rate limit", false],
+  ["403 forbidden: access denied", false],
+  [
+    "unexpected status 403 Forbidden: This project lacks access to the rate limit tier",
+    false,
+  ],
+  ["unexpected status 401 Unauthorized: Invalid token, request id: 429", false],
+  [
+    "Error running remote compact task: unexpected status 403 Forbidden: model is at capacity",
+    false,
+  ],
+  ["unexpected status 404 Not Found: Selected model is at capacity.", false],
+  [
+    "unexpected status 422 Unprocessable Entity: Invalid field rate_limit, expected an integer",
+    false,
+  ],
+  [
+    `{"error":{"message":"Invalid request: unsupported parameter 'rate_limit'","type":"provider_test"}}`,
+    false,
+  ],
+  ["Invalid input on line 429", false],
+  ["Quota exceeded. Check your plan and billing details.", false],
+  [new Error("Invalid network configuration in saved settings"), false],
+] as const)(
+  "Standard resume after %s (resumable: %s)",
+  async (error, resumable) => {
     const f = await interruptedScan({ mode: "standard" });
     const cli = await expectCliExit(
       2,
-      ["scans", "resume", f.scanId, "--json"],
-      resumeDependencies(f, () =>
-        resumingCodex(f.threadId, async () => {
-          if (kind === "local")
-            throw new Error("Invalid network configuration in saved settings");
-          return { events: failedEvents("403 forbidden: access denied") };
-        }),
-      ),
+      f.args,
+      resumeTurn(f, async () => {
+        if (error instanceof Error) throw error;
+        if (typeof error === "string") return { events: failedEvents(error) };
+        return {
+          events: (async function* () {
+            yield {
+              ...error,
+              message: `Reconnecting... 1/1 (${error.message})`,
+            };
+            yield error;
+          })(),
+        };
+      }),
     );
     expect(cli.stderr).toContain(
-      kind === "local" ? "Invalid network configuration" : "403 forbidden",
+      typeof error === "string" ? error : error.message,
     );
-    expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
-      progress: { status: "failed" },
+    expect(cli.stderr.includes(`codex-security scans resume ${f.scanId}`)).toBe(
+      resumable,
+    );
+    if (resumable)
+      expect(cli.stderr).not.toMatch(
+        /Authentication failed|cannot access the configured model/u,
+      );
+    expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+      progress: { status: resumable ? "running" : "failed" },
     });
-    expect(cli.stderr).not.toContain(`codex-security scans resume ${f.scanId}`);
   },
 );
 
