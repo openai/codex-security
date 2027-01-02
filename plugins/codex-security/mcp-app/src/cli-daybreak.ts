@@ -142,6 +142,13 @@ export async function appServerCyberAccessProgram(
     : undefined;
 }
 
+export function daybreakUnavailable(availability: unknown) {
+  return (
+    availability === "enrollmentRequired" ||
+    availability === "unavailableForModel"
+  );
+}
+
 // A catalog row is a hint. Inference still enforces model and program access.
 export async function preferredPatchModel(
   config: JsonObject,
@@ -184,9 +191,7 @@ export async function preferredPatchModel(
   if (
     !requested ||
     !programs.includes(requested) ||
-    (daybreak &&
-      (availability === "enrollmentRequired" ||
-        availability === "unavailableForModel"))
+    (daybreak && daybreakUnavailable(availability))
   )
     return {
       reason: `Codex did not confirm the requested access for ${PREFERRED_PATCH_MODEL}`,

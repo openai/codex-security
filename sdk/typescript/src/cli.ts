@@ -15498,17 +15498,7 @@ async function chooseScanSettings(
   }
   signal.throwIfAborted();
   const warnings: string[] = [];
-  // Auto selection never opts into a Red-only model. Keep the row so we
-  // can follow its advertised upgrade links to a compatible successor.
-  const candidates = catalog?.map((entry) => {
-    const programs = entry.availableAccessPrograms?.cyber;
-    return programs?.includes("daybreakRed") &&
-      !programs.includes("daybreakBlue") &&
-      !programs.includes("standard")
-      ? { ...entry, hidden: true }
-      : entry;
-  });
-  let advice = scanModelAdvice(current, candidates);
+  let advice = scanModelAdvice(current, catalog);
   if (
     advice.upgrade &&
     settings.costLimited &&

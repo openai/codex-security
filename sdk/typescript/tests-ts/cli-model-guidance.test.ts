@@ -161,22 +161,30 @@ test("a failed sign-in or canceled confirmation cannot start a scan or poison th
   expect((await run()).settings?.model).toBe("scan-new");
 });
 
-test("never switches automatic scans to a Red-only model", async () => {
-  const result = await run([], {
-    catalog: async () => [
-      models[0]!,
-      model("scan-new", {
-        availableAccessPrograms: { cyber: ["daybreakRed"] },
-      }),
-    ],
-  });
-  expect(result.code, result.stderr).toBe(0);
-  expect(result.settings).toEqual({
-    model: "scan-old",
-    reasoningEffort: "xhigh",
-  });
-  expect(result.stderr).not.toContain("scan-new");
-});
+test.each([
+  { cyber: ["daybreakRed"] },
+  { cyber: ["daybreakBlue"], daybreakAvailability: "enrollmentRequired" },
+  {
+    cyber: ["daybreakBlue", "standard"],
+    daybreakAvailability: "unavailableForModel",
+  },
+])(
+  "automatic scans skip incompatible upgrades (%p)",
+  async (availableAccessPrograms) => {
+    const result = await run([], {
+      catalog: () =>
+        readScanModels(async () => ({
+          data: [models[0]!, model("scan-new", { availableAccessPrograms })],
+        })),
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.settings).toEqual({
+      model: "scan-old",
+      reasoningEffort: "xhigh",
+    });
+    expect(result.stderr).not.toContain("scan-new");
+  },
+);
 
 test("an explicit access program keeps its model and an unsupported effort is never offered", async () => {
   const pinned = await run(["--cyber-access-program", "daybreak_blue"]);
