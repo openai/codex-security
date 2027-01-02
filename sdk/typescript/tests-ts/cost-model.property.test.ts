@@ -12,6 +12,7 @@ import {
   sumScanCostRanges,
   tokenUsage,
 } from "../src/cost-model.js";
+import type { Prices } from "../src/token-prices.js";
 import { propertyOptions } from "./support/property.js";
 
 const mixedUsage = {
@@ -28,15 +29,18 @@ const aws =
   "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json";
 const card =
   "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-";
+const astra62Card = card + "6-2-astra.html";
+const astra63Card = card + "6-3-astra.html";
+const cyber62Card = card + "6-2-cyber.html";
 const dec24 = "2026-12-24";
+const dec26 = "2026-12-26";
 
-type Rates = [number, number, number, number];
-function rates([input, cacheRead, cacheWrite, output]: Rates) {
+function rates([input, cacheRead, cacheWrite, output]: Prices) {
   return { input, cacheRead, cacheWrite, output };
 }
 
 // Standard short- and long-context prices per million tokens.
-function prices(short: Rates, long?: Rates) {
+function prices(short: Prices, long?: Prices) {
   return [rates(short), long && rates(long)] as const;
 }
 
@@ -63,6 +67,8 @@ const awsBlue6Luna = prices(
   [0.22, 0.022, 0.275, 0.825],
 );
 const aws6Cyber = prices([22, 2.2, 27.5, 110], [44, 4.4, 55, 165]);
+const awsAstra = prices([8.8, 0.44, 11, 44], [17.6, 0.88, 22, 66]);
+const aws62Cyber = prices([44, 2.2, 55, 220], [88, 4.4, 110, 330]);
 
 // Minimum and maximum USD for mixedUsage. Reasoning is included in output.
 for (const [model, [short, long], min, max, source, asOf = "2026-12-04"] of [
@@ -88,6 +94,11 @@ for (const [model, [short, long], min, max, source, asOf = "2026-12-04"] of [
   ["global.openai.gpt-5.6-sol", gpt56, 7.475, 13.45, aws],
   ["openai.gpt-6-sol", aws6Sol, 3.069, 5.588, card + "6-sol.html"],
   ["openai.gpt-6.1-sol", aws61Sol, 3.047, 5.544, card + "6-1-sol.html"],
+  ["openai.gpt-6.2-sol", aws61Sol, 3.047, 5.544, card + "6-2-sol.html", dec26],
+  ["openai.gpt-6.2-astra", awsAstra, 12.188, 22.176, astra62Card, dec26],
+  ["openai.gpt-6.3-astra", awsAstra, 12.188, 22.176, astra63Card, dec26],
+  ["openai.gpt-6.2-cyber", aws62Cyber, 60.94, 110.88, cyber62Card, dec26],
+  ["global.openai.gpt-6.2-cyber", gpt62Cyber, 55.4, 100.8, cyber62Card, dec26],
   ["global.openai.gpt-6-sol", gpt6Sol, 2.79, 5.08, card + "6-sol.html"],
   [
     "openai.gpt-daybreak-blue-5.6-sol",
