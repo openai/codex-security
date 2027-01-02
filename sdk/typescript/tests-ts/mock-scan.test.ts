@@ -491,41 +491,32 @@ test("mock scans bind committed diff and working-tree snapshots", async () => {
 test("change scans report submodules they did not review", async () => {
   const { root, repository, client } = await fixture();
   try {
-    const git = await initHistory(root, repository);
-    const move = async (path: string, commit: string) => {
+    const git = initHistory(root, repository);
+    const paths = ["vendor/lib", "vendor/skipped"];
+    for (const path of paths)
       await mkdir(join(repository, path), { recursive: true });
-      const entry = `160000,${commit},${path}`;
-      await git("update-index", "--add", "--cacheinfo", entry);
-    };
-    await move("vendor/lib", "1".repeat(40));
-    await move("vendor/skipped", "1".repeat(40));
-    await git("commit", "-m", "Add submodules");
-    await move("vendor/lib", "2".repeat(40));
-    await move("vendor/skipped", "2".repeat(40));
-    await git("commit", "-m", "Move submodules");
-    const scan = async (base: string) => {
-      const onWarning = mock<NonNullable<ScanOptions["onWarning"]>>();
+    for (const change of ["Add", "Move"]) {
+      const commit = git("rev-parse", "HEAD");
+      for (const path of paths)
+        git("update-index", "--add", "--cacheinfo", `160000,${commit},${path}`);
+      git("commit", "-m", `${change} submodules`);
+    }
+    const gap = "Changes inside submodules were not reviewed: vendor/lib.";
+    for (const base of ["HEAD~1", "HEAD"]) {
+      const warnings: string[] = [];
       const { manifest, reportPath } = await client.run(repository, {
         mock: true,
         target: DiffTarget.refs({ base }),
         excludePaths: ["vendor/skipped"],
-        onWarning,
+        onWarning: (message) => warnings.push(message),
       });
       expect(manifest.scan.status).toBe("completed");
-      return {
-        warnings: onWarning.mock.calls.map(([message]) => message),
-        limitations: manifest.scan.scope.limitations,
-        report: await readFile(reportPath, "utf8"),
-      };
-    };
-    const gap = "Changes inside submodules were not reviewed: vendor/lib.";
-    const moved = await scan("HEAD~1");
-    expect(moved.warnings).toEqual([gap]);
-    expect(moved.limitations).toContain(gap);
-    expect(moved.report).toContain(gap);
-    const unchanged = await scan("HEAD");
-    expect(unchanged.warnings).toEqual([]);
-    expect(unchanged.limitations).not.toContain(gap);
+      const changed = base !== "HEAD";
+      expect(warnings).toEqual(changed ? [gap] : []);
+      const { limitations = [] } = manifest.scan.scope;
+      expect(limitations.includes(gap)).toBe(changed);
+      expect((await readFile(reportPath, "utf8")).includes(gap)).toBe(changed);
+    }
   } finally {
     await client.close();
   }

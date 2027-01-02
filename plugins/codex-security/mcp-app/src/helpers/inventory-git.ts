@@ -1445,10 +1445,7 @@ export function diffArgs(args: string[], includeSubmodules = false) {
   ];
 }
 
-export function diffEntries(
-  fields: string[],
-  onSubmodule?: (name: string) => void,
-) {
+export function diffEntries(fields: string[], submodules?: string[]) {
   const entries: Change[] = [];
   for (let index = 0; index < fields.length;) {
     const [before, after, , , operation] = fields[index++].split(" ");
@@ -1456,7 +1453,7 @@ export function diffEntries(
     const regular = before.startsWith(":100");
     const path = fields[index++];
     if (!path) throw new Error("Missing path in Git diff");
-    if (after === "160000") onSubmodule?.(path);
+    if (after === "160000") submodules?.push(path);
     if (after.startsWith("100")) entries.push([path, status]);
     else if (regular && (status === "D" || status === "T"))
       entries.push([path, "D"]);

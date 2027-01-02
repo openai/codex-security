@@ -178,9 +178,9 @@ for (const [destination, missing] of [
     },
   );
 
-function changedSubmodules(git: string, root: string, diff: typeof working) {
+function changedSubmodules(root: string, diff = working) {
   const names: string[] = [];
-  assert.ok(diffPaths(git, root, diff, names));
+  assert.ok(diffPaths(gitPath, root, diff, names));
   return names;
 }
 
@@ -198,9 +198,8 @@ test("diffs name submodules that moved, even when Git ignores them", async (t) =
   );
   git("add", ".gitmodules");
   const first = git("rev-parse", "HEAD").trim();
-  pin("vendor/lib", first);
-  pin("vendor/same", first);
-  pin("vendor/removed", first);
+  for (const name of ["vendor/lib", "vendor/same", "vendor/removed"])
+    pin(name, first);
   const baseRevision = commit("add submodules");
   pin("vendor/lib", baseRevision);
   pin("vendor/new", first);
@@ -208,19 +207,19 @@ test("diffs name submodules that moved, even when Git ignores them", async (t) =
   const names = ["vendor/lib", "vendor/new"];
   for (const name of names) mkdirSync(join(root, name), { recursive: true });
   assert.deepEqual(
-    changedSubmodules(gitPath, root, { ...working, baseRevision }),
+    changedSubmodules(root, { ...working, baseRevision }),
     names,
   );
   rmSync(join(root, "vendor/new"), { recursive: true });
-  assert.deepEqual(changedSubmodules(gitPath, root, working), ["vendor/lib"]);
+  assert.deepEqual(changedSubmodules(root), ["vendor/lib"]);
   rmSync(join(root, "vendor/lib"), { recursive: true });
   writeFileSync(join(root, "vendor/lib"), "replacement");
-  assert.deepEqual(changedSubmodules(gitPath, root, working), []);
+  assert.deepEqual(changedSubmodules(root), []);
   const headRevision = commit("move submodules");
   const range = { kind: "range", baseRevision, headRevision };
-  assert.deepEqual(changedSubmodules(gitPath, root, range), names);
+  assert.deepEqual(changedSubmodules(root, range), names);
   assert.deepEqual(diffPaths(gitPath, root, range), []);
-  assert.deepEqual(changedSubmodules(gitPath, root, working), []);
+  assert.deepEqual(changedSubmodules(root), []);
 });
 
 test(
@@ -236,6 +235,7 @@ test(
     mkdirSync(Buffer.concat([Buffer.from(root + "/"), path]));
     execFileSync(gitPath, ["update-index", "-z", "--index-info"], {
       cwd: root,
+      env: gitFixtureEnv(),
       input: Buffer.concat([
         Buffer.from(`160000 ${id}\t`),
         path,
@@ -247,7 +247,7 @@ test(
       mkdirSync(join(root, name));
       git("update-index", "--add", "--cacheinfo", `160000,${id},${name}`);
     }
-    const submodules = changedSubmodules(gitPath, root, working);
+    const submodules = changedSubmodules(root);
     const gap = submoduleGap(JSON.stringify({ submodules }), []);
     assert.ok(gap.isWellFormed());
     for (const name of ambiguous) assert.ok(gap.includes(JSON.stringify(name)));
