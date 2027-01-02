@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import { copyFile, open, rm, writeFile } from "node:fs/promises";
+import { copyFile, open, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import test, { after, type TestContext } from "node:test";
 import { fixtureGit } from "./support/git-fixture.mjs";
@@ -280,6 +280,36 @@ test("an embedded checkout and a submodule with separate metadata own their mani
         dir + "/requirements/base.txt",
       ]),
     );
+  }
+  const scoped = await manifests(provider, "codec", "embedded/requirements");
+  assert.equal(scoped.complete, true, scoped.reason);
+  assert.deepEqual(scoped.textMatches, [
+    { source: "embedded/requirements/base.txt", text: "codec" },
+  ]);
+});
+
+test("a redirected index cannot restore ignored manifests", async (t) => {
+  if (!gitAndRg) return t.skip("rg and git required");
+  const { root, name, sub } = await submoduleFixture(t);
+  const donor = await testDirectories(t).create("trace-index-");
+  fixtureGit(donor, ["init", "-q"]);
+  await writeSources(donor, { "private/dev-requirements.txt": "other" });
+  fixtureGit(donor, ["add", "."]);
+  const index = join(
+    fixtureGit(sub, ["rev-parse", "--absolute-git-dir"]),
+    "index",
+  );
+  await rm(index);
+  await symlink(join(donor, ".git", "index"), index);
+  for (const [checkout, path] of [
+    [root, name],
+    [sub, "."],
+  ]) {
+    const result = await manifests(localProvider(checkout), "codec", path);
+    assert.equal(result.complete, false);
+    assert.match(result.reason ?? "", /index/);
+    assert.deepEqual(result.textMatches ?? [], []);
+    assert.deepEqual(result.next, []);
   }
 });
 

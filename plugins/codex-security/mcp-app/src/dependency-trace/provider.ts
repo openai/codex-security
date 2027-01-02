@@ -4,7 +4,11 @@ import { spawn } from "node:child_process";
 import { webcrypto } from "node:crypto";
 import { once } from "node:events";
 import { lstatSync, realpathSync, type ReadStream } from "node:fs";
-import { openScanReadRoot, type ScanFile } from "../scan-read-root.ts";
+import {
+  openScanReadRoot,
+  readScanFile,
+  type ScanFile,
+} from "../scan-read-root.ts";
 import { lstat, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
@@ -20,7 +24,11 @@ import {
   sep,
 } from "node:path";
 import { executablePathForSpawn } from "../executable-path.ts";
-import { gitLine, gitlinkQuery } from "../helpers/inventory-git.ts";
+import {
+  gitLine,
+  gitlinkQuery,
+  hasMetadata,
+} from "../helpers/inventory-git.ts";
 import { killProcessTree } from "../helpers/kill-process-tree.ts";
 import { bomEncoding } from "../helpers/source-preview.ts";
 import { decodeUtf8 } from "../helpers/utf8.ts";
@@ -755,12 +763,7 @@ export function localProvider(
   }
 
   async function checkoutGit() {
-    const metadata = await lstat(join(root, ".git")).catch(
-      (error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-      },
-    );
-    if (!metadata) return undefined;
+    if (!lstatSync(join(root, ".git"), { throwIfNoEntry: false })) return;
     const git = await tool("git");
     if (!git)
       throw new Error(
@@ -834,10 +837,17 @@ export function localProvider(
     // embedded repositories have a trailing slash in the latter listing.
     async function nested(path: string, report: (error: unknown) => void) {
       const scope = checkoutPath(repository, path) || ".";
+      // Git reports an unregistered checkout as a directory only if the
+      // pathspec stops at its boundary. A deeper scope can hide it entirely.
+      let boundary = repository;
+      for (const part of scope.split("/")) {
+        boundary = join(boundary, part);
+        if (boundary !== path && hasMetadata(boundary)) break;
+      }
       const query = gitlinkQuery(repository, scope, () => config.stdout, true);
       const [index, { stderr, ...untracked }, config] = await Promise.all([
         run(query.args, "gitlinks"),
-        list("untracked", [scope]),
+        list("untracked", [checkoutPath(repository, boundary) || "."]),
         run(["config", "--bool", "core.ignorecase"], "grep"),
       ]);
       // An ignore warning affects the untracked listing, not the gitlinks.
@@ -858,8 +868,8 @@ export function localProvider(
       };
     }
 
-    async function gitPath(option: "--absolute-git-dir" | "--show-toplevel") {
-      const result = await run(["rev-parse", option]);
+    async function topLevel() {
+      const result = await run(["rev-parse", "--show-toplevel"]);
       const path = gitLine(result.stdout);
       if (result.truncated || result.stderr?.trim() || !isAbsolute(path))
         throw new Error(
@@ -867,19 +877,20 @@ export function localProvider(
         );
       return resolve(path);
     }
-    return { tool, list, ignored, nested, gitPath };
+    return { tool, list, ignored, nested, topLevel };
   }
 
-  async function submoduleGit(
+  async function verifiedGit(
     git: TrustedExecutable,
-    modules: string,
     child: string,
     signal: AbortSignal,
+    modules?: string,
   ) {
     const marker = join(child, ".git");
     const info = lstatSync(marker, { throwIfNoEntry: false });
     // An uninitialized submodule has an empty working directory.
-    if (!info && !readRoot.readDirectory(toRelative(child)).length) return;
+    if (modules && !info && !readRoot.readDirectory(toRelative(child)).length)
+      return;
     let metadata = marker;
     if (info?.isFile()) {
       // Absorbed submodules can live under a linked worktree's external
@@ -889,6 +900,7 @@ export function localProvider(
         throw new Error("Invalid Git metadata.");
       metadata = resolve(child, pointer.slice("gitdir: ".length));
       if (
+        modules &&
         !isWithin(modules, metadata) &&
         (!isWithin(root, metadata) ||
           basename(metadata).toLowerCase() === ".git")
@@ -900,6 +912,10 @@ export function localProvider(
       checkoutRealpathSync(metadata) !== metadata
     )
       throw new Error("Invalid Git metadata.");
+    // Git will follow an index symlink even when the worktree is correct.
+    // A new repository may not have an index yet.
+    const index = lstatSync(join(metadata, "index"), { throwIfNoEntry: false });
+    if (index && !index.isFile()) throw new Error("Invalid Git index.");
     // With GIT_DIR set, Git defaults to the caller's directory when
     // core.worktree is absent. A gitfile must prove ownership independently.
     let probeFrom = child;
@@ -907,17 +923,20 @@ export function localProvider(
       const common = join(metadata, "commondir");
       if (lstatSync(common, { throwIfNoEntry: false })) {
         // A linked worktree has a reciprocal pointer to its .git file.
-        const directory = resolve(metadata, gitLine(snapshot(common)));
+        const pointer = (name: string) =>
+          readScanFile(metadata, name, (handle) =>
+            resolve(metadata, gitLine(snapshotFile(handle, MAX_SOURCE_BYTES))),
+          );
+        const directory = await pointer("commondir");
         if (
-          !isWithin(root, directory) ||
+          (modules && !isWithin(root, directory)) ||
           dirname(metadata) !== join(directory, "worktrees") ||
-          resolve(metadata, gitLine(snapshot(join(metadata, "gitdir")))) !==
-            marker
+          (await pointer("gitdir")) !== marker
         )
           throw new Error("Unexpected linked worktree.");
       } else {
         // Ask from outside the child so only an explicit worktree can match.
-        probeFrom = root;
+        probeFrom = dirname(child);
       }
     }
     const nested: TrustedExecutable = {
@@ -925,15 +944,17 @@ export function localProvider(
       environment: { ...git.environment, GIT_DIR: metadata },
     };
     delete nested.environment.GIT_WORK_TREE;
-    const owner = checkoutQueries(nested, probeFrom, signal);
-    if ((await owner.gitPath("--show-toplevel")) !== child)
+    if (
+      (info?.isFile() || modules) &&
+      (await checkoutQueries(nested, probeFrom, signal).topLevel()) !== child
+    )
       throw new Error("Git metadata does not identify this worktree.");
     nested.environment.GIT_WORK_TREE = child;
-    return checkoutQueries(nested, child, signal);
+    return { ...checkoutQueries(nested, child, signal), metadata };
   }
 
   type SearchRoot = {
-    git?: ReturnType<typeof checkoutQueries>;
+    git?: Awaited<ReturnType<typeof verifiedGit>>;
     repository: string;
     path: string;
     verify: () => void;
@@ -983,20 +1004,12 @@ export function localProvider(
           ignoredChildren = await git.ignored([...children]).catch(report);
       }
       if (!git || !children.size) return;
-      const metadata =
-        git.tool.environment.GIT_DIR ??
-        (await git.gitPath("--absolute-git-dir"));
-      const modules = join(metadata, "modules");
+      const modules = join(git.metadata, "modules");
       for (const child of children) {
         signal.throwIfAborted();
         try {
           const nested = await checkoutTarget(checkout, toRelative(child));
-          const submodule = await submoduleGit(
-            git.tool,
-            modules,
-            child,
-            signal,
-          );
+          const submodule = await verifiedGit(git.tool, child, signal, modules);
           if (submodule)
             yield* visit(
               child,
@@ -1020,7 +1033,7 @@ export function localProvider(
     }
     yield* visit(
       root,
-      tool && checkoutQueries(tool, root, signal),
+      tool && (await verifiedGit(tool, root, signal)),
       location.verify,
     );
   }
