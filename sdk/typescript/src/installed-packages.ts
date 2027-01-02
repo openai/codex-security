@@ -368,10 +368,9 @@ function examples(values: Set<string>) {
 
 // A standalone egg has an installation site but no metadata directory.
 export function pythonInstallation(path: string) {
-  const directory = path.endsWith(".egg-info")
-    ? undefined
-    : posix.dirname(path);
-  return { site: posix.dirname(directory ?? path), directory };
+  const parent = posix.dirname(path);
+  if (path.endsWith(".egg-info")) return { site: parent };
+  return { site: posix.dirname(parent), directory: parent };
 }
 
 function assignPythonSites(packages: InstalledPackage[]) {

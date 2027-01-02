@@ -208,7 +208,12 @@ async function ownsPythonSource(
   const installations = pin.locations
     .filter((path) => path.startsWith(prefix))
     .map(pythonInstallation);
+  // A standalone egg cannot override a file list at the same site.
+  const directorySites = new Set(
+    installations.filter((i) => i.directory).map((i) => i.site),
+  );
   for (const { site, directory } of installations) {
+    if (!directory && directorySites.has(site)) continue;
     if (pin.roots && !pin.roots.includes(site)) continue;
     if (!isWithin(site, local)) continue;
     const file = posix.relative(site, local);
@@ -232,13 +237,7 @@ async function ownsPythonSource(
     if (requireRecord) continue;
     // Without a file list only trust a direct name match.
     const name = file.split("/")[0]!.replace(/\.py$/u, "");
-    if (pythonName(name) !== pythonName(pin.name)) continue;
-    // A standalone egg cannot override a file list at the same site.
-    if (
-      directory ||
-      !installations.some((other) => other.site === site && other.directory)
-    )
-      return true;
+    if (pythonName(name) === pythonName(pin.name)) return true;
   }
   return false;
 }

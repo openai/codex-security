@@ -696,39 +696,29 @@ test("single-file egg metadata identifies only its own Python installation", asy
   await using tmp = await scopedTemporaryDirectory("flat-egg-");
   const repository = tmp.path;
   const location = "site/codec-1.0-py3.11.egg-info";
-  await writeFixture(repository, location, "Name: codec\nVersion: 1.0\n");
-  await writeFixture(
-    repository,
-    "other/codec.egg-info/PKG-INFO",
-    "Name: codec\nVersion: 2.0\n",
-  );
+  const old = "Name: codec\nVersion: 1.0\n";
+  const current = "Name: codec\nVersion: 2.0\n";
+  await writeFixture(repository, location, old);
   await writeFixture(repository, "site/RECORD", "unrelated.py,,\n");
-  const options = {
+  await writeFixture(repository, "other/codec.egg-info/PKG-INFO", current);
+  await writeFixture(repository, "mixed/codec.egg-info", old);
+  await writeFixture(repository, "mixed/codec-2.0.dist-info/METADATA", current);
+  await writeFixture(repository, "excluded.egg-info", old);
+
+  const packages = await installedPackages({
     repository,
-    excludePaths: [],
+    excludePaths: ["excluded.egg-info"],
     signal: new AbortController().signal,
-  };
-  const packages = await installedPackages(options);
-  const flat = packages.find((pin) => pin.version === "1.0");
-  expect(flat).toMatchObject({ locations: [location], roots: ["site"] });
-  const owned = (path: string) => ownsSource(flat!, { repository, path });
+  });
+  const flat = packages.find((pin) => pin.version === "1.0")!;
+  expect(flat.locations).toEqual([location, "mixed/codec.egg-info"]);
+  expect(flat.roots).toEqual(["site"]);
+  const owned = (path: string) => ownsSource(flat, { repository, path });
   expect(await owned("site/codec.py")).toBe(true);
   expect(await owned("site/unrelated.py")).toBe(false);
   expect(await owned("other/codec.py")).toBe(false);
+  expect(await owned("mixed/codec.py")).toBe(false);
   expect(await owned(location)).toBe(false);
-  expect(
-    await installedPackages({ ...options, excludePaths: [location] }),
-  ).toHaveLength(1);
-
-  await writeFixture(
-    repository,
-    "site/codec-2.0.dist-info/METADATA",
-    "Name: codec\nVersion: 2.0\n",
-  );
-  const ambiguous = (await installedPackages(options)).find(
-    (pin) => pin.version === "1.0",
-  );
-  expect(ambiguous?.roots).toEqual([]);
 });
 
 test.skipIf(process.platform !== "linux")(
