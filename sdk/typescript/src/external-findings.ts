@@ -108,9 +108,10 @@ export function validateSourceRecords(
     findings: readonly unknown[];
   },
   mode: "reader" | "custom",
+  grouped = 0,
 ) {
   // A reader can group traces or return a subset of the records it read.
-  const selected = findings.length + excluded.length;
+  const selected = findings.length + excluded.length + grouped;
   if (mode === "reader" ? read < selected : read !== selected)
     throw new CodexSecurityError(invalidCount);
   const positions = new Set<number>();

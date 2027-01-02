@@ -69,6 +69,7 @@ export async function localFindingsFixture(options: Checkout = {}) {
 type Overrides = {
   signal?: AbortSignal;
   repository?: string;
+  sourceKey?: string;
   sourceRepositoryUrl?: string;
   sourceRepositories?: readonly ExternalSourceRepository[];
 };

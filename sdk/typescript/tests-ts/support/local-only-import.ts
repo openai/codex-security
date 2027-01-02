@@ -16,12 +16,12 @@ import { scopedTemporaryDirectory } from "./temporary-directories.js";
 type Source = {
   provider: keyof typeof LOCAL_ONLY_PROVIDERS | "crowdstrike" | "tenable";
   sourceKey: string;
-  sourceRepositoryUrl: string;
+  sourceRepositoryUrl?: string;
 };
 
 export function fileReader(
   read: (file: string, url: string) => Promise<ExternalFindings>,
-  source: Source,
+  source: Required<Source>,
 ) {
   return async (report: unknown) => {
     await using directory = await scopedTemporaryDirectory(
@@ -40,6 +40,7 @@ export async function localPreview(
     environment,
   }: Awaited<ReturnType<typeof localReportFixture>>,
   source: Source,
+  read = 1,
 ): Promise<ExternalFindings> {
   const { provider, sourceKey, sourceRepositoryUrl } = source;
   const { stdout } = await expectCliExit(
@@ -53,7 +54,9 @@ export async function localPreview(
       "--format=json",
       `--provider=${provider}`,
       `--source-key=${sourceKey}`,
-      `--source-repository-url=${sourceRepositoryUrl}`,
+      ...(sourceRepositoryUrl
+        ? [`--source-repository-url=${sourceRepositoryUrl}`]
+        : []),
       `--repository=${repository}`,
     ],
     dependencies({ environment }),
@@ -62,7 +65,7 @@ export async function localPreview(
   expect(preview).toMatchObject({
     dryRun: true,
     source: { provider, source_key: sourceKey },
-    read: 1,
+    read,
     excluded: [],
   });
   expect(preview.findings).toHaveLength(1);
@@ -73,8 +76,9 @@ export async function localPreview(
 export async function localOnlyPreview(
   fixture: Awaited<ReturnType<typeof localReportFixture>>,
   source: Source & { provider: keyof typeof LOCAL_ONLY_PROVIDERS },
+  read = 1,
 ) {
-  const preview = await localPreview(fixture, source);
+  const preview = await localPreview(fixture, source, read);
   const { file, repository, environment } = fixture;
   const unexpected = mock(async () => {
     throw new Error("Unexpected Cloud access");

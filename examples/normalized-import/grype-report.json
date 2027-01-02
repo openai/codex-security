@@ -1,0 +1,31 @@
+{
+  "matches": [
+    {
+      "vulnerability": {
+        "id": "CVE-2099-0001",
+        "severity": "High",
+        "dataSource": "https://nvd.nist.gov/vuln/detail/CVE-2099-0001",
+        "fix": { "versions": ["1.0.1"], "state": "fixed" }
+      },
+      "relatedVulnerabilities": [{ "id": "GHSA-2345-6789-cfgh" }],
+      "artifact": {
+        "id": "a1b2c3d4e5f60001",
+        "name": "@example/parser",
+        "version": "1.0.0",
+        "purl": "pkg:npm/%40example/parser@1.0.0",
+        "locations": [{ "path": "package-lock.json" }]
+      }
+    },
+    {
+      "vulnerability": { "id": "CVE-2099-0002", "severity": "Critical" },
+      "artifact": {
+        "name": "example-client",
+        "version": "2.3.0",
+        "purl": "pkg:pypi/example-client@2.3.0",
+        "locations": [{ "path": "requirements.txt" }]
+      }
+    }
+  ],
+  "source": { "type": "directory", "target": "." },
+  "descriptor": { "name": "grype", "version": "0.80.1" }
+}
