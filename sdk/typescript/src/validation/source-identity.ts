@@ -1,6 +1,6 @@
 import { createHash, hash } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { basename, join, relative, sep } from "node:path";
+import { basename, join, posix, relative, sep } from "node:path";
 import { z } from "zod";
 import { portableRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
@@ -191,13 +191,8 @@ export function createFindingSourceCheck(
 ) {
   const prefix = relative(repository, sourceRoot).split(sep).join("/");
   if (prefix) portableRelativePath(prefix, "Finding source root");
-  function gitPath(value: string) {
-    const path = portableRelativePath(value, "Finding evidence path");
-    return prefix ? `${prefix}/${path}` : path;
-  }
   return {
     prefix,
-    gitPath,
     async changed() {
       const scope = prefix || ".";
       if (await dependencyScopeChanged(repository, commit, [scope], signal))
@@ -214,13 +209,21 @@ export function createFindingSourceCheck(
         .split("\0")
         .some((path) => path && !nonSourcePaths.has(join(repository, path)));
     },
-    async verify(ranges: SourceRange[]) {
-      const files = Map.groupBy(ranges, (range) => gitPath(range.path));
-      for (const [path, citations] of files) {
-        const { bytes } = await readDependencyGitSource(
+    async verifyAndResolve(ranges: SourceRange[]) {
+      const files = Map.groupBy(ranges, ({ path }) => {
+        // Validate the file before joining so "missing/../" cannot disappear.
+        const parents = path.match(/^(?:\.\.\/)+/u)?.[0] ?? "";
+        const file = portableRelativePath(
+          path.slice(parents.length),
+          "Finding evidence path",
+        );
+        return posix.join(prefix, parents, file);
+      });
+      for (const [file, citations] of files) {
+        const { bytes, path } = await readDependencyGitSource(
           repository,
           commit,
-          path,
+          file,
           signal,
         );
         const current = await readRegularInputFileBytes(
@@ -242,6 +245,7 @@ export function createFindingSourceCheck(
             throw new CodexSecurityError(
               `Citation extends past the end of ${path}.`,
             );
+          range.path = path;
         }
       }
     },

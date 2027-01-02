@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdir, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { main } from "../src/cli.js";
 import * as targets from "../src/targets.js";
 import { dependencies, type OnCodex } from "./cli-fixtures.js";
@@ -84,18 +84,44 @@ test("nested findings use the caller's source root and share one Git blob across
     ).toHaveLength(1);
 });
 
+function cite(...citations: (typeof evidence)[]): OnCodex {
+  const assessments = [{ ...assessment, evidence: citations }];
+  return (_, output) => {
+    output!.stdout.write(JSON.stringify({ assessments }));
+    return 0;
+  };
+}
+
+test("nested findings can cite shared code inside the checkout", async () => {
+  const { repo, validate } = await fixture();
+  const shared = { ...evidence, path: `../../${path}`, endLine: 2 };
+  const result = await validate(cite(evidence, shared));
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout).vulnerabilities[0].evidence).toEqual([
+    { ...evidence, path: `${service}/${path}` },
+    { ...evidence, endLine: 2 },
+  ]);
+
+  for (const file of [
+    `../../../${basename(repo)}/${path}`,
+    join(repo, path),
+    `../../missing/../${path}`,
+    ` ../../${path}`,
+  ]) {
+    const rejected = await validate(cite(evidence, { ...shared, path: file }));
+    expect(rejected.status, file).toBe(2);
+    expect(rejected.stderr).toContain("safe scan-relative POSIX path");
+  }
+
+  await writeFile(join(repo, path), "changed();\nlookup(id);\n");
+  const dirty = await validate(cite(evidence, shared));
+  expect(dirty.status).toBe(2);
+  expect(dirty.stderr).toContain("differs from Git commit");
+});
+
 test("a nested citation cannot borrow a line from the identically named root file", async () => {
   const { validate } = await fixture();
-  const result = await validate((_, output) => {
-    output!.stdout.write(
-      JSON.stringify({
-        assessments: [
-          { ...assessment, evidence: [{ ...evidence, endLine: 2 }] },
-        ],
-      }),
-    );
-    return 0;
-  });
+  const result = await validate(cite({ ...evidence, endLine: 2 }));
   expect(result.status).toBe(2);
   expect(result.stderr).toContain(`${service}/${path}`);
 });

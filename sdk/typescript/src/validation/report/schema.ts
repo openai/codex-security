@@ -1,4 +1,4 @@
-import { text } from "../schemas.js";
+import { nonempty, text } from "../schemas.js";
 import { z } from "zod";
 import * as reachability from "../reachability.js";
 import { dependencyTargetSchema } from "../source-identity.js";
@@ -107,7 +107,7 @@ export type ExploitabilityReport = z.output<typeof exploitabilityReportSchema>;
 // A supplied claim is already the unit of investigation. It has neither an
 // advisory nor a list of independently reviewed dependency uses.
 const findingEvidenceSchema = z.strictObject({
-  path: text,
+  path: nonempty,
   startLine: z.int().positive(),
   endLine: z.int().positive(),
   reason: text,

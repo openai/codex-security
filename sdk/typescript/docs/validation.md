@@ -29,7 +29,7 @@ The CLI prints a summary. Add `--format md` to see the evidence and open questio
 
 Pass a description, a file or several findings together. The repository analyzer shares source searches across the batch. It checks the current commit even if the findings came from a different scan. It leaves the input files and saved scan unchanged.
 
-Run the command from the directory that finding paths refer to. If you run it in `services/payments`, a finding in `src/api.ts` refers to `services/payments/src/api.ts` in the Git repository. The report uses that repository-relative path.
+Run the command from the directory that finding paths refer to. If you run it in `services/payments`, a finding in `src/api.ts` refers to `services/payments/src/api.ts` in the Git repository. The report uses that repository-relative path. Evidence can also come from shared code elsewhere in the repository, such as `libs/db.ts`. The CLI compares every cited file with the commit but looks for other changes only in the working directory.
 
 Use a clean checkout. The CLI checks cited files against the commit and rejects decisive verdicts if tracked changes or untracked source files could affect the search. You can keep the supplied findings and context files in the working directory. Save unrelated files and redirected output outside the search directory.
 
