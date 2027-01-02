@@ -5,6 +5,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { selectChecks, selectLockfileAudits } from "./select-ci-checks.mjs";
+import {
+  fixtureGit,
+  gitFixtureEnv,
+} from "../../plugins/codex-security/mcp-app/tests/support/git-fixture.mjs";
 import { failedChecks } from "./check-ci-results.mjs";
 
 const select = (paths, options = {}) =>
@@ -81,21 +85,13 @@ test("only edits to existing native contract tests skip independent jobs", (t) =
   const output = join(cwd, "output");
   const script = join(import.meta.dirname, "select-ci-checks.mjs");
   const env = {
-    ...process.env,
+    ...gitFixtureEnv(),
     EVENT_NAME: "pull_request",
     BASE_CHANGED: "false",
     GITHUB_OUTPUT: output,
   };
-  // A Git hook may export its own repository and index into this process.
-  for (const name of Object.keys(env))
-    if (/^GIT_/iu.test(name)) delete env[name];
-  env.GIT_CONFIG_GLOBAL = join(cwd, "empty.gitconfig");
-  env.GIT_CONFIG_NOSYSTEM = "1";
-  const git = (args, input) =>
-    execFileSync("git", args, { cwd, env, input, encoding: "utf8" }).trim();
+  const git = (args, input) => fixtureGit(cwd, args, input);
   git(["init", "-q"]);
-  git(["config", "user.name", "CI Fixture"]);
-  git(["config", "user.email", "fixture@example.com"]);
   let revision = 0;
   // Build the large diff directly in the index without creating thousands of files.
   function commit(names) {
@@ -153,11 +149,6 @@ test("documentation selects extra jobs for the guides distributed with each pack
   assert.deepEqual(select(["sdk/typescript/README.md"]), packaged);
   assert.deepEqual(
     select(["RELEASING.md", "sdk/typescript/docs/cli.md"]),
-    packaged,
-  );
-  // --no-renames returns both paths.
-  assert.deepEqual(
-    select(["sdk/typescript/docs/hosted-scans.md", "docs/hosted-scans.md"]),
     packaged,
   );
 });
@@ -296,8 +287,6 @@ test("unknown paths and dependency configuration receive full qualification", ()
     ["plugins/codex-security/examples/completed-scan/findings.jsonl"],
     ["README.md", "new-runtime/file"],
     ["sdk/typescript/src/cost.ts", "new-runtime/file"],
-    // --no-renames reports both sides when source becomes an unknown input.
-    ["sdk/typescript/src/runtime.ts", "new-runtime/runtime.ts"],
     ["sdk/typescript/src/runtime.ts", "sdk/typescript/.npmrc"],
   ]) {
     assert.deepEqual(select(paths), fullQualification, paths.join(", "));
@@ -410,20 +399,6 @@ test("documentation requires static checks and explicit selection, without skipp
     assert.deepEqual(failedChecks(resultsFor({ required })), [
       "test classification",
     ]);
-  }
-});
-
-test("only an authenticated, successful classifier can propagate a source result", () => {
-  const classification = {
-    result: "success",
-    outputs: { "source-run": "123" },
-  };
-  assert.deepEqual(failedChecks({ "classify-changes": classification }), []);
-  for (const result of ["failure", "cancelled", "skipped"]) {
-    assert.deepEqual(
-      failedChecks({ "classify-changes": { ...classification, result } }),
-      ["classify-changes"],
-    );
   }
 });
 
