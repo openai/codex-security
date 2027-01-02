@@ -1,4 +1,6 @@
-import { parseJson } from "../helpers/json";
+import { findingPathMatcher } from "../finding-scope";
+import { pathLabel } from "../threat-model-format";
+import { formatDiagnostic, parseJson } from "../helpers/json";
 import { basename } from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import { publicRecipe } from "./scan-metadata";
@@ -62,6 +64,28 @@ export function registeredDiffPaths(saved: SQLOutputValue) {
   if (!isRecord(scopes) || !("diffPaths" in scopes)) return;
   const paths = scopes.diffPaths;
   return isPathList(paths) ? new Set(paths) : null;
+}
+
+/** Describe changed submodules that the registered diff inventory leaves out. */
+export function submoduleGap(
+  saved: SQLOutputValue,
+  excludePaths: readonly string[],
+) {
+  const scopes = saved ? parseJson(String(saved)) : undefined;
+  if (!isRecord(scopes) || !isPathList(scopes.submodules)) return;
+  const included = findingPathMatcher({ includePaths: ["."], excludePaths });
+  const names = included
+    ? scopes.submodules.filter(included)
+    : scopes.submodules;
+  if (names.length) {
+    // A literal quote can mimic an escaped filename in the warning.
+    const labels = names.map((name) =>
+      /["\p{Cc}\p{Cs}\p{Bidi_Control}]/u.test(name)
+        ? formatDiagnostic(name)
+        : pathLabel(name),
+    );
+    return `Changes inside submodules were not reviewed: ${labels.join(", ")}.`;
+  }
 }
 
 export function registeredPathSelection(

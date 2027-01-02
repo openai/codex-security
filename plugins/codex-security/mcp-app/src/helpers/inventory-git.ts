@@ -1431,10 +1431,10 @@ export function gitlinkQuery(
 
 type Change = [path: string, status: string];
 
-export function diffArgs(args: string[]) {
+export function diffArgs(args: string[], includeSubmodules = false) {
   return [
     "diff",
-    "--ignore-submodules=all",
+    includeSubmodules ? "--ignore-submodules=none" : "--ignore-submodules=all",
     "--raw",
     "-z",
     // Rename detection reads base blobs, which a partial clone can omit.
@@ -1445,7 +1445,7 @@ export function diffArgs(args: string[]) {
   ];
 }
 
-export function diffEntries(fields: string[]) {
+export function diffEntries(fields: string[], submodules?: string[]) {
   const entries: Change[] = [];
   for (let index = 0; index < fields.length;) {
     const [before, after, , , operation] = fields[index++].split(" ");
@@ -1453,6 +1453,7 @@ export function diffEntries(fields: string[]) {
     const regular = before.startsWith(":100");
     const path = fields[index++];
     if (!path) throw new Error("Missing path in Git diff");
+    if (after === "160000") submodules?.push(path);
     if (after.startsWith("100")) entries.push([path, status]);
     else if (regular && (status === "D" || status === "T"))
       entries.push([path, "D"]);

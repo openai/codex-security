@@ -100608,7 +100608,7 @@ function resultSummary(result, inputs, target, artifactUrl) {
   }
   for (const part of parts) append("metadata", part);
   for (const [index, note] of notes.entries()) {
-    if (!append("scope limitations", (index ? "" : "**Scope limitations**\n\n") + `- ${esc(note)}`)) break;
+    if (!append("scope limitations", (index ? "" : "**Scope limitations**\n\n") + `- ${esc(note, remaining)}`)) break;
   }
   const noticeIndex = blocks2.length;
   for (const error2 of result.errors.slice(0, 10)) append("diagnostics", `<pre>${esc(error2)}</pre>`);

@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { compareCodePoints } from "../helpers/json";
 import { fsPath, resolvedPathText } from "../helpers/helper-files";
 import {
+  inventoryEntry,
   decodeGitPath,
   diffArgs,
   diffEntries,
@@ -52,8 +53,13 @@ export function selectedDiff(
   return { kind, baseRevision, headRevision };
 }
 
-function changes(git: string, root: string, args: string[]) {
-  const result = checkoutGit(git, root, diffArgs(args));
+function changes(
+  git: string,
+  root: string,
+  args: string[],
+  submodules?: string[],
+) {
+  const result = checkoutGit(git, root, diffArgs(args, !!submodules));
   if (result.status !== 0) return;
   const fields = (
     process.platform === "win32"
@@ -63,18 +69,28 @@ function changes(git: string, root: string, args: string[]) {
   if (fields.at(-1) === "") fields.pop();
   for (const name of fields)
     if (!name || name.startsWith("/") || name.split("/").includes("..")) return;
-  return diffEntries(fields);
+  return diffEntries(fields, submodules);
 }
 
-export function diffPaths(git: string, root: string, diff: Diff) {
+export function diffPaths(
+  git: string,
+  root: string,
+  diff: Diff,
+  submodules: string[] = [],
+) {
   const { baseRevision, headRevision } = diff;
-  if (diff.kind !== "working_tree")
-    return changes(git, root, [baseRevision + ".." + headRevision])?.map(
-      ([name]) => name,
-    );
-  const staged = changes(git, root, ["--cached", baseRevision]);
+  if (diff.kind !== "working_tree") {
+    const range = [baseRevision + ".." + headRevision];
+    return changes(git, root, range, submodules)?.map(([name]) => name);
+  }
+  const indexed: string[] = [];
+  const staged = changes(git, root, ["--cached", baseRevision], indexed);
   const current = changes(git, root, [baseRevision]);
   if (!staged || !current) return;
+  // A staged gitlink may have been removed or replaced on disk.
+  for (const name of indexed)
+    if (inventoryEntry(root, join(root, name))?.isDirectory())
+      submodules.push(name);
   // A deletion and an untracked replacement can share a name. Filter them
   // independently so skipping a symlink cannot erase the deleted file.
   const files = [...worktreeDiff(staged, current)];
@@ -182,8 +198,10 @@ export async function captureTarget(
   if (root) {
     try {
       if (diff) {
-        scopes.diffPaths = diffPaths(git, root, diff);
+        const submodules: string[] = [];
+        scopes.diffPaths = diffPaths(git, root, diff, submodules);
         if (!scopes.diffPaths) return;
+        if (submodules.length) scopes.submodules = submodules;
       }
       if (!live || (!diff && digest === cleanWorktreeDigest)) {
         Object.assign(

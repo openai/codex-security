@@ -33,6 +33,16 @@ test('truncation drops only the first half of a split surrogate pair', () => {
   assert.equal(plain(unpaired + 'x', 200), unpaired);
 });
 
+test('the job summary keeps long lists of submodule names intact', () => {
+  const paths = Array.from({length: 80}, (_, i) => `vendor/${'a'.repeat(48)}/lib-${i}`);
+  const note = `Changes inside submodules were not reviewed: ${paths.join(', ')}.`;
+  assert.ok(note.length > 4000);
+  assert.ok(summarize({scopeLimitations:[note]}).includes(note));
+  const tooLong = summarize({scopeLimitations:[note.repeat(16)]});
+  assert.doesNotMatch(tooLong, /vendor\//);
+  assert.match(tooLong, /Omitted from this summary:.*scope limitations: 1/);
+});
+
 test('an exact byte fit keeps the whole scope note, and a larger one is counted as omitted', () => {
   const limitations = Array<string>(14).fill('x'.repeat(4000));
   const render = (last: string) => summarize({scopeLimitations: [...limitations, last]});

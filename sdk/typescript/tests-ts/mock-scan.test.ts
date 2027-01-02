@@ -488,6 +488,40 @@ test("mock scans bind committed diff and working-tree snapshots", async () => {
   }
 });
 
+test("change scans report submodules they did not review", async () => {
+  const { root, repository, client } = await fixture();
+  try {
+    const git = initHistory(root, repository);
+    const paths = ["vendor/lib", "vendor/skipped"];
+    for (const path of paths)
+      await mkdir(join(repository, path), { recursive: true });
+    for (const change of ["Add", "Move"]) {
+      const commit = git("rev-parse", "HEAD");
+      for (const path of paths)
+        git("update-index", "--add", "--cacheinfo", `160000,${commit},${path}`);
+      git("commit", "-m", `${change} submodules`);
+    }
+    const gap = "Changes inside submodules were not reviewed: vendor/lib.";
+    for (const base of ["HEAD~1", "HEAD"]) {
+      const warnings: string[] = [];
+      const { manifest, reportPath } = await client.run(repository, {
+        mock: true,
+        target: DiffTarget.refs({ base }),
+        excludePaths: ["vendor/skipped"],
+        onWarning: (message) => warnings.push(message),
+      });
+      expect(manifest.scan.status).toBe("completed");
+      const changed = base !== "HEAD";
+      expect(warnings).toEqual(changed ? [gap] : []);
+      const { limitations = [] } = manifest.scan.scope;
+      expect(limitations.includes(gap)).toBe(changed);
+      expect((await readFile(reportPath, "utf8")).includes(gap)).toBe(changed);
+    }
+  } finally {
+    await client.close();
+  }
+});
+
 test.each(["abort", "close", "timeout"] as const)(
   "stopping mock generation via %s records its terminal outcome",
   async (stop) => {

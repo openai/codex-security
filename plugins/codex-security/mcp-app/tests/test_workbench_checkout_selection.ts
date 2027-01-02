@@ -178,6 +178,83 @@ for (const [destination, missing] of [
     },
   );
 
+function changedSubmodules(root: string, diff = working) {
+  const names: string[] = [];
+  assert.ok(diffPaths(gitPath, root, diff, names));
+  return names;
+}
+
+test("diffs name submodules that moved, even when Git ignores them", async (t) => {
+  const { root, git } = await checkout(t);
+  const pin = (path: string, commit: string) =>
+    git("update-index", "--add", "--cacheinfo", `160000,${commit},${path}`);
+  const commit = (message: string) => {
+    git("commit", "--no-gpg-sign", "-qm", message);
+    return git("rev-parse", "HEAD").trim();
+  };
+  writeFileSync(
+    join(root, ".gitmodules"),
+    '[submodule "lib"]\n\tpath = vendor/lib\n\turl = ../lib.git\n\tignore = all\n',
+  );
+  git("add", ".gitmodules");
+  const first = git("rev-parse", "HEAD").trim();
+  for (const name of ["vendor/lib", "vendor/same", "vendor/removed"])
+    pin(name, first);
+  const baseRevision = commit("add submodules");
+  pin("vendor/lib", baseRevision);
+  pin("vendor/new", first);
+  git("update-index", "--force-remove", "vendor/removed");
+  const names = ["vendor/lib", "vendor/new"];
+  for (const name of names) mkdirSync(join(root, name), { recursive: true });
+  assert.deepEqual(
+    changedSubmodules(root, { ...working, baseRevision }),
+    names,
+  );
+  rmSync(join(root, "vendor/new"), { recursive: true });
+  assert.deepEqual(changedSubmodules(root), ["vendor/lib"]);
+  rmSync(join(root, "vendor/lib"), { recursive: true });
+  writeFileSync(join(root, "vendor/lib"), "replacement");
+  assert.deepEqual(changedSubmodules(root), []);
+  const headRevision = commit("move submodules");
+  const range = { kind: "range", baseRevision, headRevision };
+  assert.deepEqual(changedSubmodules(root, range), names);
+  assert.deepEqual(diffPaths(gitPath, root, range), []);
+  assert.deepEqual(changedSubmodules(root), []);
+});
+
+test(
+  "submodule warnings preserve raw bytes and distinguish paths",
+  linux,
+  async (t) => {
+    const { root, git } = await checkout(t);
+    const { submoduleGap } = await importSource(
+      "src/workbench/scan-contract.ts",
+    );
+    const id = git("rev-parse", "HEAD").trim();
+    const path = Buffer.from([0x78, 0xff]);
+    mkdirSync(Buffer.concat([Buffer.from(root + "/"), path]));
+    execFileSync(gitPath, ["update-index", "-z", "--index-info"], {
+      cwd: root,
+      env: gitFixtureEnv(),
+      input: Buffer.concat([
+        Buffer.from(`160000 ${id}\t`),
+        path,
+        Buffer.from([0]),
+      ]),
+    });
+    const ambiguous = ["comma, name", "line\nbreak", '"x\\udcff"'];
+    for (const name of ambiguous) {
+      mkdirSync(join(root, name));
+      git("update-index", "--add", "--cacheinfo", `160000,${id},${name}`);
+    }
+    const submodules = changedSubmodules(root);
+    const gap = submoduleGap(JSON.stringify({ submodules }), []);
+    assert.ok(gap.isWellFormed());
+    for (const name of ambiguous) assert.ok(gap.includes(JSON.stringify(name)));
+    assert.ok(gap.includes(JSON.stringify("x\udcff")));
+  },
+);
+
 test("unborn snapshots follow case-only changes to indexed paths", async (t) => {
   const { root, git } = await checkout(t);
   git("checkout", "--quiet", "--orphan", "fresh");

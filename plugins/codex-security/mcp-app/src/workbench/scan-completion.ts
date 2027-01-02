@@ -55,6 +55,7 @@ import { timestamp } from "./deep-workers";
 import { canPreviewFindings } from "./finding-page";
 import { remediationReason } from "./scan-availability";
 import { scanContext } from "./scan-context";
+import { submoduleGap } from "./scan-contract";
 import {
   requireClaim,
   requireModelOwner,
@@ -340,6 +341,10 @@ async function sealScanLocked(
             findingScope,
             recoverUnsealed: scan.mode !== "deep",
             requireDependencyChainReview: !!scan.include_dependencies && !stop,
+            coverageGap: submoduleGap(
+              scan.source_scopes_json ?? null,
+              binding.scope.excludePaths ?? [],
+            ),
             allowMissingWriteups: true,
             draftDocuments,
           }
