@@ -110,12 +110,14 @@ try {
     await check(t, testWorkerCancellation, "worker cancellation");
     await check(t, testWorkerTerminalEvents);
     await check(t, testDraftSubmissionLimit);
-    for (const mode of ["completed", "capped", "profiled cap"] as const) {
-      await check(
-        t,
-        () => testWorkerShutdown(mode),
-        `worker shutdown (${mode})`,
-      );
+    for (const mode of ["completed", "capped"] as const) {
+      for (const profiled of [false, true]) {
+        await check(
+          t,
+          () => testWorkerShutdown(mode, profiled),
+          `worker shutdown (${mode}, ${profiled ? "profile" : "no profile"})`,
+        );
+      }
     }
     if (process.platform !== "win32") {
       await check(t, testStreamTerminationWithoutTerminalEventFails);
@@ -956,10 +958,16 @@ async function testRuntimeSnapshotReadRetry() {
 }
 
 async function testReportOnlyComparison() {
-  return withWorkerFixture(async (fixture, _promptPath, workingDirectory) => {
+  const fixture = await fakeCodexFixture();
+  let worker: ChildProcess | undefined;
+  const restore = mockWorkerSpawn(fixture.executablePath, (child) => {
+    worker = child;
+  });
+  try {
     const executor = new CodexSdkWorkerExecutor({
       model: "fixture-model",
       reasoningEffort: "high",
+      deepScanConfig: DEFAULT_DEEP_SCAN_SETTINGS,
       parentSandbox: trustedParentSandbox,
       artifactContext: {
         pluginRoot: fixture.root,
@@ -967,16 +975,18 @@ async function testReportOnlyComparison() {
         scanId: "fixture-scan",
       },
     });
-    const input = "Compare the two supplied reports.";
+    const input = "Compare the two supplied reports. COMPLETE_THEN_HANG";
     const onThreadStarted = mock.fn();
     const onUsage = mock.fn();
     const response = await executor.compareFindings(
       input,
-      workingDirectory,
+      fixture.root,
       new AbortController().signal,
       { type: "object", properties: { reviews: { type: "array" } } },
       { attemptId: "fixture-comparison", onThreadStarted, onUsage },
     );
+    assert.ok(worker);
+    assert.notEqual(worker.exitCode ?? worker.signalCode, null);
     assert.equal(
       onThreadStarted.mock.calls[0]?.arguments[0],
       "fixture-thread-id",
@@ -1038,7 +1048,10 @@ async function testReportOnlyComparison() {
     const server = JSON.parse(effective.stdout);
     assert.equal(server.enabled, false);
     assert.equal(server.transport.command, "fixture-command");
-  });
+  } finally {
+    worker?.kill("SIGKILL");
+    restore();
+  }
 }
 
 async function testOpenAiCredentialsReachWorker() {
@@ -2771,10 +2784,10 @@ async function testStreamTerminationWithoutTerminalEventFails() {
 }
 
 async function testWorkerShutdown(
-  mode: "completed" | "capped" | "profiled cap",
+  mode: "completed" | "capped",
+  profiled: boolean,
 ) {
-  const profiled = mode !== "capped";
-  const capped = mode !== "completed";
+  const capped = mode === "capped";
   const fixture = await fakeCodexFixture();
   const deep = path.join(fixture.root, "worker.toml");
   await writeFile(
@@ -2823,11 +2836,11 @@ async function testWorkerShutdown(
       });
   try {
     const result = await Promise.race([execution, deadline.promise]);
-    controller.abort("canceled siblings");
     assert.ok(worker);
     assert.notEqual(worker.exitCode ?? worker.signalCode, null);
     if (process.platform !== "win32")
       assert.equal(worker.signalCode, "SIGKILL");
+    controller.abort("canceled siblings");
     const { argv } = await readJson(fixture.markerPath);
     if (profiled) assertFlagPair(argv, "--profile", "completion_fixture");
     else assert.ok(!argv.includes("--profile"));

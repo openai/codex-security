@@ -229,13 +229,14 @@ async function* execute(options, args, input, signal) {
   const scheduleKill = () => {
     force ??= setTimeout(() => {
       if (running()) child.kill("SIGKILL");
-      // Descendants can keep the pipes open after the worker exits.
       lines.close();
       child.stdin.destroy();
       child.stdout.destroy();
       child.stderr.destroy();
     }, 1_000);
   };
+  // Descendants can keep pipes open between exit and close, even on failure.
+  child.once("exit", scheduleKill);
   if (signal?.aborted) scheduleKill();
   else signal?.addEventListener("abort", scheduleKill, { once: true });
   child.stdin.end(input);

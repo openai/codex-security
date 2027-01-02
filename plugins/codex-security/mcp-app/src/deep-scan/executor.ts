@@ -28,7 +28,7 @@ import {
   sep,
   win32,
 } from "node:path";
-import { Codex, type CyberAccessProgram } from "@openai/codex-sdk";
+import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { readCodexSessionTurn } from "../../../scripts/codex_session.mjs";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import {
@@ -558,15 +558,6 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         request.kind === "compare"
           ? request.prompt
           : await fs.readFile(request.promptPath, "utf8");
-      const codexOptions = {
-        codexPathOverride: executablePathForSpawn(executable.path),
-        env: childEnv,
-        // Codex exec reads CODEX_API_KEY; the SDK maps apiKey to that variable.
-        // Keep native credentials unless the worker has no configured account.
-        ...(preflight.useOpenAiApiKey ? { apiKey: openAiApiKey } : {}),
-        // Raw overrides preserve literal filesystem and MCP keys.
-        configOverrides: launch.configOverrides,
-      };
       let nativeProfile = runtimeSettings.nativeProfile;
       if (runtimeSettings.profileOverlay) {
         const profile = await createTemporaryProfile(
@@ -579,17 +570,17 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         removeOverlay = profile.cleanup;
       }
       const limit = artifactServer && config?.stopAfterConsecutiveErrors;
-      // The SDK iterator sends SIGTERM without waiting. A capped worker must
-      // exit before another attempt can resume its thread and reuse its output.
-      const useSdk = nativeProfile === undefined && !limit;
-      const codex = useSdk
-        ? new Codex(codexOptions)
-        : createCodexProfileClient({
-            ...codexOptions,
-            profileName: nativeProfile,
-          });
-      // Only the SDK defaults missing cache writes to zero without marking them.
-      const readUsage = (value: unknown) => workerTokenUsage(value, useSdk);
+      // Every worker can stop reading at turn.completed. The native adapter
+      // reaps the child on iterator return even when it ignores SIGTERM.
+      const codex = createCodexProfileClient({
+        codexPathOverride: executablePathForSpawn(executable.path),
+        env: childEnv,
+        profileName: nativeProfile,
+        // Keep native credentials unless the worker has no configured account.
+        ...(preflight.useOpenAiApiKey ? { apiKey: openAiApiKey } : {}),
+        // Raw overrides preserve literal filesystem and MCP keys.
+        configOverrides: launch.configOverrides,
+      });
       const threadOptions = {
         ...(this.modelSettings.model
           ? { model: this.modelSettings.model }
@@ -672,7 +663,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               turnId = event.turn_id;
             if (event.type === "turn.completed") {
               try {
-                await request.onUsage?.(readUsage(event.usage), turnId);
+                await request.onUsage?.(workerTokenUsage(event.usage), turnId);
               } catch {
                 // Retaining optional usage must not change turn acceptance.
               }
@@ -736,7 +727,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           // A stopped turn has no final usage. Preserve any usage already observed.
           ...(draftSubmissionFailure
             ? { draftSubmissionFailure }
-            : { usage: readUsage(turn.usage) }),
+            : { usage: workerTokenUsage(turn.usage) }),
           ...(diagnostics.length > 0 && { diagnostics }),
         };
       } catch (error) {
