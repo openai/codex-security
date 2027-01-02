@@ -131,13 +131,16 @@ export async function readRolloutUsage(
   const started = new Set<string>();
   const open = new Set<string>();
   const closed = new Set<string>();
-  const measured = new Set<string>();
+  const measured = new Map<string, Tokens | undefined>();
   const failed = new Set<string>();
   let boundary = false;
   let directControl = false;
   let current: unknown;
   let completionMeasured = false;
   let receipts: Tokens | undefined;
+  // Late receipts count toward the scan, but only this turn's responses
+  // can match a prefix of its cumulative counter.
+  let turnReceipts = emptyTokens();
   let observed = emptyTokens();
 
   // The requested completion turn can finish after the recorded end time.
@@ -146,7 +149,7 @@ export async function readRolloutUsage(
     time > completedAt &&
     (completedTurnId === undefined || turn !== completedTurnId);
   function measure(turn: unknown, time: bigint) {
-    if (typeof turn === "string") measured.add(turn);
+    if (typeof turn === "string") measured.set(turn, undefined);
     if (time < startedAt) return;
     if (completedTurnId !== undefined && turn === completedTurnId)
       completionMeasured = true;
@@ -174,14 +177,27 @@ export async function readRolloutUsage(
         legacy.replayReceipt(usage);
       return;
     }
+    responseIds.add(id);
+    // A late receipt matching a completed legacy turn was already billed.
+    // It must not replace the current turn's unrelated counter.
+    if (typeof turn === "string" && turn !== current) {
+      const prior = measured.get(turn);
+      if (prior && tokenFields.every((key) => prior[key] === usage[key])) {
+        measure(turn, time);
+        return;
+      }
+    }
     const responses = (receipts ??= emptyTokens());
     if (current == null) {
       current = turn;
       if (typeof turn === "string") open.add(turn);
     }
-    responseIds.add(id);
+    const cumulative = usageCounts(payload.thread_token_usage);
+    const sameTurn = typeof turn === "string" && turn === current;
     legacy.receipt(
       usage,
+      sameTurn ? turnReceipts : undefined,
+      cumulative,
       time < startedAt && isRecord(payload.usage) ? payload.usage : undefined,
     );
     addTokens(observed, usage);
@@ -194,15 +210,14 @@ export async function readRolloutUsage(
     if (turnUsage && tokenFields.some((key) => turnUsage[key] > observed[key]))
       warnings.add("token_record_incomplete");
     addTokens(responses, usage);
+    if (sameTurn) addTokens(turnReceipts, usage);
     if (
       resumeOwner &&
-      typeof turn === "string" &&
-      turn === current &&
+      sameTurn &&
       started.has(turn) &&
       (open.size > (open.has(turn) ? 1 : 0) || failed.size)
     ) {
       // A matching thread total accounts for work left open or failed on resume.
-      const cumulative = usageCounts(payload.thread_token_usage);
       if (
         cumulative &&
         tokenFields.every(
@@ -283,8 +298,10 @@ export async function readRolloutUsage(
         turn !== current
       )
         break;
-      legacy.finishTurn(receipts);
+      const delta = legacy.finishTurn(receipts, turnReceipts);
+      if (delta && typeof current === "string") measured.set(current, delta);
       receipts = undefined;
+      turnReceipts = emptyTokens();
       if (turn !== current) observed = emptyTokens();
       current = turn;
       if (typeof turn !== "string" || !turn || time === undefined)
@@ -347,7 +364,7 @@ export async function readRolloutUsage(
         measure(current, time);
     }
   }
-  legacy.finishTurn(receipts);
+  legacy.finishTurn(receipts, turnReceipts);
   if (!boundary) warnings.add("thread_ownership_unavailable");
   else if (result.tokensUpdatedAt === undefined && !directControl) {
     warnings.add("token_usage_unavailable");

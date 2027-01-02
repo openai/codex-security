@@ -210,6 +210,104 @@ test("rollout ownership, response receipts and late legacy classifications match
     );
   }
 
+  // A worker's last response may never get a matching legacy counter.
+  const inherited = usage(100, 20, 0);
+  const paired = { ...usage(110, 23, 2), output_tokens: 4, total_tokens: 114 };
+  const continuation = {
+    ...usage(30, 8, 4),
+    output_tokens: 4,
+    total_tokens: 34,
+  };
+  const tail = (turn: string, thread_token_usage = continuation) =>
+    receipt(turn, {
+      response_id: "tail",
+      usage: usage(20, 5, 2),
+      thread_token_usage,
+    });
+  const next = { ...usage(140, 29, 5), output_tokens: 8, total_tokens: 148 };
+  const pairedReceipt = receipt(later, { usage: first });
+  const prefix = [pairedReceipt, counter(paired)];
+  for (const events of [
+    [...prefix, tail(later), tail(later)],
+    [...prefix.toReversed(), tail(later)],
+    [pairedReceipt, tail(later), counter(paired)],
+    [...prefix, tail(later), counter(paired)],
+  ]) {
+    await check(
+      [
+        fork,
+        counter(inherited),
+        ...turn(later, events),
+        ...turn("next", [counter(next)]),
+      ],
+      tokens(40, 6, 46, 9, 5),
+      [],
+      { parentThreadId: "parent" },
+    );
+  }
+
+  // Both receipts count, but the earlier turn cannot supply the prefix
+  // of the later turn's snapshot even when the token counts match.
+  const late = receipt(earlier, { usage: first });
+  const mixed = [
+    late,
+    receipt(later, {
+      usage: first,
+      turn_token_usage: first,
+      thread_token_usage: {
+        ...usage(20, 6, 4),
+        output_tokens: 4,
+        total_tokens: 24,
+      },
+    }),
+  ];
+  for (const events of [
+    mixed,
+    mixed.toReversed(),
+    // A late receipt also cannot hide a genuine same-turn prefix or
+    // undo the adjustment once the matching tail has arrived.
+    [pairedReceipt, late, tail(later)],
+    [pairedReceipt, tail(later), late],
+  ]) {
+    await check(
+      [
+        fork,
+        counter(inherited),
+        ...turn(later, [counter(paired), ...events]),
+        ...turn("next", [counter(next)]),
+      ],
+      tokens(50, 8, 58, 12, 7),
+      [],
+      { parentThreadId: "parent" },
+    );
+  }
+
+  // A late response from another turn or a thread reset cannot extend
+  // this snapshot. The following counter still adds its entire delta.
+  for (const other of [tail(earlier), tail(later, usage(20, 5, 2))]) {
+    await check(
+      [
+        fork,
+        counter(inherited),
+        ...turn(later, [...prefix, other]),
+        ...turn("next", [counter(next)]),
+      ],
+      tokens(60, 8, 68, 14, 7),
+      [],
+      { parentThreadId: "parent" },
+    );
+  }
+
+  // A late confirmation of a billed turn must not displace the next one.
+  await check(
+    [
+      meta,
+      ...turn("one", [counter(first)]),
+      ...turn("two", [counter(second), receipt("one", { usage: first })]),
+    ],
+    tokens(40, 4, 44, 8, 7),
+  );
+
   // The same counter can accompany a known response replay on restart.
   const original = receipt("one", { usage: first });
   const replay = [original, freshCounter(first)];

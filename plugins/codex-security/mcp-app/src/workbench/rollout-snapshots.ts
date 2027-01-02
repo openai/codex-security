@@ -89,9 +89,10 @@ export class LegacyCounters {
   // Only legacy turns leave input available for later cache classification.
   private completedUncached = 0;
   private firstReplayCounter = true;
-  private receiptOnly = true;
   private pending?: ReceiptBaseline;
-  private candidate?: ReceiptBaseline;
+  private prefixes: Tokens[] | undefined = [];
+  // A real snapshot supersedes the receipt-only baseline.
+  private candidate?: ReceiptBaseline | null;
   private replayed?: Tokens;
 
   constructor(private result: RolloutUsage) {}
@@ -102,18 +103,39 @@ export class LegacyCounters {
 
   // Native thread totals can include compaction or exclude an inherited
   // prefix. Extend the legacy baseline by individual response increments.
-  receipt(usage: Tokens, prefix?: Record<string, unknown>) {
-    if (!this.receiptOnly) return;
-    const candidate = (this.candidate ??= {
+  receipt(
+    usage: Tokens,
+    responses: Tokens | undefined,
+    cumulative: Tokens | undefined,
+    prefix?: Record<string, unknown>,
+  ) {
+    // A counter may precede or follow the responses it covers. Keep only
+    // prefixes followed by a continuation without a reset in this turn.
+    if (responses?.totalTokens) {
+      if (
+        cumulative &&
+        cumulative.inputTokens >= responses.inputTokens + usage.inputTokens &&
+        cumulative.outputTokens >= responses.outputTokens + usage.outputTokens
+      )
+        this.prefixes?.push({ ...responses });
+      else if (this.prefixes) this.prefixes.length = 0;
+    }
+    if (this.candidate === null) return;
+    this.extend(usage, prefix);
+  }
+
+  private extend(usage: Tokens, prefix?: Record<string, unknown>) {
+    const candidate = this.candidate ?? {
       counts: { ...(this.pending?.counts ?? this.previous) },
       prefixMissing: this.pending?.prefixMissing ?? this.prefixMissing,
-    });
+    };
+    this.candidate = candidate;
     if (
       tokenFields.some(
         (key) => !Number.isSafeInteger(candidate.counts[key] + usage[key]),
       )
     ) {
-      this.receiptOnly = false;
+      this.candidate = null;
       return;
     }
     addTokens(candidate.counts, usage);
@@ -125,15 +147,16 @@ export class LegacyCounters {
   }
 
   compacted() {
+    this.prefixes = undefined;
     this.pending = undefined;
-    this.receiptOnly = false;
+    this.candidate = null;
   }
 
   replayReceipt(usage: Tokens) {
     this.replayed = usage;
   }
 
-  finishTurn(receipts?: Tokens) {
+  finishTurn(receipts: Tokens | undefined, responses: Tokens) {
     // Suppress a matching same-turn replay without hiding fresh increments.
     const replay = this.replayed;
     if (
@@ -143,9 +166,19 @@ export class LegacyCounters {
     )
       receipts ??= emptyTokens();
     this.replayed = undefined;
-    if (this.receiptOnly && this.candidate) this.pending = this.candidate;
+    // Advance only by the responses missing from the last real snapshot.
+    if (
+      this.prefixes?.some((p) =>
+        tokenFields.every((key) => p[key] === this.current[key]),
+      )
+    ) {
+      const tail = { ...responses };
+      for (const key of tokenFields) tail[key] -= this.current[key];
+      this.extend(tail);
+    }
+    this.prefixes = [];
+    if (this.candidate) this.pending = this.candidate;
     this.candidate = undefined;
-    this.receiptOnly = true;
     addTokens(this.result.tokens, receipts ?? this.current);
     if (!receipts) {
       this.completedUncached += uncachedInput(this.current);
@@ -153,7 +186,9 @@ export class LegacyCounters {
         this.result.warnings.add("token_breakdown_unavailable");
     }
     this.ambiguous = false;
+    const delta = this.current;
     this.current = emptyTokens();
+    if (!receipts && delta.totalTokens) return delta;
   }
 
   // Whether this event measured a turn, even for a zero or pre-scan delta.
@@ -172,7 +207,7 @@ export class LegacyCounters {
       this.previous = emptyTokens();
       this.firstReplayCounter = false;
     }
-    this.receiptOnly = false;
+    this.candidate = null;
     // A real counter in the same turn wins in either event order. A
     // subsequent reset may also put the counter below the inferred total.
     const pending = this.pending;
