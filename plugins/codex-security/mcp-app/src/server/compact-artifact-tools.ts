@@ -75,7 +75,7 @@ export interface CompactArtifactToolOptions {
 const draftTool = [
   "record_codex_security_scan_draft",
   scanDraftInputSchema,
-  "Record Codex Security Scan Draft",
+  "Save scan draft",
 ] as const;
 
 const semanticFindingGuidance =
@@ -115,7 +115,7 @@ export function registerCompactArtifactTools(
   tools.write(
     "prepare_codex_security_review_items",
     prepareReviewItemsInputSchema,
-    "Prepare Codex Security Review Items",
+    "Prepare review items",
     "Generate the changed-file inventory for a diff scan.",
     phaseHandler(prepareCodexSecurityReviewItems, "diff"),
   );
@@ -123,7 +123,7 @@ export function registerCompactArtifactTools(
   tools.read(
     "list_codex_security_review_items",
     reviewItemsReaderInputSchema,
-    "List Codex Security Review Items",
+    "List review items",
     "Read one page of the diff or Deep scan discovery inventory.",
     phaseHandler(listCodexSecurityReviewItems),
   );
@@ -131,7 +131,7 @@ export function registerCompactArtifactTools(
   tools.write(
     "record_codex_security_discovery_candidates",
     workbenchDiscoveryCandidatesInputSchema,
-    "Record Codex Security Discovery Candidates",
+    "Record potential findings",
     "Normalize and replace the selected diff scan's candidates.",
     phaseHandler(
       (context, input) =>
@@ -143,7 +143,7 @@ export function registerCompactArtifactTools(
   tools.read(
     "list_codex_security_candidates",
     workbenchListCodexSecurityCandidatesInputSchema,
-    "List Codex Security Candidates",
+    "List potential findings",
     "Read one page of diff or Deep scan discovery candidates.",
     phaseHandler((context, input) =>
       listCodexSecurityCandidates(input, context),
@@ -153,7 +153,7 @@ export function registerCompactArtifactTools(
   tools.write(
     "record_codex_security_candidate_validations",
     candidateValidationsInputSchema,
-    "Record Codex Security Candidate Validations",
+    "Record validation results",
     "Record the diff or Deep scan candidate validation results.",
     phaseHandler(recordCodexSecurityCandidateValidations),
   );
@@ -161,7 +161,7 @@ export function registerCompactArtifactTools(
   tools.write(
     "record_candidate_attack_paths",
     candidateAttackPathsInputSchema,
-    "Record Codex Security Candidate Attack Paths",
+    "Record attack paths",
     "Record the diff or Deep scan candidate attack-path results.",
     phaseHandler(recordCodexSecurityCandidateAttackPaths),
   );
@@ -204,7 +204,7 @@ export function registerCompactArtifactTools(
   tools.read(
     "get_codex_security_completed_scan",
     completedScanInputSchema,
-    "Get Completed Codex Security Scan",
+    "Get completed scan",
     "Read the selected scan's sealed canonical documents and saved supplemental validation.",
     compact(async (input, extra) => {
       const context = await scanContext(input, options, "read", extra);
@@ -221,7 +221,7 @@ export function registerCompactArtifactTools(
   tools.write(
     "save_codex_security_artifact",
     saveArtifactInputSchema,
-    "Save Codex Security Artifact",
+    "Save scan artifact",
     "Save a supplemental document or evidence file with temporary or persistent storage. Use scanId for a running scan, or targetPath for standalone documents and shared threat models. Omit path/content/sourcePath to prepare and return the selected directory. Otherwise provide a portable relative path under artifacts/, findings/ or hardening/ (or threatmodel.md for a standalone model) and either exact text content or a sourcePath inside the returned temporary directory. Scan threatmodel.md is host-generated from semantic drafts; canonical scan files and recovery checkpoints use the existing typed scan tools. Does not edit completed scans or source/configuration files.",
     compact(async (input, extra) =>
       saveCodexSecurityArtifact(
@@ -234,7 +234,7 @@ export function registerCompactArtifactTools(
   tools.read(
     "read_codex_security_artifact",
     readArtifactInputSchema,
-    "Read Codex Security Artifact",
+    "Read scan artifact",
     "Read a saved supplemental artifact from temporary or persistent storage, including after an MCP restart. Use the same scanId or standalone targetPath, storage and relative path used to save it. A scan's host-generated model is threatmodel.md; standalone legacy threat_model.md remains readable.",
     compact(async (input, extra) =>
       readCodexSecurityArtifact(

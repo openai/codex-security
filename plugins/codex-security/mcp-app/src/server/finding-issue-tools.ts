@@ -74,14 +74,14 @@ export function registerFindingIssueTools(
   modelTools.read(
     "get_codex_security_finding_issues",
     sourceSchema,
-    "Get Codex Security Finding Issues",
+    "Get issues linked to findings",
     "Validate a sealed scan and read saved issue associations for its findings at the exact destination, including associations from earlier scan occurrences. Saved receipts are duplicate candidates; verify them through the provider before reusing an issue. Does not contact providers or require local scan history.",
     (input) => execute("inspect", input),
   );
   modelTools.write(
     "record_codex_security_finding_issues",
     sourceSchema.extend({ receipts: z.array(receiptSchema) }),
-    "Record Codex Security Finding Issues",
+    "Link issues to findings",
     "Validate a sealed scan and save receipts for accepted provider creates or updates, or verified issue reuse, in the shared local issue history. Record the returned identity immediately; repeat the same receipt with readback status after an optional provider read. A failed read or local save does not undo an accepted write or authorize another create. Does not contact providers or modify the scan bundle.",
     (input) => execute("record", input),
   );

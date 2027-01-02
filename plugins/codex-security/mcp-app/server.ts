@@ -470,7 +470,7 @@ export function createCodexSecurityServer(): McpServer {
   const server = new McpServer(
     {
       name: "codex-security",
-      title: "Codex Security",
+      title: "Daybreak",
       version: MCP_APP_VERSION,
     },
     {
@@ -513,7 +513,7 @@ export function createCodexSecurityServer(): McpServer {
       topic: z.enum(skillRuntimeTopics),
       clientSurface: z.enum(["desktop", "headless"]).optional(),
     }),
-    "Read Codex Security workflow instructions",
+    "Read workflow instructions",
     "Read the installed instructions for a workflow on this host. For scan setup, pass desktop only when the client identifies itself as the Codex desktop app.",
     async ({ topic, clientSurface }) => {
       const text = await readSkillRuntimeInstructions(PLUGIN_ROOT, topic, {
@@ -525,7 +525,7 @@ export function createCodexSecurityServer(): McpServer {
   server.registerTool(
     "get_codex_security_daybreak_access",
     {
-      title: "Check Codex Security Daybreak Access",
+      title: "Check Daybreak access",
       description:
         "Check this ChatGPT account's Daybreak access and available Daybreak programs. This check is advisory and never authorizes or blocks a scan. Skip it for Amazon Bedrock scans: it does not check AWS model access or access to local CLI results.",
       inputSchema: z.strictObject({}),
@@ -543,7 +543,7 @@ export function createCodexSecurityServer(): McpServer {
           : "";
       return scanActionResult(
         access,
-        `Codex Security Daybreak access: status=${access.status}; programs=${access.programs.join(", ") || "none"}; checkedAt=${access.checkedAt}; stale=${access.stale}.${warning}`,
+        `Daybreak access: status=${access.status}; programs=${access.programs.join(", ") || "none"}; checkedAt=${access.checkedAt}; stale=${access.stale}.${warning}`,
       );
     },
   );
@@ -551,7 +551,7 @@ export function createCodexSecurityServer(): McpServer {
   modelTools.write(
     "start_codex_security_standard_scan",
     startHeadlessStandardScanSchema,
-    "Start or Join Codex Security Standard Scan",
+    "Start or join a standard scan",
     "Start or rejoin a Standard scan from its owning conversation. Returns the bound target, scope, progress and handoff token.",
     async (input, extra) => {
       const threadId = threadIdFromExtra(extra);
@@ -614,8 +614,8 @@ export function createCodexSecurityServer(): McpServer {
   modelTools.write(
     "start_codex_security_prompt_only_scan",
     startPromptOnlyScanSchema,
-    "Start Codex Security Prompt-Only Scan",
-    "Start or rejoin a Standard or diff Codex Security scan from its owning conversation. Use the returned authoritative scanId and scanDir. Standard and diff scans save progress checkpoints before their final semantic draft; the workbench writes the unsealed canonical artifacts. Complete the same scan once. Deep Scan uses start_codex_security_deep_scan instead.",
+    "Start a prompt-only scan",
+    "Start or rejoin a Standard or diff scan from its owning conversation. Use the returned authoritative scanId and scanDir. Standard and diff scans save progress checkpoints before their final semantic draft; the workbench writes the unsealed canonical artifacts. Complete the same scan once. Deep Scan uses start_codex_security_deep_scan instead.",
     async (input, extra) => {
       const { mode, diffTarget, scope, targetPath } = input;
       if (mode === "diff" && !diffTarget) {
@@ -648,8 +648,8 @@ export function createCodexSecurityServer(): McpServer {
   modelTools.nonIdempotentRead(
     "request_codex_security_user_input",
     requestUserInputSchema,
-    "Request Codex Security User Input",
-    "Fallback for interactive Codex Security workflows when the host-native request_user_input tool is unavailable. Presents one to three non-sensitive multiple-choice questions through standard MCP form elicitation and waits for the user's response. Never call this tool in headless, automation, or other non-interactive sessions.",
+    "Request user input",
+    "Fallback for interactive scan workflows when the host-native request_user_input tool is unavailable. Presents one to three non-sensitive multiple-choice questions through standard MCP form elicitation and waits for the user's response. Never call this tool in headless, automation, or other non-interactive sessions.",
     async ({ questions }, extra) => {
       const answer = await elicitUserInput(server, questions, extra.signal);
       return userInputToolResult(answer.status, answer.answers);
@@ -659,8 +659,8 @@ export function createCodexSecurityServer(): McpServer {
   appTools.nonIdempotentWrite(
     "open_codex_security_workspace",
     openSchema,
-    "Open Codex Security",
-    "App-only. Create a native Codex Security workspace with the target and requested standard, diff, or deep mode, or reopen one owned by this thread by passing only sessionId. Scope is inside targetPath; use '.' or omit scope for the whole target.",
+    "Open the scan workspace",
+    "App-only. Create a native scan workspace with the target and requested standard, diff, or deep mode, or reopen one owned by this thread by passing only sessionId. Scope is inside targetPath; use '.' or omit scope for the whole target.",
     async (input, extra) => {
       if (
         input.sessionId &&
@@ -689,7 +689,7 @@ export function createCodexSecurityServer(): McpServer {
       if (input.sessionId) {
         if (!threadId) {
           throw new Error(
-            "Thread metadata is required to create or reopen a Codex Security workspace.",
+            "Thread metadata is required to create or reopen a scan workspace.",
           );
         }
         workspace = await workbench("get-workspace", {
@@ -716,21 +716,18 @@ export function createCodexSecurityServer(): McpServer {
   appTools.read(
     "inspect_codex_security_target",
     targetInspectionSchema,
-    "Inspect Codex Security Target",
+    "Inspect scan target",
     "App-only. Validate a local target directory and derive its display and Git metadata without saving setup.",
     async ({ targetPath }) => {
       const target = await workbench("inspect-target", { targetPath });
-      return scanActionResult(
-        { target },
-        "Validated the local Codex Security target.",
-      );
+      return scanActionResult({ target }, "Validated the local scan target.");
     },
   );
 
   sharedTools.read(
     "inspect_codex_security_setup",
     setupInspectionSchema,
-    "Validate Codex Security Setup",
+    "Validate scan setup",
     "Resolve and validate the local target, scope, mode, and exact Git change set without saving setup. Deep Scan returns effective limits and their sources before model work; projectConfigPath must be explicitly selected by the user.",
     async ({ targetPath, scope, mode, diffTarget, projectConfigPath }) => {
       const selected = await projectSetup(
@@ -747,7 +744,7 @@ export function createCodexSecurityServer(): McpServer {
       });
       return scanActionResult(
         { setup },
-        "Validated the local Codex Security setup." + validationNotice(setup),
+        "Validated the local scan setup." + validationNotice(setup),
       );
     },
   );
@@ -755,7 +752,7 @@ export function createCodexSecurityServer(): McpServer {
   appTools.write(
     "submit_codex_security_setup",
     submissionSchema,
-    "Save Codex Security Setup",
+    "Save scan setup",
     "App-only. Validate and save bounded target, scope, mode, and optional context selections.",
     async ({
       sessionId,
@@ -789,7 +786,7 @@ export function createCodexSecurityServer(): McpServer {
   server.registerTool(
     "start_codex_security_scan",
     {
-      title: "Start Codex Security Scan",
+      title: "Start scan",
       description:
         "App-only. Create a scan record and its local artifact directory before Codex analysis begins.",
       inputSchema: startScanSchema,
@@ -899,7 +896,7 @@ export function createCodexSecurityServer(): McpServer {
   modelTools.write(
     "start_codex_security_deep_scan",
     startDeepScanSchema,
-    "Start or Join Codex Security Deep Scan",
+    "Start or join a deep scan",
     "Run or rejoin repeated Standard security scans and return their findings grouped by matching issue. Start with targetPath, or rejoin with scanId and any issued handoffClaimToken. The coordinator finalizes the parent even if this caller detaches. For an SDK-registered scan it returns the aggregate to the SDK for finalization. Follow the returned instructions for the authoritative scanId, scanDir, and manifestPath.",
     async (
       {
@@ -1225,13 +1222,13 @@ export function createCodexSecurityServer(): McpServer {
   modelTools.destructive(
     "cancel_codex_security_scan",
     scanSchema,
-    "Cancel Codex Security Scan",
+    "Cancel scan",
     "Stop a running scan from its owning Codex thread, prevent further progress or completion updates, and cancel any active Deep Scan SDK workers.",
     async ({ scanId }, extra) => {
       const threadId = threadIdFromExtra(extra);
       if (!threadId) {
         return toolErrorResult(
-          "Open the scan's continuation thread and try again, or cancel it from the Codex Security workbench.",
+          "Open the scan's continuation thread and try again, or cancel it from the scan workbench.",
         );
       }
       const canceled = await cancelSecurityScan(scanId, threadId);
@@ -1243,26 +1240,23 @@ export function createCodexSecurityServer(): McpServer {
   appTools.destructive(
     "cancel_codex_security_scan_from_app",
     scanSchema,
-    "Cancel Codex Security Scan From App",
-    "App-only. Stop a running scan from the native Codex Security workbench, prevent further progress or completion updates, and cancel any active Deep Scan SDK workers.",
+    "Cancel scan from the app",
+    "App-only. Stop a running scan from the native scan workbench, prevent further progress or completion updates, and cancel any active Deep Scan SDK workers.",
     async ({ scanId }) => cancelSecurityScan(scanId),
   );
 
   appTools.destructive(
     "recover_codex_security_scan_results",
     scanSchema,
-    "Recover Codex Security Scan Results",
+    "Recover scan results",
     "App-only. Validate and republish retained checkpoints for a failed, non-canceled scan, updating its artifacts, finding index, and counts.",
-    workbenchAction(
-      "recover-scan-results",
-      "Recovered retained Codex Security scan results.",
-    ),
+    workbenchAction("recover-scan-results", "Recovered saved scan results."),
   );
 
   appTools.write(
     "mark_codex_security_scan_handoff_delivered",
     handoffClaimSchema,
-    "Record Codex Security Handoff Delivery",
+    "Mark scan handoff as delivered",
     "App-only. Record that the launched scan instructions were delivered to Codex.",
     handoffAction("mark-handoff-delivered"),
   );
@@ -1270,7 +1264,7 @@ export function createCodexSecurityServer(): McpServer {
   appTools.write(
     "claim_codex_security_scan_handoff_delivery",
     { ...handoffClaimSchema, takeOverStale: z.boolean().optional() },
-    "Claim Codex Security Handoff Delivery",
+    "Claim scan handoff",
     "App-only. Save a scan handoff delivery claim before sending continuation instructions to Codex.",
     handoffAction("claim-handoff-delivery"),
   );
@@ -1278,7 +1272,7 @@ export function createCodexSecurityServer(): McpServer {
   appTools.write(
     "release_codex_security_scan_handoff_delivery",
     handoffClaimSchema,
-    "Release Codex Security Handoff Delivery",
+    "Release scan handoff claim",
     "App-only. Release a failed scan handoff delivery claim so the app can retry it.",
     handoffAction("release-handoff-delivery"),
   );
@@ -1286,7 +1280,7 @@ export function createCodexSecurityServer(): McpServer {
   appTools.write(
     "attach_codex_security_scan_continuation_thread",
     { ...handoffClaimSchema, threadId: z.string().trim().min(1).max(512) },
-    "Attach Codex Security Scan Thread",
+    "Link scan to conversation",
     "App-only. Save the local Codex thread created for a claimed scan handoff.",
     handoffAction("attach-scan-continuation-thread"),
   );
@@ -1294,14 +1288,14 @@ export function createCodexSecurityServer(): McpServer {
   appTools.write(
     "get_codex_security_scan",
     scanReadSchema,
-    "Get Codex Security Scan",
+    "Get scan details",
     "App-only. Read plugin-owned scan state for native Security monitoring without claiming a pending Codex handoff.",
     async ({ scanId, occurrenceId }) => {
       const context = await workbench("get-scan", { scanId, occurrenceId });
       const loadedId = asRecord(context.scan)?.scanId;
       return scanActionResult(
         context,
-        "Loaded Codex Security scan state.",
+        "Loaded scan state.",
         loadedId === scanId ? loadedId : undefined,
       );
     },
@@ -1310,34 +1304,31 @@ export function createCodexSecurityServer(): McpServer {
   appTools.read(
     "list_codex_security_scans",
     { scanId: scanSchema.scanId.optional(), ...lists.scans },
-    "List Codex Security Scans",
+    "List scans",
     "App-only. Search saved scans by full or partial ID or select an exact scanId. Sort by start time or folder name before paging. Bounded pages include the matching total.",
-    workbenchAction("list-scans", "Loaded Codex Security scan summaries."),
+    workbenchAction("list-scans", "Loaded scan summaries."),
   );
 
   appTools.read(
     "list_codex_security_global_findings",
     lists.globalFindings,
-    "List Codex Security Global Findings",
+    "List findings across scans",
     "App-only. Read the latest plugin-owned finding occurrence for each stable repository target and finding identity.",
-    workbenchAction(
-      "list-global-findings",
-      "Loaded Codex Security global findings.",
-    ),
+    workbenchAction("list-global-findings", "Loaded findings across scans."),
   );
 
   appTools.read(
     "list_codex_security_repositories",
     lists.repositories,
-    "List Codex Security Repositories",
+    "List repositories",
     "App-only. Read saved repository summaries. Sort by folder name or latest update before paging. Sorted results flag duplicate folder names and unavailable finding counts.",
-    workbenchAction("list-repositories", "Loaded Codex Security repositories."),
+    workbenchAction("list-repositories", "Loaded repositories."),
   );
 
   modelTools.write(
     "get_codex_security_scan_context",
     scanContextSchema,
-    "Get Codex Security Scan Context",
+    "Get scan context",
     "Load the authoritative target, mode, optional user context, artifact directory, live progress, and optional selected finding for a launched scan. For a remediation stage, pass the supplied occurrenceId, requestId and actionToken to read only its assigned finding. Providing a launch token records delivery. Loading a running Standard scan with its token from the owning conversation advances preflight to threat_model unless a finding was selected. Validated legacy finding details may be migrated.",
     async (
       { scanId, occurrenceId, requestId, actionToken, handoffClaimToken },
@@ -1396,7 +1387,7 @@ export function createCodexSecurityServer(): McpServer {
       let guidance =
         beganStandardReview === true
           ? standardAccessGuidance
-          : "Loaded Codex Security scan context.";
+          : "Loaded scan context.";
       const progress = asRecord(scan?.progress);
       const running = !occurrenceId && progress?.status === "running";
       if (running && progress.independentReviews)
@@ -1415,9 +1406,9 @@ export function createCodexSecurityServer(): McpServer {
   appTools.write(
     "rename_codex_security_scan",
     { ...scanSchema, name: z.string() },
-    "Rename Codex Security Scan",
+    "Rename scan",
     "App-only. Change the display name of a saved scan.",
-    workbenchAction("rename-scan", "Renamed Codex Security scan."),
+    workbenchAction("rename-scan", "Renamed the scan."),
   );
 
   const updateRunningScanContext = async (input: {
@@ -1434,14 +1425,14 @@ export function createCodexSecurityServer(): McpServer {
       context,
       typeof context.instructions === "string"
         ? context.instructions
-        : "Updated Codex Security scan context.",
+        : "Updated scan context.",
     );
   };
 
   modelTools.write(
     "update_codex_security_scan_context",
     scanContextUpdateSchema,
-    "Update Codex Security Scan Context",
+    "Update scan context",
     `Save context for a running scan or set its native investigation allowance. ${contextTiming}`,
     async (
       { scanId, userContext, handoffClaimToken, maxTimeMinutes },
@@ -1466,7 +1457,7 @@ export function createCodexSecurityServer(): McpServer {
   appTools.write(
     "update_codex_security_scan_context_from_app",
     appScanContextUpdateSchema,
-    "Update Codex Security Scan Context From App",
+    "Update scan context from the app",
     `App-only. Save context for this workspace and its running scan. ${contextTiming}`,
     async ({ scanId, userContext }) => {
       const current = await workbench("get-scan", { scanId });
@@ -1487,8 +1478,8 @@ export function createCodexSecurityServer(): McpServer {
   modelTools.write(
     "update_codex_security_scan_progress",
     progressSchema,
-    "Update Codex Security Scan Progress",
-    "Record a meaningful live scan phase or coverage milestone in the Codex Security workbench.",
+    "Update scan progress",
+    "Record a meaningful live scan phase or coverage milestone in the scan workbench.",
     async ({ scanId, handoffClaimToken, ...progress }, extra) => {
       const modelSettings = codexModelSettingsFromExtra(extra);
       const { scan, deepPreflight } = await workbench("update-progress", {
@@ -1504,7 +1495,7 @@ export function createCodexSecurityServer(): McpServer {
         { scan },
         deepPreflight === true
           ? "Deep Scan is still preparing. Discovery progress begins after its setup worker succeeds."
-          : "Updated Codex Security scan progress.",
+          : "Updated scan progress.",
       );
     },
   );
@@ -1512,7 +1503,7 @@ export function createCodexSecurityServer(): McpServer {
   modelTools.write(
     "complete_codex_security_scan",
     scanMutationSchema,
-    "Complete Codex Security Scan",
+    "Complete scan",
     "On a completed scan, call again only if the user explicitly asks to retry or refresh supplemental validation. Finalization only for new scans: validate and seal already-authored scan-manifest.json and findings.json, generate report.md, index findings, and mark the scan complete. For an app-backed running scan, scan-manifest.json is an unsealed draft and must omit scan.artifacts; this tool supplies the exact workbench timestamps, seal, artifact digests, and derived finding identities. Call only after those canonical files exist; this tool does not create missing artifacts or run skipped phases. If it fails, surface the exact error and stop the current response without retrying completion or returning a final, no-findings, structured, or benchmark response.",
     async ({ scanId, handoffClaimToken }, extra) => {
       try {
@@ -1533,7 +1524,7 @@ export function createCodexSecurityServer(): McpServer {
             ...completed,
             ...(validation ? { validation } : {}),
           }),
-          "Validated and indexed the completed Codex Security scan." +
+          "Validated and indexed the completed scan." +
             validationCompletionText(validation),
           scan?.scanId,
         );
@@ -1551,19 +1542,16 @@ export function createCodexSecurityServer(): McpServer {
       turnId: z.string().trim().min(1),
       turnStatus: z.enum(["completed", "interrupted", "failed"]),
     },
-    "Finalize Codex Security Scan Usage",
+    "Finalize scan usage",
     "App-only. Record final measured usage after the scan's completion turn has finished. Pass the exact thread and turn returned in usage.completion; do not call while that turn is running.",
-    workbenchAction(
-      "finalize-scan-usage",
-      "Recorded final Codex Security scan usage.",
-    ),
+    workbenchAction("finalize-scan-usage", "Recorded final scan usage."),
   );
 
   modelTools.destructive(
     "fail_codex_security_scan",
     { ...scanMutationSchema, message: requiredText },
-    "Fail Codex Security Scan",
-    "Permanently mark a launched Codex Security scan as failed only after a confirmed unrecoverable blocker. For explicit user cancellation, use cancel_codex_security_scan instead. This terminal action cannot be resumed; incomplete or otherwise resumable work must remain running.",
+    "Mark scan as failed",
+    "Permanently mark a launched scan as failed only after a confirmed unrecoverable blocker. For explicit user cancellation, use cancel_codex_security_scan instead. This terminal action cannot be resumed; incomplete or otherwise resumable work must remain running.",
     async ({ scanId, message, handoffClaimToken }, extra) => {
       const failed = await workbench("fail-scan", {
         scanId,
@@ -1578,8 +1566,8 @@ export function createCodexSecurityServer(): McpServer {
       return scanActionResult(
         modelScanContext(failed),
         status === "canceled"
-          ? "The Codex Security scan was already canceled."
-          : "Recorded the Codex Security scan failure.",
+          ? "The scan was already canceled."
+          : "Recorded the scan failure.",
         scan?.scanId,
       );
     },
@@ -1588,85 +1576,79 @@ export function createCodexSecurityServer(): McpServer {
   appTools.write(
     "set_codex_security_finding_triage",
     findingTriageSchema,
-    "Update Codex Security Finding Status",
+    "Update finding status",
     "App-only. Persist a completed finding's local open or closed triage status. Closed findings require one bounded close reason; reopening clears it.",
-    workbenchAction(
-      "set-finding-triage",
-      "Updated the local Codex Security finding status.",
-    ),
+    workbenchAction("set-finding-triage", "Updated the finding status."),
   );
 
   appTools.write(
     "request_codex_security_finding_remediation",
     findingRemediationClaimSchema,
-    "Request Codex Security Finding Remediation",
+    "Request a fix",
     "App-only. Queue a completed finding for Codex remediation before sending the host a generate or regenerate request.",
-    workbenchAction(
-      "request-finding-remediation",
-      "Queued the local Codex Security finding remediation request.",
-    ),
+    workbenchAction("request-finding-remediation", "Queued the fix request."),
   );
 
   appTools.write(
     "request_codex_security_finding_remediation_action",
     findingRemediationActionRequestSchema,
-    "Request Codex Security Finding Remediation Action",
+    "Request to apply or verify a fix",
     "App-only. Durably claim an apply or verify handoff before asking Codex to perform the local working-tree operation.",
     async (input) =>
       scanActionResult(
         await workbench("request-finding-remediation-action", input),
-        `Queued the local Codex Security finding remediation ${input.action} request.`,
+        `Queued a request to ${input.action} the fix.`,
       ),
   );
 
   appTools.write(
     "claim_codex_security_finding_remediation_resend",
     findingRemediationClaimSchema,
-    "Claim Codex Security Finding Remediation Resend",
+    "Claim a fix request for retry",
     "App-only. Atomically take ownership of an unowned or stale remediation host request before resending it.",
     workbenchAction(
       "claim-finding-remediation-resend",
-      "Claimed the local Codex Security finding remediation resend.",
+      "Claimed the fix request for retry.",
     ),
   );
 
   appTools.write(
     "release_codex_security_finding_remediation_claim",
     findingRemediationClaimSchema,
-    "Release Codex Security Finding Remediation Claim",
+    "Release the claim on a fix request",
     "App-only. Release a locally owned remediation host request after message delivery fails.",
     workbenchAction(
       "release-finding-remediation-claim",
-      "Released the local Codex Security finding remediation claim.",
+      "Released the claim on the fix request.",
     ),
   );
 
   appTools.destructive(
     "cancel_codex_security_finding_remediation_request",
     findingRemediationClaimSchema,
-    "Cancel Codex Security Finding Remediation Request",
+    "Cancel a fix request",
     "App-only. Roll back an owned remediation request after the user declines its host follow-up.",
     workbenchAction(
       "cancel-finding-remediation-request",
-      "Canceled the local Codex Security finding remediation request.",
+      "Canceled the fix request.",
     ),
   );
 
   appTools.write(
     "mark_codex_security_finding_remediation_delivered",
     findingRemediationClaimSchema,
-    "Mark Codex Security Finding Remediation Delivered",
+    "Mark a fix request as delivered",
     "App-only. Seal host-message delivery ownership before Codex starts a remediation worker.",
     workbenchAction(
       "mark-finding-remediation-delivered",
-      "Marked the local Codex Security finding remediation request as delivered.",
+      "Marked the fix request as delivered.",
     ),
   );
 
   modelTools.nonIdempotentWrite(
     "set_codex_security_finding_remediation",
     findingRemediationSchema,
-    "Update Codex Security Finding Remediation",
+    "Update fix status",
     "Persist the bounded local remediation workflow state for a completed finding. The UI may mark a request as queued; Codex records generated, applied, verifying, verified, or failed states after performing the corresponding work.",
     async ({ patch, ...fields }) =>
       scanActionResult(
@@ -1677,14 +1659,14 @@ export function createCodexSecurityServer(): McpServer {
             ? Buffer.from(patch.content, patch.encoding)
             : patch,
         ),
-        "Updated the local Codex Security finding remediation state.",
+        "Updated the status of the fix.",
       ),
   );
 
   appTools.write(
     "export_codex_security_findings",
     findingsExportSchema,
-    "Export Codex Security Artifacts",
+    "Export findings or threat model",
     "App-only. Export retained local findings as JSON, SARIF, or CSV, or the saved threat model as Markdown without running another analysis. Findings require completed or preserved stopped results; threat models may be provisional. Defaults to findings in CSV, or Markdown when artifact is threat-model. Exported copies remain in the scan's exports directory, except canonical findings JSON.",
     async ({ scanId, artifact, format }) => {
       const result = await workbench("export-findings", {
@@ -1695,8 +1677,8 @@ export function createCodexSecurityServer(): McpServer {
       const count = asRecord(result.export)?.deferredCount;
       const summary =
         artifact === "threat-model"
-          ? "Exported the saved Codex Security threat model as Markdown."
-          : `Exported Codex Security findings as ${(format ?? "csv").toUpperCase()}.`;
+          ? "Exported the saved threat model as Markdown."
+          : `Exported findings as ${(format ?? "csv").toUpperCase()}.`;
       return scanActionResult(
         result,
         typeof count === "number" && count > 0
@@ -1713,7 +1695,7 @@ export function createCodexSecurityServer(): McpServer {
       afterCursor: nonnegativeInteger.optional(),
       limit: positiveInteger.max(20).optional(),
     },
-    "List Codex Security Finding Updates",
+    "List finding updates",
     "Follow reviewed findings through the sealed result. Local Standard and Diff scans publish accepted review checkpoints. Deep publishes merged passes. Start without afterCursor, then poll with the returned nextCursor, including after an empty page.",
     async (input) => {
       const page = await workbench("list-finding-updates", input);
@@ -1724,12 +1706,9 @@ export function createCodexSecurityServer(): McpServer {
   appTools.write(
     "list_codex_security_findings",
     { ...lists.findings, ...scanSchema },
-    "List Codex Security Findings",
+    "List findings for a scan",
     "App-only. Load one bounded page of indexed findings for a completed local scan, migrating validated legacy finding details when needed. Sort by severity or select one occurrence by the SHA-256 hex digest of its occurrence ID.",
-    workbenchAction(
-      "list-findings",
-      "Loaded a local Codex Security findings page.",
-    ),
+    workbenchAction("list-findings", "Loaded a page of scan findings."),
   );
 
   registerFindingIssueTools(modelTools, runWorkbench);
@@ -1934,7 +1913,7 @@ function validationNotice(value: unknown): string {
 function workspaceResult(workspace: WorkspaceState, scanId?: unknown) {
   const results = workspace.results;
   const setupSummary = workspace.setup.submitted
-    ? "Codex Security setup is saved."
+    ? "Scan setup is saved."
     : "Waiting for bounded scan setup choices.";
   const resultsSummary =
     results && typeof results.scanDir === "string"
@@ -2145,12 +2124,12 @@ function userInputToolResult(
 ) {
   const text =
     status === "accepted"
-      ? `The user answered the Codex Security question: ${JSON.stringify(answers)}.`
+      ? `The user answered the question: ${JSON.stringify(answers)}.`
       : status === "declined"
-        ? "The user declined the Codex Security input request. Do not infer an answer."
+        ? "The user declined the input request. Do not infer an answer."
         : status === "cancelled"
-          ? "The Codex Security input request was cancelled. Do not infer an answer."
-          : "Structured Codex Security input is unavailable in this host. Use the documented plain-chat fallback.";
+          ? "The input request was cancelled. Do not infer an answer."
+          : "Structured input is unavailable in this host. Use the documented plain-chat fallback.";
   return scanActionResult({ status, ...(answers ? { answers } : {}) }, text);
 }
 
@@ -2390,7 +2369,7 @@ function failureDiagnostic(error: unknown): string {
 
 function completionFailureMessage(error: unknown): string {
   return [
-    "Codex Security scan completion failed.",
+    "Scan completion failed.",
     failureDiagnostic(error),
     "Stop the current response and surface this exact MCP error.",
     "Do not retry completion or return a final, no-findings, structured, or benchmark response.",
@@ -2399,7 +2378,7 @@ function completionFailureMessage(error: unknown): string {
 
 function deepScanInvocationFailureMessage(error: unknown): string {
   return [
-    "Codex Security Deep Scan discovery did not start or rejoin.",
+    "Deep Scan discovery did not start or rejoin.",
     failureDiagnostic(error),
     "Stop the current response and surface this exact MCP error.",
     "Do not call start_codex_security_deep_scan again in this response.",

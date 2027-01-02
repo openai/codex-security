@@ -298,7 +298,7 @@ test("the packaged stdio configuration forwards credentials, runtime paths and s
 test("the managed launcher exposes the intended stdio catalog without a system runtime", async (t) => {
   const { initialized, listTools, read, stateDir } = await managedLauncher(t);
   assert.equal(initialized.serverInfo.name, "codex-security");
-  assert.equal(initialized.serverInfo.title, "Codex Security");
+  assert.equal(initialized.serverInfo.title, "Daybreak");
   assert.equal(
     initialized.serverInfo.version,
     (await readJson(mcpAppRoot, "package.json")).version,
@@ -319,6 +319,7 @@ test("the managed launcher exposes the intended stdio catalog without a system r
     assert.ok(entry, "Missing MCP tool " + name);
     return entry;
   }
+  assert.notEqual(tool(listGlobalFindings).title, tool(listFindings).title);
   const fields = (name: string) => tool(name).inputSchema.properties;
   const description = (name: string) => tool(name).description;
   const roles = {
@@ -385,6 +386,8 @@ test("the managed launcher exposes the intended stdio catalog without a system r
   ];
   for (const tool of toolList) {
     assert.ok(!retiredTools.includes(tool.name), tool.name);
+    assert.doesNotMatch(tool.title, /Codex Security/i, tool.name);
+    assert.doesNotMatch(tool.description, /Codex Security/i, tool.name);
     if (tool._meta?.ui?.visibility?.includes("model") !== false) {
       const name = `mcp__codex_security__${tool.name}`;
       assert.ok(name.length <= 64, name);
@@ -893,7 +896,7 @@ test("the bundled app lists, renames and updates a saved scan with an empty PATH
     name: "--audit=λ\0\ud800\u0085",
   });
   const name = "--audit=λ\0\ufffd";
-  assert.equal(renamed.content[0].text, "Renamed Codex Security scan.");
+  assert.equal(renamed.content[0].text, "Renamed the scan.");
   assert.deepEqual(renamed.structuredContent, { scanId, name });
   const page = await server.read(listScans, { sort: "started_desc", limit: 1 });
   assert.equal(page.total, 1);
@@ -1457,7 +1460,7 @@ test("invalid deep launches stop the caller before discovery", async (t) => {
 });
 test("diff setup resolves the commit and rejects a nested checkout as the repository root", async (t) => {
   const { connect, repository } = await fixture(t);
-  const { read, reject } = await connect();
+  const { call, read, reject } = await connect();
   const gitTarget = await repository();
   const git = (...args: string[]) => fixtureGit(gitTarget, args);
   git("init", "-q");
@@ -1496,11 +1499,13 @@ test("diff setup resolves the commit and rejects a nested checkout as the reposi
   assert.equal(nested.workspace.setupValidation.valid, false);
   assert.match(nested.workspace.setupValidation.error, /repository root/);
   assert.equal(nested.workspace.targetMetadata.reviewChangesSupported, false);
-  const { setup } = await read("inspect_codex_security_setup", {
+  const inspected = await call("inspect_codex_security_setup", {
     ...input,
     mode: "diff",
     diffTarget: { ...diffTarget, headRevision: "HEAD" },
   });
+  assert.match(inspected.content[0].text, /^Validated the local scan setup\./);
+  const { setup } = inspected.structuredContent;
   assert.equal(setup.diffTarget.baseRevision, gitBase);
   assert.equal(setup.diffTarget.headRevision, gitHead);
   assert.equal(setup.target.targetMetadata.commitSubject, "update fixture");
@@ -2367,11 +2372,7 @@ test("an unattached handoff requires the claim and canceling an older scan prese
     owner,
   );
   await reject(cancelScan, { scanId }, /owning Codex thread/, other);
-  await reject(
-    cancelScan,
-    { scanId },
-    /continuation thread.*Codex Security workbench/,
-  );
+  await reject(cancelScan, { scanId }, /continuation thread.*scan workbench/);
   const nativeCancel = "cancel_codex_security_scan_from_app";
   const native = await call(nativeCancel, { scanId });
   assertScanTarget(native._meta, scanId);
