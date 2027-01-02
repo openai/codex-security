@@ -303,34 +303,92 @@ test("crates.io packages match across case, hyphens and underscores", () => {
   expect(issueScopes(advisories, "a".repeat(40))).toHaveLength(1);
 });
 
-test("inferred sinks cannot attribute aliases shared with another ecosystem", () => {
-  const sinks = (ecosystem: string, otherEcosystem: string) =>
-    effectiveSinks({
-      format: "codex-security.sinks/v2",
-      cve,
-      advisoryDetails: [
-        {
-          id,
-          url: "https://example.invalid/advisory",
-          affected: [
-            { package: { ecosystem: otherEcosystem, name: "Sample_Codec" } },
-          ],
-          vulnerabilities: [
-            {
-              package: { ecosystem, name: "sample-codec" },
-              vulnerable_functions: ["decode"],
-            },
-          ],
-        },
-      ],
-    });
-  for (const ecosystem of ["PyPI", "crates.io"]) {
-    expect(sinks(ecosystem, "npm")).toEqual([]);
-    expect(sinks(ecosystem, ecosystem)).toMatchObject([
-      { definition: { package: "Sample_Codec", function: "decode" } },
-    ]);
-  }
+const caseAliases = [
+  ["NuGet", "Sample.Codec.OpenSSL", "sample.codec.openssl"],
+  ["Packagist", "Sample/Codec", "sample/codec"],
+] as const;
+
+test.each(caseAliases)(
+  "%s names ignore case but preserve punctuation",
+  (ecosystem, name, alias) => {
+    const pkg = { ecosystem, name };
+    const bare = { name: alias };
+    const alternate = { ecosystem, ...bare };
+    expect(matchesPackage(pkg, alternate)).toBe(true);
+    expect(matchesPackage(alternate, pkg)).toBe(true);
+    expect(matchesPackage(pkg, bare)).toBe(true);
+    const different = { name: alias.replace(/[./]/u, "-") };
+    expect(matchesPackage(pkg, different)).toBe(false);
+    for (const other of ["npm", "Go", "Maven"])
+      expect(matchesPackage({ ecosystem: other, name }, bare)).toBe(false);
+    const events = [{ introduced: "0" }, { fixed: "2.5.14" }];
+    const advisories = [pkg, alternate].map((entry, i) => ({
+      id: "SAMPLE-" + i,
+      url: "https://example.invalid/advisory",
+      affected: [{ package: entry, ranges: [{ type: "ECOSYSTEM", events }] }],
+    }));
+    expect(issueScopes(advisories, "a".repeat(40))).toHaveLength(1);
+    const tool = versionTools.find((t) => t.name === "is-version-affected")!;
+    for (const query of [name, alias])
+      for (const records of [advisories, ...advisories.map((item) => [item])])
+        for (const version of ["2.5.13", "2.5.14"])
+          expect(
+            tool.run({ package: `${ecosystem}:${query}`, version }, records),
+          ).toMatchObject({
+            affected: version === "2.5.13",
+            advisories: records.map(({ id }) => ({ id })),
+          });
+  },
+);
+
+const registry = "Packagist:https://repo.example/Store";
+
+test("Packagist folds package names only within the same repository", () => {
+  const pkg = { ecosystem: registry, name: "Sample/Codec" };
+  const alias = { ...pkg, name: "sample/codec" };
+  const other = { ...alias, ecosystem: "Packagist:https://repo.example/store" };
+  const advisories = [pkg, alias, other].map((entry, i) => ({
+    id: "SAMPLE-" + i,
+    url: "https://example.invalid/advisory",
+    affected: [{ package: entry, versions: [i === 0 ? "v1.0" : "2.0"] }],
+  }));
+  expect(issueScopes(advisories, "a".repeat(40))).toHaveLength(2);
+  expect(affectedByFrozenVersion(alias, "1.0", advisories)).toBe(true);
+  expect(affectedByFrozenVersion(other, "1.0", advisories)).toBe(false);
+  expect(matchesPackage(pkg, { ...alias, ecosystem: "Packagist" })).toBe(false);
 });
+
+test.each([
+  ["PyPI", "sample-codec", "Sample_Codec"],
+  ["crates.io", "sample-codec", "Sample_Codec"],
+  ...caseAliases,
+  [registry, "Sample/Codec", "sample/codec"],
+] as const)(
+  "inferred %s sinks cannot attribute shared aliases",
+  (ecosystem, name, alias) => {
+    const vulnerable = {
+      package: { ecosystem, name },
+      vulnerable_functions: ["decode"],
+    };
+    const sinks = (other: string) =>
+      effectiveSinks({
+        format: "codex-security.sinks/v2",
+        cve,
+        advisoryDetails: [
+          {
+            id,
+            url: "https://example.invalid/advisory",
+            affected: [{ package: { ecosystem: other, name: alias } }],
+            vulnerabilities: [vulnerable],
+          },
+        ],
+      });
+    expect(sinks("npm")).toEqual([]);
+    expect(sinks(ecosystem)).toMatchObject([
+      { definition: { package: alias, function: "decode" } },
+    ]);
+  },
+);
 
 test("package lookup keeps distinct advisories and unifies aliases across pages", async () => {
   const pkg = parseDependencyPackage("npm:sample-codec");
