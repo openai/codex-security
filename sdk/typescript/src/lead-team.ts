@@ -179,7 +179,7 @@ export async function startLeadTeam(
     if (!staged) {
       outcome.status = "skipped";
       outcome.reason = "No active alerts with available evidence.";
-      return [];
+      return unresolved;
     }
     let guidance = "";
     if (prior) {
@@ -228,7 +228,8 @@ export async function startLeadTeam(
         outcome.reason = `${prior ? "Chain" : "Lead"} review did not finish: ${errorMessage(error)}`;
         warn(outcome.reason);
       }
-      return [];
+      // Compare saved leads even if the new reviewer never submitted.
+      return prior ? [] : unresolved;
     });
   }
 

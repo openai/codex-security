@@ -1107,11 +1107,15 @@ for (const kind of [
   "matching dependency",
   "overlapping dependency",
   "overlapping dependency with new SARIF",
+  "overlapping dependency with failed replay",
+  "overlapping dependency with withdrawn advisory",
 ])
   test(`resuming a disconnected ${kind} review keeps accepted evidence once`, async () => {
     const mixed = kind !== "SARIF";
-    const extra = kind === "overlapping dependency with new SARIF";
-    const overlap = kind === "overlapping dependency" || extra;
+    const extra = kind.endsWith("new SARIF");
+    const failed = kind.endsWith("failed replay");
+    const withdrawn = kind.endsWith("withdrawn advisory");
+    const overlap = kind.startsWith("overlapping");
     const matched = kind === "matching dependency" || overlap;
     const { root, repository, home, scanDir, environment } =
       await directories();
@@ -1157,6 +1161,7 @@ for (const kind of [
         });
       async function runStreamed() {
         if (call) {
+          if (finishing && failed) throw new Error("Reviewer unavailable");
           const submission = call("submit_lead_findings", {
             findings: finishing ? replay : [lead],
           });
@@ -1237,7 +1242,12 @@ for (const kind of [
             environment,
             prepareRuntime: async () => runtime,
             runWorkbench: (_, args, input) => workbench(args, input),
-            requestLeadData: async () => osvArchive(codecAdvisory),
+            requestLeadData: async () =>
+              osvArchive(
+                finishing && withdrawn
+                  ? { ...codecAdvisory, withdrawn: "2026-08-01" }
+                  : codecAdvisory,
+              ),
             createCodex,
           }),
       });
@@ -1267,7 +1277,9 @@ for (const kind of [
     const { id, target } = result.manifest.scan;
     expect(resumeScanId).toBe(id);
     expect(result.manifest.scan["extensions"]).toMatchObject({
-      leadReview: { status: "completed" },
+      leadReview: {
+        status: failed ? "incomplete" : withdrawn ? "skipped" : "completed",
+      },
     });
     expect(comparisons).toBe(overlap ? 1 : 0);
     expect(result.findings.findings).toHaveLength(
