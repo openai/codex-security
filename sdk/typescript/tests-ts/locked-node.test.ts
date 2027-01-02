@@ -65,6 +65,10 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
   ]);
 });
 
+function tarball(path: string, resolved?: string | false) {
+  return { version: "https://example.org/" + path, resolved };
+}
+
 test("npm v1 reads a release from a registry tarball URL in the version", () => {
   const lock = JSON.stringify({
     lockfileVersion: 1,
@@ -78,31 +82,16 @@ test("npm v1 reads a release from a registry tarball URL in the version", () => 
       fetch: {
         version: "https://registry.npmjs.org/@lib/fetch/-/fetch-2.6.7.tgz",
       },
-      "@lib/mirror": {
-        version:
-          "https://example.org/@lib/mirror/download/@lib/mirror-1.2.3.tgz",
-      },
-      scoped: {
-        version: "https://example.org/@lib/%2e/parser/-/parser-1.0.0.tgz",
-      },
-      repeated: {
-        version: "https://example.org/@lib/tool/-/@lib/tool-1.2.3.tgz",
-      },
-      conflicting: {
-        version: "https://example.org/@lib/tool/-/@fork/tool-1.2.4.tgz",
-      },
-      malformed: {
-        version: "https://example.org/%%34%30lib/tool/-/tool-1.2.5.tgz",
-      },
-      ambiguous: {
-        version: "https://example.org/@fork//codec/-/codec-1.0.0.tgz",
-      },
+      "@lib/mirror": tarball("@lib/mirror/download/@lib/mirror-1.2.3.tgz"),
+      scoped: tarball("@lib/%2e/parser/-/parser-1.0.0.tgz"),
+      repeated: tarball("@lib/tool/-/@lib/tool-1.2.3.tgz"),
+      conflicting: tarball("@lib/tool/-/@fork/tool-1.2.4.tgz"),
+      malformed: tarball("%%34%30lib/tool/-/tool-1.2.5.tgz"),
+      ambiguous: tarball("@fork//codec/-/codec-1.0.0.tgz"),
       invalid: { version: "https://bad host/invalid/-/invalid-1.0.0.tgz" },
-      remote: { version: "https://example.org/remote-1.0.0.tgz" },
-      other: { version: "https://example.org/build/-/other-1.0.0.tgz" },
-      archive: {
-        version: "https://example.org/build/download/archive-1.0.0.tgz",
-      },
+      remote: tarball("remote-1.0.0.tgz"),
+      other: tarball("build/-/other-1.0.0.tgz"),
+      archive: tarball("build/download/archive-1.0.0.tgz"),
     },
   });
   expect(lockfileParser("package-lock.json")!(lock)).toEqual([
@@ -124,10 +113,10 @@ test("npm v1 uses the same registry layouts as resolved tarballs", () => {
     ["@scope/mod", "@scope/mod/-/1.2.4/mod-1.2.3.tgz"],
     ["mod", "mod/%252D/mod-1.2.3.tgz"],
   ] as const) {
-    const url = "https://example.org/" + path;
-    const legacy = { dependencies: { alias: { version: url } } };
+    const alias = tarball(path);
+    const legacy = { dependencies: { alias } };
     const packages = {
-      "node_modules/alias": { name, version: "1.2.3", resolved: url },
+      "node_modules/alias": { name, version: "1.2.3", resolved: alias.version },
     };
     expect(parse(JSON.stringify(legacy)), path).toEqual(
       parse(JSON.stringify({ packages })),
@@ -138,32 +127,19 @@ test("npm v1 uses the same registry layouts as resolved tarballs", () => {
 test.each(["package-lock.json", "npm-shrinkwrap.json"])(
   "npm v1 recovers nested tarball versions with empty resolutions in %s",
   (filename) => {
-    const version = "https://example.org/%40lib/codec/-/codec-1.2.3.tgz";
     const lock = JSON.stringify({
       lockfileVersion: 1,
       dependencies: {
         bundle: {
           version: "1.0.0",
           dependencies: {
-            alias: { version, resolved: false },
-            other: {
-              version: "https://example.org/@lib%2fcodec/-/codec-1.2.4.tgz",
-              resolved: "",
-            },
+            alias: tarball("%40lib/codec/-/codec-1.2.3.tgz", false),
+            other: tarball("@lib%2fcodec/-/codec-1.2.4.tgz", ""),
           },
         },
-        git: {
-          version: "https://example.org/git/-/git-1.0.0.tgz",
-          resolved: "git+https://example.org/fork",
-        },
-        file: {
-          version: "https://example.org/file/-/file-1.0.0.tgz",
-          resolved: "file:local.tgz",
-        },
-        build: {
-          version: "https://example.org/build/-/artifacts/build-1.0.0.tgz",
-          resolved: false,
-        },
+        git: tarball("git/-/git-1.0.0.tgz", "git+https://example.org/fork"),
+        file: tarball("file/-/file-1.0.0.tgz", "file:local.tgz"),
+        build: tarball("build/-/artifacts/build-1.0.0.tgz", false),
       },
     });
     expect(lockfileParser(filename)!(lock)).toEqual([

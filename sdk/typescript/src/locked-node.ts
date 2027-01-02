@@ -55,18 +55,12 @@ function tarballRelease(key: string, url: unknown) {
   } catch {
     return;
   }
-  if (!path.endsWith(".tgz")) return;
   const name =
     /\/((?:@[^/]+\/)?[^/]+)\/-\/(?:[^/]+\/)?[^/]+$/u.exec(path)?.[1] ?? key;
   const prefix = posix.basename(name) + "-";
-  const file = posix.basename(path, ".tgz");
-  if (!file.startsWith(prefix)) return;
-  const release = {
-    ecosystem: "npm" as const,
-    name,
-    version: file.slice(prefix.length),
-  };
-  if (registryTarball(parsed.href, release)) return release;
+  const version = posix.basename(path, ".tgz").slice(prefix.length);
+  const [pin] = packageRelease("npm", { name, version });
+  if (pin && registryTarball(parsed.href, pin)) return pin;
 }
 
 export function npmPackages(text: string) {
@@ -89,11 +83,12 @@ export function npmPackages(text: string) {
           typeof version === "string"
             ? /^npm:(.+)@([^@]+)$/u.exec(version)
             : null;
-        const tarball = legacy ? tarballRelease(name, version) : undefined;
-        const [pin] = packageRelease("npm", {
-          name: alias?.[1] ?? tarball?.name ?? pkg["name"] ?? name,
-          version: alias?.[2] ?? tarball?.version ?? version,
+        const [declared] = packageRelease("npm", {
+          name: alias?.[1] ?? pkg["name"] ?? name,
+          version: alias?.[2] ?? version,
         });
+        const pin =
+          declared ?? (legacy ? tarballRelease(name, version) : undefined);
         // npm 6 can write false when there is no tarball URL.
         const url = pkg["resolved"];
         if (pin && (!url || registryTarball(url, pin))) pins.push(pin);
