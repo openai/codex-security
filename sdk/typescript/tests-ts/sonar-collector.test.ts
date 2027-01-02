@@ -543,23 +543,19 @@ test("disconnected sessions reject before resolving a Sonar project", async () =
 
 test("canonical Cloud endpoints are accepted and connection changes during issue search discard the capture", async () => {
   await using f = await checkout();
-  for (const [initialServer, final] of [
+  for (const [initialServer, final, changed] of [
     ["https://SONARCLOUD.IO:443", { ...auth, server: "https://sonarcloud.io" }],
     ["https://SONARQUBE.US:443/", auth],
-    [server, { ...auth, org: "other" }],
-    [server, { ...auth, server: "https://sonarcloud.io" }],
+    ["https://sonarqube.au", { ...auth, server: "https://sonarqube.au" }],
+    [server, { ...auth, org: "other" }, true],
+    [server, { ...auth, server: "https://sonarcloud.io" }, true],
   ] as const) {
-    let active: typeof auth = { ...auth, server: initialServer };
     const session = sonarSession(f, {
-      connection: () => active,
-      pages: () => {
-        active = final;
-        return page("A");
-      },
+      connection: () =>
+        session.queries.length ? final : { ...auth, server: initialServer },
     });
     const result = session.collect({ branch: "trunk" });
-    if (initialServer === server)
-      await expect(result).rejects.toThrow("connection changed");
+    if (changed) await expect(result).rejects.toThrow("connection changed");
     else expect((await result).server).toBe(final.server);
     expect(session.queries).toHaveLength(1);
   }

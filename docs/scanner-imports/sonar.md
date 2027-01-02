@@ -8,8 +8,11 @@ already have issue-search JSON, [preview the native export](#use-a-native-json-e
 
 ## Quick start
 
-From the matching checkout, run `sonar auth login` with browse access to the project's Sonar
-organization. [Sonar CLI authentication](https://docs.sonarsource.com/sonarqube-cli/quickstart-guide#step-2-authenticate)
+From the matching checkout, run [`sonar auth login`](https://docs.sonarsource.com/sonarqube-cli/quickstart-guide#step-2-authenticate)
+with browse access to the project's Sonar organization. Choose the
+[region](https://docs.sonarsource.com/sonarqube-cloud/getting-started/choosing-your-region)
+that hosts the project. The importer accepts `sonarcloud.io` (EU), `sonarqube.us`
+(US) and `sonarqube.au` (Australia). For Australia, use SonarQube CLI 1.14.0 or newer.
 
 **Preview live issues.** Copy the project and issue keys from Sonar's Issues
 view or the SonarQube plugin for Codex. Replace the example keys and branch.
