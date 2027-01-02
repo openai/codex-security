@@ -139,14 +139,15 @@ export const isPythonVersion = (version: string) => !!parse(version);
 
 function unrelatedSourceTag(name: string, candidate: Version) {
   if (name === "trunk" || name === "nightly-binary") return true;
-  // Strip a package prefix and a source label, then parse the whole remainder.
-  // Neither may contain a second release, as in python-3.10-v1.2.3.
+  // Keep numbers out of package names and labels except for known forms
+  // like py3-0.8.0 and v4.49.0-SigLIP-2. A second release is ambiguous.
   const core = name
-    .replace(/^@?[a-z][\w/-]*[@-]/iu, "")
-    .replace(/(?:-[a-z]\w*(?:-\d+)?|\.fix\d+|\.svn\.r\d+)$/iu, "");
+    .replace(/^(?:py[23]-|@?[a-z][a-z/_-]*[@-])/i, "")
+    .replace(/(?:-[a-z]+(?:-\d+)?|\.fix\d+|\.svn\.r\d+)$/i, "");
   const tag = core !== name && parse(core);
   return (
     !!tag &&
+    !tag.local &&
     tag.release.length > 1 &&
     compareParts(tag.release, candidate.release) !== 0
   );

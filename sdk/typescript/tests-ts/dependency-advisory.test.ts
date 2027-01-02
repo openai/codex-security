@@ -1141,6 +1141,9 @@ test("a frozen PyPI version list only excludes releases it can compare", () => {
     "0.8.x",
     "python-3.10-v0.8.1",
     "package-2.1-lib-0.8.1",
+    "release-0-8-1-v2.1",
+    "2.1-v0_8_1",
+    "package-2.1+lib.0.8.1",
   ])
     expect(ranged("0.8.1", ["1", tag])).toBeUndefined();
   expect(affected("1.0+", ["1.0"])).toBeUndefined();
