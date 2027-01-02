@@ -561,23 +561,8 @@ test("preserves unsafe-to-link snippets from both catalogs as text", async () =>
   }
 });
 
-test("Linear keeps identifiers and scan paths readable in rendered Markdown", async () => {
+test("Linear renders scan paths literally in Markdown", async () => {
   const { directory, prepare } = await example();
-  const findings = join(directory, "findings.json");
-  const document = await readJson<FindingsDocument>(findings);
-  Object.assign(document.findings[0]!, {
-    summary:
-      "Check __proto__ in pkg/__init__.py and merge_deep.\n\nUse `code\n2. __all__`.",
-    rootCause: { summary: "Uses __dict__", code: "print(__name__)" },
-    remediation:
-      "1. Run `__main__`.\n2. Check __slots__, obj._value_ and _italics_.",
-    validation: { method: "Inspect __all__" },
-    codeEvidence: [{ ...canonical("x()"), label: "__init__" }],
-  } satisfies Partial<Finding>);
-  await writeJson(findings, document);
-  const manifest = await readJson<ScanManifest>(
-    join(directory, "scan-manifest.json"),
-  );
   const scope = {
     includePaths: ["src", "pkg/__init__.py", "@scope/pkg/__tests__"],
     excludePaths: [
@@ -587,16 +572,24 @@ test("Linear keeps identifiers and scan paths readable in rendered Markdown", as
       "src/@scope/__init__.py",
     ],
   };
-  Object.assign(manifest.scan.scope, scope);
-  const coverage = join(directory, "coverage.json");
-  await writeJson(coverage, {
-    ...(await readJson<CoverageDocument>(coverage)),
-    ...scope,
-  });
-  await reseal(directory, manifest);
-
+  await writePublicationFindings(directory, scanId, 1, scope);
   const { issues } = await prepare();
   const html = Bun.markdown.html(issues[0]!.description);
+  expect(html).toContain(scope.includePaths.join(", "));
+  expect(html).toContain(scope.excludePaths.join(", "));
+});
+
+test("Linear keeps identifiers readable in rendered Markdown", async () => {
+  const description = await describeFinding({
+    summary:
+      "Check __proto__ in pkg/__init__.py and merge_deep.\n\nUse `code\n2. __all__`.",
+    rootCause: { summary: "Uses __dict__", code: "print(__name__)" },
+    remediation:
+      "1. Run `__main__`.\n2. Check __slots__, obj._value_ and _italics_.",
+    validation: { method: "Inspect __all__" },
+    codeEvidence: [{ ...canonical("x()"), label: "__init__" }],
+  });
+  const html = Bun.markdown.html(description);
   for (const text of [
     "Check __proto__ in pkg/__init__.py and merge_deep.",
     "<code>code 2. __all__</code>",
@@ -606,8 +599,6 @@ test("Linear keeps identifiers and scan paths readable in rendered Markdown", as
     "Check __slots__, obj._value_ and <em>italics</em>.",
     "Inspect __all__",
     "<h3>__init__</h3>",
-    "src, pkg/__init__.py, @scope/pkg/__tests__",
-    "src/__tests__, pkg/_private_/index, app/[id], src/@scope/__init__.py",
   ])
     expect(html).toContain(text);
 });
@@ -626,6 +617,7 @@ test("Linear resolves Markdown references defined in another finding field", asy
 
 test("Linear preserves Markdown links, code and emphasized phrases", async () => {
   const summaries = [
+    "literal ` byte.\r\rUse `print(__name__)` and a final ` byte.",
     '[docs](/__guide__ "__title__") and https://example.test/__guide__/page',
     "Try HTTPS://example.test/__path__/page or https://example.test?q=__init__&v=1",
     'Open <a href="/__admin__">the page</a>.',

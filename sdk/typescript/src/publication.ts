@@ -304,7 +304,7 @@ function renderFindingDescription(
 // Ambiguous Markdown in one field should not affect the next field.
 function preserveIdentifiers(field: string): string {
   if (!field.includes("_")) return field;
-  const lines = field.split("\n");
+  const lines = field.split(/(?<=[\r\n])/u);
   for (const [index, line] of lines.entries()) {
     // Set aside simple code spans and links. Other markup can extend
     // across lines, so leave the rest of this field untouched.
@@ -312,15 +312,15 @@ function preserveIdentifiers(field: string): string {
     const parts = line.split(
       /(`[^`]+`|\[[^\[\]`]*\](?:\([^`()]*\)|(?![(:]))|(?::\/\/|www\.)[^\s`]*)/iu,
     );
-    if (parts.some((part, i) => i % 2 === 0 && /[\[`]/u.test(part))) break;
-    if (/^[\s>]| {4}|\t/u.test(line)) continue;
-    lines[index] = parts
-      .map((part, i) =>
-        i % 2 ? part : part.replace(/\S+/gu, escapeIdentifier),
-      )
-      .join("");
+    const indented = /^[\s>]| {4}|\t/u.test(line);
+    for (let i = 0; i < parts.length; i += 2) {
+      const prose = parts[i]!;
+      if (/[\[`]/u.test(prose)) return lines.join("");
+      if (!indented) parts[i] = prose.replace(/\S+/gu, escapeIdentifier);
+    }
+    lines[index] = parts.join("");
   }
-  return lines.join("\n");
+  return lines.join("");
 }
 
 function escapeIdentifier(word: string): string {
