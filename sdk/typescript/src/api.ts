@@ -3570,17 +3570,11 @@ export class CodexSecurity {
             ),
         });
       }
-      if (
-        this.#dependencies.hostedScan === undefined &&
-        ((mode !== "deep" &&
-          (options.onProgress !== undefined ||
-            trackScopedInventory ||
-            saveRunningPhase)) ||
-          (mode === "deep" && options.onDeepProgress !== undefined))
-      ) {
+      const observer =
+        mode === "deep" ? options.onDeepProgress : options.onProgress;
+      if (!hosted && (observer || trackScopedInventory || saveRunningPhase)) {
         let progressWarningReported = false;
         let lastScopeReceipt: string | undefined;
-        let savedPhase: ObservedScanPhase | undefined;
         let phaseVersion = resumeRegistration?.["phaseVersion"];
         scanProgressTracker = new ScanProgressTracker({
           read: async (progressSignal) => {
@@ -3610,7 +3604,7 @@ export class CodexSecurity {
             // An abrupt exit skips the stop that saves the last report. If this
             // fails, keep reading progress and try again on the next poll.
             const report = observedPhase;
-            if (saveRunningPhase && report && report !== savedPhase) {
+            if (saveRunningPhase && report && !report.saved) {
               const result = await workbench(
                 progressOptions,
                 workbenchArgs("update-progress", {
@@ -3623,10 +3617,9 @@ export class CodexSecurity {
               ).catch(() => null);
               if (typeof result?.["phaseVersion"] === "number")
                 phaseVersion = result["phaseVersion"];
-              if (result && result["retry"] !== true) savedPhase = report;
+              if (result && result["retry"] !== true) report.saved = true;
             }
-            if (mode !== "deep" && options.onProgress === undefined)
-              return null;
+            if (!observer) return null;
             return await workbench(
               progressOptions,
               workbenchArgs("get-scan", {
@@ -7477,6 +7470,7 @@ function validationBinding(
 }
 
 interface ObservedScanPhase {
+  saved?: boolean;
   phase: ScanProgress["phase"];
   observedAt: string;
 }

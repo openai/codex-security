@@ -3629,7 +3629,7 @@ await import(pathToFileURL(process.argv[1]));
   ] as const)(
     "saves each accepted coordinator phase while the scan is running (%s)",
     async (scenario) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
+      const { root, repository, codexHome, createClient } = await scanFixture();
       const runtime = preparedRuntime(codexHome);
       if (scenario === "older plugin") {
         const pluginRoot = await copyCredentialTestPlugin(root);
@@ -3641,7 +3641,7 @@ await import(pathToFileURL(process.argv[1]));
       }
       const observedAt = "2026-01-02T12:00:00.000Z";
       let now = Date.parse(observedAt);
-      let tracker: ScanProgressTracker | undefined;
+      let tracker: ScanProgressTracker;
       using _start = spyOn(
         ScanProgressTracker.prototype,
         "start",
@@ -3649,72 +3649,58 @@ await import(pathToFileURL(process.argv[1]));
         tracker = this;
       });
       const saved: (string | undefined)[][] = [];
-      let failures = 0;
+      let attempts = 0;
       let reads = 0;
       const warnings: string[] = [];
       async function* events(): AsyncGenerator<ThreadEvent> {
         yield completedMessage("review", progressMarker("discovery", 0, 8));
-        await tracker?.refresh();
+        await tracker.refresh();
         now += 60_000;
         // A source read can quote a valid marker.
         yield completedCommand(
           "cat example.txt",
           progressMarker("validation", 0, 8),
         );
-        await tracker?.refresh();
+        await tracker.refresh();
         yield completedMessage("trace", progressMarker("attack_path", 1, 8));
-        await tracker?.refresh();
+        await tracker.refresh();
         // Retry a busy write without duplicating an acknowledged one.
-        await tracker?.refresh();
+        await tracker.refresh();
         throw new Error("Synthetic scan interruption");
       }
       const runWorkbench = workbenchWithFileCount(8);
-      await using client = TestClient.withDependencies({
-        ...scanRuntimeDependencies(codexHome, scanDir),
+      await using client = createClient({
         now: () => now,
         prepareRuntime: async () => runtime,
         createCodex: codexFactory(async () => ({ events: events() })),
         runWorkbench: async (options, args, input) => {
-          if (args[0] === "get-scan") reads++;
-          if (args[0] === "update-progress") {
-            if (failures === 0) {
-              if (scenario === "busy database" && saved.length === 1) {
-                failures = reads + 1;
-                return { retry: true };
-              }
-              if (scenario === "version conflict") {
-                failures = reads + 1;
-                return { retry: true, phaseVersion: 3 };
-              }
-              if (scenario === "failed save") {
-                failures = reads + 1;
-                throw new Error("database or disk is full");
-              }
-            }
-            const version = flag(args, "--expected-version");
-            saved.push([
-              flag(args, "--observed-phase"),
-              flag(args, "--phase-observed-at"),
-              version,
-            ]);
-            return { retry: false, phaseVersion: Number(version ?? 0) + 1 };
-          }
-          return runWorkbench(options, args, input);
+          if (args.includes("--progress-only")) reads++;
+          if (args[0] !== "update-progress")
+            return runWorkbench(options, args, input);
+          attempts++;
+          if (scenario === "busy database" && attempts === 2)
+            return { retry: true };
+          if (scenario === "version conflict" && attempts === 1)
+            return { retry: true, phaseVersion: 3 };
+          if (scenario === "failed save" && attempts === 1)
+            throw new Error("database or disk is full");
+          const version = flag(args, "--expected-version");
+          saved.push([
+            flag(args, "--observed-phase"),
+            flag(args, "--phase-observed-at"),
+            version,
+          ]);
+          return { retry: false, phaseVersion: Number(version ?? 0) + 1 };
         },
       });
       await expect(
-        client.run(
-          repository,
-          scenario === "no observer"
-            ? {}
-            : {
-                onProgress: () => {},
-                onWarning: (message) => warnings.push(message),
-              },
-        ),
+        client.run(repository, {
+          onProgress: scenario === "no observer" ? undefined : () => {},
+          onWarning: (message) => warnings.push(message),
+        }),
       ).rejects.toThrow("Synthetic scan interruption");
-      // Progress is still read in the poll that could not save the phase.
-      if (failures) expect(reads).toBeGreaterThan(failures);
+      // Each poll with an observer must still read progress after a failed save.
+      expect(reads).toBe(scenario === "no observer" ? 0 : 4);
       expect(warnings).toEqual([]);
       const conflict = scenario === "version conflict";
       expect(saved).toEqual(

@@ -255,15 +255,12 @@ test("a running scan saves its latest reported phase until it completes", async 
   });
   for (const outcome of ["complete", "failed"]) {
     const { scanId } = await registerDraft(outcome);
-    const read = async () => {
-      const result = await command("get-scan", { scanId, progressOnly: true });
-      const { lastObservedPhase, ...checkpoint } = result.scan.progress;
-      return { lastObservedPhase, checkpoint };
-    };
+    const read = async () =>
+      (await command("get-scan", { scanId, progressOnly: true })).scan.progress;
     let expectedVersion: number | undefined;
     const report = (value: ReturnType<typeof observation>) =>
       command("update-progress", { scanId, expectedVersion, ...fields(value) });
-    const { checkpoint } = await read();
+    const checkpoint = await read();
     assert.equal(checkpoint.status, "running");
     // The clock can move back between two reports.
     const discovery = observation("discovery", 2);
@@ -272,7 +269,7 @@ test("a running scan saves its latest reported phase until it completes", async 
       const result = await report(lastObservedPhase);
       assert.equal(result.retry, false);
       expectedVersion = result.phaseVersion;
-      assert.deepEqual(await read(), { lastObservedPhase, checkpoint });
+      assert.deepEqual(await read(), { ...checkpoint, lastObservedPhase });
     }
 
     const db = openDatabase();
@@ -294,7 +291,7 @@ test("a running scan saves its latest reported phase until it completes", async 
     // A report can arrive after another process ended the scan.
     await report(observation("reporting", 4));
     const ended = await read();
-    assert.equal(ended.checkpoint.status, outcome);
+    assert.equal(ended.status, outcome);
     assert.deepEqual(
       ended.lastObservedPhase,
       outcome === "complete" ? undefined : last,
