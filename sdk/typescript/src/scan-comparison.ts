@@ -962,27 +962,13 @@ export async function disabledMcpServers(
 export async function matchCompletedScan(
   options: CompletedScanMatchingOptions,
 ): Promise<void> {
-  if (options.findings.length === 0) return;
-  const previous = options.previousFindings.filter(
-    ({ scanId }) => scanId !== options.scanId,
-  );
-  if (!previous.length && !options.falsePositives.length) return;
-
-  const previousOccurrences = new Set(
-    previous.map(({ occurrenceId }) => occurrenceId),
-  );
-  const previousScans = new Set(
-    previous.flatMap(({ knownScanIds }) =>
-      isArray(knownScanIds) ? knownScanIds : [],
-    ),
-  );
-  const dismissals = new Set(
-    options.falsePositives.map(({ findingId, sourceScanId }) =>
-      JSON.stringify([sourceScanId, findingId]),
-    ),
-  );
-  const dismissed = (scanId: unknown, findingId: unknown) =>
-    dismissals.has(JSON.stringify([scanId, findingId]));
+  const { previousFindings, falsePositives } = options;
+  if (
+    !options.findings.length ||
+    (!falsePositives.length &&
+      previousFindings.every(({ scanId }) => scanId === options.scanId))
+  )
+    return;
 
   const plan = parseMatchingData(
     batchesSchema,
@@ -999,17 +985,30 @@ export async function matchCompletedScan(
   );
   if (selected === undefined) return;
 
-  // A stopped scan can supply the latest dismissal but cannot be compared.
-  // If this scan now represents that group, keep a completed predecessor.
+  const dismissals = new Map<unknown, Set<unknown>>();
+  for (const { findingId, sourceScanId } of falsePositives) {
+    const sources = dismissals.get(findingId);
+    if (sources) sources.add(sourceScanId);
+    else dismissals.set(findingId, new Set([sourceScanId]));
+  }
   const eligible = new Set<unknown>(
     selected.beforeScans.map(({ scanId }) => scanId),
   );
-  for (const { scanId, findingId, knownScanIds } of options.previousFindings) {
-    if (scanId !== options.scanId || !isArray(knownScanIds)) continue;
-    if (
-      knownScanIds.some((id) => !eligible.has(id) && dismissed(id, findingId))
-    ) {
-      const prior = knownScanIds.findLast((id) => eligible.has(id));
+  const previousOccurrences = new Set<unknown>();
+  const previousScans = new Set<unknown>();
+  for (const finding of previousFindings) {
+    const { scanId, occurrenceId, findingId, knownScanIds } = finding;
+    const ids = isArray(knownScanIds) ? knownScanIds : [];
+    if (scanId !== options.scanId) {
+      previousOccurrences.add(occurrenceId);
+      for (const id of ids) previousScans.add(id);
+      continue;
+    }
+    // A stopped scan can supply a dismissal but cannot be compared. For a
+    // rediscovered group, use its latest eligible predecessor instead.
+    const sources = dismissals.get(findingId);
+    if (sources && ids.some((id) => !eligible.has(id) && sources.has(id))) {
+      const prior = ids.findLast((id) => eligible.has(id));
       if (prior) previousScans.add(prior);
     }
   }
@@ -1022,9 +1021,9 @@ export async function matchCompletedScan(
     ({ scanId, findings }) =>
       previousScans.has(scanId) ||
       findings.some(
-        (finding) =>
-          previousOccurrences.has(finding.occurrenceId) ||
-          dismissed(scanId, finding["findingId"]),
+        ({ occurrenceId, findingId }) =>
+          previousOccurrences.has(occurrenceId) ||
+          dismissals.get(findingId)?.has(scanId),
       ),
   );
   if (batch.beforeScans.length === 0) return;

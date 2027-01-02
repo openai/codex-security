@@ -15,9 +15,9 @@ const { listRepositories, listGlobalFindings } = await importSource(
   "src/workbench/finding-index.ts",
 );
 const { listScans } = await importSource("src/workbench/scan-list.ts");
-const { scanFeedback, reviewedFeedback } = await importSource(
+const { scanFeedback, reviewedFeedback } = (await importSource(
   "src/workbench/scan-feedback.ts",
-);
+)) as typeof import("../src/workbench/scan-feedback.ts");
 const comparison = await importSource("src/workbench/comparison-history.ts");
 const now = "2026-01-01T00:00:00Z";
 const ids = [
@@ -787,10 +787,7 @@ test("feedback uses decisions on findings from a stopped scan and ignores its un
   );
   const reasons = async () =>
     (await scanFeedback(path, ids[2])).falsePositives.map(
-      (row: { findingId: string; reason: string }) => [
-        row.findingId,
-        row.reason,
-      ],
+      ({ findingId, reason }) => [findingId, reason],
     );
   dismiss.run("occurrence-0", "Before the stop", "2026-01-02T00:00:00Z");
   assert.deepEqual(await reasons(), [["finding-0", "Before the stop"]]);

@@ -6819,6 +6819,11 @@ await import(pathToFileURL(process.argv[1]));
       occurrenceId: "occ_e79cb19591e696572a1c22be",
       scanId: "scan_example_001",
     };
+    const dismissal = {
+      findingId: prior.findingId,
+      sourceScanId: prior.scanId,
+      reason: "Already reviewed",
+    };
     const ids = {
       beforeOccurrenceIds: [prior.occurrenceId],
       afterOccurrenceIds: [current.occurrenceId],
@@ -6861,7 +6866,7 @@ await import(pathToFileURL(process.argv[1]));
                   afterFindings: [
                     current,
                     ...previous.filter(
-                      (row) => row["scanId"] === current.scanId,
+                      ({ scanId }) => scanId === current.scanId,
                     ),
                   ],
                   beforeScans: [{ scanId: prior.scanId, findings: [prior] }],
@@ -6987,35 +6992,23 @@ await import(pathToFileURL(process.argv[1]));
           occurrenceId: "repeated",
           knownScanIds: [prior.scanId, "stopped", current.scanId],
         };
-        const f = await history(
-          [repeated],
-          [{ findingId: prior.findingId, sourceScanId, reason: "Reviewed" }],
-        );
+        const f = await history([repeated], [{ ...dismissal, sourceScanId }]);
         await using client = TestClient.withDependencies({
           ...f.dependencies,
           matchFindings: async () => comparison,
         });
         const result = await f.run(client);
-        expect(f.saved).toHaveLength(sourceScanId === "stopped" ? 1 : 0);
-        expect(result.repositoryFindings).toHaveLength(
-          sourceScanId === "stopped" ? 0 : 1,
-        );
+        const matched = sourceScanId === "stopped";
+        expect(f.saved).toHaveLength(matched ? 1 : 0);
+        expect(result.repositoryFindings).toHaveLength(matched ? 0 : 1);
+        expect(f.warnings).toEqual([]);
       },
     );
 
     test.each(["matches", "needs evidence"])(
       "limits automatic matching of reviewed feedback to one turn when it %s",
       async (outcome) => {
-        const f = await history(
-          [],
-          [
-            {
-              findingId: prior.findingId,
-              sourceScanId: prior.scanId,
-              reason: "Already reviewed",
-            },
-          ],
-        );
+        const f = await history([], [dismissal]);
         const response =
           outcome === "matches"
             ? comparison
