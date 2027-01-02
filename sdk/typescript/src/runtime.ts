@@ -1,5 +1,4 @@
 import { z } from "zod";
-import type { RestorationIdentity } from "./contract-helpers.js";
 import {
   configuredExecutableValue,
   isExplicitPathWithTrailingWhitespace,
@@ -122,7 +121,8 @@ import {
   type NativeCodexConfig,
   type JsonObject,
 } from "./config.js";
-import { asRecord, isRecord, nodeErrorCode } from "./record.js";
+import type { RestorationIdentity } from "./contract-helpers.js";
+import { asRecord, isArray, isRecord, nodeErrorCode } from "./record.js";
 import {
   campaignExecutable,
   inspectTrustedExecutable,
@@ -220,6 +220,8 @@ export interface WorkbenchCommandOptions {
   instructionRoot?: string;
   /** @internal Claim the bulk checkout when registration can first reach the helper. */
   onRegistrationStart?: () => void;
+  /** @internal Recheck the selected checkout while SQLite still holds the import transaction. */
+  verifyImport?: () => Promise<void>;
   pluginRoot: string;
   environment: ProcessEnvironment;
   stateDirectory?: string;
@@ -617,7 +619,8 @@ async function recoverStaleCredentialHomeLock(lock: string): Promise<boolean> {
   return true;
 }
 
-function sameInode(
+/** @internal */
+export function sameInode(
   left: Stats | BigIntStats,
   right: Stats | BigIntStats,
 ): boolean {
@@ -1368,8 +1371,12 @@ export async function runWorkbench(
   try {
     const configuredState =
       options.stateDirectory ?? codexSecurityStateDirectory(environment);
-    const path = await realpath(configuredState, { encoding: "buffer" }).catch(
-      nullIfMissingFile,
+    const path = await abortable(
+      () =>
+        realpath(configuredState, { encoding: "buffer" }).catch(
+          nullIfMissingFile,
+        ),
+      signal,
     );
     let stateDirectory = configuredState;
     if (path && isUtf8(path)) stateDirectory = path.toString();
@@ -1410,7 +1417,8 @@ export async function runWorkbench(
           );
       }
     }
-    const node = await workbenchNode(options);
+    // Keep discovery cancellable even when a checked write must await COMMIT.
+    const node = await abortable(() => workbenchNode(options), signal);
     const registrationHandshake =
       signal !== undefined &&
       args[0] === "register-cli-scan" &&
@@ -1419,18 +1427,25 @@ export async function runWorkbench(
         (args.includes("--archive-existing") &&
           !args.includes("--archived-scan-dir")));
     let command = args[0];
+    const verifyImport =
+      command === "store-external-findings" ? options.verifyImport : undefined;
     let request: string;
     if (command === "database-info" && args.length === 1) {
       request = JSON.stringify(stateDirectory);
     } else if (command && args.length === 1 && input !== undefined) {
       // Validate exactly one document, then preserve numeric precision on the wire.
-      const payload = JSON.parse(input);
+      const payload: unknown = JSON.parse(input);
       if (command === "finding-workflow") {
-        command = ["get-review", "save-review"].includes(payload?.action)
-          ? "finding-workflow-review"
-          : "finding-workflow-state";
+        const action = asRecord(payload)?.["action"];
+        command =
+          action === "get-review" || action === "save-review"
+            ? "finding-workflow-review"
+            : "finding-workflow-state";
       }
-      request = `{"stateDirectory":${JSON.stringify(stateDirectory)},"payload":${input}}`;
+      // Omit payload for checked imports so older helpers cannot silently
+      // perform an unguarded write if the SDK and bundle are out of sync.
+      const field = verifyImport ? "checkedImport" : "payload";
+      request = `{"stateDirectory":${JSON.stringify(stateDirectory)},"${field}":${input}}`;
     } else {
       // Keep long arguments, stdin documents and control characters out of argv.
       command = "workbench-cli";
@@ -1472,7 +1487,7 @@ export async function runWorkbench(
             return signal;
           }
         : signal,
-      { registrationHandshake },
+      { registrationHandshake, verifyImport },
     );
     if (!result.success) {
       const WorkbenchError =
@@ -1869,6 +1884,40 @@ export async function canonicalConfigPath(path: string): Promise<string> {
   if (!path.isWellFormed()) throw invalidOutputPath(path);
   const { canonical, missing } = await nearestRealpath(resolve(path));
   return join(canonical, ...missing.reverse());
+}
+
+/** @internal Capture the destination of a deferred workbench write. */
+export async function resolveWorkbenchStateDirectory(input: string): Promise<{
+  canonical: string;
+  stateDirectory: string;
+  raw?: string;
+}> {
+  const path = resolve(expandHome(input));
+  requireModelSafeOutputDir(path);
+  for (const ancestor of pathAncestors(path)) {
+    const bytes = await realpath(ancestor, { encoding: "buffer" }).catch(
+      nullIfMissingFile,
+    );
+    if (!bytes) continue;
+    const suffix = relative(ancestor, path);
+    const canonical = join(bytes.toString(), suffix);
+    requireModelSafeOutputDir(canonical);
+    if (isUtf8(bytes)) return { canonical, stateDirectory: canonical };
+
+    // A POSIX alias may be the only Unicode spelling SQLite can open. Keep
+    // its exact target for comparison, including any not-yet-created suffix.
+    return {
+      canonical,
+      stateDirectory: path,
+      raw: join(
+        bytes.toString("latin1"),
+        Buffer.from(suffix).toString("latin1"),
+      ),
+    };
+  }
+  throw new OutputDirectoryError(
+    `Unable to resolve workbench state directory: ${path}`,
+  );
 }
 
 export async function prepareOutputDir(
@@ -2803,7 +2852,7 @@ async function pluginRuntimeProjection(
   }
   const launcher = "launch_codex_security_mcp_sdk";
   const environment = server["env_vars"];
-  if (environment !== undefined && !Array.isArray(environment)) return files;
+  if (environment !== undefined && !isArray(environment)) return files;
   server["env_vars"] = [
     ...(environment ?? []),
     ...[
@@ -2884,15 +2933,11 @@ export async function codexExecutableReadPaths(
   const executable = await realToolPath(command);
   const packageJson = resolve(dirname(executable), "..", "package.json");
   try {
-    const metadata = JSON.parse(await readFile(packageJson, "utf8"));
-    if (
-      metadata?.name !== "@openai/codex" ||
-      typeof metadata.bin?.codex !== "string"
-    )
+    const metadata = asRecord(JSON.parse(await readFile(packageJson, "utf8")));
+    const bin = asRecord(metadata?.["bin"])?.["codex"];
+    if (metadata?.["name"] !== "@openai/codex" || typeof bin !== "string")
       return [executable];
-    const launcher = await realToolPath(
-      resolve(dirname(packageJson), metadata.bin.codex),
-    );
+    const launcher = await realToolPath(resolve(dirname(packageJson), bin));
     if (launcher !== executable) return [executable];
   } catch {
     // A custom executable need not belong to a readable, valid npm package.
@@ -3615,9 +3660,11 @@ export async function runCodexCommand(
   launchSignal?: AbortSignal | (() => AbortSignal),
   {
     registrationHandshake = false,
+    verifyImport,
     cwd,
   }: {
     registrationHandshake?: boolean;
+    verifyImport?: () => Promise<void>;
     cwd?: string;
   } = {},
 ): Promise<CodexCommandResult> {
@@ -3627,9 +3674,8 @@ export async function runCodexCommand(
   const commandArgs = typeof args === "function" ? args(executable) : args;
   const signal =
     typeof launchSignal === "function" ? launchSignal() : launchSignal;
-  const cancellation = registrationHandshake
-    ? new AbortController()
-    : undefined;
+  const handshake = registrationHandshake || !!verifyImport;
+  const cancellation = handshake ? new AbortController() : undefined;
   const abort = () => cancellation?.abort(signal?.reason);
   const commandSignal = cancellation?.signal ?? signal;
   const child = spawn(
@@ -3638,7 +3684,7 @@ export async function runCodexCommand(
     {
       cwd,
       env: definedEnvironment(selected?.environment ?? environment),
-      stdio: registrationHandshake
+      stdio: handshake
         ? ["pipe", "pipe", "pipe", "pipe"]
         : ["pipe", "pipe", "pipe"],
       windowsHide: true,
@@ -3646,13 +3692,20 @@ export async function runCodexCommand(
     },
   );
   const control = child.stdio[3] as Duplex | undefined;
-  control?.once("data", () => {
-    // The helper cannot change the output until the host allows the transaction.
+  const output = captureCommandOutput(child, control);
+  const authorizeTransaction = async (channel: Duplex) => {
+    // Keep cancellation active until the host authorizes the transaction.
+    if (verifyImport) await verifyImport();
     signal?.removeEventListener("abort", abort);
     if (signal?.aborted) abort();
-    else control.end("!");
+    else channel.end("!");
+  };
+  control?.once("data", () => {
+    authorizeTransaction(control).catch((error: unknown) => {
+      output.error = error instanceof Error ? error : new Error(String(error));
+      control.end("x");
+    });
   });
-  const output = captureCommandOutput(child, control);
   const completion = new Promise<CodexCommandResult>((resolve, reject) => {
     child.once("close", (exitCode) => {
       const { stdout, stderr, error } = output;
@@ -3676,7 +3729,7 @@ export async function runCodexCommand(
   commandSignal?.addEventListener("abort", settleCanceledChild, { once: true });
   child.once("exit", settleCanceledChild);
   if (commandSignal?.aborted) settleCanceledChild();
-  if (registrationHandshake) {
+  if (handshake) {
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
   }
@@ -3684,7 +3737,7 @@ export async function runCodexCommand(
     child.stdin.end(input);
     return await completion;
   } finally {
-    if (registrationHandshake) signal?.removeEventListener("abort", abort);
+    if (handshake) signal?.removeEventListener("abort", abort);
     control?.destroy();
     clearTimeout(forceTermination);
     commandSignal?.removeEventListener("abort", settleCanceledChild);

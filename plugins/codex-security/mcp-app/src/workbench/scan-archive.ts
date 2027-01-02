@@ -4,11 +4,9 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  readSync,
   readdirSync,
   renameSync,
   rmdirSync,
-  writeSync,
 } from "node:fs";
 import { expandHome } from "../helpers/resolve-security-md";
 import {
@@ -30,7 +28,7 @@ import {
   registerResumeIdentity,
   type ResumeRegistration,
 } from "./scan-resume-identity";
-import { transaction, type SyncValue } from "./transaction";
+import { confirmTransaction, transaction, type SyncValue } from "./transaction";
 
 export function requireScanDirectory(dir: string) {
   if (windows) {
@@ -206,10 +204,7 @@ function protectArchivePaths(
 
 function confirmChange(dir: string) {
   const before = lstatSync(dir, { bigint: true });
-  const response = Buffer.alloc(1);
-  writeSync(3, Buffer.from("?"));
-  if (readSync(3, response, 0, 1, null) !== 1 || response.toString() !== "!")
-    throw new Error("Scan registration canceled before changing the output.");
+  confirmTransaction("Scan registration canceled before changing the output.");
   const after = lstatSync(dir, { bigint: true });
   if (before.dev !== after.dev || before.ino !== after.ino)
     throw new Error("Scan output changed before it could be archived.");
