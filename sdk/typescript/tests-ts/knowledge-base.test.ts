@@ -378,6 +378,34 @@ test.each([
     "authorization\npolicy\n",
   ],
   [
+    "drop caps and ordinary frames",
+    '<w:p><w:pPr><w:framePr w:dropCap="drop" w:lines="3"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>' +
+      "<w:p><w:r><w:t>ccess reviews run quarterly.</w:t></w:r></w:p>" +
+      '<w:p><w:pPr><w:framePr w:dropCap="margin"/></w:pPr><w:r><w:t>R</w:t></w:r></w:p>' +
+      '<w:p><w:pPr><w:framePr w:w="1000"/></w:pPr><w:r><w:t>Aside</w:t></w:r></w:p>' +
+      "<w:sdt><w:sdtContent><w:p><w:r><w:t>ecord each review.</w:t></w:r></w:p></w:sdtContent></w:sdt>" +
+      '<w:p xmlns:x="urn:extension"><w:pPr><w:framePr w:w="2000" x:dropCap="drop"/></w:pPr><w:r><w:t>Framed note</w:t></w:r></w:p>' +
+      "<w:p><w:r><w:t>Next paragraph</w:t></w:r></w:p>",
+    "Access reviews run quarterly.\nAside\nRecord each review.\nFramed note\nNext paragraph\n",
+  ],
+  [
+    "a drop cap in a field result spanning paragraphs",
+    '<w:p><w:pPr><w:framePr w:dropCap="drop"/></w:pPr>' +
+      '<w:r><w:fldChar w:fldCharType="begin"/><w:instrText> REF rule </w:instrText>' +
+      '<w:fldChar w:fldCharType="separate"/><w:t>A</w:t></w:r></w:p>' +
+      '<w:p><w:r><w:t>ccess</w:t><w:fldChar w:fldCharType="end"/></w:r></w:p>' +
+      "<w:p><w:r><w:t>Void</w:t></w:r></w:p>",
+    "Access\nVoid\n",
+  ],
+  [
+    "drop caps at table and cell boundaries",
+    '<w:p><w:pPr><w:framePr w:dropCap="drop"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>' +
+      '<w:tbl><w:tr><w:tc><w:p><w:pPr><w:framePr w:dropCap="drop"/></w:pPr><w:r><w:t>B</w:t></w:r></w:p></w:tc>' +
+      "<w:tc><w:p><w:r><w:t>Ban</w:t></w:r></w:p></w:tc></w:tr></w:tbl>" +
+      "<w:p><w:r><w:t>Void</w:t></w:r></w:p>",
+    "A\nB\nBan\nVoid\n",
+  ],
+  [
     "deleted runs and tracked moves",
     "<w:p><w:r><w:t>API</w:t></w:r><w:del><w:r><w:delText>public</w:delText></w:r></w:del><w:moveFrom><w:r><w:t>internal</w:t></w:r></w:moveFrom></w:p><w:p><w:moveTo><w:r><w:t>internal</w:t></w:r></w:moveTo></w:p>",
     "API\ninternal\n",
