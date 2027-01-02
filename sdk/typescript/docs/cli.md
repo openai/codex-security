@@ -986,9 +986,9 @@ base for deleted files, including the old name of a renamed regular file.
 A regular file replaced by a symbolic link or gitlink is reviewed as a
 removal. Scans skip link targets and binary content.
 
-Change scans do not review code inside submodules. If a change adds a submodule
-or moves it to another commit, the scan prints a warning and lists the submodule
-under the limitations in `report.md`. Review those commits separately.
+Change scans skip code inside submodules. The warning and the limitations in
+`report.md` list new or updated submodules in scope. Review those commits
+separately.
 
 Working-tree snapshots and review inventories include untracked nested Git
 repositories. Each nested repository contributes its tracked files and any

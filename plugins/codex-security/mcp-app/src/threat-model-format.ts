@@ -46,11 +46,12 @@ function escapeMarkdown(value: string, pattern: RegExp): string {
   );
 }
 
-/** Keep delimiters, control characters and escaped filename bytes unambiguous. */
+/** Quote scope paths with significant whitespace, commas or control characters. */
 export function pathLabel(value: string, ascii = false): string {
   const quoted =
-    /[",\p{Cc}\p{Cs}\p{Bidi_Control}]/u.test(value) ||
-    value !== collapse(value);
+    value.includes(",") ||
+    value !== collapse(value) ||
+    /[\u0000-\u001f]/u.test(value);
   // Model provenance uses ASCII literals. Reports preserve printable Unicode.
   if (!quoted) return value;
   const label = JSON.stringify(value);

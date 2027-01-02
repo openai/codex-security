@@ -380,9 +380,9 @@ accepting fork contributions need an approved review process for them before
 using this check as a merge requirement. `pull_request_target` and `workflow_run`
 are not supported.
 
-PR scans do not review code inside submodules. If a PR adds or moves a submodule,
-the job summary names it under **Scope limitations**. This does not fail the
-check, so review the submodule's commits separately.
+PR scans skip code inside submodules. Review new or updated submodule commits
+separately, even when the check passes. When the pinned CLI reports skipped
+submodules, look for them under **Scope limitations** in the job summary.
 
 The scanner uses applicable `SECURITY.md` guidance from the checked-out revision,
 including policy changes in the PR. Review those changes alongside the code.

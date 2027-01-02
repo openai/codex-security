@@ -1,6 +1,6 @@
 import { findingPathMatcher } from "../finding-scope";
 import { pathLabel } from "../threat-model-format";
-import { parseJson } from "../helpers/json";
+import { formatDiagnostic, parseJson } from "../helpers/json";
 import { basename } from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import { publicRecipe } from "./scan-metadata";
@@ -78,7 +78,12 @@ export function submoduleGap(
     ? scopes.submodules.filter(included)
     : scopes.submodules;
   if (names.length) {
-    const labels = names.map((name) => pathLabel(name));
+    // A literal quote can mimic an escaped filename in the warning.
+    const labels = names.map((name) =>
+      /["\p{Cc}\p{Cs}\p{Bidi_Control}]/u.test(name)
+        ? formatDiagnostic(name)
+        : pathLabel(name),
+    );
     return `Changes inside submodules were not reviewed: ${labels.join(", ")}.`;
   }
 }
