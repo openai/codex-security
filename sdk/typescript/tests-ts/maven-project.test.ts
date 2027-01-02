@@ -564,29 +564,20 @@ test("reports a missing module POM without guessing from matching coordinates el
   expect(warnings[0]).toContain("build/pom.xml: lib");
 });
 
-test("reads POMs whose names contain HTML entities", async () => {
+test("decodes Maven entities in parent paths and project and vendored POMs", async () => {
   const developers =
     "<developers><developer><name>Jos&eacute; &amp; S&oslash;ren</name></developer></developers>";
-  const { pins, warnings } = await inventory({
-    "pom.xml": pom(
-      "app",
-      developers + dependencies(dependency("codec", "1.0")),
-    ),
-    "vendor/lib/pom.xml": pom("lib", developers),
-  });
-  expect(pins).toEqual(["com.acme:lib@1.0", "org.example:codec@1.0"]);
-  expect(warnings).toEqual([]);
-});
-
-test("decodes Maven entities when locating a parent POM", async () => {
   const { pins, warnings } = await inventory({
     "café/pom.xml": pom("root", managed(dependency("codec", "1.2"))),
     "child/pom.xml": pom(
       "child",
-      parent("../caf&eacute;/pom.xml") + dependencies(dependency("codec")),
+      parent("../caf&eacute;/pom.xml") +
+        developers +
+        dependencies(dependency("codec")),
     ),
+    "vendor/lib/pom.xml": pom("lib", developers),
   });
-  expect(pins).toEqual(["org.example:codec@1.2"]);
+  expect(pins).toEqual(["com.acme:lib@1.0", "org.example:codec@1.2"]);
   expect(warnings).toEqual([]);
 });
 

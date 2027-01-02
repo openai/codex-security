@@ -1,8 +1,7 @@
 import { posix } from "node:path";
 import { SaxesParser } from "saxes";
 import type { PackagePin } from "./validation/package.js";
-import { mavenRelease } from "./installed-maven.js";
-import { mavenEntities, trimPom } from "./maven-xml.js";
+import { mavenEntities, mavenRelease, trimPom } from "./installed-maven.js";
 import { compareMavenVersions } from "./validation/maven-version.js";
 
 interface Element {

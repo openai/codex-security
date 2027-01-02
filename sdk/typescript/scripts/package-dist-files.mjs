@@ -258,7 +258,6 @@ const distModules = [
   "locked-node",
   "locked-packages",
   "maven-project",
-  "maven-xml",
   "linear",
   "multiscan",
   "mock-scan",
