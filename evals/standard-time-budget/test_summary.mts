@@ -23,7 +23,7 @@ function completed(
   pair: number,
   variant: Variant,
   overrides: Partial<RunReport> = {},
-): CompletedRunRecord {
+) {
   return {
     ...attempt(pair, variant),
     status: "completed",
@@ -33,7 +33,7 @@ function completed(
       expectedCount: 2,
       ...overrides,
     },
-  };
+  } satisfies CompletedRunRecord;
 }
 
 test("arm subtotals count measured tokens without filling gaps in paired results", () => {
@@ -89,20 +89,13 @@ test("an unlabeled known subtotal does not imply complete usage", () => {
 });
 
 test("non-finite token counts leave the other measurements usable", () => {
-  const { arms, paired } = summarizeRuns([
-    {
-      ...completed(1, "baseline"),
-      usage: { input_tokens: 100, cached_input_tokens: NaN, output_tokens: 20 },
-    },
-    {
-      ...completed(1, "time-aware"),
-      usage: {
-        input_tokens: Infinity,
-        cached_input_tokens: 40,
-        output_tokens: 30,
-      },
-    },
-  ]);
+  const baseline = completed(1, "baseline");
+  const timeAware = completed(1, "time-aware");
+  baseline.usage.cached_input_tokens = NaN;
+  timeAware.usage.input_tokens = Infinity;
+  timeAware.usage.output_tokens = 30;
+
+  const { arms, paired } = summarizeRuns([baseline, timeAware]);
   assert.equal(arms.baseline.usage.cached_input_tokens, null);
   assert.equal(arms.baseline.usage.total_tokens, 120);
   assert.equal(arms.baseline.usage.missingUsageRuns, 1);
