@@ -1112,11 +1112,9 @@ test("nested checkouts include outer worktrees past an empty Git marker", async 
 test.each([".bare", ".git"])(
   "a worktree next to its bare repository (%s) also protects their folder",
   async (bare) => {
-    const outer = await realpath(await temporaryDirectory());
+    const outer = await realpath(await repository());
     const project = join(outer, "project");
     const linked = join(project, "branches", "main");
-    git(outer, "init", "-q");
-    git(outer, "commit", "-q", "--allow-empty", "-m", "initial");
     git(outer, "clone", "-q", "--bare", ".", join(project, bare));
     if (bare === ".bare")
       await writeFile(join(project, ".git"), "gitdir: ./.bare\n");
