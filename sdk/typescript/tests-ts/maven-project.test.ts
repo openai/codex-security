@@ -88,6 +88,21 @@ test("reads exact versions from a project's own pom.xml", async () => {
   expect(warnings).toEqual([]);
 });
 
+test("empty Maven properties can complete a version but missing coordinates cannot", async () => {
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom(
+      "app",
+      "<properties><changelist/></properties>" +
+        dependencies(
+          dependency("release", "1.0${changelist}"),
+          dependency("unknown", "1.0${project.parent.version}"),
+        ),
+    ),
+  });
+  expect(pins).toEqual(["org.example:release@1.0"]);
+  expect(warnings.join(" ")).toContain("org.example:unknown");
+});
+
 test("modules inherit versions from parents inside the checkout", async () => {
   const { pins, warnings } = await inventory({
     "pom.xml": pom(

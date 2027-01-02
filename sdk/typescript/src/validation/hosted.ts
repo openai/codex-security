@@ -71,6 +71,7 @@ import {
 import {
   evidencePageSize,
   type DependencyEvidenceRecord,
+  type ReceiptLookup,
 } from "./evidence-sources.js";
 import {
   receiptBindings,
@@ -314,19 +315,19 @@ async function initialize(
 function currentPremises(
   lookup: (id: string) => LedgerEntry | undefined,
   refs: PremiseRef[],
+  rows = new Map<string, Claim>(),
 ) {
-  const rows = new Map<string, Claim>();
   const pending = [...refs];
   while (pending.length) {
     const ref = pending.pop()!;
-    const row = lookup(ref.id);
+    const row = rows.get(ref.id) ?? lookup(ref.id);
     if (!row || row.value.kind !== "premise" || !sameRevision(ref, row))
       fail("Missing or stale supporting premise " + ref.id);
     if (rows.has(row.id)) continue;
     rows.set(row.id, { ...row, value: row.value });
-    pending.push(...row.value.dependencies);
+    for (const dep of row.value.dependencies) pending.push(dep);
   }
-  return [...rows.values()];
+  return rows.values();
 }
 
 type HostedClaim = Claim & {
@@ -335,7 +336,8 @@ type HostedClaim = Claim & {
 // Publish cited ranges and bounded projections. Full receipts stay local.
 function citedEvidence(
   claims: Claim[],
-  records: Map<string, DependencyEvidenceRecord>,
+  records: ReceiptLookup,
+  observations: ReturnType<typeof summarizeObservation>[],
 ) {
   const sources = new Map<string, unknown>();
   const receipts = new Map<string, unknown>();
@@ -365,6 +367,8 @@ function citedEvidence(
       )
         fail("Changed cited receipt " + id);
       receipts.set(id, {
+        receiptId: id,
+        originalPayloadSha256: payloadDigest(record),
         server: record.server,
         tool: record.tool,
         sha256: record.sha256,
@@ -390,6 +394,22 @@ function citedEvidence(
       });
     }
   }
+  for (const { query, ...summary } of observations) {
+    // Keep the original provider query on the receipt. Reports describe scope.
+    const { selectors, ...scope } = query ?? {};
+    const labels = selectors?.labels;
+    receipts.set(summary.receiptId, {
+      server: "stack-packet",
+      tool: "capture",
+      originalPayloadSha256: payloadDigest(read(summary.receiptId)),
+      ...(query && {
+        query: labels ? { ...scope, selectors: { labels } } : scope,
+      }),
+      ...Object.fromEntries(
+        Object.entries(summary).filter(([, value]) => value !== undefined),
+      ),
+    });
+  }
   return {
     sources: Object.fromEntries(sources),
     receipts: Object.fromEntries(receipts),
@@ -409,21 +429,6 @@ function finalize(
   const { metadata, advisoryDetails, target } = context;
   const uses = [];
   const dispositions = [];
-  for (const { query, ...summary } of observations) {
-    // Keep the original provider query on the receipt. Reports describe scope.
-    const { selectors, ...scope } = query ?? {};
-    const labels = selectors?.labels;
-    claimEvidence.receipts[summary.receiptId] = {
-      server: "stack-packet",
-      tool: "capture",
-      ...(query && {
-        query: labels ? { ...scope, selectors: { labels } } : scope,
-      }),
-      ...Object.fromEntries(
-        Object.entries(summary).filter(([, value]) => value !== undefined),
-      ),
-    };
-  }
   for (const claim of claims) {
     const { value } = claim;
     const supporting = selected(claimDependencies(claim));
@@ -567,7 +572,18 @@ async function executeHosted(
     ...packet,
     sinks: { ...packet.sinks, advisoryDetails, triggerAnalysis },
   });
-  const records = new Map(store.values("evidence").map((r) => [r.sha256, r]));
+  // Stack packet receipts take precedence. Read each cited import on demand,
+  // inside the report transaction when drafting or finalizing.
+  const receipts = new Map<string, DependencyEvidenceRecord>();
+  const records: ReceiptLookup = {
+    get(id) {
+      const known = receipts.get(id);
+      if (known) return known;
+      const saved = store.get("evidence", id);
+      if (saved) receipts.set(id, saved);
+      return saved;
+    },
+  };
   const captures = new Map<string, Capture>();
   const observations = indexed.items.map((item) => {
     const source = captureSources[item.captureIndex];
@@ -577,7 +593,7 @@ async function executeHosted(
     ]);
     const capture = { index: indexed, item, receiptId };
     captures.set(item.id, capture);
-    records.set(receiptId, captureRecord(capture, source?.receiptId));
+    receipts.set(receiptId, captureRecord(capture, source?.receiptId));
     return summarizeObservation(
       capture,
       command === "next" ? target.sha : undefined,
@@ -589,7 +605,7 @@ async function executeHosted(
     repository: repo,
     revision: target.sha,
     signal,
-    getRecord: (id) => records.get(id),
+    getRecord: records.get,
     ...(observations.length && { seedGraph: graph.seedGraph }),
   });
   const pending = metadata.cve &&
@@ -600,8 +616,8 @@ async function executeHosted(
       advisoryDetails,
     };
   const liveClaim = (id: string) => store.claim(id);
-  const evidenceFor = (rows: Claim[]) =>
-    premiseEvidence(rows, records, (row) => claimInputs(row).keys);
+  const evidenceFor = (rows: Iterable<Claim>) =>
+    premiseEvidence([...rows], records);
   function findings(ledger = store.claims()) {
     return ledger.filter(
       (c): c is HostedClaim =>
@@ -688,7 +704,7 @@ async function executeHosted(
         claims,
         packet,
         observations,
-        citedEvidence([...claims, ...premises], records),
+        citedEvidence([...claims, ...premises], records, observations),
         gaps,
         store.values("search"),
         selected,
@@ -739,9 +755,7 @@ async function executeHosted(
     },
     "query-claims"() {
       const { ids } = claimsQuery.parse(input);
-      return {
-        claims: store.claims().filter((c) => !ids || ids.includes(c.id)),
-      };
+      return { claims: store.claims(ids) };
     },
     "record-observations"() {
       const parsed = recordObservationsInputSchema.parse(input);
@@ -829,6 +843,8 @@ async function executeHosted(
         }),
       );
       return store.write(signal, () => {
+        // Assessment IDs cannot replace premise IDs. Share only within the write transaction.
+        const checked = new Map<string, Claim>();
         const claims = prepared.map(({ item, value }) => {
           if (/^(premise|note):/u.test(item.id))
             fail("Use a distinct assessment ID.");
@@ -837,7 +853,7 @@ async function executeHosted(
             { ...value, observationId: item.observationId },
             item.expectedRevision,
           );
-          currentPremises(liveClaim, claimDependencies(record));
+          currentPremises(liveClaim, claimDependencies(record), checked);
           return reference(record);
         });
         return { claims, coverage: coverage(findings()) };

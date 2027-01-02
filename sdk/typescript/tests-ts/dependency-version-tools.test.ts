@@ -37,6 +37,12 @@ test("range and ordering queries distinguish an unsupported comparison from excl
     { inRange: null },
   );
   const compare = tool("compare-versions");
+  expect(compare({ scheme: "semver", left: "v1", right: "v1" })).toEqual({
+    order: null,
+  });
+  expect(
+    compare({ scheme: "semver", left: "v1.0.0", right: "v1.0.0" }),
+  ).toEqual({ order: 0 });
   expect(
     compare({ scheme: "semver", left: "1.0.0+cpu", right: "1.0.0" }),
   ).toEqual({ order: 0 });

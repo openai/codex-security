@@ -1555,7 +1555,7 @@ export class CodexSecurity {
       }
       let result: z.infer<typeof validationResponseSchema>;
       try {
-        result = validationResponseSchema.parse(JSON.parse(finalResponse));
+        result = validationResponseSchema.parse(parseUniqueJson(finalResponse));
       } catch {
         throw new CodexSecurityError(
           "Finding validation returned an invalid result.",

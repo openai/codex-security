@@ -31,7 +31,9 @@ const configResponseSchema = z.object({
 export const severityRubricSchema = rubricFields
   .extend({ sha256: z.string().regex(/^[a-f0-9]{64}$/u) })
   .refine(
-    (value) => hash("sha256", value.markdown) === value.sha256,
+    (value) =>
+      value.markdown.isWellFormed() &&
+      hash("sha256", value.markdown) === value.sha256,
     "Rubric SHA-256 does not match its exact UTF-8 Markdown.",
   );
 

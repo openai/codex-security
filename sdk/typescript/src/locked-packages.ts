@@ -2,7 +2,7 @@ import { posix } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import type { PackagePin } from "./validation/package.js";
 import { goModule, packageRelease } from "./installed-metadata.js";
-import { npmPackages, pnpmPackages } from "./locked-node.js";
+import { npmPackages, pnpmPackages, pnpmVersions } from "./locked-node.js";
 import { asRecord } from "./record.js";
 
 type Parser = (text: string) => PackagePin[];
@@ -37,17 +37,53 @@ export const lockfileNames = new Set([
   "packages.lock.json",
 ]);
 
+const pnpmShard =
+  /(?:^|\/)pnpm-lock\/shards\/(packages|snapshots)\/[^/]+\.yaml$/u;
+
+export function pnpmPackageShard(path: string) {
+  if (pnpmShard.exec(path)?.[1] !== "snapshots") return;
+  return posix.join(
+    posix.dirname(posix.dirname(path)),
+    "packages",
+    posix.basename(path),
+  );
+}
+
+export function nodeLockVersions(
+  path: string,
+  name: string,
+  excerpt: string,
+  file?: Buffer,
+  startLine?: number,
+  packageShard?: Buffer,
+) {
+  const parser = parsers.get(posix.basename(path));
+  const shard = pnpmShard.exec(path)?.[1];
+  try {
+    if (parser === pnpmPackages || shard)
+      return pnpmVersions(name, excerpt, shard, file, startLine, packageShard);
+    if (parser !== npmPackages) return;
+    return npmPackages(excerpt, file, startLine)
+      .filter((pin) => pin.name === name)
+      .map((pin) => pin.version);
+  } catch {
+    // An incomplete or ambiguous entry cannot prove the installed copy.
+    return [];
+  }
+}
+
 export function lockfileParser(
   path: string,
   warn?: (message: string) => void,
 ): Parser | undefined {
   const parser = parsers.get(posix.basename(path));
-  const shard = /(?:^|\/)pnpm-lock\/shards\/packages\/[^/]+\.yaml$/u.test(path);
-  if (!shard && parser !== pnpmPackages && parser !== goRequirements)
+  const section = pnpmShard.exec(path)?.[1];
+  if (section === "snapshots") return;
+  if (!section && parser !== pnpmPackages && parser !== goRequirements)
     return parser;
   const report = warn && ((message: string) => warn(`${path}: ${message}`));
   if (parser === goRequirements) return (text) => goRequirements(text, report);
-  return (text) => pnpmPackages(text, shard, report);
+  return (text) => pnpmPackages(text, section === "packages", report);
 }
 
 export function isLockfile(path: string): boolean {

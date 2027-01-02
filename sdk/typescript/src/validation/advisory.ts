@@ -1,7 +1,7 @@
 import { nonempty as text } from "./schemas.js";
 import semverSatisfies from "semver/functions/satisfies.js";
 import semverValidRange from "semver/ranges/valid.js";
-import semverCompare from "semver/functions/compare.js";
+import semverParse from "semver/functions/parse.js";
 import semverValid from "semver/functions/valid.js";
 import { z } from "zod";
 import {
@@ -9,6 +9,7 @@ import {
   matchesPackage,
   type DependencyPackage,
 } from "./package.js";
+import { compareDotted } from "./numeric-version.js";
 import {
   comparePythonVersions,
   pythonRangeMatches,
@@ -390,7 +391,6 @@ export async function lookupDependencyAdvisory(
     } catch (error) {
       signal?.throwIfAborted();
       lookupErrors.push({ url, message: errorMessage(error) });
-      break;
     }
   }
   // GitHub can resolve the CVE directly even when OSV is unreachable.
@@ -629,16 +629,23 @@ type Range = NonNullable<Affected["ranges"]>[number];
 
 export function versionInRange(scheme: string, version: string, range: string) {
   if (scheme === "semver") {
-    if (!semverValid(version) || !semverValidRange(range)) return;
-    return semverSatisfies(version, range, { includePrerelease: true });
+    const options = { includePrerelease: true, loose: false };
+    const parsed = semverParse(version, options);
+    if (!parsed || !semverValidRange(range)) return;
+    return semverSatisfies(parsed, range, options);
   }
   if (scheme === "pep440") return pythonRangeMatches(version, range);
 }
 
 export function compareVersions(scheme: string, left: string, right: string) {
   if (scheme === "pep440") return comparePythonVersions(left, right);
-  if (scheme === "semver" && semverValid(left) && semverValid(right))
-    return semverCompare(left, right);
+  if (scheme === "semver") {
+    if (left === right) return semverValid(left) ? 0 : undefined;
+    const a = semverParse(left);
+    if (!a) return;
+    const b = semverParse(right);
+    if (b) return a.compare(b);
+  }
 }
 
 const semverEcosystems = new Set([
@@ -736,9 +743,7 @@ function inRange(
     if (unranked) {
       const { numeric, qualifier } = mavenVersionParts(boundary)!;
       const numericOrder =
-        latestNumbers === undefined
-          ? 1
-          : comparePythonVersions(numeric, latestNumbers)!;
+        latestNumbers === undefined ? 1 : compareDotted(numeric, latestNumbers);
       if (numericOrder < 0) continue;
       if (numericOrder > 0) {
         latestNumbers = numeric;
@@ -780,10 +785,10 @@ function inRange(
   if (outcomes.size === 1) return outcomes.values().next().value;
 }
 
-// A single positive range is decisive. Exclusion needs every range to be understood.
+// A positive match is decisive. Exclusion needs evidence and no unknowns.
 export function anyAffected(values: (boolean | undefined)[]) {
   if (values.includes(true)) return true;
-  return values.includes(undefined) ? undefined : false;
+  if (values.length && !values.includes(undefined)) return false;
 }
 
 // GitHub and OSV use different ecosystem labels. Keep the original records intact.
@@ -905,7 +910,7 @@ export function affectedByOsvEntry(
     if (skipGit && range.type === "GIT") continue;
     matches.push(inRange(version, range, ecosystem));
   }
-  return matches.length ? anyAffected(matches) : undefined;
+  return anyAffected(matches);
 }
 
 // GitHub's `= 12.0` names one release. Ordinary npm ranges keep their
@@ -984,14 +989,11 @@ export function affectedByFrozenVersion(
   version: string,
   advisories: FrozenDependencyAdvisory[],
 ): boolean | undefined {
-  const relevant = advisories.flatMap((a) =>
-    a.affected.filter(
-      (entry) => entry.package && matchesPackage(pkg, entry.package),
-    ),
-  );
-  const matches = relevant.map((entry) =>
-    affectedByOsvEntry(pkg.ecosystem, version, entry),
-  );
+  const matches = [];
+  for (const { affected } of advisories)
+    for (const entry of affected)
+      if (entry.package && matchesPackage(pkg, entry.package))
+        matches.push(affectedByOsvEntry(pkg.ecosystem, version, entry));
   for (const entry of advisories.flatMap(githubPackages)) {
     if (!matchesPackage(pkg, entry.package)) continue;
     const range = entry.vulnerable_version_range?.trim();
@@ -1012,5 +1014,5 @@ export function affectedByFrozenVersion(
         ),
       );
   }
-  return matches.length ? anyAffected(matches) : undefined;
+  return anyAffected(matches);
 }

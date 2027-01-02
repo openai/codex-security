@@ -1,4 +1,5 @@
 import { hash } from "node:crypto";
+import { parseUniqueJson } from "./json-keys.js";
 import {
   getDefaultSeverityRubric,
   type SeverityRubricSnapshot,
@@ -169,9 +170,7 @@ export async function classifySeverityInternal(
     const inputSha256 = canonicalDigest(finding);
     const previous = cached.get(finding.findingId);
     if (previous?.inputSha256 === inputSha256) {
-      validateSeverityClassification({ ...result, assessments: [previous] }, [
-        finding,
-      ]);
+      validateAssessment(result, previous, finding, inputSha256);
       result.assessments.push(previous);
       continue;
     }
@@ -193,7 +192,10 @@ export async function classifySeverityInternal(
       );
       options.signal?.throwIfAborted();
       try {
-        return parseSeverityDecision(JSON.parse(response), finding.findingId);
+        return parseSeverityDecision(
+          parseUniqueJson(response),
+          finding.findingId,
+        );
       } catch (error) {
         throw new CodexSecurityError(
           "Severity classification returned an invalid assessment.",
@@ -229,6 +231,30 @@ async function readDocuments(
   return contents;
 }
 
+function validateAssessment(
+  result: SeverityClassification,
+  assessment: SeverityAssessment,
+  finding: SeverityClassificationFinding | undefined,
+  inputSha256?: string,
+) {
+  if (
+    !finding ||
+    assessment.findingId !== finding.findingId ||
+    assessment.occurrenceId !== (finding.occurrenceId ?? null) ||
+    assessment.inputSha256 !== (inputSha256 ?? canonicalDigest(finding)) ||
+    (assessment.source === "rubric") !== (result.rubricSha256 !== null) ||
+    (assessment.source === "rubric"
+      ? !isRubricDecision(assessment)
+      : assessment.decision !== "assessed" ||
+        assessment.level === null ||
+        assessment.level !== finding.severity?.level)
+  ) {
+    throw new CodexSecurityError(
+      "Severity assessment does not match the supplied findings. Classify the findings again.",
+    );
+  }
+}
+
 /** @internal Check parsed assessments against the actual finding evidence. */
 export function validateSeverityClassification(
   result: SeverityClassification,
@@ -237,21 +263,7 @@ export function validateSeverityClassification(
   const byId = new Map(findings.map(findingEntry));
   for (const assessment of result.assessments) {
     const finding = byId.get(assessment.findingId);
-    if (
-      !finding ||
-      assessment.occurrenceId !== (finding.occurrenceId ?? null) ||
-      assessment.inputSha256 !== canonicalDigest(finding) ||
-      (assessment.source === "rubric") !== (result.rubricSha256 !== null) ||
-      (assessment.source === "rubric"
-        ? !isRubricDecision(assessment)
-        : assessment.decision !== "assessed" ||
-          assessment.level === null ||
-          assessment.level !== finding.severity?.level)
-    ) {
-      throw new CodexSecurityError(
-        "Severity assessment does not match the supplied findings. Classify the findings again.",
-      );
-    }
+    validateAssessment(result, assessment, finding);
     byId.delete(assessment.findingId);
   }
   return result;

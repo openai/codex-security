@@ -7848,6 +7848,8 @@ export async function main(
           }
           const result = await runComponentScans({
             surface: "cli",
+            includeSessionDetails:
+              dashboard !== null && process.stdin.isTTY === true,
             repository,
             outputDir: settings.outputDir,
             ...(options.auto ? { auto: true } : { components }),
@@ -11085,7 +11087,8 @@ async function matchAllScans(
   let findingMatches = 0;
   let relatedPairs = 0;
   let uncertainPairs = 0;
-  const newlyMatchedGroups: string[][] = [];
+  let newlyMatchedGroups: string[][] = [];
+  const matchedLeadIds = new Set<string>();
   for (const batch of batches) {
     options.signal?.throwIfAborted();
     const resolved = resolveMatchingBatch(batch, result.findingsByScanId);
@@ -11095,6 +11098,8 @@ async function matchAllScans(
         ...(input.knownFindingGroups ?? []),
         ...newlyMatchedGroups,
       ];
+    if (matchedLeadIds.size)
+      input.knownLeadIds = [...(input.knownLeadIds ?? []), ...matchedLeadIds];
     const matching =
       input.before.length === 0 || input.after.length === 0
         ? { matches: [], uncertain: [] }
@@ -11117,7 +11122,12 @@ async function matchAllScans(
       relatedPairs += comparison.related?.length ?? 0;
       uncertainPairs += comparison.uncertain.length;
     }
-    recordFindingLinks(input, matching, newlyMatchedGroups);
+    newlyMatchedGroups = recordFindingLinks(
+      input,
+      matching,
+      newlyMatchedGroups,
+      matchedLeadIds,
+    );
   }
   return {
     repository,

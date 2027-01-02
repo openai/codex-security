@@ -5,6 +5,7 @@ import {
 import { workbenchArgs } from "./workbench-arguments.js";
 import { existsSync } from "node:fs";
 import { isArray, isRecord } from "./record.js";
+import { parseUniqueJson } from "./json-keys.js";
 import { notify } from "./value.js";
 import { dirname, join } from "node:path";
 import {
@@ -72,6 +73,7 @@ import {
   catalogueCard,
   findingIdentity,
   findingHistory,
+  leadProvenance,
   findingGroupRoots,
   type ComparisonFinding as Finding,
 } from "./finding-catalogue.js";
@@ -449,7 +451,7 @@ export async function matchScanFindingsInternal(
       const finalResponse = await thread.run(prompt);
       let response: unknown;
       try {
-        response = JSON.parse(finalResponse);
+        response = parseUniqueJson(finalResponse);
       } catch (error) {
         throw new CodexSecurityError("Scan comparison returned invalid JSON.", {
           cause: error,
@@ -1187,24 +1189,32 @@ export function recordFindingLinks(
   input: ScanComparisonInput,
   comparison: ScanComparisonResult,
   links: string[][],
+  leadIds: Set<string>,
 ) {
-  if (!comparison.matches.length) return;
-  const findingIds = new Map<string, string>();
-  for (const finding of [...input.before, ...input.after]) {
-    const id = findingIdentity(finding);
-    if (id !== undefined) findingIds.set(finding.occurrenceId, id);
-  }
+  if (!comparison.matches.length) return links;
+  const original = links.length;
+  const byOccurrence = new Map(
+    [...input.before, ...input.after].map((row) => [row.occurrenceId, row]),
+  );
   for (const match of comparison.matches) {
     const group = new Set<string>();
     for (const occurrence of [
       ...match.beforeOccurrenceIds,
       ...match.afterOccurrenceIds,
     ]) {
-      const id = findingIds.get(occurrence);
-      if (id !== undefined) group.add(id);
+      const row = byOccurrence.get(occurrence);
+      if (!row) continue;
+      const id = findingIdentity(row);
+      if (id === undefined) continue;
+      group.add(id);
+      if (leadProvenance(row)) leadIds.add(id);
     }
     if (group.size > 1) links.push([...group]);
   }
+  if (links.length === original) return links;
+  // Later batches need connected identities, not every overlapping match.
+  const roots = findingGroupRoots(links);
+  return [...Map.groupBy(roots.keys(), (id) => roots.get(id)).values()];
 }
 
 function comparisonPrompt(

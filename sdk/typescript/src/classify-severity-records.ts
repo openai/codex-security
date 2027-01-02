@@ -6,6 +6,7 @@ import {
 } from "./severity-rubric.js";
 import { hash, randomUUID } from "node:crypto";
 import { z } from "zod";
+import { parseUniqueJson } from "./json-keys.js";
 import { abortable } from "./targets.js";
 import { notify } from "./value.js";
 import {
@@ -47,7 +48,10 @@ export const classifySeverityRecordsInputSchema = z.strictObject({
     z.strictObject({
       id: text,
       revision,
-      findingJson: text,
+      findingJson: text.refine(
+        (value) => value.isWellFormed(),
+        "Finding JSON must be valid UTF-8.",
+      ),
       inputSha256: digest,
     }),
   ),
@@ -125,7 +129,7 @@ function validateRecords(input: unknown, requestedRuns?: number) {
     ids.add(record.id);
     if (hash("sha256", record.findingJson) !== record.inputSha256)
       throw new Error("Finding SHA-256 does not match its exact UTF-8 JSON.");
-    const report = reportSchema.parse(JSON.parse(record.findingJson));
+    const report = reportSchema.parse(parseUniqueJson(record.findingJson));
     if (report.findingId !== record.id)
       throw new Error(
         "The report findingId must equal its canonical record ID.",

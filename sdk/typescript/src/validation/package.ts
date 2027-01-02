@@ -46,10 +46,12 @@ export type InstalledPackage = PackagePin & {
   lockfiles?: string[];
 };
 
-// PyPI folds separator runs. crates.io substitutes one hyphen per underscore.
+// These ecosystems ignore case. PyPI folds separator runs, crates.io
+// substitutes a hyphen per underscore, and NuGet preserves punctuation.
 const nameSeparators = new Map([
   ["PyPI", /[-_.]+/gu],
   ["crates.io", /[-_]/gu],
+  ["NuGet", /-/gu],
 ]);
 
 export function nameSeparator(ecosystem: string | undefined) {
@@ -80,7 +82,7 @@ export function releaseKey(pin: PackagePin) {
   return JSON.stringify([packageKey(pin), version]);
 }
 
-type PackageName = { name: string; ecosystem?: string };
+export type PackageName = { name: string; ecosystem?: string };
 
 export function matchesPackage(
   expected: PackageName,
@@ -95,9 +97,8 @@ export function matchesPackage(
   );
 }
 
-// A frame without an ecosystem can match another spelling on PyPI or crates.io
-// and an exact name in another ecosystem. Group those candidates together to
-// detect ambiguity.
+// A frame without an ecosystem can match an alias in one ecosystem and
+// an exact name in another. Group them together to detect ambiguity.
 export function unqualifiedPackageKey(
   packages: Iterable<{ ecosystem: string; name: string | null } | undefined>,
 ) {

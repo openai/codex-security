@@ -66,6 +66,10 @@ export async function buildMcpApp({ output }) {
       ? {
           "#validation-runtime": validation,
           "#dependency-runtime": join(sdk, "src/native-dependency-review.ts"),
+          // The UMD factory hides relative requires from esbuild.
+          "jsonc-parser": createRequire(validation).resolve(
+            "jsonc-parser/lib/esm/main.js",
+          ),
         }
       : {};
 

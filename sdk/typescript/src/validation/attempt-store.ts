@@ -89,6 +89,11 @@ export interface StoredClaim<T> extends PremiseRef {
   value: T;
 }
 
+function requireClaimId(id: string) {
+  if (!id.isWellFormed())
+    throw new CodexSecurityError("Claim IDs must be valid Unicode.");
+}
+
 function readClaim(row: Row): LedgerEntry {
   const { id, revision, hash: digest, value: json } = row;
   if (typeof json !== "string" || hash("sha256", json) !== digest)
@@ -284,6 +289,7 @@ export class DependencyAttemptStore {
   }
 
   claim(id: string, revision?: number): LedgerEntry | undefined {
+    requireClaimId(id);
     const rows =
       revision === undefined
         ? this.rows(
@@ -298,9 +304,14 @@ export class DependencyAttemptStore {
     return rows[0] && readClaim(rows[0]);
   }
 
-  claims(): LedgerEntry[] {
+  claims(ids?: readonly string[]): LedgerEntry[] {
+    ids?.forEach(requireClaimId);
+    const filter = ids ? "WHERE id IN (SELECT value FROM json_each(?))" : "";
     return this.rows(
-      "SELECT c.* FROM claims c JOIN (SELECT id, MAX(revision) AS revision FROM claims GROUP BY id) latest USING (id, revision) ORDER BY c.id",
+      `SELECT c.* FROM claims c JOIN (
+        SELECT id, MAX(revision) AS revision FROM claims ${filter} GROUP BY id
+      ) latest USING (id, revision) ORDER BY c.id`,
+      ...(ids ? [JSON.stringify(ids)] : []),
     ).map(readClaim);
   }
 

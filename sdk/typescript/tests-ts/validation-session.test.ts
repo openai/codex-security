@@ -238,6 +238,46 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
   );
 });
 
+test("a capture displays only the frames selected by its own assessment", async () => {
+  await using dir = await scopedTemporaryDirectory("session-frames-");
+  const { repo, run } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo]);
+  await run(["record-observations"], document("anotherCaller"));
+  const {
+    observations: [{ id, receiptId }],
+  } = await run(["next"]);
+  await run(["record-assessments"], {
+    items: [
+      {
+        id: "request",
+        observationId: id,
+        use: { ...handler, receiptSelections: selectFrames(receiptId) },
+      },
+      {
+        id: "other",
+        use: { ...handler, receiptSelections: selectFrames(receiptId, [1]) },
+      },
+    ],
+  });
+  const { report } = await run(["finalize"]);
+  const summary =
+    report.vulnerabilities[0].analyses[0].evidence.receipts[receiptId];
+  function frames() {
+    return prepareDependencyReport(report)
+      .sections[0]!.prepared?.findings.find((f) => f.item.observationId === id)
+      ?.capture?.frames.map((f) => f.rawIndex);
+  }
+  expect(summary.originalPayloadSha256).toMatch(/^[0-9a-f]{64}$/u);
+  expect(frames()).toEqual([0]);
+  const text = renderDependencyReportSummary(report);
+  summary.originalPayloadSha256 = "f".repeat(64);
+  expect(frames()).toEqual([]);
+  expect(renderDependencyReportSummary(report)).toBe(text);
+  // Reports saved before the summary included a digest still bind by selection.
+  delete summary.originalPayloadSha256;
+  expect(frames()).toEqual([0]);
+});
+
 test("validate session skill includes self-review but omits repository-only roles", async () => {
   const io = createCliTest(main);
   const code = await io.runCli(
@@ -578,6 +618,109 @@ test("hosted assessments cite their own observations even when submitted in reve
   }
   expect(lookup).toHaveBeenCalledTimes(1);
 });
+
+test.each([
+  ["codec", "codec"],
+  ["Codec", "CODEC"],
+] as const)(
+  "a NuGet sink for %s cannot exclude an unresolved npm:codec use",
+  async (name, nugetName) => {
+    await using dir = await scopedTemporaryDirectory("hosted-ecosystems-");
+    const version = "3.0.0";
+    const { repo, run } = await fixture(dir.path, {
+      "package-lock.json": JSON.stringify({
+        packages: { "node_modules/codec": { version } },
+      }),
+      "packages.lock.json": JSON.stringify({
+        dependencies: {
+          net8: { [nugetName]: { type: "Direct", resolved: version } },
+        },
+      }),
+    });
+    // Neither Git range decides the version. Only NuGet has a sink range.
+    const ranges = [
+      {
+        type: "GIT",
+        repo: "https://example.invalid/codec",
+        events: [{ introduced: "0" }, { fixed: "a".repeat(40) }],
+      },
+    ];
+    const affected = [
+      { package: { ecosystem: "npm", name: "codec" }, ranges },
+      { package: { ecosystem: "NuGet", name: nugetName }, ranges },
+    ];
+    using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ ...advisory, affected }),
+    );
+    const sink = { ...decodeSink, ecosystem: "NuGet", package: name };
+    const {
+      scopes: [npm, nuget],
+    } = await run(["init", cve, "--repo", repo], {
+      sinks: [sink],
+    });
+    await run(["record-trigger-analysis"], {
+      triggerAnalysis: [{ sinkId: sink.id, conditions: [] }],
+    });
+    const frames = [{ name: "decode", package: { name: "CoDeC", version } }];
+    await run(["record-observations"], {
+      format: "codex-security.stacks/v2",
+      captures: [{ stacks: [{ frames }] }],
+    });
+    const [{ id, receiptId }] = (await run(["next"])).observations;
+    const exclusion = (scope: string, path: string, operation?: string) => ({
+      scope,
+      location: path,
+      version,
+      verdict: "ruled_out",
+      reason: "The selected release is outside the affected range.",
+      evidence: [
+        {
+          path,
+          startLine: 1,
+          endLine: 1,
+          supports: ["affected_copy", "exclusion"],
+        },
+      ],
+      proof: {
+        sink: operation && { function: operation, callSite: { path, line: 1 } },
+        conditions: [],
+      },
+      observations: [],
+      remainingQuestions: [],
+    });
+    await run(["record-assessments"], {
+      items: [
+        {
+          id: "dotnet",
+          observationId: id,
+          use: {
+            ...exclusion(nuget.id, "packages.lock.json", "decode"),
+            receiptSelections: selectFrames(receiptId),
+          },
+        },
+      ],
+    });
+    for (const use of [
+      exclusion(nuget.id, "packages.lock.json", "other"),
+      exclusion(npm.id, "package-lock.json", "other"),
+      exclusion(npm.id, "package-lock.json"),
+      exclusion(npm.id, "package-lock.json", "decode"),
+    ]) {
+      await expect(
+        run(["record-assessments"], {
+          items: [{ id: "unsupported", use }],
+        }),
+      ).rejects.toThrow("Ruling out a use needs");
+    }
+    expect((await run(["next"])).coverage.remainingScopes).toEqual([npm.id]);
+    const { report } = await run(["draft"]);
+    expect(report.vulnerabilities[0]).toMatchObject({
+      findings: [{ component: nugetName, verdict: "ruled_out" }],
+      result: { verdict: "unknown" },
+    });
+    expect(lookup).toHaveBeenCalledTimes(1);
+  },
+);
 
 test.each([
   { catalog: "Sample_Codec", frame: "Sample.Codec" },

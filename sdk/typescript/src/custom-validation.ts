@@ -1,4 +1,5 @@
 import type { ValidationDisposition } from "./finding-store.js";
+import { parseUniqueJson } from "./json-keys.js";
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import Ajv2020, { _ } from "ajv/dist/2020.js";
@@ -383,7 +384,7 @@ export async function runCustomValidation(
         ].join("\n"),
         schema,
       );
-      result = JSON.parse(response) as CustomValidationResult;
+      result = parseUniqueJson(response) as CustomValidationResult;
       if (!ajv.validate(schema, result))
         throw new Error(
           "The custom validation output does not match its schema.",
