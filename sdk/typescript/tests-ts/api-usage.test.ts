@@ -1,9 +1,8 @@
-import { mkdir } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
 import { afterEach, expect, jest, mock, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
-import type { ThreadEvent, TurnOptions } from "@openai/codex-sdk";
+import type { ThreadEvent } from "@openai/codex-sdk";
 import { readScanBudgetUsage, type ScanUsageMeasurement } from "../src/cost.js";
 import {
   ScanCostLimitExceededError,
@@ -21,6 +20,7 @@ import {
   mockWorkbench,
   TestClient,
 } from "./support/api-client.js";
+import { captureCodexTurn } from "./support/codex.js";
 import { completedUsageFixture } from "./support/completed-usage.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import {
@@ -35,22 +35,15 @@ const { temporaryDirectory, cleanup, scanDirectories } =
 afterEach(cleanup);
 
 test("a completed scan receipt enforces the cap when the index lags", async () => {
-  const root = await temporaryDirectory();
-  const repository = join(root, "repository");
-  const state = join(root, "state");
-  const codexHome = join(state, "codex-home");
-  const scanDir = await copyCompletedScan(root);
-  await mkdir(repository);
-  await mkdir(codexHome, { recursive: true });
+  const { root, repository, codexHome, scanDir } = await scanDirectories();
+  await copyCompletedScan(root);
   await using client = TestClient.withDependencies({
     ...scanRuntimeDependencies(codexHome, scanDir),
-    environment: { CODEX_SECURITY_STATE_DIR: state },
-    createCodex: codexFactory(async () => ({
-      events: (async function* (): AsyncGenerator<ThreadEvent> {
-        yield { type: "thread.started", thread_id: "scan-thread" };
-        yield completedTurn(basicUsage(50_380, 0));
-      })(),
-    })),
+    environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
+    createCodex: captureCodexTurn(async function* () {
+      yield { type: "thread.started", thread_id: "scan-thread" };
+      yield completedTurn(basicUsage(50_380, 0));
+    }).createCodex,
     runWorkbench: async (_options, args, input) =>
       args[0] === "read-scan-usage"
         ? measuredScanUsage(320, 0, 0)
@@ -87,26 +80,21 @@ test("an indexed budget poll stops the scan while progress is reading the archiv
       args[0] === "read-scan-usage"
         ? measuredScanUsage(measured, 0, 0)
         : mockWorkbench(args, input),
-    createCodex: codexFactory(
-      async (_input: string, { signal }: TurnOptions) => ({
-        events: (async function* (): AsyncGenerator<ThreadEvent> {
-          jest.useFakeTimers();
-          try {
-            yield { type: "thread.started", thread_id: "scan-thread" };
-            await reading.promise;
-            await setImmediate();
-            measured = 3_000;
-            jest.advanceTimersByTime(1_000);
-            await setImmediate();
-            stoppedDuringRead =
-              signal!.reason instanceof ScanCostLimitExceededError;
-          } finally {
-            release.resolve();
-            jest.useRealTimers();
-          }
-        })(),
-      }),
-    ),
+    createCodex: captureCodexTurn(async function* (signal) {
+      jest.useFakeTimers();
+      try {
+        yield { type: "thread.started", thread_id: "scan-thread" };
+        await reading.promise;
+        await setImmediate();
+        measured = 3_000;
+        jest.advanceTimersByTime(1_000);
+        await setImmediate();
+        stoppedDuringRead = signal.reason instanceof ScanCostLimitExceededError;
+      } finally {
+        release.resolve();
+        jest.useRealTimers();
+      }
+    }).createCodex,
   });
   await expect(
     client.run(repository, {
@@ -183,26 +171,20 @@ test.each([false, true])(
         if (args[0] === "set-scan-cost-limit") limitSaved.resolve();
         return mockWorkbench(args, input);
       },
-      createCodex: codexFactory(
-        async (_input: string, { signal }: TurnOptions) => ({
-          events: (async function* (): AsyncGenerator<ThreadEvent> {
-            yield { type: "thread.started", thread_id: "scan-thread" };
-            // The tracker starts on thread.started. Bound only the live stream wait.
-            const budgetAbort = delay(15_000, undefined, { signal }).then(
-              () => {
-                throw new Error("The scan did not stop at its spending limit.");
-              },
-            );
-            if (raiseLimit) {
-              await Promise.race([limitSaved.promise, budgetAbort]);
-              // Resume after the caller adopts the saved limit.
-              await setImmediate();
-              measured = 3_000;
-            }
-            await budgetAbort;
-          })(),
-        }),
-      ),
+      createCodex: captureCodexTurn(async function* (signal) {
+        yield { type: "thread.started", thread_id: "scan-thread" };
+        // The tracker starts on thread.started. Bound only the live stream wait.
+        const budgetAbort = delay(15_000, undefined, { signal }).then(() => {
+          throw new Error("The scan did not stop at its spending limit.");
+        });
+        if (raiseLimit) {
+          await Promise.race([limitSaved.promise, budgetAbort]);
+          // Resume after the caller adopts the saved limit.
+          await setImmediate();
+          measured = 3_000;
+        }
+        await budgetAbort;
+      }).createCodex,
     });
     await expect(
       client.run(repository, {
@@ -244,20 +226,18 @@ test.each([false, true])(
           }
           return mockWorkbench(args, input);
         },
-        createCodex: codexFactory(async () => ({
-          events: (async function* (): AsyncGenerator<ThreadEvent> {
-            yield { type: "thread.started", thread_id: "scan-thread" };
-            await complete.promise;
-            await writeSession(
-              codexHome,
-              "missing-worker",
-              {},
-              { parent: "scan-thread" },
-            );
-            if (cancel) controller.abort(new Error("Synthetic cancellation"));
-            throw new Error("Synthetic execution failure");
-          })(),
-        })),
+        createCodex: captureCodexTurn(async function* () {
+          yield { type: "thread.started", thread_id: "scan-thread" };
+          await complete.promise;
+          await writeSession(
+            codexHome,
+            "missing-worker",
+            {},
+            { parent: "scan-thread" },
+          );
+          if (cancel) controller.abort(new Error("Synthetic cancellation"));
+          throw new Error("Synthetic execution failure");
+        }).createCodex,
       },
     );
     await expect(
@@ -342,6 +322,7 @@ test.each([false, true])(
         turn: { status: "completed", usage: null },
       });
     }
+    expect(commands.includes("read-scan-usage")).toBe(budgeted);
     expect(commands.includes("complete-scan")).toBe(!budgeted);
   },
 );
@@ -386,7 +367,13 @@ test("a worker-shaped directory alone cannot exhaust a scan budget", async () =>
     ...scanRuntimeDependencies(codexHome, scanDir),
     createCodex: completedCodex(root),
   });
-  const result = await client.run(repository, { maxCostUsd: 1 });
+  // Observe the worker inferred from its directory without charging it to the scan.
+  const observed = new Set<string>();
+  const result = await client.run(repository, {
+    maxCostUsd: 1,
+    onSessionEvent: ({ threadId }) => observed.add(threadId),
+  });
+  expect(observed.has("unrelated")).toBe(true);
   expect(result.cost).toMatchObject({ inputTokens: 10, outputTokens: 3 });
 });
 
@@ -474,13 +461,19 @@ for (const operation of ["patch", "validation"] as const) {
       );
       await using client = fixture.client;
       const onMeasurement = mock();
+      const request = { ...fixture.request, onMeasurement };
       const pending =
         operation === "patch"
-          ? client.patch({ ...fixture.request, onMeasurement })
-          : client.validate(fixture.request);
+          ? client.patch(request)
+          : client.validate(request);
       // Terra charges $2 / $0.20 / $2.50 / $12 per million for fresh / read / write / output tokens.
       const cost = measured
-        ? { model: "gpt-5.6-terra", estimatedUsd: 0.0002875 }
+        ? {
+            model: "gpt-5.6-terra",
+            estimatedUsd: 0.0002875,
+            // Long context bills 73 fresh, 20 reads, 7 writes and 10 output tokens.
+            estimatedUsdRange: { max: 0.000515 },
+          }
         : null;
       if (outcome === "completed") {
         expect(await pending).toMatchObject({
@@ -507,8 +500,7 @@ for (const operation of ["patch", "validation"] as const) {
           cost,
         },
       });
-      if (operation === "patch")
-        expect(onMeasurement).toHaveBeenLastCalledWith(terminal.measurement);
+      expect(onMeasurement).toHaveBeenLastCalledWith(terminal.measurement);
     },
   );
 }

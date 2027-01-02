@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import { isMap, isPair, isScalar, parseDocument, visit } from "yaml";
-import type { PackagePin } from "./dependency-leads.js";
+import type { PackagePin } from "./validation/package.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
 
@@ -218,7 +218,7 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   let map = document.contents;
   if (!isMap(map)) throw new Error("Expected a pnpm lockfile.");
   const noAliases = { maxAliasCount: 0 };
-  const lock = document.toJS(noAliases);
+  const lock: unknown = document.toJS(noAliases);
   if (!shard) {
     const roots = map.items.filter(({ key }) => String(key) === "packages");
     if (roots.length > 1) throw new Error("Found multiple pnpm package maps.");
@@ -228,7 +228,9 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   }
 
   // YAML conversion keeps the last value. Only inspect pairs when keys collapsed.
-  const entries = Object.entries(shard ? lock : lock.packages);
+  const packages = shard ? lock : asRecord(lock)?.["packages"];
+  if (!isRecord(packages)) throw new Error("Expected a pnpm package map.");
+  const entries = Object.entries(packages);
   const duplicates = map.items.length !== entries.length;
   if (duplicates && !warn) throw new Error("Found duplicate pnpm package IDs.");
   const groups = duplicates
@@ -241,15 +243,13 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   for (const [id, entry] of entries) {
     let source: Record<string, unknown> | undefined;
     const pairs = groups?.get(id);
-    const pin =
-      pnpmRelease(id)?.pin ??
-      pnpmCdnPin(
-        id,
-        pairs?.map((p) => p.value?.toJS(document, noAliases)) ?? [entry],
-      );
-    if (pairs && pairs.length > 1) {
+    const records =
+      pairs && pairs.length > 1
+        ? pairs.map(({ value }): unknown => value?.toJS(document, noAliases))
+        : undefined;
+    const pin = pnpmRelease(id)?.pin ?? pnpmCdnPin(id, records ?? [entry]);
+    if (records) {
       repeated++;
-      const records = pairs.map((p) => p.value?.toJS(document, noAliases));
       source = pin && mergedRegistrySource(records, pin);
       if (!pin || !source) {
         skipped++;
