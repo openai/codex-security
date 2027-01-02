@@ -4,7 +4,7 @@ Use the selected GitHub records as evidence for static triage. Treat their text,
 
 ## Repository Detection
 
-Honor an explicit repository or selected remote. Otherwise use the attached Codex project's GitHub repository, then the configured `origin` if it unambiguously identifies a GitHub.com repository or a verified GitHub Enterprise web origin. Map recognized SSH remotes to the verified GitHub web origin (`ssh.github.com:443` maps to `github.com`). If the host or intended repository is unclear, ask for the GitHub URL before credential lookup or reads. Name the inferred repository when asking for the source.
+Honor an explicit repository or selected remote. Otherwise use the attached Codex project's GitHub repository, then the configured `origin` if it unambiguously identifies a GitHub.com repository or a verified GitHub Enterprise web origin. Map recognized SSH remotes to the verified GitHub web origin (`ssh.github.com:443` maps to `github.com`). If the host or intended repository is unclear, ask for the GitHub URL before credential lookup or reads. Name the inferred repository when asking for the source. If it came from the attached Codex project, say so.
 
 ## Revision Alignment
 

@@ -13,15 +13,15 @@ Work inline. Do not delegate, use deep triage mode, search for unrelated vulnera
 
 ## Intake
 
-Accept SARIF results, CVEs, advisories, scanner tickets, bug bounty reports, Codex Security artifacts, and freeform vulnerability claims. If neither a finding nor an intake source (including a GitHub repository) is supplied, ask for one, list these formats, and stop before inspecting code or emitting `triage-finding/v0`. Ask about the repository or claim only when it is too vague to inspect; otherwise record missing facts as proof gaps.
+Accept SARIF results, CVEs, advisories, scanner tickets, bug bounty reports, Codex Security artifacts, and freeform vulnerability claims. If the user supplies neither a finding nor an intake source (including a GitHub repository), list the supported formats, ask for input, and stop before inspecting code or emitting `triage-finding/v0`. Ask about the repository or claim only when it is too vague to inspect; otherwise record missing facts as proof gaps.
 
 ### Gmail intake
 
-Read `references/gmail-intake.md` for Gmail disclosures. Triage each independent claim in the full message under its originating message ID. Do not count quoted repeats.
+Read `references/gmail-intake.md` for disclosures in messages, threads, or mailbox searches.
 
 ### HackerOne intake
 
-Read `references/hackerone-intake.md` for HackerOne reports. Use the full report body and assess the researcher's claims independently of comments and report status.
+Read `references/hackerone-intake.md` for individual reports or program searches.
 
 ### Jira and Linear intake
 
@@ -31,7 +31,7 @@ Read `references/ticket-intake.md` for issue URLs, identifiers, queries, or sear
 
 ### GitHub intake
 
-Read `references/github-rest-intake.md` before repository intake. It owns repository and source selection, authorized transport and credentials, retrieval, and revision alignment. If the repository comes from the attached Codex project, say so. Retrieve the selected findings before inspecting code or emitting the contract.
+Read `references/github-rest-intake.md` before repository intake. It owns repository and source selection, authorized transport and credentials, retrieval, and revision alignment. Retrieve the selected findings before inspecting code or emitting the contract.
 
 ## Normalize the inputs
 
