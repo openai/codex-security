@@ -4,12 +4,23 @@ import type { PackagePin } from "./validation/package.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
 
+// Decode unreserved characters and npm's scope marker in one pass.
+// Leave separators and percent signs encoded to preserve path boundaries.
+function registryPath(path: string) {
+  return path.replace(/%[0-9a-f]{2}|%/giu, (escape) => {
+    // Keep a stray percent literal so %%32f cannot become a scope separator.
+    if (escape === "%") return "%25";
+    const char = String.fromCharCode(parseInt(escape.slice(1), 16));
+    return /[a-z0-9._~@-]/iu.test(char) ? char : escape;
+  });
+}
+
 // Private tarball servers can use the same generic packages/ layout.
 function matchesNpmmirror(url: string, { name, version }: PackagePin) {
   const cdn = URL.parse(url);
   return (
     cdn?.host === "cdn.npmmirror.com" &&
-    cdn.pathname.replace("%40", "@") ===
+    registryPath(cdn.pathname) ===
       `/packages/${name}/${version}/${posix.basename(name)}-${version}.tgz`
   );
 }
@@ -20,8 +31,9 @@ function registryTarball(url: unknown, pin: PackagePin) {
   if (url === undefined) return true;
   if (typeof url !== "string" || !/^https?:\/\//u.test(url)) return false;
   // URL parsing resolves dot segments (including %2e) before checking the scope.
-  const path = URL.parse(url)?.pathname.replaceAll("%40", "@");
-  if (!path) return false;
+  const parsed = URL.parse(url);
+  if (!parsed) return false;
+  const path = registryPath(parsed.pathname);
   if (path.startsWith("/packages/") && matchesNpmmirror(url, pin)) return true;
   const { name, version } = pin;
   const start = path.lastIndexOf(`/${name}/-/`);
@@ -309,8 +321,7 @@ function matchesNpmTarball(path: string, name: string, release: string) {
 function matchesCnpmTarball(path: string, { name, version }: PackagePin) {
   const published = version.split("+", 1)[0];
   return [published, version].some(
-    (release) =>
-      path.replaceAll("%40", "@") === `${name}/download/${name}-${release}.tgz`,
+    (release) => path === `${name}/download/${name}-${release}.tgz`,
   );
 }
 
@@ -318,7 +329,7 @@ function matchesCnpmTarball(path: string, { name, version }: PackagePin) {
 // registry has its own path and can add a query.
 function registryRelativeTarball(url: unknown, pin: PackagePin) {
   if (typeof url !== "string") return false;
-  const path = url.split("?", 1)[0]!;
+  const path = registryPath(url.split("?", 1)[0]!);
   const published = pin.version.split("+", 1)[0]!;
   return (
     matchesNpmTarball(path, pin.name, published) ||
