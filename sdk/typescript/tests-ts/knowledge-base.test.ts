@@ -647,6 +647,22 @@ test("selects a renamed DOCX part over the default only when declared", async ()
 });
 
 const renamedMain = docxRelationship("word/document2.xml");
+test("skips withdrawn rows in the selected DOCX document", async () => {
+  const xml =
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>' +
+    '<w:tr><w:trPr><w:del w:id="1"/></w:trPr><w:tc><w:p><w:r><w:t>Revoked</w:t></w:r></w:p></w:tc></w:tr>' +
+    "<w:tr><w:tc><w:p><w:r><w:t>Current</w:t></w:r></w:p></w:tc></w:tr>" +
+    "</w:tbl></w:body></w:document>";
+  const path = await document(
+    "guide.docx",
+    relatedDocx(renamedMain, {
+      ...defaultPart,
+      "word/document2.xml": strToU8(xml),
+    }),
+  );
+  expect(await documents(path)).toEqual(["Current\n"]);
+});
+
 test.each([
   ["multiple documents", renamedMain + strictMain],
   ["malformed XML", renamedMain + "<"],

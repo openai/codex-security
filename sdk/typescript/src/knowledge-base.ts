@@ -556,6 +556,13 @@ async function extractDocx(
         paragraph?.wordName === "p"
       )
         paragraph.deletedBreak = true;
+      const row = elements.at(-2);
+      if (
+        wordName === "del" &&
+        parent?.wordName === "trPr" &&
+        row?.wordName === "tr"
+      )
+        row.ignored = true;
       const ignored =
         parent?.ignored ||
         // Paragraph tab stops use w:tab elements inside w:tabs.

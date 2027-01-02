@@ -1027,8 +1027,9 @@ and the selected document must each be unique in the archive, have a valid
 checksum and be at most 25 MiB uncompressed. Upper and lower case ASCII letters
 count as the same in these names. The loader reads UTF-8 and UTF-16 XML in the
 selected document and preserves ordinary and positional tabs between words.
-It skips runs marked hidden directly (`w:vanish`). Text hidden through a style
-can still appear. A document with no extractable text is rejected.
+It skips deleted table rows and runs marked hidden directly (`w:vanish`).
+Text hidden through a style can still appear. A document with no extractable
+text is rejected.
 
 If this changes a saved bulk scan’s knowledge-base digest, keep the original
 results and start a new campaign in a new `--output-dir` without `--recover`.
