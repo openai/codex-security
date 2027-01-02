@@ -191,8 +191,10 @@ export function renderServiceNowAvit(
       summaryWithLeadIds(finding),
       finding.remediation,
     ].join("\n");
-    const raw = finding.attackPath?.steps;
-    const steps = (Array.isArray(raw) ? raw : [raw]).filter(hasText).join("\n");
+    const { steps: raw, summary } = finding.attackPath ?? {};
+    const recorded = (Array.isArray(raw) ? raw : [raw]).filter(hasText);
+    // Scans explain the reproduction in the summary. Separate steps are optional.
+    const steps = recorded.join("\n") || (hasText(summary) ? summary : "");
     if (!steps) missing++;
     const cwe = finding.taxonomy.cwe.find(
       (item) => item.length <= 255 && /^CWE-[0-9]+$/i.test(item),
@@ -218,7 +220,7 @@ export function renderServiceNowAvit(
   return {
     contents: Buffer.from(lines.join("")),
     stderr: findings.length
-      ? `Review Steps to reproduce before uploading. Populated steps describe the recorded attack path. Rows with no recorded steps: ${missing}.${EOL}${warning}`
+      ? `Review Steps to reproduce before uploading. Populated steps describe the recorded attack path. Rows with no recorded steps or summary: ${missing}.${EOL}${warning}`
       : "",
   };
 }

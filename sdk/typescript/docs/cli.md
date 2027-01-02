@@ -3946,9 +3946,10 @@ codex-security export --scan latest --export-format servicenow-avit \
 
 The command writes one row per saved finding. It fills the risk rating and uses
 the first CWE when available, otherwise the Codex finding ID. Technical details
-include that ID, the primary file and line, the summary, and remediation. For
-**Steps to reproduce**, review any recorded attack-path steps and complete blank
-cells before uploading. Both text fields have a 1,000-character limit. An ellipsis
+include that ID, the primary file and line, the summary, and remediation.
+**Steps to reproduce** contains the recorded attack-path steps or, without them,
+the finding's reproduction summary. Review this column and complete blank cells
+before uploading. Both text fields have a 1,000-character limit. An ellipsis
 marks shortened text. If a finding has multiple attack chains, Technical
 details lists each chain's steps before explaining how they connect. If the
 field is too short, the CLI directs you to the full scan report.

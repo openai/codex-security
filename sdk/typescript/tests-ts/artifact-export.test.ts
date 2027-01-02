@@ -146,7 +146,9 @@ describe("offline artifact export", () => {
           ).toEqual([lead]);
         if (format === "servicenow-avit") {
           expect(output).toContain(",'=verify,");
-          expect(diagnostics).toContain("Rows with no recorded steps: 0");
+          expect(diagnostics).toContain(
+            "Rows with no recorded steps or summary: 0",
+          );
         }
       }
       if (format === "json" || format === "sarif") expect(diagnostics).toBe("");

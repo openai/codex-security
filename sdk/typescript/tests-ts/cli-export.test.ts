@@ -340,7 +340,7 @@ describe("CLI", () => {
       "-",
     ]);
     expect(stdout).toContain("src/extract.py:41");
-    expect(stderr).toContain("Rows with no recorded steps: 1");
+    expect(stderr).toContain("Rows with no recorded steps or summary: 1");
 
     const options = {
       source: { directory: scan },
