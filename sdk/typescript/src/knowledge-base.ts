@@ -11,7 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, extname, join, resolve } from "node:path";
+import { basename, extname, join, posix, resolve } from "node:path";
 import { addAbortSignal } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
@@ -361,30 +361,93 @@ async function extractPdf(
   }
 }
 
+const NOTE_KINDS = ["footnote", "endnote"] as const;
+type NoteKind = (typeof NOTE_KINDS)[number];
+
+function docxParts(xml: string | undefined, directory = "") {
+  const parts = new Map<string, string | undefined>();
+  if (xml === undefined) return parts;
+  const parser = new SaxesParser({ xmlns: true });
+  const elements = ["Relationships", "Relationship"];
+  let depth = 0;
+  parser.on("doctype", () => {
+    throw new Error("Unexpected DOCTYPE in DOCX relationships.");
+  });
+  parser.on("opentag", ({ uri, local, attributes }) => {
+    if (
+      uri !== "http://schemas.openxmlformats.org/package/2006/relationships" ||
+      local !== elements[depth]
+    )
+      throw new Error("Malformed DOCX relationships.");
+    depth++;
+    if (local === "Relationships") return;
+    const type = attributes["Type"]?.value;
+    const kind = ["officeDocument", "footnotes", "endnotes"].find(
+      (name) =>
+        type ===
+          `http://schemas.openxmlformats.org/officeDocument/2006/relationships/${name}` ||
+        type ===
+          `http://purl.oclc.org/ooxml/officeDocument/relationships/${name}`,
+    );
+    if (!kind) return;
+
+    // Keep invalid links distinct from absent ones: only the latter permit a default body.
+    const target = attributes["Target"]?.value;
+    if (
+      parts.has(kind) ||
+      (attributes["TargetMode"]?.value ?? "Internal") !== "Internal" ||
+      !target ||
+      // Only a colon before the first slash can introduce a URI scheme.
+      /^[^/]*:|[\\?#\s]|\/\/|[./]$/u.test(target) ||
+      /%(?:00|2e|2f|5c)|%(?![\da-f]{2})/iu.test(target)
+    ) {
+      parts.set(kind, undefined);
+      return;
+    }
+    const name = target.startsWith("/")
+      ? posix.normalize(target.slice(1))
+      : posix.join(directory, target);
+    parts.set(kind, name.startsWith("../") ? undefined : name);
+  });
+  parser.on("closetag", () => {
+    depth--;
+  });
+  parser.write(xml).close();
+  return parts;
+}
+
+// OPC part names ignore ASCII case: /WORD/DOCUMENT.XML is word/document.xml.
+function docxPartKey(name: string): string {
+  return name.replace(/[A-Z]+/gu, (letters) => letters.toLowerCase());
+}
+
 async function readDocxPart(
   bytes: Buffer,
+  name: string,
   signal?: AbortSignal,
-): Promise<Buffer> {
+): Promise<string | undefined> {
+  const key = docxPartKey(name);
   const zip = await fromBufferPromise(bytes);
   try {
     let part: Entry | undefined;
     for await (const entry of zip.eachEntry()) {
       signal?.throwIfAborted();
-      if (entry.fileName !== "word/document.xml") continue;
-      if (part) throw new Error("Duplicate word/document.xml.");
+      if (docxPartKey(entry.fileName) !== key) continue;
+      if (part) throw new Error(`Duplicate ${name}.`);
       if (entry.uncompressedSize > 25 * 1024 * 1024)
-        throw new Error("DOCX document text exceeds 25 MiB.");
+        throw new Error(`DOCX ${name} exceeds 25 MiB.`);
       part = entry;
     }
-    if (!part) throw new Error("Missing word/document.xml.");
+    if (!part) return undefined;
     // yauzl checks the actual streamed size against the bounded declaration.
     const stream = await zip.openReadStreamPromise(part);
     const document = await buffer(
       signal ? addAbortSignal(signal, stream) : stream,
     );
+    signal?.throwIfAborted();
     if (crc32(document) !== part.crc32)
-      throw new Error("Invalid word/document.xml checksum.");
-    return document;
+      throw new Error(`Invalid ${name} checksum.`);
+    return decodeText(name, document, xmlEncoding(document));
   } finally {
     zip.close();
   }
@@ -395,14 +458,21 @@ async function extractDocx(
   bytes: Buffer,
   signal?: AbortSignal,
 ): Promise<string> {
-  try {
-    const document = await readDocxPart(bytes, signal);
-    signal?.throwIfAborted();
-    const xml = decodeText(path, document, xmlEncoding(document));
-    // A text box starts a story. Field markers cannot cross story boundaries.
-    const scopes: (
-      { story: string[] } | { literal: string[]; result?: string[] }
-    )[] = [{ story: [] }];
+  const references = {
+    footnote: new Set<string>(),
+    endnote: new Set<string>(),
+  };
+
+  async function read(partName: string, kind?: NoteKind) {
+    const xml = await readDocxPart(bytes, partName, signal);
+    if (xml === undefined) throw new Error(`Missing ${partName}.`);
+    // Keep references with their text so field selection applies to both.
+    type Run = string | { kind: NoteKind; id: string } | Run[];
+    const definitions = new Map<string, Run[] | undefined>();
+    // Text boxes and notes start separate stories. Fields cannot cross stories.
+    const scopes: ({ story: Run[] } | { literal: Run[]; result?: Run[] })[] = [
+      { story: [] },
+    ];
     const parser = new SaxesParser();
     const positions = new Set(["align", "posOffset"]);
     const drawingLayout = new Map([
@@ -430,12 +500,12 @@ async function extractDocx(
     };
     const elements: {
       wordName?: string;
+      note?: string;
       hidden?: boolean;
       deletedBreak?: boolean;
       ignored?: boolean;
-      layout: boolean;
+      ignoreText?: boolean;
     }[] = [];
-    let documentElement = false;
     let instructionText = false;
     // Content controls mark unfilled prompt text with w:showingPlcHdr.
     const placeholders: boolean[] = [];
@@ -454,9 +524,16 @@ async function extractDocx(
       }
       return decodeXml(fallback ?? "");
     };
+    // IDs are decimal integers. Compare without rounding large values.
+    const noteId = (attributes: Record<string, string>) => {
+      const id = wordAttribute(attributes, "id", true).trim();
+      return /^[+-]?\d+$/u.test(id)
+        ? id.replace(/^(?:\+|(-))?0*(?=\d)/u, "$1").replace(/^-0$/u, "0")
+        : "";
+    };
     const isEnabled = (value: string) =>
       !["0", "false", "off"].includes(value.trim());
-    const append = (value: string) => {
+    const append = (value: Run) => {
       const scope = scopes.at(-1)!;
       if ("story" in scope) scope.story.push(value);
       else if (scope.result) scope.result.push(value);
@@ -466,10 +543,11 @@ async function extractDocx(
       let scope = scopes.pop()!;
       while (!("story" in scope)) {
         // Unclosed fields retain ordinary runs as well as results.
-        append(scope.literal.join("") + (scope.result?.join("") ?? ""));
+        append(scope.literal);
+        if (scope.result) append(scope.result);
         scope = scopes.pop()!;
       }
-      return scope.story.join("");
+      return scope.story;
     };
     parser.on("attribute", ({ name, value }) => {
       if (name !== "xmlns" && !name.startsWith("xmlns:")) return;
@@ -482,6 +560,13 @@ async function extractDocx(
       const uri = namespace(name);
       const wordName = wordNamespaces.has(uri) ? localName : undefined;
       const parent = elements.at(-1);
+      if (
+        !parent &&
+        (kind
+          ? wordName !== kind + "s"
+          : (uri ? wordName : name) !== "document")
+      )
+        throw new Error(`Malformed ${partName}.`);
       const paragraph = elements.at(-3);
       // A deletion in paragraph mark properties joins this paragraph to the next.
       if (
@@ -491,8 +576,28 @@ async function extractDocx(
         paragraph?.wordName === "p"
       )
         paragraph.deletedBreak = true;
+      const row = elements.at(-2);
+      if (
+        wordName === "del" &&
+        parent?.wordName === "trPr" &&
+        row?.wordName === "tr"
+      )
+        row.ignored = true;
+      // Separators also claim their ID. No second definition can resolve it.
+      let note: string | undefined;
+      const entry = kind && elements.length === 1;
+      if (entry && wordName === kind) {
+        const id = noteId(attributes);
+        if (references[kind].has(id)) {
+          const type = wordAttribute(attributes, "type", true);
+          if (definitions.has(id) || (type && type !== "normal"))
+            definitions.set(id, undefined);
+          else note = id;
+        }
+      }
       const ignored =
         parent?.ignored ||
+        (entry && !note) ||
         // Paragraph tab stops use w:tab elements inside w:tabs.
         localName === "tabs" ||
         localName === "del" ||
@@ -504,9 +609,12 @@ async function extractDocx(
         (parent?.hidden && localName === "txbxContent");
       elements.push({
         wordName,
+        note,
         ignored,
         hidden: parent?.hidden,
-        layout: drawingLayout.get(uri)?.has(localName) ?? false,
+        // Skip layout values and text between notes, but visit their children.
+        ignoreText:
+          (!parent && !!kind) || drawingLayout.get(uri)?.has(localName),
       });
       // Hidden wrappers can contain field markers that delimit visible results.
       if (ignored || (parent?.hidden && wordName !== "fldChar")) return;
@@ -522,9 +630,14 @@ async function extractDocx(
         run?.wordName === "r"
       )
         run.hidden = isEnabled(wordAttribute(attributes, "val", true));
-      if (localName === "txbxContent") scopes.push({ story: [] });
-      else if (localName === "document") documentElement = true;
-      else if (localName === "instrText") instructionText = true;
+      if (localName === "txbxContent" || note) scopes.push({ story: [] });
+      else if (wordName?.endsWith("Reference")) {
+        const target = NOTE_KINDS.find(
+          (note) => wordName === note + "Reference",
+        );
+        const id = noteId(attributes);
+        if (target && id) append({ kind: target, id });
+      } else if (localName === "instrText") instructionText = true;
       else if (localName === "fldChar") {
         const type = wordAttribute(attributes, "fldCharType");
         const scope = scopes.at(-1)!;
@@ -533,7 +646,7 @@ async function extractDocx(
         else if (type === "separate") scope.result ??= [];
         else if (type === "end") {
           scopes.pop();
-          if (scope.result) append(scope.result.join(""));
+          if (scope.result) append(scope.result);
         }
       } else if (localName === "br" || localName === "cr") append("\n");
       else if (localName === "tab" || localName === "ptab") append("\t");
@@ -550,15 +663,15 @@ async function extractDocx(
       if (element?.ignored || element?.hidden) return;
       const localName = local(name);
       if (localName === "sdt") placeholders.pop();
-      if (localName === "txbxContent") append(finishStory());
+      if (element?.note) definitions.set(element.note, finishStory());
+      else if (localName === "txbxContent") append(finishStory());
       if (localName === "instrText") instructionText = false;
       if (!isSelfClosing && localName === "p" && !element?.deletedBreak)
         append("\n");
     });
-    // Word stores drawing positions and relative sizes as character data.
     const appendCharacters = (value: string) => {
       const element = elements.at(-1);
-      if (!element || element.layout || element.ignored || element.hidden)
+      if (!element || element.ignoreText || element.ignored || element.hidden)
         return;
       // Pretty-printing between runs must not split words or add blank lines.
       if (
@@ -577,8 +690,58 @@ async function extractDocx(
     // Keep the existing entity decoder's handling of unusable references.
     // CDATA is literal text, so only undo this escaping in its handler.
     parser.write(xml.replaceAll("&", "&amp;")).close();
-    if (!documentElement) throw new Error("Malformed word/document.xml.");
-    return finishStory();
+    // Only committed notes can add references, in first-use order.
+    if (kind) {
+      for (const id of references[kind]) {
+        const note = definitions.get(id);
+        if (note) append([note, "\n"]);
+      }
+    }
+    // Walk nested field results once without recursing or copying each prefix.
+    const stack = [finishStory().values()];
+    let text = "";
+    while (stack.length) {
+      const { value, done } = stack.at(-1)!.next();
+      if (done) stack.pop();
+      else if (Array.isArray(value)) stack.push(value.values());
+      else if (typeof value === "string") text += value;
+      else if (!kind || (kind === "footnote" && value.kind === "endnote"))
+        references[value.kind].add(value.id);
+    }
+    return text;
+  }
+
+  try {
+    const root = docxParts(await readDocxPart(bytes, "_rels/.rels", signal));
+    const document = root.has("officeDocument")
+      ? root.get("officeDocument")
+      : "word/document.xml";
+    if (!document) throw new Error("Invalid DOCX document relationship.");
+    let text = await read(document);
+    if (!references.footnote.size && !references.endnote.size) return text;
+
+    const { dir, base } = posix.parse(document);
+    let parts;
+    try {
+      const rels = posix.join(dir, "_rels", base + ".rels");
+      const links = await readDocxPart(bytes, rels, signal);
+      parts = docxParts(links, dir);
+    } catch {
+      signal?.throwIfAborted();
+      return text;
+    }
+    for (const kind of NOTE_KINDS) {
+      const target = parts.get(kind + "s");
+      if (!target || !references[kind].size) continue;
+      try {
+        const extra = (await read(target, kind)).trim();
+        if (extra) text = text.trimEnd() + "\n\n" + extra;
+      } catch {
+        // A damaged optional part must not discard the body or mask cancellation.
+        signal?.throwIfAborted();
+      }
+    }
+    return text;
   } catch (error) {
     signal?.throwIfAborted();
     throw new Error(`Cannot extract text from knowledge base DOCX: ${path}`, {

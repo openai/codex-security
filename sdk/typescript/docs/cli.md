@@ -1018,13 +1018,21 @@ canonical paths for shared documents and prompt files.
 
 Save scan, validation, and post-scan prompt files as UTF-8.
 
-For DOCX files, put guidance in the main document body (`word/document.xml`).
-The archive must contain exactly one such part with a valid checksum and an
-uncompressed size of at most 25 MiB.
-The loader reads UTF-8 and UTF-16 XML in that part and preserves ordinary and
-positional tabs between words.
-It skips runs marked hidden directly (`w:vanish`). Text hidden through a style
-can still appear. A document with no extractable text is rejected.
+For DOCX files, the loader reads the main body selected by the internal
+`officeDocument` relationship in `_rels/.rels` (for example, `word/document2.xml`).
+If `_rels/.rels` or that link is absent, it uses `word/document.xml`.
+It rejects ambiguous, external, invalid or missing targets. Parts it reads
+need a unique name (ignoring ASCII case), a valid checksum and at most
+25 MiB of uncompressed data. The loader reads UTF-8 and UTF-16 XML and
+preserves ordinary and positional tabs between words.
+It appends visibly referenced footnotes, then endnotes, in first-reference
+order. The loader follows the selected body's links (normally in
+`word/_rels/document.xml.rels`) and includes endnotes cited by footnotes.
+Missing, external or ambiguous links, duplicate note IDs and unusable note
+parts are skipped without discarding the body.
+It skips deleted table rows and runs marked hidden directly (`w:vanish`).
+Text hidden through a style can still appear. A document with no extractable
+text is rejected.
 
 If this changes a saved bulk scan’s knowledge-base digest, keep the original
 results and start a new campaign in a new `--output-dir` without `--recover`.
