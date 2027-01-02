@@ -2112,6 +2112,8 @@ test("a binary patch can replace CRLF in a Latin-1 file with LF", async () => {
   const file = join(repo, "value");
   const legacy = Buffer.from("// Gr\xf6\xdfe\r\nint i = -1;\r\n", "latin1");
   const fixed = Buffer.from("// Gr\xf6\xdfe\nint fixed = 0;\n", "latin1");
+  const callerPatch = join(repo, ".git", "candidate.patch");
+  await writeFile(callerPatch, "untouched");
   await writeFile(file, legacy);
   git(repo, "add", "value");
   git(repo, "commit", "-qm", "Commit CRLF");
@@ -2120,5 +2122,6 @@ test("a binary patch can replace CRLF in a Latin-1 file with LF", async () => {
   const { exitCode, stderr } = await runPatch(f, true);
   expect(exitCode, stderr).toBe(0);
   expect(await readFile(file)).toEqual(fixed);
+  expect(await readFile(callerPatch, "utf8")).toBe("untouched");
   expect(git(repo, "status", "--porcelain")).toBe("");
 });
