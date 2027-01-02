@@ -137,19 +137,10 @@ export async function readHostedGitRemotes(
   literalTrivySources?: ReadonlySet<string>,
 ): Promise<string[] | undefined> {
   const readGit = (args: readonly string[]) => {
-    const overrides: NodeJS.ProcessEnv = { LC_ALL: "C" };
-    // GIT_CONFIG redirects only git config; read the same configuration as git remote.
-    if (args[0] === "config")
-      for (const name of Object.keys(environment ?? process.env))
-        if (
-          (process.platform === "win32" ? name.toUpperCase() : name) ===
-          "GIT_CONFIG"
-        )
-          overrides[name] = undefined;
     return abortable(async () => {
       try {
         const output = await gitOutput(repository, args, signal, {
-          overrides,
+          overrides: { LC_ALL: "C" },
           encoding: "buffer",
           protectedRoots,
           sourceEnvironment: environment,

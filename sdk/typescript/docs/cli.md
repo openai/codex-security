@@ -4079,27 +4079,38 @@ the normal working tree and may include edits outside a partial commit.
 Rerun `install-hook` to update earlier generated hooks.
 Use required CI for enforcement because local hooks are optional.
 
-Install the CLI outside the target repository and run that copy directly. `npx`
-can select a repository-local package. Before installation, inspect:
+Install the CLI and Node outside every worktree of this repository. Switching
+branches or removing a worktree can replace or delete the tools a shared hook
+runs. `install-hook` exits with code 2 if either tool is inside a worktree.
+Run the external CLI directly because `npx` can select a repository-local
+package. Check the hook location first.
 
 ```bash
 git -C /path/to/repository rev-parse --git-path hooks/pre-commit
 ```
 
-Resolve relative output against the repository. Leave custom, linked, shared, or
-unverified hooks/directories alone; contact their owner or use CI. If the directory
-belongs only to this repository and no hook exists, run from outside the checkout:
+Resolve relative output against the repository. Leave custom, linked, shared,
+or unverified hooks and directories alone. If the directory belongs only to
+this repository and no hook exists, run this from outside the checkout.
 
 ```bash
 codex-security install-hook /path/to/repository
 ```
 
+For a relative `core.hooksPath`, pass each checkout that needs the hook.
+Git resolves the path there at commit time. A bare repository or Git
+administrative directory works with the default or an absolute hooks path.
+
 To migrate an existing generated hook, verify it is a regular file used only by
 this repository and contains only the generated commands. Rerun `install-hook`
 with the desired `--fail-on-severity` level to enable the staged-path check
-or change the threshold. The installer
-recognizes the legacy `npx` hook and earlier generated templates with matching
-absolute Node and CLI paths. It refuses to replace a hand-edited hook.
+or change the threshold. The installer recognizes the legacy `npx` hook and
+earlier generated templates with matching absolute Node and CLI paths.
+The resolved pre-commit launcher must be beside the CLI. Reinstalling pins
+that launcher and preserves hand-edited hooks.
+If an old hook points to a different installation, review it and move it
+aside before installing a new hook.
+
 On POSIX, reinstalling a recognized hook restores its owner execute bit if Git
 could not execute it. The installer checks that the resulting hook is executable.
 The installer uses host Git for the selected repository and respects

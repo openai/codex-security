@@ -79,6 +79,8 @@ export const UNSUPPORTED_GIT_ENVIRONMENT: ReadonlySet<string> = new Set([
 ]);
 const GIT_REPOSITORY_ENVIRONMENT = new Set([
   ...UNSUPPORTED_GIT_ENVIRONMENT,
+  // GIT_CONFIG redirects only git config, so it can disagree with rev-parse and remote.
+  "GIT_CONFIG",
   "GIT_CEILING_DIRECTORIES",
   "GIT_DISCOVERY_ACROSS_FILESYSTEM",
   "GIT_GRAFT_FILE",

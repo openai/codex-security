@@ -1,6 +1,14 @@
+import { isUtf8 } from "node:buffer";
 import { constants } from "node:fs";
-import { access, lstat, realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import {
+  access,
+  lstat,
+  readdir,
+  readFile,
+  realpath,
+  stat,
+} from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { environmentEntry } from "./auth.js";
 import { throwIfAborted } from "./errors.js";
 import { canonicalConfigPath } from "./runtime.js";
@@ -12,6 +20,7 @@ import {
   nullIfMissingPath,
   pathAncestors,
   readGitPointer,
+  resolveTargetPath,
   unavailableGitMarkerPath,
 } from "./targets.js";
 
@@ -192,11 +201,81 @@ export async function localFetchProtectionRoots(
   return [...new Set([...sources, ...roots.flat()])].map(pathBytes);
 }
 
+// Git can block opening a named pipe before even the first rev-parse.
+async function hasConfig(path: Buffer) {
+  const entry = await stat(path).catch(nullIfMissingPath);
+  if (!entry) return false;
+  if (!entry.isFile())
+    throw new Error(`Expected a regular Git configuration file: ${path}`);
+  return true;
+}
+
+/** core.worktree can place a checkout outside the directory containing its .git marker. */
+export async function configuredWorktrees(
+  commonDirectory: string,
+  environment: NodeJS.ProcessEnv,
+  git: (args: string[], input?: Buffer) => Promise<string>,
+) {
+  // Repository discovery reads these settings directly, without includes.
+  // Preserve the file context unless the name cannot be passed in argv.
+  async function config(path: string, fallback: string, ...args: string[]) {
+    const file = pathBytes(path);
+    if (!(await hasConfig(file))) return fallback;
+    const input = isUtf8(file) ? undefined : await readFile(file);
+    const source = [
+      "config",
+      "--no-includes",
+      "--file",
+      input ? "-" : file.toString(),
+    ];
+    return git([...source, "--default", fallback, ...args], input);
+  }
+  const common = gitPath(commonDirectory);
+  const file = join(common, "config");
+  const shared = await config(file, "", "core.worktree");
+  const separate =
+    (await config(file, "false", "--bool", "extensions.worktreeConfig")) ===
+    "true";
+  const roots: string[] = [];
+  async function add(admin: string) {
+    const value = separate
+      ? await config(join(admin, "config.worktree"), shared, "core.worktree")
+      : shared;
+    if (!value) return;
+    const root = await realpath(
+      pathBytes(resolveTargetPath(gitPath(value), admin)),
+    ).catch(nullIfMissingPath);
+    if (root) roots.push(root);
+  }
+  await add(common);
+  if (separate) {
+    const linked = join(common, "worktrees");
+    const names = await readdir(pathBytes(linked), { encoding }).catch(
+      nullIfMissingPath,
+    );
+    for (const name of names ?? []) {
+      const admin = join(linked, name);
+      // Ignore archived configuration without a worktree registration.
+      const storage = await metadataStorage(admin, {
+        directory: admin,
+        environment,
+      });
+      if (storage && relative(common, storage) === "") await add(admin);
+    }
+  }
+  return roots;
+}
+
+interface GitSelection {
+  requestedPaths?: readonly string[];
+  checkConfig?: boolean;
+}
+
 export async function localGitProtectionRoots(
   repository: string,
   environment: NodeJS.ProcessEnv,
   signal?: AbortSignal,
-  requestedPaths: readonly string[] = [],
+  { requestedPaths = [], checkConfig }: GitSelection = {},
 ): Promise<string[]> {
   const roots = new Set(
     await abortable(() => gitProtectionRoots(repository, signal), signal),
@@ -211,6 +290,10 @@ export async function localGitProtectionRoots(
   async function protectStorage(directory: string, root: string) {
     const storage = await metadataStorage(directory, context);
     if (storage === null) return;
+    if (checkConfig) {
+      await hasConfig(pathBytes(join(storage, "config")));
+      await hasConfig(pathBytes(join(directory, "config.worktree")));
+    }
     roots
       .add(pathBytes(directory).toString())
       .add(pathBytes(storage).toString());
@@ -254,19 +337,13 @@ export async function commandGitProtectionRoots(
   repository: string,
   environment: NodeJS.ProcessEnv,
   signal?: AbortSignal,
-  {
-    cwd = process.cwd(),
-    requestedPaths,
-  }: {
-    cwd?: string;
-    requestedPaths?: readonly string[];
-  } = {},
+  { cwd = process.cwd(), ...selection }: GitSelection & { cwd?: string } = {},
 ): Promise<string[]> {
   const roots = await localGitProtectionRoots(
     repository,
     environment,
     signal,
-    requestedPaths,
+    selection,
   );
   throwIfAborted(signal);
   if (cwd !== repository)

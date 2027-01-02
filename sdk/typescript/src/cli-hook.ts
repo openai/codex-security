@@ -8,32 +8,176 @@ import {
   open,
   rename,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { sameCheckedFileDevice } from "./contract.js";
+import {
+  commandGitProtectionRoots,
+  configuredWorktrees,
+  localGitProtectionRoots,
+} from "./local-git-metadata.js";
+import {
+  canonicalConfigPath,
+  resolveInputPath,
+  resolveParentTraversal,
+} from "./runtime.js";
 import {
   REPORTABLE_SEVERITIES,
   type FailureSeverity,
 } from "./scan-settings.js";
 import {
   gitOutput,
+  nullIfMissingPath,
+  resolveTargetPath,
   verifyTrackedFiles,
   UNSUPPORTED_GIT_ENVIRONMENT,
 } from "./targets.js";
+import { isWithin, relativeWithin } from "./trusted-executable.js";
+import { decodeUtf8Input, readPathUtf8 } from "./utf8.js";
 
-export async function installManagedHook(
-  hook: string,
-  command: string,
-  previousCommand: string,
+async function hookDirectory(
+  requested: string,
+  cwd: string,
+  environment: NodeJS.ProcessEnv,
+  executables: string[],
+) {
+  const repository = await resolveParentTraversal(requested);
+  const protectedRoots = await commandGitProtectionRoots(
+    repository,
+    environment,
+    undefined,
+    { cwd, requestedPaths: [resolve(requested)], checkConfig: true },
+  );
+  async function git(args: string[], input?: Buffer) {
+    const bytes = await gitOutput(repository, args, undefined, {
+      protectedRoots,
+      sourceEnvironment: environment,
+      encoding: "buffer",
+      input,
+    });
+    return decodeUtf8Input(bytes, "Git output").replace(
+      process.platform === "win32" ? /\r?\n$/u : /\n$/u,
+      "",
+    );
+  }
+  async function gitPath(...args: string[]) {
+    // --path-format=absolute can hide a missing directory before "..".
+    const path = resolveTargetPath(
+      await git(["rev-parse", ...args]),
+      repository,
+    );
+    return canonicalConfigPath(await resolveParentTraversal(path));
+  }
+  const common = await gitPath("--git-common-dir");
+  const worktrees = await configuredWorktrees(common, environment, git);
+  // Git reports "./" for an empty hooks directory but looks for "/pre-commit".
+  const hooksPath = await git([
+    "config",
+    "--path",
+    "--default",
+    common,
+    "core.hooksPath",
+  ]);
+  if (!hooksPath) throw new Error("core.hooksPath cannot be empty.");
+  if ((await git(["rev-parse", "--is-inside-work-tree"])) === "true") {
+    worktrees.push(await gitPath("--show-toplevel"));
+  } else if (!isAbsolute(hooksPath)) {
+    throw new Error(
+      "Pass the checkout to install-hook when core.hooksPath is relative.",
+    );
+  }
+
+  for (const dir of new Set(executables.map(dirname))) {
+    if (
+      worktrees.some((root) => isWithin(root, dir)) ||
+      (await localGitProtectionRoots(dir, environment)).some(
+        (path) => relativeWithin(common, path) === "",
+      )
+    )
+      throw new Error(
+        "Install the CLI and runtime outside all worktrees of this repository.",
+      );
+  }
+  return gitPath("--git-path", "hooks");
+}
+
+const executablePath = (path: string) =>
+  readPathUtf8(path, () => new Error("Hook executable paths must use UTF-8."));
+
+export async function installPreCommitHook(
+  target: string,
   threshold: FailureSeverity,
-): Promise<void> {
-  const header = "#!/bin/sh\nset -eu\n";
+  entrypoint: string,
+  cwd: string,
+  environment: NodeJS.ProcessEnv,
+) {
+  // On Linux Node can already have replaced undecodable bytes in execPath.
+  const runtime = await executablePath(
+    process.platform === "linux" && process.execPath.includes("\uFFFD")
+      ? "/proc/self/exe"
+      : process.execPath,
+  );
+  const cli = await executablePath(entrypoint);
+  const directory = dirname(cli);
+  const sibling = join(directory, `cli-pre-commit${extname(cli)}`);
+  const launcher = await executablePath(sibling);
+  // The launcher imports ./cli.js. A symlink to another directory can
+  // redirect that import through the checkout even if it resolves correctly today.
+  const js = join(directory, "cli.js");
+  const imported = (await lstat(js).catch(nullIfMissingPath))
+    ? js
+    : join(directory, "cli.ts");
+  if (
+    dirname(launcher) !== directory ||
+    launcher === cli ||
+    !(await stat(launcher)).isFile() ||
+    cli !== imported
+  )
+    throw new Error(
+      "The pre-commit launcher must load the installing CLI from the same directory.",
+    );
+
+  const requested = resolveInputPath(target, cwd, environment);
+  const hooks = await hookDirectory(requested, cwd, environment, [
+    runtime,
+    cli,
+  ]);
+  const hook = join(hooks, "pre-commit");
+
+  // Git uses a POSIX shell for hooks on every platform.
+  const quote = (path: string) => `'${path.replaceAll("'", `'"'"'`)}'`;
+  const command = (path: string) => `${quote(runtime)} ${quote(path)}`;
   const variables = [...UNSUPPORTED_GIT_ENVIRONMENT];
   const previousUnset = `unset ${variables.join(" ")}\n`;
   const unset = `unset ${variables.filter((name) => name !== "GIT_INDEX_FILE").join(" ")}\n`;
-  const scan = (launcher: string, level: FailureSeverity) =>
-    `exec ${launcher} scan . --working-tree --fail-on-severity ${level}\n`;
-  const contents = header + unset + scan(command, threshold);
+  const render = (cmd: string, level: FailureSeverity, env = unset) =>
+    Buffer.from(
+      `#!/bin/sh\nset -eu\n${env}exec ${cmd} scan . --working-tree --fail-on-severity ${level}\n`,
+    );
+
+  const contents = render(command(launcher), threshold);
+  // Older versions invoked the CLI directly or pinned the sibling symlink.
+  const known = [...new Set([launcher, sibling, cli])].map(command);
+  const templates = REPORTABLE_SEVERITIES.flatMap((level) => [
+    ...known.flatMap((cmd) => [
+      render(cmd, level),
+      render(cmd, level, previousUnset),
+    ]),
+    render(command(cli), level, "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n"),
+    render(command(cli), level, ""),
+    render("npx --no-install codex-security", level, ""),
+  ]);
+  await writeManagedHook(hook, contents, templates);
+  return hook;
+}
+
+async function writeManagedHook(
+  hook: string,
+  contents: Buffer,
+  templates: Buffer[],
+) {
   await mkdir(dirname(hook), { recursive: true });
   try {
     await writeFile(hook, contents, { flag: "wx", mode: 0o755 });
@@ -45,43 +189,29 @@ export async function installManagedHook(
     new Error(
       `A pre-commit hook already exists at ${hook}. Review it before installing another hook.`,
     );
-  const templates = REPORTABLE_SEVERITIES.flatMap((level) => [
-    header + unset + scan(command, level),
-    header + previousUnset + scan(command, level),
-    header + previousUnset + scan(previousCommand, level),
-    header + unset + scan(previousCommand, level),
-    header +
-      "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n" +
-      scan(previousCommand, level),
-    header + scan(previousCommand, level),
-    header + scan("npx --no-install codex-security", level),
-  ]);
   const selected = await lstat(hook, { bigint: true });
   if (!selected.isFile()) throw refuse();
-  const file = await open(
-    hook,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  );
+  const executableMode = (Number(selected.mode) & 0o777) | 0o100;
+  const flags =
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  const file = await open(hook, flags);
   try {
     const opened = await file.stat({ bigint: true });
+    const checked = { path: hook, metadata: selected };
     if (
       !opened.isFile() ||
-      opened.dev !== selected.dev ||
-      opened.ino !== selected.ino ||
+      !(await sameCheckedFileDevice(file, checked, opened)) ||
       opened.nlink !== 1n ||
-      opened.size > Math.max(...templates.map((t) => Buffer.byteLength(t)))
+      opened.size > Math.max(...templates.map((t) => t.length))
     )
       throw refuse();
-    const previous = await file.readFile("utf8");
-    if (!templates.includes(previous)) throw refuse();
-    if (previous === contents) {
+    const previous = await file.readFile();
+    if (!templates.some((template) => template.equals(previous)))
+      throw refuse();
+    if (previous.equals(contents)) {
       if (process.platform !== "win32") {
-        try {
-          await access(hook, constants.X_OK);
-        } catch {
-          await file.chmod((Number(opened.mode) & 0o777) | 0o100);
-          await access(hook, constants.X_OK);
-        }
+        if (!(opened.mode & 0o100n)) await file.chmod(executableMode);
+        await access(hook, constants.X_OK);
       }
       return;
     }
@@ -95,8 +225,7 @@ export async function installManagedHook(
   try {
     try {
       await replacement.writeFile(contents);
-      if (process.platform !== "win32")
-        await replacement.chmod((Number(selected.mode) & 0o777) | 0o100);
+      if (process.platform !== "win32") await replacement.chmod(executableMode);
     } finally {
       await replacement.close();
     }
