@@ -62,6 +62,38 @@ function nested(): never {
   throw new Error("The patch cannot export nested Git repositories.");
 }
 
+// With automatic line endings, Git leaves a file alone if its indexed version
+// is text with CRLF. hash-object never reads the index, so check for that here.
+function keepsCrlf(path: string) {
+  if (!modes.has(path)) return false;
+  // ls-files --eol also opens the file in the work tree. Point it away from the
+  // checkout, so that it only reads the index.
+  const indexed = git([
+    "--work-tree=" + metadata,
+    "--literal-pathspecs",
+    "ls-files",
+    "--eol",
+    "-z",
+    "--",
+    path,
+  ]);
+  if (!/^i\/(?:crlf|mixed) /u.test(indexed)) return false;
+
+  const query = ["check-attr", "-z", "--stdin", "text", "crlf", "eol"];
+  const [, , text, , , crlf, , , eol] = git(
+    ["-C", source!, ...query],
+    path + "\0",
+  ).split("\0");
+  // Git falls back to the legacy crlf attribute and then core.autocrlf
+  // when text has no recognized value. Only lf and crlf set an explicit eol.
+  for (const setting of [text, crlf]) {
+    if (setting === "auto") return true;
+    if (setting === "set" || setting === "unset" || setting === "input")
+      return false;
+  }
+  return eol !== "lf" && eol !== "crlf";
+}
+
 function blob(path: string, name: string, entry: BigIntStats) {
   if (entry.isSymbolicLink()) {
     const target = fs.readlinkSync(name, { encoding: "buffer" });
@@ -86,6 +118,9 @@ function blob(path: string, name: string, entry: BigIntStats) {
     }
     const mode =
       modes.get(path) ?? (opened.mode & 0o100n ? "100755" : "100644");
+    const keep = keepsCrlf(path);
+    // These attributes take precedence over the checkout's own.
+    if (keep) fs.writeFileSync(attributes, "* -text\n");
     const oid = git(
       [
         "hash-object",
@@ -95,6 +130,7 @@ function blob(path: string, name: string, entry: BigIntStats) {
       ],
       input,
     ).trim();
+    if (keep) fs.rmSync(attributes);
     const after = fs.fstatSync(input, { bigint: true });
     if (
       entry.size !== opened.size ||
@@ -151,6 +187,8 @@ const changedFiles = git([
 for (let i = 0; i + 1 < changedFiles.length; i += 2)
   modes.set(changedFiles[i + 1]!, changedFiles[i]!.split(" ")[1]!);
 const others = git(["ls-files", "--others", "--exclude-standard", "-z"]);
+const attributes = metadata + "/info/attributes";
+fs.mkdirSync(metadata + "/info", { recursive: true });
 const removals: string[] = [];
 const updates: string[] = [];
 for (const path of [...modes.keys(), ...others.split("\0")]) {

@@ -1465,6 +1465,35 @@ test.each([true, false])(
   },
 );
 
+test.each([
+  [true, "old\r\nsame\r\n", "true", "\r\n"],
+  [false, "old\r\nsame\r\n", "true", "\r\n"],
+  [false, "old\r\nsame\r\n", "input", "\n"],
+  // Git converts the new text if the committed file was binary.
+  [true, "old\0\r\nsame\r\n", "true", "\n"],
+  [false, "old\0\r\nsame\r\n", "true", "\n"],
+])(
+  "multi-pass checks committed CRLF against Git (publish=%p, %j, autocrlf=%s)",
+  async (publish, committed, autocrlf, ending) => {
+    const f = await fixture();
+    if (publish) f.remote();
+    const repo = f.repository;
+    const file = join(repo, "value");
+    const fixed = autocrlf === "input" ? "fixed\nsame\n" : "fixed\r\nsame\r\n";
+    await writeFile(file, committed);
+    git(repo, "commit", "-qam", "Commit CRLF");
+    git(repo, "config", "core.autocrlf", autocrlf);
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    f.script.apply = (directory) => writeFile(join(directory, "value"), fixed);
+    const { exitCode, stderr } = await runPatch(f, publish);
+    expect(exitCode, stderr).toBe(0);
+    expect(await readFile(file, "utf8")).toBe(fixed);
+    git(repo, "add", "value");
+    expect(git(repo, "show", ":value")).toBe(["fixed", "same"].join(ending));
+    if (publish) expect(git(repo, "diff", "HEAD", "--name-only")).toBe("");
+  },
+);
+
 test.each([true, false])(
   "multi-pass compares hydrated LFS assets by identity (publish=%p)",
   async (publish) => {

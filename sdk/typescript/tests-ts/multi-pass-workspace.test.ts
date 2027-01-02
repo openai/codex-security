@@ -202,6 +202,50 @@ test("LF and CRLF edits give cached and fresh reviewers the configured CRLF file
   expect(patch).not.toContain("other.txt");
 });
 
+test.each([
+  ["* text=auto\n", undefined],
+  ["* text=auto ident\n", undefined],
+  ["* text=unknown\n", "true"],
+  ["* eol=lf\n*.txt -eol\n", "true"],
+  ["", "true"],
+])(
+  "editing files committed with CRLF changes only the edited lines (%j, core.autocrlf=%p)",
+  async (attributes, autocrlf) => {
+    const source = await fixture();
+    const { repository } = source;
+    const legacy = ["a.txt", "b.txt"];
+    for (const name of legacy)
+      await writeFile(join(repository, name), "old\r\n$Id$\r\nsame\r\n");
+    git(repository, "add", ".");
+    git(repository, "commit", "-qm", "Commit CRLF");
+    await writeFile(join(repository, ".gitattributes"), attributes);
+    git(repository, "add", ".gitattributes");
+    git(repository, "commit", "-qm", "Convert line endings automatically");
+    source.commit = git(repository, "rev-parse", "HEAD");
+    const patch = await reviewCachedAndFresh(
+      { ...source, ...(autocrlf && { autocrlf }) },
+      async (repo) => {
+        for (const name of legacy) {
+          const path = join(repo, name);
+          const text = await readFile(path, "utf8");
+          await writeFile(path, text.replace("old", "fixed"));
+        }
+        // Git still converts files that it stored with LF.
+        await writeFile(join(repo, "target.txt"), "new\r\n\r\nanchor\r\n");
+      },
+      async (repo) => {
+        for (const name of legacy)
+          expect(await readFile(join(repo, name), "utf8")).toMatch(
+            /^fixed\r\n\$Id.*\$\r\nsame\r\n$/u,
+          );
+      },
+    );
+    const edit = "@@ -1,3 +1,3 @@\n-old\r\n+fixed\r\n $Id$\r\n same\r\n";
+    expect(patch.split(edit)).toHaveLength(3);
+    expect(patch).toContain("-old\n+new\n \n anchor\n");
+  },
+);
+
 test("changing checkout attributes also refreshes files absent from the patch", async () => {
   await reviewCachedAndFresh(
     await fixture(),
