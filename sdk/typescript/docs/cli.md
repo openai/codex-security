@@ -1662,9 +1662,11 @@ For a project's own `pom.xml`, Codex resolves properties, `dependencyManagement`
 and parent POMs that are in the checkout. It checks inherited direct
 dependencies using each child's overrides. It supports exact parent versions
 and common parent version ranges, and warns when a ranged parent is unresolved.
-It never downloads a remote parent or an imported BOM. If a dependency's version
-comes from one, or from a version range, the CLI warns that it did not check
-that dependency. Codex accepts project and parent coordinates such as
+It also follows imported BOMs that the same build's `modules` supply. It never
+downloads a remote parent or BOM. If a dependency's version comes from one, or
+from a version range, the CLI warns that it did not check that dependency. It
+gives the same warning when a remote parent or an earlier remote BOM could
+override the version in a local BOM. Codex accepts project and parent coordinates such as
 `${project.version}` and `${pom.parent.artifactId}`. For a bare name like
 `${version}`, a POM property takes precedence. Without a known property, Codex
 uses the coordinate only if it can read every parent and no profile in those
