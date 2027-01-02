@@ -198,7 +198,7 @@ function defectClaims(text) {
   return claims.filter(Boolean).join(". ");
 }
 
-const cases = {
+export const cases = {
   coverage: {
     path: "orders/server.mjs",
     normalize: defectClaims,
@@ -218,9 +218,5 @@ export function grade(mode, guarded, manifest, bytes) {
 }
 
 export function gradeStudy(mode, guarded, manifest, bytes) {
-  return gradeReport(guarded, reviewFindings(mode, manifest, bytes));
-}
-
-export function reviewFindings(mode, manifest, bytes) {
-  return reviewCases(mode, manifest, bytes, cases);
+  return gradeReport(guarded, reviewCases(mode, manifest, bytes, cases));
 }

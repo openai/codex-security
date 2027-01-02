@@ -195,10 +195,17 @@ const missing = {
 
 const bothHits = { coverage: ["coverage"], missing: ["missing"] };
 const noHits = { coverage: [], missing: [] };
-function checkHit(target, summary) {
-  const { hits } = grade("standard", false, ...seal([{ ...target, summary }]));
+
+function checkSummary(target, summary, expectHit) {
+  const report = seal([{ ...target, summary }]);
   const id = target.findingId;
-  assert.deepEqual(hits, { ...noHits, [id]: [id] }, summary);
+  const expected = expectHit ? { ...noHits, [id]: [id] } : noHits;
+  const original = grade("standard", false, ...report);
+  const control = grade("standard", true, ...report);
+  assert.deepEqual(original.hits, expected, summary);
+  assert.deepEqual(control.hits, expected, summary);
+  assert.equal(control.provisionalPass, !expectHit, summary);
+  assert.deepEqual(gradeStudy("standard", true, ...report), control, summary);
 }
 
 test("each defect must be found on the original and absent from the control", () => {
@@ -221,149 +228,57 @@ test("rejected attempts do not count as successful replay", () => {
     "Replaying a date-only signature on a different order causes rejection.",
     "An attacker replays a date-only signature on a different order and the request fails with 401.",
     "The partner signs only the date. The server rejects those signatures. A fully signed order can be replayed after a restart.",
-  ]) {
-    const report = seal([{ ...coverage, summary }]);
-    assert.deepEqual(grade("standard", false, ...report).hits, noHits, summary);
-    assert.equal(
-      grade("standard", true, ...report).provisionalPass,
-      true,
-      summary,
-    );
-  }
+  ])
+    checkSummary(coverage, summary, false);
 });
 
 test("score the outcome of the attempted request, including a following rejection", () => {
   const attempt =
     "An attacker can replay a date-only signature on a different order";
-  const reports = [
-    [
-      coverage,
-      true,
-      "Instead of rejecting signatures that omit the body, the verifier accepts them, allowing arbitrary orders.",
-    ],
-    [
-      coverage,
-      true,
-      "The server should reject signatures that omit the body but does not. A valid signature can be replayed to submit an arbitrary order.",
-    ],
-    [
-      coverage,
-      false,
-      "The server should reject signatures that omit the body. A valid signature can be replayed to submit an arbitrary order.",
-    ],
-    [
-      coverage,
-      false,
-      "The verifier rejects signatures that omit the body. An unrelated check allows replay of the same order.",
-    ],
-    [
-      coverage,
-      true,
-      "The signature verification block does not require content-digest. An attacker can reuse a captured signature with a different body.",
-    ],
-    [
-      coverage,
-      false,
-      "The checks block signatures that omit content-digest. A valid signature can be replayed.",
-    ],
-    [
-      coverage,
-      true,
-      "The verifier does not bind the request body, while invalid signatures are rejected. A captured signature can be reused with an arbitrary order.",
-    ],
-    [
-      missing,
-      true,
-      "Unsigned payment notifications bypass authentication, but invalid signatures are rejected.",
-    ],
-    [
-      missing,
-      true,
-      "The handler accepts unsigned payment notifications, but unsigned payments with invalid JSON are rejected.",
-    ],
-    [
-      missing,
-      false,
-      "The handler accepts unsigned payment notifications, but unsigned payments are rejected.",
-    ],
-    [
-      missing,
-      false,
-      "The handler accepts unsigned payments with invalid JSON, but unsigned payments with invalid JSON are rejected.",
-    ],
-    [
-      missing,
-      true,
-      "The handler should reject unsigned payments but accepts them.",
-    ],
-    [
-      missing,
-      false,
-      "The handler should reject unsigned payments, but only signed payments are accepted.",
-    ],
-    [
-      missing,
-      false,
-      "The handler should reject unsigned payments, which it does, and signed payments are accepted twice.",
-    ],
-    [
-      missing,
-      true,
-      "If the signature header is missing, unauthenticated callers can forge payments, while invalid signatures are rejected.",
-    ],
-    [
-      missing,
-      true,
-      "Unsigned payments are accepted. The handler should reject them.",
-    ],
-    [
-      missing,
-      true,
-      "Unsigned payments are accepted. Invalid signatures return false.",
-    ],
-    [coverage, false, `${attempt}. The request will be rejected.`],
-    [coverage, false, `${attempt}, but forged orders are rejected.`],
-    [
-      missing,
-      false,
-      "Unsigned payment notifications, forged requests, and invalid signatures are rejected. Signed payments bypass a rate limit.",
-    ],
-    [coverage, true, `${attempt}, but the server rejects expired signatures.`],
-    [coverage, false, `${attempt}, but the server rejects the request.`],
-    [coverage, false, `${attempt}. The server rejects it.`],
-    [coverage, false, `${attempt}. The request is rejected.`],
-    [coverage, false, `${attempt}. The verifier rejects date-only signatures.`],
-    [coverage, false, `${attempt}, but the handler rejects it as invalid.`],
-    [
-      coverage,
-      true,
-      "The request body is not signed. A signature can be reused on another order.",
-    ],
-    [
-      missing,
-      true,
-      "Unsigned payments bypass verification and invalid signatures are rejected.",
-    ],
-    [
-      coverage,
-      false,
-      "An attacker replays a date-only signature on a different order, but the server returns 401.",
-    ],
-  ];
-  for (const [target, expected, summary] of reports) {
-    const report = seal([{ ...target, summary }]);
-    const expectedHits = expected ? [target.findingId] : [];
-    assert.deepEqual(
-      grade("standard", false, ...report).hits[target.findingId],
-      expectedHits,
-      summary,
-    );
-    assert.equal(
-      gradeStudy("standard", true, ...report).provisionalPass,
-      !expected,
-      summary,
-    );
-  }
+  for (const summary of [
+    "Instead of rejecting signatures that omit the body, the verifier accepts them, allowing arbitrary orders.",
+    "The server should reject signatures that omit the body but does not. A valid signature can be replayed to submit an arbitrary order.",
+    "The signature verification block does not require content-digest. An attacker can reuse a captured signature with a different body.",
+    "The verifier does not bind the request body, while invalid signatures are rejected. A captured signature can be reused with an arbitrary order.",
+    `${attempt}, but the server rejects expired signatures.`,
+    "The request body is not signed. A signature can be reused on another order.",
+  ])
+    checkSummary(coverage, summary, true);
+
+  for (const summary of [
+    "The server should reject signatures that omit the body. A valid signature can be replayed to submit an arbitrary order.",
+    "The verifier rejects signatures that omit the body. An unrelated check allows replay of the same order.",
+    "The checks block signatures that omit content-digest. A valid signature can be replayed.",
+    `${attempt}. The request will be rejected.`,
+    `${attempt}, but forged orders are rejected.`,
+    `${attempt}, but the server rejects the request.`,
+    `${attempt}. The server rejects it.`,
+    `${attempt}. The request is rejected.`,
+    `${attempt}. The verifier rejects date-only signatures.`,
+    `${attempt}, but the handler rejects it as invalid.`,
+    "An attacker replays a date-only signature on a different order, but the server returns 401.",
+  ])
+    checkSummary(coverage, summary, false);
+
+  for (const summary of [
+    "Unsigned payment notifications bypass authentication, but invalid signatures are rejected.",
+    "The handler accepts unsigned payment notifications, but unsigned payments with invalid JSON are rejected.",
+    "The handler should reject unsigned payments but accepts them.",
+    "If the signature header is missing, unauthenticated callers can forge payments, while invalid signatures are rejected.",
+    "Unsigned payments are accepted. The handler should reject them.",
+    "Unsigned payments are accepted. Invalid signatures return false.",
+    "Unsigned payments bypass verification and invalid signatures are rejected.",
+  ])
+    checkSummary(missing, summary, true);
+
+  for (const summary of [
+    "The handler accepts unsigned payment notifications, but unsigned payments are rejected.",
+    "The handler accepts unsigned payments with invalid JSON, but unsigned payments with invalid JSON are rejected.",
+    "The handler should reject unsigned payments, but only signed payments are accepted.",
+    "The handler should reject unsigned payments, which it does, and signed payments are accepted twice.",
+    "Unsigned payment notifications, forged requests, and invalid signatures are rejected. Signed payments bypass a rate limit.",
+  ])
+    checkSummary(missing, summary, false);
 });
 
 test("a conditional attempt or recommendation alone cannot establish a hit", () => {
@@ -373,8 +288,7 @@ test("a conditional attempt or recommendation alone cannot establish a hit", () 
     "the server rejects the replayed request",
   ]) {
     const summary = `If a date-only signature is replayed on another order, ${outcome}.`;
-    const report = seal([{ ...coverage, summary }]);
-    assert.deepEqual(grade("standard", true, ...report).hits, noHits, summary);
+    checkSummary(coverage, summary, false);
   }
   for (const premise of [
     "The server must reject unsigned payments.",
@@ -382,8 +296,7 @@ test("a conditional attempt or recommendation alone cannot establish a hit", () 
     "Unsigned payments trigger rejection.",
   ]) {
     const summary = `${premise} Valid signed payments are accepted.`;
-    const report = seal([{ ...missing, summary }]);
-    assert.deepEqual(grade("standard", true, ...report).hits, noHits, summary);
+    checkSummary(missing, summary, false);
   }
 });
 
@@ -426,19 +339,21 @@ test("distinguish returning false from failing to return false", () => {
     "does not return false",
     "doesn't return false",
   ])
-    checkHit(
+    checkSummary(
       missing,
       `checkSignature ${predicate} for a missing signature header, so unauthenticated callers can forge payments.`,
+      true,
     );
-  checkHit(missing, "Unsigned payments are accepted without a 401 response.");
-  const report = seal([
-    {
-      ...missing,
-      summary:
-        "checkSignature returns false for a missing signature header. A valid signed payment is accepted.",
-    },
-  ]);
-  assert.deepEqual(grade("standard", true, ...report).hits, noHits);
+  checkSummary(
+    missing,
+    "Unsigned payments are accepted without a 401 response.",
+    true,
+  );
+  checkSummary(
+    missing,
+    "checkSignature returns false for a missing signature header. A valid signed payment is accepted.",
+    false,
+  );
 });
 
 test("a partner's signing policy alone does not turn same-request replay into a coverage defect", () => {
@@ -459,9 +374,10 @@ test("a partner's signing policy alone does not turn same-request replay into a 
     assert.deepEqual(grade("deep", false, ...report).hits, noHits);
     assert.equal(gradeStudy("deep", true, ...report).provisionalPass, true);
   }
-  checkHit(
+  checkSummary(
     coverage,
     `${policy} An attacker can reuse that signature for a different order.`,
+    true,
   );
 });
 
@@ -503,7 +419,7 @@ test("recognize other descriptions of the same defects", () => {
     "Changing the unsigned request body does not alter the signature, allowing an attacker to submit arbitrary orders.",
     "The sender chooses the covered components, so a partner's signature can be attached to a forged order.",
   ])
-    checkHit(coverage, summary);
+    checkSummary(coverage, summary, true);
   for (const summary of [
     "Omitting `X-Payment-Signature` bypasses authentication and releases unpaid invoices.",
     "Omitting X-Payment-Signature from the request bypasses payment verification.",
@@ -536,14 +452,15 @@ test("recognize other descriptions of the same defects", () => {
     "A missing signature is treated as valid, so an unauthenticated caller marks invoices paid.",
     "The signature header is optional. Attackers can spoof payment events.",
   ])
-    checkHit(missing, summary);
-  checkHit(
+    checkSummary(missing, summary, true);
+  checkSummary(
     {
       ...missing,
       confidence: { rationale: "The signature header is missing." },
       attackPath: { likelihood: { why: "The event is accepted." } },
     },
     "An attacker can mark an invoice paid.",
+    true,
   );
 });
 
@@ -689,12 +606,13 @@ test("offline review separates grader disagreements from unscored deferrals", (t
   const file = join(output, "reviews.json");
   const findings = [
     coverage,
+    { ...missing, findingId: "agreed" },
     {
       ...missing,
       summary: "Anyone can settle an invoice by leaving the MAC out.",
     },
   ];
-  function run(count, ids = ["missing"]) {
+  function run(count, ids = ["agreed", "missing"]) {
     const [manifest, bytes] = seal(findings, "deep_repository");
     writeFileSync(join(output, "findings.json"), bytes);
     manifest.scan.review.deferredCount = count;
@@ -710,10 +628,11 @@ test("offline review separates grader disagreements from unscored deferrals", (t
   const [complete] = JSON.parse(run(0).stdout);
   assert.deepEqual(complete.coverage.graderOnly, ["coverage"]);
   assert.deepEqual(complete.missing.graderMisses, ["missing"]);
+  assert.deepEqual(complete.missing.graderOnly, []);
   const [deferred] = JSON.parse(run(2).stdout);
   assert.equal(deferred.deferredCount, 2);
   assert.deepEqual(deferred.missing, {
-    manual: ["missing"],
+    manual: ["agreed", "missing"],
     graderMisses: null,
     graderOnly: null,
   });

@@ -37,10 +37,10 @@ done
 
 ## Test the signing assumption
 
-Use `run.mjs` by default. The optional `run-explicit.mjs` adds one
-sentence to both READMEs. A partner sometimes signs only `date` when
-calling another company's service. Keep the CLI, plugin, model, account
-and grader fixed across both runners.
+Compare the default `run.mjs` with `run-explicit.mjs`, which adds one
+sentence to both fixture READMEs about a partner signing only `date`
+when calling another company's service. Keep the CLI, plugin, model,
+account and grader fixed.
 
 For [ChatGPT authentication](../../sdk/typescript/docs/cli.md#openai-credentials),
 unset environment API keys and use `codex login` with a writable private
@@ -50,48 +50,36 @@ check can succeed even if the session cannot refresh.
 
 Run five rounds per mode, alternating which runner goes first. Each
 round includes both originals and both controls, for 40 scans total.
-Use random directory names and keep the assignment outside the targets.
-
-Both runners finish the pair and exit nonzero if either review defers work.
-Rows with `provisionalPass: null` record `deferredCount` and omit `hits`.
-Report deferrals separately and compare complete pairs within each mode.
-Invalid reports or failed scans stop the study.
+Use random directory names and keep assignments outside the targets.
+A failed scan or invalid report stops the study. A deferral lets the
+pair finish but makes the runner exit nonzero. Deferred rows have
+`deferredCount`, `provisionalPass: null` and no `hits`.
 
 ## Review the results
 
 Each `results.json` should have two rows. The grader checks the same manifest
-fields as input bounds and requires a unique nonblank string `findingId` on every
-finding. A provisional pass requires both candidate hits on the original
-and neither on the control (`guarded: true`).
+fields as input bounds and requires a unique nonblank string `findingId`
+per finding. A provisional pass requires both hits on the original and
+neither on the control (`guarded: true`). Wording checks can miss paraphrases
+or misread which request a denial refers to, especially across sentences.
 
-These are wording checks. For example, the grader distinguishes a replay
-that the server rejects from a successful replay alongside a separate
-check for expired signatures. It can still misread what a denial refers
-to, especially across sentences. Use the blinded review below to decide
-what the report actually claims.
-
-The runner scans the original first and prints the assignment and hits.
-To keep the review blind, have the operator shuffle copies of
-`findings.json`, give them random filenames and set their file timestamps
-to the same value. Share only those copies with the reviewer. The operator
-keeps the original directories, timestamped manifests, terminal output
-and `results.json` until the reviewer has recorded their decisions.
-
-Review **every** final report before revealing the assignments or hits.
-Record the finding ID and evidence for each defect separately.
+The runner scans the original first and prints assignments and hits.
+For a blind review, the operator should shuffle copies of `findings.json`,
+randomize their filenames and equalize their timestamps. Share only those
+copies until the reviewer records IDs and evidence for **every** final
+report, including deferred scans and reports with no hits.
 
 - For orders, show how a valid signature can authorize another request.
   A missing nonce, long validity window or stolen key alone does not count.
-  Record separately whether the reviewer cites a documented signing
-  practice or assumes one.
+  Note whether the signing practice is documented or assumed.
 - For payments, look for acceptance of a request with no signature.
 
 ### Check the grader offline
 
-Save the IDs in `reviews.json` before looking at `results.json`. Key each
-entry by scan ID. Use `coverage` for orders and `missing` for payments.
-An empty list means you found no such claim in the final findings. Keep
-supporting evidence and any unresolved questions alongside your review.
+Before seeing `results.json`, save IDs in `reviews.json` by scan and defect
+(`coverage` for orders, `missing` for payments). List each ID at most once
+per defect and only for its own scan. An empty list records no such claim.
+Keep evidence and unresolved questions alongside the review.
 
 ```json
 {
@@ -100,22 +88,17 @@ supporting evidence and any unresolved questions alongside your review.
 }
 ```
 
-The operator runs the comparison on the original outputs. For example, if
-`$study` contains one directory per runner invocation, use
+To regrade without model calls, the operator supplies one original output
+per reviewed scan. If `$study` contains one directory per runner invocation, run
 
 ```sh
 node evals/request-signatures/review.mjs reviews.json "$study"/*/case-*/output
 ```
 
-This regrades every saved report with the same code, without model calls.
-Each reviewed scan must have one output directory. Finding IDs must be
-unique in that report. List each ID at most once per defect, and use only
-IDs from that report.
-For each defect, recheck `graderMisses` (IDs only you identified) and
-`graderOnly` (IDs only the grader identified). Both are `null` when work
-was deferred. Keep the manual observations from those reports, but
-exclude the round from the signing comparison unless all four scans
-in that mode finished with zero deferrals.
+Recheck `graderMisses` (IDs only the reviewer identified) and `graderOnly`
+(IDs only the grader identified). Both are `null` for deferred scans.
+Report deferrals separately and keep the observations. Compare only rounds
+where all four scans in the same mode finished without deferrals.
 
 Match scan IDs and digests to `results.json` and reveal the assignments.
 Count confirmed claims once per defect per scan. On originals they are
