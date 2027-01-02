@@ -546,9 +546,9 @@ async function extractDocx(
           return append(String.fromCharCode(code));
         // Word can move symbol font characters to the private range F000-F0FF.
         const index = code >= 0xf000 && code <= 0xf0ff ? code - 0xf000 : code;
-        const font = wordAttribute(attributes, "font", true);
-        if (font === "Symbol") append(SYMBOL[index] ?? "");
-        else if (font === "Wingdings") append(WINGDINGS[index] ?? "");
+        const font = wordAttribute(attributes, "font", true).toLowerCase();
+        if (font === "symbol") append(SYMBOL[index] ?? "");
+        else if (font === "wingdings") append(WINGDINGS[index] ?? "");
       }
     });
     parser.on("closetag", ({ name, attributes, isSelfClosing }) => {

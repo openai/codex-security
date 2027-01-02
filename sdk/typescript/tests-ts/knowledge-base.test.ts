@@ -531,9 +531,9 @@ test.each([
   ],
   [
     "Symbol and Wingdings characters",
-    '<w:p><w:r><w:t>Passwords </w:t><w:sym w:font="Symbol" w:char="F0B3"/><w:t> 12, retries </w:t><w:sym w:font="Symbol" w:char="00A3"/><w:t> 5</w:t></w:r></w:p>' +
+    '<w:p><w:r><w:t>Passwords </w:t><w:sym w:font="SYMBOL" w:char="F0B3"/><w:t> 12, retries </w:t><w:sym w:font="Symbol" w:char="00A3"/><w:t> 5</w:t></w:r></w:p>' +
       '<w:p><w:r><w:t>Browser </w:t><w:sym w:font="Wingdings" w:char="F0E0"/><w:t> API </w:t><w:sym w:font="Wingdings" w:char="f0df"/><w:t> worker</w:t></w:r></w:p>' +
-      '<w:p><w:r><w:t>Admin </w:t><w:sym w:font="Wingdings" w:char="F0FC"/><w:t>, guest </w:t><w:sym w:font="Wingdings" w:char="F0FB"/></w:r></w:p>' +
+      '<w:p><w:r><w:t>Admin </w:t><w:sym w:font="WingDings" w:char="F0FC"/><w:t>, guest </w:t><w:sym w:font="Wingdings" w:char="F0FB"/></w:r></w:p>' +
       '<w:p><w:r><w:t>Do</w:t><w:sym w:font="Wingdings" w:char="0020"/><w:t>not</w:t>' +
       '<w:sym w:font="Wingdings" w:char="F020"/><w:t>exceed</w:t><w:sym w:font="Symbol" w:char="F020"/>' +
       '<w:sym w:font="Arial" w:char="20AC"/><w:t>500</w:t></w:r></w:p>',
