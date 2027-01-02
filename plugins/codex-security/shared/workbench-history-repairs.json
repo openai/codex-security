@@ -26,6 +26,8 @@
     "WITH input AS (SELECT :history AS history),",
     "previews AS (",
     "    SELECT version, CASE",
+    "        WHEN version = 50 AND name = 'persist deep scan discovery model settings'",
+    "            THEN 'UPDATE schema_migrations SET version = 97'",
     "        WHEN version IN (86, 92, 94) AND name = 'retain scan session relationships'",
     "            THEN CASE WHEN EXISTS (SELECT 1 FROM schema_migrations",
     "                WHERE version IN (92, 94, 95) AND version > receipt.version AND name = receipt.name)",

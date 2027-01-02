@@ -1637,6 +1637,8 @@ async function configureScan(
     reasoningEffort,
     parentSandbox,
     deepScanConfig: {
+      discoveryModel: explicit ? "discovery-model" : undefined,
+      discoveryReasoningEffort: explicit ? "future-effort" : undefined,
       workers: limit,
       subagents: limit,
       stopAfterNoNew: 2,
@@ -1703,7 +1705,7 @@ async function configureScan(
       ambient.CODEX_SECURITY_LITERAL_EXCLUSIONS,
     );
     if (model === undefined) assert.ok(!launch.args.includes("--model"));
-    else assertFlagPair(launch.args, "--model", model);
+    else assertFlagPair(launch.args, "--model", "discovery-model");
     const check = launches.find(
       (l) =>
         l.args.includes("app-server") &&
@@ -1871,7 +1873,7 @@ async function configureScan(
       model_instructions_file: undefined,
       sandbox_mode: undefined,
       model_provider: undefined,
-      model_reasoning_effort: reasoningEffort,
+      model_reasoning_effort: explicit ? "future-effort" : reasoningEffort,
       ...input,
       features: {
         ...(explicit && sdk.features),
@@ -1948,6 +1950,10 @@ async function configureScan(
       const launch = launches.find((l) => l.args[0] === "exec");
       assert.ok(launch);
       const invocation = await readJson(launch.markerPath);
+      if (model) assertFlagPair(invocation.argv, "--model", model);
+      assertConfigOverrides(invocation.argv, {
+        model_reasoning_effort: reasoningEffort,
+      });
       const overrides = nativeConfigOverrides(invocation.argv);
       const overlay = plainToml(invocation.profileContents);
       const selected = {

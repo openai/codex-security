@@ -106,7 +106,7 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
       'config', json_object('workers', workers, 'subagents', subagents, 'stopAfterNoNew', stop_after_no_new,
          'stopAfterConsecutiveErrors', stop_after_consecutive_errors, 'maxDiscoveryRuns', max_discovery_runs)
     ) AS BLOB) AS state,
-    max_time_hours, cancel_requested, canonical_inventory_path,
+    discovery_model, discovery_reasoning_effort, max_time_hours, cancel_requested, canonical_inventory_path,
     CAST(discovery_user_context_json AS BLOB) AS context,
     CAST(error_message AS BLOB) AS original, CAST(publication_error_message AS BLOB) AS publication
     FROM deep_scan_runs WHERE scan_id = ?
@@ -138,7 +138,16 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     canonicalInventory: row.canonical_inventory_path,
     state: {
       ...state,
-      config: { ...state.config, maxTimeHours: row.max_time_hours as number },
+      config: {
+        ...state.config,
+        maxTimeHours: row.max_time_hours as number,
+        ...(row.discovery_model !== null && {
+          discoveryModel: row.discovery_model as string,
+        }),
+        ...(row.discovery_reasoning_effort !== null && {
+          discoveryReasoningEffort: row.discovery_reasoning_effort as string,
+        }),
+      },
       cancelRequested: Boolean(row.cancel_requested),
       error: errors.length
         ? errors.join("\nOriginal Deep Scan failure:\n")

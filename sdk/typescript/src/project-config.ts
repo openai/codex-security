@@ -457,7 +457,7 @@ export function resolveScanOptions(
     "maxTimeMinutes",
     explicitTime ? undefined : scan?.max_time_minutes,
   );
-  const deep: DeepScanOptions = {};
+  const deep: DeepScanOptions = { ...explicitDeep };
   if (mode === "deep") {
     for (const [name, , field] of DEEP_SCAN_SETTINGS) {
       const value = choose(

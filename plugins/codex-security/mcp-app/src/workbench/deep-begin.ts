@@ -32,6 +32,8 @@ export const begin = z.strictObject({
 });
 const positive = z.int().positive();
 export const deepSettings = z.strictObject({
+  discoveryModel: z.string().min(1).optional(),
+  discoveryReasoningEffort: z.string().min(1).optional(),
   workers: positive,
   subagents: z.int().nonnegative(),
   stopAfterNoNew: positive,
@@ -176,8 +178,9 @@ export function insertDeepRun(
   db.prepare(
     `INSERT INTO deep_scan_runs(scan_id,schema_version,workflow_version,status,phase,workers,
       subagents,stop_after_no_new,stop_after_consecutive_errors,max_discovery_runs,max_time_hours,
-      discovery_user_context_json,created_at,updated_at,service_tier,pending_target_project_path)
-      VALUES (?,1,?,'running','setup',?,?,?,?,?,?,?,?,?,?,?)`,
+      discovery_user_context_json,created_at,updated_at,service_tier,pending_target_project_path,
+      discovery_model,discovery_reasoning_effort)
+      VALUES (?,1,?,'running','setup',?,?,?,?,?,?,?,?,?,?,?,?,?)`,
   ).run(
     scanId,
     request.workflowVersion,
@@ -192,5 +195,7 @@ export function insertDeepRun(
     now,
     request.serviceTier ?? null,
     projectPath,
+    c.discoveryModel ?? null,
+    c.discoveryReasoningEffort ?? null,
   );
 }

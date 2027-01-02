@@ -34,6 +34,70 @@ const { temporaryDirectory, cleanup, scanDirectories } =
   createApiTestFixtures();
 afterEach(cleanup);
 
+test("Deep preflight checks the discovery model against the scan budget", async () => {
+  const { repository, codexHome, scanDir } = await scanDirectories();
+  await using client = new TestClient(
+    { codexOverrides: { model: "gpt-5.6-sol" } },
+    scanRuntimeDependencies(codexHome, scanDir),
+  );
+  const options = { mode: "deep", discoveryModel: "unpriced" } as const;
+  await expect(client.preflight(repository, options)).resolves.toMatchObject(
+    options,
+  );
+  await expect(
+    client.preflight(repository, { ...options, maxCostUsd: 1 }),
+  ).rejects.toThrow("configured model: unpriced");
+});
+
+test.each([undefined, 20000, 20001] as const)(
+  "discovery pricing respects the exact mixed model budget (parent=%p)",
+  async (parent) => {
+    const { root, repository, codexHome, scanDir } = await scanDirectories();
+    await copyCompletedScan(root, "deep");
+    const sol = parent ?? 20000;
+    let saved;
+    await using client = new TestClient(
+      { codexOverrides: { model: "gpt-5.6-sol" } },
+      {
+        ...scanRuntimeDependencies(codexHome, scanDir),
+        environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
+        createCodex: captureCodexTurn(async function* () {
+          yield { type: "thread.started", thread_id: "scan-thread" };
+          yield completedTurn(basicUsage(sol, 0));
+        }).createCodex,
+        runWorkbench: async (_options, args, input) => {
+          if (args[0] === "read-scan-usage")
+            return {
+              ...measuredScanUsage(sol + 1_000_000, 0, 0),
+              byModel: {
+                "gpt-5.6-sol": measuredScanUsage(sol, 0, 0),
+                "gpt-5.6-luna": measuredScanUsage(1_000_000, 0, 0),
+              },
+            };
+          if (args[0] === "complete-scan")
+            saved = JSON.parse(args[args.indexOf("--cost-json") + 1]!);
+          return mockWorkbench(args, input);
+        },
+      },
+    );
+    const run = client.run(repository, {
+      mode: "deep",
+      discoveryModel: "gpt-5.6-luna",
+      maxCostUsd: parent === undefined ? undefined : 0.3,
+    });
+    if (sol === 20001) {
+      await expect(run).rejects.toMatchObject({
+        name: ScanCostLimitExceededError.name,
+        cost: { estimatedUsd: 0.300005 },
+      });
+    } else {
+      const result = await run;
+      expect(result.cost?.estimatedUsd).toBe(0.3);
+      expect(saved).toMatchObject({ cost: result.cost });
+    }
+  },
+);
+
 test("a completed scan receipt enforces the cap when the index lags", async () => {
   const { root, repository, codexHome, scanDir } = await scanDirectories();
   await copyCompletedScan(root);

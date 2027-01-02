@@ -529,6 +529,14 @@ const result = await security.run("/path/to/repository", {
 within each scan. Time and run limits apply to discovery. The coordinator merges
 completed findings before the next batch starts. See
 [deep scan settings](cli.md#configure-deep-scans) for defaults and saved settings.
+
+Use `discoveryModel` and `discoveryReasoningEffort` to override the model and
+effort independently for discovery. Setup and comparisons use the scan settings.
+Each SDK choice overrides its legacy TOML setting in `[deep_scan]`.
+Scans with a discovery model use observed worker models for cost estimates.
+If model attribution or pricing is unavailable, the estimate is unavailable
+and a requested spending limit cannot be verified.
+Saving a scan freezes the resolved settings for resumes and reruns.
 Deep discovery retains its enforced deadline, with a default and maximum of
 5760 minutes. `maxTimeHours` remains a deprecated Deep-only alias in hours.
 

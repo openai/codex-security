@@ -256,6 +256,10 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   ) {
     const discovery = request.kind === "discovery" ? request : undefined;
     const { deepScanConfig: config, artifactContext } = this.modelSettings;
+    const overrides = discovery ? config : undefined;
+    const model = overrides?.discoveryModel ?? this.modelSettings.model;
+    const reasoningEffort =
+      overrides?.discoveryReasoningEffort ?? this.modelSettings.reasoningEffort;
     const includePaths = artifactContext?.includePaths;
     let deepConfigFile: string | undefined;
     let includePathsFile: string | undefined;
@@ -399,9 +403,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
                 codex_security_parent_attempt_id: parentAttemptId,
               }),
         },
-        ...(this.modelSettings.reasoningEffort
-          ? { model_reasoning_effort: this.modelSettings.reasoningEffort }
-          : {}),
+        ...(reasoningEffort ? { model_reasoning_effort: reasoningEffort } : {}),
         ...(this.modelSettings.serviceTier === undefined
           ? {}
           : { service_tier: this.modelSettings.serviceTier }),
@@ -503,7 +505,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         );
       const preflight = await preflightDeepScanWorkerPermissionProfile({
         ...launchOptions(),
-        worker: { model: this.modelSettings.model },
+        worker: { model },
         artifactWriter: artifactServer && {
           registration: artifactServer.cs_artifacts,
           profileSettings: runtimeSettings.profileWriterSettings,
@@ -591,9 +593,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       // Only the SDK defaults missing cache writes to zero without marking them.
       const readUsage = (value: unknown) => workerTokenUsage(value, useSdk);
       const threadOptions = {
-        ...(this.modelSettings.model
-          ? { model: this.modelSettings.model }
-          : {}),
+        ...(model ? { model } : {}),
         threadSource: "security_scan",
         skipGitRepoCheck: true,
         workingDirectory: request.workingDirectory,

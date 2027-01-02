@@ -59,6 +59,53 @@ import { useTestDirectory } from "./support/temporary-directories.js";
 
 const codexHome = useTestDirectory(afterEach, "codex-security-cost-");
 
+test("mixed scans keep sparse cache writes and never guess a missing model's price", async () => {
+  const counts = (inputTokens: number, cacheWriteInputTokens = 0) => ({
+    inputTokens,
+    totalTokens: inputTokens,
+    cachedInputTokens: 0,
+    cacheWriteInputTokens,
+    outputTokens: 0,
+    reasoningOutputTokens: 0,
+    cacheWriteInputTokensReported: false,
+  });
+  let model = "gpt-5.6-sol";
+  const tracker = new ScanCostTracker({
+    codexHome: await codexHome(),
+    model: "gpt-5.6-luna",
+    priceByModel: true,
+    readBudgetUsage: (threadId) =>
+      readScanBudgetUsage(
+        async () => ({
+          ...counts(1_002_000, 10),
+          threadCount: 2,
+          coverage: "complete",
+          byModel: {
+            "gpt-5.6-luna": counts(2000, 10),
+            [model]: counts(1_000_000),
+          },
+        }),
+        "scan",
+        threadId,
+      ),
+  });
+  tracker.start("primary");
+  try {
+    const { cost } = await tracker.refresh();
+    expect(cost?.estimatedUsd).toBe(5.0004005);
+    expect(cost?.pricing).toBeUndefined();
+    for (model of ["unknown-future-model", "gpt-5.6-luna"]) {
+      const unknown = await tracker.refresh();
+      expect(unknown.cost).toBeNull();
+      expect(unknown.usage?.total_tokens).toBe(1_002_000);
+    }
+    tracker.recordUsage(basicUsage(2_000_000, 0), "primary");
+    expect((await tracker.refresh()).measurement.coverage).toBe("partial");
+  } finally {
+    await tracker.stop();
+  }
+});
+
 test("session discovery includes nested compressed logs and skips partial writes", async () => {
   const home = await codexHome();
   const dated = join(home, "2026", "01", "02");

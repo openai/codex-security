@@ -1,6 +1,7 @@
 import { parse as parseToml } from "smol-toml";
 import {
   DEEP_SCAN_SETTINGS,
+  DISCOVERY_SETTINGS,
   DEFAULT_DEEP_SCAN_SETTINGS as defaults,
 } from "../deep-scan-settings";
 import { isRecord } from "../record";
@@ -414,7 +415,12 @@ export function deepSetup(projectJson?: string) {
             " must be a TOML table.",
         );
       const unknown = Object.keys(data)
-        .filter((key) => !DEEP_SCAN_SETTINGS.some(([, field]) => field === key))
+        .filter(
+          (key) =>
+            ![...DEEP_SCAN_SETTINGS, ...DISCOVERY_SETTINGS].some(
+              ([, field]) => field === key,
+            ),
+        )
         .sort();
       if (unknown.length)
         throw new Error(
@@ -461,6 +467,14 @@ export function deepSetup(projectJson?: string) {
       );
     settings[name] = value;
     sources[name] = source;
+  }
+  for (const [name, key] of DISCOVERY_SETTINGS) {
+    const value = legacy[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string" || !value)
+      throw new Error(`deep_scan.${key} must be a non-empty string.`);
+    Object.assign(settings, { [name]: value });
+    sources[name] = "legacy";
   }
   return {
     settings,

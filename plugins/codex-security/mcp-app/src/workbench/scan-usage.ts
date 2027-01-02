@@ -40,7 +40,10 @@ function unavailable(
 export async function collectScanUsage(
   db: DatabaseSync,
   state: string,
-  request: UsageRequest & { sessionLinks?: SessionLinks },
+  request: UsageRequest & {
+    sessionLinks?: SessionLinks;
+    byModel?: Map<string, Tokens>;
+  },
   env: NodeJS.ProcessEnv,
   observed: bigint,
   completedAt?: string,
@@ -82,6 +85,7 @@ export async function collectScanUsage(
   const excluded = new Set<string>();
   const accepted = new Map<string, { parent?: string; complete: boolean }>();
   const measured = new Map<string, Tokens>();
+  const threadModels = new Map<string, Map<string, Tokens>>();
   const rates = new Map<string, RateLimit>();
   let updated: bigint | undefined;
   function measure(id: string, tokens: Tokens, at?: bigint) {
@@ -100,7 +104,9 @@ export async function collectScanUsage(
       warnings.add("thread_lineage_incomplete");
       continue;
     }
+    const byModel = request.byModel && new Map<string, Tokens>();
     const usage = await readRolloutUsage(rolloutLines(session.path), {
+      byModel,
       threadId: id,
       parentThreadId: parent,
       startedAt: started,
@@ -143,6 +149,7 @@ export async function collectScanUsage(
       continue;
     }
     measure(id, usage.tokens, usage.tokensUpdatedAt);
+    if (byModel) threadModels.set(id, byModel);
   }
 
   // Directory matches may precede their parents. Follow verified spawn edges
@@ -180,6 +187,8 @@ export async function collectScanUsage(
     if (native && compareTokenQuality(receipt.tokens, native) <= 0) continue;
     usedReceipt = true;
     measure(id, receipt.tokens, receipt.updated);
+    // A newer cumulative receipt is authoritative but has no model breakdown.
+    threadModels.delete(id);
     // A completed SDK session can be ahead of its indexed rollout.
     const session = runtime.sessionIds.has(id);
     if (native && (session || native.totalTokens >= receipt.tokens.totalTokens))
@@ -215,6 +224,15 @@ export async function collectScanUsage(
       const role = scan.parents.has(id) ? byRole.parent : byRole.workers;
       role.threadCount++;
       addTokens(role, count);
+      if (request.byModel && count.totalTokens) {
+        const groups = threadModels.get(id);
+        for (const [model, usage] of groups ?? []) {
+          const subtotal = request.byModel.get(model) ?? emptyTokens();
+          // Only a single model can receive a late thread-wide cache correction.
+          addTokens(subtotal, groups?.size === 1 ? count : usage);
+          request.byModel.set(model, subtotal);
+        }
+      }
       scope.add(`thread:${id}`);
     }
     for (const role of Object.values(byRole)) {
@@ -286,14 +304,23 @@ export async function readScanUsage(
     throw new Error(
       "read-scan-usage requires a scanId, threadId and optional validationThreadId.",
     );
+  // Only live reads for a scan with an override need pricing detail.
+  // Saved usage keeps its existing schema and the SDK supplies the final cost.
+  const byModel = db
+    .prepare(
+      "SELECT 1 FROM deep_scan_runs WHERE scan_id=? AND discovery_model IS NOT NULL",
+    )
+    .get(request.data.scanId)
+    ? new Map<string, Tokens>()
+    : undefined;
   const usage = await collectScanUsage(
     db,
     state,
-    request.data,
+    { ...request.data, byModel },
     process.env,
     BigInt(Date.now()) * 1000n,
   );
   if ("cacheWriteInputTokens" in usage)
     usage.cacheWriteInputTokensReported ??= true;
-  return usage;
+  return byModel ? { ...usage, byModel: Object.fromEntries(byModel) } : usage;
 }

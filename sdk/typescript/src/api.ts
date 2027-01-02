@@ -1885,6 +1885,7 @@ export class CodexSecurity {
       options.maxCostUsd,
       model.model,
       scanPricingContext(configuration, this.#dependencies.environment),
+      inputs.deepScanConfiguration?.settings.discoveryModel,
     );
     const archiveDir =
       options.archiveExisting === true
@@ -2747,7 +2748,13 @@ export class CodexSecurity {
       } satisfies ScanExpectation;
       const { model, reasoningEffort } =
         scanModelConfiguration(effectiveConfig);
-      validateScanCostLimit(options.maxCostUsd, model, pricingContext);
+      const discoveryModel = deepScanConfiguration?.settings.discoveryModel;
+      validateScanCostLimit(
+        options.maxCostUsd,
+        model,
+        pricingContext,
+        discoveryModel,
+      );
       const localStandard = standard && !hosted;
       const trackStoppedPhase =
         localStandard &&
@@ -3306,8 +3313,9 @@ export class CodexSecurity {
               includeWorkers: mode === "deep",
             },
         onObservationError: warnTrackingError,
+        priceByModel: Boolean(discoveryModel),
         readBudgetUsage:
-          options.maxCostUsd === undefined
+          options.maxCostUsd === undefined && !discoveryModel
             ? undefined
             : (threadId, additionalThreadIds) =>
                 readScanBudgetUsage(
@@ -4411,15 +4419,17 @@ export class CodexSecurity {
         completedScan,
         "completed",
       );
-      if (directDeepScan || reportChanged) {
+      const refreshReport = directDeepScan || reportChanged;
+      if (refreshReport || discoveryModel) {
+        const turnResult = { ...result.turnResult };
+        if (refreshReport)
+          turnResult.finalResponse = (
+            await readScanFile(scanDir, "report.md", "report.md", signal)
+          ).toString("utf8");
         result = new ScanResult({
           ...result,
-          turnResult: {
-            ...result.turnResult,
-            finalResponse: (
-              await readScanFile(scanDir, "report.md", "report.md", signal)
-            ).toString("utf8"),
-          },
+          turnResult,
+          recordedCost: discoveryModel ? tracker.snapshot.cost : result.cost,
         });
       }
       notifyCompletionWarnings(options, completion, preparedTargetWarnings);
@@ -4461,6 +4471,7 @@ export class CodexSecurity {
           checkOpen();
           result = new ScanResult({
             ...result,
+            recordedCost: result.cost,
             threatModelPath: isDeepStrictEqual(
               result.threatModel,
               followUpResult.threatModel,
@@ -7220,11 +7231,15 @@ function turnPricingMetadata(context?: ScanPricingContext) {
 
 function validateScanCostLimit(
   maxCostUsd: number | undefined,
-  model: string,
+  parentModel: string,
   pricingContext?: ScanPricingContext,
+  discoveryModel?: string,
 ): void {
-  if (maxCostUsd === undefined || providerModelPricing(model, pricingContext))
-    return;
+  if (maxCostUsd === undefined) return;
+  const model = [parentModel, discoveryModel].find(
+    (name) => name !== undefined && !providerModelPricing(name, pricingContext),
+  );
+  if (model === undefined) return;
   const region =
     pricingContext?.provider === "amazon-bedrock"
       ? pricingContext.region

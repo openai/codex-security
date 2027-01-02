@@ -105,6 +105,7 @@ type Options = {
   completedTurnId?: string;
   isScanOwner: boolean;
   resumeOwner: boolean;
+  byModel?: Map<string, Tokens>;
 };
 
 export async function readRolloutUsage(
@@ -139,6 +140,17 @@ export async function readRolloutUsage(
   let completionMeasured = false;
   let receipts: Tokens | undefined;
   let observed = emptyTokens();
+  let model = "";
+  // Use the same owned, deduplicated turn the aggregate counter accepted.
+  function finishTurn() {
+    const turn = legacy.finishTurn(receipts);
+    receipts = undefined;
+    if (options.byModel && turn.totalTokens) {
+      const subtotal = options.byModel.get(model) ?? emptyTokens();
+      addTokens(subtotal, turn);
+      options.byModel.set(model, subtotal);
+    }
+  }
 
   // The requested completion turn can finish after the recorded end time.
   const pastEnd = (time: bigint, turn: unknown) =>
@@ -274,7 +286,14 @@ export async function readRolloutUsage(
         continue;
       }
     }
-    if (message === "task_started") {
+    if (
+      options.byModel &&
+      type === "turn_context" &&
+      typeof payload.model === "string"
+    ) {
+      if (model && model !== payload.model) finishTurn();
+      model = payload.model;
+    } else if (message === "task_started") {
       const time = timestamp(event.timestamp);
       if (time === undefined || !pastEnd(time, turn)) directControl = false;
       if (
@@ -283,8 +302,8 @@ export async function readRolloutUsage(
         turn !== current
       )
         break;
-      legacy.finishTurn(receipts);
-      receipts = undefined;
+      finishTurn();
+      model = "";
       if (turn !== current) observed = emptyTokens();
       current = turn;
       if (typeof turn !== "string" || !turn || time === undefined)
@@ -347,7 +366,7 @@ export async function readRolloutUsage(
         measure(current, time);
     }
   }
-  legacy.finishTurn(receipts);
+  finishTurn();
   if (!boundary) warnings.add("thread_ownership_unavailable");
   else if (result.tokensUpdatedAt === undefined && !directControl) {
     warnings.add("token_usage_unavailable");

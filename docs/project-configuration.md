@@ -496,6 +496,25 @@ and saves them in new scan recipes. If the runtime shares the user's TOML file,
 only explicit overrides are written back. Isolated runtime files receive a
 complete snapshot.
 
+Optional discovery model settings are available in the legacy user
+`$CODEX_HOME/codex-security/config.toml` file (`~/.codex` when `CODEX_HOME` is unset):
+
+```toml
+[deep_scan]
+discovery_model = "your-discovery-model"
+discovery_reasoning_effort = "high"
+```
+
+Each omitted setting inherits the parent scan's choice. Setup and comparison workers
+keep the parent settings. Discovery choices are saved when the scan starts and
+retained when workers resume or the scan is rerun. SDK callers can set
+`discoveryModel` and `discoveryReasoningEffort` directly. Each optional string
+overrides its legacy TOML value. These settings have no new CLI flags or
+project-file keys. Supplying all six orchestration settings forms a complete
+configuration that does not read legacy TOML. Include any desired discovery
+overrides explicitly. Saved recipes preserve the original choices without reading
+today's legacy configuration.
+
 A valid `scan.deep` block is inactive in standard mode. Deep CLI options require
 deep mode. Diff scans and custom validation prompts (`scan.validation_file`)
 require standard mode. Worker and run counts must be within their allowed

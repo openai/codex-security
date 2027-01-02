@@ -1240,6 +1240,29 @@ test.each([
   },
 );
 
+test("deep rerun and resume reuse the original discovery settings", async () => {
+  const { home, start, command } = await campaign("deep");
+  const dir = join(home, "codex-security");
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, "config.toml");
+  await writeFile(
+    path,
+    '[deep_scan]\ndiscovery_model="original"\ndiscovery_reasoning_effort="custom"\n',
+  );
+  const { recipe, replay } = await start({ model: "parent" });
+  expect(recipe["deepScan"]).toMatchObject({
+    discoveryModel: "original",
+    discoveryReasoningEffort: "custom",
+  });
+  await writeFile(path, '[deep_scan]\ndiscovery_model="new"\n');
+  for (const action of ["rerun", "resume"] as const) {
+    const { scanId, config } = await replay(action);
+    expect(config["model"]).toBe("parent");
+    const saved = await command(["get-scan-recipe", "--scan-id", scanId]);
+    expect(saved["recipe"]).toMatchObject({ deepScan: recipe["deepScan"] });
+  }
+});
+
 test("deep rerun and resume preserve explicit clears as inherited settings change", async () => {
   const { profilePath, start, privateProfile } = await campaign("deep");
   const keys = [

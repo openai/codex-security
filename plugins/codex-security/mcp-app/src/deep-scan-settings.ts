@@ -7,6 +7,12 @@ export const DEFAULT_DEEP_SCAN_SETTINGS = {
   maxTimeHours: 96,
 } as const;
 
+// Discovery overrides are independent of the numeric scheduling limits.
+export const DISCOVERY_SETTINGS = [
+  ["discoveryModel", "discovery_model"],
+  ["discoveryReasoningEffort", "discovery_reasoning_effort"],
+] as const;
+
 // SDK name, legacy TOML key, project key, and CLI flag (when exposed).
 export const DEEP_SCAN_SETTINGS = [
   ["workers", "workers", "workers", "--workers"],

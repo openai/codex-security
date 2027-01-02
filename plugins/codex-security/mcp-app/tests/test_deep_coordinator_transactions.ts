@@ -67,6 +67,8 @@ test(
       db.prepare("SELECT thread_id FROM workspaces").get()!.thread_id,
       null,
     );
+    db.exec(`UPDATE workspaces SET deep_scan_config_json=json_set(deep_scan_config_json,
+      '$.settings.discoveryModel','worker', '$.settings.discoveryReasoningEffort','custom')`);
     const created = await begin(claimToken);
     assert.equal(created.startDisposition, "created");
     const joined = await fixture.command("begin-deep-scan", {
@@ -75,6 +77,8 @@ test(
       claimToken,
     });
     assert.equal(joined.startDisposition, "joined");
+    assert.equal(joined.deepScan.config.discoveryModel, "worker");
+    assert.equal(joined.deepScan.config.discoveryReasoningEffort, "custom");
     assert.equal(joined.deepScan.serviceTier, "tier");
     assert.equal(created.deepScan.serviceTier, "tier");
     assert.deepEqual(created.deepScan.includePaths, ["fixture.py"]);

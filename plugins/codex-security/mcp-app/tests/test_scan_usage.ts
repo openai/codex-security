@@ -103,6 +103,50 @@ test("attempt names do not decide between partial worker cache counts", async ()
   }
 });
 
+test("a newer worker receipt replaces both cache and reasoning counters together", async () => {
+  const { usageReceipts } = await importSource(
+    "src/workbench/usage-receipts.ts",
+  );
+  const { timestamp } = await importSource("src/workbench/usage-values.ts");
+  const state = await dirs.create("worker-correction-");
+  const files = join(state, "codex-home", "worker-usage", id);
+  await mkdir(files, { recursive: true });
+  await writeReceipt(
+    files,
+    {
+      input_tokens: 150,
+      cached_input_tokens: 0,
+      cache_write_tokens: 12,
+      output_tokens: 7,
+      reasoning_output_tokens: 7,
+      total_tokens: 157,
+    },
+    { attemptId: "earlier", observedAt: begin },
+  );
+  await writeReceipt(files, {
+    input_tokens: 155,
+    cached_input_tokens: 150,
+    cache_write_tokens: 1,
+    output_tokens: 5,
+    reasoning_output_tokens: 5,
+    total_tokens: 160,
+  });
+  const { receipts } = usageReceipts(
+    state,
+    { id, mode: "deep", warnings: new Set() },
+    timestamp(begin),
+    timestamp(end),
+  );
+  assert.deepEqual(receipts.get("child").tokens, {
+    inputTokens: 155,
+    cachedInputTokens: 150,
+    cacheWriteInputTokens: 1,
+    outputTokens: 5,
+    reasoningOutputTokens: 5,
+    totalTokens: 160,
+  });
+});
+
 const usageTimes = {
   window: { startedAt: "2026-05-01T00:00:00.100001+00:00", endedAt: end },
   observedAt: end,
@@ -260,6 +304,10 @@ test(
     const earlier = "2026-05-01T00:00:00.099999Z";
     await rollout("outside", 5, { cwd, at: earlier });
     await compare(completeRollout);
+    const byModel = new Map();
+    await collectScanUsage(db, state, { ...request, byModel }, env, observed);
+    assert.equal(byModel.get("parent").totalTokens, 15);
+    assert.equal(byModel.get("discovery").totalTokens, 5);
     // Live reads include validation after completion, retries do not.
     assert.equal((await collect(begin)).totalTokens, 15);
     // Session discovery and accounting must use the same identity fallback.
@@ -628,6 +676,7 @@ function indexedSessions(
         timestamp: at,
       }) +
       event("event_msg", { type: "task_started", turn_id: "turn" }) +
+      event("turn_context", { model: parent ? "discovery" : "parent" }) +
       event("event_msg", {
         type: "token_count",
         info: { total_token_usage: counts(total) },

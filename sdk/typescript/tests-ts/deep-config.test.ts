@@ -230,3 +230,113 @@ test("complete saved settings do not read a changed or invalid legacy file", asy
   ).rejects.toThrow("separate");
   expect(await readFile(input.source, "utf8")).toBe("not valid TOML [");
 });
+
+test.each<{
+  name: string;
+  contents: string;
+  discovery: Record<string, string>;
+}>([
+  { name: "neither", contents: "", discovery: {} },
+  {
+    name: "model only",
+    contents: 'discovery_model = "fixture-discovery"\n',
+    discovery: { discovery_model: "fixture-discovery" },
+  },
+  {
+    name: "effort only",
+    contents: 'discovery_reasoning_effort = "future-effort"\n',
+    discovery: { discovery_reasoning_effort: "future-effort" },
+  },
+  {
+    name: "both",
+    contents:
+      'discovery_model = "fixture-discovery"\ndiscovery_reasoning_effort = "high"\n',
+    discovery: {
+      discovery_model: "fixture-discovery",
+      discovery_reasoning_effort: "high",
+    },
+  },
+])(
+  "snapshots optional discovery settings: $name",
+  async ({ contents, discovery }) => {
+    const input = await fixture(`[deep_scan]\nworkers = 2\n${contents}`);
+    const resolved = await resolveDeepScanConfig({}, input.source);
+    await writeFile(
+      input.source,
+      '[deep_scan]\ndiscovery_model = "later-model"\n',
+    );
+    const destination = join(input.root, "runtime", "deep-scan.toml");
+    await writeDeepScanConfig(destination, resolved, workerRuntime);
+    expect(parseToml(await readFile(destination, "utf8"))["deep_scan"]).toEqual(
+      {
+        workers: 2,
+        subagents: 3,
+        stop_after_no_new: 4,
+        stop_after_consecutive_errors: 3,
+        max_discovery_runs: 40,
+        max_time_hours: 96,
+        ...discovery,
+      },
+    );
+    await writeFile(input.source, "invalid TOML [");
+    const replay = await resolveDeepScanConfig(resolved.settings, input.source);
+    expect(replay.settings).toEqual(resolved.settings);
+    const replayDestination = join(input.root, "replay", "deep-scan.toml");
+    await writeDeepScanConfig(replayDestination, replay, workerRuntime);
+    expect(
+      parseToml(await readFile(replayDestination, "utf8"))["deep_scan"],
+    ).toEqual(parseToml(await readFile(destination, "utf8"))["deep_scan"]);
+  },
+);
+
+test("SDK discovery overrides merge independently with legacy settings", async () => {
+  const input = await fixture(
+    '[deep_scan]\ndiscovery_model = "legacy-model"\ndiscovery_reasoning_effort = "high"\n',
+  );
+  const model = await resolveDeepScanConfig(
+    { discoveryModel: "sdk-model" },
+    input.source,
+  );
+  expect(model.settings).toMatchObject({
+    discoveryModel: "sdk-model",
+    discoveryReasoningEffort: "high",
+  });
+  expect(model.sources).toMatchObject({
+    discoveryModel: "override",
+    discoveryReasoningEffort: "legacy",
+  });
+  const effort = await resolveDeepScanConfig(
+    { discoveryReasoningEffort: "low" },
+    input.source,
+  );
+  expect(effort.settings).toMatchObject({
+    discoveryModel: "legacy-model",
+    discoveryReasoningEffort: "low",
+  });
+  const complete = await resolveDeepScanConfig(
+    { ...DEFAULT_DEEP_SCAN_SETTINGS, discoveryModel: "sdk-model" },
+    input.source,
+  );
+  expect(complete.settings.discoveryModel).toBe("sdk-model");
+  expect(complete.settings).not.toHaveProperty("discoveryReasoningEffort");
+});
+
+test("independent scans retain their own discovery configuration", async () => {
+  const inputs = await Promise.all(
+    ["first-model", "second-model"].map((model) =>
+      fixture(`[deep_scan]\ndiscovery_model = "${model}"\n`),
+    ),
+  );
+  const snapshots = await Promise.all(
+    inputs.map(async (input) => {
+      const resolved = await resolveDeepScanConfig({}, input.source);
+      const destination = join(input.root, "runtime", "deep-scan.toml");
+      await writeDeepScanConfig(destination, resolved, workerRuntime);
+      return parseToml(await readFile(destination, "utf8"))["deep_scan"];
+    }),
+  );
+  expect(snapshots).toMatchObject([
+    { discovery_model: "first-model" },
+    { discovery_model: "second-model" },
+  ]);
+});

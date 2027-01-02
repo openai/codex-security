@@ -146,7 +146,8 @@ export class LegacyCounters {
     if (this.receiptOnly && this.candidate) this.pending = this.candidate;
     this.candidate = undefined;
     this.receiptOnly = true;
-    addTokens(this.result.tokens, receipts ?? this.current);
+    const turn = receipts ?? this.current;
+    addTokens(this.result.tokens, turn);
     if (!receipts) {
       this.completedUncached += uncachedInput(this.current);
       if (this.ambiguous)
@@ -154,6 +155,7 @@ export class LegacyCounters {
     }
     this.ambiguous = false;
     this.current = emptyTokens();
+    return turn;
   }
 
   // Whether this event measured a turn, even for a zero or pre-scan delta.

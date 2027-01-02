@@ -91,6 +91,78 @@ async function readUsage(
   };
 }
 
+for (const native of [false, true]) {
+  test(`sparse cache counters retain the middle model's entire turn (native=${native})`, async () => {
+    const byModel = new Map();
+    const lines = [meta];
+    let total = 0;
+    for (const [id, model, count, writes] of [
+      ["a", "luna", 1000, 10],
+      ["b", "sol", 1_000_000, undefined],
+      ["c", "luna", 1000, undefined],
+    ] as const) {
+      total += count;
+      const record = {
+        input_tokens: native ? count : total,
+        output_tokens: 0,
+        total_tokens: native ? count : total,
+        cache_write_input_tokens: writes,
+      };
+      const line = native ? receipt(id, { usage: record }) : counter(record);
+      lines.push(
+        task(id),
+        event("turn_context", { model }),
+        line,
+        line,
+        task(id, "task_complete"),
+      );
+    }
+    async function* source() {
+      for (const line of lines) yield Buffer.from(line);
+    }
+    const result = await readRolloutUsage(source(), {
+      threadId: owner,
+      startedAt: timestamp(start),
+      isScanOwner: true,
+      resumeOwner: true,
+      byModel,
+    });
+    assert.equal(result.tokens.inputTokens, 1_002_000);
+    assert.equal(result.tokens.cacheWriteInputTokens, 10);
+    assert.equal(byModel.get("sol").inputTokens, 1_000_000);
+    assert.equal(byModel.get("luna").inputTokens, 2_000);
+    assert.equal(byModel.get("luna").cacheWriteInputTokens, 10);
+    assert.deepEqual([...result.warnings], []);
+  });
+}
+
+test("a fork never charges the inherited parent model for a child turn", async () => {
+  const byModel = new Map();
+  const body = [
+    fork,
+    task(earlier),
+    event("turn_context", { model: "parent" }),
+    counter(usage(100)),
+    task(later),
+    event("turn_context", { model: "discovery" }),
+    counter(usage(130)),
+    task(later, "task_complete"),
+  ];
+  async function* lines() {
+    for (const line of body) yield Buffer.from(line);
+  }
+  await readRolloutUsage(lines(), {
+    threadId: owner,
+    parentThreadId: "parent",
+    startedAt: timestamp(start),
+    isScanOwner: false,
+    resumeOwner: false,
+    byModel,
+  });
+  assert.deepEqual([...byModel.keys()], ["discovery"]);
+  assert.equal(byModel.get("discovery").inputTokens, 30);
+});
+
 test("rollout ownership, response receipts and late legacy classifications match saved usage records", async () => {
   const time = "2026-06-01T00:00:00.000001+00:00";
   function tokens(

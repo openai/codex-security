@@ -47,6 +47,8 @@ const dedupInputSchema = z.object({
 
 const configSchema = z
   .object({
+    discoveryModel: requiredString.optional(),
+    discoveryReasoningEffort: requiredString.optional(),
     stopAfterNoNew: positiveInteger,
     workers: positiveInteger,
     subagents: nonNegativeInteger,

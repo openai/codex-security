@@ -84,7 +84,12 @@ export const DeepScanSettingsSchema = z.strictObject({
     }),
 });
 
-export type DeepScanOptions = z.infer<typeof DeepScanSettingsSchema>;
+const discoveryChoice = z.string().min(1).optional();
+export const DeepScanOptionsSchema = DeepScanSettingsSchema.extend({
+  discoveryModel: discoveryChoice,
+  discoveryReasoningEffort: discoveryChoice,
+});
+export type DeepScanOptions = z.infer<typeof DeepScanOptionsSchema>;
 
 const inputPath = z.string().min(1);
 
@@ -117,7 +122,7 @@ export type ValidationProviderSettings = z.infer<
   typeof ValidationProviderSettingsSchema
 >;
 
-export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
+export const ScanSettingsSchema = DeepScanOptionsSchema.extend({
   auth: z.enum(SCAN_AUTH_MODES).optional().meta({ default: DEFAULT_SCAN_AUTH }),
   cyberAccessProgram: z
     .enum(["standard", "daybreak_blue", "daybreak_red"])

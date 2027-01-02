@@ -1,3 +1,4 @@
+import { addScanCosts } from "./scan-measurement.js";
 import { isSafeNonNegativeInteger } from "./value.js";
 import type { JsonObject } from "./config.js";
 import { workbenchArgs } from "./workbench-arguments.js";
@@ -77,6 +78,59 @@ export {
   type ScanCost,
 } from "./cost-model.js";
 
+function workbenchUsage(result: Record<string, unknown>) {
+  const counts = {
+    input_tokens: result["inputTokens"],
+    cached_input_tokens: result["cachedInputTokens"],
+    cache_write_input_tokens: result["cacheWriteInputTokens"],
+    output_tokens: result["outputTokens"],
+    reasoning_output_tokens: result["reasoningOutputTokens"],
+  };
+  return Object.values(counts).every(Number.isSafeInteger)
+    ? tokenUsage({
+        ...counts,
+        // Older workbenches sum writes without tracking omitted counters.
+        cache_write_input_tokens_reported:
+          result["cacheWriteInputTokensReported"] === true,
+      })
+    : null;
+}
+
+function priceByModel(
+  usage: ScanTokenUsage,
+  groups: unknown,
+  context?: ScanPricingContext,
+) {
+  if (!isRecord(groups)) return null;
+  let total: ScanCost | null = null;
+  const models = Object.keys(groups).sort();
+  for (const model of models) {
+    const value = groups[model];
+    if (!model || !isRecord(value)) return null;
+    const tokens = workbenchUsage({
+      cacheWriteInputTokensReported: true,
+      ...value,
+    });
+    const cost = estimateScanCost(model, tokens, context);
+    if (!cost) return null;
+    total = addScanCosts(total, cost);
+  }
+  // Never present a partial price as the price of the full measurement.
+  if (
+    !total ||
+    total.inputTokens !== usage.input_tokens ||
+    total.cachedInputTokens !== usage.cached_input_tokens ||
+    total.cacheWriteInputTokens !== usage.cache_write_input_tokens ||
+    total.outputTokens !== usage.output_tokens
+  )
+    return null;
+  if (models.length > 1) {
+    total.model = models.join(", ");
+    delete total.pricing;
+  }
+  return total;
+}
+
 export async function readScanBudgetUsage(
   workbench: (args: readonly string[]) => Promise<JsonObject>,
   scanId: string,
@@ -87,21 +141,7 @@ export async function readScanBudgetUsage(
   const result = await workbench(
     workbenchArgs("read-scan-usage", { scanId, threadId, validationThreadId }),
   );
-  const counts = {
-    input_tokens: result["inputTokens"],
-    cached_input_tokens: result["cachedInputTokens"],
-    cache_write_input_tokens: result["cacheWriteInputTokens"],
-    output_tokens: result["outputTokens"],
-    reasoning_output_tokens: result["reasoningOutputTokens"],
-  };
-  const usage = Object.values(counts).every(Number.isSafeInteger)
-    ? tokenUsage({
-        ...counts,
-        // Older workbenches sum writes without tracking omitted counters.
-        cache_write_input_tokens_reported:
-          result["cacheWriteInputTokensReported"] === true,
-      })
-    : null;
+  const usage = workbenchUsage(result);
   const { coverageScope, warnings, threadCount, missingThreadCount, coverage } =
     result;
   const isStringArray = (value: unknown): value is string[] =>
@@ -129,6 +169,7 @@ export async function readScanBudgetUsage(
   return {
     ...ownership,
     usage,
+    ...(result["byModel"] !== undefined && { byModel: result["byModel"] }),
     complete: coverage === "complete" && !missingWorkers,
     ...(missingWorkers
       ? { missingThreadCount: Math.max(1, ownership.missingThreadCount ?? 0) }
@@ -197,6 +238,7 @@ export interface ScanCostTrackerOptions {
     includeWorkers?: boolean;
   };
   maxCostUsd?: number;
+  priceByModel?: boolean;
   readBudgetUsage?: (
     threadId: string,
     additionalThreadIds: readonly string[],
@@ -329,7 +371,7 @@ export class ScanCostTracker {
     missingThreadCount: 0,
   };
 
-  get #snapshot(): ScanCostSnapshot {
+  get snapshot(): ScanCostSnapshot {
     const measurement = this.#measurement;
     return measurement.coverage === "complete"
       ? { usage: measurement.usage, cost: measurement.cost, measurement }
@@ -1907,7 +1949,7 @@ export class ScanCostTracker {
     } finally {
       await observation;
     }
-    return this.#snapshot;
+    return this.snapshot;
   }
 
   #queueUsage(polling: boolean): Promise<void> {
@@ -1982,9 +2024,21 @@ export class ScanCostTracker {
       subtotal = addTokenUsage(subtotal, usage);
       threadCount++;
     }
+    // A single SDK receipt has no per-model split. Repricing all indexed
+    // tokens at the parent's rate would lose the discovery worker's price.
+    const split = this.#options.priceByModel && measured.usage !== null;
+    const indexed = {
+      ...measured,
+      cost: split
+        ? priceByModel(
+            measured.usage,
+            measured.byModel,
+            this.#options.pricingContext,
+          )
+        : this.#price(measured.usage).cost,
+    };
     // Either more tokens or more spending exposes a stale index. The two
     // snapshots can overlap, so use the higher price without adding them.
-    const indexed = { ...measured, ...this.#price(measured.usage) };
     if (subtotal === undefined) return this.#updateCost(indexed);
     const receipt = { ...this.#price(subtotal), threadCount };
     const receiptUsd = receipt.cost?.estimatedUsd ?? 0;
@@ -1992,7 +2046,7 @@ export class ScanCostTracker {
     if (
       subtotal !== null &&
       subtotal.total_tokens <= (indexed.usage?.total_tokens ?? 0) &&
-      receiptUsd <= indexedUsd
+      (split || receiptUsd <= indexedUsd)
     )
       return this.#updateCost(indexed);
 
@@ -2022,14 +2076,14 @@ export class ScanCostTracker {
       this.#measurement.threadCount > 0 ||
       this.#measurement.missingThreadCount > 0
     )
-      return this.#snapshot;
+      return this.snapshot;
     const usage = tokenUsage(fallbackUsage);
     this.#updateCost({
       ...this.#price(usage),
       complete: usage !== null,
       missingThreadCount: 0,
     });
-    return this.#snapshot;
+    return this.snapshot;
   }
 
   async #readSessions(): Promise<void> {

@@ -7,24 +7,28 @@ import { readUtf8File } from "./utf8.js";
 import { canonicalConfigPath } from "./runtime.js";
 import {
   DEEP_SCAN_SETTINGS,
+  DISCOVERY_SETTINGS,
   DEFAULT_DEEP_SCAN_SETTINGS,
   hoursConflict,
 } from "./deep-scan-defaults.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   DEFAULT_SCAN_MODE,
-  DeepScanSettingsSchema,
+  DeepScanOptionsSchema,
   ScanSettingsSchema,
   type DeepScanOptions,
 } from "./scan-settings.js";
 import type { ScanMode } from "./scan-modes.js";
 
-export type DeepScanSources = Record<
-  keyof DeepScanOptions,
-  "default" | "legacy" | "override"
->;
+const allSettings = [...DEEP_SCAN_SETTINGS, ...DISCOVERY_SETTINGS];
+type SchedulingKey = (typeof DEEP_SCAN_SETTINGS)[number][0];
+type DeepSettings = Required<Pick<DeepScanOptions, SchedulingKey>> &
+  DeepScanOptions;
+export type DeepScanSources = {
+  [K in keyof DeepSettings]: "default" | "legacy" | "override";
+};
 export interface ResolvedDeepScanConfig {
-  settings: Required<DeepScanOptions>;
+  settings: DeepSettings;
   sources: DeepScanSources;
   source: string;
   document: TomlTable;
@@ -42,13 +46,13 @@ export function deepScanOptions(
       "maxTimeMinutes / --max-time must be a finite positive number of minutes.",
     );
   }
-  for (const [name] of DEEP_SCAN_SETTINGS) {
+  for (const [name] of allSettings) {
     const value = options[name];
     if (value === undefined) continue;
     if ((options.mode ?? DEFAULT_SCAN_MODE) !== "deep") {
       throw new CodexSecurityError("Deep scan settings require deep mode.");
     }
-    selected[name] = requireDeepScanValue(name, value);
+    Object.assign(selected, { [name]: requireDeepScanValue(name, value) });
   }
   if (minutes.data !== undefined && options.mode === "deep") {
     if (minutes.data > 5760) {
@@ -75,18 +79,18 @@ export function deepScanOptions(
   return selected;
 }
 
-function requireDeepScanValue(
-  name: keyof DeepScanOptions,
+function requireDeepScanValue<K extends keyof DeepScanOptions>(
+  name: K,
   value: unknown,
   label: string = name,
-): number {
-  const parsed = DeepScanSettingsSchema.shape[name].unwrap().safeParse(value);
+): NonNullable<DeepScanOptions[K]> {
+  const parsed = DeepScanOptionsSchema.shape[name].unwrap().safeParse(value);
   if (!parsed.success) {
     throw new CodexSecurityError(
       `Deep scan ${label} ${parsed.error.issues[0]!.message}.`,
     );
   }
-  return parsed.data;
+  return parsed.data as NonNullable<DeepScanOptions[K]>;
 }
 
 export async function resolveDeepScanConfig(
@@ -106,14 +110,16 @@ export async function resolveDeepScanConfig(
       `Codex Security configuration [deep_scan] at ${source} must be a TOML table.`,
     );
   }
-  const keys = new Set<string>(DEEP_SCAN_SETTINGS.map(([, key]) => key));
+  const keys = new Set<string>(allSettings.map(([, key]) => key));
   const unknown = Object.keys(configured).filter((key) => !keys.has(key));
   if (unknown.length > 0) {
     throw new CodexSecurityError(
       `Unknown Codex Security Deep Scan configuration ${unknown.join(", ")} in ${source}.`,
     );
   }
-  const settings: Required<DeepScanOptions> = { ...DEFAULT_DEEP_SCAN_SETTINGS };
+  const settings: ResolvedDeepScanConfig["settings"] = {
+    ...DEFAULT_DEEP_SCAN_SETTINGS,
+  };
   const sources = {} as DeepScanSources;
   for (const [name, key] of DEEP_SCAN_SETTINGS) {
     const override = explicit[name];
@@ -130,6 +136,12 @@ export async function resolveDeepScanConfig(
           `${key} in ${source}`,
         );
     } else sources[name] = "default";
+  }
+  for (const [name, key] of DISCOVERY_SETTINGS) {
+    const value = explicit[name] ?? configured[key];
+    if (value === undefined) continue;
+    settings[name] = requireDeepScanValue(name, value, key);
+    sources[name] = explicit[name] === undefined ? "legacy" : "override";
   }
   return {
     settings,
@@ -172,7 +184,9 @@ export async function writeDeepScanConfig(
       ...(nativeProfile && { native_profile: nativeProfile }),
     },
     deep_scan: Object.fromEntries(
-      DEEP_SCAN_SETTINGS.map(([name, key]) => [key, resolved.settings[name]]),
+      allSettings
+        .filter(([name]) => resolved.settings[name] !== undefined)
+        .map(([name, key]) => [key, resolved.settings[name]!]),
     ),
   });
 }

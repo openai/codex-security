@@ -50,6 +50,23 @@ function memory(t: TestContext, version?: number) {
   return database;
 }
 
+test("discovery preview 50 retains its columns alongside source scopes", (t) => {
+  const db = memory(t, 49);
+  const discovery = migrations.find((item) => item.version === 97)!;
+  db.exec(discovery.statements[0]);
+  db.prepare("INSERT INTO schema_migrations VALUES (50, ?, 'preview')").run(
+    discovery.name,
+  );
+  applyMigrations(db);
+  applyMigrations(db);
+  assertMigrationNames(db, 50, 97);
+  assert.equal(migrationRecord(db, 97)?.applied_at, "preview");
+  db.prepare(
+    "SELECT discovery_model, discovery_reasoning_effort FROM deep_scan_runs",
+  ).all();
+  db.prepare("SELECT source_scopes_json FROM scans").all();
+});
+
 test("adding instruction measurements preserves existing scan and worker previews", (t) => {
   const db = memory(t, 91);
   db.exec("ALTER TABLE scans ADD COLUMN instruction_digest TEXT;");

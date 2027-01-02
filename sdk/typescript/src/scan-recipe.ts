@@ -9,7 +9,7 @@ import { resolveLeadSources } from "./scan-leads.js";
 import {
   DEFAULT_SCAN_AUTH,
   DEEP_SCAN_SETTINGS,
-  DeepScanSettingsSchema,
+  DeepScanOptionsSchema,
   ScanSettingsSchema,
   type ScanPromptSettings,
 } from "./scan-settings.js";
@@ -44,7 +44,7 @@ const savedSettings = z.object({
     "invalid knowledge base paths",
   ),
   deepScan: field(
-    DeepScanSettingsSchema.optional(),
+    DeepScanOptionsSchema.optional(),
     "invalid deep scan settings",
   ),
   ownerSuggestions: field(
