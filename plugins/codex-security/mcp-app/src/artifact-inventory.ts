@@ -20,11 +20,12 @@ const label = "review_items";
 
 const definitions = artifactSchemaDocuments["tools/review-items"].$defs;
 export type ReviewItem = z.infer<typeof definitions.reviewItem>;
-export const {
+const {
   prepareInput: prepareReviewItemsInputSchema,
   reviewItemsInput: reviewItemsReaderInputSchema,
   reviewItem: reviewItemSchema,
 } = definitions;
+export { prepareReviewItemsInputSchema, reviewItemsReaderInputSchema };
 
 export function inventoryDiff(context: ArtifactContext, label: string) {
   const target = asRecord(context.targetContract?.diffTarget);

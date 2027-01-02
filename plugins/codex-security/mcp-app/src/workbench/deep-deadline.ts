@@ -1,14 +1,17 @@
+import { storedCompletionWarnings } from "./scan-summary";
 import { hash } from "node:crypto";
-import type { FindingsDocument } from "../models";
 import {
   deferDiscardedFindings,
   deferScanStop,
   discardedOwner,
 } from "./retained-coverage";
-import { recoverUnsealedFindings } from "./retained-findings";
+import {
+  recoverUnsealedFindings,
+  type UnsealedFindingsDocument,
+} from "./retained-findings";
 import type { DatabaseSync } from "node:sqlite";
 import { recoverSavedDraft } from "../artifact-scan-draft";
-import { isRecord } from "../record";
+import { isArray, isRecord } from "../record";
 import { contractJson } from "../contract-json";
 import {
   checkpointReviewState,
@@ -84,11 +87,8 @@ export async function prepareDeepDeadline(
   // The completed reduction has already passed strict validation. Salvage
   // each unfinished worker finding independently before combining it with
   // that authoritative parent, keeping all valid siblings.
-  if (
-    Array.isArray(draft.findings) &&
-    draft.findings.length > plan.workerStart
-  ) {
-    const worker: FindingsDocument = {
+  if (isArray(draft.findings) && draft.findings.length > plan.workerStart) {
+    const worker: UnsealedFindingsDocument = {
       documentType: "codex-security.findings",
       schemaVersion: "1.0",
       scanId: id,
@@ -155,7 +155,7 @@ export async function prepareDeepDeadline(
     encode({ ...prepared.manifest, scan: body }),
   );
   const warnings = new Set<string>(
-    JSON.parse(String(scan.completion_warnings_json)),
+    storedCompletionWarnings(scan.completion_warnings_json),
   );
   for (const warning of plan.warnings) warnings.add(warning);
   for (const warning of prepared.warnings) warnings.add(warning);

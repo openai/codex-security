@@ -24,7 +24,11 @@ import {
 } from "./report-findings";
 import { leadReviewRows, leadEvidence } from "./report-leads";
 import { trackingReviewState } from "./sealed-contract";
-import { sections } from "./threat-model-render";
+import {
+  markdownContent,
+  missingModelSummary,
+  sections,
+} from "./threat-model-render";
 
 const severity = ["critical", "high", "medium", "low", "informational"];
 const dispositions = {
@@ -99,19 +103,10 @@ function coverageLines(coverage: CoverageDocument) {
 function modelLines(scan: ScanManifest["scan"], coverage: CoverageDocument) {
   const model: Record<string, unknown> = scan.threatModel ?? {};
   const lines = ["", "## Threat Model", ""];
-  if (
-    model.format === "markdown" &&
-    typeof model.content === "string" &&
-    model.content.trim()
-  )
-    lines.push(model.content);
+  const markdown = markdownContent(model);
+  if (markdown !== undefined) lines.push(markdown);
   else {
-    lines.push(
-      blockText(
-        model.summary,
-        "No explicit canonical threat-model summary was recorded.",
-      ),
-    );
+    lines.push(blockText(model.summary, missingModelSummary));
     for (const [heading, key] of sections)
       appendLines(
         lines,

@@ -101,10 +101,9 @@ export function assignSurfaceIds<T extends JsonObject>(
   });
 }
 
-export function normalizeDeferred(
-  rows: DraftCoverage["deferred"],
-  encode = canonicalJson,
-) {
+export function normalizeDeferred<
+  T extends { id?: string; candidateId?: string | null },
+>(rows: T[], encode = canonicalJson) {
   // Reserve later owned identities before deriving any earlier missing ones.
   const ids = new Set(rows.map((item) => item.id));
   const reservedCandidateIds = new Set(rows.map((item) => item.candidateId));
@@ -210,31 +209,43 @@ export function restoreTaskIds(sources: CanonicalDraft[]) {
       recoverRowIds(reviewState.deferred, savedDeferred, "deferred"),
     );
   }
+  return repairTaskOwners(
+    sources.flatMap((source) => source.reviewState.deferred),
+    "draft",
+  );
+}
+
+// Draft recovery and deadline replay must agree on the identity of an edit.
+export function repairTaskOwners(
+  tasks: JsonObject[],
+  mode: "draft" | "deadline",
+) {
   const owners = new Map<string, string>();
   let conflict = false;
-  for (const { reviewState } of sources)
-    for (const { id, candidateId } of reviewState.deferred) {
-      if (!id || typeof candidateId !== "string") continue;
-      const owner = owners.get(id);
-      if (owner && owner !== candidateId) conflict = true;
-      // Prefer the candidate named by the ID. Otherwise use a stable order
-      // independent of checkpoint times and which projection is selected.
-      if (!owner || candidateId === id || (owner !== id && candidateId < owner))
-        owners.set(id, candidateId);
-    }
+  for (const { id, candidateId } of tasks) {
+    if (typeof id !== "string" || typeof candidateId !== "string") continue;
+    const owner = owners.get(id);
+    if (owner && owner !== candidateId) conflict = true;
+    // Prefer the candidate named by the ID. Otherwise use a stable order
+    // independent of checkpoint times and which projection is selected.
+    if (!owner || candidateId === id || (owner !== id && candidateId < owner))
+      owners.set(id, candidateId);
+  }
   if (!conflict) return false;
-  for (const { reviewState } of sources)
-    for (const row of reviewState.deferred) {
-      const { id, candidateId } = row;
-      if (
-        !id ||
-        typeof candidateId !== "string" ||
-        owners.get(id) === candidateId
-      )
-        continue;
-      // Hash only the original identity so an edited projection and all
-      // immutable checkpoints agree even after the proof gap changes.
-      row.id = "deferred-" + sha256Text(JSON.stringify([id, candidateId]));
-    }
+  for (const row of tasks) {
+    const { id, candidateId } = row;
+    if (
+      typeof id !== "string" ||
+      typeof candidateId !== "string" ||
+      owners.get(id) === candidateId
+    )
+      continue;
+    const recovered =
+      "deferred-" + sha256Text(JSON.stringify([id, candidateId]));
+    // Drafts need a stable ID for future edits. At the deadline keep the
+    // usual display suffix unless the candidate already used its recovered ID.
+    if (mode === "draft" || owners.get(recovered) === candidateId)
+      row.id = recovered;
+  }
   return true;
 }

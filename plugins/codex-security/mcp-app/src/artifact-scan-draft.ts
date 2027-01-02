@@ -737,7 +737,7 @@ export async function retainRecordedReceiptOwnership(
     if (frozen)
       recorded = frozen.checkpoints.some(({ value }) => matches(value));
     else
-      await readSavedCheckpoints(context, "current", undefined, (value) => {
+      await readSavedCheckpoints(context, "current", (value) => {
         recorded ||= matches(value);
       });
     if (recorded) return;
@@ -1386,12 +1386,7 @@ async function readDraftSources(
       "scan checkpoint: saved result belongs to a different scan.",
     );
   const current =
-    recovering ??
-    (await readSavedCheckpoints(
-      context,
-      "current",
-      scanDraftCheckpointName(input),
-    ));
+    recovering ?? (await readSavedCheckpoints(context, "current"));
   const archived =
     context.layout === "worker"
       ? (savedArchives ?? (await readArchivedWorkerCheckpoints(context)))
@@ -1405,6 +1400,16 @@ async function readDraftSources(
       right.modifiedMs - left.modifiedMs ||
       Number(right.head ?? false) - Number(left.head ?? false),
   );
+  if (!recovering) {
+    // An exact retry can be the only evidence of a legacy ID's owner.
+    // Include it in repair, then skip re-merging its content.
+    restoreTaskIds([...current, ...archived].map((source) => source.input));
+    const name = scanDraftCheckpointName(input);
+    const index = current.findIndex(
+      (row) => "name" in row && row.name === name,
+    );
+    if (index >= 0) current.splice(index, 1);
+  }
   return { previousDigest: previous?.digest, current, archived };
 }
 
@@ -1506,7 +1511,6 @@ async function preserveScanDraft(
   );
   if (!recovering && context.layout === "scan" && context.mode === "standard")
     reconcileStandardCandidates(savedSources, result);
-  if (!recovering) restoreTaskIds(sources);
   if (explicitIds && result.reviewState.deferred.length && sources.length)
     validateDraftInput(saveCheckpoint, () =>
       validateTaskOwners(result.reviewState.deferred, explicitIds, sources),
@@ -2441,7 +2445,6 @@ async function readCheckpointHead(
 async function readSavedCheckpoints(
   context: DraftRecoveryContext,
   kind: "current" | "archived",
-  excludedCheckpoint?: string,
   checkReceipt?: (value: JsonObject) => void,
 ): Promise<Checkpoint[]> {
   let checkpointRoot = join(context.root, "checkpoints");
@@ -2476,10 +2479,7 @@ async function readSavedCheckpoints(
   const entries = (
     await fs.readdir(checkpointRoot, { withFileTypes: true })
   ).filter(
-    (entry) =>
-      entry.isFile() &&
-      /^[a-f0-9]{64}\.json$/u.test(entry.name) &&
-      entry.name !== excludedCheckpoint,
+    (entry) => entry.isFile() && /^[a-f0-9]{64}\.json$/u.test(entry.name),
   );
   if (kind === "archived")
     entries.sort((left, right) => left.name.localeCompare(right.name));
@@ -2521,11 +2521,7 @@ async function readSavedCheckpoints(
     }
     checkpoints.push({ input, ...metadata });
   }
-  if (
-    checkpointHead !== undefined &&
-    checkpointHead !== excludedCheckpoint &&
-    !checkpoints.some(({ head }) => head)
-  ) {
+  if (checkpointHead !== undefined && !checkpoints.some(({ head }) => head)) {
     throw new Error(`scan checkpoint: ${kind} checkpoint head is missing.`);
   }
   if (kind === "current") checkpoints.sort(newestDraftFirst);
@@ -2832,16 +2828,24 @@ function parseJsonObject(contents: string, label: string): JsonObject {
   );
 }
 
+export function createDraftDigest() {
+  const digest = createHash("sha256");
+  return {
+    update(name: string, contents: string | Buffer | undefined) {
+      digest.update(name).update("\0");
+      if (contents === undefined) digest.update("missing\0");
+      else digest.update("present\0").update(contents).update("\0");
+    },
+    finish: () => digest.digest("hex"),
+  };
+}
+
 export function draftDigest(
   documents: ReadonlyArray<readonly [string, string | Buffer | undefined]>,
 ): string {
-  const digest = createHash("sha256");
-  for (const [name, contents] of documents) {
-    digest.update(name).update("\0");
-    if (contents === undefined) digest.update("missing\0");
-    else digest.update("present\0").update(contents).update("\0");
-  }
-  return digest.digest("hex");
+  const digest = createDraftDigest();
+  for (const [name, contents] of documents) digest.update(name, contents);
+  return digest.finish();
 }
 
 function workbenchScanDraftConflict(error: unknown): boolean {
@@ -4110,7 +4114,10 @@ export function validateFindingSemantics(
       const refs = section.evidenceRefs;
       if (
         refs !== undefined &&
-        (!Array.isArray(refs) || refs.some((ref) => !evidenceIds.has(ref)))
+        (!Array.isArray(refs) ||
+          refs.some(
+            (ref: unknown) => typeof ref !== "string" || !evidenceIds.has(ref),
+          ))
       )
         throw new Error(
           `${context}.${name}.evidenceRefs must refer to that finding's existing code-evidence IDs.`,
@@ -4140,7 +4147,9 @@ function requireTextArray(
   if (value === undefined) return fallback;
   if (
     !Array.isArray(value) ||
-    value.some((entry) => typeof entry !== "string" || !entry)
+    !value.every(
+      (entry): entry is string => typeof entry === "string" && entry.length > 0,
+    )
   ) {
     throw new Error(
       `scan draft: authoritative ${context} must contain an array of nonempty paths.`,

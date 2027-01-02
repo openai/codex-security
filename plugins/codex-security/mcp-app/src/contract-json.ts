@@ -40,7 +40,12 @@ export function parseContractJson(bytes: Buffer): unknown {
   if (!needsNumberReviver(text)) return parseUniqueJson(text);
   return parseUniqueJson(
     text,
-    function (key, value, context?: { source?: string }) {
+    function (
+      this: object,
+      key,
+      value: unknown,
+      context?: { source?: string },
+    ) {
       if (Number.isInteger(value) && !Number.isSafeInteger(value))
         throw new TypeError("Unsafe integer-valued JSON number.");
       return rememberDecimal.call(this, key, value, context);

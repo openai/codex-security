@@ -35,7 +35,7 @@ import { useTestDirectory } from "./support/temporary-directories.js";
 import { rejecting, throwing } from "./support/errors.js";
 import { expectCliExit } from "./support/cli-expect.js";
 
-import { captureCli, failingOutput } from "./support/cli-run.js";
+import { failingOutput } from "./support/cli-run.js";
 
 const receipt = {
   scanId: "scan-1",
@@ -132,7 +132,14 @@ describe("publish scan to Cloud", () => {
   test("preserves native CSV read and decode failures in CLI output", async () => {
     const root = await temporaryDirectory();
     const invalid = join(root, "invalid.csv");
-    await writeFile(invalid, Buffer.from([0xff]));
+    // Truncate a UTF-8 code point after an otherwise valid row.
+    await writeFile(
+      invalid,
+      Buffer.concat([
+        Buffer.from(csvHeader + "\n" + csvRow),
+        Buffer.from([0xe2, 0x82]),
+      ]),
+    );
     const deps = dependencies({
       onConfig: throwing("unexpected model setup"),
       onWorkbench: throwing("unexpected scan lookup"),
@@ -140,22 +147,28 @@ describe("publish scan to Cloud", () => {
     const fetchMock = mock(rejecting("unexpected request"));
     deps.cloudFetch = fetchMock;
     for (const path of [invalid, join(root, "missing.csv")]) {
-      let nativeError: Error | undefined;
-      try {
-        new TextDecoder("utf-8", { fatal: true }).decode(await readFile(path));
-      } catch (error) {
-        nativeError = error as Error;
-      }
-      expect(nativeError).toBeInstanceOf(Error);
+      const cause = await publishFindingsCsvToCloud(path, {
+        environment: {},
+        fetch: fetchMock,
+      }).then(
+        () => undefined,
+        (error: Error) => error.cause as Error,
+      );
+      if (path === invalid) expect(cause).toBeInstanceOf(TypeError);
+      else expect(cause).toMatchObject({ code: "ENOENT" });
+      const detail = await readFile(path)
+        .then((bytes) =>
+          new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+        )
+        .catch((error: Error) => error.message);
+      expect(cause!.message).toBe(detail);
       const { stdout, stderr } = await expectCliExit(
         2,
         cloud("--csv", path, "--dry-run"),
         deps,
       );
       expect(stdout).toBe("");
-      expect(stderr).toContain(
-        `Could not read findings CSV. ${nativeError!.message}`,
-      );
+      expect(stderr).toContain(`Could not read findings CSV. ${detail}`);
     }
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -338,17 +351,14 @@ describe("publish scan to Cloud", () => {
         await rm(second!.scanDir, { recursive: true });
       const publishScanToCloud = mock(rejecting("unexpected publication"));
       deps.publishScanToCloud = publishScanToCloud;
-      const stderr = captureCli(main, "stderr");
-      expect(
-        await stderr.run(
-          cloud("--scan", first!.scanId, "--scan", requestedId),
-          deps,
-        ),
-      ).toBe(2);
+      const { stderr } = await expectCliExit(
+        2,
+        cloud("--scan", first!.scanId, "--scan", requestedId),
+        deps,
+      );
       expect(publishScanToCloud).toHaveBeenCalledTimes(0);
-      expect(stderr.text()).toContain(message);
-      if (failure !== "missing")
-        expect(stderr.text()).toContain(second!.scanId);
+      expect(stderr).toContain(message);
+      if (failure !== "missing") expect(stderr).toContain(second!.scanId);
     },
   );
 
@@ -592,6 +602,26 @@ describe("publish scan to Cloud", () => {
     },
   );
 
+  test("reports a failed Cloud batch even when only successes are selected", async () => {
+    const deps = dependencies();
+    deps.publishScanToCloud = mock(async () => receipt).mockRejectedValueOnce(
+      new Error("denied"),
+    );
+    const dirs = ["--scan-dir", "one", "--scan-dir", "two"];
+    const { stdout } = await expectCliExit(
+      2,
+      cloud(...dirs, "--json", "--full-output", "--filter-output=results"),
+      deps,
+    );
+    const envelope = JSON.parse(stdout);
+    expect(envelope).toMatchObject({
+      ok: false,
+      error: { code: "PUBLICATION_FAILED" },
+    });
+    const scanDir = resolve(deps.currentDirectory(), "two");
+    expect(envelope.data).toEqual({ results: [{ scanDir, ...receipt }] });
+  });
+
   test.each(["lost receipt", "reordered manifest"])(
     "does not resend a copied report in the same batch (%s)",
     async (outcome) => {
@@ -795,22 +825,24 @@ describe("publish scan to Cloud", () => {
       select: rejecting("unexpected picker"),
     };
     deps.publishScanToCloud = rejecting("unexpected publication");
-    const stderr = captureCli(main, "stderr");
-    expect(await stderr.run(cloud(), deps)).toBe(2);
-    expect(stderr.text()).toContain("--scan SCAN_ID --to cloud");
-    expect(stderr.text()).not.toContain("--linear-team");
+    const { stderr } = await expectCliExit(2, cloud(), deps);
+    expect(stderr).toContain("--scan SCAN_ID --to cloud");
+    expect(stderr).not.toContain("--linear-team");
   });
 
   test("keeps the internal Cloud destination out of help and discovery", async () => {
     for (const flag of ["--help", "--schema", "--llms", "--llms-full"]) {
-      const stdout = captureCli(main, "stdout");
       const deps = dependencies();
       deps.publishScanToCloud = rejecting("unexpected publication");
-      expect(await stdout.run(["publish", "scan", flag], deps)).toBe(0);
-      expect(stdout.text().toLowerCase()).not.toContain("cloud");
+      const { stdout } = await expectCliExit(
+        0,
+        ["publish", "scan", flag],
+        deps,
+      );
+      expect(stdout.toLowerCase()).not.toContain("cloud");
       if (flag === "--help") {
-        expect(stdout.text()).not.toContain("--csv");
-        expect(stdout.text()).not.toContain("Findings CSV");
+        expect(stdout).not.toContain("--csv");
+        expect(stdout).not.toContain("Findings CSV");
       }
     }
   });

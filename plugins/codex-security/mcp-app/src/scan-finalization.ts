@@ -35,7 +35,7 @@ import {
   restoreScanArtifact,
   type FileVersions,
 } from "./scan-read-root";
-import { scanReport } from "./scan-report";
+import { isReportable, scanReport } from "./scan-report";
 import {
   digestSealedScanFiles,
   finalizationContract,
@@ -50,7 +50,6 @@ import {
 import { requireDependencyChainReview } from "./workbench/dependency-chain-review";
 import { stripScanText } from "./workbench/scan-text";
 import { renderThreatModel } from "./threat-model-render";
-export { contractJson, canonicalManifestBytes } from "./contract-json";
 
 export class RecoverableContractError extends SealedContractError {}
 
@@ -522,20 +521,32 @@ export async function prepareScanFinalization(
       throw new SealedContractError(
         "The sealed scan contains findings outside its requested scope; start a new scan to produce scoped results.",
       );
-    // Scope filtering preserves order. Validate every original row, including
-    // excluded writeups, but number warnings in the retained report.
-    const required = wasSealed || !options.allowMissingWriteups;
+    // Scope filtering preserves order. Validate every original path, but only
+    // retained findings can claim a link or produce a warning.
+    const canOmit = !wasSealed && options.allowMissingWriteups;
+    const linked = new Set<string>();
     let kept = 0;
     for (const [index, finding] of findings.findings.entries()) {
       const retained = selected[kept] === finding;
       if (retained) kept++;
-      if (!finding.writeup || available(reader, finding.writeup.reportPath))
-        continue;
-      if (!retained && !required) continue;
-      const message = `findings[${required ? index : kept - 1}].writeup.reportPath: expected a file inside the scan directory`;
-      if (required) throw new SealedContractError(message);
-      delete finding.writeup;
-      warnings.push(`Skipped missing writeup for finding ${kept}: ${message}.`);
+      if (!finding.writeup) continue;
+      const { reportPath } = finding.writeup;
+      if (!available(reader, reportPath)) {
+        const message = `findings[${canOmit ? kept - 1 : index}].writeup.reportPath: expected a file inside the scan directory`;
+        if (!canOmit) throw new SealedContractError(message);
+        delete finding.writeup;
+        if (retained)
+          warnings.push(
+            `Skipped missing writeup for finding ${kept}: ${message}.`,
+          );
+      } else if (canOmit && retained && isReportable(finding)) {
+        if (linked.has(reportPath)) {
+          delete finding.writeup;
+          warnings.push(
+            `Skipped repeated writeup for findings[${kept - 1}] in ${findingsFile}: ${reportPath}.`,
+          );
+        } else linked.add(reportPath);
+      }
     }
     findings.findings = selected;
     if (!wasSealed) {

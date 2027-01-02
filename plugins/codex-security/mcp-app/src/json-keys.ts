@@ -10,7 +10,7 @@ export function parseUniqueJson(
 }
 
 /** Input syntax has already been validated. Skip values without buffering them. */
-export function assertUniqueJsonKeys(source: string, message?: string): void {
+export function duplicateJsonKey(source: string): string | undefined {
   const objects: Set<string>[] = [];
   for (let i = 0; i < source.length; i++) {
     if (source[i] === "{") objects.push(new Set());
@@ -31,14 +31,20 @@ export function assertUniqueJsonKeys(source: string, message?: string): void {
       if (source[i + 1] !== ":") continue;
       const literal = source.slice(start + 1, end - 1);
       const key: string = literal.includes("\\")
-        ? JSON.parse(source.slice(start, end))
+        ? (JSON.parse(source.slice(start, end)) as string)
         : literal;
       const keys = objects.at(-1)!;
-      if (keys.has(key))
-        throw new DuplicateJsonKey(
-          message ?? `Duplicate JSON key ${JSON.stringify(key)}.`,
-        );
+      if (keys.has(key)) return key;
       keys.add(key);
     }
   }
+  return undefined;
+}
+
+export function assertUniqueJsonKeys(source: string, message?: string): void {
+  const key = duplicateJsonKey(source);
+  if (key !== undefined)
+    throw new DuplicateJsonKey(
+      message ?? `Duplicate JSON key ${JSON.stringify(key)}.`,
+    );
 }

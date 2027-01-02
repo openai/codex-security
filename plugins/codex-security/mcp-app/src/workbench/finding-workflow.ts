@@ -1,3 +1,4 @@
+import { storedCompletionWarnings } from "./scan-summary";
 import {
   workflowBinding,
   type WorkflowBinding,
@@ -33,7 +34,7 @@ const bindings = {
   scanDir: "scan_dir",
   artifactDigest: "artifact_digest",
   destination: "destination",
-} satisfies Record<Exclude<keyof WorkflowBinding, "scope">, string>;
+} as const satisfies Record<Exclude<keyof WorkflowBinding, "scope">, string>;
 const stages = ["scan", "publish", "dedupe"] as const;
 type Stage = (typeof stages)[number];
 type RecordValue = Record<string, unknown>;
@@ -101,7 +102,17 @@ function read(db: DatabaseSync, id: string): State | null {
     )
     .get(id);
   if (!row) return null;
-  const saved = JSON.parse(String(row.data));
+  const saved = JSON.parse(String(row.data)) as Record<
+    (typeof bindings)[keyof typeof bindings] | `${Stage}_error`,
+    string | null
+  > &
+    Record<`${Stage}_status`, StageState["status"]> & {
+      cost: string | null;
+      scope_repository_id: string | null;
+      scope_all_repositories: number | null;
+      results_json: string;
+    };
+
   const state: State = { ...initial(id), ...recordedCost(saved.cost) };
   for (const [field, column] of Object.entries(bindings))
     if (saved[column] !== null) state[field] = saved[column];
@@ -112,8 +123,8 @@ function read(db: DatabaseSync, id: string): State | null {
   const results = parseJson(saved.results_json) as RecordValue;
   for (const stage of stages) {
     const value = state.stages[stage];
-    value.status = saved[stage + "_status"];
-    const error = saved[stage + "_error"];
+    value.status = saved[`${stage}_status`];
+    const error = saved[`${stage}_error`];
     if (error !== null) {
       if (value.status === "running") value.previousError = error;
       else value.error = error;
@@ -213,7 +224,9 @@ async function source(
   const paths = args.privateStatePaths ?? [];
   if (
     !Array.isArray(paths) ||
-    paths.some((p) => typeof p !== "string" || !isAbsolute(p))
+    !paths.every(
+      (p: unknown): p is string => typeof p === "string" && isAbsolute(p),
+    )
   )
     throw new Error("Private runtime paths must be absolute paths.");
   const excluded = [
@@ -325,7 +338,7 @@ async function verifyReplay(db: DatabaseSync, id: string) {
       const scan = query.get(id);
       if (!scan) throw new Error("Cannot verify the saved scan.");
       const [warning] = targetWarnings(
-        JSON.parse(String(scan.completion_warnings_json)),
+        storedCompletionWarnings(scan.completion_warnings_json),
       );
       if (warning) throw new Error(warning);
       return {

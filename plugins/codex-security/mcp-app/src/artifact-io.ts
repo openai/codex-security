@@ -336,15 +336,15 @@ export async function replaceArtifactJson(
   await replaceArtifactText(path, JSON.stringify(value, null, 2) + "\n");
 }
 
-export async function replaceArtifactJsonl(
+export async function replaceArtifactJsonl<Row>(
   path: string,
-  rows: Iterable<unknown>,
-  serialize: (row: unknown) => string = JSON.stringify,
+  rows: Iterable<Row>,
+  line: (row: Row) => string = (row) => JSON.stringify(row) + "\n",
 ): Promise<void> {
   function* chunks() {
     let pending = "";
     for (const row of rows) {
-      pending += serialize(row) + "\n";
+      pending += line(row);
       if (pending.length >= 64 * 1024) {
         yield pending;
         pending = "";
