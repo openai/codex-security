@@ -56,6 +56,10 @@ to [check installed and locked dependencies](docs/dependency-scans.md).
 cs scan .
 ```
 
+Use `cs scan . --preflight --json` to inspect the selected model's Cyber access
+before scanning. Add [`--require-daybreak`](docs/cli.md#check-daybreak-before-scanning)
+to a scan to stop if Codex cannot verify a compatible Daybreak program.
+
 To scan only committed changes from `origin/main` to `HEAD`, run
 `cs scan . --diff origin/main`. A completed scan exits with code `0` by default,
 even when it finds vulnerabilities. Add `--fail-on-severity high` to exit with

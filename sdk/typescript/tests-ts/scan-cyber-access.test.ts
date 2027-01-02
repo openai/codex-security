@@ -1,6 +1,6 @@
 import { git } from "./git-fixture.js";
 import { execFileSync } from "node:child_process";
-import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { DEFAULT_DEPENDENCIES, scanPreflightCodexConfig } from "../src/api.js";
@@ -36,10 +36,14 @@ const endpoint = "http://127.0.0.1:1";
 const homeSettings = `chatgpt_base_url="${endpoint}"\nopenai_base_url="${endpoint}/v1"\n`;
 const savedLogin = { auth_mode: "chatgpt", tokens: chatGptTokens };
 const stored = { environment: { CODEX_API_KEY: "" } };
-const model = (slug: string, cyber?: string[]) => ({
+const model = (
+  slug: string,
+  cyber?: string[],
+  daybreak_availability?: string,
+) => ({
   ...catalogFixture.models[0]!,
   slug,
-  available_access_programs: cyber && { cyber },
+  available_access_programs: cyber && { cyber, daybreak_availability },
 });
 let home: string;
 let catalog: string;
@@ -118,6 +122,178 @@ async function scanFixture() {
     resolveScanCyberAccessProgram,
   };
 }
+
+test("preflight resolves relative catalogs from the future scan directory", async () => {
+  const repository = await temporaryDirectory();
+  const { root, ...dependencies } = await scanFixture();
+  await writeJson(join(root, "catalog.json"), catalogFixture);
+  await using client = new TestClient(
+    {
+      codexOverrides: {
+        model: "gpt-test",
+        model_catalog_json: "../../catalog.json",
+      },
+    },
+    dependencies,
+  );
+  const preview = await client.preflight(repository, {
+    outputDir: join(root, "missing", "output"),
+    requireDaybreak: true,
+  });
+  expect(preview.cyberAccess?.program).toBe("daybreak_blue");
+  expect(await readdir(root)).not.toContain("missing");
+});
+
+test("online preflight checks the API-key catalog without registration or inference", async () => {
+  const { root, ...dependencies } = await scanFixture();
+  const repository = join(root, "repo");
+  await mkdir(repository);
+  const outputDir = join(root, "existing");
+  await mkdir(outputDir);
+  const sentinel = join(outputDir, "keep.txt");
+  await writeFile(sentinel, "preserve");
+  const runWorkbench = mock(rejecting("unexpected registration"));
+  const onWarning = mock();
+  await using client = new TestClient(
+    {
+      codexOverrides: {
+        model: "gpt-test",
+        model_catalog_json: catalog,
+        approval_policy: "on-failure",
+      },
+    },
+    { ...dependencies, runWorkbench },
+  );
+  const preview = await client.preflight(repository, {
+    auth: "api-key",
+    outputDir,
+    archiveExisting: true,
+    checkCyberAccess: true,
+    onWarning,
+  });
+  expect(onWarning).toHaveBeenCalledTimes(1);
+  expect(onWarning).toHaveBeenCalledWith(
+    expect.stringContaining("approval_policy"),
+  );
+  expect(preview.authentication.method).toBe("api_key");
+  expect(preview.cyberAccess).toEqual({
+    model: "gpt-test",
+    program: "daybreak_blue",
+    status: "advertised",
+    source: "automatic",
+  });
+  expect(JSON.stringify(preview)).not.toContain("synthetic-scan-key");
+  expect(await Bun.file(sentinel).text()).toBe("preserve");
+  expect(runWorkbench).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["standard", "advertised", "Standard"],
+  ["no-metadata", "unverified", "Could not verify"],
+  ["gpt-test", "disabled", "Daybreak is disabled"],
+] as const)(
+  "required scans stop before registration for %s",
+  async (slug, status, reason) => {
+    const repository = await temporaryDirectory();
+    const { root, ...dependencies } = await scanFixture();
+    const runWorkbench = mock(rejecting("unexpected registration"));
+    await using client = new TestClient(
+      {
+        codexOverrides: {
+          model: slug,
+          model_catalog_json: catalog,
+          ...(status === "disabled" && { daybreak: false }),
+        },
+      },
+      { ...dependencies, runWorkbench },
+    );
+    const preview = await client.preflight(repository, {
+      checkCyberAccess: true,
+    });
+    expect(preview.cyberAccess).toMatchObject({ program: "standard", status });
+    const onWarning = mock();
+    await expect(
+      client.run(repository, { requireDaybreak: true, onWarning }),
+    ).rejects.toThrow(reason);
+    expect(runWorkbench).not.toHaveBeenCalled();
+    expect(onWarning).not.toHaveBeenCalledWith(
+      expect.stringContaining("Requesting Standard"),
+    );
+  },
+);
+
+test.each([
+  ["enrollment_required", undefined],
+  ["unavailable_for_model", "daybreak_red"],
+] as const)(
+  "a listed program cannot override %s",
+  async (availability, cyberAccessProgram) => {
+    const repository = await temporaryDirectory();
+    const { root, ...dependencies } = await scanFixture();
+    await writeJson(catalog, {
+      models: [
+        model(
+          "listed",
+          ["standard", "daybreak_blue", "daybreak_red"],
+          availability,
+        ),
+      ],
+    });
+    await using client = new TestClient(
+      { codexOverrides: { model: "listed", model_catalog_json: catalog } },
+      dependencies,
+    );
+    const preview = await client.preflight(repository, {
+      checkCyberAccess: true,
+      cyberAccessProgram,
+    });
+    expect(preview.cyberAccess).toMatchObject({
+      status: "unavailable",
+      program: cyberAccessProgram ?? "daybreak_blue",
+    });
+    await expect(
+      client.preflight(repository, {
+        requireDaybreak: true,
+        cyberAccessProgram,
+      }),
+    ).rejects.toThrow("is unavailable");
+  },
+);
+
+test("required preflight checks the exact explicit program and never selects Red automatically", async () => {
+  const repository = await temporaryDirectory();
+  const { root, ...dependencies } = await scanFixture();
+  await using client = new TestClient(
+    {
+      codexOverrides: { model: "red", model_catalog_json: catalog },
+    },
+    dependencies,
+  );
+  await expect(
+    client.preflight(repository, { requireDaybreak: true }),
+  ).rejects.toThrow("requires Daybreak Red");
+  await expect(
+    client.preflight(repository, {
+      requireDaybreak: true,
+      cyberAccessProgram: "daybreak_blue",
+    }),
+  ).rejects.toThrow("daybreak_blue is unavailable");
+  const preview = await client.preflight(repository, {
+    requireDaybreak: true,
+    cyberAccessProgram: "daybreak_red",
+  });
+  expect(preview.cyberAccess).toMatchObject({
+    source: "explicit",
+    status: "advertised",
+    program: "daybreak_red",
+  });
+  await expect(
+    client.run(repository, {
+      requireDaybreak: true,
+      cyberAccessProgram: "standard",
+    }),
+  ).rejects.toThrow("incompatible with Standard");
+});
 
 test("bundled scans use available model programs even with remote discovery disabled", async () => {
   const offline = {
@@ -691,6 +867,9 @@ async function checkDirectWorkers(program: "daybreak_blue" | "standard") {
       },
     },
   );
-  const result = await client.run(repository, { mode: "deep" });
+  const result = await client.run(repository, {
+    mode: "deep",
+    requireDaybreak: program === "daybreak_blue",
+  });
   expect(result.requestedCyberAccessProgram).toBe(program);
 }

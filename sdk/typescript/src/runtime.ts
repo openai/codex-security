@@ -1622,7 +1622,7 @@ export async function validateOutputDir(
   }
 }
 
-async function nearestOutputParent(path: string) {
+export async function nearestOutputParent(path: string) {
   for (const parent of pathAncestors(dirname(path))) {
     const entry = await lstat(parent).catch(nullIfMissingPath);
     if (entry === null) continue;

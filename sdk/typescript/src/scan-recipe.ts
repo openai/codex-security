@@ -51,6 +51,10 @@ const savedSettings = z.object({
     settings.ownerSuggestions,
     "an invalid owner suggestions setting",
   ),
+  requireDaybreak: field(
+    z.boolean().optional(),
+    "an invalid Daybreak requirement",
+  ),
   cyberAccessProgram: field(
     settings.cyberAccessProgram,
     "an invalid Cyber access program",
