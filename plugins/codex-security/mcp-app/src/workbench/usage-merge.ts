@@ -2,23 +2,14 @@ import { isDeepStrictEqual } from "node:util";
 import { compareCodePoints } from "../helpers/json";
 import { isRecord } from "../record";
 import { isSafeNonNegativeInteger } from "../token-usage";
-import { receiptScope } from "./scan-summary";
-
+import { receiptScope, scanStartKey } from "./scan-summary";
 import { costWarning } from "./usage-schema";
 export { encodeScanCost, parseScanCost } from "./usage-schema";
-import { historicalTime } from "./completion-time";
 import { tokenFields, UsageError } from "./usage-values";
 
 type Fields = Record<string, unknown>;
 
-function time(value: unknown) {
-  const instant = historicalTime(value);
-  return instant
-    ? String(instant.second + 62135596800).padStart(12, "0") +
-        "." +
-        instant.fraction
-    : "";
-}
+const time = (value: unknown) => scanStartKey(value) ?? "";
 
 function count(value: unknown) {
   if (!isSafeNonNegativeInteger(value)) throw new UsageError();
@@ -130,40 +121,31 @@ function best(readings: Fields[]) {
     .reduce((a, b) => (time(a.observedAt) > time(b.observedAt) ? a : b));
 }
 
-function priceMatches(cost: Fields, usage: Fields) {
-  const inputs = count(cost.inputTokens),
-    outputs = count(cost.outputTokens);
-  if (
-    inputs + outputs !== usage.totalTokens ||
-    inputs !== usage.inputTokens ||
-    outputs !== usage.outputTokens ||
-    count(cost.cachedInputTokens) !== usage.cachedInputTokens
-  )
-    return false;
-  const writes = count(cost.cacheWriteInputTokens);
-  return usage.cacheWriteInputTokensReported === false
-    ? writes >= count(usage.cacheWriteInputTokens)
-    : writes === usage.cacheWriteInputTokens;
-}
-
 function selectCost(observations: Fields[], usage: Fields) {
   const estimates = observations.flatMap((item) => {
-    if (!isRecord(item.cost)) return [];
+    const { cost } = item;
+    if (!isRecord(cost)) return [];
     const at =
       "costObservedAt" in item
         ? item.costObservedAt
         : isRecord(item.usage)
           ? item.usage.observedAt
           : undefined;
-    const matches = Number(priceMatches(item.cost, usage));
-    const tokens = count(
-      count(item.cost.inputTokens) + count(item.cost.outputTokens),
-    );
-    return [{ cost: item.cost, at, matches, tokens }];
+    const tokens = count(count(cost.inputTokens) + count(cost.outputTokens));
+    const matches =
+      tokens === usage.totalTokens &&
+      cost.inputTokens === usage.inputTokens &&
+      cost.outputTokens === usage.outputTokens &&
+      count(cost.cachedInputTokens) === usage.cachedInputTokens &&
+      (usage.cacheWriteInputTokensReported === false
+        ? count(cost.cacheWriteInputTokens) >=
+          count(usage.cacheWriteInputTokens)
+        : count(cost.cacheWriteInputTokens) === usage.cacheWriteInputTokens);
+    return [{ cost, at, matches, tokens }];
   });
   if (!estimates.length) return;
   return estimates.reduceRight((latest, earlier) => {
-    const match = earlier.matches - latest.matches;
+    const match = Number(earlier.matches) - Number(latest.matches);
     const quality =
       (usage.coverage === "complete" ? match : 0) ||
       earlier.tokens - latest.tokens ||
@@ -241,7 +223,7 @@ export function mergeScanUsageFields(
   const { cost, at: pricedAt } = estimate;
   if (hasCoverage(usage) && "totalTokens" in usage) {
     const warnings = new Set(strings(usage.warnings ?? []));
-    const stale = !priceMatches(cost, usage);
+    const stale = !estimate.matches;
     if (stale !== warnings.has(costWarning)) {
       warnings.delete(costWarning);
       usage.coverage =

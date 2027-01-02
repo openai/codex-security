@@ -5,7 +5,7 @@ import { VERSION } from "../version.js";
 import { notify } from "../value.js";
 import { sha256Text } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
-import { workflowDigest } from "../finding-workflow.js";
+import { canonicalDigest } from "../record.js";
 import { commandGitProtectionRoots } from "../local-git-metadata.js";
 import { runController, type MultiPassProgress } from "./controller.js";
 import type { MultiPassPatchResult } from "./contracts.js";
@@ -114,10 +114,7 @@ async function pinTree(git: PatchGit, before: string, parent: string) {
 
 // Check the actual parent directories, including Windows junctions. Git's
 // --numstat -z lists raw destination names even for binary or quoted paths.
-export async function checkPatchDirectories(
-  repository: string,
-  numstat: string,
-) {
+async function checkPatchDirectories(repository: string, numstat: string) {
   const paths = new Set<string>();
   for (const row of numstat.split("\0")) {
     if (!row) continue;
@@ -351,7 +348,7 @@ export async function runMultiPassWorker(
     submodules,
     autocrlf,
   } = input;
-  const fingerprint = workflowDigest({
+  const fingerprint = canonicalDigest({
     version: VERSION,
     repository,
     commit,

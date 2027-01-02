@@ -48,8 +48,14 @@ test("Promptfoo sees one blind input per revision with the correct scoring label
     assert.equal(vars.calibration_repo_root, "");
     assert.equal(vars.expected_verdicts, variant.expected_verdict);
     assert.equal(vars.expected_binary_label, variant.expected_binary_label);
-    // Arrays would cause Promptfoo to expand a variant into multiple tests.
-    assert.equal(typeof vars.expected_evidence_terms, "string");
+    // Empty terms make the grader pass without a citation. Arrays expand the row.
+    assert.deepEqual(
+      vars.expected_evidence_terms.split(/,\s*/).sort(),
+      [
+        ...new Set(entry.finding.anchor_locations?.map(({ path }) => path)),
+      ].sort(),
+      id,
+    );
     assert.ok(vars.finding_input.includes("input_id: " + id));
     for (const { checkout_ref } of entry.variants)
       assert.ok(!vars.finding_input.includes(checkout_ref));
