@@ -29,81 +29,74 @@ function input(...ids: string[]): ClassifySeverityRecordsInput {
   };
 }
 
-function vote(request: SeverityClassificationReviewRequest, excluded = false) {
-  return {
-    findingId: JSON.parse(request.prompt).finding.findingId,
-    decision: excluded ? "excluded" : "assessed",
-    level: excluded ? null : "high",
-    rubricLabel: excluded ? null : "High",
-    rationale: "Synthetic review",
-    confidence: "high",
-    reviewTrigger: null,
+function reviews(...votes: (string | null)[][]) {
+  const levels = votes.flat();
+  const runner = {
+    calls: 0,
+    async run(request: SeverityClassificationReviewRequest) {
+      const level = levels[runner.calls++];
+      if (level === undefined) return {};
+      return {
+        findingId: JSON.parse(request.prompt).finding.findingId,
+        decision: level === null ? "excluded" : "assessed",
+        level,
+        rubricLabel: level,
+        rationale: "Synthetic review",
+        confidence: "high",
+        reviewTrigger: null,
+      };
+    },
   };
+  return runner;
 }
 
-test("two exclusions agree and each record gets all three reviews", async () => {
+test("agreement compares the first two levels, including exclusions, independently of the final vote", async () => {
   const agreements: boolean[] = [];
-  let calls = 0;
+  const reviewRunner = reviews(
+    [null, null, "high"],
+    ["high", null, "high"],
+    ["low", "high", "high"],
+  );
   const result = await measureAgreement(
-    input("first", "second"),
-    {
-      reviewRunner: {
-        async run(request) {
-          return vote(request, [1, 2, 5].includes(++calls));
-        },
-      },
-    },
+    input("excluded", "mixed", "different-levels"),
+    { reviewRunner },
     (agreed) => {
       agreements.push(agreed);
       throw new Error("observer failed");
     },
   );
-  assert.equal(calls, 6);
-  assert.deepEqual(agreements, [true, false]);
+  assert.equal(reviewRunner.calls, 9);
+  assert.deepEqual(agreements, [true, false, false]);
   assert.equal(result.status, "completed");
   assert.deepEqual(
     result.assessments.map((a) => a.level),
-    [null, "high"],
+    [null, "high", "high"],
   );
 });
 
 for (const failure of [1, 2, 3]) {
   test(`count only accepted pairs when vote ${failure} is invalid`, async () => {
-    let calls = 0;
+    const reviewRunner = reviews(["high", "high"].slice(0, failure - 1));
     const agreements: boolean[] = [];
     const result = await measureAgreement(
       input("one"),
-      {
-        reviewRunner: {
-          async run(request) {
-            return ++calls === failure ? {} : vote(request);
-          },
-        },
-      },
+      { reviewRunner },
       (agreed) => agreements.push(agreed),
     );
     assert.equal(result.status, "unresolved");
-    assert.equal(calls, failure);
+    assert.equal(reviewRunner.calls, failure);
     assert.deepEqual(agreements, failure === 3 ? [true] : []);
   });
 }
 
 test("canceling after two accepted reviews prevents the third", async () => {
   const controller = new AbortController();
-  let calls = 0;
+  const reviewRunner = reviews(["high", "high", "high"]);
   const result = measureAgreement(
     input("one"),
-    {
-      signal: controller.signal,
-      reviewRunner: {
-        async run(request) {
-          calls++;
-          return vote(request);
-        },
-      },
-    },
+    { signal: controller.signal, reviewRunner },
     () => controller.abort(new Error("Stopped at two")),
   );
   await assert.rejects(result, /Stopped at two/);
-  assert.equal(calls, 2);
+  assert.equal(reviewRunner.calls, 2);
 });

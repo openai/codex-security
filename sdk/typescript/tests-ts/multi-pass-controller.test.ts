@@ -324,7 +324,8 @@ test("parallel proposals break hash collisions and ties deterministically, inclu
   f.backend.rank = async (attempts) => {
     f.calls.judges++;
     for (const { candidate, reviews } of attempts)
-      expect(reviews.behavior.assessment_md).toContain(candidate.output.patch);
+      for (const [role, review] of Object.entries(reviews))
+        expect(review.assessment_md).toBe(role + ": " + candidate.output.patch);
     const decision = scoreAll(attempts, 9);
     if (f.calls.judges === 1) decision.selected_patch_id = "20e5";
     return decision;
@@ -333,58 +334,26 @@ test("parallel proposals break hash collisions and ties deterministically, inclu
   const partial = await f.read();
   expect(partial.status).toBe("running");
   expect(partial.accepted_patch_id).toBeNull();
-  expect(
-    partial.rounds[0]?.attempts?.map((a) => a.candidate?.patch_id).sort(),
-  ).toEqual(["20e4", "20e5"]);
+  expect(partial.rounds[0]?.attempts.map((a) => a.candidate?.patch_id)).toEqual(
+    ["20e5", "20e4"],
+  );
   const result = await f.run();
   expect(result).toMatchObject({
     status: "accepted",
     rounds: 1,
-    candidate: { patch_id: "20e4" },
+    candidate: { patch_id: "20e4", output: { patch: "fixture patch 418" } },
   });
   expect(await f.run()).toEqual(result);
   expect(f.calls).toEqual({ solves: 2, reviews: 6, judges: 2 });
 });
 
-test("only a selected parallel repair carries forward and earlier winners survive weaker refinements", async () => {
-  const f = await fixture(2);
-  const solve = f.backend.solve;
-  f.backend.solve = async (history, previous, signal, round) => {
-    if (round === 2) {
-      expect(previous).toBeUndefined();
-      expect(history[0]?.attempts?.map((a) => a.rating?.score)).toEqual([6, 6]);
-    }
-    if (round === 3)
-      expect(previous).toEqual(history[1]?.candidate ?? undefined);
-    return solve(history, previous, signal, round, false);
-  };
-  f.backend.rank = async (attempts, history, reassess) => {
-    expect(reassess).toBe(false);
-    return scoreAll(attempts, history.length === 1 ? 7 : 6);
-  };
-  expect(await f.run()).toMatchObject({
-    status: "accepted",
-    rounds: 3,
-    accepted_round: 2,
-    rating: { score: 7 },
-  });
-  expect(f.events.filter((event) => event.stage === "scored")).toMatchObject([
-    {
-      round: 1,
-      score: 6,
-      revise: true,
-      generated: 2,
-      reviews: { completeness: 2, behavior: 2, maintainability: 2 },
-    },
-    { round: 2, score: 7, revise: true },
-    { round: 3, score: 6, revise: false },
-  ]);
-  expect(f.calls.solves).toBe(4);
-  expect(f.calls.reviews).toBe(12);
-});
-
 test("selection includes rejected patches and breaks ties by round then ID", async () => {
   const f = await fixture(3, 2);
+  const solve = f.backend.solve;
+  f.backend.solve = (history, previous, ...args) => {
+    expect(previous).toBeUndefined();
+    return solve(history, previous, ...args);
+  };
   f.backend.rank = async (attempts) => {
     const decision = scoreAll(attempts, 6);
     if (attempts.length > 1)
@@ -399,6 +368,7 @@ test("selection includes rejected patches and breaks ties by round then ID", asy
     .sort();
   expect(result).toMatchObject({
     status: "accepted",
+    rounds: 2,
     accepted_round: 1,
     candidate: { patch_id: ids[0] },
   });
@@ -448,20 +418,26 @@ test("reviewer order controls dispatch, progress and judge input regardless of c
     expect(Object.keys(event.reviews)).toEqual(reviewers);
 });
 
-test("a mixed parallel rejection restarts and retains the parallel policy after interruption", async () => {
-  const f = await fixture(2, 3, { allowNoPatch: true });
-  const prior: string[] = [];
-  let solves = 0,
-    judgments = 0;
-  f.backend.solve = async (_history, previous) => {
-    if (previous) prior.push(previous.output.patch);
-    return ++solves === 1
+test("a rejected batch restarts and only its selected successor survives interruption and weaker refinement", async () => {
+  const f = await fixture(3, 3, { allowNoPatch: true });
+  f.backend.solve = async (history, previous, _signal, round) => {
+    if (round < 3) expect(previous).toBeUndefined();
+    if (round === 2) {
+      expect(
+        history[0]!.attempts!.map((attempt) => attempt.rating?.score),
+      ).toEqual([undefined, 6, 6]);
+    }
+    if (round === 3) {
+      expect(previous).toEqual(history[1]?.candidate ?? undefined);
+      expect(previous?.output.patch).toBe("patch 4");
+    }
+    return ++f.calls.solves === 1
       ? { already_fixed: existingFix }
-      : proposal("patch " + solves);
+      : proposal("patch " + f.calls.solves);
   };
   f.backend.rank = async (attempts, _history, reassess, _signal, round) => {
     expect(reassess).toBe(false);
-    if (++judgments === 2) throw new Error("interrupt second judgment");
+    if (++f.calls.judges === 2) throw new Error("interrupt second judgment");
     return {
       ...scoreAll(attempts, round === 2 ? 7 : 6),
       ...(round === 1 ? { nothing_to_patch: false } : {}),
@@ -471,12 +447,26 @@ test("a mixed parallel rejection restarts and retains the parallel policy after 
   const result = await f.run();
   expect(result).toMatchObject({
     status: "accepted",
-    accepted_round: 2,
     rounds: 3,
+    accepted_round: 2,
+    rating: { score: 7 },
+    candidate: { output: { patch: "patch 4" } },
   });
+  expect(
+    f.events.filter((e) => e.stage === "scored" && !e.resumed),
+  ).toMatchObject([
+    {
+      round: 1,
+      score: 6,
+      revise: true,
+      generated: 2,
+      reviews: { completeness: 2, behavior: 2, maintainability: 2 },
+    },
+    { round: 2, score: 7, revise: true },
+    { round: 3, score: 6, revise: false },
+  ]);
   expect(await f.run()).toEqual(result);
-  expect(prior).toEqual(["patch 3"]);
-  expect({ solves, judgments }).toEqual({ solves: 4, judgments: 4 });
+  expect(f.calls).toEqual({ solves: 5, reviews: 12, judges: 4 });
 });
 
 test("resumes a failed reassessment with the same evidence and discards a provisional winner", async () => {
