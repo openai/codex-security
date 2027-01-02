@@ -13,6 +13,7 @@ import {
   pausePoint,
   FakeStore,
   fixtureRun,
+  eventually,
   immediateClock,
   startOrJoinDeepScanCoordinator,
   temporaryDirectories,
@@ -118,7 +119,9 @@ for (const reason of [
     checkShutdown(reason));
 
 async function checkShutdown(reason: string) {
-  const fixture = await fixtureRun();
+  const user = reason === "user_canceled_scan";
+  const workers = user ? 2 : 1;
+  const fixture = await fixtureRun({ workers, maxDiscoveryRuns: workers });
   const store = new FakeStore(fixture.run);
   const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
   const registry = new DeepScanCoordinatorRegistry();
@@ -132,11 +135,13 @@ async function checkShutdown(reason: string) {
   const coordinator = registry.start(options);
   try {
     await executor.discoveryStarted.promise;
+    await eventually(() => executor.runningDiscovery === workers);
     const request = new AbortController();
     const detached = coordinator.wait(request.signal);
-    request.abort();
+    request.abort("chat turn stopped");
     await assert.rejects(detached, { name: "AbortError" });
-    assert.equal(executor.runningDiscovery, 1);
+    if (user) assert.equal(await coordinator.wait(undefined, 1), undefined);
+    assert.equal(executor.runningDiscovery, workers);
     registry.shutdown(reason);
     assert.equal(registry.start(options), coordinator);
     const joined = await startOrJoinDeepScanCoordinator({
@@ -146,19 +151,24 @@ async function checkShutdown(reason: string) {
     });
     assert.equal(joined.coordinator, coordinator);
     assert.equal(joined.joined, true);
-    assert.equal((await coordinator.settled()).status, "canceled");
+    const terminal = await coordinator.settled();
+    assert.equal(terminal.status, "canceled");
+    assert.deepEqual(await coordinator.wait(request.signal), terminal);
     assert.equal(registry.get(fixture.run.scanId), undefined);
     assert.equal(executor.runningDiscovery, 0);
     assert.equal(store.run.status, "running");
-    const worker = store.workerUpdates.at(-1)!;
-    assert.equal(worker.status, "canceled");
-    assert.equal(!!worker.coordinatorShutdown, reason !== "user_canceled_scan");
-    assert.equal(
-      worker.error,
-      reason === "user_canceled_scan"
-        ? undefined
-        : `coordinator_shutdown: ${reason}`,
-    );
+    const canceled = store.workerUpdates.filter((w) => w.status === "canceled");
+    assert.equal(store.workers.size, workers);
+    assert.equal(canceled.length, workers);
+    for (const worker of store.workers.values())
+      assert.equal(worker.status, "canceled");
+    for (const worker of canceled) {
+      assert.equal(!!worker.coordinatorShutdown, !user);
+      assert.equal(
+        worker.error,
+        user ? undefined : `coordinator_shutdown: ${reason}`,
+      );
+    }
     assert.throws(() => registry.start(options), /coordinator host has closed/);
   } finally {
     registry.shutdown("fixture cleanup");
