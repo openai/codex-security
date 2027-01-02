@@ -1680,10 +1680,8 @@ classifier or system path and dependencies from independent projects.
 
 Modules packaged as `bundle`, `jar`, `ejb` or `maven-plugin` supply a JAR for
 dependencies that omit the type or specify `<type>jar</type>`. Codex still
-checks explicit `bundle`, `ejb` and `maven-plugin` requests. For example,
-when a sibling has no sources to compile, Maven can fetch those dependencies
-from a repository during `mvn test`, even if the sibling's packaging matches
-the requested type.
+checks explicit `bundle`, `ejb` and `maven-plugin` requests because Maven can
+fetch them from a repository during `mvn test` when a sibling has no sources.
 
 Dependencies declared in profiles, dependencies of plugins and transitive
 dependencies are not read.

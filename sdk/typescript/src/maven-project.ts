@@ -217,15 +217,6 @@ function interpolator(chain: readonly Project[], nestedLimit = propertyLimit) {
   };
 }
 
-// Before package, Maven can supply compiled classes for a plain JAR
-// request. Other types with the same extension can resolve externally.
-function suppliedType(packaging: string | undefined) {
-  if (!packaging) return;
-  if (["jar", "bundle", "maven-plugin", "ejb"].includes(packaging))
-    return "jar";
-  if (["war", "ear", "rar"].includes(packaging)) return packaging;
-}
-
 function localArtifacts(
   projects: ReadonlyMap<string, Project>,
   contexts: ReadonlyMap<
@@ -282,8 +273,13 @@ function localArtifacts(
       if (!module) continue;
       const release = `${module.name}@${module.version}`;
       artifacts.add(release + ":pom");
-      const type = suppliedType(expand(project.packaging));
-      if (type) artifacts.add(release + ":" + type);
+      const packaging = expand(project.packaging);
+      if (!packaging) continue;
+      // Before package, only a plain JAR request can use these modules' classes.
+      if (["jar", "bundle", "maven-plugin", "ejb"].includes(packaging))
+        artifacts.add(release + ":jar");
+      else if (["war", "ear", "rar"].includes(packaging))
+        artifacts.add(release + ":" + packaging);
     }
     for (const member of reactor)
       local.set(

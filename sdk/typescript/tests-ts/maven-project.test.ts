@@ -263,18 +263,16 @@ test("a redeclared dependency gets its missing version from management", async (
 });
 
 test("only skips primary artifacts in the same explicit Maven build", async () => {
-  const explicitBundle = dependency("bundle", "1.0", "<type>bundle</type>");
   const { declarations, warnings } = await inventory({
     "pom.xml": pom(
       "root",
       "<properties><apps>nested</apps></properties>" +
-        modules("lib", "pom-only", "plugin", "bundle", "${apps}", "shared"),
+        modules("lib", "pom-only", "plugin", "${apps}", "shared"),
     ),
     "lib/pom.xml": library("lib"),
     "pom-only/pom.xml": library("pom-only", "<packaging>pom</packaging>"),
     "plugin/pom.xml": library("plugin", "<packaging>maven-plugin</packaging>"),
-    "bundle/pom.xml": library("bundle", "<packaging>bundle</packaging>"),
-    "nested/pom.xml": pom("nested", modules("local", "jar", "external")),
+    "nested/pom.xml": pom("nested", modules("local", "external")),
     "nested/local/pom.xml": pom(
       "local",
       dependencies(
@@ -282,12 +280,7 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
         dependency("lib", "1.0", "<type>pom</type>"),
         dependency("pom-only", "1.0", "<type>pom</type>"),
         dependency("plugin", "1.0"),
-        dependency("bundle", "1.0"),
       ),
-    ),
-    "nested/jar/pom.xml": pom(
-      "jar",
-      dependencies(dependency("bundle", "1.0", "<type>jar</type>")),
     ),
     "nested/external/pom.xml": pom(
       "external",
@@ -295,28 +288,19 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
         dependency("lib", "1.0", "<classifier>linux</classifier>"),
         dependency("pom-only", "1.0"),
         dependency("plugin", "1.0", "<type>test-jar</type>"),
-        explicitBundle,
       ),
     ),
     "standalone/pom.xml": pom(
       "standalone",
-      dependencies(dependency("lib", "1.0"), dependency("bundle", "1.0")),
+      dependencies(dependency("lib", "1.0")),
     ),
-    // The second build lacks lib and supplies only a plain JAR for bundle.
-    "other/pom.xml": pom("other", modules("../shared", "plain")),
-    "other/plain/pom.xml": library("bundle"),
-    "shared/pom.xml": pom(
-      "shared",
-      dependencies(dependency("lib", "1.0"), explicitBundle),
-    ),
+    // The second build also includes this consumer, but does not supply lib.
+    "other/pom.xml": pom("other", modules("../shared")),
+    "shared/pom.xml": pom("shared", dependencies(dependency("lib", "1.0"))),
   });
   expect(declarations).toEqual([
     [
       "org.example:lib@1.0",
-      ["nested/external/pom.xml", "shared/pom.xml", "standalone/pom.xml"],
-    ],
-    [
-      "org.example:bundle@1.0",
       ["nested/external/pom.xml", "shared/pom.xml", "standalone/pom.xml"],
     ],
     ["org.example:pom-only@1.0", ["nested/external/pom.xml"]],
@@ -325,55 +309,61 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
   expect(warnings).toEqual([]);
 });
 
-for (const packaging of ["bundle", "jar", "maven-plugin", "ejb"]) {
-  test(`${packaging} modules exempt only plain JAR requests from advisory checks`, async () => {
+const app = pom("app", dependencies(dependency("lib", "1.0")));
+const request = (type: string) =>
+  dependencies(dependency("lib", "1.0", `<type>${type}</type>`));
+
+test.each(["bundle", "jar", "maven-plugin", "ejb"])(
+  "%s modules exempt only plain JAR requests from advisory checks",
+  async (packaging) => {
     const { declarations, warnings } = await inventory({
-      "pom.xml": pom("root", modules("lib", "plugin", "bean", "plain")),
-      "lib/pom.xml": library("lib", `<packaging>${packaging}</packaging>`),
-      "plugin/pom.xml": pom(
-        "plugin",
-        dependencies(dependency("lib", "1.0", "<type>maven-plugin</type>")),
+      "pom.xml": pom(
+        "root",
+        modules("lib", "plugin", "bean", "clients", "typed"),
       ),
+      "lib/pom.xml": library("lib", `<packaging>${packaging}</packaging>`),
+      "plugin/pom.xml": pom("plugin", request("maven-plugin")),
       "bean/pom.xml": pom(
         "bean",
-        "<properties><kind>ejb</kind></properties>" +
-          dependencies(dependency("lib", "1.0", "<type>${kind}</type>")),
+        "<properties><kind>ejb</kind></properties>" + request("${kind}"),
       ),
-      "plain/pom.xml": pom(
-        "plain",
-        dependencies(dependency("lib", "1.0", "<type>jar</type>")),
-      ),
+      "clients/pom.xml": pom("clients", modules("app", "plain")),
+      "clients/app/pom.xml": app,
+      "clients/plain/pom.xml": pom("plain", request("jar")),
+      "typed/pom.xml": pom("typed", request("bundle")),
     });
     expect(declarations).toEqual([
-      ["org.example:lib@1.0", ["bean/pom.xml", "plugin/pom.xml"]],
+      [
+        "org.example:lib@1.0",
+        ["bean/pom.xml", "plugin/pom.xml", "typed/pom.xml"],
+      ],
     ]);
     expect(warnings).toEqual([]);
-  });
-}
+  },
+);
 
-test("a shared Maven consumer needs a matching JAR in every build", async () => {
-  const builds = {
-    "first/pom.xml": pom("first", modules("lib", "../app")),
-    "first/lib/pom.xml": library("lib", "<packaging>bundle</packaging>"),
-    "second/pom.xml": pom("second", modules("lib", "../app")),
-    "app/pom.xml": pom("app", dependencies(dependency("lib", "1.0"))),
-  };
-  const shared = await inventory({
-    ...builds,
-    "second/lib/pom.xml": library("lib", "<packaging>jar</packaging>"),
-  });
-  expect(shared.declarations).toEqual([]);
-  expect(shared.warnings).toEqual([]);
-
-  const partial = await inventory({
-    ...builds,
-    "second/lib/pom.xml": library("lib", "<packaging>pom</packaging>"),
-  });
-  expect(partial.declarations).toEqual([
-    ["org.example:lib@1.0", ["app/pom.xml"]],
-  ]);
-  expect(partial.warnings).toEqual([]);
-});
+test.each([
+  ["jar", ["standalone/pom.xml", "typed/pom.xml"]],
+  ["pom", ["app/pom.xml", "standalone/pom.xml", "typed/pom.xml"]],
+] satisfies [string, string[]][])(
+  "a shared consumer needs a JAR in both builds (bundle and %s)",
+  async (packaging, paths) => {
+    const { declarations, warnings } = await inventory({
+      "first/pom.xml": pom("first", modules("lib", "../app", "../typed")),
+      "first/lib/pom.xml": library("lib", "<packaging>bundle</packaging>"),
+      "second/pom.xml": pom("second", modules("lib", "../app", "../typed")),
+      "second/lib/pom.xml": library(
+        "lib",
+        `<packaging>${packaging}</packaging>`,
+      ),
+      "app/pom.xml": app,
+      "typed/pom.xml": pom("typed", request("bundle")),
+      "standalone/pom.xml": app,
+    });
+    expect(declarations).toEqual([["org.example:lib@1.0", paths]]);
+    expect(warnings).toEqual([]);
+  },
+);
 
 test("a local Maven module masks only its own version and never masks system JARs", async () => {
   const system = dependency(
