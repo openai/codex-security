@@ -462,6 +462,7 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
       return search(
         {
           message,
+          loop: false,
           theme:
             header === undefined
               ? undefined
