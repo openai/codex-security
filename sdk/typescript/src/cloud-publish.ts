@@ -1,7 +1,8 @@
+import type { PublicationDelivery } from "./publication.js";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { z } from "incur";
+import { z } from "zod";
 import { parse as parseToml } from "smol-toml";
 import { loadContract, sha256Text as sha256 } from "./contract.js";
 import {
@@ -21,28 +22,38 @@ import {
   codexSecurityCredentialAllowsAmbientImport,
   codexSecurityCredentialHome,
   codexSecurityHasStoredFileCredentials,
+  credentialHomeUsesFileStorage,
+  refreshSharedLogin,
+  withCredentialHomeLock,
   expandHome,
 } from "./runtime.js";
-import { VERSION } from "./version.js";
+import { canonicalDigest } from "./record.js";
+import { notify } from "./value.js";
+import { CLI_NAME, VERSION } from "./version.js";
+import { cloudPublishUrl } from "./cloud-endpoint.js";
+const CHATGPT_LOGIN_REQUIRED = `Cloud publication requires a ChatGPT login already available to Codex Security and saved to a file. Set cli_auth_credentials_store = "file" in ~/.codex/config.toml (or $CODEX_HOME/config.toml), run '${CLI_NAME} login', then retry.`;
 
-const CLOUD_PUBLISH_URL =
-  "https://chatgpt.com/backend-api/aardvark/cli/findings";
-const CHATGPT_LOGIN_REQUIRED =
-  "Cloud publication requires a ChatGPT login already available to Codex Security. Run a scan or sign in with ChatGPT using Codex file credential storage, then retry.";
-
-const credentialsSchema = z.object({
-  auth_mode: z.literal("chatgpt").optional(),
-  OPENAI_API_KEY: z.null().optional(),
-  tokens: z.object({
-    access_token: z.string().trim().min(1),
-    account_id: z.string().trim().min(1),
-  }),
+const cloudTokens = z.object({
+  access_token: z.string().trim().min(1),
+  account_id: z.string().trim().min(1),
 });
+export type CloudCredentials = z.infer<typeof cloudTokens>;
+
+const credentialsSchema = z
+  .object({
+    auth_mode: z.literal("chatgpt").optional(),
+    OPENAI_API_KEY: z.string().nullish(),
+    tokens: cloudTokens,
+  })
+  // A saved key selects API-key login only when Codex omitted the mode.
+  .refine(
+    (auth) => auth.auth_mode === "chatgpt" || auth.OPENAI_API_KEY == null,
+  );
 
 const receiptSchema = z.object({
   status: z.literal("accepted"),
-  finding_ids: z.array(z.string().min(1)),
-  finding_count: z.number().int().positive(),
+  finding_ids: z.array(z.string().regex(/\S/u)),
+  finding_count: z.int().positive(),
 });
 
 export interface CloudPublicationResult {
@@ -54,6 +65,7 @@ export interface CloudPublicationResult {
 }
 
 interface CloudPublicationDependencies {
+  attemptedPayloads?: Set<string>;
   environment?: NodeJS.ProcessEnv;
   fetch?: (url: string, options: RequestInit) => Promise<Response>;
   signal?: AbortSignal;
@@ -81,7 +93,9 @@ export async function publishScanToCloud(
 
 export async function publishFindingsCsvToCloud(
   csvPath: string,
-  dependencies: CloudPublicationDependencies = {},
+  dependencies: CloudPublicationDependencies & {
+    onRetryHint?: (hint: string) => void;
+  } = {},
 ): Promise<CloudPublicationResult> {
   dependencies.signal?.throwIfAborted();
   let source: string;
@@ -119,30 +133,12 @@ export async function publishFindingsCsvToCloud(
     scanId,
     findings,
   });
-  const coverageDocument = JSON.stringify({
-    documentType: "codex-security.coverage",
-    schemaVersion: "1.0",
-    scanId,
-    mode: "repository",
-    inventoryStrategy: "custom",
-    includePaths: ["."],
-    excludePaths: [],
-    surfaces: findings.map((finding) => ({
-      id: finding.occurrenceId,
-      label: finding.title,
-      disposition: "reported",
-      receiptRefs: [],
-    })),
-    explicitExclusions: [],
-    deferred: [],
-  });
   const scan: ScanManifest["scan"] = {
     id: scanId,
     producer: { name: "codex-security-cli", version: VERSION },
     status: "completed",
     startedAt: timestamp,
     completedAt: timestamp,
-    sealedAt: timestamp,
     target: {
       kind: "directory_snapshot",
       targetId: CSV_TARGET_ID,
@@ -154,17 +150,13 @@ export async function publishFindingsCsvToCloud(
       excludePaths: [],
       summary: "Findings imported from a Codex Security CSV export.",
     },
-    coverageRef: "coverage.json",
+    mode: "repository",
+    review: { excludedPaths: [] },
     findingsRef: "findings.json",
     artifacts: [
       {
         path: "findings.json",
         sha256: sha256(findingsDocument),
-        mediaType: "application/json",
-      },
-      {
-        path: "coverage.json",
-        sha256: sha256(coverageDocument),
         mediaType: "application/json",
       },
       {
@@ -174,14 +166,17 @@ export async function publishFindingsCsvToCloud(
       },
     ],
   };
-  return publishCloudPayload(scan, findings, dependencies);
+  const retryHint = ` CSV scan ${scanId}. To keep the same scan ID on retry, use the unchanged CSV and Codex Security ${VERSION}.`;
+  notify(() => dependencies.onRetryHint?.(retryHint));
+  return publishCloudPayload(scan, findings, dependencies, retryHint);
 }
 
 async function publishCloudPayload(
   scan: ScanManifest["scan"],
   findings: Finding[],
   dependencies: CloudPublicationDependencies,
-): Promise<CloudPublicationResult> {
+  retryHint = "",
+): Promise<CloudPublicationResult & PublicationDelivery> {
   dependencies.signal?.throwIfAborted();
   if (dependencies.dryRun) {
     return {
@@ -192,12 +187,29 @@ async function publishCloudPayload(
       findings,
     };
   }
+  const environment = dependencies.environment ?? process.env;
+  const publishUrl = cloudPublishUrl(environment);
   const credentials = await readCloudCredentials(
-    dependencies.environment ?? process.env,
+    environment,
+    dependencies.signal,
   );
-  const publishUrl =
-    dependencies.environment?.["CODEX_SECURITY_CLOUD_PUBLISH_URL"]?.trim() ||
-    CLOUD_PUBLISH_URL;
+  const payload = {
+    schemaVersion: "1.0",
+    // The v1 publication endpoint includes this legacy member in its payload identity.
+    scan: { ...scan, sealedAt: scan.completedAt },
+    findings,
+  };
+  // Different directories can contain copies of the same sealed report.
+  // A lost response is still an attempt, so record it before sending.
+  if (dependencies.attemptedPayloads) {
+    const digest = canonicalDigest(payload);
+    if (dependencies.attemptedPayloads.has(digest)) {
+      throw new CodexSecurityError(
+        `Skipped a duplicate upload for scan ${scan.id}. Check the earlier attempt in this batch before retrying.`,
+      );
+    }
+    dependencies.attemptedPayloads.add(digest);
+  }
   const timeout = AbortSignal.timeout(30_000);
   const signal = dependencies.signal
     ? AbortSignal.any([dependencies.signal, timeout])
@@ -212,19 +224,16 @@ async function publishCloudPayload(
         "Content-Type": "application/json",
         Accept: "application/json",
       },
-      body: JSON.stringify({
-        schemaVersion: "1.0",
-        scan,
-        findings,
-      }),
+      body: JSON.stringify(payload),
       redirect: "error",
       signal,
     });
-  } catch {
+  } catch (error) {
     dependencies.signal?.throwIfAborted();
     // A lost response does not establish whether the server accepted the POST.
     throw new CodexSecurityError(
-      "Cloud publication was not confirmed. The request was not retried; check whether it was accepted before submitting again.",
+      `Cloud publication was not confirmed: ${errorMessage(error)}. The request was not retried; check whether it was accepted before submitting again.${retryHint}`,
+      { cause: error },
     );
   }
   if (!response.ok) {
@@ -236,9 +245,11 @@ async function publishCloudPayload(
           ? "The signed-in account is not authorized to publish to Cloud."
           : response.status === 404
             ? "Cloud publication is not available for this account or deployment."
-            : "The request was not retried.";
+            : response.status >= 500
+              ? "The request was not retried. Check whether it was accepted before submitting again."
+              : "The request was not retried.";
     throw new CodexSecurityError(
-      `Cloud publication failed (HTTP ${response.status}). ${detail}`,
+      `Cloud publication failed (HTTP ${response.status}). ${detail}${retryHint}`,
     );
   }
   const receipt = receiptSchema.safeParse(
@@ -258,7 +269,7 @@ async function publishCloudPayload(
     new Set(receipt.data.finding_ids).size !== receipt.data.finding_ids.length
   ) {
     throw new CodexSecurityError(
-      "Cloud publication returned an invalid acceptance receipt. Check whether the request was accepted before submitting again.",
+      `Cloud publication returned an invalid acceptance receipt. Check whether the request was accepted before submitting again.${retryHint}`,
     );
   }
   return {
@@ -268,41 +279,68 @@ async function publishCloudPayload(
   };
 }
 
-async function readCloudCredentials(environment: NodeJS.ProcessEnv) {
+/** @internal Retain the same account and token through approval and upload. */
+export function snapshotCloudCredentials(value: unknown): CloudCredentials {
+  try {
+    return cloudTokens.parse(value);
+  } catch {
+    // Neither parsing errors nor property getters should expose credentials.
+    throw new AuthenticationRequiredError(
+      "Cloud publication requires an access token and account ID.",
+    );
+  }
+}
+
+/** @internal Shared sign-in for local Cloud publishers. */
+export async function readCloudCredentials(
+  environment: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+) {
+  const dedicatedHome = codexSecurityCredentialHome(environment);
+  if (existsSync(dedicatedHome)) {
+    const dedicated = await withCredentialHomeLock(
+      dedicatedHome,
+      async () => {
+        if (
+          !(await codexSecurityCredentialAllowsAmbientImport(dedicatedHome))
+        ) {
+          throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
+        }
+        await refreshSharedLogin(dedicatedHome);
+        if (await codexSecurityHasStoredFileCredentials(dedicatedHome)) {
+          if (await credentialHomeUsesFileStorage(dedicatedHome))
+            return readCloudLoginFile(dedicatedHome);
+          throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
+        }
+        // A dedicated configuration may point to a different account in the keyring.
+        if (existsSync(join(dedicatedHome, "config.toml")))
+          throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
+      },
+      signal,
+    );
+    if (dedicated) return dedicated;
+  }
   const configuredHome = environment["CODEX_HOME"];
-  let home = expandHome(
+  const home = expandHome(
     configuredHome?.trim() ? configuredHome : "~/.codex",
     environment,
   );
-  let requireFileStorage = true;
-  const dedicatedHome = codexSecurityCredentialHome(environment);
-  if (existsSync(dedicatedHome)) {
-    if (!(await codexSecurityCredentialAllowsAmbientImport(dedicatedHome))) {
-      throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
-    }
-    if (await codexSecurityHasStoredFileCredentials(dedicatedHome)) {
-      home = dedicatedHome;
-      requireFileStorage = false;
-    } else if (existsSync(join(dedicatedHome, "config.toml"))) {
-      // Do not silently switch accounts when the dedicated login may be in a keyring.
-      throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
-    }
+  let credentialStorage: unknown;
+  try {
+    credentialStorage = parseToml(
+      await readFile(join(home, "config.toml"), "utf8"),
+      { integersAsBigInt: "asNeeded" },
+    )["cli_auth_credentials_store"];
+  } catch {
+    throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
   }
-  if (requireFileStorage) {
-    let credentialStorage: unknown;
-    try {
-      credentialStorage = parseToml(
-        await readFile(join(home, "config.toml"), "utf8"),
-      )["cli_auth_credentials_store"];
-    } catch {
-      throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
-    }
-    // File presence is not proof that it is the active ambient login:
-    // automatic or keyring storage can leave auth.json for another account.
-    if (credentialStorage !== "file") {
-      throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
-    }
-  }
+  // Ambient auto storage can leave a file for another account.
+  if (credentialStorage !== "file")
+    throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
+  return readCloudLoginFile(home);
+}
+
+async function readCloudLoginFile(home: string) {
   try {
     const credentials = credentialsSchema.safeParse(
       JSON.parse(await readFile(join(home, "auth.json"), "utf8")),

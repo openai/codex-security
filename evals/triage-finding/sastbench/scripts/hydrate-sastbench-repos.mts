@@ -1,10 +1,12 @@
 #!/usr/bin/env node
+import { isMain } from "../../../../sdk/typescript/scripts/is-main.mjs";
 import { hash } from "node:crypto";
 import type { SastBenchRecord } from "../../types.ts";
 
 import childProcess from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { parseArgs as parseOptions } from "node:util";
 
 import {
   DEFAULT_DATASET_PATH,
@@ -21,29 +23,21 @@ export const DEFAULT_CACHE_ROOT = path.join(
 );
 
 export function parseArgs(argv: string[]) {
-  const args = {
-    dataset: DEFAULT_DATASET_PATH,
-    cacheRoot: DEFAULT_CACHE_ROOT,
-    targetRoot: DEFAULT_TARGET_ROOT,
-    dryRun: false,
+  const { values } = parseOptions({
+    args: argv[0] === "--" ? argv.slice(1) : argv,
+    options: {
+      dataset: { type: "string", default: DEFAULT_DATASET_PATH },
+      "cache-root": { type: "string", default: DEFAULT_CACHE_ROOT },
+      "target-root": { type: "string", default: DEFAULT_TARGET_ROOT },
+      "dry-run": { type: "boolean", default: false },
+    },
+  });
+  return {
+    dataset: path.resolve(values.dataset),
+    cacheRoot: path.resolve(values["cache-root"]),
+    targetRoot: path.resolve(values["target-root"]),
+    dryRun: values["dry-run"],
   };
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (arg === "--") {
-      continue;
-    } else if (arg === "--dataset") {
-      args.dataset = path.resolve(argv[++index]);
-    } else if (arg === "--cache-root") {
-      args.cacheRoot = path.resolve(argv[++index]);
-    } else if (arg === "--target-root") {
-      args.targetRoot = path.resolve(argv[++index]);
-    } else if (arg === "--dry-run") {
-      args.dryRun = true;
-    } else {
-      throw new Error(`Unknown argument: ${arg}`);
-    }
-  }
-  return args;
 }
 
 export function buildHydrationPlan(
@@ -164,7 +158,7 @@ function ensureTarget(job: ReturnType<typeof buildHydrationPlan>[number]) {
   return "hydrated";
 }
 
-if (import.meta.filename === fs.realpathSync(process.argv[1])) {
+if (isMain(import.meta.url)) {
   const args = parseArgs(process.argv.slice(2));
   const records = loadDataset(args.dataset);
   const jobs = buildHydrationPlan(records, args);

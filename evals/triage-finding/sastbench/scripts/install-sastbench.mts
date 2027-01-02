@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+import { isMain } from "../../../../sdk/typescript/scripts/is-main.mjs";
 import { hash } from "node:crypto";
 import { runGit } from "./hydrate-sastbench-repos.mts";
 import fs from "node:fs";
 import path from "node:path";
+import { parseArgs as parseOptions } from "node:util";
 
 import {
   DEFAULT_INSTALL_ROOT,
@@ -14,20 +16,17 @@ import {
 } from "./sastbench-lib.mts";
 
 export function parseArgs(argv: string[]) {
-  const args = { target: DEFAULT_INSTALL_ROOT, dryRun: false };
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (arg === "--") {
-      continue;
-    } else if (arg === "--target") {
-      args.target = argv[++index];
-    } else if (arg === "--dry-run") {
-      args.dryRun = true;
-    } else {
-      throw new Error(`Unknown argument: ${arg}`);
-    }
-  }
-  return { ...args, target: path.resolve(args.target) };
+  const { values } = parseOptions({
+    args: argv[0] === "--" ? argv.slice(1) : argv,
+    options: {
+      target: { type: "string", default: DEFAULT_INSTALL_ROOT },
+      "dry-run": { type: "boolean", default: false },
+    },
+  });
+  return {
+    target: path.resolve(values.target),
+    dryRun: values["dry-run"],
+  };
 }
 
 export function inspectInstallation(target: string) {
@@ -111,7 +110,7 @@ export function installSastBench(target: string = DEFAULT_INSTALL_ROOT) {
   return verifyInstallation(inspectInstallation(resolvedTarget));
 }
 
-if (import.meta.filename === fs.realpathSync(process.argv[1])) {
+if (isMain(import.meta.url)) {
   const args = parseArgs(process.argv.slice(2));
   if (args.dryRun) {
     console.log(

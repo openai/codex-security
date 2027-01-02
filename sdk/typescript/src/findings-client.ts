@@ -1,14 +1,34 @@
+import {
+  requireNeighborhood,
+  serviceNeighborhood,
+} from "./deduplication/finding-schema.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   parseFindingsErrorResponse,
   type FindingsErrorCode,
 } from "./findings-errors.js";
-import { retryDelay, waitForRetry } from "./deduplication/retry.js";
+import {
+  isRetryableHttpStatus,
+  retryDelay,
+  waitForRetry,
+} from "./deduplication/retry.js";
 import type { Finding } from "./models.js";
 import type {
   FindingNeighborhood,
   FindingSearchScope,
-} from "./finding-retrieval.js";
+} from "./finding-store.js";
+
+// The service may reorder acknowledgements, but must return every occurrence.
+export function matchesPublishedFindings(
+  findings: readonly Pick<Finding, "findingId">[],
+  ids: unknown,
+): ids is string[] {
+  if (!Array.isArray(ids) || ids.length !== findings.length) return false;
+  const pending = Map.groupBy(findings, ({ findingId }) => findingId);
+  for (const id of ids)
+    if (typeof id !== "string" || !pending.get(id)?.pop()) return false;
+  return true;
+}
 
 export type FindingsRequest = (
   url: URL,
@@ -21,6 +41,7 @@ class FindingsHttpError extends CodexSecurityError {
     readonly status: number,
     readonly retryAfter: string | null,
     readonly code?: FindingsErrorCode,
+    readonly serverDate?: string | null,
   ) {
     super(message);
   }
@@ -49,13 +70,14 @@ class FindingsHttpError extends CodexSecurityError {
       response.status,
       response.headers.get("Retry-After"),
       error?.error,
+      response.headers.get("Date"),
     );
   }
 }
 
 function isRetryable(error: unknown): boolean {
   if (error instanceof FindingsHttpError)
-    return [408, 429, 500, 502, 503, 504].includes(error.status);
+    return isRetryableHttpStatus(error.status);
   // Fetch rejects network failures with TypeError; JSON truncation can produce SyntaxError.
   return error instanceof TypeError || error instanceof SyntaxError;
 }
@@ -93,7 +115,7 @@ export class FindingsClient {
       url.searchParams.set("allRepositories", "true");
     else url.searchParams.set("repositoryId", scope.repositoryId);
     return await this.retry(async () => {
-      const response = await this.request(url, { signal: this.signal });
+      const response = await this.requestEndpoint(url);
       if (!response.ok) {
         throw await FindingsHttpError.fromResponse(
           response,
@@ -105,7 +127,10 @@ export class FindingsClient {
           this.signal,
         );
       }
-      return (await response.json()) as FindingNeighborhood;
+      const body: unknown = await response.json();
+      this.signal?.throwIfAborted();
+      requireNeighborhood(body, findingId, serviceNeighborhood);
+      return body;
     });
   }
 
@@ -113,22 +138,17 @@ export class FindingsClient {
     findings: readonly Finding[],
     repositoryId: string,
   ): Promise<string[]> {
+    this.signal?.throwIfAborted();
+    const submitted = findings.map(({ findingId }) => ({ findingId }));
     const receipt = await this.post("v1/bulk/findings", {
       findings,
       repositoryId,
     });
-    const expected = new Set(findings.map((finding) => finding.findingId));
-    if (
-      !Array.isArray(receipt) ||
-      receipt.length !== findings.length ||
-      new Set(receipt).size !== expected.size ||
-      receipt.some((id) => !expected.has(id))
-    ) {
+    if (!matchesPublishedFindings(submitted, receipt))
       throw new CodexSecurityError(
         "The findings API did not acknowledge all published finding IDs. Check the service before retrying.",
       );
-    }
-    return receipt as string[];
+    return receipt;
   }
 
   async storeDedupeGroups(groups: readonly string[][]): Promise<void> {
@@ -144,15 +164,11 @@ export class FindingsClient {
       } catch (error) {
         this.signal?.throwIfAborted();
         if (attempt === 3 || !isRetryable(error)) throw error;
-        let delay = retryDelay(attempt, this.retries.random);
-        if (error instanceof FindingsHttpError && error.retryAfter !== null) {
-          const seconds = Number(error.retryAfter);
-          const serverDelay = Number.isFinite(seconds)
-            ? seconds * 1000
-            : Date.parse(error.retryAfter) - Date.now();
-          if (Number.isFinite(serverDelay))
-            delay = Math.max(delay, serverDelay);
-        }
+        const delay = retryDelay(
+          attempt,
+          this.retries.random,
+          error instanceof FindingsHttpError ? error : undefined,
+        );
         await (this.retries.wait ?? waitForRetry)(delay, this.signal);
       }
     }
@@ -162,12 +178,49 @@ export class FindingsClient {
     return new URL(path, this.url);
   }
 
+  private async requestEndpoint(
+    url: URL,
+    post?: RequestInit,
+  ): Promise<Response> {
+    for (let redirects = 0; ; redirects++) {
+      const response = await this.request(url, {
+        ...post,
+        signal: this.signal,
+        redirect: "manual",
+      });
+      const location = response.headers.get("Location");
+      if (
+        location === null ||
+        ![301, 302, 303, 307, 308].includes(response.status)
+      )
+        return response;
+      void response.body?.cancel().catch(() => undefined);
+      this.signal?.throwIfAborted();
+      // Fetch exposes header bytes as a Latin-1 string; URL paths use UTF-8.
+      const next = new URL(
+        Buffer.from(location, "latin1").toString("utf8"),
+        url,
+      );
+      if (next.protocol !== this.url.protocol || next.host !== this.url.host)
+        throw new FindingsHttpError(
+          `Findings API redirect leaves the configured service origin (HTTP ${response.status}). Configure the final service URL.`,
+          response.status,
+          null,
+        );
+
+      // Retain Fetch's redirect limit and POST-to-GET behavior.
+      if (redirects === 20)
+        throw new TypeError("Too many findings service redirects.");
+      if ([301, 302, 303].includes(response.status)) post = undefined;
+      url = next;
+    }
+  }
+
   private async post(path: string, body: unknown): Promise<unknown> {
-    const response = await this.request(this.endpoint(path), {
+    const response = await this.requestEndpoint(this.endpoint(path), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: this.signal,
     });
     if (!response.ok) {
       throw await FindingsHttpError.fromResponse(

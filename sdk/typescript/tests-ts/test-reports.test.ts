@@ -1,324 +1,322 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import {
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, test } from "bun:test";
-import { bashCommand, readSubprocess } from "./support/shell.js";
-import { createTemporaryDirectories } from "./support/temporary-directories.js";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { compareTestReports } from "../scripts/test-report-comparison.mts";
+import { bashCommand, runCommand } from "./support/shell.js";
+import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
+import { workflow } from "./support/workflow.js";
 
-// Node 22.13 emits this upstream notice when executing TypeScript directly.
-const typeStrippingNotice =
-  /^(?:\(node:\d+\) ExperimentalWarning: Type Stripping is an experimental feature and might change at any time\n\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\n)?$/u;
-
-const bash = bashCommand();
-const directories = createTemporaryDirectories(false);
+const directories = createTemporaryDirectoriesSync();
+let root: string;
+beforeEach(() => {
+  root = directories.create("junit reports ");
+});
 afterEach(directories.cleanup);
 
-async function fixtures() {
-  const root = await directories.create("codex-security-test-reports-");
-  return {
-    root,
-    async report(
-      name: string,
-      cases: string[],
-      failures = 0,
-      count = cases.length,
-    ) {
-      const path = join(root, name);
-      await writeFile(
-        path,
-        `<testsuites tests="${count}" failures="${failures}" time="1.25"><testsuite>${cases.join("")}</testsuite></testsuites>`,
-      );
-      return path;
-    },
-  };
+function xml(file: string, contents: string) {
+  const path = join(root, file);
+  writeFileSync(path, contents);
+  return path;
 }
 
-function testcase(name: string, status = "") {
-  return `<testcase file="tests-ts/example.test.ts" classname="example" name="${name}">${status}</testcase>`;
+function report(file: string, cases: string[], time = 1.25) {
+  return xml(
+    file,
+    `<testsuites tests="${cases.length}" time="${time}"><testsuite>${cases.join("")}</testsuite></testsuites>`,
+  );
 }
 
-async function compare(baseline: string, ...candidates: string[]) {
-  const child = Bun.spawn({
-    cmd: [
-      "node",
-      "--experimental-strip-types",
-      join(import.meta.dirname, "..", "scripts", "compare-test-reports.mts"),
-      baseline,
-      ...candidates,
-    ],
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
+function testcase(name: string, status = "", assertions?: string) {
+  const count = assertions === undefined ? "" : ` assertions="${assertions}"`;
+  return `<testcase file="tests-ts/example.test.ts" classname="example" name="${name}"${count}>${status}</testcase>`;
+}
+
+function compare(...paths: string[]) {
+  const logs: string[] = [];
+  const errors: string[] = [];
+  const status = compareTestReports(paths, {
+    log: (line) => logs.push(line),
+    error: (line) => errors.push(line),
   });
-  return readSubprocess(child);
+  return { status, summary: logs.join("\n"), errors };
 }
 
-describe("JUnit inventory comparison", () => {
-  test("runs every workflow comparison before reporting a mismatch", async () => {
-    const fixture = await fixtures();
-    const workflow = Bun.YAML.parse(
-      await readFile(
-        new URL("../../../.github/workflows/test-quality.yml", import.meta.url),
-        "utf8",
-      ),
-    ) as {
-      jobs: { compare: { steps: Array<{ name?: string; run?: string }> } };
-    };
-    const script = workflow.jobs.compare.steps.find(
-      (step) => step.name === "Compare inventories and outcomes",
-    )!.run!;
-    const expected = [
-      ...["ubuntu-latest", "windows-latest"].flatMap((os) =>
-        ["isolated", "parallel"].map(
-          (mode) => `reports/runner-${os}-${mode}*.xml`,
-        ),
-      ),
-      "reports/runner-windows-latest-shard-*.xml",
-    ];
-    const mock = `node() {
-  printf '%s\\n' "$4"
-  [[ "$4" != "$CODEX_SECURITY_TEST_FAIL_REPORT" ]]
-}`;
-    const summary = join(fixture.root, "summary.md");
-    for (const failedReport of ["", expected[0]!]) {
-      await writeFile(summary, "");
-      const child = Bun.spawn({
-        cmd: [bash, "-e", "-o", "pipefail", "-c", `${mock}\n${script}`],
-        cwd: fixture.root,
-        stdin: "ignore",
-        stdout: "ignore",
-        stderr: "pipe",
-        env: {
-          ...process.env,
-          GITHUB_STEP_SUMMARY: "summary.md",
-          CODEX_SECURITY_TEST_FAIL_REPORT: failedReport,
-        },
-        timeout: 10_000,
-      });
-      const { status, stderr } = await readSubprocess(child);
-      expect(status, stderr).toBe(failedReport === "" ? 0 : 1);
-      expect((await readFile(summary, "utf8")).trim().split(/\r?\n/u)).toEqual(
-        expected,
+describe("layout comparison workflow", () => {
+  const { jobs } = workflow("test-quality");
+  const { target } = jobs["runner"]!.strategy!.matrix as {
+    target: { os: string; mode: string; shard: number; count: number }[];
+  };
+  const script = jobs["compare"]!.steps!.find(
+    (step) => step.name === "Compare inventories and outcomes",
+  )!.run!;
+  const linux = "reports/runner-ubuntu-latest";
+  const windows = "reports/runner-windows-latest";
+
+  beforeEach(() => {
+    mkdirSync(join(root, "reports"));
+    mkdirSync(join(root, "sdk/typescript"), { recursive: true });
+    symlinkSync(
+      join(import.meta.dirname, "../scripts"),
+      join(root, "sdk/typescript/scripts"),
+      "junction",
+    );
+    for (const { os, mode, shard } of target) {
+      // Each baseline shard splits into two expanded reports.
+      const indices =
+        mode === "baseline" ? [2 * shard - 1, 2 * shard] : [shard];
+      report(
+        `reports/runner-${os}-${mode}-${shard}.xml`,
+        indices.map((index) => testcase(`${os} case ${index}`)),
       );
     }
   });
 
-  test("merges native shards without depending on test order", async () => {
-    const fixture = await fixtures();
-    const passed = testcase("accepts &amp; preserves");
-    const skipped = testcase("platform-only", "<skipped/>");
-    const baseline = await fixture.report("baseline.xml", [passed, skipped]);
-    await fixture.report("shard-1.xml", [skipped]);
-    await fixture.report("shard-2.xml", [passed]);
-    const result = await compare(baseline, join(fixture.root, "shard-*.xml"));
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stderr).toMatch(typeStrippingNotice);
-    expect(result.stdout).toBe(
-      "| Report | Cases | Skipped | Seconds |\n" +
-        "| --- | ---: | ---: | ---: |\n" +
-        "| baseline.xml | 2 | 1 | 1.25 |\n" +
-        "| shard-1.xml | 1 | 1 | 1.25 |\n" +
-        "| shard-2.xml | 1 | 0 | 1.25 |\n" +
-        "\nIdentical test inventory and outcomes. Slowest candidate: 1.25s; combined test time: 2.50s.\n\n",
+  async function run() {
+    const result = await runCommand(
+      bashCommand(),
+      ["-e", "-o", "pipefail", "-c", script],
+      {
+        cwd: root,
+        env: { ...process.env, GITHUB_STEP_SUMMARY: "summary.md" },
+      },
     );
+    const summary = readFileSync(join(root, "summary.md"), "utf8");
+    const matches =
+      summary.match(/Identical test inventory and outcomes/gu)?.length ?? 0;
+    return { ...result, summary, matches };
+  }
+
+  test("compares all three complete OS inventories", async () => {
+    const reports = new Set<string>();
+    for (const { os, mode, shard, count } of target) {
+      reports.add(`${os}-${mode}-${shard}`);
+      const baseline = os === "windows-latest" ? 7 : 3;
+      expect(count).toBe(mode === "baseline" ? baseline : 2 * baseline);
+    }
+    expect(reports.size).toBe(target.length);
+    const result = await run();
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.matches).toBe(3);
+    for (const report of reports)
+      expect(result.summary).toContain(`runner-${report}.xml`);
   });
 
-  test("parses XML entities while ignoring comments and CDATA markup", async () => {
-    const fixture = await fixtures();
-    const baseline = await fixture.report("baseline.xml", [
-      testcase("a &amp; &quot; &apos; &lt; &gt;"),
-    ]);
-    const candidate = join(fixture.root, "candidate.xml");
-    await writeFile(
-      candidate,
-      `<?xml version="1.0"?>
-<testsuites tests="1" time="1.25"><testsuite>
-<!-- <testcase name="comment"><failure/></testcase> -->
-<system-out><![CDATA[<testcase name="log"><failure/></testcase>]]></system-out>
-${testcase("&#97; &#38; &#x22; &#39; &#60; &#62;")}
-</testsuite></testsuites>`,
-    );
-    const result = await compare(baseline, candidate);
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stderr).toMatch(typeStrippingNotice);
-  });
-
-  test("normalizes report paths and rejects duplicates across candidate files", async () => {
-    const fixture = await fixtures();
-    const original = testcase("portable");
-    const baseline = await fixture.report("baseline.xml", [original]);
-    const candidate = await fixture.report("candidate.xml", [
-      original.replace(
-        "tests-ts/example.test.ts",
-        "./tests-ts\\example.test.ts",
-      ),
-    ]);
-    expect((await compare(baseline, candidate)).status).toBe(0);
-    const result = await compare(baseline, candidate, candidate);
+  test("keeps later OS results when the first inventory loses a test", async () => {
+    report(`${linux}-baseline-1.xml`, [testcase("ubuntu-latest case 1")]);
+    const result = await run();
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(
-      "Extra (1): tests-ts/example.test.ts > example > portable > passed",
+      "Extra (1): tests-ts/example.test.ts > example > ubuntu-latest case 2",
     );
+    expect(result.matches).toBe(2);
   });
 
-  test("preserves file, character-class, hidden-file, and nonrecursive glob matching", async () => {
-    const fixture = await fixtures();
-    const cases = [testcase("portable")];
-    const baseline = await fixture.report("baseline.xml", cases);
-    const directory = join(fixture.root, "reports with spaces");
-    await mkdir(directory);
-    await fixture.report("reports with spaces/shard-a.xml", cases);
-    await fixture.report("reports with spaces/.hidden.xml", [
-      testcase("hidden"),
-    ]);
-    await mkdir(join(directory, "nested"));
-    await fixture.report("reports with spaces/nested/shard-b.xml", [
-      testcase("nested"),
-    ]);
-    for (const pattern of [
-      "reports with spaces/shard-?.xml",
-      "reports with spaces/shard-[ab].xml",
-      "reports with spaces/shard-[!b].xml",
-      "reports with spaces/*.xml",
-      "**/shard-*.xml",
-    ]) {
-      const result = await compare(baseline, join(fixture.root, pattern));
-      expect(result.status, `${pattern}: ${result.stderr}`).toBe(0);
-    }
-    const hidden = await fixture.report("hidden-baseline.xml", [
-      testcase("hidden"),
-    ]);
-    expect((await compare(hidden, join(directory, ".*.xml"))).status).toBe(0);
-    for (const name of ["{a,b}.xml", "!report.xml", "@(shard).xml"]) {
-      const path = await fixture.report(name, cases);
-      expect((await compare(baseline, path)).status, name).toBe(0);
-    }
-  });
-
-  test("detects error status and nested summary failures with failure overriding skipped", async () => {
-    const fixture = await fixtures();
-    const baseline = await fixture.report("baseline.xml", [
-      testcase("example"),
-    ]);
-    for (const status of ["<error/><skipped/>", "<skipped/><error/>"]) {
-      const candidate = await fixture.report("error.xml", [
-        testcase("example", status),
-      ]);
-      const result = await compare(baseline, candidate);
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain("test run failed");
-      expect(result.stderr).toContain("example > example > failed");
-      expect(result.stderr).not.toContain("example > example > skipped");
-    }
-    const nested = join(fixture.root, "nested.xml");
-    await writeFile(
-      nested,
-      `<testsuites tests="1"><testsuite><testsuite errors="1">${testcase("example")}</testsuite></testsuite></testsuites>`,
-    );
-    const result = await compare(baseline, nested);
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("test run failed");
-  });
-
-  test("rejects malformed XML and invalid report numbers", async () => {
-    const fixture = await fixtures();
-    const baseline = await fixture.report("baseline.xml", [
-      testcase("example"),
-    ]);
-    for (const xml of [
-      "<testsuite><testcase></testsuite>",
-      "<testsuite><testcase/>",
-      '<testsuite><testcase name="a" name="b"/></testsuite>',
-      '<testsuite><testcase name="&missing;"/></testsuite>',
-      "<testsuite><testcase/></testsuite><extra/>",
-      '<testsuite tests="1.0"><testcase/></testsuite>',
-      '<testsuite failures="invalid"><testcase/></testsuite>',
-      '<testsuite time="1oops"><testcase/></testsuite>',
-    ]) {
-      const candidate = join(fixture.root, "invalid.xml");
-      await writeFile(candidate, xml);
-      const result = await compare(baseline, candidate);
-      expect(result.status, xml).toBe(1);
-      expect(result.stdout).not.toContain("Identical test inventory");
-    }
-  });
-
-  test("uses count and timing defaults and only direct unqualified status children", async () => {
-    const fixture = await fixtures();
-    const baseline = await fixture.report("baseline.xml", [
-      testcase("example"),
-    ]);
-    const candidate = join(fixture.root, "defaults.xml");
-    await writeFile(
-      candidate,
-      `<testsuite xmlns:other="urn:example">${testcase("example", "<properties><failure/></properties><other:error/>")}</testsuite>`,
-    );
-    const result = await compare(baseline, candidate);
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain("| defaults.xml | 1 | 0 | 0.00 |");
-  });
-
-  test("rejects ambiguous test identities even when totals match", async () => {
-    const fixture = await fixtures();
-    const first = testcase("same parameterized name");
-    for (const [name, repeated] of [
-      ["same-outcome", first],
-      ["different-outcome", testcase("same parameterized name", "<skipped/>")],
+  test("rejects mismatched shard indexes even when counts and inventories agree", async () => {
+    for (const [mode, index] of [
+      ["baseline", 7],
+      ["expanded", 14],
     ] as const) {
-      const baseline = await fixture.report(`${name}-baseline.xml`, [
-        first,
-        repeated,
-      ]);
-      const candidate = await fixture.report(`${name}-candidate.xml`, [
-        first,
-        repeated,
-      ]);
-      const result = await compare(baseline, candidate);
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain("duplicate test identity");
-    }
-  });
-
-  test("reports every shard's timing even when an earlier shard fails", async () => {
-    const fixture = await fixtures();
-    const first = testcase("first");
-    const second = testcase("second");
-    const baseline = await fixture.report("baseline.xml", [first, second]);
-    const failed = await fixture.report("shard-1.xml", [
-      testcase("first", "<failure/>"),
-    ]);
-    const passed = await fixture.report("shard-2.xml", [second]);
-    const result = await compare(baseline, failed, passed);
-
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("test run failed");
-    expect(result.stdout).toContain("shard-1.xml");
-    expect(result.stdout).toContain("shard-2.xml");
-  });
-
-  test("rejects dropped, duplicated, skipped, failed, or incomplete results", async () => {
-    const fixture = await fixtures();
-    const first = testcase("first");
-    const second = testcase("second");
-    const baseline = await fixture.report("baseline.xml", [first, second]);
-    for (const [name, cases, failures, count] of [
-      ["missing", [first], 0, 1],
-      ["duplicate", [first, second, second], 0, 3],
-      ["skipped", [first, testcase("second", "<skipped/>")], 0, 2],
-      ["failed", [first, testcase("second", "<failure/>")], 1, 2],
-      ["summary-failed", [first, second], 1, 2],
-      ["incomplete", [first], 0, 2],
-      ["empty", [], 0, 0],
-    ] as const) {
-      const candidate = await fixture.report(
-        `${name}.xml`,
-        [...cases],
-        failures,
-        count,
+      renameSync(
+        join(root, `${windows}-${mode}-${index}.xml`),
+        join(root, `${windows}-${mode}-${index + 1}.xml`),
       );
-      expect((await compare(baseline, candidate)).status, name).toBe(1);
     }
-    expect(
-      (await compare(baseline, join(fixture.root, "absent-*.xml"))).status,
-    ).toBe(1);
+    const result = await run();
+    expect(result.status).toBe(1);
+    expect(result.matches).toBe(3);
+    expect(result.stderr).toContain(
+      `Missing shard report: ${windows}-baseline-7.xml`,
+    );
+    expect(result.stderr).toContain(
+      `Missing shard report: ${windows}-expanded-14.xml`,
+    );
+  });
+
+  test("rejects extra files even when both inventories gain the same case", async () => {
+    for (const suffix of ["baseline-4", "expanded-7"])
+      report(`${linux}-${suffix}.xml`, [testcase("extra")]);
+    const result = await run();
+    expect(result.status).toBe(1);
+    expect(result.matches).toBe(3);
+    expect(result.stderr).toContain(
+      "Expected 3 reports for ubuntu-latest/baseline, found 4",
+    );
+    expect(result.stderr).toContain(
+      "Expected 6 reports for ubuntu-latest/expanded, found 7",
+    );
+  });
+
+  test("rejects incomplete layouts even when both lose the same cases", async () => {
+    for (const suffix of ["baseline-3", "expanded-5", "expanded-6"])
+      rmSync(join(root, `${linux}-${suffix}.xml`));
+    const result = await run();
+    expect(result.status).toBe(1);
+    expect(result.matches).toBe(3);
+    expect(result.stderr).toContain(
+      `Missing shard report: ${linux}-expanded-6.xml`,
+    );
+  });
+});
+
+describe("JUnit inventory comparison", () => {
+  test("counts repeated parameterized outcomes across different shard layouts", () => {
+    const two = testcase("same", "", "2");
+    const five = testcase("same", "", "5");
+    const skipped = testcase("same", "<skipped/>", "5");
+    const baseline = [
+      report("base1", [two, five, five], 2),
+      report("base2", [skipped], 4),
+    ];
+    const candidate = [
+      report("part1", [five], 3),
+      report("part2", [skipped, two], 1),
+      report("part3", [testcase("same", "", "05")], 1),
+    ];
+    const match = compare(...baseline, "--", ...candidate);
+    expect(match.status, match.errors.join("\n")).toBe(0);
+    expect(match.summary).toContain("| part2 | 2 | 1 | 1.00 |");
+    expect(match.summary).toContain(
+      "Baseline shards: slowest 4.00s; combined test time: 6.00s",
+    );
+    expect(match.summary).toContain(
+      "Slowest candidate: 3.00s; combined test time: 5.00s",
+    );
+
+    // All identities still exist. The multiplicity of the five-assertion case changes.
+    for (const [replacement, outcome] of [
+      [two, "passed > assertions=2"],
+      [skipped, "skipped > assertions=5"],
+    ] as const) {
+      report("part1", [replacement]);
+      const result = compare(...baseline, "--", ...candidate);
+      expect(result.status).toBe(1);
+      expect(result.errors).toEqual([
+        "Missing (1): tests-ts/example.test.ts > example > same > passed > assertions=5",
+        `Extra (1): tests-ts/example.test.ts > example > same > ${outcome}`,
+      ]);
+    }
+  });
+
+  test("distinguishes Bun TODO results from skipped tests", () => {
+    const todo = report("base", [
+      testcase("partial", '<skipped message="TODO"/>', "0"),
+    ]);
+    const skipped = report("part", [testcase("partial", "<skipped/>", "0")]);
+
+    expect(compare(todo, todo).summary).toContain("| base | 1 | 1 | 1.25 |");
+    const result = compare(todo, skipped);
+    expect(result.status).toBe(1);
+    expect(result.errors).toEqual([
+      "Missing (1): tests-ts/example.test.ts > example > partial > todo > assertions=0",
+      "Extra (1): tests-ts/example.test.ts > example > partial > skipped > assertions=0",
+    ]);
+  });
+
+  test("reports absent and explicit zero assertion counts in byte order", () => {
+    const result = compare(
+      report("base", [testcase("é", "", "0"), testcase("z", "", "0")]),
+      report("part", [testcase("é"), testcase("z")]),
+    );
+    expect(result.status).toBe(1);
+    expect(result.errors).toEqual([
+      "Missing (1): tests-ts/example.test.ts > example > z > passed > assertions=0",
+      "Missing (1): tests-ts/example.test.ts > example > é > passed > assertions=0",
+      "Extra (1): tests-ts/example.test.ts > example > z > passed",
+      "Extra (1): tests-ts/example.test.ts > example > é > passed",
+    ]);
+  });
+
+  test("normalizes file paths and entities and ignores markup outside direct status children", () => {
+    const base = report("base", [testcase("a &amp; &quot; &apos; &lt; &gt;")]);
+    const file = xml(
+      "portable",
+      String.raw`<testsuite xmlns:other="urn:example">
+      <!-- <testcase><failure/></testcase> -->
+      <system-out><![CDATA[<testcase><failure/></testcase>]]></system-out>
+      <testcase file="./tests-ts\example.test.ts" classname="example" name="&#97; &#38; &#x22; &#39; &#60; &#62;">
+        <properties><failure/></properties><other:error/>
+      </testcase>
+    </testsuite>`,
+    );
+    const result = compare(base, file);
+    expect(result.status, result.errors.join("\n")).toBe(0);
+    expect(result.summary).toContain("| portable | 1 | 0 | 0.00 |");
+  });
+
+  test("reads literal paths and counts the same report twice if supplied twice", () => {
+    const cases = [testcase("selected")];
+    const base = report("base", cases);
+    const literal = report("shard [ab].xml", cases);
+    report("shard a.xml", [testcase("unrelated")]);
+    expect(compare(base, literal).status).toBe(0);
+    const duplicate = compare(base, literal, literal);
+    expect(duplicate.status).toBe(1);
+    expect(duplicate.errors).toEqual([
+      "Extra (1): tests-ts/example.test.ts > example > selected > passed",
+    ]);
+    const pattern = join(root, "shard *.xml");
+    expect(compare(base, pattern).errors.join("\n")).toContain(pattern);
+  });
+
+  test("reports available baseline timings when a group is empty", () => {
+    const file = report("shard", [testcase("present")]);
+    expect(compare("--", file)).toMatchObject({
+      status: 1,
+      errors: ["No baseline reports supplied"],
+    });
+    const result = compare(file, "--");
+    expect(result).toMatchObject({
+      status: 1,
+      errors: ["No candidate reports supplied"],
+    });
+    expect(result.summary).toContain("| shard | 1 | 0 | 1.25 |");
+  });
+
+  test("errors override skipped status in either order and later timings are still reported", () => {
+    const skipped = testcase("mixed", "<skipped/>");
+    const last = report("last", [testcase("passed")]);
+    const base = report("base", [skipped, skipped, testcase("passed")]);
+    const bad = report("part", [
+      testcase("mixed", "<error/><skipped/>"),
+      testcase("mixed", "<skipped/><error/>"),
+    ]);
+    const result = compare(base, bad, last);
+    expect(result.status).toBe(1);
+    expect(result.errors).toContain(
+      "Extra (2): tests-ts/example.test.ts > example > mixed > failed",
+    );
+    expect(result.summary).toContain("| last | 1 | 0 | 1.25 |");
+  });
+
+  test.each([
+    "<testsuite><testcase><failure/></testcase></testsuite>",
+    '<testsuites failures="1"><testcase/></testsuites>',
+    '<testsuites><testsuite errors="1"><testcase/></testsuite></testsuites>',
+  ])("matching failed reports cannot qualify a layout: %s", (contents) => {
+    const file = xml("failed", contents);
+    const result = compare(file, file);
+    expect(result.status).toBe(1);
+    expect(result.errors).toContain(`${file}: test run failed`);
+  });
+
+  test.each([
+    "<testsuite><testcase></testsuite>",
+    "<testsuite><testcase/></testsuite><extra/>",
+    "<testsuite/>",
+    '<testsuite tests="2"><testcase/></testsuite>',
+    '<testsuite tests="1.0"><testcase/></testsuite>',
+    '<testsuite failures="invalid"><testcase/></testsuite>',
+    '<testsuite time="1oops"><testcase/></testsuite>',
+  ])("rejects an invalid report after a valid shard: %s", (contents) => {
+    const first = report("part1", [testcase("kept")]);
+    const file = xml("invalid", contents);
+    expect(compare(first, file, "--", first, file).status).toBe(1);
   });
 });

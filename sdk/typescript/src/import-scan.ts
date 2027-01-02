@@ -1,20 +1,13 @@
+import { nodeErrorCode } from "./record.js";
 import { workbenchArgs } from "./workbench-arguments.js";
-import { createHash } from "node:crypto";
-import { constants } from "node:fs";
-import {
-  lstat,
-  mkdir,
-  mkdtemp,
-  open,
-  readFile,
-  realpath,
-  writeFile,
-} from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { importTargetName } from "./contract-values.js";
+import { lstat, mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { contractHelper } from "./bundled-plugin.js";
 import type { CodexSecurityConfig } from "./config.js";
-import { loadContract, sameCheckedFileDevice } from "./contract.js";
+import { loadContract } from "./contract.js";
 import {
   CodexSecurityError,
   ScanInterruptedError,
@@ -24,25 +17,36 @@ import {
   bindImportedFindings,
   parseImportedFindings,
 } from "./findings-import.js";
+import { pathAncestors } from "./targets.js";
+import { readCheckedFileBytes } from "./prompt-files.js";
 import { ScanResult } from "./result.js";
 import {
-  bundledPluginRoot,
+  recoverScanRegistration,
+  type RegisteredScan,
+} from "./saved-scan-bootstrap.js";
+import {
   cleanupSdkDirectory,
   codexSecurityStateDirectory,
   expandHome,
   pluginMetadata,
   prepareScanRegistrationOutput,
   preparePersistentOutputRoot,
+  publishExclusive,
+  registrationIds,
   requireOutputOutsideRepository,
   requirePrivateOutputDirectory,
   requireSecureOutputAncestry,
+  requireWorkbenchCli,
   resolvePluginPath,
-  resolvePluginPython,
   runWorkbench,
+  scanRegistrationArgs,
   validateOutputDir,
+  writeScanDraft,
   type ProcessEnvironment,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
+import { notify } from "./value.js";
+import { VERSION } from "./version.js";
 
 export interface ImportScanOptions {
   sourcePath: string;
@@ -65,7 +69,7 @@ export interface ImportScanPreview {
 export interface ImportScanDependencies {
   environment?: ProcessEnvironment;
   runWorkbench?: typeof runWorkbench;
-  resolvePluginPython?: typeof resolvePluginPython;
+  onWarning?: (warning: string) => void;
 }
 
 const IMPORT_DESCRIPTION =
@@ -80,41 +84,21 @@ async function readImportSource(
   if (!selected.isFile()) {
     throw new CodexSecurityError("Import source must be a regular file.");
   }
-  for (let parent = dirname(inputPath); ; parent = dirname(parent)) {
+  for (const parent of pathAncestors(dirname(inputPath))) {
     signal?.throwIfAborted();
     if ((await lstat(parent)).isSymbolicLink()) {
       throw new CodexSecurityError(
         "Import source must not traverse directory links. Use the direct filesystem path.",
       );
     }
-    if (dirname(parent) === parent) break;
   }
   const path = join(await realpath(dirname(inputPath)), basename(inputPath));
-  const file = await open(
+  return readCheckedFileBytes(
     path,
-    constants.O_RDONLY |
-      (constants.O_NOFOLLOW ?? 0) |
-      (constants.O_NONBLOCK ?? 0),
+    selected,
+    "Import source must remain the selected regular file.",
+    signal,
   );
-  try {
-    signal?.throwIfAborted();
-    const opened = await file.stat({ bigint: true });
-    const current = await lstat(path, { bigint: true });
-    if (
-      !opened.isFile() ||
-      !current.isFile() ||
-      current.dev !== selected.dev ||
-      current.ino !== selected.ino ||
-      !(await sameCheckedFileDevice(file, { path, metadata: selected }, opened))
-    ) {
-      throw new CodexSecurityError(
-        "Import source must remain the selected regular file.",
-      );
-    }
-    return await file.readFile({ signal });
-  } finally {
-    await file.close();
-  }
 }
 
 /** Save supplied findings through the normal scan completion and indexing flow. */
@@ -130,7 +114,12 @@ export async function importScan(
     join(await realpath(tmpdir()), "codex-security-import-"),
   );
   const workbench = dependencies.runWorkbench ?? runWorkbench;
-  let activeScan: { id: string; options: WorkbenchCommandOptions } | undefined;
+  const cleanup = (dir: string) =>
+    cleanupSdkDirectory(dir).catch((error: unknown) => {
+      const message = `Could not clean up after the Codex Security import: ${errorMessage(error)}`;
+      notify(() => dependencies.onWarning?.(message));
+    });
+  let activeScan: RegisteredScan | undefined;
   let scanDir = "";
   try {
     const pluginRoot = await resolvePluginPath(
@@ -143,11 +132,7 @@ export async function importScan(
       options.format,
       pluginRoot,
     );
-    const helper = (
-      await import(
-        pathToFileURL(join(await bundledPluginRoot(), "mcp/helpers.mjs")).href
-      )
-    ).default;
+    const helper = await contractHelper();
     try {
       helper.parseCurrentFindings(
         findings.map((finding) => {
@@ -167,7 +152,10 @@ export async function importScan(
       );
     }
     signal?.throwIfAborted();
-    await validateOutputDir(options.outputDir, options.archiveExisting);
+    const requestedOutput = await validateOutputDir(
+      options.outputDir,
+      options.archiveExisting,
+    );
     if (options.dryRun) {
       return {
         dryRun: true,
@@ -178,36 +166,44 @@ export async function importScan(
     }
     const plugin = await pluginMetadata(pluginRoot);
     const stateDirectory = codexSecurityStateDirectory(environment);
-    const digest = createHash("sha256")
-      .update(options.format)
-      .update("\0")
-      .update(source)
-      .digest("hex");
+    if (options.config?.pluginPath !== undefined)
+      await requireWorkbenchCli({
+        pluginRoot,
+        environment,
+        protectedRoot: [
+          dirname(inputPath),
+          join(stateDirectory, "imports"),
+          requestedOutput ?? join(stateDirectory, "scans"),
+        ],
+        signal,
+      });
     // A retained input directory is the scan target, independent of the caller's repository.
     const repository = await preparePersistentOutputRoot(
       stateDirectory,
       "imports",
-      `${options.format}-${digest}`,
+      importTargetName(options.format, source),
     );
     requirePrivateOutputDirectory(await lstat(repository), repository);
     await requireSecureOutputAncestry(repository);
-    const sourcePath = join(repository, `source.${options.format}`);
+    const sourceName = `source.${options.format}`;
+    const sourcePath = join(repository, sourceName);
+    const writeSource = (path: string) =>
+      writeFile(path, source, { flag: "wx", mode: 0o600, signal });
+    // Keep partial writes out of the target that concurrent imports snapshot.
+    const staging = await mkdtemp(join(dirname(repository), ".import-"));
     try {
-      await writeFile(sourcePath, source, { flag: "wx", signal });
+      const temporary = join(staging, sourceName);
+      await writeSource(temporary);
+      signal?.throwIfAborted();
+      await publishExclusive(temporary, sourcePath);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (!(await readFile(sourcePath, { signal })).equals(source)) {
+      if (nodeErrorCode(error) !== "EEXIST") throw error;
+      if (!(await readImportSource(sourcePath, signal)).equals(source)) {
         throw new CodexSecurityError("The retained import source has changed.");
       }
+    } finally {
+      await cleanup(staging);
     }
-    const python = await (
-      dependencies.resolvePluginPython ?? resolvePluginPython
-    )({
-      configuredPath: options.config?.pythonPath,
-      environment,
-      protectedRoot: repository,
-      signal,
-    });
     const outputRoot =
       options.outputDir === undefined
         ? await preparePersistentOutputRoot(stateDirectory, "scans", "imports")
@@ -220,23 +216,21 @@ export async function importScan(
       options.archiveExisting,
     );
     const workbenchOptions: WorkbenchCommandOptions = {
-      python,
+      protectedRoot: [repository, scanDir],
       pluginRoot,
       environment: { ...environment, CODEX_SECURITY_STATE_DIR: stateDirectory },
       signal,
       failureMessage: "Could not save the imported scan",
     };
     signal?.throwIfAborted();
-    const registration = await workbench(
+    const requestedScanId = randomUUID();
+    const receipt = await workbench(
       workbenchOptions,
-      workbenchArgs("register-cli-scan", {
-        repository,
-        scanDir,
-        registrationJsonStdin: true,
-        archiveExisting: Boolean(options.archiveExisting),
-        parentScanId: options.parentScanId,
-      }),
+      scanRegistrationArgs(repository, scanDir, options),
       JSON.stringify({
+        scanId: requestedScanId,
+        surface: "cli",
+        packageVersion: VERSION,
         recipe: {
           repository,
           target: { kind: "repository", paths: [] },
@@ -246,18 +240,11 @@ export async function importScan(
           import: { format: options.format, sourcePath },
         },
       }),
-    );
-    const scanId = registration["scanId"];
-    const targetId = registration["targetId"];
-    if (
-      typeof scanId !== "string" ||
-      typeof targetId !== "string" ||
-      registration["scanDir"] !== scanDir
-    ) {
-      throw new CodexSecurityError(
-        "The workbench returned an invalid import scan registration.",
-      );
-    }
+    ).catch((error: unknown) => {
+      activeScan = recoverScanRegistration(workbenchOptions, requestedScanId);
+      throw error;
+    });
+    const { scanId, targetId } = registrationIds(receipt, scanDir, "import");
     activeScan = { id: scanId, options: workbenchOptions };
     signal?.throwIfAborted();
     const bound = bindImportedFindings(
@@ -266,10 +253,11 @@ export async function importScan(
       scanId,
       targetId,
     );
-    const sourceRef = `artifacts/import/source.${options.format}`;
-    await mkdir(join(scanDir, "artifacts", "import"), { recursive: true });
-    await writeFile(join(scanDir, sourceRef), source, { flag: "wx", signal });
-    const documents: Record<string, unknown> = {
+    const sourceRef = `artifacts/import/${sourceName}`;
+    const artifact = join(scanDir, sourceRef);
+    await mkdir(dirname(artifact), { recursive: true, mode: 0o700 });
+    await writeSource(artifact);
+    const documents = {
       "scan-manifest.json": {
         scan: {
           target: { kind: "directory_snapshot" },
@@ -277,6 +265,22 @@ export async function importScan(
             summary: IMPORT_DESCRIPTION,
             runtimeStatus: "imported",
             limitations: [IMPORT_DESCRIPTION],
+          },
+          mode: "repository",
+          reviewState: {
+            surfaces: findings.length
+              ? [
+                  {
+                    id: "import",
+                    label: basename(inputPath),
+                    disposition: "reported",
+                    receiptRefs: [sourceRef],
+                    notes: IMPORT_DESCRIPTION,
+                  },
+                ]
+              : [],
+            explicitExclusions: [],
+            deferred: [],
           },
           extensions: {
             import: {
@@ -288,30 +292,8 @@ export async function importScan(
         },
       },
       "findings.json": { findings: bound },
-      "coverage.json": {
-        inventoryStrategy: "custom",
-        surfaces: findings.length
-          ? [
-              {
-                id: "import",
-                label: basename(inputPath),
-                disposition: "reported",
-                receiptRefs: [sourceRef],
-                notes: IMPORT_DESCRIPTION,
-              },
-            ]
-          : [],
-        explicitExclusions: [],
-        deferred: [],
-      },
     };
-    for (const [name, document] of Object.entries(documents)) {
-      await writeFile(
-        join(scanDir, name),
-        `${JSON.stringify(document, null, 2)}\n`,
-        { flag: "wx", signal },
-      );
-    }
+    await writeScanDraft(scanDir, documents, signal);
     await workbench(
       workbenchOptions,
       workbenchArgs("prepare-scan-completion", { scanId }),
@@ -352,7 +334,7 @@ export async function importScan(
         "fail-scan",
         "--scan-id",
         activeScan.id,
-        `--message=${errorMessage(error).slice(0, 2400)}`,
+        `--message=${errorMessage(error)}`,
       ]).catch(() => undefined);
     }
     if (signal?.aborted) {
@@ -364,6 +346,6 @@ export async function importScan(
     }
     throw error;
   } finally {
-    await cleanupSdkDirectory(workspace);
+    await cleanup(workspace);
   }
 }

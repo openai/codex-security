@@ -8,9 +8,9 @@ import {
 import { findingDetailSchemas } from "../src/finding-detail-schemas.ts";
 
 // Generator-only definitions: canonical runtime validation uses the selected
-// plugin's exported JSON Schemas in AJV and Python, including legacy type arrays.
-function typeArray<T extends z.ZodType>(schema: T, types: string[]): T {
-  z.globalRegistry.add(schema, { ...schema.meta(), type: types });
+// plugin's exported JSON Schemas in AJV, including legacy type arrays.
+function typeArray<T extends z.ZodType>(schema: T): T {
+  z.globalRegistry.add(schema, { ...schema.meta(), legacyTypeArray: true });
   return schema;
 }
 function pattern(source: string) {
@@ -18,7 +18,7 @@ function pattern(source: string) {
 }
 
 const text = z.string().min(1);
-const line = z.number().int().min(1).meta({ maximum: undefined });
+const line = z.int().min(1).meta({ maximum: undefined });
 const {
   textList,
   slug,
@@ -50,15 +50,11 @@ const validation = findingValidation.extend({
   evidence_refs: textList.optional(),
 });
 for (const schema of [findingAssessment, textOrSummary, findingReachability])
-  typeArray(schema, ["string", "object"]);
+  typeArray(schema);
 for (const field of ["status", "disposition", "result"] as const)
-  typeArray(validation.shape[field].unwrap(), ["string", "null"]);
-typeArray(validation.shape.evidence.unwrap(), ["string", "array"]);
-const assessment = typeArray(findingAttackPath.shape.impact.unwrap(), [
-  "string",
-  "object",
-  "null",
-]);
+  typeArray(validation.shape[field].unwrap());
+typeArray(validation.shape.evidence.unwrap());
+const assessment = typeArray(findingAttackPath.shape.impact.unwrap());
 const attackPath = findingAttackPath.extend({
   dataFlow: textOrSummary.optional(),
   data_flow: textOrSummary.optional(),
@@ -95,14 +91,8 @@ const finding = z.looseObject({
     })
     .optional(),
   codeEvidence: z.array(codeEvidence).optional(),
-  code_evidence: typeArray(z.array(legacyCodeEvidence).nullable(), [
-    "array",
-    "null",
-  ]).optional(),
-  rootCause: typeArray(z.union([rootCause, z.string()]), [
-    "object",
-    "string",
-  ]).optional(),
+  code_evidence: typeArray(z.array(legacyCodeEvidence).nullable()).optional(),
+  rootCause: typeArray(z.union([rootCause, z.string()])).optional(),
   root_cause: typeArray(
     z.union([
       z.looseObject({
@@ -115,11 +105,10 @@ const finding = z.looseObject({
       z.string(),
       z.null(),
     ]),
-    ["object", "string", "null"],
   ).optional(),
   remediation: text,
-  validation: typeArray(validation.nullable(), ["object", "null"]).optional(),
-  attackPath: typeArray(attackPath.nullable(), ["object", "null"]).optional(),
+  validation: typeArray(validation.nullable()).optional(),
+  attackPath: typeArray(attackPath.nullable()).optional(),
   remediationTests: textList.optional(),
   preventiveControls: textList.optional(),
   provenance: z.looseObject({ source: text }),
@@ -184,17 +173,35 @@ for (const schema of [markdown, scope])
     additionalProperties: true,
   });
 
+const scanMode = z.enum([
+  "repository",
+  "scoped_path",
+  "diff",
+  "commit",
+  "branch_diff",
+  "working_tree",
+  "deep_repository",
+]);
+
 const scanManifest = z.looseObject({
   documentType: z.literal("codex-security.scan-manifest"),
   schemaVersion: z.literal("1.0"),
   scan: z
     .looseObject({
       id: text,
-      producer: z.looseObject({ name: text, version: text }),
+      producer: z.looseObject({
+        name: text,
+        version: text,
+        instructionDigests: z
+          .array(pattern("^sha256:[0-9a-f]{64}$").max(71))
+          .min(1)
+          .meta({ uniqueItems: true })
+          .optional(),
+      }),
       status: z.enum(["completed", "failed", "canceled", "interrupted"]),
+      warnings: textList.optional(),
       startedAt: timestamp,
       completedAt: timestamp,
-      sealedAt: timestamp,
       target,
       scope: z.looseObject({
         includePaths: strings,
@@ -210,7 +217,15 @@ const scanManifest = z.looseObject({
       hardening: z
         .looseObject({ portfolioPath: z.literal("hardening/hardening.md") })
         .optional(),
-      coverageRef: z.literal("coverage.json"),
+      coverageRef: z.literal("coverage.json").optional(),
+      mode: scanMode.optional(),
+      review: z
+        .looseObject({
+          excludedPaths: strings,
+          deferredCount: z.int().nonnegative().optional(),
+        })
+        .optional(),
+      reviewState: z.record(z.string(), z.unknown()).optional(),
       findingsRef: z.literal("findings.json"),
       artifacts: z
         .array(
@@ -225,35 +240,59 @@ const scanManifest = z.looseObject({
         .min(1),
     })
     .meta({
-      allOf: ["findings.json", "coverage.json"].map((path) => ({
-        properties: {
-          artifacts: {
-            contains: {
-              type: "object",
-              required: ["path"],
-              properties: { path: { const: path } },
+      allOf: [
+        {
+          properties: {
+            artifacts: {
+              contains: {
+                type: "object",
+                required: ["path"],
+                properties: { path: { const: "findings.json" } },
+              },
+              minContains: 1,
+              maxContains: 1,
             },
-            minContains: 1,
-            maxContains: 1,
           },
         },
-      })),
+        {
+          if: { required: ["coverageRef"] },
+          then: {
+            properties: {
+              artifacts: {
+                contains: {
+                  type: "object",
+                  required: ["path"],
+                  properties: { path: { const: "coverage.json" } },
+                },
+                minContains: 1,
+                maxContains: 1,
+              },
+            },
+          },
+          else: { required: ["mode", "review"] },
+        },
+      ],
     }),
+});
+
+// The empty branch always matches. A forbidden sequence matches both branches,
+// so oneOf rejects it. This also works in Zod's JSON Schema importer.
+const sealedDeferredPath = text.meta({
+  oneOf: [
+    {},
+    {
+      type: "string",
+      $comment: "invalidSealedDeferredPath",
+      pattern: String.raw`^(?:/|[A-Za-z]:)|(?:^|/)\.\.(?:/|$)|[\\\x00-\x1f]|[\ud800-\udbff](?![\udc00-\udfff])|(?:^|[^\ud800-\udbff])[\udc00-\udfff]`,
+    },
+  ],
 });
 
 const coverageDocument = z.looseObject({
   documentType: z.literal("codex-security.coverage"),
   schemaVersion: z.literal("1.0"),
   scanId: text,
-  mode: z.enum([
-    "repository",
-    "scoped_path",
-    "diff",
-    "commit",
-    "branch_diff",
-    "working_tree",
-    "deep_repository",
-  ]),
+  mode: scanMode,
   inventoryStrategy: z.enum([
     "repository",
     "scoped_path",
@@ -280,7 +319,7 @@ const coverageDocument = z.looseObject({
     z.looseObject({
       id: text,
       reason: text,
-      paths: textList.optional(),
+      paths: z.array(sealedDeferredPath).optional(),
       surfaceIds: textList.optional(),
     }),
   ),
@@ -295,6 +334,8 @@ const coverageDocument = z.looseObject({
     .optional(),
 });
 
+// Generation only. Metadata adds conditions such as required target identity.
+// Validate sealed documents with the emitted JSON Schemas in sealed-contract.ts.
 export const canonicalSchemaDocuments = {
   "patch-risk-assessment": {
     title: "Patch risk assessment",

@@ -1,13 +1,30 @@
+import type { DeepSession } from "./session-schema.js";
+import {
+  WORKER_DRAFT_TOOL,
+  effectiveWriterSettings,
+  readWriterModel,
+  type WriterUnavailable,
+} from "./worker-writer.js";
 import type { JsonObject as JsonRecord } from "../types.js";
-import { asRecord as record } from "../record.js";
+import type { CyberAccessProgram } from "@openai/codex-sdk";
+import { asRecord as record, isArray, isStringList } from "../record.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface, type Interface } from "node:readline";
 import { createReadStream } from "node:fs";
+import { open } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { version as MCP_APP_VERSION } from "../../package.json";
-import { DeepScanNonRetryableError } from "./errors.js";
+import { DeepScanNonRetryableError, parentPolicyRefusal } from "./errors.js";
 import { executablePathForSpawn } from "../executable-path.js";
-import { isPermissionProfileFallbackWarning } from "../../../scripts/codex_profile.mjs";
+import {
+  isPermissionProfileFallbackWarning,
+  profileConfigOverrides,
+} from "../../../scripts/codex_profile.mjs";
+
+export {
+  createTemporaryProfile,
+  takePrivateProfile,
+} from "./private-profile.js";
 
 /** The stable profile id selected by the worker's raw config overrides. */
 export const DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID =
@@ -32,6 +49,14 @@ export interface DeepScanPermissionProfilePreflightOptions {
   readonly allowOpenAiApiKeyFallback?: boolean;
   /** The injected profile before app-server expands omitted options to null. */
   readonly expectedProfile: Readonly<Record<string, unknown>>;
+  /** Only the Deep Scan executor can apply managed approval settings to exec. */
+  readonly worker?: { model?: string };
+  /** Only discovery workers with a coordinator-bound result directory need this tool. */
+  readonly artifactWriter?: {
+    registration: JsonRecord;
+    profileSettings?: JsonRecord;
+    verifyExecutable: () => Promise<void>;
+  };
   readonly signal: AbortSignal;
   /** Internal SDK helper context changes the wrapper-owned subject label. */
   readonly context?: "helper";
@@ -46,25 +71,243 @@ type PendingRequest = {
 
 type RuntimeConfigReadOptions = Pick<
   DeepScanPermissionProfilePreflightOptions,
-  "codexPath" | "cwd" | "configOverrides" | "env" | "signal" | "context"
+  "codexPath" | "cwd" | "configOverrides" | "env" | "signal"
 > & {
+  readonly context?: PreflightContext;
   readonly commandArgs?: readonly string[];
+  readonly configCwd?: string;
+  /** Full app-server invocation for callers that already constructed its arguments. */
+  readonly appServerArgs?: readonly string[];
   readonly providerConfigOverrides?: readonly string[];
 };
 
+type PreflightContext = "helper" | "parent-config" | "scan-catalog";
+
 /** Read native effective settings, including managed provider requirements, without a turn. */
 export async function readDeepScanRuntimeConfig(
-  options: RuntimeConfigReadOptions,
-): Promise<JsonRecord> {
+  options: RuntimeConfigReadOptions & {
+    readonly plugin?: { marketplacePath: string; pluginName: string };
+  },
+  inspect?: (
+    config: JsonRecord,
+    hasEmptyCatalog: (server: string) => Promise<boolean>,
+  ) => Promise<JsonRecord>,
+): Promise<JsonRecord | undefined> {
   return withPreflightClient(options, async (client) => {
     const response = await client.request("config/read", {
-      cwd: options.cwd,
+      cwd: options.configCwd ?? options.cwd,
       includeLayers: false,
     });
-    const config = record(response.config);
+    let config = record(response.config);
     if (!config) throw malformedPreflightError(options.context);
-    return config;
+    // Portable plugins expose their admitted server names through native discovery.
+    // Preserve native routing if the selected Codex cannot provide that metadata.
+    if (options.plugin) {
+      const detail = await client
+        .request("plugin/read", options.plugin)
+        .catch(() => undefined);
+      options.signal.throwIfAborted();
+      const plugin = record(detail?.plugin);
+      const summary = record(plugin?.summary);
+      const servers = plugin?.mcpServers;
+      if (
+        summary?.installed !== true ||
+        summary.enabled !== true ||
+        !isStringList(servers)
+      )
+        return undefined;
+      config = {
+        ...config,
+        mcp_servers: {
+          ...Object.fromEntries(servers.map((name) => [name, {}])),
+          ...record(config.mcp_servers),
+        },
+      };
+    }
+    if (!inspect) return config;
+    return inspect(config, async (serverName) => {
+      const match = await client
+        .mcpServerStatus(serverName)
+        .catch(() => undefined);
+      options.signal.throwIfAborted();
+      const tools = record(match?.tools);
+      // Native status applies tool filters before it returns the catalog.
+      return (
+        match?.toolsError === null &&
+        tools !== undefined &&
+        Object.keys(tools).length === 0
+      );
+    });
   });
+}
+
+/** Read native origins and ordered layers without starting a thread. */
+export async function readDeepScanRuntimeConfigWithOrigins(
+  options: RuntimeConfigReadOptions,
+): Promise<JsonRecord> {
+  return withPreflightClient(options, (client) =>
+    client.request("config/read", { cwd: options.cwd, includeLayers: true }),
+  );
+}
+
+/** Codex exec can omit the policy code and turn ID from its failure event. */
+export async function workerTurnWasRefused(
+  options: RuntimeConfigReadOptions,
+  threadId: string,
+  failure: { turnId?: string; startedAt: number; message: string },
+): Promise<boolean> {
+  return withPreflightClient(options, async (client) => {
+    const { data } = await client.request("thread/turns/list", {
+      threadId,
+      limit: 1,
+    });
+    const turn = Array.isArray(data) ? record(data[0]) : undefined;
+    if (turn?.status !== "failed") return false;
+    // A resumed thread may still show the previous failed attempt.
+    if (
+      failure.turnId !== undefined
+        ? turn.id !== failure.turnId
+        : typeof turn.startedAt !== "number" ||
+          turn.startedAt < failure.startedAt
+    )
+      return false;
+    const error = record(turn.error);
+    if (error?.message !== failure.message) return false;
+    return (
+      error.codexErrorInfo === "cyberPolicy" ||
+      error.codexErrorInfo === "bioPolicy" ||
+      error.codexErrorInfo === "inferenceHookDenied" ||
+      // Native token refresh failed. A generic HTTP 401 has httpConnectionFailed.
+      error.codexErrorInfo === "unauthorized" ||
+      error.codexErrorInfo === "misalignmentPolicyViolation"
+    );
+  });
+}
+
+export interface DeepScanParentTurn {
+  readonly threadId: string;
+  readonly turnId: string;
+}
+
+/** Read the program and monitor the outcome of the exact turn that invoked the plugin. */
+export async function readDeepScanParentTurn(
+  options: RuntimeConfigReadOptions & {
+    readonly parentTurn: DeepScanParentTurn;
+    readonly watchRefusal?: boolean;
+  },
+) {
+  return withPreflightClient(options, async (client) => {
+    let response: JsonRecord;
+    try {
+      response = await client.request("thread/read", {
+        threadId: options.parentTurn.threadId,
+        includeTurns: false,
+      });
+    } catch (error) {
+      const nativeError = record(
+        error instanceof Error ? error.cause : undefined,
+      );
+      // Ephemeral parent threads have no persisted rollout for this separate client.
+      if (
+        nativeError?.code === -32600 &&
+        nativeError.message ===
+          `thread not loaded: ${options.parentTurn.threadId}`
+      )
+        return undefined;
+      throw error;
+    }
+    const thread = record(response.thread);
+    if (
+      thread?.id !== options.parentTurn.threadId ||
+      typeof thread.path !== "string"
+    )
+      return undefined;
+    return readParentRollout(
+      thread.path,
+      options.parentTurn,
+      options.watchRefusal,
+    );
+  });
+}
+
+async function readParentRollout(
+  path: string,
+  { threadId, turnId }: DeepScanParentTurn,
+  watchRefusal = false,
+) {
+  let position = 0;
+  let identity: string | undefined;
+  let replaying = false;
+  let context: JsonRecord | undefined;
+  let outcome: Promise<string | undefined> | undefined;
+
+  async function refresh(initial = false) {
+    let file;
+    try {
+      file = await open(path, "r");
+      const { dev, ino, size } = await file.stat();
+      const id = `${dev}:${ino}`;
+      identity ??= id;
+      // Never apply an offset or a turn context to a replacement log.
+      if (identity !== id || size < position) return;
+      let incomplete = false;
+      let malformed: unknown;
+      if (size > position)
+        for await (const line of file.readLines({
+          start: position,
+          end: size - 1,
+          autoClose: false,
+        })) {
+          if (!line.trim()) continue;
+          let entry;
+          try {
+            entry = record(JSON.parse(line));
+            incomplete = false;
+          } catch (error) {
+            if (initial && !context) malformed ??= error;
+            incomplete = true;
+            continue;
+          }
+          const payload = record(entry?.payload);
+          if (entry?.type === "session_meta")
+            replaying = payload?.id !== threadId;
+          if (payload?.turn_id !== turnId) continue;
+          if (entry?.type === "event_msg" && payload.type === "task_started")
+            replaying = false;
+          if (replaying) continue;
+          if (entry?.type === "turn_context") {
+            context ??= payload;
+            if (!watchRefusal) return;
+          }
+          if (!context || !watchRefusal || entry?.type !== "event_msg")
+            continue;
+          if (payload.type === "task_complete")
+            return parentPolicyRefusal(payload.error);
+          if (payload.type === "turn_aborted") return;
+        }
+      // Older rows can be damaged while the exact initiating turn is intact.
+      if (malformed && !context) throw malformed;
+      // Retry a partial tail, but keep inspecting records after a damaged line.
+      if (!incomplete) position = size;
+    } catch (error) {
+      if (initial && !context) throw error;
+    } finally {
+      await file?.close();
+    }
+    // Share reads across workers. Only terminal records keep a cached outcome.
+    outcome = undefined;
+  }
+
+  outcome = refresh(true);
+  await outcome;
+  const program = context?.cyber_access_program;
+  return {
+    // Only a matching turn can tell us the host left selection to the server.
+    useServerDefault: context !== undefined && program == null,
+    cyberAccessProgram:
+      typeof program === "string" ? (program as CyberAccessProgram) : undefined,
+    readRefusal: watchRefusal ? () => (outcome ??= refresh()) : undefined,
+  };
 }
 
 /** Persist the owning session and obtain native permissions without a model turn. */
@@ -72,12 +315,7 @@ export async function prepareCliDeepScanSession(
   options: RuntimeConfigReadOptions & {
     prompt: string;
   },
-): Promise<{
-  threadId: string;
-  model: string;
-  reasoningEffort?: string;
-  permissionProfile: unknown;
-}> {
+): Promise<DeepSession> {
   return withPreflightClient(options, async (client) => {
     const response = await client.request("thread/start", {
       cwd: options.cwd,
@@ -150,52 +388,178 @@ export async function prepareCliDeepScanSession(
  */
 export async function preflightDeepScanWorkerPermissionProfile(
   options: DeepScanPermissionProfilePreflightOptions,
-): Promise<{ useOpenAiApiKey: boolean }> {
-  return withPreflightClient(options, async (client) => {
+): Promise<{
+  useOpenAiApiKey: boolean;
+  hasDaybreakSetting: boolean;
+  mcpServerNames: string[];
+  writerUnavailable?: WriterUnavailable;
+  approvals?: WorkerApprovals;
+}> {
+  const writer = options.artifactWriter;
+  const probe = writer ? withWriter(options, writer.registration) : options;
+  return withPreflightClient(probe, async (client) => {
     const configResponse = await client.request("config/read", {
       cwd: options.cwd,
-      includeLayers: false,
+      includeLayers: !!writer,
     });
-    const catalog = await client.readPermissionProfileCatalog(options.cwd);
-    const matchingEntries = catalog.filter(
-      (entry) => entry.id === DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
-    );
-    if (matchingEntries.length !== 1)
-      throw malformedPreflightError(options.context);
-    const catalogEntry = matchingEntries[0];
-    const requirementsResponse =
-      catalogEntry.allowed === true
-        ? undefined
-        : await client.readConfigRequirementsForClassification();
-    verifyPreflightResult(
+    if (!(await client.workerProfileAllowed(options.cwd))) {
+      const requirements =
+        await client.readConfigRequirementsForClassification();
+      throw existingAllowlistExcludesProfile(requirements)
+        ? disallowedProfileAllowlistError(options.context)
+        : managedPolicyRejectedError(options.context);
+    }
+    const config = verifiedWorkerConfig(options, configResponse);
+    const model =
+      options.worker?.model ||
+      (typeof config.model === "string" ? config.model : undefined);
+    const approvals =
+      options.worker &&
+      workerApprovals(
+        await client.request("configRequirements/read"),
+        config.approvals_reviewer,
+        model,
+      );
+    const writerUnavailable = await checkWorkerWriter(
+      client,
       options,
       configResponse,
-      catalogEntry,
-      requirementsResponse,
+      model,
     );
-    if (
-      !options.allowOpenAiApiKeyFallback ||
-      record(configResponse.config)?.forced_login_method === "chatgpt"
-    ) {
-      return { useOpenAiApiKey: false };
-    }
-    // Reuse Codex's selected credential store, including keyring, instead of
-    // interpreting auth.json here. Custom provider auth is loaded privately by exec.
-    const account = await client.request("account/read", {
-      refreshToken: false,
-    });
+    // Let Codex check its selected credential store, including the keyring.
+    const account =
+      !writerUnavailable &&
+      options.allowOpenAiApiKeyFallback &&
+      config.forced_login_method !== "chatgpt"
+        ? await client.request("account/read", { refreshToken: false })
+        : undefined;
     return {
+      approvals,
+      hasDaybreakSetting:
+        config.daybreak != null ||
+        record(config.features)?.cli_daybreak != null,
+      mcpServerNames: Object.keys(record(config.mcp_servers) ?? {}),
+      writerUnavailable,
       useOpenAiApiKey:
-        account.requiresOpenaiAuth === true && account.account === null,
+        account?.requiresOpenaiAuth === true && account.account === null,
     };
   });
 }
 
-async function withPreflightClient<T>(
+type WorkerApprovals =
+  | { approval_policy: "never"; approvals_reviewer?: unknown }
+  | { approval_policy: "on-request"; approvals_reviewer: "user" };
+
+function requirementList(value: unknown): unknown[] | undefined {
+  if (value == null) return;
+  if (!isArray(value)) throw malformedPreflightError();
+  return value;
+}
+
+function workerApprovals(
+  response: JsonRecord,
+  reviewer: unknown,
+  model: string | undefined,
+): WorkerApprovals {
+  // config/read can echo the requested settings before Codex applies requirements.
+  const requirements = record(response.requirements);
+  if (!requirements && response.requirements !== null)
+    throw malformedPreflightError();
+  const policies = requirementList(requirements?.allowedApprovalPolicies);
+  const reviewers = requirementList(requirements?.allowedApprovalsReviewers);
+  const requiredModels = requirementList(
+    record(requirements?.autoReview)?.requiredOnModels,
+  );
+  if (!policies || policies.includes("never")) {
+    if (reviewers?.length && !reviewers.includes(reviewer))
+      return { approval_policy: "never", approvals_reviewer: reviewers[0] };
+    return { approval_policy: "never" };
+  }
+
+  // Non-interactive exec denies user requests. Pin that reviewer even on resume.
+  // Native auto-review rules match the model without its provider prefix.
+  const modelAllowsUser =
+    !requiredModels?.length ||
+    (model && !requiredModels.includes(model.replace(/^[\w-]+\//u, "")));
+  if (
+    policies.includes("on-request") &&
+    (reviewers == null || reviewers.includes("user")) &&
+    modelAllowsUser
+  )
+    return { approval_policy: "on-request", approvals_reviewer: "user" };
+  throw new DeepScanNonRetryableError(
+    "Deep Scan cannot start a read-only worker under the managed approval settings. " +
+      'Workers need approval_policy="never" or "on-request" with approvals_reviewer="user" so execution cannot approve extra permissions. ' +
+      `Allowed policies: ${JSON.stringify(policies)}. ` +
+      (reviewers ? `Allowed reviewers: ${JSON.stringify(reviewers)}. ` : "") +
+      (modelAllowsUser
+        ? ""
+        : "Could not confirm that the model permits user review. ") +
+      "Ask your Codex administrator to review these settings or use a Standard scan.",
+  );
+}
+
+function withWriter(
+  options: RuntimeConfigReadOptions,
+  registration: JsonRecord,
+) {
+  const mcp_servers = { cs_artifacts: registration };
+  return {
+    ...options,
+    configOverrides: [
+      ...options.configOverrides,
+      ...profileConfigOverrides({ mcp_servers }),
+    ],
+  };
+}
+
+async function checkWorkerWriter(
+  client: AppServerPreflightClient,
+  options: DeepScanPermissionProfilePreflightOptions,
+  response: JsonRecord,
+  model: string | undefined,
+) {
+  const writer = options.artifactWriter;
+  if (!writer) return;
+  options.signal.throwIfAborted();
+  const { filters, unavailable } = await effectiveWriterSettings(
+    response,
+    writer.profileSettings,
+    () => readWriterModel(options, model),
+  );
+  if (unavailable) return unavailable;
+  if (!Object.keys(filters).length) return checkWriterCatalog(client);
+
+  // Threadless status uses global config. Replay scoped filters only for the probe.
+  await writer.verifyExecutable();
+  return withPreflightClient(
+    withWriter(options, { ...writer.registration, ...filters }),
+    checkWriterCatalog,
+  );
+}
+
+async function checkWriterCatalog(
+  client: AppServerPreflightClient,
+): Promise<WriterUnavailable | undefined> {
+  const writer = await client.mcpServerStatus("cs_artifacts");
+  if (typeof writer?.toolsError === "string")
+    throw new Error(
+      `Deep Scan could not load cs_artifacts tools: ${writer.toolsError}`,
+    );
+  const tools = record(writer?.tools);
+  if (writer && !tools)
+    throw new Error("Codex returned an invalid cs_artifacts tool catalog.");
+  return tools && Object.hasOwn(tools, WORKER_DRAFT_TOOL)
+    ? undefined
+    : "missing";
+}
+
+export async function withPreflightClient<T>(
   options: RuntimeConfigReadOptions,
   operation: (client: AppServerPreflightClient) => Promise<T>,
 ): Promise<T> {
-  if (options.signal.aborted) throw abortError(options.signal.reason);
+  if (options.signal.aborted)
+    throw abortError(options.signal.reason, options.context);
   const client = new AppServerPreflightClient(options);
   try {
     await client.initialize();
@@ -228,24 +592,26 @@ class AppServerPreflightClient {
   private childClosed = false;
   private readonly removeAbortListener: () => void;
   private readonly onStdioError = (error: Error): void => {
-    const failure = codexExecutableStdioError(
-      this.options.codexPath,
-      this.options.context,
-    );
+    const failure = codexExecutableStdioError(this.options);
     failure.message += "\n" + error.message;
     this.fail(failure);
   };
 
   constructor(private readonly options: RuntimeConfigReadOptions) {
-    const args: string[] = [...(options.commandArgs ?? [])];
-    for (const override of options.configOverrides) {
-      args.push("--config", override);
+    const args: string[] = [
+      ...(options.appServerArgs ?? options.commandArgs ?? []),
+    ];
+    if (options.appServerArgs === undefined) {
+      for (const override of options.configOverrides) {
+        args.push("--config", override);
+      }
+      // App-server loads credential-free metadata; exec reads private provider profiles.
+      for (const override of options.providerConfigOverrides ?? []) {
+        args.push("--config", override);
+      }
+      args.push("app-server", "--stdio");
+      if (options.configCwd !== undefined) args.push("--cd", options.configCwd);
     }
-    // App-server loads credential-free metadata; exec reads private provider profiles.
-    for (const override of options.providerConfigOverrides ?? []) {
-      args.push("--config", override);
-    }
-    args.push("app-server", "--stdio");
 
     this.child = spawn(executablePathForSpawn(options.codexPath), args, {
       cwd: options.cwd,
@@ -259,7 +625,7 @@ class AppServerPreflightClient {
         resolve();
       });
     });
-    this.child.stderr.on("data", (chunk) => this.stderr.push(chunk));
+    this.child.stderr.on("data", (chunk: Buffer) => this.stderr.push(chunk));
     this.stdoutLines = createInterface({
       input: this.child.stdout,
       crlfDelay: Infinity,
@@ -268,25 +634,16 @@ class AppServerPreflightClient {
     this.stdoutLines.on("error", this.onStdioError);
     this.child.stdin.on("error", this.onStdioError);
     this.child.on("error", (error) => {
-      this.fail(
-        codexExecutableStartError(options.codexPath, error, options.context),
-      );
+      this.fail(codexExecutableStartError(options, error));
     });
     this.child.on("close", (code, signal) => {
       if (!this.closed) {
-        this.fail(
-          codexExecutableExitError(
-            options.codexPath,
-            code,
-            signal,
-            options.context,
-          ),
-        );
+        this.fail(codexExecutableExitError(options, code, signal));
       }
     });
 
     const onAbort = () => {
-      this.fail(abortError(options.signal.reason));
+      this.fail(abortError(options.signal.reason, options.context));
       this.stopChild();
     };
     options.signal.addEventListener("abort", onAbort, { once: true });
@@ -311,8 +668,20 @@ class AppServerPreflightClient {
     this.write({ jsonrpc: "2.0", method: "initialized", params: {} });
   }
 
-  async readPermissionProfileCatalog(cwd: string): Promise<JsonRecord[]> {
-    const entries: JsonRecord[] = [];
+  async mcpServerStatus(serverName: string): Promise<JsonRecord | undefined> {
+    const result = await this.request("mcpServerStatus/list", {
+      serverName,
+      detail: "toolsAndAuthOnly",
+    });
+    // Confirm availability before cleanup, which can outlast the discovery deadline.
+    this.options.signal.throwIfAborted();
+    if (!Array.isArray(result.data))
+      throw malformedPreflightError(this.options.context);
+    return result.data.map(record).find((entry) => entry?.name === serverName);
+  }
+
+  async workerProfileAllowed(cwd: string): Promise<boolean> {
+    const matches: boolean[] = [];
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
 
@@ -333,11 +702,12 @@ class AppServerPreflightClient {
         }
         if (typeof entry.allowed !== "boolean")
           throw malformedPreflightError(this.options.context);
-        entries.push(entry);
+        if (entry.id === DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID)
+          matches.push(entry.allowed);
       }
 
       const nextCursor = result.nextCursor;
-      if (nextCursor === null) return entries;
+      if (nextCursor === null) break;
       if (
         typeof nextCursor !== "string" ||
         nextCursor.length === 0 ||
@@ -348,6 +718,9 @@ class AppServerPreflightClient {
       seenCursors.add(nextCursor);
       cursor = nextCursor;
     }
+    if (matches.length !== 1)
+      throw malformedPreflightError(this.options.context);
+    return matches[0];
   }
 
   /**
@@ -404,9 +777,7 @@ class AppServerPreflightClient {
 
   private write(message: JsonRecord): void {
     if (!this.child.stdin.writable) {
-      this.fail(
-        codexExecutableStdioError(this.options.codexPath, this.options.context),
-      );
+      this.fail(codexExecutableStdioError(this.options));
       return;
     }
     this.child.stdin.write(`${JSON.stringify(message)}\n`, (error) => {
@@ -442,12 +813,7 @@ class AppServerPreflightClient {
     this.pending = undefined;
     if (message.error !== undefined) {
       pending.reject(
-        jsonRpcPreflightError(
-          this.options.codexPath,
-          pending.method,
-          message.error,
-          this.options.context,
-        ),
+        jsonRpcPreflightError(this.options, pending.method, message.error),
       );
       return;
     }
@@ -475,29 +841,16 @@ class AppServerPreflightClient {
   }
 }
 
-function verifyPreflightResult(
+function verifiedWorkerConfig(
   options: DeepScanPermissionProfilePreflightOptions,
   configResponse: JsonRecord,
-  catalogEntry: JsonRecord,
-  requirementsResponse: JsonRecord | undefined,
-): void {
-  if (catalogEntry.allowed !== true) {
-    throw existingAllowlistExcludesProfile(requirementsResponse)
-      ? disallowedProfileAllowlistError(options.context)
-      : managedPolicyRejectedError(options.context);
-  }
-
+): JsonRecord {
   const config = record(configResponse.config);
   const permissions = record(config?.permissions);
-  const actualProfile = permissions
-    ? record(permissions[DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID])
-    : undefined;
-  if (
-    !config ||
-    !permissions ||
-    !actualProfile ||
-    typeof config.default_permissions !== "string"
-  )
+  const actualProfile = record(
+    permissions?.[DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID],
+  );
+  if (!actualProfile || typeof config?.default_permissions !== "string")
     throw malformedPreflightError(options.context);
 
   if (config.default_permissions !== DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID) {
@@ -509,20 +862,19 @@ function verifyPreflightResult(
   if (!isDeepStrictEqual(actualWithoutDescription, expectedProfile)) {
     throw profileCollisionError(options.context);
   }
+  return config;
 }
 
 function existingAllowlistExcludesProfile(
   response: JsonRecord | undefined,
 ): boolean {
   if (!response || !Object.hasOwn(response, "requirements")) return false;
-  if (response.requirements === null) return false;
   const requirements = record(response.requirements);
   if (
     !requirements ||
     !Object.hasOwn(requirements, "allowedPermissionProfiles")
   )
     return false;
-  if (requirements.allowedPermissionProfiles === null) return false;
   const allowlist = record(requirements.allowedPermissionProfiles);
   if (!allowlist) return false;
   if (Object.values(allowlist).some((value) => typeof value !== "boolean"))
@@ -592,161 +944,156 @@ function profileCollisionError(context?: "helper"): DeepScanNonRetryableError {
   );
 }
 
-function malformedPreflightError(context?: "helper"): Error {
+function failedOperation(context?: PreflightContext): string {
+  if (context === "scan-catalog")
+    return "Could not read the scan model catalog";
+  return context === "parent-config"
+    ? "Could not read the Deep Scan parent configuration"
+    : `${subject(context)} cannot safely verify its read-only worker permission profile`;
+}
+
+function malformedPreflightError(context?: PreflightContext): Error {
   return new Error(
-    `${subject(context)} cannot safely verify its read-only worker permission profile with this Codex configuration. ${subject(context)} did not run.`,
+    context === "parent-config" || context === "scan-catalog"
+      ? `${failedOperation(context)}. Codex returned an invalid app-server response.`
+      : `${failedOperation(context)} with this Codex configuration. ${subject(context)} did not run.`,
   );
 }
 
-function unsupportedCodexApiError(
-  codexPath: string,
-  api: string,
-  context?: "helper",
-): DeepScanNonRetryableError {
-  return new DeepScanNonRetryableError(
-    subject(context) +
-      " cannot safely verify its read-only worker permission profile because " +
-      "the selected Codex executable " +
-      JSON.stringify(codexPath) +
-      " does not support the required " +
-      JSON.stringify(api) +
-      " API. " +
-      "Update the Codex installation at that path " +
-      "(the desktop app if it is bundled, otherwise the selected CLI) and retry." +
-      " " +
-      subject(context) +
-      " did not run.",
-  );
+function executableFailurePrefix(options: RuntimeConfigReadOptions): string {
+  return `${failedOperation(options.context)} because the selected Codex executable ${JSON.stringify(options.codexPath)}`;
 }
 
 function jsonRpcPreflightError(
-  codexPath: string,
+  options: RuntimeConfigReadOptions,
   method: string,
   value: unknown,
-  context?: "helper",
 ): Error {
   const error = record(value);
   const code =
     typeof error?.code === "number" && Number.isFinite(error.code)
       ? error.code
       : undefined;
-  if (code === -32601) {
-    const failure = unsupportedCodexApiError(codexPath, method, context);
-    if (typeof error?.message === "string")
-      failure.message += "\n" + error.message;
-    return failure;
-  }
-  return new Error(
-    subject(context) +
-      " cannot safely verify its read-only worker permission profile because " +
-      "the selected Codex executable " +
-      JSON.stringify(codexPath) +
-      " returned an error for " +
-      JSON.stringify(method) +
-      (code === undefined ? "" : " (JSON-RPC code " + code + ")") +
-      ". Check the Codex configuration and retry. " +
-      subject(context) +
-      " did not run." +
-      (typeof error?.message === "string" ? "\n" + error.message : ""),
+  const api = JSON.stringify(method);
+  const prefix = executableFailurePrefix(options);
+  const message =
+    typeof error?.message === "string" ? error.message : undefined;
+  const suffix =
+    `${subject(options.context)} did not run.` +
+    (message === undefined ? "" : "\n" + message);
+  if (code === -32601)
+    return new DeepScanNonRetryableError(
+      `${prefix} does not support the required ${api} API. Update the Codex installation at that path (the desktop app if it is bundled, otherwise the selected CLI) and retry. ${suffix}`,
+    );
+  const detail = code === undefined ? "" : ` (JSON-RPC code ${code})`;
+  const configError =
+    method === "config/read" && code === -32603 ? (message ?? "") : "";
+  const typeMismatch = configError.startsWith(
+    "invalid configuration: invalid type: ",
+  );
+  const duplicateKey =
+    /^failed to read configuration layers: .+:\d+:\d+: duplicate key$/u.test(
+      configError,
+    );
+  const advice = typeMismatch
+    ? "Check the setting's type against the selected Codex version. Update that installation if the setting requires a newer version."
+    : "Check the Codex configuration and retry.";
+  const Failure =
+    typeMismatch || duplicateKey ? DeepScanNonRetryableError : Error;
+  return new Failure(
+    `${prefix} returned an error for ${api}${detail}. ${advice} ${suffix}`,
+    { cause: value },
   );
 }
 
 function codexExecutableStartError(
-  codexPath: string,
+  options: RuntimeConfigReadOptions,
   error: Error,
-  context?: "helper",
 ): Error {
-  const value = "code" in error ? error.code : undefined;
-  const code =
-    typeof value === "string" && /^[A-Z0-9_]+$/u.test(value)
-      ? value
-      : undefined;
-  const codeDetail = code === undefined ? "" : " (" + code + ")";
-  return new Error(
-    codexExecutableFailureMessage(
-      codexPath,
-      "could not start" + codeDetail,
-      context,
-    ) +
-      "\n" +
-      error.message,
-    { cause: error },
+  const code = "code" in error ? error.code : undefined;
+  const codeDetail =
+    typeof code === "string" && /^[A-Z0-9_]+$/u.test(code) ? ` (${code})` : "";
+  const message = codexExecutableFailureMessage(
+    options,
+    "could not start" + codeDetail,
   );
+  return new Error(message + "\n" + error.message, { cause: error });
 }
 
 function codexExecutableExitError(
-  codexPath: string,
+  options: RuntimeConfigReadOptions,
   code: number | null,
   signal: NodeJS.Signals | null,
-  context?: "helper",
 ): Error {
+  const operation =
+    options.context === "parent-config" || options.context === "scan-catalog"
+      ? "the configuration read"
+      : "permission-profile verification";
   const detail =
     code !== null
-      ? "exited before permission-profile verification completed with code " +
-        code
+      ? `exited before ${operation} completed with code ${code}`
       : signal !== null
-        ? "was terminated before permission-profile verification completed by signal " +
-          signal
-        : "exited before permission-profile verification completed";
-  return new Error(codexExecutableFailureMessage(codexPath, detail, context));
+        ? `was terminated before ${operation} completed by signal ${signal}`
+        : `exited before ${operation} completed`;
+  return new Error(codexExecutableFailureMessage(options, detail));
 }
 
-function codexExecutableStdioError(
-  codexPath: string,
-  context?: "helper",
-): Error {
+function codexExecutableStdioError(options: RuntimeConfigReadOptions): Error {
   return new Error(
     codexExecutableFailureMessage(
-      codexPath,
+      options,
       "could not exchange app-server JSON-RPC over stdio",
-      context,
     ),
   );
 }
 
 function codexExecutableFailureMessage(
-  codexPath: string,
+  options: RuntimeConfigReadOptions,
   detail: string,
-  context?: "helper",
 ): string {
-  return (
-    subject(context) +
-    " cannot safely verify its read-only worker permission profile because " +
-    "the selected Codex executable " +
-    JSON.stringify(codexPath) +
-    " " +
-    detail +
-    ". " +
-    "Check that the named executable runs with --version, and check CODEX_CLI_PATH/PATH, then retry." +
-    " " +
-    subject(context) +
-    " did not run."
-  );
+  const { context, codexPath } = options;
+  if (context === "parent-config" || context === "scan-catalog")
+    return `${failedOperation(context)}. Codex executable ${JSON.stringify(codexPath)} ${detail}.`;
+  return `${executableFailurePrefix(options)} ${detail}. Check that the named executable runs with --version, and check CODEX_CLI_PATH/PATH, then retry. ${subject(context)} did not run.`;
 }
 
-/**
- * Recognize the precise late startup warning emitted when requirements reject
- * the selected Deep Scan profile. This is defense in depth for the accepted
- * preflight-to-exec race: stopping and discarding output cannot undo work that
- * the runtime may already have started under the fallback profile.
- */
+/** Stop on a late policy change before accepting output. This cannot undo
+ * work that may already have started under the fallback profile. */
 export function deepScanPermissionProfileFallbackError(
   message: unknown,
+  approvals?: WorkerApprovals,
 ): DeepScanNonRetryableError | undefined {
-  if (typeof message !== "string") return undefined;
+  if (typeof message !== "string") return;
   if (
-    !isPermissionProfileFallbackWarning(
+    isPermissionProfileFallbackWarning(
       message,
       DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
     )
   )
-    return undefined;
+    return new DeepScanNonRetryableError(
+      `Deep Scan stopped a worker because organization policy rejected the required \`${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID}\` permission profile after the turn started. The worker was stopped and its results were discarded. Ask your Codex administrator to define this read-only stub in a normal config layer:\n\n[permissions.${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID}]\nextends = ":read-only"\n\nand add this entry to your existing allowlist in requirements.toml:\n\n[allowed_permission_profiles]\n${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID} = true\n${message}`,
+    );
+  if (!approvals) return;
+  const fallback =
+    /^Configured value for `(approval_policy|approvals_reviewer)` is disallowed by requirements; falling back to required value (.+?)\. Details: /u.exec(
+      message,
+    );
+  if (!fallback) return;
+  const [, field, value] = fallback;
+  if (field === "approval_policy" && value === "Never") return;
+  if (
+    field === "approvals_reviewer" &&
+    (approvals.approval_policy === "never" || value === "User")
+  )
+    return;
   return new DeepScanNonRetryableError(
-    `Deep Scan stopped a worker because organization policy rejected the required \`${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID}\` permission profile after the turn started. The worker was stopped and its results were discarded. Ask your Codex administrator to define this read-only stub in a normal config layer:\n\n[permissions.${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID}]\nextends = ":read-only"\n\nand add this entry to your existing allowlist in requirements.toml:\n\n[allowed_permission_profiles]\n${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID} = true\n${message}`,
+    "Deep Scan stopped a worker and discarded its results because managed approval settings changed after preflight. Check the approval policy and reviewer with your Codex administrator.\n" +
+      message,
   );
 }
 
-function subject(context?: "helper"): string {
+function subject(context?: PreflightContext): string {
+  if (context === "scan-catalog") return "The scan";
   return context === "helper" ? "Read-only Codex helper" : "Deep Scan";
 }
 
@@ -754,10 +1101,14 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
 }
 
-function abortError(reason: unknown): Error {
+function abortError(reason: unknown, context?: PreflightContext): Error {
   if (reason instanceof Error) return reason;
   return new DOMException(
-    "Deep Scan worker permission profile preflight aborted.",
+    context === "scan-catalog"
+      ? "Scan model catalog read aborted."
+      : context === "parent-config"
+        ? "Deep Scan parent configuration read aborted."
+        : "Deep Scan worker permission profile preflight aborted.",
     "AbortError",
   );
 }

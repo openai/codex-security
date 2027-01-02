@@ -1,7 +1,50 @@
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { delimiter, dirname, join } from "node:path";
+import {
+  definedEnvironment,
+  isHostCredential,
+} from "./multi-pass/environment.js";
 import { PluginBootstrapError } from "./errors.js";
+import { campaignExecutable } from "./trusted-executable.js";
+
+export {
+  definedEnvironment,
+  localToolEnvironment,
+} from "./multi-pass/environment.js";
+
+/** Bind the native launch after the packaged SDK tools have been added to PATH. */
+export async function nativeCodexLaunch(
+  command: string,
+  inherited?: Record<string, string>,
+) {
+  const environment = inherited
+    ? bundledCodexSdkEnvironment(command, definedEnvironment(inherited))
+    : Object.keys(process.env).some(isHostCredential)
+      ? definedEnvironment(process.env)
+      : undefined;
+  const campaign = campaignExecutable(command, environment ?? process.env);
+  if (!campaign) return { command, environment };
+  const selected = await campaign;
+  return {
+    command: selected.executable,
+    environment: definedEnvironment({
+      ...selected.environment,
+      CODEX_CLI_PATH: selected.executable,
+    }),
+  };
+}
+
+export function isBundledExecutable(command: string): boolean {
+  try {
+    return (
+      realpathSync.native(command) ===
+      realpathSync.native(resolveBundledCodexExecutable())
+    );
+  } catch {
+    return false; // An installation may supply only an external launcher.
+  }
+}
 
 export function bundledCodexSdkEnvironment(
   command: string,
@@ -11,7 +54,7 @@ export function bundledCodexSdkEnvironment(
   let toolsDirectory: string;
   try {
     toolsDirectory = join(
-      dirname(realpathSync.native(dirname(command))),
+      dirname(dirname(realpathSync.native(command))),
       "codex-path",
     );
     if (!statSync(toolsDirectory).isDirectory()) return environment;

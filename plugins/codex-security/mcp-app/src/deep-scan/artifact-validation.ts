@@ -1,90 +1,105 @@
+import { createHash } from "node:crypto";
+import { dirname, join, posix, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { dirname, relative, sep } from "node:path";
+import { workerAttemptsPath } from "../workbench/worker-archives.js";
+import { asRecord } from "../record.js";
 import type { JsonObject } from "../types.js";
-import { artifactSchemaDocuments } from "../artifact-contracts.js";
-import { projectArtifactToolSchema } from "../artifact-schema-loader.js";
+import { artifactSource, type WorkerFindingScope } from "../artifact-io.js";
 import {
+  validateRetainedCoverage,
+  validateWorkerReport,
+} from "../coverage-publication.js";
+import {
+  buildFindings,
+  recordedScanReceipts,
   parsePersistedScanDraft,
-  preserveFindingDetails,
-  saveScanDraftCheckpoint,
-  scanFindingIdentity,
+  scanDraftInputSchema,
+  retainRecordedReceiptOwnership,
+  workerCoverageReceiptLocation,
   validateFindingSemantics,
   type ScanDraftInput,
 } from "../artifact-scan-draft.js";
-import {
-  readJsonObject,
-  requireRegularFile,
-  writeJsonAtomic,
-} from "./artifacts.js";
+import { readJsonObject } from "./artifacts.js";
 import type { DeepScanArtifacts } from "./artifacts.js";
+import { errorMessage } from "./errors.js";
+import type { AcceptedDiscovery } from "./worker-runner.js";
 
-export type DeepReductionInput = Omit<ScanDraftInput, "coverage">;
-export const deepReductionInputSchema = projectArtifactToolSchema(
-  artifactSchemaDocuments["tools/deep-reducer"].$defs.reductionInput,
-);
+type Finding = ScanDraftInput["findings"][number];
+const publicationIdentitySchema =
+  scanDraftInputSchema.shape.findings.element.shape.identity;
 
-export interface DeepReductionSources {
-  discoveries: { workerId: string; result: DeepReductionInput }[];
-  previous: DeepReductionInput | null;
+export type ScanUnion = Omit<ScanDraftInput, "reviewState"> & {
+  /** Host-owned accepted coverage, omitted from the legacy persisted reducer format. */
+  sourceCoverage?: ScanDraftInput["reviewState"];
+};
+const aggregateSchema = scanDraftInputSchema.omit({ reviewState: true });
+
+function publicationIdentity(finding: Finding) {
+  return publicationIdentitySchema.safeParse(
+    finding.provenance.deepScanPublicationIdentity,
+  ).data;
 }
 
-export interface ReducerArtifactValidation {
-  newFindings: number;
-  result: DeepReductionInput;
-}
-
-/** Reduction combines findings; it does not complete the source workers' review. */
-export function aggregateDiscoveryCoverage(
-  artifacts: DeepScanArtifacts,
-  discoveries: { id: string; resultPath: string; result: ScanDraftInput }[],
-): ScanDraftInput["coverage"] {
-  const coverage: ScanDraftInput["coverage"] = {
-    surfaces: [],
-    explicitExclusions: [],
-    deferred: [],
-  };
-  for (const worker of discoveries) {
-    const source = structuredClone(worker.result.coverage);
-    const prefix = relative(artifacts.scanDir, dirname(worker.resultPath))
-      .split(sep)
-      .join("/");
-    const scopedId = (id: string) => `${worker.id}/${id}`;
-    for (const field of [
-      "surfaces",
-      "explicitExclusions",
-      "deferred",
-    ] as const) {
-      for (const [index, row] of (source[field] as JsonObject[]).entries()) {
-        const retained: JsonObject = { ...row, workerId: worker.id };
-        // Independent reviews reuse local IDs. Preserve their links without
-        // allowing one worker's disposition to stand in for another's work.
-        retained.id = scopedId(
-          typeof row.id === "string" ? row.id : String(index),
-        );
-        if (Array.isArray(row.surfaceIds)) {
-          retained.surfaceIds = (row.surfaceIds as string[]).map(scopedId);
-        }
-        if (Array.isArray(row.receiptRefs)) {
-          retained.receiptRefs = (row.receiptRefs as string[]).map(
-            (ref) => `${prefix}/${ref}`,
-          );
-        }
-        (coverage[field] as JsonObject[]).push(retained);
-      }
-    }
-    for (const question of source.openQuestions ?? []) {
-      (coverage.openQuestions ??= []).push({
-        ...(typeof question === "string" ? { question } : question),
-        workerId: worker.id,
-      });
-    }
+/** Keep each surviving aggregate finding's first published identity. */
+export function allocatePublicationIdentities(findings: Finding[]): void {
+  const retained: Finding[] = [];
+  const added: Finding[] = [];
+  for (const finding of findings) {
+    const identity = publicationIdentity(finding);
+    if (identity) retained.push({ ...finding, identity });
+    else added.push(finding);
   }
-  return coverage;
+  // Reserve existing allocations first, even if the reducer has reordered groups.
+  if (added.length === 0) return;
+  const allocated = buildFindings([...retained, ...added], "deep");
+  for (const [index, finding] of added.entries()) {
+    finding.provenance.deepScanPublicationIdentity =
+      allocated[retained.length + index].identity;
+  }
 }
 
-export function parseDeepReduction(input: unknown): DeepReductionInput {
-  const parsed = deepReductionInputSchema.parse(input);
+/** Use the same public identity for live passes, ordinary publication and stopped scans. */
+export function restorePublicationIdentity(row: JsonObject) {
+  const provenance = asRecord(row.provenance);
+  if (!provenance) return;
+  const identity = publicationIdentitySchema.safeParse(
+    provenance.deepScanPublicationIdentity,
+  ).data;
+  delete provenance.deepScanRepairGroups;
+  delete provenance.deepScanPublicationIdentity;
+  if (identity) {
+    if (row.identity && !isDeepStrictEqual(row.identity, identity))
+      provenance.preservedIdentity ??= row.identity;
+    row.identity = identity;
+  }
+}
+
+export function scanUnionToDraft(result: ScanUnion): ScanDraftInput {
+  const { sourceCoverage, ...draft } = structuredClone(result);
+  for (const finding of draft.findings) restorePublicationIdentity(finding);
+  return {
+    ...draft,
+    reviewState: sourceCoverage ?? {
+      surfaces: [],
+      explicitExclusions: [],
+      deferred: [],
+    },
+  };
+}
+
+/** Keep v1 checkpoints readable by older binaries. */
+export function persistedScanUnion(
+  result: ScanUnion,
+): Omit<ScanDraftInput, "reviewState"> {
+  const { sourceCoverage: _coverage, ...persisted } = result;
+  return persisted;
+}
+
+export function parseScanUnion(input: unknown): ScanUnion {
+  const parsed = aggregateSchema.parse(input);
   validateFindingSemantics(parsed.findings);
+  if (parsed.complete === false)
+    throw new Error("Saved Deep Scan iteration is incomplete.");
   return parsed;
 }
 
@@ -93,10 +108,25 @@ export async function validateDiscoveryArtifacts(
   artifacts: DeepScanArtifacts,
   resultPath: string,
   expectedScanId: string,
+  boundScope: WorkerFindingScope = {},
+  admission: "new" | "previously-accepted" = "new",
 ): Promise<ScanDraftInput> {
-  await requireRegularFile(resultPath, artifacts.workersRoot);
+  const root = dirname(resultPath);
+  const context = {
+    root,
+    repoRoot: root,
+    scanRoot: artifacts.scanDir,
+    layout: "worker" as const,
+    scanId: expectedScanId,
+    scope: boundScope.scope,
+    includePaths: boundScope.includePaths,
+    filePaths: boundScope.filePaths,
+    excludePaths: boundScope.excludePaths,
+  };
+  const stored = await readJsonObject(resultPath, artifacts.workersRoot);
+  await retainRecordedReceiptOwnership(context, stored);
   const result = parseStoredScanDraft(
-    await readJsonObject(resultPath),
+    stored,
     "Standard scan worker",
     expectedScanId,
     parsePersistedScanDraft,
@@ -105,275 +135,223 @@ export async function validateDiscoveryArtifacts(
     throw new Error(
       "Standard scan worker wrote only a checkpoint; its audit is not complete.",
     );
-  return result;
-}
-
-/** Validate the complete aggregate and derive convergence from retained source ancestry. */
-export async function validateReducerArtifacts(
-  input: {
-    artifacts: DeepScanArtifacts;
-    artifactDir: string;
-    resultPath: string;
-    reducerId: string;
-    previousReducerResultPath?: string;
-    sources?: DeepReductionSources;
-  },
-  expectedScanId?: string,
-): Promise<ReducerArtifactValidation> {
-  const {
-    artifacts,
-    artifactDir,
-    resultPath,
-    reducerId,
-    previousReducerResultPath,
-  } = input;
-
-  await requireRegularFile(resultPath, artifactDir);
-  let result = parseStoredScanDraft(
-    await readJsonObject(resultPath),
-    reducerId,
-    expectedScanId,
-    parseDeepReduction,
-  );
-  if (result.complete === false)
-    throw new Error(
-      "Deep reduction wrote only a checkpoint; its audit is not complete.",
+  // Preserve the existing publication of previously accepted historical payloads.
+  if (admission === "new") validateWorkerReport(result);
+  validateRetainedCoverage(result.reviewState);
+  // Check the worker's own task IDs before qualifying active and closed tasks.
+  const closures = result.reviewState.resolvedDeferred ?? [];
+  if (closures.length) {
+    const active = new Set(
+      result.reviewState.deferred.flatMap((row) => [row.id, row.candidateId]),
     );
-
-  let previous = input.sources?.previous ?? undefined;
-  if (!input.sources && previousReducerResultPath) {
-    await requireRegularFile(previousReducerResultPath, artifacts.dedupRoot);
-    previous = parseStoredScanDraft(
-      await readJsonObject(previousReducerResultPath),
-      "Previous successful reducer",
-      result.scanId,
-      parseDeepReduction,
-    );
-  }
-
-  if (input.sources) {
-    result = reconcileDeepReduction(
-      result,
-      input.sources.discoveries,
-      input.sources.previous,
-    );
-    await saveScanDraftCheckpoint(
-      { root: artifactDir, repoRoot: artifacts.scanDir, layout: "reducer" },
-      result,
-    );
-    await writeJsonAtomic(resultPath, result);
-  } else {
-    validateRetainedFindings(result, [], previous);
-  }
-  const previousFindingIds = new Set(
-    input.sources
-      ? (previous?.findings ?? [])
-          .flatMap(retainedFindingSources)
-          .map((source) => source.id)
-      : (previous?.findings ?? []).map(scanFindingIdentity),
-  );
-  return {
-    result,
-    newFindings: result.findings.filter((finding) =>
-      input.sources
-        ? !findingSourceIds(finding).some((id) => previousFindingIds.has(id))
-        : !previousFindingIds.has(scanFindingIdentity(finding)),
-    ).length,
-  };
-}
-
-/** Reconcile a reducer output against the immutable inputs captured before dispatch. */
-export function reconcileDeepReduction(
-  input: DeepReductionInput,
-  discoveries: DeepReductionSources["discoveries"],
-  previous: DeepReductionInput | null,
-): DeepReductionInput {
-  const result = structuredClone(input);
-  for (const source of [
-    ...discoveries.map((discovery) => discovery.result),
-    ...(previous ? [previous] : []),
-  ]) {
-    if (source.scanId !== result.scanId)
-      throw new Error("Deep reduction source belongs to a different scan.");
-    if (source.complete === false)
-      throw new Error(
-        "Deep reduction source is only a checkpoint, not a complete result.",
-      );
-  }
-  validateRetainedFindings(
-    result,
-    discoveries.map((discovery) => discovery.result),
-    previous ?? undefined,
-  );
-  retainSourceFindings(result, { discoveries, previous });
-  for (const [index, finding] of (previous?.findings ?? []).entries()) {
-    const previousRefs = retainedFindingSources(finding, index).map(
-      (source) => source.id,
-    );
-    const retained = result.findings.find((current) =>
-      findingSourceIds(current).some((ref) => previousRefs.includes(ref)),
-    );
-    if (retained) {
-      const sourceIds = findingSourceIds(retained);
-      preserveFindingDetails(retained, finding);
-      (retained.provenance as Record<string, unknown>).sourceFindingIds =
-        sourceIds;
+    const closed = new Set<string>();
+    for (const { id } of closures) {
+      if (active.has(id))
+        throw new Error(
+          `Standard scan worker deferred work is still active: ${id}`,
+        );
+      if (closed.has(id))
+        throw new Error(
+          `Standard scan worker repeats resolved deferred id: ${id}`,
+        );
+      closed.add(id);
     }
   }
-  retainSourceFindings(result, { discoveries, previous });
-  for (const [field, label] of [
-    ["threatModel", "threat models"],
-    ["scope", "scopes"],
-  ] as const) {
-    if (result[field] !== undefined) continue;
-    const sourceValues = [
-      ...discoveries.map((discovery) => discovery.result[field]),
-      previous?.[field],
-    ].filter((value) => value !== undefined);
-    if (
-      sourceValues.some((value) => !isDeepStrictEqual(sourceValues[0], value))
-    ) {
-      throw new Error(
-        `Deep reduction has ambiguous ${label}; provide the reconciled ${field} explicitly.`,
+  const receiptPaths = new Map<string, string>();
+  for (const row of result.reviewState.surfaces) {
+    for (const ref of row.receiptRefs ?? []) {
+      const location = workerCoverageReceiptLocation(
+        context,
+        ref,
+        recordedScanReceipts(row).includes(ref),
       );
-    }
-    if (sourceValues[0] !== undefined) {
-      Object.assign(result, { [field]: structuredClone(sourceValues[0]) });
+      const normalized = relative(
+        artifacts.workersRoot,
+        join(location.context.root, ...location.components),
+      );
+      const key = normalized.toLowerCase();
+      const previous = receiptPaths.get(key);
+      if (previous === normalized) continue;
+      if (previous !== undefined)
+        throw new Error(
+          `Standard scan worker coverage receipt: duplicate artifact path: ${previous} and ${normalized}`,
+        );
+      receiptPaths.set(key, normalized);
+      await artifactSource(
+        location.context,
+        location.components,
+        "Standard scan worker coverage receipt",
+      );
     }
   }
   return result;
 }
 
-function findingSourceIds(finding: Record<string, unknown>): string[] {
-  const { sourceFindingIds, sourceFindings } = finding.provenance as {
-    sourceFindingIds?: string[];
-    sourceFindings?: { id: string }[];
-  };
-  return sourceFindingIds ?? sourceFindings?.map((source) => source.id) ?? [];
+/** Qualify worker-local IDs and receipt paths before combining accepted coverage. */
+export function scanCoverage(
+  worker: AcceptedDiscovery,
+  scanDir: string,
+  additionalModel?: ScanDraftInput["threatModel"],
+): ScanDraftInput["reviewState"] {
+  const artifactPrefix = relative(scanDir, dirname(worker.resultPath))
+    .split(sep)
+    .join("/");
+  return projectAcceptedReview(
+    worker,
+    worker.result.reviewState,
+    artifactPrefix,
+    additionalModel,
+  );
 }
 
-function retainedFindingSources(
-  finding: Record<string, unknown>,
-  index: number,
-) {
-  const originals = (finding.provenance as Record<string, unknown>)
-    .sourceFindings as
-    Array<{ id: string; finding: Record<string, unknown> }> | undefined;
-  return originals?.length ? originals : [{ id: `previous:${index}`, finding }];
-}
-
-function retainSourceFindings(
-  result: DeepReductionInput,
-  inputs: DeepReductionSources,
-): void {
-  type Finding = Record<string, unknown>;
-  const sources = new Map<string, Finding>();
-  for (const discovery of inputs.discoveries) {
-    for (const [index, finding] of discovery.result.findings.entries()) {
-      const original = structuredClone(finding);
-      delete (original.provenance as Finding).sourceFindingIds;
-      sources.set(`${discovery.workerId}:${index}`, original);
-    }
-  }
-  for (const original of (inputs.previous?.findings ?? []).flatMap(
-    retainedFindingSources,
-  ))
-    sources.set(original.id, original.finding);
-  const claimed = new Set<string>();
-  for (const finding of result.findings) {
-    const provenance = finding.provenance as Finding;
-    let refs = provenance.sourceFindingIds as string[] | undefined;
-    if (refs === undefined) {
-      const matches = [...sources].filter(
-        ([, source]) =>
-          scanFindingIdentity(source) === scanFindingIdentity(finding),
-      );
-      if (
-        new Set(matches.map(([, source]) => JSON.stringify(source))).size > 1
-      ) {
-        throw new Error(
-          "Deep reduction has ambiguous source findings; preserve each sourceFindingIds reference explicitly.",
-        );
-      }
-      refs = matches.map(([id]) => id);
-    }
-    if (refs.length === 0)
-      throw new Error(
-        "Deep reduction contains a finding with no assigned source finding.",
-      );
-    for (const id of refs) {
-      if (!sources.has(id))
-        throw new Error(
-          `Deep reduction references unknown source finding ${id}.`,
-        );
-      if (claimed.has(id))
-        throw new Error(
-          `Deep reduction attributes source finding ${id} more than once.`,
-        );
-      claimed.add(id);
-    }
-    provenance.sourceFindingIds = refs;
-    provenance.sourceFindings = refs.map((id) => ({
-      id,
-      finding: structuredClone(sources.get(id)!),
-    }));
-  }
-  const missing = [...sources.keys()].filter((id) => !claimed.has(id));
-  if (missing.length)
-    throw new Error(
-      `Deep reduction left unaccounted source findings: ${missing.join(", ")}.`,
-    );
-}
-
-/** Preserve previously accepted identities and never discard every reported finding. */
-export function validateRetainedFindings(
-  result: DeepReductionInput,
-  sources: DeepReductionInput[],
-  previous?: DeepReductionInput,
-): void {
-  if (
-    result.findings.length === 0 &&
-    (sources.some((source) => source.findings.length > 0) ||
-      (previous?.findings.length ?? 0) > 0)
-  ) {
-    throw new Error(
-      "Deep reduction discarded every accepted Standard scan finding.",
-    );
-  }
-
-  const currentFindingIds = new Set(result.findings.map(scanFindingIdentity));
-  for (const finding of previous?.findings ?? []) {
-    if (currentFindingIds.has(scanFindingIdentity(finding))) continue;
-    throw Object.assign(
-      new Error(
-        "Deep reduction discarded or changed a previously accepted finding identity.",
-      ),
-      {
-        code: "merge_traceability_unstable_candidate_id",
+// Recovery has already resolved receipt paths against the saved worker or
+// archive. Live reduction still needs to qualify worker-relative paths.
+export function projectAcceptedReview(
+  worker: Pick<AcceptedDiscovery, "id" | "attempt">,
+  coverage: ScanDraftInput["reviewState"],
+  artifactPrefix?: string,
+  additionalModel?: ScanDraftInput["threatModel"],
+): ScanDraftInput["reviewState"] {
+  const archivePrefix =
+    artifactPrefix && workerAttemptsPath(artifactPrefix) + "/";
+  const provenance = { workerId: worker.id, attempt: worker.attempt };
+  const prefix = `${worker.id}-attempt-${worker.attempt}`;
+  const project = <T extends Record<string, unknown>>(item: T): T => {
+    const result = structuredClone(item);
+    const projected = asRecord(result.provenance) ?? {};
+    for (const key of [
+      "workerId",
+      "attempt",
+      "sourceId",
+      "candidateId",
+      "scanReceiptRefs",
+    ])
+      delete projected[key];
+    return {
+      ...result,
+      provenance: {
+        ...projected,
+        ...provenance,
+        ...(item.id === undefined ? {} : { sourceId: item.id }),
+        ...(item.candidateId === undefined
+          ? {}
+          : { candidateId: item.candidateId }),
       },
+      ...(typeof item.candidateId === "string" && {
+        candidateId: `${prefix}-candidate-${createHash("sha256").update(item.candidateId).digest("hex")}`,
+      }),
+    };
+  };
+  const surfaceIds = new Map<string | undefined, string>();
+  const surfaces = coverage.surfaces.map((surface, index) => {
+    const id = `${prefix}-surface-${index + 1}`;
+    if (!surfaceIds.has(surface.id)) surfaceIds.set(surface.id, id);
+    const receipts = surface.receiptRefs ?? [];
+    const scanRefs = new Set(
+      artifactPrefix && receipts.length ? recordedScanReceipts(surface) : [],
     );
+    return {
+      ...project(surface),
+      id,
+      receiptRefs: receipts.map((receipt) => {
+        const ref = posix.normalize(receipt);
+        return !artifactPrefix ||
+          (archivePrefix && ref.startsWith(archivePrefix)) ||
+          ref.startsWith(`${artifactPrefix}/`) ||
+          scanRefs.has(receipt)
+          ? ref
+          : `${artifactPrefix}/${ref}`;
+      }),
+    };
+  });
+  return {
+    reviews: [
+      additionalModel
+        ? { ...provenance, threatModel: additionalModel }
+        : provenance,
+    ],
+    surfaces,
+    explicitExclusions: coverage.explicitExclusions.map(project),
+    deferred: coverage.deferred.map((item, index) => ({
+      ...project(item),
+      id: `${prefix}-deferred-${index + 1}`,
+      ...(item.surfaceIds === undefined
+        ? {}
+        : {
+            surfaceIds: item.surfaceIds.map((id) => surfaceIds.get(id) ?? id),
+          }),
+    })),
+    ...(coverage.resolvedDeferred === undefined
+      ? {}
+      : {
+          resolvedDeferred: coverage.resolvedDeferred.map(({ id, reason }) => ({
+            id: `${prefix}-resolved-${id}`,
+            reason,
+          })),
+        }),
+    ...(coverage.openQuestions === undefined
+      ? {}
+      : {
+          openQuestions: coverage.openQuestions.map((question) =>
+            project(typeof question === "string" ? { question } : question),
+          ),
+        }),
+  };
+}
+
+export function addScanCoverage(
+  aggregate: ScanUnion,
+  worker: AcceptedDiscovery,
+  scanDir: string,
+): void {
+  const model = worker.result.threatModel;
+  aggregate.threatModel ??= model;
+  const additionalModel =
+    model && !isDeepStrictEqual(model, aggregate.threatModel)
+      ? model
+      : undefined;
+  const coverage = scanCoverage(worker, scanDir, additionalModel);
+  const previous = aggregate.sourceCoverage;
+  if (!previous) {
+    aggregate.sourceCoverage = coverage;
+    return;
+  }
+  for (const field of [
+    "surfaces",
+    "explicitExclusions",
+    "deferred",
+    "reviews",
+    "resolvedDeferred",
+    "openQuestions",
+  ] as const) {
+    const rows = coverage[field];
+    if (!Array.isArray(rows)) continue;
+    const retained = previous[field];
+    if (Array.isArray(retained)) {
+      for (const row of rows) retained.push(row);
+    } else Object.assign(previous, { [field]: rows });
   }
 }
 
-export function parseStoredScanDraft<Result extends DeepReductionInput>(
+export function parseStoredScanDraft<Result extends ScanUnion>(
   value: Record<string, unknown>,
   label: string,
-  expectedScanId: string | undefined,
+  expectedScanId: string,
   parse: (input: Record<string, unknown>) => Result,
-  invalidResultMessage = " returned an invalid Standard scan result: ",
-  differentScanMessage = " returned a result for a different scan.",
 ): Result {
   let parsed: Result;
   try {
     parsed = parse(value);
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(label + invalidResultMessage + detail, {
-      cause: error,
-    });
+    throw new Error(
+      `${label} returned an invalid Standard scan result: ${errorMessage(error)}`,
+      {
+        cause: error,
+      },
+    );
   }
-  if (expectedScanId !== undefined && parsed.scanId !== expectedScanId) {
-    throw new Error(label + differentScanMessage);
+  if (parsed.scanId !== expectedScanId) {
+    throw new Error(`${label} returned a result for a different scan.`);
   }
   return parsed;
 }

@@ -1,52 +1,25 @@
-import * as z from "zod/v4";
+import { after, before, test } from "node:test";
+import { Ajv2020 } from "ajv/dist/2020.js";
 import { readJson } from "./support/json.ts";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
-import {
+import nativeFs from "node:fs";
+import fs, {
   chmod,
   mkdir,
-  mkdtemp,
   readFile,
   readdir,
-  realpath,
   rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { temporaryDirectory } from "./support/temporary-directories.ts";
 import path from "node:path";
-import { importSource } from "./import-module.ts";
+import { artifactSchemaDocuments } from "../src/artifact-contracts.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
 
-const io = await importSource(
-  path.join(import.meta.dirname, "../src/artifact-io.ts"),
-);
-const contextApi = await importSource(
-  path.join(import.meta.dirname, "../src/artifact-context.ts"),
-);
-const writerApi = await importSource(
-  path.join(import.meta.dirname, "../artifact-writer-main.ts"),
-  {
-    plugins: [
-      {
-        name: "observe-worker-context",
-        setup(builder) {
-          builder.onLoad({ filter: /compact-artifact-tools\.ts$/ }, () => ({
-            contents:
-              "export function registerCompactWorkerArtifactTools(server, context) { server.context = context; }",
-            loader: "js",
-          }));
-        },
-      },
-    ],
-  },
-);
-const schemas = await importSource(
-  path.join(import.meta.dirname, "../src/artifact-contracts.ts"),
-);
-const fixture = await realpath(
-  await mkdtemp(path.join(tmpdir(), "codex-security-artifact-foundation-")),
-);
+const io = await importSource("src/artifact-io.ts");
+const contextApi = await importSource("src/artifact-context.ts");
+const fixture = await temporaryDirectory("artifact-foundation-", true);
 
 const context = {
   root: path.join(fixture, "scan"),
@@ -55,323 +28,116 @@ const context = {
 };
 const components = ["artifacts", "02_discovery", "candidate_ledger.jsonl"];
 
-try {
-  await testSchemaSourceOfTruth();
-  await testScanContext();
-  await testWorkerStandardLayout();
-  await testSafeJsonAndJsonl();
-  await testAtomicReplacementAfterInterruptedWriter();
-  await testAtomicReplacement();
-  await testBoundedPagination();
-  await testUnsafeArtifacts();
-} finally {
-  await rm(fixture, { force: true, recursive: true });
-}
+after(() => rm(fixture, { force: true, recursive: true }));
+before(async () => {
+  await mkdir(context.root, { recursive: true });
+  await mkdir(context.repoRoot, { recursive: true });
+});
 
-console.log("Codex Security compact artifact foundation tests passed");
+test("artifact paths stay inside the repository in native and exported schemas", async () => {
+  const { repositoryPath, candidateId } =
+    artifactSchemaDocuments["definitions/artifact-common"].$defs;
+  const exported = await readJson(
+    import.meta.dirname,
+    "../../schemas/definitions/artifact-common.schema.json",
+  );
+  const validatePath = new Ajv2020({ strict: false }).compile(
+    exported.$defs.repositoryPath,
+  );
+  for (const [value, valid] of [
+    ["src/index.ts", true],
+    ["./.hidden/scope with spaces/café.ts", true],
+    ["\u2028", true],
+    ["\u2029", true],
+    ["/etc/passwd", false],
+    ["../outside.ts", false],
+    ["C:/outside.ts", false],
+    ["\u2028/../outside.ts", false],
+    ["\u2029/./outside.ts", false],
+    ["\u2028\\outside.ts", false],
+    ["\u2029//outside.ts", false],
+    ["\u2028/", false],
+    ["\u2029\0outside.ts", false],
+    ["\u2028\u007foutside.ts", false],
+  ] as const) {
+    assert.equal(repositoryPath.safeParse(value).success, valid, value);
+    assert.equal(validatePath(value), valid, value);
+  }
+  for (const value of [".", "..", "a/b", "a\\b", "a\0b"]) {
+    assert.equal(candidateId.safeParse(value).success, false, value);
+  }
+});
 
-async function testSchemaSourceOfTruth() {
-  const common =
-    schemas.artifactSchemaDocuments["definitions/artifact-common"].$defs;
-  const validator = z.strictObject({
-    path: common.repositoryPath,
-    candidateId: common.candidateId,
-  });
-  for (const repositoryPath of [
-    "src/index.ts",
-    "./src/index.ts",
-    "scope with spaces/café.ts",
-    ".hidden/config.ts",
-  ]) {
-    assert.equal(
-      validator.safeParse({ path: repositoryPath, candidateId: "candidate-1" })
-        .success,
-      true,
-      repositoryPath,
-    );
-  }
-  for (const repositoryPath of [
-    "/etc/passwd",
-    "../outside.ts",
-    "src/../outside.ts",
-    "src/./outside.ts",
-    "src//outside.ts",
-    "C:\\outside.ts",
-    "src/\0outside.ts",
-  ]) {
-    assert.equal(
-      validator.safeParse({ path: repositoryPath, candidateId: "candidate-1" })
-        .success,
-      false,
-      repositoryPath,
-    );
-  }
-  for (const candidateId of [
-    ".",
-    "..",
-    "../candidate",
-    "a/b",
-    "a\\b",
-    "a\0b",
-  ]) {
-    assert.equal(
-      validator.safeParse({ path: "src/index.ts", candidateId }).success,
-      false,
-      candidateId,
-    );
-  }
-}
-
-async function testScanContext() {
-  const root = path.join(fixture, "scan");
-  const repoRoot = path.join(fixture, "repository");
-  await mkdir(root, { recursive: true });
-  await mkdir(repoRoot, { recursive: true });
+test("artifact context binds only the requested scan, owner and target", async () => {
+  const { root, repoRoot } = context;
   const scanId = "61a20957-1be8-4ccf-8de8-eab4061e8cc3";
-  const contract = {
-    target: {
-      allowedKinds: ["directory_snapshot"],
-      targetId: "target-1",
-      requiredSnapshotDigest: "sha256:fixture",
-    },
-    scope: {
-      requiredIncludePaths: ["."],
-      requiredExcludePaths: [],
-    },
-  };
-  const calls: string[][] = [];
-  const runWorkbench = async (args: string[]) => {
-    calls.push(args);
-    return {
-      scan: {
-        scanId,
-        scanDir: root,
-        targetPath: repoRoot,
-        scope: ".",
-        mode: "deep",
-        progress: { status: "running" },
-        contract,
-        handoffClaimToken: "fixture-claim",
-      },
-    };
-  };
-  const context = await contextApi.createScanArtifactContext(
+  const contract = { scope: { requiredIncludePaths: ["src"] } };
+  const scan = {
     scanId,
-    runWorkbench,
-    {
-      requireRunning: true,
-      requireClaim: true,
-      handoffClaimToken: "fixture-claim",
-      pluginRoot: "/fixture/plugin",
-      pythonCommand: "python3",
-    },
-  );
-  assert.deepEqual(calls, [["get-scan", "--scan-id", scanId]]);
-  assert.equal(context.root, await realpath(root));
-  assert.equal(context.repoRoot, await realpath(repoRoot));
-  assert.equal(context.layout, "scan");
-  assert.equal(context.scope, ".");
-  assert.equal(context.mode, "deep");
-  assert.deepEqual(context.targetContract, contract);
-  assert.equal(context.handoffClaimToken, "fixture-claim");
-  assert.equal(context.pluginRoot, "/fixture/plugin");
-  assert.equal(context.pythonCommand, "python3");
-
-  await assert.rejects(
-    contextApi.createScanArtifactContext(scanId, runWorkbench, {
-      requireClaim: true,
-      handoffClaimToken: "different-claim",
-    }),
-    /different continuation/,
-  );
-  await assert.rejects(
-    contextApi.createScanArtifactContext(
-      scanId,
-      async () => ({
-        scan: {
-          scanId,
-          scanDir: root,
-          targetPath: repoRoot,
-          progress: { status: "completed" },
-        },
-      }),
-      { requireRunning: true },
-    ),
-    /not running/,
-  );
-  await assert.rejects(
-    contextApi.createScanArtifactContext(scanId, async () => ({
-      scan: { scanId: "different", scanDir: root, targetPath: repoRoot },
-    })),
-    /requested scan identity/,
-  );
-}
-
-async function testWorkerStandardLayout() {
-  const root = path.join(fixture, "worker", "output");
-  const repoRoot = path.join(fixture, "repository");
-  await mkdir(root, { recursive: true });
-  const environment = {
-    CODEX_SECURITY_ARTIFACT_ROOT: root,
-    CODEX_SECURITY_REPO_ROOT: repoRoot,
-    CODEX_SECURITY_SCOPE: ".",
-    CODEX_SECURITY_PLUGIN_ROOT: "/fixture/plugin",
+    contract,
+    scanDir: root,
+    targetPath: repoRoot,
+    progress: { status: "running" },
+    handoffClaimToken: "fixture-claim",
   };
-  const { context } =
-    await writerApi.createCodexSecurityArtifactWriterServer(environment);
-  const inventory = await io.artifactDestination(
-    context,
-    ["artifacts", "02_discovery", "in_scope_files.txt"],
-    "review_items",
-  );
-  const candidates = await io.artifactDestination(
-    context,
-    ["artifacts", "02_discovery", "candidate_ledger.jsonl"],
-    "discovery_candidates",
-  );
-  assert.equal(
-    inventory,
-    path.join(
-      await realpath(root),
-      "artifacts",
-      "02_discovery",
-      "in_scope_files.txt",
-    ),
-  );
-  assert.equal(
-    candidates,
-    path.join(
-      await realpath(root),
-      "artifacts",
-      "02_discovery",
-      "candidate_ledger.jsonl",
-    ),
-  );
-  assert.equal(context.layout, "worker");
-  assert.equal(context.scope, ".");
-
-  await assert.rejects(
-    writerApi.createCodexSecurityArtifactWriterServer({
-      ...environment,
-      CODEX_SECURITY_REDUCER_CONTEXT_JSON: JSON.stringify({
-        scanRoot: root,
-        claimedWorkers: [],
-      }),
-    }),
-    /coordinator-bound reducer context/,
-  );
-  const { context: reducer } =
-    await writerApi.createCodexSecurityArtifactWriterServer({
-      ...environment,
-      CODEX_SECURITY_ARTIFACT_LAYOUT: "reducer",
-      CODEX_SECURITY_REDUCER_CONTEXT_JSON: JSON.stringify({
-        scanRoot: root,
-        claimedWorkers: [
-          { id: "worker-1", resultPath: path.join(root, "worker-result.json") },
-        ],
-      }),
+  const bind = (handoffClaimToken?: string, requireRunning?: boolean) =>
+    contextApi.createScanArtifactContext(scanId, async () => ({ scan }), {
+      handoffClaimToken,
+      requireRunning,
     });
-  assert.equal(reducer.layout, "reducer");
-  assert.equal(reducer.deepReducer.claimedWorkers[0].id, "worker-1");
-}
+  const bound = await bind(scan.handoffClaimToken, true);
+  assert.equal(bound.root, root);
+  assert.equal(bound.repoRoot, repoRoot);
+  assert.deepEqual(bound.targetContract, contract);
+  await assert.rejects(bind(), /requires its current continuation claim/);
+  await assert.rejects(bind("wrong"), /different continuation/);
+  scan.progress.status = "complete";
+  await assert.rejects(bind(scan.handoffClaimToken, true), /not running/);
+  scan.scanId = "different";
+  await assert.rejects(bind(scan.handoffClaimToken), /requested scan identity/);
+});
 
-async function testAtomicReplacementAfterInterruptedWriter() {
-  const destination = await io.artifactDestination(
-    context,
-    ["interrupted.json"],
-    "interrupted artifact",
-  );
-  const child = spawn(process.execPath, [
-    "-e",
-    'require("node:fs").openSync(process.argv[1], "wx", 0o600); process.stdout.write("locked"); setInterval(() => {}, 1000);',
-    destination + ".lock",
-  ]);
-  await once(child.stdout, "data");
-  child.kill("SIGKILL");
-  await once(child, "close");
-  await io.replaceArtifactText(destination, "recovered\n");
-  assert.equal(await readFile(destination, "utf8"), "recovered\n");
-  const values = ["a", "b", "c"].map((value) => value.repeat(32_000));
+test("competing ledger replacements publish complete rows despite a stale lock", async () => {
+  const destination = path.join(fixture, "ledger.jsonl");
+  await writeFile(destination + ".lock", "");
+  const ids = ["a", "b", "c"].map((id) => id.repeat(32_000));
   await Promise.all(
-    values.map((value) => io.replaceArtifactText(destination, value)),
+    ids.map((candidate_id) =>
+      io.replaceArtifactJsonl(destination, [{ candidate_id }]),
+    ),
   );
-  assert.ok(values.includes(await readFile(destination, "utf8")));
-}
-
-async function testSafeJsonAndJsonl() {
-  const destination = await io.artifactDestination(
-    context,
-    components,
-    "discovery_candidates",
-  );
-  await io.replaceArtifactJsonl(destination, [
-    { candidate_id: "one", extension: "preserved" },
-    { candidate_id: "two" },
-  ]);
-  const rowSchema = {
-    safeParse(value: { candidate_id?: unknown } | null) {
-      return value && typeof value.candidate_id === "string"
-        ? { success: true, data: value }
-        : {
-            success: false,
-            error: {
-              issues: [{ path: ["candidate_id"], message: "required" }],
-            },
-          };
-    },
-  };
+  const written = await readJson(destination);
+  assert.ok(ids.includes(written.candidate_id));
+  await io.replaceArtifactJsonl(destination, []);
+  assert.equal(await readFile(destination, "utf8"), "");
   assert.deepEqual(
-    await io.readArtifactJsonl(
-      context,
-      components,
-      "discovery_candidates",
-      rowSchema,
-    ),
-    [{ candidate_id: "one", extension: "preserved" }, { candidate_id: "two" }],
+    (await readdir(fixture)).filter((name) => name.endsWith(".tmp")),
+    [],
   );
+});
 
-  const manifestComponents = ["scan-manifest.json"];
-  const manifest = await io.artifactDestination(
-    context,
-    manifestComponents,
-    "scan_manifest",
-  );
-  await io.replaceArtifactJson(manifest, {
-    scanId: "fixture",
-    extension: true,
-  });
-  assert.deepEqual(
-    await io.readArtifactJsonObject(
-      context,
-      manifestComponents,
-      "scan_manifest",
-    ),
-    { scanId: "fixture", extension: true },
-  );
-  await io.replaceArtifactText(
-    destination,
-    '{"candidate_id":"valid"}\nnot-json\n',
-  );
-  await assert.rejects(
-    io.readArtifactJsonl(
-      context,
-      components,
-      "discovery_candidates",
-      rowSchema,
-    ),
-    /row 2 is not valid JSON/,
-  );
-  await io.replaceArtifactText(destination, '{"other":"missing"}\n');
-  await assert.rejects(
-    io.readArtifactJsonl(
-      context,
-      components,
-      "discovery_candidates",
-      rowSchema,
-    ),
-    /row 1 does not match its artifact schema: candidate_id: required/,
-  );
+test(async function testUnsafeArtifacts(t) {
+  for (const components of [
+    [],
+    ["..", "outside.json"],
+    [".", "outside.json"],
+    ["artifacts/02_discovery", "candidate_ledger.jsonl"],
+    ["artifacts", "..", "outside.json"],
+    ["artifacts", "bad\0name"],
+  ]) {
+    await assert.rejects(
+      io.artifactDestination(context, components, "discovery_candidates"),
+      /fixed artifact destination|unsafe/,
+    );
+  }
+
   if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    const destination = await io.artifactDestination(
+      context,
+      components,
+      "discovery_candidates",
+    );
+    await writeFile(destination, "");
     try {
       await chmod(destination, 0o000);
       for (const read of [
@@ -392,77 +158,13 @@ async function testSafeJsonAndJsonl() {
       await chmod(destination, 0o600);
     }
   }
-}
-
-async function testAtomicReplacement() {
-  const destination = await io.artifactDestination(
-    context,
-    components,
-    "discovery_candidates",
-  );
-  await io.replaceArtifactJsonl(destination, []);
-  assert.equal(await readFile(destination, "utf8"), "");
-
-  const replacements = Array.from({ length: 12 }, (_, index) => ({
-    candidate_id: "concurrent-" + index,
-  }));
-  await Promise.all(
-    replacements.map((row) => io.replaceArtifactJsonl(destination, [row])),
-  );
-  const written = await readJson(destination);
-  assert.deepEqual(
-    written,
-    replacements.find((row) => row.candidate_id === written.candidate_id),
-  );
-  assert.deepEqual(await readdir(path.dirname(destination)), [
-    "candidate_ledger.jsonl",
-  ]);
-}
-
-async function testBoundedPagination() {
-  const rows = [
-    { path: "./src/first.ts" },
-    { path: "scope with spaces/café.ts" },
-    { path: "src/third.ts" },
-  ];
-  assert.deepEqual(
-    io.paginateArtifactRows(rows, { limit: 2 }, "review_items"),
-    {
-      rows: rows.slice(0, 2),
-      nextCursor: "2",
-    },
-  );
-  assert.deepEqual(
-    io.paginateArtifactRows(rows, { cursor: "2", limit: 2 }, "review_items"),
-    { rows: rows.slice(2) },
-  );
-  assert.throws(
-    () => io.paginateArtifactRows(rows, { cursor: "4" }, "review_items"),
-    /outside the available rows/,
-  );
-}
-
-async function testUnsafeArtifacts() {
-  for (const components of [
-    [],
-    ["..", "outside.json"],
-    [".", "outside.json"],
-    ["artifacts/02_discovery", "candidate_ledger.jsonl"],
-    ["artifacts", "..", "outside.json"],
-    ["artifacts", "bad\0name"],
-  ]) {
-    await assert.rejects(
-      io.artifactDestination(context, components, "discovery_candidates"),
-      /fixed artifact destination|unsafe/,
-    );
-  }
 
   const outside = path.join(fixture, "outside");
   await mkdir(outside, { recursive: true });
   const outsideFile = path.join(outside, "candidate_ledger.jsonl");
   await writeFile(outsideFile, "outside remains unchanged\n");
   const symlinkPath = path.join(context.root, "linked");
-  await symlink(outside, symlinkPath);
+  await symlink(outside, symlinkPath, "dir");
   await assert.rejects(
     io.artifactDestination(
       context,
@@ -477,7 +179,7 @@ async function testUnsafeArtifacts() {
     "outside remains unchanged\n",
   );
   const linkedFile = path.join(context.root, "linked.json");
-  await symlink(outsideFile, linkedFile);
+  await symlink(outsideFile, linkedFile, "file");
   await assert.rejects(
     io.artifactDestination(context, ["linked.json"], "scan_manifest"),
     /not a regular file/,
@@ -486,6 +188,46 @@ async function testUnsafeArtifacts() {
     await readFile(outsideFile, "utf8"),
     "outside remains unchanged\n",
   );
+
+  if (process.platform === "linux" || process.platform === "darwin") {
+    const file = path.join(context.root, "swapped.json");
+    await writeFile(file, "initial");
+    const { openSync } = nativeFs;
+    t.mock.method(
+      nativeFs,
+      "openSync",
+      (...args: Parameters<typeof openSync>) => {
+        if (path.basename(String(args[0])) === "swapped.json")
+          nativeFs.renameSync(linkedFile, file);
+        return openSync(...args);
+      },
+    );
+    syncBuiltinMocks(t);
+    await assert.rejects(
+      io.readArtifactText(context, ["swapped.json"], "scan_manifest"),
+      /cannot be read/,
+    );
+    assert.equal(await fs.readlink(file), outsideFile);
+
+    const parent = path.join(context.root, "relinked");
+    const name = path.basename(outsideFile);
+    await mkdir(parent);
+    await writeFile(path.join(parent, name), "inside");
+    const { realpath } = fs;
+    t.mock.method(fs, "realpath", async (value: string) => {
+      const resolved = await realpath(value);
+      if (resolved === path.join(parent, name)) {
+        await fs.rename(parent, parent + ".old");
+        await fs.symlink(outside, parent);
+      }
+      return resolved;
+    });
+    await assert.rejects(
+      io.readArtifactText(context, ["relinked", name], "scan_manifest"),
+      /cannot be read/,
+    );
+    assert.equal(await fs.readlink(parent), outside);
+  }
 
   const linkedRoot = path.join(fixture, "linked-root");
   await symlink(context.root, linkedRoot);
@@ -497,4 +239,4 @@ async function testUnsafeArtifacts() {
     ),
     /safe regular directory|escaped|context/i,
   );
-}
+});

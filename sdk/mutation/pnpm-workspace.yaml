@@ -1,0 +1,9 @@
+minimumReleaseAge: 10080
+minimumReleaseAgeExclude:
+  - openai
+  - "@openai/*"
+trustLockfile: true
+
+overrides:
+  "@stryker-mutator/core>minimatch@10": 11.0.13
+  "typed-rest-client@2.3.1>qs": 6.17.2

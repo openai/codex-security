@@ -20,7 +20,7 @@ function tarHeader({
   deviceNumbers = Buffer.alloc(16),
   reserved = Buffer.alloc(12),
 }: {
-  name: string;
+  name: string | Buffer;
   prefix?: string;
   size?: number;
   mtime?: number;
@@ -34,7 +34,8 @@ function tarHeader({
   reserved?: Buffer;
 }): Buffer {
   const header = Buffer.alloc(blockSize);
-  header.write(name, 0, 100, "utf8");
+  if (typeof name === "string") header.write(name, 0, 100, "utf8");
+  else name.copy(header, 0, 0, 100);
   octal(mode, 8).copy(header, 100);
   octal(0, 8).copy(header, 108);
   octal(0, 8).copy(header, 116);
@@ -66,62 +67,6 @@ export function tarRecord(
   ]);
 }
 
-export function oldGnuSparseRecord(
-  contents: Buffer,
-  name: string,
-  extents = [{ offset: 0, size: contents.length }],
-  metadataMarker?: "continuation" | "boundary" | "unused",
-): Buffer {
-  const stored = Buffer.concat(
-    extents.flatMap(({ offset, size }, index) => [
-      contents.subarray(offset, offset + size),
-      Buffer.alloc(index < extents.length - 1 ? (512 - (size % 512)) % 512 : 0),
-    ]),
-  );
-  const record = tarRecord(stored, {
-    name,
-    type: 0x53,
-    magic: "ustar ",
-    version: " \0",
-  });
-  const header = record.subarray(0, blockSize);
-  const continuations = [];
-  let remaining = extents;
-  let map = header;
-  let start = 386;
-  let count = 4;
-  do {
-    for (const [index, extent] of remaining.slice(0, count).entries()) {
-      octal(extent.offset, 12).copy(map, start + index * 24);
-      octal(extent.size, 12).copy(map, start + index * 24 + 12);
-    }
-    remaining = remaining.slice(count);
-    map[start + count * 24] = remaining.length > 0 ? 1 : 0;
-    if (remaining.length > 0) {
-      map = Buffer.alloc(blockSize);
-      continuations.push(map);
-      start = 0;
-      count = 21;
-    }
-  } while (remaining.length > 0);
-  if (metadataMarker === "unused") {
-    const used =
-      extents.length <= 4 ? extents.length : ((extents.length - 5) % 21) + 1;
-    map.write("public", start + (used + 1) * 24);
-  }
-  octal(contents.length, 12).copy(header, 483);
-  if (metadataMarker === "continuation")
-    continuations.at(-1)!.write("go/test", 505);
-  if (metadataMarker === "boundary") header.write("go/", 509);
-  header.fill(0x20, 148, 156);
-  octal(
-    header.reduce((sum, byte) => sum + byte, 0),
-    8,
-    "\0 ",
-  ).copy(header, 148);
-  return Buffer.concat([header, ...continuations, record.subarray(blockSize)]);
-}
-
 export function archive(...records: Buffer[]): Buffer {
   return Buffer.concat([...records, Buffer.alloc(blockSize * 2)]);
 }
@@ -136,6 +81,17 @@ export function paxRecords(attributes: Record<string, string>): Buffer {
       return Buffer.from(`${length}${record}`);
     }),
   );
+}
+
+export function paxExtension(attributes: Record<string, string>, type = 0x78) {
+  return tarRecord(paxRecords(attributes), { name: "PaxHeaders/entry", type });
+}
+
+export function gnuLongName(path: string) {
+  return tarRecord(Buffer.from(`${path}\0`), {
+    name: "././@LongLink",
+    type: 0x4c,
+  });
 }
 
 // Synthetic alphanumeric text whose compressed bytes happen to contain " Go/w".

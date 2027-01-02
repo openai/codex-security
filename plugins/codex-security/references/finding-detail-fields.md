@@ -10,6 +10,7 @@ New drafts and imports use `codeEvidence`, `rootCause`, `attackPath.dataflow`, a
 - Use `attackPath.summary` to briefly explain how to reproduce the issue.
 - Explain how the code causes that product behavior in `rootCause.summary`. Use plain language and avoid repetition.
 - Wrap RPC names, functions, types, fields, parameters, configuration keys, literal identifiers, and short expressions in single backticks. For example: `item/rename`, `itemId`, `title`, and `ItemStore.rename()`.
+- In finding prose, write numeric ranges with an en dash (`3–5`) or the word “to” (`3 to 5`).
 - Keep code out of prose. Put source snippets in `codeEvidence[].code`, then reference them from the section that explains why the snippet matters. The workspace consolidates those referenced snippets under **Root cause** so the violated invariant and its source proof stay together.
 - Root cause must be a source-backed walkthrough, not a verdict paragraph. Start with the code where user-controlled data is declared, decoded, or read; follow each meaningful call, transformation, or state transition; then show the missing control, dangerous operation, and later consumer when it affects impact.
 - Give each code-evidence item a stable `id`, a concise `label`, an exact source location, the smallest useful snippet, a `role`, and an `explanation`. Supported roles include `user_input`, `entrypoint`, `propagation`, `root_control`, `sink`, `outcome`, and `expected_control`.
@@ -19,6 +20,12 @@ New drafts and imports use `codeEvidence`, `rootCause`, `attackPath.dataflow`, a
 - Validation must connect attacker-controlled input, the missing or bypassed control, and the security-relevant state change or sink. Do not replace that proof with a list of file names and line numbers.
 - Attack-path analysis must be concise. Record the realistic attacker boundary, the minimum trigger sequence, and the concrete outcome. Use code evidence for the important transitions instead of repeating the full validation narrative.
 - Populate only evidence-backed fields. Omit unknown values instead of adding placeholders.
+
+### Credential exposure
+
+Identify the credential type, where it could be obtained, and who could obtain it. Keep the value out of titles and prose. State in `validation.limitations` when live validity is unchecked. Base severity on the access and impact supported by the evidence.
+
+In `remediation`, tell the code owner how to close the disclosure. Replace a committed literal with the project's secret-store lookup, or stop a runtime leak, for example by removing a token from a public status response. A committed credential is exposed to source readers. If past runtime disclosure is unknown, ask the owner to check affected deployments and rotate any credentials they exposed. For a committed or otherwise disclosed credential, name the issuer when known and explain how to replace or revoke the credential, update consumers, confirm the old value is disabled, and review prior use.
 
 ## Concise Workspace Projection
 
@@ -32,70 +39,70 @@ The finding detail view is a decision-focused projection of the canonical findin
 
 Keep background exposition, alternate exploit research, full PoC instructions, representative command output, and long source walkthroughs in the detailed write-up. Do not copy them into canonical fields merely to make the workspace report longer. The workspace should stay self-contained enough to support triage while avoiding duplicated or speculative prose.
 
-The workspace **Evidence** section is an artifact navigator, not another source-proof section. When `writeup.reportPath` is present, the workbench lists that verified scan-local report plus regular files below its sibling `poc/` directory. Each row opens the exact file in the editor through a host-mediated Codex navigation request. Do not place artifact paths in root-cause prose or add an unvalidated artifact list to the canonical finding merely for display.
+The workspace **Evidence** section is an artifact navigator, not another source-proof section. When `writeup.reportPath` is present, the workbench lists that verified scan-local report plus regular files below its sibling `poc/` directory. The bounded list visits shallower files first so nested fixtures leave space for sibling reproduction scripts. Each row opens the exact file in the editor through a host-mediated Codex navigation request. Do not place artifact paths in root-cause prose or add an unvalidated artifact list to the canonical finding merely for display.
 
 ## Structured Example
 
-This fictional item-service fixture illustrates the field shape. Its paths, identifiers, snippets and scenario were invented for this example; they are not taken from a scan target or finding. Use the shape with your own validated source evidence.
+This fictional item service illustrates how several sections reference the same code evidence. Use source evidence from your scan when filling these fields.
 
 ```json
 {
-  "summary": "In this fictional item service, an authenticated caller can change another tenant's item title by supplying its item identifier. The write route never checks tenant ownership.",
+  "summary": "An authenticated caller can change another tenant's item title by supplying its item identifier. The write route never checks tenant ownership.",
   "codeEvidence": [
     {
       "id": "request-fields",
       "label": "Caller-controlled item fields",
-      "path": "example_service/items.py",
+      "path": "example_service/items.ts",
       "startLine": 1,
       "endLine": 2,
-      "language": "python",
+      "language": "typescript",
       "role": "user_input",
-      "code": "def rename_fields(body):\n    return body[\"itemId\"], body[\"title\"]",
-      "explanation": "The fictional request body selects both the item and its replacement title."
+      "code": "const renameFields = (body: RenameRequest) =>\n  [body.itemId, body.title] as const;",
+      "explanation": "The request body selects both the item and its replacement title."
     },
     {
       "id": "route-forward",
       "label": "Write route omits tenant ownership",
-      "path": "example_service/items.py",
+      "path": "example_service/items.ts",
       "startLine": 7,
-      "endLine": 9,
-      "language": "python",
+      "endLine": 10,
+      "language": "typescript",
       "role": "entrypoint",
-      "code": "def rename_item(request, store):\n    item_id, title = rename_fields(request.body)\n    store.rename(item_id, title)",
+      "code": "function renameItem(request: Request, store: ItemStore) {\n  const [id, title] = renameFields(request.body);\n  store.rename(id, title);\n}",
       "explanation": "The route passes the item identifier and title to the store without binding the authenticated tenant to that item."
     },
     {
       "id": "store-write",
       "label": "Store writes the selected item",
-      "path": "example_service/items.py",
+      "path": "example_service/items.ts",
       "startLine": 13,
-      "endLine": 14,
-      "language": "python",
+      "endLine": 15,
+      "language": "typescript",
       "role": "root_control",
-      "code": "def rename(self, item_id, title):\n    self.items[item_id].title = title",
-      "explanation": "The store updates the selected object without an ownership check. A caller can select another tenant's fictional item."
+      "code": "rename(id: string, title: string) {\n  this.items[id].title = title;\n}",
+      "explanation": "The store updates the selected object without an ownership check. A caller can select another tenant's item."
     },
     {
       "id": "item-title",
       "label": "Later reads observe the replacement",
-      "path": "example_service/items.py",
+      "path": "example_service/items.ts",
       "startLine": 17,
-      "endLine": 18,
-      "language": "python",
+      "endLine": 19,
+      "language": "typescript",
       "role": "outcome",
-      "code": "def item_title(self, item_id):\n    return self.items[item_id].title",
+      "code": "itemTitle(id: string) {\n  return this.items[id].title;\n}",
       "explanation": "Later reads return the title written through the unchecked update."
     },
     {
       "id": "read-owner-check",
       "label": "Read route checks tenant ownership",
-      "path": "example_service/items.py",
+      "path": "example_service/items.ts",
       "startLine": 21,
       "endLine": 25,
-      "language": "python",
+      "language": "typescript",
       "role": "expected_control",
-      "code": "def read_item(request, store, item_id):\n    item = store.items[item_id]\n    if item.tenant_id != request.tenant_id:\n        raise PermissionError(\"Item belongs to another tenant\")\n    return item",
-      "explanation": "The fictional read route compares the stored owner with the authenticated tenant. The write route needs the same invariant."
+      "code": "function readItem(request: Request, store: ItemStore, id: string) {\n  const item = store.items[id];\n  if (item.tenantId !== request.tenantId) throw new Error(\"Item belongs to another tenant\");\n  return item;\n}",
+      "explanation": "The read route compares the stored owner with the authenticated tenant. The write route needs the same invariant."
     }
   ],
   "rootCause": {
@@ -109,8 +116,8 @@ This fictional item-service fixture illustrates the field shape. Its paths, iden
     ]
   },
   "validation": {
-    "method": "static trace of the fictional fixture",
-    "summary": "The illustrated request controls the item identifier. Neither the route nor the store checks its owner before replacing the title.",
+    "method": "static source trace",
+    "summary": "The request supplies the item identifier. Neither the route nor the store checks its owner before replacing the title.",
     "evidenceRefs": [
       "request-fields",
       "route-forward",
@@ -121,13 +128,13 @@ This fictional item-service fixture illustrates the field shape. Its paths, iden
       "The store updates the caller-selected item."
     ],
     "limitations": [
-      "This example is invented to demonstrate the field shape; it is not a scan result."
+      "The trace covers the route and store. Runtime middleware was outside the review."
     ]
   },
   "attackPath": {
-    "summary": "A fictional authenticated caller submits item/rename with another tenant's item identifier and a replacement title.",
+    "summary": "An authenticated caller submits `item/rename` with another tenant's item identifier and a replacement title.",
     "dataflow": {
-      "summary": "request body -> rename_fields() -> rename_item() -> ItemStore.rename() -> item_title()",
+      "summary": "request body -> renameFields() -> renameItem() -> ItemStore.rename() -> itemTitle()",
       "source": "caller-selected item identifier and title",
       "sink": "the selected item's title",
       "outcome": "the other tenant's item title changes",
@@ -139,10 +146,10 @@ This fictional item-service fixture illustrates the field shape. Its paths, iden
       ]
     },
     "reachability": {
-      "summary": "The fictional caller needs access to the authenticated rename route and an item identifier belonging to another tenant.",
-      "attacker": "authenticated caller in the invented service",
+      "summary": "The caller needs access to the authenticated rename route and an item identifier belonging to another tenant.",
+      "attacker": "authenticated caller",
       "entrypoint": "item/rename",
-      "outcome": "unauthorized modification of a fictional item"
+      "outcome": "another tenant's item title changes"
     },
     "evidenceRefs": [
       "route-forward",
@@ -151,20 +158,20 @@ This fictional item-service fixture illustrates the field shape. Its paths, iden
     ],
     "impact": {
       "level": "medium",
-      "why": "The fictional failure permits cross-tenant modification of an item title."
+      "why": "The caller can alter another tenant's title. The store operation changes only that field."
     },
     "likelihood": {
       "level": "medium",
-      "why": "The invented route accepts an item identifier from the caller."
+      "why": "The route accepts an item identifier from the caller."
     },
     "limitations": [
-      "No real service, repository, scan target or finding is represented."
+      "The trace does not establish how easily callers can learn another tenant's item identifier."
     ]
   },
-  "remediation": "Check the selected item's tenant against the authenticated tenant before writing it; reuse the same ownership check on read and write routes.",
+  "remediation": "Check the selected item's tenant against the authenticated tenant before writing it. Reuse the same ownership check on read and write routes.",
   "remediationTests": [
-    "Reject a rename when the selected fictional item belongs to another tenant.",
-    "Allow an owner to rename its own fictional item."
+    "Reject a rename when the selected item belongs to another tenant.",
+    "Allow an owner to rename its own item."
   ],
   "preventiveControls": [
     "Keep the tenant ownership invariant in a shared item-access operation."

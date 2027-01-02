@@ -1,3 +1,9 @@
+export const isArray: (value: unknown) => value is unknown[] = Array.isArray;
+
+export function isStringList(value: unknown): value is string[] {
+  return isArray(value) && value.every((item) => typeof item === "string");
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -8,4 +14,24 @@ export function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 export function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
+}
+
+/** Preserve array order while comparing JSON objects independently of field order. */
+export function canonicalJson(input: unknown): string {
+  return JSON.stringify(input, (_key, value: unknown) => {
+    const object = asRecord(value);
+    return object
+      ? Object.fromEntries(
+          Object.keys(object)
+            .sort()
+            .map((key) => [key, object[key]]),
+        )
+      : value;
+  });
+}
+
+export function stringValues(value: unknown): string[] {
+  return (Array.isArray(value) ? value : [value]).filter(
+    (v): v is string => typeof v === "string",
+  );
 }

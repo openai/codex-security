@@ -1,14 +1,16 @@
 import { expect, mock, test } from "bun:test";
-import { PassThrough, Writable } from "node:stream";
-import { standaloneValidationPrompt } from "../src/standalone-validation-prompt.js";
-import { bundledPluginRoot } from "../src/runtime.js";
 import { main } from "../src/cli.js";
+import { DEFAULT_CODEX_CONFIG } from "../src/config.js";
+import { bundledPluginRoot } from "../src/runtime.js";
+import { standaloneValidationPrompt } from "../src/standalone-validation-prompt.js";
 import {
   validateRecords,
   type ValidateRecordsInput,
   type ValidationReviewRequest,
 } from "../src/validation-records.js";
 import { capture, dependencies } from "./cli-fixtures.js";
+import { recordsHost } from "./support/records-host.js";
+import { rejecting, throwing } from "./support/errors.js";
 
 const input: ValidateRecordsInput = {
   version: 1,
@@ -25,30 +27,6 @@ const input: ValidateRecordsInput = {
 const result = {
   rationale: "Authentication does not restrict the destination.",
 };
-
-test("passes source-only instructions and context to one host review", async () => {
-  const run = mock(async (request: ValidationReviewRequest) => {
-    expect(request.trustedInstructions).toBe(
-      await standaloneValidationPrompt(await bundledPluginRoot()),
-    );
-    expect(request.prompt).toContain(JSON.stringify(input.findings));
-    expect(request.prompt).toContain(JSON.stringify(input.context));
-    expect(request.prompt).toContain(JSON.stringify(input.knowledgeBasePath));
-    expect(request.schema).toEqual(input.outputSchema);
-    expect(request.model).toBe("example-model");
-    expect(request.effort).toBe("high");
-    return result;
-  });
-  expect(
-    await validateRecords(
-      { ...input, model: "example-model", effort: "high" },
-      {
-        reviewRunner: { run },
-      },
-    ),
-  ).toEqual(result);
-  expect(run).toHaveBeenCalledTimes(1);
-});
 
 test("rejects invalid input and duplicate host identities before execution", async () => {
   const run = mock(async () => result);
@@ -68,20 +46,12 @@ test("rejects invalid input and duplicate host identities before execution", asy
 test("rejects malformed results and propagates operational failures", async () => {
   await expect(
     validateRecords(input, {
-      reviewRunner: {
-        async run() {
-          return { rationale: 7 };
-        },
-      },
+      reviewRunner: { run: async () => ({ rationale: 7 }) },
     }),
   ).rejects.toThrow("does not match");
   await expect(
     validateRecords(input, {
-      reviewRunner: {
-        async run() {
-          throw new Error("Source unavailable");
-        },
-      },
+      reviewRunner: { run: rejecting("Source unavailable") },
     }),
   ).rejects.toThrow("Source unavailable");
 });
@@ -102,86 +72,92 @@ test("aborts a stuck host review and passes cancellation to the host", async () 
   ).rejects.toThrow("Host canceled");
 });
 
-test("CLI records exchange returns schema-checked results without local Codex", async () => {
-  const stdin = new PassThrough();
-  const messages: Record<string, unknown>[] = [];
-  const stdout = new Writable({
-    write(chunk, _encoding, done) {
-      const message = JSON.parse(chunk.toString());
-      messages.push(message);
-      if (message.method === "review.run") {
-        expect(message.id).toBe(message.params.requestId);
-        queueMicrotask(() =>
-          stdin.write(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: message.id,
-              result,
-            }) + "\n",
-          ),
-        );
-      }
-      done();
-    },
-  });
-  const deps = dependencies();
-  deps.recordsInput = stdin;
-  deps.runCodex = mock(async () => {
-    throw new Error("Local execution is forbidden");
-  });
-  const stderr = capture(true);
-  const completion = main(
-    ["validate", "--records"],
-    stdout,
-    stderr.stream,
-    deps,
-  );
-  stdin.write(
-    JSON.stringify({
-      jsonrpc: "2.0",
-      id: "validation",
-      method: "run",
-      params: input,
-    }) + "\n",
-  );
-  expect(await completion).toBe(0);
-  expect(messages.at(-1)).toEqual({
-    jsonrpc: "2.0",
-    id: "validation",
-    result: { status: "completed", result },
-  });
-  expect(deps.runCodex).not.toHaveBeenCalled();
-  expect(stderr.text()).toBe("");
-  stdin.destroy();
-});
-
-test("records mode rejects local validation flags", async () => {
-  const stderr = capture(true);
-  expect(
-    await main(
-      ["validate", "--records", "--context", "example"],
-      capture().stream,
-      stderr.stream,
-      dependencies(),
-    ),
-  ).toBe(2);
-  expect(stderr.text()).toContain("must be used alone with validate");
-});
-
-test("alternate records flag syntax cannot start local validation", async () => {
-  const deps = dependencies();
-  deps.runCodex = mock(async () => {
-    throw new Error("Local execution is forbidden");
-  });
-  const stderr = capture(true);
-  expect(
-    await main(
-      ["validate", "example candidate", "--records=true"],
-      capture().stream,
+test.each([undefined, "", " synthetic-effort "])(
+  "validate --records sends effort %p and source context to one host review",
+  async (effort) => {
+    const host = recordsHost<ValidationReviewRequest>(({ id }, send) =>
+      send({ id, result }),
+    );
+    const deps = dependencies();
+    deps.recordsInput = host.input;
+    deps.runCodex = mock(throwing("Local execution is forbidden"));
+    const stderr = capture(true);
+    const completion = main(
+      ["validate", "--records=true"],
+      host.output,
       stderr.stream,
       deps,
-    ),
+    );
+    host.send({
+      id: "validation",
+      method: "run",
+      params: { ...input, model: "example-model", effort },
+    });
+    expect(await completion).toBe(0);
+    expect(host.messages).toHaveLength(2);
+    const request = host.messages[0]!;
+    const review = request.params!;
+    expect(request.method).toBe("review.run");
+    expect(request.id).toBe(review.requestId);
+    expect(review).toMatchObject({
+      model: "example-model",
+      effort: effort ?? DEFAULT_CODEX_CONFIG["model_reasoning_effort"],
+      schema: input.outputSchema,
+      trustedInstructions: await standaloneValidationPrompt(
+        await bundledPluginRoot(),
+        "json",
+      ),
+    });
+    for (const value of [
+      input.findings,
+      input.context,
+      input.knowledgeBasePath,
+    ]) {
+      expect(review.prompt).toContain(JSON.stringify(value));
+      expect(review.trustedInstructions).not.toContain(JSON.stringify(value));
+    }
+    expect(host.messages[1]).toEqual({
+      jsonrpc: "2.0",
+      id: "validation",
+      result: { status: "completed", result },
+    });
+    expect(deps.runCodex).not.toHaveBeenCalled();
+    expect(stderr.text()).toBe("");
+  },
+);
+
+test.each([
+  { args: ["--records", "--context", "example"] },
+  { args: ["example candidate", "--records=true"] },
+])("rejects local validation arguments in $args", async ({ args }) => {
+  const deps = dependencies();
+  deps.runCodex = mock(rejecting("Unexpected local review"));
+  const stderr = capture(true);
+  expect(
+    await main(["validate", ...args], capture().stream, stderr.stream, deps),
   ).toBe(2);
-  expect(stderr.text()).toContain("Use validate --records alone");
+  expect(stderr.text()).toContain("must be used alone with validate");
   expect(deps.runCodex).not.toHaveBeenCalled();
+});
+
+test("host schema edits cannot change which verdicts are valid", async () => {
+  const keep = { verdict: { value: "keep" } };
+  const drop = { verdict: { value: "drop" } };
+  const outputSchema = { enum: [structuredClone(keep)] };
+  const review = (response: typeof keep) =>
+    validateRecords(
+      { ...input, outputSchema },
+      {
+        reviewRunner: {
+          async run(request) {
+            const schema = request.schema as typeof outputSchema;
+            schema.enum[0]!.verdict.value = "drop";
+            return response;
+          },
+        },
+      },
+    );
+  await expect(review(drop)).rejects.toThrow("does not match");
+  await expect(review(keep)).resolves.toEqual(keep);
+  expect(outputSchema.enum).toEqual([keep]);
 });

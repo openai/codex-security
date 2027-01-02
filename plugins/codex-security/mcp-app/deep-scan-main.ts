@@ -1,10 +1,11 @@
+import { engineInputSchema } from "./src/deep-scan/session-schema.js";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
+  savedScanCommand,
   PLUGIN_ROOT,
-  runWorkbench as runWorkbenchCommand,
+  runWorkbench,
 } from "./src/workbench-client.js";
-import { resolvePythonCommand } from "./src/python_command.js";
 import { startDeepScanEngine } from "./src/deep-scan/engine.js";
 import { resolveDeepWorkerParentSandbox } from "./src/deep-scan/parent-sandbox.js";
 import { DeepScanCoordinatorRegistry } from "./src/deep-scan/registry.js";
@@ -12,8 +13,6 @@ import { WorkbenchDeepScanStore } from "./src/deep-scan/store.js";
 
 /** Private SDK entry point. The child process isolates each scan's environment. */
 export async function runCliDeepScan(): Promise<void> {
-  const runWorkbench = (args: string[], input?: string | Buffer) =>
-    runWorkbenchCommand(args, input, { isolatedPython: true });
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const registry = new DeepScanCoordinatorRegistry();
   const controller = new AbortController();
@@ -29,17 +28,11 @@ export async function runCliDeepScan(): Promise<void> {
     const first = await lines[Symbol.asyncIterator]().next();
     if (first.done)
       throw new Error("Deep Scan engine input closed before startup.");
-    const input = JSON.parse(first.value) as {
-      scanId: string;
-      threadId: string;
-      model: string;
-      reasoningEffort?: string;
-      permissionProfile: unknown;
-    };
+    const input = engineInputSchema.parse(JSON.parse(first.value));
     scanId = input.scanId;
     const pluginRoot = PLUGIN_ROOT;
     process.chdir(pluginRoot);
-    const store = new WorkbenchDeepScanStore(runWorkbench);
+    const store = new WorkbenchDeepScanStore(savedScanCommand);
     const parentSandbox = resolveDeepWorkerParentSandbox({
       _meta: {
         "codex/sandbox-state-meta": {
@@ -66,7 +59,13 @@ export async function runCliDeepScan(): Promise<void> {
         registry,
         runWorkbench,
         pluginRoot,
-        pythonCommand: await resolvePythonCommand(),
+        ...(input.diagnosticsVersion === 1 &&
+          process.send && {
+            log: (event) => {
+              // A closing diagnostics channel must not interrupt durable cleanup.
+              process.send?.(event, () => {});
+            },
+          }),
         parentSandbox,
         threadId: input.threadId,
         model: input.model,

@@ -11,6 +11,15 @@ Codex Security is a thin wrapper around Codex and its security plugin.
 - Keep credential access, storage, and configuration protections, unsafe-path
   checks, and settings the user explicitly requests.
 - Prefer straightforward code and tests for real behavior.
+- Declare plugin app connections with `required: false` so local scans work without them.
+- Pass Codex-owned settings through existing SDK configuration interfaces.
+  Accept reasoning-effort values as strings and pass them through unchanged.
+  Do not maintain wrapper-owned model or reasoning-effort enums or allowlists;
+  let Codex and the selected model/provider validate supplied values. Use
+  upstream capability discovery for suggested choices. Preserve credential
+  protections, worker permissions, and per-scan configuration isolation.
+- When updating any model, ask whether the CLI or skill should also change
+  its default models for multi-pass solvers, reviewers, or judges.
 - Mention another `openai/` repository in comments or pull request descriptions
   only after checking that it is public. If you cannot confirm its visibility,
   leave it out.
@@ -18,9 +27,11 @@ Codex Security is a thin wrapper around Codex and its security plugin.
 When changing `plugins/codex-security`, run its portable source checks before
 submitting the change:
 
+Run the commands in order from the repository root. `build:ci` compiles the tracked
+`.mts` source checks into the generated `.mjs` entrypoints used below.
+
 ```bash
-python -m ruff check --config plugins/codex-security/pyproject.toml plugins/codex-security
-python -m ruff format --check --config plugins/codex-security/pyproject.toml plugins/codex-security
+pnpm --dir plugins/codex-security/mcp-app run typecheck
 pnpm --dir sdk/typescript run build:ci
 node .github/scripts/check_plugin_source_compatibility.mjs
 node --test .github/scripts/test_check_plugin_source_compatibility.mjs
@@ -30,7 +41,7 @@ node --test .github/scripts/test_check_plugin_source_compatibility.mjs
 
 When changing runtime settings, authentication, environment forwarding,
 permissions, or executable selection, trace the change through Deep Scan
-discovery and reducer workers, including resumed workers. Extend the worker
+discovery workers, including resumed workers. Extend the worker
 launch tests to verify inherited values and intentional overrides at the
 child-process boundary. Keep per-scan settings isolated from concurrent scans.
 
@@ -75,8 +86,26 @@ variables, and defaults as public API.
 - Before adding CLI surface, explain the user need, exact syntax and defaults,
   why existing behavior is insufficient, and compatibility impact. Ask if those
   choices are unclear.
-- Update relevant help, schemas, documentation, and tests in the same change.
-  Describe the public CLI change in the pull request.
+- Update relevant help, schemas, [documentation](#documentation), and tests in
+  the same change. Describe the public CLI change in the pull request.
+
+## Documentation
+
+Only the top-level `README.md` is reserved for human editing. Agents must
+leave it unchanged, including when running formatters or generators. If it
+needs an update, name the section and explain why in your PR or handoff.
+The only exception is when a human explicitly asks you to apply their edits
+verbatim.
+
+Keep the root README focused on what Codex Security does, how to get started,
+and where to learn more. A new feature alone does not warrant a README change.
+When a change affects how developers use the CLI, SDK, or plugin, document
+new capabilities, configuration, and limitations in the relevant
+[guides and examples](CONTRIBUTING.md#writing-documentation) alongside the
+implementation. Update affected subdirectory READMEs in the same change.
+
+Maintainers update the [published docs](https://learn.chatgpt.com/docs/security).
+To suggest a website edit, name the page or workflow and describe the change in your PR.
 
 ## Pull request labels
 
