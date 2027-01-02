@@ -147,3 +147,17 @@ export function parseDependencyPackage(subject: string): DependencyPackage {
   }
   return { ecosystem: parts.slice(0, nameIndex).join(":"), name };
 }
+
+// OSV can append a repository URL to Maven and Packagist. Use the base
+// ecosystem for comparison rules only. The full string identifies the repository.
+export function osvBaseEcosystem(ecosystem: string) {
+  const separator = ecosystem.indexOf(":");
+  if (separator < 0) return ecosystem;
+  const base = ecosystem.slice(0, separator);
+  if (base !== "Maven" && base !== "Packagist") return ecosystem;
+  const repository = ecosystem.slice(separator + 1);
+  if (!/^https?:\/\/[^/]/i.test(repository) || /[\s\\?#]|\/$/u.test(repository))
+    return ecosystem;
+  const url = URL.parse(repository);
+  return url?.host && !url.username && !url.password ? base : ecosystem;
+}

@@ -965,6 +965,8 @@ test.each([
   ["RubyGems", "1.1.5-universal-aix-5", "1.1.5"],
   ["RubyGems", "1.2.3-universal-openbsd", "1.2.3"],
   ["Packagist", "v7.4.4", "7.4.4"],
+  ["Packagist:https://repo.example/8", "v7.4.4", "7.4.4"],
+  ["Maven:http://repo.example", "1.2", "1.2.Final"],
   ["Maven", "1.2", "1.2.Final"],
   ["Maven", "1.2-rc.0", "1.2-rc"],
   ["Maven", "1.2-CR1", "1.2-rc1"],
@@ -997,6 +999,29 @@ test("named Maven releases do not obscure a fix in an OSV range", () => {
   const ga = { ...ecosystemRange([{ introduced: "1" }]), versions: ["ga"] };
   expect(affectedByOsvEntry("Maven", "0.0", ga)).toBeUndefined();
   expect(affectedByOsvEntry("Maven", "0.1", ga)).toBe(false);
+});
+
+test("unrecognized repository qualifiers leave ecosystem ranges inconclusive", () => {
+  const range = ecosystemRange([{ introduced: "0" }, { fixed: "1.3.0" }]);
+  for (const ecosystem of [
+    "Packagist:",
+    "Maven:central",
+    "Packagist:https:///repo.example/8",
+    "Packagist:https://repo.example/8/",
+    "Maven:ftp://repo.example",
+    "Maven:https://user@repo.example",
+    "Maven:https://repo.example?repo=1",
+    "Maven:https://repo.example#main",
+    "Maven:https://repo.example:99999",
+    "npm:https://repo.example",
+    "Echo:Maven",
+    "Debian:12",
+  ]) {
+    expect(
+      affectedByOsvEntry(ecosystem, "1.3.0", range),
+      ecosystem,
+    ).toBeUndefined();
+  }
 });
 
 test("NuGet release lists distinguish adjacent oversized prerelease labels", () => {

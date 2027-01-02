@@ -7,6 +7,7 @@ import { z } from "zod";
 import {
   cveIdSchema,
   matchesPackage,
+  osvBaseEcosystem,
   type DependencyPackage,
 } from "./package.js";
 import {
@@ -868,6 +869,7 @@ export function affectedByOsvEntry(
   entry: Affected,
   query: "release" | "source" = "source",
 ) {
+  ecosystem = osvBaseEcosystem(ecosystem);
   const { versions = [], ranges = [] } = entry;
   if (versions.includes(version)) return true;
   if (ecosystem === "GitHub Actions")
