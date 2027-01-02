@@ -5,7 +5,7 @@ import {
 import { renderDependencyReport } from "../src/validation/report/renderer.js";
 import {
   renderDependencyReportMarkdown,
-  summarizeDependencyReport,
+  renderDependencyReportSummary,
 } from "../src/validation/report/text.js";
 import { hash } from "node:crypto";
 import { symlinkSync } from "node:fs";
@@ -125,7 +125,8 @@ async function fixture(
         throw new Error("A hosted investigation must not launch Codex.");
       },
     });
-    if (input) deps.recordsInput = Readable.from([JSON.stringify(input)]);
+    if (input instanceof Readable) deps.recordsInput = input;
+    else if (input) deps.recordsInput = Readable.from([JSON.stringify(input)]);
     const io = createCliTest(main);
     const code = await io.runCli(
       [
@@ -225,7 +226,7 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
     ],
   });
   const { report } = await run(["draft"]);
-  expect(summarizeDependencyReport(prepareDependencyReport(report))).toContain(
+  expect(renderDependencyReportSummary(report)).toContain(
     "The traced worktree differs from the pinned revision.",
   );
   expect(report.vulnerabilities[0].analyses[0].coverage.searches).toMatchObject(
@@ -693,6 +694,23 @@ const hypothesis = [
 ];
 const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
 
+test("session JSON input ignores only leading UTF-8 BOMs", async () => {
+  await using dir = await scopedTemporaryDirectory("session-bom-");
+  const { run, repo } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo]);
+  const plan = [{ step: "Trace\uFEFFdecode", status: "in_progress" }];
+  const json = JSON.stringify({ plan });
+  for (const bom of ["\uFEFF", "\uFEFF\uFEFF"]) {
+    const bytes = Buffer.from(bom + json);
+    const input = Readable.from([bytes.subarray(0, 1), bytes.subarray(1)]);
+    expect(await run(["update-plan"], input)).toEqual({ plan });
+  }
+  for (const invalid of [" \uFEFF" + json, json + "\uFEFF"])
+    await expect(
+      run(["update-plan"], Readable.from([invalid])),
+    ).rejects.toThrow();
+});
+
 test("deprecated exploitability run shares state with validate session and warns on stderr", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-alias-");
   const { repo, run, legacyRun } = await fixture(dir.path);
@@ -935,40 +953,7 @@ test("pasted documents and stored receipts append once, preserving existing IDs 
   await expect(run(["draft"])).rejects.toThrow(/missing observations/i);
 });
 
-test("a finalized investigation from another report version gives recovery instructions", async () => {
-  await using dir = await scopedTemporaryDirectory("hosted-version-");
-  const { repo, run, state } = await fixture(dir.path);
-  await run(["init", ...hypothesis, "--repo", repo]);
-  const prior = { report: { schemaVersion: 3, status: "complete" } };
-  const db = openSqliteDatabase(state);
-  try {
-    const json = JSON.stringify(prior);
-    db.prepare(
-      "INSERT INTO records(kind,id,value) VALUES('investigation','final',?)",
-    ).run(json);
-    expect(await run(["query-claims"], {})).toEqual({ claims: [] });
-    for (const args of [
-      ["next"],
-      ["finalize", "--json"],
-      ["finalize", "--format", "md", "--report-file", "review.md"],
-      ["finalize", "--format", "html", "--report-file", "review.html"],
-    ])
-      await expect(run(args)).rejects.toThrow(
-        /schema version 3.*original.*new --state/u,
-      );
-    expect(
-      db
-        .prepare(
-          "SELECT value FROM records WHERE kind='investigation' AND id='final'",
-        )
-        .get()?.["value"],
-    ).toBe(json);
-  } finally {
-    db.close();
-  }
-});
-
-test("saved reports must match the pinned investigation and their findings", async () => {
+test("saved reports require a supported version, the pinned investigation and consistent findings", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-final-");
   const { repo, run, state } = await fixture(dir.path);
   await run(["init", ...hypothesis, "--repo", repo]);
@@ -985,6 +970,25 @@ test("saved reports must match the pinned investigation and their findings", asy
   const current = db.prepare(
     "SELECT value FROM records WHERE kind='investigation' AND id='final'",
   );
+  const prior = JSON.stringify({
+    report: { schemaVersion: 3, status: "complete" },
+  });
+  replace.run(prior);
+  expect(await run(["query-claims"], {})).toMatchObject({
+    claims: [issue.findings[0]!.conclusionClaim],
+  });
+  const guidance = /schema version 3.*original.*new --state/u;
+  await expect(run(["next"])).rejects.toThrow(guidance);
+  await expect(run(["finalize", "--json"])).rejects.toThrow(guidance);
+  for (const format of ["md", "html"]) {
+    const path = join(dir.path, "review." + format);
+    await expect(
+      run(["finalize", "--format", format, "--report-file", path]),
+    ).rejects.toThrow(guidance);
+    await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
+  }
+  expect(current.get()?.["value"]).toBe(prior);
+
   async function reject(changes: object, error: RegExp) {
     const value = JSON.stringify({ report: { ...report, ...changes } });
     replace.run(value);

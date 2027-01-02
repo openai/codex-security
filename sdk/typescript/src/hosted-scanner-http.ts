@@ -1,11 +1,8 @@
 import { retryAfterDelay, waitForRetry } from "./deduplication/retry.js";
-import {
-  canonicalNumber,
-  checkReportNumber,
-} from "./external-import-contract.js";
+import { checkReportNumber } from "./external-import-contract.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { normalizeHostedGitRepositoryUrl } from "./hosted-git-repository.js";
-import { stringifySortedJson, wireJson } from "./record.js";
+import { canonicalNumber, stringifySortedJson, wireJson } from "./record.js";
 import { record } from "./scanner-import.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
@@ -80,7 +77,7 @@ export function scannerEnvironmentValue(
     for (
       let owner: object | null = environment;
       owner && owner !== process.env;
-      owner = Object.getPrototypeOf(owner)
+      owner = Reflect.getPrototypeOf(owner)
     ) {
       if (Object.hasOwn(owner, key)) return true;
     }

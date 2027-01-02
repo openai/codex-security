@@ -4,9 +4,9 @@ import { hash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
+  mkdtempDisposableSync,
+  readdirSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,9 +14,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { convert } from "../to-oci.mts";
 
-test("publish only verified OCI blobs and reject duplicate or tampered members", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "oci-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+test("publish only verified OCI blobs and reject duplicate or tampered members", async () => {
+  using temp = mkdtempDisposableSync(join(tmpdir(), "oci-"));
+  const root = temp.path;
   const src = join(root, "image");
   mkdirSync(src);
   const output = join(root, "layout");
@@ -59,34 +59,36 @@ test("publish only verified OCI blobs and reject duplicate or tampered members",
       archive,
       "-C",
       src,
-      config.digest,
-      manifest.digest,
-      "index.json",
-      "manifest.json",
-      "layer",
+      ...readdirSync(src),
       ...extra,
     ]);
   const publish = () => convert(archive, report, output);
+  async function rejectsWithoutPublishing(error: RegExp) {
+    await assert.rejects(publish(), error);
+    assert(!existsSync(output));
+  }
   tags("codex-security:wolfi-amd64", "unrelated:latest");
   pack();
-  await assert.rejects(publish(), /single Docker tag/);
-  assert(!existsSync(output));
+  await rejectsWithoutPublishing(/single Docker tag/);
   tags("codex-security:wolfi-amd64");
+  mkdirSync(join(src, "directory"));
+  pack("directory");
+  await rejectsWithoutPublishing(/duplicate/);
   pack("layer");
-  await assert.rejects(publish(), /duplicate/);
-  assert(!existsSync(output));
+  await rejectsWithoutPublishing(/duplicate/);
   writeFileSync(join(src, "layer"), "tampered layer");
   pack();
-  await assert.rejects(publish(), /descriptor/);
-  assert(!existsSync(output));
+  await rejectsWithoutPublishing(/descriptor/);
   writeFileSync(join(src, "layer"), "verified layer");
   pack();
-  writeFileSync(
-    report,
-    JSON.stringify({ ...expected, platform: "linux/arm64" }),
-  );
-  await assert.rejects(publish(), /platform/);
-  assert(!existsSync(output));
+  for (const [mismatch, error] of [
+    [{ platform: "linux/arm64" }, /platform/],
+    [{ oci_manifest: config.digest }, /manifest/],
+    [{ config_digest: manifest.digest }, /configuration/],
+  ] as const) {
+    writeFileSync(report, JSON.stringify({ ...expected, ...mismatch }));
+    await rejectsWithoutPublishing(error);
+  }
   writeFileSync(report, JSON.stringify(expected));
   assert.equal(await publish(), manifest.digest);
   assert.equal(

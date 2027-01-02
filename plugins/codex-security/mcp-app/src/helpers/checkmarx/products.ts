@@ -1,3 +1,4 @@
+import { asRecord } from "../../record";
 import { decodeReport } from "../../checkmarx-encoding";
 import { parseArgs } from "node:util";
 import { hasRequiredFindingText } from "../../contract-values";
@@ -35,7 +36,7 @@ const sastFields = {
   project: str,
 };
 type SastFields = Record<keyof typeof sastFields, string>;
-type CxSast = SastFields & { scanId: string; credentials?: boolean };
+type CxSast = SastFields & { scanId: string; "use-env-credentials"?: boolean };
 
 function hasSastFields(values: Record<string, unknown>): values is SastFields {
   return Object.keys(sastFields).every(
@@ -103,9 +104,10 @@ function oneEnvironment(work: string, blocked: Boundary) {
 function one(cx: string, scanId: string, blocked: Boundary, work: string) {
   const command = launcher(cx, blocked);
   const env = oneEnvironment(work, blocked);
+  const name = "cx_result";
   return {
     command,
-    name: "cx_result.json",
+    name: name + ".json",
     env,
     args: [
       "results",
@@ -119,11 +121,11 @@ function one(cx: string, scanId: string, blocked: Boundary, work: string) {
       "--output-path",
       work,
       "--output-name",
-      "cx_result",
+      name,
     ],
     verify(path: string) {
-      const id = JSON.parse(
-        decodeUtf8(readFile(path)).replace(/^\ufeff/u, ""),
+      const id = asRecord(
+        JSON.parse(decodeUtf8(readFile(path)).replace(/^\ufeff/u, "")),
       )?.scanID;
       if (typeof id !== "string" || id.toLowerCase() !== scanId.toLowerCase())
         throw new Error(
@@ -238,7 +240,7 @@ async function cxSast(options: CxSast, blocked: Boundary, work: string) {
   const config = installedFile(options.config, blocked);
   await verifyVersion(jar);
   const name = "checkmarx-results.xml";
-  const names = options.credentials
+  const names = options["use-env-credentials"]
     ? ["CHECKMARX_USERNAME", "CHECKMARX_PASSWORD", "CHECKMARX_CLIENT_SECRET"]
     : [];
   if (windows) names.push("SystemRoot");
@@ -315,21 +317,16 @@ export function request(args: string[]) {
   if (product !== "cxsast" || cx !== undefined || !hasSastFields(sast))
     throw new Error(usage);
   const digits = scanId.trim().replace(/(?<=\d)_(?=\d)/gu, "");
-  if (!/^\+?\d+$/u.test(digits) || BigInt(digits) === 0n)
-    throw new Error("Select an existing positive CxSAST scan ID.");
+  const id = /^\+?0*([1-9]\d*)$/u.exec(digits)?.[1];
+  if (!id) throw new Error("Select an existing positive CxSAST scan ID.");
   if (
     !hasRequiredFindingText(sast.team.replace(/[\\/]/gu, "")) ||
     !hasRequiredFindingText(sast.project)
   )
     throw new Error("Select a nonblank CxSAST team path and project.");
-  const options = {
-    ...sast,
-    scanId: BigInt(digits).toString(),
-    credentials: values["use-env-credentials"],
-  };
   return {
     source,
     prepare: (blocked: Boundary, work: string) =>
-      cxSast(options, blocked, work),
+      cxSast({ ...sast, scanId: id }, blocked, work),
   };
 }

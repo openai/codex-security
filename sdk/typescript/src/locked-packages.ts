@@ -1,21 +1,41 @@
 import { posix } from "node:path";
 import { parse as parseToml } from "smol-toml";
-import type { PackagePin } from "./dependency-leads.js";
+import type { PackagePin } from "./validation/package.js";
 import { goModule, packageRelease } from "./installed-metadata.js";
 import { npmPackages, pnpmPackages } from "./locked-node.js";
 import { asRecord } from "./record.js";
 
 type Parser = (text: string) => PackagePin[];
+type Skip = (pin: PackagePin, host: string) => void;
+
+export const uvPackages = (text: string, skip?: Skip) =>
+  tomlPackages(text, "PyPI", skip);
 
 const parsers = new Map<string, Parser>([
   ["package-lock.json", npmPackages],
   ["npm-shrinkwrap.json", npmPackages],
   ["pnpm-lock.yaml", pnpmPackages],
-  ["uv.lock", (text) => tomlPackages(text, "PyPI")],
+  ["uv.lock", uvPackages],
   ["Cargo.lock", (text) => tomlPackages(text, "crates.io")],
   ["go.mod", goRequirements],
 ]);
-export const lockfileNames = [...parsers.keys()];
+
+// Recognize these names even when no parser is available so an empty result
+// can report which lockfiles it skipped.
+export const lockfileNames = new Set([
+  ...parsers.keys(),
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "poetry.lock",
+  "Pipfile.lock",
+  "pdm.lock",
+  "pylock.toml",
+  "gradle.lockfile",
+  "Gemfile.lock",
+  "composer.lock",
+  "packages.lock.json",
+]);
 
 export function lockfileParser(
   path: string,
@@ -23,17 +43,25 @@ export function lockfileParser(
 ): Parser | undefined {
   const parser = parsers.get(posix.basename(path));
   const shard = /(?:^|\/)pnpm-lock\/shards\/packages\/[^/]+\.yaml$/u.test(path);
-  if (!shard && parser !== pnpmPackages) return parser;
+  if (!shard && parser !== pnpmPackages && parser !== goRequirements)
+    return parser;
   const report = warn && ((message: string) => warn(`${path}: ${message}`));
+  if (parser === goRequirements) return (text) => goRequirements(text, report);
   return (text) => pnpmPackages(text, shard, report);
 }
 
 export function isLockfile(path: string): boolean {
-  return lockfileParser(path) !== undefined;
+  return (
+    lockfileParser(path) !== undefined || posix.basename(path) === "pom.xml"
+  );
 }
 
 // A workspace member, fork or private registry can reuse a public package name.
-function tomlPackages(text: string, ecosystem: "PyPI" | "crates.io") {
+function tomlPackages(
+  text: string,
+  ecosystem: "PyPI" | "crates.io",
+  skip?: Skip,
+) {
   const rows = parseToml(text)["package"];
   if (!Array.isArray(rows))
     throw new Error("Expected lockfile package tables.");
@@ -42,15 +70,15 @@ function tomlPackages(text: string, ecosystem: "PyPI" | "crates.io") {
     const pkg = asRecord(row);
     if (!pkg) throw new Error("Expected a lockfile package table.");
     const source = pkg["source"];
+    let index;
     if (ecosystem === "PyPI") {
       const registry = asRecord(source)?.["registry"];
-      if (
-        registry !== "https://pypi.org/simple" &&
-        registry !== "https://pypi.org/simple/" &&
-        registry !== "https://pypi.python.org/simple" &&
-        registry !== "https://pypi.python.org/simple/"
-      )
-        continue;
+      if (registry === undefined) continue;
+      if (typeof registry !== "string")
+        throw new Error("Expected a registry URL.");
+      // A mirror and a private Python index look identical in a lockfile.
+      if (!/^https:\/\/pypi\.(?:python\.)?org\/simple\/?$/u.test(registry))
+        index = registry;
     } else if (
       source !== "registry+https://github.com/rust-lang/crates.io-index" &&
       source !== "sparse+https://index.crates.io/"
@@ -58,7 +86,8 @@ function tomlPackages(text: string, ecosystem: "PyPI" | "crates.io") {
       continue;
     const [pin] = packageRelease(ecosystem, pkg);
     if (!pin) throw new Error("Expected an exact registry package release.");
-    pins.push(pin);
+    if (index === undefined) pins.push(pin);
+    else skip?.(pin, URL.parse(index)?.host || "unknown");
   }
   return pins;
 }
@@ -119,7 +148,7 @@ function goArgument(word: string) {
 
 // Resolve directives after parsing the whole module. A replacement may follow
 // its requirement, and an exact replacement takes precedence over a wildcard.
-function goRequirements(text: string) {
+function goRequirements(text: string, warn?: (message: string) => void) {
   const required: string[] = [];
   const excluded = new Set<string>();
   const exact = new Map<string, string[]>();
@@ -161,14 +190,29 @@ function goRequirements(text: string) {
   if (block) throw new Error("Unclosed go.mod directive.");
 
   const pins: PackagePin[] = [];
+  let skipped = 0;
   for (const pair of required) {
     if (excluded.has(pair)) continue;
     const replacement = exact.get(pair) ?? wildcard.get(pair.split(" ", 1)[0]!);
     // A single replacement operand is a local directory. Never follow it.
     if (replacement?.length === 1) continue;
+    // Validate the path and version even without a downloadable domain.
+    // A go.work replacement could point to a different published release.
+    if (
+      !replacement &&
+      /^[^\s./]+[\s/]/u.test(pair) &&
+      goModule("example.org/" + pair)
+    ) {
+      skipped++;
+      continue;
+    }
     const pin = goModule(replacement?.join(" ") ?? pair);
     if (!pin) throw new Error("Invalid go.mod module release.");
     pins.push(pin);
   }
+  if (skipped)
+    warn?.(
+      `Skipped ${skipped} requirement${skipped === 1 ? "" : "s"} without a downloadable module path. Check go.work for replacements.`,
+    );
   return pins;
 }

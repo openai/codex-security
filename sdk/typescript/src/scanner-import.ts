@@ -15,6 +15,7 @@ import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
 import { asRecord, isRecord } from "./record.js";
 import { abortable } from "./targets.js";
+import { xmlEncoding } from "./xml-encoding.js";
 
 export function record(value: unknown, label: string): Record<string, unknown> {
   if (!isRecord(value)) throw new Error(`${label} must be an object.`);
@@ -93,7 +94,7 @@ export function validateSarifRun(
   run: Record<string, unknown>,
   producer: string,
 ): void {
-  if (hasSarifExternalPropertyReferences(run["externalPropertyFileReferences"]))
+  if (requiresExternalSarifData(run["externalPropertyFileReferences"]))
     throw new Error(`Use a self-contained ${producer} SARIF report.`);
   function validate(
     values: unknown[],
@@ -191,6 +192,13 @@ export function text(value: unknown): string | null {
 }
 
 export const isGuid = z.guid().validate;
+
+/** Check the source day before Date.parse can roll it over or apply an offset. */
+export function calendarTimestampSeconds(value: unknown): number {
+  if (typeof value !== "string") return NaN;
+  const day = value.trimStart().slice(0, 10);
+  return z.regexes.date.test(day) ? Date.parse(value) / 1000 : NaN;
+}
 
 const awsTimestamp = z.iso.datetime({ offset: true });
 
@@ -327,7 +335,6 @@ export function stableId(prefix: string, fields: unknown[]): string {
   return `${prefix}:${hash("sha256", JSON.stringify(fields))}`;
 }
 
-const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
 const gunzipAsync = promisify(gunzip);
 
 async function loadScannerInput(
@@ -377,9 +384,14 @@ export async function readScannerBytes(
   return (await readScannerInput(path)).bytes;
 }
 
+/** Windows PowerShell redirection saves reports as UTF-16 with a BOM. */
+function decodeScannerReport(bytes: Buffer): string {
+  return new TextDecoder(xmlEncoding(bytes), { fatal: true }).decode(bytes);
+}
+
 export async function readScannerText(path: string): Promise<string> {
   const { bytes, gzip } = await readScannerInput(path);
-  const contents = strictUtf8.decode(bytes);
+  const contents = decodeScannerReport(bytes);
   // Empty JSONL is a valid stream of zero records; a blank JSON or CSV document isn't.
   if (!contents.trim()) {
     if (!gzip && /\.gz$/iu.test(path))
@@ -433,10 +445,10 @@ export async function readScannerJson(
   const bytes = await readScannerBytes(path);
   let decoded: string;
   try {
-    decoded = strictUtf8.decode(bytes);
+    decoded = decodeScannerReport(bytes);
   } catch (error) {
     throw new CodexSecurityError(
-      `Scanner report is not valid UTF-8. ${errorMessage(error)}`,
+      `Scanner report is not valid ${xmlEncoding(bytes).toUpperCase()}. ${errorMessage(error)}`,
       { cause: error },
     );
   }
@@ -450,14 +462,16 @@ export async function readScannerJson(
   }
 }
 
-/** Empty reference containers and property-bag metadata do not externalize data. */
-export function hasSarifExternalPropertyReferences(value: unknown): boolean {
+// Taxonomies such as CWE describe categories. Importing inline rules and
+// results does not require loading those files.
+function requiresExternalSarifData(value: unknown): boolean {
   if (value == null) return false;
   return Object.entries(
     record(value, "SARIF external property references"),
   ).some(
     ([key, references]) =>
       key !== "properties" &&
+      key !== "taxonomies" &&
       (!Array.isArray(references) || references.length > 0),
   );
 }

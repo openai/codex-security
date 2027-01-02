@@ -86,7 +86,8 @@ export class LegacyCounters {
   private prefixMissing?: Cache[];
   private ambiguous = false;
   private current = emptyTokens();
-  private completed = emptyTokens();
+  // Only legacy turns leave input available for later cache classification.
+  private completedUncached = 0;
   private firstReplayCounter = true;
   private receiptOnly = true;
   private pending?: ReceiptBaseline;
@@ -147,7 +148,7 @@ export class LegacyCounters {
     this.receiptOnly = true;
     addTokens(this.result.tokens, receipts ?? this.current);
     if (!receipts) {
-      addTokens(this.completed, this.current);
+      this.completedUncached += uncachedInput(this.current);
       if (this.ambiguous)
         this.result.warnings.add("token_breakdown_unavailable");
     }
@@ -245,25 +246,24 @@ export class LegacyCounters {
 
     let currentCapacity =
       delta.inputTokens + (refines ? uncachedInput(this.current) : 0);
-    let completedCapacity =
-      refines && !hasReceipts ? uncachedInput(this.completed) : 0;
+    const completedCapacity = () =>
+      refines && !hasReceipts ? this.completedUncached : 0;
     if (
       refines &&
       this.prefixMissing &&
       (this.prefixMissing.some((key) => delta[key] > 0) ||
         delta.cachedInputTokens + delta.cacheWriteInputTokens >
-          currentCapacity + completedCapacity)
+          currentCapacity + completedCapacity())
     )
       this.ambiguous = true;
     for (const key of caches) {
       const current = Math.min(delta[key], currentCapacity);
-      const completed = Math.min(delta[key] - current, completedCapacity);
+      const completed = Math.min(delta[key] - current, completedCapacity());
       if (completed && this.ambiguous)
         this.result.warnings.add("token_breakdown_unavailable");
       delta[key] = current;
       currentCapacity -= current;
-      completedCapacity -= completed;
-      this.completed[key] += completed;
+      this.completedUncached -= completed;
       this.result.tokens[key] += completed;
     }
     delta.reasoningOutputTokens = Math.min(

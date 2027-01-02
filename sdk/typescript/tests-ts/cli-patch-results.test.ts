@@ -1,5 +1,7 @@
+import { hash } from "node:crypto";
 import {
   chmod,
+  link,
   mkdir,
   readFile,
   realpath,
@@ -8,11 +10,12 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join, sep } from "node:path";
+import { basename, delimiter, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
 import { exportEnvironment } from "../src/artifact-export.js";
 import { ConfigurationError } from "../src/errors.js";
+import { privateLaunchRoot } from "../src/launch-profile-files.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import { windowsPathKey } from "../src/scan-activity.js";
 import {
@@ -33,12 +36,14 @@ import {
   savedScan,
   resultWithFindings,
 } from "./cli-fixtures.js";
-import { git as gitIn, initGitFixture } from "./git-fixture.js";
+import {
+  git as gitIn,
+  initGitFixture,
+  trackLfsPointers,
+} from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { readJsonLines } from "./support/json.js";
 import { proxyInvocation } from "./support/native-skill.js";
-import { PatchScript } from "./support/multi-pass.js";
-import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 const proxy = fileURLToPath(
   new URL("./fixtures/skill-provider-auth.mjs", import.meta.url),
@@ -103,14 +108,14 @@ async function repositoryFixture(
   }
   async function expectChanges(
     files: string[] | number,
-    apply: () => Promise<void>,
+    apply: (directory: string) => Promise<void>,
     cwd = directory,
   ) {
     const before = await index();
     const outcome = await patch(["issue"], {
       currentDirectory: cwd,
-      onCodex: async () => {
-        await apply();
+      onCodex: async (_args, output) => {
+        await apply(output!.appServer!.directory);
         return 0;
       },
     });
@@ -171,23 +176,48 @@ async function sandboxPatch(
   return outcome;
 }
 
+function gitEnvironment(overrides: Record<string, string>) {
+  const previous = Object.keys(overrides).map(
+    (key) => [key, process.env[key]] as const,
+  );
+  Object.assign(process.env, overrides);
+  return {
+    [Symbol.dispose]() {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    },
+  };
+}
+
 async function runSandboxPatch(
   fixture: Awaited<ReturnType<typeof repositoryFixture>>,
   flags: string[],
   settings: (index: number) => NodeJS.ProcessEnv,
+  afterTurn?: (index: number, file: string, directory: string) => Promise<void>,
+  tools: string[] = [],
 ) {
+  // Windows checks every hard link on Git's PATH, including DLLs. Keep
+  // unrelated runner software out of the synthetic worker's host tool view.
+  const hostPath =
+    process.platform === "win32"
+      ? dirname(Bun.which("git")!)
+      : process.env["PATH"];
+  const path = [...tools, hostPath].join(delimiter);
+  using _env = gitEnvironment({ PATH: path });
   const log = fixture.path("../requests.jsonl");
   const batch = flags.includes("--scan");
   const invocation = proxyInvocation();
   let index = 0;
   const outcome = await fixture.patch(batch ? flags : ["issue", ...flags], {
     ...(batch ? patchBatch(fixture.directory) : {}),
-    onCodex: (args, output, environment) => {
+    onCodex: async (args, output, environment) => {
       const file = index ? "second.ts" : "app.ts";
       const reply = capture();
       if (batch)
         completePatch({ ...output!, stdout: reply.stream }, { files: [file] });
-      return runCodexSkillCommand(
+      const status = await runCodexSkillCommand(
         [proxy, ...args],
         output,
         { command: process.execPath },
@@ -196,13 +226,17 @@ async function runSandboxPatch(
           SYNTHETIC_PROVIDER_LOG: log,
           SYNTHETIC_PATCH_FILE: fixture.path(file),
           SYNTHETIC_PATCH_RESULT: batch ? reply.text() : undefined,
-          ...settings(index++),
+          ...settings(index),
         },
         undefined,
         invocation,
       );
+      if (status === 0) await afterTurn?.(index, file, fixture.directory);
+      index++;
+      return status;
     },
   });
+  expect(process.env["PATH"]).toBe(path);
   const requests = await readJsonLines(log);
   return {
     ...outcome,
@@ -216,7 +250,47 @@ async function runSandboxPatch(
   };
 }
 
+async function checkedPatchTurn(
+  { requests, directory }: Awaited<ReturnType<typeof runSandboxPatch>>,
+  index = 0,
+) {
+  const params = (method: string) =>
+    requests.filter((request) => request.method === method)[index].params;
+  const policy = params("command/exec").sandboxPolicy;
+  const turn = params("turn/start");
+  expect(turn.sandboxPolicy).toBeUndefined();
+  expect(turn.runtimeWorkspaceRoots).toEqual([
+    ...new Set([directory, ...policy.writableRoots]),
+  ]);
+  expect(turn.permissions).toBeString();
+  const profile = params("thread/start").config.permissions[turn.permissions];
+  expect(profile).toMatchObject({
+    filesystem: {
+      ":root": "read",
+      ":workspace_roots": "write",
+      [await realpath(privateLaunchRoot())]: { ".": "deny" },
+    },
+    network: { enabled: policy.networkAccess === true },
+  });
+  expect(profile.filesystem).not.toHaveProperty(":tmpdir");
+  if (process.platform !== "win32" && !policy.excludeSlashTmp)
+    expect(profile.filesystem[":slash_tmp"]).toBe("write");
+  else expect(profile.filesystem).not.toHaveProperty(":slash_tmp");
+  return policy;
+}
+
 describe("patch outcomes", () => {
+  function grantedPatch(roots: string[]) {
+    return {
+      SYNTHETIC_CONFIG_RESPONSE: JSON.stringify(workspaceGrants(roots)),
+      SYNTHETIC_PATCH_POLICY: JSON.stringify({
+        type: "workspaceWrite",
+        excludeSlashTmp: true,
+        writableRoots: roots,
+      }),
+    };
+  }
+
   test.each(["direct", "saved"])(
     "retains the worker diagnostic and changed files on a failed %s patch",
     async (mode) => {
@@ -253,6 +327,7 @@ describe("patch outcomes", () => {
     expect(result.request("thread/start").sandbox).toBe("workspace-write");
     expect(result.request("command/exec").sandboxPolicy).toEqual(policy);
     expect(result.request("turn/start").sandboxPolicy).toEqual(policy);
+    expect(result.request("turn/start").permissions).toBeUndefined();
     expect(result.stderr).toContain(
       "WARNING: --external-sandbox disables Codex sandbox enforcement",
     );
@@ -387,7 +462,7 @@ describe("patch outcomes", () => {
       { [windows ? "TEMP" : "TMPDIR"]: shell },
     );
     expect(result.status, result.stderr).toBe(0);
-    const policy = result.request("command/exec").sandboxPolicy;
+    const policy = await checkedPatchTurn(result);
     expect(policy).toMatchObject({
       type: "workspaceWrite",
       networkAccess: true,
@@ -399,7 +474,6 @@ describe("patch outcomes", () => {
       expect(policy.writableRoots).not.toContain(slashTmp);
       expect(policy.excludeSlashTmp).toBe(extra.startsWith(slashTmp + sep));
     }
-    expect(result.request("turn/start").sandboxPolicy).toEqual(policy);
   });
 
   test.skipIf(process.platform === "win32")(
@@ -412,7 +486,7 @@ describe("patch outcomes", () => {
         undefined,
         { TMPDIR: "/tmp" },
       );
-      const policy = result.request("turn/start").sandboxPolicy;
+      const policy = await checkedPatchTurn(result);
       expect(policy.writableRoots).toEqual([]);
       expect(policy.excludeSlashTmp).toBe(
         result.directory.startsWith((await realpath("/tmp")) + sep),
@@ -441,9 +515,9 @@ describe("patch outcomes", () => {
       );
       if (origin === "user") {
         expect(result.status, result.stderr).toBe(0);
-        expect(
-          result.request("turn/start").sandboxPolicy.writableRoots,
-        ).toEqual(writableRoots);
+        expect((await checkedPatchTurn(result)).writableRoots).toEqual(
+          writableRoots,
+        );
       } else {
         expect(result.status, result.stderr).toBe(2);
         expect(result.threads).toBe(0);
@@ -501,6 +575,430 @@ describe("patch outcomes", () => {
   );
 
   const unix = process.platform !== "win32";
+  test.skipIf(unix).each(["ambient", "retained"])(
+    "handles a hard-linked DLL rewrite on the %s Windows PATH",
+    async (location) => {
+      await using f = await repositoryFixture();
+      const tools = f.path("../tools");
+      const grant = f.path("../grant");
+      await mkdir(tools);
+      await mkdir(grant);
+      const dll = join(tools, "synthetic.dll");
+      const alias = join(grant, "alias");
+      await writeFile(dll, "before");
+      await link(dll, alias);
+      const time = new Date("2020-01-01");
+      await utimes(dll, time, time);
+      using _env = gitEnvironment({
+        PATH: [tools, process.env["PATH"]].join(delimiter),
+      });
+      const result = await runSandboxPatch(
+        f,
+        ["--scan", "scan-1"],
+        () => grantedPatch([grant]),
+        async (index) => {
+          if (index !== 0) return;
+          await writeFile(alias, "edited");
+          await utimes(alias, time, time);
+        },
+        location === "retained" ? [tools] : [],
+      );
+      expect(await readFile(dll, "utf8")).toBe("edited");
+      if (location === "ambient") {
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.threads).toBe(2);
+      } else {
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain("synthetic.dll (ctimeNs)");
+        expect(result.threads).toBe(1);
+      }
+    },
+  );
+  // Windows treats the whole PATH directory as a helper directory.
+  test.each(unix ? ["unlink", "excluded", "chmod"] : ["unlink"])(
+    "checks hard-linked PATH entries between saved patch turns (%s)",
+    async (change) => {
+      await using f = await repositoryFixture();
+      const tools = f.path("../tools");
+      const grant = f.path("../grant");
+      await mkdir(tools);
+      await mkdir(grant);
+      const file = join(tools, change === "unlink" ? "LICENSE" : "git-probe");
+      const alias = join(grant, "alias");
+      // A shebang into the grant excludes this helper from the host PATH.
+      const excluded = change === "excluded";
+      const text = excluded ? `#!${join(grant, "loader")}\n` : "example";
+      await writeFile(file, text, { mode: excluded ? 0o755 : 0o644 });
+      await link(file, alias);
+      const result = await runSandboxPatch(
+        f,
+        ["--scan", "scan-1"],
+        (index) => grantedPatch(index === 0 ? [grant] : []),
+        async (index) => {
+          if (index === 0)
+            await (change === "chmod" ? chmod(alias, 0o755) : rm(alias));
+        },
+        [tools],
+      );
+      expect(await readFile(file, "utf8")).toBe(text);
+      // Only POSIX can rule out execution by checking mode bits after unlink.
+      if (!unix || change === "chmod") {
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain("Hard-linked host tool changed");
+        if (!unix) expect(result.stderr).toContain(basename(file));
+        expect(result.threads).toBe(1);
+      } else {
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.result.files).toEqual(["app.ts", "second.ts"]);
+      }
+    },
+  );
+
+  const gitProbe =
+    '#!/bin/sh\nif command -v synthetic-helper >&2; then exit 1; fi\ncat "$1"\n';
+
+  // Exercise helper lookup after every edit inside the host patch scope.
+  async function probeGit(_index: number, file: string, directory: string) {
+    expect(
+      await runRepositoryCommand("git", ["patch-probe", file], directory),
+    ).toBe("fixed");
+  }
+
+  async function checkGitShim(
+    fixture: Awaited<ReturnType<typeof repositoryFixture>>,
+    grant: string,
+    shim = grant,
+  ) {
+    const result = await runSandboxPatch(
+      fixture,
+      [],
+      () => ({ ...grantedPatch([grant]), SYNTHETIC_GIT_SHIM: shim }),
+      probeGit,
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.result.files).toEqual(["app.ts"]);
+    expect(await readFile(shim, "utf8")).toContain("exit 99");
+    await expect(readFile(fixture.path("shim-ran"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  }
+
+  test.each(["direct", "saved"])(
+    "keeps granted tools out of host Git and its helper PATH (%s)",
+    async (mode) => {
+      await using f = await repositoryFixture();
+      const grant = f.path("../tools");
+      const alias = f.path("../alias");
+      const shim = join(grant, unix ? "git" : "git.exe");
+      await mkdir(grant);
+      await symlink(grant, alias, unix ? "dir" : "junction");
+      const helpers = f.path("../helpers");
+      await mkdir(helpers);
+      if (unix) {
+        // The PATH directory is safe, but this helper becomes executable
+        // when the worker creates the missing link target.
+        await symlink(shim, join(helpers, "synthetic-helper"));
+        await writeFile(join(helpers, "git-patch-probe"), gitProbe, {
+          mode: 0o755,
+        });
+      }
+      const result = await runSandboxPatch(
+        f,
+        mode === "saved" ? ["--scan", "scan-1"] : [],
+        (index) => ({
+          ...grantedPatch(index === 0 ? [grant] : []),
+          SYNTHETIC_GIT_SHIM: index === 0 ? shim : undefined,
+        }),
+        unix ? probeGit : undefined,
+        [alias, helpers],
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.result.files).toEqual(
+        mode === "saved" ? ["app.ts", "second.ts"] : ["app.ts"],
+      );
+      expect(await readFile(shim, "utf8")).toContain("exit 99");
+      await expect(readFile(f.path("shim-ran"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    },
+  );
+
+  test
+    .skipIf(!unix)
+    .each(
+      process.platform === "linux"
+        ? ["missing grant", "/proc/self/cwd"]
+        : ["missing grant"],
+    )(
+    "excludes PATH helper links through %s before worker writes",
+    async (route) => {
+      await using f = await repositoryFixture();
+      const grant = f.path("../grant");
+      const shim = join(grant, "shim");
+      const tools = f.path("../tools");
+      await mkdir(tools);
+      const link = join(tools, "synthetic-helper");
+      if (route === "missing grant") {
+        // Until the worker creates grant, the link hides the interpreter.
+        await writeFile(f.path("../script"), `#!${shim}\n`, { mode: 0o755 });
+        await symlink(grant + "/../script", link);
+      } else {
+        // Git runs in the checkout, while the CLI inventories links elsewhere.
+        await mkdir(grant);
+        await symlink("/proc/self/cwd/../grant/shim", link);
+      }
+      await writeFile(join(tools, "git-patch-probe"), gitProbe, {
+        mode: 0o755,
+      });
+      using _env = gitEnvironment({
+        PATH: [tools, process.env["PATH"]].join(delimiter),
+      });
+      await checkGitShim(f, grant, shim);
+    },
+  );
+
+  async function expectRejectedExecPath(
+    fixture: Awaited<ReturnType<typeof repositoryFixture>>,
+    directory: string,
+    grant: string,
+  ) {
+    using _env = gitEnvironment({ GIT_EXEC_PATH: directory });
+    const result = await runSandboxPatch(fixture, [], () =>
+      grantedPatch([grant]),
+    );
+    expect(result.status, result.stderr).toBe(2);
+    expect(result.stderr).toContain("GIT_EXEC_PATH");
+    expect(result.request("turn/start")).toBeUndefined();
+  }
+
+  function dataAlias(path: string) {
+    const data = "/System/Volumes/Data";
+    return path.startsWith(data + "/") ? path.slice(data.length) : data + path;
+  }
+
+  test
+    .skipIf(unix && process.platform !== "darwin")
+    .each(["existing", "missing"])(
+    `rejects a ${unix ? "macOS exec path alias" : "Windows exec path junction"} with a file grant (%s)`,
+    async (state) => {
+      await using f = await repositoryFixture();
+      const tools = f.path("../tools");
+      await mkdir(tools);
+      const grant = join(tools, "git-probe");
+      if (state === "existing") await writeFile(grant, "");
+      const alias = unix ? dataAlias(tools) : f.path("../alias");
+      if (!unix) await symlink(tools, alias, "junction");
+      expect(await sameFile(tools, alias), "Requires a live alias").toBe(true);
+      await expectRejectedExecPath(f, alias, grant);
+    },
+  );
+
+  for (const alias of ["hard link", "Data volume", "case"]) {
+    const hardLink = alias === "hard link";
+    test.skipIf(hardLink ? !unix : process.platform !== "darwin")(
+      `excludes Git and helpers through a ${alias} alias`,
+      async () => {
+        await using f = await repositoryFixture();
+        const grant = f.path("../Grant");
+        const shim = hardLink ? grant : join(grant, "git");
+        const tools = f.path("../tools");
+        await mkdir(tools);
+        const helper = join(tools, "synthetic-helper");
+        const path = [tools, process.env["PATH"]];
+        if (hardLink) {
+          // Before grants are known this is a working Git. Overwriting the
+          // grant in place leaves both external tool names unchanged.
+          const git = Bun.which("git")!.replaceAll("'", "'\\''");
+          await writeFile(grant, `#!/bin/sh\nexec '${git}' "$@"\n`, {
+            mode: 0o755,
+          });
+          await link(grant, helper);
+        } else {
+          const target =
+            alias === "case" ? f.path("../grant/git") : dataAlias(shim);
+          await symlink(target, helper);
+          await expect(readFile(helper)).rejects.toMatchObject({
+            code: "ENOENT",
+          });
+          path.unshift(dirname(target));
+        }
+        // Git prepends this directory, so filtering PATH alone cannot help.
+        await expectRejectedExecPath(f, tools, grant);
+        if (hardLink) await link(grant, join(tools, "git"));
+        await writeFile(join(tools, "git-patch-probe"), gitProbe, {
+          mode: 0o755,
+        });
+        using _env = gitEnvironment({ PATH: path.join(delimiter) });
+        await checkGitShim(f, grant, shim);
+        // The unsafe helper must be live on the original PATH.
+        expect(
+          await sameFile(helper, shim),
+          `Requires a live ${alias} alias`,
+        ).toBe(true);
+      },
+    );
+  }
+
+  // Only the Git shim and interpreter cases need a POSIX script launcher.
+  test.each([
+    ...(unix ? ["Git", "interpreter"] : []),
+    "PATH",
+    "exec path",
+    "unchanged",
+  ])(
+    "checks hard links into a directory grant after the turn (%s)",
+    async (route) => {
+      await using f = await repositoryFixture();
+      const grant = f.path("../grant");
+      const child = join(grant, "child");
+      const tools = f.path("../tools");
+      await mkdir(grant);
+      await mkdir(tools);
+      const helper = join(
+        tools,
+        route === "Git"
+          ? "git"
+          : unix
+            ? "git-patch-probe"
+            : "git-patch-probe.exe",
+      );
+      const git = Bun.which("git")!.replaceAll("'", "'\\''");
+      await writeFile(
+        child,
+        route === "Git" ? `#!/bin/sh\nexec '${git}' "$@"\n` : gitProbe,
+        { mode: 0o755 },
+      );
+      if (route === "interpreter") {
+        const interpreter = f.path("../loader");
+        await link(child, interpreter);
+        await writeFile(helper, `#!${interpreter}\n`, { mode: 0o755 });
+      } else await link(child, helper);
+      using _env =
+        route === "exec path"
+          ? gitEnvironment({ GIT_EXEC_PATH: tools })
+          : undefined;
+      const result = await runSandboxPatch(
+        f,
+        [],
+        () => ({
+          ...grantedPatch([grant]),
+          SYNTHETIC_GIT_SHIM: route === "unchanged" ? undefined : child,
+          SYNTHETIC_EXIT_AFTER_PATCH: route === "PATH" ? "1" : undefined,
+        }),
+        unix && route === "unchanged" ? probeGit : undefined,
+        route === "exec path" ? [] : [tools],
+      );
+      expect(result.source, result.stderr).toBe("fixed\n");
+      if (route === "unchanged") {
+        expect(result.status, result.stderr).toBe(0);
+      } else {
+        expect(await readFile(child, "utf8")).toContain("exit 99");
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain("Hard-linked host tool changed");
+        if (!unix) expect(result.stderr).toContain(basename(helper));
+        await expect(readFile(f.path("shim-ran"))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      }
+    },
+  );
+
+  test.skipIf(!unix)(
+    "rejects Git exec path traversal through a missing grant",
+    async () => {
+      await using f = await repositoryFixture();
+      const grant = f.path("../missing");
+      const helpers = f.path("../helpers");
+      await mkdir(helpers);
+      await symlink(join(grant, "shim"), join(helpers, "git-probe"));
+      await expectRejectedExecPath(f, grant + "/../helpers", grant);
+    },
+  );
+
+  test("checks Git's default helper directory even with a safe override", async () => {
+    await using f = await repositoryFixture();
+    using _clear = gitEnvironment({ GIT_EXEC_PATH: "" });
+    const installed = await realpath(f.git("--exec-path").trim());
+    const override = f.path("../helpers");
+    await mkdir(override);
+    // The synthetic policy names the installed directory, but writes nothing there.
+    await expectRejectedExecPath(f, override, installed);
+  });
+
+  test
+    .skipIf(!unix)
+    .each(process.platform === "linux" ? ["ASCII", "raw bytes"] : ["ASCII"])(
+    "checks literal helper links in an exec path with parent traversal (%s)",
+    async (kind) => {
+      await using f = await repositoryFixture();
+      const grant = f.path("../grant");
+      const helpers = f.path("../helpers");
+      const alias = f.path("../alias");
+      await mkdir(grant);
+      await mkdir(join(helpers, "child"), { recursive: true });
+      await symlink(join(helpers, "child"), alias);
+      const helper = join(helpers, "git-probe");
+      await symlink(
+        join(grant, "missing"),
+        kind === "ASCII"
+          ? helper
+          : Buffer.concat([Buffer.from(helper), Buffer.from([0xff])]),
+      );
+
+      await expectRejectedExecPath(f, alias + "/..", grant);
+    },
+  );
+
+  test.skipIf(!unix)(
+    "keeps a trusted Git exec path and excludes a granted missing helper on PATH",
+    async () => {
+      await using f = await repositoryFixture();
+      const tools = f.path("../tools");
+      const override = f.path("../exec");
+      const grant = join(tools, "synthetic-helper");
+      await mkdir(tools);
+      await mkdir(override);
+      await writeFile(join(tools, "trusted-neighbor"), gitProbe, {
+        mode: 0o755,
+      });
+      await writeFile(
+        join(override, "git-patch-probe"),
+        '#!/bin/sh\nexec trusted-neighbor "$@"\n',
+        { mode: 0o755 },
+      );
+      using _env = gitEnvironment({
+        PATH: [tools, process.env["PATH"]].join(delimiter),
+        GIT_EXEC_PATH: override,
+      });
+      await checkGitShim(f, grant);
+    },
+  );
+
+  test.skipIf(!unix)(
+    "requires Git outside the grants only for Git checkouts",
+    async () => {
+      const git = Bun.which("git")!;
+      for (const kind of ["committed", "directory"] as const) {
+        await using f = await repositoryFixture(kind);
+        await using tools = await scopedTemporaryDirectory("patch-git-");
+        const grant = tools.path;
+        await symlink(git, join(grant, "git"));
+        using _env = gitEnvironment({ PATH: grant });
+        const result = await runSandboxPatch(f, [], () =>
+          grantedPatch([grant]),
+        );
+        if (kind === "committed") {
+          expect(result.status).toBe(2);
+          expect(result.stderr).toContain("trusted PATH");
+          expect(result.request("turn/start")).toBeUndefined();
+        } else {
+          expect(result.status, result.stderr).toBe(0);
+          expect(result.result.files).toEqual(["app.ts"]);
+        }
+      }
+    },
+  );
+
   test.each([
     "expand",
     "narrow",
@@ -543,14 +1041,15 @@ describe("patch outcomes", () => {
       (sharedTmp &&
         fixture.directory.startsWith((await realpath("/tmp")) + sep));
     expect(outcome.status, outcome.stderr).toBe(allowed ? 0 : 2);
-    for (const method of ["command/exec", "turn/start"]) {
-      const grants = outcome.requests
-        .filter((request) => request.method === method)
-        .map((request) => {
-          expect(request.params.sandboxPolicy.excludeSlashTmp).toBe(true);
-          return request.params.sandboxPolicy.writableRoots;
-        });
-      expect(grants).toEqual(allowed ? [first, second] : [first]);
+    const grants = allowed ? [first, second] : [first];
+    for (const method of ["command/exec", "turn/start"])
+      expect(
+        outcome.requests.filter((request) => request.method === method),
+      ).toHaveLength(grants.length);
+    for (const [index, roots] of grants.entries()) {
+      const policy = await checkedPatchTurn(outcome, index);
+      expect(policy.excludeSlashTmp).toBe(true);
+      expect(policy.writableRoots).toEqual(roots);
     }
     expect(outcome.source).toBe("fixed\n");
   });
@@ -612,9 +1111,7 @@ describe("patch outcomes", () => {
       fixture.directory.startsWith((await realpath("/tmp")) + sep)
     ) {
       expect(outcome.status, outcome.stderr).toBe(0);
-      expect(outcome.request("turn/start").sandboxPolicy.excludeSlashTmp).toBe(
-        true,
-      );
+      expect((await checkedPatchTurn(outcome)).excludeSlashTmp).toBe(true);
       return;
     }
     expect(outcome.status, outcome.stderr).toBe(2);
@@ -652,26 +1149,37 @@ describe("patch outcomes", () => {
         workspaceGrants([lower]),
       );
       expect(result.status, result.stderr).toBe(0);
-      expect(result.request("turn/start").sandboxPolicy.writableRoots).toEqual([
-        actual,
-      ]);
+      expect((await checkedPatchTurn(result)).writableRoots).toEqual([actual]);
     },
   );
 
-  test("accepts a differently cased direct path on case-insensitive volumes", async () => {
+  test("applies a differently cased patch grant only to the approved directory", async () => {
     await using temp = await scopedTemporaryDirectory("patch-case-");
     const actual = join(temp.path, "scratch");
     const requested = join(temp.path, "SCRATCH");
     await mkdir(actual);
-    if (!(await sameFile(actual, requested))) return;
-    const result = await sandboxPatch([], undefined, {
-      type: "workspaceWrite",
-      excludeSlashTmp: true,
-      writableRoots: [requested],
-    });
-    expect(result.request("turn/start").sandboxPolicy.writableRoots).toContain(
-      actual,
+    const alias = await sameFile(actual, requested);
+    if (!alias) await mkdir(requested);
+    const result = await sandboxPatch(
+      [],
+      undefined,
+      {
+        type: "workspaceWrite",
+        excludeSlashTmp: true,
+        writableRoots: [requested],
+      },
+      workspaceGrants([alias ? requested : actual]),
     );
+    expect(result.status, result.stderr).toBe(alias ? 0 : 2);
+    if (alias)
+      expect((await checkedPatchTurn(result)).writableRoots).toContain(actual);
+    else {
+      const turn = result.request("turn/start");
+      expect(result.result.error.message).toContain(
+        "additional patch write grants",
+      );
+      expect(turn).toBeUndefined();
+    }
   });
 
   test.each(process.platform === "win32" ? [""] : ["", "/../scratch"])(
@@ -725,7 +1233,7 @@ describe("patch outcomes", () => {
       },
       { TMPDIR: shared, TEMP: shared, TMP: shared },
     );
-    expect(result.request("turn/start").sandboxPolicy).toMatchObject({
+    expect(await checkedPatchTurn(result)).toMatchObject({
       excludeTmpdirEnvVar: true,
       excludeSlashTmp: true,
       writableRoots: [],
@@ -969,76 +1477,196 @@ describe("patch outcomes", () => {
     },
   );
 
-  test.each([
-    ["standard", 0],
-    ["multi-pass", 0],
-    ["standard", 2], // No edit.
-  ] as const)(
-    "%s preserves local work and reports the applied diff (exit %i)",
-    async (mode, status) => {
+  test("standard patch preserves local work and reports only new edits", async () => {
+    await using f = await repositoryFixture();
+    f.git("config", "core.autocrlf", "false");
+    await f.write("app.ts", "staged");
+    f.git("add", "app.ts");
+    await f.write("app.ts", "unstaged");
+    await f.write("local.txt", "untracked");
+    const objects = f.git("count-objects", "-v");
+
+    await f.expectChanges([], async () => {});
+    await f.expectChanges(["app.ts"], async (directory) => {
+      expect(await readFile(join(directory, "app.ts"), "utf8")).toBe(
+        "unstaged",
+      );
+      expect(await readFile(join(directory, "local.txt"), "utf8")).toBe(
+        "untracked",
+      );
+      await writeFile(join(directory, "app.ts"), "fixed");
+    });
+
+    expect(await readFile(f.path("app.ts"), "utf8")).toBe("fixed");
+    expect(await readFile(f.path("local.txt"), "utf8")).toBe("untracked");
+    expect(f.git("count-objects", "-v")).toBe(objects);
+  });
+
+  test("standard snapshots skip local hooks and recognize hydrated LFS assets", async () => {
+    await using f = await repositoryFixture();
+    const data = trackLfsPointers(f.directory);
+    await writeFile(f.path("asset.bin"), data);
+    f.git("config", "core.fsmonitor", "echo ran > .git/callback && false");
+    await mkdir(f.path(".git/hooks"), { recursive: true });
+    await writeFile(
+      f.path(".git/hooks/post-index-change"),
+      "#!/bin/sh\necho ran > .git/callback\n",
+      { mode: 0o755 },
+    );
+    await f.expectChanges(["app.ts"], () => f.write("app.ts"));
+    await expect(readFile(f.path(".git/callback"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(await readFile(f.path("asset.bin"))).toEqual(data);
+  });
+
+  test.each(["hydrated", "pointer", "raw"])(
+    "publication preserves unchanged LFS extensions and stops before committing new LFS content (%s)",
+    async (kind) => {
       await using f = await repositoryFixture();
-      f.git("config", "core.autocrlf", "false");
-      const edited = mode === "standard" ? "app.ts" : "unrelated.ts";
-      await f.write(edited, "staged");
-      f.git("add", edited);
-      await f.write(edited, "unstaged");
-      await f.write("local.txt", "untracked");
+      const content = "original";
+      const pointer = [
+        "version https://git-lfs.github.com/spec/v1",
+        `ext-0-transform sha256:${hash("sha256", content)}`,
+        `oid sha256:${hash("sha256", content.toUpperCase())}`,
+        `size ${content.length}\n`,
+      ].join("\n");
+      await f.write("extended.bin", pointer);
+      const readable = pointer.replace("size ", "\nsize +") + "\n";
+      await f.write("readable.bin", readable);
+      trackLfsPointers(f.directory);
+      await f.write("extended.bin", content);
+      f.git(
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/example/fixture.git",
+      );
+      const head = f.git("rev-parse", "HEAD");
       const index = await readFile(f.path(".git/index"));
-      const objects = f.git("count-objects", "-v");
-      const script = new PatchScript("app.ts");
-      const applied = status === 0;
-      const args = ["issue", "--mode", mode];
-      if (mode === "multi-pass") {
-        args.push("--candidates", "1", "--max-rounds", "1");
-        script.scores = [0];
-      }
-      const outcome = await f.patch(args, {
-        onCodex: async (childArgs, output) => {
-          expect(requestMetadata(childArgs)).toMatchObject({
-            codex_security_command: "patch",
-            codex_security_patch_mode: mode,
-          });
-          const { directory, patchSchema } = output!.appServer!;
-          if (mode === "standard") {
-            expect(await readFile(join(directory, "app.ts"), "utf8")).toBe(
-              "unstaged",
+      const changed = kind === "pointer" ? readable : "changed";
+      const saved = kind === "raw";
+      if (saved)
+        await f.write(
+          ".gitattributes",
+          "*.bin filter=lfs -text\nasset.bin -filter\n",
+        );
+      const args = saved ? ["--scan", "scan-1"] : ["issue"];
+      const outcome = await f.patch([...args, "--create-pr"], {
+        ...(saved ? patchBatch(f.directory, 1) : {}),
+        onCodex: async (_args, output) => {
+          if (output?.command === "verify-fix") {
+            output.stdout.write(
+              JSON.stringify({
+                results: [
+                  {
+                    id: "occ_1",
+                    status: "fixed",
+                    evidence: "Checked selected tree.",
+                  },
+                ],
+              }),
             );
-            expect(await readFile(join(directory, "local.txt"), "utf8")).toBe(
-              "untracked",
-            );
-          } else if (patchSchema!["title"] === "SolverReport") {
-            expect(await readFile(join(directory, "app.ts"), "utf8")).toBe(
-              "original\n",
-            );
-            for (const name of [edited, "local.txt"])
-              await expect(
-                readFile(join(directory, name)),
-              ).rejects.toMatchObject({
-                code: "ENOENT",
-              });
+            return 0;
           }
-          if (mode === "multi-pass") return script.reply(output!);
-          if (applied) await script.apply(directory);
+          // A local override need not match the attributes in the published tree.
+          if (saved) {
+            completePatch(output, { files: ["asset.bin"] });
+          } else if (kind === "pointer") {
+            await mkdir(f.path(".git/info"), { recursive: true });
+            await f.write(".git/info/attributes", "asset.bin -filter\n");
+          }
+          await f.write("asset.bin", changed);
           return 0;
         },
+        onRepositoryCommand: (command, args, repository, options) => {
+          if (command !== "git" || args[0] === "push")
+            throw new Error("Unexpected publication");
+          return runRepositoryCommand(command, args, repository, options);
+        },
       });
-      expect(outcome.status, outcome.stderr).toBe(status);
-      expect(outcome.result).toMatchObject({
-        applied,
-        filesChanged: applied ? 1 : 0,
-        files: applied ? ["app.ts"] : [],
-      });
-      if (!applied) expect(outcome.result.error.code).toBe("NO_PATCH_APPLIED");
-      expect(await readFile(f.path("app.ts"), "utf8")).toBe(
-        applied ? "fix 1\n" : mode === "standard" ? "unstaged" : "original\n",
-      );
-      if (mode === "multi-pass")
-        expect(await readFile(f.path(edited), "utf8")).toBe("unstaged");
-      expect(await readFile(f.path("local.txt"), "utf8")).toBe("untracked");
+      expect(outcome.status).toBe(2);
+      expect(outcome.result.error.message).toContain("Git LFS");
+      expect(outcome.result.files).toEqual(["asset.bin"]);
+      expect(f.git("branch", "--show-current")).toBe("main");
+      expect(f.git("rev-parse", "HEAD")).toBe(head);
       expect(await readFile(f.path(".git/index"))).toEqual(index);
-      expect(f.git("count-objects", "-v")).toBe(objects);
+      expect(await readFile(f.path("asset.bin"), "utf8")).toBe(changed);
+      expect(await readFile(f.path("extended.bin"), "utf8")).toBe(content);
     },
   );
+
+  test("local commits skip hooks while an explicit push keeps its authenticated hook", async () => {
+    await using f = await repositoryFixture();
+    const remote = join(dirname(f.directory), "remote.git");
+    f.git("init", "--quiet", "--bare", remote);
+    f.git("config", "user.name", "Fixture");
+    f.git("config", "user.email", "fixture@example.com");
+    f.git("config", "core.hooksPath", ".git/hooks");
+    const callback = f.path(".git/configured-hook");
+    f.git("config", "hook.Check.command", "printf ok > .git/configured-hook");
+    for (const event of ["pre-commit", "reference-transaction", "pre-push"])
+      f.git("config", "--add", "hook.Check.event", event);
+    // Older Git versions ignore named hooks. Compare push with a native run.
+    await writeFile(callback, "");
+    f.git("update-ref", "refs/heads/control", "HEAD");
+    const nativeResult = await readFile(callback, "utf8");
+    await writeFile(callback, "");
+    await mkdir(f.path(".git/hooks"), { recursive: true });
+    await writeFile(f.path(".git/hooks/pre-commit"), "#!/bin/sh\nexit 1\n", {
+      mode: 0o755,
+    });
+    await writeFile(
+      f.path(".git/hooks/pre-push"),
+      '#!/bin/sh\ntest "$GH_TOKEN" = fixture && printf ok > .git/push-hook\n',
+      { mode: 0o755 },
+    );
+    await runRepositoryCommand(
+      "git",
+      ["commit", "--allow-empty", "-m", "fixture"],
+      f.directory,
+    );
+    await runRepositoryCommand(
+      "git",
+      ["update-ref", "refs/heads/control", "HEAD"],
+      f.directory,
+    );
+    expect(await readFile(callback, "utf8")).toBe("");
+    await runRepositoryCommand(
+      "git",
+      ["push", remote, "HEAD:refs/heads/patch"],
+      f.directory,
+      {
+        environment: { GH_TOKEN: "fixture" },
+      },
+    );
+    expect(await readFile(f.path(".git/push-hook"), "utf8")).toBe("ok");
+    expect(await readFile(callback, "utf8")).toBe(nativeResult);
+  });
+
+  test("standard snapshots recheck filter configuration after patching", async () => {
+    await using f = await repositoryFixture();
+    const index = await readFile(f.path(".git/index"));
+    const outcome = await f.patch(["issue"], {
+      onCodex: async () => {
+        f.git(
+          "config",
+          "filter.fixture.clean",
+          "echo ran > .git/callback && cat",
+        );
+        await f.write(".gitattributes", "app.ts filter=fixture\n");
+        await f.write("app.ts");
+        return 0;
+      },
+    });
+    expect(outcome.status).not.toBe(0);
+    expect(outcome.result.error.message).toContain("filter");
+    await expect(readFile(f.path(".git/callback"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(await readFile(f.path(".git/index"))).toEqual(index);
+    expect(await readFile(f.path("app.ts"), "utf8")).toBe("fixed\n");
+  });
 
   test("local patch snapshots leave untracked contents out of the Git object store", async () => {
     await using f = await repositoryFixture();
@@ -1050,6 +1678,52 @@ describe("patch outcomes", () => {
     await f.expectChanges(["app.ts"], () => f.write("app.ts"));
     const updated = f.git("hash-object", "app.ts");
     expect(() => f.git("cat-file", "-e", updated)).toThrow();
+  });
+
+  test("standard snapshots refresh gitlinks without running submodule filters", async () => {
+    await using f = await repositoryFixture();
+    await mkdir(f.path("nested"));
+    f.git(
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      "--",
+      f.directory,
+      "dependency",
+    );
+    const child = f.path("dependency");
+    await writeFile(join(child, ".gitattributes"), "app.ts filter=fixture\n");
+    gitIn(child, "add", ".gitattributes");
+    gitIn(child, "commit", "-qm", "Track filter attributes");
+    f.git("add", "dependency");
+    f.git("commit", "-qm", "Track submodule");
+    const before = gitIn(child, "rev-parse", "HEAD");
+    gitIn(child, "commit", "--allow-empty", "-qm", "Advance submodule");
+    const after = gitIn(child, "rev-parse", "HEAD");
+    gitIn(child, "update-ref", "HEAD", before, after);
+    gitIn(
+      child,
+      "config",
+      "filter.fixture.clean",
+      "echo ran > ../.git/callback && cat",
+    );
+    await writeFile(join(child, "app.ts"), "changed!\n");
+    await utimes(join(child, "app.ts"), 1, 1);
+
+    await f.expectChanges(["root.txt"], () => f.write("root.txt"));
+    await f.expectChanges(
+      ["dependency", "nested/new.ts"],
+      async () => {
+        gitIn(child, "update-ref", "HEAD", after, before);
+        await f.write("nested/new.ts");
+      },
+      f.path("nested"),
+    );
+    await expect(readFile(f.path(".git/callback"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(await readFile(join(child, "app.ts"), "utf8")).toBe("changed!\n");
   });
 
   test.each([
@@ -1104,21 +1778,6 @@ clean = "echo ran > filter-ran; cat"
       }
     },
   );
-
-  function gitEnvironment(overrides: Record<string, string>) {
-    const previous = Object.keys(overrides).map(
-      (key) => [key, process.env[key]] as const,
-    );
-    Object.assign(process.env, overrides);
-    return {
-      [Symbol.dispose]() {
-        for (const [key, value] of previous) {
-          if (value === undefined) delete process.env[key];
-          else process.env[key] = value;
-        }
-      },
-    };
-  }
 
   test("rejects another worktree's inherited GIT_DIR before publishing from the checkout root", async () => {
     await using f = await repositoryFixture();

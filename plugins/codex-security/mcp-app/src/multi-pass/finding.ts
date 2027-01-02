@@ -18,7 +18,8 @@ export function standaloneRemediationText(input: string): string {
   if (!json.startsWith("{")) return input;
   let finding: Record<string, unknown>;
   try {
-    finding = JSON.parse(json);
+    // A valid JSON document beginning with "{" is an object.
+    finding = JSON.parse(json) as Record<string, unknown>;
   } catch {
     return input;
   }

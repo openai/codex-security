@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { parseJson, stringifyJson } from "../src/helpers/json.ts";
@@ -31,67 +30,6 @@ function entry(id: string): Findings.EmbeddedFinding {
   };
 }
 
-test("equivalent JSON retains its bytes and local cache across service updates", (t) => {
-  const database = open(t);
-  const original = entry("shared-finding");
-  storeFindings(database, [original], "created");
-  const body = Object.fromEntries(Object.entries(original.finding).reverse());
-  const stored = stringifyJson(body, 2).replaceAll("λ", "\\u03bb");
-  database
-    .prepare("UPDATE findings SET details_json = ? WHERE id = ?")
-    .run(stored, original.finding.findingId);
-  database
-    .prepare(
-      "INSERT INTO local_finding_embeddings VALUES (?, 'local-model', '[1,0]', 'local-cache-key')",
-    )
-    .run(original.finding.findingId);
-  const updated = {
-    ...original,
-    embedding: { model: "service-model", vector: [0, 1] },
-  };
-  assert.deepEqual(storeFindings(database, [updated], "updated"), {
-    findingIds: [original.finding.findingId],
-  });
-  assert.equal(
-    database
-      .prepare("SELECT details_json FROM findings WHERE id = ?")
-      .get(original.finding.findingId)?.details_json,
-    stored,
-  );
-  assert.equal(
-    database
-      .prepare(
-        "SELECT cache_key FROM local_finding_embeddings WHERE finding_id = ?",
-      )
-      .get(original.finding.findingId)?.cache_key,
-    "local-cache-key",
-  );
-  assert.equal(
-    database
-      .prepare("SELECT model FROM finding_embeddings WHERE finding_id = ?")
-      .get(original.finding.findingId)?.model,
-    "service-model",
-  );
-  storeFindings(
-    database,
-    [
-      {
-        ...updated,
-        finding: { ...original.finding, title: "Changed finding body" },
-      },
-    ],
-    "changed",
-  );
-  assert.equal(
-    database
-      .prepare(
-        "SELECT cache_key FROM local_finding_embeddings WHERE finding_id = ?",
-      )
-      .get(original.finding.findingId),
-    undefined,
-  );
-});
-
 test("finding helper help exits without reading stdin", async () => {
   const helper = fileURLToPath(bundledMcpUrl("helpers"));
   const commands = [
@@ -120,6 +58,34 @@ test("finding helper help exits without reading stdin", async () => {
   const usage = spawnSync(process.execPath, [helper], { encoding: "utf8" });
   assert.equal(usage.status, 2);
   for (const command of commands) assert.ok(usage.stderr.includes(command));
+});
+
+test("finding helpers ignore only leading UTF-8 BOMs on stdin", async () => {
+  const helper = fileURLToPath(bundledMcpUrl("helpers"));
+  const stateDirectory = await temporary.create("finding-helper-bom-");
+  const run = (command: string, input: string | Buffer) =>
+    spawnSync(process.execPath, [helper, command], {
+      input,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+  const saved = entry("bom-finding");
+  const title = "Synthetic\uFEFFfinding";
+  saved.finding.title = title;
+  const request = (payload: object) =>
+    JSON.stringify({ stateDirectory, payload });
+  const store = request({ entries: [saved] });
+  const list = request({ limit: 1, offset: 0 });
+  const stored = run("store-findings", "\uFEFF" + store);
+  assert.equal(stored.status, 0, stored.stderr);
+  // Invalid UTF-8 inside a JSON string must fail before it can overwrite the finding.
+  const malformed = Buffer.from("\uFEFF" + store);
+  malformed[malformed.indexOf(title)] = 0xff;
+  assert.equal(run("store-findings", malformed).status, 1);
+  const listed = run("list-stored-findings", "\uFEFF\uFEFF" + list);
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.deepEqual(JSON.parse(listed.stdout).findings, [saved.finding]);
+  assert.equal(run("list-stored-findings", list + "\uFEFF").status, 1);
 });
 
 test("import batches preserve identity, repository memberships and stable pages", (t) => {
@@ -226,10 +192,8 @@ test("timestamp ordering keeps time zones, page boundaries, and stable ties", (t
   );
 });
 
-test("publication and service writers preserve equivalent JSON and invalidate stale embeddings", async (t) => {
-  const directory = await temporary.create("workbench-findings-");
-  const path = join(directory, "workbench.sqlite3");
-  const database = open(t, path);
+test("publication and service writers preserve equivalent JSON and invalidate stale embeddings", (t) => {
+  const database = open(t);
   const item = entry("finding");
   item.finding.extensions = { opaqueId: 9007199254740993n };
   Object.assign(item.finding, {
@@ -264,13 +228,39 @@ test("publication and service writers preserve equivalent JSON and invalidate st
     database.prepare("SELECT model, vector_json FROM finding_embeddings").get();
   const original = details();
   assert.match(String(original), /9007199254740993/u);
-  publish(
-    stringifyJson(
-      Object.fromEntries(Object.entries(item.finding).reverse()),
-    ).replace('"score": 10', '"score": 10.0'),
+  const reordered = stringifyJson(
+    Object.fromEntries(Object.entries(item.finding).reverse()),
   );
+  publish(reordered.replace('"score": 10', '"score": 10.0'));
   assert.equal(details(), original);
   assert.ok(embedding());
+
+  // Older service writers stored pretty, ASCII-escaped JSON.
+  const legacy = reordered.replaceAll("λ", "\\u03bb");
+  database
+    .prepare("UPDATE findings SET details_json=? WHERE id='finding'")
+    .run(legacy);
+  database.exec(
+    "INSERT INTO local_finding_embeddings VALUES ('finding','local-model','[1,0]','local-key')",
+  );
+  const local = database.prepare(
+    "SELECT cache_key FROM local_finding_embeddings WHERE finding_id='finding'",
+  );
+  item.embedding = { model: "service-model", vector: [0, 1] };
+  assert.deepEqual(storeFindings(database, [item], "updated"), {
+    findingIds: ["finding"],
+  });
+  assert.equal(details(), legacy);
+  assert.equal(local.get()?.cache_key, "local-key");
+  assert.equal(embedding()!.model, "service-model");
+  storeFindings(
+    database,
+    [{ ...item, finding: { ...item.finding, title: "Different title" } }],
+    "changed",
+  );
+  assert.equal(local.get(), undefined);
+  assert.equal(embedding()!.model, "service-model");
+
   const changed = { ...item.finding, title: "Updated finding", scores: [1e23] };
   publish(changed);
   assert.equal(embedding(), undefined);

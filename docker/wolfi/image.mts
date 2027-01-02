@@ -63,9 +63,8 @@ export async function readImage(file: string, work: string) {
   mkdirSync(blobs, { recursive: true });
   const members = new Map<
     string,
-    { path: string; size: number; digest: string }
+    { path: string; size: number; digest: string } | null
   >();
-  const seen = new Set<string>();
   const tar = await resolveNpmTar();
   tar.t({
     file,
@@ -73,12 +72,13 @@ export async function readImage(file: string, work: string) {
     strict: true,
     onentry(entry: Entry) {
       assert(
-        !seen.has(entry.path),
+        !members.has(entry.path),
         "Archive contains duplicate member names: " + entry.path,
       );
-      seen.add(entry.path);
+      // Reserve every name, including nonregular entries, before reading any data.
+      members.set(entry.path, null);
       if (!regular(entry)) return;
-      const path = join(work, String(seen.size));
+      const path = join(work, String(members.size));
       const digest = createHash("sha256");
       writeFileSync(path, "", { flag: "wx" });
       let size = 0;

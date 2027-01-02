@@ -1,3 +1,4 @@
+import { storedCompletionWarnings } from "./scan-summary";
 import { hash } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -5,7 +6,7 @@ import * as z from "zod/v4";
 import { recordSealedFindingUpdates } from "./finding-updates";
 import { canonicalManifestBytes } from "../contract-json";
 import { SealedContractError } from "../contract-values";
-import { isRecord } from "../record";
+import { isArray, isRecord } from "../record";
 import {
   bindFinalizationInputs,
   prepareScanFinalization,
@@ -63,7 +64,11 @@ import {
 import { authorizeStop, parseStopRequest, recordStopLocked } from "./scan-stop";
 import { stoppedContext } from "./scan-retention";
 import { collectScanUsage } from "./scan-usage";
-import { resolveScanId } from "./scan-thread";
+import {
+  resolveScanId,
+  saveScanSessions,
+  type SessionLinks,
+} from "./scan-thread";
 import { unlinkedFollowUp, verifiedReviewUpdate } from "./scan-manifest";
 import { scopeCount } from "./scope-count";
 import { transaction } from "./transaction";
@@ -80,8 +85,11 @@ export function checkFindingScope(
 ) {
   const scan = completionScan(db, resolveScanId(db, request.scanId));
   const findings = request.locations.map((locations) => ({
-    locations: Array.isArray(locations)
-      ? locations.filter((location) => typeof location?.path === "string")
+    locations: isArray(locations)
+      ? locations.filter(
+          (location): location is { path: string } =>
+            isRecord(location) && typeof location.path === "string",
+        )
       : [],
   }));
   const included = new Set(registeredFindings(scan, findings));
@@ -160,6 +168,7 @@ async function measuredCost(
   req: Request,
   receipt: ReturnType<typeof parseScanCost>,
   time: string,
+  sessionLinks: SessionLinks,
 ) {
   const completed = scan.status === "complete";
   const value =
@@ -182,7 +191,7 @@ async function measuredCost(
   const measured = await collectScanUsage(
     db,
     state,
-    { scanId: req.scanId, threadId },
+    { scanId: req.scanId, threadId, sessionLinks },
     process.env,
     BigInt(Date.parse(time)) * 1000n,
     completed ? String(scan.completed_at) : undefined,
@@ -196,7 +205,7 @@ async function measuredCost(
       if (usage.coverage === "complete") usage.coverage = "partial";
       usage.warnings = [
         ...new Set([
-          ...(Array.isArray(usage.warnings) ? usage.warnings : []),
+          ...(isArray(usage.warnings) ? usage.warnings : []),
           "turn_in_progress",
         ]),
       ].sort();
@@ -225,7 +234,7 @@ async function sealScanLocked(
     return completionContext(
       db,
       id,
-      JSON.parse(String(scan.completion_warnings_json)),
+      storedCompletionWarnings(scan.completion_warnings_json),
     );
   }
   authorize(db, req);
@@ -252,13 +261,12 @@ async function sealScanLocked(
         "Expected a sealed manifest for the completed scan.",
       );
   }
-  const warnings = JSON.parse(
-    String(scan.completion_warnings_json),
-  ) as string[];
+  const warnings = storedCompletionWarnings(scan.completion_warnings_json);
   const warn = (message: string | null | undefined) => {
     if (message && !warnings.includes(message)) warnings.push(message);
   };
   let cost: string | null = null;
+  const links: SessionLinks = new Map();
   const receipt = parseScanCost(req.costJson);
   const budget =
     exhausted && !pending
@@ -428,7 +436,7 @@ async function sealScanLocked(
     !prepare &&
     (!completed || (scan.recipe_json !== null && req.costJson !== undefined))
   ) {
-    cost = await measuredCost(db, state, scan, req, receipt, time);
+    cost = await measuredCost(db, state, scan, req, receipt, time, links);
   }
   const current = () => {
     authorize(db, req);
@@ -522,6 +530,8 @@ async function sealScanLocked(
             id,
           );
         });
+        // A retry reuses this cost receipt without measuring the sessions again.
+        saveScanSessions(db, id, links);
         checkpoint = name;
       }
     : undefined;
@@ -618,6 +628,7 @@ async function sealScanLocked(
     }
     draft.verify();
   });
+  if (!stop) saveScanSessions(db, id, links);
   return completionContext(db, id, warnings);
 }
 

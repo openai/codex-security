@@ -1,3 +1,4 @@
+import { git } from "./git-fixture.js";
 import { execFileSync } from "node:child_process";
 import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -415,18 +416,16 @@ function workspacePolicyEndpoints(
       return { managed, saved };
     },
     checkAuthorization() {
-      for (const { path, headers } of requests) {
-        if (path === bundle) {
-          expect(headers.get("authorization")).toBe(
-            `Bearer ${chatGptTokens.access_token}`,
-          );
-          expect(headers.get("chatgpt-account-id")).toBe(account);
-        }
-        if (path.startsWith("/project/"))
-          expect(headers.get("authorization")).toBe(
-            "Bearer synthetic-scan-key",
-          );
-      }
+      // Optional requests must not change the CI shard comparison's assertion count.
+      const misrouted = requests.find(({ path, headers }) =>
+        path === bundle
+          ? headers.get("authorization") !==
+              `Bearer ${chatGptTokens.access_token}` ||
+            headers.get("chatgpt-account-id") !== account
+          : path.startsWith("/project/") &&
+            headers.get("authorization") !== "Bearer synthetic-scan-key",
+      );
+      expect(misrouted?.path).toBeUndefined();
     },
   };
 }
@@ -438,7 +437,7 @@ test.each(["cli_daybreak", "api_key_cyber_access_programs"])(
     const { projectRoutes, requests, programs, bundle } = endpoints;
     using _server = endpoints.server;
     const repository = await temporaryDirectory();
-    execFileSync("git", ["init", "-q", repository]);
+    git(repository, "init", "-q");
     await writeFile(join(repository, "source.ts"), "export {};\n");
     const environment = keyEnvironment();
     const { managed, saved } = await endpoints.saveLogin(environment);
@@ -491,7 +490,7 @@ test("component planning keeps an ambient catalog login separate from the scan w
   ).toBe(false);
   requests.length = 0;
   const repository = await temporaryDirectory();
-  execFileSync("git", ["init", "-q", repository]);
+  git(repository, "init", "-q");
   await writeFile(join(repository, "source.ts"), "export {};\n");
   await expect(
     planComponents(repository, {
