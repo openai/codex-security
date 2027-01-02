@@ -544,7 +544,8 @@ export function createCodexSecurityServer(): McpServer {
     },
   );
 
-  modelTools.write(
+  // Only a matching running scan can be rejoined. A later retry can create another scan.
+  modelTools.nonIdempotentWrite(
     "start_codex_security_standard_scan",
     startHeadlessStandardScanSchema,
     "Start or Join Codex Security Standard Scan",
@@ -607,7 +608,7 @@ export function createCodexSecurityServer(): McpServer {
     },
   );
 
-  modelTools.write(
+  modelTools.nonIdempotentWrite(
     "start_codex_security_prompt_only_scan",
     startPromptOnlyScanSchema,
     "Start Codex Security Prompt-Only Scan",
