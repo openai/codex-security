@@ -2320,7 +2320,8 @@ used for spending limits; use the range for reporting. Missing cache-write usage
 is recorded by `cacheWriteInputTokensReported: false`.
 
 When a worker reports a different model, the scan prices its tokens at that
-model's rate. Tokens without a model use the scan model's rate. For a single
+model's rate. Tokens without a model use the scan model's rate. If one model
+accounts for all tokens, its name and price appear in `cost`. For a single
 stage with multiple models, `cost.byModel` lists the amounts per model in place
 of `cost.pricing`. Combined stage totals omit the per-stage breakdown.
 A null amount means that model has no known price. Its tokens stay in the token

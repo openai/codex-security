@@ -19,6 +19,7 @@ import {
   emptyTokens,
   isoformat,
   timestamp,
+  tokenFields,
   uncachedInput,
   UsageError,
   type Tokens,
@@ -83,7 +84,7 @@ export async function collectScanUsage(
   const excluded = new Set<string>();
   const accepted = new Map<string, { parent?: string; complete: boolean }>();
   const measured = new Map<string, Tokens>();
-  const modelGroups: Map<string, Tokens>[] = [];
+  const modelGroups = new Map<string, Map<string, Tokens>>();
   const rates = new Map<string, RateLimit>();
   let updated: bigint | undefined;
   function measure(id: string, tokens: Tokens, at?: bigint) {
@@ -145,7 +146,7 @@ export async function collectScanUsage(
       continue;
     }
     measure(id, usage.tokens, usage.tokensUpdatedAt);
-    if (request.live && usage.models.size) modelGroups.push(usage.models);
+    if (request.live && usage.models.size) modelGroups.set(id, usage.models);
   }
 
   // Directory matches may precede their parents. Follow verified spawn edges
@@ -181,6 +182,23 @@ export async function collectScanUsage(
   for (const [id, receipt] of runtime.receipts) {
     const native = measured.get(id);
     if (native && compareTokenQuality(receipt.tokens, native) <= 0) continue;
+    // Reclassify cache writes when one model owns the entire thread.
+    // Otherwise a stale group cannot borrow another thread's tokens.
+    const group = modelGroups.get(id);
+    if (native && group) {
+      const only = group.size === 1 && group.entries().next().value;
+      if (
+        only &&
+        only[1].inputTokens === receipt.tokens.inputTokens &&
+        only[1].outputTokens === receipt.tokens.outputTokens
+      )
+        group.set(only[0], receipt.tokens);
+      else if (
+        tokenFields.some((key) => native[key] > receipt.tokens[key]) ||
+        uncachedInput(native) > uncachedInput(receipt.tokens)
+      )
+        modelGroups.delete(id);
+    }
     usedReceipt = true;
     measure(id, receipt.tokens, receipt.updated);
     // A completed SDK session can be ahead of its indexed rollout.
@@ -229,7 +247,7 @@ export async function collectScanUsage(
         return unavailable(noBreakdown, warnings, accountRateLimits);
       addTokens(tokens, role);
     }
-    for (const group of modelGroups)
+    for (const group of modelGroups.values())
       for (const [model, count] of group) addModelTokens(models, model, count);
   } catch (error) {
     // Individually safe counters can overflow when combined across threads.

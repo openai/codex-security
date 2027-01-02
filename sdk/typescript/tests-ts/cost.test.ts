@@ -1538,6 +1538,37 @@ describe("live scan cost tracking", () => {
     },
   );
 
+  test("keeps priced work even when the scan model has no price or no tokens", async () => {
+    const home = await codexHome();
+    const usage = basicUsage(1_000_000, 0);
+    const model = "gpt-6-astra";
+    const log = await writeSessionEvents(home, scanThreadId, [
+      nativeUsageRecord(scanThreadId, "a", usage, usage, model),
+    ]);
+    const read = async () =>
+      (await startCostTracker(home, { model: "unpriced" }).stop()).cost;
+    expect(await read()).toMatchObject({ model, estimatedUsd: 10 });
+    const corrected = await startCostTracker(home, {
+      model: "gpt-6.1-sol",
+    }).stop({
+      ...usage,
+      cache_write_input_tokens: 1_000_000,
+    });
+    expect(corrected.cost?.estimatedUsd).toBe(12.5);
+    await appendRecord(
+      log,
+      nativeUsageRecord(scanThreadId, "b", usage, basicUsage(2_000_000, 0)),
+    );
+    expect(await read()).toMatchObject({
+      inputTokens: 2_000_000,
+      estimatedUsdRange: { min: 10, max: null },
+      byModel: [
+        { model: "unpriced", estimatedUsd: null },
+        { model, estimatedUsd: 10 },
+      ],
+    });
+  });
+
   test("splits one thread that changes models and counts an archived copy once", async () => {
     const home = await codexHome();
     const each = basicUsage(100_000, 0);

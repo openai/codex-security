@@ -2406,9 +2406,19 @@ export class ScanCostTracker {
     if (observeUsage) this.#reportUsageObservation(usages, complete);
     if (this.#options.readBudgetUsage === undefined) {
       const models: ModelTokenUsage = new Map();
-      for (const session of receipts.values())
-        for (const [model, value] of session.models)
-          addModelTokenUsage(models, model, value);
+      for (const [id, session] of receipts) {
+        const selected = usages.get(id);
+        if (!selected || !session.responseUsage) continue;
+        const covered = subtractRecordedUsage(selected, session.responseUsage);
+        for (const [model, value] of session.models) {
+          if (
+            value?.input_tokens === selected.input_tokens &&
+            value.output_tokens === selected.output_tokens
+          )
+            addModelTokenUsage(models, model, selected);
+          else if (covered) addModelTokenUsage(models, model, value);
+        }
+      }
       this.#updateCost(
         {
           ...this.#price(usage ?? null, models),

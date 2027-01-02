@@ -681,6 +681,30 @@ async function terminalSessions(t: TestContext, state: string, scanId: string) {
   return { directory, receipt, ...indexedSessions(t, state, index, at) };
 }
 
+test("a corrected worker receipt cannot borrow parent input for its model", async (t) => {
+  const { scanId, state, db, command } = await createDeepScan(t);
+  const { directory, rollout } = await terminalSessions(t, state, scanId);
+  await rollout("owner", 10);
+  await rollout("worker", 20, { model: "worker-model" });
+  db.prepare(
+    "INSERT INTO deep_scan_worker_threads(scan_id,worker_id,sdk_thread_id) VALUES(?,?,?)",
+  ).run(scanId, "discovery", "worker");
+  const at = new Date().toISOString();
+  await writeReceipt(
+    directory,
+    { ...counts(21), input_tokens: 17, output_tokens: 4 },
+    {
+      scanId,
+      threadId: "worker",
+      startedAt: at,
+      observedAt: at,
+    },
+  );
+  const live = await command("read-scan-usage", { scanId, threadId: "owner" });
+  assert.equal(live.totalTokens, 31);
+  assert.equal(live.byModel, undefined);
+});
+
 test("terminal history retains registered and verified descendants after cleanup", async (t) => {
   const { state, command, registerDraft } = await createWorkbenchFixture(t);
   const { scanId, scanDir } = await registerDraft("history");
