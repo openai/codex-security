@@ -465,26 +465,15 @@ export function completeCli(
     before.length,
     { schema: z.object({ format: z.enum(formats) }) },
   );
-  if (
-    candidates.length === 0 &&
-    prefix === undefined &&
-    !current.startsWith("-")
-  ) {
-    const commandIndex = firstNonGlobal(before, 1, true);
-    const previous = before.at(-1);
+  if (prefix === undefined && candidates.length === 0) {
+    const commandIndex = firstNonGlobal(before, 1);
     if (
       before[commandIndex] === "completions" &&
-      !(previous && FRAMEWORK_VALUE_OPTIONS.has(previous))
-    ) {
-      if (
-        before
-          .slice(commandIndex + 1)
-          .every((argument) => argument !== "--" && argument.startsWith("-"))
-      )
-        candidates = completionShell.options
-          .filter((value) => value.startsWith(current))
-          .map((value) => ({ value }));
-    }
+      firstNonGlobal(before, commandIndex + 1) === before.length
+    )
+      candidates = completionShell.options
+        .filter((value) => value.startsWith(current))
+        .map((value) => ({ value }));
   }
   if (prefix === undefined) return Completions.format(shell, candidates);
   return Completions.format(
