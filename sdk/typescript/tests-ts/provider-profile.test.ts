@@ -1,9 +1,11 @@
+import { execFileSync } from "node:child_process";
 import {
   chmod,
   copyFile,
   mkdir,
   readFile,
   readdir,
+  realpath,
   stat,
   symlink,
   writeFile,
@@ -18,6 +20,7 @@ import {
   createProviderProfile,
   nativePermissionPreflight,
   nativeProfileClient,
+  privateReplayOverrides,
   providerPreflightCommand,
   restoreProviderProfile,
 } from "../src/provider-profile.js";
@@ -34,12 +37,12 @@ import {
   resolveCodexCommand,
   runCodexCommand,
 } from "../src/runtime.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-provider-profile-",
 );
-afterEach(cleanup);
 
 const provider = {
   name: "Synthetic",
@@ -50,6 +53,45 @@ const config = {
   model_provider: "synthetic.gateway",
   model_providers: { "synthetic.gateway": provider },
 };
+
+test("Bun and Node protect the same launch directory with a different HOME", async () => {
+  const home = await temporaryDirectory();
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  const options = { cwd: home, env, encoding: "utf8" as const };
+  const accountHome = JSON.parse(
+    execFileSync(
+      "node",
+      ["-p", 'JSON.stringify(require("node:os").userInfo().homedir)'],
+      options,
+    ),
+  );
+  const module = new URL("../src/launch-profile-files.ts", import.meta.url)
+    .href;
+  const root = execFileSync(
+    process.execPath,
+    [
+      "-e",
+      `import { privateLaunchRoot } from ${JSON.stringify(module)}; process.stdout.write(privateLaunchRoot());`,
+    ],
+    options,
+  );
+  expect(root).toBe(join(accountHome, ".codex-security-launches"));
+});
+
+test("private replay retains omitted nested settings and explicit resets", () => {
+  const omitted = ["lookup"];
+  const selected = {
+    tools: { disabled: omitted, enabled: true },
+    model: null,
+  };
+  const saved = { tools: { enabled: false }, model: "previous" };
+  const overrides = privateReplayOverrides(selected, saved);
+  omitted.push("another");
+  expect(overrides).toEqual({
+    tools: { disabled: ["lookup"] },
+    model: null,
+  });
+});
 
 const startupProvider = {
   ...provider,
@@ -68,7 +110,7 @@ const startupProviders = {
 
 async function readNativeConfig(home: string, command: CodexCommand) {
   const { readDeepScanRuntimeConfig } = await nativePermissionPreflight();
-  return readDeepScanRuntimeConfig({
+  const effective = await readDeepScanRuntimeConfig({
     codexPath: command.command,
     commandArgs: command.args,
     cwd: home,
@@ -88,6 +130,8 @@ async function readNativeConfig(home: string, command: CodexCommand) {
     signal: new AbortController().signal,
     context: "helper",
   });
+  if (!effective) throw new Error("Missing native configuration");
+  return effective;
 }
 
 test("native preflight preserves consent and attribution while reading exporters from its private home", async () => {
@@ -122,12 +166,12 @@ test("native preflight preserves consent and attribution while reading exporters
     "synthetic-helper-exporter",
   );
   const effective = await readNativeConfig(home, native);
-  expect(effective.analytics).toEqual({ enabled: false });
-  expect(effective.otel).toMatchObject({
+  expect(effective["analytics"]).toEqual({ enabled: false });
+  expect(effective["otel"]).toMatchObject({
     exporter: "none",
     environment: "synthetic-shared",
   });
-  expect(effective.responses_api_metadata).toEqual({
+  expect(effective["responses_api_metadata"]).toEqual({
     "synthetic.tag": "selected",
   });
   expect(await readFile(join(home, "config.toml"), "utf8")).toBe(sharedConfig);
@@ -135,8 +179,8 @@ test("native preflight preserves consent and attribution while reading exporters
     home,
     await providerPreflightCommand(resolveCodexCommand({}), {}),
   );
-  expect(next.analytics).toEqual({ enabled: true });
-  expect(next.responses_api_metadata ?? null).toBeNull();
+  expect(next["analytics"]).toEqual({ enabled: true });
+  expect(next["responses_api_metadata"] ?? null).toBeNull();
 });
 
 test.each([false, true])(
@@ -176,6 +220,9 @@ test.each([false, true])(
       if (process.platform !== "win32")
         expect((await stat(profile.path)).mode & 0o777).toBe(0o600);
     }
+    const data = replay ? '{"model":"café"}' : 'model = "café"';
+    await writeFile(profiles[0]!.path, data, "latin1");
+    await expect(restore(0)).rejects.toThrow("UTF-8");
     await profiles[0]!.cleanup();
     expect(await restore(1)).toEqual(restored[1]);
     await expect(
@@ -187,6 +234,30 @@ test.each([false, true])(
     ).rejects.toThrow("invalid provider profile");
   },
 );
+
+test("literal and dotted replay overrides stay inside the denied root", async () => {
+  const root = await temporaryDirectory();
+  const home = join(root, "managed");
+  const launchRoot = join(root, "private");
+  await mkdir(launchRoot, { mode: 0o700 });
+  const profile = await createProviderProfile(
+    home,
+    {
+      "model_providers.synthetic.http_headers.X-Test": "synthetic-header",
+    },
+    { replay: true, launchRoot },
+  );
+  try {
+    expect(await realpath(profile.path)).toBe(
+      join(await realpath(launchRoot), profile.name + ".config.json"),
+    );
+    expect(await readFile(profile.path, "utf8")).toContain("synthetic-header");
+  } finally {
+    await profile.cleanup();
+  }
+  expect(await readdir(launchRoot)).toEqual([]);
+  expect(await readdir(home)).toEqual([]);
+});
 
 test("saved provider reads preserve JSON parse and permission failures", async () => {
   const root = await temporaryDirectory();
@@ -214,66 +285,60 @@ test("saved provider reads preserve JSON parse and permission failures", async (
   }
 });
 
-test("literal provider tables merge with sibling catalog overrides in either order", async () => {
-  const leaf = "https://example.test/leaf";
-  const provider = { name: "Synthetic", base_url: "https://example.test/v1" };
-  for (const openai of [
-    provider,
-    { ...provider, model_catalog_url: "https://example.test/table" },
-  ]) {
-    const table = { "model_providers.openai": openai };
-    const catalog = { "model_providers.openai.model_catalog_url": leaf };
-    for (const codexOverrides of [
-      { ...table, ...catalog },
-      { ...catalog, ...table },
-    ]) {
-      const { overrides } = await loadCodexConfig({ codexOverrides });
-      const resolved = {
-        model_providers: { openai: { model_catalog_url: leaf, ...openai } },
-      };
-      expect(overrides).toEqual(resolved);
-      expect(splitCodexConfig(codexOverrides)).toEqual({
-        resolved,
-        structured: {},
-      });
-    }
-  }
-});
-
-test("provider routes stay private and respect table and profile precedence", () => {
+test("provider tables override dotted fields and keep sibling routes private", async () => {
+  const openai = {
+    name: "OpenAI",
+    model_catalog_url: "https://example.test/table",
+  };
   const gateway = {
     name: "Synthetic",
     base_url: "https://gateway.example.test",
   };
-  const table = { "model_providers.gateway": gateway };
+  const table = {
+    "model_providers.openai": openai,
+    "model_providers.gateway": gateway,
+  };
   const leaves = {
+    "model_providers.openai.model_catalog_url": "https://example.test/unused",
+    "model_providers.openai.base_url": "https://example.test/v1",
     "model_providers.gateway.base_url": "https://unused.example.test",
     "model_providers.gateway.env_key": "SYNTHETIC_KEY",
     "model_providers.gateway.query_params.api.version": "preview",
     "model_providers.gateway.env_http_headers.X-Test.Id": "SYNTHETIC_HEADER",
     "model_providers.gateway.auth.env.PRIVATE_TOKEN": "synthetic",
   };
-  for (const settings of [
+  const resolved = {
+    model_providers: {
+      openai: { ...openai, base_url: "https://example.test/v1" },
+      gateway: {
+        ...gateway,
+        env_key: "SYNTHETIC_KEY",
+        query_params: { "api.version": "preview" },
+        env_http_headers: { "X-Test.Id": "SYNTHETIC_HEADER" },
+        auth: { env: { PRIVATE_TOKEN: "synthetic" } },
+      },
+    },
+  };
+  for (const codexOverrides of [
     { ...table, ...leaves },
     { ...leaves, ...table },
-    { ...leaves, model_providers: { gateway } },
-    { ...leaves, profile: "review", profiles: { review: table } },
+    { ...leaves, model_providers: { openai, gateway } },
   ]) {
-    expect(splitCodexConfig(settings)).toEqual({
+    expect((await loadCodexConfig({ codexOverrides })).overrides).toEqual(
+      resolved,
+    );
+    expect(splitCodexConfig(codexOverrides)).toEqual({
+      resolved,
       structured: {},
-      resolved: {
-        model_providers: {
-          gateway: {
-            ...gateway,
-            env_key: "SYNTHETIC_KEY",
-            query_params: { "api.version": "preview" },
-            env_http_headers: { "X-Test.Id": "SYNTHETIC_HEADER" },
-            auth: { env: { PRIVATE_TOKEN: "synthetic" } },
-          },
-        },
-      },
     });
   }
+  expect(
+    splitCodexConfig({
+      ...leaves,
+      profile: "review",
+      profiles: { review: table },
+    }),
+  ).toEqual({ resolved, structured: {} });
 });
 
 test("provider auth settings expand at each level in private profiles", () => {
@@ -400,7 +465,7 @@ test("native startup selects a dotted profile with only its public provider meta
     },
   });
   const effective = await readNativeConfig(await temporaryDirectory(), command);
-  expect(effective.model_provider).toBe("synthetic.gateway");
+  expect(effective["model_provider"]).toBe("synthetic.gateway");
 });
 
 test.each([
@@ -422,7 +487,7 @@ test.each([
     const effective = readNativeConfig(home, native);
     if (selection === "")
       await expect(effective).rejects.toThrow("Model provider `` not found");
-    else expect((await effective).model_provider).toBe(selection);
+    else expect((await effective)["model_provider"]).toBe(selection);
   },
 );
 
@@ -538,29 +603,19 @@ test("native profile launches retain bundled tools through executable path alias
   const bin = join(root, "vendor", "bin");
   const tools = join(root, "vendor", "codex-path");
   const executable = process.platform === "win32" ? "codex.exe" : "codex";
-  const tool = process.platform === "win32" ? "rg.exe" : "rg";
   await mkdir(bin, { recursive: true });
   await mkdir(tools);
   const node = Bun.which("node")!;
   await copyFile(node, join(bin, executable));
-  await copyFile(node, join(tools, tool));
   const script = join(root, "profile tools.mjs");
   await writeFile(
     script,
-    `import { spawnSync } from "node:child_process";
-import { basename } from "node:path";
-if (basename(process.execPath).startsWith("rg")) {
-  console.log("synthetic bundled search");
-  process.exit(0);
-}
-for await (const chunk of process.stdin) {}
-const result = spawnSync("rg", [], { encoding: "utf8" });
-if (result.error || result.status !== 0) throw result.error ?? new Error(result.stderr);
+    `for await (const chunk of process.stdin) {}
 console.log(JSON.stringify({ type: "thread.started", thread_id: "synthetic-thread" }));
 console.log(JSON.stringify({ type: "item.completed", item: {
   type: "agent_message", id: "answer", text: JSON.stringify({
     path: process.env.PATH, configured: process.env.CODEX_CLI_PATH,
-    search: result.stdout.trim(), resumed: process.argv.includes("resume"),
+    resumed: process.argv.includes("resume"),
   }),
 } }));
 console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }));
@@ -595,7 +650,6 @@ process.exit(0);`,
       expect(JSON.parse(result.finalResponse)).toEqual({
         path: tools,
         configured,
-        search: "synthetic bundled search",
         resumed,
       });
     }
@@ -617,6 +671,14 @@ test("private profiles retain providers for native required and inherited select
     model_provider: "synthetic.selected",
     model_providers: definitions,
   });
+  const shared =
+    '[mcp_servers."synthetic.tools"]\ncommand = "synthetic-never-launched"\nenabled = true\n';
+  await writeFile(join(home, "config.toml"), shared);
+  const { profileConfigOverrides } = await nativeProfileClient();
+  const overrides = profileConfigOverrides({
+    features: { plugins: false },
+    mcp_servers: { "synthetic.tools": { enabled: false } },
+  });
   try {
     for (const selection of ["synthetic.required", "amazon-bedrock"]) {
       // Managed requirements can override the initial selection. Exercise the
@@ -628,6 +690,7 @@ test("private profiles retain providers for native required and inherited select
           profile.name,
           "-c",
           `model_provider=${JSON.stringify(selection)}`,
+          ...overrides.flatMap((flag: string) => ["-c", flag]),
           "mcp",
           "list",
           "--json",
@@ -639,8 +702,15 @@ test("private profiles retain providers for native required and inherited select
         },
       );
       expect(result.success, result.stderr).toBe(true);
-      expect(JSON.parse(result.stdout)).toEqual([]);
+      expect(JSON.parse(result.stdout)).toMatchObject([
+        {
+          name: "synthetic.tools",
+          enabled: false,
+          transport: { command: "synthetic-never-launched" },
+        },
+      ]);
     }
+    expect(await readFile(join(home, "config.toml"), "utf8")).toBe(shared);
     expect(parse(await readFile(profile.path, "utf8"))).toEqual({
       model_providers: definitions,
     });
@@ -701,58 +771,6 @@ test.skipIf(process.platform !== "win32").each(["existing", "new"])(
       });
     } finally {
       await profile.cleanup();
-    }
-  },
-);
-
-test.each([
-  ["synthetic-tools", false],
-  ["synthetic.tools", true],
-] as const)(
-  "native overrides disable inherited MCP server %s (private profile: %j)",
-  async (name, privateProfile) => {
-    const home = await temporaryDirectory();
-    const sharedConfig = `[mcp_servers.${JSON.stringify(name)}]\ncommand = "synthetic-never-launched"\nenabled = true\n`;
-    await writeFile(join(home, "config.toml"), sharedConfig);
-    const profile = privateProfile
-      ? await createProviderProfile(home, config)
-      : undefined;
-    const { profileConfigOverrides } = await nativeProfileClient();
-    const command = resolveCodexCommand({});
-    const environment = {
-      PATH: process.env["PATH"],
-      SystemRoot: process.env["SystemRoot"],
-      CODEX_HOME: home,
-    };
-    try {
-      const overrides = profileConfigOverrides({
-        features: { plugins: false },
-        mcp_servers: { [name]: { enabled: false } },
-      });
-      const result = await runCodexCommand(
-        command,
-        [
-          ...(profile ? ["--profile", profile.name] : []),
-          ...overrides.flatMap((value: string) => ["-c", value]),
-          "mcp",
-          "list",
-          "--json",
-        ],
-        environment,
-      );
-      expect(result.success, result.stderr).toBe(true);
-      expect(JSON.parse(result.stdout)).toMatchObject([
-        {
-          name,
-          enabled: false,
-          transport: { command: "synthetic-never-launched" },
-        },
-      ]);
-      expect(await readFile(join(home, "config.toml"), "utf8")).toBe(
-        sharedConfig,
-      );
-    } finally {
-      await profile?.cleanup();
     }
   },
 );

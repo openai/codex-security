@@ -76,13 +76,14 @@ const retryItem = z
   })
   .nullable()
   .catch(null);
-const workbenchPoll = z.object({
+export const workbenchPoll = z.object({
   requestedAt: z.number().optional(),
   changedAt: z.number().optional(),
   ...memberScope,
 });
 export type WorkbenchPoll = z.infer<typeof workbenchPoll>;
 const cached = z.object({
+  sealManifestDigest: z.string().optional(),
   schemaVersion: z
     .literal([2, 3, 4, 5, 6, continuumAssessmentVersion])
     .optional(),
@@ -428,7 +429,12 @@ function selectEvidence(current: Conclusion[], history: Conclusion[]) {
   return { ...validation, scoringPending: true };
 }
 
-export async function workbenchAssessment(store: AssessmentStore) {
+// Remediation supplies the recorded seal (null for an unsealed scan).
+// History and snapshot bookkeeping can read superseded assessments.
+export async function workbenchAssessment(
+  store: AssessmentStore,
+  sealManifestDigest?: string | null,
+) {
   const config = await store.readPlugin(".json");
   const destination = binding.safeParse(config).data?.continuum;
   if (config !== undefined && !destination) return;
@@ -438,6 +444,9 @@ export async function workbenchAssessment(store: AssessmentStore) {
     result !== undefined &&
     (saved?.repositoryPath !== store.repository ||
       !isDeepStrictEqual(config, saved.configuration) ||
+      (sealManifestDigest !== undefined &&
+        saved.sealManifestDigest !== undefined &&
+        saved.sealManifestDigest !== sealManifestDigest) ||
       (saved.schemaVersion === continuumAssessmentVersion &&
         saved.retry === undefined))
   )
@@ -476,9 +485,10 @@ export async function workbenchAssessment(store: AssessmentStore) {
 export async function readContinuum(
   store: AssessmentStore,
   requested: ReadonlySet<string>,
+  sealManifestDigest?: string | null,
 ) {
   const assessments = new Map<string, Conclusion>();
-  const binding = await workbenchAssessment(store);
+  const binding = await workbenchAssessment(store, sealManifestDigest);
   if (!binding) return assessments;
   const { destination, lookup } = binding;
   const snapshots = await store.readSnapshots(

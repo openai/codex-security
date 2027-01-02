@@ -6,7 +6,14 @@ import { parse } from "smol-toml";
 import {
   type AttackPathDataflow,
   type AttackPathReachability,
+  type DeduplicationReviewRequest,
+  type DeduplicationReviewRunner,
+  type RemediationExecutionRequest,
+  type RemediationExecutor,
+  type ScanTargetRecord,
+  type ValidationProvider,
   CodexSecurity,
+  type ScanOptions,
 } from "../src/index.js";
 import { bashCommand, runCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -16,6 +23,25 @@ describe("TypeScript package skeleton", () => {
   const ci = workflow("node-ci");
   const quality = workflow("test-quality");
 
+  type Revision = Extract<ScanTargetRecord, { kind: "git_revision" }>;
+  type Snapshot = Exclude<ScanTargetRecord, Revision>;
+  expectTypeOf<Revision["revision"]>().toEqualTypeOf<string>();
+  expectTypeOf<Snapshot["snapshotDigest"]>().toEqualTypeOf<string>();
+
+  type Handler<T> = (input: T) => never;
+  type PatchOnly = Extract<RemediationExecutionRequest, { operation: "patch" }>;
+  expectTypeOf<Handler<PatchOnly>>().not.toExtend<RemediationExecutor["run"]>();
+  expectTypeOf<Handler<string>>().not.toExtend<
+    ValidationProvider["validate"]
+  >();
+  expectTypeOf<Handler<string[]>>().not.toExtend<
+    NonNullable<ValidationProvider["validateBatch"]>
+  >();
+  type Screening = DeduplicationReviewRequest & { stage: "screening" };
+  expectTypeOf<Handler<Screening>>().not.toExtend<
+    DeduplicationReviewRunner["run"]
+  >();
+
   expectTypeOf<AttackPathDataflow["transformations"]>().toEqualTypeOf<
     string[] | undefined
   >();
@@ -23,14 +49,26 @@ describe("TypeScript package skeleton", () => {
     string | undefined
   >();
 
+  test("usage observer types expose asynchronous completion", () => {
+    type Name = "onMeasurement" | "onUsage" | "onUsageObservation";
+    type Results = { [K in Name]: ReturnType<NonNullable<ScanOptions[K]>> };
+    expectTypeOf<Results>().toEqualTypeOf<Record<Name, void | Promise<void>>>();
+  });
+
   test("advertises the tested Node.js 22, 24, and 26 release lines", () => {
-    for (const version of ["22.13.0", "22.14.0", "24.0.0", "26.0.0"]) {
+    for (const version of ["22.22.2", "24.15.0", "26.0.0"]) {
       expect(
         Bun.semver.satisfies(version, packageJson.engines.node),
         version,
       ).toBe(true);
     }
-    for (const version of ["22.12.0", "23.5.0", "25.0.0", "27.0.0"]) {
+    for (const version of [
+      "22.22.1",
+      "23.5.0",
+      "24.14.0",
+      "25.0.0",
+      "27.0.0",
+    ]) {
       expect(
         Bun.semver.satisfies(version, packageJson.engines.node),
         version,
@@ -58,18 +96,12 @@ describe("TypeScript package skeleton", () => {
       shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
     });
     const steps = ci.jobs["compatibility"]!.steps!;
-    const [python, inspection] = requiredSteps(steps, [
-      "Set up Python on Windows",
+    const [node, inspection] = requiredSteps(steps, [
+      "Set up Node.js",
       "Inspect installed package",
     ]);
-    expect(python).toMatchObject({
-      if: "runner.os == 'Windows'",
-      with: { "python-version": "3.12" },
-    });
-    expect(python?.uses).toMatch(/^actions\/setup-python@[a-f0-9]{40}$/);
-    expect([false, "false"]).not.toContain(
-      python?.with?.["update-environment"],
-    );
+    expect(node?.uses).toMatch(/^actions\/setup-node@[a-f0-9]{40}$/);
+    expect(node?.with?.["node-version"]).toBe("${{ matrix.node }}");
     expect(inspection).toMatchObject({
       run: "node scripts/check-package.mjs ../../dist/*.tgz",
       shell: "bash",
@@ -132,7 +164,7 @@ describe("TypeScript package skeleton", () => {
       await readFile(new URL("../bunfig.toml", import.meta.url), "utf8"),
     );
     expect(packageJson.scripts.test).toBe(
-      "node --run build:plugin && bun test --timeout 30000 ./tests-ts",
+      "node scripts/sync-patchflow.mjs && node --run build:plugin && bun test --timeout 30000 ./tests-ts",
     );
     expect(bunConfig).toMatchObject({ test: { randomize: true } });
     expect(packageJson.scripts["test:ci"]).toContain("pnpm run test ");
@@ -146,37 +178,36 @@ describe("TypeScript package skeleton", () => {
     );
   });
 
-  test("covers the Python runtime floor and native platform paths", () => {
+  test("requires the native contracts on all three platforms", () => {
     const job = ci.jobs["plugin-source"]!;
-    expect(job.strategy?.matrix).toBe(
-      "${{ fromJSON(needs.classify-changes.outputs.python-matrix) }}",
-    );
-    const testStep = job.steps!.find(
-      ({ name }) => name === "Test Python source contracts",
-    )!;
-    expect(testStep.env?.["PYTEST_MARKERS"]).toBe("${{ matrix.markers }}");
-    expect(testStep.run).toContain(
-      'python -m pytest plugins/codex-security/tests -m "$PYTEST_MARKERS"',
-    );
-    expect(testStep).not.toHaveProperty("if");
-    expect(testStep).not.toHaveProperty("continue-on-error");
-    expect(
-      job.steps!.find(({ uses }) => uses === "./.github/actions/setup-tools"),
-    ).toMatchObject({
-      if: "matrix.os == 'ubuntu-latest' && matrix.python == '3.12'",
-      with: { compile: true },
+    expect(job.strategy?.matrix).toEqual({
+      os: ["ubuntu-latest", "macos-latest", "windows-latest"],
     });
-  });
-
-  test("requires a nonempty native Python report without skips", () => {
-    const step = ci.jobs["plugin-source"]!.steps!.find(
-      ({ name }) => name === "Require native platform coverage",
-    )!;
-    expect(step).toMatchObject({
-      if: "runner.os != 'Linux'",
-      run: "python .github/scripts/require_native_python_report.py",
-    });
-    expect(step).not.toHaveProperty("continue-on-error");
+    const [setup, install, compile, gate, contracts] = requiredSteps(
+      job.steps!,
+      [
+        "Set up TypeScript tools",
+        "Install plugin dependencies",
+        "Compile source checks",
+        "Test the native report gate",
+        "Test native platform contracts",
+      ],
+    );
+    expect(setup?.uses).toBe("./.github/actions/setup-tools");
+    expect(install?.run).toBe(
+      "pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile",
+    );
+    expect(compile?.run).toBe(
+      "pnpm --dir plugins/codex-security/mcp-app exec tsc -p ../../../sdk/typescript/tsconfig.ci.json --typeRoots ./node_modules/@types",
+    );
+    for (const step of [setup, install, compile, gate, contracts])
+      expect(step?.if).toBeUndefined();
+    expect(contracts?.run).toContain(
+      "--test-reporter=./.github/scripts/require_native_report.mjs",
+    );
+    expect(contracts?.run).toContain(
+      "plugins/codex-security/mcp-app/tests/test_*_native.ts",
+    );
   });
 
   test("requires the deterministic eval suites and their cross-project dependency pin", () => {
@@ -193,6 +224,7 @@ describe("TypeScript package skeleton", () => {
     for (const suite of [
       "secret-discovery",
       "standard-time-budget",
+      "encryption-pqc-audit",
       "workflow-routing",
     ]) {
       expect(commands).toContain(`--test evals/${suite}/test_*.mts`);
@@ -248,22 +280,47 @@ describe("TypeScript package skeleton", () => {
     const steps = Object.values(ci.jobs).flatMap((job) => job.steps ?? []);
     expect(ci.jobs["static-checks"]?.needs).toBe("classify-changes");
     expect(ci.jobs["package"]?.needs).toBe("classify-changes");
-    for (const [name, job] of [
-      ["Check plugin source boundary", "package"],
-      ["Typecheck", "static-checks"],
-      ["Check formatting", "static-checks"],
-      ["Check MCP formatting", "static-checks"],
-      ["Audit production dependencies", "static-checks"],
+    for (const [name, job, command] of [
+      [
+        "Check plugin source boundary",
+        "package",
+        "node sdk/typescript/scripts/check-plugin-source.mjs",
+      ],
+      ["Typecheck", "static-checks", "pnpm --dir sdk/typescript run types"],
+      [
+        "Check unused files and exports with Knip",
+        "static-checks",
+        "pnpm run knip",
+      ],
+      [
+        "Check formatting",
+        "static-checks",
+        "pnpm --dir sdk/typescript run format",
+      ],
+      [
+        "Check MCP formatting",
+        "static-checks",
+        'pnpm --dir plugins/codex-security/mcp-app exec prettier --check "**/*.{cjs,cts,js,jsx,mjs,mts,ts,tsx}"',
+      ],
+      [
+        "Audit production dependencies",
+        "static-checks",
+        "pnpm --dir sdk/typescript run audit:prod",
+      ],
     ] as const) {
-      expect(
-        ci.jobs[job]!.steps!.filter((step) => step.name === name),
-      ).toHaveLength(1);
+      const check = ci.jobs[job]!;
+      expect(check["continue-on-error"]).toBeFalsy();
+      const matches = check.steps!.filter((step) => step.name === name);
+      expect(matches).toHaveLength(1);
+      expect(matches[0]!.if).toBeUndefined();
+      expect(matches[0]!["continue-on-error"]).toBeFalsy();
+      expect(matches[0]!.run?.trim()).toBe(command);
     }
     for (const name of [
       "Upload test reports",
       "Upload Windows test reports",
       "Upload MCP test reports",
-      "Upload Python test reports",
+      "Upload native test reports",
     ]) {
       expect(steps.find((step) => step.name === name)).toMatchObject({
         if: "always()",

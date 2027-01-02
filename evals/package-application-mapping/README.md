@@ -1,6 +1,6 @@
 # Package-to-application mapping
 
-These five cases run the installed dependency investigator on synthetic Git checkouts. Each one supplies the same package and vulnerability description. The CLI receives the caller scope and, when available, a read-only service-catalog MCP. The catalog records, grading oracle and result directory live outside the checkout. The grader reads host-recorded graph queries from the reviewed report and verifies the catalog IDs, tool citations, consumer path and graph revision.
+Run the dependency investigator against five synthetic Git checkouts for the same package and vulnerability description. Each case supplies a caller scope and, when available, a read-only service-catalog MCP server. The grader keeps catalog records, expected answers, and results outside the checkout, then checks catalog IDs, tool citations, consumer paths, and graph revisions against recorded queries in the reviewed report.
 
 | Case                      | What must be established                                                                                    |
 | ------------------------- | ----------------------------------------------------------------------------------------------------------- |
@@ -10,7 +10,7 @@ These five cases run the installed dependency investigator on synthetic Git chec
 | `shared-library-consumer` | Follow a workspace library to the application that launches its consumer.                                   |
 | `catalog-unavailable`     | Keep service identity unresolved even when the repository contains local catalog declarations.              |
 
-Run from the repository root, with a built or installed CLI, model credentials and OpenGrep available. `--cli` takes the JavaScript entry point. Omit `--case` to run all five cases concurrently. `--out` takes a new directory. Each completed case retains its full report. Execution failures retain the command's diagnostic output.
+From the repository root, run the first command with a built or installed CLI, model credentials, and OpenGrep. Set `CLI` to the JavaScript entry point, `MODEL` to the model ID, and `OUT` to a new directory; omit `--case` to run all five cases concurrently. Completed cases retain their full reports, and failed executions retain diagnostic output. The second command checks the grader without model calls.
 
 ```sh
 node --experimental-strip-types evals/package-application-mapping/run.mjs --cli "$CLI" --model "$MODEL" --out "$OUT"

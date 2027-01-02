@@ -39,10 +39,19 @@ export function preparedRuntime(
   };
 }
 
+export function runtimePreparer(
+  codexHome: string,
+  overrides: () => Partial<PreparedRuntime>,
+) {
+  return async () => ({
+    ...preparedRuntime(codexHome),
+    ...overrides(),
+  });
+}
+
 export function scanRuntimeDependencies(codexHome: string, scanDir: string) {
   return {
     prepareRuntime: async () => preparedRuntime(codexHome),
-    resolvePluginPython: async () => "/managed/python",
     prepareOutputDir: async () => scanDir,
     repositoryRevision: async () => "deadbeef",
   };
@@ -96,7 +105,7 @@ export async function* completedEvents(
 export function runEvents(
   scanDir: string,
   events: AsyncGenerator<ThreadEvent>,
-  options: ScanEventOptions = {},
+  options: Partial<ScanEventOptions> = {},
   repositoryRevision = "deadbeef",
 ): ReturnType<typeof runScanEvents> {
   return runScanEvents({
@@ -104,6 +113,7 @@ export function runEvents(
     events,
     signal: (options.abortController ?? new AbortController()).signal,
     scanDir,
+    scanId: "scan_example_001",
     pluginRoot: PLUGIN_ROOT,
     model: "gpt-5.6-sol",
     ...options,
@@ -150,5 +160,3 @@ export function codexFactory<Run>(
 ) {
   return () => codexWithStream(runStreamed, threadId);
 }
-
-export const failedPostScanEvents = failedEvents;

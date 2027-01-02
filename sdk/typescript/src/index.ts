@@ -1,3 +1,4 @@
+/** Public TypeScript SDK exports for Codex Security. @packageDocumentation */
 export { exportArtifact } from "./artifact-export.js";
 export type {
   ExportArtifactOptions,
@@ -46,6 +47,8 @@ export type {
   ProjectScope,
 } from "./project-config-schema.js";
 export type { ScanSettings } from "./scan-settings.js";
+export type { LeadSourcePreview } from "./scan-leads.js";
+export type { DependencySourceCounts } from "./dependency-tools.js";
 export type { SeverityRubricSnapshot } from "./severity-rubric.js";
 export { classifySeverity } from "./classify-severity.js";
 export { suggestOwners, suggestOwnersFromScan } from "./suggest-owners.js";
@@ -87,6 +90,8 @@ export type {
   ComponentPlan,
   ComponentPlanningOptions,
 } from "./component-plan.js";
+export { readScanSessions } from "./saved-scan.js";
+export type { ScanSession } from "./scan-logs.js";
 export { estimateScanCost } from "./cost.js";
 export type {
   ScanAccountRateLimit,
@@ -98,6 +103,7 @@ export type {
   ScanWorkerEvent,
 } from "./cost.js";
 export type { ScanPricingContext, ScanTokenUsage } from "./cost-model.js";
+export type { FindingUpdate } from "./finding-updates.js";
 export type { DeepScanProgress } from "./scan-progress.js";
 export type { CustomValidationResult } from "./custom-validation.js";
 export type {
@@ -196,9 +202,9 @@ import * as github from "@octokit/core";
 import * as linear from "@linear/sdk";
 import { loadGitHubSdk, loadLinearSdk } from "./integration-clients.js";
 
-// A host can delegate workspace writes to another process before it publishes.
-loadGitHubSdk(github);
-loadLinearSdk(linear);
+// Cache the already imported namespaces before a host delegates workspace writes.
+void loadGitHubSdk(github);
+void loadLinearSdk(linear);
 
 export { checkScanPublication, publishScan } from "./publish.js";
 export { publishScanToCustom } from "./custom-publish.js";
@@ -314,6 +320,7 @@ export type {
 export { ScanResult } from "./result.js";
 export type {
   RepositoryFinding,
+  ScanResultJSON,
   ScanResultOptions,
   TurnResultMetadata,
 } from "./result.js";
@@ -398,6 +405,7 @@ export {
   readTenzaiFindings,
   type TenzaiCollectionOptions,
 } from "./tenzai-findings.js";
+export { readApiiroFindings } from "./apiiro-findings.js";
 export {
   normalizeOpenGrepFindings,
   readOpenGrepFindings,

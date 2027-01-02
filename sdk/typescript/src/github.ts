@@ -152,12 +152,16 @@ export function githubImportError(
   if (error instanceof CodexSecurityError) return error;
   const failure = asRecord(error);
   const status = failure?.["status"];
-  const headers = asRecord(asRecord(failure?.["response"])?.["headers"]);
+  const response = asRecord(failure?.["response"]);
+  const headers = asRecord(response?.["headers"]);
+  const message = asRecord(response?.["data"])?.["message"];
   const retry = headers?.["retry-after"];
   if (
     status === 429 ||
     (status === 403 &&
       (headers?.["x-ratelimit-remaining"] === "0" ||
+        (typeof message === "string" &&
+          /\bsecondary rate limit\b/iu.test(message)) ||
         (typeof retry === "string" && /^\d+$/u.test(retry))))
   )
     return new CodexSecurityError(

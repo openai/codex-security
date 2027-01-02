@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { expect, mock, test } from "bun:test";
 import { main } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
-import { resolvePluginPython } from "../src/runtime.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
   scanRegistrationArguments,
@@ -34,7 +33,7 @@ test("selects the latest start in this repository to the microsecond, unless a p
   await using root = await scopedTemporaryDirectory("feedback-history-");
   const repository = join(root.path, "repository");
   const state = join(root.path, "state");
-  const workbench = workbenchCommand(await resolvePluginPython(), state);
+  const workbench = workbenchCommand(state);
   async function register(
     name: string,
     target: string,
@@ -179,6 +178,9 @@ test("rejects malformed feedback before accessing history or uploading", async (
     expect(result.code).toBe(2);
     expect(result.stdout).not.toContain("feedbackId");
   }
+  const separate = await run([...reason, "--include-logs", "false"], deps);
+  expect(separate.code).toBe(2);
+  expect(separate.stderr).toContain("--include-logs=false");
   expect(unexpected).not.toHaveBeenCalled();
 });
 

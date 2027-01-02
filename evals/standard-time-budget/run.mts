@@ -1,10 +1,7 @@
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  bundledPluginRoot,
-  createIsolatedHome,
-} from "../../sdk/typescript/dist/runtime.js";
+import { bundledPluginRoot } from "../../sdk/typescript/dist/runtime.js";
 import {
   CODEX_EXECUTABLE_VERSION,
   CODEX_SDK_VERSION,
@@ -42,7 +39,7 @@ await mkdir(reports, { recursive: true });
 const reportDirectory = await mkdtemp(join(reports, "run-"));
 console.log(`Eval artifacts: ${reportDirectory}`);
 await withEvalState(
-  createIsolatedHome,
+  // Both arms use API keys and must ignore any saved login.
   undefined,
   async ({ root, home, signal }) => {
     const prepared = await prepareStandardEval(root, pluginRoot);

@@ -4,6 +4,7 @@ import { importSource } from "./import-module.ts";
 
 const {
   classifyCodexWorkerError,
+  codexWorkerStartupError,
   codexWorkerTurnError,
   parentPolicyRefusal,
   DeepScanNonRetryableError,
@@ -19,6 +20,29 @@ test("only an explicit terminal classification survives a worker exception", () 
     Object.assign(new Error("spawn codex ENOENT"), { code: "ENOENT" }),
   ]) {
     assert.equal(classifyCodexWorkerError(original), original);
+  }
+});
+
+test("a Windows worker that cannot enforce deny-read stops at startup", () => {
+  const reason =
+    "failed to prepare Windows sandbox: windows unelevated restricted-token sandbox cannot enforce deny-read restrictions directly; refusing to run unsandboxed";
+  const prefix =
+    "Codex Exec exited with code 1: Reading prompt from stdin...\r\n";
+  const last = `Error: thread/start: thread/start failed: error creating thread: ${reason} (code -32603)`;
+  const failure = new Error(prefix + last + "\r\n");
+  const classified = codexWorkerStartupError(failure);
+  assert.ok(classified instanceof DeepScanNonRetryableError);
+  assert.ok(classified.message.includes('windows.sandbox = "elevated"'));
+  assert.ok(classified.message.endsWith(failure.message));
+  assert.equal(classified.cause, failure);
+  assert.equal(classifyCodexWorkerError(failure), failure);
+  for (const message of [
+    last,
+    prefix + reason,
+    prefix + last + "\nError: timeout",
+  ]) {
+    const unrelated = new Error(message);
+    assert.equal(codexWorkerStartupError(unrelated), unrelated);
   }
 });
 
@@ -46,7 +70,12 @@ test("only policy failures from completed parent turns stop a scan", () => {
 });
 
 test(function testNativeTurnFailureClassification() {
+  const daybreakRefusal =
+    "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.";
+  const streamRefusal = `stream disconnected before completion: ChatGPT: ${daybreakRefusal} (cyber_policy)`;
   for (const message of [
+    daybreakRefusal,
+    streamRefusal,
     "Request blocked by cyberPolicy.",
     "Request blocked by a safety policy violation.",
     "This content was flagged for possible biological risk.",
@@ -66,6 +95,8 @@ test(function testNativeTurnFailureClassification() {
     'unexpected status 403 Forbidden:  {"detail":{"code":"access_program_not_enabled","message":"Denied, request id: nested"}}\n, request id: synthetic',
     "unexpected status 403 Forbidden: Denied, url: https://example.test/responses, auth error code: access_program_not_enabled",
     "unexpected status 403 Forbidden: The requested access program is not enabled., url: https://example.test/responses",
+    "unexpected status 403 Forbidden: The requested Cyber access program is not authorized for this workspace.",
+    "unexpected status 403 Forbidden: The requested Cyber access program is not authorized for this workspace., request id: synthetic",
     '{"error":{"code":"invalid_access_program","message":"Invalid selection"}}',
     '{"detail":{"code":"invalid_access_program","message":"Invalid selection"}}',
     "unexpected status 403 Forbidden: Denied, auth error code: unsupported_access_program",
@@ -85,6 +116,8 @@ test(function testNativeTurnFailureClassification() {
     assert.equal(error.message, message);
   }
   for (const message of [
+    `Command failed: ${daybreakRefusal}`,
+    `Command failed: ${streamRefusal}`,
     "Command failed: Request blocked by cyberPolicy.",
     "Error running remote compact task: Command failed: Request blocked by cyberPolicy.",
     "Request blocked by cyberPolicy. See the fixture.",
@@ -93,6 +126,8 @@ test(function testNativeTurnFailureClassification() {
     "Command failed: Your workspace inference hook blocked this request.",
     "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.",
     "unexpected status 403 Forbidden: Select another program., url: https://example.test/responses",
+    "unexpected status 503 Service Unavailable: The requested Cyber access program is not authorized for this workspace.",
+    "Command failed: The requested Cyber access program is not authorized for this workspace.",
     '{"error":{"code":"other"},"detail":{"code":"inference_hook_denied"}}',
     'unexpected status 403 Forbidden: {"detail":{"code":"other"},"error":{"code":"access_program_not_enabled"}}, auth error code: access_program_not_enabled',
     'unexpected status 503 Service Unavailable: {"error":{"code":"unsupported_access_program"}}, auth error code: access_program_not_enabled',

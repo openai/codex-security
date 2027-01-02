@@ -2,7 +2,11 @@ import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { bunTestTimeout } from "../scripts/bun-test-timeout.mts";
-import { partitionTests, type TestTimings } from "../scripts/test-shards.mts";
+import {
+  partitionTests,
+  partitionSlowestFirst,
+  type TestTimings,
+} from "../scripts/test-shards.mts";
 import { runCommand } from "./support/shell.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 import { interpolate, namedStep, workflow } from "./support/workflow.js";
@@ -88,6 +92,14 @@ test("balances by platform, estimating unknown files from the remaining history"
   expect(files).toEqual(["d", "b", "a", "c", "new"]);
 });
 
+test("MCP workers get the longest files first and lexical order for ties", () => {
+  const slow = (file: string) => (file === "d" || file === "e" ? 10 : 1);
+  expect(partitionSlowestFirst(["b", "c", "e", "a", "d"], 2, slow)).toEqual([
+    ["d", "a", "c"],
+    ["e", "b"],
+  ]);
+});
+
 test.each([{ seconds: [0, 0, 0, 0, 0] }, { seconds: [1, 0.9, 0.2, 0.2, 0.2] }])(
   "balances file counts when measured and estimated durations tie ($seconds)",
   ({ seconds }) => {
@@ -163,7 +175,9 @@ test("${name} timeout=" + process.env.CODEX_SECURITY_TEST_TIMEOUT_MS, () => {});
 test("keeps worker tests assigned when Linux runs their MCP suite separately", async () => {
   const { root, file, run } = await runner();
   const worker = "deep-scan-worker-shutdown.test.ts";
-  await copyFile(new URL(worker, import.meta.url), file(worker));
+  await mkdir(file("support"));
+  for (const name of [worker, "support/mcp-tests.ts"])
+    await copyFile(new URL(name, import.meta.url), file(name));
   const mcpApp = join(root, "../../plugins/codex-security/mcp-app");
   const executor = join(mcpApp, "tests/test_deep_scan_executor.ts");
   const executed = join(root, "worker-ran");
@@ -219,6 +233,9 @@ test.each([
   [defaultTimeoutMs, ["--title", "--timeout=5000"]],
   ["7000", ["--config", "--timeout=7000"]],
   ["7000", ["-c", "--timeout=7000"]],
+  ["7000", ["-uc", "--timeout=7000"]],
+  ["7000", ["-ct", "--timeout=7000"]],
+  ["-c", ["--timeout", "-c"]],
   ["7000", ["--bail", "--timeout=7000"]],
 ] as const)("uses timeout %s when Bun receives %p", (expected, options) => {
   expect(

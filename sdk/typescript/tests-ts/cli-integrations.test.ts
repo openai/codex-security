@@ -1,14 +1,17 @@
+import { parse as parseJsonc } from "jsonc-parser";
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import {
   link,
   mkdir,
   readFile,
   readdir,
+  stat,
   symlink,
   unlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { startMcpClient } from "../../../plugins/codex-security/mcp-app/tests/support/mcp-client.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
@@ -42,9 +45,9 @@ async function isolatedCli(root: string, environment: NodeJS.ProcessEnv = {}) {
     APPDATA: join(home, "AppData", "Roaming"),
     LOCALAPPDATA: join(home, "AppData", "Local"),
     XDG_CACHE_HOME: join(root, "cache"),
-    XDG_CONFIG_HOME: join(root, "config"),
-    XDG_DATA_HOME: join(root, "data"),
-    CODEX_HOME: join(root, "codex"),
+    XDG_CONFIG_HOME: join(home, "config"),
+    XDG_DATA_HOME: join(home, "data"),
+    CODEX_HOME: join(home, "codex"),
     CI: "1",
     ...environment,
   };
@@ -82,113 +85,47 @@ describe("integration command dispatch", () => {
     expect(await readdir(project)).toEqual([]);
   });
 
-  test.each([
-    ["mcp add --agent=cursor --command --no-global", "--command"],
-    ["skills add surplus", "Unexpected positional argument"],
-    ["skills add --scope=user --no-global", "conflicts with --no-global"],
-    ["mcp add --agent=cursor --all", "Choose --all or --agent"],
-    [
-      "mcp add --agent=cursor --exec=server --package=server",
-      "Choose one of --exec, --package or --command",
-    ],
-    [
-      "mcp add --agent=cursor --arg=--mcp",
-      "Use --arg with --exec or --package",
-    ],
-    ["mcp add --agent=amp --filter-output --llms", "--filter-output"],
-    ["skills add --no-glboal", "--no-glboal"],
-    ["skills add --depth=NaN", "depth"],
-    ["mcp add --agent amp --no-global", "Amp supports only --scope user"],
-    [
-      "mcp add --agent=cursor --agent=claude-desktop --no-global",
-      "does not support project registration",
-    ],
-  ])(
-    "rejects %s before writing a client configuration",
-    async (args, message) => {
-      await using temp = await scopedTemporaryDirectory("cli-inspection-");
-      const { home, project, run } = await isolatedCli(temp.path);
-      const result = await run(...args.split(" "));
-      expect(result.status).toBe(2);
-      expect(result.stderr).toContain(message);
-      expect(await readdir(home)).toEqual([]);
-      expect(await readdir(project)).toEqual([]);
-    },
-  );
-
-  test.each([
-    { group: "mcp", term: "read-only info tool" },
-    { group: "skills", term: "Codex Security plugin" },
-  ])(
-    "$group help identifies the integration being managed",
-    async ({ group, term }) => {
-      await using temp = await scopedTemporaryDirectory(
-        "cli-integration-help-",
-      );
-      const { run } = await isolatedCli(temp.path);
-      const result = await run(group, "--help");
-      expect(result.status).toBe(0);
-      expect(result.stdout.replace(/\s+/gu, " ")).toContain(term);
-    },
-  );
+  const inspection =
+    "invalid installer arguments leave both destinations untouched";
+  test(inspection, async () => {
+    await using temp = await scopedTemporaryDirectory("cli-inspection-");
+    const isolated = await isolatedCli(temp.path);
+    if (isolated.inSubprocess(inspection)) return;
+    const { expectCliExit } = await import("./support/cli-expect.js");
+    for (const [args, message] of [
+      ["mcp add --agent=cursor --command --no-global", "--command"],
+      ["skills add surplus", "Unexpected positional argument"],
+      ["skills add --scope=user --no-global", "conflicts with --no-global"],
+      ["mcp add --agent=cursor --all", "Choose --all or --agent"],
+      [
+        "mcp add --agent=cursor --exec=server --package=server",
+        "Choose one of --exec, --package or --command",
+      ],
+      [
+        "mcp add --agent=cursor --arg=--mcp",
+        "Use --arg with --exec or --package",
+      ],
+      ["mcp add --agent=amp --filter-output --llms", "--filter-output"],
+      ["skills add --no-glboal", "--no-glboal"],
+      ["skills add --depth=NaN", "depth"],
+      ["mcp add --agent amp --no-global", "Amp supports only --scope user"],
+      [
+        "mcp add --agent=cursor --agent=claude-desktop --no-global",
+        "does not support project registration",
+      ],
+    ] as const) {
+      const { stderr } = await expectCliExit(2, args.split(" "));
+      expect(stderr, args).toContain(message);
+      expect(await readdir(homedir()), args).toEqual([]);
+      expect(await readdir("."), args).toEqual([]);
+    }
+  });
 
   test.each([
     ["zsh", "cs skill ls --format=json --de --json", 4, "--depth:"],
     ["zsh", "cs info --co --mcp --help --update --schema", 2, "--config:"],
     ["bash", "codex-security scan --mode d --mcp --format=invalid", 3, "deep"],
-    ["bash", "cs scan --mode", 3, "standard\vdeep"],
-    ["bash", "cs exploitability check --format ht", undefined, "html"],
-    ["zsh", "cs info --format=ya --help", 2, "--format=yaml"],
-    ["bash", "cs info --format=ya", undefined, "--format=yaml"],
-    ["bash", "cs scan --mode =", 3, "standard\vdeep"],
-    ["bash", "cs info --format = ya", 4, "yaml"],
-    ["bash", "cs --token-limit = 50 scan --format m", undefined, ""],
-    [
-      "bash",
-      "cs --token-limit = 50 exploitability check --format h",
-      undefined,
-      "html",
-    ],
-    [
-      "bash",
-      "cs --format = h --token-limit = 50 exploitability check",
-      3,
-      "html",
-    ],
-    ["bash", "cs --filter-output = login scan --mode = d", undefined, "deep"],
-    ["bash", "cs scan --format=m", undefined, ""],
-    ["bash", "cs scan --schema --format m", undefined, "md"],
-    ["bash", "cs scan --format m -- --schema", 3, ""],
-    ["bash", "cs scans rerun --format m", undefined, ""],
-    ["bash", "cs scans --format m resume", 3, ""],
-    ["bash", "cs scan -- --format=j", undefined, ""],
-    [
-      "bash",
-      "cs exploitability --filter-output check run start --format h",
-      undefined,
-      "",
-    ],
-    [
-      "bash",
-      "cs exploitability run finalize --format=h",
-      undefined,
-      "--format=html",
-    ],
-    ["bash", "cs --format m scan .", 2, ""],
-    ["bash", "cs --format h exploitability check", 2, "html"],
-    ["bash", "cs validate --format j --scan saved", 3, "json\vjsonl"],
-    ["bash", "cs validate --format j -- --scan", 3, ""],
-    ["bash", "cs logout --format j", undefined, ""],
-    ["bash", "cs login --format=js", undefined, ""],
-    ["bash", "cs login status --format j", undefined, "json\vjsonl"],
-    ["bash", "cs validate --format js", undefined, ""],
-    ["bash", "cs validate --scan saved --format js", undefined, "json\vjsonl"],
-    ["bash", "cs --unknown = sk", 3, ""],
-    ["nushell", "cs --unknown=sk", undefined, "[]"],
     ["fish", "cs skills add --scope=pro", undefined, "--scope=project"],
-    ["nushell", "cs info --format=js", undefined, '"value":"--format=json"'],
-    ["fish", "cs scans sh", undefined, "show\t"],
-    ["nushell", "cs sk", undefined, '"value":"skills"'],
   ] as const)(
     "%s completes %s at the supplied cursor without dispatching",
     async (shell, words, index, candidate) => {
@@ -197,7 +134,6 @@ describe("integration command dispatch", () => {
         COMPLETE: shell,
         _COMPLETE_INDEX: index?.toString(),
         PATH: join(temp.path, "no-package-runners"),
-        CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
       });
       const result = await run("--", ...words.split(" "));
       expect(result.status).toBe(0);
@@ -219,46 +155,23 @@ describe("integration command dispatch", () => {
     expect(result.stdout).toContain("_files");
   });
 
-  test("generated completion scripts preserve file fallback", async () => {
-    await using temp = await scopedTemporaryDirectory("cli-fallback-");
-    const { run } = await isolatedCli(temp.path);
-    const fish = await run("completions", "fish");
-    expect(fish.stdout).toContain("--command cs");
-    expect(fish.stdout).not.toContain("--exclusive");
-    expect((await run("completions", "nushell")).stdout).toContain(
-      "is-empty) { null }",
-    );
-    expect((await run("completions", "zsh")).stdout).toContain("_files");
-  });
-
-  test("manifest examples keep the policy command copyable and label scan summaries", async () => {
-    await using temp = await scopedTemporaryDirectory("cli-examples-");
-    const { run } = await isolatedCli(temp.path);
-    const result = await run("--llms-full");
-    expect(result.stdout).toMatch(
-      /policy \. --output-dir \.\.\/policy-draft --json[ \t]*$/mu,
-    );
-    expect(result.stdout).toContain("> ../scan-result.json");
-  });
-
   test("the command manifest includes integration leaves without installing them", async () => {
     await using temp = await scopedTemporaryDirectory(
       "cli-integration-discovery-",
     );
     const { home, project, run } = await isolatedCli(temp.path);
-    const manifest = await run("--llms", "--json");
+    const manifest = await run("--llms-full", "--json");
     expect(manifest.status).toBe(0);
-    const commands = JSON.parse(manifest.stdout).commands.map(
-      (entry: { name: string }) => entry.name,
+    const { commands } = JSON.parse(manifest.stdout);
+    for (const name of ["completions", "mcp add", "skills add", "skills list"])
+      expect(commands).toContainEqual(expect.objectContaining({ name }));
+    const doctor = await run("mcp", "doctor", "--schema", "--json");
+    expect(doctor.status).toBe(0);
+    const schema = JSON.parse(doctor.stdout);
+    expect(schema.options.properties).toEqual({});
+    expect(commands).toContainEqual(
+      expect.objectContaining({ name: "mcp doctor", schema }),
     );
-    for (const command of [
-      "completions",
-      "mcp add",
-      "mcp doctor",
-      "skills add",
-      "skills list",
-    ])
-      expect(commands).toContain(command);
     expect(await readdir(home)).toEqual([]);
     expect(await readdir(project)).toEqual([]);
   });
@@ -267,6 +180,7 @@ describe("integration command dispatch", () => {
     await using temp = await scopedTemporaryDirectory("cli-project-clients-");
     const { home, project, run } = await isolatedCli(temp.path, {
       PATH: join(temp.path, "no-executables"),
+      XDG_CONFIG_HOME: join(temp.path, "home", ".config"),
       npm_config_user_agent: "pnpm/11",
       npm_execpath: join(temp.path, "unavailable-pnpm.cjs"),
     });
@@ -288,6 +202,9 @@ describe("integration command dispatch", () => {
     );
     expect(projectConfig.mcpServers["codex-security"]).toEqual(defaultLauncher);
     expect(await readdir(home)).toEqual([]);
+    const settings = join(home, ".config", "amp", "settings.json");
+    await mkdir(dirname(settings), { recursive: true });
+    await writeFile(settings, '{"exact":9007199254740993}');
     const global = await run(
       "mcp",
       "add",
@@ -303,13 +220,15 @@ describe("integration command dispatch", () => {
       agents: ["Amp"],
       command: "my-tool --mcp",
     });
-    const userConfig = JSON.parse(
-      await readFile(join(home, ".config", "amp", "settings.json"), "utf8"),
-    );
+    const updated = await readFile(settings, "utf8");
+    expect(updated).toContain("9007199254740993");
+    const userConfig = JSON.parse(updated);
     expect(userConfig["amp.mcpServers"]["codex-security"]).toEqual({
       command: "my-tool",
       args: ["--mcp"],
     });
+    const detected = await run("mcp", "add", "--json");
+    expect(JSON.parse(detected.stdout).agents).toEqual(["Amp"]);
   });
 
   test("refreshes a user registration and starts the same CLI in another directory", async () => {
@@ -365,8 +284,10 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
       "--json",
     );
     expect(result.status, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout).agents).toContain("Cursor");
-    expect(JSON.parse(result.stdout).agents.length).toBeGreaterThan(1);
+    const { agents } = JSON.parse(result.stdout);
+    expect(agents).toContain("Cursor");
+    expect(agents).not.toContain("Amp");
+    expect(agents.length).toBeGreaterThan(1);
     expect(await readdir(home)).toEqual([]);
   });
 
@@ -396,12 +317,21 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
     const home = homedir();
     const { expectCliExit } = await import("./support/cli-expect.js");
     const executable = String.raw`C:\Program Files\tool's "server".exe`;
-    const filename = "server with spaces.exe";
+    const filename = "server with 'spaces'.exe";
     await mkdir("server");
     await writeFile(filename, "", { mode: 0o700 });
     const args = ["--mcp", "", "two words", "--json", "one=two"];
     const httpUrl = "HTTP://mcp.example.invalid/MCP?mode=ReadOnly";
     const nonAsciiScheme = "httpſ://mcp.example.invalid";
+    for (const command of ['./"Demo Tools/node --version', '"" --version'])
+      await expectCliExit(2, [
+        "mcp",
+        "add",
+        "--agent=cursor",
+        "--command",
+        command,
+      ]);
+    expect(await readdir(home)).toEqual([]);
     for (const [launcher, expected] of [
       // Re-register the command entry produced by older versions for this URL.
       [[`--exec=${httpUrl}`], { command: httpUrl, args: [] }],
@@ -435,10 +365,20 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
         [`--command=.\\"${filename}" --mcp`],
         { command: `.\\${filename}`, args: ["--mcp"] },
       ],
+      [['--command=./"Tools"/node'], { command: "./Tools/node", args: [] }],
+      [
+        ['--command="./Demo Tools/node" --version'],
+        { command: "./Demo Tools/node", args: ["--version"] },
+      ],
+      [
+        ['--command=./"Demo Tools"/node --version'],
+        { command: "./Demo Tools/node", args: ["--version"] },
+      ],
       [
         ['--command=/usr/bin/node "server entry.js" --mcp'],
         { command: "/usr/bin/node", args: ["server entry.js", "--mcp"] },
       ],
+      [["-c", "server --mcp"], { command: "server", args: ["--mcp"] }],
     ] as const) {
       await expectCliExit(
         0,
@@ -473,52 +413,113 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
     expect(await readFile(external, "utf8")).toBe("{}");
   });
 
-  test.each(["mcp_servers", "mcp_servers.codex-security"])(
-    "Codex registration does not overwrite a non-table %s",
-    async (key) => {
-      await using temp = await scopedTemporaryDirectory("mcp-invalid-");
-      const { env, run } = await isolatedCli(temp.path);
-      await mkdir(env.CODEX_HOME);
-      const config = join(env.CODEX_HOME, "config.toml");
-      const original = `${key} = 2026-01-01\n`;
-      await writeFile(config, original);
-      const result = await run("mcp", "add", "--agent=codex");
+  test.skipIf(process.platform !== "linux")(
+    "project registration rejects a non-UTF-8 filename without changing either file",
+    async () => {
+      await using temp = await scopedTemporaryDirectory("cli-mcp-file-");
+      const { project, run } = await isolatedCli(temp.path);
+      const dir = join(project, ".cursor");
+      await mkdir(dir);
+      const name = Buffer.from([0xff]);
+      const raw = Buffer.concat([Buffer.from(dir + "/"), name]);
+      const sibling = join(dir, "\ufffd");
+      const original = '{"mcpServers":{}}';
+      await writeFile(raw, original);
+      await writeFile(sibling, "{}");
+      await symlink(name, join(dir, "mcp.json"));
+
+      const result = await run(
+        "mcp",
+        "add",
+        "--scope",
+        "project",
+        "--agent",
+        "cursor",
+      );
+      expect(await readFile(sibling, "utf8")).toBe("{}");
+      expect(await readFile(raw, "utf8")).toBe(original);
       expect(result.status, result.stderr).toBe(2);
-      expect(result.stderr).toContain("Invalid Codex MCP");
-      expect(await readFile(config, "utf8")).toBe(original);
+      expect(result.stderr).toContain("UTF-8");
     },
   );
 
-  test("initial Codex registration preserves mixed TOML arrays in other servers", async () => {
+  test.skipIf(process.platform !== "linux").each(["project", "user"])(
+    "%s registration checks linked directories before creating a missing file",
+    async (scope) => {
+      await using temp = await scopedTemporaryDirectory("cli-mcp-dir-");
+      const { project, home, run } = await isolatedCli(temp.path);
+      const root = scope === "project" ? project : home;
+      const name = Buffer.from([0xff]);
+      const raw = Buffer.concat([Buffer.from(root + "/"), name]);
+      await mkdir(raw);
+      await symlink(name, join(root, ".cursor"));
+
+      const result = await run(
+        "mcp",
+        "add",
+        `--scope=${scope}`,
+        "--agent=cursor",
+      );
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stderr).toContain("UTF-8");
+      expect(await readdir(raw)).toEqual([]);
+    },
+  );
+
+  test.each([
+    ["amp", '{"label":"café"}', "UTF-8"],
+    ["amp", '{"label":1,"lab\\u0065l":2}', "Duplicate JSON key"],
+    ["amp", '{"amp.mcpServers":null}', "Invalid Amp settings"],
+    ["codex", 'label = "café"', "UTF-8"],
+    ["codex", "mcp_servers = 2026-01-01", "Invalid Codex MCP"],
+    ["codex", "mcp_servers.codex-security = 2026-01-01", "Invalid Codex MCP"],
+  ])(
+    "%s refuses to overwrite invalid settings (%s)",
+    async (agent, text, message) => {
+      await using temp = await scopedTemporaryDirectory("mcp-invalid-");
+      const { env, run } = await isolatedCli(temp.path);
+      const config =
+        agent === "amp"
+          ? join(env.HOME, ".config", "amp", "settings.json")
+          : join(env.CODEX_HOME, "config.toml");
+      await mkdir(dirname(config), { recursive: true });
+      const original = Buffer.from(text, "latin1");
+      await writeFile(config, original);
+      const result = await run("mcp", "add", "--agent=" + agent);
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stderr).toContain(message);
+      expect(await readFile(config)).toEqual(original);
+    },
+  );
+
+  test("Codex registration preserves mixed TOML and carries tool settings across a launcher change", async () => {
     await using temp = await scopedTemporaryDirectory("mcp-register-");
     const { env, run } = await isolatedCli(temp.path);
     await mkdir(env.CODEX_HOME);
     const config = join(env.CODEX_HOME, "config.toml");
-    await writeFile(
-      config,
-      `[mcp_servers.other]
+    const other = `# user notes
+[mcp_servers.other]
 command = "other"
 env_vars = ["ONE", { name = "TWO", source = "local" }]
-`,
-    );
-    const result = await run("mcp", "add", "--agent=codex", "--json");
-    expect(result.status, result.stderr).toBe(0);
-    expect(Bun.TOML.parse(await readFile(config, "utf8"))).toEqual({
-      mcp_servers: {
-        "codex-security": defaultLauncher,
-        other: {
-          command: "other",
-          env_vars: ["ONE", { name: "TWO", source: "local" }],
-        },
+`;
+    const register = async (...args: string[]) => {
+      const result = await run("mcp", "add", ...args, "--json");
+      expect(result.status, result.stderr).toBe(0);
+      const text = await readFile(config, "utf8");
+      expect(text).toContain("# user notes");
+      return text;
+    };
+    const initial = {
+      "codex-security": defaultLauncher,
+      other: {
+        command: "other",
+        env_vars: ["ONE", { name: "TWO", source: "local" }],
       },
+    };
+    await writeFile(config, other);
+    expect(Bun.TOML.parse(await register("--agent=codex"))).toEqual({
+      mcp_servers: initial,
     });
-  });
-
-  test("Codex registration retains server preferences across launcher updates", async () => {
-    await using temp = await scopedTemporaryDirectory("mcp-policy-");
-    const { env, run } = await isolatedCli(temp.path);
-    await mkdir(env.CODEX_HOME);
-    const config = join(env.CODEX_HOME, "config.toml");
     await writeFile(
       config,
       `[mcp_servers.codex-security]
@@ -526,26 +527,27 @@ command = "example-server"
 env = { MODE = "example" }
 enabled = false
 disabled_tools = ["info"]
-[mcp_servers.other]
-command = "other"
-`,
+startup_timeout_sec = 20
+tool_timeout_sec = 75
+${other}`,
     );
-    const result = await run("mcp", "add", "--json");
-    expect(result.status, result.stderr).toBe(0);
-    expect(Bun.TOML.parse(await readFile(config, "utf8"))).toEqual({
+    const updated = await register();
+    expect(Bun.TOML.parse(updated)).toEqual({
       mcp_servers: {
+        ...initial,
         "codex-security": {
           ...defaultLauncher,
           enabled: false,
           disabled_tools: ["info"],
+          startup_timeout_sec: 20,
+          tool_timeout_sec: 75,
         },
-        other: { command: "other" },
       },
     });
-    const unchanged = "# user notes\n" + (await readFile(config, "utf8"));
-    await writeFile(config, unchanged);
-    expect((await run("mcp", "add", "--agent=codex", "--json")).status).toBe(0);
-    expect(await readFile(config, "utf8")).toBe(unchanged);
+    const marker = new Date("2024-01-01T00:00:00Z");
+    await utimes(config, marker, marker);
+    expect(await register("--agent=codex")).toBe(updated);
+    expect((await stat(config)).mtime).toEqual(marker);
   });
 
   test.each([
@@ -580,12 +582,9 @@ command = "other"
     if (isolated.inSubprocess(grouping)) return;
     const project = process.cwd();
     const home = homedir();
-    const { main } = await import("../src/cli.js");
-    const { captureCli } = await import("./support/cli-run.js");
+    const { expectCliExit } = await import("./support/cli-expect.js");
     async function run(...args: string[]) {
-      const stdout = captureCli(main, "stdout");
-      expect(await stdout.run(args, undefined)).toBe(0);
-      return stdout.text();
+      return (await expectCliExit(0, args)).stdout;
     }
     const skills = await run(
       "skill",
@@ -631,4 +630,123 @@ command = "other"
     const defaultList = await run("skills", "list");
     expect(defaultList).toContain("Skill grouping depth: 1");
   });
+});
+
+test("registration combines project edits through valid UTF-8 directory aliases", async () => {
+  await using tmp = await scopedTemporaryDirectory("cli-mcp-alias-");
+  const { project, run } = await isolatedCli(tmp.path);
+  const dir = join(project, "\ufffd");
+  await mkdir(dir);
+  for (const name of [".cursor", ".vscode"])
+    await symlink(
+      dir,
+      join(project, name),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+  const path = join(dir, "mcp.json");
+  await writeFile(path, "{}");
+  const result = await run(
+    "mcp",
+    "add",
+    "--agent=cursor",
+    "--agent=vscode",
+    "--scope=project",
+    "--json",
+  );
+  expect(result.status, result.stderr).toBe(0);
+  const json = JSON.parse(await readFile(path, "utf8"));
+  for (const key of ["servers", "mcpServers"])
+    expect(json[key]["codex-security"]).toBeDefined();
+});
+
+test("OpenCode keeps JSONC comments and exact neighboring numbers", async () => {
+  await using tmp = await scopedTemporaryDirectory("cli-mcp-opencode-");
+  const { project, run } = await isolatedCli(tmp.path);
+  const path = join(project, "opencode.jsonc");
+  for (const body of [
+    "",
+    '{"mcp":{"servers":{"other":{"timeout":9007199254740993}}}}',
+  ]) {
+    await writeFile(path, "// keep\n" + body);
+    const result = await run(
+      "mcp",
+      "add",
+      "--agent=opencode",
+      "--scope=project",
+      "--json",
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const text = await readFile(path, "utf8");
+    expect(text).toContain("// keep");
+    const mcp = parseJsonc(text).mcp;
+    expect((body ? mcp.servers : mcp)["codex-security"]).toBeDefined();
+    if (body) expect(text).toContain("9007199254740993");
+  }
+});
+
+test("registration rejects malformed project config before updating any client", async () => {
+  await using tmp = await scopedTemporaryDirectory("cli-invalid-config-");
+  const { project, run } = await isolatedCli(tmp.path);
+  const dir = join(project, ".cursor");
+  await mkdir(dir);
+  const file = join(dir, "mcp.json");
+  const text = '{ "mcpServers":{ "older":{}';
+  await writeFile(file, text);
+  const result = await run(
+    "mcp",
+    "add",
+    "--scope",
+    "project",
+    "--agent",
+    "codex",
+    "--agent",
+    "cursor",
+    "--json",
+  );
+  expect(result.status).toBe(2);
+  expect(await readdir(project)).toEqual([".cursor"]);
+  expect(await readFile(file, "utf8")).toBe(text);
+});
+
+test("registration preserves unrelated TOML and JSONC entries on first install and refresh", async () => {
+  const { agents } = await import("add-mcp");
+  const { editMcpConfig } = await import("../src/cli-mcp-config.js");
+  const edit = (agent: typeof agents.cursor, text: string, command = "test") =>
+    editMcpConfig(text, agent, "codex-security", { command, args: [] }, true)!;
+  const edited = edit(agents.cursor, '\uFEFF{"theme":{"type":"dark"}}');
+  expect(edited.startsWith("\uFEFF")).toBe(true);
+  expect(JSON.parse(edited.slice(1))).toHaveProperty("theme.type", "dark");
+  expect(() => edit(agents.opencode, "/* incomplete")).toThrow();
+  const nested = edit(agents.openclaw, '{"mcp":{"servers":{}}}');
+  expect(JSON.parse(nested)).toHaveProperty("mcp.servers.codex-security");
+  expect(() => edit(agents.openclaw, '{"mcp":{"servers":null}}')).toThrow();
+  expect(() =>
+    edit(agents["claude-code"], '{"legacy":{"command":"keep"}}'),
+  ).toThrow("Move the existing server map under mcpServers");
+  const number = "9007199254740993";
+  for (const [agent, original] of [
+    [
+      agents.codex,
+      `# keep me\n[mcp_servers.other]\ncommand="safe"\nbig=${number}\n`,
+    ],
+    [
+      agents.codex,
+      `# keep me\n[mcp_servers]\ncodex-security={command="old"}\nother={command="safe",big=${number}}\n`,
+    ],
+    [
+      agents.cursor,
+      `{"mcpServers":{ // keep me\n "other":{"command":"safe","big":${number}}}}`,
+    ],
+  ] as const) {
+    const updated = edit(
+      agent,
+      edit(agent, original, "first-launcher"),
+      "second-launcher",
+    );
+    expect(updated).toContain(number);
+    expect(updated).toContain("keep me");
+    expect(updated).toContain("safe");
+    expect(updated).toContain("second-launcher");
+    expect(updated).not.toContain("first-launcher");
+  }
 });

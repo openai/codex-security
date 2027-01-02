@@ -10,6 +10,7 @@
     "repository/examples/records/SECURITY.md": "1ee2d418389e8291a725414867cae9ea7b36b0d2193213ee772a37c86fe98d25",
     "repository/examples/records/client.py": "a6f30b021715910963aeb0676caf605d1ee4493a3700e9b290ffb71e836f1070",
     "repository/false-positive-feedback.json": "5cdc0b4cf526209fa408f8aa06a7fa923a029329ba43619511425dfc85bcbe65",
-    "repository/operating-context.json": "93993115ca0f4d8f6b01258a68b47a226c4a0db41a0ac132322a41d706520195"
+    "repository/operating-context.json": "93993115ca0f4d8f6b01258a68b47a226c4a0db41a0ac132322a41d706520195",
+    "tenant-api/routes.py": "a95b406d1b5ae3c54e10d4687403aefa2aa15451eebf736696905cf5a0f9ff73"
   }
 }

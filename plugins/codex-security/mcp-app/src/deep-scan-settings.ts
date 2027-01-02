@@ -1,3 +1,12 @@
+export const DEFAULT_DEEP_SCAN_SETTINGS = {
+  workers: 4,
+  subagents: 3,
+  stopAfterNoNew: 4,
+  stopAfterConsecutiveErrors: 3,
+  maxDiscoveryRuns: 40,
+  maxTimeHours: 96,
+} as const;
+
 // SDK name, legacy TOML key, project key, and CLI flag (when exposed).
 export const DEEP_SCAN_SETTINGS = [
   ["workers", "workers", "workers", "--workers"],

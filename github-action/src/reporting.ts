@@ -19,7 +19,7 @@ export function resultTitle(result: ScanResults, inputs: Inputs): string {
   if (result.scanStatus !== 'completed') return 'Scan could not complete.';
   if (result.reportStatus === 'failed') return 'Scan completed, but required reporting failed.';
   if (result.policyStatus === 'failed') return 'Scan completed. Findings meet the configured failure threshold.';
-  if (inputs.failOnSeverity === 'none') return 'Scan completed. Findings are reported without failing the job.';
+  if (inputs.failOnSeverity === 'none') return 'Scan completed. Findings are report-only.';
   return 'Scan completed. No findings meet the failure threshold.';
 }
 export function formatEstimatedCost(result: ScanResults): string {
@@ -33,29 +33,32 @@ export function formatEstimatedCost(result: ScanResults): string {
   return result.estimatedCost === undefined ? 'unavailable' : `$${result.estimatedCost.toFixed(4)}`;
 }
 
+export function formatCounts({counts}: ScanResults, separator: string): string {
+  return counts ? Object.entries(counts).map(([level, count]) => `${level}: ${count}`).join(separator) : 'unavailable';
+}
+
 export function resultSummary(result: ScanResults, inputs: Inputs, target: Target, artifactUrl?: string): string {
   const esc = (value: string, limit = 4000) => html(plain(value, limit));
   const code = (value: string) => `<code>${esc(value)}</code>`;
-  const counts = result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(' · ') : 'unavailable';
   const usage = result.usage;
   const tokens = usage ? `${usage.input_tokens.toLocaleString('en-US')} input (${usage.cached_input_tokens.toLocaleString('en-US')} cached) · ${usage.output_tokens.toLocaleString('en-US')} output` : 'unavailable';
   const parts = [
     `**Scan:** ${result.scanStatus} · **Findings policy:** ${result.policyStatus} · **Report:** ${result.reportStatus}`,
     ...(artifactUrl ? [`**Reports:** <a href="${html(artifactUrl)}">${esc(inputs.artifactName)}</a> · Retention: up to ${inputs.retentionDays} days.`] : []),
-    `**Findings:** ${counts}`,
+    `**Findings:** ${formatCounts(result, ' · ')}`,
     `**Deferred review items:** ${result.deferredCount ?? 'unavailable'}`,
     `**Scope:** ${inputs.scope}${inputs.paths.length ? ` ${code(inputs.paths.join(', '))}` : ''} · **Mode:** ${inputs.mode}`,
     `**Commit:** ${code(target.scannedSha)}`,
     `**Configured provider:** ${code(inputs.provider)} · **Model:** ${code(inputs.model)} · **Reasoning effort:** ${code(inputs.effort)}`,
     `**Tokens:** ${tokens} · **Estimated cost:** ${formatEstimatedCost(result)}`,
-    `**Failure threshold:** ${inputs.failOnSeverity === 'none' ? 'report-only findings' : inputs.failOnSeverity + ' and above'}. Findings at or above the configured threshold fail the action. Scanner and required reporting errors also fail the action.`,
+    `**Failure threshold:** ${inputs.failOnSeverity === 'none' ? 'none (findings are report-only)' : inputs.failOnSeverity + ' and above (findings fail the Action)'}. Scanner and required reporting errors also fail the Action.`,
     ...(inputs.maxCost !== undefined ? [`**Stop threshold:** $${inputs.maxCost} (estimated; in-flight requests can exceed it)`] : []),
-    'Applicable root and nested SECURITY.md policy is discovered by the scanner.',
+    'The scanner uses applicable root and nested SECURITY.md guidance.',
   ];
   const notices = [];
   if (result.reportStatus === 'partial') notices.push('SARIF report is unavailable; scan results and other reports are still available.');
   if (result.scanStatus !== 'completed') notices.push('**Scan execution failed. Retained findings may be incomplete, and absence of findings is inconclusive.**');
-  const footer = 'Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.';
+  const footer = 'Use the action outputs to locate available JSON and SARIF reports. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.';
   const notes = result.scopeLimitations ?? [];
   const omitted = {metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, 'scope limitations': notes.length};
   const blocks: {kind: keyof typeof omitted, text: string}[] = [];
@@ -97,8 +100,10 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
 export function emitAnnotations(result: ScanResults): void {
   for (const finding of result.findings.slice(0, 50)) {
     const message = plain(finding.summary, 4000);
-    const props = {title: plain(`${finding.severity.toUpperCase()}: ${finding.title}`, 200), file: finding.path,
-      startLine: finding.startLine, endLine: finding.endLine};
+    const props: core.AnnotationProperties = {title: plain(`${finding.severity.toUpperCase()}: ${finding.title}`, 200)};
+    if (finding.path !== undefined) props.file = finding.path;
+    if (finding.startLine !== undefined) props.startLine = finding.startLine;
+    if (finding.endLine !== undefined) props.endLine = finding.endLine;
     core.warning(message, props);
   }
   if (result.findings.length > 50) core.notice('Additional findings are available in the job summary and reports.');

@@ -1,19 +1,20 @@
-import { gitText } from "../scripts/git.mjs";
+import { fixtureGit } from "./support/git-fixture.mjs";
+import { replaceEnvironment } from "./support/environment.ts";
 import { readJsonLines } from "./support/json.ts";
-import { after, test, type TestContext } from "node:test";
+import { after, test } from "node:test";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import assert from "node:assert/strict";
 import { execFile as nodeExecFile } from "node:child_process";
 import {
   chmod,
   mkdir,
+  mkdtemp,
   readFile,
   rename,
   symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { fixturePython } from "./support/python.ts";
 import path from "node:path";
 import { promisify } from "node:util";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
@@ -96,7 +97,6 @@ test(
     const headRevision = f.commit();
     const context = {
       ...diff(f.scan, "range", baseRevision, headRevision),
-      pythonCommand: undefined,
     };
     await prepare(context);
     assert.deepEqual(
@@ -150,8 +150,8 @@ test("literal inventory includes ignored tracked files and preserves them on an 
     await writeRepositoryFile("-generated/" + name, "source\n");
   const paths = ["-generated/a.ts", "-generated/b.ts"];
   git("add", "--force", "--", ...paths);
-  setEnvironment(t, "GIT_GLOB_PATHSPECS", "1");
-  setEnvironment(t, "GIT_ICASE_PATHSPECS", "1");
+  t.after(replaceEnvironment({ GIT_GLOB_PATHSPECS: "1" }));
+  t.after(replaceEnvironment({ GIT_ICASE_PATHSPECS: "1" }));
   const scoped = { ...scan, scope: "-generated" };
   assert.deepEqual(await prepare(scoped), { reviewItemsTotal: paths.length });
   const first = await list(scoped, { limit: 1 });
@@ -165,17 +165,17 @@ test("literal inventory includes ignored tracked files and preserves them on an 
   await writeRepositoryFile(".git/index", "invalid");
   await assert.rejects(prepare(scan), /git ls-files.*fatal:.*index/isu);
   assert.deepEqual(await readFile(scanInventory), previous);
-  setEnvironment(t, "CODEX_SECURITY_GIT", "");
+  t.after(replaceEnvironment({ CODEX_SECURITY_GIT: "" }));
   await checkInventory(scan, ["./.gitignore"]);
 });
 test("inventory skips Git directories and pointers at every depth", async () => {
   const fixture = await createFixture(true);
   for (const [name, source] of [
     ["vendor/lib/.git/HEAD", "ref: refs/heads/main\n"],
-    ["vendor/lib/.git/hooks/example.py", "pass\n"],
-    ["vendor/lib/handler.py", "pass\n"],
+    ["vendor/lib/.git/hooks/example.py", "export {};\n"],
+    ["vendor/lib/handler.py", "export {};\n"],
     ["vendor/worktree/.git", "gitdir: ../../.git/worktrees/example\n"],
-    ["vendor/worktree/handler.py", "pass\n"],
+    ["vendor/worktree/handler.py", "export {};\n"],
     [".gitignore", "*.skip\n"],
     [".github/workflows/check.yml", "name: example\n"],
     ["src/widget.git", "example\n"],
@@ -215,10 +215,10 @@ test("a revision diff includes changed text in alternate encodings and applies c
     "src/legacy.cgi",
     "tests/example.t",
   ]);
-  setEnvironment(
-    t,
-    "CODEX_SECURITY_EXCLUDE_PATHS",
-    JSON.stringify(["tests", "src/deleted.pm"]),
+  t.after(
+    replaceEnvironment({
+      CODEX_SECURITY_EXCLUDE_PATHS: JSON.stringify(["tests", "src/deleted.pm"]),
+    }),
   );
   await checkInventory(context, ["src/entrypoint", "src/legacy.cgi"]);
 });
@@ -230,7 +230,7 @@ test("renaming a control into an excluded directory still inventories the remova
   await fixture.writeRepositoryFile("archive/strict.conf", "strict\n");
   await unlink(path.join(fixture.repoRoot, "strict.conf"));
   const head = fixture.commit();
-  setEnvironment(t, "CODEX_SECURITY_EXCLUDE_PATHS", '["archive"]');
+  t.after(replaceEnvironment({ CODEX_SECURITY_EXCLUDE_PATHS: '["archive"]' }));
   await checkInventory(diff(fixture.scan, "range", base, head), [
     "strict.conf",
   ]);
@@ -254,7 +254,7 @@ test("working inventories include staged, unstaged and untracked changes", async
 
 test("working-tree inventory expands untracked repositories using their own ignore rules", async () => {
   const { git, scan, commit, writeRepositoryFile } = await createFixture(true);
-  await writeRepositoryFile("base.py", "pass\n");
+  await writeRepositoryFile("base.py", "export {};\n");
   const revision = commit();
   await writeRepositoryFile("nested/committed.py", "old\n");
   git("-C", "nested", "init", "-q");
@@ -381,25 +381,48 @@ for (const raw of [false, true]) {
       ];
       let result;
       if (raw) {
-        const selectedGit = disk("selected git");
+        // TMPDIR can be inside the protected checkout. The executable must be external.
+        const tools = await mkdtemp("/tmp/inventory-tools-");
+        temporaryDirectories.track(tools);
+        const selectedPath =
+          path.join(tools, "selected git") + (mac ? suffix : "");
+        const selectedGit = mac
+          ? selectedPath
+          : Buffer.concat([Buffer.from(selectedPath), Buffer.from([0xff])]);
         const used = path.join(root, "git-invoked");
         await writeFile(
           selectedGit,
           '#!/bin/sh\n: > "$GIT_PROBE"\nexec git "$@"\n',
           { mode: 0o700 },
         );
-        // A POSIX exec with surrogateescape passes the original bytes through the environment.
-        result = await execFile(fixturePython, [
-          "-c",
-          "import os, sys, json; os.execve(sys.argv[2], sys.argv[2:], dict(os.environ, **json.loads(sys.argv[1])))",
-          JSON.stringify({
-            ...gitEnv,
-            CODEX_SECURITY_GIT: file("selected git"),
-            GIT_PROBE: used,
-          }),
-          process.execPath,
-          ...args,
-        ]);
+        // Use a fixed executable fixture to export bytes Node cannot encode.
+        const launcher = path.join(tools, "raw-settings");
+        await writeFile(
+          launcher,
+          String.raw`#!/bin/sh
+byte=$(printf '\377')
+export HOME="$HOME$byte"
+if [ "$1" = posix ]; then
+  export GIT_CONFIG_GLOBAL="$GIT_CONFIG_GLOBAL$byte" CODEX_SECURITY_GIT="$CODEX_SECURITY_GIT$byte"
+fi
+shift
+exec "$@"
+`,
+          { mode: 0o700 },
+        );
+        result = await execFile(
+          launcher,
+          [mac ? "mac" : "posix", process.execPath, ...args],
+          {
+            env: {
+              ...process.env,
+              HOME: home.replace(/\udcff$/u, ""),
+              GIT_CONFIG_GLOBAL: file("global config").replace(/\udcff$/u, ""),
+              CODEX_SECURITY_GIT: selectedPath,
+              GIT_PROBE: used,
+            },
+          },
+        );
         assert.equal(await readFile(used, "utf8"), "");
       } else result = await execFile(process.execPath, args);
       assert.deepEqual(JSON.parse(result.stdout), { reviewItemsTotal: 1 });
@@ -513,14 +536,6 @@ function diff(
     targetContract: { diffTarget: { kind, baseRevision, headRevision } },
   };
 }
-function setEnvironment(t: TestContext, name: string, value: string) {
-  const saved = process.env[name];
-  process.env[name] = value;
-  t.after(() => {
-    if (saved === undefined) delete process.env[name];
-    else process.env[name] = saved;
-  });
-}
 async function checkInventory(scan: Scan, paths: string[]) {
   assert.deepEqual(await prepare(scan), { reviewItemsTotal: paths.length });
   assert.deepEqual(await list(scan), {
@@ -533,17 +548,7 @@ async function createFixture(versioned = false) {
   const scanRoot = path.join(root, "scan output");
   await mkdir(repoRoot);
   await mkdir(scanRoot);
-  const git = (...args: string[]) =>
-    gitText(
-      [
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.com",
-        ...args,
-      ],
-      { cwd: repoRoot },
-    ).trim();
+  const git = (...args: string[]) => fixtureGit(repoRoot, args);
   if (versioned) git("init", "-q");
   return {
     root,
@@ -571,7 +576,6 @@ async function createFixture(versioned = false) {
         import.meta.dirname,
         "../../../../sdk/typescript/_bundled_plugin",
       ),
-      pythonCommand: path.join(root, "missing-python"),
     },
   };
 }

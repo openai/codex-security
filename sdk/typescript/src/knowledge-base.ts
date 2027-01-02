@@ -12,17 +12,27 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
-import { unzipSync } from "fflate";
+import { addAbortSignal } from "node:stream";
+import { buffer } from "node:stream/consumers";
+import { fileURLToPath } from "node:url";
+import { crc32 } from "node:zlib";
 import { SaxesParser } from "saxes";
-import { ConfigurationError, errorMessage } from "./errors.js";
+import { fromBufferPromise, type Entry } from "yauzl";
+import {
+  CodexSecurityError,
+  ConfigurationError,
+  errorMessage,
+} from "./errors.js";
 import { checkDocumentPath, type DocumentRootSource } from "./prompt-files.js";
 import { expandHome } from "./runtime.js";
+import type { bindPolicyOutput } from "./security-policy.js";
 import {
   documentSourceRoot,
   gitMarkerRoot,
   isGitMetadataDirectory,
   nullIfMissingFile,
 } from "./targets.js";
+import { isWindowsUnsafePathComponent } from "./windows-path.js";
 import { xmlEncoding } from "./xml-encoding.js";
 
 const DOCUMENT_EXTENSIONS = new Set([
@@ -123,7 +133,7 @@ export async function readKnowledgeBaseSnapshot(
         extension === ".pdf"
           ? await extractPdf(document, bytes, signal)
           : extension === ".docx"
-            ? extractDocx(document, bytes)
+            ? await extractDocx(document, bytes, signal)
             : decodeText(document, bytes);
       if ((extension === ".pdf" || extension === ".docx") && !text.trim()) {
         throw new Error(
@@ -150,10 +160,25 @@ export async function readKnowledgeBaseSnapshot(
   }
 }
 
+export function checkKnowledgeDocumentName(name: string): void {
+  if (
+    !name ||
+    name === "." ||
+    name === ".." ||
+    basename(name) !== name ||
+    name.includes("\0") ||
+    (process.platform === "win32" && isWindowsUnsafePathComponent(name))
+  ) {
+    throw new CodexSecurityError(
+      "Knowledge-base documents must have plain filenames.",
+    );
+  }
+}
+
 export async function prepareKnowledgeBase(
   input: readonly string[] | KnowledgeBaseSnapshot,
   signal?: AbortSignal,
-  directory?: string,
+  directory?: string | Awaited<ReturnType<typeof bindPolicyOutput>>,
   repository?: string,
 ): Promise<PreparedKnowledgeBase> {
   try {
@@ -162,27 +187,41 @@ export async function prepareKnowledgeBase(
         ? input
         : await readKnowledgeBaseSnapshot(input, signal, repository);
     const protectedRoots = await knowledgeBaseProtectedRoots(snapshot, signal);
+    const output = typeof directory === "object" ? directory : undefined;
+    const parent =
+      typeof directory === "object"
+        ? directory.identity[0]
+        : await realpath(directory ?? tmpdir());
+    await output?.verify();
     const path = await mkdtemp(
-      join(await realpath(directory ?? tmpdir()), "codex-security-knowledge-"),
+      join(output?.path ?? parent, "codex-security-knowledge-"),
     );
+    const cleanup = async () => {
+      if (output?.path === parent) await output.verify();
+      await rm(path, { recursive: true, force: true });
+    };
     try {
       for (const [filename, text] of Object.entries(snapshot.documents)) {
+        checkKnowledgeDocumentName(filename);
         signal?.throwIfAborted();
+        if (output?.path === parent) await output.verify();
         await writeFile(join(path, filename), text, {
           encoding: "utf8",
+          flag: "wx",
           mode: 0o600,
           signal,
         });
       }
     } catch (error) {
-      await rm(path, { recursive: true, force: true });
+      await cleanup().catch(() => undefined);
       throw error;
     }
     return {
-      path,
+      // The model cannot use the policy writer's private directory descriptor.
+      path: join(parent, basename(path)),
       sources: [...snapshot.sources],
       protectedRoots,
-      cleanup: () => rm(path, { recursive: true, force: true }),
+      cleanup,
     };
   } catch (error) {
     if (signal?.aborted || error instanceof ConfigurationError) throw error;
@@ -190,41 +229,35 @@ export async function prepareKnowledgeBase(
   }
 }
 
-async function discover(
-  directory: string,
-  signal?: AbortSignal,
-): Promise<string[]> {
-  signal?.throwIfAborted();
+async function discover(root: string, signal?: AbortSignal): Promise<string[]> {
   const documents: string[] = [];
-  const entries = await readdir(directory, { withFileTypes: true });
-  signal?.throwIfAborted();
-  for (const entry of entries) {
+  const pending = [root];
+  while (pending.length) {
     signal?.throwIfAborted();
-    if (
-      (process.platform === "win32" ? entry.name.toLowerCase() : entry.name) ===
-      ".git"
-    )
-      continue;
-    const path = join(directory, entry.name);
-    if (entry.name.toLowerCase() === ".git") {
-      const marker = await stat(join(directory, ".git"), {
-        bigint: true,
-      }).catch(nullIfMissingFile);
-      if (marker !== null) {
-        const candidate = await lstat(path, { bigint: true });
-        if (candidate.dev === marker.dev && candidate.ino === marker.ino) {
+    const directory = pending.pop()!;
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      signal?.throwIfAborted();
+      const path = join(directory, entry.name);
+      if (entry.name.toLowerCase() === ".git") {
+        if (entry.name === ".git" || process.platform === "win32") continue;
+        const marker = await stat(join(directory, ".git"), {
+          bigint: true,
+        }).catch(nullIfMissingFile);
+        if (marker !== null) {
+          const candidate = await lstat(path, { bigint: true });
+          if (candidate.dev === marker.dev && candidate.ino === marker.ino) {
+            continue;
+          }
+        }
+        if (
+          entry.isDirectory() &&
+          (await isGitMetadataDirectory(path, signal))
+        ) {
           continue;
         }
       }
-      if (entry.isDirectory() && (await isGitMetadataDirectory(path, signal))) {
-        continue;
-      }
-    }
-    if (entry.isDirectory()) {
-      for (const document of await discover(path, signal)) {
-        documents.push(document);
-      }
-    } else if (entry.isFile()) {
+      if (entry.isDirectory()) pending.push(path);
+      if (!entry.isFile()) continue;
       // Office keeps a "~$" owner file next to each open document.
       if (entry.name.startsWith("~$")) continue;
       if (entry.name.startsWith("._") && (await isAppleDouble(path))) continue;
@@ -244,6 +277,7 @@ async function discover(
       documents.push(path);
     }
   }
+  signal?.throwIfAborted();
   return documents;
 }
 
@@ -284,8 +318,11 @@ async function extractPdf(
   try {
     const { getDocument, VerbosityLevel } =
       await import("pdfjs-dist/legacy/build/pdf.mjs");
+    const pdfjs = import.meta.resolve("pdfjs-dist/package.json");
     const loadingTask = getDocument({
       data: new Uint8Array(bytes),
+      // PDF.js reads local CJK maps and requires a final "/" even on Windows.
+      cMapUrl: fileURLToPath(new URL("./cmaps", pdfjs)) + "/",
       stopAtErrors: true,
       verbosity: VerbosityLevel.ERRORS,
     });
@@ -324,27 +361,48 @@ async function extractPdf(
   }
 }
 
-function extractDocx(path: string, bytes: Uint8Array): string {
+async function readDocxPart(
+  bytes: Buffer,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  const zip = await fromBufferPromise(bytes);
   try {
-    const files = unzipSync(bytes, {
-      filter: (file) => {
-        if (file.name !== "word/document.xml") return false;
-        if (file.originalSize > 25 * 1024 * 1024) {
-          throw new Error("DOCX document text exceeds 25 MB.");
-        }
-        return true;
-      },
-    });
-    const document = files["word/document.xml"];
-    if (document === undefined) throw new Error("Missing word/document.xml.");
+    let part: Entry | undefined;
+    for await (const entry of zip.eachEntry()) {
+      signal?.throwIfAborted();
+      if (entry.fileName !== "word/document.xml") continue;
+      if (part) throw new Error("Duplicate word/document.xml.");
+      if (entry.uncompressedSize > 25 * 1024 * 1024)
+        throw new Error("DOCX document text exceeds 25 MiB.");
+      part = entry;
+    }
+    if (!part) throw new Error("Missing word/document.xml.");
+    // yauzl checks the actual streamed size against the bounded declaration.
+    const stream = await zip.openReadStreamPromise(part);
+    const document = await buffer(
+      signal ? addAbortSignal(signal, stream) : stream,
+    );
+    if (crc32(document) !== part.crc32)
+      throw new Error("Invalid word/document.xml checksum.");
+    return document;
+  } finally {
+    zip.close();
+  }
+}
+
+async function extractDocx(
+  path: string,
+  bytes: Buffer,
+  signal?: AbortSignal,
+): Promise<string> {
+  try {
+    const document = await readDocxPart(bytes, signal);
+    signal?.throwIfAborted();
     const xml = decodeText(path, document, xmlEncoding(document));
-    let text: string[] = [];
-    let fields: {
-      instructions: boolean;
-      literal: string[];
-      result: string[];
-    }[] = [];
-    const stories: { text: string[]; fields: typeof fields }[] = [];
+    // A text box starts a story. Field markers cannot cross story boundaries.
+    const scopes: (
+      { story: string[] } | { literal: string[]; result?: string[] }
+    )[] = [{ story: [] }];
     const parser = new SaxesParser();
     const positions = new Set(["align", "posOffset"]);
     const drawingLayout = new Map([
@@ -373,6 +431,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     const elements: {
       wordName?: string;
       hidden?: boolean;
+      deletedBreak?: boolean;
       ignored?: boolean;
       layout: boolean;
     }[] = [];
@@ -398,17 +457,19 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     const isEnabled = (value: string) =>
       !["0", "false", "off"].includes(value.trim());
     const append = (value: string) => {
-      const field = fields.at(-1);
-      if (field === undefined) text.push(value);
-      else if (!field.instructions) field.result.push(value);
-      else if (!instructionText) field.literal.push(value);
+      const scope = scopes.at(-1)!;
+      if ("story" in scope) scope.story.push(value);
+      else if (scope.result) scope.result.push(value);
+      else if (!instructionText) scope.literal.push(value);
     };
-    const finishField = (closed: boolean) => {
-      const field = fields.pop();
-      if (field !== undefined) {
-        // Unclosed fields retain ordinary runs; completed fields show only results.
-        append((closed ? "" : field.literal.join("")) + field.result.join(""));
+    const finishStory = () => {
+      let scope = scopes.pop()!;
+      while (!("story" in scope)) {
+        // Unclosed fields retain ordinary runs as well as results.
+        append(scope.literal.join("") + (scope.result?.join("") ?? ""));
+        scope = scopes.pop()!;
       }
+      return scope.story.join("");
     };
     parser.on("attribute", ({ name, value }) => {
       if (name !== "xmlns" && !name.startsWith("xmlns:")) return;
@@ -421,6 +482,15 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       const uri = namespace(name);
       const wordName = wordNamespaces.has(uri) ? localName : undefined;
       const parent = elements.at(-1);
+      const paragraph = elements.at(-3);
+      // A deletion in paragraph mark properties joins this paragraph to the next.
+      if (
+        wordName === "del" &&
+        parent?.wordName === "rPr" &&
+        elements.at(-2)?.wordName === "pPr" &&
+        paragraph?.wordName === "p"
+      )
+        paragraph.deletedBreak = true;
       const ignored =
         parent?.ignored ||
         // Paragraph tab stops use w:tab elements inside w:tabs.
@@ -452,20 +522,19 @@ function extractDocx(path: string, bytes: Uint8Array): string {
         run?.wordName === "r"
       )
         run.hidden = isEnabled(wordAttribute(attributes, "val", true));
-      if (localName === "txbxContent") {
-        // Text boxes have their own field boundaries.
-        stories.push({ text, fields });
-        text = [];
-        fields = [];
-      } else if (localName === "document") documentElement = true;
+      if (localName === "txbxContent") scopes.push({ story: [] });
+      else if (localName === "document") documentElement = true;
       else if (localName === "instrText") instructionText = true;
       else if (localName === "fldChar") {
         const type = wordAttribute(attributes, "fldCharType");
-        if (type === "begin")
-          fields.push({ instructions: true, literal: [], result: [] });
-        else if (type === "separate" && fields.length > 0)
-          fields.at(-1)!.instructions = false;
-        else if (type === "end") finishField(true);
+        const scope = scopes.at(-1)!;
+        if (type === "begin") scopes.push({ literal: [] });
+        else if ("story" in scope) return;
+        else if (type === "separate") scope.result ??= [];
+        else if (type === "end") {
+          scopes.pop();
+          if (scope.result) append(scope.result.join(""));
+        }
       } else if (localName === "br" || localName === "cr") append("\n");
       else if (localName === "tab" || localName === "ptab") append("\t");
       else if (localName === "noBreakHyphen") append("-");
@@ -481,14 +550,10 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       if (element?.ignored || element?.hidden) return;
       const localName = local(name);
       if (localName === "sdt") placeholders.pop();
-      if (localName === "txbxContent") {
-        while (fields.length > 0) finishField(false);
-        const content = text.join("");
-        ({ text, fields } = stories.pop()!);
-        append(content);
-      }
+      if (localName === "txbxContent") append(finishStory());
       if (localName === "instrText") instructionText = false;
-      if (!isSelfClosing && localName === "p") append("\n");
+      if (!isSelfClosing && localName === "p" && !element?.deletedBreak)
+        append("\n");
     });
     // Word stores drawing positions and relative sizes as character data.
     const appendCharacters = (value: string) => {
@@ -513,9 +578,9 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     // CDATA is literal text, so only undo this escaping in its handler.
     parser.write(xml.replaceAll("&", "&amp;")).close();
     if (!documentElement) throw new Error("Malformed word/document.xml.");
-    while (fields.length > 0) finishField(false);
-    return text.join("");
+    return finishStory();
   } catch (error) {
+    signal?.throwIfAborted();
     throw new Error(`Cannot extract text from knowledge base DOCX: ${path}`, {
       cause: error,
     });

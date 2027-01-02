@@ -1,3 +1,9 @@
+import { wireJson } from "../src/record.js";
+import {
+  row as tenableFinding,
+  selection as tenableSelection,
+} from "./support/tenable.js";
+import { readCrowdStrikeFindings } from "../src/crowdstrike-findings.js";
 import * as timers from "node:timers/promises";
 import { sonarCapture } from "./support/sonar-import-fixtures.js";
 import {
@@ -29,24 +35,18 @@ import {
 } from "./support/semgrep-import-fixtures.js";
 import { endorFinding, endorSarif } from "./support/endor-import-fixtures.js";
 import { normalizeEndorFindings } from "../src/endor-findings.js";
-import { execFile } from "node:child_process";
+import { aclDescriptor, icacls } from "./support/windows-acl.js";
 import { hash } from "node:crypto";
 import { runInNewContext } from "node:vm";
 import * as fs from "node:fs/promises";
-import {
-  mkdtemp,
-  mkdir,
-  readFile,
-  readdir,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { writeCompactJson } from "./support/json.js";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
-import { Database } from "bun:sqlite";
+import { DatabaseSync as Database } from "node:sqlite";
+import { sqliteBusy } from "../src/sqlite.js";
 import { NoPublishableFindingsError } from "../src/index.js";
-import { expect, spyOn, test, mock } from "bun:test";
+import { expect, expectTypeOf, spyOn, test, mock } from "bun:test";
 import {
   cloudReviewDigest,
   prepareExternalPublication,
@@ -77,7 +77,7 @@ import {
   readGitHubFindings,
 } from "../src/github-findings.js";
 import { privateReport } from "../src/private-finding-import.js";
-import { normalizeWizJson, readVendorFindings } from "../src/wiz-findings.js";
+import { normalizeWizJson, readWizSelection } from "../src/wiz-findings.js";
 import { normalizeOpenGrepFindings } from "../src/opengrep-findings.js";
 import {
   validateExternalEvidence,
@@ -94,6 +94,7 @@ import {
   importedAlert,
   importedAdvisory,
 } from "./support/github-import-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { normalizeTrivyFindings } from "../src/trivy-findings.js";
 import { normalizeInspectorFindings } from "../src/inspector-findings.js";
@@ -105,6 +106,7 @@ import {
 import {
   prepareNormalizedLocalImport,
   type LocalExternalFindingSelection,
+  type StoredExternalFinding,
 } from "../src/external-findings-local.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
 import {
@@ -143,8 +145,8 @@ import {
 
 const exampleRepository = "https://github.com/example/project";
 const otherRepository = "https://github.com/example/other";
-const cleanups: (() => Promise<void>)[] = [];
-const fixture = createPublicationFixture(cleanups);
+const cloudMismatch = /does not match .*Cloud repository/iu;
+const fixture = createPublicationFixture();
 
 function rejectCloudAccess(environment: NodeJS.ProcessEnv = {}) {
   const unexpected = mock(async () => {
@@ -158,9 +160,8 @@ async function runJson(
   deps: Parameters<typeof main>[3],
   exit = 0,
 ) {
-  const cli = createCliTest(main);
-  expect(await cli.runCli(args, deps), cli.stderr.text()).toBe(exit);
-  return JSON.parse(cli.stdout.text());
+  const cli = await expectCliExit(exit, args, deps);
+  return JSON.parse(cli.stdout);
 }
 
 function selectedRows(
@@ -169,10 +170,17 @@ function selectedRows(
   return { read: findings.length, findings, excluded: [] };
 }
 
+test("snapshot metadata describes serialized values", () => {
+  const date = new Date(0);
+  const { report } = snapshotNormalizedFindings({ report: { date } });
+  expectTypeOf(report?.["date"]).toEqualTypeOf<unknown>();
+  expect(report?.["date"]).toBe(date.toISOString());
+});
+
 test.each(["local", "cloud"] as const)(
   "checks raw numbers before capturing normalized evidence and reports on %s",
   (target) => {
-    const raw = (JSON as JSON & { rawJSON(token: string): unknown }).rawJSON;
+    const raw = wireJson.rawJSON;
     const capture = (metric: unknown, inReport = false) => {
       const data = selectedRows(localFinding());
       if (inReport) data.report = { metric };
@@ -190,6 +198,8 @@ test.each(["local", "cloud"] as const)(
     expect(capture(raw("12.50E-1")).findings[0]?.evidence.source_data).toEqual({
       metric: 1.25,
     });
+    const ordinary = { rawJSON: "1e400" };
+    expect(capture(ordinary, true).report).toEqual({ metric: ordinary });
     expect(capture(1e-7, true).report).toEqual({ metric: 1e-7 });
     expect(capture(raw('"1.0000000000000001"'), true).report).toEqual({
       metric: "1.0000000000000001",
@@ -198,7 +208,7 @@ test.each(["local", "cloud"] as const)(
 );
 
 test("Cloud stops before expanding a shared subtree beyond its JSON depth limit", async () => {
-  const f = await fixture();
+  const deps = rejectCloudAccess();
   let reads = 0;
   let subtree: Record<string, unknown> = {
     get score() {
@@ -212,11 +222,11 @@ test("Cloud stops before expanding a shared subtree beyond its JSON depth limit"
   finding.evidence.source_data = subtree;
   const input = selectedRows(finding);
 
-  await expect(f.prepareNormalized(input)).rejects.toThrow(
-    "Cloud JSON depth limit of 20",
-  );
+  await expect(
+    prepareNormalizedExternalPublication(input, options, deps),
+  ).rejects.toThrow("Cloud JSON depth limit of 20");
   expect(reads).toBe(0);
-  expect(f.posts).toHaveLength(0);
+  expect(deps.credentials).not.toHaveBeenCalled();
   expect(snapshotNormalizedFindings(input).findings).toHaveLength(1);
   expect(reads).toBe(128);
 });
@@ -238,6 +248,7 @@ test("incompatible map options fail before reading the file or authenticating", 
 });
 
 test("Wiz's gzip JSON report retains finding identity, evidence and repository locations", async () => {
+  const url = "https://github.com:443/example/project";
   const report = {
     id: "vendor-report-1",
     row: veracodePolicyRow(),
@@ -254,7 +265,7 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
       id: "vendor-repository-branch-1",
       nativeType: "github#repositoryBranch",
       name: "example/project/main",
-      cloudProviderURL: "https://github.com/example/project/tree/main",
+      cloudProviderURL: url + "/tree/main",
     },
   };
   const f = await fixture();
@@ -272,14 +283,13 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
     f.file,
     gzipSync(rows.map((r) => JSON.stringify(r)).join("\n")),
   );
-  const parsed = await readVendorFindings(f.file);
+  const selection = await readWizSelection(f.file, "cloud");
+  expect(selection.sourceRepositories).toEqual([{ url, platform: "github" }]);
+  const parsed = selection.findings;
   expect(parsed.read).toBe(3);
-  expect(parsed.excluded).toMatchObject([
-    {
-      source_finding_id: "network",
-      reason: expect.stringContaining("external network"),
-    },
-  ]);
+  expect(parsed.excluded).toHaveLength(1);
+  expect(parsed.excluded[0]?.source_finding_id).toBe("network");
+  expect(parsed.excluded[0]?.reason).toContain("external network");
   expect(parsed.findings[0]).toMatchObject({
     source_finding_id: report.id,
     evidence: {
@@ -292,14 +302,10 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
     },
   });
   f.state.repositoryUrl = otherRepository;
-  await expect(f.prepareFile()).rejects.toThrow(
-    "does not match the selected Cloud repository",
-  );
-  await expect(f.prepareNormalized(parsed)).rejects.toThrow(
-    "does not match the selected Cloud repository",
-  );
+  await expect(f.prepareFile()).rejects.toThrow(cloudMismatch);
+  await expect(f.prepareNormalized(parsed)).rejects.toThrow(cloudMismatch);
   expect(f.posts).toHaveLength(0);
-  f.state.repositoryUrl = exampleRepository;
+  f.state.repositoryUrl = url;
   const result = await (await f.prepareFile()).publish();
   expect(result.counts.created).toBe(2);
   expect(result.verified).toBe(2);
@@ -380,6 +386,20 @@ for (const [provider, report, expected] of [
   });
 }
 
+test("Dependabot checks projected repository paths before case folding", async () => {
+  const f = await hostedFixture(
+    "github",
+    [githubDependabotAlert(17, "example/kit")],
+    "https://github.com/example/kit",
+  );
+  const rows = await readGitHubFindings(f.file);
+  const repository = { url: "https://github.com/example/Kit" };
+  rows.findings[0]!.evidence.details = { kind: "sast", repository };
+  await expect(f.prepareNormalized(rows)).rejects.toThrow(cloudMismatch);
+  repository.url = "https://github.com/Example/Kit";
+  expect((await f.prepareNormalized(rows)).preview.requests).toHaveLength(1);
+});
+
 test("Dependabot authenticates the alert ID and URL when projecting evidence", async () => {
   const f = await hostedFixture("github", [dependabot], otherRepository);
   const alert = (await readGitHubFindings(f.file)).findings[0]!;
@@ -391,18 +411,22 @@ test("Dependabot authenticates the alert ID and URL when projecting evidence", a
   alert.source_finding_id = id;
   alert.evidence.url = githubDependabotAlert(2).html_url;
   await expect(select()).rejects.toThrow(/alert URL/i);
-  alert.evidence.url = dependabot.html_url;
-
   delete alert.evidence.source_data;
+  alert.evidence.url = dependabot.url.replace("project", "%70roject");
   await expect(select()).rejects.toThrow(/does not match/i);
   f.state.repositoryUrl = exampleRepository;
   expect((await select()).preview.requests).toHaveLength(1);
+
+  alert.source_finding_id = "alert-1";
+  f.state.repositoryUrl = otherRepository;
+  alert.evidence.url = dependabot.url + "/?page=1";
+  await expect(select()).rejects.toThrow(/does not match/i);
+  alert.evidence.url = dependabot.url.replace("https:", "http:");
+  await expect(select()).rejects.toThrow("HTTPS");
   alert.evidence.url = dependabot.url;
   alert.evidence.source_data = {
     security_vulnerability: dependabot.security_vulnerability,
   };
-  alert.source_finding_id = "alert-1";
-  f.state.repositoryUrl = otherRepository;
   await expect(select()).rejects.toThrow(/does not match/i);
   expect(f.posts).toHaveLength(0);
   f.state.repositoryUrl = exampleRepository;
@@ -430,7 +454,7 @@ test("stored Trivy and Guardian findings survive source deletion and independent
   const report = trivyReportWithManyLocations();
   const repeated = report.Results[1]!;
   const trivyFile = cloud.file;
-  await writeFile(trivyFile, JSON.stringify(report));
+  await writeCompactJson(trivyFile, report);
   const prepareTrivy = () =>
     prepareLocalExternalImport(
       trivyFile,
@@ -444,7 +468,7 @@ test("stored Trivy and Guardian findings survive source deletion and independent
     );
   expect((await (await prepareTrivy()).import()).counts.created).toBe(2);
   repeated.Vulnerabilities[0]!.Title = "Updated local evidence";
-  await writeFile(trivyFile, JSON.stringify(report));
+  await writeCompactJson(trivyFile, report);
   expect((await (await prepareTrivy()).import()).counts).toEqual({
     created: 0,
     updated: 1,
@@ -713,7 +737,7 @@ test.each([true, false])(
   },
 );
 
-test("readback can qualify a literal colon in the path and its manifest while the approved evidence remains intact", async () => {
+test("readback must preserve report identity and evidence, allowing ./ on literal colon paths", async () => {
   const path = "schema:prod.json";
   const other = "https://example.test/file.json";
   const evidence = {
@@ -735,6 +759,13 @@ test("readback can qualify a literal colon in the path and its manifest while th
         if (!new URL(url).pathname.includes("/source_reports/"))
           return response;
         const report = await response.json();
+        if (changed === "id")
+          return Response.json({ ...report, id: `aif_${"0".repeat(64)}` });
+        if (changed === "environment")
+          return Response.json({
+            ...report,
+            environment_id: "unexpected-environment",
+          });
         const { locations, packages, source_data } = report.evidence;
         locations[0].path =
           changed === "path" ? "./different:file.json" : "./" + path;
@@ -745,11 +776,14 @@ test("readback can qualify a literal colon in the path and its manifest while th
         return Response.json(report);
       },
     });
-  for (const field of ["path", "manifest", "raw", "URL"])
+  for (const field of ["id", "environment", "path", "manifest", "raw", "URL"])
     await expect((await reload(field)).publish(), field).rejects.toThrow(
       "Cloud readback did not match",
     );
-  expect((await (await reload()).publish()).verified).toBe(1);
+  expect(await (await reload()).publish()).toMatchObject({
+    verified: 1,
+    counts: { created: 1 },
+  });
   expect(f.posts).toEqual([f.posts[0]!, f.posts[0]!]);
   expect(JSON.parse(f.posts[0]!).items[0].evidence).toMatchObject(evidence);
 });
@@ -815,10 +849,16 @@ test("an empty monitored Snyk capture finishes without an upload after catalog l
   const report = snykRestFixture("open-source");
   report.pages = [{ startingAfter: null, responseJson: '{"data":[]}' }];
   const f = await fixture(report, report.sourceRepositoryUrl);
-  expect(await runJson(f.commandFor("snyk"), f.cliDeps)).toMatchObject({
-    status: "empty",
-    published: false,
-  });
+  const explicit = f.commandFor("snyk");
+  const detected = [...explicit];
+  detected.splice(detected.indexOf("--provider"), 2);
+  for (const command of [explicit, detected]) {
+    expect(await runJson(command, f.cliDeps)).toMatchObject({
+      status: "empty",
+      published: false,
+      source: { provider: "snyk", source_key: options.sourceKey },
+    });
+  }
   expect(f.posts).toHaveLength(0);
 });
 
@@ -829,11 +869,12 @@ test("an entirely excluded report fails with all positions intact and a short di
     ),
   );
   await rm(f.environment.CODEX_HOME, { recursive: true });
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli([...f.command, "--dry-run", "--full-output"], f.cliDeps),
-  ).toBe(2);
-  const output = JSON.parse(cli.stdout.text());
+  const cli = await expectCliExit(
+    2,
+    [...f.command, "--dry-run", "--full-output"],
+    f.cliDeps,
+  );
+  const output = JSON.parse(cli.stdout);
   expect(output).toMatchObject({
     ok: false,
     error: { code: "IMPORT_FAILED" },
@@ -846,21 +887,42 @@ test("an entirely excluded report fails with all positions intact and a short di
     source_finding_id: "id-\x1b[2J499",
     reason: expect.any(String),
   });
-  expect(cli.stderr.text()).not.toContain("Item 500");
+  expect(cli.stderr).not.toContain("Item 500");
   expect(output.error.message).not.toContain("Item 500");
-  const terminal = createCliTest(main);
-  expect(
-    await terminal.runCli([...f.command.slice(0, -2), "--yes"], f.cliDeps),
-  ).toBe(2);
-  expect(terminal.stderr.text()).toContain("Excluded item 1:");
-  expect(terminal.stderr.text()).toContain("Showing 5 of 500 exclusions");
-  expect(terminal.stderr.text()).not.toContain("Excluded item 6:");
-  expect(terminal.stderr.text()).not.toContain("\x1b");
+  const terminal = await expectCliExit(
+    2,
+    [...f.command.slice(0, -2), "--yes"],
+    f.cliDeps,
+  );
+  expect(terminal.stderr).toContain("Excluded item 1:");
+  expect(terminal.stderr).toContain("Showing 5 of 500 exclusions");
+  expect(terminal.stderr).not.toContain("Excluded item 6:");
+  expect(terminal.stderr).not.toContain("\x1b");
+  for (const full of [false, true]) {
+    const filtered = await runJson(
+      [
+        ...f.command,
+        "--dry-run",
+        "--filter-output=read",
+        ...(full ? ["--full-output"] : []),
+      ],
+      f.cliDeps,
+      2,
+    );
+    if (full)
+      expect(filtered).toMatchObject({ ok: false, error: output.error });
+    expect(full ? filtered.data : filtered).toEqual({
+      status: "failed",
+      error: output.error.message,
+      read: 500,
+      ready: 0,
+    });
+  }
   const flags = [
     ...f.command.slice(0, -1),
     "jsonl",
     "--full-output",
-    "--filter-output=findings",
+    "--filter-output=excluded",
   ];
   const failure = await runJson(flags, f.cliDeps, 2);
   expect(failure.data.excluded).toEqual(output.data.excluded);
@@ -877,6 +939,82 @@ test("an entirely excluded report fails with all positions intact and a short di
   expect(count.meta.tokenCount).toBeGreaterThan(5);
   expect(count).not.toHaveProperty("data");
   expect(f.posts).toHaveLength(0);
+});
+
+test("normalized imports reject inconsistent counts and exclusion positions before destination access", async () => {
+  const deps = rejectCloudAccess();
+  const exclusion = {
+    position: 1,
+    source_finding_id: null,
+    reason: "Excluded row",
+  };
+  const valid = selectedRows(localFinding());
+  for (const [selection, error] of [
+    [{ ...valid, read: 0 }, "Every source record"],
+    [
+      { ...valid, read: 3, excluded: [exclusion, exclusion] },
+      "excluded position",
+    ],
+    [
+      { ...valid, read: 2, excluded: [{ ...exclusion, position: 3 }] },
+      "excluded position",
+    ],
+  ] satisfies [ExternalFindings, string][]) {
+    await expect(
+      prepareNormalizedLocalImport(selection, options, deps),
+    ).rejects.toThrow(error);
+    await expect(
+      prepareNormalizedExternalPublication(selection, options, deps),
+    ).rejects.toThrow(error);
+  }
+  expect(deps.credentials).not.toHaveBeenCalled();
+});
+
+test("normalized imports check the serialized report and exclusions before destination access", async () => {
+  const deps = rejectCloudAccess();
+  const valid = selectedRows(localFinding());
+  const exclusion = {
+    position: 2,
+    source_finding_id: null,
+    reason: "Excluded",
+  };
+  for (const [fields, message] of [
+    [{ report: 42 }, "Report metadata"],
+    [{ excluded: [{ ...exclusion, reason: 42 }] }, "reason"],
+    [
+      { excluded: [{ ...exclusion, source_finding_id: false }] },
+      "source_finding_id",
+    ],
+    [{ excluded: "" }, "excluded"],
+  ] as const) {
+    const selection = {
+      ...valid,
+      toJSON: () => ({ ...valid, read: 2, ...fields }),
+    };
+    await expect(
+      prepareNormalizedExternalPublication(selection, options, deps),
+    ).rejects.toThrow(message);
+    await expect(
+      prepareNormalizedLocalImport(selection, options, deps),
+    ).rejects.toThrow(message);
+  }
+  expect(deps.credentials).not.toHaveBeenCalled();
+});
+
+test("normalized Cloud publication requires a Cloud provider before authentication", async () => {
+  const deps = rejectCloudAccess();
+  await expect(
+    prepareNormalizedExternalPublication(
+      selectedRows(localFinding()),
+      {
+        ...options,
+        // @ts-expect-error A JavaScript caller can supply an unsupported provider.
+        provider: "invalid",
+      },
+      deps,
+    ),
+  ).rejects.toThrow("Unsupported Cloud import provider");
+  expect(deps.credentials).not.toHaveBeenCalled();
 });
 
 test("normalized SDK callers can distinguish an empty report from exclusions without authenticating", async () => {
@@ -926,7 +1064,7 @@ test("a failed scanner run is not an empty successful import", async () => {
 
 async function hostedFixture(
   provider: NormalizedExternalPublicationOptions["provider"],
-  records: unknown,
+  records?: unknown,
   url = exampleRepository,
 ) {
   const cloud = await fixture(records, url);
@@ -1133,6 +1271,7 @@ async function privateUploadFixture<
       headers: {
         Date: "Sat, 01 Jan 2000 00:00:00 GMT",
         "Retry-After": inbox.retryAfter,
+        "Content-Type": f.state.mediaType,
       },
     });
   const fileId = "aifile_" + "a".repeat(32);
@@ -1169,7 +1308,10 @@ async function privateUploadFixture<
           ? Response.json(privateFileMetadata(fileId, prior.bytes))
           : new Response(null, { status: 404 });
       }
+      if (path.startsWith(jobsPath))
+        expect(headers.get("Accept")).toBe(f.state.mediaType);
       if (path === jobsPath) {
+        expect(headers.get("Content-Type")).toBe(f.state.mediaType);
         expect(init.method).toBe("POST");
         jobs.push(JSON.parse(String(init.body)));
         if (inbox.status === "interrupted")
@@ -1331,7 +1473,7 @@ test("a GitLab mapping preserves Semgrep project case in the catalog and on retr
     repository: { url },
     severity: "high",
   });
-  const write = (input = report) => writeFile(f.file, JSON.stringify(input));
+  const write = (input = report) => writeCompactJson(f.file, input);
   await write();
   await f.loseResponse(await strict.prepareFile());
   await write({ ...report, sourceRepositoryUrl: alias });
@@ -1455,7 +1597,7 @@ test("Semgrep checks the explicit port on a native finding and the operator's ma
   await expect(
     f.prepareNormalized(normalizeSemgrepFindings(report, {}, "local")),
   ).rejects.toThrow(/repository/i);
-  await writeFile(f.file, JSON.stringify(selectedSemgrepReport(scmProject)));
+  await writeCompactJson(f.file, selectedSemgrepReport(scmProject));
   await expect(f.prepareFile(different)).rejects.toThrow(/does not match/i);
   expect(f.posts).toHaveLength(0);
   await f.loseResponse(await f.prepareFile(url));
@@ -1488,21 +1630,7 @@ test("Semgrep reader aliases also match the normalized source's SCM policy", asy
   expect(f.posts).toHaveLength(0);
 });
 
-test("an undefined optional Snyk context permits generic SDK evidence", async () => {
-  const f = await fixture();
-  const report = {
-    ...selectedRows(localFinding()),
-    snykRestContext: undefined,
-  };
-  const prepared = await f.prepareNormalized(report);
-  expect((await prepared.publish()).counts.created).toBe(1);
-  const invalid = { ...report, snykRestContext: {} };
-  await expect(
-    f.prepareNormalized(invalid, { ...options, provider: "snyk" }),
-  ).rejects.toThrow("Expected a versioned Snyk REST report context");
-});
-
-test("a Guardian supply-chain file binds its occurrence to the selected repository and ref", async () => {
+test("a Guardian supply-chain file stays bound to the approved repository and ref across a rename", async () => {
   const capture = await guardianCapture();
   const id = "09007199254740993";
   const report = {
@@ -1516,17 +1644,12 @@ test("a Guardian supply-chain file binds its occurrence to the selected reposito
     },
   };
   const f = await hostedFixture("semgrep", report, capture.sourceRepositoryUrl);
-  const row = (await f.prepareFile()).preview.findings[0]!;
+  const initial = await f.prepareFile();
+  const row = initial.preview.findings[0]!;
   expect(row.evidence.source_data?.["finding"]).toMatchObject({
     id,
     issueType: "sca",
   });
-  f.state.repositoryUrl = "https://github.com/other/project";
-  await expect(f.prepareFile()).rejects.toThrow(/repository/iu);
-  await expect(f.prepareNormalized(selectedRows(row))).rejects.toThrow(
-    /repository/iu,
-  );
-  f.state.repositoryUrl = capture.sourceRepositoryUrl;
   const missing = structuredClone(row);
   delete missing.evidence.source_data!["sourceRepositoryUrl"];
   await expect(f.prepareNormalized(selectedRows(missing))).rejects.toThrow(
@@ -1545,8 +1668,26 @@ test("a Guardian supply-chain file binds its occurrence to the selected reposito
     ),
   ).rejects.toThrow(/original Guardian finding/);
   expect(f.posts).toHaveLength(0);
-  const published = await (await f.prepareFile()).publish();
-  expect(published.verified).toBe(1);
+  await f.loseResponse(initial);
+  f.state.repositoryUrl = "https://github.com/example/renamed";
+  await expect(f.prepareNormalized(selectedRows(row))).rejects.toThrow(
+    /repository/iu,
+  );
+  await f.verifyReplay(await f.prepareFile());
+  await expect(f.prepareFile()).rejects.toThrow(/repository/iu);
+});
+
+test("Guardian rows without a report header can replay their own approved request after a rename", async () => {
+  const report = await guardianCapture();
+  const f = await hostedFixture("semgrep", report, report.sourceRepositoryUrl);
+  const rows = selectedRows(
+    ...normalizeSemgrepFindings(report, {}, "cloud").findings,
+  );
+  const prepare = () => f.prepareNormalized(rows);
+  await f.loseResponse(await prepare());
+  f.state.repositoryUrl = "https://github.com/example/renamed";
+  await f.verifyReplay(await prepare());
+  await expect(prepare()).rejects.toThrow(/repository/iu);
 });
 
 test("a saved selection with Guardian evidence cannot resume under another provider", async () => {
@@ -1758,7 +1899,9 @@ test.each(["semgrep", "snyk"] as const)(
     delete data[
       provider === "semgrep" ? "semgrepPlatformFindingJson" : "issueJson"
     ];
-    await expect(f.prepareNormalized(selectedRows(copy))).rejects.toThrow();
+    await expect(f.prepareNormalized(selectedRows(copy))).rejects.toThrow(
+      provider === "semgrep" ? /finding JSON/iu : /original issue/iu,
+    );
 
     const renamed = "https://git.example.test/Other/Project";
     f.state.repositoryUrl = renamed;
@@ -1834,7 +1977,7 @@ test("Semgrep Cloud validates a normalized report's monitored scope on import an
   const { semgrepPlatformScope, ...normalized } =
     normalizeSemgrepPlatformFindings(report, {}, "cloud");
   const sarif = semgrepSarif();
-  Object.assign(sarif.runs[0]!, {
+  Object.assign(sarif.runs[0], {
     versionControlProvenance: [{ repositoryUri: url, branch: "other" }],
   });
   const findings = normalized.findings.concat(
@@ -1915,11 +2058,12 @@ test("Semgrep Supply Chain binds package evidence to its case-sensitive source p
   ).toBeUndefined();
   const other = "https://scm.example.test/Other/Project";
   const sarif = semgrepSarif();
-  const run = sarif.runs[0]!;
+  const run = sarif.runs[0];
   Object.assign(run, { versionControlProvenance: [{ repositoryUri: other }] });
   const mixed = normalizeSemgrepFindings(sarif, { sourceRepositoryUrl: other });
   delete mixed.findings[0]!.evidence.details;
   mixed.findings.push(...first.preview.findings);
+  mixed.read += first.preview.findings.length;
   await expect(f.prepareNormalized(mixed)).rejects.toThrow(/does not match/);
   const prepareSarif = (repositoryUri: string) => {
     mixed.findings[0]!.evidence.source_data!["runContext"] = {
@@ -1978,6 +2122,7 @@ test("Semgrep Supply Chain binds package evidence to its case-sensitive source p
       source_data: { sourceRepositoryUrl: url.toLowerCase() },
     },
   });
+  strict.read++;
   await expect(f.prepareNormalized(strict)).rejects.toThrow(/does not match/);
   f.state.repositoryUrl = url.replace(
     "scm.example.test/",
@@ -2035,9 +2180,7 @@ test("escaped Snyk Code assertions bind the selected repository for files, proje
   const projected = selectedRows(...input.findings);
   f.state.repositoryUrl = "https://github.com/example/different";
   for (const rows of [input, projected])
-    await expect(f.prepareNormalized(rows)).rejects.toThrow(
-      "does not match the selected Cloud repository",
-    );
+    await expect(f.prepareNormalized(rows)).rejects.toThrow(cloudMismatch);
 
   f.state.repositoryUrl = url;
   expect((await f.prepareFile()).preview.findings).toHaveLength(1);
@@ -2105,7 +2248,7 @@ test("a private Snyk GitHub project uses its authenticated catalog alias", async
 
   project.attributes.origin = "gitlab";
   report.projectJson = JSON.stringify(project);
-  await writeFile(f.file, JSON.stringify(report));
+  await writeCompactJson(f.file, report);
   await expect(f.prepareFile()).rejects.toThrow(/repository/i);
   expect(f.posts).toHaveLength(0);
 });
@@ -2173,14 +2316,11 @@ test("Sonar replays the selected evidence locally and to Cloud without signing i
   expect(JSON.parse(await readFile(capture, "utf8"))).toEqual(source);
 
   const preview = command(capture, "--to", "cloud", "--dry-run");
-  const noRemotes = createCliTest(main);
-  expect(
-    await noRemotes.runCli(preview, {
-      ...deps,
-      currentDirectory: () => f.root,
-    }),
-  ).toBe(2);
-  expect(noRemotes.stderr.text()).toContain("--source-repository-url");
+  const noRemotes = await expectCliExit(2, preview, {
+    ...deps,
+    currentDirectory: () => f.root,
+  });
+  expect(noRemotes.stderr).toContain("--source-repository-url");
 
   const reviewed = await runJson(preview, deps);
   expect(reviewed.cloud.destination.url).toBe(repo);
@@ -2239,7 +2379,7 @@ test("Sonar replays the selected evidence locally and to Cloud without signing i
   const changed = structuredClone(source);
   changed.pages[0]!.issues[0]!.message += " (changed)";
   const changedPath = join(f.root, "changed.json");
-  await writeFile(changedPath, JSON.stringify(changed));
+  await writeCompactJson(changedPath, changed);
   const changedPreview = await runJson(command(changedPath, "--dry-run"), deps);
   await runJson(command(changedPreview.capture, "--yes"), deps);
   const fresh = await runJson(preview, deps);
@@ -2250,10 +2390,9 @@ test("Sonar replays the selected evidence locally and to Cloud without signing i
 });
 
 test("normalized Sonar publication checks retained bindings on preview and retry", async () => {
-  const f = await fixture();
+  const f = await hostedFixture("sonar");
   const repository = f.state.repositoryUrl;
   const foreign = repository + "-other";
-  const selected = { ...options, provider: "sonar" as const };
   const context = { format: "sonar-issues/v1", repositoryUrl: repository };
   const finding = {
     source_finding_id: "issue-1",
@@ -2263,7 +2402,6 @@ test("normalized Sonar publication checks retained bindings on preview and retry
       source_data: { ...context, issue: { key: "issue-1" } },
     },
   };
-  const rows = { read: 1, findings: [finding], excluded: [] };
   const named = {
     source_finding_id: "issue-2",
     evidence: {
@@ -2272,47 +2410,32 @@ test("normalized Sonar publication checks retained bindings on preview and retry
       source_data: { ...context, branch: "main", issue: { key: "issue-2" } },
     },
   };
-  const selection = { read: 2, findings: [finding, named], excluded: [] };
-  const prepare = (findings = selection.findings) =>
-    f.prepareNormalized(
-      { ...selection, findings, report: { ...context, branch: "main" } },
-      selected,
-    );
-  await expect(f.prepareNormalized(selection, selected)).rejects.toThrow(
-    "without a ref",
-  );
+  const report = { ...context, branch: "main" };
+  const prepare = () =>
+    f.prepareNormalized(sdkSelection([finding, named], report));
   await expect(
-    f.prepareNormalized(
-      {
-        ...rows,
-        report: { ...context, branch: "main" },
-        findings: [
-          {
-            ...finding,
-            evidence: { ...finding.evidence, branch: "unrelated" },
-          },
-        ],
-      },
-      selected,
-    ),
+    f.prepareNormalized(selectedRows(finding, named)),
+  ).rejects.toThrow("without a ref");
+  const unrelated = {
+    ...finding,
+    evidence: { ...finding.evidence, branch: "unrelated" },
+  };
+  await expect(
+    f.prepareNormalized(sdkSelection([unrelated], report)),
   ).rejects.toThrow("retained Sonar branch");
   await expect(
     f.prepareNormalized(
-      { ...rows, report: { ...context, repositoryUrl: foreign } },
-      selected,
+      sdkSelection([finding], { ...context, repositoryUrl: foreign }),
     ),
-  ).rejects.toThrow("does not match the selected Cloud repository");
+  ).rejects.toThrow(cloudMismatch);
   await f.loseResponse(await prepare());
   await expect(
     f.prepareNormalized(
-      { ...selection, report: { ...context, branch: "other" } },
-      selected,
+      sdkSelection([finding, named], { ...report, branch: "other" }),
     ),
   ).rejects.toThrow("conflicting branch");
   f.state.repositoryUrl = foreign;
-  await expect(prepare()).rejects.toThrow(
-    "does not match the selected Cloud repository",
-  );
+  await expect(prepare()).rejects.toThrow(cloudMismatch);
   expect(f.posts).toHaveLength(1);
   f.state.repositoryUrl = repository;
   await f.verifyReplay(await prepare(), 2);
@@ -2544,22 +2667,16 @@ test("Cloud previews the findings file selected through a directory link and par
     process.platform === "win32" ? "junction" : "dir",
   );
   const name = basename(f.file);
-  await writeFile(
-    join(f.root, "physical", name),
-    JSON.stringify([normalized("other")]),
-  );
+  await writeCompactJson(join(f.root, "physical", name), [normalized("other")]);
   const input = `link/../${name}`;
   const [expected] = JSON.parse(await readFile(`${f.root}/${input}`, "utf8"));
-  const cli = createCliTest(main);
   const args = [...f.command];
   args[2] = input;
-  expect(
-    await cli.runCli([...args, "--dry-run"], {
-      ...f.cliDeps,
-      currentDirectory: () => f.root,
-    }),
-  ).toBe(0);
-  expect(JSON.parse(cli.stdout.text()).findings).toMatchObject([
+  const cli = await expectCliExit(0, [...args, "--dry-run"], {
+    ...f.cliDeps,
+    currentDirectory: () => f.root,
+  });
+  expect(JSON.parse(cli.stdout).findings).toMatchObject([
     { source_finding_id: expected.source_finding_id },
   ]);
 });
@@ -2625,7 +2742,7 @@ test("Checkmarx publishes a native SAST finding only to its declared Cloud repos
     replayWithReport({
       sourceRepositoryUrl: "https://github.com/example/other",
     }),
-  ).rejects.toThrow(/does not match the selected Cloud repository/i);
+  ).rejects.toThrow(cloudMismatch);
   f.state.repositoryUrl = "https://github.com/example/other";
   await expect(prepare()).rejects.toThrow(/does not match/i);
   expect(f.posts).toHaveLength(0);
@@ -2642,34 +2759,30 @@ test("Checkmarx publishes a native SAST finding only to its declared Cloud repos
 });
 
 test("explains a Cloud account or deployment without the import catalog", async () => {
-  const f = await fixture(continuumDetail(), continuumRepository);
-  const missing = (status: number) => ({
-    ...f.deps,
-    fetch: async () =>
-      Response.json({ error: { message: "Not found" } }, { status }),
-  });
-  const selected = {
-    ...options,
-    provider: "continuum" as const,
-    sourceKey: "continuum/example/project",
-    sourceRepositoryUrl: continuumRepository,
-  };
-  await expect(
-    prepareExternalPublication(f.file, selected, missing(404)),
-  ).rejects.toThrow(
+  const prepare = (response: Response) =>
+    prepareNormalizedExternalPublication(
+      selectedRows(localFinding()),
+      options,
+      {
+        environment: {},
+        credentials: async () => ({
+          access_token: "synthetic-token",
+          account_id: "synthetic-account",
+        }),
+        fetch: async () => response,
+      },
+    );
+  const missing = (status: number) =>
+    Response.json({ error: { message: "Not found" } }, { status });
+  await expect(prepare(missing(404))).rejects.toThrow(
     "Cloud import failed (HTTP 404). Not found. Cloud import is not available for this account or deployment.",
   );
-  await expect(
-    prepareExternalPublication(f.file, selected, {
-      ...f.deps,
-      fetch: async () => new Response(null, { status: 404 }),
-    }),
-  ).rejects.toThrow(
+  await expect(prepare(new Response(null, { status: 404 }))).rejects.toThrow(
     "Cloud import failed (HTTP 404). Cloud import is not available for this account or deployment.",
   );
-  await expect(
-    prepareExternalPublication(f.file, selected, missing(500)),
-  ).rejects.toThrow(/^Cloud import failed \(HTTP 500\)\. Not found$/u);
+  await expect(prepare(missing(500))).rejects.toThrow(
+    /^Cloud import failed \(HTTP 500\)\. Not found$/u,
+  );
 });
 
 test("Continuum Cloud publication checks repository and provider and replays an interrupted request", async () => {
@@ -2773,16 +2886,15 @@ test("Continuum Cloud publication preserves issue identity and linked source ran
     sourceRepositoryUrl: continuumRepository,
   };
   const { issue } = report.issues[0]!;
-  const f = await fixture(report, continuumRepository);
+  const f = await fixture(report, otherRepository);
   const selected = {
     ...options,
     provider: "continuum" as const,
     sourceKey: "continuum/example/project",
   };
-  const other = await fixture(report, "https://github.com/example/other");
-  await expect(other.prepareFile(selected)).rejects.toThrow(
-    "does not match the selected Cloud repository",
-  );
+  await expect(f.prepareFile(selected)).rejects.toThrow(cloudMismatch);
+  expect(f.posts).toHaveLength(0);
+  f.state.repositoryUrl = continuumRepository;
   const prepared = await f.prepareFile(selected);
   expect(prepared.preview.requests[0]?.items).toMatchObject([
     {
@@ -2935,7 +3047,7 @@ test("Continuum reimports use the reviewed source revision, including after a lo
   expect(jobs).toMatchObject([{ source_checkpoint: "first" }]);
 
   report.issues[0]!.issue.summary = "Updated issue evidence";
-  await writeFile(f.file, JSON.stringify(report));
+  await writeCompactJson(f.file, report);
   const updated = await prepareFile();
   expect(updated.preview.resumed).toBe(false);
   expect(updated.preview.privateImport?.sourceCheckpoint).toBe("concurrent");
@@ -3028,7 +3140,7 @@ test.each(["rejected", "partial", "ambiguous", "wrong checkpoint"])(
             if (outcome === "partial" && job.source_checkpoint === "changed") {
               inbox.sourceCheckpoint = "newest";
               return Response.json(
-                { error: { code: "version_conflict" } },
+                { error: { code: "stale_source_snapshot" } },
                 { status: 409 },
               );
             }
@@ -3067,7 +3179,7 @@ test.each(["rejected", "partial", "ambiguous", "wrong checkpoint"])(
       cloudReviewDigest(retry.preview, f.root),
     );
     if (outcome === "partial") {
-      await expect(resumed.publish()).rejects.toThrow("version_conflict");
+      await expect(resumed.publish()).rejects.toThrow("stale_source_snapshot");
       const fresh = await prepare();
       expect(fresh.preview).toMatchObject({
         resumed: false,
@@ -3101,7 +3213,11 @@ test("Inspector publication checks its source and reuses the finding ARN", async
   opaque.evidence.details = { kind: "sast", repository: { url: other } };
   await expect(
     f.prepareNormalized(
-      { ...prepared.preview, findings: [row, opaque] },
+      {
+        ...prepared.preview,
+        read: prepared.preview.read + 1,
+        findings: [row, opaque],
+      },
       inspectorOptions,
     ),
   ).rejects.toThrow(/typed-only.*does not match/i);
@@ -3117,44 +3233,42 @@ test("Inspector publication checks its source and reuses the finding ARN", async
   expect(f.posts).toHaveLength(2);
 });
 
-test.each(["Inspector", "Trivy"] as const)(
-  "Wiz can import, resume and update its own occurrence with upstream %s evidence",
-  async (upstream) => {
-    const trivy = selectedTrivyRows().findings[0]!;
-    const record = {
-      id:
-        upstream === "Trivy" ? trivy.source_finding_id : "wiz-vulnerability-1",
-      name: "CVE-2099-1234",
-      detailedName: "example-package",
-      vendorSeverity: "HIGH",
-      vulnerableAsset: { id: "example-asset" },
-      ...(upstream === "Trivy"
-        ? trivy.evidence.source_data
-        : { finding: inspectorPackageFinding() }),
-    };
-    const f = await fixture([record]);
-    await using local = await localFindingsFixture({
-      remote: foreignArtifactUrl,
-    });
-    const prepared = await prepareNormalizedLocalImport(
-      await readVendorFindings(f.file),
-      { ...options, repository: local.repository },
-      { environment: local.environment },
-    );
-    expect((await prepared.import()).counts.created).toBe(1);
+test("Wiz can import, resume and update its own occurrences with Inspector and Trivy evidence", async () => {
+  const trivy = selectedTrivyRows().findings[0]!;
+  const wiz = { ...wizPackage, name: "CVE-2099-1234" };
+  const records = [
+    { ...wiz, finding: inspectorPackageFinding() },
+    {
+      ...wiz,
+      id: trivy.source_finding_id,
+      ...trivy.evidence.source_data,
+    },
+  ];
+  const f = await fixture(records);
+  await using local = await localFindingsFixture({
+    remote: foreignArtifactUrl,
+  });
+  const prepared = await prepareNormalizedLocalImport(
+    (await readWizSelection(f.file, "cloud")).findings,
+    { ...options, repository: local.repository },
+    { environment: local.environment },
+  );
+  expect((await prepared.import()).counts.created).toBe(2);
 
-    await f.loseResponse(await f.prepareFile());
-    expect(f.reports.get(record.id)?.evidence.source_data).toEqual(record);
+  const received = () =>
+    records.map(({ id }) => f.reports.get(id)?.evidence.source_data);
+  await f.loseResponse(await f.prepareFile());
+  expect(received()).toEqual(records);
+  await f.verifyReplay(await f.prepareFile(), 2);
 
-    await f.verifyReplay(await f.prepareFile());
-
-    record.vendorSeverity = "MEDIUM";
-    await writeFile(f.file, JSON.stringify([record]));
-    const updated = await f.prepareNormalized(await readVendorFindings(f.file));
-    expect((await updated.publish()).counts.updated).toBe(1);
-    expect(f.reports.get(record.id)?.evidence.source_data).toEqual(record);
-  },
-);
+  records[0]!.vendorSeverity = "LOW";
+  records[1]!.vendorSeverity = "MEDIUM";
+  await writeCompactJson(f.file, records);
+  const { findings: changed } = await readWizSelection(f.file, "cloud");
+  const updated = await f.prepareNormalized(changed);
+  expect((await updated.publish()).counts.updated).toBe(2);
+  expect(received()).toEqual(records);
+});
 
 test.each(["example/project", inspectorRepositoryUrl])(
   "pending Inspector requests for %s recheck their project mapping and destination host",
@@ -3239,7 +3353,7 @@ test("publishing an Inspector retry adopts its project map without changing the 
 test.each(["inspector", "sonar"] as const)(
   "a normalized %s retry checks its typed repository without native evidence",
   async (provider) => {
-    const f = await fixture();
+    const f = await hostedFixture(provider);
     const finding = {
       source_finding_id: "vendor-1",
       evidence: {
@@ -3251,16 +3365,10 @@ test.each(["inspector", "sonar"] as const)(
         },
       },
     };
-    const prepare = () =>
-      f.prepareNormalized(
-        { read: 1, findings: [finding], excluded: [] },
-        { ...options, provider },
-      );
+    const prepare = () => f.prepareNormalized(selectedRows(finding));
     await f.loseResponse(await prepare());
     f.state.repositoryUrl = "https://github.com/different/project";
-    await expect(prepare()).rejects.toThrow(
-      "does not match the selected Cloud repository",
-    );
+    await expect(prepare()).rejects.toThrow(cloudMismatch);
     expect(f.posts).toHaveLength(1);
   },
 );
@@ -3268,13 +3376,8 @@ test.each(["inspector", "sonar"] as const)(
 test("publishes a filtered numeric Veracode CWE that the previous reader rejected", async () => {
   const raw = veracodeMixedPolicyPage();
   raw._links.self.href += "&cwe=79";
-  const f = await fixture(raw, exampleRepository);
-  const settings = {
-    ...options,
-    provider: "veracode" as const,
-    sourceRepositoryUrl: exampleRepository,
-  };
-  const prepared = await f.prepareFile(settings);
+  const f = await hostedFixture("veracode", raw);
+  const prepared = await f.prepareFile(exampleRepository);
   expect((await prepared.publish()).verified).toBe(2);
 });
 
@@ -3286,17 +3389,15 @@ const wizBranchAsset = {
 test.each(["wiz", "inspector"] as const)(
   "rechecks a projected Black Duck repository on a saved %s publication",
   async (provider) => {
-    const f = await fixture();
+    const f = await hostedFixture(provider);
     const source = f.state.repositoryUrl;
     const input = normalizeBlackDuckFindings([blackDuckBomRow()], source);
     input.findings[0]!.evidence.source_data = { sourceRepositoryUrl: source };
-    const prepare = () => f.prepareNormalized(input, { ...options, provider });
+    const prepare = () => f.prepareNormalized(input);
 
     await f.loseResponse(await prepare());
     f.state.repositoryUrl = "https://github.com/example/different";
-    await expect(prepare()).rejects.toThrow(
-      "does not match the selected Cloud repository",
-    );
+    await expect(prepare()).rejects.toThrow(cloudMismatch);
     expect(f.posts).toHaveLength(1);
     f.state.repositoryUrl = source;
     await f.verifyReplay(await prepare());
@@ -3402,9 +3503,7 @@ test("a Black Duck selection authenticates its project version and retained evid
     f.state.repositoryUrl = exampleRepository;
     expect((await wiz()).preview.findings).toHaveLength(1);
     f.state.repositoryUrl = otherRepository;
-    await expect(wiz()).rejects.toThrow(
-      /does not match the selected Cloud repository/,
-    );
+    await expect(wiz()).rejects.toThrow(cloudMismatch);
   }
   bom.evidence.source_data = { upstream: data };
   expect((await wiz()).preview.findings).toHaveLength(1);
@@ -3414,7 +3513,7 @@ test("a Black Duck selection authenticates its project version and retained evid
     " " + exampleRepository,
   ]) {
     bom.evidence.source_data = { sourceRepositoryUrl };
-    await expect(wiz()).rejects.toThrow();
+    await expect(wiz()).rejects.toThrow(/repository/iu);
   }
 
   const select = () => f.prepareNormalized(selectedRows(bom));
@@ -3583,8 +3682,7 @@ async function startWaiting<T>(start: () => Promise<T>) {
     try {
       return exec.apply(this, args);
     } catch (error) {
-      if ((error as { code?: string }).code === "SQLITE_BUSY")
-        blocked.resolve();
+      if (sqliteBusy(error)) blocked.resolve();
       throw error;
     }
   });
@@ -3731,6 +3829,38 @@ test("canceling before acquiring a new publication lock reports no saved work", 
   ).toEqual([]);
 });
 
+test("retrying a URL by repository ID checks the saved account and metadata before preview and upload", async () => {
+  const f = await fixture();
+  const first = await f.prepareFile({
+    ...options,
+    repository: `${f.destination().url}.git`,
+  });
+  expect(first.preview.destination.id).toBe(options.repository);
+  const path = await f.loseResponse(first);
+  const saved = JSON.parse(await readFile(path, "utf8"));
+  const retry = await f.prepareFile();
+  const metadata = "Saved publication metadata";
+  for (const [invalid, message] of [
+    [{ approvedRepositoryPlatform: "github" }, metadata],
+    [{ approvedRepositoryUrl: 17 }, metadata],
+    [{ trivyRepositoryUrl: [] }, metadata],
+    [{ inspectorProjectMapRequired: false }, metadata],
+    [{ semgrepPartialScopeDigest: {} }, metadata],
+    [{ receipts: null }, metadata],
+    [{ receipts: {} }, metadata],
+    [{ repositorySeverities: "not-high" }, "Saved repository severities"],
+    [{ accountId: "other-account" }, "Saved import account"],
+  ] as const) {
+    const bytes = JSON.stringify({ ...saved, ...invalid });
+    await writeFile(path, bytes);
+    await expect(f.prepareFile()).rejects.toThrow(message);
+    await expect(retry.publish()).rejects.toThrow(message);
+    expect(await readFile(path, "utf8")).toBe(bytes);
+  }
+  await writeFile(path, JSON.stringify(saved));
+  await f.verifyReplay(retry);
+});
+
 test("lock cancellation does not report a saved receipt for another request", async () => {
   const f = await fixture();
   await f.failReadback(await f.prepareFile());
@@ -3759,38 +3889,8 @@ test.skipIf(process.platform !== "win32")(
     const shared = join(f.root, "shared");
     await mkdir(shared);
     f.environment.CODEX_SECURITY_STATE_DIR = join(shared, "state");
-    const exec = promisify(execFile);
-    const system = join(process.env["SystemRoot"] ?? "C:\\Windows", "System32");
-    await exec(join(system, "icacls.exe"), [
-      shared,
-      "/grant",
-      "*S-1-1-0:(OI)(CI)R",
-    ]);
-    const descriptor = async (path: string): Promise<string> => {
-      const result = await exec(
-        join(system, "WindowsPowerShell", "v1.0", "powershell.exe"),
-        [
-          "-NoLogo",
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "$ErrorActionPreference = 'Stop'; (Microsoft.PowerShell.Security\\Get-Acl -LiteralPath $env:CODEX_SECURITY_TEST_ACL_PATH).Sddl",
-        ],
-        {
-          env: {
-            ...Object.fromEntries(
-              Object.entries(process.env).filter(
-                ([name]) => name.toUpperCase() !== "PSMODULEPATH",
-              ),
-            ),
-            CODEX_SECURITY_TEST_ACL_PATH: path,
-            PSModulePath: join(system, "WindowsPowerShell", "v1.0", "Modules"),
-          },
-        },
-      );
-      return result.stdout.trim();
-    };
-    const before = await descriptor(shared);
+    await icacls(shared, "/grant", "*S-1-1-0:(OI)(CI)R");
+    const before = await aclDescriptor(shared);
     expect(before).toContain(";;;WD)");
     await f.failReadback(await f.prepareFile());
     const directory = join(
@@ -3803,9 +3903,9 @@ test.skipIf(process.platform !== "win32")(
       await f.pendingPath(),
     ]) {
       // The parent's read grant for Everyone is inherited (ID) at each level.
-      expect(await descriptor(path)).toMatch(/\(A;[^;]*ID[^;]*;FR;;;WD\)/u);
+      expect(await aclDescriptor(path)).toMatch(/\(A;[^;]*ID[^;]*;FR;;;WD\)/u);
     }
-    expect(await descriptor(shared)).toBe(before);
+    expect(await aclDescriptor(shared)).toBe(before);
     expect(
       (await f.verifyAcknowledged(await f.prepareFile())).counts.created,
     ).toBe(1);
@@ -3817,9 +3917,9 @@ test("an older pending receipt can resume after newer evidence without rolling i
   const f = await fixture();
   await f.loseResponse(await f.prepareFile());
   const original = f.posts[0];
-  await writeFile(f.file, JSON.stringify([normalized("vendor-1", "critical")]));
+  await writeCompactJson(f.file, [normalized("vendor-1", "critical")]);
   expect((await (await f.prepareFile()).publish()).counts.updated).toBe(1);
-  await writeFile(f.file, JSON.stringify([normalized()]));
+  await writeCompactJson(f.file, [normalized()]);
   const replay = await (await f.prepareFile()).publish();
   expect(f.posts.at(-1)).toBe(original);
   expect(replay.receipts[0]!.results[0]!.version).toBe(1);
@@ -3833,7 +3933,7 @@ test.each(["environment-example", "replacement-environment", null])(
   "repository reset retires a pending request with environment %p",
   async (environmentId) => {
     const f = await fixture();
-    f.state.throttle = true;
+    f.state.postBudget = 0;
     await expect((await f.prepareFile()).publish()).rejects.toThrow(
       "Retry-After: 1",
     );
@@ -3847,7 +3947,7 @@ test.each(["environment-example", "replacement-environment", null])(
       );
       f.state.environmentId = "replacement-environment";
     }
-    f.state.throttle = false;
+    f.state.postBudget = Infinity;
     const fresh = await f.prepareFile();
     expect(fresh.preview.resumed).toBe(false);
     expect(fresh.preview.requests[0]!.repository).toMatchObject({
@@ -3861,19 +3961,6 @@ test.each(["environment-example", "replacement-environment", null])(
     );
   },
 );
-
-test("oversized normalized SDK evidence stops before Cloud discovery", async () => {
-  const row = localFinding();
-  row.evidence.source_data = { raw: "x".repeat(256 * 1024) };
-  await expect(
-    prepareNormalizedExternalPublication(selectedRows(row), options, {
-      environment: {},
-      credentials: async () => {
-        throw new Error("Unexpected authentication");
-      },
-    }),
-  ).rejects.toThrow("256 KiB");
-});
 
 test.each([0, 1])(
   "batching accounts for exactly 5 MiB plus %i UTF-8 bytes",
@@ -3987,7 +4074,7 @@ test("a pending receipt must match its request and counts before readback resume
     await expect((await f.prepareFile()).publish()).rejects.toThrow(message);
     expect(await readFile(file, "utf8")).toBe(invalid);
   }
-  await writeFile(file, JSON.stringify(saved));
+  await writeCompactJson(file, saved);
   const result = await (await f.prepareFile()).publish();
   expect(result.receipts).toEqual([receipt]);
   expect(f.posts).toHaveLength(1);
@@ -4040,6 +4127,11 @@ test("a held retry returns its completed result until it is replaced or removed,
   await expect(submit(0)).rejects.toThrow("Slow down");
   const path = await f.pendingPath();
   const staged = await readFile(path, "utf8");
+  const completedPath = path.replace(/\.pending\.json$/, ".result.json");
+  const savedResult = await readFile(completedPath, "utf8");
+  await writeCompactJson(completedPath, { ...completed, verified: "101" });
+  expect((await publicationFailure(held)).result.status).toBe("interrupted");
+  await writeFile(completedPath, savedResult);
   expect(await held.publish()).toEqual(completed);
   expect(await readFile(path, "utf8")).toBe(staged);
   expect(f.posts).toHaveLength(4);
@@ -4064,31 +4156,46 @@ test("a held retry returns its completed result until it is replaced or removed,
   await expectInterrupted();
 });
 
-test.each(["write", "sync"])(
+test.each(["write", "sync", "collision"])(
   "does not submit a partially staged request after %s failure",
   async (fault) => {
     const f = await fixture();
     const open = fs.open;
+    let foreign: string | undefined;
     const spy = spyOn(fs, "open").mockImplementation(async (...args) => {
+      const path = String(args[0]);
+      if (!path.endsWith(".tmp")) return open(...args);
+      if (fault === "collision") {
+        foreign = path;
+        await writeFile(path, "other writer", { flag: "wx" });
+        expect(args[1]).toBe("wx");
+        throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+      }
       const handle = await open(...args);
-      if (String(args[0]).endsWith(".tmp")) {
-        if (fault === "write") {
-          const write = handle.writeFile.bind(handle);
-          handle.writeFile = async () => {
-            await write("{");
-            throw new Error("Disk failure");
-          };
-        } else
-          handle.sync = async () => {
-            throw new Error("Disk failure");
-          };
+      if (fault === "write") {
+        const write = handle.writeFile.bind(handle);
+        handle.writeFile = async () => {
+          await write("{");
+          throw new Error("Disk failure");
+        };
+      } else {
+        handle.sync = async () => {
+          throw new Error("Disk failure");
+        };
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          throw new Error("Cleanup failure");
+        };
       }
       return handle;
     });
     try {
-      await expect((await f.prepareFile()).publish()).rejects.toThrow(
-        "Disk failure",
-      );
+      const attempt = (await f.prepareFile()).publish();
+      if (fault === "collision") {
+        await expect(attempt).rejects.toThrow("EEXIST");
+        expect(await readFile(foreign!, "utf8")).toBe("other writer");
+      } else await expect(attempt).rejects.toThrow("Disk failure");
     } finally {
       spy.mockRestore();
     }
@@ -4099,7 +4206,7 @@ test.each(["write", "sync"])(
       files.filter(
         (name) => name.endsWith(".tmp") || name.endsWith(".pending.json"),
       ),
-    ).toEqual([]);
+    ).toEqual(foreign ? [basename(foreign)] : []);
     expect(f.posts).toHaveLength(0);
     expect((await (await f.prepareFile()).publish()).counts.created).toBe(1);
   },
@@ -4107,12 +4214,7 @@ test.each(["write", "sync"])(
 
 test("malformed JSON and JSONL keep Node parser diagnostics terminal-safe", async () => {
   const f = await fixture();
-  const bundle = await mkdtemp(join(import.meta.dir, "..", ".import-parser-"));
-  cleanups.push(() => rm(bundle, { recursive: true, force: true }));
-  const invocation = await buildNodeModule(
-    join(import.meta.dir, "../src/cli.ts"),
-    bundle,
-  );
+  const invocation = await buildNodeModule("src/cli.ts");
   for (const prefix of ["", "{}\n"]) {
     await writeFile(f.file, prefix + "\u001b[2Jmalformed");
     const child = Bun.spawn(
@@ -4134,82 +4236,49 @@ test("malformed JSON and JSONL keep Node parser diagnostics terminal-safe", asyn
     });
     expect(stdout).not.toContain("\u001b");
     expect(stderr).toContain(
-      "Could not read vendor findings as UTF-8 JSON, JSONL, or Wiz CSV:",
+      "Could not read vendor findings as JSON, JSONL, or Wiz CSV (UTF-8 or BOM-marked UTF-16):",
     );
     expect(stderr).toContain("malformed");
     expect(stderr).not.toContain("\u001b");
   }
 });
 
-test.each([false, true])(
-  "receipt client IDs correlate reordered results (cached: %p)",
-  async (cached) => {
-    const f = await fixture([
-      normalized("vendor-first", "high"),
-      normalized("vendor-second", "low"),
-    ]);
-    const deps = {
-      ...f.deps,
-      fetch: async (url: string, init: RequestInit) => {
-        const response = await f.deps.fetch(url, init);
-        if (init.method !== "POST" || !response.ok) return response;
-        const receipt = (await response.json()) as FindingImportReceipt;
-        receipt.results.reverse();
-        return new Response(JSON.stringify(receipt), {
-          headers: { "Content-Type": "application/json" },
-        });
-      },
-    };
-    let prepared = await prepareExternalPublication(f.file, options, deps);
-    if (cached) {
-      await f.failReadback(prepared);
-      f.state.brokenReadback = false;
-      f.state.postBudget = 0;
-      prepared = await prepareExternalPublication(f.file, options, deps);
-      expect(prepared.preview.resumed).toBe(true);
-    }
-    const result = await prepared.publish();
-    expect(result.counts.created).toBe(2);
-    expect(result.receipts[0]!.results.map((item) => item.client_id)).toEqual([
-      "item-2",
-      "item-1",
-    ]);
-    expect(f.posts).toHaveLength(1);
-    expect(f.receipts.size).toBe(1);
-  },
-);
-
-test.each(["duplicate", "missing", "unexpected"])(
-  "receipt client IDs reject %s results before checkpointing",
-  async (invalid) => {
-    const f = await fixture([
-      normalized("vendor-first"),
-      normalized("vendor-second"),
-    ]);
-    const deps = {
-      ...f.deps,
-      fetch: async (url: string, init: RequestInit) => {
-        const response = await f.deps.fetch(url, init);
-        if (init.method !== "POST" || !response.ok) return response;
-        const receipt = (await response.json()) as FindingImportReceipt;
-        if (invalid === "duplicate")
-          receipt.results[1]!.client_id = receipt.results[0]!.client_id;
-        if (invalid === "missing") receipt.results.pop();
-        if (invalid === "unexpected")
-          receipt.results[0]!.client_id = "unexpected-client";
-        return new Response(JSON.stringify(receipt), {
-          headers: { "Content-Type": "application/json" },
-        });
-      },
-    };
-    await expect(
-      (await prepareExternalPublication(f.file, options, deps)).publish(),
-    ).rejects.toThrow("Cloud returned a receipt for a different publication");
+test("receipt client IDs must match exactly once before checkpointing, in any order", async () => {
+  const f = await fixture([
+    normalized("vendor-first", "high"),
+    normalized("vendor-second", "low"),
+  ]);
+  const send = f.deps.fetch;
+  let reply = "";
+  f.deps.fetch = async (url, init) => {
+    const response = await send(url, init);
+    if (init.method !== "POST" || !response.ok) return response;
+    const receipt = (await response.json()) as FindingImportReceipt;
+    const { results } = receipt;
+    if (reply === "duplicate") results[1]!.client_id = results[0]!.client_id;
+    if (reply === "missing") results.pop();
+    if (reply === "unexpected") results[0]!.client_id = "unexpected-client";
+    if (reply === "reordered") results.reverse();
+    return Response.json(receipt);
+  };
+  for (reply of ["duplicate", "missing", "unexpected"]) {
+    await expect((await f.prepareFile()).publish(), reply).rejects.toThrow(
+      "Cloud returned a receipt for a different publication",
+    );
     const saved = JSON.parse(await readFile(await f.pendingPath(), "utf8"));
     expect(saved.receipts ?? []).toEqual([]);
-    expect(f.posts).toHaveLength(1);
-  },
-);
+  }
+
+  reply = "reordered";
+  await f.failReadback(await f.prepareFile());
+  const result = await f.verifyAcknowledged(await f.prepareFile(), 2, 4);
+  expect(result.counts.created).toBe(2);
+  expect(result.receipts[0]!.results.map((item) => item.client_id)).toEqual([
+    "item-2",
+    "item-1",
+  ]);
+  expect(f.posts).toEqual(Array(4).fill(f.posts[0]));
+});
 
 test.each(["replacement-environment", null])(
   "saved publication preserves its environment when discovery changes to %p",
@@ -4232,14 +4301,11 @@ test("mixed environments preserve input order and are shown before confirmation"
   const f = await fixture([normalized("existing-a"), normalized("existing-c")]);
   await (await f.prepareFile()).publish();
   f.state.environmentId = "replacement-environment";
-  await writeFile(
-    f.file,
-    JSON.stringify([
-      normalized("existing-a", "critical"),
-      normalized("new-b"),
-      normalized("existing-c", "critical"),
-    ]),
-  );
+  await writeCompactJson(f.file, [
+    normalized("existing-a", "critical"),
+    normalized("new-b"),
+    normalized("existing-c", "critical"),
+  ]);
   const prepared = await f.prepareFile();
   expect(
     prepared.preview.requests.flatMap(({ items, repository }) =>
@@ -4254,9 +4320,9 @@ test("mixed environments preserve input order and are shown before confirmation"
     ["new-b", 0, "replacement-environment"],
     ["existing-c", 1, "environment-example"],
   ]);
-  f.state.throttle = true;
+  f.state.postBudget = 0;
   await expect(prepared.publish()).rejects.toThrow("Retry-After");
-  f.state.throttle = false;
+  f.state.postBudget = Infinity;
   f.state.environmentId = "changed-default";
   const cli = createCliTest(main);
   expect(
@@ -4291,45 +4357,18 @@ test("existing source updates do not need a newly discovered default environment
   const f = await fixture();
   await (await f.prepareFile()).publish();
   f.state.environmentId = null;
-  await writeFile(f.file, JSON.stringify([normalized("vendor-1", "critical")]));
+  await writeCompactJson(f.file, [normalized("vendor-1", "critical")]);
   const prepared = await f.prepareFile();
   expect(prepared.preview.requests[0]!.repository.environment_id).toBe(
     "environment-example",
   );
   expect((await prepared.publish()).counts.updated).toBe(1);
   const posts = f.posts.length;
-  await writeFile(f.file, JSON.stringify([normalized("new-vendor")]));
+  await writeCompactJson(f.file, [normalized("new-vendor")]);
   await expect(f.prepareFile()).rejects.toThrow(
     "Configure an authorized Cloud environment",
   );
   expect(f.posts).toHaveLength(posts);
-});
-
-test.each([
-  ["id", `aif_${"0".repeat(64)}`],
-  ["environment_id", "unexpected-environment"],
-])("source readback must preserve acknowledged %s", async (field, value) => {
-  const f = await fixture();
-  const prepared = await prepareExternalPublication(f.file, options, {
-    ...f.deps,
-    fetch: async (url, init) => {
-      const response = await f.deps.fetch(url, init);
-      if (new URL(url).pathname.includes("/source_reports/")) {
-        return Response.json({
-          ...(await response.json()),
-          [field]: value,
-        });
-      }
-      return response;
-    },
-  });
-  await expect(prepared.publish()).rejects.toThrow(
-    "Cloud readback did not match the saved finding identity",
-  );
-  expect(f.posts).toHaveLength(1);
-  const retry = await f.prepareFile();
-  expect((await retry.publish()).counts.created).toBe(1);
-  expect(f.posts).toHaveLength(1);
 });
 
 test("a cancelled upload can retry through the server's 45 second publication budget", async () => {
@@ -4420,9 +4459,8 @@ test("invalid UTF-8 bytes cannot change a source identity", async () => {
     f.file,
     `\uFEFF${JSON.stringify(normalized("vendor-\uFFFD"))}`,
   );
-  expect(
-    (await readVendorFindings(f.file)).findings[0]!.source_finding_id,
-  ).toBe("vendor-\uFFFD");
+  const { findings: parsed } = await readWizSelection(f.file, "cloud");
+  expect(parsed.findings[0]!.source_finding_id).toBe("vendor-\uFFFD");
 });
 
 test("unsafe evidence integers are rejected while exact strings and safe integers survive", async () => {
@@ -4436,7 +4474,7 @@ test("unsafe evidence integers are rejected while exact strings and safe integer
     {"source_finding_id":"exact","evidence":{"title":"Example","severity":"high","source_data":{"counter":"9007199254740993","safe":9007199254740991,"fraction":0.125}}}
   ]`,
   );
-  const parsed = await readVendorFindings(f.file);
+  const { findings: parsed } = await readWizSelection(f.file, "cloud");
   expect(parsed.excluded.map((item) => item.source_finding_id)).toEqual([
     "unsafe-a",
     "unsafe-b",
@@ -4477,8 +4515,20 @@ test("Cloud row failures produce partial results with or without local exclusion
     ...expected,
     excluded: [{ position: 1 }],
   });
-  await writeFile(f.file, JSON.stringify([row]));
+  await writeCompactJson(f.file, [row]);
   expect(await submit()).toMatchObject({ ...expected, excluded: [] });
+  const filtered = await runJson(
+    [...f.command, "--yes", "--filter-output=counts"],
+    f.cliDeps,
+    1,
+  );
+  expect(filtered).toMatchObject({
+    status: "partial",
+    counts: { error: 1 },
+    verified: 0,
+  });
+  expect(filtered).not.toHaveProperty("receipts");
+  expect(filtered).not.toHaveProperty("cloudApiUrl");
 });
 
 test("a restarted CLI resumes at the rate-limited batch and submits the remaining tail", async () => {
@@ -4556,20 +4606,20 @@ test("readback retry preserves acknowledged findings and scanner diagnostics", a
   (result.report!["errors"] as unknown[]).pop();
   const changed = structuredClone(input);
   changed.errors[0]!.message = "A different scanner diagnostic";
-  await writeFile(f.file, JSON.stringify(changed));
+  await writeCompactJson(f.file, changed);
   const different = await f.prepareFile(settings);
   expect(different.preview.resumed).toBe(false);
   expect(different.preview.report?.["errors"]).toEqual(changed.errors);
-  await writeFile(f.file, JSON.stringify(input));
+  await writeCompactJson(f.file, input);
   const retried = await f.verifyAcknowledged(await f.prepareFile(settings));
   expect(retried.report?.["errors"]).toEqual(input.errors);
 });
 
-test("each discovery page requests the repository and refreshes its private import capabilities", async () => {
+test.each([1, 2, "both"])("catalog match on page %p", async (page) => {
   const f = await fixture(blackDuckBomReport());
   const repository = `${f.destination().url}.git`;
   const queries: URLSearchParams[] = [];
-  const prepared = await prepareExternalPublication(
+  const preparing = prepareExternalPublication(
     f.file,
     {
       ...options,
@@ -4585,10 +4635,11 @@ test("each discovery page requests the repository and refreshes its private impo
           return f.deps.fetch(input, init);
         queries.push(url.searchParams);
         const first = queries.length === 1;
+        const matched = page === "both" || queries.length === page;
         return Response.json(
           {
             object: "page",
-            data: first ? [] : [f.destination()],
+            data: matched ? [f.destination()] : [],
             has_more: first,
             next: first ? "next-page" : null,
           },
@@ -4604,6 +4655,12 @@ test("each discovery page requests the repository and refreshes its private impo
       },
     },
   );
+  if (page === "both") {
+    await expect(preparing).rejects.toThrow("matches multiple connectors");
+    expect(f.posts).toHaveLength(0);
+    return;
+  }
+  const prepared = await preparing;
   expect(prepared.preview.privateImport).toBeUndefined();
   expect(prepared.preview.destination.id).toBe(options.repository);
   expect(queries.map((query) => query.get("repository"))).toEqual([
@@ -4615,17 +4672,6 @@ test("each discovery page requests the repository and refreshes its private impo
     "next-page",
   ]);
   expect(f.posts).toHaveLength(0);
-});
-
-test("repository URLs and IDs share the same resumable destination", async () => {
-  const f = await fixture();
-  const first = await f.prepareFile({
-    ...options,
-    repository: `${f.destination().url}.git`,
-  });
-  expect(first.preview.destination.id).toBe(options.repository);
-  await f.loseResponse(first);
-  await f.verifyReplay(await f.prepareFile());
 });
 
 test("Cloud deployment routing covers every request and isolates saved retries", async () => {
@@ -4684,7 +4730,6 @@ test("a separate Cloud app URL follows the resolved repository without changing 
     normalized(),
     normalized("excluded", "unsupported"),
   ]);
-  const requested: string[] = [];
   const environment = {
     ...f.environment,
     CODEX_SECURITY_CLOUD_BASE_URL:
@@ -4692,42 +4737,32 @@ test("a separate Cloud app URL follows the resolved repository without changing 
     CODEX_SECURITY_CLOUD_WEB_URL:
       "http://localhost:4200/security?preview=true#/old",
   };
+  const fetch = mock(f.deps.fetch);
   const prepared = await prepareExternalPublication(
     f.file,
     { ...options, repository: f.destination().url },
-    {
-      ...f.deps,
-      environment,
-      fetch: (url, init) => {
-        requested.push(url);
-        return f.deps.fetch(url, init);
-      },
-    },
+    { environment, fetch },
   );
   const link = `http://localhost:4200/security?preview=true#/repositories/${options.repository}/findings`;
   expect(prepared.preview.cloudUrl).toBe(link);
   expect((await prepared.publish()).cloudUrl).toBe(link);
-  expect(
-    requested.every((url) =>
-      url.startsWith(environment.CODEX_SECURITY_CLOUD_BASE_URL),
-    ),
-  ).toBe(true);
+  expect(fetch).toHaveBeenCalled();
+  for (const [url] of fetch.mock.calls)
+    expect(url).toStartWith(environment.CODEX_SECURITY_CLOUD_BASE_URL + "/");
 
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(
-      f.command
-        .filter((value) => !["--format", "json"].includes(value))
-        .concat("--yes"),
-      { ...f.cliDeps, environment },
-    ),
-  ).toBe(1);
-  expect(cli.stdout.text()).toMatch(/Excluded item 2 \(excluded\): .*severity/);
-  expect(cli.stdout.text()).toContain(`View Cloud repository: ${link}`);
+  const cli = await expectCliExit(
+    1,
+    f.command
+      .filter((value) => !["--format", "json"].includes(value))
+      .concat("--yes"),
+    { ...f.cliDeps, environment },
+  );
+  expect(cli.stdout).toMatch(/Excluded item 2 \(excluded\): .*severity/);
+  expect(cli.stdout).toContain(`View Cloud repository: ${link}`);
 });
 
 test("invalid Cloud endpoints fail before authentication", async () => {
-  const f = await fixture();
+  const input = selectedRows(localFinding());
   const invalid = [
     "  ",
     "/relative",
@@ -4750,7 +4785,7 @@ test("invalid Cloud endpoints fail before authentication", async () => {
   })) {
     for (const value of values)
       await expect(
-        prepareExternalPublication(f.file, options, {
+        prepareNormalizedExternalPublication(input, options, {
           ...deps,
           environment: { [key]: value },
         }),
@@ -4763,7 +4798,7 @@ test("lookups and readback each preserve bounded concurrency, ordering and progr
   const count = 9;
   const ids = Array.from({ length: count }, (_, i) => "vendor-" + i);
   const f = await fixture(ids.map((id) => normalized(id)));
-  const phases = new Map<string, ExternalPublicationProgress>();
+  const progress: ExternalPublicationProgress[] = [];
   let active = 0,
     peak = 0;
   const checkBound = () => {
@@ -4775,7 +4810,7 @@ test("lookups and readback each preserve bounded concurrency, ordering and progr
   const prepared = await prepareExternalPublication(f.file, options, {
     ...f.deps,
     onProgress: (event) => {
-      phases.set(event.phase, event);
+      progress.push(event);
       if (event.phase === "reading")
         return Promise.reject(new Error("Optional async observer failed"));
       throw Error("Optional observer failed");
@@ -4795,16 +4830,21 @@ test("lookups and readback each preserve bounded concurrency, ordering and progr
   ).toEqual(ids);
   expect((await prepared.publish()).verified).toBe(count);
   checkBound();
-  expect([...phases.keys()]).toEqual([
-    "reading",
-    "discovering",
-    "preparing",
-    "waiting",
-    "uploading",
-    "verifying",
+  const steps = (phase: ExternalPublicationProgress["phase"]) =>
+    Array.from({ length: count + 1 }, (_, completed) => ({
+      phase,
+      completed,
+      total: count,
+    }));
+  expect(progress).toStrictEqual([
+    { phase: "reading", completed: 0 },
+    { phase: "discovering", completed: 0 },
+    ...steps("preparing"),
+    { phase: "waiting", completed: 0 },
+    { phase: "uploading", completed: 0, total: count },
+    { phase: "uploading", completed: count, total: count },
+    ...steps("verifying"),
   ]);
-  for (const phase of ["preparing", "uploading", "verifying"])
-    expect(phases.get(phase)).toMatchObject({ completed: count, total: count });
 });
 
 test("human previews stay compact while JSON previews retain complete evidence", async () => {
@@ -4816,13 +4856,14 @@ test("human previews stay compact while JSON previews retain complete evidence",
     },
   }));
   const f = await fixture(records);
-  const human = createCliTest(main);
-  expect(
-    await human.runCli([...f.command.slice(0, -2), "--dry-run"], f.cliDeps),
-  ).toBe(0);
-  expect(human.stderr.text()).toContain("Showing 5 of 6 findings");
-  expect(human.stderr.text()).not.toContain("complete-vendor-evidence-");
-  expect(human.stdout.text()).not.toContain("request_id");
+  const human = await expectCliExit(
+    0,
+    [...f.command.slice(0, -2), "--dry-run"],
+    f.cliDeps,
+  );
+  expect(human.stderr).toContain("Showing 5 of 6 findings");
+  expect(human.stderr).not.toContain("complete-vendor-evidence-");
+  expect(human.stdout).not.toContain("request_id");
   const preview = await runJson(
     ["--json", ...f.command, "--dry-run", "--yes"],
     f.cliDeps,
@@ -4854,18 +4895,91 @@ test("publication requires an affirmative confirmation to write findings", async
     },
   });
   expect(declined.published).toBe(false);
-  const headless = createCliTest(main);
-  expect(await headless.runCli(f.command, f.cliDeps)).toBe(2);
-  expect(headless.stderr.text()).toContain("needs confirmation");
+  const headless = await expectCliExit(2, f.command, f.cliDeps);
+  expect(headless.stderr).toContain("needs confirmation");
   expect(f.posts).toHaveLength(0);
   expect(await readdir(join(f.root, "state")).catch(() => [])).toEqual([]);
+});
+
+test.each(["repository", "private"])(
+  "a prepared %s publication keeps its account and selection through a retry",
+  async (transport) => {
+    const { f, deps, inbox } = await privateUploadFixture([], "wiz");
+    if (transport === "repository") {
+      delete f.state.catalogHeaders[privateProvidersHeader];
+      f.state.brokenReadback = true;
+    }
+    const input = {
+      read: 2,
+      findings: [localFinding()],
+      excluded: [
+        { position: 2, source_finding_id: null, reason: "Unsupported row" },
+      ],
+      report: { scanner: "example" },
+    };
+    const credentials = {
+      account_id: f.state.accountId,
+      access_token: "synthetic-token",
+    };
+    const prepared = await prepareNormalizedExternalPublication(
+      input,
+      options,
+      {
+        ...deps,
+        credentials: async () => credentials,
+        onProgress({ phase }) {
+          if (phase === "uploading") {
+            credentials.account_id = "another-account";
+            credentials.access_token = "another-token";
+          }
+        },
+      },
+    );
+    expect(prepared.preview.accountId).toBe(f.state.accountId);
+    const failure = await publicationFailure(prepared);
+    expect(failure.message).toContain(
+      transport === "repository"
+        ? "Readback unavailable"
+        : "Interrupted private upload",
+    );
+    failure.result.excluded.length = 0;
+    failure.result.report!["scanner"] = "changed";
+    f.state.brokenReadback = false;
+    inbox.recoverUpload = true;
+    expect(await prepared.publish()).toMatchObject({
+      status: "partial",
+      excluded: input.excluded,
+      report: input.report,
+    });
+  },
+);
+
+test("invalid supplied credentials fail before discovery without reflecting their contents", async () => {
+  const deps = rejectCloudAccess();
+  await expect(
+    prepareNormalizedExternalPublication(
+      selectedRows(localFinding()),
+      options,
+      {
+        ...deps,
+        credentials: async () => ({
+          access_token: "synthetic-token",
+          account_id: " ",
+        }),
+      },
+    ),
+  ).rejects.toMatchObject({
+    message: "Cloud publication requires an access token and account ID.",
+  });
+  expect(deps.fetch).not.toHaveBeenCalled();
 });
 
 test("normalized SDK publication preserves caller evidence and exclusion accounting", async () => {
   const f = await fixture();
   const input = {
     read: 2,
-    findings: [normalized()],
+    findings: [localFinding()],
+    snykRestContext: undefined,
     excluded: [
       {
         position: 2,
@@ -4874,9 +4988,14 @@ test("normalized SDK publication preserves caller evidence and exclusion account
       },
     ],
   };
+  const invalid = { ...input, snykRestContext: {} };
+  await expect(
+    f.prepareNormalized(invalid, { ...options, provider: "snyk" }),
+  ).rejects.toThrow("Expected a versioned Snyk REST report context");
+
   const original = structuredClone(input);
   const prepared = await f.prepareNormalized(
-    input as Parameters<typeof prepareNormalizedExternalPublication>[0],
+    input,
     Object.create({
       ...options,
       provider: "endor",
@@ -4895,14 +5014,16 @@ test("normalized SDK publication preserves caller evidence and exclusion account
 test("GitHub publication resumes a changed alert and creates a separate occurrence for another ref", async () => {
   const imported = importedAlert();
   const f = await hostedFixture("github", [imported]);
-  const cli = createCliTest(main, { stderr: true });
-  expect(
-    await cli.runCli([...f.commandFor("github"), "--yes"], f.cliDeps),
-  ).toBe(0);
-  expect(cli.stderr.text()).toContain("Preparing findings");
-  expect(cli.stderr.text()).toContain("Verifying source records: 1/1");
-  expect(cli.stderr.text()).not.toContain("Selected findings and evidence:");
-  expect(JSON.parse(cli.stdout.text())).toMatchObject({
+  const cli = await expectCliExit(
+    0,
+    [...f.commandFor("github"), "--yes"],
+    f.cliDeps,
+    { stderr: true },
+  );
+  expect(cli.stderr).toContain("Preparing findings");
+  expect(cli.stderr).toContain("Verifying source records: 1/1");
+  expect(cli.stderr).not.toContain("Selected findings and evidence:");
+  expect(JSON.parse(cli.stdout)).toMatchObject({
     counts: { created: 1 },
     verified: 1,
   });
@@ -4910,7 +5031,7 @@ test("GitHub publication resumes a changed alert and creates a separate occurren
   expect(repeated.preview.resumed).toBe(false);
   expect((await repeated.publish()).counts.unchanged).toBe(1);
   imported.alert.most_recent_instance.state = "fixed";
-  await writeFile(f.file, JSON.stringify([imported]));
+  await writeCompactJson(f.file, [imported]);
   const changed = await f.prepareFile();
   expect(changed.preview.requests[0]!.items[0]!.expected_version).toBe(1);
   await f.loseResponse(changed);
@@ -4927,7 +5048,7 @@ test("GitHub publication resumes a changed alert and creates a separate occurren
     evidence: { details: { source_status: "fixed" }, source_data: imported },
     assessment: { state: "not_assessed" },
   });
-  await writeFile(f.file, JSON.stringify([importedAlert("refs/heads/review")]));
+  await writeCompactJson(f.file, [importedAlert("refs/heads/review")]);
   const differentRef = await (await f.prepareFile()).publish();
   expect(differentRef.counts.created).toBe(1);
   expect(f.reports.size).toBe(2);
@@ -4944,17 +5065,14 @@ test.each([
   async (_, make) => {
     const input = make();
     const evidence = input.findings[0]!.evidence;
-    const f = await fixture(undefined, otherRepository);
-    const prepare = () =>
-      f.prepareNormalized(input, { ...options, provider: "github" });
+    const f = await hostedFixture("github", undefined, otherRepository);
+    const prepare = () => f.prepareNormalized(input);
     evidence.details!.repository!.url = otherRepository;
     await expect(prepare()).rejects.toThrow(
       "does not match the original GitHub finding",
     );
     delete evidence.details;
-    await expect(prepare()).rejects.toThrow(
-      "does not match the selected Cloud repository",
-    );
+    await expect(prepare()).rejects.toThrow(cloudMismatch);
     expect(f.posts).toHaveLength(0);
 
     f.state.repositoryUrl = exampleRepository;
@@ -4966,10 +5084,8 @@ test.each([
 
 test("GitHub imports reject a different Cloud destination before uploading", async () => {
   const imported = importedAlert("refs/heads/main", "git.example.test");
-  const f = await fixture([imported]);
-  await expect(
-    f.prepareFile({ ...options, provider: "github" }),
-  ).rejects.toThrow("does not match the selected Cloud repository");
+  const f = await hostedFixture("github", [imported]);
+  await expect(f.prepareFile()).rejects.toThrow(cloudMismatch);
   expect(f.posts).toHaveLength(0);
 });
 
@@ -4991,7 +5107,7 @@ test("global GHSA publication retains unassessed applicability through repeat im
     ...imported,
     advisory: { ...imported.advisory, withdrawn_at: "2026-01-03T00:00:00Z" },
   };
-  await writeFile(f.file, JSON.stringify([withdrawn]));
+  await writeCompactJson(f.file, [withdrawn]);
   const result = await (await f.prepareFile(selected)).publish();
   expect(result.counts.updated).toBe(1);
   expect(result.verified).toBe(1);
@@ -5061,26 +5177,21 @@ test("normalized publication omits only new null fields to match canonical Cloud
   expect(sent.details).not.toHaveProperty("repository");
   expect(evidence.details.repository).toBeNull();
 
-  await writeFile(
-    f.file,
-    JSON.stringify([
-      {
-        source_finding_id: "synthetic-sast",
-        evidence: {
-          title: "Synthetic SAST evidence",
-          severity: "high",
-          packages: [
-            { name: "example-package", vulnerable_version_range: null },
-          ],
-          details: {
-            kind: "sast",
-            repository: { url: "https://github.com/example/project" },
-            advisory: null,
-          },
+  await writeCompactJson(f.file, [
+    {
+      source_finding_id: "synthetic-sast",
+      evidence: {
+        title: "Synthetic SAST evidence",
+        severity: "high",
+        packages: [{ name: "example-package", vulnerable_version_range: null }],
+        details: {
+          kind: "sast",
+          repository: { url: "https://github.com/example/project" },
+          advisory: null,
         },
       },
-    ]),
-  );
+    },
+  ]);
   const wiz = await f.prepareFile();
   expect(wiz.preview.findings[0]!.evidence.details).not.toHaveProperty(
     "advisory",
@@ -5128,7 +5239,7 @@ test("normalized SDK publication detaches raw evidence aliases before validating
   expect(prepared.preview.findings[1]!.evidence.source_data).toEqual({
     earlier_package: { name: "example-package" },
   });
-  await writeFile(f.file, JSON.stringify(input.findings));
+  await writeCompactJson(f.file, input.findings);
   const fromFile = await f.prepareFile();
   expect(prepared.preview.findings).toEqual(fromFile.preview.findings);
 });
@@ -5143,14 +5254,13 @@ test.each(["code-scanning", "advisory"])(
       "github.com",
       advisory.githubHost,
     );
-    const f = await fixture([family === "code-scanning" ? alert : advisory]);
-    const selected = { ...options, provider: "github" as const };
-    await expect(f.prepareFile(selected)).rejects.toThrow(
-      "does not match the selected Cloud repository",
-    );
+    const f = await hostedFixture("github", [
+      family === "code-scanning" ? alert : advisory,
+    ]);
+    await expect(f.prepareFile()).rejects.toThrow(cloudMismatch);
     expect(f.posts).toHaveLength(0);
     f.state.repositoryUrl = "https://github.com:443/example/project";
-    const result = await (await f.prepareFile(selected)).publish();
+    const result = await (await f.prepareFile()).publish();
     expect(result.counts.created).toBe(1);
     expect(result.verified).toBe(1);
   },
@@ -5208,7 +5318,7 @@ test("a boxed false flag remains independent of an approved empty object", async
     Object.assign(input.findings[0]!.evidence.source_data, { flag });
     return f.prepareNormalized(input);
   };
-  f.state.throttle = true;
+  f.state.postBudget = 0;
   const original = await prepare(1, {});
   await expect(original.publish()).rejects.toThrow("Slow down");
   const boxed = await prepare(new Number(1), new Boolean(false));
@@ -5223,7 +5333,7 @@ test("a boxed false flag remains independent of an approved empty object", async
   });
   const primitive = await prepare(1, false);
   expect(primitive.preview.resumed).toBe(true);
-  f.state.throttle = false;
+  f.state.postBudget = Infinity;
   expect((await primitive.publish()).receipts[0]!.id).toBe(
     boxed.preview.requests[0]!.request_id,
   );
@@ -5308,11 +5418,15 @@ test("publication JSON retains native Error messages and scanner diagnostics", a
 });
 
 test("invalid source namespaces fail before authentication", async () => {
-  const f = await fixture();
+  const input = selectedRows(localFinding());
   const deps = rejectCloudAccess();
   for (const sourceKey of [" ", "é".repeat(257), "tenant\0namespace"])
     await expect(
-      prepareExternalPublication(f.file, { ...options, sourceKey }, deps),
+      prepareNormalizedExternalPublication(
+        input,
+        { ...options, sourceKey },
+        deps,
+      ),
     ).rejects.toThrow("source key must contain");
   expect(deps.credentials).not.toHaveBeenCalled();
 });
@@ -5340,23 +5454,15 @@ for (const [provider, report, normalize] of [
   ["endor", endorSarif, normalizeEndorFindings],
 ] as const) {
   test(`${provider} checks an explicit repository for unbound SARIF`, async () => {
-    const f = await fixture(report());
-    const selected = { ...options, provider };
+    const f = await hostedFixture(provider, report());
     expect(
-      (
-        await f.prepareFile({
-          ...selected,
-          sourceRepositoryUrl: exampleRepository,
-        })
-      ).preview.findings,
+      (await f.prepareFile(exampleRepository)).preview.findings,
     ).toHaveLength(1);
-    await expect(
-      f.prepareFile({ ...selected, sourceRepositoryUrl: otherRepository }),
-    ).rejects.toThrow(/match/u);
-    for (const sourceRepositoryUrl of ["", `${exampleRepository}#main`])
-      await expect(
-        f.prepareFile({ ...selected, sourceRepositoryUrl }),
-      ).rejects.toThrow(/repository/iu);
+    await expect(f.prepareFile(otherRepository)).rejects.toThrow(
+      /does not match/iu,
+    );
+    for (const url of ["", `${exampleRepository}#main`])
+      await expect(f.prepareFile(url)).rejects.toThrow(/repository/iu);
     expect(f.posts).toHaveLength(0);
   });
   test(`${provider} checks empty SARIF runs before a fresh submission`, async () => {
@@ -5374,27 +5480,22 @@ for (const [provider, report, normalize] of [
       ],
     };
     const input = { ...source, runs: [...source.runs, run] };
-    const f = await fixture(input);
-    const selected = { ...options, provider };
-    const prepare = () => f.prepareFile(selected);
+    const f = await hostedFixture(provider, input);
+    const prepare = f.prepareFile;
     expect((await prepare()).preview.findings).toHaveLength(1);
 
     run.versionControlProvenance[0]!.repositoryUri = otherRepository;
-    await writeFile(f.file, JSON.stringify(input));
-    await expect(prepare()).rejects.toThrow(
-      "does not match the selected Cloud repository",
-    );
+    await writeCompactJson(f.file, input);
+    await expect(prepare()).rejects.toThrow(cloudMismatch);
     expect(f.posts).toHaveLength(0);
 
     // An SDK selection carries only its result-bearing run. Existing approved
     // requests must send those exact bytes, even if the native file has other runs.
     const projection = { ...normalize(input), snykRestContext: undefined };
-    const sdk = await f.prepareNormalized(projection, selected);
+    const sdk = await f.prepareNormalized(projection);
     await f.loseResponse(sdk);
     await f.verifyReplay(await prepare());
-    await expect(prepare()).rejects.toThrow(
-      "does not match the selected Cloud repository",
-    );
+    await expect(prepare()).rejects.toThrow(cloudMismatch);
   });
 
   test(`${provider} checks every SARIF repository URI through both publication entrypoints`, async () => {
@@ -5410,12 +5511,10 @@ for (const [provider, report, normalize] of [
           { repositoryUri },
         ],
       });
-      await writeFile(f.file, JSON.stringify(input));
-      await expect(f.prepareFile()).rejects.toThrow(
-        "does not match the selected Cloud repository",
-      );
+      await writeCompactJson(f.file, input);
+      await expect(f.prepareFile()).rejects.toThrow(cloudMismatch);
       await expect(f.prepareNormalized(normalize(input))).rejects.toThrow(
-        "does not match the selected Cloud repository",
+        cloudMismatch,
       );
     }
     expect(f.posts).toHaveLength(0);
@@ -5430,34 +5529,29 @@ test("Snyk checks empty projects alongside findings in a CLI JSON export", async
     vulnerabilities: [],
     path: otherRepository,
   };
-  const f = await fixture([project, other]);
-  await expect(f.prepareFile({ ...options, provider: "snyk" })).rejects.toThrow(
-    "does not match the selected Cloud repository",
-  );
+  const f = await hostedFixture("snyk", [project, other]);
+  await expect(f.prepareFile()).rejects.toThrow(cloudMismatch);
   expect(f.posts).toHaveLength(0);
 });
 
 test("native Snyk remote tests bind file and normalized imports to the reported GitHub repository", async () => {
   const input = snykJson();
-  const f = await fixture(input);
-  const selected = { ...options, provider: "snyk" as const };
-  const local = await f.prepareFile(selected);
+  const f = await hostedFixture("snyk", input);
+  const local = await f.prepareFile();
   expect(local.preview.findings[0]?.evidence.source_data).toMatchObject({
     project: { path: input.path },
   });
   input.path = "https://github.com/other/project#release/v1";
-  await writeFile(f.file, JSON.stringify(input));
-  await expect(f.prepareFile(selected)).rejects.toThrow(
-    "does not match the selected Cloud repository",
+  await writeCompactJson(f.file, input);
+  await expect(f.prepareFile()).rejects.toThrow(cloudMismatch);
+  await expect(f.prepareNormalized(normalizeSnykJson(input))).rejects.toThrow(
+    cloudMismatch,
   );
-  await expect(
-    f.prepareNormalized(normalizeSnykJson(input), selected),
-  ).rejects.toThrow("does not match the selected Cloud repository");
   expect(f.posts).toHaveLength(0);
 
   input.path = "https://github.com/example/project.git#release/v1";
-  await writeFile(f.file, JSON.stringify(input));
-  const prepared = await f.prepareFile(selected);
+  await writeCompactJson(f.file, input);
+  const prepared = await f.prepareFile();
   expect((await prepared.publish()).verified).toBe(1);
   expect([...f.reports.values()][0]!.evidence).toMatchObject({
     locations: [],
@@ -5467,9 +5561,7 @@ test("native Snyk remote tests bind file and normalized imports to the reported 
       project: { path: input.path },
     },
   });
-  expect(
-    (await (await f.prepareFile(selected)).publish()).counts.unchanged,
-  ).toBe(1);
+  expect((await (await f.prepareFile()).publish()).counts.unchanged).toBe(1);
 });
 
 const gitHubProject = exampleRepository;
@@ -5521,7 +5613,7 @@ test("Trivy CLI keeps corroborated HTTP origins and refuses a report that omits 
     ArtifactName: "ssh://tenant-a@git.example.test/example/project",
     Metadata: { RepoURL: "ssh://git.example.test/example/project" },
   };
-  await writeFile(cloud.file, JSON.stringify(missingUser));
+  await writeCompactJson(cloud.file, missingUser);
   expect(await cli.runCli(args, cloud.cliDeps)).toBe(2);
   expect(cli.stderr.text()).toContain("Trivy omitted the SSH user");
   expect(cloud.posts).toHaveLength(1);
@@ -5537,9 +5629,10 @@ function selectedTrivyRows(report: unknown = trivyReport()) {
 }
 
 async function trivyBoundaries() {
-  const local = await localFindingsFixture({ remote: gitHubProject });
-  cleanups.push(() => local[Symbol.asyncDispose]());
   const cloud = await fixture();
+  const local = cloud.cleanup.use(
+    await localFindingsFixture({ remote: gitHubProject }),
+  );
   return async (
     rows: ExternalFindings,
     error?: RegExp,
@@ -5688,7 +5781,7 @@ test("Wiz SAST can carry upstream Trivy evidence while binding its own repositor
     },
     foreignArtifactUrl,
   );
-  const rows = await readVendorFindings(cloud.file);
+  const { findings: rows } = await readWizSelection(cloud.file, "cloud");
   expect(rows.findings[0]).toMatchObject({
     source_finding_id: `sast:${record.id}`,
     evidence: {
@@ -5840,7 +5933,6 @@ test("Trivy reserves scan-root for its reader and obtains repository provenance 
 
 const tenantProject = "https://tenant.ghe.com/example/project";
 const snykSettings = { ...options, provider: "snyk" as const };
-const mismatch = "does not match the selected Cloud repository";
 
 test("Snyk plugin evidence retains the approved tenant SSH remote when the SDK retries its native file", async () => {
   const plugin = snykPluginExport();
@@ -5860,9 +5952,9 @@ test("Snyk plugin evidence retains the approved tenant SSH remote when the SDK r
   target.repository = "unknown";
   expect((await select()).preview.findings).toHaveLength(1);
   target.repository = "other@tenant.ghe.com:example/project.git";
-  await writeFile(cloud.file, JSON.stringify(plugin));
-  await expect(cloud.prepareFile(snykSettings)).rejects.toThrow(mismatch);
-  await expect(select()).rejects.toThrow(mismatch);
+  await writeCompactJson(cloud.file, plugin);
+  await expect(cloud.prepareFile(snykSettings)).rejects.toThrow(cloudMismatch);
+  await expect(select()).rejects.toThrow(cloudMismatch);
 });
 
 function snykWithOrigin(repositoryUri: string) {
@@ -5885,8 +5977,8 @@ test("Snyk SARIF binds the public SSH-over-443 alias and rejects an unknown orig
   ).toMatchObject({
     run: { versionControlProvenance: [{ repositoryUri: uri }] },
   });
-  await expect(cloud.prepareFile(snykSettings)).rejects.toThrow(mismatch);
-  await expect(select("unknown")).rejects.toThrow(mismatch);
+  await expect(cloud.prepareFile(snykSettings)).rejects.toThrow(cloudMismatch);
+  await expect(select("unknown")).rejects.toThrow(cloudMismatch);
 });
 
 test("Cloud authorizes Snyk aliases only for the selected SCM host, tenant, user, port and path", async () => {
@@ -5947,7 +6039,9 @@ test("Cloud authorizes Snyk aliases only for the selected SCM host, tenant, user
     ],
     ["ssh://git@github.com/example/project.git?other", gitHubProject],
   ] as const)
-    await expect(select(remote, destination), remote).rejects.toThrow(mismatch);
+    await expect(select(remote, destination), remote).rejects.toThrow(
+      cloudMismatch,
+    );
 });
 test("OpenGrep publication retains grouped evidence through Cloud readback and replay", async () => {
   const input = opengrepTraceJson();
@@ -5994,7 +6088,7 @@ test("OpenGrep publication retains grouped evidence through Cloud readback and r
 
   input.results[0]!.extra.message = "Updated OpenGrep evidence";
   input.results[0]!.extra.fingerprint = "new-scanner-fingerprint_9";
-  await writeFile(f.file, JSON.stringify(input));
+  await writeCompactJson(f.file, input);
   const changed = await (await f.prepareFile(settings)).publish();
   expect(changed.counts.updated).toBe(1);
   expect(changed.verified).toBe(1);
@@ -6072,8 +6166,7 @@ test("repository severity exclusions identify every original OpenGrep trace", as
 });
 
 test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading", async () => {
-  const input = opengrepJson();
-  input.results = [];
+  const input = { ...opengrepJson(), results: [] };
   const f = await fixture(input);
   await expect(
     f.prepareFile({
@@ -6081,7 +6174,7 @@ test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading"
       provider: "opengrep",
       sourceRepositoryUrl: "https://github.com/example/project",
     }),
-  ).rejects.toThrow(input.errors[0]!.message);
+  ).rejects.toThrow(input.errors[0].message);
   expect(f.posts).toHaveLength(0);
 });
 
@@ -6103,99 +6196,73 @@ test("OpenGrep CLI Cloud preview forwards source provenance without uploading", 
     ],
   });
   const humanCommand = [...command.slice(0, -2), ...flags];
-  const human = createCliTest(main);
-  expect(await human.runCli(humanCommand, f.cliDeps)).toBe(0);
-  expect(human.stderr.text()).toContain(input.errors[0]!.message);
+  const human = await expectCliExit(0, humanCommand, f.cliDeps);
+  expect(human.stderr).toContain(input.errors[0]!.message);
   expect(f.posts).toHaveLength(0);
 });
 
-test("Semgrep native percent paths retain CE records through JSON-to-SARIF publication", async () => {
+test("Semgrep publication updates each percent path and the unlocated SARIF result under its original identity", async () => {
   const { paths, json, sarif } = semgrepPercentPathReports();
-  const f = await fixture(json);
-  const settings = {
-    ...options,
-    provider: "semgrep" as const,
-    sourceKey: "organization/project/main",
-    sourceRepositoryUrl: "https://github.com/example/project",
-  };
-  const first = await (await f.prepareFile(settings)).publish();
-  expect(first.counts.created).toBe(paths.length);
-  expect(first.verified).toBe(paths.length);
-  const originalIds = [...f.reports.values()]
-    .map((report) => [report.id, report.canonical_finding_id])
-    .sort();
-  await writeFile(f.file, JSON.stringify(sarif));
-  const changed = await (await f.prepareFile(settings)).publish();
-  expect(changed.counts.created).toBe(0);
-  expect(changed.counts.updated).toBe(paths.length);
-  expect(changed.verified).toBe(paths.length);
-  expect(
-    [...f.reports.values()]
-      .map((report) => [report.id, report.canonical_finding_id])
-      .sort(),
-  ).toEqual(originalIds);
-  expect(
-    [...f.reports.values()]
-      .map((report) => report.evidence.locations?.[0]?.path)
-      .sort(),
-  ).toEqual(paths.toSorted());
-  expect(
-    (await (await f.prepareFile(settings)).publish()).counts.unchanged,
-  ).toBe(paths.length);
-});
-
-test("Semgrep publication retains unsupported SARIF bases without repository locations", async () => {
-  const input: any = semgrepSarif();
-  const run = input.runs[0];
+  const external = semgrepSarif();
+  const run = Object.assign(external.runs[0], {
+    originalUriBaseIds: { ROOT: { uri: "file:///outside/" } },
+  });
   run.results[0].locations[0].physicalLocation.artifactLocation.uriBaseId =
     "ROOT";
-  run.originalUriBaseIds = { ROOT: { uri: "file:///outside/" } };
-  const f = await fixture(input);
-  const settings = {
-    ...options,
-    provider: "semgrep" as const,
-    sourceKey: "organization/project/main",
-    sourceRepositoryUrl: "https://github.com/example/project",
-  };
-  const first = await (await f.prepareFile(settings)).publish();
-  expect(first.counts.created).toBe(1);
-  expect(first.verified).toBe(1);
-  const original = structuredClone([...f.reports.values()][0]!);
-  expect(original.evidence.locations).toEqual([]);
-  expect(original.evidence.source_data).toMatchObject({
-    result: run.results[0],
-    runContext: { originalUriBaseIds: run.originalUriBaseIds },
+  const cloud = await hostedFixture("semgrep");
+  async function upload(input: unknown) {
+    await writeCompactJson(cloud.file, input);
+    return (await cloud.prepareFile(exampleRepository)).publish();
+  }
+  expect(await upload(external)).toMatchObject({
+    counts: { created: 1 },
+    verified: 1,
   });
-  expect(JSON.parse(f.posts[0]!).items[0].evidence.locations).toEqual([]);
+  const [key, unlocated] = [...cloud.reports][0]!;
+  expect(unlocated.evidence).toMatchObject({
+    locations: [],
+    source_data: {
+      result: run.results[0],
+      runContext: { originalUriBaseIds: run.originalUriBaseIds },
+    },
+  });
+  expect(JSON.parse(cloud.posts[0]!).items[0].evidence.locations).toEqual([]);
+  expect(await upload(json)).toMatchObject({
+    counts: { created: paths.length },
+    verified: paths.length,
+  });
+  const identities = () =>
+    Array.from(cloud.reports, ([id, report]) => ({
+      id,
+      reportId: report.id,
+      findingId: report.canonical_finding_id,
+      locations: report.evidence.locations,
+    }));
+  const original = identities();
+  expect(
+    original
+      .flatMap(({ locations }) => locations?.map(({ path }) => path) ?? [])
+      .sort(),
+  ).toEqual(paths.toSorted());
 
   run.originalUriBaseIds.ROOT.uri = "subproject/";
-  await writeFile(f.file, JSON.stringify(input));
-  const changed = await (await f.prepareFile(settings)).publish();
-  expect(changed.counts.updated).toBe(1);
-  const updated = [...f.reports.values()][0]!;
-  expect(updated.id).toBe(original.id);
-  expect(updated.canonical_finding_id).toBe(original.canonical_finding_id);
-  expect(updated.evidence.locations).toEqual([]);
-  expect(updated.evidence.source_data).toMatchObject({
+  const both = { ...sarif, runs: [...sarif.runs, run] };
+  const count = paths.length + 1;
+  expect(await upload(both)).toMatchObject({
+    counts: { created: 0, updated: count },
+    verified: count,
+  });
+  expect(identities()).toEqual(original);
+  expect(cloud.reports.get(key)?.evidence.source_data).toMatchObject({
     runContext: { originalUriBaseIds: run.originalUriBaseIds },
   });
-  expect(
-    (await (await f.prepareFile(settings)).publish()).counts.unchanged,
-  ).toBe(1);
+  expect((await upload(both)).counts.unchanged).toBe(count);
 });
 
 test("Semgrep refuses missing source identity and a conflicting Cloud destination without uploads", async () => {
-  const f = await fixture(semgrepJson());
-  await expect(
-    f.prepareFile({ ...options, provider: "semgrep" }),
-  ).rejects.toThrow("sourceRepositoryUrl");
-  await expect(
-    f.prepareFile({
-      ...options,
-      provider: "semgrep",
-      sourceRepositoryUrl: "https://github.com/other/project",
-    }),
-  ).rejects.toThrow(/repository/i);
+  const f = await hostedFixture("semgrep", semgrepJson());
+  await expect(f.prepareFile()).rejects.toThrow("sourceRepositoryUrl");
+  await expect(f.prepareFile(otherRepository)).rejects.toThrow(cloudMismatch);
   expect(f.posts).toHaveLength(0);
 });
 
@@ -6220,7 +6287,7 @@ test.each([
     const first = JSON.parse(f.posts[0]!);
     expect(first.source).toEqual({ provider, source_key: options.sourceKey });
     expect((await publish()).counts.unchanged).toBe(1);
-    await writeFile(f.file, JSON.stringify(sarif));
+    await writeCompactJson(f.file, sarif);
     expect((await publish()).counts.updated).toBe(1);
     const last = JSON.parse(f.posts[2]!);
     expect(last.items).toMatchObject([
@@ -6253,12 +6320,12 @@ test("Trivy checks the original source on both entrypoints until a renamed repos
     report.ArtifactName,
   );
 
-  await writeFile(
-    cloud.file,
-    JSON.stringify({ ...report, ArtifactName: foreignArtifactUrl }),
-  );
+  await writeCompactJson(cloud.file, {
+    ...report,
+    ArtifactName: foreignArtifactUrl,
+  });
   await expect(cloud.fileImport()).rejects.toThrow(wrongRepository);
-  await writeFile(cloud.file, JSON.stringify(report));
+  await writeCompactJson(cloud.file, report);
   cloud.state.repositoryUrl = "https://github.com/example/renamed";
   await expect(selected(cloud.state.repositoryUrl)).rejects.toThrow(
     wrongRepository,
@@ -6282,17 +6349,15 @@ test.each([
       },
     ];
     Object.assign(input.runs[0]!, { versionControlProvenance: provenance });
-    const f = await fixture(input);
-    const prepare = () => f.prepareFile({ ...options, provider });
+    const f = await hostedFixture(provider, input);
+    const prepare = f.prepareFile;
     await f.loseResponse(await prepare());
     f.state.repositoryUrl = otherRepository;
     await f.verifyReplay(await prepare());
     expect(
       JSON.parse(f.posts[1]!).items[0].evidence.source_data[field],
     ).toMatchObject({ versionControlProvenance: provenance });
-    await expect(prepare()).rejects.toThrow(
-      "does not match the selected Cloud repository",
-    );
+    await expect(prepare()).rejects.toThrow(cloudMismatch);
     expect(f.posts).toHaveLength(2);
   },
 );
@@ -6324,9 +6389,8 @@ test("publication rejects malformed options without writing findings", async () 
     ],
   ] as const;
   for (const [args, message] of malformed) {
-    const cli = createCliTest(main);
-    expect(await cli.runCli([...args], f.cliDeps)).toBe(2);
-    expect(cli.stderr.text()).toContain(message);
+    const cli = await expectCliExit(2, [...args], f.cliDeps);
+    expect(cli.stderr).toContain(message);
   }
   expect(f.posts).toHaveLength(0);
 });
@@ -6344,7 +6408,7 @@ test("a held primitive retry cannot republish after a newer boxed approval", asy
   const newer = await prepare(new Number(2.5));
   const newerId = newer.preview.requests[0]!.request_id;
   expect(newerId).not.toBe(original.preview.requests[0]!.request_id);
-  await f.loseResponse(newer);
+  const pending = await f.loseResponse(newer);
   const before = [...f.posts];
   expect(await held.publish()).toEqual(completed);
   expect(f.posts).toEqual(before);
@@ -6352,11 +6416,7 @@ test("a held primitive retry cannot republish after a newer boxed approval", asy
   const remaining = await prepare(2.5);
   expect(remaining.preview.requests).toEqual(newer.preview.requests);
   expect((await remaining.publish()).receipts[0]!.id).toBe(newerId);
-  const directory = join(f.root, "state", "external-finding-publications");
-  const filename = (await readdir(directory)).find((name) =>
-    name.endsWith(".result.json"),
-  )!;
-  const resultPath = join(directory, filename);
+  const resultPath = pending.replace(/\.pending\.json$/, ".result.json");
   const saved = await readFile(resultPath, "utf8");
   await expect(held.publish()).rejects.toThrow(/changed after preview/);
   expect(await readFile(resultPath, "utf8")).toBe(saved);
@@ -6540,11 +6600,11 @@ test("a private dry run shows the reviewed bytes and a changed inbox needs fresh
   const approved = await prepareFile();
   const dryRun = [...f.command, "--dry-run"];
   dryRun[dryRun.indexOf("--format") + 1] = "toon";
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(dryRun, { ...f.cliDeps, cloudFetch: deps.fetch }),
-  ).toBe(0);
-  expect(cli.stderr.text()).toContain(
+  const cli = await expectCliExit(0, dryRun, {
+    ...f.cliDeps,
+    cloudFetch: deps.fetch,
+  });
+  expect(cli.stderr).toContain(
     `Report: security.findings.v1 (${approved.preview.privateImport!.bytes} bytes)`,
   );
   inbox.version = "different-inbox";
@@ -6643,11 +6703,17 @@ test.each([
 ] as const)(
   "a private %s upload keeps its original format and bytes until the inbox changes",
   async (provider, format, raw) => {
-    const { inbox, jobs, uploads, prepareFile, fileId } =
+    const { inbox, jobs, uploads, prepareFile, fileId, settings, deps } =
       await privateUploadFixture(raw, provider);
     inbox.interruptUpload = false;
     inbox.formats = [format];
     const prepared = await prepareFile();
+    const edited = selectedRows(structuredClone(prepared.preview.findings[0]!));
+    edited.findings[0]!.evidence.title += " (reviewed)";
+    await expect(
+      prepareNormalizedExternalPublication(edited, settings, deps),
+    ).rejects.toThrow("represented exactly");
+    expect(uploads).toHaveLength(0);
     expect((await prepared.publish()).privateJob?.status).toBe("completed");
     const { id, bytes } = uploads[0]!;
     expect(JSON.parse(bytes)).toEqual(raw);
@@ -6937,6 +7003,51 @@ async function storedPublicationFixture(
   };
 }
 
+test("stored publication requires unique finding IDs per source before Cloud exclusions", async () => {
+  const cloud = await fixture();
+  await using local = await storedPublicationFixture(cloud);
+  const { repository } = local;
+  const row = {
+    repository,
+    provider: "wiz",
+    sourceKey: "selected",
+    sourceFindingId: "vendor-1",
+    id: "ready",
+    version: 1,
+    evidence: { title: "Ready", severity: "high" },
+    assessment: { state: "not_assessed" },
+    createdAt: "2026-01-01",
+    updatedAt: "2026-01-01",
+  } satisfies StoredExternalFinding;
+  const other = {
+    ...row,
+    id: "oversized",
+    evidence: { ...row.evidence, title: "x".repeat(513) },
+  };
+  const findings = [row, other];
+  const runWorkbench = mock(async () => ({ findings, read: 2, excluded: [] }));
+  const deps = { ...local.deps, runWorkbench };
+  await expect(
+    prepareStoredFindingsPublication(
+      { repository, importId: "saved" },
+      options,
+      deps,
+    ),
+  ).rejects.toThrow("unique source finding IDs");
+  expect(runWorkbench).toHaveBeenCalledTimes(1);
+  expect(cloud.state.catalogReads).toBe(0);
+  expect(cloud.posts).toHaveLength(0);
+
+  other.sourceKey = "another source";
+  other.evidence.title = "Ready";
+  const prepared = await prepareStoredFindingsPublication(
+    { repository, findings },
+    options,
+    deps,
+  );
+  expect(prepared.groups).toHaveLength(2);
+});
+
 test("stored publication reports unsupported providers and Cloud-only exclusions against their local versions", async () => {
   const cloud = await fixture();
   await using local = await storedPublicationFixture(cloud);
@@ -6998,4 +7109,503 @@ test("stored publication reports unsupported providers and Cloud-only exclusions
   cloud.state.repositoryUrl = "https://github.com/example/another";
   await expect(local.prepare(selection)).rejects.toThrow(/does not match/);
   expect(cloud.posts).toHaveLength(1);
+});
+
+const scannerMedia =
+  "application/vnd.openai.codex-security.scanner-imports.v1+json";
+const scopeHeader = "Codex-Security-Import-Scope";
+function crowdstrikeReport(file: string) {
+  return {
+    fcs_version: "4.2.3",
+    rule_detections: [
+      {
+        rule_uuid: "10000000-0000-4000-8000-000000000001",
+        rule_name: "Public port",
+        severity: "High",
+        detections: [{ file, file_sha256: hash("sha256", ""), line: 7 }],
+      },
+    ],
+  };
+}
+
+test("CrowdStrike Cloud locations and identities use the Git root across entrypoints", async () => {
+  const {
+    f: cloud,
+    deps: privateDeps,
+    inbox,
+    uploads,
+  } = await privateUploadFixture(
+    crowdstrikeReport("main.tf"),
+    "crowdstrike",
+    exampleRepository,
+  );
+  cloud.state.mediaType = scannerMedia;
+  cloud.state.catalogHeaders = { [scopeHeader]: "personal" };
+  await using local = await storedPublicationFixture(cloud);
+  const checkout = join(local.repository, "infra", "network files");
+  await mkdir(checkout, { recursive: true });
+  await writeFile(join(checkout, "main.tf"), "");
+  await writeFile(join(local.repository, "main.tf"), "different root file");
+  const settings = {
+    ...options,
+    provider: "crowdstrike",
+    sourceRepositoryUrl: exampleRepository,
+  } as const;
+  const deps = { ...local.deps, sourceCheckout: checkout };
+  const command = cloud.commandFor("crowdstrike");
+  command.splice(command.indexOf("--provider"), 2);
+  const detected = await runJson(
+    [...command, "--source-repository-url", exampleRepository, "--dry-run"],
+    {
+      ...cloud.cliDeps,
+      environment: local.deps.environment,
+      currentDirectory: () => checkout,
+    },
+  );
+  const input = await readCrowdStrikeFindings(cloud.file, exampleRepository);
+  const raw = await prepareExternalPublication(cloud.file, settings, deps);
+  expect(detected.findings).toEqual(raw.preview.findings);
+  const normalized = await prepareNormalizedExternalPublication(
+    input,
+    settings,
+    deps,
+  );
+  const imported = await prepareLocalExternalImport(
+    cloud.file,
+    { ...settings, repository: checkout },
+    deps,
+  );
+  await imported.import();
+  const [row] = await listLocalExternalFindings({ repository: checkout }, deps);
+  const selection = {
+    repository: checkout,
+    findings: [{ id: row!.id, version: row!.version }],
+  };
+  await rm(cloud.file);
+  cloud.state.repositoryUrl = "https://github.com/example/other";
+  await expect(local.prepare(selection)).rejects.toThrow(
+    /selected Cloud repository/,
+  );
+  cloud.state.repositoryUrl = exampleRepository;
+  const { groups, excluded } = await local.prepare(selection);
+  expect(excluded).toEqual([]);
+  const path = "infra/network files/main.tf";
+  const rootReport = join(cloud.root, "root.json");
+  await writeFile(rootReport, JSON.stringify(crowdstrikeReport(path)));
+  const root = await readCrowdStrikeFindings(rootReport, exampleRepository);
+  const publishedId = root.findings[0]!.source_finding_id;
+  expect(row!.sourceFindingId).toBe(input.findings[0]!.source_finding_id);
+  expect(row!.sourceFindingId).not.toBe(publishedId);
+  for (const preview of [raw.preview, normalized.preview, groups[0]!.preview]) {
+    expect(preview.findings[0]!.source_finding_id).toBe(publishedId);
+    const evidence = preview.findings[0]!.evidence;
+    expect(evidence.locations).toEqual([{ path, line: 7 }]);
+    expect(evidence.source_data).toEqual(
+      input.findings[0]!.evidence.source_data,
+    );
+  }
+  expect(input.findings[0]!.evidence.locations?.[0]?.path).toBe("main.tf");
+  expect(row!.evidence.locations?.[0]?.path).toBe("main.tf");
+  expect(cloud.posts).toHaveLength(0);
+  expect((await groups[0]!.publish(groups[0]!.reviewId)).verified).toBe(1);
+  const sibling = join(local.repository, "sibling");
+  await mkdir(sibling);
+  await writeFile(join(sibling, "main.tf"), "");
+  const other = await prepareNormalizedExternalPublication(input, settings, {
+    ...deps,
+    sourceCheckout: sibling,
+  });
+  expect((await other.publish()).counts.created).toBe(1);
+  expect(cloud.reports.size).toBe(2);
+  expect(cloud.reports.get(publishedId)?.evidence).toMatchObject({
+    locations: [{ path }],
+    source_data: row!.evidence.source_data,
+  });
+  const fromRoot = await prepareExternalPublication(rootReport, settings, {
+    ...deps,
+    sourceCheckout: local.repository,
+  });
+  expect(fromRoot.preview.requests[0]!.items[0]).toMatchObject({
+    source_finding_id: publishedId,
+    expected_version: 1,
+  });
+  // FCS has no detection ID. A line move changes identity even at the same path.
+  const moved = crowdstrikeReport(path);
+  moved.rule_detections[0]!.detections[0]!.line++;
+  await writeFile(rootReport, JSON.stringify(moved));
+  const movedPreview = await prepareExternalPublication(rootReport, settings, {
+    ...deps,
+    sourceCheckout: local.repository,
+  });
+  expect(movedPreview.preview.findings[0]!.source_finding_id).not.toBe(
+    publishedId,
+  );
+
+  const renamed = structuredClone(root);
+  renamed.findings[0]!.source_finding_id = "caller-supplied-id";
+  const normalizedFromRoot = await prepareNormalizedExternalPublication(
+    renamed,
+    settings,
+    { ...deps, sourceCheckout: local.repository },
+  );
+  expect(normalizedFromRoot.preview.requests[0]!.items[0]).toMatchObject({
+    source_finding_id: publishedId,
+    expected_version: 1,
+  });
+
+  cloud.state.catalogHeaders = {
+    [scopeHeader]: "workspace",
+    [privateProvidersHeader]: "crowdstrike",
+  };
+  inbox.interruptUpload = false;
+  const {
+    groups: [workspace],
+  } = await prepareStoredFindingsPublication(selection, options, {
+    ...deps,
+    fetch: privateDeps.fetch,
+  });
+  expect(
+    (await workspace!.publish(workspace!.reviewId)).privateJob?.status,
+  ).toBe("completed");
+  expect(JSON.parse(uploads[0]!.bytes).findings[0]).toMatchObject({
+    source_finding_id: publishedId,
+    evidence: {
+      locations: [{ path, start_line: 7 }],
+      source_data: input.findings[0]!.evidence.source_data,
+    },
+  });
+  const receipts = await listLocalFindingPublications(
+    { repository: checkout },
+    deps,
+  );
+  for (const outcome of ["created", "private_job"])
+    expect(receipts).toContainEqual(
+      expect.objectContaining({
+        ...selection.findings[0],
+        outcome,
+      }),
+    );
+});
+
+async function crowdstrikePublicationFixture() {
+  const cloud = await privateUploadFixture(
+    crowdstrikeReport("main.tf"),
+    "crowdstrike",
+    exampleRepository,
+  );
+  const { f, deps } = cloud;
+  const local = f.cleanup.use(await storedPublicationFixture(f));
+  await writeFile(join(local.repository, "main.tf"), "");
+  const prepare = (fetch = deps.fetch) =>
+    prepareExternalPublication(
+      f.file,
+      {
+        ...options,
+        provider: "crowdstrike",
+        sourceRepositoryUrl: exampleRepository,
+      },
+      { ...local.deps, fetch, sourceCheckout: local.repository },
+    );
+  return { ...cloud, prepare };
+}
+
+const scopeChanged = /invalid import scope/;
+const providerChanged = /provider availability changed/;
+
+test("CrowdStrike requires consistent scope and provider across catalog pages", async () => {
+  const { f, prepare, deps, uploads, jobs } =
+    await crowdstrikePublicationFixture();
+  f.state.mediaType = scannerMedia;
+  const workspace = {
+    [scopeHeader]: "workspace",
+    [privateProvidersHeader]: "crowdstrike",
+  };
+  const personal = { ...workspace, [scopeHeader]: "personal" };
+  const unavailable = { ...workspace, [privateProvidersHeader]: "semgrep" };
+  for (const [first, second, error] of [
+    [personal, workspace, scopeChanged],
+    [workspace, personal, scopeChanged],
+    [unavailable, workspace, providerChanged],
+    [workspace, unavailable, providerChanged],
+  ] as const) {
+    Object.assign(f.state.catalogHeaders, second);
+    const reads = f.state.catalogReads;
+    const discovery = prepare(async (input, init) => {
+      const url = new URL(input);
+      if (
+        !url.pathname.endsWith("/repositories") ||
+        url.searchParams.has("page")
+      )
+        return deps.fetch(input, init);
+      return Response.json(
+        { object: "page", data: [], has_more: true, next: "second" },
+        { headers: { "Content-Type": scannerMedia, ...first } },
+      );
+    });
+    await expect(discovery, JSON.stringify([first, second])).rejects.toThrow(
+      error,
+    );
+    expect(f.state.catalogReads).toBe(reads + 1);
+  }
+  expect(uploads).toHaveLength(0);
+  expect(jobs).toHaveLength(0);
+  expect(f.posts).toHaveLength(0);
+});
+
+test.each(["personal", "workspace"])(
+  "CrowdStrike rechecks the approved %s destination on every attempt",
+  async (scope) => {
+    const { f, uploads, jobs, prepare } = await crowdstrikePublicationFixture();
+    const headers = f.state.catalogHeaders;
+    f.state.mediaType = scannerMedia;
+    headers[scopeHeader] = scope;
+    const prepared = await prepare();
+    headers[scopeHeader] = scope === "personal" ? "workspace" : "personal";
+    await expect(prepared.publish()).rejects.toThrow(scopeChanged);
+    headers[scopeHeader] = scope;
+    if (scope === "workspace") {
+      const authorized = await prepare();
+      delete headers[privateProvidersHeader];
+      await expect(authorized.publish()).rejects.toThrow(providerChanged);
+      headers[privateProvidersHeader] = "crowdstrike";
+    }
+    const fresh = await prepare();
+    if (scope === "personal") f.state.environmentId = "different";
+    else f.state.repositoryUrl = "https://github.com/other/project";
+    // A scope rejection must leave the original approval subject to the same checks.
+    for (const attempt of [fresh, prepared])
+      await expect(attempt.publish()).rejects.toThrow(/repository changed/);
+    expect(uploads).toHaveLength(0);
+    expect(jobs).toHaveLength(0);
+    expect(f.posts).toHaveLength(0);
+  },
+);
+
+test("a conflicting first confirmation page leaves the approved workspace route intact for retry", async () => {
+  const { f, prepare, deps, uploads, jobs, inbox } =
+    await crowdstrikePublicationFixture();
+  f.state.mediaType = scannerMedia;
+  f.state.catalogHeaders[scopeHeader] = "workspace";
+  inbox.interruptUpload = false;
+  let revoked = false;
+  const prepared = await prepare(async (input, init) => {
+    const url = new URL(input);
+    if (!revoked || !url.pathname.endsWith("/repositories"))
+      return deps.fetch(input, init);
+    expect(url.searchParams.has("page")).toBe(false);
+    return Response.json(
+      { object: "page", data: [], has_more: true, next: "second" },
+      { headers: { "Content-Type": scannerMedia, [scopeHeader]: "workspace" } },
+    );
+  });
+  revoked = true;
+  await expect(prepared.publish()).rejects.toThrow(providerChanged);
+  expect(uploads).toHaveLength(0);
+  expect(jobs).toHaveLength(0);
+  expect(f.posts).toHaveLength(0);
+
+  revoked = false;
+  expect((await prepared.publish()).privateJob?.status).toBe("completed");
+  expect(uploads).toHaveLength(1);
+  expect(jobs).toHaveLength(1);
+  expect(f.posts).toHaveLength(0);
+});
+
+test("CrowdStrike checks the Cloud representation, scope and private provider before uploading", async () => {
+  const { f, uploads, prepare, inbox, jobs } =
+    await crowdstrikePublicationFixture();
+  f.state.catalogHeaders = { [scopeHeader]: "personal" };
+  await expect(prepare()).rejects.toThrow(/representation/);
+  f.state.mediaType = scannerMedia;
+  delete f.state.catalogHeaders[scopeHeader];
+  await expect(prepare()).rejects.toThrow(/invalid import scope/);
+  f.state.catalogHeaders[scopeHeader] = "workspace";
+  f.state.catalogHeaders[privateProvidersHeader] = "semgrep";
+  await expect(prepare()).rejects.toThrow(/unavailable/);
+  expect(uploads).toHaveLength(0);
+  expect(f.posts).toHaveLength(0);
+
+  f.state.catalogHeaders[privateProvidersHeader] = "crowdstrike";
+  await expect((await prepare()).publish()).rejects.toThrow(
+    "Interrupted private upload",
+  );
+  delete f.state.catalogHeaders[privateProvidersHeader];
+  await expect(prepare()).rejects.toThrow(/unavailable/);
+  expect(uploads).toHaveLength(1);
+  expect(jobs).toHaveLength(0);
+
+  f.state.catalogHeaders[privateProvidersHeader] = "crowdstrike";
+  inbox.recoverUpload = true;
+  const accepted = await (await prepare()).publish();
+  expect(accepted.privateJob?.status).toBe("completed");
+  delete f.state.catalogHeaders[privateProvidersHeader];
+  expect((await (await prepare()).publish()).privateJob?.id).toBe(
+    accepted.privateJob?.id,
+  );
+  expect(uploads).toHaveLength(1);
+  expect(jobs).toHaveLength(1);
+});
+
+test("CrowdStrike excludes only rows that exceed Cloud limits after Git-root projection", async () => {
+  const cloud = await fixture(crowdstrikeReport("main.tf"), exampleRepository);
+  cloud.state.mediaType = scannerMedia;
+  cloud.state.catalogHeaders = { [scopeHeader]: "personal" };
+  await using local = await storedPublicationFixture(cloud);
+  const checkout = join(local.repository, "infra");
+  await mkdir(checkout);
+  await writeFile(join(checkout, "main.tf"), "");
+  await writeFile(join(checkout, "other.tf"), "");
+  const settings = {
+    ...options,
+    provider: "crowdstrike",
+    sourceRepositoryUrl: exampleRepository,
+  } as const;
+  const deps = { ...local.deps, sourceCheckout: checkout };
+  const input = await readCrowdStrikeFindings(cloud.file, exampleRepository);
+  // Exactly at the Cloud limit until the checkout prefix is added.
+  const { evidence } = input.findings[0]!;
+  const data = evidence.source_data!;
+  data["padding"] = "";
+  data["padding"] = "x".repeat(
+    256 * 1024 - Buffer.byteLength(JSON.stringify(evidence)),
+  );
+  const prepare = () =>
+    prepareNormalizedExternalPublication(input, settings, deps);
+  await expect(prepare()).rejects.toBeInstanceOf(NoPublishableFindingsError);
+  expect(cloud.state.catalogReads).toBe(0);
+  await writeFile(cloud.file, JSON.stringify(crowdstrikeReport("other.tf")));
+  const other = await readCrowdStrikeFindings(cloud.file, exampleRepository);
+  input.findings.push(...other.findings);
+  input.read = 3;
+  input.excluded.push({
+    position: 1,
+    source_finding_id: null,
+    reason: "Previous exclusion",
+  });
+  const { preview } = await prepare();
+  expect(preview.excluded).toMatchObject([
+    { position: 1 },
+    {
+      position: 2,
+      source_finding_id: input.findings[0]!.source_finding_id,
+      reason: expect.stringContaining("256 KiB"),
+    },
+  ]);
+  expect(preview.findings).toMatchObject([
+    { evidence: { locations: [{ path: "infra/other.tf" }] } },
+  ]);
+});
+
+test("a stored CrowdStrike finding cannot borrow another import's verified repository", async () => {
+  const cloud = await fixture(crowdstrikeReport("first.tf"), exampleRepository);
+  cloud.state.mediaType = scannerMedia;
+  cloud.state.catalogHeaders = { [scopeHeader]: "personal" };
+  await using local = await storedPublicationFixture(cloud);
+  await writeFile(join(local.repository, "first.tf"), "");
+  await writeFile(join(local.repository, "second.tf"), "");
+  const first = await local.store(
+    "crowdstrike",
+    await readCrowdStrikeFindings(cloud.file),
+  );
+  await writeFile(cloud.file, JSON.stringify(crowdstrikeReport("second.tf")));
+  const second = await local.store(
+    "crowdstrike",
+    await readCrowdStrikeFindings(cloud.file, exampleRepository),
+    exampleRepository,
+  );
+  const findings = [...first.findings, ...second.findings].map(
+    ({ id, version }) => ({ id, version }),
+  );
+  await expect(
+    local.prepare({ repository: local.repository, findings }),
+  ).rejects.toThrow(/verified source repository/);
+  expect(cloud.state.catalogReads).toBe(0);
+});
+
+test("a CrowdStrike readback cannot resume an interrupted replacement upload after access is revoked", async () => {
+  const { f, prepare, inbox, uploads, jobs } =
+    await crowdstrikePublicationFixture();
+  f.state.mediaType = scannerMedia;
+  f.state.catalogHeaders[scopeHeader] = "workspace";
+  inbox.interruptUpload = false;
+  inbox.status = "failed";
+  expect((await (await prepare()).publish()).privateJob?.status).toBe("failed");
+  delete f.state.catalogHeaders[privateProvidersHeader];
+  const readback = await prepare();
+  f.state.catalogHeaders[privateProvidersHeader] = "crowdstrike";
+  inbox.interruptUpload = true;
+  await expect((await prepare()).publish()).rejects.toThrow(
+    "Interrupted private upload",
+  );
+  delete f.state.catalogHeaders[privateProvidersHeader];
+  await expect(readback.publish()).rejects.toThrow(/unavailable/);
+  expect(uploads).toHaveLength(2);
+  expect(jobs).toHaveLength(1);
+});
+
+const tenableReport = {
+  ...tenableSelection,
+  repository_url: exampleRepository,
+  findings: [tenableFinding],
+};
+test(`Tenable uses the verified enterprise remote for stored rows after the file is removed`, async () => {
+  const url = "https://git.example.com/Org/Repo";
+  const cloud = await fixture({ ...tenableReport, repository_url: url }, url);
+  cloud.state.mediaType = scannerMedia;
+  cloud.state.catalogHeaders[scopeHeader] = "personal";
+  await using local = await storedPublicationFixture(cloud);
+  const { repository, deps } = local;
+  const prepared = await prepareLocalExternalImport(
+    cloud.file,
+    { ...options, provider: "tenable", repository, sourceRepositoryUrl: url },
+    deps,
+  );
+  await prepared.import();
+  const [row] = await listLocalExternalFindings({ repository }, deps);
+  const selection = {
+    repository,
+    findings: [{ id: row!.id, version: row!.version }],
+  };
+  await rm(cloud.file);
+
+  cloud.state.repositoryUrl = "https://git.example.com/Org/Another";
+  await expect(local.prepare(selection)).rejects.toThrow(/repository/i);
+  cloud.state.repositoryUrl = url.toLowerCase();
+  await expect(
+    prepareStoredFindingsPublication(selection, options, {
+      ...deps,
+      sourceRepositories: [{ url, platform: "gitlab" }],
+    }),
+  ).rejects.toThrow(/repository/i);
+  expect(cloud.posts).toHaveLength(0);
+  const group = await local.group(selection);
+  expect((await group.publish(group.reviewId)).verified).toBe(1);
+  expect(cloud.reports.get(row!.sourceFindingId)?.evidence.source_data).toEqual(
+    row!.evidence.source_data,
+  );
+});
+
+test(`Tenable requires workspace enrollment and uploads the reviewed native evidence`, async () => {
+  const { f, inbox, uploads, jobs, prepareFile } = await privateUploadFixture(
+    tenableReport,
+    "tenable",
+    exampleRepository,
+  );
+  const prepare = () => prepareFile({ sourceRepositoryUrl: exampleRepository });
+  f.state.mediaType = scannerMedia;
+  f.state.catalogHeaders = { [scopeHeader]: "workspace" };
+  await expect(prepare()).rejects.toThrow("unavailable");
+  expect(f.posts).toHaveLength(0);
+  expect(uploads).toHaveLength(0);
+  f.state.catalogHeaders[privateProvidersHeader] = "tenable";
+  inbox.interruptUpload = false;
+  const prepared = await prepare();
+  expect((await prepared.publish()).privateJob?.status).toBe("completed");
+  expect(jobs[0]).toMatchObject({
+    source: { provider: "tenable" },
+    input: { format: "security.findings.v1" },
+  });
+  expect(
+    JSON.parse(uploads[0]!.bytes).findings[0].evidence.source_data.finding,
+  ).toEqual(tenableFinding);
 });

@@ -12,6 +12,7 @@ export const actionPackagePath = "github-action/package.json";
 export const actionLockPath = "github-action/package-lock.json";
 export const citationPath = "CITATION.cff";
 export const exampleWorkflowPath = "examples/github-actions/codex-security.yml";
+const azurePipelinePath = "examples/azure-pipelines/azure-pipelines.yml";
 export const notesPath = ".github/release-notes.md";
 export const statePath = ".github/release-pr-state.json";
 const packagePaths = [packagePath, actionPackagePath, actionLockPath];
@@ -19,10 +20,38 @@ const templatePath = ".github/PULL_REQUEST_TEMPLATE.md";
 const sectionIds = ["highlights", "upgrades"];
 const releaseBranchPrefix = "release/next-";
 const conventionalTitle = /^([a-z][a-z0-9-]*)(?:\(([^)]*)\))?(!)?: (.+)$/u;
-const citationVersionPattern =
-  /^(version:[ \t]+)(["']?)[0-9]+\.[0-9]+\.[0-9]+\2(?=[ \t]*(?:#[^\r\n]*)?\r?$)/gmu;
-const exampleVersionPattern =
-  /^([ \t]*CODEX_SECURITY_VERSION:[ \t]*)(["']?)[0-9]+\.[0-9]+\.[0-9]+\2(?=[ \t]*(?:#[^\r\n]*)?\r?$)/gmu;
+const yamlPins = [
+  {
+    path: exampleWorkflowPath,
+    field: "exampleWorkflowText",
+    pattern:
+      /^([ \t]*CODEX_SECURITY_VERSION:[ \t]*)(["']?)[0-9]+\.[0-9]+\.[0-9]+\2(?=[ \t]*(?:#[^\r\n]*)?\r?$)/gmu,
+    label: "GitHub Actions example CLI",
+    edited: "GitHub Actions example edits beyond its CLI version",
+  },
+  {
+    path: azurePipelinePath,
+    field: "azurePipelineText",
+    pattern:
+      /^([ \t]*codexSecurityVersion:[ \t]*)(["']?)[0-9]+\.[0-9]+\.[0-9]+\2(?=[ \t]*(?:#[^\r\n]*)?\r?$)/gmu,
+    label: "Azure Pipelines example CLI",
+    edited: "Azure Pipelines example edits beyond its CLI version",
+  },
+  {
+    path: citationPath,
+    field: "citationText",
+    pattern:
+      /^(version:[ \t]+)(["']?)[0-9]+\.[0-9]+\.[0-9]+\2(?=[ \t]*(?:#[^\r\n]*)?\r?$)/gmu,
+    label: "citation",
+    edited: "citation edits beyond its version",
+  },
+];
+const releasePaths = new Set([
+  ...packagePaths,
+  ...yamlPins.map(({ path }) => path),
+  notesPath,
+  statePath,
+]);
 
 function isReleaseTitle(title) {
   const [, type, scope] = conventionalTitle.exec(title) ?? [];
@@ -256,21 +285,10 @@ export function createReleasePlan(history, previous = null) {
       version,
     );
   }
-  if (history.exampleWorkflowText != null) {
-    files[exampleWorkflowPath] = updateYamlVersion(
-      history.exampleWorkflowText,
-      version,
-      exampleVersionPattern,
-      "GitHub Actions example CLI",
-    );
-  }
-  if (history.citationText != null) {
-    files[citationPath] = updateYamlVersion(
-      history.citationText,
-      version,
-      citationVersionPattern,
-      "citation",
-    );
+  for (const { path, field, pattern, label } of yamlPins) {
+    const text = history[field];
+    if (text != null)
+      files[path] = updateYamlVersion(text, version, pattern, label);
   }
   return {
     baseVersion,
@@ -392,6 +410,7 @@ export async function readReleaseHistory(repo, mainSha, github) {
     actionLockText: repo.readFile(mainSha, actionLockPath),
     citationText: repo.readFile(mainSha, citationPath),
     exampleWorkflowText: repo.readFile(mainSha, exampleWorkflowPath),
+    azurePipelineText: repo.readFile(mainSha, azurePipelinePath),
     changes: [...changes.values()],
   };
 }
@@ -403,18 +422,7 @@ function readReleaseBranch(repo, mainSha, headSha) {
     .git("diff", "--no-renames", "--name-only", "-z", mergeBase, headSha)
     .split("\0")
     .filter(Boolean);
-  if (
-    paths.some(
-      (path) =>
-        ![
-          ...packagePaths,
-          citationPath,
-          exampleWorkflowPath,
-          notesPath,
-          statePath,
-        ].includes(path),
-    )
-  ) {
+  if (paths.some((path) => !releasePaths.has(path))) {
     return {
       holdReason:
         "The release branch has other file edits. Preserve or merge them before running the updater.",
@@ -436,14 +444,7 @@ function readReleaseBranch(repo, mainSha, headSha) {
       };
     }
   }
-  for (const [path, pattern, edited] of [
-    [
-      exampleWorkflowPath,
-      exampleVersionPattern,
-      "GitHub Actions example edits beyond its CLI version",
-    ],
-    [citationPath, citationVersionPattern, "citation edits beyond its version"],
-  ]) {
+  for (const { path, pattern, edited } of yamlPins) {
     const original = repo.readFile(mergeBase, path)?.replace(pattern, "$1$2$2");
     const branch = repo.readFile(headSha, path)?.replace(pattern, "$1$2$2");
     if (original !== branch) {
@@ -551,22 +552,6 @@ function conflictingReleaseReason(openPulls, pullNumber, branch, repository) {
   return null;
 }
 
-function releaseHoldReason(openPulls, pullNumber, branch, repository) {
-  const conflict = conflictingReleaseReason(
-    openPulls,
-    pullNumber,
-    branch,
-    repository,
-  );
-  if (conflict) return conflict;
-  const current = openPulls.find(
-    (candidate) => candidate.number === pullNumber,
-  );
-  return pullNumber === undefined
-    ? null
-    : pullHoldReason(current, branch, repository);
-}
-
 function nextCursor({ hasNextPage, endCursor }) {
   if (!hasNextPage) return null;
   if (!endCursor)
@@ -662,18 +647,9 @@ async function ensurePullRequest(
   pull,
   template,
   headSha,
-  currentPulls,
   previousSha,
   waitForHead,
 ) {
-  const holdReason = releaseHoldReason(
-    currentPulls ?? (await github.list("pulls?state=open&per_page=100")),
-    pull?.number,
-    plan.branch,
-    github.repository,
-  );
-  if (holdReason)
-    return { action: "held", reason: holdReason, reviewRequested: false };
   if (pull) {
     pull = await github.request("GET", `pulls/${pull.number}`);
     const reason = pullHoldReason(pull, plan.branch, github.repository);
@@ -752,23 +728,31 @@ export async function reconcileReleasePullRequest({
   dryRun = true,
   waitForHead = delay,
 }) {
+  const listOpenPulls = () => github.list("pulls?state=open&per_page=100");
   // Rebuild the plan only when main or the proposal actually moves.
   for (;;) {
     const mainSha = await branchHead(github, "main");
     const history = await readReleaseHistory(repo, mainSha, github);
     const branch = `${releaseBranchPrefix}${history.baseVersion}`;
-    const openPulls = await github.list("pulls?state=open&per_page=100");
+    const openPulls = await listOpenPulls();
     const pull = openPulls.find(
       (candidate) =>
         candidate.head.ref === branch &&
         candidate.head.repo?.full_name === github.repository,
     );
-    let holdReason = releaseHoldReason(
-      openPulls,
-      pull?.number,
-      branch,
-      github.repository,
-    );
+    function releaseHoldReason(pulls) {
+      const number = pull?.number;
+      const conflict = conflictingReleaseReason(
+        pulls,
+        number,
+        branch,
+        github.repository,
+      );
+      if (conflict || number === undefined) return conflict;
+      const current = pulls.find((candidate) => candidate.number === number);
+      return pullHoldReason(current, branch, github.repository);
+    }
+    let holdReason = releaseHoldReason(openPulls);
     if (!holdReason && !pull) {
       const previousPulls = await github.list(
         `pulls?state=closed&head=${encodeURIComponent(`${github.owner}:${branch}`)}&per_page=100`,
@@ -807,7 +791,6 @@ export async function reconcileReleasePullRequest({
       };
 
     let commitSha = headSha;
-    let currentPulls;
     if (branchChanged) {
       if ((await branchHead(github, "main")) !== mainSha) continue;
       const tree = await github.request("POST", "git/trees", {
@@ -825,13 +808,7 @@ export async function reconcileReleasePullRequest({
         parents: [...new Set([headSha, mainSha].filter(Boolean))],
       });
       if ((await branchHead(github, "main")) !== mainSha) continue;
-      currentPulls = await github.list("pulls?state=open&per_page=100");
-      const holdReason = releaseHoldReason(
-        currentPulls,
-        pull?.number,
-        plan.branch,
-        github.repository,
-      );
+      const holdReason = releaseHoldReason(await listOpenPulls());
       if (holdReason)
         return { action: "held", reason: holdReason, dryRun, plan };
       try {
@@ -857,16 +834,23 @@ export async function reconcileReleasePullRequest({
       commitSha = commit.sha;
     }
     if ((await branchHead(github, plan.branch)) !== commitSha) continue;
-    const publication = await ensurePullRequest(
-      github,
-      plan,
-      pull,
-      repo.readFile(mainSha, templatePath),
-      commitSha,
-      pull ? currentPulls : undefined,
-      pull && branchChanged ? headSha : null,
-      waitForHead,
-    );
+    const template = repo.readFile(mainSha, templatePath);
+    // An existing PR was already checked just before updating its branch.
+    const updatedPullBranch = pull && branchChanged;
+    const reason = updatedPullBranch
+      ? null
+      : releaseHoldReason(await listOpenPulls());
+    const publication = reason
+      ? { action: "held", reason, reviewRequested: false }
+      : await ensurePullRequest(
+          github,
+          plan,
+          pull,
+          template,
+          commitSha,
+          updatedPullBranch ? headSha : null,
+          waitForHead,
+        );
     return {
       action: !pull ? "created" : changed ? "updated" : "unchanged",
       dryRun,

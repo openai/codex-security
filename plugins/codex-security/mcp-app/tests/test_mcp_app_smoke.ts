@@ -1,8 +1,13 @@
+import { fixtureGit, gitFixtureEnv } from "./support/git-fixture.mjs";
 import { continuumAssessmentVersion } from "../src/standalone-validation.ts";
 import { finding, workerDraft } from "./scan-draft-fixture.ts";
+import {
+  helpersPath,
+  installedPlugin as pluginRoot,
+  serverPath,
+} from "./support/commands.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { readJson, writeJson } from "./support/json.ts";
-import { gitText } from "../scripts/git.mjs";
 import { assertNoError } from "./assertions.ts";
 import { startRpcServer } from "./support/rpc-server.ts";
 import { readOnlyParentSandboxState } from "./sandbox-state.ts";
@@ -11,7 +16,6 @@ import { execFileSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
-  chmod,
   mkdir,
   readFile,
   realpath,
@@ -39,20 +43,13 @@ const choice = {
     { label: "Cancel", description: "Stop scan." },
   ],
 };
-const continuationQuestion = {
-  name: "request_codex_security_user_input",
-  arguments: { questions: [choice] },
-};
+const requestInput = "request_codex_security_user_input";
 
 const mcpAppRoot = path.resolve(import.meta.dirname, "..");
 const sdkRoot = path.resolve(mcpAppRoot, "../../../sdk/typescript");
 const includesSdkValidation =
   existsSync(path.join(sdkRoot, "src/plugin-validation.ts")) &&
   existsSync(path.join(sdkRoot, "node_modules"));
-const pluginRoot = process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT
-  ? path.resolve(process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT)
-  : path.join(sdkRoot, "_bundled_plugin");
-const serverPath = path.join(pluginRoot, "mcp", "server.mjs");
 
 const windows = process.platform === "win32";
 const startDeep = "start_codex_security_deep_scan";
@@ -231,6 +228,7 @@ test("the packaged stdio configuration forwards credentials, runtime paths and s
     "codex-security"
   ];
   assert.equal(config.command, "./scripts/launch_codex_security_mcp");
+  assert.equal(path.resolve(pluginRoot, config.cwd ?? "."), pluginRoot);
   assert.deepEqual(config.args, ["--stdio"]);
   assert.equal(config.tool_timeout_sec, 349_200);
   const forwardedEnvironment = new Set(config.env_vars);
@@ -270,15 +268,14 @@ test("the packaged stdio configuration forwards credentials, runtime paths and s
       "AWS_CONTAINER_CREDENTIALS_FULL_URI",
       "AWS_CONTAINER_AUTHORIZATION_TOKEN",
       "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-      "PYTHON",
-      "PYTHONUTF8",
-      "CODEX_SECURITY_PYTHON_COMMAND",
       "CODEX_SECURITY_GIT",
       "CODEX_SECURITY_KNOWLEDGE_BASE",
       "CODEX_SECURITY_EXCLUDE_PATHS",
+      "CODEX_SECURITY_LITERAL_EXCLUSIONS",
       "CODEX_SECURITY_CONFIG_PATH",
       "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
       "CODEX_SECURITY_SCAN_DIR",
+      "CODEX_SECURITY_POLICY_BASE",
       "CODEX_SECURITY_PLUGIN_ROOT",
       "CODEX_SECURITY_REPOSITORY",
       "CODEX_SECURITY_SCAN_ROOT",
@@ -298,9 +295,8 @@ test("the packaged stdio configuration forwards credentials, runtime paths and s
   );
 });
 
-test("the stdio catalog grants only the intended model and app capabilities", async (t) => {
-  const { stateDir, connect } = await fixture(t);
-  const { initialized, listTools } = await connect();
+test("the managed launcher exposes the intended stdio catalog without a system runtime", async (t) => {
+  const { initialized, listTools, read, stateDir } = await managedLauncher(t);
   assert.equal(initialized.serverInfo.name, "codex-security");
   assert.equal(initialized.serverInfo.title, "Daybreak");
   assert.equal(
@@ -323,11 +319,14 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     assert.ok(entry, "Missing MCP tool " + name);
     return entry;
   }
+  assert.notEqual(tool(listGlobalFindings).title, tool(listFindings).title);
   const fields = (name: string) => tool(name).inputSchema.properties;
   const description = (name: string) => tool(name).description;
   const roles = {
     model: [
       daybreak,
+      getContext,
+      requestInput,
       startPromptOnly,
       startStandard,
       updateContext,
@@ -351,6 +350,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
       "inspect_codex_security_target",
       startScan,
       "cancel_codex_security_scan_from_app",
+      "mark_codex_security_scan_handoff_delivered",
       claimDelivery,
       "release_codex_security_scan_handoff_delivery",
       attachThread,
@@ -360,6 +360,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
       "request_codex_security_finding_remediation_action",
       "claim_codex_security_finding_remediation_resend",
       "release_codex_security_finding_remediation_claim",
+      "cancel_codex_security_finding_remediation_request",
       "mark_codex_security_finding_remediation_delivered",
       "export_codex_security_findings",
       listFindings,
@@ -369,11 +370,13 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     for (const name of names)
       assert.deepEqual(tool(name)._meta.ui.visibility, [role], name);
   }
-  assert.deepEqual(tool("inspect_codex_security_setup")._meta.ui.visibility, [
-    "app",
-    "model",
-  ]);
-  assert.ok(tool(getContext)._meta.ui.visibility.includes("model"));
+  for (const name of [
+    "inspect_codex_security_setup",
+    "list_codex_security_finding_updates",
+  ]) {
+    assert.deepEqual(tool(name)._meta.ui.visibility, ["app", "model"], name);
+    assert.equal(tool(name).annotations.readOnlyHint, true, name);
+  }
   const retiredTools = [
     "await_codex_security_scan_start",
     "get_codex_security_setup_preference",
@@ -397,6 +400,10 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     code: "ENOENT",
   });
 
+  assert.deepEqual(await read(requestInput, { questions: [choice] }), {
+    status: "unavailable",
+  });
+
   for (const name of [
     listScans,
     listGlobalFindings,
@@ -406,8 +413,13 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     for (const field of ["query", "limit", "offset"])
       assert.ok(fields(name)[field], name + "." + field);
   }
-  for (const name of [listGlobalFindings, listFindings])
+  for (const name of [listGlobalFindings, listFindings, triage])
     assert.deepEqual(fields(name).status.enum, ["open", "closed"]);
+  assert.deepEqual(fields(triage).closeReason.enum, [
+    "already_fixed",
+    "wont_fix",
+    "false_positive",
+  ]);
   assert.deepEqual(fields(listScans).status.enum, [
     "running",
     "complete",
@@ -432,6 +444,15 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     "standard",
     "deep",
   ]);
+  const requestAction = "request_codex_security_finding_remediation_action";
+  assert.deepEqual(fields(requestAction).action.enum, ["apply", "verify"]);
+  for (const name of [requestAction, setRemediation]) {
+    for (const key of ["occurrenceId", "requestId", "actionToken"]) {
+      assert.deepEqual(fields(name)[key], fields(requestRemediation)[key]);
+      assert.ok(tool(name).inputSchema.required.includes(key));
+    }
+    assert.ok(tool(name).inputSchema.required.includes("expectedVersion"));
+  }
   assert.deepEqual(fields(setRemediation).state.enum, [
     "generated",
     "applied",
@@ -458,9 +479,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     tool("update_codex_security_scan_context_from_app").inputSchema.required,
     ["scanId", "userContext"],
   );
-  assert.deepEqual(tool(continuationQuestion.name).inputSchema.required, [
-    "questions",
-  ]);
+  assert.deepEqual(tool(requestInput).inputSchema.required, ["questions"]);
   assert.deepEqual(tool(startStandard).inputSchema.required, ["targetPath"]);
   assert.deepEqual(tool(startScan).inputSchema.required, ["sessionId"]);
   const recover = "recover_codex_security_scan_results";
@@ -468,6 +487,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     listScans,
     listGlobalFindings,
     listRepositories,
+    requestInput,
     daybreak,
   ])
     assert.equal(tool(name).annotations.readOnlyHint, true, name);
@@ -475,7 +495,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     assert.equal(tool(name).annotations.readOnlyHint, false, name);
   for (const name of [recover, startDeep, cancelScan])
     assert.equal(tool(name).annotations.idempotentHint, true, name);
-  for (const name of [openWorkspace, startScan, setRemediation])
+  for (const name of [openWorkspace, startScan, setRemediation, requestInput])
     assert.equal(tool(name).annotations.idempotentHint, false, name);
   for (const name of [recover, cancelScan, failScan])
     assert.equal(tool(name).annotations.destructiveHint, true, name);
@@ -621,6 +641,10 @@ test("Daybreak access is derived only from the current host request", async (t) 
     assert.deepEqual(structuredContent.programs, []);
   }
 
+  const inconsistent = await access({ status: "not_granted" });
+  assert.equal(inconsistent.structuredContent.status, "unknown");
+  assert.doesNotMatch(inconsistent.content[0].text, /may not be displayable/);
+
   const stale = await access({ stale: true });
   assert.deepEqual(stale.structuredContent, {
     schemaVersion: 1,
@@ -661,7 +685,7 @@ test("form elicitation returns the caller's answers and logs failures without th
   const seen = new Set();
   async function ask(questions = [choice]) {
     const id = server.begin({
-      name: continuationQuestion.name,
+      name: requestInput,
       arguments: { questions },
     });
     const prompt = await server.waitForMessage(
@@ -725,7 +749,7 @@ test("form elicitation returns the caller's answers and logs failures without th
   });
   assert.deepEqual(await result(), { status: "accepted", answers });
   await server.reject(
-    continuationQuestion.name,
+    requestInput,
     {
       questions: [
         { ...choice, options: [choice.options[0], choice.options[0]] },
@@ -747,28 +771,49 @@ test("form elicitation returns the caller's answers and logs failures without th
     server.sendResponse(prompt.id, reply);
     assert.deepEqual(await result(), { status });
   }
-  const failed = await ask();
-  assert.ok(failed.prompt.params.message.startsWith(choice.question));
-  server.sendError(failed.prompt.id, -32603, "Fixture elicitation failure");
+  const { params: invalid } = await server.waitForMessage(
+    (m) =>
+      m.method === "notifications/message" &&
+      m.params.data.event === "elicitation_failed" &&
+      m.params.data.error?.name === "Error",
+  );
+  assert.match(
+    invalid.data.error.message,
+    /did not contain structured answers/,
+  );
+
+  const question = 'Review "sample"\nnow?';
+  const failed = await ask([{ ...choice, question }]);
+  assert.ok(failed.prompt.params.message.startsWith(question));
+  server.sendError(
+    failed.prompt.id,
+    -32098,
+    "Cancelled by host. Cannot answer " +
+      question +
+      " or " +
+      JSON.stringify(question) +
+      " with Continue",
+  );
   assert.deepEqual(await failed.result(), { status: "unavailable" });
   const { params: log } = await server.waitForMessage(
     (m) =>
       m.method === "notifications/message" &&
-      m.params.data.error?.message?.includes("Fixture elicitation failure"),
+      m.params.data.error?.code === -32098,
   );
   assert.equal(log.data.event, "elicitation_failed");
   assert.equal(log.level, "warning");
   assert.equal(log.logger, "codex-security.user-input");
-  assert.match(log.data.error.message, /Fixture elicitation failure/);
+  assert.equal(log.data.error.name, "McpError");
+  assert.match(log.data.error.message, /Cancelled by host\. Cannot answer/);
+  assert.ok(!log.data.error.message.includes("Continue"));
   assert.equal(log.data.error.stack, undefined);
-  assert.ok(!JSON.stringify(log.data).includes(choice.question));
+  assert.ok(!JSON.stringify(log.data).includes("sample"));
 });
-test("the packaged launcher starts without a system runtime and finds Python installed later", async (t) => {
-  const { root: emptyPath, connect } = await fixture(t);
+async function managedLauncher(t: TestContext) {
+  const { root: emptyPath, stateDir, connect } = await fixture(t);
   const launcherPath = path.join(
     pluginRoot,
-    "scripts",
-    "launch_codex_security_mcp",
+    "scripts/launch_codex_security_mcp",
   );
   if (!windows) {
     const bundledNodePath = path.join(
@@ -801,66 +846,133 @@ test("the packaged launcher starts without a system runtime and finds Python ins
       CODEX_ELECTRON_RESOURCES_PATH: undefined,
       CODEX_MCP_NODE_PATH: windows ? process.execPath : undefined,
       CODEX_SECURITY_TEST_NODE: process.execPath,
-      PYTHON: undefined,
-      CODEX_SECURITY_PYTHON_COMMAND: undefined,
       PATH: emptyPath,
       XDG_CACHE_HOME: emptyPath,
     },
   });
-  const input = await server.read(
-    continuationQuestion.name,
-    continuationQuestion.arguments,
-  );
-  assert.deepEqual(input, { status: "unavailable" });
-  if (windows) return;
-  assert.equal(
-    await readFile(path.join(emptyPath, "bundled-node-used"), "utf8"),
-    "bundled",
-  );
-  const bundledPythonPath = path.join(
-    emptyPath,
-    "codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3",
-  );
-  await mkdir(path.dirname(bundledPythonPath), { recursive: true });
-  await writeFile(
-    bundledPythonPath,
-    "#!/bin/sh\necho late-managed-python >&2\nexit 1\n",
-    { mode: 0o755 },
-  );
+  if (!windows)
+    assert.equal(
+      await readFile(path.join(emptyPath, "bundled-node-used"), "utf8"),
+      "bundled",
+    );
+  return { ...server, stateDir };
+}
+
+test("the bundled app lists, renames and updates a saved scan with an empty PATH", async (t) => {
+  const { root, stateDir, connect } = await fixture(t);
+  const command = "rename_codex_security_scan";
+  const scanId = randomUUID();
+  const env = {
+    PATH: "",
+  };
+  await mkdir(stateDir);
+  const server = await connect({ env });
+  assert.deepEqual(await server.read(listScans), { scans: [] });
+  assert.deepEqual((await server.read(listRepositories)).repositories, []);
+  assert.deepEqual((await server.read(listGlobalFindings)).findings, []);
   await server.reject(
-    "inspect_codex_security_target",
-    { targetPath: emptyPath },
-    /late-managed-python/,
+    command,
+    { scanId, name: "" },
+    /^Codex Security scan not found\.$/,
   );
+  withDatabase(stateDir, (db) => {
+    db.exec(
+      "INSERT INTO workspaces (id,created_at,updated_at) VALUES ('w','created','updated')",
+    );
+    db.prepare(
+      `
+      INSERT INTO scans (id, workspace_id, target_path, target_revision, scope, mode,
+                         scan_dir, status, phase, started_at, created_at, updated_at)
+      VALUES (?, 'w', '/repo', 'r', '.', 'standard', '/scan', 'complete',
+              'reporting', 'started', 'created', 'updated')
+    `,
+    ).run(scanId);
+    db.prepare(
+      "INSERT INTO scan_progress(scan_id,updated_at) VALUES (?, 'updated')",
+    ).run(scanId);
+  });
+  const renamed = await server.call(command, {
+    scanId,
+    name: "--audit=λ\0\ud800\u0085",
+  });
+  const name = "--audit=λ\0\ufffd";
+  assert.equal(renamed.content[0].text, "Renamed the scan.");
+  assert.deepEqual(renamed.structuredContent, { scanId, name });
+  const page = await server.read(listScans, { sort: "started_desc", limit: 1 });
+  assert.equal(page.total, 1);
+  assert.equal(page.scans[0].name, name);
+  assert.deepEqual(
+    (await server.read(listFindings, { scanId })).findingsPage.findings,
+    [],
+  );
+  const matches = await server.read(listScans, {
+    query: "--AUDIT=Λ",
+    sort: "name_asc",
+    limit: 1,
+  });
+  assert.deepEqual(matches, page);
+  await server.reject(
+    command,
+    { scanId, name: "\u001c " },
+    /^Scan name cannot be empty\.$/,
+  );
+  const alternate = await connect({
+    env: { ...env, CODEX_SECURITY_PLUGIN_ROOT: root },
+  });
+  await alternate.reject(
+    command,
+    { scanId, name: "other" },
+    /Cannot find module.*helpers\.mjs/i,
+  );
+  await alternate.reject(listScans, {}, /Cannot find module.*helpers\.mjs/i);
+  const handoffClaimToken = randomUUID();
+  withDatabase(stateDir, (db) => {
+    db.prepare(
+      "UPDATE scans SET status='running', phase='preflight', handoff_claim_token=? WHERE id=?",
+    ).run(handoffClaimToken, scanId);
+  });
+  const progress = { scanId, handoffClaimToken, phase: "discovery" };
+  await alternate.reject(
+    updateProgress,
+    progress,
+    /Cannot find module.*helpers\.mjs/i,
+  );
+  assert.equal(
+    (await server.read(updateProgress, progress)).scan.progress.phase,
+    "discovery",
+  );
+  withDatabase(stateDir, (db) => {
+    const row = db
+      .prepare("SELECT hex(name) AS bytes FROM scans WHERE id = ?")
+      .get(scanId);
+    assert.equal(row?.bytes, Buffer.from(name).toString("hex").toUpperCase());
+  });
 });
 
-test("Python spawn errors distinguish missing and inaccessible executables and a broken stdin pipe is recoverable", async (t) => {
+test("missing or broken helpers report their cause and a broken stdin pipe is recoverable", async (t) => {
   const { root, connect } = await fixture(t);
-  const python = path.join(root, "python");
-  const server = await connect({
-    env: { PYTHON: python, CODEX_SECURITY_PYTHON_COMMAND: undefined },
-  });
+  const helper = path.join(root, "mcp/helpers.mjs");
+  await mkdir(path.dirname(helper), { recursive: true });
+  const server = await connect({ env: { CODEX_SECURITY_PLUGIN_ROOT: root } });
   const inspect = async (pattern: RegExp) => {
     const result = await server.reject(
-      "inspect_codex_security_target",
-      { targetPath: root },
+      "inspect_codex_security_setup",
+      {
+        targetPath: root,
+        scope: ".",
+        mode: "diff",
+        diffTarget: { kind: "working_tree" },
+      },
       pattern,
     );
     return result.content[0].text;
   };
-  const missingText = await inspect(/ENOENT/);
-  assert.ok(missingText.includes(`spawn ${python} ENOENT`), missingText);
-  assert.match(missingText, /could not start its Python 3 helper/);
-  assert.match(missingText, /bundled Python runtime/);
-  assert.match(missingText, /set the PYTHON environment variable/);
-
-  if (!windows) {
-    await writeFile(python, "#!/bin/sh\nexit 43\n", { mode: 0o600 });
-    const deniedText = await inspect(/EACCES/);
-    assert.ok(deniedText.includes(`spawn ${python} EACCES`), deniedText);
-    assert.doesNotMatch(deniedText, /Reinstall or update/);
-
-    await chmod(python, 0o755);
+  const missingText = await inspect(/Cannot find module/i);
+  assert.match(missingText, /helpers\.mjs/);
+  await writeFile(helper, 'throw new Error("Synthetic helper failure")');
+  await inspect(/Synthetic helper failure/);
+  {
+    await writeFile(helper, "process.exit(43);");
     await server.reject(
       updateContext,
       { scanId: randomUUID(), userContext: "x".repeat(2 * 1024 * 1024) },
@@ -870,6 +982,100 @@ test("Python spawn errors distinguish missing and inaccessible executables and a
     await server.listTools();
   }
 });
+
+test(
+  "the bundled app inspects and submits setup with an empty PATH",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { root, stateDir, repository, connect } = await fixture(t);
+    const targetPath = await repository();
+    const server = await connect({
+      env: {
+        CODEX_SECURITY_GIT: "/usr/bin/git",
+        PATH: "",
+        CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: path.join(root, "settings.toml"),
+      },
+    });
+    const { target } = await server.read("inspect_codex_security_target", {
+      targetPath,
+    });
+    assert.equal(target.targetPath, targetPath);
+    const setup = { targetPath, mode: "deep", scope: "." };
+    await writeFile(
+      path.join(root, "settings.toml"),
+      "[deep_scan]\nsubagents = 0\n",
+    );
+    const inspected = await server.read("inspect_codex_security_setup", setup);
+    assert.equal(inspected.setup.deepScanConfig.sources.workers, "default");
+    assert.equal(inspected.setup.deepScanConfig.sources.subagents, "legacy");
+    assert.equal(inspected.setup.deepScanConfig.settings.subagents, 0);
+    const checkout = await repository("git");
+    const git = (...args: string[]) =>
+      execFileSync("/usr/bin/git", args, {
+        cwd: checkout,
+        env: gitFixtureEnv(),
+      });
+    git("init", "-q");
+    git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "--no-gpg-sign",
+      "--allow-empty",
+      "-qm",
+      "initial",
+    );
+    const diff = await server.read("inspect_codex_security_setup", {
+      targetPath: checkout,
+      mode: "diff",
+      scope: ".",
+      diffTarget: { kind: "working_tree" },
+    });
+    assert.match(
+      diff.setup.diffTarget.contentDigest,
+      /^codex-security-snapshot/,
+    );
+    await assert.rejects(readFile(path.join(stateDir, "workbench.sqlite3")), {
+      code: "ENOENT",
+    });
+    const userContext = "--data\nprivate context";
+    const { workspace } = await server.read(
+      openWorkspace,
+      { targetPath, userContext },
+      owner,
+    );
+    assert.equal(workspace.userContext, userContext);
+    const session = { sessionId: workspace.id };
+    const saved = await server.read(submitSetup, {
+      ...setup,
+      ...session,
+      userContext,
+    });
+    assert.deepEqual(
+      saved.workspace.deepScanConfig,
+      inspected.setup.deepScanConfig,
+    );
+    assert.deepEqual(
+      (await server.read(openWorkspace, session, owner)).workspace,
+      saved.workspace,
+    );
+    const pending = await server.read(
+      "start_codex_security_scan",
+      session,
+      owner,
+    );
+    assert.equal(pending.workspace.results.handoffStatus, "pending");
+    const args = { targetPath, userContext };
+    const started = await server.read(startStandard, args, other);
+    assert.equal(started.startDisposition, "created");
+    const joined = await server.read(startStandard, args, other);
+    assert.equal(joined.startDisposition, "joined");
+    assert.equal(joined.scanId, started.scanId);
+    assert.equal(joined.handoffClaimToken, started.handoffClaimToken);
+  },
+);
 
 test("workspace setup, prompt launch and inventory preserve literal scope and target paths", async (t) => {
   const { root, connect } = await fixture(t);
@@ -888,10 +1094,10 @@ test("workspace setup, prompt launch and inventory preserve literal scope and ta
   }
   for (const name of new Set([scope, "-sub", " component", "component"])) {
     await mkdir(path.join(targetPath, name));
-    await writeFile(path.join(targetPath, name, "source.py"), "pass\n");
+    await writeFile(path.join(targetPath, name, "source.py"), "export {};\n");
   }
   await writeFile(path.join(targetPath, "SECURITY.md"), "Review this scope.");
-  await writeFile(path.join(targetPath, "outside.py"), "pass\n");
+  await writeFile(path.join(targetPath, "outside.py"), "export {};\n");
   const userContext = "--data\nUnicode Ä 日本語";
   const inspected = await server.read("inspect_codex_security_target", {
     targetPath: windows ? targetPath : alias,
@@ -952,7 +1158,7 @@ test("workspace setup, prompt launch and inventory preserve literal scope and ta
   }
   const inventoryPath = path.join(root, "in_scope_files.txt");
   execFileSync(process.execPath, [
-    path.join(pluginRoot, "mcp", "helpers.mjs"),
+    helpersPath,
     "generate-in-scope-files",
     "--repo",
     canonicalTarget,
@@ -1256,10 +1462,8 @@ test("diff setup resolves the commit and rejects a nested checkout as the reposi
   const { connect, repository } = await fixture(t);
   const { call, read, reject } = await connect();
   const gitTarget = await repository();
-  const git = (...args: string[]) => gitText(args, { cwd: gitTarget }).trim();
+  const git = (...args: string[]) => fixtureGit(gitTarget, args);
   git("init", "-q");
-  git("config", "user.name", "Fixture");
-  git("config", "user.email", "fixture@example.com");
   async function commit(subject: string) {
     await writeFile(path.join(gitTarget, "fixture.txt"), subject);
     git("add", "fixture.txt");
@@ -1643,25 +1847,54 @@ async function completedScan(t: TestContext) {
   );
   return { ...data, scan };
 }
-test("findings exports report deferred review even with no findings", async (t) => {
+test("an empty report explains deferred review without publishing raw evidence and exports retain the count", async (t) => {
   const { server, target } = await workspaceServer(t);
-  const { scanId, handoffClaimToken } = await server.read(
+  await writeFile(
+    path.join(target, "src/fixture.py"),
+    'import paper_reader\ndef parse(header):\n    return paper_reader.read(header, language="text")\n',
+  );
+  await writeFile(
+    path.join(target, "requirements.txt"),
+    "paper-reader==1.4.0\n",
+  );
+  const { scanDir, scanId, handoffClaimToken } = await server.read(
     startStandard,
     { targetPath: target },
     owner,
   );
+  const claim = { scanId, handoffClaimToken };
+  const draft = { ...workerDraft([]), ...claim };
+  const candidateId = "document-marker";
+  const reason =
+    "src/fixture.py passes raw headers to paper-reader 1.4.0. Inspect the locked source to check whether a header can select a script evaluator.";
+  const candidate = { evidence: "synthetic reviewer input" };
   await server.call("record_codex_security_scan_draft", {
-    ...workerDraft([], {
-      reviewState: {
-        surfaces: [],
-        explicitExclusions: [],
-        deferred: [{ id: "pending", reason: "Check a background task." }],
-      },
-    }),
-    scanId,
-    handoffClaimToken,
+    ...draft,
+    complete: false,
+    reviewState: {
+      ...draft.reviewState,
+      deferred: [{ candidateId, reason, candidate }],
+    },
   });
-  await server.read(completeScan, { scanId, handoffClaimToken }, owner);
+  const limitation = `Follow up on ${candidateId}. ${reason}`;
+  await server.call("record_codex_security_scan_draft", {
+    ...draft,
+    scope: { limitations: [limitation] },
+  });
+  await server.read(completeScan, claim, owner);
+  const result = await server.read(
+    "get_codex_security_completed_scan",
+    claim,
+    owner,
+  );
+  assert.equal(result.review.deferredCount, 1);
+  assert.deepEqual(result.findings.findings, []);
+  assert.partialDeepStrictEqual(result.manifest.scan.scope, {
+    limitations: [limitation],
+  });
+  const report = await readFile(path.join(scanDir, "report.md"), "utf8");
+  assert.ok(report.includes(limitation));
+  assert.ok(!report.includes(candidate.evidence));
   for (const format of ["csv", "json", "sarif"]) {
     const result = await server.call("export_codex_security_findings", {
       scanId,
@@ -1671,6 +1904,7 @@ test("findings exports report deferred review even with no findings", async (t) 
     assert.match(result.content[0].text, /Deferred review items: 1/);
   }
 });
+
 test("native indexes filter before paging and exports point to the selected scan", async (t) => {
   const { target, server, scan, repository } = await completedScan(t);
   const { scanId, scanDir } = scan;
@@ -1866,9 +2100,14 @@ test("remediation grants one finding, exposes trusted assessment only for genera
   const projection = path.join(scanDir, "validation.json");
   const writePrivate = (file: string, value: object) =>
     writeFile(file, JSON.stringify(value), { mode: 0o600 });
-  const save = (record: object) =>
+  assert.equal(typeof results.sealManifestDigest, "string");
+  const save = (
+    record: object,
+    sealManifestDigest = results.sealManifestDigest,
+  ) =>
     writePrivate(configFile + ".result", {
       schemaVersion: continuumAssessmentVersion,
+      sealManifestDigest,
       configuration,
       repositoryPath: results.targetPath,
       result: { provider: "continuum" },
@@ -1889,6 +2128,14 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     items: [{ ...assessment, verdict: "EXPLOITABLE" }],
   });
 
+  const general = await call(getContext, { scanId, occurrenceId }, owner);
+  assert.equal(
+    general.structuredContent.scan.findings[0].remediationState.requestId,
+    generationRequest.requestId,
+  );
+  const reply = JSON.stringify(general).toLowerCase();
+  assert.ok(!reply.includes(generationRequest.actionToken));
+
   const baseline = await context(generationClaim);
   const original = baseline.scan.findings[0];
   assert.equal(original.occurrenceId, occurrenceId);
@@ -1907,6 +2154,11 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     claimMatch: "unknown",
     freshness: { stale: false },
   };
+  await save(assessment, "another-seal");
+  assert.equal(
+    (await context(generationClaim)).scan.findings[0].validationAssessments,
+    undefined,
+  );
   await save(assessment);
 
   const unauthorized =
@@ -1986,6 +2238,8 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     return claim;
   }
   const apply = await next("apply", 2);
+  const expired = { scanId, ...generationClaim };
+  await reject(getContext, expired, /no longer owned/, other);
   const assigned = (await context(apply)).scan.findings[0];
   assert.equal(assigned.triage.status, "open");
   assert.equal(assigned.validationAssessments, undefined);
@@ -1995,10 +2249,11 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     apply,
   );
   assert.ok(marked.actionDeliveredAt);
-  execFileSync("git", ["apply", "--no-index", "-"], {
-    cwd: target,
-    input: await readFile(savedPatchPath),
-  });
+  fixtureGit(
+    target,
+    ["apply", "--no-index", "-"],
+    await readFile(savedPatchPath),
+  );
   assert.match(
     await readFile(path.join(target, "src/a.py"), "utf8"),
     /^fixed\r?\n$/,
@@ -2028,6 +2283,11 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     statusMessage: "Synthetic validation failed during setup.",
     freshness: { stale: true, reasons: ["Synthetic stale evidence"] },
   };
+  await save(revised, "another-seal");
+  assert.equal(
+    (await context(verify)).scan.findings[0].validationAssessments,
+    undefined,
+  );
   await save(revised);
 
   const refreshed = (await context(verify)).scan.findings[0];
@@ -2078,10 +2338,7 @@ test("remediation grants one finding, exposes trusted assessment only for genera
   assert.equal(patchDigest, `sha256:${hash("sha256", latin1Patch)}`);
   const savedLatin1Patch = await readFile(latin1PatchPath);
   assert.deepEqual(savedLatin1Patch, latin1Patch);
-  execFileSync("git", ["apply", "--no-index", "-"], {
-    cwd: target,
-    input: savedLatin1Patch,
-  });
+  fixtureGit(target, ["apply", "--no-index", "-"], savedLatin1Patch);
   assert.match(await readFile(latin1Source, "latin1"), /^résolu\r?\n$/);
 });
 test("an unattached handoff requires the claim and canceling an older scan preserves the current workspace", async (t) => {
