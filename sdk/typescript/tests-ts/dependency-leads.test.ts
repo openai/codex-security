@@ -542,6 +542,58 @@ test("matches only installed copies and preserves every location for source revi
   await expect(resolveDependencies(options)).rejects.toThrow("npm:codec@1.0.0");
 });
 
+test("only an explicit null package checksum excludes a vendored crate from inventory and external sources", async () => {
+  await using tmp = await scopedTemporaryDirectory("cargo-checksum-");
+  const git = '{"package":null}';
+  const keep = [
+    ["vendor/codec", JSON.stringify({ package: "a".repeat(64) })],
+    ["vendor/missing", undefined],
+    ["vendor/trimmed", '{"files":{}}'],
+    ["vendor/malformed", '{"package":null'],
+    [
+      "vendor/invalid",
+      Buffer.from('{"files":{"\xff":""},"package":null}', "latin1"),
+    ],
+    ["vendor/wrong-type", '{"package":false}'],
+    ["vendor/excluded", git],
+    ["registry/src/index/codec", git],
+  ] as const;
+  const fork = "app/vendor/fork";
+  for (const [dir, checksum] of [...keep, [fork, "\uFEFF" + git] as const]) {
+    await writeFixture(
+      tmp.path,
+      dir + "/Cargo.toml",
+      '[package]\nname = "codec"\nversion = "1.2.0"',
+    );
+    if (checksum)
+      await writeFile(join(tmp.path, dir, ".cargo-checksum.json"), checksum);
+  }
+  const signal = new AbortController().signal;
+  const warnings: string[] = [];
+  const packages = await installedPackages({
+    repository: tmp.path,
+    excludePaths: ["vendor/excluded/.cargo-checksum.json"],
+    signal,
+    warn: (message) => warnings.push(message),
+  });
+  expect(packages).toHaveLength(1);
+  expect(packages[0]?.locations.sort()).toEqual(
+    keep.map(([dir]) => dir + "/Cargo.toml").sort(),
+  );
+  expect(warnings).toEqual([expect.stringContaining(fork + "/Cargo.toml")]);
+
+  // A dependency source can start above, at or inside the vendor directory.
+  for (const root of ["app", "app/vendor", fork]) {
+    const source = await installedPackages({
+      repository: join(tmp.path, root),
+      external: true,
+      excludePaths: [],
+      signal,
+    });
+    expect(source).toEqual([]);
+  }
+});
+
 test("keeps duplicate installations in stable order across directory and metadata reads", async () => {
   await using tmp = await scopedTemporaryDirectory("inventory-");
   const manifest = "node_modules/codec/package.json";

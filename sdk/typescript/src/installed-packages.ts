@@ -1,6 +1,6 @@
 import { isUtf8 } from "node:buffer";
 import { readdir } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { join, posix, sep } from "node:path";
 import {
   packageKey,
   releaseKey,
@@ -9,7 +9,7 @@ import {
 } from "./validation/package.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
-import { installedMetadata } from "./installed-metadata.js";
+import { installedMetadata, vendoredCrate } from "./installed-metadata.js";
 import {
   lockfileNames,
   lockfileParser,
@@ -17,7 +17,9 @@ import {
 } from "./locked-packages.js";
 import { parseProject, projectDependencies } from "./maven-project.js";
 import { withRegularInputFile } from "./prompt-files.js";
+import { asRecord } from "./record.js";
 import { isWithin } from "./trusted-executable.js";
+import { parseJson } from "./value.js";
 import { pythonVersionKey } from "./validation/python-version.js";
 
 export const mavenArchive = /\.(?:jar|war|ear|hpi|jpi)$/iu;
@@ -53,6 +55,7 @@ function isMetadataName(name: string) {
 
 interface MetadataFile {
   path: string;
+  cargoChecksum?: string;
   parse: ReturnType<typeof installedMetadata>;
   locked: boolean;
   project: boolean;
@@ -127,6 +130,14 @@ export async function installedPackages({
       encoding: process.platform === "win32" ? "utf8" : "latin1",
     }).catch(unreadable);
     signal.throwIfAborted();
+    function sibling(name: string) {
+      const path = posix.join(directory, name);
+      if (
+        !pruned(path) &&
+        entries.some((entry) => entry.name === name && entry.isFile())
+      )
+        return path;
+    }
     for (const entry of entries) {
       let name = entry.name;
       if (!entry.isDirectory() && !(entry.isFile() && isMetadataName(name)))
@@ -160,18 +171,15 @@ export async function installedPackages({
         unsupported.push(path);
         continue;
       }
-      const parse =
-        lock ?? installedMetadata(path, external ? repository : undefined);
+      // An external source can start inside a vendor tree or package cache.
+      const externalPath = external
+        ? join(repository, path).split(sep).join("/")
+        : undefined;
+      const parse = lock ?? installedMetadata(path, externalPath);
       if (!parse && !project && (external || !isMavenArtifact(path))) continue;
       // A cached POM alone is not an installed artifact.
-      if (path.endsWith(".pom")) {
-        const jar = name.slice(0, -4) + ".jar";
-        if (
-          excluded(path.slice(0, -4) + ".jar") ||
-          !entries.some((entry) => entry.name === jar && entry.isFile())
-        )
-          continue;
-      }
+      if (path.endsWith(".pom") && !sibling(name.slice(0, -4) + ".jar"))
+        continue;
 
       // POSIX directory entries were ordered by their original bytes.
       const raw =
@@ -180,6 +188,9 @@ export async function installedPackages({
           : Buffer.from(path).toString("latin1");
       files.push({
         path,
+        cargoChecksum: vendoredCrate.test(externalPath ?? path)
+          ? sibling(".cargo-checksum.json")
+          : undefined,
         parse,
         locked: Boolean(lock) || project,
         project,
@@ -207,7 +218,8 @@ export async function installedPackages({
   const skipped: SkippedUvRelease[] = [];
   const malformed = new Set<string>();
   const projects = new Map<string, ReturnType<typeof parseProject>>();
-  async function read({ path, parse, locked, project }: MetadataFile) {
+  async function read(metadata: MetadataFile) {
+    const { path, parse, locked, project, cargoChecksum } = metadata;
     const packages = await withRegularInputFile(
       join(repository, path),
       repository,
@@ -235,6 +247,21 @@ export async function installedPackages({
       },
     ).catch(unreadable);
 
+    if (cargoChecksum && packages.length) {
+      const checksum = await withRegularInputFile(
+        join(repository, cargoChecksum),
+        repository,
+        async (file) => {
+          const bytes = await file.readFile({ signal });
+          return parseJson(() =>
+            new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+          );
+        },
+      ).catch(unreadable);
+      // Cargo writes a null package checksum for Git sources.
+      if (asRecord(checksum)?.["package"] === null)
+        return { path, packages: [], locked, skippedCrate: packages[0] };
+    }
     return { path, packages, locked };
   }
 
@@ -243,7 +270,12 @@ export async function installedPackages({
     path,
     packages,
     locked,
+    skippedCrate,
   }: Awaited<ReturnType<typeof read>>) {
+    if (skippedCrate && !external)
+      incomplete(
+        `Vendored crate ${skippedCrate.name}@${skippedCrate.version} at ${path} has a null Cargo package checksum. This copy was not checked against crates.io advisories.`,
+      );
     for (const pin of packages) {
       if (pin.roots) {
         pin.roots = pin.roots.filter((root) => !excluded(root));
