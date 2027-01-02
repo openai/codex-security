@@ -36,7 +36,6 @@ import {
   startCoordinator,
   codexWorkerTurnError,
   startOrJoinDeepScanCoordinator,
-  iterationInputs,
   temporaryDirectories,
   fixtureRun,
   coordinatorFixture,
@@ -48,7 +47,6 @@ import {
   standardScanDraft,
   eventually,
   immediateClock,
-  createCoordinator,
   runCoordinator,
   recordingClock,
   recordCodexSecurityWorkerScanDraft,
@@ -215,8 +213,7 @@ async function testDiscoveryWorkersKeepOneContextAfterPersistedUpdate() {
     discoveryCandidateId: "candidate-1",
     discoveryGates: { "discovery-0001": firstWorkerGate.promise },
   });
-  const coordinator = createCoordinator(fixture, store, executor);
-  coordinator.start();
+  const coordinator = startCoordinator(fixture, store, executor);
   await executor.discoveryStarted.promise;
   store.run.userContext = "Updated context.";
   firstWorkerGate.resolve();
@@ -459,14 +456,13 @@ async function testCancellationClearsRetryWait() {
   });
   const sleepStarted = Promise.withResolvers<DeepScanLogEvent>();
   const outcomes: DeepScanLogEvent["outcome"][] = [];
-  const coordinator = createCoordinator(fixture, store, executor, {
+  const coordinator = startCoordinator(fixture, store, executor, {
     clock: undefined,
     log: (event) => {
       if (event.event === "worker_finished") outcomes.push(event.outcome);
       if (event.event === "worker_retry_scheduled") sleepStarted.resolve(event);
     },
   });
-  coordinator.start();
   assert.equal((await sleepStarted.promise).reason, "transient worker failure");
   const callsAtCancellation = executor.discoveryCalls;
   coordinator.cancel("cancel retry wait");
@@ -693,7 +689,7 @@ async function testCancellationAfterCommittedAggregateRemainsCanceled() {
   });
   const nextDiscovery = Promise.withResolvers<void>();
   const { drafts: completedDrafts, onComplete } = captureDrafts();
-  const coordinator = createCoordinator(
+  const coordinator = startCoordinator(
     fixture,
     store,
     new FakeExecutor({
@@ -705,7 +701,6 @@ async function testCancellationAfterCommittedAggregateRemainsCanceled() {
       onComplete,
     },
   );
-  coordinator.start();
 
   await store.iterationCommitted.promise;
   coordinator.cancel("user canceled after a valid committed aggregate");
@@ -746,8 +741,7 @@ async function testWaiterDetachAndCancellation() {
     maxDiscoveryRuns: 4,
   });
   const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
-  const coordinator = createCoordinator(fixture, store, executor);
-  coordinator.start();
+  const coordinator = startCoordinator(fixture, store, executor);
   await executor.discoveryStarted.promise;
   await eventually(() => executor.runningDiscovery === 2);
   assert.equal(store.run.dispatchedCount, 2);
@@ -798,11 +792,10 @@ async function testCancellationDropsUnvalidatedDiscoveryResult() {
     return result;
   };
   const events: DeepScanLogEvent[] = [];
-  const coordinator = createCoordinator(fixture, store, executor, {
+  const coordinator = startCoordinator(fixture, store, executor, {
     threadId: "checkpoint-owner",
     log: (event) => events.push(event),
   });
-  coordinator.start();
   const terminal = await coordinator.wait(undefined, 5_000);
   const worker = [...store.workers.values()].find(
     (candidate) => candidate.kind === "discovery",
@@ -863,7 +856,7 @@ async function testCancellationDuringDiscoveryAcceptanceRejectsLateSuccess() {
   const events: DeepScanLogEvent[] = [];
   const preserved = Promise.withResolvers<DeepScanRunState>();
   const releasePreservation = Promise.withResolvers<void>();
-  const coordinator = createCoordinator(fixture, store, executor, {
+  const coordinator = startCoordinator(fixture, store, executor, {
     log: (event) => events.push(event),
     threadId: "checkpoint-owner",
     onStopped: async () => {
@@ -876,7 +869,6 @@ async function testCancellationDuringDiscoveryAcceptanceRejectsLateSuccess() {
       await releasePreservation.promise;
     },
   });
-  coordinator.start();
   await store.discoverySuccess.entered;
 
   // The real cancel command persists this state before signaling the coordinator.
@@ -1001,11 +993,10 @@ async function testTerminalReadFailureIsNotRecordedAsPublicationFailure() {
   const { fixture, store } = await coordinatorFixture();
   const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
   const publicationAttempts = mock.fn(async () => {});
-  const coordinator = createCoordinator(fixture, store, executor, {
+  const coordinator = startCoordinator(fixture, store, executor, {
     threadId: "checkpoint-owner",
     onStopped: publicationAttempts,
   });
-  coordinator.start();
   await executor.discoveryStarted.promise;
   store.run.status = "failed";
   store.run.error = "original worker failure diagnostic";
@@ -1340,10 +1331,7 @@ for (const point of ["progress", "failure write", "retried finish"]) {
 }
 
 async function snapshotForRestart(store: FakeStore) {
-  store.run = {
-    ...(await store.get()),
-    dedupInputs: store.iterations.flatMap(iterationInputs),
-  };
+  await store.reopen();
   for (const worker of discoveries(store))
     await rm(worker.promptPath, { force: true });
 }
@@ -1693,7 +1681,7 @@ async function testDiscoveryDeadlineWithoutAcceptedWorkersReturnsPartialEvidence
   const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
   const { drafts: completedDrafts, onComplete } = captureDrafts();
   let lateRefusal = false;
-  const coordinator = createCoordinator(
+  const coordinator = startCoordinator(
     fixture,
     store,
     {
@@ -1716,7 +1704,6 @@ async function testDiscoveryDeadlineWithoutAcceptedWorkersReturnsPartialEvidence
       onComplete,
     },
   );
-  coordinator.start();
   await executor.discoveryStarted.promise;
   t.mock.timers.tick(500);
 
