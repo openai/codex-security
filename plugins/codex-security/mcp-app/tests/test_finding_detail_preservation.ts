@@ -39,3 +39,22 @@ test("extending objects and reordering evidence retains all detail without a pre
   preserveFindingDetails(current, previous);
   assert.deepEqual(current, expected);
 });
+
+test("a validation revision keeps the lead evidence without restoring its rating", () => {
+  const previous = parsedFinding("{}");
+  const rating = { level: "low" };
+  const evidence = [{ ruleId: "external", severity: previous.severity }];
+  previous.provenance.originalSeverity = rating;
+  previous.provenance.corroboratingLeads = evidence;
+  const current = parsedFinding("{}");
+  current.severity = rating;
+  current.validation = {
+    ...current.validation,
+    counterEvidence: ["An access check limits the impact."],
+  };
+  preserveFindingDetails(current, previous);
+  preserveFindingDetails(current, previous);
+  assert.deepEqual(current.severity, rating);
+  assert.deepEqual(current.provenance.originalSeverity, rating);
+  assert.deepEqual(current.provenance.corroboratingLeads, evidence);
+});

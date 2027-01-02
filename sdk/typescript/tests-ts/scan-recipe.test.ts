@@ -17,6 +17,8 @@ import { afterEach, expect, test } from "bun:test";
 import { parse, stringify } from "smol-toml";
 import { main } from "../src/cli.js";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
+import { deriveFindingIdentity, loadContract } from "../src/contract.js";
+import type { Finding } from "../src/models.js";
 import { asRecord } from "../src/record.js";
 import type { LeadRequest } from "../src/dependency-leads.js";
 import { codexSecurityCredentialHome, pluginMetadata } from "../src/runtime.js";
@@ -560,29 +562,48 @@ function dependencyAlert(scan: Launch) {
   return results[0].properties;
 }
 
-test("SARIF alone runs one reviewer, saves only cited findings and charges one session", async () => {
-  const { root, repository, home, scanDir, environment } = await directories();
-  const workbench = workbenchCommand(environment);
+async function writeExampleSarif(root: string) {
   const file = join(root, "alerts.sarif");
-  const finding = await exampleLeadFinding();
   const run = semgrepSarif().runs[0]!;
   const site = run.results[0]!.locations[0]!.physicalLocation;
   site.artifactLocation.uri = "src/extract.py";
   site.region.startLine = site.region.endLine = 41;
   await writeFile(file, mixedSarif(run).document);
+  return file;
+}
+
+async function leadRuntime(home: string) {
+  const runtime = preparedRuntime(home);
+  runtime.plugin.version = (await pluginMetadata(PLUGIN_ROOT)).version;
+  return runtime;
+}
+
+async function reviewSarif({ canceled = false, retry = false } = {}) {
+  const { root, repository, home, scanDir, environment } = await directories();
+  const workbench = workbenchCommand(environment);
+  const file = await writeExampleSarif(root);
+  const finding = await exampleLeadFinding();
   writeSource(
     repository,
     "src/extract.py",
     "\n".repeat(40) + finding.codeEvidence[0]!.code + "\n".repeat(4),
   );
   const ruleId = "example.synthetic-rule";
-  const runtime = preparedRuntime(home);
-  runtime.plugin.version = (await pluginMetadata(PLUGIN_ROOT)).version;
+  const runtime = await leadRuntime(home);
+  const controller = new AbortController();
   let turns = 0;
+  let writes = 0;
   await using client = TestClient.withDependencies({
     environment,
     prepareRuntime: async () => runtime,
-    runWorkbench: (_, args, input) => workbench(args, input),
+    runWorkbench: async (options, args, input) => {
+      options.signal?.throwIfAborted();
+      if (retry && args[0] === "write-scan-draft") {
+        if (++writes === 1) throw new Error("Draft write failed");
+        if (writes === 2) return { status: "checkpoint_conflict" };
+      }
+      return workbench(args, input);
+    },
     createCodex: ({ env, configOverrides }) =>
       codexWithStream(async (prompt: string) => {
         turns++;
@@ -593,21 +614,50 @@ test("SARIF alone runs one reviewer, saves only cited findings and charges one s
           "features.multi_agent_v2.max_concurrent_threads_per_session=1",
         );
         const call = toolServer(configOverrides!)!;
-        await call("submit_lead_findings", {
+        const lead = {
+          report: "report.sarif",
+          run: 0,
+          result: 0,
+          ruleId,
+          finding,
+        };
+        const submit = () => call("submit_lead_findings", { findings: [lead] });
+        if (retry) {
+          await expect(submit()).rejects.toThrow("Draft write failed");
+          await expect(submit()).rejects.toThrow("checkpoint");
+        }
+        expect(await submit()).toEqual({ accepted: 1 });
+        // A hard exit here cannot run SDK cleanup.
+        expect(await readJson(join(scanDir, "findings.json"))).toMatchObject({
           findings: [
-            { report: "report.sarif", run: 0, result: 0, ruleId, finding },
+            { title: finding["title"], provenance: { lead: { ruleId } } },
           ],
         });
         await recordTurnUsage(home, "reviewer", scanDir);
+        if (canceled) controller.abort();
         return { events: completedEvents("reviewer") };
       }),
   });
-  const result = await client.run(repository, {
+  const running = client.run(repository, {
     outputDir: scanDir,
     leadSources: [file],
     scanPrompt: "Inspect the upload endpoint.",
     maxCostUsd: 1,
+    signal: controller.signal,
   });
+  if (canceled) {
+    await expect(running).rejects.toThrow("interrupted");
+    const saved = await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
+    expect(saved.manifest.scan).toMatchObject({
+      status: "canceled",
+      extensions: { leadReview: { status: "incomplete" } },
+    });
+    expect(saved.findings.findings).toMatchObject([
+      { title: finding["title"], provenance: { lead: { ruleId } } },
+    ]);
+    return;
+  }
+  const result = await running;
   expect(turns).toBe(1);
   expect(result.threadId).toBe("reviewer");
   expect(result.cost).toMatchObject({ inputTokens: 10, outputTokens: 3 });
@@ -633,7 +683,14 @@ test("SARIF alone runs one reviewer, saves only cited findings and charges one s
       codeEvidence: [{ path: "src/extract.py", startLine: 41 }],
     },
   ]);
-});
+}
+
+test("SARIF alone runs one reviewer, saves only cited findings and charges one session", () =>
+  reviewSarif());
+test("a SARIF reviewer can retry a failed or conflicting checkpoint before acceptance", () =>
+  reviewSarif({ retry: true }));
+test("a canceled scan keeps the submitted findings of a SARIF review", () =>
+  reviewSarif({ canceled: true }));
 
 async function bannerFixture(repository: string, withSarif: boolean) {
   const ordinary = await exampleLeadFinding();
@@ -698,11 +755,49 @@ async function bannerFixture(repository: string, withSarif: boolean) {
   };
 }
 
+async function saveStandard(
+  workbench: ReturnType<typeof workbenchCommand>,
+  scanDir: string,
+  scanId: string,
+  scan: JsonObject,
+  finding: JsonObject,
+) {
+  const draftPath = join(scanDir, "drafts", scanId + ".json");
+  await mkdir(dirname(draftPath), { recursive: true });
+  await writeJson(draftPath, {
+    manifest: { scan },
+    findings: {
+      findings: [{ ...finding, provenance: { source: "local_plugin" } }],
+    },
+    reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+  });
+  await workbench(workbenchArgs("write-scan-draft", { scanId, draftPath }));
+}
+
+async function* comparison(match?: string) {
+  const matches = match
+    ? [
+        {
+          beforeOccurrenceIds: [match],
+          afterOccurrenceIds: ["lead-0"],
+          confidence: "high",
+          reason: "Same upload path and fix.",
+        },
+      ]
+    : [];
+  yield completedMessage(
+    "comparison",
+    JSON.stringify({ matches, uncertain: [], related: [] }),
+  );
+}
+
 async function scanBanner({
   withSarif = true,
   expireBefore,
   chain = (submit) => submit(),
   maxCostUsd,
+  stop,
+  complete = true,
 }: {
   withSarif?: boolean;
   expireBefore?: "dependency" | "chain";
@@ -711,6 +806,10 @@ async function scanBanner({
     fixture: Awaited<ReturnType<typeof bannerFixture>>,
   ) => Promise<unknown>;
   maxCostUsd?: number;
+  /** Cancel after submission or before the final write is acknowledged. */
+  stop?: "standard" | "chain" | "chain-write";
+  /** Whether Standard's saved draft is complete. */
+  complete?: boolean;
 } = {}) {
   const { root, repository, home, scanDir, environment } = await directories();
   const workbench = workbenchCommand(environment);
@@ -719,21 +818,33 @@ async function scanBanner({
   const fixture = await bannerFixture(repository, withSarif);
   const { ordinary, overwrite } = fixture;
   const counterEvidence = ["Members cannot edit the banner directly."];
+  const controller = new AbortController();
+  const reviewed = Promise.withResolvers<void>();
 
-  async function finishStandard(scanId: string) {
-    const draftPath = join(scanDir, "drafts", scanId + ".json");
-    const standard = {
-      ...ordinary,
-      validation: { ...asRecord(ordinary["validation"]), counterEvidence },
-      provenance: { source: "local_plugin" },
-    };
-    await mkdir(dirname(draftPath), { recursive: true });
-    await writeJson(draftPath, {
-      manifest: { scan: { complete: true } },
-      findings: { findings: [standard] },
-      reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
-    });
-    await workbench(workbenchArgs("write-scan-draft", { scanId, draftPath }));
+  async function* canceledEvents() {
+    yield completedMessage("progress", "Tracing the upload");
+    await reviewed.promise;
+    controller.abort();
+    controller.signal.throwIfAborted();
+  }
+
+  function finishStandard(scanId: string) {
+    return saveStandard(
+      workbench,
+      scanDir,
+      scanId,
+      {
+        complete,
+        // The dependency review starts once the threat model is saved.
+        ...(stop === "standard" && {
+          threatModel: { summary: "Members can upload archives." },
+        }),
+      },
+      {
+        ...ordinary,
+        validation: { ...asRecord(ordinary["validation"]), counterEvidence },
+      },
+    );
   }
 
   let clock = Date.UTC(2026, 0, 1);
@@ -741,13 +852,24 @@ async function scanBanner({
   const deadline = new Date(expiry).toISOString();
   const turns: string[] = [];
   const rollouts = new Map<string, string>();
-  const runtime = preparedRuntime(home);
-  runtime.plugin.version = (await pluginMetadata(PLUGIN_ROOT)).version;
+  const runtime = await leadRuntime(home);
   await using client = TestClient.withDependencies({
     environment,
     now: () => clock,
     prepareRuntime: async () => runtime,
-    runWorkbench: (_, args, input) => workbench(args, input),
+    runWorkbench: async (options, args, input) => {
+      options.signal?.throwIfAborted();
+      const result = await workbench(args, input);
+      if (
+        stop === "chain-write" &&
+        args[0] === "write-scan-draft" &&
+        turns.includes("comparison")
+      ) {
+        controller.abort();
+        options.signal?.throwIfAborted();
+      }
+      return result;
+    },
     requestLeadData: async () => osvArchive(codecAdvisory),
     createCodex: ({ env, configOverrides }) => {
       const call = toolServer(configOverrides!);
@@ -768,13 +890,10 @@ async function scanBanner({
       if (!env!["CODEX_SECURITY_REPOSITORY"])
         return codexWithStream(async () => {
           turns.push("comparison");
-          async function* decision() {
-            yield completedMessage(
-              "distinct",
-              JSON.stringify({ matches: [], uncertain: [], related: [] }),
-            );
-          }
-          return finish("comparison", decision());
+          return finish(
+            "comparison",
+            comparison(stop === "chain-write" ? "standard-1" : undefined),
+          );
         });
       if (!call)
         return codexWithStream(async (prompt: string) => {
@@ -782,7 +901,10 @@ async function scanBanner({
           expect(prompt).toContain(deadline);
           await finishStandard(env!["CODEX_SECURITY_SCAN_ID"]!);
           if (expireBefore === "dependency") clock = expiry;
-          return finish("standard");
+          return finish(
+            "standard",
+            stop === "standard" ? canceledEvents() : undefined,
+          );
         });
       if (!index)
         return codexWithStream(async () => {
@@ -805,6 +927,7 @@ async function scanBanner({
             expect(id).toBe("inventory");
             expect(prompt).toContain(deadline);
             await submit(overwrite);
+            reviewed.resolve();
             clock = expireBefore === "chain" ? expiry : expiry - 1;
             return finish(id);
           },
@@ -829,13 +952,15 @@ async function scanBanner({
             { title: overwrite.finding.title },
           ]);
           await chain(submit, fixture);
+          if (stop === "chain") controller.abort();
+          controller.signal.throwIfAborted();
           return finish("chain");
         }),
       };
     },
   });
   let matched: number | undefined;
-  const result = await client.run(repository, {
+  const scan = client.run(repository, {
     outputDir: scanDir,
     leadSources: withSarif ? ["dependencies", file] : ["dependencies"],
     onDependencySources(counts) {
@@ -845,7 +970,15 @@ async function scanBanner({
     leadWorkers: 1,
     maxTimeMinutes: 1,
     maxCostUsd,
+    signal: controller.signal,
   });
+  if (stop) await expect(scan).rejects.toThrow("interrupted");
+  const result = stop
+    ? {
+        ...(await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT })),
+        cost: null,
+      }
+    : await scan;
   const review = (result.manifest.scan["extensions"] as JsonObject)[
     "leadReview"
   ];
@@ -862,6 +995,7 @@ async function scanBanner({
     turns,
     findings,
     review,
+    status: result.manifest.scan.status,
     cost: result.cost,
     chain: fixture.execution,
   };
@@ -893,6 +1027,19 @@ test("a one-worker scan charges for chain review and its duplicate check", async
   expect(cost).toMatchObject({ inputTokens: 50, outputTokens: 15 });
 });
 
+test("canceling after a draft commit keeps a matched chain only once", async () => {
+  const { findings, turns, status, chain } = await scanBanner({
+    stop: "chain-write",
+    chain: (submit, { execution }) => submit(execution),
+  });
+  expect(status).toBe("canceled");
+  expect(turns).toEqual(["dependency", "chain", "comparison"]);
+  expect(findings[1]!.provenance["corroboratingLeads"]).toMatchObject([
+    { chainDescription: chain.chainDescription },
+  ]);
+  expect(findings).toHaveLength(2);
+});
+
 const dependency = ["dependency"];
 const both = [...dependency, "chain"];
 const disconnected = { chain: rejecting("Disconnected") };
@@ -922,6 +1069,271 @@ test.each([
       : { status: "completed" },
   );
 });
+
+test.each([
+  ["Standard still runs", { stop: "standard" }, ["dependency"], 2],
+  [
+    "Standard saved a partial draft",
+    { stop: "standard", complete: false },
+    ["dependency"],
+    2,
+  ],
+  [
+    "the chain reviewer submitted",
+    { stop: "chain" },
+    ["dependency", "chain"],
+    3,
+  ],
+] as const)(
+  "a canceled scan keeps submitted lead findings when %s",
+  async (_, options, expectedTurns, count) => {
+    const { turns, findings, review, status } = await scanBanner({
+      ...options,
+      chain: (submit, { execution }) => submit(execution),
+    });
+    expect(status).toBe("canceled");
+    expect(turns).toEqual([...expectedTurns]);
+    expect(findings).toHaveLength(count);
+    expect(review).toMatchObject({
+      status: "incomplete",
+      reason: "The scan stopped before the lead review finished.",
+    });
+  },
+);
+
+for (const kind of [
+  "SARIF",
+  "dependency",
+  "matching dependency",
+  "overlapping dependency",
+  "overlapping dependency with new SARIF",
+  "overlapping dependency with failed replay",
+  "overlapping dependency with failed comparison",
+  "overlapping dependency with withdrawn advisory",
+])
+  test(`resuming a disconnected ${kind} review keeps accepted evidence once`, async () => {
+    const mixed = kind !== "SARIF";
+    const extra = kind.endsWith("new SARIF");
+    const failed = kind.endsWith("failed replay");
+    const unverified = kind.endsWith("failed comparison");
+    const withdrawn = kind.endsWith("withdrawn advisory");
+    const overlap = kind.startsWith("overlapping");
+    const matched = kind === "matching dependency" || overlap;
+    const { root, repository, home, scanDir, environment } =
+      await directories();
+    const workbench = workbenchCommand(environment);
+    const { ordinary, overwrite } = await bannerFixture(repository, extra);
+    const inputs = mixed ? ["--include-dependencies"] : [];
+    if (!mixed || extra) inputs.push("--leads", await writeExampleSarif(root));
+    const alert = {
+      report: "report.sarif",
+      run: 0,
+      result: 0,
+      ruleId: "example.synthetic-rule",
+      finding: ordinary,
+    };
+    const lead = mixed ? overwrite : alert;
+    const replay = extra ? [alert] : [];
+    let comparisons = 0;
+    const runtime = await leadRuntime(home);
+    let resumeScanId: string | undefined;
+    let finishing = false;
+    let reviewed = Promise.withResolvers<void>();
+    const createCodex: ConstructorParameters<
+      typeof TestClient
+    >[1]["createCodex"] = ({ env, configOverrides }) => {
+      if (!env!["CODEX_SECURITY_REPOSITORY"]) {
+        comparisons++;
+        if (unverified)
+          throw new Error("unexpected status 503 Service Unavailable");
+        return codexWithStream(async () => ({
+          events: completedEvents("comparison", comparison("standard-0")),
+        }));
+      }
+      const call = toolServer(configOverrides!);
+      const work = env!["CODEX_SECURITY_SCAN_DIR"]!;
+      const index = env!["CODEX_SECURITY_LEAD_INDEX"];
+      if (call && !index)
+        return codexWithStream(async () => {
+          await prepareDependencies(
+            call,
+            work,
+            join(repository, codecSource),
+            "",
+          );
+          return { events: completedEvents("inventory") };
+        });
+      async function runStreamed() {
+        if (call) {
+          if (finishing && failed) throw new Error("Reviewer unavailable");
+          const submission = call("submit_lead_findings", {
+            findings: finishing ? replay : [lead],
+          });
+          if (finishing)
+            expect(await submission).toEqual({ accepted: replay.length });
+          else await submission.then(() => reviewed.resolve(), reviewed.reject);
+          if (mixed) return { events: completedEvents("inventory") };
+        }
+        const scanId = env!["CODEX_SECURITY_SCAN_ID"]!;
+        if (!resumeScanId)
+          await writeSession(home, "primary", {}, { cwd: scanDir });
+        resumeScanId = scanId;
+        const save = () =>
+          saveStandard(
+            workbench,
+            scanDir,
+            scanId,
+            {
+              complete: finishing,
+              threatModel: { summary: "Members upload archives." },
+            },
+            matched
+              ? {
+                  ...overwrite.finding,
+                  ...(overlap && {
+                    identity: { anchor: "standard-upload-guard" },
+                  }),
+                  severity: { level: "low" },
+                }
+              : ordinary,
+          );
+        if (mixed) await save();
+        async function* disconnected() {
+          yield { type: "thread.started" as const, thread_id: "primary" };
+          await reviewed.promise;
+          // Standard may publish again after the lead submission was accepted.
+          if (overlap) await save();
+          yield {
+            type: "error" as const,
+            message:
+              "Reconnecting... waiting for network (Connection failed: error sending request)",
+          };
+        }
+        return {
+          events: finishing ? completedEvents("primary") : disconnected(),
+        };
+      }
+      return {
+        ...codexWithStream(
+          mixed && call
+            ? async () => {
+                await call("submit_lead_findings", { findings: [] });
+                return { events: completedEvents("chain") };
+              }
+            : runStreamed,
+        ),
+        resumeThread: (id) => ({ id, runStreamed }),
+      };
+    };
+    async function run() {
+      const { runCli, stderr } = createCliTest(main);
+      const args = resumeScanId
+        ? ["scans", "resume", resumeScanId]
+        : [
+            "scan",
+            repository,
+            "--mode",
+            "standard",
+            "--output-dir",
+            scanDir,
+            ...inputs,
+          ];
+      const status = await runCli(args, {
+        ...dependencies({ environment, currentDirectory: root }),
+        runWorkbench: workbench,
+        createSecurity: (config) =>
+          new TestClient(config, {
+            environment,
+            prepareRuntime: async () => runtime,
+            runWorkbench: (_, args, input) => workbench(args, input),
+            requestLeadData: async () =>
+              osvArchive(
+                finishing && withdrawn
+                  ? { ...codecAdvisory, withdrawn: "2026-08-01" }
+                  : codecAdvisory,
+              ),
+            createCodex,
+          }),
+      });
+      expect(status, stderr.text()).toBe(finishing ? 0 : 2);
+      if (!finishing)
+        expect(stderr.text()).toContain(`scans resume ${resumeScanId}`);
+    }
+    // The reviewer repeats the same submission after the first disconnect.
+    // Standard rewrites its own draft each time.
+    let identity: Finding["identity"] | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      reviewed = Promise.withResolvers<void>();
+      await run();
+      const draft = await readJson<{
+        findings: Pick<Finding, "identity" | "title">[];
+      }>(join(scanDir, "findings.json"));
+      const saved = draft.findings.find(
+        (row) => row.title === lead.finding["title"],
+      )!;
+      identity ??= saved.identity;
+      expect(saved.identity).toEqual(identity);
+    }
+    // The final reviewer omits the accepted lead, even with a new alert.
+    finishing = true;
+    await run();
+    const result = await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
+    const { id, target } = result.manifest.scan;
+    expect(resumeScanId).toBe(id);
+    expect(result.manifest.scan["extensions"]).toMatchObject({
+      leadReview: {
+        status:
+          failed || unverified
+            ? "incomplete"
+            : withdrawn
+              ? "skipped"
+              : "completed",
+      },
+    });
+    expect(comparisons).toBe(overlap ? 1 : 0);
+    expect(result.findings.findings).toHaveLength(
+      kind === "dependency" || extra || unverified ? 2 : 1,
+    );
+    if (unverified) {
+      expect(result.manifest.scan["extensions"]).toMatchObject({
+        leadReview: { reason: "Could not check for duplicate lead findings." },
+      });
+      expect(result.findings.findings.map((row) => row.severity.level)).toEqual(
+        ["low", "high"],
+      );
+      return;
+    }
+    if (extra)
+      expect(result.findings.findings).toContainEqual(
+        expect.objectContaining({
+          title: ordinary["title"],
+          codeEvidence: ordinary.codeEvidence,
+        }),
+      );
+    const kept = result.findings.findings.find(
+      (row) => row.title === lead.finding["title"],
+    )!;
+    expect(kept).toMatchObject(
+      deriveFindingIdentity(id, target.targetId, kept.ruleId, identity!),
+    );
+    const citation = { ruleId: lead.ruleId };
+    const { codeEvidence } = lead.finding;
+    if (matched) {
+      expect(kept.severity.level).toBe("high");
+      expect(kept.provenance["originalSeverity"]).toMatchObject({
+        level: "low",
+      });
+      expect(kept.provenance["corroboratingLeads"]).toMatchObject([
+        { ...citation, codeEvidence },
+      ]);
+    } else {
+      expect(kept).toMatchObject({
+        codeEvidence,
+        provenance: { lead: citation },
+      });
+      expect(kept.provenance["corroboratingLeads"]).toBeUndefined();
+    }
+  });
 
 test("a failed inventory stream retains completed usage without a local rollout", async () => {
   const { repository, attempt } = await campaign("standard", false, async () =>

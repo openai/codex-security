@@ -18,7 +18,7 @@ import type {
   FindingsDocument,
   ScanManifest,
 } from "../models";
-import { asRecord, isRecord } from "../record";
+import { asRecord, isRecord, isStringList } from "../record";
 import {
   bindFinalizationInputs,
   bindScanDraft,
@@ -346,11 +346,47 @@ function recordProgress(
   }
 }
 
+// A Standard save can arrive after the reviewer acknowledged a lead but
+// before the comparison runs. An explicit review supersedes the pending one.
+async function preservePendingLeads(
+  root: Root,
+  previous: Document,
+  scan: ScanManifest["scan"],
+  findings: FindingsDocument,
+  checkpointPath?: string,
+) {
+  const extensions = asRecord(scan.extensions);
+  if (extensions?.leadReview !== undefined) return;
+  const review = asRecord(asRecord(previous.extensions)?.leadReview);
+  if (
+    review?.status !== "incomplete" ||
+    !isStringList(review.pendingComparison)
+  )
+    return;
+  scan.extensions = { ...extensions, leadReview: review };
+
+  // Plugin checkpoints already reconcile saved rows. A direct write can
+  // contain just Standard's findings, so retain only the missing pending sites.
+  if (checkpointPath !== undefined) return;
+  const missing = new Set<unknown>(review.pendingComparison);
+  for (const row of findings.findings) missing.delete(row.identity?.instance);
+  if (!missing.size) return;
+  const bytes = await read(root, "findings.json");
+  const saved = bytes && document(bytes);
+  if (saved?.scanId !== scan.id || !Array.isArray(saved.findings))
+    throw new Error("Missing findings for pending lead review.");
+  for (const row of saved.findings) {
+    if (row.provenance?.lead && missing.delete(row.identity?.instance))
+      findings.findings.push(row);
+  }
+}
+
 async function writeDraft(
   db: DatabaseSync,
   root: Root,
   scan: CompletionScan,
   request: z.infer<typeof draftRequest>,
+  previous: Document | undefined,
 ) {
   const id = String(scan.id),
     dir = String(scan.scan_dir),
@@ -374,6 +410,14 @@ async function writeDraft(
     coverage,
     workbenchCompletionBinding(scan, now),
   );
+  if (!deep && previous?.id === id)
+    await preservePendingLeads(
+      root,
+      previous,
+      manifest.scan,
+      findings,
+      request.checkpointPath,
+    );
   const projected = encode(bound);
   const projectedName = checkpointName(projected);
   let bytes: Buffer | undefined;
@@ -629,9 +673,10 @@ export async function scanWriteCommand(
         if (!trustedRoot(dir, root))
           throw new Error("Expected a trusted scan directory.");
         const current = await read(root, manifestName);
+        const previous = current && asRecord(document(current).scan);
         if (
           current &&
-          manifestIsSealed(asRecord(document(current).scan) ?? {}) &&
+          manifestIsSealed(previous ?? {}) &&
           (!("draftPath" in req) ||
             !(await canReplaceDraft(db, scan, current, versions)))
         )
@@ -639,7 +684,7 @@ export async function scanWriteCommand(
             "The scan is sealed; its artifacts cannot be modified.",
           );
         return "draftPath" in req
-          ? await writeDraft(db, root, scan, req)
+          ? await writeDraft(db, root, scan, req, previous)
           : saveFile(root, dir, req.artifactPath, req.content, id);
       } finally {
         root.close();

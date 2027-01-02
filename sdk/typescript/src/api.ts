@@ -3936,8 +3936,16 @@ export class CodexSecurity {
         };
 
         leadTeam = await startLeadTeam(leads, reports, {
+          resuming: options.resumeScanId !== undefined,
           pluginRoot: shellPluginRoot,
-          standardScanDir: scanDir,
+          draft: {
+            scanDir,
+            scanId,
+            signal,
+            customValidation: validationInput !== undefined,
+            workbench: (args, input) =>
+              workbench(workbenchOptions, args, input),
+          },
           repository: repo,
           scanDir: work,
           scope: reviewTarget,
@@ -4254,14 +4262,7 @@ export class CodexSecurity {
         },
         onFinalize: async (usage) => {
           if (leadTeam) {
-            reportChanged = await leadTeam.finish({
-              scanDir,
-              scanId,
-              signal,
-              customValidation: validationInput !== undefined,
-              workbench: (args, input) =>
-                workbench(workbenchOptions, args, input),
-            });
+            reportChanged = await leadTeam.finish();
             checkOpen();
           }
           if (validationInput) {

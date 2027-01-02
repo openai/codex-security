@@ -3261,7 +3261,9 @@ function mergeSavedFindings(
       assigned.add(target);
       continue;
     }
-    const previous = available
+    // A matched lead can belong to a Standard row already assigned to
+    // its own checkpoint. Require the exact saved lead in that row's history.
+    const previous = (finding.provenance.lead ? findings : available)
       .values()
       .flatMap((row) => asArray(row.provenance.previousFindings))
       .filter(isObject)
@@ -3332,10 +3334,25 @@ export function preserveFindingDetails(
     "saved finding provenance",
   );
   const oldProvenance = asRecord(previous.provenance) ?? {};
+  // Standard can resubmit its original rating without the lead review.
+  // Restore the combined rating only if validation has not revised it.
+  if (
+    !provenance.originalSeverity &&
+    oldProvenance.originalSeverity &&
+    asArray(oldProvenance.corroboratingLeads).length
+  ) {
+    if (
+      isDeepStrictEqual(current.severity, oldProvenance.originalSeverity) &&
+      isDeepStrictEqual(current.validation, previous.validation)
+    )
+      current.severity = previous.severity;
+    provenance.originalSeverity = oldProvenance.originalSeverity;
+  }
   for (const field of [
     "sourceFindingIds",
     "sourceFindings",
     "previousFindings",
+    "corroboratingLeads",
     "originalCandidates",
   ] as const) {
     const values = exactUnion(

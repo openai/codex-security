@@ -7,8 +7,11 @@ import type { DependencyResolution } from "./dependency-tools.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import {
   appendLeadFindings,
+  pendingLeadFindings,
+  siteInstance,
   summarizePriorFindings,
   type LeadDraft,
+  type DraftFinding,
 } from "./lead-findings.js";
 import { prepareLeadReview, reviewLeads } from "./lead-review.js";
 import type { LeadRun } from "./lead-tools.js";
@@ -24,7 +27,8 @@ type LeadTurn =
 
 export interface LeadSession extends Omit<DependencyResolution, "run"> {
   pluginRoot: string;
-  standardScanDir: string;
+  draft: LeadDraft;
+  resuming: boolean;
   context(): string;
   includePaths: readonly string[];
   features: unknown;
@@ -42,7 +46,8 @@ export async function startLeadTeam(
     includePaths,
     features,
     warn,
-    standardScanDir,
+    draft,
+    resuming,
     pluginRoot,
     ...resolution
   }: LeadSession,
@@ -69,7 +74,29 @@ export async function startLeadTeam(
       run({ kind: "inventory" }, prompt, [...overrides, cap(1)], signal),
   });
 
-  if (!leads.recipe.leadSources.includes("dependencies")) {
+  const mixed = leads.recipe.leadSources.includes("dependencies");
+
+  // Receipt of a nonempty batch promises a durable checkpoint, even if
+  // the process exits before this reviewer finishes its turn.
+  async function checkpoint(findings: DraftFinding[]) {
+    if (!findings.length) return;
+    const reason = "The scan stopped before the lead review finished.";
+    const leadReview = {
+      ...outcome,
+      status: "incomplete" as const,
+      reason,
+      pendingComparison: mixed
+        ? [...new Set(findings.map(siteInstance))]
+        : undefined,
+    };
+    const saved = await appendLeadFindings(
+      { ...draft, mode: "checkpoint", leadReview },
+      findings,
+    );
+    if (!saved) throw new Error("Could not checkpoint lead findings. Retry.");
+  }
+
+  if (!mixed) {
     if (!staged)
       throw new ConfigurationError(
         "No active leads in the supplied SARIF reports.",
@@ -82,6 +109,7 @@ export async function startLeadTeam(
       excludePaths: resolution.excludePaths,
       signal,
       kind: "standalone",
+      checkpoint,
       get context() {
         return context();
       },
@@ -96,10 +124,10 @@ export async function startLeadTeam(
           "project_doc_max_bytes=0",
         ],
       },
-      finish: async (draft: LeadDraft) =>
+      finish: async () =>
         Boolean(
           await appendLeadFindings(
-            { ...draft, standalone: true, leadReview: outcome },
+            { ...draft, mode: "standalone", leadReview: outcome },
             reviewer.accepted(),
           ),
         ),
@@ -107,6 +135,7 @@ export async function startLeadTeam(
     };
   }
 
+  const unresolved = resuming ? await pendingLeadFindings(draft) : [];
   const cancel = new AbortController();
   const reviewSignal = AbortSignal.any([signal, cancel.signal]);
   let standardFinished = false;
@@ -119,7 +148,7 @@ export async function startLeadTeam(
       const finalRead = standardFinished;
       try {
         const bytes = await readScanFile(
-          standardScanDir,
+          draft.scanDir,
           file,
           file,
           reviewSignal,
@@ -150,7 +179,7 @@ export async function startLeadTeam(
     if (!staged) {
       outcome.status = "skipped";
       outcome.reason = "No active alerts with available evidence.";
-      return [];
+      return unresolved;
     }
     let guidance = "";
     if (prior) {
@@ -187,6 +216,8 @@ export async function startLeadTeam(
       run: (prompt, overrides, signal) =>
         run({ kind }, prompt, [...overrides, cap(limit)], signal),
       signal: reviewSignal,
+      unresolved: prior ? undefined : unresolved,
+      checkpoint,
     });
   }
 
@@ -197,7 +228,8 @@ export async function startLeadTeam(
         outcome.reason = `${prior ? "Chain" : "Lead"} review did not finish: ${errorMessage(error)}`;
         warn(outcome.reason);
       }
-      return [];
+      // Compare saved leads even if the new reviewer never submitted.
+      return prior ? [] : unresolved;
     });
   }
 
@@ -206,7 +238,7 @@ export async function startLeadTeam(
     start() {
       pending ??= investigate();
     },
-    async finish(draft: LeadDraft) {
+    async finish() {
       standardFinished = true;
       const proposals = await (pending ??= investigate());
       signal.throwIfAborted();
@@ -225,15 +257,7 @@ export async function startLeadTeam(
 
       // Checkpoint both teams' findings before starting another paid turn.
       const prior = await appendLeadFindings(
-        {
-          ...options,
-          forChainReview: true,
-          leadReview: {
-            ...outcome,
-            status: "incomplete",
-            reason: "Chain review has not finished.",
-          },
-        },
+        { ...options, forChainReview: true },
         proposals,
         compare,
       );

@@ -1,4 +1,5 @@
 import { hash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { contractHelper } from "./bundled-plugin.js";
@@ -40,21 +41,24 @@ function duplicateKey({
 
 // Give even a single site the same ID it would get alongside siblings. A
 // positional suffix can transfer an earlier dismissal to the surviving site.
-function siteInstance(finding: ParsedFinding) {
+export function siteInstance(finding: ParsedFinding) {
   return "site-" + hash("sha256", duplicateKey(finding)).slice(0, 24);
 }
 
-function identifySite(finding: DraftFinding): DraftFinding {
+function identifySite(reviews: DraftFinding[]): DraftFinding {
+  const finding = reviews[0]!;
   const { identity, provenance } = finding;
-  return {
+  const site = {
     ...finding,
     identity: { ...finding.identity, instance: siteInstance(finding) },
     provenance: {
       ...provenance,
-      preservedIdentity: identity,
+      preservedIdentity: provenance["preservedIdentity"] ?? identity,
       originalSeverity: provenance["originalSeverity"] ?? finding.severity,
     },
   };
+  if (reviews.length > 1) corroborate(site, reviews.slice(1));
+  return site;
 }
 
 function assessment(finding: ParsedFinding) {
@@ -163,7 +167,7 @@ async function matchLeads(
 export interface LeadDraft {
   scanDir: string;
   scanId: string;
-  standalone?: boolean;
+  mode?: "standalone" | "checkpoint";
   customValidation?: boolean;
   forChainReview?: boolean;
   leadReview?: {
@@ -208,21 +212,27 @@ function validateDraft(
 }
 
 async function readDraft(
-  { scanDir, signal, standalone }: LeadDraft,
+  { scanDir, signal, mode }: LeadDraft,
   helper: ContractHelpers,
-): Promise<{ draft: Draft; expectedDraftDigest?: string } | undefined> {
-  // A standalone review writes the first draft. The workbench fills in the
-  // registered target and scope, just as it does for a Standard draft.
-  if (standalone)
+): Promise<
+  { draft: Draft; expectedDraftDigest: string; initial?: boolean } | undefined
+> {
+  const digest = helper.createDraftDigest();
+  if (mode && !existsSync(join(scanDir, "scan-manifest.json"))) {
+    // Standard can publish its first draft while the reviewer is submitting.
+    for (const name of ["scan-manifest.json", "findings.json", "coverage.json"])
+      digest.update(name, undefined);
     return {
+      initial: true,
+      expectedDraftDigest: digest.finish(),
       draft: {
-        manifest: { scan: { complete: true } },
+        manifest: { scan: { complete: mode === "standalone" } },
         findings: { findings: [] },
         reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
       },
     };
+  }
   // write-scan-draft checks these original bytes under the completion lock.
-  const digest = helper.createDraftDigest();
   async function read(name: string) {
     const bytes = await readScanFile(scanDir, name, name, signal);
     digest.update(name, bytes);
@@ -235,7 +245,7 @@ async function readDraft(
     ? artifacts.length > 0
     : artifacts != null;
   if (
-    scan["complete"] === false ||
+    (scan["complete"] === false && !mode) ||
     (scan["status"] && scan["status"] !== "completed") ||
     sealed
   )
@@ -250,10 +260,35 @@ async function readDraft(
   return { draft: { manifest, findings, reviewState }, expectedDraftDigest };
 }
 
+// Read the interrupted batch before Standard can replace the active draft.
+// Earlier reviews and exact matches have no pending comparison.
+export async function pendingLeadFindings(options: LeadDraft) {
+  const helper = await contractHelper();
+  const saved = await readDraft({ ...options, mode: "checkpoint" }, helper);
+  if (!saved || saved.initial) return [];
+  const { draft } = saved;
+  validateDraft(helper, options.scanId, draft);
+  const extensions = asRecord(draft.manifest.scan["extensions"]);
+  const review = asRecord(extensions?.["leadReview"]);
+  const pending = review?.["pendingComparison"];
+  if (review?.["status"] !== "incomplete" || !isArray(pending)) return [];
+  const sites = new Set(pending);
+  return draft.findings.findings.filter(
+    (row): row is DraftFinding =>
+      !!row.provenance["lead"] &&
+      !!row.identity?.instance &&
+      sites.has(row.identity.instance) &&
+      row.identity.instance === siteInstance(row),
+  );
+}
+
 async function writeDraft(
   options: LeadDraft,
-  expectedDraftDigest: string | undefined,
-  draft: Draft,
+  {
+    draft,
+    expectedDraftDigest,
+    initial,
+  }: NonNullable<Awaited<ReturnType<typeof readDraft>>>,
 ) {
   const { scanDir, scanId, signal, workbench } = options;
   const artifactPath = `drafts/${randomUUID()}.json`;
@@ -262,7 +297,7 @@ async function writeDraft(
     workbenchArgs("save-artifact", { artifactRoot: scanDir, artifactPath }),
     JSON.stringify({
       ...draft,
-      requireMatchingCheckpoint: expectedDraftDigest !== undefined,
+      requireMatchingCheckpoint: !initial,
     }),
   );
   try {
@@ -286,7 +321,7 @@ async function writeDraft(
       );
       return false;
     }
-    return true;
+    return result["status"] === "draft_written";
   } finally {
     await rm(draftPath, { force: true }).catch(() => {});
   }
@@ -311,7 +346,8 @@ export async function appendLeadFindings(
   leads: DraftFinding[],
   compare?: CompareLeads,
 ) {
-  const { scanId, signal, workbench, warn, customValidation } = options;
+  const { scanId, signal, workbench, warn, customValidation, leadReview } =
+    options;
   const helper = await contractHelper();
   const savedDraft = await readDraft(options, helper);
   if (!savedDraft) {
@@ -320,11 +356,11 @@ export async function appendLeadFindings(
     );
     return false;
   }
-  const { draft, expectedDraftDigest } = savedDraft;
+  const { draft } = savedDraft;
   validateDraft(helper, scanId, draft);
   const { scan } = draft.manifest;
-  const standard = draft.findings.findings;
-
+  if (options.mode === "standalone") scan["complete"] = true;
+  let standard = draft.findings.findings;
   let standardInScope = standard;
   if (leads.length || (options.forChainReview && standard.length)) {
     // Use the registered scope for comparison. The draft can have stale exclusions.
@@ -337,13 +373,34 @@ export async function appendLeadFindings(
     if (!Array.isArray(included) || included.length !== locations.length)
       throw new Error("Missing finding scope decisions.");
     standardInScope = standard.filter((_, i) => included[i]);
-    leads = leads.filter((_, i) => included[standard.length + i]);
+    const scoped = leads.filter((_, i) => included[standard.length + i]);
+    if (options.mode === "checkpoint" && scoped.length !== leads.length)
+      throw new IncompleteScanError(
+        "Cannot checkpoint out-of-scope lead findings.",
+      );
+    leads = scoped;
   }
 
+  // Never compare a batch with its own checkpoint. Match the entire
+  // snapshot so a subsequent Standard revision remains authoritative.
+  const groups = Map.groupBy(leads, duplicateKey);
+  const provisional = new Map<string, ParsedFinding>();
+  if (options.mode !== "checkpoint" && groups.size) {
+    for (const row of standardInScope) {
+      if (!row.provenance["lead"]) continue;
+      const key = duplicateKey(row);
+      const batch = groups.get(key);
+      if (batch && canonicalJson(identifySite(batch)) === canonicalJson(row))
+        provisional.set(key, row);
+    }
+    const keep = (row: ParsedFinding) =>
+      provisional.get(duplicateKey(row)) !== row;
+    standard = standard.filter(keep);
+    standardInScope = standardInScope.filter(keep);
+  }
   const originals = new Map(
     standardInScope.map((row) => [duplicateKey(row), row]),
   );
-  const groups = Map.groupBy(leads, duplicateKey);
   const candidates = [...groups].flatMap(([key, rows]) =>
     originals.has(key) ? [] : [rows[0]!],
   );
@@ -358,9 +415,12 @@ export async function appendLeadFindings(
       );
     } catch (error) {
       signal?.throwIfAborted();
-      warn?.(
-        `Could not check for duplicate lead findings: ${errorMessage(error)}`,
-      );
+      const reason = "Could not check for duplicate lead findings";
+      warn?.(`${reason}: ${errorMessage(error)}`);
+      if (leadReview && leadReview.status !== "incomplete") {
+        leadReview.status = "incomplete";
+        leadReview.reason = reason + ".";
+      }
     }
   }
 
@@ -371,10 +431,15 @@ export async function appendLeadFindings(
     const exact = originals.get(key);
     const targets = exact ? [exact] : citationTargets.get(first);
     if (!targets) {
-      const addition = identifySite(first);
-      additions.push(addition);
-      if (reviews.length > 1) corroborate(addition, reviews.slice(1));
+      additions.push(identifySite(reviews));
       continue;
+    }
+    const accepted = provisional.get(key);
+    if (accepted) {
+      const provenance = targets[0]!.provenance;
+      const prior = provenance["previousFindings"];
+      if (isArray(prior)) prior.push(accepted);
+      else provenance["previousFindings"] = [accepted];
     }
     for (const target of targets) {
       const assessments = reviewsByFinding.get(target) ?? [];
@@ -385,15 +450,22 @@ export async function appendLeadFindings(
   let changed = false;
   for (const [finding, reviews] of reviewsByFinding)
     if (corroborate(finding, reviews)) changed = true;
-  if (!additions.length && !changed && !options.leadReview) return false;
+  if (!additions.length && !changed && !leadReview) return false;
 
   draft.findings.findings = [...standard, ...additions];
-  if (options.leadReview)
+  if (leadReview)
     scan["extensions"] = {
       ...asRecord(scan["extensions"]),
-      leadReview: options.leadReview,
+      leadReview:
+        options.forChainReview && leadReview.status === "completed"
+          ? {
+              ...leadReview,
+              status: "incomplete",
+              reason: "Chain review has not finished.",
+            }
+          : leadReview,
     };
-  if (customValidation && additions.length) {
+  if (options.mode !== "checkpoint" && customValidation && additions.length) {
     const surfaces = additions.map(assignValidationSurface);
     draft.reviewState = {
       ...draft.reviewState,
@@ -401,6 +473,6 @@ export async function appendLeadFindings(
     };
   }
   helper.parseCanonicalScanDraft({ scanId, ...draft });
-  if (!(await writeDraft(options, expectedDraftDigest, draft))) return false;
+  if (!(await writeDraft(options, savedDraft))) return false;
   return [...standardInScope, ...additions];
 }
