@@ -1,12 +1,21 @@
 import { execFileSync } from "node:child_process";
 import { rm, symlink } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
-import { join, parse } from "node:path";
+import { isAbsolute, join, parse } from "node:path";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { asRecord } from "./record.js";
 
-function osAccountHome(): string {
-  if (!process.versions["bun"]) return userInfo().homedir;
+function osAccountHome(): string | null {
+  if (!process.versions["bun"]) {
+    try {
+      return userInfo().homedir;
+    } catch (error) {
+      const info = asRecord(asRecord(error)?.["info"]);
+      if (info?.["syscall"] === "uv_os_get_passwd" && info["code"] === "ENOENT")
+        return null;
+      throw error;
+    }
+  }
   // Bun caches HOME at startup, even for userInfo(). Ask the same runtime
   // without home overrides, outside the checkout and without loading .env.
   // On Windows libuv restores USERPROFILE when spawning the child, so
@@ -17,7 +26,13 @@ function osAccountHome(): string {
       [
         "--no-env-file",
         "-p",
-        'delete process.env.USERPROFILE; JSON.stringify(require("node:os").userInfo().homedir)',
+        `delete process.env.USERPROFILE;
+        let home = null;
+        try { home = require("node:os").userInfo().homedir; }
+        catch (error) {
+          if (error.syscall !== "uv_os_homedir" || error.code !== "ENOENT") throw error;
+        }
+        JSON.stringify(home)`,
       ],
       {
         cwd: parse(process.execPath).root,
@@ -26,18 +41,17 @@ function osAccountHome(): string {
         windowsHide: true,
       },
     ),
-  ) as string;
+  ) as string | null;
 }
 
 let accountHome: string | undefined;
 export function privateLaunchRoot() {
-  try {
-    accountHome ??= osAccountHome();
-  } catch (error) {
-    // The current UID may have no account entry in a container.
-    if (!errorMessage(error).includes("ENOENT")) throw error;
-    accountHome = homedir();
-  }
+  // Only a UID without an account may rely on HOME in a container.
+  accountHome ??= osAccountHome() ?? homedir();
+  if (!isAbsolute(accountHome))
+    throw new CodexSecurityError(
+      "Private launches require an absolute home directory.",
+    );
   return join(accountHome, ".codex-security-launches");
 }
 

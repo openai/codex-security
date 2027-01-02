@@ -72,7 +72,15 @@ test("Bun and Node protect the same launch directory with a different HOME", asy
     process.execPath,
     [
       "-e",
-      `import { privateLaunchRoot } from ${JSON.stringify(module)}; process.stdout.write(privateLaunchRoot());`,
+      `
+        import assert from "node:assert/strict";
+        import { privateLaunchRoot } from ${JSON.stringify(module)};
+        const bun = process.execPath;
+        process.execPath = ${JSON.stringify(join(home, "missing-bun"))};
+        assert.throws(privateLaunchRoot, { code: "ENOENT" });
+        process.execPath = bun;
+        process.stdout.write(privateLaunchRoot());
+      `,
     ],
     options,
   );
@@ -83,13 +91,17 @@ test("a user ID without an account entry keeps its launch directory in HOME", as
   const home = await temporaryDirectory();
   const module = await buildNodeModule("src/launch-profile-files.ts");
   const script = `
+    import assert from "node:assert/strict";
     import os from "node:os";
     import { syncBuiltinESMExports } from "node:module";
+    const info = { code: "ENOENT", syscall: "open" };
     os.userInfo = () => {
-      throw new Error("uv_os_get_passwd returned ENOENT");
+      throw Object.assign(new Error(info.syscall + " returned ENOENT"), { info });
     };
     syncBuiltinESMExports();
     const { privateLaunchRoot } = await import(${JSON.stringify(pathToFileURL(module).href)});
+    assert.throws(privateLaunchRoot, { info });
+    info.syscall = "uv_os_get_passwd";
     process.stdout.write(privateLaunchRoot());
   `;
   const root = execFileSync("node", ["--input-type=module", "-e", script], {
