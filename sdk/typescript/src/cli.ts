@@ -1350,7 +1350,7 @@ function publicationProgress(
       const detail =
         event.error === undefined
           ? `Created ${event.issueIdentifier ?? event.findingId}`
-          : `Failed ${event.findingId}: ${event.error}`;
+          : `${event.indeterminate ? "Unconfirmed" : "Failed"} ${event.findingId}: ${event.error}`;
       if (dashboard !== null) {
         dashboard.setPublicationProgress(event.completed, event.total);
         dashboard.setStage(

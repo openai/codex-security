@@ -114,6 +114,8 @@ export type PublishScanProgress =
       findingId: string;
       issueIdentifier?: string;
       error?: string;
+      /** The remote write for this finding could not be confirmed. */
+      indeterminate?: true;
       completed: number;
       total: number;
     }
@@ -435,7 +437,7 @@ async function publishScanAttempt(
         ? "Linear API publication was interrupted before this finding could be created."
         : "The Linear API did not create an issue for this finding."
       : invocation!.exitCode === 0
-        ? "Codex did not create a Linear issue for this finding."
+        ? "Codex did not report a created Linear issue for this finding."
         : codexFailureMessage(invocation!.stderr, invocation!.exitCode);
   const events = collectPublicationEvents(
     invocation?.stdout ?? "",
@@ -497,7 +499,13 @@ async function publishScanAttempt(
         findingId: issue.findingId,
         ...("issueIdentifier" in issue
           ? { issueIdentifier: issue.issueIdentifier }
-          : { error: issue.error }),
+          : {
+              error: issue.error,
+              ...(handoffResults.indeterminate &&
+                !handoffResults.rejected.has(issue.findingId) && {
+                  indeterminate: true as const,
+                }),
+            }),
         completed: index + 1,
         total: prepared.issues.length,
       });
@@ -1311,6 +1319,7 @@ function reconcilePublicationEvidence(
   const created: PublishedScanIssue[] = [];
   const failed: FailedScanPublication[] = [];
   const unowned = byOwner.get(undefined) ?? [];
+  const rejected = new Set<string>();
   let indeterminate = unowned.some(mayHaveCreatedIssue);
   const unexpected = unowned.map((item) =>
     item.source === "event"
@@ -1340,7 +1349,9 @@ function reconcilePublicationEvidence(
           );
     if (typeof outcome === "string") {
       failed.push({ findingId, error: outcome });
-      indeterminate ||= events.length > 1 || items.some(mayHaveCreatedIssue);
+      if (events.length > 1 || items.some(mayHaveCreatedIssue))
+        indeterminate = true;
+      else rejected.add(findingId);
     } else {
       if (!connectorKeys.has(outcome.issueIdentifier))
         handoffKeys?.add(outcome.issueIdentifier);
@@ -1352,15 +1363,14 @@ function reconcilePublicationEvidence(
       });
     }
   }
-  return { indeterminate, created, failed };
+  return { indeterminate, created, failed, rejected };
 }
 
 function mayHaveCreatedIssue(item: PublicationEvidence): boolean {
   return (
     item.resolution.claims.length > 0 ||
-    (item.source === "event"
-      ? item.status === "completed"
-      : item.possibleMutation === true)
+    (item.source === "event" && item.status === "completed") ||
+    item.possibleMutation === true
   );
 }
 
@@ -1370,7 +1380,7 @@ function reconcileFindingEvidence(
 ): Extract<ClaimResolution, { state: "resolved" }> | string {
   const invalidArguments =
     "Codex attempted to create a Linear issue with unexpected arguments or destination.";
-  if (event?.status === "completed" && !event.argumentsValid)
+  if (event && event.status !== "failed" && !event.argumentsValid)
     return invalidArguments;
   const completed =
     event?.status === "completed" ? event.resolution : undefined;
@@ -1385,7 +1395,7 @@ function reconcileFindingEvidence(
   }
   if (handoff?.status === "invalid" && completed?.state !== "resolved")
     return handoff.error;
-  if (event?.status === "failed")
+  if (event?.status === "failed" || (event?.status === "started" && !handoff))
     return event.argumentsValid ? event.error : invalidArguments;
   if (handoff === undefined)
     return completed?.state === "resolved"
