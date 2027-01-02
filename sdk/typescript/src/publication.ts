@@ -259,8 +259,9 @@ function renderFindingDescription(
     }
   }
 
-  const description = lines.map(preserveIdentifiers);
-  description.push(
+  const { inBlock } = formatProse(lines);
+  const displayPath = inBlock ? (value: string) => value : pathText;
+  lines.push(
     "",
     "---",
     "",
@@ -276,7 +277,7 @@ function renderFindingDescription(
     "",
     "## Scanned code",
     "",
-    `**Repository:** ${preserveIdentifiers(scan.target.displayName)}`,
+    `**Repository:** ${displayPath(scan.target.displayName)}`,
     ...field("Remote", scan.target.remote),
     ...field(
       scan.target.kind === "git_revision" ? "Revision" : "Base revision",
@@ -285,8 +286,8 @@ function renderFindingDescription(
     ...field("Diff base revision", scan.target.baseRevision),
     ...field("Diff head revision", scan.target.headRevision),
     ...field("Snapshot digest", scan.target.snapshotDigest),
-    `**Scanned scope:** ${scan.scope.includePaths.map(pathText).join(", ") || "entire repository"}`,
-    ...field("Excluded scope", scan.scope.excludePaths.map(pathText)),
+    `**Scanned scope:** ${scan.scope.includePaths.map(displayPath).join(", ") || "entire repository"}`,
+    ...field("Excluded scope", scan.scope.excludePaths.map(displayPath)),
     `**Scan mode:** ${scanMode(contract.mode)}`,
     `**Started:** ${scan.startedAt}`,
     `**Completed:** ${scan.completedAt}`,
@@ -298,11 +299,36 @@ function renderFindingDescription(
       renderLocation(scan.target, location),
     ),
   );
-  return `${description.join("\n")}\n`;
+  return `${lines.join("\n")}\n`;
 }
 
-// Ambiguous Markdown in one field should not affect the next field.
-function preserveIdentifiers(field: string): string {
+// Fields share one Markdown document. A fence can start in a field with
+// no identifiers and extend through the remediation or even the metadata.
+function formatProse(fields: string[]) {
+  let fence = "";
+  for (const [index, field] of fields.entries()) {
+    if (!fence) fields[index] = escapeProse(field);
+    for (const line of field.split(/\r\n?|\n/u)) {
+      const [, marker, info = ""] =
+        /^ {0,3}(`{3,}|~{3,})(.*)/su.exec(line) ?? [];
+      if (fence) {
+        if (marker?.startsWith(fence) && /^[ \t]*$/u.test(info)) fence = "";
+      } else if (marker && (marker[0] === "~" || !info.includes("`"))) {
+        fence = marker;
+      } else if (
+        /```|~~~|^ {0,3}<(?:pre\b|script\b|style\b|textarea\b|[!?])/iu.test(
+          line,
+        )
+      ) {
+        // Don't guess where nested fences or raw HTML end.
+        return { inBlock: true };
+      }
+    }
+  }
+  return { inBlock: Boolean(fence) };
+}
+
+function escapeProse(field: string): string {
   if (!field.includes("_")) return field;
   const lines = field.split(/(?<=[\r\n])/u);
   for (const [index, line] of lines.entries()) {

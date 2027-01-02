@@ -615,6 +615,23 @@ test("Linear resolves Markdown references defined in another finding field", asy
   ).toHaveLength(3);
 });
 
+test("Linear leaves code spanning finding fields intact", async () => {
+  const issues = await prepareVariants([
+    {
+      summary: "~~~~python\n~~~~\u2028not a closing fence",
+      remediation: "print(__name__)\n~~~~~",
+      validation: { method: "Inspect __all__" },
+    },
+    { summary: "<pre>", remediation: "print(__name__)\n</pre>" },
+    { summary: "- ~~~py\n  ~~~\n\n~~~", remediation: "print(__name__)\n~~~" },
+  ]);
+  for (const issue of issues)
+    expect(Bun.markdown.html(issue.description)).toContain("print(__name__)");
+  expect(Bun.markdown.html(issues[0]!.description)).toContain(
+    "Inspect __all__",
+  );
+});
+
 test("Linear preserves Markdown links, code and emphasized phrases", async () => {
   const summaries = [
     "literal ` byte.\r\rUse `print(__name__)` and a final ` byte.",
