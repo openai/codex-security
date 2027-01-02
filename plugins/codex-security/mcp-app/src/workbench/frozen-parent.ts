@@ -65,6 +65,11 @@ export function retainedEvidence(scan: CompletionScan) {
   return {
     ...frozenInputs(sources, heads),
     sealedAggregate: state.sealedAggregate === true,
+    leadReview: isRecord(state.leadReview) ? state.leadReview : undefined,
+    completedFindingsDigest:
+      typeof state.completedFindingsDigest === "string"
+        ? state.completedFindingsDigest
+        : undefined,
     replayingRecovery: isRecord(selected?.heads),
     modelSource: state.threatModelSource,
     pendingOrder:
