@@ -210,6 +210,12 @@ test("resume a correction and a reassessment without trusting changed workspaces
   }
   const [review] = requests;
   const answer = await respond(review);
+  await expect(
+    submit(review, answer, {
+      finalResponse:
+        '{"assessment_md":"Checked","additional_findings":[{"location":"b.c","title":"Missing limit","evidence":"Fails on base"}],"additional_findings":[]}',
+    }),
+  ).rejects.toThrow(/Duplicate/);
   const path = join(review.directory, "value");
   const bytes = await readFile(path);
   await writeFile(path, "changed\n");
