@@ -46,9 +46,7 @@ test("packaged MCP and standalone reader select runtime instructions", async (t)
   ] as const) {
     const text = await instructions(topic, surface);
     assert.equal(text.match(/get_codex_security_scan_context/g)?.length, 1);
-    const [resume, launch] = text.split(
-      /For a new (?:scan|target) without an ID,/,
-    );
+    const [resume, launch] = text.split("For a new scan without an ID,");
     assert.match(
       resume,
       /scanId.*get_codex_security_scan_context.*handoffClaimToken/,
@@ -57,17 +55,21 @@ test("packaged MCP and standalone reader select runtime instructions", async (t)
     assert.match(resume, /rejected.*stop/);
     assert.match(
       resume,
-      /Completed: for Deep, workbench-backed Diff or explicitly requested Standard results.*get_codex_security_completed_scan\(\{ scanId, handoffClaimToken\? \}\).*supplemental `validation`/,
+      /Deep, workbench-backed Diff or explicitly requested Standard/,
+    );
+    assert.match(
+      resume,
+      /get_codex_security_completed_scan.*scanId.*handoffClaimToken.*validation/,
     );
     assert.match(
       resume,
       /validation\.retryable.*true.*user explicitly requests.*complete_codex_security_scan.*same identity/,
     );
     assert.match(resume, /Leave SDK completion to the SDK/);
-    assert.match(resume, /bound mode.*saved phase/);
+    assert.match(resume, /status request.*progress.*stop/);
+    assert.match(resume, /scan\.mode.*scan\.progress\.phase.*rejoin/);
     assert.match(resume, /Cancel only on explicit user request/);
     assert.doesNotMatch(resume, /start_codex_security_/);
-    assert.ok(launch.includes(`start_codex_security_${start}_scan`));
     if (topic === "deep-scan") {
       assert.match(
         launch,
@@ -79,7 +81,7 @@ test("packaged MCP and standalone reader select runtime instructions", async (t)
     }
     assert.equal(text.includes("::code-comment"), surface === "desktop");
     assert.deepEqual(
-      new Set(text.match(/\bstart_codex_security_\w+_scan\b/g)),
+      new Set(launch.match(/\bstart_codex_security_\w+_scan\b/g)),
       new Set([`start_codex_security_${start}_scan`]),
     );
     for (const tool of [

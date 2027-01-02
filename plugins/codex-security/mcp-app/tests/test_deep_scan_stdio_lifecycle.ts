@@ -580,10 +580,7 @@ lifecycle(
       threadId,
     });
     const resume = { scanId, handoffClaimToken };
-    const context = await first.success(
-      "get_codex_security_scan_context",
-      resume,
-    );
+    const context = await first.success(contextTool, resume);
     assert.equal(context.scan.mode, "deep");
     assert.equal(context.scan.scanId, scanId);
     const before = { model: "gpt-5.6-sol", reasoning_effort: "high" };
@@ -654,16 +651,14 @@ lifecycle(
     await expireCoordinator(fixture, scanId);
     await fixture.workerMode("complete");
     const next = await fixture.connect();
-    const restored = await next.success(
-      "get_codex_security_scan_context",
-      resume,
-    );
-    assert.equal(restored.scan.scanId, scanId);
-    assert.equal(restored.scan.mode, "deep");
-    assert.equal(restored.scan.progress.status, paused.progress.status);
-    assert.equal(restored.scan.progress.phase, paused.progress.phase);
+    const { scan: restored } = (
+      await next.checkDiscoveryContext(resume, paused.progress.status)
+    ).structuredContent;
+    assert.equal(restored.scanId, scanId);
+    assert.equal(restored.mode, "deep");
+    assert.equal(restored.progress.phase, paused.progress.phase);
     assert.deepEqual(
-      restored.scan.progress.independentReviews,
+      restored.progress.independentReviews,
       paused.progress.independentReviews,
     );
     const request = await next.start(resume, {
@@ -681,11 +676,7 @@ lifecycle(
     assert.ok(report);
     assert.equal(JSON.parse(manifest).scan.status, "completed");
     assert.ok(JSON.parse(manifest).scan.artifacts.length);
-    const finishedContext = await next.success(
-      "get_codex_security_scan_context",
-      resume,
-    );
-    assert.equal(finishedContext.scan.progress.status, "complete");
+    await next.checkDiscoveryContext(resume, "complete");
     const saved = await next.success(
       "get_codex_security_completed_scan",
       resume,
