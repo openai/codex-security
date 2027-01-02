@@ -31,15 +31,7 @@ import { Database } from "bun:sqlite";
 import { resolving } from "./support/promises.js";
 import commonJsFilesystem, * as filesystem from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import {
-  afterEach,
-  describe,
-  expect,
-  mock,
-  onTestFinished,
-  spyOn,
-  test,
-} from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { CodexSecurity } from "../src/api.js";
 import { snykSarif } from "./support/snyk-import-fixtures.js";
 import { BATCH_COST_EXHAUSTED } from "../src/batch-cost.js";
@@ -1201,6 +1193,9 @@ describe("multiscan", () => {
   );
 
   describe("concurrent receipts", () => {
+    let finish: (() => Promise<void>) | undefined;
+    afterEach(() => finish?.());
+
     async function checkQueuedAppend(outcome: string, signal?: AbortSignal) {
       const { paths, source } = await repositoryFixture("first");
       await appendFile(
@@ -1240,13 +1235,6 @@ describe("multiscan", () => {
           return file;
         },
       );
-      // A test timeout can leave a worker waiting at a fixture barrier.
-      onTestFinished(async () => {
-        openSpy.mockRestore();
-        expect(filesystem.open).toBe(open);
-        const file = await filesystem.open(fileURLToPath(import.meta.url), "r");
-        await file.close();
-      });
       let contender: unknown;
       let closes = 0;
       const security = client(
@@ -1276,6 +1264,21 @@ describe("multiscan", () => {
       const operation = runMultiscan(
         options(paths, security, { workers: 2, signal }),
       );
+      // Drain blocked workers before the outer fixture deletes their files.
+      const settled = operation.catch(() => {});
+      finish = async () => {
+        finish = undefined;
+        openSpy.mockRestore();
+        firstPaused.resolve();
+        secondSerialized.resolve();
+        await settled;
+        expect(filesystem.open).toBe(open);
+        const file = await filesystem.open(fileURLToPath(import.meta.url), "r");
+        await file.close();
+      };
+
+      await settled;
+      if (!finish) return; // The test timed out while a worker was blocked.
       if (outcome === "success") {
         expect(await operation).toMatchObject({ completed: 2, failed: 0 });
         expect(await results(ledger)).toMatchObject([
