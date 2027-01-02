@@ -57,28 +57,37 @@ function perToken([input, read, write, output]: Prices, scale: number): Prices {
   ];
 }
 
-function offer(
-  origins: Origins,
-  short: Prices,
-  longOutput?: number,
-  source?: string,
-) {
-  return { origins, ...contextPrices(short, longOutput), source };
+function offer(origins: Origins, short: Prices, longOutput?: number) {
+  return { origins, ...contextPrices(short, longOutput) };
 }
 
-function card(slug: string, ...offers: ReturnType<typeof offer>[]) {
+type Offer = ReturnType<typeof offer> & { source?: string };
+
+function card(slug: string, ...offers: Offer[]) {
   return {
     source: `https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-${slug}.html`,
     offers,
   };
 }
 
-const foundationModelPriceList =
-  "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json";
+const awsPriceList =
+  "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261222182239/index.json";
+
+const gov54: Prices = [3.375, 0.3375, 3.375, 20.25];
+
+function sol56(regional: string[]) {
+  return {
+    source: awsPriceList,
+    offers: [
+      offer({ regional, us: usGeo }, [5.5, 0.55, 6.875, 33], 49.5),
+      offer({ global: gpt56Global }, [5, 0.5, 6.25, 30], 45),
+    ],
+  };
+}
 
 function daybreak6(short: Prices, longOutput: number) {
   return {
-    source: foundationModelPriceList,
+    source: awsPriceList,
     offers: [offer({ regional: ["us-east-1"] }, short, longOutput)],
   };
 }
@@ -92,22 +101,17 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
   "openai.gpt-5.4": card(
     "54",
     offer({ regional: usMantle, us: usGeo }, [2.75, 0.275, 2.75, 16.5], 24.75),
-    offer({ regional: ["us-gov-west-1"] }, [3.375, 0.3375, 3.375, 20.25]),
-    offer(
-      { regional: ["us-gov-east-1"] },
-      [3.3, 0.33, 3.3, 19.8],
-      undefined,
-      "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261201175412/us-gov-east-1/index.json",
-    ),
+    offer({ regional: ["us-gov-west-1"] }, gov54),
+    {
+      ...offer({ regional: ["us-gov-east-1"], "us-gov": gov }, gov54),
+      source: awsPriceList,
+    },
   ),
   "openai.gpt-5.5": card(
     "55",
     offer({ regional: usEast, us: usGeo }, [5.5, 0.55, 5.5, 33], 49.5),
   ),
-  "openai.gpt-daybreak-blue-5.6-sol": card(
-    "daybreak-blue-56-sol",
-    offer({ regional: ["us-east-2"] }, [4.4, 0.44, 5.5, 22], 33),
-  ),
+  "openai.gpt-daybreak-blue-5.6-sol": sol56(["us-east-2"]),
   "openai.gpt-5.6-cyber": card(
     "56-cyber",
     offer({ regional: ["us-east-2"] }, [13.75, 1.375, 17.1875, 82.5]),
@@ -136,13 +140,7 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
     offer({ global: gpt56Global }, [2, 0.2, 2.5, 12], 18),
     offer({ regional: gov, "us-gov": gov }, [2.7, 0.27, 3.375, 16.2], 24.3),
   ),
-  "openai.gpt-5.6-sol": {
-    source: foundationModelPriceList,
-    offers: [
-      offer({ regional: usEast, us: usGeo }, [5.5, 0.55, 6.875, 33], 49.5),
-      offer({ global: gpt56Global }, [5, 0.5, 6.25, 30], 45),
-    ],
-  },
+  "openai.gpt-5.6-sol": sol56(usEast),
   "openai.gpt-6-astra": card(
     "6-astra",
     offer(
@@ -215,6 +213,6 @@ export function bedrockModelPricing(model: string, region?: string | null) {
     long: rate.long && perToken(rate.long, scale),
     unitsPerUsd: scale * 1_000_000,
     source: rate.source,
-    asOf: "2026-12-04",
+    asOf: rate.source === awsPriceList ? "2027-01-01" : "2026-12-04",
   };
 }

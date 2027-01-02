@@ -24,8 +24,10 @@ const mixedUsage = {
 
 const pricingPage = "https://developers.openai.com/api/docs/pricing";
 const docs = "https://developers.openai.com/api/docs/models/";
-const aws =
-  "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json";
+const aws = [
+  "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261222182239/index.json",
+  "2027-01-01",
+] as const;
 const card =
   "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-";
 const dec24 = "2026-12-24";
@@ -56,7 +58,6 @@ const gpt62Cyber = prices([40, 2, 50, 200], [80, 4, 100, 300]);
 const aws56Sol = prices([5.5, 0.55, 6.875, 33], [11, 1.1, 13.75, 49.5]);
 const aws6Sol = prices([2.2, 0.22, 2.75, 11], [4.4, 0.44, 5.5, 16.5]);
 const aws61Sol = prices([2.2, 0.11, 2.75, 11], [4.4, 0.22, 5.5, 16.5]);
-const awsBlue56Sol = prices([4.4, 0.44, 5.5, 22], [8.8, 0.88, 11, 33]);
 const aws56Cyber = prices([13.75, 1.375, 17.1875, 82.5]);
 const awsBlue6Luna = prices(
   [0.11, 0.011, 0.1375, 0.55],
@@ -83,23 +84,19 @@ for (const [model, [short, long], min, max, source, asOf = "2026-12-04"] of [
   ["gpt-5.6-cyber", gpt56Cyber, 18.6875, null, pricingPage],
   ["gpt-6-cyber", gpt6Cyber, 27.9, 50.8, pricingPage],
   ["gpt-6.2-cyber", gpt62Cyber, 55.4, 100.8, docs + "gpt-6.2-cyber", dec24],
-  ["openai.gpt-5.6-sol", aws56Sol, 8.2225, 14.795, aws],
-  ["us.openai.gpt-5.6-sol", aws56Sol, 8.2225, 14.795, aws],
-  ["global.openai.gpt-5.6-sol", gpt56, 7.475, 13.45, aws],
+  ["openai.gpt-5.6-sol", aws56Sol, 8.2225, 14.795, ...aws],
+  ["us.openai.gpt-5.6-sol", aws56Sol, 8.2225, 14.795, ...aws],
+  ["global.openai.gpt-5.6-sol", gpt56, 7.475, 13.45, ...aws],
   ["openai.gpt-6-sol", aws6Sol, 3.069, 5.588, card + "6-sol.html"],
   ["openai.gpt-6.1-sol", aws61Sol, 3.047, 5.544, card + "6-1-sol.html"],
   ["global.openai.gpt-6-sol", gpt6Sol, 2.79, 5.08, card + "6-sol.html"],
-  [
-    "openai.gpt-daybreak-blue-5.6-sol",
-    awsBlue56Sol,
-    6.138,
-    11.176,
-    card + "daybreak-blue-56-sol.html",
-  ],
+  ["openai.gpt-daybreak-blue-5.6-sol", aws56Sol, 8.2225, 14.795, ...aws],
+  ["us.openai.gpt-daybreak-blue-5.6-sol", aws56Sol, 8.2225, 14.795, ...aws],
+  ["global.openai.gpt-daybreak-blue-5.6-sol", gpt56, 7.475, 13.45, ...aws],
   ["openai.gpt-5.6-cyber", aws56Cyber, 20.55625, null, card + "56-cyber.html"],
-  ["openai.gpt-daybreak-blue-6-sol", aws6Sol, 3.069, 5.588, aws],
-  ["openai.gpt-daybreak-blue-6-luna", awsBlue6Luna, 0.15345, 0.2794, aws],
-  ["openai.gpt-6-cyber", aws6Cyber, 30.69, 55.88, aws],
+  ["openai.gpt-daybreak-blue-6-sol", aws6Sol, 3.069, 5.588, ...aws],
+  ["openai.gpt-daybreak-blue-6-luna", awsBlue6Luna, 0.15345, 0.2794, ...aws],
+  ["openai.gpt-6-cyber", aws6Cyber, 30.69, 55.88, ...aws],
 ] as const) {
   test(`quotes Standard rates and mixed token charges for ${model}`, () => {
     const cost = estimateScanCost(model, mixedUsage);

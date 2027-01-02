@@ -141,14 +141,16 @@ Bedrock model ID and inference route. For example, `openai.gpt-6.1-sol` and
 `global.openai.gpt-6.1-sol` costs $2.00. All three prices already include any
 applicable AWS fee. See the [AWS model cards](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards-openai.html).
 
-For the three GPT-6 Daybreak IDs in `us-east-1`, estimates include input,
-cache reads, 30-minute cache writes, and output at the short- and long-context
-Standard rates in the [AWS price list](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json).
+For the three GPT-6 Daybreak IDs in `us-east-1` and Daybreak Blue on GPT-5.6 Sol
+(in `us-east-2` or via the `us.` and `global.` inference profiles), estimates
+include input, cache reads, 30-minute cache writes, and output at the short-
+and long-context Standard rates in the [AWS price list](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261222182239/index.json).
 
 The [GPT-5.6 Sol promotion](https://aws.amazon.com/bedrock/pricing/#OpenAI)
 ended on November 30, 2026. Estimates for its regional, US, and global routes
-use the [AWS prices effective December 1](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json).
-The separate Daybreak Blue model keeps its own rates.
+use the December 1 rates from the same list. That list also supplies rates for
+`us-gov.openai.gpt-5.4` in both GovCloud regions and `openai.gpt-5.4` in
+GovCloud East.
 
 Live scans use the region in an explicit AWS Bedrock endpoint. Without an
 endpoint override, they use the selected provider's `aws.region`, then
@@ -163,11 +165,6 @@ pass the region as the third argument, for example
 `estimateScanCost("openai.gpt-5.6-cyber", usage, "us-gov-east-1")`.
 With only a frontier model ID and usage, the SDK uses the commercial
 in-region price for an unprefixed route.
-
-The frontier model cards and the AWS Price List give different GovCloud West
-prices for GPT-5.4, GPT-5.6 Terra, and GPT-5.6 Luna. Estimates use the
-model-card rates for those three. The GPT-5.4 GovCloud East estimate comes
-from the [regional price list](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-gov-east-1/index.json).
 
 For the open-weight models, estimates use regional Standard SKUs where available.
 For example, the GPT OSS Safeguard 120B output SKU in Tokyo and São Paulo is
