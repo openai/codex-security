@@ -668,6 +668,10 @@ test("ties implementations to installed releases across vendor trees", async () 
         "\ndemo.test/mod/sub\n",
     );
   }
+  // Neither form of stale egg metadata can override the wheel's RECORD.
+  const stale = "Name: codec\nVersion: 1.0.0";
+  await add("old/site/codec-1.0.0.egg-info", stale);
+  await add("old/site/codec.egg-info/PKG-INFO", stale);
   const packages = await installedPackages({
     repository,
     excludePaths: [],
@@ -688,6 +692,38 @@ test("ties implementations to installed releases across vendor trees", async () 
     expect(await owned("mixed/codec/lib.py")).toBe(false);
     expect(await owned("old/site/codec/unlisted.py")).toBe(false);
   }
+});
+
+test("single-file egg metadata identifies only its own Python installation", async () => {
+  await using tmp = await scopedTemporaryDirectory("flat-egg-");
+  const repository = tmp.path;
+  const location = "site/codec-1.0-py3.11.egg-info";
+  const old = "Name: codec\nVersion: 1.0\n";
+  const current = "Name: codec\nVersion: 2.0\n";
+  await writeFixture(repository, location, old);
+  await writeFixture(repository, "site/RECORD", "unrelated.py,,\n");
+  await writeFixture(repository, "other/codec.egg-info/PKG-INFO", current);
+  await writeFixture(repository, "mixed/codec.egg-info", old);
+  await writeFixture(repository, "mixed/codec-2.0.dist-info/METADATA", current);
+  await writeFixture(repository, "excluded.egg-info", old);
+
+  const packages = await installedPackages({
+    repository,
+    excludePaths: ["excluded.egg-info"],
+    signal: new AbortController().signal,
+  });
+  const flat = packages.find((pin) => pin.version === "1.0")!;
+  expect(flat.locations).toEqual([location, "mixed/codec.egg-info"]);
+  expect(flat.roots).toEqual(["site"]);
+  const owned = (path: string) => ownsSource(flat, { repository, path });
+  expect(await owned("site/codec.py")).toBe(true);
+  expect(await owned("site/codec/core.py")).toBe(true);
+  expect(await owned("site/codec")).toBe(false);
+  expect(await owned("site/codec.py/other.py")).toBe(false);
+  expect(await owned("site/unrelated.py")).toBe(false);
+  expect(await owned("other/codec.py")).toBe(false);
+  expect(await owned("mixed/codec.py")).toBe(false);
+  expect(await owned(location)).toBe(false);
 });
 
 test.skipIf(process.platform !== "linux")(

@@ -36,6 +36,7 @@ test("uses Python distribution headers and ignores the description", () => {
   ];
   for (const path of [
     ".env/lib/site-packages/demo_codec-1.0.dist-info/METADATA",
+    "site-packages/demo_codec-1.0-py3.11.egg-info",
     "vendor/demo_codec.egg-info/PKG-INFO",
     "vendor/demo_codec.egg-info/METADATA",
   ]) {

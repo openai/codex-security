@@ -111,7 +111,7 @@ export function installedMetadata(
     return (text) =>
       packageRelease("npm", JSON.parse(text.replace(/^\uFEFF/u, "")));
   if (
-    /(?:^|\/)[^/]+\.(?:dist-info\/METADATA|egg-info\/(?:PKG-INFO|METADATA))$/u.test(
+    /(?:^|\/)[^/]+\.(?:dist-info\/METADATA|egg-info(?:\/(?:PKG-INFO|METADATA))?)$/u.test(
       path,
     )
   )

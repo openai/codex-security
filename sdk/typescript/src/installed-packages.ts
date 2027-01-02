@@ -45,6 +45,7 @@ const metadataNames = new Set([
 function isMetadataName(name: string) {
   return (
     metadataNames.has(name) ||
+    name.endsWith(".egg-info") ||
     name.endsWith(".yaml") ||
     name.endsWith(".pom") ||
     mavenArchive.test(name)
@@ -365,6 +366,13 @@ function examples(values: Set<string>) {
   );
 }
 
+// A standalone egg has an installation site but no metadata directory.
+export function pythonInstallation(path: string) {
+  const parent = posix.dirname(path);
+  if (path.endsWith(".egg-info")) return { site: parent };
+  return { site: posix.dirname(parent), directory: parent };
+}
+
 function assignPythonSites(packages: InstalledPackage[]) {
   // Stale Python metadata can name two releases for the same installed
   // module. Keep both matches but only accept source from unambiguous sites.
@@ -377,7 +385,7 @@ function assignPythonSites(packages: InstalledPackage[]) {
     for (const pin of versions) {
       pin.roots = [];
       for (const path of pin.locations) {
-        const site = posix.dirname(posix.dirname(path));
+        const { site } = pythonInstallation(path);
         const prior = owners.get(site);
         owners.set(site, prior === undefined || prior === pin ? pin : null);
       }
