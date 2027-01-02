@@ -125,26 +125,19 @@ export async function readUtf8InputFile(
 
 /** Read text that Windows PowerShell may have saved as UTF-16 with a BOM. */
 export async function readTextInputFile(
-  path: string,
-  repository: string | DocumentRootSource,
-  metadata?: Pick<BigIntStats, "isFile" | "dev" | "ino">,
-): Promise<string> {
-  const bytes = await readRegularInputFileBytes(path, repository, metadata);
+  ...args: Parameters<typeof readRegularInputFileBytes>
+) {
+  const bytes = await readRegularInputFileBytes(...args);
   const encoding = bomEncoding(bytes);
   // Preserve the existing UTF-8 fallback for unmarked finding text.
-  return new TextDecoder(encoding, { fatal: encoding !== "utf-8" }).decode(
-    bytes,
-  );
+  const fatal = encoding !== "utf-8";
+  return new TextDecoder(encoding, { fatal }).decode(bytes);
 }
 
 export async function readRegularInputFile(
-  path: string,
-  repository: string | DocumentRootSource,
-  metadata?: Pick<BigIntStats, "isFile" | "dev" | "ino">,
-): Promise<string> {
-  return (await readRegularInputFileBytes(path, repository, metadata)).toString(
-    "utf8",
-  );
+  ...args: Parameters<typeof readRegularInputFileBytes>
+) {
+  return (await readRegularInputFileBytes(...args)).toString("utf8");
 }
 
 export async function readRegularInputFileBytes(
