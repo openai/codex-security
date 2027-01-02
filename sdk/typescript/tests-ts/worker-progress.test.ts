@@ -163,12 +163,18 @@ test("reports valid progress in order through mixed command output, ignoring dis
   expect(workerStatus).toBeNull();
 });
 
-test("reads multiple updates, extra fields and large worker counts after verbose output", () => {
+test("reads multiple updates and a large dispatch after verbose output and Markdown examples", () => {
   const event = message(
     [
       "x".repeat(65 * 1024),
-      'CODEX_SECURITY_WORKER_STATUS {"phase":"ranking","planned":2048,"started":1025,"timestamp":1}',
+      "~~~text",
+      "```",
+      progress(0),
+      dispatch(1),
+      "~~~",
+      "```example with `ticks```",
       'CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":1,"filesTotal":2,"path":"/repository"}',
+      'CODEX_SECURITY_WORKER_STATUS {"phase":"ranking","planned":2048,"started":1025,"timestamp":1}',
       progress(2),
     ].join("\n"),
   );
@@ -203,33 +209,15 @@ test("live and replayed progress ignore markers inside indented and nested Markd
   expect(scanProgressUpdatesFromText(output)).toEqual(expected);
 });
 
-test("reports only the live progress and dispatch after fenced and inline examples", () => {
-  const event = message(
-    [
-      "~~~text",
-      "```",
-      progress(1),
-      dispatch(1),
-      "~~~",
-      "```example with `ticks```",
-      progress(2),
-      dispatch(2),
-    ].join("\n"),
-  );
-  const { updates, workerStatus } = scanProgressFromEvent(event);
-  expect(updates).toEqual([
-    { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
-  ]);
-  expect(workerStatus).toEqual({
+test("requires a single valid live dispatch marker", () => {
+  expect(scanProgressFromEvent(message(dispatch(2))).workerStatus).toEqual({
     kind: "dispatch",
     phase: "ranking",
     planned: 2,
     started: 2,
   });
-});
-
-test("requires a single live dispatch marker", () => {
   for (const text of [
+    dispatch(3),
     ["```text", dispatch(1), "```"].join("\n"),
     `${dispatch(1)}\n${dispatch(0)}`,
     `${dispatch(1)}\n${dispatch(1)}`,

@@ -203,7 +203,7 @@ test("SDK import honors inherited source and report claims even when row markers
   }
 });
 
-test("rows from a different Snyk monitor cannot use the report's source key even on the same Git URL", async () => {
+test("selected Snyk issues have distinct IDs and share one monitor even on the same Git URL", async () => {
   const { data: project } = snykProject("npm", "");
   const integrationId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
   const target = {
@@ -219,39 +219,55 @@ test("rows from a different Snyk monitor cannot use the report's source key even
       },
     },
   };
-  const capture = snykRestFixture("open-source", { project, target });
+  const issue = snykIssue();
+  issue.id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const snapshot = () =>
+    snykRestFixture("open-source", { project, target, issues: [issue] });
+  const capture = snapshot();
   const report = normalizeSnykIssues(capture);
-  const code = snykRestFixture("code");
-  const replace = (old: string, replacement = otherId) =>
-    JSON.parse(
-      JSON.stringify(capture)
-        .replaceAll(old, replacement)
-        .replace(snykIssue().attributes.key, "other-issue-key")
-        .replace(snykIssue().id, otherId),
-    ) as typeof capture;
   await using f = await snykLocalFixture({
     remote: report.sourceRepositoryUrl,
   });
   const original = report.findings[0]!;
-  const sibling = normalizeSnykIssues(replace(snykIssue().id)).findings[0]!;
+  issue.attributes.key = "other-issue-key";
+  issue.id = issue.id.toUpperCase();
+  const rekeyed = normalizeSnykIssues(snapshot()).findings[0]!;
+  expect(rekeyed.source_finding_id).not.toBe(original.source_finding_id);
+  await expect(
+    f.prepareNormalized({ ...report, read: 2, findings: [original, rekeyed] }),
+  ).rejects.toThrow("overlapping issue IDs");
+  expect(await f.read()).toBeEmpty();
+  issue.id = otherId;
+  const peer = snapshot();
+  const sibling = normalizeSnykIssues(peer).findings[0]!;
   const selected = { ...report, read: 2, findings: [original, sibling] };
   expect(
     (await (await f.prepareNormalized(selected)).import()).counts.created,
   ).toBe(2);
+  expect(
+    (await (await f.prepareNormalized(selected)).import()).counts.unchanged,
+  ).toBe(2);
   const stored = await f.read();
+  expect(stored.map((row) => row.sourceFindingId).sort()).toEqual(
+    [original.source_finding_id, sibling.source_finding_id].sort(),
+  );
   const { projectJson, targetJson } = original.evidence.source_data!;
   for (const row of stored)
     expect(row.evidence.source_data).toMatchObject({ projectJson, targetJson });
   sibling.evidence.source_data!["apiVersion"] = "unsupported";
   await expect(f.prepareNormalized(selected)).rejects.toThrow("API version");
 
+  const replace = (old: string, replacement = otherId) =>
+    JSON.parse(
+      JSON.stringify(peer).replaceAll(old, replacement),
+    ) as typeof peer;
   for (const foreign of [
     replace(capture.organizationId),
     replace(capture.projectId),
     replace(target.id),
     replace(integrationId),
     replace("github-cloud-app", "github-server-app"),
-    code,
+    snykRestFixture("code"),
     { ...capture, apiOrigin: "https://api.au.snyk.io" },
   ]) {
     const findings = normalizeSnykIssues(foreign).findings;
