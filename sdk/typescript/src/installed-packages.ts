@@ -255,20 +255,15 @@ export async function installedPackages({
 
     if (directUrl === undefined || !packages.length)
       return { path, packages, locked };
+    const origin =
+      directUrl &&
+      (await withRegularInputFile(
+        join(repository, directUrl),
+        repository,
+        (file) => file.readFile({ encoding: "utf8", signal }),
+      ).catch(unreadable));
     const direct =
-      directUrl === null
-        ? "unknown"
-        : await withRegularInputFile(
-            join(repository, directUrl),
-            repository,
-            async (file) =>
-              directUrlOrigin(
-                await file.readFile({ encoding: "utf8", signal }),
-              ),
-          ).catch((error: NodeJS.ErrnoException) => {
-            unreadable(error);
-            return "unknown" as const;
-          });
+      typeof origin === "string" ? directUrlOrigin(origin) : "unknown";
     return { path, packages, locked, direct };
   }
 

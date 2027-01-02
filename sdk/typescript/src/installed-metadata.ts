@@ -5,6 +5,7 @@ import { normalizedScanRelativePath } from "./contract-values.js";
 import type { InstalledPackage, PackagePin } from "./validation/package.js";
 import { isPythonVersion } from "./validation/python-version.js";
 import { asRecord } from "./record.js";
+import { isNonEmptyString, parseJson } from "./value.js";
 
 const packageNames = {
   npm: /^(?:@[\w.~-]+\/)?[\w~-][\w.~-]*$/u,
@@ -41,22 +42,16 @@ function distribution(text: string): PackagePin[] {
 }
 
 // PEP 610 records an installation's origin separately from its coordinates.
-export function directUrlOrigin(
-  text: string,
-): "VCS checkout" | "editable install" | "unknown" | undefined {
-  try {
-    const origin = asRecord(JSON.parse(text.replace(/^\uFEFF/u, "")));
-    const vcs = asRecord(origin?.["vcs_info"])?.["vcs"];
-    if (typeof vcs === "string" && vcs) return "VCS checkout";
-    const dir = asRecord(origin?.["dir_info"]);
-    if (dir?.["editable"] === true) return "editable install";
-    // Release wheels and non-editable build directories still count.
-    if (dir && (dir["editable"] === undefined || dir["editable"] === false))
-      return undefined;
-    if (asRecord(origin?.["archive_info"])) return undefined;
-  } catch {
-    // An unreadable origin is different from an absent sidecar.
-  }
+export function directUrlOrigin(text: string) {
+  const origin = asRecord(parseJson(() => text.replace(/^\uFEFF/u, "")));
+  if (isNonEmptyString(asRecord(origin?.["vcs_info"])?.["vcs"]))
+    return "VCS checkout";
+  const dir = asRecord(origin?.["dir_info"]);
+  if (dir?.["editable"] === true) return "editable install";
+  // Release wheels and non-editable build directories still count.
+  if (dir && (dir["editable"] === undefined || dir["editable"] === false))
+    return;
+  if (asRecord(origin?.["archive_info"])) return;
   return "unknown";
 }
 

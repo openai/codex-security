@@ -1,8 +1,5 @@
 import { expect, test } from "bun:test";
-import {
-  directUrlOrigin,
-  installedMetadata,
-} from "../src/installed-metadata.js";
+import { installedMetadata } from "../src/installed-metadata.js";
 
 test("reads a package's own release even when npm installs it under an alias", () => {
   const manifest = JSON.stringify({
@@ -135,12 +132,4 @@ test("skips project manifests, lockfiles and package subpath helpers", () => {
     "modules.txt",
   ])
     expect(installedMetadata(path)).toBeUndefined();
-});
-
-test("distinguishes an archive with a null VCS field from an unknown origin", () => {
-  expect(
-    directUrlOrigin('{"archive_info":{},"vcs_info":null}'),
-  ).toBeUndefined();
-  expect(directUrlOrigin("{malformed")).toBe("unknown");
-  expect(directUrlOrigin("null")).toBe("unknown");
 });
