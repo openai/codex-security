@@ -12111,11 +12111,14 @@ async function createPatchPullRequest(
   const name = `codex-security/patch-${patchId.replaceAll(/[^a-z\d._-]/giu, "-")}`;
   const refs = await git([
     "for-each-ref",
-    "--format=%(refname:lstrip=-2)",
-    `refs/heads/${name}*`,
-    `refs/remotes/origin/${name}*`,
+    "--format=%(refname)",
+    "refs/heads/codex-security",
+    "refs/remotes/origin/codex-security",
   ]);
-  const existing = new Set(refs.split(/\r?\n/u));
+  // A nested branch like patch-ID-2/save also reserves patch-ID-2.
+  const existing = new Set(
+    refs.split(/\r?\n/u).map((ref) => ref.match(/codex-security\/[^/]+/u)?.[0]),
+  );
   let branch = name;
   for (let n = 2; existing.has(branch); n++) branch = `${name}-${n}`;
   stderr.write(

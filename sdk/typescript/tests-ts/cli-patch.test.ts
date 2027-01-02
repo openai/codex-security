@@ -2384,6 +2384,7 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
       f.git("switch", "main");
       f.git("push", "origin", "main");
       remote("branch", second, "main");
+      f.git("branch", `${branch}-3/save`, "main");
       if (state === "fetched") f.git("fetch", "origin");
 
       const outcome = await runWorkflow([...savedPatch, "--create-pr"], {
@@ -2399,7 +2400,7 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
 
       expect(outcome.exitCode, outcome.stderr).toBe(0);
       const published = JSON.parse(outcome.stdout).pullRequest.branch;
-      expect(published).toBe(`${branch}-3`);
+      expect(published).toBe(`${branch}-4`);
       expect(remote("diff", "--name-only", "main", published)).toBe(
         "src/finding-1.ts",
       );
