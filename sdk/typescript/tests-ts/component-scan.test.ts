@@ -1704,6 +1704,28 @@ test.each(["root", "nested"])(
   },
 );
 
+test.each([".git directory", "gitfile"])(
+  "rejects a linked commondir before probing a nested %s",
+  async (kind) => {
+    const { repository, root } = await fixture();
+    const checkout = join(repository, "apps/api");
+    const metadata =
+      kind === "gitfile" ? join(root, "metadata") : join(checkout, ".git");
+    if (kind === "gitfile") {
+      git(checkout, "init", "-q", "--separate-git-dir", metadata);
+      git(checkout, "config", "core.worktree", checkout);
+    } else git(checkout, "init", "-q");
+    const target = join(root, "common");
+    await writeFile(target, ".\n");
+    await symlink(target, join(metadata, "commondir"), "file");
+    const { codex, calls } = recordingCodex({ components: pair });
+    await expect(planComponents(repository, { codex })).rejects.toThrow(
+      "Unexpected symbolic link in Git metadata",
+    );
+    expect(calls).toHaveLength(0);
+  },
+);
+
 test("plans from a Git inventory without tools or ignored files", async () => {
   const paths = await fixture();
   git(paths.repository, "init", "-q");

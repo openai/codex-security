@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, posix } from "node:path";
 import { z } from "zod";
 import type { CodexSecuritySurface, ScanAuthMode } from "./api.js";
+import { hasWorktreeMetadata } from "./local-git-metadata.js";
 import {
   withReadOnlyCodex,
   type ReadOnlyCodexOptions,
@@ -18,7 +19,6 @@ import {
   normalizeScanScope,
   normalizeTarget,
   readTargetDirectory,
-  resolveGitDirectory,
   resolveTargetPath,
   targetNameBytes,
   validatedGitEnvironment,
@@ -376,7 +376,7 @@ async function inventoryFiles(
     if (
       directory &&
       entries.some(({ name }) => name.toString() === ".git") &&
-      (await resolveGitDirectory(join(absolute, ".git"), signal, scanRoot))
+      (await hasWorktreeMetadata(absolute, signal))
     ) {
       const path = pathBytes(directory);
       for (const file of await inventoryCheckout(absolute, path))

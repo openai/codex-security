@@ -131,6 +131,26 @@ async function metadataStorage(
   return storage;
 }
 
+// Match Git's gitfile size bound, including for a local bundle source.
+const maxGitfileSize = 1024 * 1024;
+
+/** Check a nested .git marker and its pointers before running Git there. */
+export async function hasWorktreeMetadata(
+  repository: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const marker = join(repository, ".git");
+  const entry = await readIfPresent(() => stat(marker), signal);
+  if (!entry || (entry.isFile() && entry.size > maxGitfileSize)) return false;
+  const context = { directory: repository, environment: process.env, signal };
+  const directory = entry.isDirectory()
+    ? gitPath(marker)
+    : await metadataPointer(gitPath(marker), "gitdir: ", context);
+  return (
+    directory !== null && (await metadataStorage(directory, context)) !== null
+  );
+}
+
 /** Find the worktrees a local fetch can select before choosing a host Git. */
 export async function localFetchProtectionRoots(
   repository: string,
@@ -148,8 +168,7 @@ export async function localFetchProtectionRoots(
       const entry = await abortable(() => stat(pathBytes(path)), signal);
       if (!entry.isDirectory() && !entry.isFile()) continue;
       if (path !== source) sources.add(source);
-      // Match Git's gitfile size bound, including for a local bundle source.
-      if (entry.isFile() && entry.size > 1024 * 1024) break;
+      if (entry.isFile() && entry.size > maxGitfileSize) break;
       // Discard aliases from rejected candidates. A stale commondir may point
       // to an unrelated host directory containing the real Git executable.
       const context = {
