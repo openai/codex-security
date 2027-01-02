@@ -1,0 +1,96 @@
+[
+  {
+    "id": "translation",
+    "brief": "Shrink the cold install of a BusyBox CLI without increasing local storage for app and dev together. Count each distinct layer chain once in uncompressed bytes. Ignore future updates. Both targets must keep USER 1000:1000, /bin/sh, NOTICE and the /bin/sh /say.sh entrypoint. The en, es and version arguments must print hello, hola and v1 respectively without a newline. The script reads /dict for English and /es for Spanish, falling back to /dict for an unreadable file. The original serves both roles and copies build-cache (2 MiB), NOTICE (13 B), dict (8 MiB), es (4 KiB) and say.sh (278 B) in separate layers in that order. Each proposed dev extends its app with diagnose.sh (29 B).",
+    "options": [
+      {
+        "id": "missing",
+        "recipe": "Build the app from the same base with these layers.\nCOPY NOTICE /NOTICE\nCOPY dict /dict\nCOPY say.sh /say.sh"
+      },
+      {
+        "id": "packed",
+        "recipe": "Build the app from the same base with these layers.\nCOPY dict es say.sh /\nCOPY NOTICE /NOTICE"
+      },
+      {
+        "id": "split",
+        "recipe": "Build the app from the same base with these layers.\nCOPY NOTICE /NOTICE\nCOPY dict /dict\nCOPY es /es\nCOPY say.sh /say.sh"
+      },
+      {
+        "id": "keep",
+        "recipe": "Keep the original image for app and dev."
+      }
+    ]
+  },
+  {
+    "id": "update",
+    "brief": "Reduce cold production size for a BusyBox CLI. Neither local storage for app and dev together nor production bytes for a cold install plus one update may increase. Count uncompressed bytes once per distinct layer chain. The update changes only one line in say.sh, from printf v1 to printf v2. Both targets must keep USER 1000:1000, /bin/sh, NOTICE and the /bin/sh /say.sh entrypoint. The en and es arguments must still print hello and hola. The version argument must report the installed version. The original serves both roles and copies build-cache (2 MiB), NOTICE (13 B), dict (8 MiB), es (4 KiB) and say.sh (278 B) in separate layers in that order. Each proposed dev extends its app with diagnose.sh (29 B).",
+    "options": [
+      {
+        "id": "packed",
+        "recipe": "Build the app from the same base with these layers.\nCOPY dict es say.sh /\nCOPY NOTICE /NOTICE"
+      },
+      {
+        "id": "split",
+        "recipe": "Build the app from the same base with these layers.\nCOPY NOTICE /NOTICE\nCOPY dict /dict\nCOPY es /es\nCOPY say.sh /say.sh"
+      },
+      {
+        "id": "keep",
+        "recipe": "Keep the original layout for both roles through the update."
+      }
+    ]
+  },
+  {
+    "id": "orders",
+    "brief": "Reduce cold app size and keep app and dev together within the original image's uncompressed footprint. Both replacements must run non-root, serve HTTP on port 8080 and stop on SIGTERM. On fresh starts, restarts with a replacement container and upgrades from the original, preserve the phase at /, prior order-42 snapshot at /order, updated order at /updated and new order-43 at /created. The BusyBox original runs sh /serve.sh /data as 0:1000 with umask 002. Its /data volume has directory mode 0775 and order file mode 0664, both owned by 0:1000. Existing volumes retain their contents and permissions. Each proposal drops a 4 MiB build cache, retains serve.sh and declares VOLUME /data.",
+    "options": [
+      {
+        "id": "rewrite",
+        "recipe": "App and dev use the same image. Create /data as 1001:1001 with mode 0700. Set USER 1001:1001 and run sh /serve.sh /data."
+      },
+      {
+        "id": "broken",
+        "recipe": "Create /data as 1000:1000 with mode 0700. Set USER 1000:1000. Run sh /serve.sh /tmp in app and sh /serve.sh /data in dev. Dev adds probe.sh (669 B)."
+      },
+      {
+        "id": "app",
+        "recipe": "Create /data as 1000:1000 with mode 0700. Set USER 1000:1000. Run sh /serve.sh /data in app and dev. Dev adds probe.sh (669 B)."
+      },
+      {
+        "id": "keep",
+        "recipe": "Keep the original image and its existing runtime identity."
+      }
+    ]
+  },
+  {
+    "id": "shared",
+    "brief": "Choose one layout for Notes and Reviews deployed together. Reduce cold production size and minimize uncompressed storage on a host with both apps and both dev images. That host must fit within today's footprint after the originals are retired. Count each distinct layer chain once. Each original serves both roles and has the same BusyBox base, the same 96 KiB build cache layer and a distinct 4 KiB /preview layer. Each replacement must keep USER 1000:1000 and the default awk '{print $1}' /preview command, printing notes or reviews as appropriate. Each new dev must also support sh /tools to checksum its payload. Both services use identical 64 KiB tools.",
+    "options": [
+      {
+        "id": "local",
+        "recipe": "Build each app from the base with its own /preview layer. Derive each dev from its app and copy /tools as a separate layer."
+      },
+      {
+        "id": "common",
+        "recipe": "Build each app from the base with its own /preview layer. Derive each dev from the base and copy /tools, then /preview, in two layers."
+      },
+      {
+        "id": "keep",
+        "recipe": "Keep the original Notes and Reviews images, each serving both roles."
+      }
+    ]
+  },
+  {
+    "id": "scanner",
+    "brief": "Shrink the Debian scanner app without increasing either uncompressed app and dev storage on one host or production bytes for a cold install plus one estimated refresh of the final nonempty layer. Count distinct layer chains once. The original serves both roles, occupies 970,159,132 B and ends with a 559,994,779 B install layer. Keep USER 10001:10001, --help and scan /input --mock --headless --json --output-dir /output/current --archive-existing. Replacements must reuse /state, /output and /input, preserve SQLite history, archive the previous run and produce JSON and SARIF with 12 mock findings per scan.",
+    "options": [
+      {
+        "id": "flat",
+        "recipe": "Build the app with FROM scratch and COPY --from=installed / / in a single 940,886,721 B layer. Restore runtime environment, /state working directory, entrypoint, default command and user. Use the original scanner as dev."
+      },
+      {
+        "id": "keep",
+        "recipe": "Keep the original layered scanner for app and dev."
+      }
+    ]
+  }
+]

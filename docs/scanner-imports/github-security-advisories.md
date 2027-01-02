@@ -1,8 +1,8 @@
 # Import GitHub Security Advisories
 
-Use the JSON array from `codex-security import github-advisories` to import
-repository disclosures or selected GitHub global advisories. Each advisory
-lists the packages and version ranges it affects.
+`codex-security import github-advisories` exports repository disclosures or
+selected GitHub global advisories as a JSON array. Each advisory lists the
+packages and version ranges it affects.
 
 ## Quick start
 
@@ -25,7 +25,8 @@ Choose [repository disclosures](#repository-disclosures) for advisories issued
 by this repository or [global advisories](#global-advisories) to investigate
 specified GHSA IDs in the checkout. Use a private temporary directory outside
 the checkout. Omit output filters, token limits and `--full-output` to keep
-the collector's complete array.
+the collector's complete array. For exact selections, the collector stops
+if GitHub returns a different GHSA ID.
 
 #### Repository disclosures
 
@@ -72,13 +73,18 @@ matches, [save locally or publish to Cloud and verify the result](README.md#save
 ## Identity and evidence
 
 Repository and global advisories have distinct finding IDs, even when they
-share a GHSA ID and source key. A global advisory has no source repository.
+share a GHSA ID and source key. The finding URL opens the selected disclosure.
+A repository advisory links to that repository’s advisory page. A global advisory
+links to the advisory database and has no source repository.
 Compare the affected package ranges with the versions installed in your
 checkout to decide whether the advisory applies.
 
 If you can access a draft repository advisory, selecting its exact GHSA ID
 can return it. A collection failure produces no partial selection.
 [GitHub repository advisory permissions](https://docs.github.com/en/rest/security-advisories/repository-advisories#list-repository-security-advisories).
+
+When `updated_at` is present, the importer checks its `YYYY-MM-DD` date
+before applying the offset. An invalid date excludes only that advisory.
 
 ## Use the SDK
 

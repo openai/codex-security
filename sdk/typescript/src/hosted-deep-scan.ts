@@ -4,14 +4,13 @@ import { join } from "node:path";
 import { z } from "zod";
 import { DIRECT_DEEP_SCAN_CONTROL_USAGE } from "./deep-scan.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
-import { executablePathForSpawn, isDisconnectedChildStdin } from "./runtime.js";
+import { executablePathForSpawn, captureCommandOutput } from "./runtime.js";
 import { resolveTrustedExecutable } from "./trusted-executable.js";
 import {
-  ScanExecutionResultSchema,
   type DeepScanExecutionRequest,
   type ScanExecutionEvent,
   type HostedScanExecutor,
-  type StandardScanExecutionRequest,
+  type ScanExecutionRequest,
 } from "./scan-executor.js";
 
 const workerRequest = z.strictObject({
@@ -56,7 +55,7 @@ const engineMessage = z.discriminatedUnion("method", [
 
 /** Isolate the existing coordinator's environment while the host runs its workers. */
 export async function* runHostedDeepScan(options: {
-  context: StandardScanExecutionRequest;
+  context: ScanExecutionRequest;
   executor: HostedScanExecutor;
   signal: AbortSignal;
   onCoordinatorStarted(id: string): void;
@@ -95,8 +94,7 @@ export async function* runHostedDeepScan(options: {
   ) as ChildProcessWithoutNullStreams;
   const active = new Map<string, AbortController>();
   const pending = new Set<Promise<void>>();
-  let stdout = "";
-  let stderr = "";
+  const output = captureCommandOutput(child);
   let processError: Error | undefined;
   const send = (message: object) => {
     if (child.connected) child.send(message, () => {});
@@ -136,28 +134,22 @@ export async function* runHostedDeepScan(options: {
       throw new Error("Deep coordinator reused an active request ID.");
     active.set(message.id, controller);
     const request: DeepScanExecutionRequest = {
-      ...context,
+      ...structuredClone(context),
       ...message.params,
       version: 3,
       requestId: message.id,
     };
     try {
-      const result = ScanExecutionResultSchema.parse(
-        await executor.run(request, {
-          signal: AbortSignal.any([signal, controller.signal]),
-          onEvent(event) {
-            send({
-              method: "execution.progress",
-              params: { requestId: message.id, event },
-            });
-            if (event.type !== "session.started") options.onEvent(event);
-          },
-        }),
-      );
-      if (result.requestId !== request.requestId)
-        throw new Error(
-          "Execution response does not match the active request.",
-        );
+      const result = await executor.run(request, {
+        signal: AbortSignal.any([signal, controller.signal]),
+        onEvent(event) {
+          send({
+            method: "execution.progress",
+            params: { requestId: message.id, event },
+          });
+          if (event.type !== "session.started") options.onEvent(event);
+        },
+      });
       send({ id: message.id, result });
     } catch (error) {
       // Transport failure cannot establish whether the host accepted execution.
@@ -182,18 +174,6 @@ export async function* runHostedDeepScan(options: {
     pending.add(task);
     void task.finally(() => pending.delete(task));
   });
-  child.stdout.setEncoding("utf8").on("data", (chunk) => {
-    stdout += chunk;
-  });
-  child.stderr.setEncoding("utf8").on("data", (chunk) => {
-    stderr += chunk;
-  });
-  child.once("error", (error) => {
-    processError = error;
-  });
-  child.stdin.on("error", (error: NodeJS.ErrnoException) => {
-    if (!isDisconnectedChildStdin(error)) processError = error;
-  });
   const exited = new Promise<number | null>((resolve) =>
     child.once("close", resolve),
   );
@@ -201,6 +181,7 @@ export async function* runHostedDeepScan(options: {
   child.stdin.write(
     JSON.stringify({
       hosted: true,
+      permissionProfile: null,
       scanId: context.scanId,
       threadId: coordinatorId,
       model: context.model,
@@ -210,10 +191,10 @@ export async function* runHostedDeepScan(options: {
   if (signal.aborted) cancel();
   try {
     const code = await exited;
-    for (const controller of active.values()) controller.abort();
-    await Promise.all(pending);
     signal.throwIfAborted();
     if (processError) throw processError;
+    const { stdout, stderr, error } = output;
+    if (error) throw error;
     if (code !== 0)
       throw new CodexSecurityError(
         stderr.trim() || `Deep Scan engine exited with code ${code}.`,

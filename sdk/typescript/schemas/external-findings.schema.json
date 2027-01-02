@@ -390,7 +390,10 @@
             "sonar",
             "continuum",
             "checkmarx",
-            "trivy"
+            "trivy",
+            "armorcode",
+            "crowdstrike",
+            "tenable"
           ],
           "title": "Provider",
           "type": "string"

@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
-import { mkdir, readFile, readdir } from "node:fs/promises";
+import { mkdir, readdir } from "node:fs/promises";
 import { bunTestTimeout } from "./bun-test-timeout.mts";
-import { partitionTests, type TestTimings } from "./test-shards.mts";
+import { partitionTests } from "./test-shards.mts";
+import timings from "./test-timings.json" with { type: "json" };
 
 const selection = /^([1-9]\d*)\/([1-9]\d*)$/.exec(process.argv[2] ?? "");
 const shard = Number(selection?.[1]);
@@ -11,17 +12,12 @@ if (!Number.isSafeInteger(count) || shard > count) {
     "Usage: node --experimental-strip-types scripts/run-ci-tests.mts <shard>/<count> [bun test options]",
   );
 }
-const tests = (await readdir(new URL("../tests-ts/", import.meta.url)))
-  .filter(
-    (file) =>
-      file.endsWith(".test.ts") && file !== "windows-machine-policy.test.ts",
-  )
-  .sort();
+const tests = (await readdir(new URL("../tests-ts/", import.meta.url))).filter(
+  (file) =>
+    file.endsWith(".test.ts") && file !== "windows-machine-policy.test.ts",
+);
 // The checked-in snapshot keeps every job in this run on the same assignment.
 // Discovery remains authoritative, including files without timing history.
-const timings = JSON.parse(
-  await readFile(new URL("./test-timings.json", import.meta.url), "utf8"),
-) as TestTimings;
 const selected = partitionTests(tests, count, timings, process.platform)[
   shard - 1
 ]!;
@@ -54,7 +50,15 @@ const child = spawn("bun", testArguments, {
   stdio: "inherit",
   windowsHide: true,
 });
+function cancel(signal: NodeJS.Signals) {
+  process.exitCode = 1;
+  child.kill(signal);
+}
+process.once("SIGINT", cancel);
+process.once("SIGTERM", cancel);
 child.once("error", console.error);
 child.once("close", (code) => {
-  process.exitCode = code ?? 1;
+  process.removeListener("SIGINT", cancel);
+  process.removeListener("SIGTERM", cancel);
+  process.exitCode ??= code ?? 1;
 });

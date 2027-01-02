@@ -1,15 +1,37 @@
+import { CodexSecurityError } from "./errors.js";
 import { isIP } from "node:net";
-import { isNumberObject, isProxy } from "node:util/types";
-import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
+import { isNumberObject } from "node:util/types";
+import Ajv2020 from "ajv/dist/2020.js";
+import type { ValidateFunction } from "ajv/dist/2020.js";
 import schema from "../schemas/external-findings.schema.json" with { type: "json" };
 import type {
+  Provider,
   ExternalFindingEvidence,
+  ExternalFindingContracts,
   FindingImportRequest,
-  FindingImportReceipt,
-  ImportRepositoryPage,
-  SourceReportPage,
-  SourceReport,
 } from "./external-import-models.js";
+import { isGitHubCloudHost } from "./git-remote.js";
+import { stripGitSuffix } from "./repository-origin.js";
+import { checkEmittedJsonNumber, isRecord } from "./record.js";
+export { checkEmittedJsonNumber } from "./record.js";
+
+const SCANNER_IMPORT_MEDIA_TYPE =
+  "application/vnd.openai.codex-security.scanner-imports.v1+json";
+
+export function scannerImportMediaType(provider: Provider) {
+  return provider === "crowdstrike" || provider === "tenable"
+    ? SCANNER_IMPORT_MEDIA_TYPE
+    : "application/json";
+}
+
+export function checkScannerImportMedia(response: Response, expected: string) {
+  if (expected !== SCANNER_IMPORT_MEDIA_TYPE) return;
+  const actual = response.headers.get("Content-Type")?.split(";", 1)[0];
+  if (actual?.trim().toLowerCase() !== expected)
+    throw new CodexSecurityError(
+      "Cloud returned an unexpected scanner import representation.",
+    );
+}
 
 const ajv = new Ajv2020({
   strict: false,
@@ -40,28 +62,33 @@ const STRING_BYTE_LIMITS: Readonly<Record<string, number>> = {
   next: 4096,
 };
 
+// GitHub owner and repository names are ASCII. Unicode case folding would
+// equate unrelated paths such as /Kit and /kit. Hosts use normal URL casing.
+function githubCaseKey(value: string): string {
+  return value.replace(/[A-Z]+/gu, (letters) => letters.toLowerCase());
+}
+
 /** Compare repository URLs without changing the retained vendor evidence.
  * GitHub repository paths are case-insensitive; unknown VCS hosts stay strict.
  * Keep protocols and explicit ports distinct, matching the Cloud URL contract. */
 export function repositoryUrlKey(value: string): string {
-  const normalized = value.replace(/\/$/u, "").replace(/\.git$/u, "");
-  const parts = /^(https?):\/\/([^/?#]+)((?:\/[^?#]*)?)((?:[?#].*)?)$/iu.exec(
-    normalized,
-  );
-  if (!parts) return normalized;
-  const authority = parts[2]!.toLowerCase();
-  const hostname = authority.replace(/:\d+$/u, "");
-  const path =
-    hostname === "github.com" || hostname.endsWith(".ghe.com")
-      ? parts[3]!.toLowerCase()
-      : parts[3]!;
-  return `${parts[1]!.toLowerCase()}://${authority}${path}${parts[4]!}`;
+  return repositoryAddressKey(value, true);
+}
+
+export function repositoryAddressKey(value: string, knownSuffix: boolean) {
+  const parts = /^(https?:\/\/)([^/?#]+)([^?#]*)(.*)$/isu.exec(value);
+  let path = (parts?.[3] ?? value).replace(/\/$/u, "");
+  if (knownSuffix) path = stripGitSuffix(path);
+  if (!parts) return path;
+  const host = parts[2]!.toLowerCase();
+  if (isGitHubCloudHost(host.replace(/:\d+$/u, ""))) path = githubCaseKey(path);
+  return parts[1]!.toLowerCase() + host + path + parts[4]!;
 }
 
 // Cloud's import catalog contains GitHub repositories, including custom Enterprise
 // hosts. Match its case-insensitive URL identity without merging schemes or ports.
 export function cloudRepositoryUrlKey(value: string): string {
-  return repositoryUrlKey(value).toLowerCase();
+  return githubCaseKey(repositoryUrlKey(value));
 }
 
 // Cloud ImportModel applies these constraints to both requests and responses.
@@ -122,15 +149,14 @@ function materializeDetailDefaults(
   fieldSchema: ModelSchema,
   target: ExternalImportTarget,
 ): void {
-  if (value === null || typeof value !== "object" || Array.isArray(value))
-    return;
+  if (!isRecord(value)) return;
   const reference =
     fieldSchema.$ref ?? fieldSchema.anyOf?.find((branch) => branch.$ref)?.$ref;
   if (!reference) return;
   const name = reference.split("/").at(-1)!;
   const modelSchema = target === "local" ? localSchema : schema;
   const definition: ModelSchema =
-    modelSchema.$defs[name as keyof typeof schema.$defs]!;
+    modelSchema.$defs[name as keyof typeof schema.$defs];
   const key = `${target}:${reference}`;
   let check = detailValidators.get(key);
   if (!check) {
@@ -142,120 +168,78 @@ function materializeDetailDefaults(
   for (const [field, childSchema] of Object.entries(
     definition.properties ?? {},
   ))
-    materializeDetailDefaults(
-      (value as Record<string, unknown>)[field],
-      childSchema,
-      target,
-    );
+    materializeDetailDefaults(value[field], childSchema, target);
 }
 
 function normalizeEvidenceDetails(
-  value: unknown,
+  fields: unknown,
   target: ExternalImportTarget,
 ): void {
-  if (value !== null && typeof value === "object") {
-    const fields = value as Record<string, unknown>;
-    // Cloud omits these new optional fields when null. Preserve every legacy
-    // default so saved Wiz requests still replay the same evidence bytes.
-    if (Array.isArray(fields["packages"]))
-      for (const value of fields["packages"]) {
-        if (
-          value &&
-          typeof value === "object" &&
-          value["vulnerable_version_range"] === null
-        )
-          delete value["vulnerable_version_range"];
-      }
-    if (fields["details"] === null) delete fields["details"];
-    else {
-      const details = fields["details"];
-      if (details && typeof details === "object" && !Array.isArray(details))
-        for (const field of ["repository", "advisory"])
-          if ((details as Record<string, unknown>)[field] === null)
-            delete (details as Record<string, unknown>)[field];
-      materializeDetailDefaults(
-        fields["details"],
-        schema.$defs.ImportedFindingEvidence.properties.details,
-        target,
-      );
+  if (!isRecord(fields)) return;
+  // Cloud omits these optional fields when null.
+  if (Array.isArray(fields["packages"]))
+    for (const value of fields["packages"]) {
+      if (isRecord(value) && value["vulnerable_version_range"] === null)
+        delete value["vulnerable_version_range"];
     }
-  }
+  const details = fields["details"];
+  if (details === null) delete fields["details"];
+  if (!isRecord(details)) return;
+  for (const field of ["repository", "advisory"])
+    if (details[field] === null) delete details[field];
+  materializeDetailDefaults(
+    details,
+    schema.$defs.ImportedFindingEvidence.properties.details,
+    target,
+  );
 }
 
-function validator<T>(
-  name: keyof typeof schema.$defs,
+// The generated contract keys select both the schema reference and its return type.
+type ImportModels = ExternalFindingContracts & {
+  evidence: ExternalFindingEvidence;
+};
+const importModels = {
+  ...schema.properties,
+  evidence: schema.$defs.FindingImportItem.properties.evidence,
+};
+
+function validator<K extends keyof ImportModels>(
+  model: K,
   target: ExternalImportTarget = "cloud",
 ) {
+  type T = ImportModels[K];
+  const { $ref } = importModels[model];
   let check: ValidateFunction<T> | undefined;
   return (input: unknown): T => {
     check ??= ajv.compile<T>({
       $defs: (target === "local" ? localSchema : schema).$defs,
-      $ref: `#/$defs/${name}`,
+      $ref,
     });
-    if (name === "ImportedFindingEvidence")
-      normalizeEvidenceDetails(input, target);
+    if (model === "evidence") normalizeEvidenceDetails(input, target);
     else if (input && typeof input === "object") {
-      if (name === "SourceReport" && "evidence" in input)
+      if (model === "source_report" && "evidence" in input)
         normalizeEvidenceDetails(input.evidence, target);
-      if (
-        name === "FindingImportRequest" &&
-        "items" in input &&
-        Array.isArray(input.items)
-      )
+      if (model === "request" && "items" in input && Array.isArray(input.items))
         for (const item of input.items)
-          normalizeEvidenceDetails(item?.evidence, target);
+          if (isRecord(item))
+            normalizeEvidenceDetails(item["evidence"], target);
     }
     if (!check(input))
-      throw new Error(`${name}: ${ajv.errorsText(check.errors)}`);
+      throw new Error(
+        `${$ref.split("/").at(-1)}: ${ajv.errorsText(check.errors)}`,
+      );
     validateModelStrings(input, target);
     return input;
   };
 }
 
-const evidence = validator<ExternalFindingEvidence>("ImportedFindingEvidence");
-const localEvidence = validator<ExternalFindingEvidence>(
-  "ImportedFindingEvidence",
-  "local",
-);
-const request = validator<FindingImportRequest>("FindingImportRequest");
-export const validateImportReceipt = validator<FindingImportReceipt>(
-  "FindingImportReceipt",
-);
-export const validateRepositories = validator<ImportRepositoryPage>(
-  "ImportRepositoryPage",
-);
-export const validateSourceReports =
-  validator<SourceReportPage>("SourceReportPage");
-export const validateSourceReport = validator<SourceReport>("SourceReport");
-
-// Normalize equivalent JSON numbers exactly. Keep very large exponents compact.
-export function canonicalNumber(token: string, fixedDigits = 21): string {
-  const [, sign = "", integer, fraction = "", exponent = "0"] =
-    /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/iu.exec(token)!;
-  const significant = (integer + fraction).replace(/^0+/u, "");
-  if (!significant) return "0";
-  let end = significant.length;
-  while (significant[end - 1] === "0") end--;
-  const digits = significant.slice(0, end);
-  const point = BigInt(exponent) + BigInt(significant.length - fraction.length);
-  // Ordinary evidence follows JSON.stringify’s fixed/scientific notation thresholds.
-  if (point > -6n && point <= BigInt(fixedDigits)) {
-    const split = Number(point);
-    if (split <= 0) return sign + "0." + "0".repeat(-split) + digits;
-    if (split >= digits.length) return sign + digits.padEnd(split, "0");
-    return sign + digits.slice(0, split) + "." + digits.slice(split);
-  }
-  const trailing = digits.slice(1);
-  const scientific = point - 1n;
-  return (
-    sign +
-    digits.charAt(0) +
-    (trailing ? "." + trailing : "") +
-    "e" +
-    (scientific >= 0n ? "+" : "") +
-    scientific
-  );
-}
+const evidence = validator("evidence");
+const localEvidence = validator("evidence", "local");
+const request = validator("request");
+export const validateImportReceipt = validator("receipt");
+export const validateRepositories = validator("repositories");
+export const validateSourceReports = validator("source_reports");
+export const validateSourceReport = validator("source_report");
 
 export function requireSafeJsonInteger(value: number, label: string): void {
   if (Number.isInteger(value) && !Number.isSafeInteger(value))
@@ -270,6 +254,10 @@ export function requireJsonNumber(value: number, label: string): void {
   requireSafeJsonInteger(value, label);
 }
 
+export function isCloudImportProvider(provider: string): provider is Provider {
+  return schema.$defs.ImportSource.properties.provider.enum.includes(provider);
+}
+
 /** Report metadata is retained in previews and receipts without Cloud evidence size limits. */
 export function validateExternalReport(
   report: Record<string, unknown> | undefined,
@@ -278,7 +266,7 @@ export function validateExternalReport(
   serializeImportJson(report, checkReportNumber);
 }
 
-export function validateCodeLineRange(
+function validateCodeLineRange(
   firstLine: number | null | undefined,
   endLine: number | null | undefined,
 ) {
@@ -354,6 +342,8 @@ export function validateExternalEvidenceFields(
     }
     if (
       !authority ||
+      // HTTP parsers can treat a backslash as a slash and select another authority.
+      authority.includes("\\") ||
       authority.includes("@") ||
       /[/?#@:]/u.test(normalizedAuthority) ||
       !validHost
@@ -363,16 +353,6 @@ export function validateExternalEvidenceFields(
       );
   }
   return result;
-}
-
-// Bind changed admission to the validated row or the error returned to its reader.
-const previousAdmissions = new WeakMap<
-  object,
-  ExternalFindingEvidence | null | "uncertain"
->();
-
-export function previousAdmission(value: object) {
-  return previousAdmissions.get(value);
 }
 
 /** Keep a valid native record when its optional structured fields exceed the target's bounds. */
@@ -397,18 +377,7 @@ export function validateExternalEvidence(
   target: ExternalImportTarget = "cloud",
 ): ExternalFindingEvidence {
   const result = validateExternalEvidenceFields(input, target);
-  let changed = false;
-  try {
-    validateExternalEvidenceJson(result, target, 0, (previous, current) => {
-      changed =
-        previous > CLOUD_EVIDENCE_BYTES !== current > CLOUD_EVIDENCE_BYTES;
-    });
-  } catch (error) {
-    if (changed && error instanceof Error)
-      previousAdmissions.set(error, result);
-    throw error;
-  }
-  if (changed) previousAdmissions.set(result, null);
+  validateExternalEvidenceJson(result, target);
   return result;
 }
 
@@ -422,41 +391,16 @@ function cloudNumberByteAdjustment(value: number): number {
   return cloud.length - wire.length;
 }
 
-type ValidateNumber = (value: number) => void;
-const evidenceNumber: ValidateNumber = (value) =>
-  requireJsonNumber(value, "Evidence");
+const evidenceNumber = (value: number) => requireJsonNumber(value, "Evidence");
 
-const rawJson = JSON as JSON & {
-  isRawJSON?(value: unknown): value is { rawJSON: string };
-};
-/** Check the numeric value JSON emits before parsing can round a raw decimal. */
-export function checkEmittedJsonNumber(
-  value: unknown,
-  check: ValidateNumber,
-): number | undefined {
-  if (typeof value === "number") {
-    check(value);
-    return value;
-  }
-  if (!rawJson.isRawJSON?.(value)) return;
-  const token: unknown = JSON.parse(value.rawJSON);
-  if (typeof token !== "number") return;
-  check(token);
-  if (canonicalNumber(value.rawJSON) !== String(token))
-    throw new Error(
-      "Raw JSON number loses precision when converted to a JavaScript number. Export the value as a string to preserve it exactly.",
-    );
-  return token;
-}
-
-const reportNumber: ValidateNumber = (value) =>
+const reportNumber = (value: number) =>
   requireJsonNumber(value, "Scanner report");
 
 export function checkReportNumber(value: unknown): void {
   checkEmittedJsonNumber(value, reportNumber);
 }
 
-export class CloudEvidenceDepthError extends Error {
+class CloudEvidenceDepthError extends Error {
   constructor() {
     super("Evidence exceeds the Cloud JSON depth limit of 20.");
   }
@@ -497,93 +441,43 @@ function serializeImportJson(
   });
 }
 
-function* dataValues(value: object, skipped?: () => void): Generator<unknown> {
-  if (isProxy(value)) {
-    skipped?.();
-    return;
-  }
-  const keys = Object.keys(value);
-  // Array indices precede named keys. Dense arrays retain every index in a native clone.
-  if (
-    Array.isArray(value) &&
-    value.length &&
-    keys[value.length - 1] !== String(value.length - 1) &&
-    Object.getOwnPropertyNames(value).some(
-      (key) =>
-        /^(?:0|[1-9]\d*)$/u.test(key) &&
-        Number(key) < value.length &&
-        !Object.prototype.propertyIsEnumerable.call(value, key),
-    )
-  ) {
-    // The released mapper could read non-enumerable indices before cloning them away.
-    skipped?.();
-  }
-  for (const key of keys) {
-    const field = Object.getOwnPropertyDescriptor(value, key);
-    if (field && Object.hasOwn(field, "value")) yield field.value;
-    else skipped?.();
-  }
-}
-
-// Validate original numeric fields even if a serializer omits them. Object.values
-// reads siblings before descending, as the released provider reader did.
-function rawJsonNumbers(
+/** Enforce the numeric and depth limits on raw evidence as well as its serialized form. */
+function validateRawEvidence(
   input: unknown,
   target: ExternalImportTarget,
-  oldSize = false,
-  dataOnly = false,
-  skipped?: () => void,
-): number {
-  let adjustment = 0;
-  function countNumber(value: number) {
-    evidenceNumber(value);
-    if (target === "cloud") adjustment += cloudNumberByteAdjustment(value);
-  }
-  function exceedDepth() {
-    if (!oldSize)
-      throw new Error("Evidence exceeds the Cloud JSON depth limit of 20.");
-    adjustment = Infinity;
-  }
-
-  if (input === null || typeof input !== "object") {
-    if (typeof input === "number") countNumber(input);
-    return adjustment;
-  }
-  const pending: object[] = [input];
-  const depths = [0];
+): void {
+  if (typeof input === "number") evidenceNumber(input);
+  if (input === null || typeof input !== "object") return;
+  const checked = target === "local" ? new WeakSet<object>() : undefined;
   const ancestors: object[] = [];
-  let checked = target === "local" ? new WeakSet<object>() : undefined;
+  const pending = [{ value: input, depth: 0 }];
   while (pending.length) {
-    const value = pending.pop()!;
-    const depth = depths.pop()!;
-    if (target === "cloud" && depth > 20) exceedDepth();
-    // After a historical rejection, aliases only need one raw numeric check.
-    if (adjustment === Infinity) checked ??= new WeakSet();
+    const { value, depth } = pending.pop()!;
     if (checked?.has(value)) continue;
     checked?.add(value);
     ancestors.length = depth;
-    if (ancestors.includes(value)) {
-      if (oldSize) adjustment = Infinity;
-      continue;
-    }
+    if (ancestors.includes(value)) continue;
     ancestors[depth] = value;
-    for (const child of dataOnly
-      ? dataValues(value, skipped)
-      : Object.values(value)) {
-      if (typeof child === "number") countNumber(child);
+    for (const child of Object.values(value) as unknown[]) {
+      if (target === "cloud" && depth >= 20)
+        throw new CloudEvidenceDepthError();
+      if (typeof child === "number") evidenceNumber(child);
       if (child !== null && typeof child === "object") {
-        pending.push(child);
-        depths.push(depth + 1);
-      } else if (target === "cloud" && depth >= 20) exceedDepth();
+        pending.push({ value: child, depth: depth + 1 });
+      }
     }
   }
-  return adjustment;
 }
 
-const CLOUD_EVIDENCE_BYTES = 256 * 1024;
+export const CLOUD_EVIDENCE_BYTES = 256 * 1024;
+export class CloudEvidenceSizeError extends Error {
+  constructor() {
+    super("Evidence exceeds the Cloud limit of 256 KiB.");
+  }
+}
+
 function checkEvidenceSize(bytes: number): number {
-  if (bytes > CLOUD_EVIDENCE_BYTES)
-    throw new Error("Evidence exceeds the Cloud limit of 256 KiB.");
+  if (bytes > CLOUD_EVIDENCE_BYTES) throw new CloudEvidenceSizeError();
   return bytes;
 }
 
@@ -592,61 +486,23 @@ export function validateExternalEvidenceJson(
   input: unknown,
   target: ExternalImportTarget,
   additionalCloudBytes = 0,
-  observe?: (previousBytes: number, currentBytes: number) => void,
 ): number {
   let adjustment = 0;
   const validateNumber = (value: unknown) => {
-    try {
-      const number = checkEmittedJsonNumber(value, evidenceNumber);
-      if (target === "cloud" && number !== undefined)
-        adjustment += cloudNumberByteAdjustment(number);
-    } catch (error) {
-      // The released walk checked primitive numeric fields, not JSON-emitted wrappers.
-      if (error instanceof Error) previousAdmissions.set(error, "uncertain");
-      throw error;
-    }
+    const number = checkEmittedJsonNumber(value, evidenceNumber);
+    if (target === "cloud" && number !== undefined)
+      adjustment += cloudNumberByteAdjustment(number);
   };
-  // Keep local serialization before the raw walk. If an emitted number is invalid,
-  // ordinary invalid primitive fields still give a definitive historical exclusion.
   if (target === "local") {
-    let invalid: Error | undefined;
-    try {
-      serializeImportJson(input, validateNumber);
-    } catch (error) {
-      if (!(error instanceof Error) || previousAdmission(error) !== "uncertain")
-        throw error;
-      invalid = error;
-    }
-    rawJsonNumbers(input, target);
-    if (invalid) throw invalid;
+    serializeImportJson(input, validateNumber);
+    validateRawEvidence(input, target);
     return 0;
   }
-  const rawAdjustment = rawJsonNumbers(input, target);
-  let text: string;
-  try {
-    text = serializeImportJson(input, validateNumber, true);
-  } catch (error) {
-    // A serializer can introduce levels that were absent from the raw evidence.
-    if (error instanceof CloudEvidenceDepthError)
-      previousAdmissions.set(error, "uncertain");
-    throw error;
-  }
-  const bytes = Buffer.byteLength(text) + additionalCloudBytes;
-  observe?.(bytes + rawAdjustment, bytes + adjustment);
-  return checkEvidenceSize(bytes + adjustment);
-}
-
-/** Reproduce the released SDK's checks on a detached native finding. */
-export function validatePreviousCloudEvidence(
-  input: unknown,
-): ExternalFindingEvidence {
-  const evidence = validateExternalEvidenceFields(input, "cloud");
-  // Older validation counted enumerable primitive numbers, while JSON encoded
-  // the native wrappers. Check depth before serializing a possibly shared graph.
-  const adjustment = rawJsonNumbers(evidence, "cloud", true, true);
-  if (!Number.isFinite(adjustment)) throw new CloudEvidenceDepthError();
-  checkEvidenceSize(Buffer.byteLength(JSON.stringify(evidence)) + adjustment);
-  return evidence;
+  validateRawEvidence(input, target);
+  const text = serializeImportJson(input, validateNumber, true);
+  return checkEvidenceSize(
+    Buffer.byteLength(text) + additionalCloudBytes + adjustment,
+  );
 }
 
 /** Use the array index as toJSON's key, as when saving the supplied GitHub records. */
@@ -654,27 +510,7 @@ export function exportedGitHubRecord(
   value: unknown,
   index: number,
   target: ExternalImportTarget,
-  checkPreviousLocal = false,
 ) {
-  // The released readers validated numeric fields hidden by serializers.
-  let adjustment = 0;
-  let previousInvalid: unknown;
-  let skippedRawValue = false;
-  if (target === "cloud" || checkPreviousLocal) {
-    try {
-      adjustment = rawJsonNumbers(
-        { source_data: value },
-        target,
-        target === "cloud",
-        true,
-        () => {
-          skippedRawValue = true;
-        },
-      );
-    } catch (error) {
-      previousInvalid = error;
-    }
-  }
   let invalid: unknown;
   const text = serializeImportJson(
     { [index]: value },
@@ -689,34 +525,7 @@ export function exportedGitHubRecord(
     target === "cloud",
   );
   const record: unknown = JSON.parse(text)[index];
-  const bytes =
-    Buffer.byteLength(text) -
-    Buffer.byteLength(JSON.stringify({ [index]: null })) +
-    4;
-  return {
-    record,
-    bytes,
-    adjustment,
-    previousInvalid,
-    skippedRawValue,
-    invalid,
-  };
-}
-
-/** Combine the observed vendor bytes with the old native mapping's typed fields. */
-export function previousGitHubExclusion(
-  evidence: ExternalFindingEvidence,
-  sourceBytes: number,
-  adjustment: number,
-): string | undefined {
-  if (adjustment === Infinity)
-    return "Evidence exceeds the Cloud JSON depth limit of 20.";
-  const envelope = { ...evidence, source_data: null };
-  const bytes = Buffer.byteLength(JSON.stringify(envelope)) - 4 + sourceBytes;
-  return bytes + adjustment + rawJsonNumbers(envelope, "cloud", true) >
-    CLOUD_EVIDENCE_BYTES
-    ? "Evidence exceeds the Cloud limit of 256 KiB."
-    : undefined;
+  return { record, invalid };
 }
 
 export function validateImportRequest(input: unknown): FindingImportRequest {

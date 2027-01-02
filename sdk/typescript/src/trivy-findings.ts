@@ -1,6 +1,5 @@
 import { posix, sep } from "node:path";
 import type { ExternalImportTarget } from "./external-import-contract.js";
-import { validateExternalEvidence } from "./external-import-contract.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { isGitHubCloudHost, isGitSsh, parseGitRemote } from "./git-remote.js";
 import {
@@ -8,14 +7,16 @@ import {
   normalizeHostedGitRepositoryUrl,
 } from "./hosted-git-repository.js";
 import { isRecord } from "./record.js";
-import { REPORTABLE_SEVERITIES } from "./scan-settings.js";
 import {
+  locationLine,
+  normalizeScannerFindings,
   array,
-  normalizeRecords,
-  readScannerJson,
+  scannerJsonReader,
   record,
   relativePath,
+  reportableScannerSeverity,
   requiredText,
+  scannerPrimaryUrl,
   stableId,
   strings,
   text,
@@ -373,39 +374,18 @@ function occurrence(entry: Entry | string, root: string) {
   };
 }
 
-/** Import native Trivy dependency occurrences. Local scans require their checkout-relative
- * scan root. The package ecosystem is the PURL type when supplied, otherwise the analyzer. */
+/**
+ * Normalize dependency vulnerabilities from a Trivy schema-v2 report. Supply
+ * the checkout-relative scan root unless the report's remote target and Git
+ * metadata establish a whole-checkout scan. Package ecosystems come from the
+ * PURL type when present, or from the analyzer otherwise.
+ */
 export function normalizeTrivyFindings(
   input: unknown,
   target: ExternalImportTarget = "cloud",
   scanRoot?: string,
 ): ExternalFindings {
   const locationLimit = target === "cloud" ? cloudLocationLimit : Infinity;
-  return normalizeReport(input, target, scanRoot, locationLimit);
-}
-
-/** @internal Only a finding at the Cloud location limit can have a different prior selection. */
-export function needsPreviousTrivyProjection({ findings }: ExternalFindings) {
-  return findings.some(
-    ({ evidence }) => evidence.locations?.length === cloudLocationLimit,
-  );
-}
-
-/** @internal Reconstruct the original selection for an interrupted Cloud request. */
-export function normalizePreviousTrivyFindings(
-  input: unknown,
-  target: ExternalImportTarget = "cloud",
-  scanRoot?: string,
-): ExternalFindings {
-  return normalizeReport(input, target, scanRoot, Infinity);
-}
-
-function normalizeReport(
-  input: unknown,
-  target: ExternalImportTarget,
-  scanRoot: string | undefined,
-  locationLimit: number,
-): ExternalFindings {
   const document = record(input, "Trivy report");
   if (document["SchemaVersion"] !== 2)
     throw new Error(
@@ -472,7 +452,7 @@ function normalizeReport(
       entries.push({ result: context, packages, value });
   }
 
-  const findings = normalizeRecords(
+  const findings = normalizeScannerFindings(
     entries,
     (entry) => {
       const row = occurrence(entry, root);
@@ -505,68 +485,56 @@ function normalizeReport(
           pkg?.["Locations"] ?? [],
           "Trivy package Locations",
         )) {
-          const start = isRecord(range) && range["StartLine"];
-          if (
-            typeof start === "number" &&
-            Number.isSafeInteger(start) &&
-            start > 0 &&
-            lines.size < lineLimit
-          )
-            lines.add(start);
+          const start = locationLine(isRecord(range) && range["StartLine"]);
+          if (start !== null && lines.size < lineLimit) lines.add(start);
         }
         if (!lines.size) locations.push({ path: declaration, line: null });
         for (const line of lines) locations.push({ path: declaration, line });
       }
-      const severity = text(vulnerability["Severity"])?.toLowerCase();
-      return validateExternalEvidence(
-        {
-          title: text(vulnerability["Title"]) ?? `${advisory} in ${name}`,
-          severity:
-            REPORTABLE_SEVERITIES.find((level) => level === severity) ??
-            "unknown",
-          description: text(vulnerability["Description"]),
-          url: text(vulnerability["PrimaryURL"]),
-          advisory_ids: [
-            ...new Set([advisory, ...strings(vulnerability["VendorIDs"])]),
-          ],
-          packages: [
-            {
-              name,
-              ecosystem,
-              manifest_path: manifest,
-              installed_version: text(vulnerability["InstalledVersion"]),
-              fixed_versions:
-                text(vulnerability["FixedVersion"])
-                  ?.split(",")
-                  .map((version) => version.trim())
-                  .filter(Boolean) ?? [],
-            },
-          ],
-          locations,
-          branch: text(metadata["Branch"]),
-          source_scan_id: text(document["ReportID"]),
-          source_data: structuredClone({
-            scanRoot: root,
-            report,
-            result,
-            vulnerability,
-            ...(pkg
-              ? {
-                  package: pick(pkg, [
-                    "ID",
-                    "Name",
-                    "Version",
-                    "Identifier",
-                    "FilePath",
-                    "Relationship",
-                    "Locations",
-                  ]),
-                }
-              : {}),
-          }),
-        },
-        target,
-      );
+      return {
+        title: text(vulnerability["Title"]) ?? `${advisory} in ${name}`,
+        severity: reportableScannerSeverity(vulnerability["Severity"]),
+        description: text(vulnerability["Description"]),
+        url: scannerPrimaryUrl(vulnerability["PrimaryURL"], "Trivy"),
+        advisory_ids: [
+          ...new Set([advisory, ...strings(vulnerability["VendorIDs"])]),
+        ],
+        packages: [
+          {
+            name,
+            ecosystem,
+            manifest_path: manifest,
+            installed_version: text(vulnerability["InstalledVersion"]),
+            fixed_versions:
+              text(vulnerability["FixedVersion"])
+                ?.split(",")
+                .map((version) => version.trim())
+                .filter(Boolean) ?? [],
+          },
+        ],
+        locations,
+        branch: text(metadata["Branch"]),
+        source_scan_id: text(document["ReportID"]),
+        source_data: structuredClone({
+          scanRoot: root,
+          report,
+          result,
+          vulnerability,
+          ...(pkg
+            ? {
+                package: pick(pkg, [
+                  "ID",
+                  "Name",
+                  "Version",
+                  "Identifier",
+                  "FilePath",
+                  "Relationship",
+                  "Locations",
+                ]),
+              }
+            : {}),
+        }),
+      };
     },
     (entry) => {
       const { result, advisory, name, pkgPath, targetPath, packagePath } =
@@ -588,10 +556,5 @@ function normalizeReport(
   return findings;
 }
 
-export async function readTrivyFindings(
-  path: string,
-  target: ExternalImportTarget = "cloud",
-  scanRoot?: string,
-): Promise<ExternalFindings> {
-  return normalizeTrivyFindings(await readScannerJson(path), target, scanRoot);
-}
+/** Read a saved Trivy JSON or gzip report and normalize its dependency findings. */
+export const readTrivyFindings = scannerJsonReader(normalizeTrivyFindings);

@@ -16,7 +16,7 @@ export function opengrepJson() {
         path: "src/skipped.ts",
         message: "Synthetic rule timeout",
       },
-    ],
+    ] satisfies [unknown],
     paths: {
       scanned: ["src/example.ts", "src/skipped.ts"],
       skipped: [{ path: "src/skipped.ts", reason: "analysis_failed" }],
@@ -49,13 +49,13 @@ export function opengrepJson() {
           },
         },
       },
-    ],
+    ] satisfies [unknown],
   };
 }
 
 export function opengrepTraceJson() {
   const input = opengrepJson();
-  const observation = structuredClone(input.results[0]!);
+  const observation = structuredClone(input.results[0]);
   observation.extra.dataflow_trace.taint_source = [
     "CliLoc",
     [
@@ -67,6 +67,8 @@ export function opengrepTraceJson() {
       "other",
     ],
   ];
-  input.results.push(observation);
-  return input;
+  return {
+    ...input,
+    results: [input.results[0], observation] satisfies [unknown, unknown],
+  };
 }

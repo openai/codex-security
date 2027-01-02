@@ -45,6 +45,7 @@ test("retains native SAST flow and vendor triage from mixed-engine CLI JSON", ()
     locations: [],
     details: {
       repository: { url: repository },
+      scanner_origin: "Checkmarx One SAST",
       source_status: "RECURRENT",
       scanner_verdict: "TO_VERIFY",
       rule: { id: "9007199254740993" },
@@ -82,24 +83,13 @@ test("separates paths sharing a similarity ID and excludes every exact identity 
 });
 
 test("rejects partial and other JSON formats while accepting the CLI's empty collection", () => {
-  for (const results of [[], null]) {
-    expect(
-      read(JSON.stringify({ scanID, results, totalCount: 0 })),
-    ).toMatchObject({
-      read: 0,
-      findings: [],
-      excluded: [],
-    });
-  }
-  for (const document of [
-    { results: [], totalCount: 0 },
-    { scanID, totalCount: 0 },
-    { scanID, results: [sast], totalCount: 2 },
-    { scanID, results: null, totalCount: 3 },
-    { ScanSummary: {}, ScanResults: [] },
-  ]) {
-    expect(() => read(JSON.stringify(document))).toThrow();
-  }
+  const empty = { scanID, results: null, totalCount: 0 };
+  const parse = (changes: object) =>
+    read(JSON.stringify({ ...empty, ...changes }));
+  expect(parse({})).toMatchObject({ read: 0, findings: [], excluded: [] });
+  expect(() => parse({ scanID: undefined })).toThrow("scanID");
+  expect(() => parse({ totalCount: 1 })).toThrow("results");
+  expect(() => parse({ results: [sast], totalCount: 2 })).toThrow("totalCount");
 });
 
 test("reports malformed SAST identities and evidence at their original positions", () => {

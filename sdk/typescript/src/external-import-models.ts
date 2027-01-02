@@ -17,7 +17,10 @@ export type Provider =
   | "sonar"
   | "continuum"
   | "checkmarx"
-  | "trivy";
+  | "trivy"
+  | "armorcode"
+  | "crowdstrike"
+  | "tenable";
 export type SourceKey = string;
 export type ClientId = string;
 export type SourceFindingId = string;

@@ -1,8 +1,9 @@
 import { createInterface } from "node:readline";
-import { type Readable, Writable } from "node:stream";
+import { isErrored, type Readable, Transform, Writable } from "node:stream";
+import { finished } from "node:stream/promises";
 import { z } from "zod";
 
-const rpcId = z.union([z.string(), z.number().int()]);
+const rpcId = z.union([z.string(), z.int()]);
 const envelope = z.strictObject({ jsonrpc: z.literal("2.0") });
 const request = envelope.extend({
   id: rpcId,
@@ -27,7 +28,7 @@ const response = z.union([
   envelope.extend({
     id: rpcId,
     error: z.strictObject({
-      code: z.number().int(),
+      code: z.int(),
       message: z.string(),
       data: z.unknown().optional(),
     }),
@@ -41,6 +42,14 @@ type Output = Pick<NodeJS.WriteStream, "write"> & {
   on?(event: "error", listener: (error: Error) => void): unknown;
   off?(event: "error", listener: (error: Error) => void): unknown;
 };
+export interface HostDiagnosticBatch {
+  records: string[];
+  dropped: number;
+}
+export type TakeHostDiagnostics = (
+  message: object,
+) => HostDiagnosticBatch | undefined;
+
 export type HostExecute = (
   id: string,
   request: unknown,
@@ -56,6 +65,7 @@ export async function runHostProtocol(
   operation: {
     label: string;
     requestMethod: string;
+    takeDiagnostics?: TakeHostDiagnostics;
     progressMethod?: string;
     /** Scan cancellation must retain the host's eventual receipt and usage. */
     awaitCancellationReceipt?: boolean;
@@ -71,14 +81,21 @@ export async function runHostProtocol(
   },
   signal?: AbortSignal,
 ): Promise<number> {
+  const stream = output instanceof Writable ? output : undefined;
+  if (stream && !stream.writable) {
+    // destroy(error) records the error before Node emits it, even without close.
+    if (stream.errored && !isErrored(stream)) stream.once("error", () => {});
+    // Observe the caller's final writes without destroying or waiting on them.
+    else if (stream.writableEnded && !stream.writableFinished)
+      void finished(stream, { readable: false, cleanup: true }).catch(() => {});
+    return 2;
+  }
   const controller = new AbortController();
   let runId: string | number | undefined;
-  let terminalCode: number | undefined;
-  let completed = false;
+  let state: "open" | "responding" | "finished" = "open";
   const pending = new Map<
     string,
     {
-      method: string;
       acceptsPendingReview: boolean;
       resolve(value: unknown): void;
       reject(error: Error): void;
@@ -90,45 +107,69 @@ export async function runHostProtocol(
   const { promise: completion, resolve: resolveCompletion } =
     Promise.withResolvers<number>();
   const complete = (code: number) => {
-    if (completed) return;
-    completed = true;
+    if (state === "finished") return;
+    state = "finished";
     resolveCompletion(code);
   };
-  const stopOutput = (code: number) => {
-    if (completed) return;
-    complete(code);
-    if (output instanceof Writable) {
-      // Native stdout can emit close repeatedly when destroy() is called from
-      // its close listener. Detach before destroying, even before cleanup runs.
-      output.off("close", outputClosed);
-      output.destroy();
+  const outputBlocked = () =>
+    stream && (stream.writableLength > 0 || stream.writableNeedDrain);
+  const stopOutput = () => {
+    if (state === "finished") return;
+    complete(2);
+    stream?.destroy();
+  };
+  // readline alone silently substitutes U+FFFD in request IDs and paths.
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const decode = (chunk?: Buffer) => {
+    try {
+      return decoder.decode(chunk, { stream: chunk !== undefined });
+    } catch {
+      fail(-32700, "Invalid UTF-8.");
+      return "";
     }
   };
+  const decoded = new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      // Deliver each complete record before decoding the next. An invalid
+      // suffix must not discard a receipt that arrived in the same read.
+      let start = 0;
+      for (let i = 0; i < chunk.length; i++) {
+        if (chunk[i] !== 10 && chunk[i] !== 13) continue;
+        this.push(decode(chunk.subarray(start, i + 1)));
+        start = i + 1;
+      }
+      done(null, decode(chunk.subarray(start)));
+    },
+    flush: (done) => done(null, decode()),
+  });
+  let activeRun: Promise<void> | undefined;
   const lines = createInterface({
-    input,
+    input: decoded,
     crlfDelay: Infinity,
     terminal: false,
   });
   const send = async (message: object, onFlushed?: () => void) => {
-    const line = `${JSON.stringify(message)}\n`;
-    if (output instanceof Writable) {
-      if (output.destroyed) throw new Error("Host output is closed.");
+    // Optional metadata rides the required write. It never opens another
+    // process or stream and cannot hold the protocol open at exit.
+    let diagnostics: HostDiagnosticBatch | undefined;
+    try {
+      diagnostics = operation.takeDiagnostics?.(message);
+    } catch {}
+    const frame = diagnostics
+      ? { ...message, cliDiagnostics: diagnostics }
+      : message;
+    const line = `${JSON.stringify(frame)}\n`;
+    if (stream) {
+      if (!stream.writable) throw new Error("Host output is closed.");
       await new Promise<void>((resolve, reject) => {
-        let settled = false;
-        const settle = (error?: Error | null) => {
-          if (settled) return;
-          settled = true;
-          output.off("close", closed);
+        // The run's outputClosed listener handles closure even if a write never drains.
+        stream.write(line, (error) => {
           // Node can emit error/close before the rejected Promise is observed.
           // Record the failed write now, so the selected result cannot win.
           if (error) outputError(error);
           else onFlushed?.();
           error ? reject(error) : resolve();
-        };
-        const closed = () =>
-          settle(new Error("Host output closed during write."));
-        output.once("close", closed);
-        output.write(line, settle);
+        });
       });
     } else {
       output.write(line);
@@ -141,66 +182,55 @@ export async function runHostProtocol(
     canWrite = true,
     data?: object,
   ) => {
-    if (completed) return;
-    if (terminalCode !== undefined) {
-      if (!canWrite) stopOutput(2);
+    if (state !== "open") {
+      if (!canWrite) stopOutput();
       return;
     }
-    terminalCode = 2;
-    controller.abort(new Error(message));
+    state = "responding";
+    const error = new Error(message);
+    controller.abort(error);
     for (const execution of pending.values()) {
       execution.cleanup();
-      execution.reject(new Error(message));
+      execution.reject(error);
     }
     pending.clear();
     // A peer that stopped reading cannot receive an error. Unblock both the
     // request write and completion instead of waiting for a write callback.
-    if (
-      !canWrite ||
-      (output instanceof Writable &&
-        (output.writableLength > 0 || output.writableNeedDrain))
-    ) {
-      stopOutput(2);
-      return;
-    }
+    if (!canWrite || outputBlocked()) return stopOutput();
+    const finish = () => complete(2);
     void send({
       jsonrpc: "2.0",
       id: runId ?? null,
       error: { code, message, ...(data === undefined ? {} : { data }) },
-    })
-      .catch(() => undefined)
-      .then(() => complete(2));
+    }).then(finish, finish);
   };
   const disconnected = () => {
     // Stdin EOF does not close stdout. If a terminal response is already being
     // written, its callback decides whether delivery succeeded.
-    if (terminalCode === undefined)
-      fail(-32000, "Host disconnected before the run completed.");
+    fail(-32000, "Host disconnected before the run completed.");
   };
   const inputError = (error: Error) => fail(-32000, error.message);
   const outputError = (error: Error) => fail(-32000, error.message, false);
   const outputClosed = () => outputError(new Error("Host output is closed."));
   const interrupted = () => {
-    if (terminalCode !== undefined) stopOutput(2);
+    if (state !== "open") stopOutput();
     else fail(-32800, `${operation.label} canceled.`);
   };
   const canceled = () => {
     if (
       !operation.awaitCancellationReceipt ||
-      terminalCode !== undefined ||
-      (output instanceof Writable &&
-        (output.writableLength > 0 || output.writableNeedDrain))
-    ) {
-      interrupted();
-      return;
-    }
+      state !== "open" ||
+      outputBlocked()
+    )
+      return interrupted();
     if (controller.signal.aborted) return;
     controller.abort(new Error(`${operation.label} canceled.`));
     for (const execution of pending.values()) execution.cancel();
   };
   input.on("error", inputError);
   input.on("close", disconnected);
-  if (output instanceof Writable) output.on("close", outputClosed);
+  // Detach on first delivery because destroying native stdout can emit close again.
+  stream?.once("close", outputClosed).once("finish", outputClosed);
   lines.on("close", disconnected);
   lines.on("error", inputError);
   output.on?.("error", outputError);
@@ -220,7 +250,7 @@ export async function runHostProtocol(
       else canceled();
       return;
     }
-    if (terminalCode !== undefined) return;
+    if (state !== "open") return;
     const run = request.safeParse(message);
     if (run.success) {
       if (runId !== undefined) {
@@ -232,9 +262,7 @@ export async function runHostProtocol(
         typeof operation.allowConcurrentExecutions === "function"
           ? operation.allowConcurrentExecutions(run.data.params)
           : operation.allowConcurrentExecutions === true;
-      const concurrentMethod = (method: string) =>
-        method === "execution.run" || method === "execution.release";
-      void operation
+      activeRun = operation
         .run(
           run.data.params,
           (
@@ -245,7 +273,7 @@ export async function runHostProtocol(
             requestSignal,
           ) => {
             if (
-              terminalCode !== undefined ||
+              state !== "open" ||
               (controller.signal.aborted && method !== "execution.release")
             )
               return Promise.reject(controller.signal.reason);
@@ -255,14 +283,7 @@ export async function runHostProtocol(
               return Promise.reject(
                 new Error("Execution request ID is already pending."),
               );
-            if (
-              pending.size > 0 &&
-              (!allowConcurrent ||
-                !concurrentMethod(method) ||
-                [...pending.values()].some(
-                  (execution) => !concurrentMethod(execution.method),
-                ))
-            )
+            if (pending.size && !allowConcurrent)
               return Promise.reject(new Error("Execution is already pending."));
             return new Promise((resolve, reject) => {
               let cancellationSent = false;
@@ -270,7 +291,7 @@ export async function runHostProtocol(
                 if (
                   cancellationSent ||
                   method !== "execution.run" ||
-                  terminalCode !== undefined
+                  state !== "open"
                 )
                   return;
                 cancellationSent = true;
@@ -281,7 +302,6 @@ export async function runHostProtocol(
                 }).catch(outputError);
               };
               pending.set(id, {
-                method,
                 resolve,
                 reject,
                 onProgress,
@@ -303,7 +323,7 @@ export async function runHostProtocol(
           },
           controller.signal,
           (event) => {
-            if (terminalCode === undefined)
+            if (state === "open")
               void send({
                 jsonrpc: "2.0",
                 method: operation.progressMethod ?? "scan.progress",
@@ -312,17 +332,13 @@ export async function runHostProtocol(
           },
         )
         .then(
-          async (result) => {
-            if (terminalCode !== undefined) return;
+          (result) => {
+            if (state !== "open") return;
             const code = result.status === "completed" ? 0 : 1;
-            terminalCode = code;
-            try {
-              await send({ jsonrpc: "2.0", id: runId, result }, () =>
-                complete(code),
-              );
-            } catch {
-              complete(2);
-            }
+            state = "responding";
+            void send({ jsonrpc: "2.0", id: runId, result }, () =>
+              complete(code),
+            ).catch(() => complete(2));
           },
           (error: unknown) =>
             fail(
@@ -377,20 +393,35 @@ export async function runHostProtocol(
     else execution.resolve(reply.data.result);
   });
   if (signal?.aborted) interrupted();
+  else input.pipe(decoded);
   if (input.readableEnded || input.destroyed) disconnected();
   try {
-    return await completion;
+    const code = await completion;
+    // A rejected execution can still be saving terminal status and usage.
+    // Give it the same grace period as CLI child termination, even if the
+    // operation ignores cancellation or the host has stopped reading.
+    if (code === 2 && activeRun) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      const deadline = setTimeout(resolve, 1_000);
+      try {
+        await Promise.race([activeRun, promise]);
+      } finally {
+        clearTimeout(deadline);
+      }
+    }
+    return code;
   } finally {
     for (const execution of pending.values()) execution.cleanup();
     lines.removeAllListeners("line");
     lines.removeListener("close", disconnected);
     lines.removeListener("error", inputError);
     lines.close();
+    input.unpipe(decoded);
+    decoded.destroy();
     input.pause();
     input.removeListener("error", inputError);
     input.removeListener("close", disconnected);
-    if (output instanceof Writable)
-      output.removeListener("close", outputClosed);
+    stream?.off("close", outputClosed).off("finish", outputClosed);
     output.off?.("error", outputError);
     signal?.removeEventListener("abort", interrupted);
   }

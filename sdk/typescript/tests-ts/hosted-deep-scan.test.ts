@@ -1,9 +1,12 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
-import { runHostedScan, type HostedScanInput } from "../src/hosted-scan.js";
+import {
+  runHostedScanInternal,
+  runHostedScan,
+  type HostedScanInput,
+} from "../src/hosted-scan.js";
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
-import type { DeepScanOptions } from "../src/scan-settings.js";
 import type {
   DeepScanExecutionRequest,
   HostedScanExecutor,
@@ -14,11 +17,7 @@ import { createApiTestFixtures } from "./support/temporary-directories.js";
 const { cleanup, temporaryDirectory } = createApiTestFixtures("hosted-deep-");
 afterEach(cleanup);
 
-async function fixture(scoped = false): Promise<
-  Extract<HostedScanInput, { version: 3 }> & {
-    deepScan: Required<DeepScanOptions>;
-  }
-> {
+async function fixture(scoped = false) {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
   await mkdir(join(repository, "service"), { recursive: true });
@@ -47,7 +46,7 @@ async function fixture(scoped = false): Promise<
       stopAfterNoNew: 2,
       maxTimeHours: 0.1,
     },
-  };
+  } satisfies HostedScanInput;
 }
 
 function discovery(
@@ -211,24 +210,53 @@ test("hosted Deep delegates structured comparisons and publishes findings", asyn
   expect(result.executions).toHaveLength(3);
 });
 
-test("hosted Deep never replaces execution whose acceptance is unknown", async () => {
+test("hosted Deep rejects a diff or missing release support before dispatch", async () => {
   const input = await fixture();
-  input.deepScan.workers = 1;
-  let calls = 0;
-  const result = await runHostedScan(input, {
-    executor: {
-      async run(request) {
-        calls += 1;
-        return { requestId: request.requestId, status: "acceptance_unknown" };
-      },
-      async release() {},
+  const executor = {
+    async run() {
+      throw new Error("unexpected dispatch");
     },
-  });
-  expect(result).toMatchObject({ status: "acceptance_unknown" });
-  expect(calls).toBe(1);
-  expect(result.executions).toHaveLength(1);
-  expect(result.artifacts).toEqual([]);
+  };
+  await expect(
+    runHostedScanInternal("cli", input, {
+      diff: "HEAD",
+      executor: { ...executor, async release() {} },
+    }),
+  ).rejects.toThrow("do not support diff");
+  await expect(runHostedScan(input, { executor })).rejects.toThrow(
+    "session release",
+  );
 });
+
+test.each([false, true])(
+  "hosted Deep never replaces uncertain execution (mismatched receipt=%p)",
+  async (mismatch) => {
+    const input = await fixture();
+    input.deepScan.workers = 1;
+    let calls = 0;
+    const result = await runHostedScan(input, {
+      executor: {
+        async run(request) {
+          calls += 1;
+          if (mismatch) {
+            request.requestId = "foreign";
+            return {
+              requestId: request.requestId,
+              status: "completed",
+              sessionId: "other",
+            };
+          }
+          return { requestId: request.requestId, status: "acceptance_unknown" };
+        },
+        async release() {},
+      },
+    });
+    expect(result).toMatchObject({ status: "acceptance_unknown" });
+    expect(calls).toBe(1);
+    expect(result.executions).toHaveLength(1);
+    expect(result.artifacts).toEqual([]);
+  },
+);
 
 test("hosted Deep resumes the same session to finish missing artifacts before release", async () => {
   const input = await fixture();
@@ -253,6 +281,7 @@ test("hosted Deep resumes the same session to finish missing artifacts before re
           requestId: request.requestId,
           status: "completed",
           sessionId: "retained-session",
+          turnId: String(requests.length),
         };
       },
       async release(sessionId) {
@@ -264,7 +293,10 @@ test("hosted Deep resumes the same session to finish missing artifacts before re
   expect(requests).toHaveLength(2);
   expect(new Set(requests.map((request) => request.workerId)).size).toBe(1);
   expect(released).toEqual(["retained-session"]);
-  expect(result.executions).toHaveLength(2);
+  expect(result.executions?.map((receipt) => receipt.turnId)).toEqual([
+    "1",
+    "2",
+  ]);
 }, 120_000);
 
 test("hosted Deep does not dispatch queued work after owner cancellation", async () => {

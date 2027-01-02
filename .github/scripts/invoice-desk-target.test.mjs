@@ -4,8 +4,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import { resolveScanTargets } from "./invoice-desk-target.mjs";
+import { pathToFileURL } from "node:url";
+import { resolveScanTarget } from "./invoice-desk-target.mjs";
 
 const repository = "example/invoices";
 const sourceSha = "1".repeat(40);
@@ -16,70 +16,36 @@ const context = {
   sha: mainSha,
   event: { inputs: { pr_number: "7", source_sha: sourceSha } },
 };
-function pullRequest(overrides = {}) {
-  return {
-    number: 7,
-    state: "open",
-    draft: false,
-    base: { ref: "main", repo: { full_name: repository } },
-    head: { sha: sourceSha, repo: { full_name: repository } },
-    ...overrides,
-  };
-}
 
-test("initial selection and approval recheck require the selected PR and revision to remain eligible", async () => {
-  const target = { pr: 7, sha: sourceSha };
-  // The approval step must use its matrix target even if dispatch inputs differ.
-  const recheck = {
-    ...context,
-    target: { ...target },
-    event: { inputs: { pr_number: "9", source_sha: mainSha } },
-  };
-  for (const request of [context, recheck]) {
-    for (const [overrides, expected] of [
-      [{}, [target]],
-      [
-        {
-          draft: true,
-          head: { sha: sourceSha, repo: { full_name: "contributor/invoices" } },
-        },
-        [target],
-      ],
-      [{ state: "closed" }, []],
-      [{ base: { ref: "release", repo: { full_name: repository } } }, []],
-      [{ base: { ref: "main", repo: { full_name: "other/invoices" } } }, []],
-      [{ head: { sha: mainSha } }, []],
-      [{ head: { sha: "3".repeat(40) } }, []],
-    ]) {
-      const actual = await resolveScanTargets(request, async (number) => {
-        assert.equal(number, "7");
-        return pullRequest(overrides);
-      });
-      assert.deepEqual(actual, expected);
-    }
+const pr = {
+  number: 7,
+  state: "open",
+  draft: false,
+  base: { ref: "main", repo: { full_name: repository } },
+  head: { sha: sourceSha, repo: { full_name: repository } },
+};
+const unexpectedLookup = () => assert.fail("unexpected PR lookup");
+
+test("selection and approval require the same open PR revision against this repository's main branch", async () => {
+  const target = await resolveScanTarget(context, () => pr);
+  assert.deepEqual(target, { pr: 7, sha: sourceSha });
+  for (const change of [
+    { head: { ...pr.head, sha: mainSha } },
+    { state: "closed" },
+    { base: { ...pr.base, ref: "release" } },
+    { base: { ...pr.base, repo: { full_name: "other/invoices" } } },
+  ]) {
+    const lookup = () => ({ ...pr, ...change });
+    assert.equal(await resolveScanTarget(context, lookup), null);
+    assert.equal(await resolveScanTarget({ ...context, target }, lookup), null);
   }
 });
 
-test("manual and scheduled baselines use the trusted workflow commit before and after approval", async () => {
-  const target = { pr: 0, sha: mainSha };
-  const scheduled = {
-    ...context,
-    eventName: "schedule",
-    event: { schedule: "17 3 * * 1" },
-  };
-  for (const request of [
-    { ...context, event: { inputs: {} } },
-    scheduled,
-    { ...context, target: { ...target } },
-    { ...scheduled, target: { ...target } },
-  ]) {
-    assert.deepEqual(
-      await resolveScanTargets(request, () =>
-        assert.fail("unexpected API call"),
-      ),
-      [target],
-    );
-  }
+test("a manual baseline uses the trusted workflow commit", async () => {
+  assert.deepEqual(
+    await resolveScanTarget({ ...context, event: {} }, unexpectedLookup),
+    { pr: 0, sha: mainSha },
+  );
 });
 
 test("incomplete or invalid PR inputs fail instead of falling back to a baseline", async () => {
@@ -90,9 +56,7 @@ test("incomplete or invalid PR inputs fail instead of falling back to a baseline
     { pr_number: "7", source_sha: "main" },
   ]) {
     await assert.rejects(
-      resolveScanTargets({ ...context, event: { inputs } }, () =>
-        assert.fail("unexpected API call"),
-      ),
+      resolveScanTarget({ ...context, event: { inputs } }, unexpectedLookup),
       /require both/,
     );
   }
@@ -100,7 +64,7 @@ test("incomplete or invalid PR inputs fail instead of falling back to a baseline
 
 test("PR events and completed PR workflows do not queue inference or query GitHub", async () => {
   for (const trigger of [
-    { eventName: "pull_request", event: { pull_request: pullRequest() } },
+    { eventName: "pull_request", event: { pull_request: pr } },
     {
       eventName: "workflow_run",
       event: {
@@ -114,52 +78,77 @@ test("PR events and completed PR workflows do not queue inference or query GitHu
     },
   ]) {
     assert.deepEqual(
-      await resolveScanTargets({ ...context, ...trigger }, () =>
-        assert.fail("unexpected API call"),
-      ),
-      [],
+      await resolveScanTarget({ ...context, ...trigger }, unexpectedLookup),
+      null,
       trigger.eventName,
     );
   }
 });
 
-test("resolver CLI emits the requested target without dispatching another workflow", (t) => {
+test("resolver CLI rechecks the approved draft fork or baseline even when event inputs change", (t) => {
   const root = mkdtempSync(join(tmpdir(), "invoice-desk-target-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const eventPath = join(root, "event.json");
   const outputPath = join(root, "output.txt");
-  writeFileSync(eventPath, JSON.stringify(context.event));
-  const scriptUrl = new URL("./invoice-desk-target.mjs", import.meta.url);
-  const script = `
+  const fork = {
+    ...pr,
+    draft: true,
+    head: { sha: sourceSha, repo: { full_name: "contributor/invoices" } },
+  };
+  const mockGh = join(root, "mock-gh.mjs");
+  writeFileSync(
+    mockGh,
+    `
     import assert from "node:assert/strict";
     import childProcess from "node:child_process";
     import { syncBuiltinESMExports } from "node:module";
     childProcess.execFileSync = (command, args) => {
+      assert.notEqual(process.env.PR_NUMBER, "0", "unexpected baseline lookup");
       assert.equal(command, "gh");
       assert.deepEqual(args, ["api", ${JSON.stringify(`repos/${repository}/pulls/7`)}]);
-      return JSON.stringify(${JSON.stringify(pullRequest())});
+      return JSON.stringify(${JSON.stringify(fork)});
     };
     syncBuiltinESMExports();
-    process.argv[1] = ${JSON.stringify(fileURLToPath(scriptUrl))};
-    await import(${JSON.stringify(scriptUrl.href)});
-  `;
-  const result = execFileSync(
-    process.execPath,
-    ["--input-type=module", "--eval", script],
-    {
-      encoding: "utf8",
-      env: {
-        GITHUB_REPOSITORY: repository,
-        GITHUB_SHA: mainSha,
-        GITHUB_EVENT_NAME: "workflow_dispatch",
-        GITHUB_EVENT_PATH: eventPath,
-        GITHUB_OUTPUT: outputPath,
+  `,
+  );
+  const selected = `sha=${sourceSha}\npr=7\n`;
+  const baseline = `sha=${mainSha}\npr=\n`;
+  const changed = { inputs: { pr_number: "9", source_sha: mainSha } };
+  for (const [eventName, approval, output] of [
+    ["workflow_dispatch", {}, selected],
+    ["workflow_dispatch", { PR_NUMBER: "7", SOURCE_SHA: sourceSha }, selected],
+    [
+      "workflow_dispatch",
+      { PR_NUMBER: "7", SOURCE_SHA: mainSha },
+      "sha=\npr=\n",
+    ],
+    ["workflow_dispatch", { PR_NUMBER: "0", SOURCE_SHA: sourceSha }, baseline],
+    ["schedule", {}, baseline],
+  ]) {
+    writeFileSync(
+      eventPath,
+      JSON.stringify(approval.PR_NUMBER === "7" ? changed : context.event),
+    );
+    writeFileSync(outputPath, "");
+    execFileSync(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(mockGh).href,
+        join(import.meta.dirname, "invoice-desk-target.mjs"),
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          ...approval,
+          GITHUB_REPOSITORY: repository,
+          GITHUB_SHA: mainSha,
+          GITHUB_EVENT_NAME: eventName,
+          GITHUB_EVENT_PATH: eventPath,
+          GITHUB_OUTPUT: outputPath,
+        },
       },
-    },
-  );
-  assert.match(result, /PR #7/);
-  assert.equal(
-    readFileSync(outputPath, "utf8"),
-    `targets=${JSON.stringify([{ pr: 7, sha: sourceSha }])}\n`,
-  );
+    );
+    assert.equal(readFileSync(outputPath, "utf8"), output);
+  }
 });

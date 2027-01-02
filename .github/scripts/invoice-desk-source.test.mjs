@@ -1,5 +1,5 @@
+import { fixtureGit } from "../../plugins/codex-security/mcp-app/tests/support/git-fixture.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import {
   mkdtempSync,
   mkdirSync,
@@ -19,8 +19,7 @@ function fixture(t) {
   const repository = join(root, "repository");
   const app = join(repository, "examples/invoice-desk/app");
   mkdirSync(app, { recursive: true });
-  const git = (...args) =>
-    execFileSync("git", args, { cwd: repository, encoding: "utf8" }).trim();
+  const git = (...args) => fixtureGit(repository, args);
   git("init", "--quiet");
   writeFileSync(
     join(app, "server.mjs"),
@@ -35,14 +34,19 @@ function fixture(t) {
     "Sample metadata\n",
   );
   git("add", ".");
-  return { root, repository, app, git, destination: join(root, "source") };
+  return { repository, app, git, destination: join(root, "source") };
 }
 
 test("extracts exact blobs despite archive attributes and dirty checkout files", (t) => {
   const { repository, app, git, destination } = fixture(t);
+  // Exceed execFileSync's default output buffer.
+  const asset = Buffer.alloc(2 * 1024 * 1024, 0xa5);
+  writeFileSync(join(app, "asset.bin"), asset);
+  git("add", ".");
   const tree = git("write-tree");
   writeFileSync(join(app, "server.mjs"), "changed working tree\n");
-  assert.equal(extractApplication(repository, tree, destination), 2);
+  assert.equal(extractApplication(repository, tree, destination), 3);
+  assert.deepEqual(readFileSync(join(destination, "asset.bin")), asset);
   assert.equal(
     readFileSync(join(destination, "server.mjs"), "utf8"),
     'export const version = "$Format:%H$";\n',
@@ -76,18 +80,6 @@ test("missing application source is an error, not an empty clean scan", (t) => {
   assert.equal(existsSync(destination), false);
 });
 
-test("streams application assets larger than the child-process buffer", (t) => {
-  const { repository, app, git, destination } = fixture(t);
-  const bytes = Buffer.alloc(2 * 1024 * 1024, 0xa5);
-  writeFileSync(join(app, "asset.bin"), bytes);
-  git("add", ".");
-  assert.equal(
-    extractApplication(repository, git("write-tree"), destination),
-    3,
-  );
-  assert.deepEqual(readFileSync(join(destination, "asset.bin")), bytes);
-});
-
 test("rejects lossy filename decoding before any source files can collide", (t) => {
   const { repository, git, destination } = fixture(t);
   const oid = git("rev-parse", ":examples/invoice-desk/app/server.mjs");
@@ -98,10 +90,7 @@ test("rejects lossy filename decoding before any source files can collide", (t) 
     Buffer.from([0xff]),
     Buffer.from(".mjs\0"),
   ]);
-  execFileSync("git", ["update-index", "-z", "--index-info"], {
-    cwd: repository,
-    input: index,
-  });
+  fixtureGit(repository, ["update-index", "-z", "--index-info"], index);
   assert.throws(
     () => extractApplication(repository, git("write-tree"), destination),
     /encoded data/,

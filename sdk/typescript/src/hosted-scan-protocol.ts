@@ -1,22 +1,17 @@
-import type { Readable } from "node:stream";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import type { Readable } from "node:stream";
 import { runHostProtocol } from "./host-protocol.js";
 import {
-  type HostedScanInput,
   HostedScanPreparationError,
   runHostedScanInternal,
 } from "./hosted-scan.js";
-import {
-  ScanExecutionEventSchema,
-  HostedScanExecutionEventSchema,
-  ScanExecutionResultSchema,
-} from "./scan-executor.js";
 
 export async function runHostedScanProtocol(
   input: Readable,
   output: Parameters<typeof runHostProtocol>[1],
   signal?: AbortSignal,
+  diff?: string,
 ): Promise<number> {
   return await runHostProtocol(
     input,
@@ -35,26 +30,18 @@ export async function runHostedScanProtocol(
           ? { reason: error.reason }
           : undefined,
       run: async (params, execute, signal, onEvent) =>
-        await runHostedScanInternal("cli", params as HostedScanInput, {
+        await runHostedScanInternal("cli", params, {
           signal,
           onEvent,
+          diff,
           executor: {
-            run: async (request, options) =>
-              ScanExecutionResultSchema.parse(
-                await execute(
-                  request.requestId,
-                  request,
-                  (event) => {
-                    const schema =
-                      request.version === 3
-                        ? HostedScanExecutionEventSchema
-                        : ScanExecutionEventSchema;
-                    const parsed = schema.safeParse(event);
-                    if (parsed.success) options.onEvent?.(parsed.data);
-                  },
-                  undefined,
-                  options.signal,
-                ),
+            run: (request, options) =>
+              execute(
+                request.requestId,
+                request,
+                options.onEvent,
+                undefined,
+                options.signal,
               ),
             release: async (sessionId) => {
               const released = z.strictObject({

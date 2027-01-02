@@ -1,24 +1,27 @@
-import { markPreviousCloudProjection } from "./reader-selection.js";
 import {
   type ExternalImportTarget,
   validateEnrichedExternalEvidence,
-  validateExternalEvidence,
 } from "./external-import-contract.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { asRecord } from "./record.js";
 import {
+  calendarTimestampSeconds,
+  locationLine,
+  normalizeScannerFindings,
   array,
   normalizeRecords,
-  readScannerJson,
+  scannerJsonReader,
   record,
   relativePath,
+  reportableScannerSeverity,
   requiredText,
+  scannerPrimaryUrl,
   sarifRunRepositories,
-  sarifRunResults,
   strings,
-  readSarifRuns,
+  directSarifLocation,
+  readSarifResults,
+  resolveSarifResult,
   text,
-  validateSarifRuleReference,
 } from "./scanner-import.js";
 
 /** @internal Repository claims retained in the adapter's original SARIF context. */
@@ -39,13 +42,6 @@ export function endorRepositoryUrls(
   return sarifRunRepositories(run, "Endor").map((ref) => ref.url);
 }
 
-function positiveCount(value: unknown): boolean {
-  return (
-    (typeof value === "number" || typeof value === "string") &&
-    Number(value) > 0
-  );
-}
-
 function endorListObjects(root: Record<string, unknown>): unknown[] {
   const list = record(root["list"], "Endor list");
   const response = record(list["response"] ?? {}, "Endor list response");
@@ -64,69 +60,53 @@ function endorListObjects(root: Record<string, unknown>): unknown[] {
       "The Endor list response has another page. Supply a complete export or an explicitly selected array.",
     );
   const values = array(list["objects"] ?? [], "Endor list.objects");
+  const { count } = record(
+    root["count_response"] ?? {},
+    "Endor count response",
+  );
+  for (const reported of [total, count]) {
+    const size = typeof reported === "string" ? Number(reported) : reported;
+    if (typeof size === "number" && size > values.length)
+      throw new Error(
+        `Endor list.objects contains fewer findings (${values.length}) than the summary reports (${size}). Supply a complete export or an explicitly selected array.`,
+      );
+  }
   if (values.length) return values;
 
   // Protobuf can omit an empty repeated field. Recognize only its known
   // pagination envelope; don't mistake an unrecognized payload for no matches.
   if (
-    positiveCount(total) ||
-    (list["objects"] == null &&
-      (Object.keys(list).some(
-        (key) => key !== "response" && key !== "objects",
-      ) ||
-        Object.keys(response).some(
-          (key) =>
-            !["next_page_token", "next_page_id"].includes(key) &&
-            !(key === "total_size" && (total === 0 || total === "0")),
-        )))
+    list["objects"] == null &&
+    (Object.keys(list).some((key) => key !== "response" && key !== "objects") ||
+      Object.keys(response).some(
+        (key) =>
+          !["next_page_token", "next_page_id"].includes(key) &&
+          !(key === "total_size" && (total === 0 || total === "0")),
+      ))
   )
     throw new Error("Expected Endor list.objects in the finding export.");
 
-  const { count } = record(
-    root["count_response"] ?? {},
-    "Endor count response",
-  );
   const { groups } = record(
     root["group_response"] ?? {},
     "Endor group response",
   );
-  if (
-    positiveCount(count) ||
-    (groups != null && Object.keys(record(groups, "Endor groups")).length)
-  )
+  if (groups != null && Object.keys(record(groups, "Endor groups")).length)
     throw new Error(
       "The Endor report contains a summary without finding objects. Supply the complete finding export.",
     );
   return values;
 }
 
+function uniqueLocations(locations: { path: string; line: number | null }[]) {
+  return new Map(
+    locations.map((location) => [JSON.stringify(location), location]),
+  ).values();
+}
+
 /** Saved Endor Finding objects, an array, or an unmasked ListFindingsResponse. */
 export function normalizeEndorFindings(
   input: unknown,
   target: ExternalImportTarget = "cloud",
-): ExternalFindings {
-  return normalizeReport(input, target, false);
-}
-
-const reducedReports = new WeakSet<ExternalFindings>();
-
-/** A native upload would ask the worker to reconstruct fields that Cloud could not accept. */
-export function requiresStructuredEndorReport(findings: ExternalFindings) {
-  return reducedReports.has(findings);
-}
-
-/** @internal Reproduce the selection from before malware and fully qualified package mapping. */
-export function normalizePreviousEndorFindings(
-  input: unknown,
-  target: ExternalImportTarget = "cloud",
-): ExternalFindings {
-  return normalizeReport(input, target, true);
-}
-
-function normalizeReport(
-  input: unknown,
-  target: ExternalImportTarget,
-  previous: boolean,
 ): ExternalFindings {
   const root = Array.isArray(input) ? null : record(input, "Endor report");
   if (root?.["version"] === "2.1.0" && root["runs"] !== undefined)
@@ -137,9 +117,16 @@ function normalizeReport(
       : Array.isArray(input)
         ? input
         : [input];
-  let changed = false;
-  let reduced = false;
-  const result = normalizeRecords(
+  return normalizeEndorObjects(values, target);
+}
+
+export function normalizeEndorObjects(
+  values: unknown[],
+  mode: ExternalImportTarget | "native-upload",
+): ExternalFindings {
+  const nativeUpload = mode === "native-upload";
+  const target = nativeUpload ? "cloud" : mode;
+  return normalizeRecords(
     values,
     (value) => {
       const finding = record(value, "Endor finding");
@@ -147,9 +134,7 @@ function normalizeReport(
       const spec = record(finding["spec"], "Endor spec");
       requiredText(spec["project_uuid"], "Endor project_uuid");
       const bareName = text(spec["target_dependency_name"]);
-      const name =
-        bareName ??
-        (previous ? null : text(spec["target_dependency_package_name"]));
+      const name = bareName ?? text(spec["target_dependency_package_name"]);
       const paths = [
         ...new Set(
           strings(spec["dependency_file_paths"])
@@ -169,16 +154,7 @@ function normalizeReport(
         );
         const path = relativePath(location["relative_path"]);
         if (path === null) return [];
-        const line = location["start_line"];
-        return [
-          {
-            path,
-            line:
-              typeof line === "number" && Number.isSafeInteger(line) && line > 0
-                ? line
-                : null,
-          },
-        ];
+        return [{ path, line: locationLine(location["start_line"]) }];
       });
       const locations = [
         ...paths
@@ -186,9 +162,7 @@ function normalizeReport(
             (path) => !codeLocations.some((location) => location.path === path),
           )
           .map((path) => ({ path })),
-        ...new Map(
-          codeLocations.map((location) => [JSON.stringify(location), location]),
-        ).values(),
+        ...uniqueLocations(codeLocations),
       ];
       const vulnerability = record(
         metadata["vulnerability"] ?? {},
@@ -203,19 +177,12 @@ function normalizeReport(
       const vulnerabilityIds = [
         ...new Set([...(advisory ? [advisory] : []), ...aliases]),
       ];
-      const malware = previous ? undefined : asRecord(metadata["malware"]);
+      const malware = asRecord(metadata["malware"]);
       const advisories = new Set([
         ...vulnerabilityIds,
         ...strings([asRecord(malware?.["meta"])?.["name"]]),
         ...strings(asRecord(malware?.["spec"])?.["aliases"]),
       ]);
-      const level = text(spec["level"])
-        ?.replace(/^FINDING_LEVEL_/u, "")
-        .toLowerCase();
-      const severity =
-        level && ["critical", "high", "medium", "low"].includes(level)
-          ? level
-          : "unknown";
       // A recommended version can refer to an introducing dependency; retain it in source_data.
       const packages = name
         ? (paths.length ? paths : [null]).map((path) => ({
@@ -231,12 +198,16 @@ function normalizeReport(
         : [];
       const context = record(finding["context"] ?? {}, "Endor context");
       const updated = text(meta["update_time"]);
-      const malwareIds =
-        advisories.size > vulnerabilityIds.length
+      // Native uploads require all enrichment fields the worker will derive.
+      const requiredIds = nativeUpload ? [...advisories] : vulnerabilityIds;
+      const requiredPackages = nativeUpload || bareName ? packages : [];
+      const optionalIds =
+        advisories.size > requiredIds.length
           ? { advisory_ids: [...advisories] }
           : undefined;
-      const fallbackPackage = name !== bareName ? { packages } : undefined;
-      const evidence = validateEnrichedExternalEvidence(
+      const optionalPackages =
+        packages.length > requiredPackages.length ? { packages } : undefined;
+      return validateEnrichedExternalEvidence(
         {
           title: requiredText(meta["name"], "Endor finding title"),
           description:
@@ -247,7 +218,9 @@ function normalizeReport(
             ]
               .filter(Boolean)
               .join("\n\n") || text(meta["description"]),
-          severity,
+          severity: reportableScannerSeverity(
+            text(spec["level"])?.replace(/^FINDING_LEVEL_/u, ""),
+          ),
           branch:
             context["type"] === "CONTEXT_TYPE_REF" ? text(context["id"]) : null,
           code_revision: text(
@@ -256,26 +229,20 @@ function normalizeReport(
               "Endor source code version",
             )["sha"],
           ),
-          source_updated_at:
-            updated === null ? null : Math.floor(Date.parse(updated) / 1000),
-          advisory_ids: vulnerabilityIds,
-          packages: bareName ? packages : [],
+          source_updated_at: updated
+            ? Math.floor(calendarTimestampSeconds(updated))
+            : null,
+          advisory_ids: requiredIds,
+          packages: requiredPackages,
           locations,
           source_data: structuredClone(finding),
         },
         target,
-        malwareIds && fallbackPackage && { ...malwareIds, ...fallbackPackage },
-        malwareIds,
-        fallbackPackage,
+        optionalIds &&
+          optionalPackages && { ...optionalIds, ...optionalPackages },
+        optionalIds,
+        optionalPackages,
       );
-      const acceptedIds = evidence.advisory_ids!.length;
-      const acceptedPackages = evidence.packages!.length;
-      changed ||=
-        acceptedIds > vulnerabilityIds.length ||
-        (!bareName && acceptedPackages > 0);
-      reduced ||=
-        acceptedIds < advisories.size || acceptedPackages < packages.length;
-      return evidence;
     },
     (value) =>
       requiredText(
@@ -284,11 +251,6 @@ function normalizeReport(
       ),
     target,
   );
-  if (target === "cloud") {
-    if (changed) markPreviousCloudProjection(result);
-    if (reduced) reducedReports.add(result);
-  }
-  return result;
 }
 
 /** Endor's documented SARIF producer uses properties.finding-uuid, not its rule name. */
@@ -296,12 +258,11 @@ export function normalizeEndorSarif(
   input: unknown,
   target: ExternalImportTarget = "cloud",
 ): ExternalFindings {
-  const entries = readSarifRuns(input, "Endor", (context) => {
-    if (context.driver["name"] !== "endorctl")
+  const entries = readSarifResults(input, "Endor", (driver) => {
+    if (driver["name"] !== "endorctl")
       throw new Error("Expected the endorctl SARIF producer.");
-    return sarifRunResults(context, "Endor");
   });
-  return normalizeRecords(
+  return normalizeScannerFindings(
     entries,
     ({ result: value, context }) => {
       const result = record(value, "Endor result");
@@ -310,24 +271,17 @@ export function normalizeEndorSarif(
         "Endor result properties",
       );
       requiredText(properties["project-uuid"], "Endor project-uuid");
-      const ruleId = requiredText(result["ruleId"], "Endor ruleId");
-      const selectedRule = context.rulesById.get(ruleId);
-      if (!selectedRule)
-        throw new Error(
-          "Endor result must reference exactly one rule in its run.",
-        );
-      const { rule } = selectedRule;
-      validateSarifRuleReference(result, ruleId, selectedRule, "Endor");
+      const { ruleId, rule, sourceData } = resolveSarifResult(context, result);
       const message = record(result["message"], "Endor message");
       const short = record(
-        rule["shortDescription"] ?? {},
+        rule?.["shortDescription"] ?? {},
         "Endor shortDescription",
       );
       const full = record(
-        rule["fullDescription"] ?? {},
+        rule?.["fullDescription"] ?? {},
         "Endor fullDescription",
       );
-      const help = record(rule["help"] ?? {}, "Endor help");
+      const help = record(rule?.["help"] ?? {}, "Endor help");
       const hasCodeLocations = strings(properties["categories"]).some(
         (category) => category === "SAST" || category === "SECRETS",
       );
@@ -335,20 +289,9 @@ export function normalizeEndorSarif(
         result["locations"] ?? [],
         "Endor locations",
       ).flatMap((v) => {
-        const physical = record(
-          record(v, "Endor location")["physicalLocation"] ?? {},
-          "Physical location",
-        );
-        const artifact = record(
-          physical["artifactLocation"] ?? {},
-          "Artifact location",
-        );
-        if (
-          artifact["index"] !== undefined ||
-          artifact["uriBaseId"] !== undefined
-        )
-          return [];
-        const uri = text(artifact["uri"]);
+        const direct = directSarifLocation(v, "Endor location");
+        if (!direct) return [];
+        const { physical, uri } = direct;
         if (uri === null || /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(uri)) return [];
         let path: string | null;
         try {
@@ -360,38 +303,23 @@ export function normalizeEndorSarif(
         const line = hasCodeLocations
           ? record(physical["region"] ?? {}, "Endor region")["startLine"]
           : null;
-        return [
-          {
-            path,
-            line:
-              typeof line === "number" && Number.isSafeInteger(line) && line > 0
-                ? line
-                : null,
-          },
-        ];
+        return [{ path, line: locationLine(line) }];
       });
-      return validateExternalEvidence(
-        {
-          title: text(short["text"]) ?? text(rule["name"]) ?? ruleId,
-          url: text(properties["finding-url"]),
-          description: [
-            text(message["markdown"]) ?? text(message["text"]),
-            text(full["text"]),
-            text(help["markdown"]) ?? text(help["text"]),
-          ]
-            .filter(Boolean)
-            .join("\n\n"),
-          // Diagnostic level and CVSS are not Endor's finding severity. Keep both as source evidence.
-          severity: "unknown",
-          locations: [
-            ...new Map(
-              locations.map((location) => [JSON.stringify(location), location]),
-            ).values(),
-          ],
-          source_data: context.sourceData(result, rule),
-        },
-        target,
-      );
+      return {
+        title: text(short["text"]) ?? text(rule?.["name"]) ?? ruleId,
+        url: scannerPrimaryUrl(properties["finding-url"], "Endor"),
+        description: [
+          text(message["markdown"]) ?? text(message["text"]),
+          text(full["text"]),
+          text(help["markdown"]) ?? text(help["text"]),
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+        // Diagnostic level and CVSS are not Endor's finding severity. Keep both as source evidence.
+        severity: "unknown",
+        locations: [...uniqueLocations(locations)],
+        source_data: sourceData(),
+      };
     },
     ({ result }) =>
       requiredText(
@@ -405,9 +333,4 @@ export function normalizeEndorSarif(
   );
 }
 
-export async function readEndorFindings(
-  path: string,
-  target: ExternalImportTarget = "cloud",
-): Promise<ExternalFindings> {
-  return normalizeEndorFindings(await readScannerJson(path), target);
-}
+export const readEndorFindings = scannerJsonReader(normalizeEndorFindings);

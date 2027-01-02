@@ -10,6 +10,7 @@ import {
 import {
   distinctSourceRepositories,
   prepareLocalImport,
+  selectLocalImportRepository,
   type LocalExternalImportDependencies,
   type NormalizedLocalImportOptions,
 } from "./external-findings-local.js";
@@ -17,6 +18,7 @@ import {
   snapshotImportOptions,
   snapshotSourceRepositories,
 } from "./external-findings.js";
+import { resolveInputPath } from "./runtime.js";
 import { abortable } from "./targets.js";
 
 export interface LocalExternalImportOptions
@@ -30,14 +32,25 @@ export async function prepareLocalExternalImport(
   options: LocalExternalImportOptions,
   dependencies: LocalExternalImportDependencies = {},
 ) {
-  dependencies.signal?.throwIfAborted();
+  const { runWorkbench, signal } = dependencies;
+  signal?.throwIfAborted();
+  const environment = { ...(dependencies.environment ?? process.env) };
   const settings = snapshotImportOptions(options);
   const readerSources = distinctSourceRepositories(
     snapshotSourceRepositories(dependencies.sourceRepositories),
   );
+  const requested = resolveInputPath(
+    settings.repository,
+    process.cwd(),
+    environment,
+  );
+  const verifyRepository =
+    dependencies.verifyRepository ??
+    (await selectLocalImportRepository(requested, signal));
+  const local = { repository: requested, references: readerSources, signal };
   const parsed = await abortable(
-    () => readExternalFindings(path, settings, "local", readerSources),
-    dependencies.signal,
+    () => readExternalFindings(path, settings, "local", local),
+    signal,
   );
   const normalizedOptions = {
     ...settings,
@@ -74,12 +87,13 @@ export async function prepareLocalExternalImport(
         })),
       ];
   }
-  const { environment, runWorkbench, signal } = dependencies;
-  return prepareLocalImport(
+  const prepared = await prepareLocalImport(
     parsed.findings,
     normalizedOptions,
-    { environment, runWorkbench, signal },
+    { environment, runWorkbench, signal, verifyRepository },
     readerSources,
     sourceRepositories,
   );
+  await verifyRepository(prepared.preview.repository);
+  return prepared;
 }

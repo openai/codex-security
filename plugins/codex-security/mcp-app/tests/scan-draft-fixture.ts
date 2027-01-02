@@ -1,4 +1,13 @@
+import type { SurfaceDisposition } from "../src/models.js";
+
 export const scanId = "7fc17317-9594-49e0-b06a-d72fd7e14bba";
+
+export function apiSurface(
+  disposition: SurfaceDisposition,
+  receiptRefs: string[],
+) {
+  return reviewSurface("api", "API", disposition, receiptRefs);
+}
 
 export function workerDraft<Finding extends Record<string, unknown>>(
   findings: Finding[],
@@ -14,6 +23,15 @@ export function workerDraft<Finding extends Record<string, unknown>>(
     },
     ...extra,
   };
+}
+
+export function reviewSurface(
+  id: string,
+  label: string,
+  disposition: SurfaceDisposition,
+  receiptRefs: string[] = [],
+) {
+  return { id, label, disposition, receiptRefs };
 }
 
 export function finding(id: string, repositoryPath: string) {
@@ -33,3 +51,27 @@ export function finding(id: string, repositoryPath: string) {
     provenance: { source: "local_plugin" },
   };
 }
+
+export const candidateValidation = {
+  disposition: "reportable",
+  method: "static trace",
+  confidence: "high",
+  confidence_rationale: "Unescaped input.",
+  rubric: ["Attacker-controlled", { criterion: "Reachable", satisfied: true }],
+  evidence: ["Input comes from the request body."],
+  counterevidence_or_proof_gap: "No escaping.",
+  remaining_uncertainty: "",
+  extension: { reviewed: true },
+};
+export const candidateAttackPath = {
+  decision: "reportable",
+  dataflow: "Request input reaches the sink.",
+  reachability: "Public route.",
+  counterevidence: "No escaping.",
+  impact: "high",
+  likelihood: "medium",
+  severity: "high",
+  severity_rationale: "The sink interprets attacker-controlled input.",
+  change_conditions: "Separate untrusted input from instructions.",
+  extension: { reviewed: true },
+};

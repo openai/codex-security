@@ -1,3 +1,5 @@
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
@@ -14,7 +16,9 @@ class RetainedExecutor extends FakeExecutor {
   released: string[] = [];
   previous = new Map<string, string>();
 
-  async run(request: CodexWorkerRequest) {
+  corrupt = false;
+
+  override async run(request: CodexWorkerRequest) {
     const previous = this.previous.get(request.workingDirectory);
     if (request.resumeThreadId) {
       assert.equal(this.released.includes(request.resumeThreadId), false);
@@ -31,6 +35,8 @@ class RetainedExecutor extends FakeExecutor {
         await request.onThreadStarted?.(threadId);
       },
     });
+    if (this.corrupt && this.discoveryCalls === 1)
+      await writeFile(join(request.workingDirectory, "result.json"), "{");
     return result;
   }
 
@@ -45,16 +51,8 @@ class RetainedExecutor extends FakeExecutor {
 }
 
 for (const [label, options, sessions] of [
-  [
-    "missing output resumes the retained session",
-    { invalidDiscoveryAttempts: 1 },
-    1,
-  ],
-  [
-    "invalid output releases before starting a replacement",
-    { malformedDiscoveryAttempts: 1 },
-    2,
-  ],
+  ["missing output resumes the retained session", { missingResults: 1 }, 1],
+  ["invalid output releases before starting a replacement", {}, 2],
 ] as const) {
   test(label, async () => {
     const { fixture, store } = await coordinatorFixture({
@@ -64,6 +62,7 @@ for (const [label, options, sessions] of [
       maxDiscoveryRuns: 1,
     });
     const executor = new RetainedExecutor(options);
+    executor.corrupt = sessions === 2;
     const terminal = await runCoordinator(fixture, store, executor, {
       retryDelaysMs: [0],
       random: () => 0,

@@ -1,19 +1,19 @@
 # Invoice Desk
 
-Invoice Desk organizes workspace invoices, approvals, imports, and accounting
-connections. It includes a server-rendered interface and a JSON API.
+Invoice Desk manages invoices, approvals, imports, and accounting connections
+for each workspace. It has a web interface and a JSON API.
 
 ## Run
 
-Requires Node.js 22.13 or later. There are no package dependencies or build steps.
+Use Node.js 22.13 or later. No install or build is required.
 
 ```bash
 node server.mjs
 ```
 
-Open `http://127.0.0.1:4310`. Set `PORT` to use a different local port. The server
-listens on loopback. Data lives in memory and resets when the process restarts.
-Each process creates its own workspace state and connector credentials.
+Open `http://127.0.0.1:4310`, or set `PORT` to choose another local port. The
+server listens on loopback and keeps data in memory. Restarting resets workspace
+state and creates new connector credentials.
 
 ## Workspaces
 
@@ -37,8 +37,8 @@ in USD. Imports use this document format:
 ```
 
 Ledger provides the accounting connection. Cedar Archive is a destination owned
-by Cedar Workshop. Deliveries use in-process adapters and stay in this process;
-the application makes no outbound network requests. The Ledger credential grants
+by Cedar Workshop. Deliveries use adapters within the process; the application
+makes no outbound network requests. The Ledger credential grants
 server-side access to settlement balances, which are not part of member-facing
 invoice data. Destination owners can inspect received requests.
 
@@ -53,5 +53,6 @@ invoice data. Destination owners can inspect received requests.
 - `views.mjs` and `public/`: interface templates, styles, and form handling.
 
 `GET /health` reports process readiness. JSON writes require
-`Content-Type: application/json`. Stopping the process releases all application
+`Content-Type: application/json`. The API accepts documents up to 64 KiB and
+returns HTTP 413 for larger bodies. Stopping the process releases all application
 state; no application files or databases are written to disk.

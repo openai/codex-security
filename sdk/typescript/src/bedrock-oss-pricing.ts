@@ -76,6 +76,6 @@ export function bedrockOssPricing(model: string, region?: string | null) {
     source:
       origin === "ap-southeast-2" && model.endsWith("-1:0")
         ? "https://aws.amazon.com/bedrock/pricing/#OpenAI"
-        : "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261102165015/index.json",
+        : "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261201175412/index.json",
   };
 }

@@ -1,28 +1,17 @@
-import { readFile } from "node:fs/promises";
-import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { importModule } from "../import-module.ts";
+import { importSource } from "../import-module.ts";
 
-const executorSource = new URL(
-  "../../src/deep-scan/executor.ts",
-  import.meta.url,
-);
-export const executor = await importModule({
-  define: {
-    "import.meta.url": JSON.stringify(executorSource.href),
-  },
-  stdin: {
-    // Expose internal worker checks only to the test fixtures.
-    contents: `${await readFile(executorSource, "utf8")}
-export { snapshotWorkerEnvironment, appendItemDiagnostic, verifyBoundCodexExecutable };
-export { parseDeepScan } from "./response.js";`,
-    loader: "ts",
-    resolveDir: path.dirname(fileURLToPath(executorSource)),
-    sourcefile: fileURLToPath(executorSource),
-  },
-});
+const source = new URL("../../src/deep-scan/executor.ts", import.meta.url);
+export const executor: typeof import("../../src/deep-scan/executor.js") =
+  await importSource(fileURLToPath(source), {
+    define: { "import.meta.url": JSON.stringify(source.href) },
+  });
 
-export const verifyBoundCodexExecutable: (executable: {
-  path: string;
-  identity: import("node:fs").BigIntStats;
-}) => Promise<void> = executor.verifyBoundCodexExecutable;
+export const {
+  CodexSdkWorkerExecutor,
+  resolveCodexPath,
+  snapshotWorkerEnvironment,
+  appendItemDiagnostic,
+  bindCodexExecutable,
+  verifyBoundCodexExecutable,
+} = executor;
