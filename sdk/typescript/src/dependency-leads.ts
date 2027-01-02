@@ -13,7 +13,6 @@ import {
   advisoryKey,
   type InstalledPackage,
   packageKey,
-  packageLabel,
 } from "./validation/package.js";
 
 export type LeadRequest = (url: string, init: RequestInit) => Promise<Response>;
@@ -218,7 +217,7 @@ export async function matchDependencies(
             affected.push(pin);
             matches.add(pin);
           } else if (match === undefined) {
-            undecided.push({ key: packageLabel(pin), pin, entry });
+            undecided.push({ key: packageKey(pin), pin, entry });
           }
         }
         if (!affected.length) continue;
@@ -279,15 +278,13 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
   const resolved = [];
   for (const { key, record, entries } of advisories) {
     const affected = [];
-    // Multiple entries can match the same pin. Distinct pins for one version
-    // can each contribute locations to the exported alert.
-    const copies = new Map<InstalledPackage, T>();
+    const copies = new Map<string, T>();
     for (const { severity, symbols, pins } of entries) {
       const matches = [];
       for (const pin of pins) {
         const copy = select(pin);
         if (!copy) continue;
-        copies.set(pin, copy);
+        copies.set(pin.version, copy);
         matches.push({
           version: pin.version,
           source: copy.source,
@@ -301,12 +298,11 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
       if (matches.length) affected.push({ severity, matches, symbols });
     }
     if (!affected.length) continue;
-    const byVersion = Map.groupBy(copies.values(), (pin) => pin.version);
-    const versions = [...byVersion.keys()].sort();
+    const versions = [...copies.keys()].sort();
     resolved.push({
       key,
       versions,
-      copies: versions.flatMap((version) => byVersion.get(version)!),
+      copies: versions.map((version) => copies.get(version)!),
       advisory: { ...record, affected },
     });
   }
@@ -317,8 +313,7 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
   );
   const alerts = [];
   for (const group of releases.values()) {
-    const { versions, copies } = group[0]!;
-    const key = packageLabel(copies[0]!);
+    const { key, versions, copies } = group[0]!;
     const records = group.map((entry) => entry.advisory);
     const uncertain = copies.filter((pin) => pin.unverifiedPnpmRegistry);
     const registryNote = uncertain.length

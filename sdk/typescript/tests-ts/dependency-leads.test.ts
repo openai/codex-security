@@ -244,8 +244,8 @@ test("groups aliases only for the same resolved versions", async () => {
     { ...advisory("GHSA-1", ["1.0"]), summary: "Requires legacy mode" },
     advisory("PYSEC-2", ["2.0"]),
   ];
-  const match = (input: typeof records, pins = [old, next]) =>
-    matchDependencies(pins, new AbortController().signal, async () =>
+  const match = (input: typeof records) =>
+    matchDependencies([old, next], new AbortController().signal, async () =>
       osvArchive(...input),
     );
   const { matches, alerts } = await match(records);
@@ -266,13 +266,6 @@ test("groups aliases only for the same resolved versions", async () => {
   sources.set(next, "vendor/v2/test_dep/main.py");
   const versions = alerts(sources).map((alert) => alert.versions);
   expect(versions.sort()).toEqual([["1.0"], ["1.0", "2.0"], ["2.0"]]);
-
-  // One version can have multiple copies under different installed spellings.
-  const alias = { ...old, name: "test-dep", locations: ["other/METADATA"] };
-  const { versionAlerts } = await match(records, [old, alias]);
-  expect(versionAlerts()).toMatchObject([
-    { versions: ["1.0"], copies: [old, alias] },
-  ]);
 });
 
 test("reports all 18 Nx releases under CVE-2025-10894 after the GHSA was withdrawn", async () => {

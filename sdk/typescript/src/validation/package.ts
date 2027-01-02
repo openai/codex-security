@@ -73,15 +73,8 @@ export function pythonName(name: string) {
   return canonicalName(name, "PyPI");
 }
 
-// Reports preserve the installed spelling except for PyPI distributions.
-export function packageLabel({ ecosystem, name }: DependencyPackage) {
-  return ecosystem + ":" + (ecosystem === "PyPI" ? pythonName(name) : name);
-}
-
 export function packageKey({ ecosystem, name }: DependencyPackage) {
-  // Cargo keeps separate installed crates even when OSV treats them as aliases.
-  if (ecosystem !== "crates.io") name = canonicalName(name, ecosystem);
-  return ecosystem + ":" + name;
+  return ecosystem + ":" + (ecosystem === "PyPI" ? pythonName(name) : name);
 }
 
 export function releaseKey(pin: PackagePin) {
