@@ -26,7 +26,8 @@ const scanValues = `
   scans.recipe_json IS NOT NULL AS recipe_available,
   lifecycle.snapshot AS lifecycle_json,
   progress.reportable_findings_count, progress.scope_file_count,
-  progress.review_items_completed, progress.review_items_total, progress.last_observed_phase_json,
+  progress.review_items_completed, progress.review_items_total,
+  json_remove(progress.last_observed_phase_json, '$.version') AS last_observed_phase_json,
   CAST(progress.updated_at AS BLOB) AS progress_updated_at,
   (SELECT COUNT(*) FROM finding_occurrences WHERE scan_id = scans.id) AS finding_count`;
 

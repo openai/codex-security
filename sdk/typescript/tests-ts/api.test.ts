@@ -3619,6 +3619,101 @@ await import(pathToFileURL(process.argv[1]));
     },
   );
 
+  test.each([
+    "observer",
+    "no observer",
+    "older plugin",
+    "busy database",
+    "version conflict",
+    "failed save",
+  ] as const)(
+    "saves each accepted coordinator phase while the scan is running (%s)",
+    async (scenario) => {
+      const { root, repository, codexHome, createClient } = await scanFixture();
+      const runtime = preparedRuntime(codexHome);
+      if (scenario === "older plugin") {
+        const pluginRoot = await copyCredentialTestPlugin(root);
+        runtime.plugin.pluginRoot = runtime.plugin.installedRoot = pluginRoot;
+        const path = join(pluginRoot, ".codex-plugin", "plugin.json");
+        const manifest = JSON.parse(await readFile(path, "utf8"));
+        delete manifest.codexSecurity.runningScanPhaseObservation;
+        await writeFile(path, JSON.stringify(manifest));
+      }
+      const observedAt = "2026-01-02T12:00:00.000Z";
+      let now = Date.parse(observedAt);
+      let tracker: ScanProgressTracker;
+      using _start = spyOn(
+        ScanProgressTracker.prototype,
+        "start",
+      ).mockImplementation(function (this: ScanProgressTracker) {
+        tracker = this;
+      });
+      const saved: (string | undefined)[][] = [];
+      let attempts = 0;
+      let reads = 0;
+      const warnings: string[] = [];
+      async function* events(): AsyncGenerator<ThreadEvent> {
+        yield completedMessage("review", progressMarker("discovery", 0, 8));
+        await tracker.refresh();
+        now += 60_000;
+        // A source read can quote a valid marker.
+        yield completedCommand(
+          "cat example.txt",
+          progressMarker("validation", 0, 8),
+        );
+        await tracker.refresh();
+        yield completedMessage("trace", progressMarker("attack_path", 1, 8));
+        await tracker.refresh();
+        // Retry a busy write without duplicating an acknowledged one.
+        await tracker.refresh();
+        throw new Error("Synthetic scan interruption");
+      }
+      const runWorkbench = workbenchWithFileCount(8);
+      await using client = createClient({
+        now: () => now,
+        prepareRuntime: async () => runtime,
+        createCodex: codexFactory(async () => ({ events: events() })),
+        runWorkbench: async (options, args, input) => {
+          if (args.includes("--progress-only")) reads++;
+          if (args[0] !== "update-progress")
+            return runWorkbench(options, args, input);
+          attempts++;
+          if (scenario === "busy database" && attempts === 2)
+            return { retry: true };
+          if (scenario === "version conflict" && attempts === 1)
+            return { retry: true, phaseVersion: 3 };
+          if (scenario === "failed save" && attempts === 1)
+            throw new Error("database or disk is full");
+          const version = flag(args, "--expected-version");
+          saved.push([
+            flag(args, "--observed-phase"),
+            flag(args, "--phase-observed-at"),
+            version,
+          ]);
+          return { retry: false, phaseVersion: Number(version ?? 0) + 1 };
+        },
+      });
+      await expect(
+        client.run(repository, {
+          onProgress: scenario === "no observer" ? undefined : () => {},
+          onWarning: (message) => warnings.push(message),
+        }),
+      ).rejects.toThrow("Synthetic scan interruption");
+      // Each poll with an observer must still read progress after a failed save.
+      expect(reads).toBe(scenario === "no observer" ? 0 : 4);
+      expect(warnings).toEqual([]);
+      const conflict = scenario === "version conflict";
+      expect(saved).toEqual(
+        scenario === "older plugin"
+          ? []
+          : [
+              ["discovery", observedAt, conflict ? "3" : undefined],
+              ["attack_path", "2026-01-02T12:01:00.000Z", conflict ? "4" : "1"],
+            ],
+      );
+    },
+  );
+
   test("reports a Deep Scan terminal failure instead of a completion-state error", async () => {
     const { root, repository, createClient } = await scanFixture();
     const commands: string[] = [];
@@ -6539,6 +6634,7 @@ await import(pathToFileURL(process.argv[1]));
       history: unknown[],
       worker: unknown[],
       changes: (rollout: string) => AsyncGenerator<ThreadEvent>,
+      standardReports?: (string | undefined)[],
     ) {
       const { root, repository, codexHome, scanDir, createClient } =
         await scanFixture();
@@ -6561,13 +6657,15 @@ await import(pathToFileURL(process.argv[1]));
         ),
         threadId: "thread-1",
         recipe,
-        scopeFileCount: 8,
+        scopeFileCount: standardReports ? null : 8,
       };
       await using client = createClient({
-        runWorkbench: async (_options, args, input): Promise<JsonObject> =>
-          args[0] === "get-cli-scan-resume"
-            ? registration
-            : mockWorkbench(args, input),
+        runWorkbench: async (_options, args, input): Promise<JsonObject> => {
+          if (args[0] === "get-cli-scan-resume") return registration;
+          if (args[0] === "update-progress")
+            standardReports?.push(flag(args, "--observed-phase"));
+          return mockWorkbench(args, input);
+        },
         createCodex: () => ({
           startThread: throwing("Expected a resumed thread"),
           resumeThread: (id) => ({
@@ -6586,14 +6684,37 @@ await import(pathToFileURL(process.argv[1]));
       const updates: ScanProgress[] = [];
       await expect(
         client.run(repository, {
-          mode: "deep",
+          mode: standardReports ? "standard" : "deep",
           outputDir: scanDir,
           resumeScanId: "scan_example_001",
-          onProgress: (update) => updates.push(update),
+          onProgress: standardReports
+            ? undefined
+            : (update) => updates.push(update),
         }),
       ).rejects.toThrow(stop);
       return updates;
     }
+
+    test("saves a resumed Standard phase without an observer or repeated inventory", async () => {
+      const reports: (string | undefined)[] = [];
+      let tracker: ScanProgressTracker;
+      using _start = spyOn(
+        ScanProgressTracker.prototype,
+        "start",
+      ).mockImplementation(function (this: ScanProgressTracker) {
+        tracker = this;
+      });
+      await resume(
+        [nativeMessage(progressMarker("discovery", 0, 3))],
+        [],
+        async function* () {
+          yield completedMessage("next", progressMarker("validation", 1, 3));
+          await tracker.refresh();
+        },
+        reports,
+      );
+      expect(reports).toEqual(["validation"]);
+    });
 
     test.each([7, 9])(
       "restores a %s-file parent inventory when the worker is read first",

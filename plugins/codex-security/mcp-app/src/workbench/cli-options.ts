@@ -241,7 +241,7 @@ export const commands = {
   ),
   "update-progress": command(
     "scan-id",
-    "model-update refresh-scope-file-count model-thread-id phase phase-items-total phase-items-completed phase-progress-unit review-items-total review-items-completed reportable-findings-count deep-review-pass claim-token coordinator-generation model reasoning-effort",
+    "model-update refresh-scope-file-count model-thread-id phase phase-items-total phase-items-completed phase-progress-unit review-items-total review-items-completed reportable-findings-count deep-review-pass claim-token coordinator-generation model reasoning-effort expected-version observed-phase phase-observed-at",
     {
       choices: {
         phase: phaseSchema.options,

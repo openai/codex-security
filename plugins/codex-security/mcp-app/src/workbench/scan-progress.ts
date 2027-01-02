@@ -15,7 +15,7 @@ import { parseJson } from "../helpers/json";
 import { optionalText } from "./scan-text";
 import { resolveScanId } from "./scan-thread";
 import { phaseSchema, phaseProgressUnitSchema } from "./progress-phases";
-import { transaction } from "./transaction";
+import { transaction, type SyncValue } from "./transaction";
 
 const count = z.int().nonnegative().optional();
 const update = z.strictObject({
@@ -36,6 +36,9 @@ const update = z.strictObject({
   reportableFindingsCount: count,
   model: z.string().optional(),
   reasoningEffort: z.string().optional(),
+  expectedVersion: z.int().positive().optional(),
+  observedPhase: z.string().optional(),
+  phaseObservedAt: z.string().optional(),
 });
 
 export type ProgressInput = z.input<typeof update>;
@@ -85,7 +88,7 @@ SELECT coalesce(run.updated_at, '') AS review_updated_at,
            ),
            CASE
                WHEN ${observedPhase} IS NOT NULL
-                   THEN json_object('lastObservedPhase', json(${observedPhase}))
+                   THEN json_object('lastObservedPhase', json_remove(${observedPhase}, '$.version'))
                WHEN run.scan_id IS NULL THEN '{}' ELSE (
                SELECT json_object('independentReviews', json_object(
                    'active', active,
@@ -132,8 +135,24 @@ export function readProgress(database: DatabaseSync, requested: string) {
 
 const ownershipError = "Scan updates are owned by another continuation.";
 
-// Inventory refresh is optional. Never wait behind a scan writer or
-// apply a count if the scan stopped or moved after reading its receipt.
+// Optional updates never wait behind a scan writer.
+function tryTransaction<T extends object & SyncValue>(
+  db: DatabaseSync,
+  body: () => T,
+) {
+  const timeout = db.prepare("PRAGMA busy_timeout").get()!.timeout;
+  db.exec("PRAGMA busy_timeout = 0");
+  try {
+    return transaction(db, "BEGIN IMMEDIATE", body);
+  } catch (error) {
+    if (sqliteBusy(error, true)) return;
+    throw error;
+  } finally {
+    db.exec(`PRAGMA busy_timeout = ${timeout}`);
+  }
+}
+
+// Never apply a count if the scan stopped or moved after reading its receipt.
 function refreshScopeFileCount(
   db: DatabaseSync,
   scanId: string,
@@ -155,24 +174,71 @@ function refreshScopeFileCount(
   requireClaim(original.scan, token, ownershipError);
   const count = scopeCount(db, scanId, original.dir);
   if (count === null) return empty;
-  const timeout = db.prepare("PRAGMA busy_timeout").get()!.timeout;
-  db.exec("PRAGMA busy_timeout = 0");
-  try {
-    return transaction(db, "BEGIN IMMEDIATE", () => {
-      const current = directory();
-      if (current?.dir !== original.dir) return empty;
-      requireClaim(current.scan, token, ownershipError);
-      db.prepare(
-        "UPDATE scan_progress SET scope_file_count=?,updated_at=? WHERE scan_id=?",
-      ).run(count, new Date().toISOString(), scanId);
-      return { scopeFileCount: count };
-    });
-  } catch (error) {
-    if (sqliteBusy(error, true)) return { ...empty, retry: true };
-    throw error;
-  } finally {
-    db.exec(`PRAGMA busy_timeout = ${timeout}`);
-  }
+  const refreshed = tryTransaction(db, () => {
+    const current = directory();
+    if (current?.dir !== original.dir) return empty;
+    requireClaim(current.scan, token, ownershipError);
+    db.prepare(
+      "UPDATE scan_progress SET scope_file_count=?,updated_at=? WHERE scan_id=?",
+    ).run(count, new Date().toISOString(), scanId);
+    return { scopeFileCount: count };
+  });
+  return refreshed ?? { ...empty, retry: true };
+}
+
+// Only provisional observations have a version. Keep it out of scan history.
+export function phaseVersion(db: DatabaseSync, scanId: string) {
+  const value = db
+    .prepare(
+      "SELECT json_extract(last_observed_phase_json, '$.version') AS version FROM scan_progress WHERE scan_id=?",
+    )
+    .get(scanId)?.version;
+  return typeof value === "number" ? value : undefined;
+}
+
+// Polls are provisional. The first direct SDK stop can supersede a poll even
+// after a coordinator stopped the scan. Replayed stops keep that final report.
+export function recordObservedPhase(
+  db: DatabaseSync,
+  { row }: { row: Record<string, unknown> },
+  report: { scanId: string; observedPhase?: string; phaseObservedAt?: string },
+  version?: number,
+) {
+  if (row.mode !== "standard" || !report.observedPhase) return;
+  const phase = phaseSchema.safeParse(report.observedPhase);
+  const observedAt = report.phaseObservedAt;
+  if (!phase.success || !observedAt || !Number.isFinite(Date.parse(observedAt)))
+    return;
+  const result = db
+    .prepare(
+      `UPDATE scan_progress SET last_observed_phase_json=? WHERE scan_id=?
+      AND (? OR last_observed_phase_json IS NULL OR json_extract(last_observed_phase_json, '$.version') IS NOT NULL)`,
+    )
+    .run(
+      JSON.stringify({ phase: phase.data, observedAt, version }),
+      report.scanId,
+      Number(row.status === "running"),
+    );
+  return result.changes;
+}
+
+// An abrupt exit skips the stop, so the SDK also saves reports as they arrive.
+function observeRunningPhase(db: DatabaseSync, args: z.infer<typeof update>) {
+  const observed = tryTransaction(db, () => {
+    const scan = scanOwner(db, args.scanId);
+    if (scan.row.status !== "running") return { retry: false };
+    requireClaim(scan, args.claimToken, ownershipError);
+    // A delayed helper from a previous run may outlive the SDK that launched
+    // it. Compare under the writer lock, independently of wall-clock order.
+    const current = phaseVersion(db, args.scanId);
+    if (current !== args.expectedVersion)
+      return { retry: true, phaseVersion: current };
+    const next = (current ?? 0) + 1;
+    if (!recordObservedPhase(db, scan, args, next))
+      throw new Error("Could not save the running scan phase observation.");
+    return { retry: false, phaseVersion: next };
+  });
+  return observed ?? { retry: true };
 }
 
 function modelProgress(database: DatabaseSync, scanId: string) {
@@ -240,6 +306,8 @@ export function updateProgress(database: DatabaseSync, payload: unknown) {
   const { scanId } = args;
   if (args.refreshScopeFileCount)
     return refreshScopeFileCount(database, scanId, args.claimToken);
+  if (args.observedPhase !== undefined)
+    return observeRunningPhase(database, args);
   const model = optionalText(args.model, 200);
 
   // A model preflight observes the committed state even while the

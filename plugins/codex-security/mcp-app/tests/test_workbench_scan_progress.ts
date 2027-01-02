@@ -215,6 +215,91 @@ test("read-only progress polls tolerate missing file receipts and phase history"
   );
 });
 
+test("a delayed progress report cannot replace a resumed scan's observation", async (t) => {
+  const { command, registerStandard, openDatabase } =
+    await createWorkbenchFixture(t);
+  const { scanId } = await registerStandard("resumed");
+  openDatabase()
+    .prepare("UPDATE scans SET continuation_thread_id='owner' WHERE id=?")
+    .run(scanId);
+  const observe = (phase: string, expectedVersion?: number) =>
+    command("update-progress", {
+      scanId,
+      expectedVersion,
+      observedPhase: phase,
+      phaseObservedAt: "2026-01-02T12:00:00.000Z",
+    });
+  await assert.rejects(observe("unknown"), /phase observation/);
+  await observe("discovery");
+  const resumed = await command("get-cli-scan-resume", { scanId });
+  const saved = await observe("validation", resumed.phaseVersion);
+  // A helper from the original process finishes after the resumed SDK saved.
+  const stale = await observe("discovery", resumed.phaseVersion);
+  assert.deepEqual(stale, { retry: true, phaseVersion: saved.phaseVersion });
+  const { scan } = await command("get-scan", { scanId });
+  assert.deepEqual(scan.progress.lastObservedPhase, {
+    phase: "validation",
+    observedAt: "2026-01-02T12:00:00.000Z",
+  });
+});
+
+test("a running scan saves its latest reported phase until it completes", async (t) => {
+  const { command, registerDraft, openDatabase } =
+    await createWorkbenchFixture(t);
+  const observation = (phase: string, minute: number) => ({
+    phase,
+    observedAt: `2026-01-02T12:0${minute}:00.000Z`,
+  });
+  const fields = ({ phase, observedAt }: ReturnType<typeof observation>) => ({
+    observedPhase: phase,
+    phaseObservedAt: observedAt,
+  });
+  for (const outcome of ["complete", "failed"]) {
+    const { scanId } = await registerDraft(outcome);
+    const read = async () =>
+      (await command("get-scan", { scanId, progressOnly: true })).scan.progress;
+    let expectedVersion: number | undefined;
+    const report = (value: ReturnType<typeof observation>) =>
+      command("update-progress", { scanId, expectedVersion, ...fields(value) });
+    const checkpoint = await read();
+    assert.equal(checkpoint.status, "running");
+    // The clock can move back between two reports.
+    const discovery = observation("discovery", 2);
+    const validation = observation("validation", 1);
+    for (const lastObservedPhase of [discovery, validation]) {
+      const result = await report(lastObservedPhase);
+      assert.equal(result.retry, false);
+      expectedVersion = result.phaseVersion;
+      assert.deepEqual(await read(), { ...checkpoint, lastObservedPhase });
+    }
+
+    const db = openDatabase();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      assert.deepEqual(await report(discovery), { retry: true });
+    } finally {
+      db.exec("ROLLBACK");
+    }
+
+    const last = observation("attack_path", 3);
+    if (outcome === "complete") await command("complete-scan", { scanId });
+    else
+      await command("fail-scan", {
+        scanId,
+        message: "interrupted",
+        ...fields(last),
+      });
+    // A report can arrive after another process ended the scan.
+    await report(observation("reporting", 4));
+    const ended = await read();
+    assert.equal(ended.status, outcome);
+    assert.deepEqual(
+      ended.lastObservedPhase,
+      outcome === "complete" ? undefined : last,
+    );
+  }
+});
+
 test("progress-only upgrades a legacy progress record without loading the workspace", async (t) => {
   const { state, command, openDatabase, targetPath, scanRoot } =
     await createWorkbenchFixture(t);

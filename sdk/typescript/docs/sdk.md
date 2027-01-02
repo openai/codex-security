@@ -591,7 +591,7 @@ to read from a saved cursor.
 Use `onProgress` for scan progress. File counts describe the scan scope and
 progress reported by workers. The optional `reviewItems` counts come from
 saved workbench checkpoints. A file can require multiple reviews. On a
-failed or canceled local Standard scan with default validation, use
+running, failed or canceled local Standard scan with default validation, use
 `scans show SCAN_ID` to see the last phase reported directly by the primary
 model when available.
 

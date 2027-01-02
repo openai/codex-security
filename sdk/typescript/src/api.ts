@@ -2753,6 +2753,9 @@ export class CodexSecurity {
         localStandard &&
         options.validationPrompt === undefined &&
         standardCapabilities?.["stoppedScanPhaseObservation"] === 1;
+      const saveRunningPhase =
+        trackStoppedPhase &&
+        standardCapabilities?.["runningScanPhaseObservation"] === 1;
       const trackScopedInventory =
         localStandard &&
         options.resumeScanId === undefined &&
@@ -3336,8 +3339,11 @@ export class CodexSecurity {
         onActivity: optionalObserver(options, "onActivity"),
         onWorkerEvent: optionalObserver(options, "onWorkerEvent"),
         onSessionEvent: optionalObserver(options, "onSessionEvent"),
+        // A resumed turn may report a phase without repeating its inventory.
         onProgress:
-          options.onProgress === undefined ? undefined : reportProgress,
+          options.onProgress || (saveRunningPhase && resumeRegistration)
+            ? reportProgress
+            : undefined,
         onCost:
           options.onCost === undefined && options.maxCostUsd === undefined
             ? undefined
@@ -3567,14 +3573,12 @@ export class CodexSecurity {
             ),
         });
       }
-      if (
-        this.#dependencies.hostedScan === undefined &&
-        ((mode !== "deep" &&
-          (options.onProgress !== undefined || trackScopedInventory)) ||
-          (mode === "deep" && options.onDeepProgress !== undefined))
-      ) {
+      const observer =
+        mode === "deep" ? options.onDeepProgress : options.onProgress;
+      if (!hosted && (observer || trackScopedInventory || saveRunningPhase)) {
         let progressWarningReported = false;
         let lastScopeReceipt: string | undefined;
+        let phaseVersion = resumeRegistration?.["phaseVersion"];
         scanProgressTracker = new ScanProgressTracker({
           read: async (progressSignal) => {
             const progressOptions = {
@@ -3599,8 +3603,26 @@ export class CodexSecurity {
                   if (result["retry"] !== true) lastScopeReceipt = version;
                 }
               }
-              if (options.onProgress === undefined) return null;
             }
+            // An abrupt exit skips the stop that saves the last report. If this
+            // fails, keep reading progress and try again on the next poll.
+            const report = observedPhase;
+            if (saveRunningPhase && report && !report.saved) {
+              const result = await workbench(
+                progressOptions,
+                workbenchArgs("update-progress", {
+                  scanId,
+                  expectedVersion:
+                    typeof phaseVersion === "number" ? phaseVersion : undefined,
+                  observedPhase: report.phase,
+                  phaseObservedAt: report.observedAt,
+                }),
+              ).catch(() => null);
+              if (typeof result?.["phaseVersion"] === "number")
+                phaseVersion = result["phaseVersion"];
+              if (result && result["retry"] !== true) report.saved = true;
+            }
+            if (!observer) return null;
             return await workbench(
               progressOptions,
               workbenchArgs("get-scan", {
@@ -7451,6 +7473,7 @@ function validationBinding(
 }
 
 interface ObservedScanPhase {
+  saved?: boolean;
   phase: ScanProgress["phase"];
   observedAt: string;
 }

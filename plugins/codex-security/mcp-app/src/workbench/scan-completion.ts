@@ -595,13 +595,15 @@ async function sealScanLocked(
         recordSealedFindingUpdates(db, scan, prepared, "final", warnings);
       db.prepare(
         `UPDATE scan_progress SET reportable_findings_count=?,phase_items_total=?,phase_items_completed=?,
-        phase_progress_unit='report_artifacts',scope_file_count=COALESCE(?,scope_file_count),updated_at=? WHERE scan_id=?`,
+        phase_progress_unit='report_artifacts',scope_file_count=COALESCE(?,scope_file_count),updated_at=?,
+        last_observed_phase_json=CASE WHEN ? THEN last_observed_phase_json END WHERE scan_id=?`,
       ).run(
         prepared.findings.findings.filter(isReportable).length,
         total,
         total,
         count,
         when,
+        Number(!!stop),
         id,
       );
       if (retained)
