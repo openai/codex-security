@@ -270,6 +270,8 @@ test("additional fabricated locations invalidate an otherwise grounded finding",
     { ...primary, path: "missing.mts" },
     { path, startLine: 4, role: "supporting" },
     { path, startLine: 0 },
+    { ...primary, startLine: 1.5, endLine: 2 },
+    { ...primary, endLine: 2.5 },
     { ...primary, endLine: 1 },
   ]) {
     const report = score([primary, extra]);

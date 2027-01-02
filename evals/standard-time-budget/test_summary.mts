@@ -88,6 +88,31 @@ test("an unlabeled known subtotal does not imply complete usage", () => {
   assert.equal(arms.baseline.usage.total_tokens, null);
 });
 
+test("non-finite token counts leave the other measurements usable", () => {
+  const { arms, paired } = summarizeRuns([
+    {
+      ...completed(1, "baseline"),
+      usage: { input_tokens: 100, cached_input_tokens: NaN, output_tokens: 20 },
+    },
+    {
+      ...completed(1, "time-aware"),
+      usage: {
+        input_tokens: Infinity,
+        cached_input_tokens: 40,
+        output_tokens: 30,
+      },
+    },
+  ]);
+  assert.equal(arms.baseline.usage.cached_input_tokens, null);
+  assert.equal(arms.baseline.usage.total_tokens, 120);
+  assert.equal(arms.baseline.usage.missingUsageRuns, 1);
+  assert.equal(arms["time-aware"].usage.input_tokens, null);
+  assert.equal(arms["time-aware"].usage.known_tokens, 30);
+  assert.equal(arms["time-aware"].usage.total_tokens, null);
+  assert.equal(paired.meanDelta.total_tokens, null);
+  assert.equal(paired.meanDelta.output_tokens, 10);
+});
+
 test("measured zero differs from absent usage", () => {
   const { arms } = summarizeRuns([
     {
