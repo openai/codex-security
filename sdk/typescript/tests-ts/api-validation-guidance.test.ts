@@ -1,3 +1,4 @@
+import { git } from "./git-fixture.js";
 import {
   cp,
   mkdir,
@@ -18,6 +19,7 @@ import { PLUGIN_ROOT } from "./plugin-root.js";
 import { shellEnvironmentReference } from "./support/api-client.js";
 import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
 import { createValidationFixtures } from "./support/validation.js";
+import { workbenchInProcess } from "./support/workbench-fixtures.js";
 
 describe("CodexSecurity finding validation", () => {
   const {
@@ -39,7 +41,7 @@ describe("CodexSecurity finding validation", () => {
       const lexical = join(spelling, "repository");
       if (sourceOwned || process.platform === "win32") {
         await mkdir(lexical);
-        execFileSync("git", ["init", "--quiet", lexical]);
+        git(lexical, "init", "--quiet");
       }
       const repository =
         process.platform === "win32" ? lexical : fixture.options.repositoryPath;
@@ -184,6 +186,7 @@ describe("CodexSecurity finding validation", () => {
     }
     const fixture = await persistedValidationClient(events);
     await using client = fixture.client;
+    fixture.workbench.mockImplementation(workbenchInProcess);
     const document = join(fixture.root, "policy.md");
     const original = "Original synthetic policy.";
     const updated = "Updated synthetic policy.";
@@ -229,7 +232,7 @@ describe("CodexSecurity finding validation", () => {
       const fixture = await persistedValidationClient();
       await using client = fixture.client;
       const repository = fixture.options.repositoryPath;
-      execFileSync("git", ["init", "-q", repository]);
+      git(repository, "init", "-q");
       const entry = join(repository, "ignored-pipe");
       await writeFile(join(repository, ".gitignore"), "ignored-pipe\n");
       execFileSync("mkfifo", [entry]);

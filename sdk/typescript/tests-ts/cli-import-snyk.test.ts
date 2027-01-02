@@ -56,16 +56,18 @@ test.each(["open-source", "code"] as const)(
       expand: "target",
     });
     expect(issues!.origin + issues!.pathname).toBe(root + "/issues");
-    expect(Object.fromEntries(issues!.searchParams)).toMatchObject({
+    for (const [key, value] of Object.entries({
       version: "2026-03-25",
       "scan_item.type": "project",
       "scan_item.id": projectId,
       type: code ? "code" : "package_vulnerability",
       status: "open,resolved",
-    });
-    expect(issues!.searchParams.get("include_code_flows")).toBe(
-      code ? "true" : null,
-    );
+      include_code_flows: code ? "true" : null,
+      starting_after: null,
+    }))
+      expect(issues!.searchParams.getAll(key), key).toEqual(
+        value === null ? [] : [value],
+      );
     expect(api.tokens).toEqual(["token synthetic", "token synthetic"]);
     expect(JSON.parse(cli.stdout)).toEqual(report);
   },

@@ -1,19 +1,16 @@
 import type { ContractHelpers } from "./contract-helpers.js";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { constants } from "node:fs";
-import { access, realpath, stat } from "node:fs/promises";
-import {
-  basename,
-  delimiter,
-  dirname,
-  extname,
-  isAbsolute,
-  join,
-  relative,
-  resolve,
-  sep,
-} from "node:path";
+import { realpath } from "node:fs/promises";
+import { delimiter, resolve } from "node:path";
 
+import {
+  findExecutable,
+  searchEntries,
+  searchPath,
+  trustedDirectories,
+} from "./executable-path.ts";
+import { isWithin } from "./windows-path.ts";
+export { isWithin, relativeWithin } from "./windows-path.ts";
 import { isHostCredential } from "./multi-pass/environment.ts";
 export { isHostCredential };
 
@@ -172,24 +169,6 @@ export function campaignExecutable(
   });
 }
 
-function searchPath(
-  environment: Readonly<NodeJS.ProcessEnv>,
-): string | undefined {
-  return (
-    environment["PATH"] ??
-    Object.entries(environment).find(
-      ([name, value]) => value !== undefined && name.toUpperCase() === "PATH",
-    )?.[1]
-  );
-}
-
-function searchEntries(path = "") {
-  let entries = path.split(delimiter);
-  if (process.platform === "win32")
-    entries = entries.map((entry) => entry.replace(/^"(.*)"$/su, "$1"));
-  return [...new Set(entries.filter(Boolean))];
-}
-
 export async function resolveTrustedExecutable(
   candidate: string,
   environment: Readonly<Record<string, string | undefined>>,
@@ -235,24 +214,7 @@ export async function inspectTrustedExecutable(
         ? searchPath(process.env)
         : "/usr/bin:/bin"
       : undefined);
-  const entries: string[] = [];
-  for (const entry of searchEntries(path)) {
-    const canonical = await realpath(entry).catch(() => null);
-    if (canonical === null || isProtected(canonical)) continue;
-    // A directory containing the separator can be on PATH through a safe alias.
-    // Keep that absolute spelling so joining the entries cannot split its name.
-    const directory = canonical.includes(delimiter)
-      ? isAbsolute(entry)
-        ? entry
-        : `${process.cwd()}${sep}${entry}`
-      : canonical;
-    if (
-      !directory.includes(delimiter) &&
-      !isProtected(directory) &&
-      !entries.includes(directory)
-    )
-      entries.push(directory);
-  }
+  const entries = await trustedDirectories(path, isProtected);
 
   let view: ToolPathView | undefined;
   if (campaign) {
@@ -268,87 +230,24 @@ export async function inspectTrustedExecutable(
     }
   }
 
-  const pathLike = candidate.includes("/") || candidate.includes("\\");
-  // execFile cannot launch batch files, but their symlink targets still affect PATH trust.
-  // CreateProcess appends .exe to an extensionless explicit path, so inspect the file that
-  // will actually run instead of rejecting an otherwise valid Windows configuration.
+  // The Windows MCP launcher and inventory also look up Node and ripgrep.
   const windows = process.platform === "win32";
-  const suffixes =
-    !windows || /\.(?:exe|com)$/iu.test(candidate)
-      ? [""]
-      : pathLike
-        ? [extname(candidate) === "" ? ".exe" : ""]
-        : [".exe", ".com", ".bat", ".cmd", ""];
-  const primary = suffixes.map((suffix) => candidate + suffix);
-  // The Windows MCP launcher and inventory look up Node and ripgrep on this PATH.
-  const names =
+  const selected = await findExecutable(
+    candidate,
+    entries,
+    isProtected,
+    (view ?? patch?.view)?.allows,
     campaign && windows && candidate === "git"
-      ? [...primary, "node.exe", "rg.exe", "rg.com"]
-      : primary;
-  const candidates = (pathLike ? [null] : entries).flatMap((entry) => {
-    // PATH lookup traverses links before "..". join() would collapse it first.
-    const directory = entry ?? "";
-    const prefix =
-      directory && !directory.endsWith(sep) ? directory + sep : directory;
-    return names.map((name) => ({
-      entry,
-      path: entry === null && windows ? resolve(name) : prefix + name,
-      runnable:
-        primary.includes(name) && (!windows || /\.(?:exe|com)$/iu.test(name)),
-    }));
-  });
-  const unsafeEntries = new Set<string>();
-  let executable: string | null = null;
-  for (const current of candidates) {
-    const crossesSource = (view ?? patch?.view)?.allows(current.path) === false;
-    if (!pathLike && crossesSource) {
-      if (current.entry !== null) unsafeEntries.add(current.entry);
-      continue;
-    }
-    const canonical = await realpath(current.path).catch(() => null);
-    if (canonical === null) continue;
-    if (
-      isProtected(canonical) ||
-      (pathLike && view && crossesSource && !view.allows(canonical))
-    ) {
-      if (current.entry !== null) unsafeEntries.add(current.entry);
-      continue;
-    }
-    if (process.platform === "win32" && /\.(?:bat|cmd)$/iu.test(canonical)) {
-      continue;
-    }
-    if (!current.runnable) continue;
-    try {
-      await access(
-        canonical,
-        process.platform === "win32" ? constants.F_OK : constants.X_OK,
-      );
-      if (!(await stat(canonical)).isFile()) continue;
-      // Keep explicit virtualenv launchers, but resolve repository-local aliases
-      // to the trusted target instead of invoking them from the repository.
-      const invocationPath = pathLike
-        ? join(await realpath(dirname(current.path)), basename(current.path))
-        : current.path;
-      executable ??=
-        pathLike &&
-        (crossesSource ||
-          isProtected(current.path) ||
-          isProtected(invocationPath))
-          ? canonical
-          : invocationPath;
-    } catch {
-      continue;
-    }
-  }
-
+      ? ["node.exe", "rg.exe", "rg.com"]
+      : [],
+  );
+  let { executable } = selected;
   const sanitizedEnvironment = { ...environment };
   for (const name of Object.keys(sanitizedEnvironment)) {
     if (name.toUpperCase() === "PATH" || isHostCredential(name))
       delete sanitizedEnvironment[name];
   }
-  const filteredPath =
-    (windows ? undefined : view?.path) ??
-    entries.filter((entry) => !unsafeEntries.has(entry)).join(delimiter);
+  const filteredPath = (windows ? undefined : view?.path) ?? selected.path;
   // An empty POSIX PATH searches the current directory.
   sanitizedEnvironment["PATH"] =
     (campaign || patch?.view) && process.platform !== "win32" && !filteredPath
@@ -363,16 +262,4 @@ export async function inspectTrustedExecutable(
     executable = null;
   if (executable !== null) patch?.view?.verifyLinkedTools();
   return { executable, environment: sanitizedEnvironment };
-}
-
-/** @internal A different volume produces an absolute path. The root itself is "". */
-export function relativeWithin(root: string, candidate: string) {
-  const path = relative(root, candidate);
-  if (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path))
-    return path;
-}
-
-/** @internal */
-export function isWithin(root: string, candidate: string): boolean {
-  return relativeWithin(root, candidate) !== undefined;
 }
