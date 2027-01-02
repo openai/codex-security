@@ -1,6 +1,6 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { addTokenUsage } from "../../../cost.js";
 import type { ScanTokenUsage } from "../../../cost-model.js";
@@ -173,6 +173,13 @@ export async function checkFindings(
         await import("./finding-stacks.js")
       ).prepareFindingStacks(stackInput, signal, directory, artifacts)
     : undefined;
+  // Git lists inputs under their physical directories, even through aliases.
+  await Promise.all(
+    Array.from(artifacts, async (path) => {
+      const parent = await realpath(dirname(path)).catch(() => undefined);
+      if (parent) artifacts.add(join(parent, basename(path)));
+    }),
+  );
   const source = createFindingSourceCheck(
     directory,
     sourceRoot,

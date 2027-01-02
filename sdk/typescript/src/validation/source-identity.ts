@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { createHash, hash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
@@ -5,7 +6,10 @@ import { z } from "zod";
 import { portableRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
 import { parseGitRemote } from "../git-remote.js";
-import { readRegularInputFileBytes } from "../prompt-files.js";
+import {
+  readRegularInputFileBytes,
+  withRegularInputFile,
+} from "../prompt-files.js";
 import { gitOutput } from "../targets.js";
 
 export const dependencyGitCommitSchema = z
@@ -181,6 +185,24 @@ export async function readDependencySourceCitation(
   };
 }
 
+const reportName = /^(?:validation|exploitability)_report_\d{8}T\d{9}Z\.html$/u;
+
+// A template can share a report name. Check both ends without reading the body.
+async function isSavedReport(file: string, sourceRoot: string) {
+  if (!reportName.test(basename(file))) return false;
+  const { htmlReportHeader, htmlReportFooter } =
+    await import("./report/renderer.js");
+  return withRegularInputFile(file, sourceRoot, async (handle) => {
+    const header = Buffer.alloc(Buffer.byteLength(htmlReportHeader));
+    await handle.read(header);
+    if (header.toString() !== htmlReportHeader) return false;
+    const footer = Buffer.alloc(Buffer.byteLength(htmlReportFooter));
+    const { size } = await handle.stat();
+    await handle.read(footer, 0, footer.length, size - footer.length);
+    return footer.toString() === htmlReportFooter;
+  }).catch(() => false);
+}
+
 /** Bind agent paths to its working directory and verify each cited file once per batch. */
 export function createFindingSourceCheck(
   repository: string,
@@ -202,17 +224,23 @@ export function createFindingSourceCheck(
       const scope = prefix || ".";
       if (await dependencyScopeChanged(repository, commit, [scope], signal))
         return true;
-      // The caller can keep inputs and progress logs alongside the source.
+      // The caller can keep inputs, reports and progress logs alongside the source.
       // They cannot serve as evidence unless they also exist in the commit.
       const untracked = await gitOutput(
         repository,
         ["ls-files", "--others", "--exclude-standard", "-z", "--", scope],
         signal,
-        { overrides: localObjects },
+        { overrides: localObjects, encoding: "buffer" },
       );
-      return untracked
-        .split("\0")
-        .some((path) => path && !nonSourcePaths.has(join(repository, path)));
+      // An undecodable name cannot be one of the caller's UTF-8 inputs.
+      if (!isUtf8(untracked)) return true;
+      for (const path of untracked.toString().split("\0")) {
+        if (!path) continue;
+        const file = join(repository, path);
+        if (nonSourcePaths.has(file)) continue;
+        if (!(await isSavedReport(file, sourceRoot))) return true;
+      }
+      return false;
     },
     async verify(ranges: SourceRange[]) {
       const files = Map.groupBy(ranges, (range) => gitPath(range.path));

@@ -179,7 +179,7 @@ test("checks a scan export in one read-only run and attaches answers to the orig
 });
 
 test("validate saves an HTML validation report for first-party findings", async () => {
-  const { run, input } = await fixture();
+  const { run, input, validate } = await fixture();
   await writeJson(input, [finding]);
   const result = await run(
     ["validate", input, "--format", "html"],
@@ -192,7 +192,94 @@ test("validate saves an HTML validation report for first-party findings", async 
   expect(html).toMatch(/<title>[^<]*validation/iu);
   expect(html).toContain(finding.title);
   expect(html).toContain(assessment.reason);
+
+  const next = await validate(input, respondWithAssessment);
+  expect(next.status, next.stderr).toBe(0);
+
+  // Appending template code preserves the report header.
+  await writeFile(path, html + "<p>{{ user.name }}</p>");
+  const changed = await validate(input, respondWithAssessment);
+  expect(changed.status).toBe(2);
+  expect(changed.stderr).toContain("source search scope differs");
 });
+
+test("input files in the checkout do not count as source changes", async () => {
+  const { repo, validate } = await fixture();
+  const linked = join(await temporaryDirectory(), "checkout");
+  await symlink(repo, linked, "junction");
+  const findings = join(linked, "findings.json");
+  const capture = join(linked, "capture");
+  await writeJson(findings, [finding]);
+  await mkdir(capture);
+  await writeJson(join(capture, "stacks.json"), {
+    format: "codex-security.stacks/v2",
+    captures: [{ stacks: [{ frames: [{ name: "render" }] }] }],
+  });
+  await writeJson(join(capture, "sources.json"), {
+    format: "codex-security.sources/v2",
+    sources: [],
+  });
+  const check = (onCodex: OnCodex = respondWithAssessment) =>
+    validate(findings, onCodex, "--analyzer-input", "stacks=" + capture);
+  const result = await check();
+  expect(result.status, result.stderr).toBe(0);
+
+  // A new file is outside the selected inputs until the next run.
+  const changed = await check(async (...args) => {
+    await writeJson(join(capture, "sinks.json"), { sinks: [] });
+    return respondWithAssessment(...args);
+  });
+  expect(changed.status).toBe(2);
+  expect(changed.stderr).toContain("source search scope differs");
+  expect((await check()).status).toBe(0);
+
+  const catalog = join(capture, "sinks.json");
+  await unlink(catalog);
+  await symlink(await temporaryDirectory(), catalog, "junction");
+  expect((await check()).status).toBe(2);
+  await unlink(catalog);
+});
+
+test("only a newly created progress file is exempt from the search", async () => {
+  const { repo, validate } = await fixture();
+  const linked = join(await temporaryDirectory(), "checkout");
+  await symlink(repo, linked, "junction");
+  const progress = join(linked, "caller.js");
+  const withProgress = () =>
+    validate(
+      finding.title,
+      respondWithAssessment,
+      "--progress-events",
+      progress,
+    );
+  expect((await withProgress()).status).toBe(0);
+  await writeFile(progress, "render(input);");
+  const occupied = await withProgress();
+  expect(occupied.stderr).toContain("Could not write dependency progress");
+  expect(occupied.status).toBe(2);
+  expect(occupied.stderr).toContain("source search scope differs");
+});
+
+test.skipIf(process.platform !== "linux")(
+  "an undecodable name cannot alias a context file",
+  async () => {
+    const { repo, validate } = await fixture();
+    const context = join(repo, "context-\ufffd");
+    await writeFile(context, "gateway");
+    const other = Buffer.concat([
+      Buffer.from(join(repo, "context-")),
+      Buffer.from([255]),
+    ]);
+    await writeFile(other, "render(input);");
+    const result = await validate(
+      finding.title,
+      respondWithAssessment,
+      "--context-file",
+      context,
+    );
+    expect(result.stderr).toContain("source search scope differs");
+  },
+);
 
 test("the report filter returns assessment text in a committed checkout", async () => {
   const { run } = await fixture();
