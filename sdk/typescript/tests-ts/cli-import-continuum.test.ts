@@ -334,10 +334,14 @@ test("imports accept a hyphenated integration ID and refuse one that looks like 
   const { capture } = await collect(aws);
   expect(capture.sourceRepositoryUrl).toBe(continuumRepository);
   expect((await collect(aws, selectedArgs)).capture.finding).toEqual(parent);
-  const refused = awsFixture({ integrationId: "--debug" });
-  expect((await collect(refused, [], 2)).stderr).toContain(
-    "Use a short Continuum integration ID",
-  );
+
+  const refused = mock(awsFixture({ integrationId: "--debug" }));
+  await collect(refused, [], 2);
+  await collect(refused, selectedArgs, 2);
+  expect(refused.mock.calls.map(([args]) => args[1])).toEqual([
+    "get-environment",
+    "get-environment",
+  ]);
 });
 
 test("Git-only import binds self-managed GitLab and preserves patches through normalization", async () => {
