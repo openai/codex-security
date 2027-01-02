@@ -34,6 +34,7 @@ const launch = {
   providerHeaders: pick('SYNTHETIC_HEADER_VALUE', 'OPENROUTER_API_KEY', 'FIREWORKS_API_KEY'),
   gitEnvironment: pick('PATH', 'HOME', 'NODE_OPTIONS', 'NODE_DEBUG', 'NODE_EXTRA_CA_CERTS',
     'CODEX_MCP_NODE_PATH', 'CODEX_SECURITY_GIT', 'GIT_SSH_COMMAND', 'GIT_CONFIG_GLOBAL',
+    'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0',
     'GIT_DIFF_OPTS', 'GIT_GLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS'),
 };
 if (process.argv.includes('app-server')) {
@@ -169,6 +170,9 @@ export function workerGitEnvironment(root: string) {
     GIT_GLOB_PATHSPECS: "1",
     GIT_ICASE_PATHSPECS: "1",
     GIT_CONFIG_GLOBAL: path.join(root, "operator.gitconfig"),
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "core.hooksPath",
+    GIT_CONFIG_VALUE_0: "/dev/null",
   };
 }
 
@@ -197,6 +201,7 @@ export function workerRuntimeEnvironment(root: string) {
 export function workerScanEnvironment(root: string) {
   return {
     HOME: path.join(root, "scan home"),
+    GIT_CONFIG_GLOBAL: path.join(root, "scan home", ".gitconfig"),
     PATH: path.join(root, "scan tools"),
     NODE_OPTIONS: "--stack-trace-limit=21",
     NODE_DEBUG: "synthetic-scan-debug",

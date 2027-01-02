@@ -13,7 +13,7 @@ import { parseInputs, scanArguments } from '../src/inputs.ts';
 import { asRecord, isRecord } from '../src/json.ts';
 import { parseSarif } from '../src/sarif.ts';
 import { analyzeResults } from '../src/results.ts';
-import { captureRunnerPath, checkSandbox, runtimeEnvironment, scanCredentials, SandboxUnavailableError, SUPPORTED_CLI_VERSION, writeNodeLauncher } from '../src/runtime.ts';
+import { captureRunnerPath, checkSandbox, runtimeEnvironment, scanCredentials, SandboxUnavailableError, SUPPORTED_CLI_VERSION, writeCheckoutTrust, writeNodeLauncher } from '../src/runtime.ts';
 import { initGitFixture } from '../tests/fixtures.ts';
 
 const [candidatePackage, candidateVersion] = process.argv.slice(2);
@@ -35,7 +35,7 @@ try {
   await mkdir(join(root, 'bin'));
   await mkdir(join(root, 'tmp'));
   const nodeLauncher = join(root, 'bin', 'node');
-  await writeNodeLauncher(nodeLauncher, 'synthetic-cli-job');
+  await writeNodeLauncher(nodeLauncher, 'synthetic-cli-job', home);
   function runtimePaths(home: string) {
     return {root, home, codexHome: join(home, '.codex'), stateDirectory: join(home, 'state'),
       runnerPath, runnerTrackingId: 'synthetic-cli-job', runnerLibraryPath: libraryPath};
@@ -45,6 +45,7 @@ try {
   const stripped = {...env, LD_LIBRARY_PATH: undefined};
   await mkdir(runtime.codexHome, {recursive: true, mode: 0o700});
   const git = await initGitFixture(repository);
+  await writeCheckoutTrust(home, repository);
   await writeFile(join(repository, 'example.ts'), 'export const example = 1;\n');
   git('add', '.');
   git('commit', '-m', 'Base');
@@ -136,7 +137,11 @@ try {
     assert.equal(result.reasoningEffort, production.effort);
     return result;
   }
+  // Simulate a mounted checkout even for CLI Git commands that clear GIT_*.
+  const mountedGit = join(root, 'bin', 'git');
+  await writeFile(mountedGit, '#!/bin/sh\nexport GIT_TEST_ASSUME_DIFFERENT_OWNER=1\nexec /usr/bin/git "$@"\n', {mode:0o700});
   const diff = await example('pull-request', {'cyber-access-program': 'daybreak_red'});
+  await rm(mountedGit);
   assert.equal(diff.mode, 'standard');
   assert.equal(diff.target.base, diffBase);
   assert.equal(diff.target.head, scannedSha);
@@ -245,6 +250,12 @@ try {
   assert.equal(mcpEnv.RUNNER_TRACKING_ID, undefined);
   assert.equal(mcpEnv.LD_LIBRARY_PATH, undefined);
   assert.equal(mcpEnv.CODEX_MCP_NODE_PATH, nodeLauncher);
+  const plugin = join(cliPackage, '_bundled_plugin');
+  const selected = execFileSync(join(plugin, mcpConfig.command), ['--check-deep-scan-target'], {
+    cwd: plugin, env: {...mcpEnv, GIT_TEST_ASSUME_DIFFERENT_OWNER: '1'}, encoding: 'utf8',
+    input: JSON.stringify({targetPath: repository, includePaths: ['.'], filePaths: []}),
+  });
+  assert.equal(selected, 'ok');
   const mcpResult = JSON.parse(execFileSync(mcpLauncher, mcpConfig.args, {cwd:repository, env:mcpEnv, encoding:'utf8'}));
   assert.deepEqual(mcpResult, {tracking:'synthetic-cli-job', child:'synthetic-cli-job'});
   const {resolveCodexCommand} = await import(pathToFileURL(join(cliPackage, 'dist/runtime.js')).href);

@@ -1,4 +1,5 @@
-import { execFileSync } from 'node:child_process';
+import childProcess, { execFileSync, type SpawnOptions } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import type { TestContext } from 'node:test';
 import { tmpdir } from 'node:os';
 import { cp, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
@@ -66,6 +67,19 @@ export async function initGitFixture(cwd: string) {
   ], {cwd, env, encoding: 'utf8', stdio: 'pipe'}).trim();
   git('init', '-q', '-b', 'main');
   return git;
+}
+
+/** Git's own test switch: treat every repository as owned by another user. */
+export const differentOwner = {GIT_TEST_ASSUME_DIFFERENT_OWNER: '1'};
+
+/** Set the switch for child processes only, so production code never sees it. */
+export function simulateDifferentOwner(t: TestContext): void {
+  const {spawn} = childProcess;
+  const run = (file: string, args: string[], options: SpawnOptions) =>
+    spawn(file, args, {...options, env: {...options.env, ...differentOwner}});
+  const mocked = t.mock.method(childProcess, 'spawn', run as typeof spawn);
+  syncBuiltinESMExports();
+  t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
 }
 
 export function outputValues(text: string): Record<string, string> {

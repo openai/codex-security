@@ -88,6 +88,14 @@ and a literal `OWNER/REPO` path without a query or fragment. Host and repository
 names are case-insensitive. A `.git` suffix and trailing slash are optional.
 When `origin` has several active fetch URLs, each must identify the triggering repository.
 The Action reads the `repository` input as a literal checkout path, including spaces.
+The Action and scan trust the resolved checkout path even when another user
+owns it, as can happen in a job container. A read-only checkout can still
+prevent the Codex sandbox from starting. On self-hosted runners, use a fresh
+checkout with a trusted owner. Local Git configuration can affect execution
+even when the origin and revision match. The scan uses a private Git
+configuration in its temporary home and leaves the runner's settings untouched.
+A directory named `*` keeps Git's usual ownership check because Git treats a
+final `/*` as a wildcard.
 
 On GitHub.com, `ssh://git@ssh.github.com:443/OWNER/REPO.git` is also supported.
 GitHub does not offer this SSH-over-443 endpoint for enterprises on `ghe.com`;

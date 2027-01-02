@@ -99799,43 +99799,52 @@ function validateEvent(event) {
   }
   return void 0;
 }
+var isolatedGit = {
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_CONFIG_COUNT: "4",
+  GIT_CONFIG_KEY_0: "credential.helper",
+  GIT_CONFIG_VALUE_0: "",
+  GIT_CONFIG_KEY_1: "core.hooksPath",
+  GIT_CONFIG_VALUE_1: "/dev/null",
+  GIT_CONFIG_KEY_2: "core.fsmonitor",
+  GIT_CONFIG_VALUE_2: "false",
+  GIT_CONFIG_KEY_3: "core.askPass",
+  GIT_CONFIG_VALUE_3: "/bin/false"
+};
+function safeDirectory(root) {
+  return root.endsWith("/*") ? "" : root;
+}
 function gitEnvironment() {
   return {
     PATH: "/usr/bin:/bin",
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
     RUNNER_TRACKING_ID: process.env.RUNNER_TRACKING_ID,
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_TERMINAL_PROMPT: "0",
+    ...isolatedGit,
     GIT_OPTIONAL_LOCKS: "0"
   };
 }
-async function gitResult(repository, args, acceptedExitCodes = [0]) {
+async function gitResult(checkout, args, acceptedExitCodes = [0]) {
   const result = await runProcess("/usr/bin/git", [
     "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "core.fsmonitor=false",
+    "safe.directory=" + safeDirectory(checkout.root),
     "-c",
     "core.untrackedCache=false",
     "-c",
     "core.warnAmbiguousRefs=true",
-    "-c",
-    "credential.helper=",
-    "-c",
-    "core.askPass=/bin/false",
     ...args
-  ], { cwd: repository, env: gitEnvironment(), timeoutMs: 3e4 });
+  ], { cwd: checkout.cwd, env: gitEnvironment(), timeoutMs: 3e4 });
   if (!acceptedExitCodes.includes(result.exitCode) || result.timedOut || result.interrupted || result.signal)
     throw new Error(`Git ${args[0]} failed. Check the checkout and fetch-depth: 0 for PR/diff scans. ${safeLogLines(result.stderr || result.stdout).join("\n")}`);
   return result;
 }
-async function git(repository, args) {
-  return (await gitResult(repository, args)).stdout;
+async function git(checkout, args) {
+  return (await gitResult(checkout, args)).stdout;
 }
-async function commit(repository, value) {
-  const result = await gitResult(repository, ["rev-parse", "--verify", "--end-of-options", `${value}^{commit}`]);
+async function commit(checkout, value) {
+  const result = await gitResult(checkout, ["rev-parse", "--verify", "--end-of-options", `${value}^{commit}`]);
   if (/\bis ambiguous\b/.test(result.stderr))
     throw new Error("Git revision is ambiguous. Use a full ref name or commit ID.");
   const sha = result.stdout.trim();
@@ -99877,42 +99886,43 @@ function originMatches(url2, repository, serverUrl) {
     return false;
   }
 }
-async function checkoutOriginsMatch(repository, event) {
-  const raw = await git(repository, ["config", "--no-includes", "--null", "--get-all", "remote.origin.url"]);
+async function checkoutOriginsMatch(checkout, event) {
+  const raw = await git(checkout, ["config", "--no-includes", "--null", "--get-all", "remote.origin.url"]);
   const configured = raw.slice(0, -1).split("\0");
   const reset = configured.lastIndexOf("");
   const active = configured.slice(reset + 1);
   if (!active.length || !active.every((url2) => originMatches(url2, event.repository, event.serverUrl))) return false;
-  return reset < 0 || await git(repository, ["remote", "get-url", "--all", "origin"]) === active.join("\n") + "\n";
+  return reset < 0 || await git(checkout, ["remote", "get-url", "--all", "origin"]) === active.join("\n") + "\n";
 }
 async function resolveTarget(inputs, event) {
   const pr = validateEvent(event);
   const path6 = await (0, import_promises.realpath)(inputs.repository, { encoding: "buffer" });
   if (!(0, import_node_buffer.isUtf8)(path6)) throw new Error("The resolved repository path must be UTF-8.");
   const repository = path6.toString();
-  if (await git(repository, ["rev-parse", "--is-inside-work-tree", "--show-prefix"]) !== "true\n\n")
+  const checkout = { cwd: repository, root: repository };
+  if (await git(checkout, ["rev-parse", "--is-inside-work-tree", "--show-prefix"]) !== "true\n\n")
     throw new Error("repository must point to the checkout root. Use paths for folders within it.");
-  const configKeys = (await git(repository, ["config", "--show-scope", "--no-includes", "--name-only", "--list"])).toLowerCase().split("\n").filter((key) => /^(?:local|worktree)\t/.test(key)).map((key) => key.slice(key.indexOf("	") + 1));
+  const configKeys = (await git(checkout, ["config", "--show-scope", "--no-includes", "--name-only", "--list"])).toLowerCase().split("\n").filter((key) => /^(?:local|worktree)\t/.test(key)).map((key) => key.slice(key.indexOf("	") + 1));
   if (configKeys.some((key) => /^credential\.|^http\..*extraheader$|^include\.path$|^includeif\..*\.path$|^core\.sshcommand$|^url\..*\.insteadof$/.test(key)))
     throw new Error("The checkout retains Git authentication or external configuration. Use actions/checkout with persist-credentials: false and a dedicated clean job. Credential values have not been printed.");
-  if (!await checkoutOriginsMatch(repository, event))
+  if (!await checkoutOriginsMatch(checkout, event))
     throw new Error("The checkout origin does not match GITHUB_SERVER_URL and GITHUB_REPOSITORY. Cross-repository checkouts are not supported.");
-  const scannedSha = await commit(repository, "HEAD");
+  const scannedSha = await commit(checkout, "HEAD");
   if (pr && scannedSha !== pr.head) throw new Error("PR scans must check out github.event.pull_request.head.sha, not the merge commit.");
   if (!pr && scannedSha !== event.sha) throw new Error("Checkout HEAD must match GITHUB_SHA. Select the intended branch when dispatching; do not silently check out a different revision.");
-  const status = await git(repository, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]);
+  const status = await git(checkout, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]);
   if (status) throw new Error("The checkout has local changes. Scan a clean checkout.");
   for (const path7 of inputs.paths) await containedPath(repository, path7);
   let diffBase;
   let emptyDiff = false;
   if (inputs.scope === "diff") {
-    if (inputs.diffBase) diffBase = await commit(repository, inputs.diffBase);
+    if (inputs.diffBase) diffBase = await commit(checkout, inputs.diffBase);
     else if (pr) {
-      diffBase = (await git(repository, ["merge-base", "--all", pr.base, scannedSha])).trim();
+      diffBase = (await git(checkout, ["merge-base", "--all", pr.base, scannedSha])).trim();
       if (!SHA.test(diffBase))
         throw new Error("Git did not return a unique PR merge base. Update the PR branch from its target branch or set diff-base to the intended comparison commit.");
     } else throw new Error("diff-base is required for diff scans outside pull_request events.");
-    emptyDiff = (await gitResult(repository, ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--quiet", diffBase, scannedSha, "--"], [0, 1])).exitCode === 0;
+    emptyDiff = (await gitResult(checkout, ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--quiet", diffBase, scannedSha, "--"], [0, 1])).exitCode === 0;
   }
   const analysisRef = pr ? `refs/pull/${pr.number}/head` : event.ref;
   const publishable = /^refs\/(heads|tags|pull)\//.test(analysisRef);
@@ -99997,6 +100007,15 @@ function scanCredentials(provider, source) {
   for (const name of AWS_ENVIRONMENT_VARIABLES) if (source[name] !== void 0) environment[name] = source[name];
   return { provider, environment };
 }
+async function writeCheckoutTrust(home, repository) {
+  const file = (0, import_node_path4.join)(home, ".gitconfig");
+  await (0, import_promises3.writeFile)(file, "[safe]\n	directory =\n", { mode: 384, flag: "wx" });
+  const directory = safeDirectory(repository);
+  if (directory) await git({ cwd: home, root: repository }, ["config", "--file", file, "--add", "safe.directory", directory]);
+}
+function gitConfig(home) {
+  return { ...isolatedGit, GIT_CONFIG_GLOBAL: (0, import_node_path4.join)(home, ".gitconfig") };
+}
 function runtimeEnvironment(paths, credentials) {
   const env = {
     PATH: `${(0, import_node_path4.join)(paths.root, "bin")}:${paths.runnerPath ?? "/usr/bin:/bin"}`,
@@ -100015,23 +100034,11 @@ function runtimeEnvironment(paths, credentials) {
     LC_ALL: "C.UTF-8",
     CODEX_SECURITY_NO_UPDATE_NOTICE: "1",
     NO_UPDATE_NOTIFIER: "1",
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_CONFIG_COUNT: "4",
-    GIT_CONFIG_KEY_0: "credential.helper",
-    GIT_CONFIG_VALUE_0: "",
-    GIT_CONFIG_KEY_1: "core.hooksPath",
-    GIT_CONFIG_VALUE_1: "/dev/null",
-    GIT_CONFIG_KEY_2: "core.fsmonitor",
-    GIT_CONFIG_VALUE_2: "false",
-    GIT_CONFIG_KEY_3: "core.askPass",
-    GIT_CONFIG_VALUE_3: "/bin/false"
+    // Managed Node runtimes take precedence over PATH. Always select our launcher.
+    CODEX_MCP_NODE_PATH: (0, import_node_path4.join)(paths.root, "bin", "node"),
+    ...gitConfig(paths.home)
   };
-  if (paths.runnerTrackingId !== void 0) {
-    env.RUNNER_TRACKING_ID = paths.runnerTrackingId;
-    env.CODEX_MCP_NODE_PATH = (0, import_node_path4.join)(paths.root, "bin", "node");
-  }
+  if (paths.runnerTrackingId !== void 0) env.RUNNER_TRACKING_ID = paths.runnerTrackingId;
   if (paths.runnerLibraryPath !== void 0) env.LD_LIBRARY_PATH = paths.runnerLibraryPath;
   if (credentials?.provider === "amazon-bedrock") {
     Object.assign(env, credentials.environment);
@@ -100160,10 +100167,15 @@ async function checkSandbox(nodePath, cliPath, options, env) {
     throw new Error(message);
   }
 }
-function writeNodeLauncher(path6, trackingId) {
+function writeNodeLauncher(path6, trackingId, home) {
   const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const tracking = trackingId === void 0 ? "" : `export RUNNER_TRACKING_ID=${quote(trackingId)}
+`;
+  const git2 = Object.entries(gitConfig(home)).map(([key, value]) => `  export ${key}=${quote(value)}`).join("\n");
   return (0, import_promises3.writeFile)(path6, `#!/bin/sh
-export RUNNER_TRACKING_ID=${quote(trackingId)}
+${tracking}if [ -z "$GIT_CONFIG_COUNT" ]; then
+${git2}
+fi
 exec ${quote(process.execPath)} "$@"
 `, { mode: 448, flag: "wx" });
 }
@@ -100195,9 +100207,8 @@ async function setupRuntime(options) {
   };
   try {
     for (const dir of [home, codexHome, stateDirectory, (0, import_node_path4.join)(root, "tmp"), (0, import_node_path4.join)(root, "bin"), (0, import_node_path4.join)(root, "install")]) await (0, import_promises3.mkdir)(dir, { mode: 448 });
-    if (runnerTrackingId === void 0) await (0, import_promises3.symlink)(nodePath, (0, import_node_path4.join)(root, "bin", "node"));
-    else await writeNodeLauncher((0, import_node_path4.join)(root, "bin", "node"), runnerTrackingId);
-    const env = runtimeEnvironment(paths);
+    await writeNodeLauncher((0, import_node_path4.join)(root, "bin", "node"), runnerTrackingId, home);
+    const env = { ...runtimeEnvironment(paths), GIT_CONFIG_GLOBAL: "/dev/null" };
     const source = (0, import_node_path4.join)(actionRoot, "runtime");
     const lockPath = await regularFile((0, import_node_path4.join)(source, "package-lock.json"));
     const packagePath = await regularFile((0, import_node_path4.join)(source, "package.json"));
@@ -100252,6 +100263,7 @@ ${details}`);
       } catch {
       }
     }
+    await writeCheckoutTrust(home, options.repository);
     const resultsDirectory = await (0, import_promises3.mkdtemp)((0, import_node_path4.join)(tempRoot, "codex-security-reports-"));
     await (0, import_promises3.chmod)(resultsDirectory, 448);
     return { ...paths, nodePath, cliPath, resultsDirectory };
