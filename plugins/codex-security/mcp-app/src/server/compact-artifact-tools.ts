@@ -1,6 +1,9 @@
 import { toolsFor, type ToolRegistry } from "./tool-annotations.js";
 import { AsyncLock } from "../async-lock.js";
-import { withScanDraftLock } from "../workbench/completion-lock.js";
+import {
+  withScanCompletionLock,
+  withScanDraftLock,
+} from "../workbench/completion-lock.js";
 import { statePath } from "../workbench/state-path.js";
 import { readCompletedValidation } from "../validation-provider.js";
 import type {
@@ -32,7 +35,6 @@ import {
   recordCodexSecurityCandidateValidations,
   candidateAttackPathsInputSchema,
   recordCodexSecurityCandidateAttackPaths,
-  type CandidateWriteRequest,
 } from "../artifact-candidate-ledger.js";
 import {
   postPeerNote,
@@ -96,7 +98,7 @@ export function registerCompactArtifactTools(
     operation: (
       context: ParentArtifactContext,
       input: NoInfer<Input>,
-      request: CandidateWriteRequest,
+      withLedgerLock: <T>(write: () => Promise<T>) => Promise<T>,
     ) => Promise<object>,
     requiredMode?: "diff",
   ): ToolCallback<ZodType<Input>> {
@@ -110,10 +112,30 @@ export function registerCompactArtifactTools(
       if (requiredMode && context.mode !== requiredMode) {
         throw new Error("This operation is only available for diff scans.");
       }
-      return operation(context, input, {
-        runWorkbench: options.runWorkbench,
-        signal: extra.signal,
-      });
+      return operation(context, input, (write) =>
+        withScanCompletionLock(
+          statePath(options.pluginRoot).stateDirectory,
+          context.scanId,
+          async () => {
+            // Recheck the original claim, even if this server has since
+            // received a new one while the writer waited.
+            const current = await createScanArtifactContext(
+              context.scanId,
+              options.runWorkbench,
+              {
+                requireRunning: true,
+                modelThreadId: context.modelThreadId,
+                handoffClaimToken: context.handoffClaimToken,
+              },
+            );
+            extra.signal.throwIfAborted();
+            if (current.root !== context.root)
+              throw new Error("Candidate ledger scan directory changed.");
+            return write();
+          },
+          extra.signal,
+        ),
+      );
     });
   }
 
@@ -139,8 +161,8 @@ export function registerCompactArtifactTools(
     "Record Codex Security Discovery Candidates",
     "Normalize and replace the selected diff scan's candidates.",
     phaseHandler(
-      (context, input, request) =>
-        recordCodexSecurityDiscoveryCandidates(input, context, request),
+      (context, input, withLedgerLock) =>
+        recordCodexSecurityDiscoveryCandidates(input, context, withLedgerLock),
       "diff",
     ),
   );
@@ -160,7 +182,11 @@ export function registerCompactArtifactTools(
     candidateValidationsInputSchema,
     "Record Codex Security Candidate Validations",
     "Record the diff or Deep scan candidate validation results.",
-    phaseHandler(recordCodexSecurityCandidateValidations),
+    phaseHandler((context, input, withLedgerLock) =>
+      withLedgerLock(() =>
+        recordCodexSecurityCandidateValidations(context, input),
+      ),
+    ),
   );
 
   tools.write(
@@ -168,7 +194,11 @@ export function registerCompactArtifactTools(
     candidateAttackPathsInputSchema,
     "Record Codex Security Candidate Attack Paths",
     "Record the diff or Deep scan candidate attack-path results.",
-    phaseHandler(recordCodexSecurityCandidateAttackPaths),
+    phaseHandler((context, input, withLedgerLock) =>
+      withLedgerLock(() =>
+        recordCodexSecurityCandidateAttackPaths(context, input),
+      ),
+    ),
   );
 
   // A final save can resolve a task introduced by a still-pending progress

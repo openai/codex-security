@@ -31,8 +31,6 @@ import { artifactSchemaDocuments } from "./artifact-contracts.js";
 import {
   candidateLedgerPath,
   readCandidateLedger,
-  withCandidateLedgerLock,
-  type CandidateWriteRequest,
 } from "./artifact-candidate-ledger.js";
 
 const discoveryLabel = "discovery candidates";
@@ -59,7 +57,8 @@ export type DiscoveryCandidatesInput = Pick<
 export async function recordCodexSecurityDiscoveryCandidates(
   input: DiscoveryCandidatesInput,
   context: ArtifactContext,
-  request?: CandidateWriteRequest,
+  withLedgerLock: (write: () => Promise<void>) => Promise<void> = (write) =>
+    write(),
 ) {
   const inventory = await readInventory(context, "discovery review inventory");
   // Bind the anchors to the rows sent to the worker across asynchronous Git reads.
@@ -99,7 +98,7 @@ export async function recordCodexSecurityDiscoveryCandidates(
     },
   );
   const content = rows.map(candidateLine).join("");
-  await withCandidateLedgerLock(context, request, async () => {
+  await withLedgerLock(async () => {
     const destination = await artifactDestination(
       context,
       candidateLedgerPath,
