@@ -1677,6 +1677,12 @@ may appear as external releases. A module shared by multiple
 builds skips an artifact only when all of them supply it. This assumes the
 build starts at the top-level POM. Codex still checks dependencies with a
 classifier or system path and dependencies from independent projects.
+
+Modules packaged as `bundle`, `jar`, `ejb` or `maven-plugin` supply a JAR for
+dependencies that omit the type or specify `<type>jar</type>`. Codex still
+checks explicit `bundle`, `ejb` and `maven-plugin` requests because Maven can
+fetch them from a repository during `mvn test` when a sibling has no sources.
+
 Dependencies declared in profiles, dependencies of plugins and transitive
 dependencies are not read.
 

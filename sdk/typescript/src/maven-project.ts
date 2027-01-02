@@ -217,11 +217,6 @@ function interpolator(chain: readonly Project[], nestedLimit = propertyLimit) {
   };
 }
 
-function extension(type: string | undefined) {
-  if (type === "maven-plugin" || type === "ejb") return "jar";
-  if (type && ["jar", "pom", "war", "ear", "rar"].includes(type)) return type;
-}
-
 function localArtifacts(
   projects: ReadonlyMap<string, Project>,
   contexts: ReadonlyMap<
@@ -278,8 +273,13 @@ function localArtifacts(
       if (!module) continue;
       const release = `${module.name}@${module.version}`;
       artifacts.add(release + ":pom");
-      const type = extension(expand(project.packaging));
-      if (type) artifacts.add(release + ":" + type);
+      const packaging = expand(project.packaging);
+      if (!packaging) continue;
+      // Before package, only a plain JAR request can use these modules' classes.
+      if (["jar", "bundle", "maven-plugin", "ejb"].includes(packaging))
+        artifacts.add(release + ":jar");
+      else if (["war", "ear", "rar"].includes(packaging))
+        artifacts.add(release + ":" + packaging);
     }
     for (const member of reactor)
       local.set(
@@ -353,7 +353,7 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
       const [release] = mavenRelease(group, artifact, exact);
       if (!release) unresolved.add(dependencyName);
       else {
-        const type = extension(expand(field(dependency, "type") || "jar"));
+        const type = expand(field(dependency, "type") || "jar");
         if (
           field(dependency, "classifier") ||
           value("systemPath") ||

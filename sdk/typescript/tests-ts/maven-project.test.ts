@@ -11,6 +11,8 @@ const dependency = (artifact: string, version = "", extra = "") =>
   `${extra}</dependency>`;
 const pom = (artifact: string, body: string) =>
   `<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>${artifact}</artifactId><version>1.0</version>${body}</project>`;
+const library = (artifact: string, body = "") =>
+  pom(artifact, body).replace("com.acme", "org.example");
 const parent = (path?: string, version = "1.0") =>
   `<parent><groupId>com.acme</groupId><artifactId>root</artifactId><version>${version}</version>${path === undefined ? "" : `<relativePath>${path}</relativePath>`}</parent>`;
 const dependencies = (...entries: string[]) =>
@@ -261,8 +263,6 @@ test("a redeclared dependency gets its missing version from management", async (
 });
 
 test("only skips primary artifacts in the same explicit Maven build", async () => {
-  const library = (artifact: string, body = "") =>
-    pom(artifact, body).replace("com.acme", "org.example");
   const { declarations, warnings } = await inventory({
     "pom.xml": pom(
       "root",
@@ -308,6 +308,62 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
   ]);
   expect(warnings).toEqual([]);
 });
+
+const app = pom("app", dependencies(dependency("lib", "1.0")));
+const request = (type: string) =>
+  dependencies(dependency("lib", "1.0", `<type>${type}</type>`));
+
+test.each(["bundle", "jar", "maven-plugin", "ejb"])(
+  "%s modules exempt only plain JAR requests from advisory checks",
+  async (packaging) => {
+    const { declarations, warnings } = await inventory({
+      "pom.xml": pom(
+        "root",
+        modules("lib", "plugin", "bean", "clients", "typed"),
+      ),
+      "lib/pom.xml": library("lib", `<packaging>${packaging}</packaging>`),
+      "plugin/pom.xml": pom("plugin", request("maven-plugin")),
+      "bean/pom.xml": pom(
+        "bean",
+        "<properties><kind>ejb</kind></properties>" + request("${kind}"),
+      ),
+      "clients/pom.xml": pom("clients", modules("app", "plain")),
+      "clients/app/pom.xml": app,
+      "clients/plain/pom.xml": pom("plain", request("jar")),
+      "typed/pom.xml": pom("typed", request("bundle")),
+    });
+    expect(declarations).toEqual([
+      [
+        "org.example:lib@1.0",
+        ["bean/pom.xml", "plugin/pom.xml", "typed/pom.xml"],
+      ],
+    ]);
+    expect(warnings).toEqual([]);
+  },
+);
+
+test.each([
+  ["jar", ["standalone/pom.xml", "typed/pom.xml"]],
+  ["pom", ["app/pom.xml", "standalone/pom.xml", "typed/pom.xml"]],
+] satisfies [string, string[]][])(
+  "a shared consumer needs a JAR in both builds (bundle and %s)",
+  async (packaging, paths) => {
+    const { declarations, warnings } = await inventory({
+      "first/pom.xml": pom("first", modules("lib", "../app", "../typed")),
+      "first/lib/pom.xml": library("lib", "<packaging>bundle</packaging>"),
+      "second/pom.xml": pom("second", modules("lib", "../app", "../typed")),
+      "second/lib/pom.xml": library(
+        "lib",
+        `<packaging>${packaging}</packaging>`,
+      ),
+      "app/pom.xml": app,
+      "typed/pom.xml": pom("typed", request("bundle")),
+      "standalone/pom.xml": app,
+    });
+    expect(declarations).toEqual([["org.example:lib@1.0", paths]]);
+    expect(warnings).toEqual([]);
+  },
+);
 
 test("a local Maven module masks only its own version and never masks system JARs", async () => {
   const system = dependency(
