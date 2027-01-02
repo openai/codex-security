@@ -6727,27 +6727,30 @@ function incompleteScanTurn(message: string | null) {
   );
 }
 
+// A retry can wrap the same status as the final error. Its body and request
+// ID can contain unrelated codes, including 401 and 403.
+function codexStatus(message: string) {
+  if (reconnectAttempt(message) || waitingForNetwork(message))
+    message = message.slice(message.indexOf("(") + 1);
+  return /^(?:Error running remote compact task: )?(?:unexpected status |exceeded retry limit, last status: )?([45]\d\d)\b/iu.exec(
+    message,
+  )?.[1];
+}
+
+// A bare rate_limit can be the rejected parameter in a 400 response.
+const RATE_LIMIT =
+  /\b(?:too many requests|ThrottlingException|rate[_ -]?limit(?:ed|[_ -](?:reached|exceeded)))\b/iu;
+
 function codexTurnError(error: unknown): CodexSecurityError {
   const message = errorMessage(error);
-  const reason = connectionAdviceDetail(error).replace(
-    /^Error running remote compact task: /u,
-    "",
-  );
-  // Trust Codex's status before incidental retry text or a numeric request ID.
-  const status =
-    /^(?:unexpected status |exceeded retry limit, last status: )?([45]\d\d)\b/iu.exec(
-      reason,
-    )?.[1];
+  const reason = connectionAdviceDetail(error);
+  const status = codexStatus(reason);
   const classification = classifyConnectionFailure(error);
   const retryable = status
     ? status === "408" || status === "429" || status.startsWith("5")
     : classification === "network_error" ||
       classification === "timeout" ||
-      // Codex can pass through a 400 body naming an invalid rate_limit field.
-      (classification === "rate_limited" &&
-        /\b(?:too many requests|ThrottlingException|rate[_ -]?limit(?:ed|[_ -](?:reached|exceeded)))\b/iu.test(
-          reason,
-        )) ||
+      (classification === "rate_limited" && RATE_LIMIT.test(reason)) ||
       /\b(?:experiencing high demand|model is at capacity|capacity is unavailable|hit your usage limit)\b/iu.test(
         reason,
       );
@@ -7689,7 +7692,7 @@ export function classifyConnectionFailure(
   | "network_error"
   | "timeout"
   | "unknown" {
-  const message = connectionAdviceDetail(error);
+  let message = connectionAdviceDetail(error);
   if (/\b(?:sqlite3?|database|workbench)\b/iu.test(message)) {
     return "unknown";
   }
@@ -7706,13 +7709,9 @@ export function classifyConnectionFailure(
     return "forbidden";
   }
   if (/\bThrottlingException\b/iu.test(message)) return "rate_limited";
-  if (
-    /\brate[_ -]?limit(?:ed|[_ -]exceeded)?\b|\b429\b|\btoo many requests\b/iu.test(
-      message,
-    )
-  ) {
+  message = codexStatus(message) ?? message;
+  if (RATE_LIMIT.test(message) || /\b429\b/u.test(message))
     return "rate_limited";
-  }
   if (
     /\b401\b|\bunauthori[sz]ed\b|(?<![\w./\\-])(?:invalid[._ -](?:api[._ -]?key|authentication|token|credentials?)|(?:expired|revoked)[._ -](?:api[._ -]?key|token|credentials?)|(?:api[._ -]?key|token|credentials?)(?:[._ -]has)?[._ -](?:expired|been[._ -]revoked))(?!\.?[\w/\\-])/iu.test(
       message,

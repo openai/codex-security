@@ -979,7 +979,7 @@ test.each([
     {
       type: "error",
       message:
-        "unexpected status 503 Service Unavailable: upstream busy, request id: 403",
+        "unexpected status 503 Service Unavailable: upstream busy, request id: job-403",
     },
     true,
   ],
@@ -1018,6 +1018,10 @@ test.each([
         if (typeof error === "string") return { events: failedEvents(error) };
         return {
           events: (async function* () {
+            yield {
+              ...error,
+              message: `Reconnecting... 1/1 (${error.message})`,
+            };
             yield error;
           })(),
         };
@@ -1029,6 +1033,10 @@ test.each([
     expect(cli.stderr.includes(`codex-security scans resume ${f.scanId}`)).toBe(
       resumable,
     );
+    if (resumable)
+      expect(cli.stderr).not.toMatch(
+        /Authentication failed|cannot access the configured model/u,
+      );
     expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
       progress: { status: resumable ? "running" : "failed" },
     });
