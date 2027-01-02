@@ -327,6 +327,9 @@ test.each([
   ],
   ["1 0 0 1 72 720", "(Always ) Tj /F2 12 Tf (call) Tj", "Always call"],
   ["1 0 0 1 72 720", "[(Always) -150] TJ /F2 12 Tf (call) Tj", "Always call"],
+  // The same 0.9 point gap is significant for the smaller font.
+  ["1 0 0 1 72 720", "[(get) -75] TJ /F2 12 Tf (User) Tj", "getUser"],
+  ["1 0 0 1 72 720", "[(get) -75] TJ /F2 6 Tf (User) Tj", "get User"],
 ])(
   "separates PDF words but not a word that changes font at %s: %s",
   async (matrix, text, expected) => {

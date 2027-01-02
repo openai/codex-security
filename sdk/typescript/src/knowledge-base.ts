@@ -16,6 +16,7 @@ import { addAbortSignal } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
+import type { TextItem } from "pdfjs-dist/types/src/display/api.js";
 import { SaxesParser } from "saxes";
 import { fromBufferPromise, type Entry } from "yauzl";
 import {
@@ -310,26 +311,19 @@ function decodeText(path: string, bytes: Uint8Array, encoding = "utf-8") {
   }
 }
 
-interface PdfRun {
-  dir: string;
-  transform: number[];
-  width: number;
-}
-
-// PDF.js starts a new run when the font changes, even inside a word. Like PDF.js,
-// only treat a gap of at least a tenth of the font size as a space.
-function continuesWord(left: PdfRun, right: PdfRun): boolean {
+// PDF.js starts a new run when the font changes, even inside a word.
+function continuesWord(left: TextItem, right: TextItem): boolean {
   // Bidi reordering means touching runs need not be adjacent in the text.
   if (left.dir !== "ltr" || right.dir !== "ltr") return false;
-  const [a = 0, b = 0, c = 0, d = 0, x = 0, y = 0] = left.transform;
-  const [nextA = 0, nextB = 0, nextC = 0, nextD = 0, nextX = 0, nextY = 0] =
-    right.transform;
+  const [a, b, , , x, y] = left.transform;
+  const [nextA, nextB, , , nextX, nextY] = right.transform;
   // Perpendicular or reversed labels can touch without continuing the word.
   if (a * nextA + b * nextB <= 0) return false;
   // Follow the text direction so rotated pages work too.
   const scale = left.width / Math.hypot(a, b);
   const gap = Math.hypot(nextX - x - a * scale, nextY - y - b * scale);
-  return gap < Math.min(Math.hypot(c, d), Math.hypot(nextC, nextD)) / 10;
+  // Approximate PDF.js's spacing threshold using the smaller run's height.
+  return gap < Math.min(left.height, right.height) / 10;
 }
 
 async function extractPdf(
@@ -359,14 +353,15 @@ async function extractPdf(
         const content = await page.getTextContent();
         signal?.throwIfAborted();
         const parts: string[] = [];
-        let previous: PdfRun | undefined;
+        let previous: TextItem | undefined;
         for (const item of content.items) {
           if (!("str" in item)) continue;
           // Separate runs when the PDF supplies no whitespace, including across forms.
           if (
+            previous &&
             /^\S/u.test(item.str) &&
-            /\S$/u.test(parts.at(-1) ?? "") &&
-            !(previous && continuesWord(previous, item))
+            /\S$/u.test(previous.str) &&
+            !continuesWord(previous, item)
           ) {
             parts.push(" ");
           }
@@ -374,7 +369,10 @@ async function extractPdf(
             parts.push(item.str);
             previous = item;
           }
-          if (item.hasEOL) parts.push("\n");
+          if (item.hasEOL) {
+            parts.push("\n");
+            previous = undefined;
+          }
         }
         pages.push(parts.join(""));
       }
