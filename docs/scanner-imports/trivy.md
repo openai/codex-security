@@ -25,7 +25,13 @@ Check the repository, manifest paths, versions and exclusions in the preview. Ke
 
 A repository scan can omit `--trivy-scan-root` when its remote target and Git metadata corroborate a whole-checkout scan. A filesystem scan always needs the scan root. A filesystem artifact name is a display label. Trivy's Git metadata is the source of its repository claim. When the report or local checkout has no comparable remote, verify the source independently.
 
-Use credential-free repository URLs. If the importer reports ambiguous or conflicting repository claims, compare `Metadata.RepoURL` with the checkout's Git remotes. Regenerate the report with a verified HTTPS URL or an unambiguous SSH remote, preserving its account, host, port and path. An artifact label cannot restore an SSH account that Trivy omitted. Unknown Git hosts may require the same remote spelling. If a Windows report uses backslashes as directory separators, regenerate it with Trivy v0.36.0 or later to get repository paths that use `/`.
+Use credential-free repository URLs. If the importer reports ambiguous or conflicting repository claims, compare `Metadata.RepoURL` with the checkout's Git remotes. Regenerate the report with a verified HTTPS URL or an unambiguous SSH remote, preserving its account, host, port and path. An artifact label cannot restore an SSH account that Trivy omitted.
+
+For GitHub, GitLab.com, Bitbucket Cloud and Azure Repos (`dev.azure.com`), the importer matches standard SSH and HTTPS clone URLs and ignores a login in the checkout's HTTPS remote. It also recognizes Bitbucket Pipelines' HTTP URL. On Azure Repos, a trailing `.git` is part of the repository name.
+
+On other hosts, including GitHub Enterprise Server and self-managed GitLab, use the same spelling as a fetch URL in `git remote -v`. Trivy v0.66.0 and later omit the login from HTTPS URLs. If the checkout's remote contains a login, add a second remote without it or import into another clone.
+
+If a Windows report uses backslashes as directory separators, regenerate it with Trivy v0.36.0 or later to get repository paths that use `/`.
 
 ## Read the evidence and repeat an import
 

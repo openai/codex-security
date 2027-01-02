@@ -1,9 +1,11 @@
 import { posix, sep } from "node:path";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import type { ExternalFindings } from "./external-findings.js";
-import { isGitHubCloudHost, isGitSsh, parseGitRemote } from "./git-remote.js";
+import { isGitSsh, parseGitRemote } from "./git-remote.js";
 import {
   hostedRepositoryUrlKey,
+  invalidGitHttpRemote,
+  isPublicGitHost,
   normalizeHostedGitRepositoryUrl,
 } from "./hosted-git-repository.js";
 import { isRecord } from "./record.js";
@@ -69,38 +71,29 @@ function networkRepository(value: unknown): string | null {
   return source;
 }
 
-function comparableGitHubRemote(
+// On GitHub, GitLab.com, Bitbucket Cloud and Azure Repos, the host and path
+// identify a repository. Other Git servers may use the login or transport too.
+function comparableHostedRemote(
   remote: string,
   cloudRepositoryUrl?: string,
 ): string | undefined {
   if (/[?#\t\r\n]/u.test(remote)) return undefined;
-  let parsed;
-  try {
-    parsed = parseGitRemote(remote);
-  } catch {
-    // A checkout can have unrelated remotes with no comparable URL.
-    return undefined;
-  }
-  if (!parsed) return undefined;
-  const prefix = `${parsed.url.protocol}//`;
-  // Git dispatches mixed-case schemes to distinct remote helpers.
-  if (!parsed.scpStyle && !remote.startsWith(prefix)) return undefined;
-  const host = parsed.url.hostname.toLowerCase();
-  const githubUrl =
-    cloudRepositoryUrl ??
-    (isGitHubCloudHost(host) ? `https://${host}` : undefined);
   const normalized = normalizeHostedGitRepositoryUrl(
     remote,
-    githubUrl,
-    githubUrl !== undefined,
+    cloudRepositoryUrl,
+    cloudRepositoryUrl !== undefined,
+    { azureRepos: true },
   );
-  if (!/^https?:\/\//iu.test(normalized)) return undefined;
+  // Git dispatches mixed-case schemes to distinct remote helpers.
+  if (!/^https?:\/\//u.test(normalized)) return undefined;
+  const host = URL.parse(normalized)?.hostname;
   if (
-    !isGitHubCloudHost(new URL(normalized).hostname) &&
-    (!cloudRepositoryUrl || new URL(cloudRepositoryUrl).hostname !== host)
+    host &&
+    (isPublicGitHost(host) ||
+      host === "dev.azure.com" ||
+      (cloudRepositoryUrl && new URL(cloudRepositoryUrl).hostname === host))
   )
-    return undefined;
-  return normalized;
+    return normalized;
 }
 
 export function trivyRemoteKey(
@@ -108,19 +101,20 @@ export function trivyRemoteKey(
   cloudRepositoryUrl?: string,
   checkout = false,
 ): string {
-  const normalized = comparableGitHubRemote(remote, cloudRepositoryUrl);
-  if (!normalized) return remote;
-  // GitHub identifies an HTTPS repository by host and path. Other Git servers
-  // may use the HTTP username to select the repository.
+  const normalized = comparableHostedRemote(remote, cloudRepositoryUrl);
+  if (!normalized || (checkout && invalidGitHttpRemote(normalized)))
+    return remote;
   const url = checkout
     ? normalized.replace(/^(https?:\/\/)[^/\\?#]*@/iu, "$1")
     : normalized;
-  return hostedRepositoryUrlKey(
+  const key = hostedRepositoryUrlKey(
     url,
-    true,
+    cloudRepositoryUrl !== undefined,
     false,
     cloudRepositoryUrl ? "cloud" : "local",
   );
+  // Bitbucket Pipelines clones over HTTP. Compare after normalizing the host and login.
+  return key.replace(/^http:\/\/(?=bitbucket\.org\/)/u, "https://");
 }
 
 const sshScheme = /^(?:ssh|git\+ssh|ssh\+git):\/\//u;
@@ -211,7 +205,7 @@ export function trivyRepositoryUrl(
     throw new Error("Trivy source URLs identify different repositories.");
   const remote = urls[0];
   return remote && cloudRepositoryUrl
-    ? (comparableGitHubRemote(remote, cloudRepositoryUrl) ?? remote)
+    ? (comparableHostedRemote(remote, cloudRepositoryUrl) ?? remote)
     : (remote ?? null);
 }
 
