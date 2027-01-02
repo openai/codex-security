@@ -1,6 +1,6 @@
 import { available, nativeRules } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import {
@@ -59,6 +59,23 @@ const saveRequest = {
 const search = { package: "example", time_budget_ms: 5000, max_hops: 1 };
 const hits = (r: Trace) =>
   r.trace.flatMap(({ evidence }) => evidence.map((item) => item.source)).sort();
+
+test("a manifest changed after the initial scope check cannot clear a search", async (t) => {
+  const path = "package.json";
+  const original = '{"dependencies":{"example":"1.0.0"}}';
+  const { checkout, session } = await fixture(t, { [path]: original });
+  const file = join(checkout, path);
+  const instance = await session(false, {
+    async traceScopeChanged() {
+      if ((await readFile(file, "utf8")) !== original) return true;
+      await writeFile(file, "{}");
+      return false;
+    },
+  });
+  const result = await run(instance, { ...search, files: [path], max_hops: 0 });
+  assert.equal(result.coverage.complete, false);
+  assert.deepEqual(hits(result), []);
+});
 
 test("catalog evidence follows edits to the nearest pnpm workspace", async (t) => {
   const path = "apps/ui/package.json";
