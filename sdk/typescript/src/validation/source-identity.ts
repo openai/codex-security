@@ -3,10 +3,10 @@ import { realpath } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
 import { z } from "zod";
 import { portableRelativePath } from "../contract-values.js";
-import { CodexSecurityError } from "../errors.js";
+import { CodexSecurityError, InvalidTargetError } from "../errors.js";
 import { parseGitRemote } from "../git-remote.js";
 import { readRegularInputFileBytes } from "../prompt-files.js";
-import { gitOutput } from "../targets.js";
+import { gitOutput, verifyTrackedFiles } from "../targets.js";
 
 export const dependencyGitCommitSchema = z
   .string()
@@ -67,45 +67,72 @@ export async function dependencyScopeChanged(
   revision: string,
   paths: string[],
   signal?: AbortSignal,
-  findingInputs?: ReadonlySet<string>,
+  rejectSparse = false,
 ) {
   // In sparse mode Git clears skip-worktree for files on disk, so diff sees
   // their edits and ls-files tags only omitted paths. Leave the index intact.
-  const git = (...args: string[]) =>
-    gitOutput(repository, [...args, "--", ...paths], signal, {
-      gitConfig: [
+  const scope = paths.length ? paths : ["."];
+  async function git(...args: string[]) {
+    const output = await gitOutput(
+      repository,
+      [
+        "-c",
         "core.sparseCheckout=true",
+        "-c",
         "sparse.expectFilesOutsideOfPatterns=false",
-        // Even with optional locks disabled, diff can write cleared flags
-        // back to the index when only a file's timestamp changed.
+        "-c",
         "diff.autoRefreshIndex=false",
+        ...args,
+        "--",
+        ...scope,
       ],
-      overrides: localObjects,
-    });
-  const others = findingInputs ? ["--others", "--exclude-standard"] : [];
-  const files = await git("ls-files", "--cached", "-t", "-z", ...others);
-  if (/(?:^|\0)S /u.test(files)) {
-    if (findingInputs)
+      signal,
+      { overrides: localObjects, encoding: "buffer" },
+    );
+    // Preserve raw Git names when selecting records for the private index.
+    return output.toString("latin1");
+  }
+  const files = await git("ls-files", "--full-name", "-v", "-z");
+  if (/(?:^|\0)[Ss] /u.test(files)) {
+    if (rejectSparse)
       throw new CodexSecurityError(
         "The search scope omits tracked files. Restore them with `git sparse-checkout disable` or run validation from a fully checked out directory that the finding paths refer to.",
       );
     return true;
   }
-  // Supplied findings and progress logs can live alongside the source.
-  if (findingInputs)
-    for (const [, path] of files.matchAll(/(?:^|\0)\? ([^\0]+)/gu))
-      if (!findingInputs.has(join(repository, path!))) return true;
+  // Without auto-refresh Git also lists timestamp-only differences. Compare
+  // these and assume-unchanged files to the pinned tree in a private index.
   const changes = await git(
     "diff",
-    // Without automatic refresh, --name-only reports stat-only changes.
-    "--shortstat",
+    "--name-only",
     "--no-ext-diff",
     "--no-textconv",
     "--no-renames",
-    "--relative",
+    "--no-relative",
+    "-z",
     revision,
   );
-  return changes.length > 0;
+  const check = new Set(changes.split("\0").filter(Boolean));
+  for (const [, path] of files.matchAll(/(?:^|\0)h ([^\0]+)/gu))
+    check.add(path!);
+  if (!check.size) return false;
+  const tree = await git("ls-tree", "-rz", "--full-name", revision);
+  const entries = tree
+    .split("\0")
+    .filter((row) => check.has(row.slice(row.indexOf("\t") + 1)));
+  if (entries.length !== check.size) return true;
+  try {
+    await verifyTrackedFiles(
+      repository,
+      Buffer.from(entries.join("\0") + "\0", "latin1"),
+      "Tracked files have changed.",
+      signal,
+    );
+    return false;
+  } catch (error) {
+    if (error instanceof InvalidTargetError) return true;
+    throw error;
+  }
 }
 
 /** Resolve the exact regular blob in the requested commit, including when the worktree is dirty. */
@@ -218,14 +245,24 @@ export function createFindingSourceCheck(
   return {
     prefix,
     gitPath,
-    changed: () =>
-      dependencyScopeChanged(
+    async changed() {
+      const scope = prefix || ".";
+      if (
+        await dependencyScopeChanged(repository, commit, [scope], signal, true)
+      )
+        return true;
+      // The caller can keep inputs and progress logs alongside the source.
+      // They cannot serve as evidence unless they also exist in the commit.
+      const untracked = await gitOutput(
         repository,
-        commit,
-        [prefix || "."],
+        ["ls-files", "--others", "--exclude-standard", "-z", "--", scope],
         signal,
-        nonSourcePaths,
-      ),
+        { overrides: localObjects },
+      );
+      return untracked
+        .split("\0")
+        .some((path) => path && !nonSourcePaths.has(join(repository, path)));
+    },
     async verify(ranges: SourceRange[]) {
       const files = Map.groupBy(ranges, (range) => gitPath(range.path));
       for (const [path, citations] of files) {

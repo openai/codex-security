@@ -600,6 +600,7 @@ test(globalIgnore, async () => {
 test("checks a sparse checkout only where every tracked file is present", async () => {
   const { repo, run } = await fixture();
   writeSource(repo, "service/src.js", "export const page = render;\n");
+  writeSource(repo, "image.bin", Buffer.from([0, 1, 2]));
   git(repo, "add", ".");
   git(repo, "commit", "-qm", "Add service");
   git(repo, "sparse-checkout", "set", "--no-cone", "/service/");
@@ -618,6 +619,7 @@ test("checks a sparse checkout only where every tracked file is present", async 
   git(repo, "sparse-checkout", "disable");
   git(repo, "update-index", "--skip-worktree", "service/src.js");
   // A changed timestamp with identical contents must not refresh the index.
+  await utimes(join(repo, "image.bin"), 1, 1);
   await utimes(join(repo, "service/src.js"), 1, 1);
   const index = join(repo, ".git", "index");
   const before = await readFile(index);
@@ -628,6 +630,18 @@ test("checks a sparse checkout only where every tracked file is present", async 
   writeSource(repo, "service/src.js", "export const page = other;\n");
   expect((await check(repo)).stderr).toContain("search scope differs");
   expect(await readFile(index)).toEqual(before);
+});
+
+test("an assume-unchanged caller cannot disappear from a clean search", async () => {
+  const { repo, validate } = await fixture();
+  writeSource(repo, "caller.js", "page(input);");
+  git(repo, "add", "caller.js");
+  git(repo, "commit", "-qm", "Add caller");
+  git(repo, "update-index", "--assume-unchanged", "caller.js");
+  const check = () => validate(finding.title, respondWithAssessment);
+  expect((await check()).status).toBe(0);
+  await unlink(join(repo, "caller.js"));
+  expect((await check()).stderr).toContain("search scope differs");
 });
 
 test("plain validation uses the standalone assessment before the first commit", async () => {
