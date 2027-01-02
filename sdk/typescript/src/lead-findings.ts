@@ -346,7 +346,8 @@ export async function appendLeadFindings(
   leads: DraftFinding[],
   compare?: CompareLeads,
 ) {
-  const { scanId, signal, workbench, warn, customValidation } = options;
+  const { scanId, signal, workbench, warn, customValidation, leadReview } =
+    options;
   const helper = await contractHelper();
   const savedDraft = await readDraft(options, helper);
   if (!savedDraft) {
@@ -414,9 +415,12 @@ export async function appendLeadFindings(
       );
     } catch (error) {
       signal?.throwIfAborted();
-      warn?.(
-        `Could not check for duplicate lead findings: ${errorMessage(error)}`,
-      );
+      const reason = "Could not check for duplicate lead findings";
+      warn?.(`${reason}: ${errorMessage(error)}`);
+      if (leadReview && leadReview.status !== "incomplete") {
+        leadReview.status = "incomplete";
+        leadReview.reason = reason + ".";
+      }
     }
   }
 
@@ -446,13 +450,20 @@ export async function appendLeadFindings(
   let changed = false;
   for (const [finding, reviews] of reviewsByFinding)
     if (corroborate(finding, reviews)) changed = true;
-  if (!additions.length && !changed && !options.leadReview) return false;
+  if (!additions.length && !changed && !leadReview) return false;
 
   draft.findings.findings = [...standard, ...additions];
-  if (options.leadReview)
+  if (leadReview)
     scan["extensions"] = {
       ...asRecord(scan["extensions"]),
-      leadReview: options.leadReview,
+      leadReview:
+        options.forChainReview && leadReview.status === "completed"
+          ? {
+              ...leadReview,
+              status: "incomplete",
+              reason: "Chain review has not finished.",
+            }
+          : leadReview,
     };
   if (options.mode !== "checkpoint" && customValidation && additions.length) {
     const surfaces = additions.map(assignValidationSurface);

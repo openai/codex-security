@@ -257,15 +257,7 @@ export async function startLeadTeam(
 
       // Checkpoint both teams' findings before starting another paid turn.
       const prior = await appendLeadFindings(
-        {
-          ...options,
-          forChainReview: true,
-          leadReview: {
-            ...outcome,
-            status: "incomplete",
-            reason: "Chain review has not finished.",
-          },
-        },
+        { ...options, forChainReview: true },
         proposals,
         compare,
       );

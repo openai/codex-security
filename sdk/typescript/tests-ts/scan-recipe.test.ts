@@ -1108,12 +1108,14 @@ for (const kind of [
   "overlapping dependency",
   "overlapping dependency with new SARIF",
   "overlapping dependency with failed replay",
+  "overlapping dependency with failed comparison",
   "overlapping dependency with withdrawn advisory",
 ])
   test(`resuming a disconnected ${kind} review keeps accepted evidence once`, async () => {
     const mixed = kind !== "SARIF";
     const extra = kind.endsWith("new SARIF");
     const failed = kind.endsWith("failed replay");
+    const unverified = kind.endsWith("failed comparison");
     const withdrawn = kind.endsWith("withdrawn advisory");
     const overlap = kind.startsWith("overlapping");
     const matched = kind === "matching dependency" || overlap;
@@ -1142,6 +1144,8 @@ for (const kind of [
     >[1]["createCodex"] = ({ env, configOverrides }) => {
       if (!env!["CODEX_SECURITY_REPOSITORY"]) {
         comparisons++;
+        if (unverified)
+          throw new Error("unexpected status 503 Service Unavailable");
         return codexWithStream(async () => ({
           events: completedEvents("comparison", comparison("standard-0")),
         }));
@@ -1278,13 +1282,27 @@ for (const kind of [
     expect(resumeScanId).toBe(id);
     expect(result.manifest.scan["extensions"]).toMatchObject({
       leadReview: {
-        status: failed ? "incomplete" : withdrawn ? "skipped" : "completed",
+        status:
+          failed || unverified
+            ? "incomplete"
+            : withdrawn
+              ? "skipped"
+              : "completed",
       },
     });
     expect(comparisons).toBe(overlap ? 1 : 0);
     expect(result.findings.findings).toHaveLength(
-      kind === "dependency" || extra ? 2 : 1,
+      kind === "dependency" || extra || unverified ? 2 : 1,
     );
+    if (unverified) {
+      expect(result.manifest.scan["extensions"]).toMatchObject({
+        leadReview: { reason: "Could not check for duplicate lead findings." },
+      });
+      expect(result.findings.findings.map((row) => row.severity.level)).toEqual(
+        ["low", "high"],
+      );
+      return;
+    }
     if (extra)
       expect(result.findings.findings).toContainEqual(
         expect.objectContaining({
