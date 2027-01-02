@@ -103,6 +103,11 @@ download the CLI archive from the newest `npm-vX.Y.Z` entry in
 [GitHub Releases](https://github.com/openai/codex-security/releases).
 The **Latest** badge points to the GitHub Action.
 
+Some pnpm launchers point directly into a store shared by global and project
+installs. In that case, `cs update` shows both commands. Use
+`pnpm add -g @openai/codex-security@latest` for a global install or run
+`pnpm add @openai/codex-security@latest` in the project that declares it.
+
 On Windows, if `cs update` shows an npm prefix like `"C:\\Tools\\npm"` that
 differs from `npm prefix -g`, target that directory in PowerShell with
 `npm install -g --prefix 'C:\Tools\npm' @openai/codex-security@latest`.

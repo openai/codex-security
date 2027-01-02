@@ -206,12 +206,17 @@ test("updates from a shared pnpm store follow the launched installation", async 
       [join(dir.path, "custom globalDir", globalLink), "pnpm add -g"],
       [join(dir.path, "v11/global-project", bin), "pnpm add"],
       [join(dir.path, bin), "pnpm add --workspace-root --save-dev"],
-      // Project launchers from pnpm 11 can name the store too.
-      [join(store, bin), "pnpm add"],
-      [join(dir.path, "launcher.mjs"), "pnpm add"],
     ] as const) {
       process.argv = [process.execPath, path];
       expect(updateCommand({}, entrypoint), path).toBe(command + " " + latest);
+    }
+    // Both global and project shims can launch the shared store directly.
+    for (const path of [join(store, bin), join(dir.path, "launcher.mjs")]) {
+      process.argv = [process.execPath, path];
+      const command = updateCommand({}, entrypoint);
+      expect(command).toContain("pnpm add -g " + latest);
+      expect(command).toContain("pnpm add " + latest);
+      await expect(installUpdate({}, entrypoint)).rejects.toThrow(command);
     }
   } finally {
     process.argv = argv;

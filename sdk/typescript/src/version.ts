@@ -80,10 +80,9 @@ function resolveUpdate(
 ) {
   // pnpm 11 projects and global installs can resolve to the same store.
   // Use the launcher to find the installation that owns this invocation.
-  const pnpmStore =
-    /[\\/]@openai(?:[\\/][^\\/]+){2}[\\/][\da-f]{64}[\\/]node_modules[\\/]/u.test(
-      entrypoint,
-    );
+  const sharedStore =
+    /[\\/]@openai(?:[\\/][^\\/]+){2}[\\/][\da-f]{64}[\\/]node_modules[\\/]/u;
+  const pnpmStore = sharedStore.test(entrypoint);
   const launched = process.argv[1];
   if (pnpmStore && launched && /[\\/]node_modules[\\/]/u.test(launched))
     entrypoint = launched;
@@ -96,6 +95,13 @@ function resolveUpdate(
 
   if (invokedWithNpx(environment, path)) {
     return { command: `npx ${LATEST_PACKAGE}` } as const;
+  }
+  // Older pnpm global shims can point straight into the store, just like
+  // project shims. Neither the store nor the caller's cwd identifies the owner.
+  if (pnpmStore && sharedStore.test(entrypoint)) {
+    return {
+      command: `pnpm add -g ${LATEST_PACKAGE} (global) or pnpm add ${LATEST_PACKAGE} (project)`,
+    } as const;
   }
   if (path.includes("/.install/node_modules/")) {
     return {
