@@ -141,14 +141,13 @@ Bedrock model ID and inference route. For example, `openai.gpt-6.1-sol` and
 `global.openai.gpt-6.1-sol` costs $2.00. All three prices already include any
 applicable AWS fee. See the [AWS model cards](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards-openai.html).
 
-For the three GPT-6 Daybreak IDs in `us-east-1`, estimates include input,
-cache reads, 30-minute cache writes, and output at the short- and long-context
-Standard rates in the [AWS price list](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261222182239/index.json).
+For the three GPT-6 Daybreak IDs in `us-east-1` and Daybreak Blue on GPT-5.6 Sol
+in `us-east-2`, estimates include input, cache reads, 30-minute cache writes,
+and output at the short- and long-context Standard rates in the [AWS price list](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261222182239/index.json).
 
 The [GPT-5.6 Sol promotion](https://aws.amazon.com/bedrock/pricing/#OpenAI)
 ended on November 30, 2026. Estimates for its regional, US, and global routes
-use the [AWS prices effective December 1](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261222182239/index.json).
-Estimates for Daybreak Blue on GPT-5.6 Sol use the same price list.
+use the December 1 rates from the same list.
 
 Live scans use the region in an explicit AWS Bedrock endpoint. Without an
 endpoint override, they use the selected provider's `aws.region`, then
