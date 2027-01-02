@@ -127,6 +127,15 @@ function matchesCheckpoint(
   );
 }
 
+function checkpointFiles(root: Root, path: string) {
+  // The atomic writer can leave an unpromoted .<uuid>.tmp on interruption.
+  return root
+    .readOptionalDirectory(path + "/checkpoints")
+    .map((item) => item.name.toString())
+    .filter((name) => !(name.startsWith(".") && name.endsWith(".tmp")))
+    .sort();
+}
+
 // A failed attempt can leave its selected checkpoint without result.json.
 // A later attempt with no draft leaves the previous selection in force.
 export function readUnfinishedDraft(dir: string, artifactDir: string) {
@@ -138,20 +147,26 @@ export function readUnfinishedDraft(dir: string, artifactDir: string) {
       root,
     );
     if (!outputs) throw new Error("Invalid discovery worker output.");
-    for (const { path } of outputs.sort((a, b) => b.attempt - a.attempt)) {
-      const head = read(dir, path + "/checkpoint-head.json");
-      if (!head) {
-        const result = read(dir, path + "/result.json");
-        if (result) return result;
-        continue;
-      }
-      const name = head.value.checkpoint;
+    function checkpoint(path: string, name: unknown) {
       if (typeof name !== "string" || !checkpointName.test(name))
         throw new Error("Invalid worker checkpoint head.");
       const saved = read(dir, path + "/checkpoints/" + name);
       if (!saved || !matchesCheckpoint(name, saved))
         throw new Error("Missing or changed worker checkpoint.");
       return saved;
+    }
+    outputs.sort((a, b) => b.attempt - a.attempt);
+    for (const { path } of outputs) {
+      const head = read(dir, path + "/checkpoint-head.json");
+      if (head) return checkpoint(path, head.value.checkpoint);
+      const result = read(dir, path + "/result.json");
+      if (result) return result;
+    }
+    // A loose checkpoint from an interrupted write cannot replace an earlier selection.
+    for (const { path } of outputs) {
+      const files = checkpointFiles(root, path);
+      if (files.length > 1) throw new Error("Ambiguous worker checkpoints.");
+      if (files.length) return checkpoint(path, files[0]);
     }
   } finally {
     root.close();
@@ -169,17 +184,8 @@ export function selectWorkerCheckpoint(
   unfinished: boolean,
 ) {
   const dir = String(scan.scan_dir);
-  function names(suffix: string) {
-    return root
-      .readOptionalDirectory(path + "/" + suffix)
-      .map((item) => item.name.toString())
-      .sort();
-  }
   const head = read(dir, path + "/checkpoint-head.json");
-  // The atomic writer can leave an unpromoted .<uuid>.tmp on interruption.
-  const files = names("checkpoints").filter(
-    (name) => !(name.startsWith(".") && name.endsWith(".tmp")),
-  );
+  const files = checkpointFiles(root, path);
   // A stopped worker may have only partially written its live result. The
   // checkpoint and its head still have to pass the normal selection checks.
   const result = read(dir, path + "/result.json", (error, data) => {
@@ -189,7 +195,9 @@ export function selectWorkerCheckpoint(
     }
     return files.length > 0 && error instanceof SyntaxError;
   });
-  const snapshots = names("checkpoint-heads");
+  const snapshots = root
+    .readOptionalDirectory(path + "/checkpoint-heads")
+    .map((item) => item.name.toString());
   if (
     snapshots.length > 1 ||
     (!head && (snapshots.length || (!deadline && files.length > 1))) ||

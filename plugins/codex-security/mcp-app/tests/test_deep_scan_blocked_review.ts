@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import {
@@ -181,7 +181,7 @@ for (const [reason, stopAfterNoNew] of [
     const [note, ...others] = draft.scope!.limitations!;
     assert.deepEqual(others, []);
     const path =
-      /^Discovery worker discovery-0001 stopped before finishing its review\. Its 1 saved finding was not merged into this report\. Review it in (\S+)\.$/.exec(
+      /^Discovery worker discovery-0001 stopped before finishing its review\. Review its 1 saved finding in (\S+)\.$/.exec(
         note,
       )?.[1];
     assert.ok(path, note);
@@ -189,28 +189,38 @@ for (const [reason, stopAfterNoNew] of [
   });
 }
 
-for (const changed of [false, true]) {
-  test(`a resumed scan ${changed ? "flags a changed checkpoint" : "links to the saved findings"}`, async () => {
-    const { drafts, run, store, scanDir } = await unfinishedWorker([
-      workerDraft([critical, reported]),
-    ]);
+for (const state of [
+  "selected",
+  "missing head",
+  "interrupted retry",
+  "changed",
+]) {
+  test(`a resumed scan checks the saved worker checkpoint (${state})`, async () => {
+    const retry = state === "interrupted retry";
+    const saved = workerDraft([critical, reported]);
+    const { drafts, run, store, scanDir } = await unfinishedWorker(
+      retry ? [saved, empty] : [saved],
+    );
     const interrupted = await run({
       async onComplete() {
         throw new Error("The host stopped before publication.");
       },
     });
     assert.equal(interrupted.status, "failed");
-    const output = "artifacts/deep_discovery/workers/discovery-0001/output";
+    const worker = "artifacts/deep_discovery/workers/discovery-0001";
+    const output = worker + (retry ? "/attempts/attempt-01" : "/output");
     const { checkpoint } = await readJson(
       scanDir,
       output,
       "checkpoint-head.json",
     );
+    if (retry || state === "missing head")
+      await rm(join(scanDir, worker, "output/checkpoint-head.json"));
     const path = `${output}/checkpoints/${checkpoint}`;
-    if (changed) {
-      const saved = await readJson(scanDir, path);
-      saved.findings[0].title = "Changed after recording";
-      await writeFile(join(scanDir, path), JSON.stringify(saved));
+    if (state === "changed") {
+      const changed = await readJson(scanDir, path);
+      changed.findings[0].title = "Changed after recording";
+      await writeFile(join(scanDir, path), JSON.stringify(changed));
     }
     await store.reopen();
     store.run.error = undefined;
@@ -219,11 +229,10 @@ for (const changed of [false, true]) {
     assert.deepEqual(drafts[0].findings, []);
     assert.equal(drafts[0].scope?.limitations?.length, 1);
     const [note] = drafts[0].scope.limitations;
-    if (changed) {
+    if (state === "changed") {
       assert.match(note, /could not be read/);
     } else {
-      assert.match(note, /2 saved findings were not merged/);
-      assert.ok(note.endsWith(`Review them in ${path}.`), note);
+      assert.ok(note.endsWith(`Review its 2 saved findings in ${path}.`), note);
       assert.deepEqual(titles(await readJson(scanDir, path)), [
         critical.title,
         reported.title,

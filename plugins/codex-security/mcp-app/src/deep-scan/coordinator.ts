@@ -904,10 +904,8 @@ export class DeepScanCoordinator {
         );
         const count = this.scopedFindings(draft).length;
         if (!count) continue;
-        note =
-          count === 1
-            ? `Its 1 saved finding was not merged into this report. Review it in ${saved.path}.`
-            : `Its ${count} saved findings were not merged into this report. Review them in ${saved.path}.`;
+        // Deadline recovery can still publish these findings after this draft.
+        note = `Review its ${count} saved finding${count === 1 ? "" : "s"} in ${saved.path}.`;
       } catch (error) {
         this.logFailure("unfinished_worker_unreadable", error);
         note = "Its saved results could not be read.";
