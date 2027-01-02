@@ -1,5 +1,5 @@
 import type { JsonObject } from "./multi-pass/host.js";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord, isArray, isRecord } from "./record.js";
 
 export const PREFERRED_PATCH_MODEL = "gpt-6.2-astra";
 
@@ -65,13 +65,17 @@ async function findModel(
   return undefined;
 }
 
-export async function modelCyberAccessPrograms(
+export async function modelCyberAccess(
   model: string,
   request: AppServerRequest,
 ) {
   const entry = await findModel(request, model, true);
-  const programs = asRecord(entry?.["availableAccessPrograms"])?.["cyber"];
-  return Array.isArray(programs) ? programs : undefined;
+  const access = asRecord(entry?.["availableAccessPrograms"]);
+  const programs = access?.["cyber"];
+  return {
+    programs: isArray(programs) ? programs : undefined,
+    availability: access?.["daybreakAvailability"],
+  };
 }
 
 export async function daybreakAccountType(request: AppServerRequest) {
@@ -124,7 +128,8 @@ export async function appServerCyberAccessProgram(
   const programs =
     patchModel?.["model"] === model
       ? asRecord(patchModel?.["availableAccessPrograms"])?.["cyber"]
-      : await modelCyberAccessPrograms(model, request).catch(() => undefined);
+      : (await modelCyberAccess(model, request).catch(() => undefined))
+          ?.programs;
   if (!Array.isArray(programs) || !programs.length) return undefined;
   if (enabled) {
     const program = daybreakProgram(programs);
@@ -140,6 +145,13 @@ export async function appServerCyberAccessProgram(
       features.get("api_key_cyber_access_programs") === true)
     ? "standard"
     : undefined;
+}
+
+export function daybreakUnavailable(availability: unknown) {
+  return (
+    availability === "enrollmentRequired" ||
+    availability === "unavailableForModel"
+  );
 }
 
 // A catalog row is a hint. Inference still enforces model and program access.
@@ -184,9 +196,7 @@ export async function preferredPatchModel(
   if (
     !requested ||
     !programs.includes(requested) ||
-    (daybreak &&
-      (availability === "enrollmentRequired" ||
-        availability === "unavailableForModel"))
+    (daybreak && daybreakUnavailable(availability))
   )
     return {
       reason: `Codex did not confirm the requested access for ${PREFERRED_PATCH_MODEL}`,

@@ -6,6 +6,7 @@ import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { resolvedTargetSchema } from "./target-schema.js";
 import { prepareScanArgumentsFromRecipe } from "./scan-recipe.js";
 import {
+  appServerProgram,
   configuredDaybreakFeatures,
   ScanCyberAccessSchema,
   resolveScanCyberAccessProgram,
@@ -14716,15 +14717,10 @@ export async function readSkillCommandOutput(
     appServer?.input.end();
   }
   let selected = requested === "auto" ? undefined : requested;
-  function selectedProgram() {
-    if (selected === "daybreak_blue") return "daybreakBlue";
-    if (selected === "daybreak_red") return "daybreakRed";
-    return selected;
-  }
   let patchChoice: Awaited<ReturnType<typeof preferredPatchModel>> | undefined;
   const startTurn = (prompt = appServer!.prompt): void => {
     if (connectionClosed) return;
-    const explicitProgram = selectedProgram();
+    const explicitProgram = appServerProgram(selected);
     const program =
       explicitProgram === undefined
         ? appServerCyberAccessProgram(
@@ -14897,7 +14893,7 @@ export async function readSkillCommandOutput(
         // Keep consuming responses while discovery uses this authenticated connection.
         patchChoice = await preferredPatchModel(
           config,
-          selectedProgram(),
+          appServerProgram(selected),
           request,
         );
         if (connectionClosed) return;
@@ -15920,13 +15916,15 @@ async function executeScan(
       onScanRegistered: (scan) => {
         registeredScan = scan;
         scanDir = scan.scanDir;
-        if (scan.cyberAccessProgram) {
-          const program = {
-            standard: "Standard",
-            daybreak_blue: "Daybreak Blue",
-            daybreak_red: "Daybreak Red",
-          }[scan.cyberAccessProgram];
-          const message = `Requesting ${program} for this scan.`;
+        if (
+          scan.cyberAccessProgram &&
+          (arguments_.requireDaybreak ||
+            (arguments_.cyberAccessProgram === undefined &&
+              scan.cyberAccessProgram === "daybreak_blue"))
+        ) {
+          const program =
+            scan.cyberAccessProgram === "daybreak_red" ? "Red" : "Blue";
+          const message = `Requesting Daybreak ${program} for this scan.`;
           if (dashboard !== null) dashboard.note(message);
           else writeAboveProgress(() => progress?.stage(message));
         }

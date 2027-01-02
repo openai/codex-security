@@ -1854,7 +1854,8 @@ export class CodexSecurity {
       const signal = this.#operationSignal(options.signal);
       const session = await this.#prepareSession(
         inputs,
-        options,
+        // The local preview already reported approval policy warnings.
+        { ...options, onWarning: undefined },
         signal,
         await checkedTemporaryRoot(inputs.protectedRoots),
         inputs.mode,

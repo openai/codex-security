@@ -11,7 +11,8 @@ import {
 import {
   daybreakAccountType,
   daybreakFeatures,
-  modelCyberAccessPrograms,
+  daybreakUnavailable,
+  modelCyberAccess,
   type AppServerRequest,
 } from "./cli-daybreak.js";
 import {
@@ -173,42 +174,42 @@ type Selection = Pick<
   "requested" | "requireDaybreak" | "workflow" | "onWarning"
 >;
 
+export function appServerProgram(program: CyberAccessProgram | undefined) {
+  if (program === "daybreak_blue") return "daybreakBlue";
+  if (program === "daybreak_red") return "daybreakRed";
+  return program;
+}
+
 function selection(
   model: string,
   { requested, requireDaybreak, workflow = "scan", onWarning }: Selection,
-  programs?: unknown[],
+  access?: Awaited<ReturnType<typeof modelCyberAccess>>,
 ): ScanCyberAccess {
-  if (requested) {
-    const name = {
-      standard: "standard",
-      daybreak_blue: "daybreakBlue",
-      daybreak_red: "daybreakRed",
-    }[requested];
+  const programs = access?.programs;
+  const program =
+    requested ??
+    (programs?.includes("daybreakBlue")
+      ? "daybreak_blue"
+      : programs?.includes("standard")
+        ? "standard"
+        : undefined);
+  if (program) {
+    const unavailable =
+      (program !== "standard" && daybreakUnavailable(access?.availability)) ||
+      (requested &&
+        programs?.length &&
+        !programs.includes(appServerProgram(requested)));
     return {
       model,
-      program: requested,
-      source: "explicit",
-      status: !programs?.length
-        ? "unverified"
-        : programs.includes(name)
+      program,
+      source: requested ? "explicit" : "automatic",
+      status: unavailable
+        ? "unavailable"
+        : programs?.length
           ? "advertised"
-          : "unavailable",
+          : "unverified",
     };
   }
-  if (programs?.includes("daybreakBlue"))
-    return {
-      model,
-      program: "daybreak_blue",
-      source: "automatic",
-      status: "advertised",
-    };
-  if (programs?.includes("standard"))
-    return {
-      model,
-      program: "standard",
-      source: "automatic",
-      status: "advertised",
-    };
   if (programs?.includes("daybreakRed"))
     throw new ConfigurationError(
       `Model ${model} requires Daybreak Red. Choose a model that supports Standard or Daybreak Blue, or explicitly select ${workflow === "skill" ? "--codex daybreak=true" : "--cyber-access-program daybreak_red"}.`,
@@ -218,7 +219,7 @@ function selection(
   if (!requireDaybreak) {
     const advice =
       workflow === "scan"
-        ? " Use --require-daybreak to stop instead of falling back."
+        ? " To require Daybreak Blue, select it explicitly."
         : "";
     notify(() =>
       onWarning?.(
@@ -239,11 +240,11 @@ async function catalogProgram(
   request: AppServerRequest,
   options: Selection,
 ) {
-  const lookup = modelCyberAccessPrograms(model, request);
-  const programs = await (options.workflow === "skill"
+  const lookup = modelCyberAccess(model, request);
+  const access = await (options.workflow === "skill"
     ? lookup.catch(() => undefined)
     : lookup);
-  return selection(model, options, programs);
+  return selection(model, options, access);
 }
 
 /** Discover the configured model's programs on the authenticated skill connection. */

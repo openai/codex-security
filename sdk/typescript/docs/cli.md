@@ -423,7 +423,7 @@ chooses. Read `status` before starting work.
 | Status        | Meaning                                                                         |
 | ------------- | ------------------------------------------------------------------------------- |
 | `advertised`  | The catalog lists the predicted program. This can be Standard.                  |
-| `unavailable` | The catalog lists other programs but omits the explicit choice.                 |
+| `unavailable` | The program is missing, requires enrollment or is unavailable for the model.    |
 | `disabled`    | Daybreak is off and automatic selection requests Standard.                      |
 | `unverified`  | Discovery could not verify the choice. Automatic fallback can request Standard. |
 
