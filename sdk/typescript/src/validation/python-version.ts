@@ -1,3 +1,5 @@
+import { compareDigits, compareParts, digits } from "./numeric-version.js";
+
 // PEP 440 allows spelling variants such as 1.0-alpha1, 1.0a1 and v1.0a1.
 const versionPattern = new RegExp(
   [
@@ -25,16 +27,16 @@ function parse(version: string) {
     local,
   } = parts;
   return {
-    epoch: BigInt(epoch ?? 0),
-    release: release!.split(".").map(BigInt),
+    epoch: digits(epoch),
+    release: release!.split(".").map(digits),
     pre: pre?.toLowerCase(),
-    serial: BigInt(serial ?? 0),
-    post: post === undefined ? undefined : BigInt(post),
-    dev: dev === undefined ? undefined : BigInt(dev),
+    serial: digits(serial),
+    post: post === undefined ? undefined : digits(post),
+    dev: dev === undefined ? undefined : digits(dev),
     local: local
       ?.toLowerCase()
       .split(/[-_.]/u)
-      .map((part) => (/^\d+$/u.test(part) ? BigInt(part).toString() : part))
+      .map((part) => (/^\d+$/u.test(part) ? digits(part) : part))
       .join("."),
   };
 }
@@ -49,30 +51,33 @@ function phase({ pre, dev, post }: Version) {
   return 4; // final or post-release
 }
 
-function order(a: bigint | number, b: bigint | number) {
-  return a < b ? -1 : a > b ? 1 : 0;
+function compare(a: Version, b: Version) {
+  const diff =
+    compareDigits(a.epoch, b.epoch) ||
+    compareParts(a.release, b.release) ||
+    Math.sign(phase(a) - phase(b)) ||
+    compareDigits(a.serial, b.serial) ||
+    compareDigits(a.post ?? "", b.post ?? "");
+  if (diff || a.dev === b.dev) return diff;
+  // A dev build precedes the corresponding release.
+  if (!a.dev || !b.dev) return a.dev ? -1 : 1;
+  return compareDigits(a.dev, b.dev);
 }
 
-function compare(a: Version, b: Version) {
-  if (a.epoch !== b.epoch) return order(a.epoch, b.epoch);
-  for (let i = 0; i < Math.max(a.release.length, b.release.length); i++) {
-    const diff = order(a.release[i] ?? 0n, b.release[i] ?? 0n);
-    if (diff) return diff;
-  }
-  // A post-release follows its base. A dev build precedes its release.
-  return (
-    phase(a) - phase(b) ||
-    order(a.serial, b.serial) ||
-    order(a.post ?? -1n, b.post ?? -1n) ||
-    order(a.dev ?? Infinity, b.dev ?? Infinity)
-  );
+// Equality of installed releases includes the local build label.
+export function pythonVersionKey(version: string) {
+  const v = parse(version);
+  if (!v) return;
+  while (v.release.at(-1) === "0") v.release.pop();
+  const base = v.release.join(".");
+  return [v.epoch, base, phase(v), v.serial, v.post, v.dev, v.local].join(":");
 }
 
 export function comparePythonVersions(left: string, right: string) {
   const a = parse(left);
   const b = parse(right);
   if (!a || !b) return;
-  const publicOrder = Math.sign(compare(a, b));
+  const publicOrder = compare(a, b);
   if (publicOrder || a.local === b.local) return publicOrder;
   // Local labels break ties after the public version. Numeric segments
   // sort after text and compare numerically.
@@ -85,12 +90,19 @@ export function comparePythonVersions(left: string, right: string) {
     const nx = /^\d+$/u.test(x);
     const ny = /^\d+$/u.test(y);
     if (nx !== ny) return nx ? 1 : -1;
-    return nx ? order(BigInt(x), BigInt(y)) : x < y ? -1 : 1;
+    return nx ? compareDigits(x, y) : x < y ? -1 : 1;
   }
-  return order(l.length, r.length);
+  return Math.sign(l.length - r.length);
 }
 
-function matches(candidate: Version, operator: string, bound: Version) {
+// A dependency specifier keeps prereleases of a bound out of `<` and its
+// post-releases out of `>`. An advisory range follows release order instead.
+function matches(
+  candidate: Version,
+  operator: string,
+  bound: Version,
+  mode?: "advisory",
+) {
   if (operator === "==" || operator === "!=") {
     // A public version matches every local build. An explicit label must match.
     const equal =
@@ -99,6 +111,10 @@ function matches(candidate: Version, operator: string, bound: Version) {
     return operator === "==" ? equal : !equal;
   }
   if (bound.local !== undefined) return;
+  if (mode === "advisory") {
+    if (operator === "<") return compare(candidate, bound) < 0;
+    if (operator === ">") return compare(candidate, bound) > 0;
+  }
   switch (operator) {
     case "<=":
       return compare(candidate, bound) <= 0;
@@ -107,7 +123,7 @@ function matches(candidate: Version, operator: string, bound: Version) {
     case "<":
       // <1.0 excludes 1.0rc1, and <1.0.post1 excludes 1.0.post1.dev1.
       if (bound.pre === undefined && bound.dev === undefined)
-        return compare(candidate, { ...bound, dev: 0n }) < 0;
+        return compare(candidate, { ...bound, dev: "0" }) < 0;
       return compare(candidate, bound) < 0;
     case ">":
       // >1.0 excludes post-releases of 1.0.
@@ -119,13 +135,43 @@ function matches(candidate: Version, operator: string, bound: Version) {
   }
 }
 
-export function pythonVersionMatches(version: string, listed: string) {
-  const candidate = parse(version);
-  const bound = parse(listed);
-  if (candidate && bound) return matches(candidate, "==", bound);
+export const isPythonVersion = (version: string) => !!parse(version);
+
+function unrelatedSourceTag(name: string, candidate: Version) {
+  if (name === "trunk" || name === "nightly-binary") return true;
+  const core = name.replace(/^py[23]-|(?:-git|\.fix\d+|\.svn\.r\d+)$/u, "");
+  if (core === name) return false;
+  const tag = parse(core);
+  return !!tag && compareParts(tag.release, candidate.release) !== 0;
 }
 
-export function pythonRangeMatches(version: string, range: string) {
+export function pythonListMatches(
+  version: string,
+  listed: string[],
+  publicRange: boolean,
+) {
+  const candidate = parse(version);
+  if (!candidate) return;
+  let comparable = false;
+  let unknown = false;
+  for (const name of listed) {
+    const bound = parse(name);
+    if (bound) {
+      if (matches(candidate, "==", bound)) return true;
+      comparable = true;
+    } else if (!publicRange || !unrelatedSourceTag(name, candidate)) {
+      unknown = true;
+    }
+  }
+  // Source tags alone can never rule out a match.
+  if (comparable && !unknown) return false;
+}
+
+export function pythonRangeMatches(
+  version: string,
+  range: string,
+  mode?: "advisory",
+) {
   const candidate = parse(version);
   if (!candidate) return;
   let result: boolean | undefined = true;
@@ -133,7 +179,9 @@ export function pythonRangeMatches(version: string, range: string) {
   for (const term of range.replace(/,\s*$/u, "").split(",")) {
     const match = /^\s*(<=|>=|==|!=|<|>)\s*(\S+)\s*$/u.exec(term);
     const bound = match && parse(match[2]!);
-    const included = bound ? matches(candidate, match[1]!, bound) : undefined;
+    const included = bound
+      ? matches(candidate, match[1]!, bound, mode)
+      : undefined;
     if (included === false) return false;
     if (included === undefined) result = undefined;
   }

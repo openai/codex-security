@@ -14,10 +14,12 @@ import {
   codexWithStream,
   failedEvents,
   preparedRuntime,
-  prepareScanDirectories,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
-import { useTestDirectory } from "./support/temporary-directories.js";
+import {
+  prepareScanDirectories,
+  useTestDirectory,
+} from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach);
 
@@ -93,9 +95,8 @@ const cases: [ScanOptions["cyberAccessProgram"], JsonObject, JsonObject][] = [
 test.each(cases)(
   "forwards %p and preserves API-key gates %j",
   async (program, overrides, expected) => {
-    const root = await temporaryDirectory();
-    const { repository, codexHome, scanDir } =
-      await prepareScanDirectories(root);
+    const { root, repository, codexHome, scanDir } =
+      await prepareScanDirectories(await temporaryDirectory());
     const configPath = join(root, "runtime.toml");
     const environment = { OPENAI_API_KEY: "synthetic-api-key" };
     const runStreamed = mock(async (_input: string, _options: TurnOptions) => ({

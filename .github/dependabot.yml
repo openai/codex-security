@@ -3,9 +3,11 @@ updates:
   - package-ecosystem: npm
     labels: [dependencies]
     directories:
+      - /
       - /github-action
       - /sdk/typescript
       - /sdk/mutation
+      - /sdk/reports
       - /plugins/codex-security/mcp-app
       - /evals/triage-finding
     schedule:
@@ -43,6 +45,20 @@ updates:
       prefix: chore
       include: scope
 
+  - package-ecosystem: pip
+    directory: /sdk/reports
+    labels: [dependencies]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      diff-cover:
+        patterns: ["*"]
+    commit-message:
+      prefix: chore
+      include: scope
+
   - package-ecosystem: github-actions
     labels: [dependencies]
     directories:
@@ -62,8 +78,10 @@ updates:
         patterns: [actions/setup-node]
       action-setup:
         patterns: [pnpm/action-setup]
-      install-action:
-        patterns: [taiki-e/install-action]
+      upload-sarif:
+        patterns: [github/codeql-action/upload-sarif]
+      configure-aws-credentials:
+        patterns: [aws-actions/configure-aws-credentials]
     commit-message:
       prefix: ci
 

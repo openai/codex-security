@@ -1,4 +1,3 @@
-import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type {
   CodexOptions,
@@ -20,16 +19,6 @@ type PreparedRuntime = Awaited<
   >
 >;
 
-export async function prepareScanDirectories(root: string) {
-  const repository = join(root, "repository");
-  const codexHome = join(root, "codex-home");
-  const scanDir = join(root, "scan");
-  await mkdir(repository);
-  await mkdir(codexHome);
-  await mkdir(scanDir, { mode: 0o700 });
-  return { repository, codexHome, scanDir };
-}
-
 export function preparedRuntime(
   codexHome: string,
   marketplaceRoot = PLUGIN_ROOT,
@@ -48,6 +37,16 @@ export function preparedRuntime(
     environment: {},
     credentialsAvailable: true,
   };
+}
+
+export function runtimePreparer(
+  codexHome: string,
+  overrides: () => Partial<PreparedRuntime>,
+) {
+  return async () => ({
+    ...preparedRuntime(codexHome),
+    ...overrides(),
+  });
 }
 
 export function scanRuntimeDependencies(codexHome: string, scanDir: string) {

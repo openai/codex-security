@@ -1,9 +1,11 @@
 {
   "extends": "../plugins/codex-security/mcp-app/tsconfig.json",
   "compilerOptions": {
+    "erasableSyntaxOnly": true,
     "lib": ["esnext", "dom", "dom.iterable"],
     "typeRoots": ["../sdk/typescript/node_modules/@types"]
   },
+  "exclude": ["secret-discovery/runtime-helpers.mts"],
   "include": [
     "../plugins/codex-security/mcp-app/src/assets.d.ts",
     "check-skills/fixtures/status-summary/scripts/*.mts",

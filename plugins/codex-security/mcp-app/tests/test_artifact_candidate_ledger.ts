@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 import { jsonLines, readJsonLines } from "./support/json.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 import {
   candidateValidation as validation,
@@ -22,8 +22,7 @@ const { listCodexSecurityCandidates } = await importSource(
   "src/artifact-discovery.ts",
 );
 const scanId = "11111111-1111-4111-8111-111111111111";
-const directories = createTemporaryDirectories(true);
-after(() => directories.cleanup());
+const directories = testDirectories(test);
 
 async function fixture(rows: unknown[]) {
   const root = await directories.create("candidate-ledger-");
@@ -52,7 +51,7 @@ function candidate(candidate_id: string) {
     ],
     summary: "Unescaped template",
     evidence: "Template renders request input.",
-    discovery_extension: { reviewer: "one" },
+    discovery_extension: { reviewer: candidate_id },
   };
 }
 
@@ -83,7 +82,11 @@ test("enrichment matches candidates by id and preserves discovery data, order an
   const a = candidate("a");
   const b = candidate("b");
   const c = candidate("c");
-  const { context, ledger } = await fixture([a, b, c]);
+  const { context, ledger } = await fixture([]);
+  await writeFile(
+    ledger,
+    [a, b, c].map((row) => JSON.stringify(row)).join("\r\n\n"),
+  );
   const gap = { ...validation, disposition: "deferred" };
   const suppressed = { ...validation, disposition: "suppressed" };
   const validations = [
@@ -223,12 +226,16 @@ test("attack paths reject candidates without an eligible validation", async () =
 });
 
 test("listing and both updates reject a corrupt ledger without changing it", async () => {
-  const schemaError = /row 1 does not match its artifact schema/;
+  const invalidId = /row 1 does not match its artifact schema: candidate_id:/;
   const reversed = { ...eligible.locations[0], start_line: 2 };
   const { context, ledger } = await fixture([]);
   for (const [input, expected] of [
-    [jsonLines([{ ...eligible, candidate_id: " " }]), schemaError],
-    [jsonLines([{ ...eligible, locations: [reversed] }]), schemaError],
+    [jsonLines([{ ...eligible, candidate_id: " " }]), invalidId],
+    [jsonLines([{ ...eligible, candidate_id: undefined }]), invalidId],
+    [
+      jsonLines([{ ...eligible, locations: [reversed] }]),
+      /row 1 does not match its artifact schema: locations/,
+    ],
     [jsonLines([eligible, eligible]), /repeats candidate a/],
     [jsonLines([eligible]) + "{bad\n", /row 2 is not valid JSON/],
   ] as const) {

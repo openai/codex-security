@@ -6,6 +6,7 @@ import { fitCell, wrapLine } from "./terminal-columns.js";
 import { z } from "zod";
 import { asRecord } from "./record.js";
 import { formatCoverageScopeParts } from "./coverage-presentation.js";
+import { SCAN_SEVERITIES } from "./scan-settings.js";
 import { CLI_NAME } from "./version.js";
 import { historicalTime } from "./workbench/completion-time.js";
 
@@ -126,7 +127,7 @@ function clean(value: unknown): string {
     .replace(/[\u0000-\u001F\u007F-\u009F]/g, " ");
 }
 
-const severityOrder = Object.keys(SEVERITY_COLORS);
+const severityOrder = SCAN_SEVERITIES.map((level) => level.toUpperCase());
 function bySeverity(a: string, b: string) {
   return (
     severityOrder.indexOf(a.toUpperCase()) -
@@ -144,9 +145,14 @@ function savedMilliseconds(value: string, rounding: "floor" | "ceil") {
   if (!time) return Date.parse(value);
   const millis = Number(time.fraction.slice(0, 3).padEnd(3, "0"));
   // The workbench strips trailing zeros. Any remaining digits put activity
-  // strictly after that millisecond, even at the exact 24-hour cutoff.
+  // strictly after that millisecond.
   const roundUp = rounding === "ceil" && time.fraction.length > 3;
   return time.second * 1000 + millis + (roundUp ? 1 : 0);
+}
+
+export function savedScanElapsedMs(timestamp: string, now: number) {
+  // Count only whole milliseconds that have elapsed since the saved time.
+  return Math.max(0, now - savedMilliseconds(timestamp, "ceil"));
 }
 
 export function savedScanTimestamps(scan: Record<string, unknown>) {
@@ -383,8 +389,8 @@ export function renderScanHistory(
       if (
         status === "running" &&
         typeof updatedAt === "string" &&
-        savedMilliseconds(updatedAt, "ceil") <=
-          (options.now ?? Date.now()) - STALE_SCAN_MILLISECONDS
+        savedScanElapsedMs(updatedAt, options.now ?? Date.now()) >=
+          STALE_SCAN_MILLISECONDS
       ) {
         lines.push(display(`    ${dim(`Last activity: ${clean(updatedAt)}`)}`));
         if (
@@ -420,6 +426,41 @@ export function renderScanHistory(
       ["REMEDIATION", entry["remediation"]],
     ] as const)
       if (value) wrap(clean(value), 15, `  ${strong(label.padEnd(11))}  `);
+
+    const validation = asRecord(entry["validation"]);
+    lines.push("", `  ${strong("VALIDATION PREVIEW")}`);
+    for (const field of [
+      "method",
+      "status",
+      "disposition",
+      "result",
+      "conclusion",
+      "summary",
+      "rationale",
+      "detail",
+      "assertions",
+      "evidence",
+      "evidenceRefs",
+      "counterEvidence",
+      "limitations",
+    ]) {
+      const refs = field === "evidenceRefs";
+      const label = refs ? "EVIDENCE REFS" : field.toUpperCase();
+      const keys = refs
+        ? [field, "evidence_refs", "evidenceRef", "evidence_ref"]
+        : [field];
+      const items = keys
+        .flatMap((key) => validation?.[key])
+        .filter((item) => typeof item === "string")
+        .map((item) => clean(item).trim())
+        .filter(Boolean);
+      if (field === "method" && !items.length)
+        items.push("Unavailable in preview");
+      const values = refs ? [...new Set(items)] : items;
+      if (values.length)
+        wrap(values.join(" · "), 19, `  ${strong(label.padEnd(15))}  `);
+    }
+    wrap("Details may be shortened or omitted. See report.md if available.", 2);
   } else if (command === "findings") {
     const result = historyViews[command].parse(reply);
     const findings = result.findings;

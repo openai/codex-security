@@ -1,3 +1,4 @@
+import { storedCompletionWarnings } from "./scan-summary";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
@@ -5,7 +6,7 @@ import { resolvedPathText } from "../helpers/helper-files";
 import { checkoutGit } from "./checkout-digest";
 import { isRecord } from "../record";
 import { manifestIsSealed, draftReviewState } from "../sealed-contract";
-import { readCompletionFile } from "./completion-binding";
+import { readCompletionFile, type CompletionScan } from "./completion-binding";
 import {
   completionDocument,
   usesExternalCoverage,
@@ -110,15 +111,11 @@ function recoverableParent(dir: string, id: string) {
   }
 }
 
-export function recoveryNeeded(database: DatabaseSync, scan: Row) {
+export function recoveryNeeded(database: DatabaseSync, scan: CompletionScan) {
   if (scan.status !== "failed" || scan.canceled_at !== null) return false;
-  const warnings = JSON.parse(
-    String(scan.completion_warnings_json),
-  ) as unknown[];
   if (
-    warnings.some(
-      (warning) =>
-        typeof warning === "string" && warning.startsWith(publicationWarning),
+    storedCompletionWarnings(scan.completion_warnings_json).some((warning) =>
+      warning.startsWith(publicationWarning),
     )
   )
     return true;

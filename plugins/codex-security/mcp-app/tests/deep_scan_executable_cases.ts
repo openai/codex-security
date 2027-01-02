@@ -18,13 +18,15 @@ import { assertFlagPair, assertConfigOverrides } from "./assertions.ts";
 import { readJson } from "./support/json.ts";
 import {
   CodexSdkWorkerExecutor,
+  resolveCodexPath,
+} from "./support/deep-scan-executor-module.ts";
+import {
   type FakeCodexFixture,
   fakeCodexFixture,
-  resolveCodexPath,
   workerRequest,
 } from "./deep_scan_executor_fixture.ts";
 import { trustedParentSandbox as parentSandbox } from "./support/fake-codex-fixture.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 
 const changed = {
   name: "DeepScanNonRetryableError",
@@ -181,7 +183,6 @@ export async function testExecutorExecutablePinning() {
         PATH: tools,
         CODEX_HOME: root,
         CODEX_CLI_PATH: selected,
-        FAKE_CODEX_MARKER: markerPath,
         CODEX_SECURITY_CONFIG_PATH: config,
         CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: undefined,
       });
@@ -392,7 +393,6 @@ export async function testExecutorExecutablePinning() {
   ) {
     const restore = replaceEnvironment({
       CODEX_CLI_PATH: undefined,
-      FAKE_CODEX_MARKER: undefined,
     });
     try {
       const fixture = await fakeCodexFixture();

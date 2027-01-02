@@ -1,4 +1,10 @@
-import type { WorkflowSource } from "../finding-store";
+import { storedCompletionWarnings } from "./scan-summary";
+import {
+  workflowBinding,
+  type WorkflowBinding,
+  type WorkflowSource,
+} from "../finding-store";
+import { requireSqliteText } from "./database";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { lstatSync } from "node:fs";
@@ -28,7 +34,7 @@ const bindings = {
   scanDir: "scan_dir",
   artifactDigest: "artifact_digest",
   destination: "destination",
-};
+} as const satisfies Record<Exclude<keyof WorkflowBinding, "scope">, string>;
 const stages = ["scan", "publish", "dedupe"] as const;
 type Stage = (typeof stages)[number];
 type RecordValue = Record<string, unknown>;
@@ -87,6 +93,7 @@ function initial(id: string): State {
   };
 }
 function read(db: DatabaseSync, id: string): State | null {
+  requireSqliteText([id]);
   const row = db
     .prepare(
       `SELECT json_object(${quoted},'cost',s.cost_json) AS data
@@ -95,7 +102,17 @@ function read(db: DatabaseSync, id: string): State | null {
     )
     .get(id);
   if (!row) return null;
-  const saved = JSON.parse(String(row.data));
+  const saved = JSON.parse(String(row.data)) as Record<
+    (typeof bindings)[keyof typeof bindings] | `${Stage}_error`,
+    string | null
+  > &
+    Record<`${Stage}_status`, StageState["status"]> & {
+      cost: string | null;
+      scope_repository_id: string | null;
+      scope_all_repositories: number | null;
+      results_json: string;
+    };
+
   const state: State = { ...initial(id), ...recordedCost(saved.cost) };
   for (const [field, column] of Object.entries(bindings))
     if (saved[column] !== null) state[field] = saved[column];
@@ -106,8 +123,8 @@ function read(db: DatabaseSync, id: string): State | null {
   const results = parseJson(saved.results_json) as RecordValue;
   for (const stage of stages) {
     const value = state.stages[stage];
-    value.status = saved[stage + "_status"];
-    const error = saved[stage + "_error"];
+    value.status = saved[`${stage}_status`];
+    const error = saved[`${stage}_error`];
     if (error !== null) {
       if (value.status === "running") value.previousError = error;
       else value.error = error;
@@ -207,7 +224,9 @@ async function source(
   const paths = args.privateStatePaths ?? [];
   if (
     !Array.isArray(paths) ||
-    paths.some((p) => typeof p !== "string" || !isAbsolute(p))
+    !paths.every(
+      (p: unknown): p is string => typeof p === "string" && isAbsolute(p),
+    )
   )
     throw new Error("Private runtime paths must be absolute paths.");
   const excluded = [
@@ -268,12 +287,10 @@ function change(
   db: DatabaseSync,
   id: string,
   args: RecordValue,
-  binding: RecordValue,
+  binding: WorkflowBinding,
 ) {
   const state = read(db, id) ?? initial(id);
   for (const [field, value] of Object.entries(binding)) {
-    if (!Object.hasOwn(bindings, field) && field !== "scope")
-      throw new Error("Unknown workflow binding.");
     if (Object.hasOwn(state, field) && !isDeepStrictEqual(state[field], value))
       throw new Error(
         `Workflow ${id} is already bound to a different ${field}. Use another --workflow-id.`,
@@ -321,7 +338,7 @@ async function verifyReplay(db: DatabaseSync, id: string) {
       const scan = query.get(id);
       if (!scan) throw new Error("Cannot verify the saved scan.");
       const [warning] = targetWarnings(
-        JSON.parse(String(scan.completion_warnings_json)),
+        storedCompletionWarnings(scan.completion_warnings_json),
       );
       if (warning) throw new Error(warning);
       return {
@@ -353,7 +370,11 @@ export async function findingWorkflow(db: DatabaseSync, payload: unknown) {
   )
     throw new Error("workflowId must be a nonempty string.");
   const { id } = payload;
-  const binding = isRecord(payload.binding) ? payload.binding : {};
+  const parsed = workflowBinding.safeParse(payload.binding ?? {});
+  if (!parsed.success) throw new Error("Unknown workflow binding.");
+  const binding = parsed.data;
+  const { scope, ...fields } = binding;
+  requireSqliteText([scope?.repositoryId, ...Object.values(fields)]);
   const recheck =
     payload.replay === true
       ? await verifyReplay(db, String(binding.scanId))

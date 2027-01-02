@@ -1,3 +1,4 @@
+import { engineInputSchema } from "./src/deep-scan/session-schema.js";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
@@ -27,14 +28,7 @@ export async function runCliDeepScan(): Promise<void> {
     const first = await lines[Symbol.asyncIterator]().next();
     if (first.done)
       throw new Error("Deep Scan engine input closed before startup.");
-    const input = JSON.parse(first.value) as {
-      scanId: string;
-      threadId: string;
-      model: string;
-      reasoningEffort?: string;
-      permissionProfile: unknown;
-      diagnosticsVersion?: number;
-    };
+    const input = engineInputSchema.parse(JSON.parse(first.value));
     scanId = input.scanId;
     const pluginRoot = PLUGIN_ROOT;
     process.chdir(pluginRoot);

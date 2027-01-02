@@ -9,12 +9,11 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { expect, test, mock } from "bun:test";
-import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import { initGitFixture } from "./git-fixture.js";
-import { captureCli } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { nodeCommand, runCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
@@ -33,47 +32,42 @@ async function bundledHistory(cwd: string, state: string, path = "") {
     runCommand(node, [cli, ...args, "--json"], {
       cwd,
       timeout: 30_000,
-      env: { PATH: path, CODEX_SECURITY_STATE_DIR: state },
+      env: {
+        PATH: path,
+        CODEX_SECURITY_STATE_DIR: state,
+        SystemRoot: process.env["SystemRoot"],
+      },
     });
 }
 
-test.skipIf(process.platform === "win32")(
-  "Node lists saved scans under an output root without creating absent state",
-  async () => {
-    await using dir = await scopedTemporaryDirectory("scan-list-");
-    const root = dir.path;
-    const state = join(root, "state");
-    const history = await bundledHistory(root, state);
-    const list = (...args: string[]) => history("scans", "list", ...args);
+test("Node lists saved scans under an output root without creating absent state", async () => {
+  await using dir = await scopedTemporaryDirectory("scan-list-");
+  const root = dir.path;
+  const state = join(root, "state");
+  const history = await bundledHistory(root, state);
+  const list = (...args: string[]) => history("scans", "list", ...args);
 
-    const empty = await list("--scan-root", ".");
-    expect(empty.status, empty.stderr).toBe(0);
-    expect(JSON.parse(empty.stdout)).toEqual({ scans: [] });
-    expect(existsSync(state)).toBe(false);
+  const empty = await list("--scan-root", ".");
+  expect(empty.status, empty.stderr).toBe(0);
+  expect(JSON.parse(empty.stdout)).toEqual({ scans: [] });
+  expect(existsSync(state)).toBe(false);
 
-    const repository = join(root, "repo");
-    const alias = join(root, "alias");
-    await mkdir(repository);
-    await symlink(repository, alias);
-    const command = seedAliasFindings(state, repository, alias);
-    await symlink(state, join(root, "outputs"));
-    const saved = await list("--scan-root", "outputs/alias");
-    expect(saved.status, saved.stderr).toBe(0);
-    const expected = await command([
-      "list-scans",
-      "--scan-root",
-      join(state, "alias"),
-    ]);
-    expect(expected["scans"]).toMatchObject([{ scanId: "alias" }]);
-    expect(JSON.parse(saved.stdout)).toEqual(expected);
+  const repository = join(root, "repo");
+  const alias = join(root, "alias");
+  await mkdir(repository);
+  await symlink(repository, alias, "junction");
+  seedAliasFindings(state, repository, alias);
+  await symlink(state, join(root, "outputs"), "junction");
+  const saved = await list("--scan-root", join("outputs", "alias"));
+  expect(saved.status, saved.stderr).toBe(0);
+  expect(JSON.parse(saved.stdout).scans).toMatchObject([{ scanId: "alias" }]);
 
-    const scoped = await list(repository, "--scan-root", state);
-    expect(scoped.status, scoped.stderr).toBe(0);
-    expect(JSON.parse(scoped.stdout).scans).toMatchObject([
-      { scanId: "canonical" },
-    ]);
-  },
-);
+  const scoped = await list(repository, "--scan-root", state);
+  expect(scoped.status, scoped.stderr).toBe(0);
+  expect(JSON.parse(scoped.stdout).scans).toMatchObject([
+    { scanId: "canonical" },
+  ]);
+});
 
 test.skipIf(process.platform !== "linux")(
   "Node reads findings through a state alias without confusing raw bytes with U+FFFD or following it into the checkout",
@@ -137,90 +131,79 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
-test.skipIf(process.platform !== "linux")(
-  "Node shows and triages findings for the current Git checkout",
-  async () => {
-    await using dir = await scopedTemporaryDirectory("scan-history-");
-    const root = dir.path;
-    const state = join(root, "state");
-    const repository = join(root, "repo");
-    const other = join(root, "other");
-    for (const target of [repository, other])
-      initGitFixture(target, { "source.ts": "const value = 1;\n" });
-    const [local] = await registerFixtureScans(
-      { CODEX_SECURITY_STATE_DIR: state, PATH: "/usr/bin" },
-      [
-        { target: repository, scanDir: join(root, "local-results") },
-        { target: other, scanDir: join(root, "other-results") },
-      ],
-    );
-    // Stop rerun at recipe lookup so the test never launches a scan.
-    const db = new Database(join(state, "workbench.sqlite3"));
-    try {
-      db.exec(
-        "UPDATE scans SET status = 'complete', completed_at = updated_at, recipe_json = NULL",
-      );
-    } finally {
-      db.close();
-    }
+test("Node shows and triages findings for the current Git checkout", async () => {
+  await using dir = await scopedTemporaryDirectory("scan-history-");
+  const root = dir.path;
+  const state = join(root, "state");
+  const repository = join(root, "repo");
+  const other = join(root, "other");
+  for (const target of [repository, other])
+    initGitFixture(target, { "src/extract.py": "pass\n" });
+  const environment = {
+    CODEX_SECURITY_STATE_DIR: state,
+    PATH: dirname(Bun.which("git")!),
+    SystemRoot: process.env["SystemRoot"],
+  };
+  const scans = await registerFixtureScans(environment, [
+    { target: repository, scanDir: join(root, "local-results") },
+    { target: other, scanDir: join(root, "other-results") },
+  ]);
+  const local = scans[0]!;
+  for (const { scanDir, scanId } of scans)
+    await copyRegisteredDraft(scanDir, scanId, { kind: "git_revision" });
+  await completeFixtureScans(environment, scans);
+  // Stop rerun at recipe lookup so the test never launches a scan.
+  {
+    using db = new Database(join(state, "workbench.sqlite3"));
+    db.exec("UPDATE scans SET recipe_json = NULL");
+  }
 
-    const history = await bundledHistory(repository, state, "/usr/bin");
-    const listed = await history("scans", "list");
-    expect(listed.status, listed.stderr).toBe(0);
-    expect(JSON.parse(listed.stdout).scans).toMatchObject([
-      { scanId: local!.scanId, targetPath: repository, recipeAvailable: false },
-    ]);
+  const history = await bundledHistory(repository, state, environment.PATH);
+  const listed = await history("scans", "list");
+  expect(listed.status, listed.stderr).toBe(0);
+  expect(JSON.parse(listed.stdout).scans).toMatchObject([
+    { scanId: local.scanId, targetPath: repository, recipeAvailable: false },
+  ]);
 
-    const shown = await history("scans", "show", local!.scanId.slice(0, 12));
-    expect(shown.status, shown.stderr).toBe(0);
-    expect(JSON.parse(shown.stdout)).toMatchObject({
-      scanId: local!.scanId,
-      targetPath: repository,
-      progress: { status: "complete" },
-      findings: [],
-    });
-
-    const findings = await history("findings", "list");
-    expect(findings.status, findings.stderr).toBe(0);
-    expect(JSON.parse(findings.stdout)).toMatchObject({
-      repository,
-      findings: [],
-    });
-
-    const evidence = new Database(join(state, "workbench.sqlite3"));
-    try {
-      evidence.exec(`INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
-        VALUES('finding','key','rule','anchor','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`);
-      evidence
-        .prepare(
-          `INSERT INTO finding_occurrences
-        (id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
-        VALUES ('review','finding',?,'title','summary','high','high','fix',
-          '{"rootCause":{"summary":"test"}}','2026-01-01T00:00:00Z')`,
-        )
-        .run(local!.scanId);
-    } finally {
-      evidence.close();
-    }
-    const decision = await history(
-      "findings",
-      "false-positive",
-      "review",
-      "--reason",
-      "Unreachable code",
-    );
-    expect(decision.status, decision.stderr).toBe(0);
-    expect(JSON.parse(decision.stdout).scan.findings[0].triage).toMatchObject({
+  const findings = await history("findings", "list");
+  expect(findings.status, findings.stderr).toBe(0);
+  const result = JSON.parse(findings.stdout);
+  expect(result).toMatchObject({
+    repository,
+    findings: [{ scanId: local.scanId }],
+  });
+  const { occurrenceId } = result.findings[0];
+  const decision = await history(
+    "findings",
+    "false-positive",
+    occurrenceId,
+    "--reason",
+    "Unreachable code",
+  );
+  expect(decision.status, decision.stderr).toBe(0);
+  const triaged = {
+    occurrenceId,
+    triage: {
       status: "closed",
       closeReason: "false_positive",
       note: "Unreachable code",
-    });
+    },
+  };
+  expect(JSON.parse(decision.stdout).scan.findings).toMatchObject([triaged]);
 
-    const rerun = await history("scans", "rerun");
-    expect(rerun.status, rerun.stderr).toBe(2);
-    expect(rerun.stderr).toContain("does not have a saved launch recipe");
-  },
-);
+  const shown = await history("scans", "show", local.scanId.slice(0, 12));
+  expect(shown.status, shown.stderr).toBe(0);
+  expect(JSON.parse(shown.stdout)).toMatchObject({
+    scanId: local.scanId,
+    targetPath: repository,
+    progress: { status: "complete" },
+    findings: [triaged],
+  });
+
+  const rerun = await history("scans", "rerun");
+  expect(rerun.status, rerun.stderr).toBe(2);
+  expect(rerun.stderr).toContain("does not have a saved launch recipe");
+});
 
 test.skipIf(process.platform !== "linux")(
   "Node matches empty Git scans, saves a batch via stdin, and reads the comparison",
@@ -329,18 +312,16 @@ test.skipIf(process.platform !== "win32")(
     const onWorkbench = mock(() => {
       return { scans: [] };
     });
-    const stderr = captureCli(main, "stderr");
 
-    expect(
-      await stderr.run(
-        ["scans", "list", "--scan-root", ambiguous],
-        dependencies({
-          currentDirectory: root,
-          onWorkbench,
-        }),
-      ),
-    ).toBe(2);
+    const { stderr } = await expectCliExit(
+      2,
+      ["scans", "list", "--scan-root", ambiguous],
+      dependencies({
+        currentDirectory: root,
+        onWorkbench,
+      }),
+    );
     expect(onWorkbench).toHaveBeenCalledTimes(0);
-    expect(stderr.text()).toContain("Windows-ambiguous components");
+    expect(stderr).toContain("Windows-ambiguous components");
   },
 );

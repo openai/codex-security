@@ -1,3 +1,5 @@
+import type { LabelCounts } from "./sastbench/scripts/record.mts";
+
 export interface AssertionContext {
   vars: Record<string, unknown>;
   test?: PromptfooTest;
@@ -69,36 +71,18 @@ export interface CalibrationCase {
   variants: CalibrationVariant[];
 }
 
-export interface SastLocation {
-  file: string;
-  line_start: number;
-  line_end: number;
-  function?: string;
-}
-
-export interface SastBenchRecord {
-  repo_name: string;
-  repo_url: string;
-  commit_hash: string;
-  ground_truth: string;
-  to_analyzer: {
-    vulnerability_type: string;
-    vulnerability_name: string;
-    description: string;
-    locations: SastLocation[];
-    commit_context: { repo: string; commit: string };
-    [key: string]: unknown;
-  };
-  metadata: { cwe_id?: string; languages?: string[]; [key: string]: unknown };
-}
+export type {
+  SastLocation,
+  SastBenchRecord,
+} from "./sastbench/scripts/record.mts";
 
 export interface DatasetExpectations {
   caseCount: number;
-  labelCounts: Record<string, number>;
+  labelCounts: LabelCounts;
 }
 
 export interface SampleSpec {
   profile: string;
   seed: string;
-  labelCounts: Record<string, number>;
+  labelCounts: LabelCounts;
 }

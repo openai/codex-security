@@ -1,16 +1,16 @@
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import type { Finding as CliFinding, FindingLocation, SeverityLevel } from '../../sdk/typescript/src/models.ts';
+import type { Finding as CliFinding, FindingLocation, SeverityLevel } from '../../plugins/codex-security/mcp-app/src/models.ts';
 import type { Target } from './targets.ts';
 import { asRecord, isRecord } from './json.ts';
 import { safeSourcePath, parseSarif } from './sarif.ts';
 
 export const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 } satisfies Record<SeverityLevel, number>;
 export type Severity = keyof typeof SEVERITY_RANK;
-export interface Finding extends Pick<CliFinding, 'title' | 'summary'>, Partial<Pick<FindingLocation, 'path' | 'startLine' | 'endLine'>> {
-  severity: Severity;
-}
+type Location = Required<Pick<FindingLocation, 'path' | 'startLine' | 'endLine'>>;
+export type Finding = Pick<CliFinding, 'title' | 'summary'> & {severity: Severity} &
+  (Location | Partial<Record<keyof Location, never>>);
 export interface ResultOptions extends Pick<Target, 'scannedSha' | 'diffBase' | 'publishable'> {
   stdout: string;
   resultsDirectory: string;
@@ -45,10 +45,11 @@ export interface ScanResults {
   sarifUploadReady: boolean;
 }
 
-const REPORT_FILES = new Set(['scan-manifest.json', 'findings.json', 'coverage.json', 'exports/results.sarif']);
+const REPORT_FILES = new Set(['scan-manifest.json', 'findings.json', 'coverage.json', 'exports/results.sarif'] as const);
+export type ReportName = Parameters<typeof REPORT_FILES.has>[0];
 
 /** Access only owned report files after the scanner exits; never follow links. */
-async function processReportFile(root: string, name: string, adapt?: (bytes: Buffer) => Buffer | undefined): Promise<Buffer> {
+async function processReportFile(root: string, name: ReportName, adapt?: (bytes: Buffer) => Buffer | undefined): Promise<Buffer> {
   if (!REPORT_FILES.has(name)) throw new Error('Unsupported report filename.');
   const absoluteRoot = resolve(root);
   if (await realpath(absoluteRoot) !== absoluteRoot) throw new Error('Report root must be canonical and cannot contain symlinks.');
@@ -64,8 +65,10 @@ async function processReportFile(root: string, name: string, adapt?: (bytes: Buf
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw new Error('Report must be a regular file without links.');
   const flags = constants.O_NOFOLLOW | constants.O_NONBLOCK;
   let writeDenied: Error | undefined;
-  const file = await open(path, flags | (adapt ? constants.O_RDWR : constants.O_RDONLY)).catch(error => {
-    if (!adapt || !['EACCES', 'EPERM', 'EROFS'].includes(error.code)) throw error;
+  const file = await open(path, flags | (adapt ? constants.O_RDWR : constants.O_RDONLY)).catch((error: unknown) => {
+    if (!adapt || !(error instanceof Error) || !('code' in error)) throw error;
+    const {code} = error;
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS') throw error;
     writeDenied = error;
     return open(path, flags | constants.O_RDONLY);
   });
@@ -91,7 +94,7 @@ async function processReportFile(root: string, name: string, adapt?: (bytes: Buf
   } finally { await file.close(); }
 }
 
-export function readReportFile(root: string, name: string) {
+export function readReportFile(root: string, name: ReportName) {
   return processReportFile(root, name);
 }
 

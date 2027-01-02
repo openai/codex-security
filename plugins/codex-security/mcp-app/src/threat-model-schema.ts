@@ -1,9 +1,12 @@
 import * as z from "zod/v4";
 
+const legacyTextList = z.array(z.string().min(1));
+
 export function threatModelSchemas(
-  textList: z.ZodArray<z.ZodString>,
-  content = textList.element,
-  scopeTextList = z.array(z.string().min(1)),
+  textList = legacyTextList,
+  // Authored Markdown follows the scan manifest's \S rule, including for drafts.
+  content = z.string().regex(/\S/u),
+  scopeTextList = legacyTextList,
 ) {
   const scope = z
     .looseObject({
@@ -22,20 +25,18 @@ export function threatModelSchemas(
       .enum(["generated", "provided", "reconciled", "recovered"])
       .optional(),
   });
+  const structured = z.looseObject({
+    summary: textList.element,
+    assets: textList.optional(),
+    trustBoundaries: textList.optional(),
+    attackerCapabilities: textList.optional(),
+    securityObjectives: textList.optional(),
+    assumptions: textList.optional(),
+  });
   const schema = z
-    .union([
-      z.looseObject({
-        summary: textList.element,
-        assets: textList.optional(),
-        trustBoundaries: textList.optional(),
-        attackerCapabilities: textList.optional(),
-        securityObjectives: textList.optional(),
-        assumptions: textList.optional(),
-      }),
-      markdown,
-    ])
+    .union([structured, markdown])
     .describe(
       "Retained threat-model content. Existing structured models remain supported; Markdown documents preserve their complete original body.",
     );
-  return { schema, markdown, scope };
+  return { schema, structured, markdown, scope };
 }

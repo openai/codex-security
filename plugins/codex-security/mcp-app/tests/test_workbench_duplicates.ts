@@ -4,18 +4,17 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DatabaseSync } from "node:sqlite";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { bundledMcpUrl, importSource } from "./import-module.ts";
 import { open } from "./workbench-database-fixture.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import { stringifyJson } from "../src/helpers/json.ts";
 import type * as Duplicates from "../src/workbench/duplicates.ts";
 
 const { findPotentialDuplicates, storeDedupeGroups, listDedupeGroups } =
   (await importSource("src/workbench/duplicates.ts")) as typeof Duplicates;
 
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 
 function finding(
   database: DatabaseSync,

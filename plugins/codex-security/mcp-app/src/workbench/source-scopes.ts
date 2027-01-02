@@ -10,7 +10,7 @@ import {
 import { parseJson } from "../helpers/json";
 import { decodePosixBytes } from "../helpers/posix-path";
 import { isRecord } from "../record";
-import { caseFold } from "./scan-text";
+import { folded } from "./scan-text";
 
 const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
@@ -48,10 +48,6 @@ export function safeSourcePath(target: string, path: string) {
   } catch {
     // A dangling or unreadable component cannot establish containment.
   }
-}
-
-function folded(name: string) {
-  return caseFold(name.normalize("NFD")).normalize("NFC");
 }
 
 type Entry = { name: string; kind: "file" | "directory" | "other"; id: string };

@@ -96,8 +96,7 @@ export interface SessionObservers {
 export function createMessageProjections() {
   return {
     unpaired: new Map<string, number>(),
-    progressIds: new Map<string, number>(),
-    progress: new Array<number>(),
+    progress: new Array<string>(),
     next: { native: 0, event: 0, response: 0 },
   };
 }
@@ -121,7 +120,7 @@ export class SessionUsage {
   nativeUsage: ScanTokenUsage | null = null;
   tokensUpdatedAt: string | null = null;
   accountRateLimits: Map<string, ScanAccountRateLimit> | null;
-  responseUsage: ScanTokenUsage | null = null;
+  responseUsage: ScanTokenUsage | null | undefined;
   responseIds = new Set<string>();
   eventPosition = 0;
   events?: SessionObservation<Record<string, unknown>>[];
@@ -130,11 +129,9 @@ export class SessionUsage {
   progress: SessionProgress[] = [];
   position = 0;
   completions: SessionCompletion[] = [];
-  latestWorkerProgress: OrderedProgress | null = null;
+  latestProgress: OrderedProgress | null = null;
   pendingWorkerProgress = new Map<number, OrderedProgress>();
   messages = createMessageProjections();
-  filesCompleted = 0;
-  filesTotal: number | null = null;
   prose = new Set<string>();
   reasoning: SessionReasoning | null = null;
   reasoningCount = 0;
@@ -206,7 +203,7 @@ export function readSessionEvent(
     return;
   }
   session.events?.push({ position: eventPosition, value: event });
-  const position = ++session.position;
+  session.position++;
   if (event["type"] === "token_usage_record") {
     const responseId = payload["response_id"];
     if (
@@ -224,6 +221,10 @@ export function readSessionEvent(
     // scoped to thread_id, unlike inherited legacy token_count snapshots.
     const total = tokenUsage(payload["thread_token_usage"]);
     const responses = session.responseUsage;
+    if (responses === null) {
+      session.nativeUsage = session.usage = null;
+      return;
+    }
     const recorded =
       total !== null && shouldReplaceUsage(responses, total)
         ? total
@@ -240,7 +241,7 @@ export function readSessionEvent(
   const primary = session.threadId === observers?.parent;
   const repository = primary ? undefined : observers?.repository;
   if (event["type"] === "response_item") {
-    readResponseProgress(session, payload);
+    if (observers?.progress) readResponseProgress(session, payload);
     if (primary) return;
     const aliases = observers?.aliases;
     const activityRepository =
@@ -340,67 +341,12 @@ export function readSessionEvent(
   )
     session.interrupted = true;
   if (primary && observers?.progress && payload["type"] === "item_completed") {
-    const item = nativeProgressItem(payload["item"]);
-    const signature = item?.signature;
-    const value = payload["item"];
-    const duplicateCompletion =
-      signature?.kind === "message" &&
-      repeatedMessageCompletion(session, signature.outputDigest, "native");
-    let completion: SessionCompletion | undefined;
-    if (
-      isRecord(value) &&
-      (value["type"] === "CommandExecution" ||
-        value["type"] === "AgentMessage") &&
-      !duplicateCompletion
-    ) {
-      completion = {
-        position,
-        item: signature ?? null,
-        kind: signature?.kind,
-      };
-      session.completions.push(completion);
-    }
-    if (item !== null) {
-      const duplicate =
-        item.signature.kind === "message" &&
-        repeatedMessageProjection(
-          session,
-          item.signature.outputDigest,
-          "native",
-          item.updates,
-        );
-      appendSessionProgress(
-        session,
-        item.updates,
-        duplicate ? "duplicate" : "completion",
-        completion,
-      );
-    }
+    readNativeProgress(session, payload["item"]);
     return;
   }
   if (payload["type"] === "agent_message") {
-    if (typeof payload["message"] === "string") {
-      const signature = progressSignature("message", payload["message"]);
-      const updates = scanProgressUpdatesFromText(payload["message"]);
-      const duplicate = repeatedMessageProjection(
-        session,
-        signature.outputDigest,
-        "event",
-        updates,
-      );
-      // Legacy rollouts persist the finalized message instead of the native
-      // item. It provides the same compact output signature for live matching.
-      if (
-        primary &&
-        observers?.progress &&
-        !repeatedMessageCompletion(session, signature.outputDigest, "event")
-      )
-        session.completions.push({
-          position,
-          item: signature,
-        });
-      if (!duplicate) appendSessionProgress(session, updates, "message");
-    }
+    if (observers?.progress && typeof payload["message"] === "string")
+      readMessageProgress(session, payload["message"], "event", primary);
     if (repository === undefined) return;
     session.reasoning = null;
     const activity = scanActivityFromSessionEvent(event, repository);
@@ -418,6 +364,7 @@ export function readSessionEvent(
   // A later legacy snapshot can correct earlier writes only if the native
   // record for those counters omitted them.
   const measured =
+    session.responseUsage !== null &&
     ownUsage !== null &&
     shouldReplaceUsage(session.usage, ownUsage) &&
     shouldReplaceUsage(session.nativeUsage, ownUsage, true);
@@ -585,59 +532,69 @@ export function isInventoryProgress(progress: ScanProgress): boolean {
 }
 
 function progressSignature(
-  kind: ProgressItem["kind"],
   text: string,
   command?: readonly string[],
 ): ProgressItem {
   const outputDigest = digest(text);
+  if (!command)
+    return {
+      kind: "message",
+      outputDigest,
+      persistedOutputDigest: outputDigest,
+    };
   return {
-    kind,
+    kind: "command",
     outputDigest,
-    persistedOutputDigest:
-      kind === "command"
-        ? persistedOutputDigest(text, outputDigest)
-        : outputDigest,
-    ...(command === undefined
-      ? {}
-      : { commandDigest: digest(JSON.stringify(command)) }),
+    persistedOutputDigest: persistedOutputDigest(text, outputDigest),
+    commandDigest: digest(JSON.stringify(command)),
   };
 }
 
-// Pair native and legacy completions even when neither contains progress.
-function repeatedMessageCompletion(
+function readMessageProgress(
   session: SessionUsage,
-  key: string,
+  text: string,
   projection: "native" | "event",
-): boolean {
+  primary: boolean,
+) {
+  const updates = scanProgressUpdatesFromText(text);
+  if (!primary && !updates.length) return;
+  const item = progressSignature(text);
+  const key = item.outputDigest;
+  if (updates.length) appendMessageProgress(session, key, projection, updates);
+  if (!primary) return;
+
+  // Pair native and legacy completions even when neither contains progress.
   // Positive balances count unmatched native copies, negative ones legacy.
   const { unpaired } = session.messages;
   const previous = unpaired.get(key) ?? 0;
   const balance = previous + (projection === "native" ? 1 : -1);
   if (balance === 0) unpaired.delete(key);
   else unpaired.set(key, balance);
-  return Math.abs(balance) < Math.abs(previous);
+  if (Math.abs(balance) > Math.abs(previous))
+    session.completions.push({ position: session.position, item });
 }
 
-function repeatedMessageProjection(
+function appendMessageProgress(
   session: SessionUsage,
   textDigest: string,
   projection: "native" | "event" | "response",
   updates: readonly ScanProgress[],
-): boolean {
-  if (updates.length === 0) return false;
+): void {
   // Multipart responses can recover progress absent from a native copy.
-  const key = `${textDigest}:${digest(JSON.stringify(updates))}`;
+  const id = digest(JSON.stringify([textDigest, updates]));
   // Copies arrive in order within each projection. Each cursor passes an
   // occurrence at most once, even when intervening copies were dropped.
-  const { progress, progressIds, next } = session.messages;
-  let id = progressIds.get(key);
-  if (id === undefined) {
-    id = progressIds.size;
-    progressIds.set(key, id);
-  }
+  const { progress, next } = session.messages;
   const index = progress.indexOf(id, next[projection]);
   next[projection] = index < 0 ? progress.push(id) : index + 1;
-  return index >= 0;
+  // Native duplicates still carry the parent completion's ordering evidence.
+  if (projection === "native") {
+    appendSessionProgress(
+      session,
+      updates,
+      index < 0 ? "completion" : "duplicate",
+    );
+  } else if (index < 0) appendSessionProgress(session, updates, "message");
 }
 
 export function streamedProgressItem(
@@ -646,7 +603,7 @@ export function streamedProgressItem(
   const item = event["item"];
   if (!isRecord(item)) return null;
   if (item["type"] === "agent_message" && typeof item["text"] === "string")
-    return progressSignature("message", item["text"]);
+    return progressSignature(item["text"]);
   if (
     item["type"] !== "command_execution" ||
     typeof item["aggregated_output"] !== "string" ||
@@ -656,54 +613,66 @@ export function streamedProgressItem(
   const command = splitCommand(item["command"]);
   return command === null
     ? null
-    : progressSignature("command", item["aggregated_output"], command);
+    : progressSignature(item["aggregated_output"], command);
 }
 
-function nativeProgressItem(value: unknown) {
-  if (!isRecord(value)) return null;
-  let kind: ProgressItem["kind"];
-  let text: string;
-  let command: string[] | undefined;
-  if (value["type"] === "AgentMessage" && Array.isArray(value["content"])) {
-    kind = "message";
-    text = sessionContentText(value["content"], ["Text"], "");
-  } else if (
-    value["type"] === "CommandExecution" &&
-    typeof value["aggregated_output"] === "string" &&
-    Array.isArray(value["command"]) &&
-    value["command"].every((arg): arg is string => typeof arg === "string")
-  ) {
-    kind = "command";
-    text = value["aggregated_output"];
-    command = value["command"];
-  } else return null;
-  let progressText = text;
-  if (kind === "command") {
-    const bytes = Buffer.from(text);
-    // Native UTF-8 boundary adjustment can shorten each fragment by up to
-    // three bytes. An earlier literal sentinel is ordinary command output.
-    const gap = bytes.indexOf(
-      PERSISTED_OUTPUT_GAP,
-      PERSISTED_COMMAND_PREFIX_BYTES - 3,
-    );
-    const suffixBytes = bytes.length - gap - PERSISTED_OUTPUT_GAP_BYTES;
-    if (
-      gap !== -1 &&
-      gap <= PERSISTED_COMMAND_PREFIX_BYTES &&
-      suffixBytes >= PERSISTED_COMMAND_SUFFIX_BYTES - 3 &&
-      suffixBytes <= PERSISTED_COMMAND_SUFFIX_BYTES
-    ) {
-      // Complete original prefix lines have known fence state. The gap inserts
-      // its own newline, so the partial prefix line and tail remain unproven.
-      // Literal text at these exact boundaries is indistinguishable on disk.
-      const prefix = bytes.subarray(0, gap).toString("utf8");
-      progressText = prefix.slice(0, prefix.lastIndexOf("\n") + 1);
+function readNativeProgress(session: SessionUsage, value: unknown) {
+  if (!isRecord(value)) return;
+  if (value["type"] === "AgentMessage") {
+    if (Array.isArray(value["content"])) {
+      const text = sessionContentText(value["content"], ["Text"], "");
+      return readMessageProgress(session, text, "native", true);
     }
+  } else if (value["type"] === "CommandExecution") {
+    const text = value["aggregated_output"];
+    const command = value["command"];
+    if (
+      typeof text === "string" &&
+      Array.isArray(command) &&
+      command.every((arg): arg is string => typeof arg === "string")
+    ) {
+      const item = progressSignature(text, command);
+      const updates = scanProgressUpdatesFromText(commandProgressText(text));
+      session.completions.push({
+        position: session.position,
+        item,
+        kind: "command",
+        lastCommandProgress: appendSessionProgress(
+          session,
+          updates,
+          "completion",
+        ),
+      });
+      return;
+    }
+  } else return;
+  // Recognized but unreadable items still occupy a completion slot.
+  session.completions.push({ position: session.position, item: null });
+}
+
+function commandProgressText(text: string): string {
+  if (!text.includes(PERSISTED_OUTPUT_GAP)) return text;
+  const bytes = Buffer.from(text);
+  // Native UTF-8 boundary adjustment can shorten each fragment by up to
+  // three bytes. An earlier literal sentinel is ordinary command output.
+  const gap = bytes.indexOf(
+    PERSISTED_OUTPUT_GAP,
+    PERSISTED_COMMAND_PREFIX_BYTES - 3,
+  );
+  const suffixBytes = bytes.length - gap - PERSISTED_OUTPUT_GAP_BYTES;
+  if (
+    gap !== -1 &&
+    gap <= PERSISTED_COMMAND_PREFIX_BYTES &&
+    suffixBytes >= PERSISTED_COMMAND_SUFFIX_BYTES - 3 &&
+    suffixBytes <= PERSISTED_COMMAND_SUFFIX_BYTES
+  ) {
+    // Complete original prefix lines have known fence state. The gap inserts
+    // its own newline, so the partial prefix line and tail remain unproven.
+    // Literal text at these exact boundaries is indistinguishable on disk.
+    const prefix = bytes.subarray(0, gap).toString("utf8");
+    return prefix.slice(0, prefix.lastIndexOf("\n") + 1);
   }
-  return {
-    signature: progressSignature(kind, text, command),
-    updates: scanProgressUpdatesFromText(progressText),
-  };
+  return text;
 }
 
 export function progressItemKey(item: ProgressItem, persisted = false): string {
@@ -721,13 +690,11 @@ function appendSessionProgress(
   session: SessionUsage,
   updates: readonly ScanProgress[],
   kind: SessionProgress["kind"],
-  completion?: SessionCompletion,
-): void {
-  for (const [markerIndex, update] of updates.entries()) {
-    const saved = { update, position: session.position, markerIndex, kind };
-    session.progress.push(saved);
-    if (completion?.kind === "command") completion.lastCommandProgress = saved;
-  }
+): SessionProgress | undefined {
+  const { position, progress } = session;
+  for (const [markerIndex, update] of updates.entries())
+    progress.push({ update, position, markerIndex, kind });
+  return updates.length ? progress.at(-1) : undefined;
 }
 
 function isToolOutput(type: unknown): boolean {
@@ -745,15 +712,13 @@ function readResponseProgress(
   if (payload["type"] === "message" && payload["role"] === "assistant") {
     const content = payload["content"];
     if (!Array.isArray(content)) return;
+    const updates = scanProgressUpdatesFromText(sessionContentText(content));
+    if (!updates.length) return;
     const message = content
       .filter(isRecord)
       .map((part) => (typeof part["text"] === "string" ? part["text"] : ""))
       .join("");
-    const updates = scanProgressUpdatesFromText(sessionContentText(content));
-    if (
-      !repeatedMessageProjection(session, digest(message), "response", updates)
-    )
-      appendSessionProgress(session, updates, "message");
+    appendMessageProgress(session, digest(message), "response", updates);
     return;
   }
   if (!isToolOutput(payload["type"]) || payload["status"] === "failed") return;

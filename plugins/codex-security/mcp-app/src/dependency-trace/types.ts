@@ -39,6 +39,8 @@ export interface RuleExecution {
   taintIntrafile: boolean;
 }
 
+export type ReplayExecution = Pick<RuleExecution, "id" | "config">;
+
 interface RuleProvenance {
   ruleExecutionId?: string;
   nativeRuleId?: string;

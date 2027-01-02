@@ -9,7 +9,6 @@ import {
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parse, stringify } from "smol-toml";
-import { main } from "../src/cli.js";
 import {
   mergedCodexConfig,
   resolveCodexProfile,
@@ -22,7 +21,7 @@ import {
 } from "../src/provider-profile.js";
 import { codexSecurityCredentialHome, runWorkbench } from "../src/runtime.js";
 import { dependencies } from "./cli-fixtures.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
 import {
@@ -58,8 +57,8 @@ async function replayOverrides(
   scanId = "saved",
 ) {
   let replay: JsonObject | undefined;
-  const { runCli, stderr } = createCliTest(main);
-  const status = await runCli(
+  await expectCliExit(
+    0,
     ["scans", command, scanId, "--json"],
     dependencies({
       currentDirectory: repository,
@@ -70,7 +69,6 @@ async function replayOverrides(
       },
     }),
   );
-  expect(status, stderr.text()).toBe(0);
   expect(replay).toBeDefined();
   return replay!;
 }
@@ -81,7 +79,7 @@ const lostReply = "Synthetic reply lost after commit";
 test.each([
   ["canceled before launch", "available", false, "interrupted"],
   ["rejected endpoint", "available", false, /scan not found/i],
-  ["lost reply", "available", true, lostReply],
+  ["lost reply", "legacy history", true, lostReply],
   ["lost reply", "empty", true, lostReply],
   ["lost reply", "unavailable", true, lostReply],
   ["lost reply", "malformed", true, lostReply],
@@ -167,7 +165,11 @@ test.each([
             ];
           if (boundary === "canceled before launch") controller.abort();
           // Older workbenches assign their own IDs and require a history lookup.
-          if (receiptLookup === "unavailable" || receiptLookup === "malformed")
+          if (
+            receiptLookup === "legacy history" ||
+            receiptLookup === "unavailable" ||
+            receiptLookup === "malformed"
+          )
             input = JSON.stringify({
               ...JSON.parse(input!),
               scanId: undefined,
@@ -203,6 +205,9 @@ test.each([
       scanId,
     ]);
     expect(recipe).toEqual(submitted);
+
+    // Exercise a real CLI reload once for the retained recipe and private file.
+    if (boundary !== "model failure") return;
     await setProfile(7);
     const overrides = await replayOverrides(
       "rerun",
