@@ -537,8 +537,7 @@ async function runCampaign(
     ),
     knowledgeBaseSnapshot: knowledgeByMode[task.mode]?.snapshot,
   });
-  const pending: MultiscanTask[] = [];
-  const rejectedCompleted = new Set<string>();
+  const pending: { task: MultiscanTask; rejectedAttempt?: number }[] = [];
   let completed = 0;
   let policyFailed = false;
   const warnings: NonNullable<MultiscanResult["warnings"]> = [];
@@ -572,7 +571,7 @@ async function runCampaign(
     }
     const receipt = history?.scan;
     if (!receipt) {
-      pending.push(task);
+      pending.push({ task });
       continue;
     }
     const { attempt } = receipt;
@@ -589,8 +588,7 @@ async function runCampaign(
       );
     const rejected = moved || !receipt.matches;
     if (rejected || !receipt.completed || knowledgeByMode[task.mode]?.failure) {
-      if (rejected) rejectedCompleted.add(artifactOutput);
-      pending.push(task);
+      pending.push({ task, rejectedAttempt: rejected ? attempt : undefined });
       continue;
     }
     const emitWarnings = (messages: string[]) => {
@@ -604,8 +602,7 @@ async function runCampaign(
       (warning) => emitWarnings([warning]),
     );
     if (!saved?.review) {
-      rejectedCompleted.add(artifactOutput);
-      pending.push(task);
+      pending.push({ task, rejectedAttempt: attempt });
       continue;
     }
     if (receipt.warnings.length) emitWarnings(receipt.warnings);
@@ -671,8 +668,9 @@ async function runCampaign(
   ): Promise<void> => {
     for (;;) {
       options.signal?.throwIfAborted();
-      const task = pending[next++];
-      if (task === undefined) return;
+      const row = pending[next++];
+      if (!row) return;
+      const { task } = row;
       const knowledge = knowledgeByMode[task.mode];
       const scanSettings = options.scanOptionsByMode?.[task.mode];
       const scoped = isScoped(task, options);
@@ -713,7 +711,7 @@ async function runCampaign(
             if (retry === 0 && recoveryAttempt > 0) {
               resumeDir = attemptPath(recoveryAttempt);
               if (
-                rejectedCompleted.has(resumeDir) ||
+                row.rejectedAttempt === recoveryAttempt ||
                 !(await lstat(resumeDir).catch(nullIfMissingFile))
               )
                 resumeDir = undefined;
