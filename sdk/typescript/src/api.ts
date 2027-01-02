@@ -3480,7 +3480,7 @@ export class CodexSecurity {
         const stopped = asRecord(completion["scan"]);
         notifyScanLifecycle(options, stopped);
         notifyCompletionWarnings(options, completion, undefined);
-        const limit = asRecord(resumeRegistration["recipe"])?.["maxCostUsd"];
+        const limit = savedRecipe?.["maxCostUsd"];
         const cost = recoveredScanCost.safeParse(stopped?.["cost"]).data;
         if (
           typeof limit !== "number" ||
@@ -4734,13 +4734,19 @@ export class CodexSecurity {
           runPostScan = null;
         }
       }
-      // End a resumed Deep Scan only if cleanup confirms incomplete usage
-      // under its saved limit. Failed reads and recovery-only limits can retry.
+      // The workbench can report partial usage instead of throwing on a
+      // failed read. Keep those scans resumable even after the final recheck.
+      const warnings = snapshot?.measurement.warnings;
+      const lostUsage =
+        savedLimitUnverified &&
+        snapshot?.cost === null &&
+        !warnings?.includes("codex_state_unavailable") &&
+        !warnings?.includes("rollout_unavailable");
       if (
         activeScan !== null &&
         (options.resumeScanId === undefined ||
           releaseStandardScan !== undefined ||
-          (savedLimitUnverified && snapshot?.cost === null))
+          lostUsage)
       ) {
         if (validationInput && customValidation.status !== "complete") {
           await writeCustomValidationStatus(validationInput, {

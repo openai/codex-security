@@ -1976,6 +1976,32 @@ test("a saved cost limit that cannot be verified leaves a resumed Deep Scan fail
   expect(await f.scanCommand("list-findings")).toEqual(retained);
 });
 
+test("a temporary usage index outage leaves a budgeted Deep Scan resumable", async () => {
+  const f = await interruptedScan({ settings: { maxCostUsd: 6 } });
+  indexSession(f);
+  const index = join(f.codexHome, "state_5.sqlite");
+  const result = await f.resume(
+    resumeTurn(f, async () => {
+      await appendRecord(f.sessionPath, {
+        ...legacyUsageRecord(ownedSdkUsage),
+        timestamp: new Date().toISOString(),
+      });
+      await finishDiscovery(f, true);
+      await rename(index, index + ".offline");
+      return completed(f);
+    }),
+  );
+  expect(result.code).toBe(2);
+  expect(result.error).toContain("Could not verify");
+  await rename(index + ".offline", index);
+  const retry = await f.resume(resumeTurn(f, async () => completed(f)));
+  expect(retry.code, retry.error).toBe(0);
+  expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "complete" },
+    findingCount: 1,
+  });
+});
+
 test("a recovery cost limit that cannot be verified leaves a resumed Deep Scan running", async () => {
   const f = await interruptedScan({ bulk: true });
   const flags = ["--max-total-cost", "10", "--max-attempts", "1"];

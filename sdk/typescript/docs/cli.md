@@ -3707,7 +3707,8 @@ limit failure without starting another model turn.
 
 If token usage is still incomplete after the resumed Deep Scan rechecks its
 saved `--max-cost`, it saves the findings, marks the scan failed and exits
-with code 2. A limit supplied only for bulk recovery leaves the scan resumable.
+with code 2. If the usage index or session log is unavailable, or the limit
+applies only to bulk recovery, the scan stays resumable.
 
 Knowledge-bearing scans save their extracted documents in
 the private `.scan-knowledge.json` continuation file beside the scan artifacts.
