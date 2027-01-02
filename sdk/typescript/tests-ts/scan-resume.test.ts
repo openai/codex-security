@@ -14,6 +14,7 @@ import {
   basicUsage,
   legacyUsageRecord,
   appendRecord,
+  ownedSdkUsage,
 } from "./support/usage-rollout.js";
 import { icacls } from "./support/windows-acl.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -352,6 +353,22 @@ function resumeDependencies(
         ...overrides,
       }),
   };
+}
+
+function indexSession(f: Scan) {
+  using sessions = new Database(join(f.codexHome, "state_5.sqlite"));
+  sessions.run(
+    "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, created_at INTEGER)",
+  );
+  sessions.run(
+    "CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT)",
+  );
+  sessions.run("INSERT INTO threads VALUES (?, ?, ?, ?)", [
+    f.threadId,
+    f.sessionPath,
+    f.scanDir,
+    Math.floor(Date.now() / 1000),
+  ]);
 }
 
 async function finishDiscovery(f: Scan, keepFinding = false) {
@@ -1914,6 +1931,134 @@ test("bulk Deep resume stages campaign knowledge after its source is removed", a
   });
 });
 
+async function resumeWithLostUsage(f: Scan, ...flags: string[]) {
+  indexSession(f);
+  const append = (row: object) =>
+    appendRecord(f.sessionPath, {
+      timestamp: new Date().toISOString(),
+      ...row,
+    });
+  const turn = (type: string, turn_id: string) =>
+    append({ type: "event_msg", payload: { type, turn_id } });
+  // The interrupted turn has no end and no final usage.
+  await turn("task_started", "interrupted");
+  const { code, error } = await f.resume(
+    resumeTurn(f, async () => {
+      await turn("task_started", "resumed");
+      await append(legacyUsageRecord(ownedSdkUsage));
+      await turn("task_complete", "resumed");
+      await finishDiscovery(f, true);
+      return completed(f);
+    }),
+    ...flags,
+  );
+  expect(code, error).toBe(2);
+  expect(error).toContain("Could not verify the requested scan cost limit");
+  return (await f.scanCommand("get-scan"))["scan"];
+}
+
+test("a saved cost limit that cannot be verified leaves a resumed Deep Scan failed", async () => {
+  const f = await interruptedScan({ settings: { maxCostUsd: 6 } });
+  expect(await resumeWithLostUsage(f)).toMatchObject({
+    progress: { status: "failed" },
+    findingCount: 1,
+  });
+  const retained = await f.scanCommand("list-findings");
+  expect(retained["findingsPage"]).toMatchObject({
+    total: 1,
+    findings: [
+      { findingId: expect.any(String), occurrenceId: expect.any(String) },
+    ],
+  });
+  const retry = await f.resume(noLaunch(f));
+  expect(JSON.parse(retry.output).code).toBe("SCAN_RESUME_UNAVAILABLE");
+  await f.scanCommand("recover-scan-results");
+  expect(await f.scanCommand("list-findings")).toEqual(retained);
+});
+
+test.each(["index", "thread", "rollout"])(
+  "a temporary usage %s outage leaves a budgeted Deep Scan resumable",
+  async (source) => {
+    const f = await interruptedScan({ settings: { maxCostUsd: 6 } });
+    indexSession(f);
+    const index = join(f.codexHome, "state_5.sqlite");
+    const file = source === "rollout" ? f.sessionPath : index;
+    const result = await f.resume(
+      resumeTurn(f, async () => {
+        await appendRecord(f.sessionPath, {
+          ...legacyUsageRecord(ownedSdkUsage),
+          timestamp: new Date().toISOString(),
+        });
+        await finishDiscovery(f, true);
+        await rename(file, file + ".offline");
+        if (source === "thread") {
+          indexSession(f);
+          using db = new Database(index);
+          db.run("DELETE FROM threads");
+        }
+        return completed(f);
+      }),
+    );
+    expect(result.code).toBe(2);
+    expect(result.error).toContain("Could not verify");
+    if (source === "thread") await rm(index);
+    await rename(file + ".offline", file);
+    const retry = await f.resume(resumeTurn(f, async () => completed(f)));
+    expect(retry.code, retry.error).toBe(0);
+    expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
+      progress: { status: "complete" },
+      findingCount: 1,
+    });
+  },
+);
+
+test("a recovery cost limit that cannot be verified leaves a resumed Deep Scan running", async () => {
+  const f = await interruptedScan({ bulk: true });
+  const flags = ["--max-total-cost", "10", "--max-attempts", "1"];
+  const scan = await resumeWithLostUsage(f, ...flags);
+  expect(scan).toMatchObject({
+    progress: { status: "running" },
+    findingCount: 0,
+  });
+});
+
+test.each([
+  { staleReads: 1, code: 0, status: "complete", findingCount: 1 },
+  { staleReads: 2, code: 2, status: "running", findingCount: 0 },
+])(
+  "a resumed Deep Scan with $staleReads stale usage reads stays $status",
+  async ({ staleReads, code, status, findingCount }) => {
+    const f = await interruptedScan({ settings: { maxCostUsd: 6 } });
+    let readsAfterReview: number | undefined;
+    const deps = resumeDependencies(
+      f,
+      () =>
+        resumingCodex(f.threadId, async () => {
+          await finishDiscovery(f, true);
+          readsAfterReview = 0;
+          return completed(f);
+        }),
+      {},
+      {
+        runWorkbench: async (options, args, input) => {
+          if (args[0] !== "read-scan-usage")
+            return runWorkbench(options, args, input);
+          if (readsAfterReview === undefined) return measuredScanUsage(0, 0, 0);
+          return ++readsAfterReview <= staleReads
+            ? measuredScanUsage(1, 0, 1)
+            : measuredScanUsage(10, 2, 3, 1);
+        },
+      },
+    );
+    const result = await f.resume(deps);
+    expect(result.code, result.error).toBe(code);
+    expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+      progress: { status },
+      findingCount,
+    });
+  },
+);
+
 test("missing session logs leave the scan running without exposing the output directory", async () => {
   const f = await interruptedScan();
   await rm(f.sessionPath);
@@ -2019,21 +2164,7 @@ test.each([false, true])(
         ...(increaseLimit && { scanRequestMaxCostUsd: 6 }),
       },
     });
-    {
-      using sessions = new Database(join(f.codexHome, "state_5.sqlite"));
-      sessions.run(
-        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, created_at INTEGER)",
-      );
-      sessions.run(
-        "CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT)",
-      );
-      sessions.run("INSERT INTO threads VALUES (?, ?, ?, ?)", [
-        f.threadId,
-        f.sessionPath,
-        f.scanDir,
-        Math.floor(Date.now() / 1000),
-      ]);
-    }
+    indexSession(f);
     if (increaseLimit) {
       await f.savedState("set-scan-cost-limit", { maxCostUsd: 12 });
       await f.scanCommand("set-scan-cost-limit", "--max-cost-usd", "18");

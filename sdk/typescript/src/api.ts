@@ -2360,6 +2360,7 @@ export class CodexSecurity {
     let validationThreadId: string | undefined;
     let nativeTurnFailure: string | undefined;
     let scanTurnStatus: "in_progress" | "completed" | "failed" | null = null;
+    let savedLimitUnverified = false;
     let finishBudgetRecovery:
       ((saved: unknown, usage: unknown) => Promise<void>) | undefined;
     let preparedTargetWarnings: unknown;
@@ -3183,11 +3184,11 @@ export class CodexSecurity {
           : registration["threadId"];
       const pendingBudgetStop =
         resumeRegistration?.["pendingBudgetStop"] === true;
+      const savedRecipe = asRecord(resumeRegistration?.["recipe"]);
       if (options.resumeScanId !== undefined) {
-        const savedRecipe = registration["recipe"];
         if (
           scanId !== options.resumeScanId ||
-          !isRecord(savedRecipe) ||
+          !savedRecipe ||
           savedRecipe["repository"] !== repo ||
           (savedRecipe["mode"] !== undefined && savedRecipe["mode"] !== mode) ||
           typeof resumeThreadId !== "string" ||
@@ -4335,7 +4336,7 @@ export class CodexSecurity {
             customValidation.status = "complete";
           }
           budgetAbortController.abort();
-          const snapshot = await tracker.stop(usage).catch((error: unknown) => {
+          const trackingFailed = (error: unknown) => {
             if (options.maxCostUsd !== undefined) {
               runPostScan = null;
               throw error;
@@ -4344,8 +4345,20 @@ export class CodexSecurity {
             // The parent receipt cannot establish a total across workers.
             // The tracker retains the observed subtotal in its measurement.
             return { usage: null, cost: null, measurement: latestMeasurement };
-          });
+          };
+          let snapshot = await tracker.stop(usage).catch(trackingFailed);
           throwIfAborted(signal, scanDir);
+          // A lagging usage index can catch up with the final receipt.
+          if (
+            mode === "deep" &&
+            maxCostUsd !== undefined &&
+            snapshot.cost === null &&
+            savedRecipe?.["maxCostUsd"] !== undefined
+          ) {
+            snapshot = await tracker.refresh().catch(trackingFailed);
+            throwIfAborted(signal, scanDir);
+            savedLimitUnverified = snapshot.cost === null;
+          }
           if (maxCostUsd !== undefined && snapshot.cost === null) {
             runPostScan = null;
             throw new IncompleteScanError(
@@ -4721,11 +4734,21 @@ export class CodexSecurity {
           runPostScan = null;
         }
       }
-      // A resumed Deep Scan persists its own terminal status.
+      // The workbench can report partial usage instead of throwing on a
+      // failed read. Keep those scans resumable even after the final recheck.
+      const warnings = snapshot?.measurement.warnings;
+      const lostUsage =
+        savedLimitUnverified &&
+        snapshot?.cost === null &&
+        !warnings?.includes("codex_state_unavailable") &&
+        !warnings?.includes("scan_root_unavailable") &&
+        !warnings?.includes("scan_thread_unavailable") &&
+        !warnings?.includes("rollout_unavailable");
       if (
         activeScan !== null &&
         (options.resumeScanId === undefined ||
-          releaseStandardScan !== undefined)
+          releaseStandardScan !== undefined ||
+          lostUsage)
       ) {
         if (validationInput && customValidation.status !== "complete") {
           await writeCustomValidationStatus(validationInput, {
