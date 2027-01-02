@@ -9,7 +9,10 @@ import {
   normalizeSemgrepSarif,
   readSemgrepFindings,
 } from "../src/semgrep-findings.js";
-import { localReportFixture } from "./external-findings-local-helpers.js";
+import {
+  localReportFixture,
+  withSarifRepositories,
+} from "./external-findings-local-helpers.js";
 import {
   semgrepJson,
   semgrepSarif,
@@ -23,6 +26,8 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const repositoryUrl = "https://github.com/example/project";
 const formats = ["JSON", "SARIF"] as const;
+const sarifWithRepositories = (urls: string[]) =>
+  withSarifRepositories(semgrepSarif(), urls);
 
 const loginPlaceholder = "requires login";
 function jsonPair(line: number) {
@@ -208,21 +213,83 @@ test.each(formats)(
   },
 );
 
-function sarifWithRepositories(urls: string[]) {
-  const input = semgrepSarif();
-  return {
-    ...input,
-    runs: [
-      {
-        ...input.runs[0],
-        versionControlProvenance: urls.map((repositoryUri, index) => ({
-          repositoryUri,
-          branch: index === 0 ? "main" : "release",
-        })),
-      },
-    ] satisfies [unknown],
-  };
-}
+test("an Azure SSH preview preserves Unicode names and literal .git over HTTPS", async () => {
+  const source = "https://dev.azure.com/example/Café/_git/repo";
+  const url = new URL(source).href;
+  await using fixture = await checkout(source);
+  const setRemote = (remote: string) =>
+    fixture.git("remote", "set-url", "origin", remote);
+  setRemote("git@ssh.dev.azure.com:v3/example/Café/repo");
+  await fixture.writeJson(semgrepJson());
+  const preview = await fixture.prepare();
+  expect(preview.matchesRepositoryRemote).toBe(true);
+
+  setRemote(url + ".git");
+  await expect(preview.import()).rejects.toThrow("does not match");
+  expect(await fixture.read()).toEqual([]);
+  setRemote(url);
+  expect((await (await fixture.prepare()).import()).counts.created).toBe(1);
+});
+
+test.each([
+  ["repo", "repo.git"],
+  ["repo.git", "repo"],
+] as const)(
+  "checks the declaration and retained SARIF provenance for Azure SSH repository %s",
+  async (name, other) => {
+    const base = "https://dev.azure.com/example/project/_git/";
+    const ssh = "git@ssh.dev.azure.com:v3/example/project/";
+    await using fixture = await localReportFixture("report.sarif", {
+      provider: "semgrep",
+      sourceKey: "project",
+    });
+    const options = { sourceRepositoryUrl: base + name };
+    const wrong = { sourceRepositoryUrl: base + other };
+    const normalize = (repo: string) =>
+      normalizeSemgrepSarif(sarifWithRepositories([base + repo]), options);
+    const { prepareNormalized: prepare } = fixture;
+    const mapping = (repo: string) => ({
+      sourceRepositories: [{ url: base + repo }],
+    });
+    const mismatch = "does not match";
+    const exact = normalize(name);
+    await fixture.writeJson(sarifWithRepositories([base + name]));
+    expect((await fixture.prepare(options)).matchesRepositoryRemote).toBe(
+      false,
+    );
+    await expect(fixture.prepare(wrong)).rejects.toThrow(mismatch);
+    await expect(prepare(exact, wrong)).rejects.toThrow(mismatch);
+    fixture.git("remote", "add", "origin", ssh + name);
+    expect((await prepare(exact, options)).matchesRepositoryRemote).toBe(true);
+    await expect(prepare(exact, wrong)).rejects.toThrow(mismatch);
+    const conflict = normalize(other);
+    await expect(prepare(conflict, options)).rejects.toThrow(mismatch);
+    await expect(prepare(conflict)).rejects.toThrow(mismatch);
+    const projected = normalize(other);
+    delete projected.findings[0]!.evidence.details;
+    await expect(prepare(projected, mapping(name))).rejects.toThrow(mismatch);
+    const input = sarifWithRepositories([base + name]);
+    await fixture.writeJson({
+      ...input,
+      runs: [{ ...input.runs[0], results: [] }],
+    });
+    await expect(fixture.prepare(wrong)).rejects.toThrow(mismatch);
+
+    // A second remote cannot make two different declarations consistent.
+    fixture.git("remote", "add", "second", ssh + other);
+    await fixture.writeJson(input);
+    await expect(fixture.prepare(wrong)).rejects.toThrow(mismatch);
+    await expect(prepare(conflict, mapping(other))).rejects.toThrow(mismatch);
+    const projection = "https://ssh.dev.azure.com:0443/v3/example/project/";
+    const repository = conflict.findings[0]!.evidence.details!.repository!;
+    repository.url = projection + name;
+    await expect(prepare(conflict, mapping(other))).rejects.toThrow(mismatch);
+    repository.url = projection + other;
+    expect(
+      (await prepare(conflict, mapping(other))).matchesRepositoryRemote,
+    ).toBe(true);
+  },
+);
 
 test("a private SARIF capture needs independent provenance for the second case-distinct reference", async () => {
   const sourceRepositoryUrl = "https://git.example.test/team/project";

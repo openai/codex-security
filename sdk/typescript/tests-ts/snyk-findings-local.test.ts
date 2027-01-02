@@ -1,6 +1,14 @@
-import { normalizeSnykSarif, readSnykFindings } from "../src/snyk-findings.js";
+import {
+  normalizeSnykFindingsExport,
+  normalizeSnykSarif,
+  readSnykFindings,
+} from "../src/snyk-findings.js";
 import { expect, test } from "bun:test";
-import { localReportFixture } from "./external-findings-local-helpers.js";
+import {
+  azure,
+  localReportFixture,
+  withSarifRepositories,
+} from "./external-findings-local-helpers.js";
 import {
   snykJson,
   snykPluginExport,
@@ -196,6 +204,90 @@ test("Snyk checks clean reports and every project against the local checkout", a
     { ...clean, path: project + "#release" },
   ]);
   expect((await fixture.prepare()).preview.findings).toHaveLength(1);
+});
+
+test("Snyk checks Azure repositories in SARIF and plugin exports against each remote", async () => {
+  const { url, remote } = azure;
+  await using fixture = await checkout(remote);
+  const { prepareNormalized: replay } = fixture;
+  const report = (...urls: string[]) =>
+    withSarifRepositories(snykSarif(), urls);
+  const mapping = { sourceRepositories: [{ url }] };
+  const prepare = (...urls: string[]) =>
+    replay(normalizeSnykSarif(report(...urls)), mapping);
+  await expect(prepare(url + ".git")).rejects.toThrow(
+    "does not match the normalized finding source",
+  );
+  for (const claim of [
+    other,
+    "https://dev.azure.com:8443/example/project/_git/repo",
+  ])
+    await expect(prepare(claim)).rejects.toThrow("does not match");
+
+  const plugin = snykPluginExport();
+  plugin.collection.target.repository = remote;
+  await fixture.writeJson(plugin);
+  expect(
+    (await fixture.prepare({ sourceRepositoryUrl: url }))
+      .matchesRepositoryRemote,
+  ).toBe(true);
+  const readerPlugin = {
+    ...normalizeSnykFindingsExport(plugin),
+    sourceRepositoryUrl: url,
+  };
+  const projection = {
+    kind: "sast" as const,
+    repository: {
+      url: "https://ssh.dev.azure.com:0443/v3/example/project/repo",
+    },
+  };
+  readerPlugin.findings[0]!.evidence.details = projection;
+  expect((await replay(readerPlugin)).matchesRepositoryRemote).toBe(true);
+  const preparePlugin = () =>
+    replay(normalizeSnykFindingsExport(plugin), mapping);
+  for (const claim of [
+    "ssh://git@ssh.dev.azure.com/v3/example/project/repo.git",
+    remote + ".git",
+  ]) {
+    plugin.collection.target.repository = claim;
+    await fixture.writeJson(plugin);
+    await expect(fixture.prepare()).rejects.toThrow("does not match");
+    await expect(preparePlugin()).rejects.toThrow("does not match");
+  }
+  const projected = normalizeSnykFindingsExport(plugin);
+  projected.findings[0]!.evidence.details = projection;
+  await expect(replay(projected)).rejects.toThrow("does not match");
+  plugin.findings = [];
+  plugin.collection.scans[0]!.issueCount = 0;
+  await expect(preparePlugin()).rejects.toThrow("does not match");
+  const empty = normalizeSnykFindingsExport(plugin);
+  empty.report = { collection: { scanner: "custom" } };
+  expect((await replay(empty, mapping)).preview.report).toEqual(empty.report);
+  await fixture.writeJson(report(url, remote + ".git"));
+  await expect(fixture.prepare()).rejects.toThrow("does not match");
+  fixture.git("remote", "add", "second", remote + "-second");
+  expect((await prepare(url, url + "-second")).matchesRepositoryRemote).toBe(
+    true,
+  );
+  fixture.git("remote", "set-url", "second", remote + ".git");
+  expect((await prepare(url, url + ".git")).matchesRepositoryRemote).toBe(true);
+  const mixed = normalizeSnykSarif(report(url + ".git", url));
+  for (const row of [projected, mixed])
+    row.findings[0]!.evidence.details = { kind: "sast", repository: { url } };
+  expect((await replay(mixed)).matchesRepositoryRemote).toBe(true);
+  await expect(replay(projected)).rejects.toThrow("does not match");
+  const reader = {
+    ...normalizeSnykSarif(report(url + ".git")),
+    sourceRepositoryUrl: url,
+  };
+  await expect(replay(reader)).rejects.toThrow(
+    "does not match the normalized finding source",
+  );
+  fixture.git("remote", "set-url", "second", project);
+  expect(
+    (await prepare(url, "git@github.com:example/project.git"))
+      .matchesRepositoryRemote,
+  ).toBe(true);
 });
 
 test("a Snyk plugin export requires its original SSH port", async () => {

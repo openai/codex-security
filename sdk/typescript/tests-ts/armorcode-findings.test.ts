@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import { normalizeArmorCodeFindings } from "../src/armorcode-findings.js";
-import { localReportFixture } from "./external-findings-local-helpers.js";
+import {
+  azure,
+  localReportFixture,
+} from "./external-findings-local-helpers.js";
 import {
   createPublicationFixture,
   options,
@@ -110,6 +113,13 @@ test("ArmorCode checks every repository field against the checkout", async () =>
     preview.findings[0]!.evidence.source_data = row;
     await expect(fixture.prepareNormalized(preview)).rejects.toThrow(mismatch);
   }
+  const { url, remote } = azure;
+  fixture.git("remote", "set-url", "origin", remote);
+  fixture.git("remote", "add", "second", remote + ".git");
+  await fixture.writeJson([
+    { ...sast, sourceRepositoryUrl: url, repositoryUrl: url + ".git" },
+  ]);
+  await expect(fixture.prepare()).rejects.toThrow("does not match");
 });
 
 const cloud = createPublicationFixture();

@@ -1328,6 +1328,54 @@ describe("local normalized scanner findings", () => {
     },
   );
 
+  test.each([
+    ["git@ssh.dev.azure.com:", "repo", "repo.git"],
+    ["ssh://git@ssh.dev.azure.com/", "repo.git", "repo"],
+  ] as const)(
+    "matches Azure Repos remote %s with exact repository name %s",
+    async (prefix, name, other) => {
+      const sshPath = "v3/example/My%20Project/" + name;
+      const { match } = await fixture({ remote: prefix + sshPath });
+      const path = "/example/My%20Project/_git/";
+      const url = "https://dev.azure.com" + path;
+      const result = await match(
+        url + name,
+        "https://dev.azure.com:443" + path + name,
+        "https://dev.azure.com:0443" + path + name,
+        "https://ssh.dev.azure.com/" + sshPath,
+      );
+      expect(result.matchesRepositoryRemote).toBe(true);
+      await expect(match(url + other)).rejects.toThrow(mismatch);
+      await expect(
+        match(url + name, prefix + "v3/example/My%20Project/" + other),
+      ).rejects.toThrow("does not match");
+      await expect(match(url + name + "-other")).rejects.toThrow(mismatch);
+      await expect(
+        match("https://dev.azure.com:8443" + path + name),
+      ).rejects.toThrow(mismatch);
+    },
+  );
+
+  test.each([
+    "https://ssh.dev.azure.com/v3/example/project/repo",
+    "ftp://ssh.dev.azure.com/v3/example/project/repo",
+    "git://ssh.dev.azure.com/v3/example/project/repo",
+    "other@ssh.dev.azure.com:v3/example/project/repo",
+    "ssh://git@ssh.dev.azure.com:2222/v3/example/project/repo",
+    "ssh://git@ssh.dev.azure.com/v3/example/project/other/../repo",
+    "ssh://git@ssh.dev.azure.com/v3/example/project/repo?other",
+    "git@ssh.dev.azure.com:v3/example/project/repo#other",
+  ])("rejects %s as an Azure Repos SSH alias", async (remote) => {
+    await expect(
+      requireMatchingRepository(".", source.provider, {
+        environment: {},
+        protectedRoot: [],
+        sources: [{ url: "https://dev.azure.com/example/project/_git/repo" }],
+        fetchRemotes: [{ name: "origin", url: remote }],
+      }),
+    ).rejects.toThrow(mismatch);
+  });
+
   test("matches all fetch URLs after local and global Git rewrites", async () => {
     const { git, match } = await fixture({
       remote: "gh:example/project.git",

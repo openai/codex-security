@@ -45,6 +45,11 @@ codex-security publish findings "$semgrep_report" --to local --repository . \
   --source-key example/project/main --dry-run --format json
 ```
 
+For a local Azure Repos checkout with the SSH remote
+`git@ssh.dev.azure.com:v3/org/project/repo`, use
+`https://dev.azure.com/org/project/_git/repo` as the source URL. Include
+`.git` only if it is part of the Azure repository name.
+
 Check the findings, exclusions and source URL. If the preview has no accepted
 findings, verify the URL against the checkout's Git remote yourself. Keep the
 same URL and key when you [save locally or publish to Cloud](README.md#save-or-publish-and-verify).

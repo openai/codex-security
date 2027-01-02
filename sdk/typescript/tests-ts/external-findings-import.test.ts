@@ -11,12 +11,15 @@ import {
   listLocalExternalImports,
   prepareNormalizedLocalImport,
 } from "../src/external-findings-local.js";
+import { readExternalFindings } from "../src/external-findings-read.js";
 import { runWorkbench } from "../src/runtime.js";
 import { readWizSelection } from "../src/wiz-findings.js";
 import {
+  azure,
   expectLookupCancellation,
   localFindingsFixture,
   localReportFixture,
+  withSarifRepositories,
 } from "./external-findings-local-helpers.js";
 import { importedAlert } from "./support/github-import-fixtures.js";
 
@@ -523,6 +526,109 @@ test("inventory provenance survives named and normalized findings, while JSONL n
   );
   expect((await hints.import()).counts.unchanged).toBe(3);
   expect(await f.read()).toEqual(initial);
+});
+
+test.each(["endor", "wiz"] as const)(
+  "%s retains every Azure repository claim across file and normalized imports",
+  async (provider) => {
+    const { url, remote } = azure;
+    const source = { ...selection, provider };
+    await using f = await localReportFixture("report.json", source, { remote });
+    const enterprise = "https://git.example.test/Example/Project";
+    const write = (...urls: string[]) =>
+      f.writeJson(
+        provider === "endor"
+          ? withSarifRepositories(endorSarif(), urls)
+          : urls.map((cloudProviderURL, i) => ({
+              ...packageRecord,
+              id: packageRecord.id + i,
+              vulnerableAsset: {
+                ...packageRecord.vulnerableAsset,
+                cloudProviderURL,
+                cloudPlatform:
+                  cloudProviderURL === enterprise ? "GITHUB" : undefined,
+              },
+            })),
+      );
+    const replay = async () => {
+      const { findings } = await readExternalFindings(f.file, source, "local");
+      return f.prepareNormalized(findings, { sourceRepositories: [{ url }] });
+    };
+    await write(url + "2");
+    await expect(replay()).rejects.toThrow("does not match");
+    const ssh = "ssh://git@ssh.dev.azure.com/v3/example/project/repo";
+    await write(url, ssh);
+    expect((await f.prepare()).matchesRepositoryRemote).toBe(true);
+    await write(url, ssh + ".git");
+    await expect(f.prepare()).rejects.toThrow("does not match");
+
+    f.git("remote", "add", "sibling", remote + ".git");
+    await write(url + ".git");
+    const { findings } = await readExternalFindings(f.file, source, "local");
+    findings.findings[0]!.evidence.details = {
+      kind: "sast",
+      repository: { url },
+    };
+    await expect(f.prepareNormalized(findings)).rejects.toThrow(
+      "does not match",
+    );
+    if (provider === "wiz") {
+      await f.writeJson(findings.findings);
+      await expect(f.prepare()).rejects.toThrow("does not match");
+      await write(url, enterprise);
+      const github = "git@git.example.test:example/";
+      f.git("remote", "add", "github", github + "project.git");
+      expect((await f.prepare()).matchesRepositoryRemote).toBe(true);
+      expect((await replay()).matchesRepositoryRemote).toBe(true);
+      f.git("remote", "set-url", "github", github + "other.git");
+      await expect(f.prepare()).rejects.toThrow("does not match");
+      await expect(replay()).rejects.toThrow("does not match");
+    }
+  },
+);
+
+test("Wiz inventory and replay keep the literal Azure repository name", async () => {
+  const { url, remote } = azure;
+  await using f = await report(remote);
+  const id = "repository";
+  const finding = { id: "sast", name: "Example", severity: "HIGH" };
+  for (const platform of ["AZURE_DEVOPS", "GITHUB"]) {
+    const nodes = [url, url + ".git"].map((url) => ({
+      platform,
+      repository: { id, url },
+    }));
+    await f.writeJson({
+      sastFindings: { nodes: [{ ...finding, repository: { id } }] },
+      versionControlResources: { nodes },
+    });
+    await expect(f.prepare()).rejects.toThrow("conflicting URLs");
+  }
+
+  const repository = { id, url: url + ".git" };
+  await f.writeJson({
+    sastFindings: { nodes: [{ ...finding, repository }] },
+  });
+  const { findings } = await readWizSelection(f.file, "local");
+  const row = findings.findings[0]!;
+  row.evidence.details!.repository!.url = url;
+  await f.writeJson(row);
+  await expect(f.prepare()).rejects.toThrow("does not match");
+  const replay = () =>
+    f.prepareNormalized(findings, { sourceRepositories: [{ url }] });
+  delete row.evidence.details;
+  await expect(replay()).rejects.toThrow("does not match");
+
+  f.git("remote", "add", "sibling", remote + ".git");
+  const asset = { type: "REPOSITORY_BRANCH", cloudProviderURL: url };
+  row.evidence.source_data!["vulnerableAsset"] = asset;
+  row.evidence.details = { kind: "sast", repository: { url } };
+  await expect(f.prepareNormalized(findings)).rejects.toThrow("does not match");
+  row.evidence.details.scanner_origin = "CxSAST";
+  await expect(f.prepareNormalized(findings)).rejects.toThrow("does not match");
+  delete row.evidence.details;
+  await expect(replay()).rejects.toThrow("does not match");
+  asset.cloudProviderURL = repository.url;
+  expect((await replay()).matchesRepositoryRemote).toBe(true);
 });
 
 test("unbound vendor files honor the declared source checkout", async () => {

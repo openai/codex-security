@@ -8,7 +8,10 @@ import type {
 } from "../src/external-findings.js";
 import type { Provider } from "../src/external-import-models.js";
 import { normalizeSemgrepPlatformFindings } from "../src/semgrep-platform-findings.js";
-import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import {
+  azure,
+  localFindingsFixture,
+} from "./external-findings-local-helpers.js";
 
 const source = "https://github.com/example/project";
 const other = source + "-other";
@@ -198,6 +201,26 @@ test("a projected Checkmarx row under Wiz retains the report and original asset 
     check([anchor, retained("wiz-row", other)], source),
   ).rejects.toThrow(/does not match/);
   await check([sdk("sdk-row"), retained("wiz-row", other)], source);
+});
+
+test("an independent Azure alias preserves a projected Checkmarx row's strict SSH path", async () => {
+  const url = "https://git.example.test/team/My%20Repo";
+  const remote = "git@git.example.test:team/My Repo";
+  await using selection = await selectionFixture(remote);
+  const strict = sdk(projectedId, {
+    source_data: {
+      vulnerableAsset: { type: "REPOSITORY_BRANCH", cloudProviderURL: url },
+    },
+    details: { kind: "sast", repository: { url } },
+  });
+  const ordinary = sdk("azure", {
+    details: { kind: "sast", repository: { url: azure.url } },
+  });
+  selection.git("remote", "add", "azure", azure.remote);
+  const check = () => selection.check([strict, ordinary], { provider: "wiz" });
+  await check();
+  selection.git("remote", "set-url", "origin", encodeURI(remote));
+  await expect(check()).rejects.toThrow(mismatchedRemote);
 });
 
 test("a projected Checkmarx report must match a hosted Semgrep project even with both Git remotes", async () => {
