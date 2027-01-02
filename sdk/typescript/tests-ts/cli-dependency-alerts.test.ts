@@ -3,9 +3,9 @@ import { zipSync } from "fflate";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { main } from "../src/cli.js";
-import { dependencySarif } from "../src/dependency-tools.js";
 import { installedPackages } from "../src/installed-packages.js";
 import { MAX_ZIP_ENTRY_SIZE } from "../src/runtime.js";
+import { readScanLeadInputs } from "../src/scan-leads.js";
 import { dependencies } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
@@ -347,28 +347,24 @@ test("dependency alerts reports an OSV outage instead of an empty report", async
   expect(stderr.text()).toContain("OSV advisories for npm (HTTP 503)");
 });
 
-test("dependency alerts SARIF carries advisory severity in level and rules", async () => {
+test("dependency SARIF ranks aliases per result and shares the highest score per rule", async () => {
   await using tmp = await scopedTemporaryDirectory("dependency-sarif-");
+  const names = ["alpha", "beta", "low", "moderate", "medium", "unknown"];
+  const version = "1.0.0";
   await writeJson(join(tmp.path, "package-lock.json"), {
-    packages: {
-      "node_modules/critpkg": { version: "1.0.0" },
-      "node_modules/lowpkg": { version: "2.0.0" },
-      "node_modules/modpkg": { version: "3.0.0" },
-      "node_modules/alpha": { version: "1.0.0" },
-      "node_modules/beta": { version: "1.0.0" },
-    },
+    packages: Object.fromEntries(
+      names.map((name) => [`node_modules/${name}`, { version }]),
+    ),
   });
+  const shared = "CVE-2099-7777";
   const advisory = (
     id: string,
     name: string,
-    version: string,
-    severity: string | undefined,
-    alias: string,
+    severity?: string,
+    alias?: string,
   ) => ({
     id,
-    aliases: [alias],
-    summary: `${name} issue`,
-    ...(severity && { database_specific: { severity } }),
+    aliases: alias ? [alias] : [],
     affected: [
       {
         package: { name, ecosystem: "npm" },
@@ -380,73 +376,45 @@ test("dependency alerts SARIF carries advisory severity in level and rules", asy
   const deps = dependencies({ currentDirectory: tmp.path });
   deps.requestLeadData = async () =>
     osvArchive(
-      advisory("GHSA-crit", "critpkg", "1.0.0", "CRITICAL", "CVE-2099-0001"),
-      advisory("GHSA-lowx", "lowpkg", "2.0.0", "LOW", "CVE-2099-0002"),
-      advisory("GHSA-modx", "modpkg", "3.0.0", "MODERATE", "CVE-2099-0003"),
-      advisory("GHSA-bbbb", "beta", "1.0.0", undefined, "CVE-2099-7777"),
-      advisory("GHSA-aaaa", "alpha", "1.0.0", "CRITICAL", "CVE-2099-7777"),
+      advisory("GHSA-a", "alpha", undefined, shared),
+      advisory("GHSA-b", "beta", "LOW", shared),
+      advisory("GHSA-c", "beta", "critical", shared),
+      advisory("GHSA-d", "low", "LOW"),
+      advisory("GHSA-e", "moderate", "MODERATE"),
+      advisory("GHSA-f", "medium", "MEDIUM"),
+      advisory("GHSA-g", "unknown"),
     );
   const { runCli, stdout, stderr } = createCliTest(main);
   expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
-  const run = JSON.parse(stdout.text()).runs[0];
-  const byPackage = new Map<string, any>(
-    run.results.map((result: any) => [result.properties.package, result]),
-  );
-  expect(byPackage.get("npm:critpkg").level).toBe("error");
-  expect(byPackage.get("npm:lowpkg").level).toBe("note");
-  expect(byPackage.get("npm:modpkg").level).toBe("warning");
-  // Unrated severity keeps the SARIF default level explicitly.
-  expect(byPackage.get("npm:beta").level).toBe("warning");
-  const rules = new Map<string, any>(
-    run.tool.driver.rules.map((rule: any) => [rule.id, rule]),
-  );
-  expect(rules.get("CVE-2099-0001").properties["security-severity"]).toBe(
-    "9.5",
-  );
-  expect(rules.get("CVE-2099-0002").properties["security-severity"]).toBe("2");
-  expect(rules.get("CVE-2099-0003").properties["security-severity"]).toBe("5");
-  // Same CVE on two packages: one shared rule at the highest score, while
-  // per-result levels stay their own. security-severity is a rule property,
-  // so score-based consumers will show beta at the shared rule's score even
-  // though its own level is warning.
-  expect(rules.get("CVE-2099-7777").properties["security-severity"]).toBe(
-    "9.5",
-  );
-  const alpha = byPackage.get("npm:alpha");
-  const beta = byPackage.get("npm:beta");
-  expect(alpha.ruleIndex).toBe(beta.ruleIndex);
-  expect(run.tool.driver.rules[alpha.ruleIndex].id).toBe("CVE-2099-7777");
-  expect(alpha.partialFingerprints).toBeUndefined();
-  expect(rules.get("CVE-2099-7777").fullDescription.text).toContain(
-    "CVE-2099-7777",
-  );
-  expect(rules.get("CVE-2099-7777").help.text).toContain("CVE-2099-7777");
-  // Custom properties are unchanged for the leads re-feed parser.
-  expect(alpha.properties.advisories[0].affected[0].severity).toBe("CRITICAL");
-});
+  const { results, tool } = JSON.parse(stdout.text()).runs[0];
+  expect(tool.driver.rules).toHaveLength(5);
+  const rankings = [];
+  for (const { ruleId, ruleIndex, level, properties } of results) {
+    const rule = tool.driver.rules[ruleIndex];
+    expect(rule.id).toBe(ruleId);
+    rankings.push([
+      properties.package,
+      ruleId,
+      level,
+      rule.properties["security-severity"],
+    ]);
+    if (properties.package === "npm:beta")
+      expect(properties.advisories).toMatchObject([
+        { id: "GHSA-b", affected: [{ severity: "LOW" }] },
+        { id: "GHSA-c", affected: [{ severity: "CRITICAL" }] },
+      ]);
+  }
+  expect(rankings.sort()).toEqual([
+    ["npm:alpha", shared, "warning", "9.5"],
+    ["npm:beta", shared, "error", "9.5"],
+    ["npm:low", "GHSA-d", "note", "2"],
+    ["npm:medium", "GHSA-f", "warning", "5"],
+    ["npm:moderate", "GHSA-e", "warning", "5"],
+    ["npm:unknown", "GHSA-g", "warning", undefined],
+  ]);
 
-test("dependency SARIF raises a shared rule score when the unscored result comes first", () => {
-  // Alert order through the CLI is package-sorted, so exercise the
-  // score-raising branch directly: unscored beta before CRITICAL alpha.
-  const sarif = dependencySarif([
-    {
-      ruleId: "CVE-2099-7777",
-      severity: "UNRATED",
-      message: { text: "beta issue" },
-      properties: { package: "npm:beta", advisories: [] },
-    },
-    {
-      ruleId: "CVE-2099-7777",
-      severity: "CRITICAL",
-      message: { text: "alpha issue" },
-      properties: { package: "npm:alpha", advisories: [] },
-    },
-  ]);
-  const run = sarif.runs[0]!;
-  expect(run.tool.driver.rules).toHaveLength(1);
-  expect(run.tool.driver.rules[0]!.properties["security-severity"]).toBe("9.5");
-  expect(run.results.map((result) => result.level)).toEqual([
-    "warning",
-    "error",
-  ]);
+  const file = join(tmp.path, "alerts.sarif");
+  await writeFile(file, stdout.text());
+  const { inputs } = await readScanLeadInputs([file], tmp.path);
+  expect(inputs[0]?.alerts).toBe(6);
 });

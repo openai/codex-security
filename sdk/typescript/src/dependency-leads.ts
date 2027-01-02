@@ -1,6 +1,8 @@
 import { unzipSync } from "fflate";
 import { fromBufferPromise } from "yauzl";
 import type { z } from "zod";
+import { sarifSeverity } from "./artifact-format.js";
+import { FailureSeveritySchema } from "./scan-settings.js";
 import { isExternalSource } from "./dependency-sources.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import {
@@ -157,6 +159,13 @@ async function* fetchAdvisories(
 }
 
 type ResolvedPackage = InstalledPackage & { source: string };
+
+export function advisorySeverity(value: string) {
+  const level = value === "MODERATE" ? "medium" : value.toLowerCase();
+  return FailureSeveritySchema.validate(level)
+    ? sarifSeverity[level]
+    : { level: "warning", score: 0 };
+}
 
 export interface DependencyAlert<T extends InstalledPackage = ResolvedPackage> {
   ruleId: string;
@@ -326,15 +335,14 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
         ids.find((id) => id.startsWith("CVE-")) ??
         ids.find((id) => id.startsWith("GHSA-")) ??
         advisories[0]!.id;
-      // Alias records can disagree on severity; the alert carries the highest
-      // so SARIF level/score never understates a grouped advisory.
-      const severityRank = (value: string) =>
-        ["UNRATED", "LOW", "MODERATE", "MEDIUM", "HIGH", "CRITICAL"].indexOf(
-          value,
-        );
-      const severity = advisories
-        .flatMap((advisory) => advisory.affected.map((entry) => entry.severity))
-        .sort((a, b) => severityRank(b) - severityRank(a))[0]!;
+      let severity = "UNRATED";
+      for (const { affected } of advisories)
+        for (const entry of affected)
+          if (
+            advisorySeverity(entry.severity).score >
+            advisorySeverity(severity).score
+          )
+            severity = entry.severity;
       alerts.push({
         ruleId,
         ids,

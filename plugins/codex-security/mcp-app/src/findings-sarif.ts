@@ -4,7 +4,8 @@ import {
   explicitCandidateId,
   primaryLocation,
 } from "./contract-values.js";
-import type { Finding, SeverityLevel } from "./models.js";
+import type { Finding } from "./models.js";
+import { sarifSeverity } from "./artifact-format.js";
 import type { loadSealedContract } from "./sealed-contract.js";
 import { compareCodePoints } from "./helpers/json.js";
 import { sarifSourceHashes } from "./sarif-source.js";
@@ -13,16 +14,6 @@ import { evidenceRows, snippets } from "./finding-evidence.js";
 import { leadReviewWarning } from "./report-leads";
 import { findingSummary, sarifLeads } from "./lead-citations.js";
 
-const severityDefaults: Record<
-  SeverityLevel,
-  { level: string; score: number }
-> = {
-  critical: { level: "error", score: 9.5 },
-  high: { level: "error", score: 8 },
-  medium: { level: "warning", score: 5 },
-  low: { level: "note", score: 2 },
-  informational: { level: "note", score: 0 },
-};
 const acronyms = new Set(
   "api csrf html http id rce sql ssrf url xml xss".split(" "),
 );
@@ -46,7 +37,7 @@ function ruleScore(findings: Finding[]) {
   // GitHub uses one numeric score string for all findings of a rule.
   let max = 0;
   for (const { severity } of findings) {
-    const score = severity.score ?? severityDefaults[severity.level].score;
+    const score = severity.score ?? sarifSeverity[severity.level].score;
     max = Math.max(max, score);
   }
   return max > 0 ? String(max) : undefined;
@@ -202,7 +193,7 @@ function result(
   return {
     ruleId: finding.ruleId,
     ruleIndex,
-    level: severityDefaults[finding.severity.level].level,
+    level: sarifSeverity[finding.severity.level].level,
     message: message(finding),
     locations: locations(finding),
     partialFingerprints: {

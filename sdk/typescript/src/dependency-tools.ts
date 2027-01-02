@@ -5,6 +5,7 @@ import Papa from "papaparse";
 import { z } from "zod";
 import { portableRelativePath } from "./contract-values.js";
 import {
+  advisorySeverity,
   matchDependencies,
   sarifAlternative,
   type DependencyAlert,
@@ -295,17 +296,6 @@ export async function readSource(
   }
 }
 
-// SARIF consumers read level and the rule's security-severity score, not
-// custom properties, so advisory severity must reach both. Scores mirror the
-// findings SARIF defaults; UNRATED/unknown stays warning with no score.
-const sarifSeverity: Record<string, { level: string; score?: string }> = {
-  CRITICAL: { level: "error", score: "9.5" },
-  HIGH: { level: "error", score: "8" },
-  MODERATE: { level: "warning", score: "5" },
-  MEDIUM: { level: "warning", score: "5" },
-  LOW: { level: "note", score: "2" },
-};
-
 export function dependencySarif(
   results: (Pick<
     DependencyAlert,
@@ -313,62 +303,33 @@ export function dependencySarif(
   > & { locations?: unknown[] })[],
   warnings: string[] = [],
 ) {
-  // One rule per advisory id; its score is the highest severity any result
-  // for that id carries, while each result's level stays its own. Because
-  // security-severity is a rule property, consumers that rank by score alone
-  // will show every result for a shared advisory at that highest score.
-  const rules: {
-    id: string;
-    shortDescription: { text: string };
-    fullDescription: { text: string };
-    help: { text: string };
-    properties: { tags: string[]; "security-severity"?: string };
-  }[] = [];
-  const ruleIndex = new Map<string, number>();
-  for (const { ruleId, severity } of results) {
-    const score = sarifSeverity[severity]?.score;
-    const existing = ruleIndex.get(ruleId);
-    if (existing === undefined) {
-      ruleIndex.set(ruleId, rules.length);
-      rules.push({
-        id: ruleId,
-        shortDescription: { text: ruleId },
-        fullDescription: {
-          text: `A dependency matches advisory ${ruleId}.`,
-        },
-        help: {
-          text: `See the result for affected package and advisory details for ${ruleId}.`,
-        },
-        properties: {
-          tags: ["security"],
-          ...(score && { "security-severity": score }),
-        },
-      });
-    } else if (
-      score &&
-      Number(score) >
-        Number(rules[existing]!.properties["security-severity"] ?? 0)
-    ) {
-      rules[existing]!.properties["security-severity"] = score;
-    }
-  }
+  // Each result keeps its own level. One rule can cover several packages.
+  const rules = new Map<string, { index: number; score: number }>();
+  const alerts = results.map(({ severity, ...result }) => {
+    const { level, score } = advisorySeverity(severity);
+    const rule = rules.get(result.ruleId) ?? { index: rules.size, score: 0 };
+    rule.score = Math.max(rule.score, score);
+    rules.set(result.ruleId, rule);
+    return { ...result, ruleIndex: rule.index, level };
+  });
+  const descriptors = Array.from(rules, ([id, { score }]) => ({
+    id,
+    shortDescription: { text: id },
+    fullDescription: { text: `A dependency matches advisory ${id}.` },
+    help: {
+      text: `See the result for affected package and advisory details for ${id}.`,
+    },
+    properties: {
+      tags: ["security"],
+      "security-severity": score ? String(score) : undefined,
+    },
+  }));
   return {
     version: "2.1.0",
     runs: [
       {
-        tool: {
-          driver: { name: "OSV", ...(rules.length && { rules }) },
-        },
-        results: results.map(
-          ({ ruleId, message, properties, severity, locations }) => ({
-            ruleId,
-            ruleIndex: ruleIndex.get(ruleId)!,
-            level: sarifSeverity[severity]?.level ?? "warning",
-            message,
-            properties,
-            ...(locations && { locations }),
-          }),
-        ),
+        tool: { driver: { name: "OSV", rules: descriptors } },
+        results: alerts,
         ...(warnings.length > 0 && {
           invocations: [
             {
