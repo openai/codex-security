@@ -34,7 +34,7 @@ const { inspectTarget } = await importSource(
 const { targetBinding } = await importSource(
   "src/workbench/workspace-setup.ts",
 );
-const { repositoryScope } = await importSource(
+const { repositoryScope, setupTools } = await importSource(
   "src/workbench/repository-scope.ts",
 );
 const linux = { skip: process.platform !== "linux" };
@@ -532,21 +532,37 @@ test(
 );
 
 test(
-  "a deleted checkout behind a moved parent does not hide another checkout's scans",
+  "Git discovery restricts unreadable peers but accepts a deleted checkout behind a moved parent",
   { skip: process.platform === "win32" },
   async (t) => {
     const { dir, root, init } = await checkout(t);
-    const { record, list } = registration(t);
+    const { db, record, list, scope } = registration(t);
     const parent = join(dir, "projects");
     const peer = init("projects/peer").root;
     record(root, "first");
     record(peer, "second");
-
-    rmSync(peer, { recursive: true });
-    renameSync(parent, parent + "-moved");
-    symlinkSync(parent + "-moved", parent);
+    symlinkSync(gitPath, join(dir, "git"));
+    t.after(replaceEnvironment({ PATH: dir + ":/usr/bin" }));
     delete process.env.CODEX_SECURITY_GIT;
+    assert.equal(scope(root)?.checkout?.git, join(dir, "git"));
+
+    // A link loop also stops the root user, unlike missing permissions.
+    renameSync(parent, parent + "-moved");
+    symlinkSync(parent, parent);
     assert.deepEqual(list(root), ["first"]);
+    assert.equal(scope(root)?.checkout?.git, gitPath);
+    assert.deepEqual(list(peer), []);
+    assert.equal(setupTools(peer, db).git, "");
+    record(root, "third");
+    assert.deepEqual(list(root), ["first", "third"]);
+    process.env.PATH = dir;
+    assert.deepEqual(list(root), []);
+
+    // A missing checkout under a resolvable parent still has a known boundary.
+    unlinkSync(parent);
+    symlinkSync(parent + "-moved", parent);
+    rmSync(peer, { recursive: true });
+    assert.deepEqual(list(root), ["first", "third"]);
   },
 );
 

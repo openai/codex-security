@@ -94,7 +94,7 @@ function historyTools(
 ) {
   const configured = process.env.CODEX_SECURITY_GIT;
   if (configured === "") return;
-  const systemOnly =
+  let systemOnly =
     configured === undefined && targets.some((target) => target.root === null);
   const savedRoots = !database
     ? new Set<string>()
@@ -126,21 +126,28 @@ function historyTools(
   paths.add(requested);
   for (const path of paths) {
     if (resolve(path) !== path) return;
-    // A file may now block a saved path below a checkout root.
-    const canonical = canonicalScanRoot(path, true);
-    if (configured === undefined && savedRoots.has(path))
-      savedRoots.add(canonical);
-    for (const spelling of new Set([path, canonical])) {
-      if (!spelling.isWellFormed()) return;
-      if (
-        !statSync(spelling, { throwIfNoEntry: false })?.isDirectory() &&
-        ![...ancestors(spelling)].some((parent) => savedRoots.has(parent))
-      )
-        return;
-      for (const root of checkoutBoundaries(spelling)) {
-        if (!root.isWellFormed()) return;
-        roots.add(root);
+    try {
+      // A file may now block a saved path below a checkout root.
+      const canonical = canonicalScanRoot(path, true);
+      if (configured === undefined && savedRoots.has(path))
+        savedRoots.add(canonical);
+      for (const spelling of new Set([path, canonical])) {
+        if (!spelling.isWellFormed()) return;
+        if (
+          !statSync(spelling, { throwIfNoEntry: false })?.isDirectory() &&
+          ![...ancestors(spelling)].some((parent) => savedRoots.has(parent))
+        )
+          return;
+        for (const root of checkoutBoundaries(spelling)) {
+          if (!root.isWellFormed()) return;
+          roots.add(root);
+        }
       }
+    } catch (error) {
+      if (path === requested || !(error instanceof Error && "syscall" in error))
+        throw error;
+      // The boundaries of a checkout that can no longer be read are unknown.
+      systemOnly = true;
     }
   }
   return repositoryTools(roots, true, systemOnly);

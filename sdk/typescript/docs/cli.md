@@ -3622,9 +3622,11 @@ filters recorded artifact paths; it does not import another directory's scans.
 
 The workbench records the outer checkout directory when it registers a target.
 A later nested checkout cannot make tools from that directory eligible for
-automatic discovery. When an older saved target lacks a recorded checkout
-directory, set `CODEX_SECURITY_GIT` to the absolute path of a trusted Git
-executable outside the checkouts.
+automatic discovery. If an older target lacks a recorded checkout directory
+or a permission error or link loop prevents reading one, automatic discovery
+accepts only a system Git on `PATH` (`/usr/bin/git`, `/bin/git`, or Git for Windows
+in Program Files). If none is available, set `CODEX_SECURITY_GIT` to the absolute
+path of a trusted Git executable outside the checkouts.
 
 Running scans omit turns that ended before registration. After completion,
 saved logs keep the full launching and finishing turns, including the final
