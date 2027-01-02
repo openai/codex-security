@@ -65,13 +65,17 @@ function workspaceValue(
 ) {
   let node: unknown = workspace.contents;
   for (const key of path) {
-    if (isAlias(node)) node = node.resolve(workspace);
     if (!isMap(node)) return undefined;
     node = node.get(key, true);
+    if (isAlias(node)) node = node.resolve(workspace);
   }
-  if (isAlias(node)) node = node.resolve(workspace);
   return isScalar(node) ? node.value : node;
 }
+
+// Yarn can resolve a bare tag as a directory. Check the first range term
+// so a path like v8.js isn't mistaken for a version or wildcard.
+const workspaceRange =
+  /^(?:[*^~<>=]|v?\d+\.\d+\.\d+[-+]|(?:v?\d+|[xX])(?:\.(?:\d+|[xX*])){0,2}(?:$|[\s|]))/u;
 
 function npmDeclaration(
   contents: string,
@@ -117,9 +121,8 @@ function npmDeclaration(
       if (range.startsWith(packageName + "@"))
         range = range.slice(packageName.length + 1);
       range = range.trimStart();
-      // pnpm treats an omitted range as "*". Bare tags can be paths in Yarn.
-      if (range.includes("@")) continue;
-      if (range && !/^(?:[*^~<>=]|(?:v?\d+|[xX])(?=$|[\s.|]))/u.test(range))
+      // pnpm treats an omitted range as "*".
+      if (range.includes("@") || (range && !workspaceRange.test(range)))
         continue;
       version = range;
     }
