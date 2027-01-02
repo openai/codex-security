@@ -16,7 +16,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, extname, join, relative } from "node:path";
+import { basename, extname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { localToolEnvironment } from "../codex-sdk-environment.js";
 import { safeRelativePath } from "../contract-values.js";
@@ -184,7 +184,12 @@ export interface SubmoduleSnapshot {
   fingerprint: string;
 }
 
-async function diff(git: Git, commit: string, cached = false) {
+async function diff(
+  git: Git,
+  commit: string,
+  cached = false,
+  newMetadata?: string,
+) {
   // Canonicalize both new and tracked files independently of solver preferences.
   const args = (path = ".", ...format: string[]) => [
     "-c",
@@ -195,8 +200,9 @@ async function diff(git: Git, commit: string, cached = false) {
     // solver handoff uses these to refresh the corresponding checkout files.
     "-c",
     "diff.autoRefreshIndex=false",
+    // Keep the private driver distinct from the repository's own drivers.
     "-c",
-    "diff.exact-bytes.binary=true",
+    `diff.${commit}.binary=true`,
     "diff",
     ...(cached ? ["--cached"] : []),
     "--binary",
@@ -223,25 +229,31 @@ async function diff(git: Git, commit: string, cached = false) {
     "--",
     path,
   ];
+  // Only prepare rules for a new private index. Reviewers share a read-only
+  // checkout, so an unexpected edit must never trigger writes during verification.
+  if (!newMetadata) return git(...args());
   const patch = await git.bytes(...args());
   if (isUtf8(patch)) return patch.toString();
-  // Patches are stored as text. Git's ASCII binary form keeps the exact bytes of
-  // source files in other encodings. Only this command configures the driver,
-  // so git diff still shows the files as text in a role checkout.
+
+  // Git's ASCII binary patches preserve invalid UTF-8. Configure the driver
+  // only for this command so reviewers can still use git diff HEAD.
   let rules = "";
-  for (const name of (await git(...args(".", "--name-only", "-z"))).split("\0"))
-    if (name && !isUtf8(await git.bytes(...args(":(top,literal)" + name))))
-      rules += `${JSON.stringify("/" + name.replace(/[\\*?[]/gu, "\\$&"))} diff=exact-bytes\n`;
-  const attributes = (
-    await git(
-      "rev-parse",
-      "--path-format=absolute",
-      "--git-path",
-      "info/attributes",
-    )
-  ).replace(/\r?\n$/u, "");
-  await mkdir(dirname(attributes), { recursive: true });
-  await writeFile(attributes, rules);
+  for (const name of (await git(...args(".", "--name-only", "-z"))).split(
+    "\0",
+  )) {
+    if (!name || isUtf8(await git.bytes(...args(":(top,literal)" + name))))
+      continue;
+    // Escape wildcards first. Git's C-quoted patterns use octal for control bytes.
+    const pattern = name
+      .replace(/[\\*?[]/gu, "\\$&")
+      .replace(
+        /[\x01-\x1f"\\]/gu,
+        (c) => "\\" + c.charCodeAt(0).toString(8).padStart(3, "0"),
+      );
+    rules += `"/${pattern}" diff=${commit}\n`;
+  }
+  await mkdir(join(newMetadata, "info"), { recursive: true });
+  await writeFile(join(newMetadata, "info/attributes"), rules, { flag: "wx" });
   return git(...args());
 }
 
@@ -490,8 +502,9 @@ export async function checkout(
       await rename(previous.metadata, join(repo, ".git"));
     }
     if (!reusePatch) {
-      // Rules from the previous patch would change this patch's diff.
-      await rm(join(repo, ".git/info/attributes"), { force: true });
+      // These template-free private repositories only use info for diff rules.
+      // Remove the directory itself so a replacement link cannot redirect cleanup.
+      await rm(join(repo, ".git/info"), { recursive: true, force: true });
       await git(
         "reset",
         "--quiet",
@@ -543,8 +556,9 @@ export async function checkout(
     await checkDirectories(directory);
     if ((await git("rev-parse", "HEAD")).trim() !== commit)
       throw new CodexSecurityError("Candidate base commit changed.");
-    // A cached diff is read-only, so concurrent reviewers cannot contend for index.lock.
-    if ((await diff(git, commit, true)) !== (patch ?? ""))
+    const newMetadata =
+      phase === "before" && !reusePatch ? join(repo, ".git") : undefined;
+    if ((await diff(git, commit, true, newMetadata)) !== (patch ?? ""))
       throw new CodexSecurityError("Staged candidate tree changed.");
     if (
       patch !== undefined &&
@@ -627,7 +641,7 @@ export async function checkout(
       await checkDirectories(directory);
       await submodules.verify();
       // Later writes must never enter the diff after the checked reads.
-      const result = await diff(capture, commit, true);
+      const result = await diff(capture, commit, true, metadata);
       validatePatch(result);
       if (keep)
         exported = {

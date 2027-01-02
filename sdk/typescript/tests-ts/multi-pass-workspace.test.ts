@@ -297,7 +297,8 @@ test("patch capture ignores solver Git filters and index changes", async () => {
 
 test("edits to source files in other encodings keep their bytes and stay readable to reviewers", async () => {
   const source = await fixture();
-  const name = "src/reçu [1].php";
+  const name =
+    process.platform === "win32" ? "src/reçu [1].php" : "src/reçu [1]\x01.php";
   const php = (value: string) =>
     Buffer.from(
       `<?php\n// Requ\xeate\nfunction id($id) {\n  return ${value};\n}\n`,
@@ -307,7 +308,7 @@ test("edits to source files in other encodings keep their bytes and stay readabl
   await writeFile(join(source.repository, name), php("$id"));
   await writeFile(
     join(source.repository, ".gitattributes"),
-    "*.php diff=php\n",
+    "*.php diff=php\n*.txt diff=exact-bytes\n",
   );
   git(source.repository, "add", ".");
   git(source.repository, "commit", "-qm", "Add a Latin-1 file");
@@ -326,6 +327,23 @@ test("edits to source files in other encodings keep their bytes and stay readabl
   );
   expect(patch.match(/^GIT binary patch$/gmu)).toHaveLength(1);
   expect(patch).toContain("+reçu\n");
+});
+
+test("checking a changed index never writes through linked Git attributes", async () => {
+  const source = await fixture();
+  const patch = await proposal(source);
+  const outside = join(source.root, "outside");
+  await writeFile(outside, "unchanged");
+  await expect(
+    withCheckout(source, patch, async (repo) => {
+      const info = join(repo, ".git", "info");
+      await mkdir(info, { recursive: true });
+      await filesystem.link(outside, join(info, "attributes"));
+      await writeFile(join(repo, "target.txt"), Buffer.from([0x81, 0x0a]));
+      git(repo, "add", ".");
+    }),
+  ).rejects.toThrow(/utf-8/iu);
+  expect(await readFile(outside, "utf8")).toBe("unchanged");
 });
 
 // Model a surviving solver writing just after Git restores the private index.
