@@ -208,6 +208,21 @@ test("portable inputs support interactive review and confirmation in the reviewe
   expect((await ready.import()).local.counts.created).toBe(1);
 });
 
+test("a Sonar approval for absent evidence does not transfer to a replaced checkout", async () => {
+  await using f = await fixture();
+  await using second = await fixture();
+  const { capture } = (await f.prepare()).info;
+  const mapped = await f.prepare({ sourceRepositoryUrl: repositoryUrl });
+  const git = join(f.repository, ".git");
+  await rename(git, join(f.root, "original-git"));
+  await rename(join(second.repository, ".git"), git);
+  for (const preview of [capture, mapped.info.capture])
+    await expect(f.confirm(preview)).rejects.toThrow(unreviewed);
+  const fresh = await f.prepare({ capture });
+  const ready = await f.confirm(fresh.info.capture);
+  expect((await ready.import()).local.counts.created).toBe(1);
+});
+
 test("live selection passes the expected source to the collector and saves only complete evidence", async () => {
   await using f = await fixture();
   const live = {

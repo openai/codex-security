@@ -1941,7 +1941,6 @@ export async function prepareLocalImport(
 
 type ChooseVersions = (
   observe: () => Promise<VersionList>,
-  sourceIds: string[],
   proposal: string,
 ) => Promise<unknown>;
 
@@ -2005,7 +2004,6 @@ async function preparedLocalStorage(
     ? versionsReply.parse({
         versions: await chooseVersions(
           observe,
-          sourceIds,
           JSON.stringify({ repository, ...proposal }),
         ),
       }).versions

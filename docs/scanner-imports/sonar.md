@@ -64,9 +64,10 @@ if you published.
 
 Keep the capture and its approval in the state directory. Approvals in
 `imports/sonar-approvals` record the local finding versions from the preview.
-Identical reviews can reuse a capture path. If a finding changed, the approval
-is missing, or the checkout, profile or Cloud destination changed, preview the
-capture again with `--dry-run` and the intended destination. Review the result
+Identical reviews can reuse a capture path. Preview the capture again with
+`--dry-run` if a finding, checkout, profile or Cloud destination changed or
+if the approval is missing. This includes captures from older versions and
+replacement checkouts at the same path with the same remote. Review the result
 before confirming the returned path. To resume an interrupted upload, reuse
 the approved capture and destination.
 

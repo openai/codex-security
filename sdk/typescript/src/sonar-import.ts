@@ -15,6 +15,7 @@ import {
   configuredFetchRemotes,
   type ConfiguredFetchRemote,
   prepareLocalImport,
+  selectLocalImportRepository,
 } from "./external-findings-local.js";
 import { prepareStoredFindingsPublication } from "./stored-findings-publication.js";
 import { commandGitProtectionRoots } from "./local-git-metadata.js";
@@ -135,6 +136,10 @@ export async function prepareSonarImport(
   const repository =
     (await gitMarkerRoot(options.cwd, signal, "nearest")) ??
     (await normalizeRepository(options.cwd, signal));
+  const verifyRepository = await selectLocalImportRepository(
+    repository,
+    signal,
+  );
   const selectedPath =
     options.capture && resolveConfigPath(options.cwd, options.capture);
   // Resolve directory aliases while keeping the evidence and approval digests
@@ -261,10 +266,9 @@ export async function prepareSonarImport(
     if (confirming && (!reviewed || reviewed.profile !== profile))
       throw new Error(reviewAgain);
   }
-  const retainedCheckout = original?.startsWith("r")
-    ? reviewed?.checkout
-    : original;
-  let checkout = hash("sha256", repository);
+  await verifyRepository(repository).catch(recoverLiveSelection);
+  const retainedCheckout = reviewed?.checkout;
+  let checkout = verifyRepository.identity;
   let sourceRepositoryUrl = options.sourceRepositoryUrl;
   let fetchRemotes: ConfiguredFetchRemote[] | undefined;
   // A portable report can name a repository. Only a reviewed capture can
@@ -283,7 +287,7 @@ export async function prepareSonarImport(
       signal,
     }).catch(recoverLiveSelection);
     const mapped = canonicalDigest([
-      repository,
+      checkout,
       repositoryUrlKey(mappedUrl),
       fetchRemotes,
     ]);
@@ -295,9 +299,7 @@ export async function prepareSonarImport(
   const localCapture = join(root, `${evidenceDigest}.${checkout}.json`);
   if (
     options.to === "local" &&
-    options.yes &&
-    !options.dryRun &&
-    input &&
+    confirming &&
     (retained?.[1] !== evidenceDigest || retainedCheckout !== checkout)
   ) {
     throw new Error(
@@ -307,7 +309,7 @@ export async function prepareSonarImport(
   let capture =
     input && retained ? input : join(root, evidenceDigest + ".json");
   let savedCapture = !!retained;
-  let binding = checkout;
+  let binding = original ?? checkout;
   let replay: string | undefined;
   try {
     const repositoryUrl = report.repositoryUrl ?? options.sourceRepositoryUrl;
@@ -333,20 +335,17 @@ export async function prepareSonarImport(
     const local = await prepareLocalImport(
       findings,
       { repository, ...source, sourceRepositoryUrl },
-      { environment, signal },
+      { environment, signal, verifyRepository },
       [{ url: repositoryUrl }],
       { sourceRepositories: [] },
       fetchRemotes,
-      async (observe, sourceIds, proposed) => {
+      async (observe, proposed) => {
         const proposal = hash("sha256", proposed);
         if (confirming) {
-          binding = original ?? checkout;
-          if (reviewed) {
-            if (reviewed.proposal !== proposal) throw new Error(reviewAgain);
-            return reviewed.versions;
-          }
-          // A pre-version approval permits creation or identical evidence only.
-          return sourceIds.map((key) => ({ key, expected: null }));
+          // A clean project has nothing to store or publish.
+          if (!reviewed && !findings.read) return [];
+          if (reviewed?.proposal !== proposal) throw new Error(reviewAgain);
+          return reviewed.versions;
         }
         const observed = await observe();
         if (
@@ -371,6 +370,7 @@ export async function prepareSonarImport(
         return observed;
       },
     );
+    await verifyRepository(local.preview.repository);
     if (!confirming) {
       const proposedCapture = join(root, `${evidenceDigest}.${binding}.json`);
       if (proposedCapture !== input)
