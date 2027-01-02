@@ -21,7 +21,7 @@ import {
   win32,
 } from "node:path";
 import { parseArgs } from "node:util";
-import { decodeGitPath, git } from "./inventory-git.ts";
+import { decodeGitPath, decodePaths, git } from "./inventory-git.ts";
 import {
   ancestors,
   inside as relativeScope,
@@ -203,18 +203,80 @@ function fileStat(path: Buffer): Stats | undefined {
   }
 }
 
-function listSecurityMd(repo: string, posixHome: string | undefined): string[] {
+/** List Git-ignored paths, such as installed dependencies, relative to a directory. */
+async function ignoredPaths(
+  root: string,
+  path: string,
+  repositoryRoot: boolean,
+): Promise<string[]> {
+  // Git ignores everything below an ignored directory. List it when selected.
+  // Ask from its parent. Its own rules, such as "*", can match "." instead.
+  if (!repositoryRoot) {
+    const selected = await git(dirname(path), [
+      // check-ignore fails if the literal pathspec setting is on.
+      "--no-literal-pathspecs",
+      "check-ignore",
+      "-q",
+      "--no-index",
+      `./${basename(path)}`,
+    ]);
+    if (selected.status === 0) return [];
+  }
+  // Keep the whole selected tree out of Git lookup, even for nested clones.
+  const { status, stdout } = await git(root, [
+    "-C",
+    path,
+    "ls-files",
+    "--others",
+    "--ignored",
+    "--exclude-standard",
+    "--directory",
+    "-z",
+  ]);
+  // Without a usable repository, the inventory includes every policy.
+  return status === 0 ? decodePaths(stdout) : [];
+}
+
+async function listSecurityMd(
+  repo: string,
+  posixHome: string | undefined,
+): Promise<string[]> {
   const root = resolveRoot(repo, posixHome);
   const policies: string[] = [];
-  function walk(directory: Buffer, prefix: string): void {
+  async function walk(
+    directory: Buffer,
+    prefix: string,
+    ignored?: (source: string) => boolean,
+  ): Promise<void> {
     const entries = readdirSync(directory, {
       encoding: "buffer",
       withFileTypes: true,
     });
+    // Bun can return raw names even with withFileTypes enabled.
+    const nameBytes = (entry: (typeof entries)[number]) =>
+      entry instanceof Uint8Array ? Buffer.from(entry) : entry.name;
+    const repositoryRoot = entries.some(
+      (entry) => nameBytes(entry).toString() === ".git",
+    );
+    if (!ignored || repositoryRoot) {
+      const base = decodePath(directory);
+      const paths = new Set(
+        await ignoredPaths(decodePath(root), base, repositoryRoot),
+      );
+      ignored = (source) => {
+        const path = prefix ? source.slice(prefix.length + 1) : source;
+        if (paths.has(path)) return true;
+        // Git on macOS can return composed names for decomposed directories.
+        // Compare directories, never policy link targets or distinct siblings.
+        const composed = path.normalize();
+        if (composed === path || !paths.has(composed)) return false;
+        const dir = path.endsWith("/") ? path : posix.dirname(path);
+        return sameFile(resolve(base, dir), resolve(base, dir.normalize()));
+      };
+    }
     for (const listed of entries) {
-      // Bun can return raw names even with withFileTypes enabled.
       const raw = listed instanceof Uint8Array;
-      const bytes = raw ? Buffer.from(listed) : listed.name;
+      const bytes = nameBytes(listed);
       const name = decodePath(bytes);
       if (name === ".git") continue;
       const listedDirectory = !raw && listed.isDirectory();
@@ -236,9 +298,11 @@ function listSecurityMd(repo: string, posixHome: string | undefined): string[] {
       if (entry === undefined) continue;
       if (listedDirectory && !entry.isDirectory()) continue;
       if (entry.isDirectory()) {
-        walk(path, source);
+        if (!ignored(source + "/")) await walk(path, source, ignored);
       } else if (
         name === "SECURITY.md" &&
+        // Keep the selected directory's policy, even when Git ignores it.
+        (prefix === "" || !ignored(source)) &&
         (entry.isFile() || entry.isSymbolicLink())
       ) {
         // Directory links, including junctions named SECURITY.md, are not policies.
@@ -247,7 +311,7 @@ function listSecurityMd(repo: string, posixHome: string | undefined): string[] {
       }
     }
   }
-  walk(root, "");
+  await walk(root, "");
   return policies.sort();
 }
 
@@ -442,7 +506,7 @@ export async function resolveSecurityMdCommand(
       revision !== undefined
         ? await revisionGuidance(repo, revision, values.scope, posixHome)
         : values.list
-          ? `${asciiJsonArray(listSecurityMd(repo, posixHome))}\n`
+          ? `${asciiJsonArray(await listSecurityMd(repo, posixHome))}\n`
           : resolveSecurityMd(repo, parsedPath(values.scope!), posixHome);
     const outputPath = parsedPath(values.out);
     if (outputPath === "-") {

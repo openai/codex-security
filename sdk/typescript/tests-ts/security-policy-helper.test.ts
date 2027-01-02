@@ -256,6 +256,76 @@ test("an inventory frames supplementary paths as ASCII JSON sorted by UTF-16 cod
   );
 });
 
+test("an inventory leaves out Git-ignored dependencies", () => {
+  const { root } = fixture();
+  const component = join(root, "services/api");
+  const nested = join(root, "vendor/tool");
+  write(root, ".gitignore", "/SECURITY.md\nnode_modules/\nbuild/\n");
+  // The first rule also matches "." in the directory that contains it.
+  for (const directory of [component, nested])
+    write(directory, ".gitignore", "*\n!SECURITY.md\n");
+  for (const path of [
+    "SECURITY.md",
+    "node_modules/dependency/SECURITY.md",
+    "node_modules/tracked/SECURITY.md",
+    "services/api/SECURITY.md",
+    "services/api/node_modules/dependency/SECURITY.md",
+    "vendor/tool/SECURITY.md",
+    "vendor/tool/build/SECURITY.md",
+    "vendor/tool/ignored/SECURITY.md",
+    "vendor/tool/source.ts",
+  ])
+    write(root, path, "policy");
+  git(root, "init", "-q");
+  git(root, "add", "--force", "node_modules/tracked", "vendor/tool/source.ts");
+  git(nested, "init", "-q");
+  git(nested, "add", "--force", "build");
+  expect(JSON.parse(inventory(root))).toEqual([
+    "SECURITY.md",
+    "node_modules/tracked/SECURITY.md",
+    "services/api/SECURITY.md",
+    "vendor/tool/SECURITY.md",
+    "vendor/tool/build/SECURITY.md",
+  ]);
+  expect(JSON.parse(inventory(component))).toEqual(["SECURITY.md"]);
+  expect(JSON.parse(inventory(join(root, "node_modules")))).toEqual([
+    "dependency/SECURITY.md",
+    "tracked/SECURITY.md",
+  ]);
+});
+
+posix("an inventory keeps Git lookup outside the selected folder", () => {
+  const { root } = fixture();
+  const nested = join(root, "shop");
+  write(nested, ".gitignore", "build/\n");
+  write(nested, "build/SECURITY.md", "ignored");
+  write(nested, "SECURITY.md", "app");
+  git(nested, "init", "-q");
+  write(root, "git", "#!/bin/sh\nexit 1\n");
+  chmodSync(join(root, "git"), 0o755);
+  const result = run(["--repo", root, "--list"], {
+    ...process.env,
+    PATH: root + ":" + process.env["PATH"],
+  });
+  expect(JSON.parse(success(result))).toEqual(["shop/SECURITY.md"]);
+});
+
+test("an inventory distinguishes separate directories with canonically equivalent names", () => {
+  const { root } = fixture();
+  git(root, "init", "-q");
+  git(root, "config", "core.precomposeunicode", "true");
+  const composed = "café";
+  const decomposed = composed.normalize("NFD");
+  write(root, ".gitignore", composed + "/node_modules/\n");
+  const policy = "node_modules/pkg/SECURITY.md";
+  write(root, `${decomposed}/${policy}`, "policy");
+  const distinct = !lstatSync(join(root, composed), { throwIfNoEntry: false });
+  if (distinct) write(root, `${composed}/${policy}`, "ignored");
+  expect(JSON.parse(inventory(root))).toEqual(
+    distinct ? [`${decomposed}/${policy}`] : [],
+  );
+});
+
 test("scoped guidance preserves policy order, UTF-8 and platform line endings in a C locale", () => {
   const { root, output } = fixture();
   write(root, "SECURITY.md", "\ufeff");
@@ -334,6 +404,25 @@ posix(
     rejected(resolve(root, "outside/.."), "outside the scan root");
     symlinkSync("loop", join(root, "loop"));
     rejected(resolve(root, "loop"), "scan scope does not exist");
+  },
+);
+
+test.skipIf(windows || process.getuid?.() === 0)(
+  "an ignored policy link does not require access to its target",
+  () => {
+    const { root, output } = fixture();
+    git(root, "init", "-q");
+    write(root, ".gitignore", "app/SECURITY.md\n");
+    write(root, "app/index.ts", "export {};");
+    write(root, "SECURITY.md", "root");
+    write(output, "SECURITY.md", "unreadable");
+    symlinkSync(join(output, "SECURITY.md"), join(root, "app/SECURITY.md"));
+    chmodSync(output, 0);
+    try {
+      expect(JSON.parse(inventory(root))).toEqual(["SECURITY.md"]);
+    } finally {
+      chmodSync(output, 0o700);
+    }
   },
 );
 
