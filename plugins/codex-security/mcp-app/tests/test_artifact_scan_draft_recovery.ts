@@ -2606,7 +2606,7 @@ for (const layout of ["standard", "diff", "worker"] as const) {
 
     // The old writer assigned proof-2 again on a partial submission. Its
     // published projection dropped the guard, but the checkpoint survived.
-    await f.writeReviewState({ deferred: [other, first] });
+    await f.writeReviewState({ deferred: [other, first] }, true);
     const old = f.draft({ deferred: [first, second] });
     await f.checkpoint(old);
     await utimes(
@@ -2649,6 +2649,7 @@ test("an unchanged sibling batch retries, but editing one gap requires its saved
   const rows = ["caller", "guard"].map((reason) => ({
     candidateId: "proof",
     reason,
+    candidate: { title: reason },
   }));
   const input = f.draft({ deferred: rows });
   const { assignedDeferred } = draftApi.scanDraftToolResponse(
@@ -2667,12 +2668,15 @@ test("an unchanged sibling batch retries, but editing one gap requires its saved
     /reviewState\.deferred\[0\] belongs to another candidate/,
   );
   assert.deepEqual(await snapshotFiles(f.root), original);
-  const updated = { ...edit, id: assignedDeferred[0].id };
+  const updated = { ...edit, id: assignedDeferred[1].id };
   await f.writeReviewState({ deferred: [updated] });
-  assert.deepEqual((await f.read()).deferred, [
-    updated,
-    { ...rows[1], id: assignedDeferred[1].id },
-  ]);
+  const expected = [
+    { ...rows[1], ...updated },
+    { ...rows[0], id: assignedDeferred[0].id },
+  ];
+  assert.deepEqual((await f.read()).deferred, expected);
+  const replay = await draftApi.recoverSavedDraft(f.context, []);
+  assert.deepEqual(replay.input.reviewState.deferred, expected);
 });
 
 test("retrying the exact checkpoint keeps the recovered owner of a shared ID", async (t) => {

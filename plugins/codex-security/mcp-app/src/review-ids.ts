@@ -222,17 +222,17 @@ export function repairTaskOwners(
 ) {
   const tasks = checkpoints.flat();
   const owners = new Map<string, string>();
-  let conflict = false;
+  let conflicts: Set<string> | undefined;
   for (const { id, candidateId } of tasks) {
     if (typeof id !== "string" || typeof candidateId !== "string") continue;
     const owner = owners.get(id);
-    if (owner && owner !== candidateId) conflict = true;
+    if (owner && owner !== candidateId) (conflicts ??= new Set()).add(id);
     // Prefer the candidate named by the ID. Otherwise use a stable order
     // independent of checkpoint times and which projection is selected.
     if (!owner || candidateId === id || (owner !== id && candidateId < owner))
       owners.set(id, candidateId);
   }
-  if (!conflict) return false;
+  if (!conflicts) return;
   const reserved = new Set(tasks.flatMap(coverageIds));
   const assigned = new Set<string>();
   const displaced = checkpoints.flatMap((rows) => {
@@ -261,9 +261,10 @@ export function repairTaskOwners(
           copies.some(({ siblings }) => siblings.has(name))),
     );
     const recovered = allocate("deferred-" + sha256Text(key));
+    conflicts.add(recovered);
     // Keep deadline display suffixes until a draft uses its recovered ID.
     if (mode === "draft" || owners.get(recovered) === candidateId)
       for (const { row } of copies) row.id = recovered;
   }
-  return true;
+  return conflicts;
 }

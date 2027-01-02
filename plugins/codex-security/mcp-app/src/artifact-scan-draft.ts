@@ -1254,6 +1254,16 @@ export async function recoverSavedDraft(
       ...result,
       reviewState: structuredClone(owner.reviewState),
     };
+    // A legacy terminal projection could drop a sibling that shared an ID.
+    // Only the selected review can recover those gaps from older checkpoints.
+    if (repaired && owner === input)
+      appendDeferred(
+        review.reviewState.deferred,
+        result.reviewState.deferred.filter(
+          ({ id, candidateId }) => id && candidateId && repaired.has(id),
+        ),
+        new Set(),
+      );
     await qualifyWorkerReceipts(context, review, (surface) => surface);
     return { ...selected, input: review, modelSource };
   }
@@ -1783,10 +1793,11 @@ async function preserveScanDraft(
         scanReceiptRefs: exactUnion(scanReceiptList(current) ?? [], retained),
       };
     }
-    const deferred = result.reviewState.deferred;
-    const dispositions =
-      result.reviewState.surfaces.filter(candidateDisposition);
-    let candidateRows: Map<string, DraftTask | DraftSurface> | undefined;
+    const deferred = result.reviewState.deferred.filter(
+      (row) => !keepsGenericWork(row),
+    );
+    const dispositions = firstByCandidateId(rows.filter(candidateDisposition));
+    let tasks: Map<string | undefined, DraftTask> | undefined;
     for (const pending of source.reviewState.deferred) {
       if (pending.candidate === undefined && pending.finding === undefined)
         continue;
@@ -1805,11 +1816,13 @@ async function preserveScanDraft(
         if (isObject(pending.finding))
           preserveFindingDetails(finding, pending.finding);
       } else {
-        candidateRows ??= firstByCandidateId([
-          ...deferred.filter((row) => !keepsGenericWork(row)),
-          ...dispositions,
-        ]);
-        const candidateRow = candidateRows.get(candidateId);
+        // Sibling tasks can carry distinct evidence for the same candidate.
+        tasks ??= new Map(deferred.map((row) => [row.id, row]));
+        const task = tasks.get(pending.id);
+        const candidateRow =
+          task && (task.candidateId ?? task.id) === candidateId
+            ? task
+            : dispositions.get(candidateId);
         if (candidateRow) {
           for (const field of ["candidate", "finding"] as const) {
             if (pending[field] !== undefined)
@@ -1821,9 +1834,7 @@ async function preserveScanDraft(
     mergeSavedFindings(result.findings, source.findings, dispositions);
     const resolvedIds = completedCandidateIds(result);
     const pendingIds = new Set(
-      deferred
-        .filter((item) => !keepsGenericWork(item))
-        .map((item) => item.candidateId ?? item.id),
+      deferred.map((item) => item.candidateId ?? item.id),
     );
     const previousCoverage = {
       ...source.reviewState,
@@ -3247,13 +3258,12 @@ function restoreStandardAnchors(
 function mergeSavedFindings(
   findings: CanonicalFinding[],
   saved: CanonicalFinding[],
-  dispositions: DraftSurface[],
+  byCandidate: ReadonlyMap<string, DraftSurface>,
 ) {
   if (!saved.length) return;
   // Match within rules, but preserve the original order across rules for
   // dispositions and nested history.
   const byRule = Map.groupBy(saved, (row) => row.ruleId);
-  const byCandidate = firstByCandidateId(dispositions);
   const identifiedMatch = (a: JsonObject, b: JsonObject) =>
     a.identity !== undefined &&
     b.identity !== undefined &&
