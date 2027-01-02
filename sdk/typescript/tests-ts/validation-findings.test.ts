@@ -179,7 +179,7 @@ test("checks a scan export in one read-only run and attaches answers to the orig
 });
 
 test("validate saves an HTML validation report for first-party findings", async () => {
-  const { run, input } = await fixture();
+  const { run, input, validate } = await fixture();
   await writeJson(input, [finding]);
   const result = await run(
     ["validate", input, "--format", "html"],
@@ -193,51 +193,40 @@ test("validate saves an HTML validation report for first-party findings", async 
   expect(html).toContain(finding.title);
   expect(html).toContain(assessment.reason);
 
-  // The saved report is in the checkout when the next check runs.
-  const next = await run(["validate", input, "--json"], respondWithAssessment);
+  const next = await validate(input, respondWithAssessment);
   expect(next.status, next.stderr).toBe(0);
-});
 
-test("an untracked template with a default report name is still source", async () => {
-  const { repo, input, validate } = await fixture();
-  await writeJson(input, [finding]);
-  await mkdir(join(repo, "views"));
-  await writeFile(
-    join(repo, "views", "validation_report_20261220T133744123Z.html"),
-    "<p>{{ user.name }}</p>",
-  );
-  const result = await validate(input, respondWithAssessment);
-  expect(result.status).toBe(2);
-  expect(result.stderr).toContain("source search scope differs");
+  // An unrelated template with the very same name still counts as source.
+  await writeFile(path, "<p>{{ user.name }}</p>");
+  const changed = await validate(input, respondWithAssessment);
+  expect(changed.status).toBe(2);
+  expect(changed.stderr).toContain("source search scope differs");
 });
 
 test("input files in the checkout do not count as source changes", async () => {
   const { repo, validate } = await fixture();
   const linked = join(await temporaryDirectory(), "checkout");
   await symlink(repo, linked, "junction");
-  await writeJson(join(repo, "findings.json"), [finding]);
-  await mkdir(join(repo, "capture"));
-  await writeJson(join(repo, "capture", "stacks.json"), {
+  const findings = join(linked, "findings.json");
+  const capture = join(linked, "capture");
+  await writeJson(findings, [finding]);
+  await mkdir(capture);
+  await writeJson(join(capture, "stacks.json"), {
     format: "codex-security.stacks/v2",
     captures: [{ stacks: [{ frames: [{ name: "render" }] }] }],
   });
-  await writeJson(join(repo, "capture", "sources.json"), {
+  await writeJson(join(capture, "sources.json"), {
     format: "codex-security.sources/v2",
     sources: [],
   });
   const check = (onCodex: OnCodex = respondWithAssessment) =>
-    validate(
-      join(linked, "findings.json"),
-      onCodex,
-      "--analyzer-input",
-      "stacks=" + join(linked, "capture"),
-    );
+    validate(findings, onCodex, "--analyzer-input", "stacks=" + capture);
   const result = await check();
   expect(result.status, result.stderr).toBe(0);
 
   // A new file is outside the selected inputs until the next run.
   const changed = await check(async (...args) => {
-    await writeJson(join(repo, "capture", "sinks.json"), { sinks: [] });
+    await writeJson(join(capture, "sinks.json"), { sinks: [] });
     return respondWithAssessment(...args);
   });
   expect(changed.status).toBe(2);

@@ -10,7 +10,6 @@ import {
   withRegularInputFile,
 } from "../prompt-files.js";
 import { gitOutput } from "../targets.js";
-import { DEFAULT_HTML_REPORT } from "./options.js";
 
 export const dependencyGitCommitSchema = z
   .string()
@@ -185,9 +184,11 @@ export async function readDependencySourceCitation(
   };
 }
 
-// A template can share a default report name. Check the renderer's header
-// without following links or reading the entire file.
+const reportName = /^(?:validation|exploitability)_report_\d{8}T\d{9}Z\.html$/u;
+
+// A template can share a report name. Read only the renderer's header.
 async function isSavedReport(file: string, sourceRoot: string) {
+  if (!reportName.test(basename(file))) return false;
   const { htmlReportHeader } = await import("./report/renderer.js");
   return withRegularInputFile(file, sourceRoot, async (handle) => {
     const header = Buffer.alloc(Buffer.byteLength(htmlReportHeader));
@@ -229,11 +230,7 @@ export function createFindingSourceCheck(
         if (!path) continue;
         const file = join(repository, path);
         if (nonSourcePaths.has(file)) continue;
-        if (
-          !DEFAULT_HTML_REPORT.test(path) ||
-          !(await isSavedReport(file, sourceRoot))
-        )
-          return true;
+        if (!(await isSavedReport(file, sourceRoot))) return true;
       }
       return false;
     },
