@@ -256,13 +256,19 @@ test.each([
   },
 );
 
-test.each([false, true])(
-  "preserves paste in the keypress opening the editor (bracketed %j)",
-  async (bracketed) => {
+const openingNote = "Check tenant\ry\r";
+test.each([
+  { keys: [down + enter + openingNote] },
+  { keys: [down + enter + paste(openingNote)] },
+  { keys: [down + enter + "Check ", "tenant\ry\r"] },
+  { keys: [down, enter, paste(openingNote)] },
+  { keys: [down + enter + "\x1b[20", "0~" + openingNote + "\x1b[201~"] },
+])(
+  "preserves paste across reads while opening the editor (%j)",
+  async ({ keys }) => {
     const { answer, result } = terminal();
-    const note = "Check tenant\ry\r";
     await answer(severity, enter);
-    await answer(review, down + enter + (bracketed ? paste(note) : note));
+    await answer(review, ...keys);
     expect(await answer(instructions, "then save", enter, "later")).toContain(
       "Check tenant",
     );
@@ -270,7 +276,9 @@ test.each([false, true])(
     await answer(choose, enter);
     await answer(publish, enter);
     await answer(patch, yes);
-    expect((await result)?.instructions).toEqual({ occ_1: note + "then save" });
+    expect((await result)?.instructions).toEqual({
+      occ_1: openingNote + "then save",
+    });
   },
 );
 

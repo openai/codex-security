@@ -157,14 +157,13 @@ export async function runPatchTui(
   const prompt = createTerminalPrompt(stdout, input);
   const decoder = new PassThrough();
   let editor: { text: string; saved: boolean } | undefined;
-  let opening: string | undefined;
-  let typed = "";
+  let submitted = false;
+  let pendingText = "";
   let paste = false;
   let buffered = false;
   decoder.setEncoding("utf8");
   decoder.on("data", (chunk: string) => {
     buffered = chunk.length > 1;
-    if (!paste) opening = undefined;
   });
   decoder.on("end", () => input.end());
   emitKeypressEvents(decoder);
@@ -172,9 +171,9 @@ export async function runPatchTui(
   // the stream would split them back into keys and redraw the entire note
   // after every character.
   function flushText() {
-    if (!typed) return;
-    const sequence = safePatchText(typed);
-    typed = "";
+    if (!editor || !pendingText) return;
+    const sequence = safePatchText(pendingText);
+    pendingText = "";
     if (sequence) input.emit("keypress", sequence, { sequence });
   }
   // Readline treats pasted newlines as Enter. Keep the original note, but give
@@ -186,11 +185,17 @@ export async function runPatchTui(
     else if (key.name === "paste-end") paste = false;
     else if (key.ctrl && key.name === "c") input.write("\x03");
     else if (!editor) {
-      // The search prompt settles asynchronously. Keep text arriving with
-      // Enter for the editor, never for a subsequent confirmation.
-      if (opening !== undefined) opening += key.sequence;
+      // Search settles asynchronously. A paste following Enter can span
+      // several reads in the same turn. Only the note editor consumes it.
+      if (submitted) pendingText += key.sequence;
       else if (!paste && !key.meta && (!key.ctrl || key.name === "d")) {
-        if (buffered && enter) opening = "";
+        if (enter) {
+          pendingText = "";
+          submitted = true;
+          queueMicrotask(() => {
+            submitted = false;
+          });
+        }
         input.write(key.sequence);
       }
     } else if (!paste && (key.name === "escape" || (!buffered && enter))) {
@@ -209,7 +214,7 @@ export async function runPatchTui(
       }
     } else if (paste || (text && !key.ctrl && !key.meta)) {
       editor.text += key.sequence;
-      typed += key.sequence;
+      pendingText += key.sequence;
     }
   });
   decoder.on("data", flushText);
@@ -259,7 +264,8 @@ export async function runPatchTui(
       const previous = notes.get(id);
       if (previous)
         prompt.write(`Current instructions: ${safePatchText(previous)}\n`);
-      const note = { text: opening ?? "", saved: false };
+      const note = { text: pendingText, saved: false };
+      pendingText = "";
       editor = note;
       await prompt.input(
         "Instructions (optional, Enter to save, Esc to discard)",
