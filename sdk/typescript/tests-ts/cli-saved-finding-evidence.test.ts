@@ -10,6 +10,7 @@ import { exportEnvironment, runRepositoryCommand } from "../src/cli.js";
 import type { Finding, FindingsDocument } from "../src/models.js";
 import { runWorkbench } from "../src/runtime.js";
 import { dependencies, completePatch } from "./cli-fixtures.js";
+import { confirmedGroup } from "./support/finding-matches.js";
 import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
 import { readJson, writeJson } from "./support/json.js";
 import { expectCliExit } from "./support/cli-expect.js";
@@ -574,10 +575,15 @@ test("global ID lookup keeps closed findings out of mixed selections", async () 
   ]);
 });
 
-test("patch skips a recurring finding dismissed on an older occurrence after selection", async () => {
+test("patch skips a recurring finding dismissed on an older occurrence after selection", () =>
+  patchAfterDismissal(false));
+test("patch skips a finding linked to a dismissal after selection", () =>
+  patchAfterDismissal(true));
+
+async function patchAfterDismissal(linked: boolean) {
   const fixture = await savedEvidence();
   const { root, repository, workbench } = fixture;
-  const older = fixture.canonical.findings[0]!;
+  const older = fixture.canonical.findings[linked ? 1 : 0]!;
   const scanDir = join(root, "rescan");
   await mkdir(scanDir, { mode: 0o700 });
   const registered = await workbench(
@@ -587,7 +593,9 @@ test("patch skips a recurring finding dismissed on an older occurrence after sel
   await copyRegisteredDraft(scanDir, scanId);
   const path = join(scanDir, "findings.json");
   const document = await readJson<FindingsDocument>(path);
-  document.findings[0]!.identity = older.identity;
+  document.findings[0]!.identity = linked
+    ? { anchor: "moved-control" }
+    : older.identity;
   await writeJson(path, document);
   await workbench(["complete-scan", "--scan-id", scanId]);
   const newer = (await readJson<FindingsDocument>(path)).findings[0]!;
@@ -596,29 +604,48 @@ test("patch skips a recurring finding dismissed on an older occurrence after sel
   let dismissed = false;
   const received = await runSavedPatch(
     fixture,
-    [older.findingId],
+    [newer.findingId],
     async (args, input) => {
       const result = await workbench(args, input);
       if (args[0] === "list-global-findings" && !dismissed) {
         expect(result["findings"]).toEqual([
-          expect.objectContaining({ scanId, occurrenceCount: 2 }),
+          expect.objectContaining({
+            scanId,
+            occurrenceCount: linked ? 1 : 2,
+          }),
         ]);
-        await workbench([
-          "set-finding-triage",
-          "--occurrence-id",
-          older.occurrenceId,
-          "--status",
-          "closed",
-          "--close-reason",
-          "false_positive",
-          "--note",
-          "Reviewed the earlier occurrence.",
-        ]);
+        if (linked) {
+          const match = confirmedGroup(
+            [older.occurrenceId],
+            [newer.occurrenceId],
+            "Same control",
+          );
+          await workbench([
+            "save-scan-comparison",
+            "--before-scan-id",
+            fixture.scanId,
+            "--after-scan-id",
+            scanId,
+            "--matches-json",
+            JSON.stringify({ matches: [match], uncertain: [] }),
+          ]);
+        } else
+          await workbench([
+            "set-finding-triage",
+            "--occurrence-id",
+            older.occurrenceId,
+            "--status",
+            "closed",
+            "--close-reason",
+            "false_positive",
+            "--note",
+            "Reviewed the earlier occurrence.",
+          ]);
         dismissed = true;
       }
       return result;
     },
-    older.findingId,
+    newer.findingId,
   );
   expect(dismissed).toBe(true);
   expect(received).toEqual([]);
@@ -630,7 +657,7 @@ test("patch skips a recurring finding dismissed on an older occurrence after sel
     "--status",
     "open",
   ]);
-  expect(await runSavedPatch(fixture, [older.findingId], workbench)).toEqual([
+  expect(await runSavedPatch(fixture, [newer.findingId], workbench)).toEqual([
     newer.occurrenceId,
   ]);
-});
+}

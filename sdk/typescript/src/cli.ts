@@ -11361,8 +11361,9 @@ async function selectSavedOccurrences(
       { allPages: true, status: "open", identifier },
       dependencies,
     );
-  const pendingRecurring = new Set<string>();
+  let pendingRecurring: Set<string> | undefined;
   if (scanId === undefined) {
+    pendingRecurring = new Set();
     const remaining = new Set(identifiers);
     const scanIds = new Set<JsonValue | undefined>();
     for await (const finding of openFindings(identifiers)) {
@@ -11442,10 +11443,27 @@ async function selectSavedOccurrences(
     }
   }
 
+  const requested = new Set(identifiers);
+  const meetsThreshold = severity && atOrAboveSeverity(severity);
   const findings = savedOccurrences.parse(rows);
-  // A scan only records local triage. A decision on an earlier occurrence
-  // can also close the selected finding while we read the scan.
-  if (pendingRecurring.size > 0) {
+  let selected = findings.filter(
+    (finding) =>
+      (purpose === "history" ||
+        asRecord(finding["triage"])?.["status"] !== "closed") &&
+      (!requested.size ||
+        requested.has(finding.occurrenceId) ||
+        (finding.findingId && requested.has(finding.findingId))) &&
+      (!meetsThreshold || meetsThreshold(scoredOccurrence.parse(finding))),
+  );
+
+  // The scan can now include a comparison saved after the global lookup.
+  // Its local triage alone cannot tell us whether the group is still open.
+  if (pendingRecurring) {
+    for (const { occurrenceId, matches } of selected)
+      if (Array.isArray(matches) && matches.length)
+        pendingRecurring.add(occurrenceId);
+  }
+  if (pendingRecurring?.size) {
     for await (const { occurrenceId, scanId } of openFindings([
       ...pendingRecurring,
     ])) {
@@ -11453,19 +11471,10 @@ async function selectSavedOccurrences(
       pendingRecurring.delete(occurrenceId);
       if (!pendingRecurring.size) break;
     }
+    selected = selected.filter(
+      (row) => !pendingRecurring.has(row.occurrenceId),
+    );
   }
-  const requested = new Set(identifiers);
-  const meetsThreshold = severity && atOrAboveSeverity(severity);
-  const selected = findings.filter(
-    (finding) =>
-      (purpose === "history" ||
-        asRecord(finding["triage"])?.["status"] !== "closed") &&
-      !pendingRecurring.has(finding.occurrenceId) &&
-      (!requested.size ||
-        requested.has(finding.occurrenceId) ||
-        (finding.findingId && requested.has(finding.findingId))) &&
-      (!meetsThreshold || meetsThreshold(scoredOccurrence.parse(finding))),
-  );
   for (const finding of selected) {
     if (!requested.size) break;
     requested.delete(finding.occurrenceId);
