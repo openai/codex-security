@@ -1393,9 +1393,10 @@ describe("release proposal pauses", () => {
     expect(fixture.github.writes).toEqual([]);
   });
 
-  test("only resumes after a retargeted, then closed proposal is reopened on main", async () => {
+  test("tracks a retargeted, closed and reopened proposal across repository casing changes", async () => {
     const { fixture, first, pull } = await Fixture.withInitialPull();
     fixture.merge("fix: later fix");
+    pull.head.repo.full_name = "example/Release-Fixture";
     pull.base.ref = "maintenance";
     for (const state of ["open", "closed"]) {
       pull.state = state;
@@ -1449,6 +1450,28 @@ describe("release proposal pauses", () => {
     expect(held.action).toBe("held");
     expect(fixture.head(first.plan.branch)).toBe(first.headSha!);
   });
+
+  test.each([
+    [repository.toUpperCase(), "docs: add an example", "held"],
+    ["contributor/release-fixture", "chore(release): 0.1.24", "held"],
+    ["contributor/release-fixture", "docs: add an example", "updated"],
+  ] as const)(
+    "checks %s:release/next-example titled %s before updating and requesting review",
+    async (source, title, action) => {
+      const { fixture, first, page } = await laggingPull("fix: later fix");
+      const other = fixture.github.addPull(
+        "release/next-example",
+        title,
+        first.headSha!,
+      );
+      other.head.repo.full_name = source;
+      fixture.github.reviewPage = page;
+      const result = await fixture.run();
+      expect(result.action).toBe(action);
+      if (action === "held") expect(fixture.github.writes).toEqual([]);
+      else expect(result.reviewRequested).toBe(true);
+    },
+  );
 
   const manualTitle = "release: prepare a manual release";
   test.each([

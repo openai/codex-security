@@ -58,9 +58,15 @@ function isReleaseTitle(title) {
   return type === "release" || (type === "chore" && scope === "release");
 }
 
-function isReleasePull(pull) {
+function sameRepository(name, repository) {
+  return name?.toLowerCase() === repository.toLowerCase();
+}
+
+function isReleasePull(pull, repository) {
   return (
-    isReleaseTitle(pull.title) || pull.head.ref.startsWith(releaseBranchPrefix)
+    isReleaseTitle(pull.title) ||
+    (pull.head.ref.startsWith(releaseBranchPrefix) &&
+      sameRepository(pull.head.repo?.full_name, repository))
   );
 }
 
@@ -524,7 +530,7 @@ function pullHoldReason(pull, branch, repository) {
   if (
     pull?.state !== "open" ||
     pull.head.ref !== branch ||
-    pull.head.repo?.full_name?.toLowerCase() !== repository.toLowerCase() ||
+    !sameRepository(pull.head.repo?.full_name, repository) ||
     pull.base.ref !== "main"
   ) {
     return closedPullReason;
@@ -536,7 +542,7 @@ function conflictingReleaseReason(openPulls, pullNumber, branch, repository) {
   const retargeted = openPulls.find(
     (candidate) =>
       candidate.head.ref === branch &&
-      candidate.head.repo?.full_name === repository &&
+      sameRepository(candidate.head.repo?.full_name, repository) &&
       candidate.base.ref !== "main",
   );
   if (retargeted)
@@ -545,7 +551,7 @@ function conflictingReleaseReason(openPulls, pullNumber, branch, repository) {
     (candidate) =>
       candidate.number !== pullNumber &&
       candidate.base.ref === "main" &&
-      isReleasePull(candidate),
+      isReleasePull(candidate, repository),
   );
   if (other)
     return `Another release PR is open: #${other.number}. It has not been changed.`;
@@ -588,8 +594,7 @@ async function reviewComments(github, plan, current, head, previous, wait) {
         pr?.state !== "OPEN" ||
         pr.baseRefName !== "main" ||
         pr.headRefName !== plan.branch ||
-        pr.headRepository?.nameWithOwner.toLowerCase() !==
-          github.repository.toLowerCase()
+        !sameRepository(pr.headRepository?.nameWithOwner, github.repository)
       )
         return held(closedPullReason);
       if (page.main?.target?.oid !== plan.mainSha)
@@ -738,7 +743,7 @@ export async function reconcileReleasePullRequest({
     const pull = openPulls.find(
       (candidate) =>
         candidate.head.ref === branch &&
-        candidate.head.repo?.full_name === github.repository,
+        sameRepository(candidate.head.repo?.full_name, github.repository),
     );
     function releaseHoldReason(pulls) {
       const number = pull?.number;
