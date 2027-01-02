@@ -92,8 +92,10 @@ A fork can declare the same name and version as a PyPI release. When
 `direct_url.json` identifies a VCS checkout or an editable install, the scan
 skips that copy and warns by default. It still counts separate index installs,
 release archives, non-editable directories and public lockfile entries.
-If a recorded origin is excluded, unreadable or unrecognized, the scan skips
-that copy with a warning. Strict inventory fails on an unknown origin.
+Separate `.egg-info` metadata still counts, even if a build left it in an
+editable project's source tree. If a recorded origin is excluded, unreadable,
+conflicting or unrecognized, the scan skips that copy with a warning.
+Strict inventory fails on an unknown origin.
 
 To supply your own advisories, [pass a SARIF report with `--leads`](lead-scans.md#use-a-sarif-report).
 

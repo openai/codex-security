@@ -760,7 +760,11 @@ test("excluded and malformed origins do not establish an index release", async (
     await expect(installedPackages(input)).rejects.toThrow("direct_url.json");
   }
   await unknownOrigin([path]);
-  for (const text of ["{malformed", "null"]) {
+  for (const text of [
+    "{malformed",
+    "null",
+    '{"url":"file:///codec","archive_info":{},"dir_info":{}}',
+  ]) {
     await writeFile(join(tmp.path, path), text);
     await unknownOrigin([]);
   }

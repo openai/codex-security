@@ -41,17 +41,22 @@ function distribution(text: string): PackagePin[] {
   return packageRelease("PyPI", { name, version });
 }
 
-// PEP 610 records an installation's origin separately from its coordinates.
+// PEP 610 requires exactly one origin. Conflicting entries cannot identify a release.
 export function directUrlOrigin(text: string) {
-  const origin = asRecord(parseJson(() => text.replace(/^\uFEFF/u, "")));
-  if (isNonEmptyString(asRecord(origin?.["vcs_info"])?.["vcs"]))
-    return "VCS checkout";
-  const dir = asRecord(origin?.["dir_info"]);
+  const {
+    vcs_info: vcs,
+    dir_info: directory,
+    archive_info: archive,
+  } = asRecord(parseJson(() => text.replace(/^\uFEFF/u, ""))) ?? {};
+  if ([vcs, directory, archive].filter((info) => info != null).length !== 1)
+    return "unknown";
+  if (isNonEmptyString(asRecord(vcs)?.["vcs"])) return "VCS checkout";
+  const dir = asRecord(directory);
   if (dir?.["editable"] === true) return "editable install";
   // Release wheels and non-editable build directories still count.
   if (dir && (dir["editable"] === undefined || dir["editable"] === false))
     return;
-  if (asRecord(origin?.["archive_info"])) return;
+  if (asRecord(archive)) return;
   return "unknown";
 }
 
