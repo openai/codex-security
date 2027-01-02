@@ -6819,6 +6819,11 @@ await import(pathToFileURL(process.argv[1]));
       occurrenceId: "occ_e79cb19591e696572a1c22be",
       scanId: "scan_example_001",
     };
+    const dismissal = {
+      findingId: prior.findingId,
+      sourceScanId: prior.scanId,
+      reason: "Already reviewed",
+    };
     const ids = {
       beforeOccurrenceIds: [prior.occurrenceId],
       afterOccurrenceIds: [current.occurrenceId],
@@ -6858,7 +6863,12 @@ await import(pathToFileURL(process.argv[1]));
               batches: [
                 {
                   afterScanId: current.scanId,
-                  afterFindings: [current],
+                  afterFindings: [
+                    current,
+                    ...previous.filter(
+                      ({ scanId }) => scanId === current.scanId,
+                    ),
+                  ],
                   beforeScans: [{ scanId: prior.scanId, findings: [prior] }],
                 },
               ],
@@ -6973,19 +6983,40 @@ await import(pathToFileURL(process.argv[1]));
       expect(f.warnings).toEqual([]);
     });
 
+    test.each([
+      ["stopped", prior.findingId, true],
+      ["stopped", "alias", true],
+      ["stopped", "unrelated", false],
+      ["unrelated", prior.findingId, false],
+    ] as const)(
+      "checks completed history for dismissal from %s of %s",
+      async (sourceScanId, findingId, matched) => {
+        const repeated = {
+          ...prior,
+          scanId: current.scanId,
+          occurrenceId: "repeated",
+          knownScanIds: [prior.scanId, "stopped", current.scanId],
+          matchedFindingIds: [prior.findingId, "alias"],
+        };
+        const f = await history(
+          [repeated],
+          [{ ...dismissal, sourceScanId, findingId }],
+        );
+        await using client = TestClient.withDependencies({
+          ...f.dependencies,
+          matchFindings: async () => comparison,
+        });
+        const result = await f.run(client);
+        expect(f.saved).toHaveLength(matched ? 1 : 0);
+        expect(result.repositoryFindings).toHaveLength(matched ? 0 : 1);
+        expect(f.warnings).toEqual([]);
+      },
+    );
+
     test.each(["matches", "needs evidence"])(
       "limits automatic matching of reviewed feedback to one turn when it %s",
       async (outcome) => {
-        const f = await history(
-          [],
-          [
-            {
-              findingId: prior.findingId,
-              sourceScanId: prior.scanId,
-              reason: "Already reviewed",
-            },
-          ],
-        );
+        const f = await history([], [dismissal]);
         const response =
           outcome === "matches"
             ? comparison

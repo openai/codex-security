@@ -17,6 +17,7 @@ import { resolveScanId } from "./scan-thread";
 
 // Rank every eligible occurrence before filtering. A newer, unreviewed
 // occurrence can displace an older dismissal of the same finding.
+// Unfinished scans only contribute explicit decisions.
 const sources = (scans: string) => `
   ${scans}, ranked AS (
     SELECT o.id, o.finding_id, s.id AS scan_id, l.id AS location_id,
@@ -35,7 +36,7 @@ const sources = (scans: string) => `
       ORDER BY CASE WHEN role = 'root_control' THEN 0 ELSE 1 END, sort_order
       LIMIT 1
     )
-    WHERE s.id != ? AND s.status = 'complete'
+    WHERE s.id != ? AND (s.status = 'complete' OR t.occurrence_id IS NOT NULL)
   )
   SELECT json_object('occurrenceId',r.id,
     'findingId', f.id, 'fingerprint', f.fingerprint, 'ruleId', f.rule_id,

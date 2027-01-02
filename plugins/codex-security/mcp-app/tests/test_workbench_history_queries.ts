@@ -15,9 +15,9 @@ const { listRepositories, listGlobalFindings } = await importSource(
   "src/workbench/finding-index.ts",
 );
 const { listScans } = await importSource("src/workbench/scan-list.ts");
-const { scanFeedback, reviewedFeedback } = await importSource(
+const { scanFeedback, reviewedFeedback } = (await importSource(
   "src/workbench/scan-feedback.ts",
-);
+)) as typeof import("../src/workbench/scan-feedback.ts");
 const comparison = await importSource("src/workbench/comparison-history.ts");
 const now = "2026-01-01T00:00:00Z";
 const ids = [
@@ -774,6 +774,29 @@ test("only an explained dismissal newer than rediscovery survives until reopenin
     "INSERT INTO finding_triage(occurrence_id,status,updated_at) VALUES('current','open','2026-01-01T13:00:01+02:00')",
   );
   assert.deepEqual(await read(), []);
+});
+
+test("feedback uses decisions on findings from a stopped scan and ignores its unreviewed ones", async (t) => {
+  const { db, path, occurrence } = await history(t, "all");
+  db.prepare(
+    "UPDATE scans SET status='failed',completed_at='2026-01-03T00:00:00Z' WHERE id=?",
+  ).run(ids[1]);
+  occurrence(ids[1], "repeated", "finding-0");
+  const dismiss = db.prepare(
+    "INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at) VALUES(?,'closed','false_positive',?,?)",
+  );
+  const reasons = async () =>
+    (await scanFeedback(path, ids[2])).falsePositives.map(
+      ({ findingId, reason }) => [findingId, reason],
+    );
+  dismiss.run("occurrence-0", "Before the stop", "2026-01-02T00:00:00Z");
+  assert.deepEqual(await reasons(), [["finding-0", "Before the stop"]]);
+  dismiss.run("repeated", "After the stop", "2026-01-04T00:00:00Z");
+  dismiss.run("occurrence-1", "Only in the stopped scan", now);
+  assert.deepEqual(await reasons(), [
+    ["finding-0", "After the stop"],
+    ["finding-1", "Only in the stopped scan"],
+  ]);
 });
 
 test("same-target feedback retains the omitted issue with or without a recorded generation", async (t) => {
