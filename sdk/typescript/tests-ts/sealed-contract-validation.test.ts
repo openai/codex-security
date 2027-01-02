@@ -26,23 +26,28 @@ const fixture = async (count = 1) =>
   trackingFixture(await temporaryDirectory(), count);
 type Scan = Awaited<ReturnType<typeof fixture>>;
 
+const saveManifest = (scan: Scan) =>
+  writeJson(join(scan.scanDir, "scan-manifest.json"), scan.manifest);
+
 async function profiles(
   scan: Scan,
   tracking: string,
   sdk = tracking,
   pluginRoot = PLUGIN_ROOT,
 ) {
+  const { startedAt, completedAt, target } = scan.manifest.scan;
+  const input = JSON.stringify([startedAt, completedAt, target.remote]);
   const tracked = validateTrackingSource(scan.scanDir, { pluginRoot });
   if (tracking === "accept") {
     const ids = (await tracked).map(({ findingId }) => findingId);
     expect(ids).toEqual(
       scan.findings.findings.map(({ findingId }) => findingId),
     );
-  } else await expect(tracked).rejects.toThrow(tracking);
+  } else await expect(tracked, input).rejects.toThrow(tracking);
 
   const loaded = loadContract(scan.scanDir, { pluginRoot });
   if (sdk !== "accept") {
-    await expect(loaded).rejects.toThrow(sdk);
+    await expect(loaded, input).rejects.toThrow(sdk);
     return;
   }
   const contract = await loaded;
@@ -189,7 +194,7 @@ test.each(["CON\u0131N$", "CON\u0130N$.txt", "CON.\u2028txt"])(
       sha256: "0".repeat(64),
       mediaType: "text/plain",
     });
-    await writeJson(join(scan.scanDir, "scan-manifest.json"), scan.manifest);
+    await saveManifest(scan);
     await profiles(scan, component.includes("\u2028") ? pattern : safePath);
   },
 );
@@ -350,41 +355,35 @@ test("tracking checks Unicode after discarding invalid legacy evidence and unkno
 });
 
 const remoteError = "expected a sanitized canonical absolute URL";
-test.each([
-  " https://example.test/repo",
-  "\u00a0https://example.test/repo",
-  "https://example.test ",
-  "https://example.123/repo",
-  "file://localhost/repo",
-  "file://example.com:123/repo",
-  "https://exa%40mple.test/repo",
-  "ssh://exa\u00a0mple.test/repo",
-  "ssh://exa\ufeffmple.test/repo",
-  "ssh://exa\uff20mple.test/repo",
-  "ssh://exa\u2100mple.test/repo",
-  "ssh://[fe80::1%25eth0]/repo",
-  "ssh://[fe80::1%]/repo",
-  "ssh://[fe80::1%a%b]/repo",
-  "ssh://[not-ip%zone]/repo",
-  "ssh://[::1]suffix/repo",
-  "ssh://example.test:65536/repo",
-  "ssh://example.test:+22/repo",
-])("both readers reject malformed remote %j", async (remote) => {
+test("both readers validate the supplied remote authority", async () => {
   const scan = await fixture();
-  scan.manifest.scan.target.remote = remote;
-  await scan.save();
-  await profiles(scan, remoteError);
-});
-
-test.each(["ssh://[::1]:65535/repo", "https://example.test/org/repo"])(
-  "both readers accept valid remote %j",
-  async (remote) => {
-    const scan = await fixture();
+  for (const [remote, expected] of [
+    [" https://example.test/repo", remoteError],
+    ["\u00a0https://example.test/repo", remoteError],
+    ["https://example.test ", remoteError],
+    ["https://example.123/repo", remoteError],
+    ["file://localhost/repo", remoteError],
+    ["file://example.com:123/repo", remoteError],
+    ["https://exa%40mple.test/repo", remoteError],
+    ["ssh://exa\u00a0mple.test/repo", remoteError],
+    ["ssh://exa\ufeffmple.test/repo", remoteError],
+    ["ssh://exa\uff20mple.test/repo", remoteError],
+    ["ssh://exa\u2100mple.test/repo", remoteError],
+    ["ssh://[fe80::1%25eth0]/repo", remoteError],
+    ["ssh://[fe80::1%]/repo", remoteError],
+    ["ssh://[fe80::1%a%b]/repo", remoteError],
+    ["ssh://[not-ip%zone]/repo", remoteError],
+    ["ssh://[::1]suffix/repo", remoteError],
+    ["ssh://example.test:65536/repo", remoteError],
+    ["ssh://example.test:+22/repo", remoteError],
+    ["ssh://[::1]:65535/repo", "accept"],
+    ["https://example.test/org/repo", "accept"],
+  ] as const) {
     scan.manifest.scan.target.remote = remote;
-    await scan.save();
-    await profiles(scan, "accept");
-  },
-);
+    await saveManifest(scan);
+    await profiles(scan, expected);
+  }
+});
 
 test("a permissive remote schema still rejects credentials and nonempty query or fragment", async () => {
   const custom = await customSchema("scan-manifest");
@@ -401,21 +400,35 @@ test("a permissive remote schema still rejects credentials and nonempty query or
     ["https://example.test\t/repo", remoteError],
   ] as const) {
     scan.manifest.scan.target.remote = remote;
-    await scan.save();
+    await saveManifest(scan);
     await profiles(scan, expected, expected, custom.pluginRoot);
   }
 });
 
 const timestamp = 'must match format "date-time"';
-test.each([
-  "2026-01-02T03:04:05+00:60",
-  "2026-01-02T03:04:05-23:60",
-  "2026-02-30T03:04:05+00:60",
-])("both readers reject invalid RFC 3339 timestamp %s", async (time) => {
+test("both readers check RFC 3339 calendar, clock and offset boundaries", async () => {
   const scan = await fixture();
-  scan.manifest.scan.startedAt = time;
-  await scan.save();
-  await profiles(scan, timestamp);
+  for (const [field, value, expected] of [
+    ["completedAt", "2026-02-30T18:00:00Z", timestamp],
+    ["completedAt", "0000-01-01T00:00:00Z", timestamp],
+    ["completedAt", "1900-02-29T00:00:00Z", timestamp],
+    ["completedAt", "2026-01-01T24:00:00Z", timestamp],
+    ["completedAt", "2026-01-01T00:00:60Z", timestamp],
+    ["completedAt", "2026-01-01T00:00:00+24:00", timestamp],
+    ["completedAt", "2026-01-01T00:00Z", timestamp],
+    ["completedAt", "2026-01-01T00:00:00Z\n", timestamp],
+    ["completedAt", "2026-05-31t18:09:00z", "accept"],
+    ["completedAt", "0001-01-01T00:00:00Z", "accept"],
+    ["completedAt", "2000-02-29T23:59:59.123456+23:59", "accept"],
+    ["startedAt", "2026-01-02T03:04:05+00:60", timestamp],
+    ["startedAt", "2026-01-02T03:04:05-23:60", timestamp],
+  ] as const) {
+    const original = scan.manifest.scan[field];
+    scan.manifest.scan[field] = value;
+    await saveManifest(scan);
+    await profiles(scan, expected);
+    scan.manifest.scan[field] = original;
+  }
 });
 
 test.each(["findings.json", "coverage.json"])(

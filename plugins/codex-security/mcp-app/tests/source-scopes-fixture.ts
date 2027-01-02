@@ -1,4 +1,5 @@
 /** Exercise source-scope capture and preview against an isolated Git repository. */
+import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import childProcess, { execFileSync, spawnSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
@@ -76,7 +77,17 @@ function runGit(args: string[], input?: string) {
       "commit.gpgsign=false",
       ...args,
     ],
-    { cwd: repo, input, encoding: "utf8", stdio: "pipe" },
+    {
+      cwd: repo,
+      input,
+      encoding: "utf8",
+      stdio: "pipe",
+      env: {
+        ...gitFixtureEnv(),
+        GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+        GIT_REPLACE_REF_BASE: process.env.GIT_REPLACE_REF_BASE,
+      },
+    },
   ).trim();
 }
 function write(name: string, content: string) {

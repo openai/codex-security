@@ -11,6 +11,29 @@ const request = {
   body: "Verified with a synthetic regression test.",
 };
 
+function reviewRow(
+  provider: "github" | "gitlab",
+  state: "open" | "closed",
+  commit: string,
+  url: string,
+  fork = false,
+) {
+  return provider === "github"
+    ? {
+        state: state.toUpperCase(),
+        headRefOid: commit,
+        url,
+        isCrossRepository: fork,
+      }
+    : {
+        state: state === "open" ? "opened" : "closed",
+        sha: commit,
+        web_url: url,
+        source_project_id: fork ? 2 : 1,
+        target_project_id: 1,
+      };
+}
+
 test("recovers a closed GitLab merge request in the selected project after a lost create response", async () => {
   const project = "https://forge.example.test/team/subgroup/project.git";
   const url = "https://reviews.example.test/review/42";
@@ -21,13 +44,7 @@ test("recovers a closed GitLab merge request in the selected project after a los
     expect(pushBranch).toHaveBeenCalledWith(request.branch);
     closedRequest = JSON.stringify([
       { state: "opened", source_project_id: null, target_project_id: 1 },
-      {
-        state: "closed",
-        web_url: url,
-        sha: request.commit,
-        source_project_id: 1,
-        target_project_id: 1,
-      },
+      reviewRow("gitlab", "closed", request.commit, url),
     ]);
     throw failure;
   });
@@ -77,29 +94,16 @@ test.each([
   },
 );
 
-test.each(["github", "gitlab"])(
+test.each(["github", "gitlab"] as const)(
   "a full %s page can prove a match but cannot rule out an open review",
   async (provider) => {
     const github = provider === "github";
     const origin = `https://${provider}.com/example/project`;
     const url = "https://reviews.example.test/review/1";
-    const review = (commit: string, open: boolean) =>
-      github
-        ? {
-            isCrossRepository: false,
-            headRefOid: commit,
-            url,
-            state: open ? "OPEN" : "CLOSED",
-          }
-        : {
-            source_project_id: 1,
-            target_project_id: 1,
-            sha: commit,
-            web_url: url,
-            state: open ? "opened" : "closed",
-          };
-    const rows = Array.from({ length: 100 }, () => review("previous", false));
-    rows.push(review("different", true));
+    const closed = (commit: string) =>
+      reviewRow(provider, "closed", commit, url);
+    const rows = Array.from({ length: 100 }, () => closed("previous"));
+    rows.push(reviewRow(provider, "open", "different", url));
     const publisher = resolvePatchReviewPublisher(
       origin,
       {},
@@ -114,7 +118,7 @@ test.each(["github", "gitlab"])(
     const pushBranch = mock(async () => {});
     const options = { ...request, publisher, pushBranch };
     await expect(publishPatchReview(options)).rejects.toThrow("page limit");
-    rows[99] = review(request.commit, false);
+    rows[99] = closed(request.commit);
     expect(await publishPatchReview(options)).toBe(url);
     expect(pushBranch).not.toHaveBeenCalled();
   },
@@ -373,13 +377,13 @@ test.each([
 );
 
 test.each([
-  ["github", "CLOSED", false],
-  ["github", "OPEN", true],
-  ["gitlab", "closed", false],
-  ["gitlab", "opened", true],
+  ["github", "closed"],
+  ["github", "open"],
+  ["gitlab", "closed"],
+  ["gitlab", "open"],
 ] as const)(
   "does not reuse a %s %s review of another commit or a fork",
-  async (provider, state, open) => {
+  async (provider, state) => {
     const pushBranch = mock(async (_branch: string) => {});
     const url = "https://forge.example.test/new-review";
     const origin = `https://${provider}.com/example/project`;
@@ -392,39 +396,10 @@ test.each([
           expect(args[args.indexOf("--json") + 1]!.split(",")).toContain(
             "state",
           );
-        return JSON.stringify(
-          provider === "github"
-            ? [
-                {
-                  url: "stale",
-                  state,
-                  headRefOid: "b".repeat(40),
-                  isCrossRepository: false,
-                },
-                {
-                  url: "fork",
-                  state: "OPEN",
-                  headRefOid: request.commit,
-                  isCrossRepository: true,
-                },
-              ]
-            : [
-                {
-                  web_url: "stale",
-                  state,
-                  sha: "b".repeat(40),
-                  source_project_id: 1,
-                  target_project_id: 1,
-                },
-                {
-                  web_url: "fork",
-                  state: "opened",
-                  sha: request.commit,
-                  source_project_id: 2,
-                  target_project_id: 1,
-                },
-              ],
-        );
+        return JSON.stringify([
+          reviewRow(provider, state, "b".repeat(40), "stale"),
+          reviewRow(provider, "open", request.commit, "fork", true),
+        ]);
       },
       origin,
     );
@@ -433,7 +408,7 @@ test.each([
       publisher,
       pushBranch,
     });
-    if (open) {
+    if (state === "open") {
       await expect(publication).rejects.toThrow("different commit");
       expect(pushBranch).not.toHaveBeenCalled();
     } else {
