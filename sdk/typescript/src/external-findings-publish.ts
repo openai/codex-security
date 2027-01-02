@@ -992,10 +992,7 @@ function normalizedPublicationInput(
     current,
     sourcePositions:
       provider === "trivy"
-        ? trivySourcePositions(
-            current,
-            current.findings.map((row) => row.source_finding_id),
-          )
+        ? trivySourcePositions(current)
         : getOpenGrepSourcePositions(ownData(input, "findings")),
   };
 }

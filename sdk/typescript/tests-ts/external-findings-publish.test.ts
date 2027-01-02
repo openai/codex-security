@@ -6203,11 +6203,18 @@ test("repository severity exclusions identify every affected version in a Trivy 
       [3, versions!.source_finding_id],
     ]);
   }
-  const stale = structuredClone(parsed);
-  stale.findings[0]!.source_finding_id = "different";
-  await expect(f.selected(stale)).rejects.toThrow(
-    "Missing Trivy source positions",
-  );
+  // The last version cannot be assigned to the other advisory, even if both IDs remain.
+  const first = versions!.source_finding_id;
+  const second = single!.source_finding_id;
+  for (const ids of [
+    [first, second, second],
+    [first, first, first],
+  ]) {
+    parsed.report!["trivySourceIds"] = ids;
+    const missing = "Missing Trivy source positions";
+    await expect(f.selected(parsed)).rejects.toThrow(missing);
+    await expect(local.store("trivy", parsed)).rejects.toThrow(missing);
+  }
   expect(f.posts).toHaveLength(0);
 });
 

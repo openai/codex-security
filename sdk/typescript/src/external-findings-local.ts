@@ -28,6 +28,7 @@ import {
   localTrivySources,
   matchTrivyCheckout,
 } from "./trivy-import.js";
+import { trivySourcePositions } from "./trivy-findings.js";
 import {
   readGitRemoteNames,
   readHostedGitRemotes,
@@ -1254,6 +1255,8 @@ export async function prepareLocalImport(
     dependabotSource = native;
   }
   if (parsedInput === undefined) validateSourceRecords(current, "reader");
+  if (provider === "trivy" && parsedInput === undefined)
+    trivySourcePositions(current);
   const context = await localContext(
     options.repository,
     dependencies,

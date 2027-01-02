@@ -13,6 +13,7 @@ import {
   type LocalExternalFindingSelection,
   type LocalFindingReceipt,
   type LocalExternalImportDependencies,
+  type SelectedLocalExternalFindings,
   type StoredExternalFinding,
 } from "./external-findings-local.js";
 import {
@@ -40,7 +41,6 @@ type Reference = Pick<
   StoredExternalFinding,
   "id" | "version" | "provider" | "sourceKey" | "sourceFindingId"
 >;
-type Metadata = Pick<ExternalFindings, "read" | "excluded" | "report">;
 
 export interface StoredFindingsPublicationGroup {
   /** Prepare this selection again to resume the same reviewed source in another process. */
@@ -69,7 +69,7 @@ function cloudSelection(
   rows: StoredExternalFinding[],
   sourceRepositories: readonly ExternalSourceRepository[],
   inspectorMap: ReadonlyMap<string, string> | undefined,
-  metadata?: Metadata,
+  metadata?: SelectedLocalExternalFindings,
 ): ExternalFindings {
   const selected: ExternalFindings = {
     read: metadata?.excluded.length ?? 0,
@@ -84,10 +84,7 @@ function cloudSelection(
   const nextPosition = sourcePositionCounter(selected.excluded);
   const trivy =
     rows[0]?.provider === "trivy" && metadata
-      ? trivySourcePositions(
-          metadata,
-          rows.map((row) => row.sourceFindingId),
-        )
+      ? trivySourcePositions(metadata)
       : undefined;
   for (const row of rows) {
     const projection = projectStoredFinding(
@@ -187,7 +184,7 @@ function prepareSource(
   options: { repository: string; provider: Provider; sourceKey: string },
   dependencies: Dependencies,
   workbench: WorkbenchPublication,
-  metadata?: Metadata,
+  metadata?: SelectedLocalExternalFindings,
 ) {
   const references = [...(dependencies.sourceRepositories ?? [])];
   let inspectorProjectMap: Map<string, string> | undefined;

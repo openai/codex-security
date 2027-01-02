@@ -8,6 +8,7 @@ import type {
   ExternalFindingEvidence,
   Locations,
 } from "./external-import-models.js";
+import type { SelectedLocalExternalFindings } from "./external-findings-local.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { isGitHubCloudHost, isGitSsh, parseGitRemote } from "./git-remote.js";
 import {
@@ -402,8 +403,7 @@ function occurrence(
 // Preserve original positions across JSON and stored imports. Keeping them in
 // report metadata lets a reordered import reuse the exact same evidence.
 export function trivySourcePositions(
-  input: Pick<ExternalFindings, "read" | "report" | "excluded">,
-  selectedIds: string[],
+  input: ExternalFindings | SelectedLocalExternalFindings,
 ) {
   const ids = input.report?.["trivySourceIds"];
   if (ids === undefined) return;
@@ -418,10 +418,19 @@ export function trivySourcePositions(
     rows.push(index + 1);
     positions.set(id, rows);
   }
-  if (selectedIds.some((id) => !positions.has(id)))
-    throw new Error(
-      "Missing Trivy source positions for the selected findings.",
-    );
+  // Exact duplicates can share evidence, but every distinct match needs a row.
+  for (const finding of input.findings) {
+    const id =
+      "source_finding_id" in finding
+        ? finding.source_finding_id
+        : finding.sourceFindingId;
+    const extra = finding.evidence.source_data?.["additional_matches"];
+    const matches = Array.isArray(extra) ? extra.length + 1 : 1;
+    if ((positions.get(id)?.length ?? 0) < matches)
+      throw new Error(
+        "Missing Trivy source positions for the selected findings.",
+      );
+  }
   return positions;
 }
 
