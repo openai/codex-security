@@ -47,6 +47,18 @@ export type {
   ProjectScope,
 } from "./project-config-schema.js";
 export type { ScanSettings } from "./scan-settings.js";
+export {
+  reviewSecurityEvents,
+  securityEventBatchSchema,
+  securityEventInputSchema,
+  securityEventReviewSchema,
+} from "./review-events.js";
+export type {
+  ReviewSecurityEventsOptions,
+  SecurityEventBatch,
+  SecurityEventInput,
+  SecurityEventReview,
+} from "./review-events.js";
 export type { LeadSourcePreview } from "./scan-leads.js";
 export type { DependencySourceCounts } from "./dependency-tools.js";
 export type { SeverityRubricSnapshot } from "./severity-rubric.js";

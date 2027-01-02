@@ -112,7 +112,11 @@ import {
 } from "node:path";
 import { cwd } from "node:process";
 import { createInterface } from "node:readline";
-import { Readable, Writable as NodeWritable } from "node:stream";
+import {
+  addAbortSignal,
+  Readable,
+  Writable as NodeWritable,
+} from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -227,6 +231,12 @@ import {
   isArray,
   isRecord as isJsonObject,
 } from "./record.js";
+import { readEventText } from "./event-input.js";
+import {
+  reviewSecurityEventsInternal,
+  parseSecurityEventInputText,
+  securityEventReviewSchema,
+} from "./review-events.js";
 import { suggestOwnersInternal } from "./suggest-owners.js";
 import { parseImportedFindings } from "./findings-import.js";
 import { publishScanToCustom } from "./custom-publish.js";
@@ -621,6 +631,7 @@ import {
 
 import {
   readProjectConfig,
+  projectReviewEventSettings,
   projectValidation,
   resolveNativeConfig,
   resolveScanOptions,
@@ -634,7 +645,10 @@ import {
   type ScopeProvenanceKey,
   type ProjectConfigProvenance,
 } from "./project-config.js";
-import type { ProjectScope } from "./project-config-schema.js";
+import {
+  ReviewEventSettingsSchema,
+  type ProjectScope,
+} from "./project-config-schema.js";
 import {
   saveValidationAssessments,
   savedValidationAssessments,
@@ -2017,6 +2031,7 @@ interface CliDependencies {
   classifyScanSeverity?: typeof classifyScanSeverityInternal;
   classifyScanDirectorySeverity?: typeof classifyScanDirectorySeverityInternal;
   suggestOwners?: typeof suggestOwnersInternal;
+  reviewSecurityEvents?: typeof reviewSecurityEventsInternal;
   recordsInput?: Readable;
   publishFindingsCsvToCloud?: typeof publishFindingsCsvToCloud;
   publishScanToCloud?: typeof publishScanToCloud;
@@ -7434,6 +7449,56 @@ export async function main(
         });
       },
     })
+    .command("review-events", {
+      description: "Review CEF audit records or a JSON batch from stdin.",
+      hint: "Pipe CEF records or a version 1 JSON batch into review-events --json. Use --screen-with-decisions to screen related events before a full review.",
+      mcp: false,
+      alias: { config: "c" },
+      options: z.object({
+        config: PROJECT_CONFIG_OPTION,
+        screenWithDecisions:
+          ReviewEventSettingsSchema.shape.screen_with_decisions,
+        decisionsCutoff: ReviewEventSettingsSchema.shape.decisions_cutoff,
+        cyberAccessProgram: ScanSettingsSchema.shape.cyberAccessProgram,
+        ...modelOptions(
+          "Model for full event reviews (default: configured Codex model).",
+          "Reasoning effort for full event reviews.",
+        ).shape,
+      }),
+      output: securityEventReviewSchema,
+      async run({ options }) {
+        return runFindingCommand("Event review canceled.", async (signal) => {
+          const project = await selectedProjectConfig(
+            options.config,
+            dependencies,
+          );
+          const settings = projectReviewEventSettings(
+            project?.input.review_events ?? {},
+          );
+          const input = addAbortSignal(
+            signal,
+            dependencies.recordsInput ?? process.stdin,
+          );
+          return (
+            dependencies.reviewSecurityEvents ?? reviewSecurityEventsInternal
+          )(
+            parseSecurityEventInputText(await readEventText(input)),
+            {
+              screenWithDecisions:
+                options.screenWithDecisions ?? settings.screenWithDecisions,
+              decisionsCutoff:
+                options.decisionsCutoff ?? settings.decisionsCutoff,
+              cyberAccessProgram: options.cyberAccessProgram,
+              model: options.model,
+              reasoningEffort: options.effort,
+              environment: dependencies.environment,
+              signal,
+            },
+            "cli",
+          );
+        });
+      },
+    })
     .command("classify-severity", {
       description: "Assess severity for saved findings or canonical records.",
       usage: [
@@ -10317,7 +10382,9 @@ export async function main(
   }
   let escapeFindings =
     !inspection &&
-    ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath);
+    ["suggest-owners", "classify-severity", "review-events", "dedupe"].includes(
+      commandPath,
+    );
   const batchScan =
     commandPath === "bulk-scan" || commandPath === "scan-components";
   const frameworkFlags = parseFrameworkArguments(argv, {

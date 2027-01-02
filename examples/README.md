@@ -13,6 +13,7 @@
 | Import Trivy and Semgrep Guardian findings offline                 | [Normalized import example](normalized-import/README.md) uses saved reports and a recorded tool response.                                                                                                                          |
 | Prepare a ServiceNow AVIT export                                   | [AVIT template](servicenow-avit-template.csv). Replace the synthetic application and assignment values before using it as input to [export findings for ServiceNow](../sdk/typescript/docs/cli.md#export-findings-for-servicenow). |
 | Preview findings before publishing to Cloud                        | [Findings CSV template](findings.csv). Add one row per finding and preview the file as shown below.                                                                                                                                |
+| Review CEF audit events                                            | [Audit events](audit-events/README.md) shows native records, grouping, and earlier activity as context.                                                                                                                            |
 
 ## Preview a findings CSV
 

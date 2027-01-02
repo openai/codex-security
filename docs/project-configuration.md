@@ -3,7 +3,7 @@
 Save reusable scan and validation settings in a UTF-8 YAML or JSON file. The CLI and SDK
 reject invalid UTF-8 and duplicate JSON keys before applying settings.
 Select the file with `-c FILE`
-(or `--config FILE`) on `scan`, `bulk-scan`, `scan-components`, `validate`, or `info`.
+(or `--config FILE`) on `scan`, `bulk-scan`, `scan-components`, `validate`, `review-events`, or `info`.
 Scan commands take their own target arguments. `info` needs no target.
 
 **Choose a file you trust.** Native Codex settings in the file can start MCP
@@ -231,6 +231,13 @@ when `$CODEX_HOME` is unset.
 
 See [owner suggestions](../sdk/typescript/docs/cli.md#scan-options-and-output) for
 supported scan types, cost-limit behavior, and the saved report.
+
+`review-events` reads the `review_events` section of the selected file.
+`screen_with_decisions` enables the optional first pass and defaults to `false`.
+`decisions_cutoff` accepts a confidence from 0 to 1 and defaults to 0.95.
+The corresponding CLI flags are `--screen-with-decisions` and `--decisions-cutoff`.
+`loadProjectConfig()` exposes both values as `reviewEvents.screenWithDecisions` and
+`reviewEvents.decisionsCutoff` when the section is present.
 
 To reuse [SARIF reports](../sdk/typescript/docs/lead-scans.md) or enable
 [dependency review](../sdk/typescript/docs/dependency-scans.md) in local

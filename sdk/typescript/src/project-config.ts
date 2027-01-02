@@ -26,6 +26,7 @@ import { DEFAULT_DEEP_SCAN_SETTINGS } from "./deep-scan-defaults.js";
 import type { AbsolutePath } from "./config-path.js";
 import { deepScanOptions, type DeepScanSources } from "./deep-config.js";
 import {
+  DEFAULT_DECISIONS_CUTOFF,
   projectConfigJsonSchema,
   validationConfigConflict,
   type ProjectConfigInput,
@@ -33,6 +34,7 @@ import {
 } from "./project-config-schema.js";
 import { assertUniqueJsonKeys } from "./json-keys.js";
 import { asRecord, isRecord } from "./record.js";
+import type { ReviewSecurityEventsOptions } from "./review-events.js";
 import { resolveInputPath } from "./runtime.js";
 import { resolveLeadSources } from "./scan-leads.js";
 import {
@@ -63,8 +65,25 @@ export interface ResolvedProjectConfig {
   exploitability?: ProjectConfigInput["exploitability"];
   config: { codexOverrides: JsonObject };
   options: ResolvedScanSettings;
+  reviewEvents?: ReturnType<typeof projectReviewEventSettings>;
   sources: ConfigurationSources;
   projectConfig?: ProjectConfigProvenance;
+}
+
+export function projectReviewEventSettings(
+  settings: NonNullable<ProjectConfigInput["review_events"]>,
+): Pick<
+  ReviewSecurityEventsOptions,
+  "screenWithDecisions" | "decisionsCutoff"
+> {
+  return {
+    ...(settings.screen_with_decisions === undefined
+      ? {}
+      : { screenWithDecisions: settings.screen_with_decisions }),
+    ...(settings.decisions_cutoff === undefined
+      ? {}
+      : { decisionsCutoff: settings.decisions_cutoff }),
+  };
 }
 
 export function projectValidation(input: ProjectConfigInput | undefined) {
@@ -270,6 +289,9 @@ export function projectConfigStarter(
     `#   model_reasoning_effort: ${DEFAULT_CODEX_CONFIG["model_reasoning_effort"]}`,
     "# limits:",
     "#   max_cost_usd_per_scan: 10 # Optional limit per scan attempt.",
+    "# review_events:",
+    "#   screen_with_decisions: false",
+    `#   decisions_cutoff: ${DEFAULT_DECISIONS_CUTOFF}`,
     "# policy:",
     "#   fail_on_severity: high # Omitted by default (report only).",
     "# output:",
@@ -553,6 +575,9 @@ export function resolveScanSettings(
   return {
     config: { codexOverrides: native.codexOverrides },
     options: scan.options,
+    ...(file?.review_events === undefined
+      ? {}
+      : { reviewEvents: projectReviewEventSettings(file.review_events) }),
     sources: resolvedSources,
     ...(validation === undefined ? {} : { validation }),
     ...(file?.exploitability === undefined
