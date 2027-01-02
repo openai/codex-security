@@ -1,5 +1,5 @@
 import { parseUniqueJson } from "./json-keys.ts";
-import { recordFrames } from "./record-lines.ts";
+import { jsonLineStream } from "./json-lines.js";
 import { isErrored, type Readable, Writable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { z } from "zod";
@@ -90,8 +90,7 @@ export async function runHostProtocol(
   }
   const controller = new AbortController();
   let runId: string | number | undefined;
-  let terminalCode: number | undefined;
-  let completed = false;
+  let state: "open" | "responding" | "finished" = "open";
   let pending:
     | {
         id: string;
@@ -104,18 +103,18 @@ export async function runHostProtocol(
   const { promise: completion, resolve: resolveCompletion } =
     Promise.withResolvers<number>();
   const complete = (code: number) => {
-    if (completed) return;
-    completed = true;
+    if (state === "finished") return;
+    state = "finished";
     resolveCompletion(code);
   };
   const outputBlocked = () =>
     stream && (stream.writableLength > 0 || stream.writableNeedDrain);
   const stopOutput = () => {
-    if (completed) return;
+    if (state === "finished") return;
     complete(2);
     stream?.destroy();
   };
-  const frames = recordFrames(input, () => fail(-32700, "Invalid UTF-8."));
+  const frames = jsonLineStream(input, () => fail(-32700, "Invalid UTF-8."));
   let activeRun: Promise<void> | undefined;
   const send = async (message: object, onFlushed?: () => void) => {
     // Optional metadata rides the required write. It never opens another
@@ -151,12 +150,11 @@ export async function runHostProtocol(
     canWrite = true,
     data?: object,
   ) => {
-    if (completed) return;
-    if (terminalCode !== undefined) {
+    if (state !== "open") {
       if (!canWrite) stopOutput();
       return;
     }
-    terminalCode = 2;
+    state = "responding";
     const error = new Error(message);
     controller.abort(error);
     pending?.reject(error);
@@ -164,31 +162,29 @@ export async function runHostProtocol(
     // A peer that stopped reading cannot receive an error. Unblock both the
     // request write and completion instead of waiting for a write callback.
     if (!canWrite || outputBlocked()) return stopOutput();
+    const finish = () => complete(2);
     void send({
       jsonrpc: "2.0",
       id: runId ?? null,
       error: { code, message, ...(data === undefined ? {} : { data }) },
-    })
-      .catch(() => undefined)
-      .then(() => complete(2));
+    }).then(finish, finish);
   };
   const disconnected = () => {
     // Stdin EOF does not close stdout. If a terminal response is already being
     // written, its callback decides whether delivery succeeded.
-    if (terminalCode === undefined)
-      fail(-32000, "Host disconnected before the run completed.");
+    fail(-32000, "Host disconnected before the run completed.");
   };
   const inputError = (error: Error) => fail(-32000, error.message);
   const outputError = (error: Error) => fail(-32000, error.message, false);
   const outputClosed = () => outputError(new Error("Host output is closed."));
   const interrupted = () => {
-    if (terminalCode !== undefined) stopOutput();
+    if (state !== "open") stopOutput();
     else fail(-32800, `${operation.label} canceled.`);
   };
   const canceled = () => {
     if (
       !operation.awaitCancellationReceipt ||
-      terminalCode !== undefined ||
+      state !== "open" ||
       outputBlocked()
     )
       return interrupted();
@@ -223,7 +219,7 @@ export async function runHostProtocol(
       else canceled();
       return;
     }
-    if (terminalCode !== undefined) return;
+    if (state !== "open") return;
     const run = request.safeParse(message);
     if (run.success) {
       if (runId !== undefined) {
@@ -235,7 +231,7 @@ export async function runHostProtocol(
         .run(
           run.data.params,
           (id, params, onProgress, method = operation.requestMethod) => {
-            if (terminalCode !== undefined || controller.signal.aborted)
+            if (state !== "open" || controller.signal.aborted)
               return Promise.reject(controller.signal.reason);
             if (pending)
               return Promise.reject(new Error("Execution is already pending."));
@@ -259,7 +255,7 @@ export async function runHostProtocol(
           },
           controller.signal,
           (event) => {
-            if (terminalCode === undefined)
+            if (state === "open")
               void send({
                 jsonrpc: "2.0",
                 method: operation.progressMethod ?? "scan.progress",
@@ -269,9 +265,9 @@ export async function runHostProtocol(
         )
         .then(
           (result) => {
-            if (terminalCode !== undefined) return;
+            if (state !== "open") return;
             const code = result.status === "completed" ? 0 : 1;
-            terminalCode = code;
+            state = "responding";
             void send({ jsonrpc: "2.0", id: runId, result }, () =>
               complete(code),
             ).catch(() => complete(2));

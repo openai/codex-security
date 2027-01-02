@@ -1,0 +1,325 @@
+[
+  {
+    "next": "synthetic-page-2",
+    "items": [
+      {
+        "issueTitle": "SQL query built from request input",
+        "type": "Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')",
+        "cweIdentifiers": [
+          "CWE-89: Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"
+        ],
+        "sources": ["ManagedSemgrep"],
+        "remediationInfo": "Use a parameterized query.",
+        "externalSeverity": "High",
+        "triageResult": "TruePositive",
+        "triageSummarizedReason": "Request input reaches the query without sanitization.",
+        "id": "000000000000000000000000000000a1",
+        "riskLevel": "High",
+        "riskStatus": "Open",
+        "ruleName": "SAST findings in code",
+        "riskCategory": "SAST findings",
+        "discoveredOn": "2026-01-15T09:30:00.000Z",
+        "apiiroRiskUrl": "https://app.example.com/risks?riskId=000000000000000000000000000000a1",
+        "source": [
+          {
+            "name": "Apiiro AI SAST",
+            "url": null
+          }
+        ],
+        "entity": {
+          "type": "Repository",
+          "details": {
+            "key": "example-project-main",
+            "name": "project",
+            "branchName": "main",
+            "url": "https://github.com/example/project",
+            "serverUrl": "https://github.com",
+            "isArchived": false
+          }
+        },
+        "sourceCode": {
+          "filePath": "src/db/query.ts",
+          "lineNumber": 42,
+          "url": "https://github.com/example/project/blob/main/src/db/query.ts"
+        },
+        "findingCategory": "Vulnerability",
+        "findingName": "SQL query built from request input",
+        "description": "The account filter is concatenated into the SQL statement."
+      },
+      {
+        "issueTitle": "Log entry built from request input",
+        "type": "Improper Output Neutralization for Logs",
+        "cweIdentifiers": ["CWE-117: Improper Output Neutralization for Logs"],
+        "sources": ["ManagedSemgrep"],
+        "remediationInfo": "Encode line breaks before logging.",
+        "externalSeverity": "Medium",
+        "triageResult": "FalsePositive",
+        "triageSummarizedReason": "The logger already encodes control characters.",
+        "id": "000000000000000000000000000000a2",
+        "riskLevel": "Medium",
+        "riskStatus": "Open",
+        "ruleName": "SAST findings in code",
+        "riskCategory": "SAST findings",
+        "discoveredOn": "2026-01-15T09:30:00.000Z",
+        "apiiroRiskUrl": "https://app.example.com/risks?riskId=000000000000000000000000000000a2",
+        "source": [
+          {
+            "name": "Apiiro AI SAST",
+            "url": null
+          }
+        ],
+        "entity": {
+          "type": "Repository",
+          "details": {
+            "key": "example-project-main",
+            "name": "project",
+            "branchName": "main",
+            "url": "https://github.com/example/project",
+            "serverUrl": "https://github.com",
+            "isArchived": false
+          }
+        },
+        "sourceCode": {
+          "filePath": "src/log/audit.ts",
+          "lineNumber": 18,
+          "url": "https://github.com/example/project/blob/main/src/log/audit.ts"
+        },
+        "findingCategory": "Vulnerability",
+        "findingName": "Log entry built from request input",
+        "description": "The user agent header is written to the audit log."
+      }
+    ]
+  },
+  {
+    "next": null,
+    "items": [
+      {
+        "issueTitle": "Template rendered without escaping",
+        "type": "Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')",
+        "cweIdentifiers": [
+          "CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"
+        ],
+        "sources": ["SemgrepCode"],
+        "remediationInfo": "Escape the value before rendering.",
+        "externalSeverity": "Medium",
+        "triageResult": "Skipped",
+        "triageSummarizedReason": "Third-party findings are not triaged.",
+        "id": "000000000000000000000000000000a3",
+        "riskLevel": "Medium",
+        "riskStatus": "Open",
+        "ruleName": "SAST findings in code",
+        "riskCategory": "SAST findings",
+        "discoveredOn": "2026-01-15T09:30:00.000Z",
+        "apiiroRiskUrl": "https://app.example.com/risks?riskId=000000000000000000000000000000a3",
+        "source": [
+          {
+            "name": "Semgrep Code",
+            "url": null
+          }
+        ],
+        "entity": {
+          "type": "Repository",
+          "details": {
+            "key": "example-project-main",
+            "name": "project",
+            "branchName": "main",
+            "url": "https://github.com/example/project",
+            "serverUrl": "https://github.com",
+            "isArchived": false
+          }
+        },
+        "sourceCode": {
+          "filePath": "/src/web/render.ts",
+          "lineNumber": 7,
+          "url": "https://github.com/example/project/blob/main/src/web/render.ts"
+        },
+        "findingCategory": "Vulnerability",
+        "findingName": "Template rendered without escaping",
+        "description": "The display name is inserted into the page as HTML."
+      }
+    ]
+  },
+  {
+    "next": null,
+    "items": [
+      {
+        "dependencyName": "example-parser: 1.2.0",
+        "type": "Direct",
+        "vulnerabilities": [
+          {
+            "id": "Prototype pollution in example-parser",
+            "cvss": "7.5",
+            "identifiers": [
+              "CVE-2026-10001",
+              "GHSA-aaaa-bbbb-cccc",
+              "CWE-1321"
+            ],
+            "cweIdentifiers": ["CWE-1321"],
+            "nearestFixedVersion": "1.2.4",
+            "reachabilityStatus": "Unknown"
+          },
+          {
+            "id": "Denial of service in example-parser",
+            "cvss": "5.3",
+            "identifiers": ["CVE-2026-10002", "CWE-400"],
+            "cweIdentifiers": ["CWE-400"],
+            "nearestFixedVersion": "1.3.0",
+            "reachabilityStatus": "Unknown"
+          }
+        ],
+        "licenses": ["MIT"],
+        "id": "000000000000000000000000000000b1",
+        "riskLevel": "High",
+        "riskStatus": "Open",
+        "ruleName": "Vulnerable dependencies",
+        "riskCategory": "OSS security",
+        "discoveredOn": "2026-01-15T09:30:00.000Z",
+        "apiiroRiskUrl": "https://app.example.com/risks?riskId=000000000000000000000000000000b1",
+        "source": [
+          {
+            "name": "Apiiro",
+            "url": null
+          },
+          {
+            "name": "Dependabot",
+            "url": null
+          }
+        ],
+        "entity": {
+          "type": "Repository",
+          "details": {
+            "key": "example-project-main",
+            "name": "project",
+            "branchName": "main",
+            "url": "https://github.com/example/project",
+            "serverUrl": "https://github.com",
+            "isArchived": false
+          }
+        },
+        "sourceCode": {
+          "filePath": "package.json",
+          "lineNumber": 0,
+          "url": "https://github.com/example/project/blob/main/package.json"
+        },
+        "findingCategory": "Vulnerability",
+        "findingName": "Dependency vulnerable with High severity",
+        "description": "example-parser 1.2.0 has known vulnerabilities."
+      },
+      {
+        "dependencyName": "example-charts: 3.0.1",
+        "type": "SubDependency",
+        "vulnerabilities": [],
+        "licenses": ["GPL-3.0"],
+        "id": "000000000000000000000000000000b2",
+        "riskLevel": "Low",
+        "riskStatus": "Open",
+        "ruleName": "Dependencies with restricted licenses",
+        "riskCategory": "OSS licenses",
+        "discoveredOn": "2026-01-15T09:30:00.000Z",
+        "apiiroRiskUrl": "https://app.example.com/risks?riskId=000000000000000000000000000000b2",
+        "source": [
+          {
+            "name": "Apiiro",
+            "url": null
+          }
+        ],
+        "entity": {
+          "type": "Repository",
+          "details": {
+            "key": "example-project-main",
+            "name": "project",
+            "branchName": "main",
+            "url": "https://github.com/example/project",
+            "serverUrl": "https://github.com",
+            "isArchived": false
+          }
+        },
+        "sourceCode": {
+          "filePath": "package.json",
+          "lineNumber": 0,
+          "url": "https://github.com/example/project/blob/main/package.json"
+        },
+        "findingCategory": "Vulnerability",
+        "findingName": "Package with GPL-3.0 license"
+      }
+    ]
+  },
+  {
+    "next": null,
+    "items": [
+      {
+        "secretType": "GenericSecret",
+        "secretTypeDescription": "Generic secret",
+        "detectionMethod": "PatternedKey",
+        "exposure": "Exposed",
+        "fileType": "Configuration",
+        "validity": "Valid",
+        "previewLines": ["api_key = \"****\""],
+        "secretDigest": "synthetic-secret-digest",
+        "commitSha": "0123456789abcdef0123456789abcdef01234567",
+        "appearances": [
+          {
+            "commitSha": "0123456789abcdef0123456789abcdef01234567",
+            "commitTime": "2026-01-14T08:00:00Z",
+            "branchName": "main",
+            "inLatestCommit": true,
+            "inDefaultBranch": true,
+            "censoredLines": [
+              {
+                "censoredValue": "api_key = \"****\"",
+                "lineNumber": 3
+              }
+            ]
+          }
+        ],
+        "changeLog": [
+          {
+            "commitSha": "0123456789abcdef0123456789abcdef01234567",
+            "commitTime": "2026-01-14T08:00:00Z",
+            "branchName": "main",
+            "occurrenceType": "Added",
+            "censoredLines": [
+              {
+                "censoredValue": "api_key = \"****\"",
+                "lineNumber": 3
+              }
+            ]
+          }
+        ],
+        "appearancesTotal": 1,
+        "changeLogTotal": 1,
+        "id": "000000000000000000000000000000c1",
+        "riskLevel": "Critical",
+        "riskStatus": "Open",
+        "ruleName": "Secrets in code",
+        "riskCategory": "Secrets",
+        "discoveredOn": "2026-01-15T09:30:00.000Z",
+        "apiiroRiskUrl": "https://app.example.com/risks?riskId=000000000000000000000000000000c1",
+        "source": [
+          {
+            "name": "Apiiro",
+            "url": null
+          }
+        ],
+        "entity": {
+          "type": "Repository",
+          "details": {
+            "key": "example-project-main",
+            "name": "project",
+            "branchName": "main",
+            "url": "https://github.com/example/project",
+            "serverUrl": "https://github.com",
+            "isArchived": false
+          }
+        },
+        "sourceCode": {
+          "filePath": "config/settings.yaml",
+          "lineNumber": 0,
+          "url": "https://github.com/example/project/blob/main/config/settings.yaml"
+        },
+        "findingCategory": null,
+        "findingName": "Generic secret"
+      }
+    ]
+  }
+]

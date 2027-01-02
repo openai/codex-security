@@ -6,7 +6,11 @@ import type {
   FindingsPage,
 } from "../finding-store.js";
 
-export type { EmbeddedFinding, FindingEmbedding } from "../finding-store.js";
+export type {
+  EmbeddedFinding,
+  FindingEmbedding,
+  FindingsPage,
+} from "../finding-store.js";
 
 export interface FindingsStore {
   initialize(): Promise<void>;

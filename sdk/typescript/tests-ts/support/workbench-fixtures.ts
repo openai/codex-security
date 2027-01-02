@@ -10,6 +10,34 @@ import type { JsonObject } from "../../src/config.js";
 import { readJson, writeJson } from "./json.js";
 import { copyCompletedScanFixture } from "../plugin-root.js";
 
+// Exercise the SQLite dispatcher against private fixture state without a helper process.
+export async function workbenchInProcess(
+  { environment }: { environment: NodeJS.ProcessEnv },
+  args: readonly string[],
+  input?: string,
+): Promise<JsonObject> {
+  const stateDirectory = environment["CODEX_SECURITY_STATE_DIR"];
+  if (!stateDirectory) throw new Error("Missing Workbench fixture directory");
+  const module =
+    "../../../../plugins/codex-security/mcp-app/src/workbench/cli.ts";
+  const { workbenchCli } = await import(module);
+  return workbenchCli({ stateDirectory, args, input });
+}
+
+export async function workbenchJsonInProcess(
+  { environment }: { environment: NodeJS.ProcessEnv },
+  args: readonly string[],
+  input?: string,
+): Promise<JsonObject> {
+  const state = environment["CODEX_SECURITY_STATE_DIR"];
+  if (!state || args.length !== 1 || !input)
+    throw new Error("Expected a JSON Workbench command with private state");
+  const module =
+    "../../../../plugins/codex-security/mcp-app/src/workbench/commands.ts";
+  const { dispatchWorkbench } = await import(module);
+  return dispatchWorkbench(args[0], state, JSON.parse(input));
+}
+
 export function workbenchMigrations(from: number, to: number) {
   return migrations.filter(({ version }) => from <= version && version <= to);
 }

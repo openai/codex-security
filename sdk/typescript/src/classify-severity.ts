@@ -7,7 +7,7 @@ import {
 import { findingEntry } from "./value.js";
 import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
-import { workflowDigest } from "./finding-workflow.js";
+import { canonicalDigest } from "./record.js";
 import { readKnowledgeBaseSnapshot } from "./knowledge-base.js";
 import type { DocumentRoots } from "./prompt-files.js";
 import type { Finding } from "./models.js";
@@ -71,14 +71,16 @@ export type SeverityClassificationBinding = Omit<
 };
 
 /** @internal Per-finding persistence used by saved-scan classification. */
-export interface SeverityClassificationCheckpoint {
-  load(binding: SeverityClassificationBinding): Promise<SeverityAssessment[]>;
+export type BeginSeverityClassification = (
+  findingIds: string[],
+  binding: SeverityClassificationBinding,
+) => Promise<{
+  assessments: SeverityAssessment[];
   save(
     finding: SeverityClassificationFinding,
     assessment: SeverityAssessment,
-    binding: SeverityClassificationBinding,
   ): Promise<void>;
-}
+}>;
 
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 const severityAssessmentSchema = decisionSchema.extend({
@@ -112,7 +114,7 @@ export async function classifySeverityInternal(
   input: readonly SeverityClassificationFinding[],
   options: ClassifySeverityOptions = {},
   surface: "sdk" | "cli" = "sdk",
-  checkpoint?: SeverityClassificationCheckpoint,
+  begin?: BeginSeverityClassification,
   roots?: DocumentRoots,
 ): Promise<SeverityClassification> {
   options.signal?.throwIfAborted();
@@ -139,7 +141,7 @@ export async function classifySeverityInternal(
   const knowledge = options.knowledgeBasePaths?.length
     ? await readDocuments(options.knowledgeBasePaths, options.signal, roots)
     : null;
-  const rubricCheckpointSha256 = workflowDigest(rubric);
+  const rubricCheckpointSha256 = canonicalDigest(rubric);
   const metadata = {
     schemaVersion: 1 as const,
     classificationRuns,
@@ -155,14 +157,17 @@ export async function classifySeverityInternal(
               ? hash("sha256", rubric[0]!)
               : rubricCheckpointSha256,
         }),
-    knowledgeBaseSha256: knowledge === null ? null : workflowDigest(knowledge),
+    knowledgeBaseSha256: knowledge === null ? null : canonicalDigest(knowledge),
   };
   const result: SeverityClassification = { ...metadata, assessments: [] };
-  const binding = { ...metadata, rubricCheckpointSha256 };
-  const cached = new Map((await checkpoint?.load(binding))?.map(findingEntry));
+  const checkpoint = await begin?.([...ids], {
+    ...metadata,
+    rubricCheckpointSha256,
+  });
+  const cached = new Map(checkpoint?.assessments.map(findingEntry));
   for (const finding of findings) {
     options.signal?.throwIfAborted();
-    const inputSha256 = workflowDigest(finding);
+    const inputSha256 = canonicalDigest(finding);
     const previous = cached.get(finding.findingId);
     if (previous?.inputSha256 === inputSha256) {
       validateAssessment(result, previous, finding, inputSha256);
@@ -205,7 +210,7 @@ export async function classifySeverityInternal(
       inputSha256,
       source: "rubric",
     };
-    await checkpoint?.save(finding, assessment, binding);
+    await checkpoint?.save(finding, assessment);
     result.assessments.push(assessment);
   }
   options.signal?.throwIfAborted();
@@ -236,7 +241,7 @@ function validateAssessment(
     !finding ||
     assessment.findingId !== finding.findingId ||
     assessment.occurrenceId !== (finding.occurrenceId ?? null) ||
-    assessment.inputSha256 !== (inputSha256 ?? workflowDigest(finding)) ||
+    assessment.inputSha256 !== (inputSha256 ?? canonicalDigest(finding)) ||
     (assessment.source === "rubric") !== (result.rubricSha256 !== null) ||
     (assessment.source === "rubric"
       ? !isRubricDecision(assessment)

@@ -119,7 +119,9 @@ export function writeCustomValidationStatus(
 }
 
 async function readSchema(pluginRoot: string, name: string): Promise<Schema> {
-  return JSON.parse(await readFile(join(pluginRoot, "schemas", name), "utf8"));
+  return JSON.parse(
+    await readFile(join(pluginRoot, "schemas", name), "utf8"),
+  ) as Schema;
 }
 
 // Use the existing validation fields, narrowed to one structured-output shape.
@@ -202,7 +204,7 @@ export async function runCustomValidation(
   const { scanDir, scanId, signal } = options;
   const directory = join(scanDir, DIRECTORY);
   const documents = await Promise.all(
-    DOCUMENTS.map(async (name) =>
+    DOCUMENTS.map(async (name): Promise<unknown> =>
       JSON.parse(
         (await readScanFile(scanDir, name, name, signal)).toString("utf8"),
       ),
@@ -213,7 +215,7 @@ export async function runCustomValidation(
     { scanId: string; findings: Finding[] },
   ];
   const legacy = manifest.scan.reviewState === undefined;
-  const coverage: CoverageDocument =
+  const coverage: unknown =
     manifest.scan.reviewState ??
     JSON.parse(
       (
@@ -236,7 +238,9 @@ export async function runCustomValidation(
       )) ||
     manifest.scan.id !== scanId ||
     findingsDocument.scanId !== scanId ||
-    (coverage.scanId !== undefined && coverage.scanId !== scanId)
+    (isRecord(coverage) &&
+      coverage["scanId"] !== undefined &&
+      coverage["scanId"] !== scanId)
   ) {
     throw new IncompleteScanError(
       "The scan did not return an unsealed custom-validation draft.",
@@ -261,7 +265,7 @@ export async function runCustomValidation(
     ...oneOf,
     before: "allOf",
     code(cxt) {
-      const branches: unknown[] = cxt.schema;
+      const branches = cxt.schema as unknown[];
       const [empty, forbidden] = branches;
       if (
         branches.length !== 2 ||
@@ -286,7 +290,7 @@ export async function runCustomValidation(
   ajv.addSchema(common).addSchema(draft);
   const validFinding = ajv.compile({ $ref: `${draft.$id}#/$defs/finding` });
   if (
-    !ajv.validate(
+    !ajv.validate<CoverageDocument>(
       coverageSchema ?? { $ref: `${draft.$id}#/$defs/reviewState` },
       coverage,
     )

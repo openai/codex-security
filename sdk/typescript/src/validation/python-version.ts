@@ -1,3 +1,5 @@
+import { compareDigits, compareParts, digits } from "./numeric-version.js";
+
 // PEP 440 allows spelling variants such as 1.0-alpha1, 1.0a1 and v1.0a1.
 const versionPattern = new RegExp(
   [
@@ -25,16 +27,16 @@ function parse(version: string) {
     local,
   } = parts;
   return {
-    epoch: BigInt(epoch ?? 0),
-    release: release!.split(".").map(BigInt),
+    epoch: digits(epoch),
+    release: release!.split(".").map(digits),
     pre: pre?.toLowerCase(),
-    serial: BigInt(serial ?? 0),
-    post: post === undefined ? undefined : BigInt(post),
-    dev: dev === undefined ? undefined : BigInt(dev),
+    serial: digits(serial),
+    post: post === undefined ? undefined : digits(post),
+    dev: dev === undefined ? undefined : digits(dev),
     local: local
       ?.toLowerCase()
       .split(/[-_.]/u)
-      .map((part) => (/^\d+$/u.test(part) ? BigInt(part).toString() : part))
+      .map((part) => (/^\d+$/u.test(part) ? digits(part) : part))
       .join("."),
   };
 }
@@ -49,47 +51,24 @@ function phase({ pre, dev, post }: Version) {
   return 4; // final or post-release
 }
 
-function order(a: bigint | number, b: bigint | number) {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-// Both inputs are numeric cores already parsed by their ecosystem.
-export function compareDotted(a: string, b: string) {
-  return a === b
-    ? 0
-    : compareRelease(a.split(".").map(BigInt), b.split(".").map(BigInt));
-}
-
-// Missing release components count as zero, so 4.7 matches 4.7.0.0.
-export function compareRelease(
-  a: readonly (number | bigint)[],
-  b: readonly (number | bigint)[],
-  missing = 0n,
-) {
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const diff = order(a[i] ?? missing, b[i] ?? missing);
-    if (diff) return diff;
-  }
-  return 0;
-}
-
 function compare(a: Version, b: Version) {
-  // A post-release follows its base. A dev build precedes its release.
-  return (
-    order(a.epoch, b.epoch) ||
-    compareRelease(a.release, b.release) ||
-    phase(a) - phase(b) ||
-    order(a.serial, b.serial) ||
-    order(a.post ?? -1n, b.post ?? -1n) ||
-    order(a.dev ?? Infinity, b.dev ?? Infinity)
-  );
+  const diff =
+    compareDigits(a.epoch, b.epoch) ||
+    compareParts(a.release, b.release) ||
+    Math.sign(phase(a) - phase(b)) ||
+    compareDigits(a.serial, b.serial) ||
+    compareDigits(a.post ?? "", b.post ?? "");
+  if (diff || a.dev === b.dev) return diff;
+  // A dev build precedes the corresponding release.
+  if (!a.dev || !b.dev) return a.dev ? -1 : 1;
+  return compareDigits(a.dev, b.dev);
 }
 
 // Equality of installed releases includes the local build label.
 export function pythonVersionKey(version: string) {
   const v = parse(version);
   if (!v) return;
-  while (v.release.at(-1) === 0n) v.release.pop();
+  while (v.release.at(-1) === "0") v.release.pop();
   const base = v.release.join(".");
   return [v.epoch, base, phase(v), v.serial, v.post, v.dev, v.local].join(":");
 }
@@ -98,7 +77,7 @@ export function comparePythonVersions(left: string, right: string) {
   const a = parse(left);
   const b = parse(right);
   if (!a || !b) return;
-  const publicOrder = Math.sign(compare(a, b));
+  const publicOrder = compare(a, b);
   if (publicOrder || a.local === b.local) return publicOrder;
   // Local labels break ties after the public version. Numeric segments
   // sort after text and compare numerically.
@@ -111,9 +90,9 @@ export function comparePythonVersions(left: string, right: string) {
     const nx = /^\d+$/u.test(x);
     const ny = /^\d+$/u.test(y);
     if (nx !== ny) return nx ? 1 : -1;
-    return nx ? order(BigInt(x), BigInt(y)) : x < y ? -1 : 1;
+    return nx ? compareDigits(x, y) : x < y ? -1 : 1;
   }
-  return order(l.length, r.length);
+  return Math.sign(l.length - r.length);
 }
 
 // A dependency specifier keeps prereleases of a bound out of `<` and its
@@ -144,7 +123,7 @@ function matches(
     case "<":
       // <1.0 excludes 1.0rc1, and <1.0.post1 excludes 1.0.post1.dev1.
       if (bound.pre === undefined && bound.dev === undefined)
-        return compare(candidate, { ...bound, dev: 0n }) < 0;
+        return compare(candidate, { ...bound, dev: "0" }) < 0;
       return compare(candidate, bound) < 0;
     case ">":
       // >1.0 excludes post-releases of 1.0.
@@ -156,15 +135,14 @@ function matches(
   }
 }
 
-export const isPythonVersion = (version: string) =>
-  versionPattern.test(version.trim());
+export const isPythonVersion = (version: string) => !!parse(version);
 
 function unrelatedSourceTag(name: string, candidate: Version) {
   if (name === "trunk" || name === "nightly-binary") return true;
   const core = name.replace(/^py[23]-|(?:-git|\.fix\d+|\.svn\.r\d+)$/u, "");
   if (core === name) return false;
   const tag = parse(core);
-  return !!tag && compareRelease(tag.release, candidate.release) !== 0;
+  return !!tag && compareParts(tag.release, candidate.release) !== 0;
 }
 
 export function pythonListMatches(

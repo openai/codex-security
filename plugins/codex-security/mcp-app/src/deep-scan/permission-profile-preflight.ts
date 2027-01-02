@@ -7,9 +7,9 @@ import {
 } from "./worker-writer.js";
 import type { JsonObject as JsonRecord } from "../types.js";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
-import { asRecord as record } from "../record.js";
+import { asRecord as record, isArray, isStringList } from "../record.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { recordLines } from "../record-lines.js";
+import { jsonLines, jsonLineStream } from "../../../scripts/json-lines.mjs";
 import { createReadStream } from "node:fs";
 import { open } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
@@ -113,8 +113,7 @@ export async function readDeepScanRuntimeConfig(
       if (
         summary?.installed !== true ||
         summary.enabled !== true ||
-        !Array.isArray(servers) ||
-        !servers.every((name) => typeof name === "string")
+        !isStringList(servers)
       )
         return undefined;
       config = {
@@ -254,7 +253,7 @@ async function readParentRollout(
       let incomplete = false;
       let malformed: unknown;
       if (size > position)
-        for await (const line of recordLines(
+        for await (const line of jsonLines(
           file.createReadStream({
             start: position,
             end: size - 1,
@@ -348,7 +347,7 @@ export async function prepareCliDeepScanSession(
     let permissionProfile: unknown;
     const input = createReadStream(thread.path);
     try {
-      for await (const line of recordLines(input)) {
+      for await (const line of jsonLines(input)) {
         if (!line.trim()) continue;
         const entry = record(JSON.parse(line));
         if (entry?.type === "turn_context") {
@@ -453,7 +452,7 @@ type WorkerApprovals =
 
 function requirementList(value: unknown): unknown[] | undefined {
   if (value == null) return;
-  if (!Array.isArray(value)) throw malformedPreflightError();
+  if (!isArray(value)) throw malformedPreflightError();
   return value;
 }
 
@@ -584,7 +583,7 @@ export async function withPreflightClient<T>(
 class AppServerPreflightClient {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly childClose: Promise<void>;
-  private readonly stdoutLines: ReturnType<typeof recordLines>;
+  private readonly stdoutLines: ReturnType<typeof jsonLineStream>;
   private pending: PendingRequest | undefined;
   private nextId = 1;
   private readonly stderr: Buffer[] = [];
@@ -626,9 +625,12 @@ class AppServerPreflightClient {
         resolve();
       });
     });
-    this.child.stderr.on("data", (chunk) => this.stderr.push(chunk));
-    this.stdoutLines = recordLines(this.child.stdout);
-    this.stdoutLines.on("data", (line) => this.consumeStdoutLine(line));
+    this.child.stderr.on("data", (chunk: Buffer) => this.stderr.push(chunk));
+    this.child.stdout.on("error", this.onStdioError);
+    this.stdoutLines = this.child.stdout.pipe(
+      jsonLineStream(this.child.stdout),
+    );
+    this.stdoutLines.on("data", (line: string) => this.consumeStdoutLine(line));
     this.stdoutLines.on("error", this.onStdioError);
     this.child.stdin.on("error", this.onStdioError);
     this.child.on("error", (error) => {
@@ -832,6 +834,7 @@ class AppServerPreflightClient {
 
   private stopChild(): void {
     this.stdoutLines.destroy();
+    this.child.stdout.resume();
     if (!this.child.stdin.destroyed) this.child.stdin.end();
     if (this.child.exitCode === null && this.child.signalCode === null) {
       this.child.kill("SIGTERM");

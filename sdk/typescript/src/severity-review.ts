@@ -86,14 +86,11 @@ export async function reviewSeverity(
 ): Promise<SeverityDecision> {
   const decisions: SeverityDecision[] = [];
   for (let run = 0; run < runs; run++) decisions.push(await review());
-  // Exclusion is a distinct vote; any assessed severity wins a tied vote.
   const votes = Map.groupBy(decisions, (decision) => decision.level);
-  let winner: SeverityDecision[] = [];
-  for (const level of [...SCAN_SEVERITIES, null]) {
-    const group = votes.get(level);
-    if (group && group.length > winner.length) winner = group;
-  }
-  if (!winner[0])
-    throw new CodexSecurityError("No severity review was returned.");
-  return winner[0];
+  // Visit levels in tie-break order, with exclusions last.
+  const winner = [...SCAN_SEVERITIES, null]
+    .map((level) => votes.get(level))
+    .filter((group) => group !== undefined)
+    .reduce((best, group) => (group.length > best.length ? group : best));
+  return winner[0]!;
 }

@@ -1,3 +1,4 @@
+import * as activities from "../src/observed-activities.js";
 import {
   observedEventKey,
   saveLiveActivityPaths,
@@ -13,7 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { unlinkSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, toNamespacedPath } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
@@ -263,6 +264,29 @@ describe("saved scan logs", () => {
     expect(result.events.slice(1).map((e) => e["event"])).toEqual([a, b, b, c]);
   });
 
+  test("does not export a later turn from a replaced worker log", async () => {
+    const home = await temporaryHome();
+    const worker = "019f9e4d-b3ba-7000-8000-000000000002";
+    const later = "019f9e4d-b3ba-7000-8000-000000000009";
+    await writeSession(home, "parent");
+    const path = await writeSession(home, worker, [], { parent: "parent" });
+    const other = await writeSession(home, "foreign", [
+      taskEvent("task_started", later),
+      legacyMessage("Foreign message"),
+    ]);
+    // Replace the selected file after indexing, before replay reopens it.
+    const read = activities.readActivityPaths;
+    using _swap = spyOn(activities, "readActivityPaths").mockImplementationOnce(
+      async (...args) => {
+        await rename(other, path);
+        return read(...args);
+      },
+    );
+    await expect(readParentLogs(home)).rejects.toThrow(
+      "Saved log ownership changed",
+    );
+  });
+
   test("a prefix, equal copy or longer divergence cannot displace the first complete rollout", async () => {
     const a = legacyMessage("one");
     const b = legacyMessage("two");
@@ -277,17 +301,6 @@ describe("saved scan logs", () => {
     expect((await readParentLogs(homes)).sessions.map((s) => s.path)).toEqual([
       original,
     ]);
-  });
-
-  test("a longer divergent rollout cannot change worker ownership", async () => {
-    const first = await temporaryHome();
-    const second = await temporaryHome();
-    await writeSession(first, "parent");
-    await writeSession(first, "worker", [], { parent: "unrelated" });
-    await writeSession(second, "worker", [legacyMessage("private")], {
-      parent: "parent",
-    });
-    expect(ids(await readParentLogs([first, second]))).toEqual(["parent"]);
   });
 
   test("collects Desktop and worker logs across homes, traversing only execution threads", async () => {
@@ -399,7 +412,9 @@ describe("saved scan logs", () => {
     const artifacts = join(original, "artifacts");
     const deep = join(artifacts, "deep_discovery");
     const casing = (path: string) =>
-      process.platform === "win32" ? path.toUpperCase() : path;
+      process.platform === "win32"
+        ? toNamespacedPath(path.toUpperCase())
+        : path;
     const completedAt = "2026-08-11T12:03:00.124Z";
     await writeSession(home, "parent", [], { cwd: original, timestamp: start });
     await writeSession(home, "worker", [], {
@@ -468,6 +483,7 @@ describe("saved scan logs", () => {
   test("omits messages outside the scan when turn starts are missing", async () => {
     const home = await temporaryHome();
     const scan = [
+      commandEvent("orphan", "first", start),
       taskEvent("task_started", "scan", during),
       commandEvent("scan", "in-scope", during),
       { ...legacyMessage("final report"), timestamp: later },
@@ -476,6 +492,9 @@ describe("saved scan logs", () => {
     await writeSession(home, "parent", [
       commandEvent("earlier", "previous", before),
       taskEvent("task_complete", "previous", before),
+      taskEvent("task_started", "aborted", before),
+      taskEvent("turn_aborted", "aborted", before),
+      commandEvent("earlier", "after-abort", before),
       ...scan,
       { ...legacyMessage("follow-up"), timestamp: later },
       taskEvent("task_complete", "next", later),
@@ -673,6 +692,11 @@ describe("saved scan logs", () => {
         { type: "session_meta", payload: { id: "parent", timestamp: start } },
         turn(Date.parse(start) / 1_000),
         legacyMessage("private"),
+        {
+          ...turn(Math.floor(Date.parse(startedAt) / 1_000)),
+          timestamp: "2026-08-11T12:02:00.100Z",
+        },
+        legacyMessage("before worker start"),
         ...owned,
       ],
       { parent: "parent", timestamp: startedAt },
@@ -812,11 +836,13 @@ describe("saved scan logs", () => {
     await expect(read()).rejects.toThrow(truncated);
   });
 
-  test("does not parse unrelated saved session bodies even when selecting between copies", async () => {
+  test("skips unrelated bodies even when a longer copy claims a worker belongs to this scan", async () => {
     const home = await temporaryHome();
     const copy = await temporaryHome();
     const privateEvent = legacyMessage("UNRELATED_PRIVATE_EVENT_BODY");
     await writeSession(home, "parent");
+    await writeSession(home, "worker", [], { parent: "unrelated" });
+    await writeSession(copy, "worker", [privateEvent], { parent: "parent" });
     await writeSession(home, "other", [privateEvent]);
     await writeSession(copy, "other", [privateEvent, privateEvent]);
     using parse = spyOn(JSON, "parse");

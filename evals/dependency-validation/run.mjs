@@ -17,18 +17,28 @@ import {
   mixedFixture,
   mixedServiceVersions,
   restorePackets,
+  retainCliReport,
   reviewedCve,
+  saveResults,
   sha256,
+  summaryCases,
   summaryCve,
   summaryFixtures,
 } from "./fixtures.mjs";
 
+const allCases = [
+  ...summaryCases,
+  "mixed-services",
+  "mixed-package",
+  "mixed-evidence",
+  "mixed-evidence-no-access",
+];
 const usage = `Usage: node run.mjs behavior [--out NEW_DIR]
        node run.mjs contracts --cli /path/to/codex-security.mjs [--out NEW_DIR]
        node run.mjs benchmark --cli /path/to/codex-security.mjs [--out NEW_DIR]
        node run.mjs live --cli /path/to/codex-security.mjs [--case CASE] [--model MODEL] [--out NEW_DIR]
 Use --packets DIR to reuse an earlier run's packets/ directory.
-Cases: positive, fixed, unbound, missing-version, mixed-services, mixed-package, mixed-evidence, mixed-evidence-no-access, or all (default).`;
+Cases: ${allCases.join(", ")}, or all (default).`;
 const { positionals, values } = parseArgs({
   allowPositionals: true,
   options: {
@@ -45,16 +55,6 @@ if (values.help) {
   process.exit(0);
 }
 const [mode] = positionals;
-const allCases = [
-  "positive",
-  "fixed",
-  "unbound",
-  "missing-version",
-  "mixed-services",
-  "mixed-package",
-  "mixed-evidence",
-  "mixed-evidence-no-access",
-];
 if (
   positionals.length !== 1 ||
   !["behavior", "benchmark", "contracts", "live"].includes(mode) ||
@@ -365,11 +365,9 @@ try {
       };
       const start = performance.now();
       try {
-        const processResult = await invokeCli(cli, fixture.repo, args, {
-          signal,
-        });
+        const proc = await invokeCli(cli, fixture.repo, args, { signal });
         result.elapsedMs = Math.round(performance.now() - start);
-        await writeCliLogs(runDir, processResult);
+        await writeCliLogs(runDir, proc);
         const calls = transcript
           ? (await readFile(transcript, "utf8"))
               .trim()
@@ -378,23 +376,8 @@ try {
               .map((line) => JSON.parse(line))
           : undefined;
         if (calls) await jsonFile(join(runDir, "source-calls.json"), calls);
-        if (processResult.code !== 0) {
-          result.status = "execution_error";
-          result.exitCode = processResult.code;
-          result.signal = processResult.signal;
-        } else {
-          result.status = "grade_error";
-          const reportBytes = await readFile(reportFile);
-          await writeFile(join(runDir, "report.json"), reportBytes, {
-            mode: 0o600,
-            flag: "wx",
-          });
-          const report = JSON.parse(reportBytes.toString("utf8"));
-          assert.deepEqual(
-            JSON.parse(processResult.stdout.toString("utf8")),
-            report,
-            "stdout equals saved report",
-          );
+        const report = await retainCliReport(runDir, reportFile, proc, result);
+        if (report !== undefined) {
           result.grade = mixed
             ? gradeMixed(
                 report,
@@ -413,12 +396,7 @@ try {
       results.push(result);
       console.log(id + ": " + result.status + " (" + result.elapsedMs + " ms)");
       if (result.error) console.error(result.error);
-      await writeFile(
-        join(out, "results.json"),
-        JSON.stringify({ model: values.model ?? null, results }, null, 2) +
-          "\n",
-        { mode: 0o600 },
-      );
+      await saveResults(out, { model: values.model ?? null, results });
     }
     if (
       results.length !== selected.length ||

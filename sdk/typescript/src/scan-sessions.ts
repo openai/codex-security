@@ -1,4 +1,5 @@
-import { isAbsolute, join, parse, relative, sep } from "node:path";
+import { isAbsolute, join, parse, sep } from "node:path";
+import { relativeWithin } from "./windows-path.js";
 import { regexes } from "zod/v4/core";
 import { isRecord } from "./record.js";
 
@@ -58,19 +59,18 @@ export function isScanArtifactDirectory(
   scanDirectory: string,
   workingDirectory: string,
 ): boolean {
-  const artifacts = join(scanDirectory, "artifacts");
-  if (relative(artifacts, workingDirectory) === "") return true;
-
-  const deepDirectory = join(artifacts, "deep_discovery");
-  if (relative(deepDirectory, workingDirectory) === "") return true;
-
-  const workers = join(deepDirectory, "workers");
-  const directory = relative(workers, workingDirectory);
-  const components = directory.split(sep);
+  const local = relativeWithin(
+    join(scanDirectory, "artifacts"),
+    workingDirectory,
+  );
+  if (local === undefined) return false;
+  const path = process.platform === "win32" ? local.toLowerCase() : local;
+  if (path === "" || path === "deep_discovery") return true;
+  const parts = path.split(sep);
   return (
-    !isAbsolute(directory) &&
-    components.length === 2 &&
-    components[0] !== ".." &&
-    relative(join(workers, components[0]!, "output"), workingDirectory) === ""
+    parts.length === 4 &&
+    parts[0] === "deep_discovery" &&
+    parts[1] === "workers" &&
+    parts[3] === "output"
   );
 }

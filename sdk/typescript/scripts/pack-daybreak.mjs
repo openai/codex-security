@@ -75,4 +75,5 @@ export function packDaybreak(root, files, modes, destination) {
   const output = join(destination, name);
   writeFileSync(output, archive, { flag: "wx" });
   console.log(output);
+  return { output, archive };
 }

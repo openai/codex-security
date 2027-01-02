@@ -21,10 +21,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { build } from "esbuild";
 import { buildBundledPlugin } from "../scripts/build-plugin.mjs";
 import { defaultSeverityRubric } from "../src/default-severity-rubric.js";
-import { assertGeneratedPluginUntracked } from "../scripts/check-plugin-source.mjs";
+import { gitFixtureEnv } from "./git-fixture.js";
 
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { readJson } from "./support/json.js";
+import { nodeCommand } from "./support/shell.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 
 const sdk = resolve(import.meta.dirname, "..");
@@ -117,9 +118,11 @@ async function snapshot(root: string) {
 afterEach(temporaryDirectories.cleanup);
 
 describe("bundled plugin build", () => {
-  test("ships every copied plugin file with its source bytes", async () => {
+  test("ships the declared source bytes and the same severity rubric as the SDK", async () => {
+    const rubric = "references/default-severity-rubric.md";
     expect(shippedExact).toEqual(
       expect.arrayContaining([
+        rubric,
         ".app.json",
         "skills/cloud-findings/SKILL.md",
         "skills/cloud-findings/agents/openai.yaml",
@@ -127,17 +130,11 @@ describe("bundled plugin build", () => {
     );
     for (const path of [manifest, ...shippedExact]) {
       if (path.startsWith("mcp/") || path.startsWith("sdk/")) continue;
-      expect(await readFile(join(PLUGIN_ROOT, path)), path).toEqual(
-        await readFile(join(plugin, path)),
-      );
+      const source = await readFile(join(plugin, path));
+      expect(await readFile(join(PLUGIN_ROOT, path)), path).toEqual(source);
+      if (path === rubric)
+        expect(Buffer.from(defaultSeverityRubric)).toEqual(source);
     }
-  });
-
-  test("ships the same default severity rubric in the plugin and SDK", async () => {
-    const path = "references/default-severity-rubric.md";
-    const source = await readFile(join(plugin, path));
-    expect(await readFile(join(PLUGIN_ROOT, path))).toEqual(source);
-    expect(Buffer.from(defaultSeverityRubric)).toEqual(source);
   });
 
   test("builds the MCP runtime from source without an npm launcher", async () => {
@@ -170,6 +167,8 @@ describe("bundled plugin build", () => {
       "shared",
       "plugin-files.json",
       "scripts/codex_profile.mjs",
+      "scripts/json-lines.mjs",
+      "scripts/json-lines.d.mts",
       "scripts/codex_profile.d.mts",
       "scripts/codex_session.mjs",
       "scripts/codex_session.d.mts",
@@ -281,9 +280,7 @@ describe("bundled plugin build", () => {
       join(plugin, "scripts", "launch_codex_security_mcp"),
       join(root, "scripts", "launch_codex_security_mcp"),
     );
-    const node = (
-      await execFileAsync("node", ["--print", "process.execPath"])
-    ).stdout.trim();
+    const { command: node } = nodeCommand();
     const linkedHelper = join(alias, "mcp", "helpers.mjs");
     const list = await execFileAsync(
       process.platform === "win32" ? node : "/bin/sh",
@@ -593,11 +590,18 @@ test("rejects a generated payload once it is added to the Git index", async () =
   const root = await temporaryDirectory();
   const packageRoot = join(root, "sdk", "typescript");
   const path = "_bundled_plugin/mcp/server.mjs";
-  await execFileAsync("git", ["init", "--quiet", root]);
+  const env = gitFixtureEnv();
+  await execFileAsync("git", ["init", "--quiet", root], { env });
   await writeFixture(packageRoot, path, "generated runtime\n");
-  await assertGeneratedPluginUntracked({ packageRoot });
-  await execFileAsync("git", ["-C", packageRoot, "add", path]);
-  await expect(assertGeneratedPluginUntracked({ packageRoot })).rejects.toThrow(
-    path,
+  const scripts = join(packageRoot, "scripts");
+  await mkdir(scripts);
+  for (const file of ["check-plugin-source.mjs", "is-main.mjs"])
+    await copyFile(join(sdk, "scripts", file), join(scripts, file));
+  const check = () =>
+    execFileAsync("node", [join(scripts, "check-plugin-source.mjs")], { env });
+  await check();
+  await execFileAsync("git", ["-C", packageRoot, "add", path], { env });
+  await expect(check()).rejects.toThrow(
+    `Generated plugin payload must not be tracked: ${path}`,
   );
 });

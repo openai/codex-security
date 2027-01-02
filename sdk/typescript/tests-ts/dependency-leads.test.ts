@@ -11,9 +11,9 @@ import {
 import { dirname, join, posix } from "node:path";
 import {
   matchDependencies,
-  type InstalledPackage,
   type LeadRequest,
 } from "../src/dependency-leads.js";
+import type { InstalledPackage } from "../src/validation/package.js";
 import {
   ownsSource,
   readSource,
@@ -40,12 +40,14 @@ test("matches active OSV advisories at every severity for affected releases only
     version: "v1.2.0",
     locations: ["vendor/modules.txt"],
   };
+  const severities = ["HIGH", "LOW", "MODERATE", "UNRATED"];
   const advisory = {
     id: "GO-2099-1234",
     aliases: ["CVE-2099-1234"],
     affected: [
       {
         package: pin,
+        database_specific: { severity: "critical" },
         ecosystem_specific: {
           imports: [{ path: pin.name, symbols: ["Server.Decode"] }],
         },
@@ -64,9 +66,9 @@ test("matches active OSV advisories at every severity for affected releases only
     async (_, { headers }) => {
       expect(new Headers(headers).has("range")).toBe(false);
       return osvArchive(
-        advisory,
+        { ...advisory, database_specific: { severity: "LOW" } },
         { ...advisory, id: "withdrawn", withdrawn: "2024-01-01" },
-        ...["MODERATE", "LOW", "UNRATED"].map((severity) => ({
+        ...severities.map((severity) => ({
           id: severity,
           database_specific: severity === "UNRATED" ? {} : { severity },
           affected: [{ package: pin, versions: [pin.version] }],
@@ -77,28 +79,27 @@ test("matches active OSV advisories at every severity for affected releases only
 
   expect(matches).toEqual([pin]);
   expect(advisories.map(({ record }) => record.id).sort()).toEqual([
-    "GO-2099-1234",
-    "LOW",
-    "MODERATE",
-    "UNRATED",
+    advisory.id,
+    ...severities,
   ]);
-  for (const { entries } of advisories) {
+  for (const { record, entries } of advisories) {
     expect(entries.flatMap((entry) => entry.pins)).toEqual([pin]);
+    expect(entries[0]?.severity).toBe(
+      record.id === advisory.id ? "CRITICAL" : record.id,
+    );
   }
   const source = "vendor/example.org/codec/codec.go";
   const results = alerts(new Map([[pin, source]]));
   expect(results.map((r) => r.ruleId).sort()).toEqual([
     "CVE-2099-1234",
-    "LOW",
-    "MODERATE",
-    "UNRATED",
+    ...severities,
   ]);
   expect(results[0]!.properties.advisories).toEqual([
     {
       ...advisory,
       affected: [
         {
-          severity: "UNRATED",
+          severity: "CRITICAL",
           matches: [{ version: pin.version, source, locations: pin.locations }],
           symbols: ["Server.Decode"],
         },
@@ -267,6 +268,63 @@ test("groups aliases only for the same resolved versions", async () => {
   expect(versions.sort()).toEqual([["1.0"], ["1.0", "2.0"], ["2.0"]]);
 });
 
+test("reports all 18 Nx releases under CVE-2025-10894 after the GHSA was withdrawn", async () => {
+  const cve = "CVE-2025-10894";
+  const ghsa = "GHSA-cxm3-wv7p-598c";
+  const both = ["20.9.0", "21.5.0"];
+  const releases = [
+    ["MAL-2025-41436", "@nx/devkit", both],
+    ["MAL-2025-41437", "@nx/enterprise-cloud", ["3.2.0"]],
+    ["MAL-2025-41438", "@nx/eslint", ["21.5.0"]],
+    ["MAL-2025-41439", "@nx/js", both],
+    ["MAL-2025-41441", "@nx/node", both],
+    ["MAL-2025-41442", "@nx/workspace", both],
+    [
+      "MAL-2025-41443",
+      "nx",
+      [
+        ...[9, 10, 11, 12].map((minor) => `20.${minor}.0`),
+        ...[5, 6, 7, 8].map((minor) => `21.${minor}.0`),
+      ],
+    ],
+  ] as const;
+  const ids = [cve, ghsa, ...releases.map(([id]) => id)];
+  const records = releases.map(([id, name, versions]) => ({
+    id,
+    aliases: ids.filter((alias) => alias !== id),
+    affected: [{ package: { ecosystem: "npm", name }, versions }],
+  }));
+  const withdrawn = {
+    id: ghsa,
+    aliases: [cve],
+    withdrawn: "2026-07-28T00:00:00Z",
+    affected: records.flatMap((record) => record.affected),
+  };
+  // Even an adjacent MAL ID with the CVE alias is outside the exception.
+  const adjacent = { ...records[0], id: "MAL-2025-41440" };
+  const pins = releases.flatMap(([, name, versions]) =>
+    [...versions, "21.5.1"].map((version) => ({
+      ecosystem: "npm" as const,
+      name,
+      version,
+      locations: [],
+    })),
+  );
+  const { matches, versionAlerts } = await matchDependencies(
+    pins,
+    new AbortController().signal,
+    async () => osvArchive(...records, withdrawn, adjacent),
+  );
+  expect(matches).toHaveLength(18);
+  expect(versionAlerts()).toMatchObject(
+    releases.map(([id, name, versions]) => ({
+      ruleId: cve,
+      versions: [...versions].sort(),
+      properties: { package: "npm:" + name, advisories: [{ id }] },
+    })),
+  );
+});
+
 // Archives with more than 65,535 records, such as npm's, end with ZIP64 records.
 function zip64(archive: Buffer) {
   const end = archive.length - 22;
@@ -298,19 +356,24 @@ test.each([
   ["does not combine ranges with a weak ETag", "weak"],
 ])("%s", async (_, kind) => {
   const name = "codec";
+  const nx = "MAL-2025-41436";
   const build = (...ids: string[]) => {
-    const files = ids.map((id) => {
+    const files = ids.map((entry) => {
+      const id = entry === "MAL-2025-41438" ? "MAL-other" : entry;
       const affected = [
         { package: { ecosystem: "npm", name }, versions: ["1.0.0"] },
       ];
       // Only MAL-large leaves a gap worth another request.
       const size = id === "MAL-large" ? 2_000_000 : 0;
-      const record = JSON.stringify({ id, affected }).padEnd(size);
-      return [id + ".json", Buffer.from(record)];
+      const aliases = id === "MAL-2025-41437" ? [] : ["CVE-2025-10894"];
+      const record = JSON.stringify({ id, aliases, affected }).padEnd(size);
+      return [entry + ".json", Buffer.from(record)];
     });
     return Buffer.from(zipSync(Object.fromEntries(files), { level: 0 }));
   };
-  const ids = ["GHSA-1", "MAL-small", "GHSA-2", "MAL-large"];
+  // Require the listed ID and CVE alias even if the filename matches.
+  const invalid = ["MAL-small", "MAL-2025-41437", "MAL-2025-41438"];
+  const ids = ["GHSA-1", ...invalid, nx, "MAL-large"];
   if (kind === "large directory") {
     // Each directory entry adds a 46-byte header and the file name.
     for (let i = 0; i < 1200; i++) ids.push(`MAL-${i}`);
@@ -327,7 +390,7 @@ test.each([
       archive.subarray(start, second),
     ]).copy(archive, start);
   }
-  if (kind === "smaller") archive = build("GHSA-1", "GHSA-2", "PYSEC-1");
+  if (kind === "smaller") archive = build("GHSA-1", nx, "PYSEC-1");
   const replaced = kind === "replaced" || kind === "smaller";
   const earlier = replaced ? build(...ids, "PYSEC-0") : archive;
   const sent: number[] = [];
@@ -365,7 +428,7 @@ test.each([
   );
   expect(advisories.map((row) => row.record.id)).toEqual([
     "GHSA-1",
-    "GHSA-2",
+    nx,
     "PYSEC-1",
   ]);
   if (kind === "regular" || kind === "ZIP64") {

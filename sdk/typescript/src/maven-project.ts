@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import { SaxesParser } from "saxes";
-import type { PackagePin } from "./dependency-leads.js";
+import type { PackagePin } from "./validation/package.js";
 import { mavenRelease } from "./installed-maven.js";
 import { compareMavenVersions } from "./validation/maven-version.js";
 
@@ -143,9 +143,11 @@ function lineage(
   }
 }
 
+const propertyLimit = 256;
+
 // Expand properties with the values the child project sees. A property that
 // is unknown or refers to itself leaves the whole value undefined.
-function interpolator(chain: readonly Project[]) {
+function interpolator(chain: readonly Project[], nestedLimit = propertyLimit) {
   const [project] = chain;
   const values = new Map<string, string | undefined>();
   for (const { properties } of chain)
@@ -176,42 +178,47 @@ function interpolator(chain: readonly Project[]) {
       values.set(name, coordinate);
   }
 
-  const expanded = new Map<string, string | undefined>();
+  const expanded = new Map<string, string>();
   const reference = /\$\{([^{}]+)\}/gu;
-  function expand(value: string | undefined): string | undefined {
+  const frame = (name: string, value: string) => ({
+    name,
+    value,
+    offset: 0,
+    result: "",
+  });
+  return function expand(value: string | undefined, resultLimit = nestedLimit) {
     if (!value?.includes("${")) return value || undefined;
-    const pending = [{ name: "", value, refs: value.matchAll(reference) }];
+    const pending = [frame("", value)];
     while (pending.length) {
       const current = pending.at(-1)!;
-      const match = current.refs.next().value;
-      if (match) {
-        const name = match[1]!;
-        if (!expanded.has(name)) {
-          // A reference back to a property on the stack is unresolved.
-          const raw = values.get(name);
-          if (raw?.includes("${")) {
-            expanded.set(name, undefined);
-            pending.push({ name, value: raw, refs: raw.matchAll(reference) });
-          } else expanded.set(name, raw);
-        }
+      const limit = current.name ? nestedLimit : resultLimit;
+      reference.lastIndex = current.offset;
+      const match = reference.exec(current.value);
+      const end = match?.index ?? current.value.length;
+      const size = current.result.length + end - current.offset;
+      if (size > limit) return;
+      if (!match) {
+        const result = current.result + current.value.slice(current.offset);
+        if (!current.name) return result || undefined;
+        expanded.set(current.name, result);
+        pending.pop();
         continue;
       }
-      let missing = false;
-      const result = current.value.replace(reference, (_, name: string) => {
-        const replacement = expanded.get(name);
-        // Coordinates are short. Nested properties can otherwise double in
-        // length at every level.
-        if (replacement === undefined || replacement.length > 256)
-          missing = true;
-        return missing ? "" : replacement!;
-      });
-      const resolved = missing ? undefined : result;
-      if (!current.name) return resolved || undefined;
-      expanded.set(current.name, resolved);
-      pending.pop();
+      const name = match[1]!;
+      const raw = values.get(name);
+      if (raw !== undefined) {
+        // Pending properties stay absent from both maps until resolved.
+        values.delete(name);
+        pending.push(frame(name, raw));
+        continue;
+      }
+      const replacement = expanded.get(name);
+      if (replacement === undefined || size + replacement.length > limit)
+        return;
+      current.result += current.value.slice(current.offset, end) + replacement;
+      current.offset = reference.lastIndex;
     }
-  }
-  return expand;
+  };
 }
 
 function extension(type: string | undefined) {
@@ -221,19 +228,39 @@ function extension(type: string | undefined) {
 
 function localArtifacts(
   projects: ReadonlyMap<string, Project>,
-  contexts: ReadonlyMap<Project, { expand: ReturnType<typeof interpolator> }>,
+  contexts: ReadonlyMap<
+    Project,
+    { chain: readonly Project[]; expand: ReturnType<typeof interpolator> }
+  >,
 ) {
+  // Module paths may exceed coordinate length. Bound their growth by the
+  // longest inventoried POM path, while allowing the original relative prefix.
+  let longestPath = 0;
+  for (const path of projects.keys())
+    longestPath = Math.max(longestPath, path.length);
   const children = new Map<Project, Project[]>();
   const nested = new Set<Project>();
-  for (const [project, { expand }] of contexts) {
-    if (expand(project.packaging) !== "pom") continue;
+  const unresolvedModules = new Set<string>();
+  for (const [project, { chain, expand }] of contexts) {
+    if (!project.modules.length || expand(project.packaging) !== "pom")
+      continue;
+    // A property can hold the whole path, with an explicit "./" and one
+    // "../" per directory back to the root. Cache it apart from coordinates.
+    const depth = project.path.split("/").length - 1;
+    const relativeLimit = "../".length * depth + longestPath;
+    const pathLimit = Math.max(propertyLimit, "./".length + relativeLimit);
+    const expandPath = interpolator(chain, pathLimit);
     const members: Project[] = [];
     for (const path of project.modules) {
-      const member = relativeProject(projects, project.path, expand(path));
+      const member = relativeProject(
+        projects,
+        project.path,
+        expandPath(path, Math.max(pathLimit, path.length + relativeLimit)),
+      );
       if (member) {
         members.push(member);
         nested.add(member);
-      }
+      } else unresolvedModules.add(`${project.path}: ${path}`);
     }
     children.set(project, members);
   }
@@ -264,7 +291,7 @@ function localArtifacts(
         local.get(member)?.intersection(artifacts) ?? artifacts,
       );
   }
-  return local;
+  return { local, unresolvedModules: [...unresolvedModules].sort() };
 }
 
 /**
@@ -280,7 +307,7 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
       return [project, { chain, expand: interpolator(chain) }] as const;
     }),
   );
-  const local = localArtifacts(projects, contexts);
+  const { local, unresolvedModules } = localArtifacts(projects, contexts);
   const packages = new Map<string, PackagePin[]>();
   const unresolved = new Set<string>();
   for (const [project, { chain, expand }] of contexts) {
@@ -341,6 +368,7 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
   }
   return {
     packages,
+    unresolvedModules,
     unresolved: [...unresolved].sort(),
     unresolvedParents: [...unresolvedParents].sort(),
   };

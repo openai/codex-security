@@ -106,7 +106,9 @@ cs validate --package npm:lodash --report-file review.json
 
 With `--report-file PATH` the default file format is JSON, regardless of the extension. Specify `--format md` or `--format html` to save a human-readable report and print a summary and path. Without a path, HTML creates `validation_report_<timestamp>.html` in the working directory. For JSON on stdout, use `--format json` or `--json`.
 
-Use a new filename on a filesystem that supports hard links. The CLI stages the report in the destination directory and links the complete file into place. Keep reports and progress logs in a trusted directory outside the checkout. The CLI follows directory links in the paths you choose.
+Use a new filename in a trusted directory outside the checkout. Keep progress logs there too. The CLI follows directory links in the paths you choose.
+
+The CLI stages the report in the destination directory and publishes it with a hard link when possible. If it must copy the report, the file can appear before the copy finishes. Wait for the command to succeed or for a `report_ready` event with the report path before reading the file.
 
 ### Interpret a verdict
 
@@ -307,9 +309,9 @@ Use `sources.json` to define entry points and `sinks.json` to supply affected fu
 Save the report as JSON and read `vulnerabilities[]`. Use a new path for each output. The same query works for first-party findings, CVEs, packages and supplied descriptions.
 
 ```sh
-cs validate CVE-2019-10744 --report-file check.json --progress-events events.jsonl
-jq '.vulnerabilities[] |
-    {vulnerability: (.id // .description), status, verdict: .result.verdict, questions: .result.questions}' check.json
+cs validate CVE-2019-10744 --report-file check.json --progress-events events.jsonl &&
+  jq '.vulnerabilities[] |
+      {vulnerability: (.id // .description), status, verdict: .result.verdict, questions: .result.questions}' check.json
 ```
 
 Each completed vulnerability has a result, even if the analyzers recorded no findings. An `unknown` verdict lists the missing evidence as questions. Both `blocked` and `pending` vulnerabilities have `result: null`.
@@ -516,7 +518,7 @@ For an npm v2 or v3 lockfile, cite the complete installed entry under `node_modu
 
 A pnpm snapshot needs a matching package entry for the same name, version and registry at the cited commit. In a sharded lockfile, the verifier checks the file with the same name under `pnpm-lock/shards/packages/`. If the shards use different filenames, cite the package entry directly.
 
-The investigator and reviewer can use `compare-versions` to order two versions, `version-in-range` to test a range, and `is-version-affected` to check a version against the frozen advisory. For OSV ecosystem ranges and GitHub advisory ranges, `is-version-affected` uses SemVer for npm, Go, crates.io, Hex and Swift (`SwiftURL`). It also understands PyPI, Maven, NuGet, RubyGems, Packagist and Pub release ordering. A `null` result is inconclusive. For GitHub ranges outside npm and PyPI, this includes conflicting bounds and releases in the gap between the affected range and the reported fix. These tools compare supplied versions. The investigation must establish which version ran.
+The investigator and reviewer can use `compare-versions` to order two versions, `version-in-range` to test a range, and `is-version-affected` to check a version against the frozen advisory. For OSV ecosystem ranges and GitHub advisory ranges, `is-version-affected` uses SemVer for npm, Go, crates.io, Hex, Swift (`SwiftURL`) and GitHub Actions. It also understands PyPI, Maven, NuGet, RubyGems, Packagist and Pub release ordering. A `null` result is inconclusive. For GitHub Actions, use a full release tag such as `v3.28.3`. A moving tag such as `v1` matches an explicit `1` or `v1`. Other moving tags, commit hashes and unlisted tags between the last known affected release and the fix can be inconclusive. For GitHub ranges outside npm and PyPI, this includes conflicting bounds and releases in the gap between the affected range and the reported fix. These tools compare supplied versions. The investigation must establish which version ran.
 
 With `--analyzer-input stacks=PATH`, the stack analyzer also assesses captured calls against the advisory. A matching frame name identifies a lead. Ruling out an affected version requires evidence identifying the copy that supplied the frame. The host exports a draft for independent review. The investigator can correct an assessment in the same state before the host finalizes it. Queries with no matching frames contribute to search coverage.
 

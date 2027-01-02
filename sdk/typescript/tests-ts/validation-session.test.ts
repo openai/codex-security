@@ -5,7 +5,7 @@ import {
 import { renderDependencyReport } from "../src/validation/report/renderer.js";
 import {
   renderDependencyReportMarkdown,
-  summarizeDependencyReport,
+  renderDependencyReportSummary,
 } from "../src/validation/report/text.js";
 import { hash } from "node:crypto";
 import { symlinkSync } from "node:fs";
@@ -226,7 +226,7 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
     ],
   });
   const { report } = await run(["draft"]);
-  expect(summarizeDependencyReport(prepareDependencyReport(report))).toContain(
+  expect(renderDependencyReportSummary(report)).toContain(
     "The traced worktree differs from the pinned revision.",
   );
   expect(report.vulnerabilities[0].analyses[0].coverage.searches).toMatchObject(
@@ -269,11 +269,10 @@ test("a capture displays only the frames selected by its own assessment", async 
   }
   expect(summary.originalPayloadSha256).toMatch(/^[0-9a-f]{64}$/u);
   expect(frames()).toEqual([0]);
-  expect(
-    summarizeDependencyReport(prepareDependencyReport(report, "summary")),
-  ).toBe(summarizeDependencyReport(prepareDependencyReport(report)));
+  const text = renderDependencyReportSummary(report);
   summary.originalPayloadSha256 = "f".repeat(64);
   expect(frames()).toEqual([]);
+  expect(renderDependencyReportSummary(report)).toBe(text);
   // Reports saved before the summary included a digest still bind by selection.
   delete summary.originalPayloadSha256;
   expect(frames()).toEqual([0]);
@@ -1097,40 +1096,7 @@ test("pasted documents and stored receipts append once, preserving existing IDs 
   await expect(run(["draft"])).rejects.toThrow(/missing observations/i);
 });
 
-test("a finalized investigation from another report version gives recovery instructions", async () => {
-  await using dir = await scopedTemporaryDirectory("hosted-version-");
-  const { repo, run, state } = await fixture(dir.path);
-  await run(["init", ...hypothesis, "--repo", repo]);
-  const prior = { report: { schemaVersion: 3, status: "complete" } };
-  const db = openSqliteDatabase(state);
-  try {
-    const json = JSON.stringify(prior);
-    db.prepare(
-      "INSERT INTO records(kind,id,value) VALUES('investigation','final',?)",
-    ).run(json);
-    expect(await run(["query-claims"], {})).toEqual({ claims: [] });
-    for (const args of [
-      ["next"],
-      ["finalize", "--json"],
-      ["finalize", "--format", "md", "--report-file", "review.md"],
-      ["finalize", "--format", "html", "--report-file", "review.html"],
-    ])
-      await expect(run(args)).rejects.toThrow(
-        /schema version 3.*original.*new --state/u,
-      );
-    expect(
-      db
-        .prepare(
-          "SELECT value FROM records WHERE kind='investigation' AND id='final'",
-        )
-        .get()?.["value"],
-    ).toBe(json);
-  } finally {
-    db.close();
-  }
-});
-
-test("saved reports must match the pinned investigation and their findings", async () => {
+test("saved reports require a supported version, the pinned investigation and consistent findings", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-final-");
   const { repo, run, state } = await fixture(dir.path);
   await run(["init", ...hypothesis, "--repo", repo]);
@@ -1147,6 +1113,25 @@ test("saved reports must match the pinned investigation and their findings", asy
   const current = db.prepare(
     "SELECT value FROM records WHERE kind='investigation' AND id='final'",
   );
+  const prior = JSON.stringify({
+    report: { schemaVersion: 3, status: "complete" },
+  });
+  replace.run(prior);
+  expect(await run(["query-claims"], {})).toMatchObject({
+    claims: [issue.findings[0]!.conclusionClaim],
+  });
+  const guidance = /schema version 3.*original.*new --state/u;
+  await expect(run(["next"])).rejects.toThrow(guidance);
+  await expect(run(["finalize", "--json"])).rejects.toThrow(guidance);
+  for (const format of ["md", "html"]) {
+    const path = join(dir.path, "review." + format);
+    await expect(
+      run(["finalize", "--format", format, "--report-file", path]),
+    ).rejects.toThrow(guidance);
+    await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
+  }
+  expect(current.get()?.["value"]).toBe(prior);
+
   async function reject(changes: object, error: RegExp) {
     const value = JSON.stringify({ report: { ...report, ...changes } });
     replace.run(value);

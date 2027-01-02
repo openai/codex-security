@@ -22,7 +22,7 @@ import {
 } from "../contract-values";
 import { surfaceDispositionSchema } from "../artifact-contracts";
 import { receiptChecker } from "../coverage-publication";
-import { isRecord } from "../record";
+import { isArray, isRecord } from "../record";
 import type { CompletionBinding, FindingScope } from "../scan-finalization";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionArtifact } from "./completion-binding";
@@ -58,7 +58,7 @@ export function addStoppedReview(
   outcome: string,
   message: unknown,
 ) {
-  const deferred = Array.isArray(review.deferred) ? review.deferred : [];
+  const deferred = isArray(review.deferred) ? review.deferred : [];
   const reason = stripScanText(
     `Scan ${outcome}; saved findings and pending review were preserved. ${message ?? ""}`,
   );
@@ -144,7 +144,7 @@ export function recoverUnsealedCoverage(
             row.disposition = "needs_follow_up";
           }
           const refs: string[] = [];
-          if (!Array.isArray(row.receiptRefs)) {
+          if (!isArray(row.receiptRefs)) {
             warnings.push(
               `Skipped malformed receipt references for coverage surface ${index + 1}: expected an array.`,
             );
@@ -164,12 +164,11 @@ export function recoverUnsealedCoverage(
         }
         saved.push(row);
       }
+      // Older files can record a pending review by reason alone. Apply the
+      // draft writer's identity rules after unsafe rows have been removed.
+      if (key === "deferred" && saved.some((row) => row.id === undefined))
+        coverage.deferred = normalizeDeferred(saved);
     }
-    // Older files can record a pending review by reason alone. Apply the
-    // draft writer's identity rules after unsafe rows have been removed.
-    const pending = coverage.deferred;
-    if (Array.isArray(pending) && pending.some((row) => row.id === undefined))
-      coverage.deferred = normalizeDeferred(pending);
     deferDiscardedFindings(coverage, discardedFindings);
   } finally {
     root.close();
@@ -713,7 +712,7 @@ function reconcileSurfaces(
     const source = origin.sourceId ?? String(row.id).slice(id.length + 1);
     const saved = remaining.get(source)?.shift();
     if (saved) {
-      if (Array.isArray(saved.receiptRefs) && Array.isArray(row.receiptRefs))
+      if (isArray(saved.receiptRefs) && isArray(row.receiptRefs))
         saved.receiptRefs = [
           ...new Set([...saved.receiptRefs, ...row.receiptRefs]),
         ];
@@ -741,7 +740,7 @@ function reconcileSurfaces(
     return true;
   });
   worker.deferred = (worker.deferred as Fields[]).filter((task) => {
-    if (!Array.isArray(task.surfaceIds) || !task.surfaceIds.length) return true;
+    if (!isArray(task.surfaceIds) || !task.surfaceIds.length) return true;
     if (task.surfaceIds.every((key) => settled.has(key))) return false;
     task.surfaceIds = task.surfaceIds.map((key) => links.get(key) ?? key);
     return true;
@@ -1024,7 +1023,9 @@ export async function captureSavedResults(
         !!id,
       );
     // Compare the published JSON representation, including -0 becoming 0.
-    const rows = inScope(JSON.parse(JSON.stringify(input.findings)));
+    const rows = inScope(
+      JSON.parse(JSON.stringify(input.findings)) as typeof input.findings,
+    );
     const reports: Fields[] = [];
     for (const row of rows) {
       const finding = retainedFinding(row, id);
@@ -1061,9 +1062,9 @@ export async function captureSavedResults(
         !!recovered.source &&
         result === digest(recovered.source);
       const review = structuredClone(input.reviewState) as Fields;
-      if (Array.isArray(review.surfaces))
+      if (isArray(review.surfaces))
         for (const surface of review.surfaces) {
-          if (isRecord(surface.provenance))
+          if (isRecord(surface) && isRecord(surface.provenance))
             delete surface.provenance.scanReceiptRefs;
         }
       const projected: Fields = {};
@@ -1088,8 +1089,8 @@ export async function captureSavedResults(
           coverageTime > recovered.modifiedMs,
         );
         for (const [key, values] of Object.entries(projected)) {
-          if (!Array.isArray(values)) continue;
-          const rows = (coverage[key] ??= []) as Fields[];
+          if (!isArray(values)) continue;
+          const rows = (coverage[key] ??= []) as unknown[];
           for (const row of values)
             if (!rows.some((saved) => isDeepStrictEqual(saved, row)))
               rows.push(row);
@@ -1106,11 +1107,13 @@ export async function captureSavedResults(
       "reviews",
     ]) {
       const records = (input.reviewState as Fields)[key];
-      if (!Array.isArray(records)) continue;
+      if (!isArray(records)) continue;
       const out = (coverage[key] ??= []) as Fields[];
       for (const record of records) {
         const row: Fields =
-          typeof record === "string" ? { question: record } : { ...record };
+          typeof record === "string"
+            ? { question: record }
+            : { ...(typeof record === "object" ? record : {}) };
         if (id) {
           // A resolved task carries its owner in the ID and accepts only id and reason.
           if (key !== "resolvedDeferred") row.workerId = id;
