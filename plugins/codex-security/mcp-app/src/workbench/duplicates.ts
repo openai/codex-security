@@ -8,7 +8,11 @@ import { writeFindingState } from "./findings";
 import { transaction } from "./transaction";
 import { requireSqliteText } from "./database";
 
-import type { FindingDedupeGroup as DedupeGroup } from "../finding-store";
+import {
+  findingSearchScope,
+  type FindingSearchScope,
+  type FindingDedupeGroup as DedupeGroup,
+} from "../finding-store";
 export type { DedupeGroup };
 
 function storedVector(json: unknown): unknown[] {
@@ -175,15 +179,44 @@ export function storeDedupeGroups(
   groups: readonly (readonly string[])[],
   timestamp: string,
   expectedCacheKeys?: Record<string, string>,
+  scope?: FindingSearchScope,
 ):
   | { groups: DedupeGroup[] }
   | { error: "finding_changed" | "finding_conflict" } {
+  const repositoryId = findingSearchScope.optional().parse(scope)?.repositoryId;
+  if (expectedCacheKeys !== undefined && !asRecord(expectedCacheKeys))
+    return { error: "finding_changed" };
+  // Legacy unscoped retries with no keys may acknowledge intact groups only.
+  const replayOnly =
+    scope === undefined &&
+    expectedCacheKeys !== undefined &&
+    Object.keys(expectedCacheKeys).length === 0;
   return writeFindingState(database, () => {
+    if (scope !== undefined && expectedCacheKeys === undefined)
+      return { error: "finding_changed" as const };
     if (
       expectedCacheKeys !== undefined &&
-      !embeddingsMatch(database, expectedCacheKeys)
+      !replayOnly &&
+      (groups.some((group) =>
+        group.some((id) => !Object.hasOwn(expectedCacheKeys, id)),
+      ) ||
+        !embeddingsMatch(database, expectedCacheKeys))
     )
       return { error: "finding_changed" as const };
+    if (repositoryId !== undefined && groups.length) {
+      requireSqliteText([repositoryId]);
+      const missing = database
+        .prepare(
+          `
+        SELECT 1 FROM json_each(?) AS submitted, json_each(submitted.value) AS member
+        WHERE NOT EXISTS (
+          SELECT 1 FROM finding_repositories
+          WHERE finding_id = member.value AND repository_id = ?
+        ) LIMIT 1`,
+        )
+        .get(JSON.stringify(groups), repositoryId);
+      if (missing) return { error: "finding_changed" as const };
+    }
     const insertGroup = database.prepare(
       "INSERT INTO finding_dedupe_groups (id, created_at) VALUES (?, ?) ON CONFLICT(id) DO NOTHING",
     );
@@ -200,8 +233,23 @@ export function storeDedupeGroups(
       const findingIds = [...new Set(group)].sort(compareCodePoints);
       const encoded = escapeNonAscii(JSON.stringify(findingIds));
       const groupId = "fdg_" + hash("sha256", encoded);
-      insertGroup.run(groupId, timestamp);
-      for (const findingId of findingIds) insertMember.run(groupId, findingId);
+      if (replayOnly) {
+        const saved = database
+          .prepare(
+            "SELECT json_group_array(finding_id) AS ids FROM finding_dedupe_group_members WHERE group_id = ?",
+          )
+          .get(groupId)!;
+        const members: string[] = JSON.parse(saved.ids as string);
+        if (
+          !members.length ||
+          !isDeepStrictEqual(members.sort(compareCodePoints), findingIds)
+        )
+          return { error: "finding_changed" as const };
+      } else {
+        insertGroup.run(groupId, timestamp);
+        for (const findingId of findingIds)
+          insertMember.run(groupId, findingId);
+      }
       stored.set(groupId, {
         groupId,
         findingIds,

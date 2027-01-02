@@ -208,6 +208,21 @@ test("portable inputs support interactive review and confirmation in the reviewe
   expect((await ready.import()).local.counts.created).toBe(1);
 });
 
+test("a Sonar approval for absent evidence does not transfer to a replaced checkout", async () => {
+  await using f = await fixture();
+  await using second = await fixture();
+  const { capture } = (await f.prepare()).info;
+  const mapped = await f.prepare({ sourceRepositoryUrl: repositoryUrl });
+  const git = join(f.repository, ".git");
+  await rename(git, join(f.root, "original-git"));
+  await rename(join(second.repository, ".git"), git);
+  for (const preview of [capture, mapped.info.capture])
+    await expect(f.confirm(preview)).rejects.toThrow(unreviewed);
+  const fresh = await f.prepare({ capture });
+  const ready = await f.confirm(fresh.info.capture);
+  expect((await ready.import()).local.counts.created).toBe(1);
+});
+
 test("live selection passes the expected source to the collector and saves only complete evidence", async () => {
   await using f = await fixture();
   const live = {
@@ -594,4 +609,126 @@ test("a clean Sonar project needs no Cloud credentials or upload", async () => {
   expect(result.cloudError).toBeUndefined();
   expect(result.cloud).toBeUndefined();
   expect(result.local.ready).toBe(0);
+});
+
+test("saved Sonar confirmation cannot replace a later local edit or submit it to Cloud", async () => {
+  await using f = await fixture();
+  const cloud = await cloudFixture(f.report);
+  const deps = {
+    ...cloud.deps,
+    environment: {
+      ...cloud.deps.environment,
+      CODEX_SECURITY_STATE_DIR: f.stateDirectory,
+    },
+  };
+  const original = await f.prepare({ to: "cloud" }, deps);
+  expect(original.cloud).toBeDefined();
+  f.report.pages[0]!.issues[0]!.message = "Newer local evidence";
+  await writeFile(f.capture, JSON.stringify(f.report));
+  const competing = await f.prepare();
+  const saved = await (await f.confirm(competing.info.capture)).import();
+  const selected = {
+    repository: f.repository,
+    importId: saved.local.importId!,
+  };
+  const read = () =>
+    selectLocalExternalFindings(selected, { environment: f.environment });
+  const prior = await read();
+  const reopened = await f.confirm(
+    original.info.capture,
+    { to: "cloud" },
+    deps,
+  );
+  expect(reopened.cloud).toBeDefined();
+  await expect(reopened.import()).rejects.toThrow("changed since preview");
+  expect(cloud.posts).toBeEmpty();
+  expect(await read()).toEqual(prior);
+
+  // An interactive local preview deliberately observes current versions again.
+  const fresh = await f.prepare({
+    capture: original.info.capture,
+    dryRun: false,
+  });
+  expect(fresh.info.capture).not.toBe(original.info.capture);
+  expect((await fresh.import()).local.counts.updated).toBe(1);
+  const repeat = await f.confirm(fresh.info.capture);
+  expect((await repeat.import()).local.counts.unchanged).toBe(1);
+});
+
+test.each(process.platform === "win32" ? ["link"] : ["link", "mode"])(
+  "an unsafe approvals directory preserves an unapproved live capture (%s)",
+  async (kind) => {
+    await using f = await fixture();
+    const approvals = join(f.stateDirectory, "imports", "sonar-approvals");
+    const linked = kind === "link";
+    if (linked) {
+      await mkdir(dirname(approvals), { recursive: true });
+      const target = join(f.root, "other approvals");
+      await mkdir(target);
+      await symlink(target, approvals, "junction");
+    } else {
+      await mkdir(approvals, { recursive: true, mode: 0o700 });
+      await chmod(approvals, 0o755);
+    }
+    const paths: string[] = [];
+    await expect(
+      f.prepare(
+        { capture: undefined },
+        {
+          collect: async () => parseSonarCapture(f.report),
+          onCapture: (path) => paths.push(path),
+        },
+      ),
+    ).rejects.toThrow(approvals);
+    expect(paths).toHaveLength(1);
+    const capture = paths[0]!;
+    expect(JSON.parse(await readFile(capture, "utf8"))).toEqual(f.report);
+    expect(await readdir(approvals)).toEqual([]);
+    if (linked) await rm(approvals);
+    else await chmod(approvals, 0o700);
+    await expect(f.confirm(capture)).rejects.toThrow(unreviewed);
+    const preview = await f.prepare({ capture });
+    expect((await f.confirm(preview.info.capture)).local.read).toBe(1);
+  },
+);
+
+test("only a fresh preview can restore a missing Sonar approval", async () => {
+  await using f = await fixture();
+  const { capture } = (await f.prepare()).info;
+  const approvals = join(f.stateDirectory, "imports", "sonar-approvals");
+  const [approval] = await readdir(approvals);
+  await rm(join(approvals, approval!));
+  await expect(f.confirm(capture)).rejects.toThrow("Review this capture again");
+  expect((await f.prepare({ capture })).info.capture).toBe(capture);
+  expect((await f.confirm(capture)).local.read).toBe(1);
+});
+
+test("identical previews reuse a capture and replay a lost Cloud response after a local update", async () => {
+  await using f = await fixture();
+  await (await f.prepare()).import();
+  f.report.pages[0]!.issues[0]!.message = "Updated evidence";
+  await writeFile(f.capture, JSON.stringify(f.report));
+  const cloud = await cloudFixture(f.report);
+  const deps = {
+    ...cloud.deps,
+    environment: {
+      ...cloud.deps.environment,
+      CODEX_SECURITY_STATE_DIR: f.stateDirectory,
+    },
+  };
+  const preview = () => f.prepare({ to: "cloud" }, deps);
+  const { capture } = (await preview()).info;
+  expect((await preview()).info.capture).toBe(capture);
+  const confirm = () => f.confirm(capture, { to: "cloud" }, deps);
+  cloud.state.loseResponse = true;
+  const interrupted = await (await confirm()).import();
+  expect(interrupted.local.counts.updated).toBe(1);
+  expect(interrupted.cloudError).toBeDefined();
+  expect(cloud.posts).toHaveLength(1);
+  const replay = await confirm();
+  expect(replay.cloud?.resumed).toBe(true);
+  const result = await replay.import();
+  expect(result.local.counts.unchanged).toBe(1);
+  expect(result.cloud?.verified).toBe(1);
+  expect(cloud.posts).toEqual([cloud.posts[0]!, cloud.posts[0]!]);
 });

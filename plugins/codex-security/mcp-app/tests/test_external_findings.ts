@@ -7,12 +7,20 @@ import { test, type TestContext } from "node:test";
 import { migrationsThrough } from "./workbench-database-fixture.ts";
 import { importSource } from "./import-module.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
+import type * as Checkout from "../src/workbench/external-checkout.ts";
 import type * as External from "../src/workbench/external-findings.ts";
 import type * as Publications from "../src/workbench/external-finding-publications.ts";
 import type * as Migrations from "../src/workbench/migrations.ts";
 
-const { storeExternalFindings, listExternalFindings, listExternalImports } =
-  (await importSource("src/workbench/external-findings.ts")) as typeof External;
+const {
+  externalVersions,
+  storeCheckedExternalFindings,
+  storeExternalFindings,
+  listExternalFindings,
+  listExternalImports,
+} = (await importSource(
+  "src/workbench/external-findings.ts",
+)) as typeof External;
 const { applyMigrations } = (await importSource(
   "src/workbench/migrations.ts",
 )) as typeof Migrations;
@@ -473,14 +481,22 @@ for (const adopted of [false, true]) {
       "created",
       created,
     );
+    // Compare all the data stored at version 95, even if later migrations
+    // add columns for reviewed imports.
     const originalRows = () => [
       db
         .prepare(
-          "SELECT * FROM external_source_reports WHERE repository = ? ORDER BY id",
+          `SELECT id, repository, provider, source_key, source_finding_id,
+             evidence_json, version, created_at, updated_at
+           FROM external_source_reports WHERE repository = ? ORDER BY id`,
         )
         .all(repository),
       db
-        .prepare("SELECT * FROM external_finding_imports WHERE repository = ?")
+        .prepare(
+          `SELECT id, repository, created_at, provider, source_key,
+             provenance_json, selection_json
+           FROM external_finding_imports WHERE repository = ?`,
+        )
         .all(repository),
       db
         .prepare(
@@ -901,4 +917,209 @@ test("external evidence survives an upgrade from the preceding schema and a fres
       evidence,
     ]),
   );
+});
+
+test("version snapshots do not adopt path-only evidence on upgrade", async () => {
+  const directory = await temporary.create("external-preview-");
+  const path = join(directory, "workbench.sqlite3");
+  const input = batch();
+  const src = input.findings.map((f) => f.source_finding_id);
+  const id =
+    "ext_" +
+    hash(
+      "sha256",
+      JSON.stringify([repository, input.provider, input.sourceKey, src[0]]),
+    );
+  const query = () =>
+    externalVersions(path, { ...input, sourceIds: src }).versions;
+  const db = new DatabaseSync(path);
+  try {
+    applyMigrations(db, migrationsThrough(52));
+    assert.deepEqual(
+      query().map((v) => v.expected),
+      [null, null],
+    );
+    applyMigrations(db, migrationsThrough(53));
+    db.prepare(
+      "INSERT INTO external_source_reports VALUES (?,?,?,?,?,?,?,?,?)",
+    ).run(
+      id,
+      repository,
+      input.provider,
+      input.sourceKey,
+      src[0]!,
+      '{"title":"old"}',
+      17,
+      created,
+      created,
+    );
+    const versions = query();
+    assert.equal(versions[0]!.expected, null);
+    assert.equal(versions[1]!.expected, null);
+    assert.equal(
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_schema WHERE name='external_finding_imports'",
+        )
+        .get(),
+      undefined,
+    );
+    applyMigrations(db);
+    assert.deepEqual(query(), versions);
+    const result = storeCheckedExternalFindings(
+      db,
+      { ...input, versions },
+      updated,
+    );
+    assert.deepEqual(
+      result.findings.map((row) => row.version),
+      [1, 1],
+    );
+    assert.notEqual(result.findings[0]!.id, id);
+    assert.equal(
+      db
+        .prepare("SELECT version FROM external_source_reports WHERE id=?")
+        .get(id)!.version,
+      17,
+    );
+    assert.equal(query()[0]!.expected!.id, result.findings[0]!.id);
+    const legacy = batch();
+    legacy.findings[0]!.evidence = { title: "Held without a version check" };
+    assert.throws(
+      () => storeExternalFindings(db, legacy, updated),
+      /Update Codex Security and review/u,
+    );
+    assert.equal(listExternalImports(db, { repository }).imports.length, 1);
+    assert.deepEqual(
+      listExternalFindings(db, { repository, importId: result.importId })
+        .findings,
+      result.findings,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("checked imports reject checkout swaps during confirmation and stale versions after replacement", async (t) => {
+  const directory = await temporary.create("external-checked-");
+  const path = join(directory, "workbench.sqlite3");
+  const repository = join(directory, "selected");
+  const original = join(directory, "original");
+  mkdirSync(repository);
+  const db = new DatabaseSync(path);
+  t.after(() => db.close());
+  applyMigrations(db);
+  const input = { ...batch(), repository };
+  const sourceIds = input.findings.map((f) => f.source_finding_id);
+  const preview = () =>
+    externalVersions(path, { ...input, sourceIds }).versions;
+  const empty = preview();
+  const first = storeCheckedExternalFindings(
+    db,
+    { ...input, versions: empty },
+    created,
+  );
+  const versions = preview();
+  assert.equal(versions[0]!.expected!.id, first.findings[0]!.id);
+  input.findings[0]!.evidence = { title: "Updated evidence" };
+  assert.throws(
+    () =>
+      storeCheckedExternalFindings(db, { ...input, versions }, updated, () => {
+        renameSync(repository, original);
+        mkdirSync(repository);
+      }),
+    /checkout changed/u,
+  );
+  assert.deepEqual(preview(), empty);
+  assert.throws(
+    () => storeCheckedExternalFindings(db, { ...input, versions }, updated),
+    /changed since preview/u,
+  );
+  assert.deepEqual(listExternalImports(db, { repository }).imports, []);
+  const replacement = storeCheckedExternalFindings(
+    db,
+    { ...input, versions: preview() },
+    updated,
+  );
+  assert.notEqual(replacement.findings[0]!.id, first.findings[0]!.id);
+  renameSync(repository, join(directory, "replacement"));
+  renameSync(original, repository);
+  assert.deepEqual(preview(), versions);
+  assert.equal(listExternalImports(db, { repository }).imports.length, 1);
+});
+
+test("adopted sources reject direct evidence writes across upgrades", async (t) => {
+  const path = join(
+    await temporary.create("external-guard-"),
+    "workbench.sqlite3",
+  );
+  const db = new DatabaseSync(path);
+  t.after(() => db.close());
+  applyMigrations(db, migrationsThrough(98));
+  const input = batch();
+  const { provider, sourceKey } = input;
+  const sourceIds = input.findings.map((f) => f.source_finding_id);
+  const { importTransaction } = (await importSource(
+    "src/workbench/external-checkout.ts",
+  )) as typeof Checkout;
+  const scope = importTransaction(db, repository, (key) => key);
+  const first = sourceIds[0]!;
+  const id =
+    "ext_" +
+    hash("sha256", JSON.stringify([scope, provider, sourceKey, first]));
+
+  // Before import history existed, writers inserted or updated evidence directly.
+  const insert = db.prepare(
+    `INSERT INTO external_source_reports
+      (id, repository, provider, source_key, source_finding_id, evidence_json, version, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, '{}', 1, ?, ?)`,
+  );
+  const update = db.prepare(
+    `UPDATE external_source_reports SET evidence_json='{"title":"stale"}',
+      version=version+1, updated_at=? WHERE id=?`,
+  );
+  const add = (id: string, key: string, finding = first) =>
+    insert.run(id, scope, provider, key, finding, created, created);
+  add(id, sourceKey);
+  db.prepare(
+    `INSERT INTO external_finding_imports
+      (id,repository,created_at,provider,source_key,selection_json,checked_writer)
+      VALUES ('reviewed',?,?,?,?,'{"read":1,"excluded":[]}',1)`,
+  ).run(scope, created, provider, sourceKey);
+  db.prepare(
+    "INSERT INTO external_finding_import_members VALUES ('reviewed',0,?,1)",
+  ).run(id);
+  const { versions } = externalVersions(path, { ...input, sourceIds });
+  applyMigrations(db);
+
+  const denied = /Update Codex Security and review/u;
+  assert.throws(() => update.run(updated, id), denied);
+  assert.throws(() => add("new", sourceKey, "new"), denied);
+  assert.equal(
+    listExternalFindings(db, { repository, importId: "reviewed" }).findings[0]!
+      .version,
+    1,
+  );
+
+  const save = () =>
+    storeCheckedExternalFindings(db, { ...input, versions }, updated);
+  const saved = save();
+  assert.deepEqual(saved.counts, { created: 1, updated: 1, unchanged: 0 });
+  assert.equal(save().counts.unchanged, 2);
+  assert.throws(() => update.run(updated, id), denied);
+  assert.throws(
+    () =>
+      db
+        .prepare(
+          "UPDATE external_source_reports SET checked_import_id='reviewed' WHERE id=?",
+        )
+        .run(id),
+    denied,
+  );
+  assert.deepEqual(
+    listExternalFindings(db, { repository, importId: saved.importId }).findings,
+    saved.findings,
+  );
+  add("other", "other");
+  assert.equal(update.run(updated, "other").changes, 1);
 });

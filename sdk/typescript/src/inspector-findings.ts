@@ -390,7 +390,9 @@ export function inspectorReportRepository(
   findings: readonly ExternalFinding[],
   target: ExternalImportTarget,
   projectMap?: ReadonlyMap<string, string>,
-): (ExternalSourceRepository & { findingId: string }) | undefined {
+):
+  | (ExternalSourceRepository & { findingId: string; projectArn?: string })
+  | undefined {
   if (provider !== "inspector") {
     if (
       findings.some(({ evidence, source_finding_id }) =>
@@ -445,6 +447,9 @@ export function inspectorReportRepository(
   }
   return {
     findingId: first.id,
+    // checkReportScope requires one project. A supplied map has verified
+    // the ARN on each selected CODE_REPOSITORY resource.
+    ...(projectMap && { projectArn: first.claims[0]!.nativeId }),
     url: first.source,
     ...(github && { platform: "github" }),
   };

@@ -143,6 +143,12 @@ function save(db: DatabaseSync, state: State, now: string) {
       results[stage] = state.stages[stage].result;
   if ("pendingWrite" in state.stages.dedupe)
     results.dedupePendingWrite = state.stages.dedupe.pendingWrite;
+  // An older helper drops this field on save, even on a completed stage.
+  if (
+    state.stages.dedupe.status !== "pending" ||
+    "pendingWrite" in state.stages.dedupe
+  )
+    results.dedupeWriterVersion = 1;
   requireFiniteNumbers(state);
   const values = [
     ...Object.keys(bindings).map((k) => state[k] ?? null),
@@ -301,6 +307,47 @@ function change(
     const stage = stages.find((candidate) => candidate === args.stage);
     if (!stage) throw new Error("Unknown workflow stage.");
     const current = state.stages[stage];
+    if (stage === "dedupe") {
+      const { result, pendingWrite, status } = state.stages.dedupe;
+      const conflict = () =>
+        new Error("Another review prepared this workflow. Retry the workflow.");
+      if (
+        args.action === "prepare-dedupe" &&
+        (status === "completed" ||
+          (pendingWrite !== undefined &&
+            (!isDeepStrictEqual(result, args.result) ||
+              !isDeepStrictEqual(pendingWrite, args.pendingWrite))))
+      )
+        throw conflict();
+      if (pendingWrite !== undefined && args.action === "fail") {
+        // Losing or canceled reviewers cannot invalidate the prepared decision.
+        if (
+          "expectedDedupe" in args &&
+          !isDeepStrictEqual(args.expectedDedupe, { result, pendingWrite })
+        )
+          return { workflow: state };
+        if ("result" in args && !isDeepStrictEqual(args.result, result))
+          throw conflict();
+      }
+      if (
+        (pendingWrite !== undefined || status === "completed") &&
+        args.action === "complete"
+      ) {
+        // Early receipts omitted scan-local representatives, reconstructed on replay.
+        const expected =
+          isRecord(result) &&
+          isRecord(args.result) &&
+          !("scanRepresentativeFindingIds" in result) &&
+          "scanRepresentativeFindingIds" in args.result
+            ? {
+                ...result,
+                scanRepresentativeFindingIds:
+                  args.result.scanRepresentativeFindingIds,
+              }
+            : result;
+        if (!isDeepStrictEqual(expected, args.result)) throw conflict();
+      }
+    }
     if (current.status !== "completed") {
       if (args.action === "begin") {
         if (current.error !== undefined) current.previousError = current.error;

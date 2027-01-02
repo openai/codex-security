@@ -28,6 +28,7 @@ const scanFilters = z.object({
   repository: absolutePath,
   skipUnverifiedRepository: z.boolean().optional(),
   preferWorktree: z.boolean().optional(),
+  eligibleIdsOnly: z.boolean().optional(),
 });
 export type ScanList = z.infer<typeof scanFilters> &
   z.infer<typeof lists.pagination>;
@@ -117,6 +118,26 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     JOIN scan_progress AS progress ON progress.scan_id = scans.id
     JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
     ${filters.length ? "WHERE " + filters.join(" AND ") : ""}`;
+  if (request.eligibleIdsOnly) {
+    if (
+      !scope ||
+      request.status !== "complete" ||
+      !request.skipUnverifiedRepository ||
+      limit !== undefined ||
+      request.sort ||
+      request.preferWorktree
+    )
+      throw new Error("Expected an unpaged, verified repository selection.");
+    // The SDK ranks these IDs across checkouts before reading the winner.
+    const select = database.prepare(
+      `SELECT CAST(scans.id AS BLOB) AS id ${from}`,
+    );
+    return {
+      scans: Array.from(decodedRows(select, decoder, values), (row) => ({
+        scanId: row["id"],
+      })),
+    };
+  }
   registerScanTime(database, decoder);
   const start = "scan_time(CAST(scans.started_at AS BLOB))";
   const completed = scope && request.status === "complete" && !request.sort;

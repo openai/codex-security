@@ -6,14 +6,14 @@ import type { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { historicalTime } from "../src/workbench/completion-time.ts";
 import { scanStartKey } from "../src/workbench/scan-summary.ts";
+import { pipedWorkbench } from "./support/commands.ts";
 import { replaceEnvironment } from "./support/environment.ts";
 import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { open, openRaw } from "./workbench-database-fixture.ts";
 
-const { listRepositories, listGlobalFindings } = await importSource(
-  "src/workbench/finding-index.ts",
-);
+const { listRepositories, listGlobalFindings, listRepositoryFindings } =
+  await importSource("src/workbench/finding-index.ts");
 const { listScans } = await importSource("src/workbench/scan-list.ts");
 const { scanFeedback, reviewedFeedback } = await importSource(
   "src/workbench/scan-feedback.ts",
@@ -129,6 +129,24 @@ test("Windows scan root matches the directory and descendants across case and se
     page.scans.map((row: { scanId: string }) => row.scanId),
     [ids[0], ids[2]],
   );
+});
+
+test("bulk reads reject ambiguous scope and unsupported filters", async (t) => {
+  const { path, targets } = await history(t);
+  const targetId = "target0";
+  assert.equal(
+    (await listRepositoryFindings(path, { targetId })).findings.length,
+    1,
+  );
+  for (const request of [
+    {},
+    { targetId, repository: targets[1] },
+    { targetId, query: "unrelated" },
+  ])
+    await assert.rejects(
+      listRepositoryFindings(path, request),
+      /one repository or target ID/,
+    );
 });
 
 test("repository search finds secondary locations and displays the preferred path", async (t) => {
@@ -1012,6 +1030,37 @@ test("scan activity ignores invalid dates and preserves fractional seconds befor
   const [scan] = (await scans({ limit: 1 })).scans;
   assert.equal(scan.scanId, ids[2]);
   assert.equal(scan.updatedAt, newest);
+});
+
+test("retrying an old verified fix cannot close a rediscovered finding", async (t) => {
+  const { root, db, findings } = await history(t, true);
+  const proof = { fixedRevision: "a".repeat(40), note: "Reviewed" };
+  function close(fields: object) {
+    return pipedWorkbench(root, "set-finding-triage", {
+      occurrenceId: "occurrence-0",
+      status: "closed",
+      closeReason: "already_fixed",
+      ...fields,
+    }).scan.findings[0].triage;
+  }
+  const reviewed = close(proof);
+  db.prepare(
+    "UPDATE finding_occurrences SET finding_id='finding-0',created_at=? WHERE id='occurrence-1'",
+  ).run(new Date(Date.parse(reviewed.updatedAt) + 1).toISOString());
+  const stored = db.prepare(
+    "SELECT fixed_revision AS fixedRevision,note,updated_at AS updatedAt FROM finding_triage WHERE occurrence_id='occurrence-0'",
+  );
+  // Older callers retry without the revision or note.
+  for (const fields of [{}, proof]) {
+    const retry = close(fields);
+    const page = await findings({ targetId: "target0", status: "open" });
+    assert.equal(page.findings[0]?.occurrenceId, "occurrence-1");
+    assert.deepEqual(retry, reviewed);
+    assert.deepEqual(
+      { ...stored.get() },
+      { ...proof, updatedAt: reviewed.updatedAt },
+    );
+  }
 });
 
 test("verified coverage is intersected with the exact frozen selection", async (t) => {

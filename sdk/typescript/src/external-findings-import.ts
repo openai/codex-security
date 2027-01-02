@@ -92,7 +92,7 @@ export async function prepareLocalExternalImport(
     normalizedOptions,
     { environment, runWorkbench, signal, verifyRepository },
     readerSources,
-    sourceRepositories,
+    { sourceRepositories, githubInventoryIds: parsed.githubInventoryIds },
   );
   await verifyRepository(prepared.preview.repository);
   return prepared;

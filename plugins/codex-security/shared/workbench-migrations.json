@@ -700,5 +700,30 @@
     "statements": [
       "CREATE TABLE external_finding_checkouts (\n    path TEXT NOT NULL,\n    identity TEXT NOT NULL,\n    repository TEXT NOT NULL UNIQUE,\n    pending_config TEXT,\n    PRIMARY KEY (path, identity)\n) WITHOUT ROWID;"
     ]
+  },
+  {
+    "version": 97,
+    "name": "guard deduplication workflow writes",
+    "statements": [
+      "CREATE TRIGGER require_dedupe_writer\nBEFORE UPDATE OF results_json ON finding_workflows\nWHEN json_extract(OLD.results_json, '$.dedupeWriterVersion') = 1\n    AND json_extract(NEW.results_json, '$.dedupeWriterVersion') IS NOT 1\nBEGIN\n    SELECT RAISE(ABORT, 'Update Codex Security to resume this deduplication workflow.');\nEND;"
+    ]
+  },
+  {
+    "version": 98,
+    "name": "require reviewed imports after adoption",
+    "statements": [
+      "ALTER TABLE external_finding_imports ADD COLUMN checked_writer INTEGER NOT NULL DEFAULT 0 CHECK (checked_writer IN (0, 1));",
+      "CREATE INDEX checked_external_sources ON external_finding_imports(repository, provider, source_key) WHERE checked_writer = 1;",
+      "CREATE TRIGGER require_checked_import\nBEFORE INSERT ON external_finding_imports\nWHEN NEW.checked_writer = 0 AND EXISTS (\n    SELECT 1 FROM external_finding_imports\n    WHERE repository = NEW.repository AND provider = NEW.provider AND source_key = NEW.source_key\n      AND checked_writer = 1\n)\nBEGIN\n    SELECT RAISE(ABORT, 'Update Codex Security and review this scanner import again.');\nEND;"
+    ]
+  },
+  {
+    "version": 99,
+    "name": "require checked writes to adopted scanner evidence",
+    "statements": [
+      "ALTER TABLE external_source_reports ADD COLUMN checked_import_id TEXT;",
+      "CREATE TRIGGER require_checked_evidence_insert\nBEFORE INSERT ON external_source_reports\nWHEN EXISTS (\n    SELECT 1 FROM external_finding_imports\n    WHERE repository = NEW.repository AND provider = NEW.provider AND source_key = NEW.source_key\n      AND checked_writer = 1\n) AND (NOT EXISTS (\n    SELECT 1 FROM external_finding_imports\n    WHERE id = NEW.checked_import_id AND checked_writer = 1\n      AND repository = NEW.repository AND provider = NEW.provider AND source_key = NEW.source_key\n      AND NOT EXISTS (SELECT 1 FROM external_finding_import_members WHERE import_id = NEW.checked_import_id)\n))\nBEGIN\n    SELECT RAISE(ABORT, 'Update Codex Security and review this scanner import again.');\nEND;",
+      "CREATE TRIGGER require_checked_evidence_update\nBEFORE UPDATE ON external_source_reports\nWHEN EXISTS (\n    SELECT 1 FROM external_finding_imports\n    WHERE repository = NEW.repository AND provider = NEW.provider AND source_key = NEW.source_key\n      AND checked_writer = 1\n) AND (NEW.checked_import_id IS OLD.checked_import_id OR NOT EXISTS (\n    SELECT 1 FROM external_finding_imports\n    WHERE id = NEW.checked_import_id AND checked_writer = 1\n      AND repository = NEW.repository AND provider = NEW.provider AND source_key = NEW.source_key\n      AND NOT EXISTS (SELECT 1 FROM external_finding_import_members WHERE import_id = NEW.checked_import_id)\n))\nBEGIN\n    SELECT RAISE(ABORT, 'Update Codex Security and review this scanner import again.');\nEND;"
+    ]
   }
 ]

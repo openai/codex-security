@@ -15,19 +15,56 @@ const requiredHeaders = [
   "CloudProviderURL",
 ];
 
+// Papa's sample can end inside a quoted field and count its CRs as record
+// separators. Preserve cell bytes and rewrite only mixed LF/CRLF separators.
+function csvFraming(contents: string) {
+  let newline: "\r" | "\n" | "\r\n" | undefined;
+  let quoted = false;
+  const start = contents.startsWith("\uFEFF") ? 1 : 0;
+  const parts: string[] = [];
+  let copied = 0;
+  for (let i = start; i < contents.length; i++) {
+    const ch = contents[i];
+    if (ch === '"') {
+      if (quoted && contents[i + 1] === '"') i++;
+      else if (quoted || i === start || ",\r\n".includes(contents[i - 1]!))
+        quoted = !quoted;
+    }
+    if (quoted || (ch !== "\n" && ch !== "\r")) continue;
+    const sep = ch === "\r" && contents[i + 1] === "\n" ? "\r\n" : ch;
+    newline ??= sep;
+    if (sep !== newline) {
+      if (sep === "\r" || newline === "\r")
+        return { contents, newline, invalid: true };
+      parts.push(contents.slice(copied, i), newline);
+      copied = i + sep.length;
+    }
+    i += sep.length - 1;
+  }
+  if (parts.length) {
+    parts.push(contents.slice(copied));
+    contents = parts.join("");
+  }
+  return { contents, newline, invalid: false };
+}
+
 /** Recognize the supported Wiz vulnerability CSV columns, retaining every cell. */
 export function readWizCsv(
   contents: string,
 ): Record<string, string>[] | undefined {
   // Read arrays so duplicate headers cannot be silently renamed, and unknown
   // columns (including object-prototype names) remain ordinary source data.
-  const parsed = Papa.parse<string[]>(contents, {
+  const framed = csvFraming(contents);
+  const parsed = Papa.parse<string[]>(framed.contents, {
     delimiter: ",",
+    newline: framed.newline,
     skipEmptyLines: true,
   });
   const [headers, ...rows] = parsed.data;
   if (!headers || !requiredHeaders.every((name) => headers.includes(name)))
     return undefined;
+  if (framed.invalid)
+    throw new Error("Invalid Wiz CSV: inconsistent record separators.");
   if (parsed.errors.length)
     throw new Error(`Invalid Wiz CSV: ${parsed.errors[0]!.message}`);
   if (new Set(headers).size !== headers.length)

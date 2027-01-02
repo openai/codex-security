@@ -60,9 +60,30 @@ type Description = {
   locationPath: string | null;
 };
 
-export async function listGlobalFindings(
+export function listGlobalFindings(path: string, request: GlobalFindings) {
+  return readFindings(
+    path,
+    request,
+    Math.min(findingPreviewLimit, request.limit ?? findingPreviewLimit),
+  );
+}
+
+// Complete SDK reads and interactive pages share ownership checks and grouping.
+export async function listRepositoryFindings(
+  path: string,
+  request: Pick<GlobalFindings, "repository" | "targetId" | "status">,
+) {
+  if (!lists.repositoryFindings.validate(request))
+    throw new Error(
+      "Expected one repository or target ID and an optional status.",
+    );
+  return readFindings(path, request);
+}
+
+async function readFindings(
   path: string,
   request: GlobalFindings,
+  limit?: number,
 ) {
   if (
     !lists.pagination.validate(request) ||
@@ -72,10 +93,6 @@ export async function listGlobalFindings(
       (request.targetId !== undefined || !isAbsolute(request.repository)))
   )
     throw new Error("Invalid finding filters or pagination.");
-  const limit = Math.min(
-    findingPreviewLimit,
-    request.limit ?? findingPreviewLimit,
-  );
   const offset = request.offset ?? 0;
   const empty = {
     findings: [],
@@ -161,46 +178,46 @@ export async function listGlobalFindings(
         index.compare(b.group.latest.created, a.group.latest.created) ||
         compareCodePoints(a.group.latest.id, b.group.latest.id),
     );
-    const findings = selected
-      .slice(offset, offset + limit)
-      .map(({ group, status }) => {
-        const { latest, decision } = group;
-        const item = JSON.parse(
-          String(description.get(latest.id)!.details),
-        ) as Description;
-        const last = latestScan.get(scope ? "" : latest.generation);
-        const scans = [...group.scans].sort(
-          ([idA, a], [idB, b]) =>
-            index.compare(a, b) || compareCodePoints(idA, idB),
-        );
-        const decided = decision?.decided;
-        const updatedAt =
-          decided &&
-          (index.compare(decided, latest.updated) ||
-            compareCodePoints(decided, latest.updated)) > 0
-            ? decided
-            : latest.updated;
-        return {
-          ...item,
-          ...previewText(item),
-          severity: { level: item.severity },
-          confirmedInLatestScan: last !== undefined && group.scans.has(last),
-          createdAt: latest.created,
-          findingId: latest.finding,
-          knownSince: scans[0][1],
-          knownScanIds: scans.map(([id]) => id),
-          matchedFindingIds: [...group.findingIds].sort(compareCodePoints),
-          occurrenceCount: group.count,
-          occurrenceId: latest.id,
-          scanId: latest.scanId,
-          status,
-          updatedAt,
-        };
-      });
+    const end = limit === undefined ? selected.length : offset + limit;
+    const page = limit === undefined ? selected : selected.slice(offset, end);
+    const findings = page.map(({ group, status }) => {
+      const { latest, decision } = group;
+      const item = JSON.parse(
+        String(description.get(latest.id)!.details),
+      ) as Description;
+      const last = latestScan.get(scope ? "" : latest.generation);
+      const scans = [...group.scans].sort(
+        ([idA, a], [idB, b]) =>
+          index.compare(a, b) || compareCodePoints(idA, idB),
+      );
+      const decided = decision?.decided;
+      const updatedAt =
+        decided &&
+        (index.compare(decided, latest.updated) ||
+          compareCodePoints(decided, latest.updated)) > 0
+          ? decided
+          : latest.updated;
+      return {
+        ...item,
+        ...previewText(item),
+        severity: { level: item.severity },
+        confirmedInLatestScan: last !== undefined && group.scans.has(last),
+        createdAt: latest.created,
+        findingId: latest.finding,
+        knownSince: scans[0][1],
+        knownScanIds: scans.map(([id]) => id),
+        matchedFindingIds: [...group.findingIds].sort(compareCodePoints),
+        occurrenceCount: group.count,
+        occurrenceId: latest.id,
+        scanId: latest.scanId,
+        status,
+        updatedAt,
+      };
+    });
     return {
       ...empty,
       findings,
-      nextOffset: offset + limit < selected.length ? offset + limit : null,
+      nextOffset: end < selected.length ? end : null,
     };
   });
 }

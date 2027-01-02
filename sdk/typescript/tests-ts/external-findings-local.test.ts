@@ -363,10 +363,13 @@ describe("local normalized scanner findings", () => {
 
   test("upserts reordered and changed exports without deleting omitted records or mixing namespaces", async () => {
     const { repository, root, environment } = await fixture();
-    // The preceding test covers the packaged helper. Use its SQLite dispatcher for the upsert matrix.
+    // On macOS, Bun's SQLite can fail to reopen a WAL database read-only.
+    // Run the entire upsert sequence through the packaged Node helper there.
     const dependencies: LocalExternalImportDependencies = {
       environment,
-      runWorkbench: workbenchJsonInProcess,
+      ...(process.platform === "darwin"
+        ? {}
+        : { runWorkbench: workbenchJsonInProcess }),
     };
     const read = (path = repository, id?: string) =>
       listLocalExternalFindings({ repository: path, id }, dependencies);

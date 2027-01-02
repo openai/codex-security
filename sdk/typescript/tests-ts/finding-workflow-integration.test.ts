@@ -918,3 +918,51 @@ test.skipIf(process.platform === "win32")(
     ).toEqual(disabled);
   },
 );
+
+test("competing reviews cannot replace a decision or fail its pending write", async () => {
+  const { environment, document, workbench, dedupe } = await fixture();
+  const workflowId = "competing-reviews";
+  const workflow = new FindingWorkflow(workflowId, environment);
+  const post = mock(() => {});
+  const fetch = findingFetch(document, post, [
+    { ...document.findings[0]!, findingId: "csf_external" },
+  ]);
+  const options = { workflowId, findingsUrl: "https://synthetic.invalid" };
+  const winner = await dedupe(options, {
+    fetch,
+    reviewer: {
+      screen: async () => ({ decisions: { "pair-1": distinct } }),
+      reviewPair: async () => distinct,
+    },
+    runWorkbench: async (args, input) => {
+      if (!input || JSON.parse(input).action !== "prepare-dedupe")
+        return workbench(args, input);
+      // Delay the winner until the other reviewer has also finished.
+      let prepared: Awaited<ReturnType<typeof workbench>> | undefined;
+      const loser = await dedupe(options, {
+        fetch,
+        reviewer: {
+          screen: async () => ({ decisions: { "pair-1": sameRecommendation } }),
+          reviewPair: async () => sameRecommendation,
+        },
+        runWorkbench: async (other, payload) => {
+          if (payload && JSON.parse(payload).action === "prepare-dedupe")
+            prepared = await workbench(args, input);
+          return workbench(other, payload);
+        },
+      }).catch((error: unknown) => error);
+      const saved = (await workflow.get())!.stages.dedupe;
+      expect(prepared).toBeDefined();
+      expect(post).not.toHaveBeenCalled();
+      expect(loser).toBeInstanceOf(Error);
+      expect(saved.status).toBe("running");
+      expect(saved.pendingWrite?.groups).toEqual([]);
+      return prepared!;
+    },
+  });
+  expect((await workflow.get())!.stages.dedupe).toEqual({
+    status: "completed",
+    result: winner,
+  });
+  expect(winner.duplicateGroups).toEqual([]);
+});

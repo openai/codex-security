@@ -16,7 +16,7 @@ import {
   text,
 } from "./scanner-import.js";
 import { wizFindingRepository } from "./wiz-repository.js";
-import { readWizCsv, wizCsvFinding } from "./wiz-csv.js";
+import { readWizCsv, wizCsvFinding, wizCsvFormat } from "./wiz-csv.js";
 import type {
   ExternalFinding as VendorFinding,
   ExternalFindings as VendorFindings,
@@ -424,6 +424,28 @@ function records(payload: unknown): FindingInput {
   );
 }
 
+/** @internal Repository claims belonging to one occurrence on either destination. */
+export function wizRepositoryClaims(
+  finding: VendorFinding,
+  input: "native" | "normalized",
+  githubInventoryIds?: ReadonlySet<string>,
+) {
+  const data = finding.evidence.source_data;
+  const native =
+    input === "native" ||
+    data?.["format"] === wizCsvFormat ||
+    isWizPackageFinding(data)
+      ? wizFindingRepository(finding.evidence)
+      : undefined;
+  const url = finding.evidence.details?.repository?.url;
+  const typed: ExternalSourceRepository | undefined = url
+    ? githubInventoryIds?.has(finding.source_finding_id)
+      ? { url, platform: "github" }
+      : { url }
+    : undefined;
+  return { native, typed };
+}
+
 /** @internal Reopen a native JSON selection with the same rules as a Wiz file. */
 export function normalizeWizJson(
   payload: unknown,
@@ -518,6 +540,7 @@ export function isWizOccurrence(
 
 function normalizeSelection(input: FindingInput, target: ExternalImportTarget) {
   const sourceRepositories: ExternalSourceRepository[] = [];
+  const githubInventoryIds = new Set<string>();
   const result: VendorFindings = {
     read: input.records.length,
     findings: [],
@@ -585,7 +608,10 @@ function normalizeSelection(input: FindingInput, target: ExternalImportTarget) {
       }
       identities.add(finding.source_finding_id);
       result.findings.push(finding);
-      if (inventory) sourceRepositories.push(inventory);
+      if (inventory) {
+        githubInventoryIds.add(finding.source_finding_id);
+        sourceRepositories.push(inventory);
+      }
       if (source) sourceRepositories.push(source);
     } catch (error) {
       if (error instanceof CodexSecurityError) throw error;
@@ -599,5 +625,5 @@ function normalizeSelection(input: FindingInput, target: ExternalImportTarget) {
       });
     }
   }
-  return { findings: result, sourceRepositories };
+  return { findings: result, sourceRepositories, githubInventoryIds };
 }

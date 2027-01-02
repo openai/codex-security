@@ -15,6 +15,7 @@ import {
   configuredFetchRemotes,
   type ConfiguredFetchRemote,
   prepareLocalImport,
+  selectLocalImportRepository,
 } from "./external-findings-local.js";
 import { prepareStoredFindingsPublication } from "./stored-findings-publication.js";
 import { commandGitProtectionRoots } from "./local-git-metadata.js";
@@ -119,7 +120,8 @@ export async function prepareSonarImport(
     onCapture?: (path: string) => void;
   },
 ) {
-  const { signal, environment = process.env } = dependencies;
+  const { signal } = dependencies;
+  const environment = { ...(dependencies.environment ?? process.env) };
   signal?.throwIfAborted();
   if (
     options.capture &&
@@ -134,6 +136,10 @@ export async function prepareSonarImport(
   const repository =
     (await gitMarkerRoot(options.cwd, signal, "nearest")) ??
     (await normalizeRepository(options.cwd, signal));
+  const verifyRepository = await selectLocalImportRepository(
+    repository,
+    signal,
+  );
   const selectedPath =
     options.capture && resolveConfigPath(options.cwd, options.capture);
   // Resolve directory aliases while keeping the evidence and approval digests
@@ -173,7 +179,7 @@ export async function prepareSonarImport(
   requirePrivateOutputDirectory(await lstat(root), root);
   const retainedName = (path: string | undefined) =>
     path && dirname(path) === root
-      ? /^([a-f0-9]{64})(?:\.([a-f0-9]{64})(?:\.([a-f0-9]{64}))?)?\.json$/u.exec(
+      ? /^([a-f0-9]{64})(?:\.(r?[a-f0-9]{64})(?:\.([a-f0-9]{64}))?)?\.json$/u.exec(
           basename(path),
         )
       : undefined;
@@ -216,14 +222,62 @@ export async function prepareSonarImport(
     }
     throw error;
   }
-  let checkout = hash("sha256", repository);
+  const confirming = options.yes && !options.dryRun && !!input;
+  const reviewAgain = `Sonar approval changed or is missing. Review this capture again with --to ${options.to} --dry-run.`;
+  let approvals: string;
+  try {
+    const approvalRoot = join(state, "imports", "sonar-approvals");
+    requireOutputOutsideRepositories(
+      protectedRoots,
+      await canonicalConfigPath(approvalRoot),
+      "runtime",
+    );
+    await requireSecureOutputAncestry(approvalRoot);
+    approvals = await preparePersistentOutputRoot(
+      state,
+      "imports",
+      "sonar-approvals",
+    );
+    requirePrivateOutputDirectory(await lstat(approvals), approvals);
+  } catch (error) {
+    return recoverLiveSelection(error);
+  }
+  const principal = canonicalDigest([state, process.geteuid?.() ?? null]);
+  const profile = canonicalDigest([environment["CODEX_HOME"] ?? null]);
+  const original = retained?.[2];
+  let reviewed:
+    | { checkout: string; proposal: string; profile: string; versions: unknown }
+    | undefined;
+  if (original?.startsWith("r")) {
+    const path = join(approvals, original);
+    const file = await lstat(path).catch(nullIfMissingFile);
+    if (file?.isFile()) {
+      requirePrivateOutputDirectory(file, path);
+      const bytes = await readFile(path, "utf8");
+      if ("r" + hash("sha256", bytes) === original) {
+        const descriptor = JSON.parse(bytes);
+        if (
+          descriptor.principal === principal &&
+          descriptor.evidence === evidenceDigest
+        )
+          reviewed = descriptor;
+      }
+    }
+    if (confirming && (!reviewed || reviewed.profile !== profile))
+      throw new Error(reviewAgain);
+  }
+  await verifyRepository(repository).catch(recoverLiveSelection);
+  const retainedCheckout = reviewed?.checkout;
+  let checkout = verifyRepository.identity;
   let sourceRepositoryUrl = options.sourceRepositoryUrl;
   let fetchRemotes: ConfiguredFetchRemote[] | undefined;
   // A portable report can name a repository. Only a reviewed capture can
   // restore the operator's mapping to this checkout's effective fetch URLs.
   const mappedUrl =
     sourceRepositoryUrl ??
-    (retained?.[1] === evidenceDigest && retained[2] && retained[2] !== checkout
+    (retained?.[1] === evidenceDigest &&
+    retainedCheckout &&
+    retainedCheckout !== checkout
       ? report.repositoryUrl
       : undefined);
   if (mappedUrl) {
@@ -233,11 +287,11 @@ export async function prepareSonarImport(
       signal,
     }).catch(recoverLiveSelection);
     const mapped = canonicalDigest([
-      repository,
+      checkout,
       repositoryUrlKey(mappedUrl),
       fetchRemotes,
     ]);
-    if (sourceRepositoryUrl || mapped === retained?.[2]) {
+    if (sourceRepositoryUrl || mapped === retainedCheckout) {
       sourceRepositoryUrl = mappedUrl;
       checkout = mapped;
     }
@@ -245,24 +299,18 @@ export async function prepareSonarImport(
   const localCapture = join(root, `${evidenceDigest}.${checkout}.json`);
   if (
     options.to === "local" &&
-    options.yes &&
-    !options.dryRun &&
-    input &&
-    (retained?.[1] !== evidenceDigest || retained[2] !== checkout)
+    confirming &&
+    (retained?.[1] !== evidenceDigest || retainedCheckout !== checkout)
   ) {
     throw new Error(
       "This Sonar capture has not been reviewed for this checkout. Run import sonar with this capture and --dry-run here, then confirm the returned capture.",
     );
   }
   let capture =
-    options.to === "cloud" &&
-    input &&
-    retained?.[1] === evidenceDigest &&
-    retained?.[2] === checkout
-      ? input
-      : localCapture;
-  if (capture !== input)
-    await writeAtomicJson(capture, report).catch(recoverLiveSelection);
+    input && retained ? input : join(root, evidenceDigest + ".json");
+  let savedCapture = !!retained;
+  let binding = original ?? checkout;
+  let replay: string | undefined;
   try {
     const repositoryUrl = report.repositoryUrl ?? options.sourceRepositoryUrl;
     if (!repositoryUrl) {
@@ -287,11 +335,49 @@ export async function prepareSonarImport(
     const local = await prepareLocalImport(
       findings,
       { repository, ...source, sourceRepositoryUrl },
-      { environment, signal },
+      { environment, signal, verifyRepository },
       [{ url: repositoryUrl }],
-      [],
+      { sourceRepositories: [] },
       fetchRemotes,
+      async (observe, proposed) => {
+        const proposal = hash("sha256", proposed);
+        if (confirming) {
+          // A clean project has nothing to store or publish.
+          if (!reviewed && !findings.read) return [];
+          if (reviewed?.proposal !== proposal) throw new Error(reviewAgain);
+          return reviewed.versions;
+        }
+        const observed = await observe();
+        if (
+          original &&
+          reviewed?.proposal === proposal &&
+          reviewed.checkout === checkout &&
+          reviewed.profile === profile
+        )
+          replay = original;
+        const descriptor = {
+          principal,
+          profile,
+          checkout,
+          evidence: evidenceDigest,
+          proposal,
+          versions: observed,
+        };
+        binding = "r" + hash("sha256", JSON.stringify(descriptor));
+        // The approval name already covers the observed versions.
+        if (binding !== replay)
+          await writeAtomicJson(join(approvals, binding), descriptor);
+        return observed;
+      },
     );
+    await verifyRepository(local.preview.repository);
+    if (!confirming) {
+      const proposedCapture = join(root, `${evidenceDigest}.${binding}.json`);
+      if (proposedCapture !== input)
+        await writeAtomicJson(proposedCapture, report);
+      capture = proposedCapture;
+      savedCapture = true;
+    }
     // Record the selection before submitting so a lost response can be replayed
     // with the workbench checkpoint for these exact finding versions.
     const selectionPath = `${localCapture}.import`;
@@ -308,11 +394,11 @@ export async function prepareSonarImport(
     const reviewedCapturePath = (preview: ExternalPublicationPreview) =>
       join(
         root,
-        `${evidenceDigest}.${checkout}.${cloudReviewDigest(preview, repository)}.json`,
+        `${evidenceDigest}.${binding}.${cloudReviewDigest(preview, repository)}.json`,
       );
     if (options.to === "cloud" && local.preview.read > 0) {
       const reviewedCheckout =
-        retained?.[2] === checkout && Boolean(retained?.[3]);
+        retainedCheckout === checkout && Boolean(retained?.[3]);
       const reviewError =
         "Cloud publication requires the reviewed capture for this checkout, account, repository and environment. Run import sonar with this capture and --to cloud --dry-run, then pass the returned capture path with --to cloud --yes.";
       if (options.yes && !options.dryRun && !reviewedCheckout)
@@ -353,6 +439,9 @@ export async function prepareSonarImport(
             dependencies,
             "preview",
           ));
+        // The original approval may have created or updated these rows.
+        // Keep its pins when resuming that still-current Cloud selection.
+        if (previous?.preview.resumed && replay) binding = replay;
         const reviewedCapture = reviewedCapturePath(prepared.preview);
         if (input !== reviewedCapture) {
           if (!confirmedRepository) throw new Error(bindingError);
@@ -416,6 +505,7 @@ export async function prepareSonarImport(
       },
     };
   } finally {
+    if (!savedCapture) await writeAtomicJson(capture, report);
     notify(() => dependencies.onCapture?.(capture));
   }
 }

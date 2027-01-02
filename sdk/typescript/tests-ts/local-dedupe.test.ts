@@ -1053,3 +1053,37 @@ test("local workbench calls receive the signal and surface cancellation after co
     ),
   ).rejects.toBe(reason);
 });
+
+test("commit rejects a member whose repository association changed after review", async () => {
+  const f = await fixture();
+  const neighbor = neighborOf(f.anchor);
+  await f.insertFinding(neighbor);
+  const local = f.local();
+  await local.prepare([f.anchor], f.targetId);
+  using db = openWorkflowStore(f.environment);
+  db.prepare(
+    "DELETE FROM finding_repositories WHERE finding_id=? AND repository_id=?",
+  ).run(neighbor.findingId, f.targetId);
+  const commit = local.storeDedupeGroups([
+    [f.anchor.findingId, neighbor.findingId],
+  ]);
+  await expect(commit).rejects.toThrow(/changed/i);
+  expect(await f.store.listDedupeGroups(neighbor.findingId)).toEqual([]);
+});
+
+test("all-repository commit accepts reviewed foreign members only", async () => {
+  const f = await fixture();
+  const foreign = neighborOf(f.anchor);
+  await f.insertFinding(foreign, "other-repository");
+  const local = f.local(undefined, true);
+  await local.prepare([f.anchor], f.targetId);
+  const pair = [f.anchor.findingId, foreign.findingId];
+  const late = neighborOf(f.anchor, "unseen");
+  await f.insertFinding(late, "other-repository");
+  await expect(
+    local.storeDedupeGroups([pair, [f.anchor.findingId, late.findingId]]),
+  ).rejects.toThrow(/changed/i);
+  expect(await f.store.listDedupeGroups(f.anchor.findingId)).toEqual([]);
+  await local.storeDedupeGroups([pair]);
+  expect(await f.store.listDedupeGroups(foreign.findingId)).toHaveLength(1);
+});

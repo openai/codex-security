@@ -1,7 +1,7 @@
 # Import SonarQube Cloud findings
 
 Use `import sonar` to collect security issues for one project and branch or pull
-request. With `--dry-run`, the command writes a new private evidence capture from
+request. With `--dry-run`, the command saves a private evidence capture from
 live issues or a saved capture and returns its path. Pass that path to confirm
 the reviewed selection or replay it later without signing in to Sonar. If you
 already have issue-search JSON, [preview the native export](#use-a-native-json-export).
@@ -52,7 +52,7 @@ codex-security import sonar "/path/from/local-preview.json" --to cloud --dry-run
 ```
 
 Check the account, repository and any environment listed in `cloud`. Confirm
-with the new `capture` path from the successful Cloud preview.
+with the `capture` path from the successful Cloud preview.
 
 ```sh
 codex-security import sonar "/path/from/cloud-preview.json" --to cloud --yes --format json
@@ -62,9 +62,14 @@ For [readback and verification](README.md#verify-the-import), use
 the preview's local `repository` path. Check `cloud` and any `cloudError`
 if you published.
 
-If the checkout, state directory or Cloud destination changes, preview the
-capture again. To resume an interrupted upload, reuse the approved capture
-and destination.
+Keep the capture and its approval in the state directory. Approvals in
+`imports/sonar-approvals` record the local finding versions from the preview.
+Identical reviews can reuse a capture path. Preview the capture again with
+`--dry-run` if a finding, checkout, profile or Cloud destination changed or
+if the approval is missing. This includes captures from older versions and
+replacement checkouts at the same path with the same remote. Review the result
+before confirming the returned path. To resume an interrupted upload, reuse
+the approved capture and destination.
 
 ## Project and repository selection
 

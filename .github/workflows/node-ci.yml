@@ -667,6 +667,17 @@ jobs:
           node --experimental-strip-types --test --test-reporter=tap
           --test-name-pattern="^Deep worker (runtime settings|executable selection)$"
           tests/test_deep_scan_executor.ts
+      - name: Test checked Workbench writes and history on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(version snapshots|adopted sources|Repeated upgrades|bulk reads reject|retrying an old verified fix|a prepared review survives)"
+          plugins/codex-security/mcp-app/tests/test_external_findings.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_database.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_history_queries.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_workflow_state.ts
       - name: Test repository origin matching on Windows
         if: matrix.shard == 1
         env: *windows-shard-env

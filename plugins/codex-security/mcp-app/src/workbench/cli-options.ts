@@ -221,6 +221,10 @@ export const commands = {
       ],
     },
   ),
+  "list-repository-findings": command("", "status target-id repository", {
+    choices: lists.findingChoices,
+    exclusive: [["target-id repository", true]],
+  }),
   "list-global-findings": command(
     "",
     "query severity status target-id repository offset limit",

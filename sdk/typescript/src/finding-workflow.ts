@@ -23,7 +23,11 @@ import { CodexSecurityError, errorMessage } from "./errors.js";
 import { findingsBaseUrl } from "./findings-client.js";
 import { savedScanSource, scanLogSource } from "./scan-logs.js";
 import { requireSelectedScan } from "./saved-scan.js";
-import { canonicalDigest as workflowDigest, isRecord } from "./record.js";
+import {
+  canonicalDigest as workflowDigest,
+  canonicalJson,
+  isRecord,
+} from "./record.js";
 import {
   bundledPluginRoot,
   expandHome,
@@ -119,6 +123,10 @@ export function workflowDestination(url: string): string {
 /** State lives in the workbench database, never in sealed scan artifacts. */
 export class FindingWorkflow {
   private options?: Promise<WorkbenchCommandOptions>;
+  private expectedDedupe: {
+    result: WorkflowReceipts["dedupe"];
+    pendingWrite: DedupePendingWrite;
+  } | null = null;
 
   constructor(
     readonly id: string,
@@ -214,6 +222,7 @@ export class FindingWorkflow {
     await this.command("fail", {
       stage,
       error: errorMessage(error),
+      expectedDedupe: stage === "dedupe" ? this.expectedDedupe : undefined,
       result,
     }).catch(() => undefined);
   }
@@ -230,9 +239,22 @@ export class FindingWorkflow {
     } = state.stages;
     const receipt = saved[stage];
     if (receipt.status === "completed") return receipt.result;
+    if (stage === "dedupe") {
+      const { result, pendingWrite } = state.stages.dedupe;
+      this.expectedDedupe =
+        result && pendingWrite ? { result, pendingWrite } : null;
+    }
     try {
       const result = await operation(state.stages[stage]);
-      await this.complete(stage, result);
+      const saved = await this.complete(stage, result);
+      if (
+        stage === "dedupe" &&
+        (saved.stages.dedupe.status !== "completed" ||
+          canonicalJson(saved.stages.dedupe.result) !== canonicalJson(result))
+      )
+        throw new CodexSecurityError(
+          "Deduplication completion changed. Retry the workflow.",
+        );
       return result;
     } catch (error) {
       await this.fail(stage, error);
@@ -305,11 +327,22 @@ export class FindingWorkflow {
     result: WorkflowReceipts["dedupe"],
     pendingWrite: DedupePendingWrite,
   ): Promise<void> {
-    await this.command("prepare-dedupe", {
+    // Even if the reply is lost, failure applies only to this decision.
+    this.expectedDedupe = { result, pendingWrite };
+    const prepared = await this.command("prepare-dedupe", {
       stage: "dedupe",
       result,
       pendingWrite,
     });
+    const saved = prepared.stages.dedupe;
+    if (
+      !saved.pendingWrite ||
+      canonicalJson(saved.result) !== canonicalJson(result) ||
+      canonicalJson(saved.pendingWrite) !== canonicalJson(pendingWrite)
+    )
+      throw new CodexSecurityError(
+        "Deduplication preparation changed. Retry the workflow.",
+      );
   }
 
   private async command(action: string, payload: object) {

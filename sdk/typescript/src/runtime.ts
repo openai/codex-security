@@ -91,7 +91,7 @@ import {
   sep,
   win32,
 } from "node:path";
-import { promisify } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import { createInterface } from "node:readline";
 import type { Duplex } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -1369,6 +1369,28 @@ export async function runWorkbench(
   signal?.throwIfAborted();
   let stdout: string;
   try {
+    if (
+      args[0] === "list-repository-findings" &&
+      (await pluginCapabilities(options.pluginRoot))?.[
+        "repositoryFindingsSnapshot"
+      ] !== 1
+    ) {
+      // Only scoped CLI requests have a legacy equivalent. In particular,
+      // never reinterpret an unvalidated direct JSON payload as a global read.
+      const { values } = parseArgs({
+        args: args.slice(1),
+        options: {
+          repository: { type: "string" },
+          "target-id": { type: "string" },
+          status: { type: "string" },
+        },
+      });
+      if (!values.repository && !values["target-id"]?.trim())
+        throw new Error(
+          "Older plugins require a repository or target ID argument.",
+        );
+      args = ["list-global-findings", ...args.slice(1)];
+    }
     const configuredState =
       options.stateDirectory ?? codexSecurityStateDirectory(environment);
     const path = await abortable(
@@ -1428,7 +1450,10 @@ export async function runWorkbench(
           !args.includes("--archived-scan-dir")));
     let command = args[0];
     const verifyImport =
-      command === "store-external-findings" ? options.verifyImport : undefined;
+      command === "store-checked-external-findings" ||
+      command === "store-external-findings"
+        ? options.verifyImport
+        : undefined;
     let request: string;
     if (command === "database-info" && args.length === 1) {
       request = JSON.stringify(stateDirectory);
@@ -1525,6 +1550,10 @@ export async function runWorkbench(
   if (unsupportedWorkbenchResponse(result))
     throw new CodexSecurityError(
       "The Codex Security workbench does not support this operation on the saved state.",
+    );
+  if (args[0] === "list-repository-findings" && result["nextOffset"] !== null)
+    throw new CodexSecurityError(
+      "The workbench returned an incomplete repository snapshot.",
     );
   return result as JsonObject;
 }

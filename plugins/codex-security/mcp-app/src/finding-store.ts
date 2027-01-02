@@ -14,7 +14,7 @@ export type FindingSearchScope =
   | { allRepositories: true; repositoryId?: never };
 
 const text = z.string().optional();
-const scope: z.ZodType<FindingSearchScope> = z.union([
+export const findingSearchScope: z.ZodType<FindingSearchScope> = z.union([
   z.strictObject({ repositoryId: z.string().min(1) }),
   z.strictObject({ allRepositories: z.literal(true) }),
 ]);
@@ -25,7 +25,7 @@ export const workflowBinding = z.strictObject({
   scanDir: text,
   artifactDigest: text,
   destination: text,
-  scope: scope.optional(),
+  scope: findingSearchScope.optional(),
 });
 export type WorkflowBinding = z.output<typeof workflowBinding>;
 
@@ -125,7 +125,7 @@ export interface FindingStoreCommands {
     FindingNeighborhood
   >;
   "store-dedupe-groups": StoreCommand<
-    { groups: readonly string[][] } & LocalCache,
+    { groups: readonly string[][]; scope?: FindingSearchScope } & LocalCache,
     DedupeGroups
   >;
   "list-dedupe-groups": StoreCommand<{ findingId: string }, DedupeGroups>;

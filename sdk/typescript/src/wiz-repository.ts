@@ -44,7 +44,7 @@ function githubRepository(value: unknown, format: "CSV" | "JSON"): string {
 }
 
 /** Recheck the original row when a CSV finding is replayed as normalized JSONL. */
-export function wizCsvRepositoryUrl(
+function wizCsvRepositoryUrl(
   evidence: ExternalFindingEvidence,
 ): string | undefined {
   const source = evidence.source_data;
