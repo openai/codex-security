@@ -39,35 +39,13 @@ function destinationKey(destination: Destination) {
     ]);
   if (type === "jira")
     return JSON.stringify([type, destination.cloudId, destination.projectId]);
-  return JSON.stringify([
+  // GitHub repository identifiers use ASCII case rules, as does SQLite NOCASE.
+  const key = JSON.stringify([
     type,
-    destination.hostname.toLowerCase(),
-    destination.repository.toLowerCase(),
+    destination.hostname,
+    destination.repository,
   ]);
-}
-
-const byFinding = "finding_id IN (SELECT value FROM json_each(?))";
-
-// Older writers used the supplied GitHub spelling. Inspect only the selected
-// findings, but check all owners before writing to a case-sensitive key.
-function destinationKeys(
-  db: DatabaseSync,
-  destination: Destination,
-  findingIds?: string,
-) {
-  const key = destinationKey(destination);
-  const keys = new Set([key]);
-  if ("hostname" in destination) {
-    const rows = db.prepare(
-      "SELECT DISTINCT destination_key FROM finding_issue_receipts" +
-        (findingIds ? ` WHERE ${byFinding}` : ""),
-    );
-    for (const row of iterateRows(rows, findingIds ? [findingIds] : [])) {
-      const saved = String(row.destination_key);
-      if (saved.toLowerCase() === key) keys.add(saved);
-    }
-  }
-  return { key, selection: JSON.stringify([...keys]) };
+  return key.replace(/[A-Z]+/gu, (letters) => letters.toLowerCase());
 }
 
 function requireHistory(db: DatabaseSync, source: Source) {
@@ -155,16 +133,18 @@ function storedReceipt(row: Record<string, SQLOutputValue>) {
 }
 
 function inspect(db: DatabaseSync, destination: Destination, ids: Set<string>) {
-  const findingIds = JSON.stringify([...ids]);
-  const filter = `AND ${byFinding} ORDER BY id`;
+  const selection = JSON.stringify([...ids]);
+  const filter =
+    "AND finding_id IN (SELECT value FROM json_each(?)) ORDER BY id";
+  const collation = "hostname" in destination ? " COLLATE NOCASE" : "";
   const schema = tableColumns(db, "finding_issue_receipts");
   if (schema.size)
     return db
       .prepare(
         `SELECT ${projection(schema.has("handoff_only") ? "handoff" : "shared")}
-       FROM finding_issue_receipts WHERE destination_key IN (SELECT value FROM json_each(?)) ${filter}`,
+       FROM finding_issue_receipts WHERE destination_key=?${collation} ${filter}`,
       )
-      .all(destinationKeys(db, destination, findingIds).selection, findingIds)
+      .all(destinationKey(destination), selection)
       .map(storedReceipt);
   if (
     destination.type === "linear" &&
@@ -175,7 +155,7 @@ function inspect(db: DatabaseSync, destination: Destination, ids: Set<string>) {
         `SELECT ${projection("linear")} FROM finding_publications
        WHERE destination_type='linear' AND team_id=? AND project_id IS ? ${filter}`,
       )
-      .all(destination.teamId, destination.projectId ?? null, findingIds)
+      .all(destination.teamId, destination.projectId ?? null, selection)
       .map(storedReceipt);
   return [];
 }
@@ -187,7 +167,18 @@ function record(
   receipts: z.infer<typeof receipt>[],
 ) {
   const now = timestamp();
-  const { key, selection } = destinationKeys(db, destination);
+  const key = destinationKey(destination);
+  const keys = [key];
+  if ("hostname" in destination) {
+    // Find older spellings once per batch so each ownership check can use
+    // the case-sensitive destination and issue index.
+    const legacy = db.prepare(`
+      SELECT DISTINCT destination_key FROM finding_issue_receipts
+      WHERE destination_key=? COLLATE NOCASE AND destination_key!=?`);
+    for (const row of iterateRows(legacy, [key, key]))
+      keys.push(String(row.destination_key));
+  }
+  const selection = JSON.stringify(keys);
   const association = db.prepare(`
     SELECT destination_key, finding_id!=? AS conflict,
       occurrence_id=? AND operation=? AS retry

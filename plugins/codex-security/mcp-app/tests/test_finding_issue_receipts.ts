@@ -121,6 +121,12 @@ test("GitHub receipts match host, owner and repository across case changes", asy
   assert.deepEqual(await inspect({ repository: "other/project" }), []);
   assert.deepEqual(await inspect({ repository: "team/other" }), []);
   assert.deepEqual(await inspect({ type: "github-advisory" }), []);
+  // Unicode lowercasing also maps the Kelvin sign to ASCII k.
+  await call("record", {
+    destination: { ...destination, repository: "Team/Kit" },
+    receipts: [receipt],
+  });
+  assert.deepEqual(await inspect({ repository: "team/kit" }), []);
 });
 
 test("mixed-case GitHub receipts survive retries and enforce ownership across legacy collisions", async (t) => {
