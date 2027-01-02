@@ -1,7 +1,7 @@
 import * as z from "zod/v4";
 import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
-import { webcrypto } from "node:crypto";
+import { hash, webcrypto } from "node:crypto";
 import { once } from "node:events";
 import { lstatSync, realpathSync, type ReadStream } from "node:fs";
 import { openScanReadRoot, type ScanFile } from "../scan-read-root.ts";
@@ -579,13 +579,22 @@ export function localProvider(
     return snapshotFile(handle, maxBytes);
   }
 
-  function pnpmWorkspace(path: string) {
+  function workspaceFile(file: string) {
+    const handle = readRoot.openFile(file);
+    if (!handle) return;
+    const bytes = snapshotFile(handle, MAX_SOURCE_BYTES);
+    return { bytes, digest: hash("sha256", bytes) };
+  }
+
+  function pnpmWorkspace(
+    path: string,
+    workspaces: Map<string, string | undefined>,
+  ) {
     for (let dir = dirname(path); ; dir = dirname(dir)) {
-      const handle = readRoot.openFile(
-        toRelative(join(dir, "pnpm-workspace.yaml")),
-      );
-      if (handle)
-        return snapshotFile(handle, MAX_SOURCE_BYTES).toString("utf8");
+      const file = toRelative(join(dir, "pnpm-workspace.yaml"));
+      const workspace = workspaceFile(file);
+      workspaces.set(file, workspace?.digest);
+      if (workspace) return workspace.bytes.toString("utf8");
       if (dir === root) return;
     }
   }
@@ -1089,6 +1098,9 @@ export function localProvider(
 
   return {
     close: readRoot.close,
+    workspaceChanged(file: string, digest: string | undefined) {
+      return workspaceFile(file)?.digest !== digest;
+    },
     findProjectReferences: (project: string, signal?: AbortSignal) =>
       findProjectReferences(checkout, project, signal),
     async fingerprint(scope: TraceScope, signal: AbortSignal) {
@@ -1395,7 +1407,7 @@ export function localProvider(
             "Call and flow matching requires a supported source file and sink symbol.",
           );
         const contents = snapshot(path);
-        let usedWorkspace = false;
+        let workspaces: Map<string, string | undefined> | undefined;
         const result =
           analyzer === "manifest"
             ? complete(
@@ -1404,19 +1416,19 @@ export function localProvider(
                   file,
                   scope.package,
                   () => {
-                    usedWorkspace = true;
-                    return pnpmWorkspace(path);
+                    workspaces = new Map();
+                    return pnpmWorkspace(path, workspaces);
                   },
                 ),
               )
             : (await scanCalls(scope, [{ file, contents }], signal))[0];
         if (!result.complete) return result;
         // A package.json fingerprint alone cannot cover edits to the catalog.
-        const fingerprint = usedWorkspace
+        const fingerprint = workspaces
           ? undefined
           : await snapshotFingerprint(scope, signal, analyzer, [contents]);
         readRoot.verify();
-        return { ...result, fingerprint };
+        return { ...result, fingerprint, ...(workspaces && { workspaces }) };
       } catch (error) {
         signal.throwIfAborted();
         const message = errorMessage(error);

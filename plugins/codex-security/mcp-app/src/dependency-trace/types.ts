@@ -77,6 +77,8 @@ export interface TextMatch extends RuleProvenance {
 }
 
 export interface ScopeResult {
+  /** Catalog lookups also depend on the absence of a nearer workspace. */
+  workspaces?: Map<string, string | undefined>;
   ruleExecution?: RuleExecution;
   /** Identity of the exact input analyzed, for reuse within this check. */
   fingerprint?: string;
@@ -107,7 +109,7 @@ export interface TraceResult {
   /** Search coverage only. A completed search need not establish reachability. */
   complete: boolean;
   limits: string[];
-  scopes: (Omit<ScopeResult, "next" | "fingerprint"> & {
+  scopes: (Omit<ScopeResult, "next" | "fingerprint" | "workspaces"> & {
     scope: TraceScope;
     hops: number;
   })[];

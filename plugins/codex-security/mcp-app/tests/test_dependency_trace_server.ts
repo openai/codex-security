@@ -100,6 +100,17 @@ test("catalog evidence follows edits to the nearest pnpm workspace", async (t) =
     '{"dependencies":{"example":"catalog:legacy"}}',
   );
   assert.deepEqual(await lookup(), [path]);
+
+  const pinned = await session(false, {
+    async traceScopeChanged(paths) {
+      if (paths.includes("apps/pnpm-workspace.yaml"))
+        await writeFile(nested, "{}");
+      return false;
+    },
+  });
+  const result = await run(pinned, { ...search, files: [path] });
+  assert.deepEqual(hits(result), [path]);
+  assert.equal(result.coverage.complete, false);
 });
 
 test(

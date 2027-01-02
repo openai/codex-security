@@ -185,10 +185,26 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
       manifest(name === "app" ? "other" : "sample-codec"),
     );
   }
+  await writeFile(
+    join(repo, "package.json"),
+    JSON.stringify({ dependencies: { "sample-codec": "catalog:" } }),
+  );
+  const catalog = "pnpm-workspace.yaml";
+  await writeFile(join(repo, catalog), "catalog: {sample-codec: ^1.0.0}");
   git(repo, "add", ".");
   git(repo, "-c", "commit.gpgSign=false", "commit", "-qm", "Add manifests");
   await run(["init", ...hypothesis, "--repo", repo]);
-  git(repo, "update-index", "--assume-unchanged", "worker/package.json");
+  git(
+    repo,
+    "update-index",
+    "--assume-unchanged",
+    "worker/package.json",
+    catalog,
+  );
+  await writeFile(
+    join(repo, catalog),
+    "catalog: {sample-codec: 'npm:other@1'}",
+  );
   await writeFile(join(repo, "worker", "package.json"), manifest("other"));
   const trace = (file: string) =>
     run(["trace-code"], {
@@ -206,13 +222,14 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
     trace: [],
     coverage: { complete: true },
   });
-  expect(await trace("worker/package.json")).toMatchObject({
-    trace: [],
-    coverage: {
-      complete: false,
-      limits: [expect.stringContaining("pinned revision")],
-    },
-  });
+  for (const path of ["worker/package.json", "package.json"])
+    expect(await trace(path)).toMatchObject({
+      trace: [],
+      coverage: {
+        complete: false,
+        limits: [expect.stringContaining("pinned revision")],
+      },
+    });
   await run(["record-observations"], document("handler"));
   const {
     observations: [{ id, receiptId }],
@@ -234,6 +251,7 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
     [
       { result: "matches", completeness: "complete" },
       { result: "no_match", completeness: "complete" },
+      { result: "unknown", completeness: "partial" },
       { result: "unknown", completeness: "partial" },
     ],
   );
