@@ -1,0 +1,31 @@
+name: Compare two independent reviews
+prompt: Use only the synthetic case and the evidence assigned to your ticket.
+stages:
+  - name: Review
+    confidential: true
+    prompt: |
+      Read the case in your assignment. Write your verdict, exact calls,
+      returned values and control in review.md. Publish with
+      ./kanban agent finish --stage Submitted --report review.md
+  - name: Submitted
+    confidential: true
+    final: true
+  - name: Reference
+    confidential: true
+    final: true
+  - name: Compare
+    confidential: true
+    prompt: |
+      The first two dependencies deliver the independent reviews in order.
+      The third delivers reference.md. Check each claimed return value against
+      the code in your assignment before looking at the held-out test.
+
+      In verdict.md, give each review one row. Does the caller have permission?
+      Does the return value demonstrate a violation? Does the control isolate
+      the cause? Explain any differences from the reference, including cases
+      where the review used a different but equally valid trace. Mark missing
+      evidence as inconclusive. Publish with
+      ./kanban agent finish --stage Verdict --report verdict.md
+  - name: Verdict
+    confidential: true
+    final: true

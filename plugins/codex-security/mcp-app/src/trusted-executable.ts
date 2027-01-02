@@ -16,14 +16,18 @@ export interface TrustedExecutable {
 export type TraceTool = "git" | "opengrep" | "rg";
 
 export async function resolveTrustedExecutable(
-  name: TraceTool,
+  name: TraceTool | "python" | "python3",
   environment: Readonly<Record<string, string | undefined>>,
   protectedRoot: string,
+  ...otherProtectedRoots: string[]
 ): Promise<TrustedExecutable | null> {
-  const root = await realpath(protectedRoot).catch(() =>
-    resolve(protectedRoot),
+  const roots = await Promise.all(
+    [protectedRoot, ...otherProtectedRoots].map((path) =>
+      realpath(path).catch(() => resolve(path)),
+    ),
   );
-  const protectedPath = (path: string) => isWithin(root, path);
+  const protectedPath = (path: string) =>
+    roots.some((root) => isWithin(root, path));
   const entries = await trustedDirectories(
     searchPath(environment),
     protectedPath,

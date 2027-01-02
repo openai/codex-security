@@ -1,0 +1,247 @@
+[
+  {
+    "label": "Replay the stored finish",
+    "now_us": 1700000000123456,
+    "op": "finish",
+    "raw": "{\"board_id\":\"00000000000000000000000000000001\",\"claim_id\":\"plan-lease\",\"dependencies\":[\"@probe\"],\"expected\":1,\"prepared\":[{\"ref\":\"@probe\",\"title\":\"Inspect offset\",\"assignment\":\"Read case.txt.\",\"stage\":\"Inspect\",\"files\":[{\"name\":\"case.txt\",\"digest\":\"0f67bef380ce9e896552052c9918a20877dbd84af79889e68006d91cf4de8dca\"}]}],\"request_id\":\"publish\",\"stage\":\"Plan\",\"text\":\"Wait for the probe.\",\"ticket_id\":\"00000000000000000000000000000002\"}",
+    "reply": {
+      "ticket": {
+        "title": "Review",
+        "assignment": "Check buffer access.",
+        "stage": "Plan",
+        "id": "00000000000000000000000000000002",
+        "board_id": "00000000000000000000000000000001",
+        "revision": 2,
+        "closed": false,
+        "status": "Waiting",
+        "started": "0001-01-01T00:00:00Z",
+        "reports": [
+          {
+            "revision": 2,
+            "text": "Wait for the probe."
+          }
+        ]
+      },
+      "created": {
+        "@probe": "00000000000000000000000000000004"
+      }
+    }
+  },
+  {
+    "error": {
+      "status": 409,
+      "message": "request ID already used for a different request"
+    },
+    "label": "Retry with one extra byte",
+    "op": "finish",
+    "raw": "{\"board_id\":\"00000000000000000000000000000001\",\"claim_id\":\"plan-lease\",\"dependencies\":[\"@probe\"],\"expected\":1,\"prepared\":[{\"ref\":\"@probe\",\"title\":\"Inspect offset\",\"assignment\":\"Read case.txt.\",\"stage\":\"Inspect\",\"files\":[{\"name\":\"case.txt\",\"digest\":\"0f67bef380ce9e896552052c9918a20877dbd84af79889e68006d91cf4de8dca\"}]}],\"request_id\":\"publish\",\"stage\":\"Plan\",\"text\":\"Wait for the probe.\",\"ticket_id\":\"00000000000000000000000000000002\"}\n"
+  },
+  {
+    "label": "Try the parent while it is blocked",
+    "op": "claim",
+    "raw": "{\"board_id\":\"00000000000000000000000000000001\",\"isolated\":true,\"request_id\":\"try\",\"ticket_id\":\"00000000000000000000000000000002\",\"worker\":\"planner\"}",
+    "reply": {
+      "isolated": true,
+      "id": "",
+      "board": {
+        "name": "",
+        "stages": null
+      },
+      "ticket": {
+        "title": "",
+        "assignment": "",
+        "stage": "",
+        "id": "",
+        "board_id": "",
+        "revision": 0,
+        "closed": false,
+        "status": "",
+        "started": "0001-01-01T00:00:00Z"
+      },
+      "deadline": "0001-01-01T00:00:00Z"
+    }
+  },
+  {
+    "label": "Claim the private probe",
+    "op": "claim",
+    "raw": "{\"board_id\":\"00000000000000000000000000000001\",\"isolated\":true,\"request_id\":\"probe-lease\",\"ticket_id\":\"00000000000000000000000000000004\",\"worker\":\"reader\"}",
+    "reply": {
+      "isolated": true,
+      "id": "probe-lease",
+      "board": {
+        "id": "00000000000000000000000000000001",
+        "revision": 1,
+        "name": "Verify bounds",
+        "stages": [
+          {
+            "name": "Plan",
+            "prompt": "Assign a probe."
+          },
+          {
+            "name": "Inspect",
+            "prompt": "Test the offset.",
+            "confidential": true
+          },
+          {
+            "name": "Done",
+            "final": true
+          }
+        ]
+      },
+      "ticket": {
+        "title": "Inspect offset",
+        "assignment": "Read case.txt.",
+        "stage": "Inspect",
+        "files": [
+          {
+            "name": "case.txt",
+            "digest": "0f67bef380ce9e896552052c9918a20877dbd84af79889e68006d91cf4de8dca"
+          }
+        ],
+        "confidential": true,
+        "id": "00000000000000000000000000000004",
+        "board_id": "00000000000000000000000000000001",
+        "revision": 1,
+        "closed": false,
+        "parent": "00000000000000000000000000000002",
+        "status": "Claimed",
+        "started": "0001-01-01T00:00:00Z"
+      },
+      "deadline": "2023-11-14T22:14:50.123456Z"
+    }
+  },
+  {
+    "label": "Return the final report and its attachment",
+    "op": "finish",
+    "raw": "{\"board_id\":\"00000000000000000000000000000001\",\"claim_id\":\"probe-lease\",\"expected\":1,\"files\":[{\"name\":\"case.txt\",\"digest\":\"0f67bef380ce9e896552052c9918a20877dbd84af79889e68006d91cf4de8dca\"}],\"request_id\":\"report\",\"stage\":\"Done\",\"text\":\"Offset 8 is outside the buffer.\",\"ticket_id\":\"00000000000000000000000000000004\"}",
+    "reply": {
+      "ticket": {
+        "title": "Inspect offset",
+        "assignment": "Read case.txt.",
+        "stage": "Done",
+        "files": [
+          {
+            "name": "case.txt",
+            "digest": "0f67bef380ce9e896552052c9918a20877dbd84af79889e68006d91cf4de8dca"
+          }
+        ],
+        "confidential": true,
+        "id": "00000000000000000000000000000004",
+        "board_id": "00000000000000000000000000000001",
+        "revision": 2,
+        "closed": true,
+        "parent": "00000000000000000000000000000002",
+        "status": "Closed",
+        "started": "0001-01-01T00:00:00Z",
+        "reports": [
+          {
+            "revision": 2,
+            "text": "Offset 8 is outside the buffer.",
+            "files": [
+              {
+                "name": "case.txt",
+                "digest": "0f67bef380ce9e896552052c9918a20877dbd84af79889e68006d91cf4de8dca"
+              }
+            ]
+          }
+        ]
+      },
+      "created": {}
+    }
+  },
+  {
+    "label": "Inspect the report visible to the planner",
+    "op": "claim",
+    "raw": "{\"board_id\":\"00000000000000000000000000000001\",\"isolated\":true,\"request_id\":\"resume\",\"ticket_id\":\"00000000000000000000000000000002\",\"worker\":\"planner\"}",
+    "reply": {
+      "isolated": true,
+      "id": "resume",
+      "board": {
+        "id": "00000000000000000000000000000001",
+        "revision": 1,
+        "name": "Verify bounds",
+        "stages": [
+          {
+            "name": "Plan",
+            "prompt": "Assign a probe."
+          },
+          {
+            "name": "Inspect",
+            "prompt": "Test the offset.",
+            "confidential": true
+          },
+          {
+            "name": "Done",
+            "final": true
+          }
+        ]
+      },
+      "ticket": {
+        "title": "Review",
+        "assignment": "Check buffer access.",
+        "stage": "Plan",
+        "confidential": true,
+        "id": "00000000000000000000000000000002",
+        "board_id": "00000000000000000000000000000001",
+        "revision": 2,
+        "closed": false,
+        "status": "Claimed",
+        "started": "0001-01-01T00:00:00Z",
+        "reports": [
+          {
+            "revision": 2,
+            "text": "Wait for the probe."
+          }
+        ]
+      },
+      "inputs": [
+        {
+          "title": "",
+          "assignment": "",
+          "stage": "",
+          "confidential": true,
+          "id": "00000000000000000000000000000004",
+          "board_id": "",
+          "revision": 2,
+          "closed": true,
+          "status": "Closed",
+          "started": "0001-01-01T00:00:00Z",
+          "reports": [
+            {
+              "revision": 2,
+              "text": "Offset 8 is outside the buffer.",
+              "files": [
+                {
+                  "name": "case.txt",
+                  "digest": "0f67bef380ce9e896552052c9918a20877dbd84af79889e68006d91cf4de8dca"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "deadline": "2023-11-14T22:14:50.123456Z"
+    }
+  },
+  {
+    "error": {
+      "status": 404,
+      "message": "ticket not found"
+    },
+    "label": "Read revision 1 as a viewer",
+    "op": "viewer-show",
+    "raw": "{\"board_id\":\"00000000000000000000000000000001\",\"revision\":1,\"ticket_id\":\"00000000000000000000000000000002\"}"
+  },
+  {
+    "error": {
+      "claim_state": "expired",
+      "status": 409,
+      "message": "claim is expired",
+      "revision": 3
+    },
+    "label": "Renew at the exact deadline",
+    "now_us": 1700000090123456,
+    "op": "renew",
+    "raw": "{\"board_id\":\"00000000000000000000000000000001\",\"claim_id\":\"resume\",\"ticket_id\":\"00000000000000000000000000000002\"}"
+  }
+]

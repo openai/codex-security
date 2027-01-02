@@ -70,6 +70,19 @@ import {
 } from "./permission-profile-preflight.js";
 import type { DeepWorkerParentSandbox } from "./parent-sandbox.js";
 import type {
+  StructuredReviewExecutor,
+  StructuredReviewRequest,
+} from "../kanban/review-executor.ts";
+import type { SnapshotEndpoint } from "../kanban/thorough/snapshot-tools.ts";
+import {
+  SourceObservations,
+  sourceTokenLimit,
+  disableExecutionEnvironment,
+  reviewPermissionProfile,
+  registerReader,
+  verifyReviewTools,
+} from "./review-policy.ts";
+import type {
   CodexWorkerDiagnostic,
   CodexWorkerExecutor,
   CodexWorkerRequest,
@@ -87,6 +100,7 @@ export interface CodexSdkWorkerModelSettings {
   artifactContext?: CodexSdkWorkerArtifactContext;
   parentSandbox?: DeepWorkerParentSandbox;
   parentTurn?: DeepScanParentTurn;
+  reviewReader?: SnapshotEndpoint;
 }
 
 /** The coordinator supplies scan identity; worker tools never choose paths. */
@@ -120,7 +134,9 @@ interface CodexSdkWorkerRuntimeSettings {
   cyberAccessProgram?: CyberAccessProgram;
 }
 
-export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
+export class CodexSdkWorkerExecutor
+  implements CodexWorkerExecutor, StructuredReviewExecutor
+{
   private runtimeSettings?: Promise<CodexSdkWorkerRuntimeSettings>;
   // Each live coordinator keeps the executable selected for its first worker.
   private codexExecutable?: Promise<BoundCodexExecutable | undefined>;
@@ -202,6 +218,14 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     return result;
   }
 
+  isNonRetryable(error: unknown) {
+    return error instanceof DeepScanNonRetryableError;
+  }
+
+  review(request: StructuredReviewRequest & WorkerTelemetryOptions) {
+    return this.runTurn({ ...request, kind: "review" });
+  }
+
   async compareFindings(
     prompt: string,
     workingDirectory: string,
@@ -246,13 +270,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   private async runTurn(
     request:
       | CodexWorkerRequest
-      | (WorkerTelemetryOptions & {
-          kind: "compare";
-          prompt: string;
-          workingDirectory: string;
-          signal: AbortSignal;
-          schema: Record<string, unknown>;
-        }),
+      | (StructuredReviewRequest &
+          WorkerTelemetryOptions & { kind: "compare" | "review" }),
   ) {
     const discovery = request.kind === "discovery" ? request : undefined;
     const { deepScanConfig: config, artifactContext } = this.modelSettings;
@@ -268,15 +287,16 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           "Deep Scan cannot start a read-only worker without verified parent sandbox metadata.",
         );
       }
-      const workerProfile = workerPermissionProfile(
-        parentSandbox,
-        request.workerUsageDirectory,
-      );
+      const review = request.kind === "review";
+      const workerProfile = review
+        ? reviewPermissionProfile
+        : workerPermissionProfile(parentSandbox, request.workerUsageDirectory);
       const originalCwd = process.cwd();
       // Bind inputs beside the prompt, outside worker output, before the cwd can change.
       const promptDir = discovery && resolve(dirname(discovery.promptPath));
       const { childEnv, runtimeSettings } =
         await this.workerEnvironment(parentSandbox);
+      if (review) disableExecutionEnvironment(childEnv);
       if (promptDir && config !== undefined) {
         // The saved run owns these limits, including after a coordinator restart.
         // Runtime/provider inheritance was read above; workers only need the limits.
@@ -379,7 +399,9 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         responses_api_metadata: {
           codex_security_surface: "plugin",
           codex_security_command: "scan",
-          codex_security_scan_mode: "deep",
+          ...(request.kind !== "review" && {
+            codex_security_scan_mode: "deep",
+          }),
           ...(pluginVersion === undefined
             ? {}
             : {
@@ -410,6 +432,16 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           : {
               web_search: "disabled",
               project_doc_max_bytes: 0,
+              ...(review && {
+                agents: { enabled: false },
+                ...(this.modelSettings.reviewReader && {
+                  tool_output_token_limit: sourceTokenLimit,
+                }),
+                skills: {
+                  bundled: { enabled: false },
+                  include_instructions: false,
+                },
+              }),
               tools: {
                 experimental_request_user_input: { enabled: false },
                 update_plan: { enabled: false },
@@ -419,6 +451,10 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
                 apps: false,
                 plugins: false,
                 shell_tool: false,
+                ...(review && {
+                  memories: false,
+                  shell_snapshot: false,
+                }),
                 view_image: false,
                 image_generation: false,
                 goals: false,
@@ -539,10 +575,22 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         : Object.fromEntries(
             [...inheritedServers].map((name) => [name, { enabled: false }]),
           );
+      const reader = review
+        ? registerReader(
+            this.modelSettings.reviewReader,
+            request.workingDirectory,
+            inheritedServers,
+            childEnv,
+          )
+        : undefined;
       const launch = launchOptions({
         ...preflight.approvals,
-        mcp_servers: servers,
+        mcp_servers: { ...servers, ...reader },
       });
+      if (review) {
+        await verifyExecutable();
+        await verifyReviewTools(launch, reader);
+      }
       if (artifactServer && preflight.writerUnavailable) {
         const error = await unavailableWriterError(
           preflight.writerUnavailable,
@@ -555,9 +603,9 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         throw error;
       }
       const prompt =
-        request.kind === "compare"
-          ? request.prompt
-          : await fs.readFile(request.promptPath, "utf8");
+        request.kind === "discovery"
+          ? await fs.readFile(request.promptPath, "utf8")
+          : request.prompt;
       const codexOptions = {
         codexPathOverride: executablePathForSpawn(executable.path),
         env: childEnv,
@@ -628,7 +676,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         const startedAt = Math.floor(Date.now() / 1000);
         const { events } = await thread.runStreamed(input, {
           signal: controller.signal,
-          ...(request.kind === "compare" && { outputSchema: request.schema }),
+          ...(request.kind !== "discovery" && { outputSchema: request.schema }),
           cyberAccessProgram:
             parentProgram ?? runtimeSettings.cyberAccessProgram,
         });
@@ -639,11 +687,17 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         let failures = 0;
         let draftSubmissionFailure: CodexWorkerResult["draftSubmissionFailure"];
         let turnId: string | undefined;
+        const observations = reader
+          ? new SourceObservations(
+              request.kind === "review" ? request.sourcePath : undefined,
+            )
+          : undefined;
         const turn = await readCodexSessionTurn({
           thread,
           events,
           stopOnCompletion: true,
           onEvent: async (event) => {
+            if (event.type === "item.completed") observations?.observe(event);
             if (
               artifactServer &&
               (event.type === "item.started" ||
@@ -730,6 +784,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         }
         return {
           finalResponse: turn.finalResponse,
+          ...(observations && { delivery: observations.delivery }),
           ...(draftCall && { draftCall }),
           threadId: turn.threadId ?? thread.id ?? undefined,
           turnId,

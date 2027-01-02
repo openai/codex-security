@@ -270,7 +270,7 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   );
 
   await compileConsumer(consumer, packageManifest.name);
-  const { sdk, server } = await import(
+  const { sdk, server, kanban } = await import(
     pathToFileURL(join(consumer, "consumer.js")).href
   );
   for (const name of [
@@ -293,6 +293,26 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     "readOpenGrepFindings",
   ]) {
     assert.equal(typeof sdk[name], "function", name);
+  }
+
+  const boards = kanban.openLocalBoard({ dataDir: join(consumer, "boards") });
+  try {
+    const { id } = await boards.call("board-save", {
+      request_id: kanban.newId(),
+      board: {
+        name: "Review",
+        stages: [
+          { name: "Open", prompt: "Inspect the source." },
+          { name: "Done", final: true },
+        ],
+      },
+    });
+    assert.deepEqual(
+      (await boards.call("ticket-page", { board_id: id })).tickets,
+      [],
+    );
+  } finally {
+    boards.close();
   }
 
   assert.equal(typeof sdk.CodexSecurity.prototype.patch, "function");

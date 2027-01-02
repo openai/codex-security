@@ -17,6 +17,8 @@ export default {
     `${sdk}/src/{index,server/api,cli,cli-pre-commit,classify-severity-diagnostics}.ts`,
     `${sdk}/src/{plugin-validation,native-dependency-review}.ts`,
     `${plugin}/{main,helpers-main}.ts`,
+    // The Kanban build bundles these entry points separately.
+    `${plugin}/src/kanban/{main,index,intent-audit/offline-main}.ts`,
     `${plugin}/src/{helpers/checkmarx/collect,session-decompression,deep-scan/permission-profile-preflight}.ts`,
     `${plugin}/src/{standalone-validation,standalone-dependencies}.ts`,
     // The SDK imports staged copies, so count their plugin originals too.
