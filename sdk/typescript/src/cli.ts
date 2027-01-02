@@ -400,7 +400,7 @@ import {
 } from "./workflow-receipts.js";
 import type { MultiPassPatchResult } from "./multi-pass/contracts.js";
 import type { MultiPassProgress } from "./multi-pass/controller.js";
-import type { MultiPassPatchInput } from "./multi-pass/patch.js";
+import type { MultiPassPatchInput, PatchGit } from "./multi-pass/patch.js";
 import type { PatchRole, RunPatchTurn } from "./multi-pass/turn.js";
 import {
   CodexSecurityError,
@@ -11865,7 +11865,7 @@ async function prepareSavedPatchPublication(
   repository: string,
   dependencies: CliDependencies,
   status: PatchApproval = "verified",
-  privateGit?: NodeJS.ProcessEnv,
+  privateGit?: PrivateGit,
 ) {
   const git = (args: string[], options?: { trim?: boolean; input?: string }) =>
     dependencies.runRepositoryCommand("git", args, repository, options);
@@ -12431,6 +12431,34 @@ async function runPatchRiskAssessment(
   }
 }
 
+const localPatchObjects = { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" };
+
+// Read the caller's index before any edits. Enabling sparse checkout clears
+// skip-worktree in memory for present files, so subsequent deletions count.
+async function sparseFiles(
+  git: (args: string[], trim?: boolean) => Promise<string>,
+) {
+  const config = [
+    "-c",
+    "core.quotePath=true",
+    "-c",
+    "core.sparseCheckout=true",
+    "-c",
+    "sparse.expectFilesOutsideOfPatterns=false",
+  ];
+  const entries = await git([...config, "ls-files", "-t"], false);
+  const sparse = new Set<string>();
+  for (const entry of entries.split("\n"))
+    if (entry.startsWith("S ")) sparse.add(entry.slice(2));
+  return sparse;
+}
+
+interface PrivateGit {
+  environment: NodeJS.ProcessEnv;
+  /** Tracked files that a sparse checkout leaves out, in Git's quoted format. */
+  sparse: Set<string>;
+}
+
 // A private index still writes staged blobs into the checkout by default.
 // Keep local snapshots readable through assessment, then discard them together.
 function patchSnapshots(dependencies: CliDependencies, publish = false) {
@@ -12515,8 +12543,7 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
         GIT_CONFIG_KEY_0: "core.autocrlf",
         GIT_CONFIG_VALUE_0: autocrlf,
         GIT_CONFIG_PARAMETERS: "",
-        GIT_NO_LAZY_FETCH: "1",
-        GIT_ALLOW_PROTOCOL: "",
+        ...localPatchObjects,
       };
       await dependencies.runRepositoryCommand(
         "git",
@@ -12551,26 +12578,22 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
   };
 }
 
-type PatchIndexGit = (
-  args: string[],
-  input?: string,
-  trim?: boolean,
-) => Promise<string>;
 async function withPatchIndex<T>(
   repository: string,
   dependencies: CliDependencies,
-  operation: (git: PatchIndexGit, worktree: PatchIndexGit) => Promise<T>,
-  privateGit?: NodeJS.ProcessEnv,
+  operation: (git: PatchGit, worktree: PatchGit) => Promise<T>,
+  privateGit?: PrivateGit,
 ): Promise<T> {
   const root = await mkdtemp(
     join(await realpath(tmpdir()), "codex-security-patch-tree-"),
   );
   try {
     const command =
-      (environment?: NodeJS.ProcessEnv): PatchIndexGit =>
+      (environment?: NodeJS.ProcessEnv): PatchGit =>
       (args, input, trim) =>
         dependencies.runRepositoryCommand("git", args, repository, {
           environment: {
+            ...(privateGit?.sparse.size ? localPatchObjects : {}),
             ...environment,
             GIT_INDEX_FILE: join(root, "index"),
             GIT_LITERAL_PATHSPECS: "0",
@@ -12578,7 +12601,7 @@ async function withPatchIndex<T>(
           input,
           trim,
         });
-    return await operation(command(), command(privateGit));
+    return await operation(command(), command(privateGit?.environment));
   } finally {
     await cleanupSdkDirectory(root);
   }
@@ -12619,7 +12642,7 @@ function lfsDiff(...args: string[]) {
   ];
 }
 
-async function lfsPointers(run: PatchIndexGit, blobs: string[]) {
+async function lfsPointers(run: PatchGit, blobs: string[]) {
   const pointers = new Map<string, RegExpExecArray>();
   if (!blobs.length) return pointers;
   const sizes = await run(
@@ -12641,7 +12664,7 @@ async function lfsPointers(run: PatchIndexGit, blobs: string[]) {
 // The first LFS extension records the hash of the original working bytes.
 // If those bytes still match, retain HEAD's transformed pointer in the
 // snapshot without executing the extension. Keep any file mode change.
-async function preserveLfsExtensions(run: PatchIndexGit) {
+async function preserveLfsExtensions(run: PatchGit) {
   const diff = await run(
     lfsDiff("--cached", "--diff-filter=M"),
     undefined,
@@ -12672,11 +12695,10 @@ async function preserveLfsExtensions(run: PatchIndexGit) {
 async function snapshotPatchTree(
   repository: string,
   dependencies: CliDependencies,
-  privateGit?: NodeJS.ProcessEnv,
+  privateGit?: PrivateGit,
   localInputs?: { present: boolean },
 ): Promise<string> {
-  const sourcePathspecs = [
-    "--",
+  const paths = [
     ":/",
     ":(top,glob,exclude)**/.svn",
     ":(top,glob,exclude)**/.svn/**",
@@ -12699,7 +12721,8 @@ async function snapshotPatchTree(
             "ls-files",
             "--stage",
             "--full-name",
-            ...sourcePathspecs,
+            "--",
+            ...paths,
           ],
           repository,
           { trim: false, environment: { GIT_LITERAL_PATHSPECS: "0" } },
@@ -12722,20 +12745,23 @@ async function snapshotPatchTree(
             "--others",
             "--exclude-standard",
             "--full-name",
-            ...sourcePathspecs,
+            "--",
+            ...paths,
           ],
           undefined,
           false,
         );
-        await refreshPatchFiles(worktree, sourcePathspecs.slice(1), "--update");
+        await refreshPatchFiles(worktree, paths, "--update", privateGit.sparse);
         if (others)
           await worktree(
             ["--literal-pathspecs", "add", "--force", "--pathspec-from-file=-"],
             others,
           );
-      } else await refreshPatchFiles(run, sourcePathspecs.slice(1), "--all");
+      } else await refreshPatchFiles(run, paths, "--all");
       await preserveLfsExtensions(run);
-      const tree = await worktree(["write-tree"]);
+      // Check completeness against the final multi-pass tree before starting any roles.
+      const flags = privateGit?.sparse.size ? ["--missing-ok"] : [];
+      const tree = await worktree(["write-tree", ...flags]);
       if (!localInputs || localInputs.present) return tree;
 
       // Use the snapshot index so staging cannot hide local helpers.
@@ -13799,7 +13825,10 @@ async function runMultiPassPatches(
     "--default=false",
     "core.autocrlf",
   ]);
-  const privateGit = await snapshots.privateGit(repository, newline);
+  const privateGit = {
+    environment: await snapshots.privateGit(repository, newline),
+    sparse: await sparseFiles(config),
+  };
   const autocrlf = newline === "false" ? undefined : newline;
   // Local batches keep full LFS assets. Compare pointers only against HEAD.
   const snapshotOptions =
@@ -13813,7 +13842,7 @@ async function runMultiPassPatches(
     ...dependencies,
     runRepositoryCommand(command, args, cwd, opts) {
       if (
-        opts?.environment?.["GIT_DIR"] === privateGit.GIT_DIR &&
+        opts?.environment?.["GIT_DIR"] === privateGit.environment["GIT_DIR"] &&
         args[0] === "add" &&
         args[1] === "--update"
       )
@@ -13913,6 +13942,7 @@ async function runMultiPassPatches(
             repository,
             git,
             worktree,
+            privateGit.sparse,
             snapshot,
             repair,
             signal,

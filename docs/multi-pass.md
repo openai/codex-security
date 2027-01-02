@@ -17,6 +17,12 @@ When there is no patch to identify the relevant files, the CLI checks all
 tracked files against `HEAD` before reporting `already_fixed`. Batch patches
 and `--create-pr` retain their working-tree snapshots.
 
+In a sparse checkout, role checkouts include omitted files. To allow edits to
+those files, first run `git sparse-checkout add <directory>` or
+`git sparse-checkout disable`. If a partial clone lacks the contents needed
+for review, multi-pass stops before model calls. Download the omitted files
+or use a full clone.
+
 Role checkouts include local submodule files. With `--create-pr`, each
 initialized submodule must match the commit pinned by its parent, including
 nested submodules. Extra files, even ignored ones, can affect the review.

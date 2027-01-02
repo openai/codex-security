@@ -45,7 +45,11 @@ export interface MultiPassPatchInput {
   signal: AbortSignal;
 }
 
-type PatchGit = (args: string[], input?: string) => Promise<string>;
+export type PatchGit = (
+  args: string[],
+  input?: string,
+  trim?: boolean,
+) => Promise<string>;
 
 // git add can run status (and configured filters) inside a
 // submodule. Refresh gitlinks separately: update-index reads their commit
@@ -54,8 +58,19 @@ export async function refreshPatchFiles(
   worktree: PatchGit,
   paths: string[],
   mode: "--update" | "--all",
+  sparse?: ReadonlySet<string>,
   links?: string[],
 ) {
+  // Preserve omitted files without hiding edits made since the initial snapshot.
+  if (sparse?.size) {
+    const missing = await worktree(["ls-files", "--deleted"], undefined, false);
+    const skipped = missing.split("\n").filter((path) => sparse.has(path));
+    if (skipped.length)
+      await worktree(
+        ["update-index", "--skip-worktree", "--stdin"],
+        skipped.join("\n") + "\n",
+      );
+  }
   links ??= (
     await worktree(["ls-files", "--stage", "--full-name", "-z", "--", ...paths])
   )
@@ -84,6 +99,7 @@ export async function refreshPatchFiles(
     [
       ...(root ? ["-C", root] : []),
       "update-index",
+      "--ignore-skip-worktree-entries",
       "--remove",
       "-z",
       "--stdin",
@@ -166,6 +182,7 @@ export async function applyMultiPassWinner(
   repository: string,
   git: PatchGit,
   worktree: PatchGit,
+  sparse: Set<string>,
   snapshot: (() => Promise<string>) | undefined,
   run: (
     commit: string,
@@ -188,16 +205,26 @@ export async function applyMultiPassWinner(
     throw new CodexSecurityError(
       "The checkout changed between multi-pass findings. Local edits were kept for review.",
     );
+  // A batch can replace unavailable HEAD blobs with local edits. Validate
+  // only the tree the roles will read, without fetching missing objects.
+  if (sparse.size) {
+    const check = ["rev-list", "--objects", "--missing=print", "--quiet"];
+    if (await worktree([...check, before]))
+      throw new CodexSecurityError(
+        "Multi-pass patch needs files missing from the sparse checkout's object store. Download the missing files or use a full clone.",
+      );
+  }
   const commit = snapshot ? await pinTree(git, before, parent) : parent;
   const submodules = await snapshotSubmodules(
     repository,
     await git(["ls-tree", "-r", "-z", commit]),
     signal,
   );
+  const links = submodules.paths;
   const unchanged = async (tree: string, checkSignal?: AbortSignal) =>
     (!snapshot || (await snapshot()) === tree) &&
     (await head()) === parent &&
-    (await fingerprintSubmodules(repository, submodules.paths, {
+    (await fingerprintSubmodules(repository, links, {
       signal: checkSignal,
     })) === submodules.fingerprint;
   const result = await run(commit, submodules);
@@ -208,7 +235,7 @@ export async function applyMultiPassWinner(
   let current = before;
   if (result.status === "already_fixed" && !snapshot) {
     await worktree(["read-tree", before]);
-    await refreshPatchFiles(worktree, [":/"], "--update", submodules.paths);
+    await refreshPatchFiles(worktree, [":/"], "--update", sparse, links);
     current = await worktree(["write-tree"]);
   }
   if (current !== before || !(await unchanged(before, signal)))
@@ -232,6 +259,19 @@ export async function applyMultiPassWinner(
   );
   const after = await worktree(["write-tree"]);
   const paths = await checkPatchDirectories(repository, numstat);
+  if (sparse.size) {
+    // Compare Git-quoted names, including deletions hidden by a rename.
+    const changed = await worktree(
+      ["diff-tree", "-r", "--name-only", "--no-renames", before, after],
+      undefined,
+      false,
+    );
+    const absent = changed.split("\n").find((path) => sparse.has(path));
+    if (absent)
+      throw new CodexSecurityError(
+        `The patch changes ${absent}, which is not in the sparse checkout. No patch was applied.`,
+      );
+  }
   if (!snapshot && !(await matchesPatchPaths(worktree, paths, before)))
     throw new CodexSecurityError(
       "The checkout changed on a reviewed path. No patch was applied.",

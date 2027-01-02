@@ -8,11 +8,13 @@ import { assessment } from "./support/patch-risk.js";
 import { afterEach, expect, test } from "bun:test";
 import { git, initGitFixture, trackLfsPointers } from "./git-fixture.js";
 import { once } from "node:events";
+import { pathToFileURL } from "node:url";
 import { existsSync } from "node:fs";
 import {
   mkdir,
   readFile,
   readdir,
+  rename,
   rm,
   stat,
   symlink,
@@ -34,6 +36,7 @@ import {
   FakeSignals,
 } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
+import { writeSource } from "./support/shell.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "patch test ");
@@ -128,6 +131,18 @@ async function fixture({ automaticModel = false } = {}) {
     };
   }
 
+  async function sparseBatch(omitted: string) {
+    const batch = await cli([finding, "Other path"], {
+      async runCodex(args, output) {
+        if (output!.command !== "verify-fix") return codex(args, output);
+        const { directory } = output!.appServer!;
+        expect(existsSync(join(directory, omitted))).toBe(true);
+        return reportVerification(output!, "fixed");
+      },
+    });
+    expect(batch.exitCode, batch.stderr).toBe(0);
+  }
+
   function remote() {
     const path = join(root, "remote.git");
     git(repository, "init", "--bare", "--quiet", "--template=", path);
@@ -142,6 +157,7 @@ async function fixture({ automaticModel = false } = {}) {
     signals,
     state,
     cli,
+    sparseBatch,
     codex,
     turns,
     remote,
@@ -1491,6 +1507,103 @@ test.each([true, false])(
     expect(await readFile(file)).toEqual(data);
   },
 );
+
+test("multi-pass keeps files left out of a sparse checkout", async () => {
+  const f = await fixture();
+  const repo = f.repository;
+  for (const path of ["docs/é.txt", "docs/edited", "docs/old", "src/file"])
+    writeSource(repo, path, "same\n");
+  git(repo, "add", ".");
+  const module = `160000,${git(repo, "rev-parse", "HEAD")},docs/module`;
+  git(repo, "update-index", "--add", "--cacheinfo", module);
+  git(repo, "commit", "-qm", "Add directories");
+  git(repo, "sparse-checkout", "set", "src");
+  expect(existsSync(join(repo, "docs"))).toBe(false);
+  expect(git(repo, "status", "--porcelain")).toBe("");
+
+  const existing = await f.cli(checkExisting, {
+    runCodex: existingFixRun(f.codex),
+  });
+  expect(existing.exitCode, existing.stderr).toBe(0);
+  expect(existing.result.patches[0].status).toBe("already_fixed");
+
+  git(repo, "config", "sparse.expectFilesOutsideOfPatterns", "true");
+  writeSource(repo, "docs/edited", "local edit\n");
+  writeSource(repo, "docs/old", "same\n");
+  const apply = f.script.apply.bind(f.script);
+  f.script.apply = async (directory) => {
+    expect(existsSync(join(directory, "docs/é.txt"))).toBe(true);
+    const edited = await readFile(join(directory, "docs/edited"), "utf8");
+    expect(edited).toBe("local edit\n");
+    await apply(directory);
+    await rm(join(directory, "docs/old"), { force: true });
+    // Git refuses to add this path if sparse rules apply to it.
+    await writeFile(join(directory, "docs/new"), "new\n");
+  };
+  await f.sparseBatch("docs/é.txt");
+  expect(existsSync(join(repo, "docs/old"))).toBe(false);
+
+  git(repo, "config", "--unset", "sparse.expectFilesOutsideOfPatterns");
+  git(repo, "add", "--sparse", ".");
+  git(repo, "commit", "-qm", "Save the batch");
+  f.script.apply = apply;
+  f.remote();
+  const published = await runPatch(f, true);
+  expect(published.exitCode, published.stderr).toBe(0);
+  expect(git(repo, "show", "--name-only", "--format=", "HEAD")).toBe("value");
+
+  f.script.apply = (directory) =>
+    writeFile(join(directory, "docs/é.txt"), "changed\n");
+  const refused = await f.cli([finding, "Other path"]);
+  expect(refused.exitCode).toBe(2);
+  expect(refused.stderr).toContain("not in the sparse checkout");
+  expect(git(repo, "status", "--porcelain")).toBe("");
+});
+
+test("a sparse partial clone requires the omitted HEAD blobs before multi-pass", async () => {
+  const f = await fixture();
+  const repo = f.repository;
+  const source = repo + "-origin";
+  await rename(repo, source);
+  writeSource(source, "docs/file", "not downloaded\n");
+  writeSource(source, "visible", "older\n");
+  git(source, "add", ".");
+  git(source, "commit", "-qm", "Add docs");
+  const blob = git(source, "rev-parse", "HEAD:docs/file");
+  writeSource(source, "docs/file", "staged\n");
+  writeSource(source, "visible", "newer\n");
+  git(source, "commit", "-qam", "Edit docs");
+  git(source, "config", "uploadpack.allowFilter", "true");
+  git(
+    source,
+    "clone",
+    "--filter=blob:none",
+    "--sparse",
+    pathToFileURL(source).href,
+    repo,
+  );
+  async function refused(args: string[]) {
+    const result = await f.cli(args);
+    expect(f.turns).toHaveLength(0);
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain("full clone");
+  }
+  await refused([finding]);
+  // Download only the staged version, leaving the previous blob missing.
+  git(repo, "show", "HEAD:docs/file");
+  git(repo, "reset", "--soft", "HEAD~1");
+  await refused([finding, "Other path"]);
+  const missing = () =>
+    git(repo, "rev-list", "--objects", "--missing=print", "HEAD");
+  expect(missing()).toContain("?" + blob);
+  const staged = git(repo, "ls-files", "--stage");
+  git(repo, "show", "HEAD:docs/file");
+  // A single repair still needs HEAD. A batch reads materialized files from disk.
+  await refused([finding]);
+  await f.sparseBatch("docs/file");
+  expect(missing()).toContain("?" + git(source, "rev-parse", "HEAD~1:visible"));
+  expect(git(repo, "ls-files", "--stage")).toBe(staged);
+});
 
 test.each([
   ["tracked", "value"],
