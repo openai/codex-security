@@ -95,27 +95,27 @@ export async function readDependencyGitSource(
   relativePath: string,
   signal?: AbortSignal,
 ) {
-  const source = await resolveGitSource(repository, revision, relativePath);
+  const source = resolveGitSource(repository, revision, relativePath);
   return readGitBlob(source, signal);
 }
 
-async function resolveGitSource(
+function resolveGitSource(
   repository: string,
   revision: string,
   relativePath: string,
 ) {
   const commit = dependencyGitCommitSchema.parse(revision);
   const path = portableRelativePath(relativePath, "Git source path");
-  const repositoryRoot = await realpath(repository);
-  return { repositoryRoot, commit, path };
+  return { repository, commit, path };
 }
 
-type GitSource = Awaited<ReturnType<typeof resolveGitSource>>;
+type GitSource = ReturnType<typeof resolveGitSource>;
 
 async function readGitBlob(
-  { repositoryRoot, commit, path }: GitSource,
+  { repository, commit, path }: GitSource,
   signal?: AbortSignal,
 ) {
+  const repositoryRoot = await realpath(repository);
   const git = (args: string[]) =>
     gitOutput(repositoryRoot, args, signal, { overrides: localObjects });
   if ((await git(["rev-parse", "--verify", commit + "^{commit}"])) !== commit)
@@ -199,7 +199,7 @@ export function createDependencyCitationReader(
     return { ...file, contentSha256: hash("sha256", file.bytes) };
   }
   return async (range: SourceRange) => {
-    const source = await resolveGitSource(repository, commit, range.path);
+    const source = resolveGitSource(repository, commit, range.path);
     let file = files.get(source.path);
     if (!file) {
       file = readFile(source);
