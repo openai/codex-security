@@ -88,4 +88,5 @@ jobs:
       - name: Reconcile the rolling release proposal
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          RELEASE_APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         run: node sdk/typescript/scripts/release-pr.mjs
