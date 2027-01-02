@@ -159,6 +159,8 @@ test("leading install options and version pins keep the package name and RUN cit
     "apt-get install -y curl=7.88.1-10 ffmpeg",
     "apt-get install ffmpeg=7:5.1.*",
     "apk add --no-cache ffmpeg=6.1.1-r0",
+    "apk add --no-cache --no-progress ffmpeg",
+    "apk --no-cache --no-progress add ffmpeg",
     "apt-get --yes --no-install-recommends install ffmpeg",
     "apt-get --assume-yes install --no-install-recommends curl ffmpeg=7:5.1.*",
   ]) {

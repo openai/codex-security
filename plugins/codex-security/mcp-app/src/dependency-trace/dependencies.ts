@@ -106,7 +106,7 @@ function npmDeclaration(
 const aptName = /^[a-z0-9](?:[a-z0-9.+_-]*[a-z0-9+])?$/;
 const apkName = new RegExp(aptName, "i");
 const aptFlags = ["-y", "--yes", "--assume-yes", "--no-install-recommends"];
-const apkFlags = ["--no-cache"];
+const apkFlags = ["--no-cache", "--no-progress"];
 
 // Only recognize a shell-form RUN with a literal package list. Options with
 // operands, substitutions and shell control flow need a different analysis.
