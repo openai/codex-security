@@ -6741,10 +6741,12 @@ function codexTurnError(error: unknown): CodexSecurityError {
     /^(?:unexpected status |exceeded retry limit, last status: )?(401|403|429|5\d\d)\b/iu.exec(
       reason,
     )?.[1];
+  const classification = classifyConnectionFailure(error);
   const retryable = status
     ? status === "429" || status.startsWith("5")
-    : ["network_error", "timeout"].includes(classifyConnectionFailure(error)) ||
-      RATE_LIMIT.test(reason) ||
+    : classification === "network_error" ||
+      classification === "timeout" ||
+      (classification === "rate_limited" && RATE_LIMIT.test(reason)) ||
       /\b(?:experiencing high demand|model is at capacity|capacity is unavailable|hit your usage limit)\b/iu.test(
         reason,
       );
@@ -6810,14 +6812,17 @@ async function readCodexTurn(options: {
       if (terminalFailure) options.onTurnStatus?.("failed", message, refused);
       await options.onEvent(event);
       if (message === undefined) return;
-      if (terminalFailure) throw codexTurnError(message);
+      const reconnect = reconnectAttempt(message);
+      if (
+        terminalFailure ||
+        (reconnect === null && !waitingForNetwork(message))
+      )
+        throw codexTurnError(message);
       const classification = classifyConnectionFailure(message);
       if (classification === "unauthorized" || classification === "forbidden") {
         throw new CodexSecurityError(message);
       }
-      const reconnect = reconnectAttempt(message);
       if (reconnect !== null) options.onReconnect?.(message, reconnect);
-      else if (!waitingForNetwork(message)) throw codexTurnError(message);
     },
   });
 }

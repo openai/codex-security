@@ -972,6 +972,15 @@ test.each([
     "Error running remote compact task: unexpected status 502 Bad Gateway: upstream error",
     true,
   ],
+  [
+    {
+      type: "error",
+      message:
+        "unexpected status 503 Service Unavailable: upstream busy, request id: 403",
+    },
+    true,
+  ],
+  ["AccessDeniedException: rate limit", false],
   ["403 forbidden: access denied", false],
   [
     "unexpected status 403 Forbidden: This project lacks access to the rate limit tier",
@@ -994,11 +1003,16 @@ test.each([
       f.args,
       resumeTurn(f, async () => {
         if (error instanceof Error) throw error;
-        return { events: failedEvents(error) };
+        if (typeof error === "string") return { events: failedEvents(error) };
+        return {
+          events: (async function* () {
+            yield error;
+          })(),
+        };
       }),
     );
     expect(cli.stderr).toContain(
-      error instanceof Error ? error.message : error,
+      typeof error === "string" ? error : error.message,
     );
     expect(cli.stderr.includes(`codex-security scans resume ${f.scanId}`)).toBe(
       resumable,
