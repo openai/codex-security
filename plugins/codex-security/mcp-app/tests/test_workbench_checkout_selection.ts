@@ -11,6 +11,7 @@ import {
   rmSync,
   cpSync,
   statSync,
+  utimesSync,
 } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -21,9 +22,10 @@ import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { gitPath } from "./workbench-repository-fixture.ts";
 
-const { diffPaths } = await importSource(
+const { captureTarget, diffPaths } = await importSource(
   "src/workbench/registration-target.ts",
 );
+const { scanContract } = await importSource("src/workbench/scan-contract.ts");
 const { directoryContentDigest, worktreeContentDigest } = await importSource(
   "src/workbench/checkout-digest.ts",
 );
@@ -71,6 +73,106 @@ async function checkout(t: TestContext) {
   return { dir, init, ...init("repo") };
 }
 
+for (const flag of [
+  "assume-unchanged",
+  "skip-worktree",
+  "sparse-checkout",
+  "sparse-index",
+]) {
+  test(`repository scans bind changes hidden by ${flag} to the worktree`, async (t) => {
+    const { root, git } = await checkout(t);
+    mkdirSync(join(root, "src"));
+    git("mv", "README.md", "src/file");
+    git("commit", "--no-gpg-sign", "-qm", "move into src");
+    const capture = () => captureTarget(inspectTarget(root), []);
+    const clean = await capture();
+    assert.ok(clean.scopes.targetTree);
+    const path = join(root, "src/file");
+    const sparse = flag.startsWith("sparse-");
+    if (sparse)
+      git(
+        "sparse-checkout",
+        "set",
+        "--cone",
+        ...(flag === "sparse-index" ? ["--sparse-index"] : []),
+        "other",
+      );
+    else {
+      git("config", "core.trustctime", "false");
+      git("config", "core.checkStat", "minimal");
+      git("config", "diff.autoRefreshIndex", "false");
+      git("update-index", "--" + flag, "src/file");
+      assert.deepEqual(await capture(), clean);
+      assert.deepEqual(await diffPaths(gitPath, root, working), []);
+      const { mtime } = statSync(path);
+      writeFileSync(path, "modified\n");
+      utimesSync(path, mtime, mtime);
+    }
+    assert.equal(git("status", "--porcelain"), "");
+    const index = readFileSync(join(root, ".git/index"));
+    const hidden = await capture();
+    assert.deepEqual(await diffPaths(gitPath, root, working), ["src/file"]);
+    const { target } = scanContract({
+      scope: ".",
+      target_path: root,
+      target_revision: hidden.revision,
+      target_snapshot_digest: hidden.snapshot,
+      recipe_json: null,
+    });
+    assert.deepEqual(target.allowedKinds, ["git_worktree"]);
+    assert.equal(target.requiredSnapshotDigest, hidden.snapshot);
+    assert.deepEqual(hidden.scopes.scopes, []);
+    assert.deepEqual(readFileSync(join(root, ".git/index")), index);
+    writeFileSync(join(root, "added"), "staged\n");
+    git("add", "added");
+    const staged = await capture();
+    assert.notEqual(staged.snapshot, hidden.snapshot);
+    if (sparse) {
+      git("sparse-checkout", "disable");
+      unlinkSync(path);
+    } else {
+      git("update-index", "--no-" + flag, "src/file");
+      utimesSync(path, 1, 1); // Make the edit visible to ordinary Git again.
+    }
+    assert.deepEqual(await capture(), staged);
+  });
+}
+
+test("a stat-only change stays out of local diffs without refreshing the live index", async (t) => {
+  const { root } = await checkout(t);
+  utimesSync(join(root, "README.md"), 1, 1);
+  const index = join(root, ".git/index");
+  const before = readFileSync(index);
+  assert.deepEqual(await diffPaths(gitPath, root, working), []);
+  assert.deepEqual(readFileSync(index), before);
+});
+
+test(
+  "staging a deletion after listing flagged files invalidates the comparison",
+  linux,
+  async (t) => {
+    const { root, git, dir } = await checkout(t);
+    git("update-index", "--assume-unchanged", "README.md");
+    writeFileSync(join(root, ".git/info/exclude"), "README.md\n");
+    // Keep the file on disk. Reusing its stale entry would undo the staged
+    // deletion in the private index and make the checkout look clean.
+    const wrapper = join(dir, "git");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+set -e
+/usr/bin/git "$@"
+case " $* " in
+  *" ls-files "*" --stage "*) /usr/bin/git -C "$(dirname "$0")/repo" rm -q --cached README.md ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    assert.equal(await worktreeContentDigest(wrapper, root, "."), undefined);
+    assert.equal(git("status", "--porcelain"), "D  README.md\n");
+  },
+);
+
 test("large patches keep their v1 digest without a patch-sized string", async (t) => {
   const { root, git } = await checkout(t);
   const file = join(root, "README.md");
@@ -105,7 +207,7 @@ test("local diffs keep a file replacing a staged directory", async (t) => {
   git("add", "new");
   rmSync(dir, { recursive: true });
   writeFileSync(dir, "replacement");
-  assert.deepEqual(diffPaths(gitPath, root, working), ["new"]);
+  assert.deepEqual(await diffPaths(gitPath, root, working), ["new"]);
 });
 
 test("an untracked replacement cannot hide a tracked deletion", async (t) => {
@@ -114,13 +216,13 @@ test("an untracked replacement cannot hide a tracked deletion", async (t) => {
   git("rm", "README.md");
   symlinkSync("missing", path);
   symlinkSync("missing", join(root, "unrelated"));
-  assert.deepEqual(diffPaths(gitPath, root, working), ["README.md"]);
+  assert.deepEqual(await diffPaths(gitPath, root, working), ["README.md"]);
   unlinkSync(path);
   writeFileSync(path, "replacement");
-  assert.deepEqual(diffPaths(gitPath, root, working), ["README.md"]);
+  assert.deepEqual(await diffPaths(gitPath, root, working), ["README.md"]);
   unlinkSync(path);
   init("repo/README.md");
-  assert.deepEqual(diffPaths(gitPath, root, working), [
+  assert.deepEqual(await diffPaths(gitPath, root, working), [
     "README.md",
     "README.md/README.md",
   ]);
@@ -135,7 +237,7 @@ test(
     writeFileSync(join(nested, ".git/info/exclude"), "*.md\n");
     writeFileSync(join(nested, "ignored.md"), "ignored");
     writeFileSync(join(nested, "new.ts"), "export {};\n");
-    assert.deepEqual(diffPaths(gitPath, root, working), [
+    assert.deepEqual(await diffPaths(gitPath, root, working), [
       "nested/README.md",
       "nested/new.ts",
     ]);
@@ -168,7 +270,7 @@ for (const [destination, missing] of [
         git("update-index", "--skip-worktree", destination);
         unlinkSync(join(root, destination));
       }
-      const selected = diffPaths(gitPath, root, working);
+      const selected = await diffPaths(gitPath, root, working);
       assert.deepEqual(
         selected,
         !missing && destination === "new.ts"

@@ -362,7 +362,7 @@ test(
   },
 );
 
-for (const changed of ["fixture.py", "new.txt", "a.txt"]) {
+for (const changed of ["fixture.py", "new.txt", "a.txt", "the index"]) {
   test(
     "SDK registration rejects changes to " +
       changed +
@@ -370,6 +370,7 @@ for (const changed of ["fixture.py", "new.txt", "a.txt"]) {
     linux,
     async (t) => {
       const {
+        git,
         targetPath: repository,
         prepareRegistration,
         dbPath,
@@ -378,6 +379,11 @@ for (const changed of ["fixture.py", "new.txt", "a.txt"]) {
       } = await createRepositoryHistory(t);
       await command("database-info", {});
       const args = await prepareRegistration("fresh", { surface: "sdk" });
+      if (changed === "the index") {
+        git("update-index", "--assume-unchanged", "fixture.py");
+        await writeFile(join(repository, ".git/info/exclude"), "ignored\n");
+        await writeFile(join(repository, "ignored"), "new");
+      }
       const untracked = join(repository, "log.txt");
       await writeFile(join(repository, "a.txt"), "original");
       await writeFile(untracked, "log");
@@ -400,8 +406,10 @@ for (const changed of ["fixture.py", "new.txt", "a.txt"]) {
             count &&
             fs.readlinkSync("/proc/self/fd/" + fd) === untracked &&
             ++reads === 2
-          )
-            fs.writeFileSync(join(repository, changed), "changed");
+          ) {
+            if (changed === "the index") git("add", "-f", "ignored");
+            else fs.writeFileSync(join(repository, changed), "changed");
+          }
           return count;
         },
       );

@@ -1,20 +1,9 @@
-import { lstatSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
 import { compareCodePoints } from "../helpers/json";
-import { fsPath, resolvedPathText } from "../helpers/helper-files";
+import { changedPaths } from "../helpers/inventory-git";
 import {
-  decodeGitPath,
-  diffArgs,
-  diffEntries,
-  worktreeDiff,
-} from "../helpers/inventory-git";
-import { isSourceMetadata } from "../helpers/inventory-paths";
-import {
-  checkoutGit,
-  gitSelection,
   directoryContentDigest,
   worktreeContentDigest,
-  untrackedNames,
 } from "./checkout-digest";
 import { cleanWorktreeDigest } from "./scan-source";
 import { captureSourceScopes, type SourceScopes } from "./source-scopes";
@@ -35,7 +24,6 @@ type Diff = {
   contentDigest?: string;
 };
 const objectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
-const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export function selectedDiff(
   inspected: Inspection,
@@ -52,65 +40,20 @@ export function selectedDiff(
   return { kind, baseRevision, headRevision };
 }
 
-function changes(git: string, root: string, args: string[]) {
-  const result = checkoutGit(git, root, diffArgs(args));
-  if (result.status !== 0) return;
-  const fields = (
-    process.platform === "win32"
-      ? utf8.decode(result.stdout)
-      : decodeGitPath(result.stdout)
-  ).split("\0");
-  if (fields.at(-1) === "") fields.pop();
-  for (const name of fields)
-    if (!name || name.startsWith("/") || name.split("/").includes("..")) return;
-  return diffEntries(fields);
-}
-
-export function diffPaths(git: string, root: string, diff: Diff) {
-  const { baseRevision, headRevision } = diff;
-  if (diff.kind !== "working_tree")
-    return changes(git, root, [baseRevision + ".." + headRevision])?.map(
-      ([name]) => name,
-    );
-  const staged = changes(git, root, ["--cached", baseRevision]);
-  const current = changes(git, root, [baseRevision]);
-  if (!staged || !current) return;
-  // A deletion and an untracked replacement can share a name. Filter them
-  // independently so skipping a symlink cannot erase the deleted file.
-  const files = [...worktreeDiff(staged, current)];
-  const untracked = untrackedNames(git, root);
-  if (!untracked) return;
-  for (const name of untracked) files.push([name.replace(/\/$/u, ""), "A"]);
-  const selected = new Set<string>();
-  for (const [name, status] of files) {
-    if (isSourceMetadata(name)) continue;
-    if (status !== "D") {
-      const file = join(root, name);
-      const parent = dirname(file);
-      let entry;
-      try {
-        if (resolvedPathText(parent) !== parent) return;
-        entry = lstatSync(fsPath(file));
-      } catch (error) {
-        // A staged file or one of its parent directories can be gone.
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ENOTDIR") continue;
-        throw error;
-      }
-      // Git reports an untracked repository as a single directory. Expand it
-      // using its own index and exclusions, including any nested repositories.
-      if (entry.isDirectory() && status === "A") {
-        for (const child of gitSelection(git, file).names)
-          files.push([name + "/" + child, "A"]);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-    }
-    selected.add(name);
-  }
-  // Sort path components individually so a directory precedes a sibling
-  // with the same prefix even if the next character sorts before '/'.
-  return [...selected].sort((a, b) =>
+// Registration and inventory must agree even when Git hides a working-tree edit.
+export async function diffPaths(git: string, root: string, diff: Diff) {
+  const local = diff.kind === "working_tree";
+  const changes = await changedPaths(
+    root,
+    diff.baseRevision,
+    diff.headRevision,
+    local ? "working_tree" : "revisions",
+    git,
+  );
+  const names = changes.map(([name]) => name);
+  if (!local) return names;
+  // Sort path components individually so directories precede sibling names.
+  return names.sort((a, b) =>
     compareCodePoints(a.replaceAll("/", "\0"), b.replaceAll("/", "\0")),
   );
 }
@@ -146,14 +89,9 @@ export function checkoutSnapshot(inspected: Inspection, order?: "component") {
       revision,
     digest: (expected?: string) =>
       location
-        ? worktreeContentDigest(
-            git,
-            location.root,
-            location.prefix,
-            expected,
-            undefined,
+        ? worktreeContentDigest(git, location.root, location.prefix, expected, {
             order,
-          )
+          })
         : directoryContentDigest(targetPath, [], "checkout", git, {
             expected,
             order,
@@ -182,8 +120,7 @@ export async function captureTarget(
   if (root) {
     try {
       if (diff) {
-        scopes.diffPaths = diffPaths(git, root, diff);
-        if (!scopes.diffPaths) return;
+        scopes.diffPaths = await diffPaths(git, root, diff);
       }
       if (!live || (!diff && digest === cleanWorktreeDigest)) {
         Object.assign(

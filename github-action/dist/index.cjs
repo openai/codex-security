@@ -17108,7 +17108,7 @@ var require_util7 = __commonJS({
     var { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = require_symbols5();
     var { states, opcodes } = require_constants5();
     var { ErrorEvent, createFastMessageEvent } = require_events();
-    var { isUtf8: isUtf82 } = require("node:buffer");
+    var { isUtf8: isUtf83 } = require("node:buffer");
     var { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = require_data_url();
     function isConnecting(ws) {
       return ws[kReadyState] === states.CONNECTING;
@@ -17248,7 +17248,7 @@ var require_util7 = __commonJS({
     var hasIntl = typeof process.versions.icu === "string";
     var fatalDecoder = hasIntl ? new TextDecoder("utf-8", { fatal: true }) : void 0;
     var utf8Decode = hasIntl ? fatalDecoder.decode.bind(fatalDecoder) : function(buffer2) {
-      if (isUtf82(buffer2)) {
+      if (isUtf83(buffer2)) {
         return buffer2.toString("utf-8");
       }
       throw new TypeError("Invalid utf-8 received.");
@@ -27263,12 +27263,12 @@ var init_AbortError = __esm({
 
 // node_modules/@typespec/ts-http-runtime/dist/esm/logger/log.js
 function log(message, ...args) {
-  import_node_process.default.stderr.write(`${import_node_util.default.format(message, ...args)}${import_node_os.EOL}`);
+  import_node_process.default.stderr.write(`${import_node_util.default.format(message, ...args)}${import_node_os2.EOL}`);
 }
-var import_node_os, import_node_util, import_node_process;
+var import_node_os2, import_node_util, import_node_process;
 var init_log = __esm({
   "node_modules/@typespec/ts-http-runtime/dist/esm/logger/log.js"() {
-    import_node_os = require("node:os");
+    import_node_os2 = require("node:os");
     import_node_util = __toESM(require("node:util"), 1);
     import_node_process = __toESM(require("node:process"), 1);
   }
@@ -30876,7 +30876,7 @@ function getHeaderName2() {
 }
 async function setPlatformSpecificData2(map) {
   if (import_node_process3.default && import_node_process3.default.versions) {
-    const osInfo = `${import_node_os2.default.type()} ${import_node_os2.default.release()}; ${import_node_os2.default.arch()}`;
+    const osInfo = `${import_node_os3.default.type()} ${import_node_os3.default.release()}; ${import_node_os3.default.arch()}`;
     if (import_node_process3.default.versions.bun) {
       map.set("Bun", `${import_node_process3.default.versions.bun} (${osInfo})`);
     } else if (import_node_process3.default.versions.deno) {
@@ -30886,10 +30886,10 @@ async function setPlatformSpecificData2(map) {
     }
   }
 }
-var import_node_os2, import_node_process3;
+var import_node_os3, import_node_process3;
 var init_userAgentPlatform2 = __esm({
   "node_modules/@azure/core-rest-pipeline/dist/esm/util/userAgentPlatform.js"() {
-    import_node_os2 = __toESM(require("node:os"), 1);
+    import_node_os3 = __toESM(require("node:os"), 1);
     import_node_process3 = __toESM(require("node:process"), 1);
   }
 });
@@ -39768,12 +39768,12 @@ var init_BuffersStream = __esm({
 });
 
 // node_modules/@azure/storage-common/dist/esm/PooledBuffer.js
-var import_node_buffer2, maxBufferLength, PooledBuffer;
+var import_node_buffer3, maxBufferLength, PooledBuffer;
 var init_PooledBuffer = __esm({
   "node_modules/@azure/storage-common/dist/esm/PooledBuffer.js"() {
     init_BuffersStream();
-    import_node_buffer2 = __toESM(require("node:buffer"), 1);
-    maxBufferLength = import_node_buffer2.default.constants.MAX_LENGTH;
+    import_node_buffer3 = __toESM(require("node:buffer"), 1);
+    maxBufferLength = import_node_buffer3.default.constants.MAX_LENGTH;
     PooledBuffer = class {
       /**
        * Internal buffers used to keep the data.
@@ -72164,7 +72164,7 @@ var require_BufferList = __commonJS({
         this.head = this.tail = null;
         this.length = 0;
       };
-      BufferList.prototype.join = function join8(s) {
+      BufferList.prototype.join = function join9(s) {
         if (this.length === 0) return "";
         var p = this.head;
         var ret = "" + p.data;
@@ -96610,12 +96610,12 @@ var require_unzip_stream = __commonJS({
           return requiredLength;
         case states.LOCAL_FILE_HEADER_SUFFIX:
           var entry = new Entry();
-          var isUtf82 = (this.parsedEntity.flags & 2048) !== 0;
-          entry.path = this._decodeString(chunk.slice(0, this.parsedEntity.fileNameLength), isUtf82);
+          var isUtf83 = (this.parsedEntity.flags & 2048) !== 0;
+          entry.path = this._decodeString(chunk.slice(0, this.parsedEntity.fileNameLength), isUtf83);
           var extraDataBuffer = chunk.slice(this.parsedEntity.fileNameLength, this.parsedEntity.fileNameLength + this.parsedEntity.extraFieldLength);
           var extra = this._readExtraFields(extraDataBuffer);
           if (extra && extra.parsed) {
-            if (extra.parsed.path && !isUtf82) {
+            if (extra.parsed.path && !isUtf83) {
               entry.path = extra.parsed.path;
             }
             if (Number.isFinite(extra.parsed.uncompressedSize) && this.parsedEntity.uncompressedSize === FOUR_GIGS - 1) {
@@ -96643,11 +96643,11 @@ var require_unzip_stream = __commonJS({
           this.state = states.CENTRAL_DIRECTORY_FILE_HEADER_SUFFIX;
           return requiredLength;
         case states.CENTRAL_DIRECTORY_FILE_HEADER_SUFFIX:
-          var isUtf82 = (this.parsedEntity.flags & 2048) !== 0;
-          var path6 = this._decodeString(chunk.slice(0, this.parsedEntity.fileNameLength), isUtf82);
+          var isUtf83 = (this.parsedEntity.flags & 2048) !== 0;
+          var path6 = this._decodeString(chunk.slice(0, this.parsedEntity.fileNameLength), isUtf83);
           var extraDataBuffer = chunk.slice(this.parsedEntity.fileNameLength, this.parsedEntity.fileNameLength + this.parsedEntity.extraFieldLength);
           var extra = this._readExtraFields(extraDataBuffer);
-          if (extra && extra.parsed && extra.parsed.path && !isUtf82) {
+          if (extra && extra.parsed && extra.parsed.path && !isUtf83) {
             path6 = extra.parsed.path;
           }
           this.parsedEntity.extra = extra.parsed;
@@ -96948,8 +96948,8 @@ var require_unzip_stream = __commonJS({
       return vars;
     };
     var cp437 = "\0\u263A\u263B\u2665\u2666\u2663\u2660\u2022\u25D8\u25CB\u25D9\u2642\u2640\u266A\u266B\u263C\u25BA\u25C4\u2195\u203C\xB6\xA7\u25AC\u21A8\u2191\u2193\u2192\u2190\u221F\u2194\u25B2\u25BC !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\u2302\xC7\xFC\xE9\xE2\xE4\xE0\xE5\xE7\xEA\xEB\xE8\xEF\xEE\xEC\xC4\xC5\xC9\xE6\xC6\xF4\xF6\xF2\xFB\xF9\xFF\xD6\xDC\xA2\xA3\xA5\u20A7\u0192\xE1\xED\xF3\xFA\xF1\xD1\xAA\xBA\xBF\u2310\xAC\xBD\xBC\xA1\xAB\xBB\u2591\u2592\u2593\u2502\u2524\u2561\u2562\u2556\u2555\u2563\u2551\u2557\u255D\u255C\u255B\u2510\u2514\u2534\u252C\u251C\u2500\u253C\u255E\u255F\u255A\u2554\u2569\u2566\u2560\u2550\u256C\u2567\u2568\u2564\u2565\u2559\u2558\u2552\u2553\u256B\u256A\u2518\u250C\u2588\u2584\u258C\u2590\u2580\u03B1\xDF\u0393\u03C0\u03A3\u03C3\xB5\u03C4\u03A6\u0398\u03A9\u03B4\u221E\u03C6\u03B5\u2229\u2261\xB1\u2265\u2264\u2320\u2321\xF7\u2248\xB0\u2219\xB7\u221A\u207F\xB2\u25A0 ";
-    UnzipStream.prototype._decodeString = function(buffer2, isUtf82) {
-      if (isUtf82) {
+    UnzipStream.prototype._decodeString = function(buffer2, isUtf83) {
+      if (isUtf83) {
         return buffer2.toString("utf8");
       }
       if (this.options.decodeString) {
@@ -99647,8 +99647,9 @@ function scanArguments(inputs, target, resultsDirectory) {
 }
 
 // src/targets.ts
-var import_node_buffer = require("node:buffer");
+var import_node_buffer2 = require("node:buffer");
 var import_promises = require("node:fs/promises");
+var import_node_os = require("node:os");
 var import_node_path2 = require("node:path");
 
 // src/process.ts
@@ -99678,7 +99679,7 @@ async function runProcess(executable, args, options) {
       env: { ...options.env },
       shell: false,
       detached: process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"]
+      stdio: [options.input ? "pipe" : "ignore", "pipe", "pipe"]
     });
     const buffers = { stdout: [], stderr: [] };
     let timedOut = false;
@@ -99746,9 +99747,10 @@ async function runProcess(executable, args, options) {
       finish();
       reject(error2);
     });
+    child.stdin?.on("error", reject).end(options.input);
     child.once("exit", finish);
     child.once("close", (code, signal) => {
-      const stdout = Buffer.concat(buffers.stdout).toString("utf8");
+      const stdout = Buffer.concat(buffers.stdout).toString(options.stdoutEncoding);
       const stderr = Buffer.concat(buffers.stderr).toString("utf8");
       if (options.log) {
         log2(pendingStderr + stderrDecoder.end());
@@ -99778,6 +99780,158 @@ function parseGitRemote(remote) {
     path: scp[2],
     scpStyle: true
   };
+}
+
+// ../plugins/codex-security/mcp-app/src/git-worktree.ts
+var import_node_buffer = require("node:buffer");
+var trackedEntries = ["ls-files", "-v", "--stage", "-z"];
+var updateIndex = [
+  "-c",
+  "index.sparse=false",
+  "-c",
+  "core.splitIndex=false",
+  "-c",
+  "core.ignoreStat=false",
+  "update-index"
+];
+var refreshIndex = [...updateIndex, "--really-refresh"];
+var replaceEntries = [...updateIndex, "-z", "--index-info"];
+function flaggedEntries(records) {
+  return records.filter((record) => /^[hSs] /u.test(record)).map((record) => record.slice(2) + "\0").join("");
+}
+var worktreeCommands = /* @__PURE__ */ new Set([
+  "add",
+  "apply",
+  "commit",
+  "diff",
+  "read-tree",
+  "status",
+  "switch",
+  "update-index",
+  "update-ref",
+  "write-tree"
+]);
+function worktreeConfig(args) {
+  let i = 0;
+  while (args[i]?.startsWith("-"))
+    i += ["-c", "-C", "--git-dir", "--work-tree"].includes(args[i]) ? 2 : 1;
+  const command = args[i];
+  if (!command || !worktreeCommands.has(command)) return;
+  const prefix2 = args.slice(0, i);
+  return {
+    // Match prefixes so Git cannot skip undecodable hook or driver names.
+    query: [...prefix2, ...configQuery("filter\\.|hook\\.")],
+    command: (config) => [
+      ...prefix2,
+      "-c",
+      "core.hooksPath=/dev/null",
+      ...configOptions(config, command === "apply" ? "apply" : "compare"),
+      ...args.slice(i)
+    ]
+  };
+}
+function configQuery(pattern) {
+  const keys = `^(core\\.fsmonitor$|${pattern})`;
+  return ["config", "--null", "--get-regexp", keys];
+}
+var lfsPointer = /^[ \t\r\n]*version (?:https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\/v1|http:\/\/git-media\.io\/v\/2)(?:\r?\n)+((?:ext-[ -~]+(?:\r?\n)+)*)oid sha256:([0-9a-f]{64})(?:\r?\n)+size \+?[0-9]+[ \t\r\n]*$/;
+function overrideKey(key, kind) {
+  const bytes = Buffer.from(key, "latin1");
+  if (key.includes("=") || !(0, import_node_buffer.isUtf8)(bytes))
+    throw new Error(`Cannot override the configured Git ${kind}.`);
+  return bytes.toString();
+}
+function configOptions(config, mode) {
+  const options = [];
+  const commands = /* @__PURE__ */ new Map();
+  for (const record of config.toString("latin1").split("\0")) {
+    const split = record.indexOf("\n");
+    const key = split < 0 ? record : record.slice(0, split);
+    const hook2 = /^(hook(?:\..*)?)\.command$/s.exec(key);
+    if (hook2) {
+      options.push("-c", overrideKey(hook2[1], "hook") + ".enabled=false");
+      continue;
+    }
+    const match = /^(filter\..*)\.(clean|process|smudge)$/s.exec(key);
+    if (!match) continue;
+    const name = overrideKey(match[1], "filter");
+    const filter = commands.get(name) ?? {};
+    filter[match[2]] = split < 0 ? "" : record.slice(split + 1);
+    commands.set(name, filter);
+  }
+  for (const [name, filter] of commands) {
+    const lfs = mode !== "apply" && name === "filter.lfs" && filter.clean === "git-lfs clean -- %f" && (!filter.process || filter.process === "git-lfs filter-process" || filter.process === "git-lfs filter-process --skip");
+    if (mode === "snapshot" && !lfs) continue;
+    const replacement = lfs ? lfsComparison() : "";
+    for (const setting of ["clean=", "process=" + replacement, "smudge="])
+      options.push("-c", name + "." + setting);
+    if (filter.clean || filter.process || mode === "apply" && filter.smudge)
+      options.push("-c", name + ".required=true");
+  }
+  return options;
+}
+function lfsComparison() {
+  const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const runtime = process.platform === "win32" ? process.execPath.replaceAll("\\", "/") : process.execPath;
+  const script = quote(`(${compareLfs.toString()})(${lfsPointer})`);
+  return `cd / && NODE_OPTIONS= BUN_OPTIONS= ${quote(runtime)} --input-type=commonjs -e ${script}`;
+}
+function compareLfs(pointer) {
+  const fs9 = process.getBuiltinModule("node:fs");
+  const crypto4 = process.getBuiltinModule("node:crypto");
+  function read(size) {
+    const buffer2 = Buffer.allocUnsafe(size);
+    for (let offset = 0; offset < size; ) {
+      const count = fs9.readSync(0, buffer2, offset, size - offset, null);
+      if (!count) process.exit();
+      offset += count;
+    }
+    return buffer2;
+  }
+  function* packets() {
+    for (; ; ) {
+      const size = parseInt(read(4).toString(), 16);
+      if (size === 0) return;
+      yield read(size - 4);
+    }
+  }
+  function send(...lines) {
+    for (const line of lines) {
+      const length = (4 + Buffer.byteLength(line)).toString(16).padStart(4, "0");
+      fs9.writeFileSync(1, length + line);
+    }
+    fs9.writeFileSync(1, "0000");
+  }
+  const expect = (line) => {
+    if (![...packets()].some((packet) => packet.toString() === line + "\n"))
+      throw new Error("Unsupported Git filter request");
+  };
+  expect("version=2");
+  send("git-filter-server\n", "version=2\n");
+  expect("capability=clean");
+  send("capability=clean\n");
+  for (; ; ) {
+    expect("command=clean");
+    const hash = crypto4.createHash("sha256");
+    let size = 0;
+    let text = "";
+    for (const packet of packets()) {
+      size += packet.length;
+      hash.update(packet);
+      if (size < 1024) text += packet.toString("latin1");
+    }
+    send("status=success\n");
+    if (!size) send();
+    else if (size < 1024 && pointer.test(text)) send(text);
+    else
+      send(
+        `version https://git-lfs.github.com/spec/v1
+oid sha256:${hash.digest("hex")}
+size ${size}
+`
+      );
+    send();
+  }
 }
 
 // src/targets.ts
@@ -99811,8 +99965,16 @@ function gitEnvironment() {
     GIT_OPTIONAL_LOCKS: "0"
   };
 }
-async function gitResult(repository, args, acceptedExitCodes = [0]) {
+async function gitResult(repository, args, { index, acceptedExitCodes = [0], ...options } = {}) {
+  const env = gitEnvironment();
+  if (index) env.GIT_INDEX_FILE = index;
+  const config = worktreeConfig(args);
+  if (config) {
+    const raw = await gitResult(repository, config.query, { index, stdoutEncoding: "latin1" });
+    args = config.command(Buffer.from(raw.stdout, "latin1"));
+  }
   const result = await runProcess("/usr/bin/git", [
+    "--no-replace-objects",
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
@@ -99826,7 +99988,7 @@ async function gitResult(repository, args, acceptedExitCodes = [0]) {
     "-c",
     "core.askPass=/bin/false",
     ...args
-  ], { cwd: repository, env: gitEnvironment(), timeoutMs: 3e4 });
+  ], { cwd: repository, env, ...options, timeoutMs: 3e4 });
   if (!acceptedExitCodes.includes(result.exitCode) || result.timedOut || result.interrupted || result.signal)
     throw new Error(`Git ${args[0]} failed. Check the checkout and fetch-depth: 0 for PR/diff scans. ${safeLogLines(result.stderr || result.stdout).join("\n")}`);
   return result;
@@ -99885,23 +100047,61 @@ async function checkoutOriginsMatch(repository, event) {
   if (!active.length || !active.every((url2) => originMatches(url2, event.repository, event.serverUrl))) return false;
   return reset < 0 || await git(repository, ["remote", "get-url", "--all", "origin"]) === active.join("\n") + "\n";
 }
-async function resolveTarget(inputs, event) {
-  const pr = validateEvent(event);
-  const path6 = await (0, import_promises.realpath)(inputs.repository, { encoding: "buffer" });
-  if (!(0, import_node_buffer.isUtf8)(path6)) throw new Error("The resolved repository path must be UTF-8.");
-  const repository = path6.toString();
+async function requireCleanCheckout(repository) {
+  const dirty = "The checkout has local changes. Scan a clean checkout.";
+  const status = await git(repository, ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=dirty"]);
+  if (status) throw new Error(dirty);
+  const tracked = (await gitResult(repository, trackedEntries, { stdoutEncoding: "latin1" })).stdout.split("\0");
+  for (const entry of tracked) {
+    if (/^[Ss] /u.test(entry))
+      throw new Error("Scans require a full checkout. Materialize skipped tracked files and retry.");
+    if (!/^\S 160000 /u.test(entry)) continue;
+    const name = Buffer.from(entry.slice(entry.indexOf("	") + 1), "latin1");
+    if (!(0, import_node_buffer2.isUtf8)(name)) throw new Error("Cannot inspect a non-UTF-8 submodule path.");
+    let child;
+    try {
+      child = await containedPath(repository, name.toString());
+    } catch (error2) {
+      if (error2.code === "ENOENT") continue;
+      throw error2;
+    }
+    const files = await (0, import_promises.readdir)(child, { withFileTypes: true });
+    if (!files.length) continue;
+    if (!files.some((file) => file.name === ".git" && (file.isFile() || file.isDirectory()))) throw new Error(dirty);
+    await requireCheckoutRoot(child);
+    if (await commit(child, "HEAD") !== entry.split(" ")[2]) throw new Error(dirty);
+    await requireCleanCheckout(child);
+  }
+  const flagged = flaggedEntries(tracked);
+  if (!flagged) return;
+  const directory = await (0, import_promises.mkdtemp)((0, import_node_path2.join)((0, import_node_path2.resolve)((0, import_node_os.tmpdir)()), "codex-security-git-index-"));
+  try {
+    const index = (0, import_node_path2.join)(directory, "index");
+    await gitResult(repository, replaceEntries, { index, input: Buffer.from(flagged, "latin1") });
+    if ((await gitResult(repository, refreshIndex, { index, acceptedExitCodes: [0, 1] })).exitCode) throw new Error(dirty);
+  } finally {
+    await (0, import_promises.rm)(directory, { recursive: true, force: true });
+  }
+}
+async function requireCheckoutRoot(repository) {
   if (await git(repository, ["rev-parse", "--is-inside-work-tree", "--show-prefix"]) !== "true\n\n")
     throw new Error("repository must point to the checkout root. Use paths for folders within it.");
   const configKeys = (await git(repository, ["config", "--show-scope", "--no-includes", "--name-only", "--list"])).toLowerCase().split("\n").filter((key) => /^(?:local|worktree)\t/.test(key)).map((key) => key.slice(key.indexOf("	") + 1));
   if (configKeys.some((key) => /^credential\.|^http\..*extraheader$|^include\.path$|^includeif\..*\.path$|^core\.sshcommand$|^url\..*\.insteadof$/.test(key)))
     throw new Error("The checkout retains Git authentication or external configuration. Use actions/checkout with persist-credentials: false and a dedicated clean job. Credential values have not been printed.");
+}
+async function resolveTarget(inputs, event) {
+  const pr = validateEvent(event);
+  const path6 = await (0, import_promises.realpath)(inputs.repository, { encoding: "buffer" });
+  if (!(0, import_node_buffer2.isUtf8)(path6)) throw new Error("The resolved repository path must be UTF-8.");
+  const repository = path6.toString();
+  await requireCheckoutRoot(repository);
   if (!await checkoutOriginsMatch(repository, event))
     throw new Error("The checkout origin does not match GITHUB_SERVER_URL and GITHUB_REPOSITORY. Cross-repository checkouts are not supported.");
   const scannedSha = await commit(repository, "HEAD");
   if (pr && scannedSha !== pr.head) throw new Error("PR scans must check out github.event.pull_request.head.sha, not the merge commit.");
   if (!pr && scannedSha !== event.sha) throw new Error("Checkout HEAD must match GITHUB_SHA. Select the intended branch when dispatching; do not silently check out a different revision.");
-  const status = await git(repository, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]);
-  if (status) throw new Error("The checkout has local changes. Scan a clean checkout.");
+  await requireCleanCheckout(repository);
   for (const path7 of inputs.paths) await containedPath(repository, path7);
   let diffBase;
   let emptyDiff = false;
@@ -99912,7 +100112,7 @@ async function resolveTarget(inputs, event) {
       if (!SHA.test(diffBase))
         throw new Error("Git did not return a unique PR merge base. Update the PR branch from its target branch or set diff-base to the intended comparison commit.");
     } else throw new Error("diff-base is required for diff scans outside pull_request events.");
-    emptyDiff = (await gitResult(repository, ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--quiet", diffBase, scannedSha, "--"], [0, 1])).exitCode === 0;
+    emptyDiff = (await gitResult(repository, ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--quiet", diffBase, scannedSha, "--"], { acceptedExitCodes: [0, 1] })).exitCode === 0;
   }
   const analysisRef = pr ? `refs/pull/${pr.number}/head` : event.ref;
   const publishable = /^refs\/(heads|tags|pull)\//.test(analysisRef);

@@ -6,6 +6,8 @@ import { asRecord } from './json.ts';
 export interface ProcessOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
+  input?: Buffer;
+  stdoutEncoding?: BufferEncoding;
   log?: (line: string) => void;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -37,7 +39,7 @@ export async function runProcess(executable: string, args: readonly string[], op
   return new Promise((resolve, reject) => {
     const child = spawn(executable, [...args], {
       cwd: options.cwd, env: { ...options.env }, shell: false,
-      detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32', stdio: [options.input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
     const buffers: Record<'stdout' | 'stderr', Buffer[]> = { stdout: [], stderr: [] };
     let timedOut = false;
@@ -80,7 +82,7 @@ export async function runProcess(executable: string, args: readonly string[], op
     process.once('SIGINT', interrupt);
     process.once('SIGTERM', interrupt);
     options.signal?.addEventListener('abort', interrupt, { once: true });
-    for (const name of ['stdout', 'stderr'] as const) child[name].on('data', (chunk: Buffer) => {
+    for (const name of ['stdout', 'stderr'] as const) child[name]!.on('data', (chunk: Buffer) => {
       buffers[name].push(chunk);
       if (name === 'stderr' && options.log) logStderr(stderrDecoder.write(chunk));
     });
@@ -94,9 +96,10 @@ export async function runProcess(executable: string, args: readonly string[], op
       kill('SIGKILL');
     };
     child.once('error', (error) => { finish(); reject(error); });
+    child.stdin?.on('error', reject).end(options.input);
     child.once('exit', finish);
     child.once('close', (code, signal) => {
-      const stdout = Buffer.concat(buffers.stdout).toString('utf8');
+      const stdout = Buffer.concat(buffers.stdout).toString(options.stdoutEncoding);
       const stderr = Buffer.concat(buffers.stderr).toString('utf8');
       if (options.log) {
         log(pendingStderr + stderrDecoder.end());

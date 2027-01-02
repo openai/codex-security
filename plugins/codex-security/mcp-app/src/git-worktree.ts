@@ -1,5 +1,28 @@
 import { isUtf8 } from "node:buffer";
 
+export const trackedEntries = ["ls-files", "-v", "--stage", "-z"];
+// Expand sparse directories before replacing individual entries.
+const updateIndex = [
+  "-c",
+  "index.sparse=false",
+  "-c",
+  "core.splitIndex=false",
+  "-c",
+  "core.ignoreStat=false",
+  "update-index",
+];
+export const refreshIndex = [...updateIndex, "--really-refresh"];
+export const replaceEntries = [...updateIndex, "-z", "--index-info"];
+
+// Reinsert only flagged entries from ls-files -v --stage -z. Git drops their
+// cached stats and both flags, even for same-size, backdated edits.
+export function flaggedEntries(records: string[]) {
+  return records
+    .filter((record) => /^[hSs] /u.test(record))
+    .map((record) => record.slice(2) + "\0")
+    .join("");
+}
+
 const worktreeCommands = new Set([
   "add",
   "apply",
@@ -46,11 +69,13 @@ const lfsPointer =
 
 export const lfsSnapshot = {
   pointer: lfsPointer,
-  query: [
-    "-c",
-    "core.fsmonitor=false",
-    ...configQuery("filter\\.lfs\\.(clean|process)$"),
-  ],
+  get query() {
+    return [
+      "-c",
+      "core.fsmonitor=false",
+      ...configQuery("filter\\.lfs\\.(clean|process)$"),
+    ];
+  },
   options: (config: string) => configOptions(Buffer.from(config), "snapshot"),
 };
 

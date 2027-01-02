@@ -25,6 +25,7 @@ on:
       - github-action/**
       - sdk/typescript/scripts/package-smoke-npm.mjs
       - sdk/typescript/src/git-remote.ts
+      - plugins/codex-security/mcp-app/src/git-worktree.ts
       - plugins/codex-security/mcp-app/src/models.ts
       - plugins/codex-security/examples/completed-scan/**
       - plugins/codex-security/examples/legacy-completed-scan/**

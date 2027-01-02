@@ -1,8 +1,7 @@
 import { createHash, hash } from "node:crypto";
-import { copyFileSync, mkdtempSync, read, rmSync } from "node:fs";
+import { read } from "node:fs";
 import { promisify } from "node:util";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { parseJson } from "../helpers/json";
@@ -60,45 +59,6 @@ export function readScan(database: DatabaseSync, scanId: string) {
     device: row.target_device,
     volume: savedVolume(database, path, row.target_volume_uuid, revision),
   };
-}
-
-// Refresh only a private copy. Git normally trusts the assume-unchanged bit,
-// which would let changed tracked files escape a committed-diff check.
-function verifyAssumedUnchanged(git: string, path: string) {
-  const location = checkoutGit(git, path, [
-    "rev-parse",
-    "--path-format=absolute",
-    "--git-path",
-    "index",
-  ]);
-  if (location.status !== 0)
-    throw new Error("Could not locate the Git index for the scan target.");
-  const directory = mkdtempSync(join(tmpdir(), "codex-security-git-index-"));
-  try {
-    const index = join(directory, "index");
-    copyFileSync(location.stdout.toString().replace(/\n$/u, ""), index);
-    const refreshed = checkoutGit(
-      git,
-      path,
-      [
-        "-c",
-        "core.hooksPath=" + directory,
-        "-c",
-        "core.splitIndex=false",
-        "update-index",
-        "--really-refresh",
-      ],
-      { GIT_INDEX_FILE: index },
-    );
-    if (refreshed.status === 1)
-      throw new Error(
-        "A tracked file marked assume-unchanged changed since the scan. Run a new scan before validating its findings.",
-      );
-    if (refreshed.status !== 0)
-      throw new Error("Could not refresh the scan target's Git index.");
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
 }
 
 export function prepareCheckoutSnapshot(
@@ -218,18 +178,9 @@ export function prepareCheckoutSnapshot(
         root,
         scope.checkout.relative,
         expected,
+        validation,
       );
       if (!digest || !checkHead()) return;
-      if (validation?.fullCheckout) {
-        const tracked = checkoutGit(git, scan.path, ["ls-files", "-v", "-z"]);
-        if (tracked.status !== 0) return;
-        const entries = tracked.stdout.toString("latin1");
-        if (/(?:^|\0)[Ss] /u.test(entries))
-          throw new Error(
-            "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
-          );
-        if (/(?:^|\0)h /u.test(entries)) verifyAssumedUnchanged(git, scan.path);
-      }
     }
     if (!digest || !verified()) return;
     return { revision, digest: applied(digest) };
