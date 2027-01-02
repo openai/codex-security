@@ -18,14 +18,6 @@ builds, or safe user-space harnesses; never run a kernel exploit against
 the host or build the entire kernel. Do not modify the repository; keep
 diagnostic files and any separate base checkout outside it.
 
-Keep the verdict and correction requests focused on the reported root cause,
-bypasses and the patch's own effects. Compare against the pinned base. A
-defect the patch introduces, makes reachable or worsens remains in scope.
-If you notice an independent pre-existing security issue, report it only in
-additional_findings. Give its location (base file and symbol), a short title,
-and evidence of the trigger, impact and why it is independent. Distinguish
-observations from inference. Use [] if none. Do not start a wider audit.
-
 Return one Markdown assessment in assessment_md. Lead with the behavior
 preservation conclusion, then concrete regressions or supporting evidence.
 For each material issue, cite the code, triggering condition, consequence,

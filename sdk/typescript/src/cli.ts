@@ -13936,7 +13936,12 @@ async function runMultiPassPatches(
     } finally {
       progress.stop();
     }
-    const additionalFindings = result.additional_findings ?? [];
+    const {
+      status,
+      rounds,
+      additional_findings: additionalFindings = [],
+    } = result;
+    const common = { ...id, status, rounds, additionalFindings };
     if (additionalFindings.length)
       notify(() => {
         stderr.write("Additional security findings for separate triage\n");
@@ -13945,45 +13950,24 @@ async function runMultiPassPatches(
             safePatchReport(`  • ${location} — ${title}. ${evidence}`) + "\n",
           );
       });
-    if (result.status === "already_fixed") {
-      const { status, rounds, report } = result;
-      patches.push({
-        ...id,
-        status,
-        rounds,
-        files: [],
-        ...report,
-        additionalFindings,
-      });
+    if (status === "already_fixed") {
+      const { report } = result;
+      patches.push({ ...common, files: [], ...report });
       notify(() => progress.reportRepair(report.summary, report.limitations));
       continue;
     }
-    if (result.status === "failed") {
+    if (status === "failed") {
       rejected++;
       const reason =
         "No patch was proposed and the judge could not confirm an existing fix.";
-      patches.push({
-        ...id,
-        status: result.status,
-        rounds: result.rounds,
-        reason,
-        files: [],
-        additionalFindings,
-      });
+      patches.push({ ...common, reason, files: [] });
       progress.note(reason);
       continue;
     }
 
     // Record the local edit even if later assessment or publication fails.
-    const {
-      before,
-      after,
-      candidate,
-      rating,
-      rounds,
-      accepted_round,
-      justification,
-    } = result;
+    const { before, after, candidate, rating, accepted_round, justification } =
+      result;
     base ??= before;
     head = after;
     finalSubmodules = result.submodules;
@@ -13994,12 +13978,9 @@ async function runMultiPassPatches(
         : await patchTreePaths(repository, local, base, head);
     for (const line of rating.feedback.split(/\r?\n/u)) progress.note(line);
     const patch: (typeof patches)[number] = {
-      ...id,
-      status: result.status,
+      ...common,
       files: changed,
-      rounds,
       acceptedRound: accepted_round,
-      additionalFindings,
       ...rating,
       justification,
       ...candidate.report,

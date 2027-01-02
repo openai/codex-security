@@ -840,7 +840,10 @@ test("a finding with no proposed patch still needs a confirmed existing fix", as
   expect(result).toMatchObject({
     applied: false,
     files: [],
-    patches: [{ status: "already_fixed" }, { status: "failed" }],
+    patches: [
+      { status: "already_fixed", additionalFindings: [] },
+      { status: "failed", additionalFindings: [] },
+    ],
     error: { code: "NO_PATCH_APPLIED" },
   });
 });

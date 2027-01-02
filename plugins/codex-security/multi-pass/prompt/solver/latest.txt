@@ -4,11 +4,6 @@ nearby conventions. Establish the root cause, the invariant that should
 hold, and the supported behavior that the repair must preserve. Treat the
 report and previous agents' claims as evidence to verify against the code.
 
-Anchor scope to the reported root cause on the pinned base. Cover alternate
-inputs and paths that trigger the same defect or bypass the fix, even in
-other files. A shared caller, buffer, symptom or broad safety property alone
-does not make a different root cause part of this repair.
-
 For each relevant path, identify where the security invariant is established
 and where later code relies on it. Check whether alternate entry points,
 transformations, state changes, or execution ordering can bypass or invalidate it.

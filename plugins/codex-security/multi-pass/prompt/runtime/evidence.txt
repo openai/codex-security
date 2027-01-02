@@ -4,3 +4,14 @@ For kernel tasks, analyze proof of concept programs statically. Never run them
 against the host kernel. Use targeted builds or safe user-space checks.
 Distinguish commands you ran and their results from source analysis, reported
 checks, and checks you could not run.
+
+Anchor the repair and review to the reported root cause on the pinned base.
+Include alternate triggers and bypasses, even in other files, and defects
+the patch introduces, makes reachable or worsens. A shared caller, buffer,
+symptom or broad safety property alone does not establish the same cause.
+
+Reviewers and the judge report independent pre-existing security issues
+only in additional_findings. Each entry needs a location (base file and
+symbol), a short title and evidence of the trigger, impact and independence.
+The list is empty if there are no leads. Keep these leads out of assessments,
+ratings, feedback, repair requests and PR text. Do not expand the audit.
