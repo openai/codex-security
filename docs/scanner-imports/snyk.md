@@ -79,8 +79,9 @@ repository in the report's `path` against the destination. Any `#ref` stays
 in the original evidence. With the .NET SDK on the `PATH`, Snyk reports
 [each target framework](https://docs.snyk.io/developer-tools/snyk-cli/commands/test#dotnet-runtime-resolution)
 of a project as its own result, so the same occurrence can appear several
-times. The reader imports identical records once, with the project context of
-the first result, and excludes copies that differ. `Read` counts every copy.
+times. For a repeated occurrence, the reader imports one finding with the
+first result’s project context if the project `path` and full vulnerability
+record agree. Otherwise it excludes every copy. `Read` counts every copy.
 [Native result fields](https://github.com/snyk/cli/blob/main/src/lib/snyk-test/legacy.ts)
 
 ## Snyk plugin export

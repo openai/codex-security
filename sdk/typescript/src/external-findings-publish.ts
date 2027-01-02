@@ -4,7 +4,7 @@ import {
   prepareCrowdStrikeCloudReport,
   type StoredFindingVersion,
 } from "./external-findings-local.js";
-import { getSourcePositions, readScannerJson } from "./scanner-import.js";
+import { readScannerJson, scannerSourcePositions } from "./scanner-import.js";
 import { z } from "zod";
 import { hash, randomUUID } from "node:crypto";
 import {
@@ -983,9 +983,12 @@ function normalizedPublicationInput(
   validatePublicationFindings(current);
   validateSourceRecords(current, "reader");
   checkFindingProvider(current, provider);
+  const findings = ownData(input, "findings");
   return {
     current,
-    sourcePositions: getSourcePositions(ownData(input, "findings")),
+    sourcePositions: Array.isArray(findings)
+      ? scannerSourcePositions.get(findings)
+      : undefined,
   };
 }
 

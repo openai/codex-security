@@ -419,6 +419,21 @@ test("findings shared by .NET target frameworks are imported once", () => {
   }
 });
 
+test("a nonfinite number cannot match null in a repeated Snyk record", () => {
+  const project = snykJson();
+  const row = project.vulnerabilities[0]!;
+  const unscored = { ...row, score: null };
+  const overflow = { ...row, score: JSON.parse("1e400") };
+  for (const vulnerabilities of [
+    [unscored, overflow],
+    [overflow, unscored],
+  ]) {
+    const result = normalizeSnykJson({ ...project, vulnerabilities });
+    expect(result.findings).toEqual([]);
+    expect(result.excluded.map((item) => item.position)).toEqual([1, 2]);
+  }
+});
+
 test("native SCA JSON excludes license records and preserves the clean empty-result distinction", () => {
   const license = {
     ...snykJson().vulnerabilities[0]!,

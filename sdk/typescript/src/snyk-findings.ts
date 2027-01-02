@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import type {
   ExternalFindings,
@@ -6,7 +7,7 @@ import type {
 import type { ImportedPackage } from "./external-import-models.js";
 import type { SnykIssuesFindings } from "./snyk-rest-findings.js";
 import { normalizeHostedGitRepositoryUrl } from "./hosted-git-repository.js";
-import { canonicalDigest, isRecord } from "./record.js";
+import { isRecord } from "./record.js";
 import {
   normalizeScannerFindings,
   array,
@@ -16,7 +17,6 @@ import {
   reportableScannerSeverity,
   requiredText,
   sarifRunRepositories,
-  setSourcePositions,
   stableId,
   strings,
   directSarifLocation,
@@ -399,19 +399,8 @@ export function normalizeSnykJson(
       manifest,
     }));
   });
-  // Snyk reports each target framework of a .NET project as its own result and
-  // does not name the framework, so the dependency paths they share repeat.
-  const groups = Map.groupBy(entries.keys(), (index) => {
-    const { value, context, manager, manifest } = entries[index]!;
-    return canonicalDigest([context["path"], manager, manifest, value]);
-  });
-  const rows = Array.from(groups.values(), (group) => ({
-    ...entries[group[0]!]!,
-    positions: group.map((index) => index + 1),
-  }));
-  const sourcePositions = new Map<string, number[]>();
-  const result = normalizeScannerFindings(
-    rows,
+  return normalizeScannerFindings(
+    entries,
     ({ value, context, manager }) => {
       const vulnerability = record(value, "Snyk vulnerability");
       if (vulnerability["type"] === "license")
@@ -448,9 +437,9 @@ export function normalizeSnykJson(
         source_data: structuredClone({ project: context, vulnerability }),
       };
     },
-    ({ value, manager, manifest, positions }) => {
+    ({ value, manager, manifest }) => {
       const vulnerability = record(value, "Snyk vulnerability");
-      const id = stableId("snyk-json", [
+      return stableId("snyk-json", [
         manager,
         manifest,
         requiredText(vulnerability["id"], "Snyk advisory ID"),
@@ -463,21 +452,16 @@ export function normalizeSnykJson(
           requiredText(item, "Snyk dependency"),
         ),
       ]);
-      sourcePositions.set(id, positions);
-      return id;
     },
     target,
+    {
+      // .NET target frameworks can share a dependency path. The source ID
+      // already covers the package manager and manifest.
+      sameOccurrence: (first, other) =>
+        first.context["path"] === other.context["path"] &&
+        isDeepStrictEqual(first.value, other.value),
+    },
   );
-  setSourcePositions(result.findings, sourcePositions);
-  const excluded = result.excluded
-    .flatMap((item) =>
-      rows[item.position - 1]!.positions.map((position) => ({
-        ...item,
-        position,
-      })),
-    )
-    .sort((a, b) => a.position - b.position);
-  return { ...result, read: entries.length, excluded };
 }
 
 export const SNYK_REST_ISSUES_FORMAT = "snyk-rest-issues/v2";

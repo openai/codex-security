@@ -18,7 +18,7 @@ import {
   scannerJsonReader,
   record,
   requiredText,
-  setSourcePositions,
+  scannerSourcePositions,
   stableId,
 } from "./scanner-import.js";
 
@@ -248,7 +248,7 @@ function projectOpenGrepResults(
     }
   }
   output.excluded.sort((left, right) => left.position - right.position);
-  setSourcePositions(output.findings, positions);
+  scannerSourcePositions.set(output.findings, positions);
   return output;
 }
 
