@@ -421,6 +421,12 @@ test("state discovery selects numeric versions and literal explicit paths", asyn
   }
 });
 
+const event = (type: string, payload: unknown) =>
+  JSON.stringify({ timestamp: begin, type, payload }) + "\n";
+const start = (id: string) =>
+  event("session_meta", { id, timestamp: begin }) +
+  event("event_msg", { type: "task_started", turn_id: "turn" });
+
 test("completion usage is tied to its turn, retryable when missing, and immutable after collection", async (t) => {
   const { state, request, command, openDatabase } =
     await createWorkbenchFixture(t);
@@ -472,11 +478,6 @@ test("completion usage is tied to its turn, retryable when missing, and immutabl
   );
   const rollout = join(state, "turn.jsonl");
   graph.prepare("INSERT INTO threads VALUES (?,?)").run("owner", rollout);
-  const event = (type: string, payload: unknown) =>
-    JSON.stringify({ timestamp: begin, type, payload }) + "\n";
-  const start = (id: string) =>
-    event("session_meta", { id, timestamp: begin }) +
-    event("event_msg", { type: "task_started", turn_id: "turn" });
   const finish =
     event("event_msg", {
       type: "token_count",
@@ -610,7 +611,7 @@ function indexedSessions(
   const graph = openSessionIndex(t, index);
   async function rollout(
     thread: string,
-    total: number | null,
+    total: number,
     {
       parent,
       cwd,
@@ -624,22 +625,19 @@ function indexedSessions(
         timestamp: at,
         payload: { ...payload, content: "private content" },
       }) + "\n";
-    const start =
+    const body =
       event("session_meta", {
         id: thread,
         parent_thread_id: parent,
         timestamp: at,
-      }) + event("event_msg", { type: "task_started", turn_id: "turn" });
-    const body =
-      total === null
-        ? start
-        : start +
-          event("event_msg", {
-            type: "token_count",
-            info: { total_token_usage: counts(total) },
-            rate_limits: rateLimits,
-          }) +
-          event("event_msg", { type: "task_complete", turn_id: "turn" });
+      }) +
+      event("event_msg", { type: "task_started", turn_id: "turn" }) +
+      event("event_msg", {
+        type: "token_count",
+        info: { total_token_usage: counts(total) },
+        rate_limits: rateLimits,
+      }) +
+      event("event_msg", { type: "task_complete", turn_id: "turn" });
     await writeFile(path, body);
     graph
       .prepare("INSERT INTO threads VALUES (?,?,?,?)")
@@ -648,7 +646,7 @@ function indexedSessions(
       graph
         .prepare("INSERT INTO thread_spawn_edges VALUES (?,?)")
         .run(parent, thread);
-    return { path, body, event };
+    return { path, body };
   }
   return { graph, rollout };
 }
@@ -858,9 +856,10 @@ test("a damaged rollout path cannot select another file or erase other threads",
 test("only a registered Deep worker can reconcile a retry with matching counters", async (t) => {
   const scan = await indexedUsage(t, "deep");
   const cwd = join(scan.state, "scan", "artifacts", "deep_discovery");
-  const { path, body, event } = await scan.rollout("worker", null, { cwd });
+  const { path } = await scan.rollout("worker", 20, { cwd });
   await writeReceipt(scan.receipts, null, { threadId: "worker" });
 
+  assert.equal((await scan.collect()).coverage, "complete");
   const turn = (type: string, turn_id = "turn", error?: object) =>
     event("event_msg", { type, turn_id, error });
   const failed = turn("task_complete", "turn", { message: "unavailable" });
@@ -869,7 +868,7 @@ test("only a registered Deep worker can reconcile a retry with matching counters
   async function check(ending: string, counters?: object, warnings?: string[]) {
     await writeFile(
       path,
-      body +
+      start("worker") +
         ending +
         turn("task_started", "retry") +
         event("token_usage_record", {
