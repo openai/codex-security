@@ -1558,6 +1558,13 @@ dependencies:
     ["Cargo.lock", 6, "crates.io", "4.0.3"],
     ["Cargo.lock", 6, "crates.io", "4.0.3", "Fixture_Parser"],
     ["packages.lock.json", 1, "NuGet", "4.0.5"],
+    [
+      "composer.lock",
+      1,
+      "Packagist:https://repo.example/Store",
+      "4.2.8",
+      "Sample/Codec",
+    ],
     ["Pipfile.lock", 1, "PyPI", "4.0.6"],
     ["requirements.txt", 2, "PyPI", "4.0.9"],
     ["Gemfile.lock", 4, "RubyGems", "4.0.7"],

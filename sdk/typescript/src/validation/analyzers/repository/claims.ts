@@ -60,7 +60,7 @@ import {
   selectedReceiptValue,
   type DependencyReceiptSelection,
 } from "../../evidence.js";
-import { osvBaseEcosystem, packageCaseFolding } from "../../package.js";
+import { packageCaseFolding } from "../../package.js";
 import { isRecord } from "../../../record.js";
 import { CodexSecurityError } from "../../../errors.js";
 
@@ -257,13 +257,12 @@ function identifier(value: string, ecosystem?: string) {
 // Keep each quoted version associated with its own dependency, even in a
 // multi-package deployment reply or a multi-entry lockfile excerpt.
 function packageVersions(pkg: { name: string; ecosystem?: string }) {
-  const ecosystem = osvBaseEcosystem(pkg.ecosystem ?? "");
-  const name = identifier(pkg.name, ecosystem);
-  const nuget = ecosystem === "NuGet";
+  const name = identifier(pkg.name, pkg.ecosystem);
+  const nuget = pkg.ecosystem === "NuGet";
   const exact = new RegExp(`^${name.source}$`, name.flags);
   const inline = new RegExp(
     name.source +
-      (ecosystem === "PyPI" ? String.raw`(?:[ \t]*\[[\w., \t-]+\])?` : "") +
+      (pkg.ecosystem === "PyPI" ? String.raw`(?:[ \t]*\[[\w., \t-]+\])?` : "") +
       String.raw`(?:\s*(?:@|==?|:)[ \t]*|\s+version\b\s*(?:[:=]\s*)?|[ \t]+(?=v?\d|\())` +
       String.raw`["']?(?:\((v?\d[^\s,()]*)\)|([^\s"',;=(){}\[\]]+))`,
     exact.flags + "g",
@@ -274,14 +273,14 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
     name.flags + "gm",
   );
   return (quote: string, path?: string) => {
-    if (ecosystem === "npm" && path?.endsWith("pnpm-lock.yaml"))
+    if (pkg.ecosystem === "npm" && path?.endsWith("pnpm-lock.yaml"))
       return pnpmVersions(pkg.name, quote);
     const resolved = Array.from(quote.matchAll(yarn), (m) => m[1]!);
     const declarations: string[] = [];
     function collect(value: unknown, key = ""): void {
       const named =
         exact.test(key) ||
-        (ecosystem === "npm" &&
+        (pkg.ecosystem === "npm" &&
           ("/" + key).endsWith(`/node_modules/${pkg.name}`));
       if (named && typeof value === "string") declarations.push(value);
       if (Array.isArray(value)) return value.forEach((entry) => collect(entry));

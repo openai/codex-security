@@ -54,12 +54,12 @@ const caseInsensitive = new Map<string, { separator?: RegExp }>([
   ["Packagist", {}],
 ]);
 
-export function packageCaseFolding(baseEcosystem = "") {
-  return caseInsensitive.get(baseEcosystem);
+export function packageCaseFolding(ecosystem = "") {
+  return caseInsensitive.get(osvBaseEcosystem(ecosystem));
 }
 
 function canonicalName(name: string, ecosystem: string | undefined) {
-  const fold = packageCaseFolding(osvBaseEcosystem(ecosystem ?? ""));
+  const fold = packageCaseFolding(ecosystem);
   if (!fold) return name;
   return (
     fold.separator ? name.replace(fold.separator, "-") : name
