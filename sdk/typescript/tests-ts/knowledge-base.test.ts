@@ -619,7 +619,11 @@ const defaultPart = {
 function relatedDocx(children: string, extra: Record<string, Uint8Array>) {
   const xml = `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${children}</Relationships>`;
   return zipSync({
-    "word/document2.xml": strToU8("<document>guide</document>"),
+    "word/document2.xml": strToU8(
+      '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
+        "<w:p><w:r><w:t>guide</w:t></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden</w:t></w:r></w:p>" +
+        "</w:body></w:document>",
+    ),
     "_rels/.rels": Buffer.from(xml, "utf16le"),
     ...extra,
   });
@@ -629,9 +633,9 @@ test("selects a renamed DOCX part over the default only when declared", async ()
   const other =
     '<Relationship Id="rId3" Type="urn:other" TargetMode="External" Target="https://example.org/"/>';
   for (const [child, expected] of [
-    [docxRelationship("./docs/../word/document&#50;.xml"), "guide"],
-    [docxRelationship("/WORD/Document2.XML"), "guide"],
-    [strictMain, "guide"],
+    [docxRelationship("./docs/../word/document&#50;.xml"), "guide\n"],
+    [docxRelationship("/WORD/Document2.XML"), "guide\n"],
+    [strictMain, "guide\n"],
     ["", "default"],
   ] as const) {
     const path = await document(
@@ -668,6 +672,20 @@ test.each([
   },
 );
 
+test.each([
+  "<metadata>unrelated<document>guide</document></metadata>",
+  '<x:document xmlns:x="urn:other">unrelated</x:document>',
+])("rejects a selected DOCX part with a non-document root: %s", async (xml) => {
+  const path = await document(
+    "guide.docx",
+    relatedDocx(renamedMain, {
+      ...defaultPart,
+      "word/document2.xml": strToU8(xml),
+    }),
+  );
+  await expect(documents(path)).rejects.toThrow("Cannot extract text");
+});
+
 test.each(["_rels/.rels", "word/document2.xml"])(
   "checks the DOCX part %s for corruption and duplicates",
   async (name) => {
@@ -676,7 +694,7 @@ test.each(["_rels/.rels", "word/document2.xml"])(
       relatedDocx(renamedMain, { [alias]: strToU8("other") }),
     );
     const path = await document("guide.docx", archive);
-    expect(await documents(path)).toEqual(["guide"]);
+    expect(await documents(path)).toEqual(["guide\n"]);
 
     // Change the checksum or declared size in the central directory.
     const central = archive.lastIndexOf(name) - 46;

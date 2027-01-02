@@ -499,7 +499,6 @@ async function extractDocx(
       ignored?: boolean;
       layout: boolean;
     }[] = [];
-    let documentElement = false;
     let instructionText = false;
     // Content controls mark unfilled prompt text with w:showingPlcHdr.
     const placeholders: boolean[] = [];
@@ -546,6 +545,8 @@ async function extractDocx(
       const uri = namespace(name);
       const wordName = wordNamespaces.has(uri) ? localName : undefined;
       const parent = elements.at(-1);
+      if (!parent && (uri ? wordName : name) !== "document")
+        throw new Error("Expected a DOCX document root.");
       const paragraph = elements.at(-3);
       // A deletion in paragraph mark properties joins this paragraph to the next.
       if (
@@ -587,7 +588,6 @@ async function extractDocx(
       )
         run.hidden = isEnabled(wordAttribute(attributes, "val", true));
       if (localName === "txbxContent") scopes.push({ story: [] });
-      else if (localName === "document") documentElement = true;
       else if (localName === "instrText") instructionText = true;
       else if (localName === "fldChar") {
         const type = wordAttribute(attributes, "fldCharType");
@@ -641,7 +641,6 @@ async function extractDocx(
     // Keep the existing entity decoder's handling of unusable references.
     // CDATA is literal text, so only undo this escaping in its handler.
     parser.write(xml.replaceAll("&", "&amp;")).close();
-    if (!documentElement) throw new Error(`Malformed ${name}.`);
     return finishStory();
   } catch (error) {
     signal?.throwIfAborted();
