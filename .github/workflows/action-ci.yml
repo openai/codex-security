@@ -11,7 +11,7 @@ on:
       passed:
         description: Validation, dependency audits and eligible hosted smoke tests passed.
         value: >-
-          ${{ jobs.validate.outputs.result == 'success' &&
+          ${{ jobs.validate.outputs.result == 'success' && jobs.windows.outputs.result == 'success' &&
               jobs.dependencies.outputs.result == 'success' &&
               (jobs.smoke.outputs.result || 'skipped') == (github.event_name == 'pull_request' &&
                 github.event.pull_request.head.repo.full_name != github.repository && 'skipped' || 'success') }}
@@ -21,9 +21,13 @@ on:
     tags: ["**"]
     paths:
       - action.yml
+      - .gitattributes
       - github-action/**
+      - sdk/typescript/scripts/package-smoke-npm.mjs
       - sdk/typescript/src/git-remote.ts
+      - plugins/codex-security/mcp-app/src/models.ts
       - plugins/codex-security/examples/completed-scan/**
+      - plugins/codex-security/examples/legacy-completed-scan/**
       - .github/workflows/action-ci.yml
   workflow_dispatch:
 
@@ -55,12 +59,17 @@ jobs:
         with:
           persist-credentials: false
       - &actions-setup-node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run validate
+      - name: Lint Action sources
+        working-directory: .
+        run: |
+          corepack pnpm install --frozen-lockfile --ignore-scripts
+          corepack pnpm run lint:action
       - name: Set up Bun for Action release contracts
         if: inputs.sdk-contracts
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -77,6 +86,8 @@ jobs:
         run: npm ci --prefix runtime --ignore-scripts --no-audit --no-fund
       - name: Published CLI result and SARIF compatibility (no model calls)
         run: npm run test:cli
+      - name: Scanner and child process probes under a test sandbox (synthetic only)
+        run: node scripts/scanner-canary.mjs
       - name: Save generated release metadata
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -84,6 +95,31 @@ jobs:
           path: github-action/build/*.json
           retention-days: 7
           if-no-files-found: error
+
+  windows:
+    name: Windows Action build and release checks
+    if: *run-action-ci
+    runs-on: windows-latest
+    timeout-minutes: 15
+    outputs: *action-result
+    steps:
+      - *actions-checkout
+      - *actions-setup-node
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run check-dist
+      - name: Verify bundle paths and hashes in the manifest
+        run: node --input-type=module -e "import { validateReleaseBundles } from './scripts/release.mjs'; await validateReleaseBundles('.')"
+      - run: node --test tests/release.test.mjs tests/dependency-patches.test.mjs
+      - name: Test read-only SARIF fallback on Windows
+        run: >-
+          node --test --test-reporter=../.github/scripts/require_native_report.mts
+          --test-name-pattern="^read-only fallback accepts"
+          tests/results.test.ts
+      - name: Check scan paths and reports on Windows
+        run: >-
+          node --test --test-reporter=../.github/scripts/require_native_report.mts
+          --test-name-pattern="^(usage and estimated cost|Deep discovery budgets|rounded, open|invalid SARIF is omitted|review-based reports preserve|Action rejects backslashes)"
+          tests/inputs.test.ts tests/main.test.ts tests/results.test.ts
 
   smoke:
     name: Hosted Action smoke tests

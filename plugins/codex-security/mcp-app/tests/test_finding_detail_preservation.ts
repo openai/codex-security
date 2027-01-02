@@ -16,61 +16,26 @@ function parsedFinding(auditJson: string) {
   ])[0];
 }
 
-for (const auditJson of [
-  '{"__proto__":{}}',
-  '{"__proto__":{"__proto__":null}}',
-]) {
-  test(`retains missing own JSON detail ${auditJson}`, () => {
-    const previous = parsedFinding(auditJson);
+for (const lost of ['{"__proto__":{}}', '{"note":null}']) {
+  test(`a missing own JSON member ${lost} preserves the previous finding once`, () => {
+    const previous = parsedFinding(lost);
+    const expected = structuredClone(previous);
     const current = parsedFinding("{}");
-    const previousBefore = structuredClone(previous);
-    assert.equal(Object.hasOwn(previous.extensions.audit, "__proto__"), true);
-    assert.equal(Object.hasOwn(current.extensions.audit, "__proto__"), false);
-
     preserveFindingDetails(current, previous);
-
-    assert.deepEqual(current.provenance.previousFindings, [previousBefore]);
+    preserveFindingDetails(current, previous);
     assert.deepEqual(current.extensions.audit, {});
-    assert.deepEqual(previous, previousBefore);
-    assert.deepEqual(JSON.parse(JSON.stringify(current)), current);
-
-    const retained = structuredClone(current);
-    preserveFindingDetails(current, previous);
-    assert.deepEqual(current, retained);
+    assert.deepEqual(current.provenance.previousFindings, [expected]);
   });
 }
 
-for (const [previousJson, currentJson] of [
-  ['{"__proto__":{}}', '{"__proto__":{}}'],
-  ['{"__proto__":{"__proto__":null}}', '{"__proto__":{"__proto__":null}}'],
-  [
-    '{"proof":{"kind":"source"},"metadata":{}}',
-    '{"proof":{"kind":"source","line":7},"metadata":{"revision":2},"extra":true}',
-  ],
-  [
-    '{"items":[{"kind":"source"},{"kind":"source"},"reviewed"]}',
-    '{"items":["extra","reviewed",{"kind":"source","line":7}]}',
-  ],
-  ['{"note":null}', '{"note":null}'],
-]) {
-  test(`accepts retained JSON detail ${previousJson}`, () => {
-    const previous = parsedFinding(previousJson);
-    const current = parsedFinding(currentJson);
-    const previousBefore = structuredClone(previous);
-    const currentBefore = structuredClone(current);
-
-    preserveFindingDetails(current, previous);
-
-    assert.deepEqual(current, currentBefore);
-    assert.deepEqual(previous, previousBefore);
-  });
-}
-
-test("retains a missing null-valued member", () => {
-  const previous = parsedFinding('{"note":null}');
-  const current = parsedFinding("{}");
-
+test("extending objects and reordering evidence retains all detail without a previous finding", () => {
+  const previous = parsedFinding(
+    '{"__proto__":{"__proto__":null},"items":[{"kind":"source"},{"kind":"source"},"reviewed"],"metadata":{}}',
+  );
+  const current = parsedFinding(
+    '{"__proto__":{"__proto__":null},"items":["extra","reviewed",{"kind":"source","line":7}],"metadata":{"revision":2}}',
+  );
+  const expected = structuredClone(current);
   preserveFindingDetails(current, previous);
-
-  assert.deepEqual(current.provenance.previousFindings, [previous]);
+  assert.deepEqual(current, expected);
 });

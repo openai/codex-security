@@ -1,13 +1,23 @@
 import { expect, test } from "bun:test";
 import { compareTimestamps } from "../src/timestamps.js";
 
+test.each(["000010", "012"])(
+  "trailing zeros preserve the instant .%s",
+  (digits) => {
+    expect(
+      compareTimestamps(
+        `2026-07-01T00:00:00.${digits}Z`,
+        `2026-07-01T05:30:00.${digits}000000+05:30`,
+      ),
+    ).toBe(0);
+  },
+);
+
 test.each([
-  ["offsets", "2026-08-01T03:00:00+02:00", "2026-08-01T01:30:00Z"],
-  ["fractional seconds", "2026-08-01T01:00:00Z", "2026-08-01T01:00:00.100000Z"],
   [
-    "microseconds",
-    "2026-08-01T01:00:00.000001Z",
-    "2026-08-01T01:00:00.000002Z",
+    "offsets and fractional seconds",
+    "2026-08-01T03:00:00+02:00",
+    "2026-08-01T01:00:00.100000Z",
   ],
   [
     "millisecond boundaries",

@@ -1,17 +1,37 @@
-<!-- release-version: 0.10.0 -->
+<!-- release-version: 0.17.0 -->
 
 <!-- release-section: highlights:start -->
 
 ## Highlights
 
-Codex Security 0.10.0 gives clearer guidance when a patch is blocked, lets interrupted Standard scans resume, and adds a budget for batch scans.
+`cs patch --mode multi-pass` now applies the best reviewed patch even if every candidate scores below 7/10. The CLI shows the score and the judge’s full feedback in the terminal and in draft pull or merge requests. The [multi-pass skill](https://github.com/openai/codex-security/blob/npm-v0.17.0/docs/multi-pass.md#propose-a-patch-in-the-plugin) returns the reviewed diff and leaves your checkout unchanged.
 
-- **Blocked patch results.** The patch prompt asks whether any files changed, what stopped the fix, and what to do next. When a fix depends on work outside the checkout, the result explains why the external change is needed and where it belongs when known. [#2609](https://github.com/openai/codex-security/pull/2609)
-- **Standard scan setup.** Standard scans start with the vulnerability audit and load host-specific instructions when needed. Focused investigators receive their own briefs, and scan history records the file count from the scan's inventory. [#2046](https://github.com/openai/codex-security/pull/2046)
-- **Resume interrupted Standard scans.** Run `codex-security scans resume SCAN_ID` to continue from a saved checkpoint in the original Codex session. The resumed scan retains its usage and budget. [#2610](https://github.com/openai/codex-security/pull/2610)
-- **Batch scan budgets.** Set `--max-total-cost` on bulk or component scans to share one estimated budget across repositories or components, including retries and recoveries. In-flight work can exceed the estimate. [#2592](https://github.com/openai/codex-security/pull/2592)
-- **Scanner imports and publication.** Import saved ArmorCode SAST findings into the local workbench. SDK callers can publish selected workbench finding versions to Cloud using retained evidence. [#2608](https://github.com/openai/codex-security/pull/2608) · [#2603](https://github.com/openai/codex-security/pull/2603)
-- **Hosted remediation.** A hosted patch or verification that ends at a different commit reports `revision_changed` and retains its execution receipt. Retry from the requested revision. [#2583](https://github.com/openai/codex-security/pull/2583)
+- **Saved findings.** Run `cs findings show OCCURRENCE_ID` in a terminal to preview the validation method, outcome, evidence and limitations. Check the scan report for the full details.
+- **Dependency investigations.** Validation instructions now tell agents to follow multiline imports and distinguish runtime aliases from type-only imports. Resuming an investigation preserves pending service lookups and the project each file belongs to.
+- **Finding evidence.** Standard and Deep scans now ask reviewers to trace distinct inputs to the same operation, verify each claimed effect and flag unresolved parser behavior in the report. A grouped finding should explain how each input reaches the reported effect.
+- **Scan scope and recovery.** New local scans recognize exclusions when the same file has a different spelling on disk. Deep Scan respects Git ignore rules in selected directories and preserves worker errors during recovery. Stopped scans retain findings with non-Latin identifiers.
+- **Progress and cost.** Worker events count once as saved logs catch up. Component costs use recorded usage, and token totals too large to report accurately are omitted.
+
+<details>
+<summary>How version checks changed for NuGet, RubyGems and Packagist</summary>
+
+`cs validate` now uses each ecosystem’s version rules to check OSV advisory ranges and lists of affected releases.
+
+**Before and after.** In this example, the OSV advisory saved in `run.sqlite` covers every release of `NuGet:Example.Codec` before `6.0.0`. The command is unchanged.
+
+```sh
+echo '{"package":"NuGet:Example.Codec","version":"6.0.0-rc.1"}' |
+  cs validate session is-version-affected --state run.sqlite --json-stdin
+```
+
+| Version checked | `affected` in 0.16.0  | `affected` in 0.17.0 |
+| --------------- | --------------------- | -------------------- |
+| `6.0.0-rc.1`    | `null` (inconclusive) | `true`               |
+| `6.0.0`         | `null` (inconclusive) | `false`              |
+
+To assess exposure, verify which build ran and whether your application can reach the vulnerable code.
+
+</details>
 
 <!-- release-section: highlights:end -->
 
@@ -19,9 +39,10 @@ Codex Security 0.10.0 gives clearer guidance when a patch is blocked, lets inter
 
 ## Upgrade notes
 
-- **POSIX paths through symlinks.** Paths such as `link/../repo` now follow filesystem traversal. To resume an older bulk campaign whose source was normalized differently, enter its exact saved source path in the CSV. Use a new output directory to scan the corrected physical target. [#1709](https://github.com/openai/codex-security/pull/1709)
-- **MCP registration scripts.** Pass `--all` if you relied on selecting all clients after automatic detection found none, or pass `--agent NAME` for one client. Use `--package NAME` for bare npm package names previously passed to `--command`. [#2591](https://github.com/openai/codex-security/pull/2591)
-- **Archived scanner captures and Cloud retries.** Recollect Semgrep Platform v1 and Snyk REST v1 captures with the current collectors. Finish interrupted Cloud submissions with the client that created them. If the outcome is uncertain, check the inbox job or repository records before submitting again. [#2602](https://github.com/openai/codex-security/pull/2602)
-- **Patch follow-ups with scan budgets.** Run patch preparation separately when a scan has a cost limit. The scan rejects an explicit patch follow-up and skips its interactive patch offer. [#2592](https://github.com/openai/codex-security/pull/2592)
+**Breaking change for multi-pass automation.** In 0.16.0, the CLI withheld patches below 7/10. In 0.17.0, `accepted` can include a lower score. If your workflow depends on the old threshold, run [multi-pass patching](https://github.com/openai/codex-security/blob/npm-v0.17.0/sdk/typescript/docs/cli.md#choose-a-patch-mode) in a clean, disposable checkout with `--json` and omit `--create-pr`. Check each accepted patch’s `score` and `feedback` before keeping or publishing the edits. To review a diff before applying it, use the plugin skill or the [resumable workflow](https://github.com/openai/codex-security/blob/npm-v0.17.0/sdk/typescript/docs/hosted-remediation.md#resumable-patches).
+
+- **Validation in CI.** Package reports distinguish a `blocked` investigation from `pending` checks that never started. Treat both as unresolved. The blocked advisory shows the reason and, when available, the affected scope and evidence.
+- **Automated patches.** `cs patch --create-pr` stops before pushing if GitHub or GitLab returns incomplete review data or a full page of 100 results without a match for the source project and commit. Inspect the branch’s open pull or merge requests before publishing the saved commit manually.
+- **GitHub Enterprise Server.** If you use `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN` for [draft patch reviews](https://github.com/openai/codex-security/blob/npm-v0.17.0/sdk/typescript/docs/cli.md#create-or-resume-a-draft-pull-request), set `GH_HOST` to the push host and HTTPS port or use a host-qualified `GH_REPO`.
 
 <!-- release-section: upgrades:end -->

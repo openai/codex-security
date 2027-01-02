@@ -27,6 +27,10 @@ export function parseGitRemote(remote: string): GitRemote | undefined {
   };
 }
 
+export function qualifiedBranch(ref: string) {
+  return ref.startsWith("refs/") ? ref : `refs/heads/${ref}`;
+}
+
 export function isGitHubCloudHost(host: string): boolean {
   return host === "github.com" || host.endsWith(".ghe.com");
 }
@@ -52,8 +56,8 @@ export function azureReposHttpsUrl(url: URL, path: string): string | undefined {
     url.password ||
     (url.port && url.port !== "22")
   )
-    return;
+    return undefined;
   const match = /^v3\/([^/]+)\/([^/]+)\/([^/]+)$/u.exec(path);
-  if (match)
-    return `https://dev.azure.com/${match[1]}/${match[2]}/_git/${match[3]}`;
+  if (!match) return undefined;
+  return `https://dev.azure.com/${match[1]}/${match[2]}/_git/${match[3]}`;
 }
