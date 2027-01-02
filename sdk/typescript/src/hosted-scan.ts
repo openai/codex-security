@@ -27,6 +27,7 @@ import { z } from "zod";
 import { CodexSecurity, type CodexSecuritySurface } from "./api.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { errorMessage, ScanInterruptedError } from "./errors.js";
+import { safeDirectory } from "./git-worktree.js";
 import { runWorkbench } from "./runtime.js";
 import {
   abortable,
@@ -38,7 +39,6 @@ import {
   nullIfMissingPath,
   repositoryRevision,
   resolveGitRef,
-  safeDirectoryEnvironment,
   trustedGitCommand,
 } from "./targets.js";
 import { relativeWithin } from "./trusted-executable.js";
@@ -177,10 +177,37 @@ function* scopeBatches(paths: readonly string[]) {
 /** Validate every path at the frozen commit before registering a scan/executing. */
 async function prepareHostedRepository(
   input: Pick<ScanExecutionRequest, "repository" | "revision" | "scope">,
+  environment: NodeJS.ProcessEnv,
   signal?: AbortSignal,
 ) {
   const repository = await normalizeRepository(input.repository, signal);
-  if ((await repositoryRevision(repository, signal)) !== input.revision)
+  const git = await trustedGitCommand(
+    repository,
+    true,
+    process.env,
+    [],
+    signal,
+  );
+  // Check HEAD with the same isolated configuration the workbench will use.
+  // A missing ownership exception must fail before executor dispatch.
+  const ownership = {
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "safe.directory",
+    GIT_CONFIG_VALUE_0: await safeDirectory(
+      repository,
+      git.executable,
+      git.environment,
+      signal,
+    ),
+  };
+  if (
+    (await repositoryRevision(repository, signal, {
+      ...environment,
+      ...ownership,
+    })) !== input.revision
+  )
     throw new HostedScanPreparationError(
       "revision_mismatch",
       "Checkout does not match the frozen revision.",
@@ -209,7 +236,7 @@ async function prepareHostedRepository(
       );
     if (target !== selected) throw scopeAlias(path);
   }
-  if (input.scope.paths[0] === ".") return repository;
+  if (input.scope.paths[0] === ".") return { repository, ownership };
   for (const paths of scopeBatches(input.scope.paths)) {
     const listing = await gitOutput(
       repository,
@@ -223,11 +250,12 @@ async function prepareHostedRepository(
         ...paths,
       ],
       signal,
+      { overrides: ownership },
     );
     const tracked = new Set(listing.split("\0"));
     for (const path of paths) if (!tracked.has(path)) throw missingScope(path);
   }
-  return repository;
+  return { repository, ownership };
 }
 
 function hostedScanEnvironment(stateDirectory: string): Record<string, string> {
@@ -323,8 +351,11 @@ export async function runHostedScanInternal(
     },
     ...(execution === undefined ? {} : { execution }),
   });
+  const environment = hostedScanEnvironment(input.stateDirectory);
+  let ownership: Record<string, string>;
   try {
-    context.repository = await prepareHostedRepository(context, options.signal);
+    ({ repository: context.repository, ownership } =
+      await prepareHostedRepository(context, environment, options.signal));
     if (baseRef !== undefined) {
       const resolvedBase = await resolveGitRef(
         context.repository,
@@ -356,18 +387,6 @@ export async function runHostedScanInternal(
   }
   const onEvent = (event: ScanExecutionEvent) =>
     queueMicrotask(() => notify(() => options.onEvent?.(event)));
-  const git = await trustedGitCommand(
-    context.repository,
-    true,
-    process.env,
-    [],
-    options.signal,
-  );
-  const ownership = await safeDirectoryEnvironment(
-    git.executable,
-    git.environment,
-    options.signal,
-  );
   const client = new CodexSecurity(
     {
       codexOverrides: {
@@ -376,7 +395,7 @@ export async function runHostedScanInternal(
       },
     },
     {
-      environment: hostedScanEnvironment(input.stateDirectory),
+      environment,
       hostedScan: {
         context,
         executor: {
@@ -400,13 +419,7 @@ export async function runHostedScanInternal(
       // The executor has its own configuration, so its request omits this one.
       runWorkbench: (command, args, input) =>
         runWorkbench(
-          {
-            ...command,
-            environment: {
-              ...ownership,
-              ...command.environment,
-            },
-          },
+          { ...command, environment: { ...command.environment, ...ownership } },
           args,
           input,
         ),

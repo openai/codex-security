@@ -7,7 +7,7 @@ import {
 } from "./exclusion-alias.js";
 import type { ResolvedTarget } from "./target-schema.js";
 import { localToolEnvironment } from "./codex-sdk-environment.js";
-import { safeDirectories, worktreeConfig } from "./git-worktree.js";
+import { safeDirectory, worktreeConfig } from "./git-worktree.js";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
@@ -1269,12 +1269,14 @@ export function validateMode(target: NormalizedTarget, mode: ScanMode): void {
 export async function repositoryRevision(
   repository: string,
   signal?: AbortSignal,
+  sourceEnvironment?: NodeJS.ProcessEnv,
 ): Promise<string | null> {
   try {
     return await gitOutput(
       repository,
       ["rev-parse", "--verify", "HEAD^{commit}"],
       signal,
+      { sourceEnvironment },
     );
   } catch {
     throwIfAborted(signal);
@@ -1409,24 +1411,6 @@ export async function trustedGitCommand(
   return command;
 }
 
-// Keep the original index, hooks and filters isolated. A reset also respects
-// a caller who disabled an otherwise applicable system ownership exception.
-export async function safeDirectoryEnvironment(
-  git: string,
-  environment: NodeJS.ProcessEnv,
-  signal?: AbortSignal,
-) {
-  const paths = ["", ...(await safeDirectories(git, environment, signal))];
-  const settings: Record<string, string> = {
-    GIT_CONFIG_COUNT: String(paths.length),
-  };
-  for (const [i, path] of paths.entries()) {
-    settings[`GIT_CONFIG_KEY_${i}`] = "safe.directory";
-    settings[`GIT_CONFIG_VALUE_${i}`] = path;
-  }
-  return settings;
-}
-
 type GitOptions = {
   input?: Buffer;
   overrides?: NodeJS.ProcessEnv;
@@ -1489,21 +1473,21 @@ export async function gitOutput(
   const remoteUrl = args[0] === "remote" && args[1] === "get-url";
   const base = ["-c", "core.fsmonitor=false", "-C", workingDirectory];
   const env = localToolEnvironment({ ...command.environment, ...overrides });
-  if (
-    (args[0] === "status" ||
-      (args[0] === "--literal-pathspecs" && args[1] === "ls-tree")) &&
-    Object.keys(sourceEnvironment).some((key) => /^GIT_CONFIG_/iu.test(key))
-  )
-    Object.assign(
-      env,
-      await safeDirectoryEnvironment(
+  const config = worktreeConfig(args);
+  if (config) {
+    // Keep the same ownership check for status and private index operations.
+    // A command-scope reset must also cancel an inherited file-based grant.
+    if (
+      Object.keys(sourceEnvironment).some((key) => /^GIT_CONFIG_/iu.test(key))
+    ) {
+      const directory = await safeDirectory(
+        repository,
         command.executable,
         sourceEnvironment,
         signal,
-      ),
-    );
-  const config = worktreeConfig(args);
-  if (config) {
+      );
+      base.push("-c", "safe.directory=", "-c", "safe.directory=" + directory);
+    }
     const cfg = await execFile(command.executable, [...base, ...config.query], {
       encoding: "buffer",
       signal,
