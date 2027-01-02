@@ -1389,7 +1389,7 @@ describe("multiscan", () => {
     expect(await readdir(external)).toEqual([]);
   });
 
-  test("rejects linked task artifacts for new scans and completed receipts", async () => {
+  test("rejects linked task artifacts for new, completed and failed scans", async () => {
     const { paths } = await repositoryFixture("victim");
     const scans = mock(completeRun);
     const configured = options(paths, client(scans), { maxAttempts: 1 });
@@ -1405,6 +1405,7 @@ describe("multiscan", () => {
       runMultiscan({ ...configured, recoverScan: async () => undefined }),
     ).rejects.toThrow("symbolic links");
     expect(await runMultiscan(configured)).toMatchObject({ failed: 1 });
+    await expect(runMultiscan(configured)).rejects.toThrow("symbolic links");
     expect(await results(resultsPath)).toMatchObject([
       { error: expect.stringContaining("symbolic links") },
     ]);
