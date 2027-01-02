@@ -493,6 +493,35 @@ function issueFindingEvidence(
   };
 }
 
+// Add CWEs only after choosing which validation and patch bodies to keep.
+// Every issue projection retains the linked findings in issue order.
+function addIssueWeaknesses(
+  evidence: ExternalFinding["evidence"],
+  linked: Record<string, unknown>[],
+  target: ExternalImportTarget,
+) {
+  const { details, source_data } = evidence;
+  const retained = array(source_data?.["findings"], "Continuum issue findings");
+  const weaknesses = new Set<string>();
+  const findings = linked.map((row, index) => {
+    const explicit = strings(row["cweIds"]);
+    const cweIds = explicit.length ? explicit : strings([subcategoryCwe(row)]);
+    if (!cweIds.length) return retained[index];
+    for (const id of cweIds) weaknesses.add(id);
+    return { ...record(retained[index], "Continuum finding"), cweIds };
+  });
+  if (!weaknesses.size) return evidence;
+  const ids = [...weaknesses];
+  const source = { source_data: { ...source_data, findings } };
+  const weakness_ids = target === "cloud" ? ids.slice(0, 100) : ids;
+  return validateEnrichedExternalEvidence(
+    { ...evidence },
+    target,
+    details ? { ...source, details: { ...details, weakness_ids } } : undefined,
+    source,
+  );
+}
+
 function issueEvidenceBody(artifact: Record<string, unknown>) {
   const body = artifact["body"];
   if (!isRecord(body)) return;
@@ -686,17 +715,19 @@ function normalizeContinuumIssues(
         details,
         dependencyEvidence,
       );
-      if (!patches.length) return evidence;
       // Fit optional patch bodies after selecting the scanner evidence to retain.
-      return projectArtifactBodies({ patches }, target, (artifacts) =>
-        validateExternalEvidence(
-          {
-            ...evidence,
-            source_data: { ...evidence.source_data, ...artifacts },
-          },
-          target,
-        ),
-      );
+      const selected = patches.length
+        ? projectArtifactBodies({ patches }, target, (artifacts) =>
+            validateExternalEvidence(
+              {
+                ...evidence,
+                source_data: { ...evidence.source_data, ...artifacts },
+              },
+              target,
+            ),
+          )
+        : evidence;
+      return addIssueWeaknesses(selected, linked, target);
     },
     (value) => {
       const issue = issueIdentity(

@@ -134,6 +134,11 @@ observation's `details.scanner_verdict` uses the AWS exploitability verdict for
 signals whose subject is the issue. Conflicting issue-level verdicts appear as
 `MIXED`.
 
+For issues with structured details, `details.weakness_ids` lists distinct CWEs
+in the order of the issue's `findingIds`. Cloud shows the first 100. Each linked
+finding keeps all its IDs in `source_data.findings`. If space is tight, Cloud
+omits the summary first, then the linked IDs to preserve evidence and patches.
+
 In Cloud, up to 100 locations are navigable. If the full linked evidence exceeds
 the Cloud record size limit, publication tries to keep each linked finding's
 verdict with the snippet and remediation. A record whose issue evidence still

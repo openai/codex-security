@@ -190,7 +190,7 @@ test("an issue with linked dependency evidence retains its package and line rang
   });
 });
 
-test("local Continuum issue import keeps evidence and reprojects ranges for Cloud publication", async () => {
+test("local Continuum issues retain linked CWEs and reproject ranges and patches for Cloud", async () => {
   const small = patchArtifact("smallpatch", "+// café\n");
   const big = patchArtifact("bigpatch", "x".repeat(270_000));
   const artifacts = [
@@ -216,7 +216,10 @@ test("local Continuum issue import keeps evidence and reprojects ranges for Clou
   };
   const report = withIssue({
     issue: { ...issueRow.issue, artifacts },
-    findings: [issueRow.findings[0], detailed],
+    findings: [
+      { ...issueRow.findings[0], subCategory: "CWE-89: SQL Injection" },
+      detailed,
+    ],
   });
   await using fixture = await localReportFixture(
     "issues.json",
@@ -239,8 +242,11 @@ test("local Continuum issue import keeps evidence and reprojects ranges for Clou
   expect(stored.evidence.source_data?.["sourceRepositoryUrl"]).toBe(
     continuumRepository,
   );
+  const weaknesses = ["CWE-20", "CWE-89"];
+  expect(stored.evidence.details?.weakness_ids).toEqual(weaknesses);
   expect(stored.evidence.locations).toHaveLength(104);
   const cloud = projectStoredFinding(stored, []);
+  expect(cloud.findings[0]?.evidence.details?.weakness_ids).toEqual(weaknesses);
   expect(cloud.findings[0]?.evidence.locations).toHaveLength(100);
   expect(stored.evidence.source_data?.["patches"]).toEqual([big, small]);
   const { patch: _, ...descriptor } = big;
@@ -250,6 +256,9 @@ test("local Continuum issue import keeps evidence and reprojects ranges for Clou
   });
 
   const normalized = normalize(report);
+  expect(normalized.findings[0]?.evidence.details?.weakness_ids).toEqual(
+    weaknesses,
+  );
   normalized.findings[0]!.evidence.source_data!["sourceRepositoryUrl"] =
     "https://github.com/example/other";
   await expect(fixture.prepareNormalized(normalized)).rejects.toThrow(
@@ -505,6 +514,65 @@ test("reads the weakness Continuum names in subCategory for its own findings", (
   // Explicit IDs win, and other category text is not a weakness.
   expect(weaknesses({ ...native, cweIds: ["CWE-20"] })).toEqual(["CWE-20"]);
   expect(weaknesses({ ...native, subCategory: "Injection" })).toEqual([]);
+});
+
+test("Cloud limits the issue's unique CWEs but retains each finding's IDs", () => {
+  const ids = Array.from({ length: 101 }, (_, i) => `CWE-${i + 1}`);
+  const [second, first] = issueRow.findings;
+  const report = withIssue({
+    findings: [
+      { ...second, cweIds: ids.slice(50) },
+      { ...first, cweIds: ids.slice(0, 51) },
+    ],
+  });
+  const stored = local(report).findings[0]!;
+  expect(stored.evidence.details?.weakness_ids).toEqual(ids);
+  const cloud = normalize(report).findings[0]!.evidence;
+  expect(cloud.details?.weakness_ids).toEqual(ids.slice(0, 100));
+  expect(cloud.source_data?.["findings"]).toMatchObject([
+    { cweIds: ids.slice(0, 51) },
+    { cweIds: ids.slice(50) },
+  ]);
+  expect(publishStoredCapture(stored).findings[0]!.evidence).toEqual(cloud);
+});
+
+test("linked CWEs cannot displace validation at the Cloud issue limit", () => {
+  const finding = continuumDetail();
+  const ids = finding.cweIds;
+  finding.cweIds = [];
+  const snippet = finding.validation.evidence[0]!;
+  finding.validation.evidence = Array.from({ length: 32 }, (_, index) => ({
+    ...snippet,
+    snippet: index < 31 ? "x".repeat(8192) : "",
+  }));
+  const report = withIssue({ findings: [issueRow.findings[0], finding] });
+  const project = () => normalize(report).findings[0]!.evidence;
+  const bytes = Buffer.byteLength(JSON.stringify(project()));
+  finding.validation.evidence[31]!.snippet = "x".repeat(256 * 1024 - bytes);
+  const original = project();
+  expect(Buffer.byteLength(JSON.stringify(original))).toBe(256 * 1024);
+
+  finding.cweIds = ids;
+  const cloud = project();
+  expect(cloud.details?.weakness_ids).toEqual([]);
+  expect(cloud).toEqual(original);
+  const stored = local(report).findings[0]!;
+  expect(stored.evidence.details?.weakness_ids).toEqual(ids);
+  expect(publishStoredCapture(stored).findings[0]!.evidence).toEqual(original);
+
+  // Make room for the linked IDs, but not a second copy in the summary.
+  const linkedBytes = Buffer.byteLength(`,"cweIds":${JSON.stringify(ids)}`);
+  finding.validation.evidence[31]!.snippet =
+    finding.validation.evidence[31]!.snippet.slice(0, -linkedBytes);
+  const partial = project();
+  expect(partial.details?.weakness_ids).toEqual([]);
+  expect(partial.source_data?.["findings"]).toMatchObject([
+    { cweIds: ids },
+    {},
+  ]);
+  expect(
+    publishStoredCapture(local(report).findings[0]!).findings[0]!.evidence,
+  ).toEqual(partial);
 });
 
 test("an inferred weakness cannot exclude a Cloud finding at its evidence limit", () => {
