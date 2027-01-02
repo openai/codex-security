@@ -156,10 +156,8 @@ async function* fetchAdvisories(
   }
 }
 
-type ResolvedPackage = InstalledPackage & { source: string };
-
-export type DependencyAlert<T extends InstalledPackage = ResolvedPackage> =
-  ReturnType<typeof dependencyAlerts<T>>[number];
+type Matches = Awaited<ReturnType<typeof matchDependencies>>;
+export type DependencyAlert = ReturnType<Matches["alerts"]>[number];
 
 interface MatchedAdvisory {
   key: string;

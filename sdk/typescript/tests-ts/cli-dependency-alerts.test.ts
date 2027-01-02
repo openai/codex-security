@@ -349,22 +349,26 @@ test("dependency alerts reports an OSV outage instead of an empty report", async
 
 test("dependency SARIF ranks aliases per result and shares the highest score per rule", async () => {
   await using tmp = await scopedTemporaryDirectory("dependency-sarif-");
-  const names = ["alpha", "beta", "low", "moderate", "medium", "unknown"];
+  const shared = "CVE-2099-7777";
+  const advisories = [
+    ["GHSA-a", "alpha", undefined, shared],
+    ["GHSA-b", "beta", "LOW", shared],
+    ["GHSA-c", "beta", "critical", shared],
+    ["GHSA-d", "low", "LOW"],
+    ["GHSA-e", "moderate", "MODERATE"],
+    ["GHSA-f", "medium", "MEDIUM"],
+    ["GHSA-g", "unknown", "UNRECOGNIZED"],
+    ["GHSA-h", "low", "LOW", shared],
+  ] as const;
   const version = "1.0.0";
   await writeJson(join(tmp.path, "package-lock.json"), {
     packages: Object.fromEntries(
-      names.map((name) => [`node_modules/${name}`, { version }]),
+      advisories.map(([, name]) => [`node_modules/${name}`, { version }]),
     ),
   });
-  const shared = "CVE-2099-7777";
-  const advisory = (
-    id: string,
-    name: string,
-    severity?: string,
-    alias?: string,
-  ) => ({
+  const records = advisories.map(([id, name, severity, ...aliases]) => ({
     id,
-    aliases: alias ? [alias] : [],
+    aliases,
     affected: [
       {
         package: { name, ecosystem: "npm" },
@@ -372,19 +376,9 @@ test("dependency SARIF ranks aliases per result and shares the highest score per
         ...(severity && { database_specific: { severity } }),
       },
     ],
-  });
+  }));
   const deps = dependencies({ currentDirectory: tmp.path });
-  deps.requestLeadData = async () =>
-    osvArchive(
-      advisory("GHSA-a", "alpha", undefined, shared),
-      advisory("GHSA-b", "beta", "LOW", shared),
-      advisory("GHSA-c", "beta", "critical", shared),
-      advisory("GHSA-d", "low", "LOW"),
-      advisory("GHSA-e", "moderate", "MODERATE"),
-      advisory("GHSA-f", "medium", "MEDIUM"),
-      advisory("GHSA-g", "unknown", "UNRECOGNIZED"),
-      advisory("GHSA-h", "low", "LOW", shared),
-    );
+  deps.requestLeadData = async () => osvArchive(...records);
   const { runCli, stdout, stderr } = createCliTest(main);
   expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
   const { results, tool } = JSON.parse(stdout.text()).runs[0];
