@@ -1,11 +1,58 @@
-import { expect, expectTypeOf, test } from "bun:test";
+import { expect, expectTypeOf, spyOn, test } from "bun:test";
+import * as targets from "../src/targets.js";
 import { DependencyAttemptStore } from "../src/validation/attempt-store.js";
 import { approveDependencyClaims } from "../src/validation/analyzers/repository/claims.js";
 import {
   createPremiseQueue,
   currentApproval,
   premiseKey,
+  preparePremises,
 } from "../src/validation/analyzers/repository/review-queue.js";
+import { git, initGitFixture } from "./git-fixture.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+
+test("premises share a Git read across claims and check each range independently", async () => {
+  await using directory = await scopedTemporaryDirectory("premise-sources-");
+  const repo = directory.path;
+  const path = "app.js";
+  const lines = ["first\n", "second\n", "last"];
+  initGitFixture(repo, { [path]: lines.join("") });
+  const revision = git(repo, "rev-parse", "HEAD");
+  const claim = (id: string, ...numbers: number[]) => ({
+    id,
+    expectedRevision: 0,
+    scope: "checkout",
+    statement: id,
+    sources: numbers.map((line) => ({ path, startLine: line, endLine: line })),
+    receiptIds: [],
+    dependencies: [],
+  });
+  const prepare = (...claims: ReturnType<typeof claim>[]) =>
+    preparePremises(
+      claims,
+      repo,
+      revision,
+      new AbortController().signal,
+      new Map(),
+    );
+  using calls = spyOn(targets, "gitOutput");
+  const rows = await prepare(claim("first", 1, 2), claim("second", 3));
+  expect(rows.map(({ value }) => value.sources.map((s) => s.excerpt))).toEqual([
+    lines.slice(0, 2),
+    lines.slice(2),
+  ]);
+  expect(calls.mock.calls.map(([, args]) => args[0])).toEqual([
+    "rev-parse",
+    "ls-tree",
+    "cat-file",
+  ]);
+  await expect(prepare(claim("invalid", 1, 4))).rejects.toThrow(
+    /end of the Git file/,
+  );
+  expect(
+    calls.mock.calls.filter(([, args]) => args[0] === "cat-file"),
+  ).toHaveLength(2);
+});
 
 function premise(store: DependencyAttemptStore, id: string, previous = 0) {
   return store.recordClaim(
