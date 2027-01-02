@@ -12,6 +12,7 @@ import {
   requireSupportedHistory,
 } from "./database";
 import {
+  type FindingScope,
   findingGroups,
   indexedScans,
   openFindingCount,
@@ -72,18 +73,7 @@ export async function listGlobalFindings(
       (request.targetId !== undefined || !isAbsolute(request.repository)))
   )
     throw new Error("Invalid finding filters or pagination.");
-  const limit = Math.min(
-    findingPreviewLimit,
-    request.limit ?? findingPreviewLimit,
-  );
-  const offset = request.offset ?? 0;
-  const empty = {
-    findings: [],
-    limit,
-    nextOffset: null,
-    offset,
-    projectionAvailable: true,
-  };
+  const { empty, read } = findingProjection(request);
   if (!lstatSync(path, { throwIfNoEntry: false })) return empty;
   return readIndex(path, (database, decoder) => {
     let repository = request.repository;
@@ -104,11 +94,7 @@ export async function listGlobalFindings(
       throw new Error(
         "Repository findings are unavailable because the checkout no longer matches its saved scan history.",
       );
-    const { total: _total, ...page } = findingProjection(request)(
-      database,
-      decoder,
-      scope,
-    );
+    const { total: _total, ...page } = read(database, decoder, scope);
     return page;
   });
 }
@@ -119,13 +105,22 @@ export function findingProjection(request: GlobalFindings) {
     request.limit ?? findingPreviewLimit,
   );
   const offset = request.offset ?? 0;
-  const query = folded(stripScanText(request.query ?? ""));
-  return (
+  const empty = {
+    findings: [],
+    limit,
+    nextOffset: null,
+    offset,
+    projectionAvailable: true,
+  };
+  return { empty, read };
+
+  function read(
     database: DatabaseSync,
     decoder: TextDecoder,
-    scope: Parameters<typeof findingGroups>[1],
-  ) => {
-    const singleGeneration = scope && !scope.allowedScanIds;
+    scope?: FindingScope,
+  ) {
+    const query = folded(stripScanText(request.query ?? ""));
+    const singleGeneration = scope && "clause" in scope;
     const index = findingGroups(database, scope);
     // Include empty scans. A scoped checkout has one latest scan across generations.
     const latestScan = new Map<string, string>();
@@ -155,7 +150,7 @@ export function findingProjection(request: GlobalFindings) {
     if (query) {
       let match = findingSearch(database, decoder, query);
       // Only global and targetId searches include the checkout path.
-      if (!scope?.allowedScanIds && request.repository === undefined)
+      if ((!scope || singleGeneration) && request.repository === undefined)
         match += " OR finding_matches(CAST(t.current_path AS BLOB))";
       search = database.prepare(`SELECT 1 ${source} AND (${match})`);
     }
@@ -219,14 +214,12 @@ export function findingProjection(request: GlobalFindings) {
         };
       });
     return {
-      limit,
-      offset,
-      projectionAvailable: true,
+      ...empty,
       total: selected.length,
       findings,
       nextOffset: offset + limit < selected.length ? offset + limit : null,
     };
-  };
+  }
 }
 
 type Repository = {

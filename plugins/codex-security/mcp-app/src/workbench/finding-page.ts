@@ -206,13 +206,20 @@ export function listFindings(path: string, request: FindingPageRequest) {
       .get(scanId);
     if (!scan) throw new Error("Codex Security scan not found.");
 
-    return indexedFindingPage(request)(database, scanId, renderFindings);
+    const { rows, ...page } = indexedFindingPage(database, scanId, request);
+    const findings = renderFindings(database, scanId, rows);
+    if (!findings)
+      throw new Error("Could not read the indexed findings for this scan.");
+    return { findingsPage: { ...page, findings } };
   }
 }
 
-// Callers choose how to render the page. Only the legacy workbench can open
-// source files or recover archived details.
-export function indexedFindingPage(request: FindingPageRequest) {
+// Source previews and artifact recovery belong to the workbench renderer.
+export function indexedFindingPage(
+  database: DatabaseSync,
+  scanId: string,
+  request: FindingPageRequest,
+) {
   const {
     limit = findingPreviewLimit,
     offset = 0,
@@ -221,52 +228,41 @@ export function indexedFindingPage(request: FindingPageRequest) {
     status,
     occurrenceHash,
   } = request;
-  return function read<T>(
-    database: DatabaseSync,
-    scanId: string,
-    render: (db: DatabaseSync, id: string, rows: FindingOccurrence[]) => T,
-  ) {
-    const decoder = databaseDecoder(database);
-    const values = [scanId];
-    const filters = ["o.scan_id = ?"];
-    if (occurrenceHash !== undefined) {
-      database.function("occurrence_hash", { deterministic: true }, (value) =>
-        hash("sha256", decoder.decode(value as Uint8Array)),
-      );
-      filters.push("occurrence_hash(CAST(o.id AS BLOB)) = ?");
-      values.push(occurrenceHash);
-    }
-    if (severity !== undefined) {
-      filters.push("o.severity = ?");
-      values.push(severity);
-    }
-    if (status !== undefined) {
-      filters.push("COALESCE(t.status, 'open') = ?");
-      values.push(status);
-    }
-    const query = folded(stripScanText(request.query ?? ""));
-    if (query) {
-      filters.push(findingSearch(database, decoder, query));
-    }
-    const from = `FROM finding_occurrences o LEFT JOIN finding_triage t ON t.occurrence_id = o.id
-      WHERE ${filters.join(" AND ")}`;
-    const total = Number(
-      database.prepare("SELECT count(*) AS n " + from).get(...values)!.n,
+  const decoder = databaseDecoder(database);
+  const values = [scanId];
+  const filters = ["o.scan_id = ?"];
+  if (occurrenceHash !== undefined) {
+    database.function("occurrence_hash", { deterministic: true }, (value) =>
+      hash("sha256", decoder.decode(value as Uint8Array)),
     );
-    const rows = pageRows(database, from, values, limit, offset, sort);
-    const findings = render(database, scanId, rows);
-    if (!findings)
-      throw new Error("Could not read the indexed findings for this scan.");
-    const nextOffset = offset + rows.length;
-    return {
-      findingsPage: {
-        findings,
-        limit,
-        offset,
-        nextOffset: nextOffset < total ? nextOffset : null,
-        scanId,
-        total,
-      },
-    };
+    filters.push("occurrence_hash(CAST(o.id AS BLOB)) = ?");
+    values.push(occurrenceHash);
+  }
+  if (severity !== undefined) {
+    filters.push("o.severity = ?");
+    values.push(severity);
+  }
+  if (status !== undefined) {
+    filters.push("COALESCE(t.status, 'open') = ?");
+    values.push(status);
+  }
+  const query = folded(stripScanText(request.query ?? ""));
+  if (query) {
+    filters.push(findingSearch(database, decoder, query));
+  }
+  const from = `FROM finding_occurrences o LEFT JOIN finding_triage t ON t.occurrence_id = o.id
+      WHERE ${filters.join(" AND ")}`;
+  const total = Number(
+    database.prepare("SELECT count(*) AS n " + from).get(...values)!.n,
+  );
+  const rows = pageRows(database, from, values, limit, offset, sort);
+  const nextOffset = offset + rows.length;
+  return {
+    rows,
+    limit,
+    offset,
+    nextOffset: nextOffset < total ? nextOffset : null,
+    scanId,
+    total,
   };
 }

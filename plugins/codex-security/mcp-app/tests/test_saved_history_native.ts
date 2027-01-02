@@ -89,11 +89,13 @@ async function fixture(t: TestContext) {
     profile,
     revision: "first",
     expiresAt: Date.now() + 60_000,
-    permits: (s) =>
+    authorize: (s) =>
       s.workspaceId === a &&
       s.targetId === a &&
       s.scanId === a &&
-      s.targetPath === approved,
+      s.targetPath === approved
+        ? { generation: "linked" }
+        : undefined,
   };
   scan(a, approved, now);
   finding(a, "one", now);
@@ -126,7 +128,11 @@ test("excluded linked scans cannot change history, even with a match, a decision
   assert(!JSON.stringify(only).includes(profile));
   scan(b, join(profile, "excluded checkout"), later);
   assert.deepEqual(page(), only);
-  const both = () => ({ ...access, revision: "both", permits: () => true });
+  const both = () => ({
+    ...access,
+    revision: "both",
+    authorize: () => ({ generation: "linked" }),
+  });
   assert.equal(
     read({ view: "findings" }, both).findings[0].confirmedInLatestScan,
     false,
@@ -199,7 +205,7 @@ test("saved reads require current consent and do not migrate or open scan artifa
     { profile: access.profile },
   ])
     assert.throws(() => read({ ...query, ...extra }));
-  const denied = () => ({ ...access, permits: () => false });
+  const denied = () => ({ ...access, authorize: () => undefined });
   assert.equal(read(query, denied).total, 0);
   assert.throws(() => read(report, denied));
   assert.throws(() => read(report, () => ({ ...access, revision: "changed" })));
@@ -218,6 +224,39 @@ test("saved reads require current consent and do not migrate or open scan artifa
   mkdirSync(approved);
   assert.throws(() => read(report));
   assert.equal(read(query).total, 0);
+});
+
+test("a checkout replaced in the same directory loses access to its old reports", async (t) => {
+  const { read, db, access } = await fixture(t);
+  const query = { view: "findings" };
+  const { reportHandle } = read(query).findings[0];
+  const current = access.authorize;
+  access.authorize = () => ({ generation: "replacement" });
+  assert.equal(read(query).total, 0);
+  assert.throws(
+    () => read({ view: "report", handle: reportHandle }),
+    /unavailable/,
+  );
+  access.authorize = current;
+  db.exec(
+    "UPDATE scans SET repository_generation=NULL, target_revision='unversioned'",
+  );
+  assert.equal(read(query).total, 0);
+  access.authorize = () => ({ generation: null });
+  assert.equal(read(query).total, 2);
+});
+
+test("a decision expiring during the last permission check withholds the page", async (t) => {
+  const { read, access } = await fixture(t);
+  let clock = access.expiresAt - 1;
+  t.mock.method(Date, "now", () => clock);
+  let calls = 0;
+  access.authorize = () => {
+    if (++calls === 2) clock = access.expiresAt;
+    return { generation: "linked" };
+  };
+  assert.throws(() => read({ view: "findings" }), /unavailable/);
+  assert.equal(calls, 2);
 });
 
 test("closed WAL journals stay closed and live or changing journals fail closed", async (t) => {
