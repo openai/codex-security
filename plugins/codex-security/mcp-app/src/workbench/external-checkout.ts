@@ -72,27 +72,30 @@ function checkout(path: string) {
 // Absolute path keys carry no proof of ownership. Older previews even
 // associated them with the first checkout to reimport. Never use such an
 // association for a read, including offline history and publication receipts.
-function bindings(db: DatabaseSync, path: string) {
-  return db
-    .prepare(
-      `SELECT identity, repository, pending_config FROM external_finding_checkouts
-       WHERE path = ? AND repository = 'checkout:' || identity`,
-    )
-    .all(path);
-}
+const checkoutBindings = `SELECT identity, repository, pending_config
+  FROM external_finding_checkouts
+  WHERE path = ? AND repository = 'checkout:' || identity`;
 
 // Finding IDs include the repository key. Prefer the key that survives
-// remounts even if an earlier device number returns. Never fall back to
-// another history when the selected config pin fails.
-function importKey(
-  rows: ReturnType<typeof bindings>,
+// remounts even if an earlier device number returns. Check the config pin
+// only after choosing the history so a mismatch cannot trigger a fallback.
+function importBinding(
+  db: DatabaseSync,
+  path: string,
   { current, deviceBound }: NonNullable<ReturnType<typeof checkout>>,
 ) {
-  if (current.identity === deviceBound.identity) return deviceBound;
-  if (rows.some((row) => row.identity === current.identity)) return current;
-  return rows.some((row) => row.identity === deviceBound.identity)
-    ? deviceBound
-    : current;
+  const match = db
+    .prepare(
+      `${checkoutBindings} AND identity IN (?, ?)
+       ORDER BY identity = ? DESC LIMIT 1`,
+    )
+    .get(path, current.identity, deviceBound.identity, current.identity);
+  const key =
+    current.identity === deviceBound.identity ||
+    match?.identity === deviceBound.identity
+      ? deviceBound
+      : current;
+  return { ...key, match };
 }
 
 export function findingRepository(
@@ -104,16 +107,15 @@ export function findingRepository(
   // A missing directory can be the gap between two renames. Offline
   // readback must never authorize publication or a receipt write.
   if (!selected && access === "publication") return null;
-  const rows = bindings(db, path);
   if (!selected) {
+    const rows = db.prepare(`${checkoutBindings} LIMIT 2`).all(path);
     if (rows.length > 1 || rows[0]?.pending_config != null)
       throw new Error(
         "Restore the selected checkout to read its import history.",
       );
     return rows[0] ? String(rows[0].repository) : null;
   }
-  const { identity, configKey } = importKey(rows, selected);
-  const match = rows.find((row) => row.identity === identity);
+  const { configKey, match } = importBinding(db, path, selected);
   if (
     !match ||
     (match.pending_config != null &&
@@ -145,7 +147,7 @@ export function importTransaction<T extends SyncValue>(
   let denied: unknown;
   try {
     result = transaction(db, "BEGIN IMMEDIATE", () => {
-      const { identity, configKey } = importKey(bindings(db, path), selected);
+      const { identity, configKey } = importBinding(db, path, selected);
       const repository = "checkout:" + identity;
       // A prior writer must never release a concurrent writer's config pin.
       const pin = configKey + "/" + randomUUID();
