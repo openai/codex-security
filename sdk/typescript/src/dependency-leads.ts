@@ -1,8 +1,6 @@
 import { unzipSync } from "fflate";
 import { fromBufferPromise } from "yauzl";
 import type { z } from "zod";
-import { sarifSeverity } from "./artifact-format.js";
-import { FailureSeveritySchema } from "./scan-settings.js";
 import { isExternalSource } from "./dependency-sources.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import {
@@ -160,23 +158,8 @@ async function* fetchAdvisories(
 
 type ResolvedPackage = InstalledPackage & { source: string };
 
-export function advisorySeverity(value: string) {
-  const level = value === "MODERATE" ? "medium" : value.toLowerCase();
-  return FailureSeveritySchema.validate(level)
-    ? sarifSeverity[level]
-    : { level: "warning", score: 0 };
-}
-
-export interface DependencyAlert<T extends InstalledPackage = ResolvedPackage> {
-  ruleId: string;
-  ids: string[];
-  // Highest advisory severity in the alias group (e.g. "CRITICAL", "UNRATED").
-  severity: string;
-  versions: string[];
-  copies: T[];
-  message: { text: string };
-  properties: { package: string; advisories: unknown[] };
-}
+export type DependencyAlert<T extends InstalledPackage = ResolvedPackage> =
+  ReturnType<typeof dependencyAlerts<T>>[number];
 
 interface MatchedAdvisory {
   key: string;
@@ -285,7 +268,7 @@ export async function matchDependencies(
 function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
   advisories: MatchedAdvisory[],
   select: (pin: InstalledPackage) => T | undefined,
-): DependencyAlert<T>[] {
+) {
   const resolved = [];
   for (const { key, record, entries } of advisories) {
     const affected = [];
@@ -335,18 +318,9 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
         ids.find((id) => id.startsWith("CVE-")) ??
         ids.find((id) => id.startsWith("GHSA-")) ??
         advisories[0]!.id;
-      let severity = "UNRATED";
-      for (const { affected } of advisories)
-        for (const entry of affected)
-          if (
-            advisorySeverity(entry.severity).score >
-            advisorySeverity(severity).score
-          )
-            severity = entry.severity;
       alerts.push({
         ruleId,
         ids,
-        severity,
         versions,
         copies,
         message: {

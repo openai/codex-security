@@ -3,9 +3,9 @@ import { mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { basename, join, posix, relative, sep } from "node:path";
 import Papa from "papaparse";
 import { z } from "zod";
+import { sarifSeverity } from "./artifact-format.js";
 import { portableRelativePath } from "./contract-values.js";
 import {
-  advisorySeverity,
   matchDependencies,
   sarifAlternative,
   type DependencyAlert,
@@ -38,6 +38,7 @@ import {
   withRegularInputFile,
 } from "./prompt-files.js";
 import { cleanupSdkDirectory } from "./runtime.js";
+import { reportableScannerSeverity } from "./scanner-import.js";
 import { isWithin } from "./trusted-executable.js";
 
 const resolvedPin = packagePin.extend({ source: z.string().nullable() });
@@ -296,17 +297,29 @@ export async function readSource(
   }
 }
 
+// Aliases can disagree. Only the affected entries that matched this result count.
+function dependencySeverity({ advisories }: DependencyAlert["properties"]) {
+  let highest = { level: "warning", score: 0 };
+  for (const { affected } of advisories) {
+    for (const { severity } of affected) {
+      const level = reportableScannerSeverity(
+        severity === "MODERATE" ? "medium" : severity,
+      );
+      if (level !== "unknown" && sarifSeverity[level].score > highest.score)
+        highest = sarifSeverity[level];
+    }
+  }
+  return highest;
+}
+
 export function dependencySarif(
-  results: (Pick<
-    DependencyAlert,
-    "ruleId" | "message" | "properties" | "severity"
-  > & { locations?: unknown[] })[],
+  results: Pick<DependencyAlert, "ruleId" | "message" | "properties">[],
   warnings: string[] = [],
 ) {
   // Each result keeps its own level. One rule can cover several packages.
   const rules = new Map<string, { index: number; score: number }>();
-  const alerts = results.map(({ severity, ...result }) => {
-    const { level, score } = advisorySeverity(severity);
+  const alerts = results.map((result) => {
+    const { level, score } = dependencySeverity(result.properties);
     const rule = rules.get(result.ruleId) ?? { index: rules.size, score: 0 };
     rule.score = Math.max(rule.score, score);
     rules.set(result.ruleId, rule);
@@ -371,7 +384,7 @@ export async function exportDependencyAlerts(
       `${inconclusive} inconclusive version comparisons. One example is ${inconclusiveExample}.`,
     );
   const results = versionAlerts().map(
-    ({ ruleId, message, properties, copies, severity }) => {
+    ({ ruleId, message, properties, copies }) => {
       const paths = new Set(
         copies.flatMap((pin) => [...pin.locations, ...(pin.lockfiles ?? [])]),
       );
@@ -382,7 +395,7 @@ export async function exportDependencyAlerts(
           },
         },
       }));
-      return { ruleId, message, properties, locations, severity };
+      return { ruleId, message, properties, locations };
     },
   );
   return dependencySarif(results, archiveWarnings);

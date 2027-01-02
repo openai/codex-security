@@ -382,7 +382,8 @@ test("dependency SARIF ranks aliases per result and shares the highest score per
       advisory("GHSA-d", "low", "LOW"),
       advisory("GHSA-e", "moderate", "MODERATE"),
       advisory("GHSA-f", "medium", "MEDIUM"),
-      advisory("GHSA-g", "unknown"),
+      advisory("GHSA-g", "unknown", "UNRECOGNIZED"),
+      advisory("GHSA-h", "low", "LOW", shared),
     );
   const { runCli, stdout, stderr } = createCliTest(main);
   expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
@@ -392,6 +393,8 @@ test("dependency SARIF ranks aliases per result and shares the highest score per
   for (const { ruleId, ruleIndex, level, properties } of results) {
     const rule = tool.driver.rules[ruleIndex];
     expect(rule.id).toBe(ruleId);
+    expect(rule.fullDescription.text).toContain(ruleId);
+    expect(rule.help.text).toContain(ruleId);
     rankings.push([
       properties.package,
       ruleId,
@@ -407,6 +410,7 @@ test("dependency SARIF ranks aliases per result and shares the highest score per
   expect(rankings.sort()).toEqual([
     ["npm:alpha", shared, "warning", "9.5"],
     ["npm:beta", shared, "error", "9.5"],
+    ["npm:low", shared, "note", "9.5"],
     ["npm:low", "GHSA-d", "note", "2"],
     ["npm:medium", "GHSA-f", "warning", "5"],
     ["npm:moderate", "GHSA-e", "warning", "5"],
@@ -416,5 +420,5 @@ test("dependency SARIF ranks aliases per result and shares the highest score per
   const file = join(tmp.path, "alerts.sarif");
   await writeFile(file, stdout.text());
   const { inputs } = await readScanLeadInputs([file], tmp.path);
-  expect(inputs[0]?.alerts).toBe(6);
+  expect(inputs[0]?.alerts).toBe(7);
 });

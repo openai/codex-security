@@ -165,10 +165,9 @@ async function dependencyReport(options: DependencyResolution) {
     alerts.map(({ ruleId }) => ruleId).filter((id) => id.startsWith("CVE-")),
   );
   const scores = await fetchEpss(cves, options.signal, options.request);
-  const results = alerts.map(({ ruleId, message, properties, severity }) => ({
+  const results = alerts.map(({ ruleId, message, properties }) => ({
     ruleId,
     message,
-    severity,
     properties: { ...properties, epss: scores?.[ruleId] },
   }));
   return {

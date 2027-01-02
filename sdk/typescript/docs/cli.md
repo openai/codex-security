@@ -2394,6 +2394,12 @@ the match to determine whether the vulnerable code is reachable. For
 message lists versions whose lockfile does not establish that they came
 from the public npm registry.
 
+Each result uses the highest OSV severity among the matching aliases.
+Critical and high map to `error`, medium and moderate to `warning`, and low
+to `note`. Missing or unrecognized severities default to `warning`. The
+rule's `security-severity` score is shared across packages and reflects the
+highest rated result for that advisory. Unrated rules omit the score.
+
 ## Review one system across repositories
 
 Use a single directory/path scan when an application spans repositories and you
