@@ -1539,6 +1539,28 @@ test.each([
   },
 );
 
+test("a static lockfile exclusion must cite the selected release", async () => {
+  await using f = await fixture({
+    "package-lock.json": JSON.stringify({
+      packages: { "node_modules/fixture-parser": { version: "3.0.0" } },
+    }),
+  });
+  const verify = (version: string) =>
+    validateDraftFinding({
+      ...context(f.path, f.scope),
+      affectedVersion: false,
+      use: {
+        ...f.use,
+        version,
+        verdict: "ruled_out",
+        proof: { conditions: [] },
+        evidence: [{ ...f.use.evidence[1]!, supports: ["exclusion"] }],
+      },
+    });
+  await expect(verify("4.0.0")).rejects.toThrow("fixed dependency");
+  expect((await verify("3.0.0")).verdict).toBe("ruled_out");
+});
+
 test("deployment and caller access must cover this workload and selected build", async () => {
   await using f = await fixture({
     "package-lock.json": JSON.stringify({

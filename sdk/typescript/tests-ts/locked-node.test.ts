@@ -157,6 +157,19 @@ test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () =>
   ]);
 });
 
+test("npm citations must belong to the installed package map", () => {
+  const entry = '"node_modules/codec":{"version":"3.0.0"}';
+  const file = Buffer.from(`{"extra":{
+${entry}
+},"packages":{
+${entry}
+}}`);
+  const cite = (line: number) =>
+    nodeLockVersions("package-lock.json", "codec", entry, file, line);
+  expect(cite(2)).toEqual([]);
+  expect(cite(4)).toEqual(["3.0.0"]);
+});
+
 test("a cited npm entry cannot hide a conflicting key in the lockfile", () => {
   const entry = '"node_modules/codec":{"version":"1.0.0"}';
   const cite = (other: string) =>

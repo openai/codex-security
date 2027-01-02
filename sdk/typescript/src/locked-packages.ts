@@ -63,7 +63,7 @@ export function nodeLockVersions(
     if (parser === pnpmPackages || shard)
       return pnpmVersions(name, excerpt, shard, file, startLine, packageShard);
     if (parser !== npmPackages) return;
-    return npmPackages(excerpt, file)
+    return npmPackages(excerpt, file, startLine)
       .filter((pin) => pin.name === name)
       .map((pin) => pin.version);
   } catch {

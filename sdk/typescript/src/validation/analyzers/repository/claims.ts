@@ -706,6 +706,8 @@ export async function validateDraftFinding(
       revision,
       evidence,
     });
+  const matchesVersion = (v: string) =>
+    v === use.version || v.replace(/^(?:v|==)(?=\d)/u, "") === use.version;
   if (running.length && use.version) {
     const versions = packageVersions(pkg);
     const deployed = running.flatMap((quote) => versions(quote));
@@ -718,12 +720,7 @@ export async function validateDraftFinding(
             ? versions(ref.quote)
             : (nodePins.get(ref) ?? versions(ref.excerpt));
         });
-    const selected = use.version;
-    if (
-      !copies.some(
-        (v) => v === selected || v.replace(/^(?:v|==)(?=\d)/u, "") === selected,
-      )
-    )
+    if (!copies.some(matchesVersion))
       fail(
         "Cite the package and selected version in the running build or its affected_copy evidence. Use an exact package@version pin or the complete resolved lockfile entry.",
       );
@@ -790,10 +787,15 @@ export async function validateDraftFinding(
         ),
       ),
     );
-    if (
-      !facts.has("exclusion") ||
-      (!(affectedVersion === false && !embedded) && !supported)
-    )
+    // Without a running observation, the cited lockfile must itself
+    // establish the release used for a version-based exclusion.
+    const fixed =
+      affectedVersion === false &&
+      !embedded &&
+      (running.length ||
+        !nodePins.size ||
+        nodePins.values().some((pins) => pins.some(matchesVersion)));
+    if (!facts.has("exclusion") || (!fixed && !supported))
       fail(
         "Ruling out a use needs a verified fixed dependency selection or an exclusion citation for a disproved advisory condition.",
       );

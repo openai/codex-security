@@ -1,3 +1,4 @@
+import { getLocation } from "jsonc-parser";
 import { posix } from "node:path";
 import {
   isMap,
@@ -43,25 +44,36 @@ function registryTarball(url: unknown, pin: PackagePin) {
   );
 }
 
-export function npmPackages(text: string, file?: Buffer) {
-  const pinned = file?.toString("utf8").trim();
-  const fragment = pinned !== undefined && pinned !== text.trim();
+export function npmPackages(text: string, file?: Buffer, startLine = 1) {
+  const pinned = file?.toString("utf8");
+  const fragment = pinned !== undefined && pinned.trim() !== text.trim();
+  const column = fragment ? text.search(/\S/u) : 0;
+  const member = text[column] === '"';
   if (fragment) {
     text = text.trim().replace(/,$/u, "");
-    if (text.startsWith('"')) text = `{${text}}`;
+    if (member) text = `{${text}}`;
   }
   let lock = asRecord(parseUniqueJson(text.replace(/^\uFEFF/u, "")));
   if (!lock) throw new Error("Expected an npm lockfile.");
   if (fragment) {
-    // Check the entire pinned document for duplicate keys. A workspace path
-    // can look exactly like a v1 dependency name in an isolated excerpt.
-    const document = asRecord(parseUniqueJson(pinned));
+    // A row outside the installed package map can look like a valid release.
+    const document = asRecord(parseUniqueJson(pinned.trim()));
     if (!document) return [];
-    if ("packages" in document) {
-      if (!("packages" in lock)) lock = { packages: lock };
-    } else if ("dependencies" in document) {
-      if (!("dependencies" in lock)) lock = { dependencies: lock };
-    } else return [];
+    const section = "packages" in document ? "packages" : "dependencies";
+    let offset = 0;
+    for (let line = 1; line < startLine; line++)
+      offset = pinned.indexOf("\n", offset) + 1;
+    const path = getLocation(pinned, offset + column).path;
+    if (member) path.pop();
+    // npm v1 can nest dependency maps under other installed packages.
+    if (
+      (section === "packages" && path.length > 1) ||
+      path.some((key, i) =>
+        i % 2 === 0 ? key !== section : typeof key !== "string",
+      )
+    )
+      return [];
+    lock = { [section]: path.length % 2 ? lock : lock[section] };
   }
   const pins: PackagePin[] = [];
   const legacy = !("packages" in lock);
