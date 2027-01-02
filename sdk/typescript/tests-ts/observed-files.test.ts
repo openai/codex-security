@@ -122,15 +122,21 @@ describe("files observed in saved tool outputs", () => {
   test("requires an unambiguous filename in a search excerpt", () => {
     expect(
       paths([
+        ...read("rg marker config.yml", "config.yml/path: marker\n"),
+        ...read("grep marker config.yml", "config.yml/other: marker\n"),
+        ...read("rg -n marker config.yml", "1:2:marker\n"),
         ...read("rg marker actual.yml # note", "service: marker\n"),
         ...read("rg -I marker .", "missing.ts: marker\n"),
         ...read("rg -nI marker .", "1:marker\n"),
         ...read("rg -C1 marker .", "actual.ts-2-context: marker\n"),
         ...read("grep -H marker src", "src/docs:guide.ts:marker\n"),
+        ...read("rg marker src/", "src/valid.ts:marker\n"),
+        ...read("rg -n marker src", "src/a\nother.ts:1:marker\n"),
+        ...read("rg -n marker .", "./src/a\nroot.ts:1:marker\n"),
         ...read("rg -nH marker docs:guide.ts", "docs:guide.ts:1:marker\n"),
         ...read("rg -nH marker src", "src/a.ts:1:ambiguous:2:marker\n"),
       ]),
-    ).toEqual(["docs:guide.ts"]);
+    ).toEqual(["src/valid.ts", "docs:guide.ts"]);
   });
 
   test("does not mistake an rg encoding argument for a search pattern", () => {

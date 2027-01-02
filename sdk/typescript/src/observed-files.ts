@@ -217,20 +217,12 @@ function sourceFiles(words: string[], output: string): string[] {
       if (delimiter.test(line)) return [];
       const file = line.slice(0, match.index);
       if (file === name) return [];
-      // A search of one file normally omits its name. A colon in source text
-      // is not a filename prefix unless the command's scope supports it.
-      const prefixed =
-        search.withFilename ||
-        search.targets.length > 1 ||
-        (name === "rg" && search.targets.length === 0) ||
-        search.targets.some((target) => {
-          const directory = target.replaceAll("\\", "/").replace(/\/$/u, "");
-          return (
-            directory === "." ||
-            file.replaceAll("\\", "/").startsWith(`${directory}/`)
-          );
-        });
-      return prefixed ? [file] : [];
+      if (search.target && !(search.target === "." && win32.isAbsolute(file))) {
+        const path = file.replaceAll("\\", "/");
+        if (path !== search.target && !path.startsWith(search.target + "/"))
+          return [];
+      }
+      return [file];
     });
   }
   const file = singleRead(name, args);
@@ -304,7 +296,7 @@ function singleRead(name: string, args: string[]): string | null {
 function sourceSearch(
   name: "rg" | "grep",
   args: string[],
-): { targets: string[]; withFilename: boolean; lineNumbers: boolean } | null {
+): { target?: string; lineNumbers: boolean } | null {
   let hasPattern = false;
   let options = true;
   let withFilename = false;
@@ -371,5 +363,12 @@ function sourceSearch(
     }
     return null;
   }
-  return hasPattern ? { targets, withFilename, lineNumbers } : null;
+  if (!hasPattern || (name === "grep" && !targets.length)) return null;
+  if (targets.length !== 1) return { lineNumbers };
+  const target = targets[0]!.replaceAll("\\", "/");
+  // With one operand a match can itself read "config.yml/key: value".
+  // Only -H, a directory separator or a separate line number disambiguates it.
+  if (!withFilename && !lineNumbers && target !== "." && !target.endsWith("/"))
+    return null;
+  return { lineNumbers, target: target.replace(/\/$/u, "") };
 }
