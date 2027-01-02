@@ -201,7 +201,7 @@ export async function runPolicyCommand(
       },
     };
   } catch (error) {
-    const reason =
+    const reason: unknown =
       signal.reason ??
       (error instanceof Error && error.name === "ExitPromptError"
         ? "SIGINT"

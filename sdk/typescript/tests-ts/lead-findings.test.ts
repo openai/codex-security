@@ -44,7 +44,7 @@ function match(before = "standard-0") {
 
 async function standardDraft(
   path: string,
-  { customValidation = false, scope = "", ruleId = "" } = {},
+  { customValidation = false, scope = "", ruleId = "", exclude = "" } = {},
 ) {
   const repo = join(path, "repo");
   const scanDir = join(path, "scan");
@@ -53,7 +53,13 @@ async function standardDraft(
   const workbench = workbenchCommand(join(path, "state"));
   if (scope) await mkdir(join(repo, scope));
   const registration = await workbench(
-    scanRegistrationArguments(repo, scanDir, "standard", scope ? [scope] : []),
+    scanRegistrationArguments(
+      repo,
+      scanDir,
+      "standard",
+      scope ? [scope] : [],
+      exclude ? [exclude] : undefined,
+    ),
   );
   const scanId = String(registration["scanId"]);
   const example = await readJson<FindingsDocument>(
@@ -126,6 +132,28 @@ async function standardDraft(
     },
   };
 }
+
+test("lead review reports an invalid draft without replacing findings", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-alerts-");
+  const review = await standardDraft(tmp.path);
+  const manifest = join(review.scanDir, "scan-manifest.json");
+  const findings = join(review.scanDir, "findings.json");
+  const original = await readFile(findings);
+  for (const [bytes, message] of [
+    [Buffer.from([0xff]), /Invalid JSON in scan draft scan-manifest.json/u],
+    [
+      Buffer.from('{"scan":null}'),
+      /Expected a scan draft object at manifest.scan/u,
+    ],
+  ] as const) {
+    await writeFile(manifest, bytes);
+    await expect(appendLeadFindings(review, [review.distinct])).rejects.toThrow(
+      message,
+    );
+    expect(await readFile(manifest)).toEqual(bytes);
+    expect(await readFile(findings)).toEqual(original);
+  }
+});
 
 test("alert review appends distinct findings to Standard and seals both together", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-alerts-");
@@ -455,6 +483,24 @@ test("an incomplete review with no submissions is distinguishable in saved resul
       },
     ]),
   });
+});
+
+test("a malformed or stale draft cannot send excluded findings to lead comparison", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-scope-");
+  const review = await standardDraft(tmp.path, { exclude: "src" });
+  const path = join(review.scanDir, "scan-manifest.json");
+  const manifest = await readJson<{
+    scan: { scope: { excludePaths: unknown } };
+  }>(path);
+  const compare = mock(async () => match());
+  for (const exclusions of ["src", []]) {
+    manifest.scan.scope.excludePaths = exclusions;
+    await writeJson(path, manifest);
+    expect(await appendLeadFindings(review, [review.distinct], compare)).toBe(
+      false,
+    );
+  }
+  expect(compare).not.toHaveBeenCalled();
 });
 
 test("scoped lead candidates keep separate validation surfaces after an unsupported match", async () => {
