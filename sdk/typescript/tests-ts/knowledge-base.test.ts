@@ -53,12 +53,16 @@ async function document(name: string, contents: string | Uint8Array) {
   return source(await temporaryDirectory(), name, contents);
 }
 
+function docxXml(body: string) {
+  return `<?xml version="1.0"?>\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>\n`;
+}
+
 function docxBody(
   body: string,
   utf16Order?: "LE" | "BE",
   bom = true,
 ): Uint8Array {
-  const xml = `<?xml version="1.0"?>\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>\n`;
+  const xml = docxXml(body);
   const bytes = utf16Order
     ? Buffer.from((bom ? "\uFEFF" : "") + xml, "utf16le")
     : Buffer.from(xml);
@@ -563,9 +567,7 @@ function links(children: string) {
 function noteParts(body: string, footnotes: string, endnotes?: string) {
   const parts: Record<string, Uint8Array> = {
     [documentLinks]: links(noteLink + (endnotes === undefined ? "" : endLink)),
-    "word/document.xml": strToU8(
-      `<w:document ${wordNamespace}><w:body>${body}</w:body></w:document>`,
-    ),
+    "word/document.xml": strToU8(docxXml(body)),
     "word/footnotes.xml": strToU8(
       `<w:footnotes ${wordNamespace}>${footnotes}</w:footnotes>`,
     ),
@@ -635,11 +637,33 @@ test("follows only the DOCX note parts linked to the document", async () => {
   expect(await documents(path)).toEqual(["Body\n"]);
 });
 
+test("reads notes relative to the selected DOCX body", async () => {
+  const parts = noteParts(
+    bodyWithNotes,
+    '<w:footnote w:id="1"><w:p>Stale</w:p></w:footnote>',
+  );
+  parts["_rels/.rels"] = links(docxRelationship("custom/d2.xml"));
+  parts["custom/d2.xml"] = parts["word/document.xml"]!;
+  parts["custom/_rels/d2.xml.rels"] = links(noteLink);
+  parts["custom/footnotes.xml"] = strToU8(
+    `<w:footnotes ${wordNamespace}><w:footnote w:id="1"><w:p>Live</w:p></w:footnote></w:footnotes>`,
+  );
+  const path = await document("notes.docx", zipSync(parts));
+  expect(await documents(path)).toEqual(["Body\n\nLive"]);
+});
+
 test("a damaged or duplicate note part leaves other DOCX text intact", async () => {
   const invalid = noteParts(bodyWithNotes, "<broken>", endnote);
   const path = await document("notes.docx", zipSync(invalid));
   expect(await documents(path)).toEqual(["Body\n\nEnd"]);
   const foot = '<w:footnote w:id="1"><w:p>Foot</w:p></w:footnote>';
+  const duplicateId = noteParts(
+    bodyWithNotes,
+    foot + '<w:footnote w:id="001"><w:p>Stale</w:p></w:footnote>',
+    endnote,
+  );
+  await writeFile(path, zipSync(duplicateId));
+  expect(await documents(path)).toEqual(["Body\n\nEnd"]);
   const parts = noteParts(bodyWithNotes, foot, endnote);
   const archive = Buffer.from(zipSync(parts));
   const name = "word/footnotes.xml";
@@ -670,8 +694,8 @@ test("only a successfully parsed DOCX footnote can reference an endnote", async 
     '<w:tbl><w:tr><w:trPr><w:del/></w:trPr><w:tc><w:p><w:r><w:t>Withdrawn</w:t><w:footnoteReference w:id="8"/></w:r></w:p></w:tc></w:tr></w:tbl>';
   const footnotes =
     "<w:r><w:t>Loose.</w:t></w:r>" +
-    '<w:footnote w:id="1"><w:p><w:r><w:t>Foot.</w:t><w:endnoteReference w:id="2"/></w:r></w:p></w:footnote>' +
     '<w:footnote w:type="normal" w:id="9"><w:p>Second foot.</w:p></w:footnote>' +
+    '<w:footnote w:id="1"><w:p><w:r><w:t>Foot.</w:t><w:endnoteReference w:id="2"/></w:r></w:p></w:footnote>' +
     '<w:footnote w:id="7"><w:p>Field note.</w:p></w:footnote>' +
     '<w:footnote w:id="8"><w:p>Deleted row note.</w:p></w:footnote>';
   const endnotes =
@@ -697,6 +721,14 @@ test("discards DOCX note references with an outer field instruction", async () =
   const parts = noteParts(body, footnotes);
   const path = await document("fields.docx", zipSync(parts));
   expect(await documents(path)).toEqual(["Body\n\nResult"]);
+
+  // An unclosed outer field retains ordinary runs and nested field results.
+  const unclosed = body.replace(
+    '<w:fldChar w:fldCharType="end"/></w:r>',
+    "</w:r>",
+  );
+  await writeFile(path, zipSync(noteParts(unclosed, footnotes)));
+  expect(await documents(path)).toEqual(["Body\n\nInstruction\n\nResult"]);
 });
 
 test("only matching DOCX notes can contribute text and references", async () => {
@@ -771,6 +803,127 @@ test("reads only the DOCX document part and rejects ambiguous or corrupt text", 
   await writeFile(path, archive);
   await expect(documents(path)).rejects.toThrow("Cannot extract text");
 });
+
+function docxRelationship(target: string, mode = "Internal") {
+  return `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="${target}" TargetMode="${mode}"/>`;
+}
+const strictMain =
+  '<Relationship Id="rId2" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="/word/document2.xml"/>';
+const renamedMain = docxRelationship("word/document2.xml");
+
+const defaultPart: Record<string, Uint8Array> = {
+  "word/document.xml": strToU8("<document>default</document>"),
+};
+const guide = docxXml(
+  "<w:p><w:r><w:t>guide</w:t></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden</w:t></w:r></w:p>",
+);
+
+function relatedDocx(children: string, extra = defaultPart) {
+  const xml = `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${children}</Relationships>`;
+  return zipSync({
+    "word/document2.xml": strToU8(guide),
+    "urn:guide.xml": strToU8("<document>colon</document>"),
+    "_rels/.rels": Buffer.from(xml, "utf16le"),
+    ...extra,
+  });
+}
+
+test("selects a renamed DOCX part over the default only when declared", async () => {
+  const other =
+    '<Relationship Id="rId3" Type="urn:other" TargetMode="External" Target="https://example.org/"/>';
+  for (const [child, expected] of [
+    [docxRelationship("./docs/../word/document&#50;.xml"), "guide\n"],
+    [docxRelationship("/WORD/Document2.XML"), "guide\n"],
+    [strictMain, "guide\n"],
+    [docxRelationship("/urn:guide.xml"), "colon"],
+    ["", "default"],
+  ] as const) {
+    const path = await document("guide.docx", relatedDocx(other + child));
+    expect(await documents(path)).toEqual([expected]);
+  }
+});
+
+test("skips withdrawn rows in the selected DOCX document", async () => {
+  const xml = docxXml(
+    '<w:tbl><w:tr><w:trPr><w:del w:id="1"/></w:trPr><w:tc><w:p><w:r><w:t>Revoked</w:t></w:r></w:p></w:tc></w:tr>' +
+      "<w:tr><w:tc><w:p><w:r><w:t>Current</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+  );
+  const path = await document(
+    "guide.docx",
+    relatedDocx(renamedMain, { "word/document2.xml": strToU8(xml) }),
+  );
+  expect(await documents(path)).toEqual(["Current\n"]);
+});
+
+test.each([
+  ["multiple documents", renamedMain + strictMain],
+  ["malformed XML", renamedMain + "<"],
+  ["nested declaration", `<other>${renamedMain}</other>`],
+  [
+    "wrong namespace",
+    `<other:Relationship xmlns:other="urn:other" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document2.xml"/>`,
+  ],
+  ["external mode", docxRelationship("word/document2.xml", "External")],
+  ["URI scheme", docxRelationship("urn:guide.xml")],
+  ["URL", docxRelationship("https://example.org/word/document2.xml")],
+  ["authority", docxRelationship("//example.org/word/document2.xml")],
+  ["root escape", docxRelationship("../word/document2.xml")],
+  ["encoded traversal", docxRelationship("%2e%2e/word/document2.xml")],
+  ["backslash", docxRelationship("word\\document2.xml")],
+  ["fragment", docxRelationship("word/document2.xml#other")],
+  ["missing part", docxRelationship("word/missing.xml")],
+  ["empty target", docxRelationship("")],
+])(
+  "rejects DOCX relationships with %s even with a default part",
+  async (_, child) => {
+    const path = await document("guide.docx", relatedDocx(child));
+    await expect(documents(path)).rejects.toThrow("Cannot extract text");
+  },
+);
+
+test.each([
+  "<metadata>unrelated<document>guide</document></metadata>",
+  '<x:document xmlns:x="urn:other">unrelated</x:document>',
+])("rejects a selected DOCX part with a non-document root: %s", async (xml) => {
+  const path = await document(
+    "guide.docx",
+    relatedDocx(renamedMain, {
+      ...defaultPart,
+      "word/document2.xml": strToU8(xml),
+    }),
+  );
+  await expect(documents(path)).rejects.toThrow("Cannot extract text");
+});
+
+test.each(["_rels/.rels", "word/document2.xml"])(
+  "checks the DOCX part %s for corruption and duplicates",
+  async (name) => {
+    const alias = "x" + name.slice(1);
+    const archive = Buffer.from(
+      relatedDocx(renamedMain, { [alias]: strToU8("other") }),
+    );
+    const path = await document("guide.docx", archive);
+    expect(await documents(path)).toEqual(["guide\n"]);
+
+    // Change the checksum or declared size in the central directory.
+    const central = archive.lastIndexOf(name) - 46;
+    for (const [offset, value] of [
+      [16, 0],
+      [24, 25 * 1024 * 1024 + 1],
+    ] as const) {
+      const modified = Buffer.from(archive);
+      modified.writeUInt32LE(value, central + offset);
+      await writeFile(path, modified);
+      await expect(documents(path)).rejects.toThrow("Cannot extract text");
+    }
+    const aliases = [archive.indexOf(alias), archive.lastIndexOf(alias)];
+    for (const duplicate of [name.toUpperCase(), name]) {
+      for (const offset of aliases) archive.write(duplicate, offset);
+      await writeFile(path, archive);
+      await expect(documents(path)).rejects.toThrow("Cannot extract text");
+    }
+  },
+);
 
 test.each([
   ["load", false, ["load"]],
