@@ -2105,7 +2105,14 @@ For filesystem and approval behavior, see the
 | `CODEX_SECURITY_NO_UPDATE_NOTICE`, `NO_UPDATE_NOTIFIER`                     | Disable interactive update notices.                                                                                  |
 | `CODEX_SECURITY_NPM_REGISTRY`, `npm_config_registry`, `NPM_CONFIG_REGISTRY` | Update registry, in precedence order.                                                                                |
 | `CI`                                                                        | Disable interactive update notices.                                                                                  |
+| `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`                                      | Route HTTPS requests the CLI makes itself, such as advisory downloads. `update` runs npm without these settings.     |
 | `NO_COLOR`, `TERM`                                                          | Disable colored history when `NO_COLOR` is defined or `TERM=dumb`.                                                   |
+
+Node's native proxy handling takes precedence when enabled with
+`--use-env-proxy` or `NODE_USE_ENV_PROXY=1`. Otherwise, the CLI uses
+`HTTPS_PROXY` or falls back to `ALL_PROXY`, honors `NO_PROXY`, and connects
+directly for plain HTTP. Unsupported proxy settings produce a warning and
+allow direct connections. An unreachable proxy causes the request to fail.
 
 Custom Codex executables need thread source attribution for `exec` and
 `app-server` (Codex 0.149.1+). On Windows, use a native `.exe` or `.com`;

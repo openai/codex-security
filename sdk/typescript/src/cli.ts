@@ -240,6 +240,7 @@ import {
 import { prepareStoredImportPublication } from "./stored-findings-publication.js";
 import { detectScannerProvider } from "./scanner-detection.js";
 import { withScannerInput } from "./scanner-import.js";
+import { useEnvironmentProxy } from "./env-proxy.js";
 import { prepareLocalExternalImport } from "./external-findings-import.js";
 import { continuumRowErrors } from "./private-finding-import.js";
 import {
@@ -3778,6 +3779,7 @@ function handleDisconnectedResize(error: NodeJS.ErrnoException): void {
 export async function runCli(
   argv: readonly string[] = process.argv.slice(2),
 ): Promise<number> {
+  await useEnvironmentProxy();
   let signInInterrupted = false;
   const exitCode = await main(
     argv,
