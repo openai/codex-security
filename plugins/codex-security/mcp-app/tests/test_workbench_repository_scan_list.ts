@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  renameSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { bundledWorkbench } from "./support/commands.ts";
@@ -53,16 +59,23 @@ test(
     await compare(alias, { preferWorktree: true, limit: 1 }, [main]);
     await compare(linked, { preferWorktree: true }, [other, main]);
     await compare(subdir, { preferWorktree: true }, [main, other]);
-    renameSync(linked, linked + "-moved");
-    await compare(linked, { preferWorktree: true }, [other]);
-    await compare(targetPath, { preferWorktree: true }, [main, other]);
-    renameSync(linked + "-moved", linked);
 
     const component = join(linked, "src");
     mkdirSync(component);
     writeFileSync(join(component, "file.ts"), "export {};");
     const nested = await start(component, "2099-03-01T00:00:00Z");
     await compare(subdir, { preferWorktree: true }, [nested]);
+
+    renameSync(linked, linked + "-moved");
+    const [missing] = await compare(linked, { preferWorktree: true }, [other]);
+    assert.equal(missing.inCurrentWorktree, false);
+    await compare(targetPath, { preferWorktree: true }, [main, other]);
+    symlinkSync(targetPath, linked);
+    await compare(targetPath, { preferWorktree: true }, [main, other]);
+    const [sibling] = await compare(subdir, { preferWorktree: true }, [nested]);
+    assert.equal(sibling.inCurrentWorktree, false);
+    unlinkSync(linked);
+    renameSync(linked + "-moved", linked);
 
     // A checkout can expose a real system executable through a local link.
     symlinkSync(gitPath, join(linked, "git"));

@@ -14,7 +14,7 @@ import {
   mustNotInitializeCodex,
 } from "./cli-fixtures.js";
 import { expectCliExit } from "./support/cli-expect.js";
-import { createCliTest, failingOutput } from "./support/cli-run.js";
+import { failingOutput } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
 import { writeJsonLines } from "./support/json.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -89,13 +89,15 @@ async function history(root: string, status = "failed") {
 }
 
 describe("scan navigation", () => {
-  test.each(["patch", "verify-fix", "publish scan"])(
-    "%s --scan latest refuses to fall back to a sibling worktree",
+  test.each([
+    "patch --scan latest",
+    "verify-fix --scan latest",
+    "publish scan --scan latest --to linear --linear-team EXAMPLE --dry-run",
+    "export",
+    "export --scan latest",
+  ])(
+    "%s refuses to fall back to a scan from a sibling worktree",
     async (command) => {
-      const cli = createCliTest(main);
-      const args = [...command.split(" "), "--scan", "latest"];
-      if (command === "publish scan")
-        args.push("--to", "linear", "--linear-team", "EXAMPLE", "--dry-run");
       const requests: string[][] = [];
       const deps = dependencies({
         onWorkbench: (args) => {
@@ -103,10 +105,11 @@ describe("scan navigation", () => {
           return { scans: [{ scanId: latestId, inCurrentWorktree: false }] };
         },
       });
-      expect(await cli.runCli(args, deps)).toBe(2);
+      const cli = await expectCliExit(2, command.split(" "), deps);
+      expect(cli.stdout).toBe("");
       expect(requests.map(([name]) => name)).toEqual(["list-scans"]);
       expect(requests[0]).toContain("--prefer-worktree");
-      expect(cli.stderr.text()).toContain(`--scan ${latestId}`);
+      expect(cli.stderr).toContain(`--scan ${latestId}`);
     },
   );
 

@@ -1,9 +1,8 @@
 import * as lists from "./collection-filters";
 import { z } from "zod";
-import { lstatSync } from "node:fs";
-import { isAbsolute, sep } from "node:path";
+import { existsSync, lstatSync } from "node:fs";
+import { isAbsolute, resolve, sep } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { sameFile } from "../helpers/inventory-paths";
 import { decodedRows } from "./sqlite-rows";
 import { repositoryScopeReader } from "./repository-scope";
 import { resolvedPathText } from "../helpers/helper-files";
@@ -144,20 +143,6 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     order = `scan_folder(CAST(scans.target_path AS BLOB)) ${direction}, ${order}`;
   }
 
-  let worktreeColumn = "";
-  if (scope && request.preferWorktree) {
-    const cache = new Map<string, number>();
-    database.function("in_worktree", (value) => {
-      const target = decoder.decode(value as Uint8Array);
-      if (!cache.has(target))
-        cache.set(target, Number(sameFile(scope.path, target)));
-      return cache.get(target)!;
-    });
-    worktreeColumn =
-      ", in_worktree(CAST(scans.target_path AS BLOB)) AS in_current_worktree";
-    order = "in_current_worktree DESC, " + order;
-  }
-
   // Count and select from the same snapshot, even if a scan changes status.
   const offset = request.offset ?? 0;
   const total =
@@ -167,6 +152,21 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
           database.prepare(`SELECT COUNT(*) AS total ${from}`).get(...values)!
             .total,
         );
+  let worktreeColumn = "";
+  if (scope && request.preferWorktree) {
+    // Compare the recorded target with the verified checkout. Following a
+    // sibling's old path could resolve a new symlink into this worktree.
+    const { checkout } = scope;
+    if (checkout) {
+      worktreeColumn = ", scans.target_path = ? AS in_current_worktree";
+      values.unshift(resolve(checkout.root, checkout.relative));
+    } else {
+      // Without Git, scope only includes this directory's own scans.
+      worktreeColumn = ", ? AS in_current_worktree";
+      values.unshift(Number(existsSync(scope.path)));
+    }
+    order = "in_current_worktree DESC, " + order;
+  }
   if (limit !== undefined) values.push(limit, offset);
   const select =
     database.prepare(`SELECT ${scanSummaryColumns}${worktreeColumn} ${from} ORDER BY ${order}, scans.id ${completed ? "DESC" : "ASC"}
