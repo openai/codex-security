@@ -61,6 +61,50 @@ test("replaying a partial cache count preserves the stronger lower bound", () =>
   assert.equal(restored.usage.cacheWriteInputTokens, 15);
 });
 
+test("a missing worker receipt retains the saved cache writes by role", () => {
+  const measured = (second: number, writes: number) => ({
+    ...scoped(["owner", "worker"], second, 250),
+    cacheWriteInputTokens: writes,
+    cacheWriteInputTokensReported: false,
+    byRole: {
+      parent: { threadCount: 1, ...counts(100) },
+      workers: {
+        threadCount: 1,
+        ...counts(150),
+        cacheWriteInputTokens: writes,
+        cacheWriteInputTokensReported: false,
+      },
+    },
+  });
+  const initial = measured(1, 15);
+  initial.coverageScope.push("worker-attempt:first");
+  initial.coverageScope.reverse();
+  const replay = { usage: measured(2, 0) };
+  const saved = merge({ usage: initial }, replay);
+  assert.equal(saved.usage.coverage, "partial");
+  assert.deepEqual(saved.usage.warnings, ["usage_scope_incomplete"]);
+  assert.deepEqual(saved.usage.byRole, initial.byRole);
+  assert.deepEqual(merge(parseScanCost(encodeScanCost(saved)), replay), saved);
+  // An exact receipt, even an explicit zero, is stronger than an omission.
+  for (const writes of [0, 15]) {
+    const exact = measured(1, writes);
+    exact.cacheWriteInputTokensReported =
+      exact.byRole.workers.cacheWriteInputTokensReported = true;
+    const retained = merge({ usage: exact }, replay);
+    assert.deepEqual(retained.usage.byRole, exact.byRole);
+    const changed = measured(3, 0);
+    changed.cachedInputTokens = changed.byRole.workers.cachedInputTokens = 1;
+    assert.ok(!("byRole" in merge({ usage: exact }, { usage: changed }).usage));
+  }
+  const shifted = measured(3, 0);
+  Object.assign(shifted.byRole.parent, counts(200));
+  Object.assign(shifted.byRole.workers, counts(50));
+  assert.ok(!("byRole" in merge(saved, { usage: shifted }).usage));
+  const other = measured(3, 0);
+  other.coverageScope = ["thread:owner", "thread:other"];
+  assert.ok(!("byRole" in merge(saved, { usage: other }).usage));
+});
+
 for (const [input, output, roles] of [
   [21, 8, true],
   [37, 8, true],

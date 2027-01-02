@@ -85,6 +85,12 @@ function mergeCoverage(previous: Fields, observed: Fields): Fields {
 const total = (value: Fields) =>
   "totalTokens" in value ? count(value.totalTokens) : -1;
 
+function sameUsage(a: Fields, b: Fields) {
+  return tokenFields.every(
+    (key) => key === "cacheWriteInputTokens" || a[key] === b[key],
+  );
+}
+
 export function compareTokenQuality(a: Fields, b: Fields) {
   const quality =
     total(a) - total(b) ||
@@ -93,12 +99,41 @@ export function compareTokenQuality(a: Fields, b: Fields) {
   if (quality || a.cacheWriteInputTokensReported !== false) return quality;
   // Partial counts for the same usage are lower bounds. If another counter
   // changed, let the timestamps resolve the correction instead.
-  const sameUsage = tokenFields.every(
-    (key) => key === "cacheWriteInputTokens" || a[key] === b[key],
-  );
-  return sameUsage
+  return sameUsage(a, b)
     ? count(a.cacheWriteInputTokens) - count(b.cacheWriteInputTokens)
     : 0;
+}
+
+// A missing receipt can weaken a write count without changing which
+// tokens belong to each role. A matching scan total alone cannot prove that.
+function retainedRoles(selected: Fields, coverage: Fields) {
+  const saved = selected.byRole;
+  const latest = coverage.byRole;
+  if (
+    !isRecord(saved) ||
+    !isRecord(latest) ||
+    !selected.coverageScope ||
+    !coverage.coverageScope ||
+    !isDeepStrictEqual(
+      new Set(strings(selected.coverageScope)),
+      new Set(strings(coverage.coverageScope)),
+    )
+  )
+    return;
+  for (const role of ["parent", "workers"]) {
+    const a = saved[role];
+    const b = latest[role];
+    if (isDeepStrictEqual(a, b)) continue;
+    if (
+      !isRecord(a) ||
+      !isRecord(b) ||
+      a.threadCount !== b.threadCount ||
+      !sameUsage(a, b) ||
+      compareTokenQuality(a, b) <= 0
+    )
+      return;
+  }
+  return saved;
 }
 
 // Rank the subtotal independently of coverage. A fresh read of an older
@@ -194,13 +229,17 @@ export function mergeScanUsageFields(
       "warnings",
       "observedAt",
       "completion",
-      "byRole",
     ]) {
       if (field in coverage) usage[field] = coverage[field];
       else delete usage[field];
     }
-    if (tokenFields.some((key) => usage[key] !== coverage[key]))
-      delete usage.byRole;
+    const roles =
+      retainedRoles(selected, coverage) ??
+      (tokenFields.every((key) => usage[key] === coverage[key])
+        ? coverage.byRole
+        : undefined);
+    if (roles) usage.byRole = roles;
+    else delete usage.byRole;
   }
 
   const limits = new Map<string, Fields>();
