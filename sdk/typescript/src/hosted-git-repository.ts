@@ -2,16 +2,23 @@ import { isIPv4 } from "node:net";
 import {
   type ExternalImportTarget,
   cloudRepositoryUrlKey,
-  repositoryUrlKey,
+  repositoryAddressKey,
 } from "./external-import-contract.js";
 import { isGitHubCloudHost } from "./git-remote.js";
 import {
   gitPathToHttpPath,
+  gitServiceHostname,
   gitTransportBytes,
+  isPublicGitHost,
   httpPathSegment,
 } from "./repository-origin.js";
 
-export { gitPathToHttpPath, gitTransportBytes };
+export {
+  gitPathToHttpPath,
+  gitServiceHostname,
+  gitTransportBytes,
+  isPublicGitHost,
+};
 
 // Git treats a colon followed by "//" as the start of a URL transport.
 const scpRemote = /^(?:([^@/:\s?#]+)@)?(\[[^\]]+\]|[^@/:\s?#]+):(?!\/\/)(.+)$/u;
@@ -55,17 +62,6 @@ function sshAuthority(host: string): URL | null {
   if (!bracketed || bracketed[1]!.endsWith(":")) return null;
   const [, name, port] = bracketed;
   return parse(name + (port ? `:${port}` : ""));
-}
-
-/** Ignore the optional DNS root dot for provider classification only. */
-export function gitServiceHostname(hostname: string): string {
-  return hostname.replace(/\.$/u, "");
-}
-
-export function isPublicGitHost(host: string): boolean {
-  return (
-    isGitHubCloudHost(host) || host === "gitlab.com" || host === "bitbucket.org"
-  );
 }
 
 /** Public SSH-over-443 hosts share the HTTPS hostname after the first DNS label. */
@@ -212,10 +208,7 @@ export function hostedRepositoryUrlKey(
   if (service !== host && isGitHubCloudHost(service))
     return cloudRepositoryUrlKey(url);
   // An arbitrary Git server can serve different repositories at /repo and /repo.git.
-  const key = repositoryUrlKey(url);
-  return !knownGitSuffix && !isPublicGitHost(service) && /\.git\/?$/u.test(url)
-    ? key + ".git"
-    : key;
+  return repositoryAddressKey(url, knownGitSuffix || isPublicGitHost(service));
 }
 
 /** The Git HTTP Host and TLS server name can differ from the web URL's parsed IP literal. */
@@ -227,6 +220,23 @@ export function ambiguousGitIpHost(url: string): boolean {
     .slice(authority.lastIndexOf("@") + 1)
     .replace(/:\d*$/u, "");
   return rawHost.toLowerCase() !== host;
+}
+
+export function invalidGitHttpRemote(url: string) {
+  const userinfo = /^https?:\/\/([^/?#]*)@/iu.exec(url)?.[1] ?? "";
+  // Git passes raw URL paths to its HTTP transport. Do not turn backslashes,
+  // controls or an encoded traversal into a match via web URL serialization.
+  return (
+    !/^https?:\/\//iu.test(url) ||
+    /[\\\x00-\x20\x7f?#]/u.test(url) ||
+    // libcurl accepts encoded userinfo but rejects multiple literal authority delimiters.
+    userinfo.includes("@") ||
+    // Git rejects a decoded line feed in credentials and libcurl rejects a NUL in usernames.
+    /%0a/iu.test(userinfo) ||
+    /^[^:]*%00/u.test(userinfo) ||
+    ambiguousGitIpHost(url) ||
+    ambiguousHostedHttpPath(url)
+  );
 }
 
 /** Match a Git checkout to an independently selected hosted repository. */
@@ -241,21 +251,7 @@ export function hostedRepositoryMatches(
     source.url,
     github || source.platform === "gitlab",
   );
-  const userinfo = /^https?:\/\/([^/?#]*)@/iu.exec(url)?.[1] ?? "";
-  // Git passes raw URL paths to its HTTP transport. Do not turn backslashes,
-  // controls or an encoded traversal into a match via web URL serialization.
-  if (
-    !/^https?:\/\//iu.test(url) ||
-    /[\\\x00-\x20\x7f?#]/u.test(url) ||
-    // libcurl accepts encoded userinfo but rejects multiple literal authority delimiters.
-    userinfo.includes("@") ||
-    // Git rejects a decoded line feed in credentials and libcurl rejects a NUL in usernames.
-    /%0a/iu.test(userinfo) ||
-    /^[^:]*%00/u.test(userinfo) ||
-    ambiguousGitIpHost(url) ||
-    ambiguousHostedHttpPath(url)
-  )
-    return false;
+  if (invalidGitHttpRemote(url)) return false;
   // The local checkout's credentials and default HTTP port don't change the server path.
   const key = (value: string) =>
     hostedRepositoryUrlKey(

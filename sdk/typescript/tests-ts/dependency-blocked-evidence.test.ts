@@ -334,7 +334,8 @@ test("a validated block stops the advisory even when the investigator returns a 
   });
   let calls = 0;
   let receiptId: string | undefined;
-  const execution = runReviewedDependencyCheck(
+  let agentAborted = false;
+  const result = await runReviewedDependencyCheck(
     {
       directory: dir.path,
       subject: "CVE-2099-1000",
@@ -363,12 +364,12 @@ test("a validated block stops the advisory even when the investigator returns a 
         ).toThrow();
         expect(req.signal.aborted).toBe(false);
         req.abortInvestigation!(startupRequest(id), "root");
-        expect(req.signal.aborted).toBe(true);
+        agentAborted = req.signal.aborted;
         return JSON.stringify({ uses: [], limitations: [] });
       },
     },
   );
-  const result = await execution;
+  expect(agentAborted).toBe(true);
   expect(receiptId).toBeDefined();
   expect(result.vulnerabilities[0]).toMatchObject({
     id: "CVE-2099-1000",

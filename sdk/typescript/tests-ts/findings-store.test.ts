@@ -11,11 +11,9 @@ import { LocalDeduplication } from "../src/deduplication/local.js";
 import { SqliteFindingsStore } from "../src/server/sqlite-store.js";
 import type { EmbeddedFinding } from "../src/server/storage.js";
 import { legacyFindings } from "./plugin-root.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-import { createApiTestFixtures } from "./support/temporary-directories.js";
-
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("findings-store-");
+const temporaryDirectory = useTestDirectory(afterEach, "findings-store-");
 const example = (await legacyFindings()).findings[0]!;
 const page = { limit: 50, offset: 0 };
 const all = { allRepositories: true } as const;
@@ -43,8 +41,6 @@ function embedded(
 ): EmbeddedFinding {
   return { finding: finding(index), embedding: { model, vector } };
 }
-
-afterEach(cleanup);
 
 async function fixture() {
   const directory = await temporaryDirectory();
@@ -106,20 +102,6 @@ function group(groupId: string, ...findingIds: string[]) {
   return { groupId, findingIds, createdAt: "now" };
 }
 
-test.each([
-  { name: "missing", groups: [] },
-  { name: "unrelated", groups: [group("1", "c", "d")] },
-  { name: "repeated member", groups: [group("1", "a", "b", "a")] },
-  { name: "extra", groups: [group("1", "a", "b"), group("2", "c", "d")] },
-])("rejects $name dedupe group acknowledgments", async ({ groups }) => {
-  const { store } = await fixture();
-  using reply = spyOn(runtime, "runWorkbench");
-  reply.mockResolvedValueOnce({ groups: [...groups] });
-  await expect(store.storeDedupeGroups([["a", "b"]])).rejects.toThrow(
-    /Invalid findings database reply/,
-  );
-});
-
 test("dedupe group acknowledgments preserve group boundaries and the submitted members", async () => {
   const { store } = await fixture();
   using reply = spyOn(runtime, "runWorkbench");
@@ -135,6 +117,11 @@ test("dedupe group acknowledgments preserve group boundaries and the submitted m
   requested[0]!.push("changed");
   expect(await pending).toEqual([second, first]);
   for (const groups of [
+    [],
+    [first],
+    [first, group("2", "x", "y")],
+    [first, group("2", "c", "d", "c")],
+    [first, second, group("3", "x", "y")],
     [first, first],
     [group("1", "a", "c"), group("2", "b", "d")],
   ]) {
@@ -343,12 +330,11 @@ test("top 50 ties are stable across shared repository memberships", async () => 
 
 test("migrates existing complete scan findings and invalidates stale embeddings on CLI updates", async () => {
   const { store, environment } = await fixture();
-  const original = finding();
+  const entry = embedded(1);
+  const original = entry.finding;
   const indexFinding = await seedLegacyFinding(environment, original);
   await store.initialize();
-  expect((await store.list({ limit: 50, offset: 0 })).findings).toEqual([
-    original,
-  ]);
+  expect((await store.list(page)).findings).toEqual([original]);
   // macOS SQLite needs a writable handle to open the migrated WAL database.
   using db = new Database(databaseFile(environment));
   const repositories = db.query(
@@ -357,9 +343,7 @@ test("migrates existing complete scan findings and invalidates stale embeddings 
   expect(repositories.values()).toEqual([
     ["repository-history", original.findingId],
   ]);
-  await store.insert([
-    { finding: original, embedding: { model: "synthetic", vector: [1, 0] } },
-  ]);
+  await store.insert([entry]);
 
   const embeddings = db.query("SELECT finding_id FROM finding_embeddings");
   indexFinding(original);
@@ -368,13 +352,9 @@ test("migrates existing complete scan findings and invalidates stale embeddings 
   indexFinding(changed);
   expect(embeddings.values()).toEqual([]);
   await expect(
-    store.findPotentialDuplicates(original.findingId, {
-      allRepositories: true,
-    }),
+    store.findPotentialDuplicates(original.findingId, all),
   ).rejects.toMatchObject({ code: "finding_not_indexed" });
-  expect((await store.list({ limit: 50, offset: 0 })).findings).toEqual([
-    changed,
-  ]);
+  expect((await store.list(page)).findings).toEqual([changed]);
   indexFinding(finding(2));
   expect(repositories.values()).toEqual([
     ["repository-history", original.findingId],
