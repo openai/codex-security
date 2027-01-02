@@ -1044,9 +1044,26 @@ test("a saved batch publishes the reviewed patch and reports unconfirmed and con
   expect(drafts).toHaveLength(2);
 });
 
-test("the earlier winner is applied at its reassessed score", async () => {
+test("the earlier winner is applied at its reassessed score and keeps its Latin-1 bytes", async () => {
   const f = await fixture();
   f.script.scores = [8, 6, 7];
+  const path = join(f.repository, "legacy.c");
+  // Only the later diff includes the non-UTF-8 comment in its context.
+  const legacy = (comment: string, size: number) =>
+    Buffer.from(
+      `// ${comment}\n${"\n".repeat(9)}int size = ${size};\n`,
+      "latin1",
+    );
+  await writeFile(path, legacy("Grüße", -1));
+  git(f.repository, "add", "legacy.c");
+  git(f.repository, "commit", "-qm", "Add a Latin-1 file");
+  const winner = legacy("Grüße", 0);
+  const rounds = [winner, legacy("Grüße in Bytes", 0)];
+  const apply = f.script.apply.bind(f.script);
+  f.script.apply = async (directory) => {
+    await apply(directory);
+    await writeFile(join(directory, "legacy.c"), rounds.shift()!);
+  };
   const { result, exitCode, stderr } = await f.cli(
     [...serial, "--max-rounds", "2"],
     { environment: { ...f.environment, NO_COLOR: "1" } },
@@ -1059,40 +1076,11 @@ test("the earlier winner is applied at its reassessed score", async () => {
     score: 7,
   });
   expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 1\n");
+  expect(await readFile(path)).toEqual(winner);
   expect(stderr).toContain("8/10   Revise");
   expect(stderr).toMatch(/Round 1\/2.*7\/10.*Selected/u);
   expect(stderr).toContain("APPLIED · 7/10 · Round 1 of 2");
   expect(f.turns).toHaveLength(11);
-});
-
-test("an earlier winner keeps the bytes of a Latin-1 file that a later round also edited", async () => {
-  const f = await fixture();
-  const path = join(f.repository, "legacy.c");
-  const legacy = (comment: string, size: string) =>
-    Buffer.from(
-      `// ${comment}\n${"\n".repeat(9)}int size = ${size};\n`,
-      "latin1",
-    );
-  await writeFile(path, legacy("Gr\xf6\xdfe", "-1"));
-  git(f.repository, "add", ".");
-  git(f.repository, "commit", "-qm", "Add a Latin-1 file");
-  const rounds = [
-    legacy("Gr\xf6\xdfe", "0"),
-    legacy("Gr\xf6\xdfe in Bytes", "0"),
-  ];
-  f.script.scores = [8, 6, 7];
-  f.script.apply = async (directory) => {
-    await writeFile(join(directory, "value"), "fix\n");
-    await writeFile(join(directory, "legacy.c"), rounds.shift()!);
-  };
-  const { result, exitCode, stderr } = await f.cli([
-    ...serial,
-    "--max-rounds",
-    "2",
-  ]);
-  expect(exitCode, stderr).toBe(0);
-  expect(result.patches[0]).toMatchObject({ acceptedRound: 1, rounds: 2 });
-  expect(await readFile(path)).toEqual(legacy("Gr\xf6\xdfe", "0"));
 });
 
 test("a policy stop during the second judgment cannot apply the provisional first patch", async () => {

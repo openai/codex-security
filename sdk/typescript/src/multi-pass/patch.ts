@@ -239,15 +239,12 @@ export async function applyMultiPassWinner(
   // A binary hunk has no CRLF context, so worktree-only git apply can
   // normalize its preimage and reject it. Let Git render the verified trees
   // directly to a private file, keeping non-UTF-8 text out of JS strings.
-  const patchPath = output.patch.includes("\nGIT binary patch\n")
-    ? await worktree([
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "candidate.patch",
-      ])
-    : undefined;
-  if (patchPath)
+  const input = output.patch.includes("\nGIT binary patch\n")
+    ? undefined
+    : output.patch;
+  if (input === undefined) {
+    const directory = await worktree(["rev-parse", "--absolute-git-dir"]);
+    const patchPath = join(directory, "candidate.patch");
     await worktree([
       "diff",
       "--binary",
@@ -259,9 +256,10 @@ export async function applyMultiPassWinner(
       after,
       "--",
     ]);
+    apply.push("--", patchPath);
+  }
   signal.throwIfAborted();
-  if (patchPath) await worktree([...apply, "--", patchPath]);
-  else await worktree([...apply, "-"], output.patch);
+  await worktree(apply, input);
   onApplied();
   if (
     !(await unchanged(after)) ||
