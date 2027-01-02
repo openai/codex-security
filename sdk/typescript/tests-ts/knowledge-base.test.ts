@@ -53,12 +53,16 @@ async function document(name: string, contents: string | Uint8Array) {
   return source(await temporaryDirectory(), name, contents);
 }
 
+function docxXml(body: string) {
+  return `<?xml version="1.0"?>\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>\n`;
+}
+
 function docxBody(
   body: string,
   utf16Order?: "LE" | "BE",
   bom = true,
 ): Uint8Array {
-  const xml = `<?xml version="1.0"?>\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>\n`;
+  const xml = docxXml(body);
   const bytes = utf16Order
     ? Buffer.from((bom ? "\uFEFF" : "") + xml, "utf16le")
     : Buffer.from(xml);
@@ -612,18 +616,19 @@ function docxRelationship(target: string, mode = "Internal") {
 }
 const strictMain =
   '<Relationship Id="rId2" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="/word/document2.xml"/>';
-const defaultPart = {
+const renamedMain = docxRelationship("word/document2.xml");
+
+const defaultPart: Record<string, Uint8Array> = {
   "word/document.xml": strToU8("<document>default</document>"),
 };
+const guide = docxXml(
+  "<w:p><w:r><w:t>guide</w:t></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden</w:t></w:r></w:p>",
+);
 
-function relatedDocx(children: string, extra: Record<string, Uint8Array>) {
+function relatedDocx(children: string, extra = defaultPart) {
   const xml = `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${children}</Relationships>`;
   return zipSync({
-    "word/document2.xml": strToU8(
-      '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
-        "<w:p><w:r><w:t>guide</w:t></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden</w:t></w:r></w:p>" +
-        "</w:body></w:document>",
-    ),
+    "word/document2.xml": strToU8(guide),
     "_rels/.rels": Buffer.from(xml, "utf16le"),
     ...extra,
   });
@@ -638,27 +643,19 @@ test("selects a renamed DOCX part over the default only when declared", async ()
     [strictMain, "guide\n"],
     ["", "default"],
   ] as const) {
-    const path = await document(
-      "guide.docx",
-      relatedDocx(other + child, defaultPart),
-    );
+    const path = await document("guide.docx", relatedDocx(other + child));
     expect(await documents(path)).toEqual([expected]);
   }
 });
 
-const renamedMain = docxRelationship("word/document2.xml");
 test("skips withdrawn rows in the selected DOCX document", async () => {
-  const xml =
-    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>' +
-    '<w:tr><w:trPr><w:del w:id="1"/></w:trPr><w:tc><w:p><w:r><w:t>Revoked</w:t></w:r></w:p></w:tc></w:tr>' +
-    "<w:tr><w:tc><w:p><w:r><w:t>Current</w:t></w:r></w:p></w:tc></w:tr>" +
-    "</w:tbl></w:body></w:document>";
+  const xml = docxXml(
+    '<w:tbl><w:tr><w:trPr><w:del w:id="1"/></w:trPr><w:tc><w:p><w:r><w:t>Revoked</w:t></w:r></w:p></w:tc></w:tr>' +
+      "<w:tr><w:tc><w:p><w:r><w:t>Current</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+  );
   const path = await document(
     "guide.docx",
-    relatedDocx(renamedMain, {
-      ...defaultPart,
-      "word/document2.xml": strToU8(xml),
-    }),
+    relatedDocx(renamedMain, { "word/document2.xml": strToU8(xml) }),
   );
   expect(await documents(path)).toEqual(["Current\n"]);
 });
@@ -683,7 +680,7 @@ test.each([
 ])(
   "rejects DOCX relationships with %s even with a default part",
   async (_, child) => {
-    const path = await document("guide.docx", relatedDocx(child, defaultPart));
+    const path = await document("guide.docx", relatedDocx(child));
     await expect(documents(path)).rejects.toThrow("Cannot extract text");
   },
 );

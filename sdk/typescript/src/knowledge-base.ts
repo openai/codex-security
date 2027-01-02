@@ -369,21 +369,21 @@ const DOCX_DOCUMENT_RELATIONSHIPS = new Set([
 function docxDocumentPart(xml: string | undefined): string | undefined {
   if (xml === undefined) return;
   const parser = new SaxesParser({ xmlns: true });
+  const elements = ["Relationships", "Relationship"];
   let depth = 0;
   let part: string | undefined;
   parser.on("doctype", () => {
     throw new Error("Unexpected DOCTYPE in DOCX relationships.");
   });
   parser.on("opentag", ({ uri, local, attributes }) => {
-    depth++;
     if (
       uri !== "http://schemas.openxmlformats.org/package/2006/relationships" ||
-      depth > 2 ||
-      local !== (depth === 1 ? "Relationships" : "Relationship")
+      local !== elements[depth]
     )
       throw new Error("Malformed DOCX relationships.");
+    depth++;
     if (
-      depth === 1 ||
+      local === "Relationships" ||
       !DOCX_DOCUMENT_RELATIONSHIPS.has(attributes["Type"]?.value ?? "")
     )
       return;
@@ -415,7 +415,6 @@ function docxPartKey(name: string): string {
 }
 
 async function readDocxPart(
-  path: string,
   bytes: Buffer,
   name: string,
   signal?: AbortSignal,
@@ -435,13 +434,13 @@ async function readDocxPart(
     if (!part) return undefined;
     // yauzl checks the actual streamed size against the bounded declaration.
     const stream = await zip.openReadStreamPromise(part);
-    const contents = await buffer(
+    const document = await buffer(
       signal ? addAbortSignal(signal, stream) : stream,
     );
     signal?.throwIfAborted();
-    if (crc32(contents) !== part.crc32)
+    if (crc32(document) !== part.crc32)
       throw new Error(`Invalid ${name} checksum.`);
-    return decodeText(path, contents, xmlEncoding(contents));
+    return decodeText(name, document, xmlEncoding(document));
   } finally {
     zip.close();
   }
@@ -454,14 +453,9 @@ async function extractDocx(
 ): Promise<string> {
   try {
     // Scan twice so we don't retain every ZIP entry while looking for _rels.
-    const relationships = await readDocxPart(
-      path,
-      bytes,
-      "_rels/.rels",
-      signal,
-    );
+    const relationships = await readDocxPart(bytes, "_rels/.rels", signal);
     const name = docxDocumentPart(relationships) ?? "word/document.xml";
-    const xml = await readDocxPart(path, bytes, name, signal);
+    const xml = await readDocxPart(bytes, name, signal);
     if (xml === undefined) throw new Error(`Missing ${name}.`);
     // A text box starts a story. Field markers cannot cross story boundaries.
     const scopes: (

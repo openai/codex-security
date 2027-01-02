@@ -1018,15 +1018,13 @@ canonical paths for shared documents and prompt files.
 
 Save scan, validation, and post-scan prompt files as UTF-8.
 
-For DOCX files, put guidance in the main document body. The loader follows the
-internal `officeDocument` relationship in `_rels/.rels`, so the body can have
-a name such as `word/document2.xml`. If the file or that relationship is
-absent, the loader uses `word/document.xml`. It rejects ambiguous, external
-or invalid document references and missing targets. The relationships file
-and the selected document must each be unique in the archive, have a valid
-checksum and be at most 25 MiB uncompressed. Upper and lower case ASCII letters
-count as the same in these names. The loader reads UTF-8 and UTF-16 XML in the
-selected document and preserves ordinary and positional tabs between words.
+For DOCX files, the loader reads the main body selected by the internal
+`officeDocument` relationship in `_rels/.rels` (for example, `word/document2.xml`).
+If `_rels/.rels` or that link is absent, it uses `word/document.xml`.
+It rejects ambiguous, external, invalid or missing targets. Parts it reads
+need a unique name (ignoring ASCII case), a valid checksum and at most
+25 MiB of uncompressed data. The loader reads UTF-8 and UTF-16 XML and
+preserves ordinary and positional tabs between words.
 It skips deleted table rows and runs marked hidden directly (`w:vanish`).
 Text hidden through a style can still appear. A document with no extractable
 text is rejected.
