@@ -539,13 +539,13 @@ function observedUsage(input: number, percent: number | null, at: string) {
 const firstUsage = observedUsage(42, 5, "2026-07-26T12:00:00.000Z");
 const finalUsage = observedUsage(5000, 50, "2026-07-26T12:01:00.000Z");
 
-test.each(["shorter", "equal", "longer"])(
+test.each(["shorter", "equal", "longer", "ambiguous"] as const)(
   "a reassigned %s rollout cannot contribute usage, progress or raw events",
-  async (size) => {
+  async (scenario) => {
     const home = await codexHome();
     const meta = (id: string) => ({ type: "session_meta", payload: { id } });
     const rows = [meta(scanThreadId), firstUsage];
-    await writeRollout(home, scanThreadId, rows);
+    const path = await writeRollout(home, scanThreadId, rows);
     const events: unknown[] = [];
     const updates: ScanProgress[] = [];
     const tracker = startCostTracker(home, {
@@ -553,12 +553,16 @@ test.each(["shorter", "equal", "longer"])(
       onProgress: (update) => updates.push(update),
     });
     await tracker.refresh();
-    // Same inode and header length. A replacement need not grow the file.
-    await writeRollout(home, scanThreadId, [
-      meta("else-thread"),
-      ...(size === "shorter" ? [] : [firstUsage]),
-      ...(size === "longer" ? [progressMessage(8), finalUsage] : []),
-    ]);
+    // The same inode can acquire a new owner without growing.
+    const other = meta("else-thread");
+    const replacement = {
+      shorter: jsonLines([other]),
+      equal: jsonLines([other, firstUsage]),
+      longer: jsonLines([other, firstUsage, progressMessage(8), finalUsage]),
+      ambiguous:
+        '{"type":"session_meta","payload":{"id":"else","id":"scan-thread"}}',
+    };
+    await writeFile(path, replacement[scenario] + "\n");
     const { measurement } = await tracker.stop();
     expect(measurement.usage?.input_tokens).toBe(42);
     expect(measurement.coverage).toBe("partial");
