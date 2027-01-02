@@ -205,41 +205,42 @@ async function ownsPythonSource(
   { path: local, repository, excludePaths = [], prefix = "" }: SourceFile,
   requireRecord = false,
 ) {
-  const installations = pin.locations
-    .filter((path) => path.startsWith(prefix))
-    .map(pythonInstallation);
-  // A standalone egg cannot override a file list at the same site.
-  const directorySites = new Set(
-    installations.filter((i) => i.directory).map((i) => i.site),
-  );
-  for (const { site, directory } of installations) {
-    if (!directory && directorySites.has(site)) continue;
+  // Only fall back to a package directory or module if the site has no
+  // RECORD. Stale egg metadata can appear before or after a wheel.
+  const byName = new Map<string, boolean>();
+  for (const metadata of pin.locations) {
+    if (!metadata.startsWith(prefix)) continue;
+    const { site, directory } = pythonInstallation(metadata);
     if (pin.roots && !pin.roots.includes(site)) continue;
     if (!isWithin(site, local)) continue;
     const file = posix.relative(site, local);
-    if (directory) {
-      if (isWithin(directory, local)) continue;
-      const record = posix.join(directory, "RECORD");
-      if (excludePaths.some((path) => isWithin(path, record))) continue;
-      try {
-        const csv = await readRegularInputFile(
-          join(repository, record.slice(prefix.length)),
-          repository,
-        );
-        const rows = Papa.parse<string[]>(csv, { delimiter: "," });
-        if (!rows.errors.length && rows.data.some(([path]) => path === file))
-          return true;
-        continue;
-      } catch (error) {
-        if (nodeErrorCode(error) !== "ENOENT") continue;
-      }
+    if (!requireRecord && !byName.has(site)) {
+      const name = /^([^/]+)(?:\/|\.py$)/u.exec(file)?.[1];
+      byName.set(site, !!name && pythonName(name) === pythonName(pin.name));
     }
-    if (requireRecord) continue;
-    // Without a file list only trust a direct name match.
-    const name = file.split("/")[0]!.replace(/\.py$/u, "");
-    if (pythonName(name) === pythonName(pin.name)) return true;
+    if (!directory) continue;
+    const record = posix.join(directory, "RECORD");
+    if (
+      isWithin(directory, local) ||
+      excludePaths.some((path) => isWithin(path, record))
+    ) {
+      byName.set(site, false);
+      continue;
+    }
+    try {
+      const csv = await readRegularInputFile(
+        join(repository, record.slice(prefix.length)),
+        repository,
+      );
+      const rows = Papa.parse<string[]>(csv, { delimiter: "," });
+      if (!rows.errors.length && rows.data.some(([path]) => path === file))
+        return true;
+    } catch (error) {
+      if (nodeErrorCode(error) === "ENOENT") continue;
+    }
+    byName.set(site, false);
   }
-  return false;
+  return byName.values().some(Boolean);
 }
 
 // A native wheel's Python entry point can be a shim for unavailable code.

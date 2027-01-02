@@ -668,8 +668,10 @@ test("ties implementations to installed releases across vendor trees", async () 
         "\ndemo.test/mod/sub\n",
     );
   }
-  // A stale standalone egg must not override the wheel's RECORD.
-  await add("old/site/codec-1.0.0.egg-info", "Name: codec\nVersion: 1.0.0");
+  // Neither form of stale egg metadata can override the wheel's RECORD.
+  const stale = "Name: codec\nVersion: 1.0.0";
+  await add("old/site/codec-1.0.0.egg-info", stale);
+  await add("old/site/codec.egg-info/PKG-INFO", stale);
   const packages = await installedPackages({
     repository,
     excludePaths: [],
@@ -715,6 +717,9 @@ test("single-file egg metadata identifies only its own Python installation", asy
   expect(flat.roots).toEqual(["site"]);
   const owned = (path: string) => ownsSource(flat, { repository, path });
   expect(await owned("site/codec.py")).toBe(true);
+  expect(await owned("site/codec/core.py")).toBe(true);
+  expect(await owned("site/codec")).toBe(false);
+  expect(await owned("site/codec.py/other.py")).toBe(false);
   expect(await owned("site/unrelated.py")).toBe(false);
   expect(await owned("other/codec.py")).toBe(false);
   expect(await owned("mixed/codec.py")).toBe(false);
