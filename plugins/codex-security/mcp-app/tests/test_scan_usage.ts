@@ -865,23 +865,31 @@ test("only a registered Deep worker can reconcile a retry with matching counters
   const failed = turn("task_complete", "turn", { message: "unavailable" });
   const usage = counts(20);
   const missing = ["token_record_missing", "worker_usage_unavailable"];
-  async function check(ending: string, counters?: object, warnings?: string[]) {
+  const response = (response_id: string, thread_token_usage?: object) =>
+    event("token_usage_record", {
+      thread_id: "worker",
+      turn_id: "retry",
+      response_id,
+      usage,
+      thread_token_usage,
+    });
+  async function check(
+    ending: string,
+    counters?: object,
+    warnings?: string[],
+    next?: object,
+  ) {
     await writeFile(
       path,
       start("worker") +
         ending +
         turn("task_started", "retry") +
-        event("token_usage_record", {
-          thread_id: "worker",
-          turn_id: "retry",
-          response_id: "response",
-          usage,
-          thread_token_usage: counters,
-        }) +
+        response("response", counters) +
+        (next ? response("second", next) : "") +
         turn("task_complete", "retry"),
     );
     const result = await scan.collect();
-    assert.equal(result.totalTokens, 30);
+    assert.equal(result.totalTokens, next ? 50 : 30);
     assert.equal(result.coverage, warnings ? "partial" : "complete");
     assert.deepEqual(result.warnings, warnings);
   }
@@ -891,6 +899,14 @@ test("only a registered Deep worker can reconcile a retry with matching counters
   scan.db.prepare(insertWorkerThread).run(id, "discovery", "worker");
   await check(failed, usage);
   await check("", usage);
+  const both = {
+    ...counts(40),
+    input_tokens: 36,
+    output_tokens: 4,
+    cache_write_tokens: 2,
+  };
+  await check(failed, usage, undefined, both);
+  await check(failed, usage, missing, { ...both, cached_input_tokens: 1 });
   await check(failed, undefined, missing);
   await check(failed, counts(25), missing);
   await check(failed, { ...usage, cached_input_tokens: 1 }, missing);
