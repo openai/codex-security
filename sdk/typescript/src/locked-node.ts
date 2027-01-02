@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import { isMap, isPair, isScalar, parseDocument, visit } from "yaml";
-import type { PackagePin } from "./dependency-leads.js";
+import type { PackagePin } from "./validation/package.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
 
@@ -18,12 +18,20 @@ function matchesNpmmirror(url: string, { name, version }: PackagePin) {
 // can declare the same package name and version in its manifest.
 function registryTarball(url: unknown, pin: PackagePin) {
   if (url === undefined) return true;
-  if (typeof url !== "string") return false;
-  const path = /^https?:\/\/[^/?#]+\/([^?#]+)/u.exec(url)?.[1];
-  if (path?.startsWith("packages/") && matchesNpmmirror(url, pin)) return true;
-  return (
-    path?.includes("/-/", 1) ||
-    (path !== undefined && matchesCnpmTarball(path, pin))
+  if (typeof url !== "string" || !/^https?:\/\//u.test(url)) return false;
+  // URL parsing resolves dot segments (including %2e) before checking the scope.
+  const path = URL.parse(url)?.pathname.replaceAll("%40", "@");
+  if (!path) return false;
+  if (path.startsWith("/packages/") && matchesNpmmirror(url, pin)) return true;
+  const { name, version } = pin;
+  const start = path.lastIndexOf(`/${name}/-/`);
+  if (start < 0) return matchesCnpmTarball(path.slice(1), pin);
+  // Strip mirror prefixes, but never strip a scope from a package name.
+  const prefix = posix.basename(path.slice(0, start));
+  if (prefix.startsWith("@") && !name.startsWith("@")) return false;
+  const tarball = path.slice(start + 1);
+  return [version, version.split("+", 1)[0]!].some((release) =>
+    matchesNpmTarball(tarball, name, release),
   );
 }
 
@@ -51,7 +59,9 @@ export function npmPackages(text: string) {
           name: alias?.[1] ?? pkg["name"] ?? name,
           version: alias?.[2] ?? version,
         });
-        if (pin && registryTarball(pkg["resolved"], pin)) pins.push(pin);
+        // npm 6 can write false when there is no tarball URL.
+        const url = pkg["resolved"];
+        if (pin && (!url || registryTarball(url, pin))) pins.push(pin);
       }
       if (legacy && pkg["dependencies"]) read(pkg["dependencies"]);
     }
@@ -208,7 +218,7 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   let map = document.contents;
   if (!isMap(map)) throw new Error("Expected a pnpm lockfile.");
   const noAliases = { maxAliasCount: 0 };
-  const lock = document.toJS(noAliases);
+  const lock: unknown = document.toJS(noAliases);
   if (!shard) {
     const roots = map.items.filter(({ key }) => String(key) === "packages");
     if (roots.length > 1) throw new Error("Found multiple pnpm package maps.");
@@ -218,7 +228,9 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   }
 
   // YAML conversion keeps the last value. Only inspect pairs when keys collapsed.
-  const entries = Object.entries(shard ? lock : lock.packages);
+  const packages = shard ? lock : asRecord(lock)?.["packages"];
+  if (!isRecord(packages)) throw new Error("Expected a pnpm package map.");
+  const entries = Object.entries(packages);
   const duplicates = map.items.length !== entries.length;
   if (duplicates && !warn) throw new Error("Found duplicate pnpm package IDs.");
   const groups = duplicates
@@ -231,15 +243,13 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   for (const [id, entry] of entries) {
     let source: Record<string, unknown> | undefined;
     const pairs = groups?.get(id);
-    const pin =
-      pnpmRelease(id)?.pin ??
-      pnpmCdnPin(
-        id,
-        pairs?.map((p) => p.value?.toJS(document, noAliases)) ?? [entry],
-      );
-    if (pairs && pairs.length > 1) {
+    const records =
+      pairs && pairs.length > 1
+        ? pairs.map(({ value }): unknown => value?.toJS(document, noAliases))
+        : undefined;
+    const pin = pnpmRelease(id)?.pin ?? pnpmCdnPin(id, records ?? [entry]);
+    if (records) {
       repeated++;
-      const records = pairs.map((p) => p.value?.toJS(document, noAliases));
       source = pin && mergedRegistrySource(records, pin);
       if (!pin || !source) {
         skipped++;
@@ -287,10 +297,20 @@ function registryResolution(source: unknown, pin: PackagePin) {
   );
 }
 
+// Registries may repeat the scope in the tarball filename.
+function matchesNpmTarball(path: string, name: string, release: string) {
+  return (
+    path === `${name}/-/${posix.basename(name)}-${release}.tgz` ||
+    path === `${name}/-/${name}-${release}.tgz`
+  );
+}
+
 // A scoped name occurs twice and either @ can be URL-encoded.
 function matchesCnpmTarball(path: string, { name, version }: PackagePin) {
-  return (
-    path.replaceAll("%40", "@") === `${name}/download/${name}-${version}.tgz`
+  const published = version.split("+", 1)[0];
+  return [published, version].some(
+    (release) =>
+      path.replaceAll("%40", "@") === `${name}/download/${name}-${release}.tgz`,
   );
 }
 
@@ -299,13 +319,9 @@ function matchesCnpmTarball(path: string, { name, version }: PackagePin) {
 function registryRelativeTarball(url: unknown, pin: PackagePin) {
   if (typeof url !== "string") return false;
   const path = url.split("?", 1)[0]!;
-  const { name, version } = pin;
-  const basename = posix.basename(name);
-  // pnpm can omit build metadata and can repeat the scope in the filename.
-  const published = version.split("+", 1)[0];
+  const published = pin.version.split("+", 1)[0]!;
   return (
-    path === `${name}/-/${basename}-${published}.tgz` ||
-    path === `${name}/-/${name}-${published}.tgz` ||
+    matchesNpmTarball(path, pin.name, published) ||
     matchesCnpmTarball(path, pin)
   );
 }

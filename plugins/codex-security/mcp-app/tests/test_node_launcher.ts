@@ -338,53 +338,31 @@ test(
 );
 
 launcherTest(
-  "managed runtimes launch policy discovery with addons disabled",
+  "policy discovery uses the explicit or managed runtime once, including on helper failure",
   async () => {
     const setup = await fixture();
-    const result = setup.run([
-      "resolve-security-md",
-      "--repo",
-      setup.repo,
-      "--list",
-    ]);
-    assert.equal(result.status, 0, result.stderr);
-    assert.ok(
-      (await setup.launches()).every((entry) => entry.runtime === "managed"),
-    );
-  },
-);
+    const list = (repo: string, runtime?: string) =>
+      setup.run(["resolve-security-md", "--repo", repo, "--list"], runtime);
+    for (const runtime of [setup.ordinary, undefined]) {
+      const result = list(setup.repo, runtime);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), ["SECURITY.md"]);
+    }
+    const missing = list(path.join(setup.root, "missing"));
+    assert.equal(missing.status, 2, missing.stderr);
+    assert.match(missing.stderr, /scan root does not exist/u);
 
-launcherTest("explicit runtime selection remains authoritative", async () => {
-  const setup = await fixture();
-  const result = setup.run(
-    ["resolve-security-md", "--repo", setup.repo, "--list"],
-    setup.ordinary,
-  );
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout), ["SECURITY.md"]);
-  const launches = await setup.launches();
-  assert.ok(launches.every((entry) => entry.runtime === "ordinary"));
-  assert.ok(
-    launches[0].argv.includes("--helper"),
-    "Explicit runtimes launch directly.",
-  );
-});
-
-launcherTest(
-  "helper failures are reported without trying another runtime",
-  async () => {
-    const setup = await fixture();
-    const result = setup.run([
-      "resolve-security-md",
-      "--repo",
-      path.join(setup.root, "missing"),
-      "--list",
-    ]);
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /missing/);
+    const [first, ...automatic] = await setup.launches();
     assert.ok(
-      (await setup.launches()).every((entry) => entry.runtime === "managed"),
+      first.argv.includes("--helper"),
+      "Explicit runtimes launch directly.",
     );
+    assert.ok(automatic.every((entry) => entry.runtime === "managed"));
+    assert.deepEqual(await setup.helperRuntimes(), [
+      "ordinary",
+      "managed",
+      "managed",
+    ]);
   },
 );
 

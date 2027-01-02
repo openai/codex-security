@@ -51,11 +51,16 @@ export interface ModelRequest {
 }
 
 export function loopbackModel(
-  reply: (request: ModelRequest) => Response | Promise<Response>,
+  reply: (
+    request: ModelRequest,
+    headers: Headers,
+  ) => Response | Promise<Response>,
   routes: Record<string, (request: Request) => Promise<Response>> = {},
 ) {
   return Bun.serve({
     hostname: "127.0.0.1",
+    // Concurrent fixtures can hold a request until a second native process starts.
+    idleTimeout: process.platform === "win32" ? 180 : 60,
     port: 0,
     routes,
     async fetch(request) {
@@ -73,7 +78,7 @@ export function loopbackModel(
         request.headers.get("content-encoding") === "zstd"
           ? (await Bun.zstdDecompress(await request.arrayBuffer())).toString()
           : await request.text();
-      return reply({ metadata, body });
+      return reply({ metadata, body }, request.headers);
     },
   });
 }

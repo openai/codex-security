@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { posix } from "node:path";
 import { isMarkedAsUntransferable, Worker } from "node:worker_threads";
 import { inventoryDiff, readInventory } from "./artifact-inventory.js";
 import {
@@ -9,7 +10,8 @@ import {
   withInventoryToolPaths,
 } from "./helpers/inventory-git.js";
 import {
-  stableJson,
+  candidateLine,
+  visitCandidates,
   sourceLineCount,
   candidateRelativePath,
   decodeInventory,
@@ -56,13 +58,17 @@ export async function recordCodexSecurityDiscoveryCandidates(
   input: DiscoveryCandidatesInput,
   context: ArtifactContext,
 ) {
-  const { candidates } = input;
   const inventory = await readInventory(context, "discovery review inventory");
   const destination = await artifactDestination(
     context,
     candidateLedgerPath,
     discoveryLabel,
   );
+  // Bind the anchors to the rows sent to the worker across asynchronous Git reads.
+  const candidates =
+    context.mode === "diff"
+      ? structuredClone(input.candidates)
+      : input.candidates;
   const workerData: CandidateNormalizationInput = {
     repoRoot: context.repoRoot,
     inventory,
@@ -94,10 +100,7 @@ export async function recordCodexSecurityDiscoveryCandidates(
       );
     },
   );
-  await replaceArtifactText(
-    destination,
-    rows.map((row) => `${stableJson(row)}\n`).join(""),
-  );
+  await replaceArtifactText(destination, rows.map(candidateLine).join(""));
   return { operation: "replace" as const, candidatesRecorded: rows.length };
 }
 
@@ -108,27 +111,17 @@ async function diffCandidateSources(
 ): Promise<Map<string, CandidateSource>> {
   const { base, head, mode } = inventoryDiff(context, discoveryLabel);
   const local = mode === "local-patch";
-  const nativePath = (value: string) =>
-    process.platform === "win32" ? value.replaceAll("\\", "/") : value;
-  const paths = decodeInventory(inventory)
-    .split(/\r?\n/u)
-    .filter(Boolean)
-    .map(nativePath);
-  const locations = candidates.flatMap((candidate, index) => {
-    try {
-      return candidate.locations.map((location) =>
-        candidateRelativePath(location.path),
-      );
-    } catch (error) {
-      throw new Error(
-        `${discoveryLabel}: candidate input row ${index + 1}: ${(error as Error).message}`,
-        { cause: error },
-      );
-    }
+  const paths = new Map<string, "scope" | "anchor">();
+  for (const row of decodeInventory(inventory).split(/\r?\n/u))
+    if (row) paths.set(candidateRelativePath(row), "scope");
+  visitCandidates(candidates, (candidate) => {
+    for (const location of candidate.locations)
+      paths.set(candidateRelativePath(location.path), "anchor");
   });
   return withInventoryToolPaths(async () => {
-    const changes = await changedPaths(context.repoRoot, base, head, mode);
-    const changed = new Map(changes);
+    const changed = new Map(
+      await changedPaths(context.repoRoot, base, head, mode),
+    );
     const read = async (...args: string[]) =>
       requireSuccess(await git(context.repoRoot, args));
     const tree = async (...args: string[]) =>
@@ -136,32 +129,25 @@ async function diffCandidateSources(
         .split("\0")
         .filter(Boolean);
     const aliases = new Map<string, string | null>();
-    const names = new Set(changed.keys());
+    const names = new Set<string>();
     if (process.platform === "win32") {
+      for (const name of changed.keys()) names.add(name);
       if (!local)
         for (const name of await tree("-r", "-t", "--name-only", head))
           names.add(name);
       for (const name of names) {
         const key = name.toLowerCase();
-        aliases.set(
-          key,
-          aliases.has(key) && aliases.get(key) !== name ? null : name,
-        );
+        aliases.set(key, aliases.has(key) ? null : name);
       }
     }
 
     const sources = new Map<string, CandidateSource>();
-    const counts = new Map<string, number>();
-    const anchors = new Set(locations);
-    for (const raw of new Set([...paths, ...anchors])) {
-      const normalized =
-        candidateRelativePath(raw)
-          .split("/")
-          .filter((part) => part && part !== ".")
-          .join("/") || ".";
-      const alias = names.has(normalized)
-        ? normalized
-        : aliases.get(normalized.toLowerCase());
+    for (const [raw, kind] of paths) {
+      const normalized = posix.join(raw, ".");
+      const alias =
+        !aliases.size || names.has(normalized)
+          ? normalized
+          : aliases.get(normalized.toLowerCase());
       if (alias === null) {
         sources.set(raw, { error: "missing" });
         continue;
@@ -171,26 +157,22 @@ async function diffCandidateSources(
       // Uncommitted edits must be read from the working tree in the normalizer.
       if (local && !deleted) continue;
       const revision = deleted ? base : head;
-      if (!changed.has(name)) {
-        const entry = (await tree(revision, "--", name)).find(
-          (row) => row.slice(row.indexOf("\t") + 1) === name,
-        );
-        if (!entry?.startsWith("100")) {
-          sources.set(raw, { error: entry ? "not_file" : "missing" });
-          continue;
-        }
-      }
-      const source: CandidateSource = { path: name };
-      if (anchors.has(raw)) {
-        let count = counts.get(name);
-        if (count === undefined) {
-          count = sourceLineCount(
-            await read("cat-file", "blob", `${revision}:${name}`),
+      let source = sources.get(name);
+      if (!source) {
+        source = { path: name };
+        if (!changed.has(name)) {
+          const entry = (await tree(revision, "--", name)).find(
+            (row) => row.slice(row.indexOf("\t") + 1) === name,
           );
-          counts.set(name, count);
+          if (!entry?.startsWith("100"))
+            source = { error: entry ? "not_file" : "missing" };
         }
-        source.lineCount = count;
+        sources.set(name, source);
       }
+      if (kind === "anchor" && "path" in source)
+        source.lineCount ??= sourceLineCount(
+          await read("cat-file", "blob", `${revision}:${name}`),
+        );
       sources.set(raw, source);
     }
     return sources;

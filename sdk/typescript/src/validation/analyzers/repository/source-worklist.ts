@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { z } from "zod";
 import type { Tool } from "../../investigation-session.js";
 import { nonempty, text as label } from "../../schemas.js";
@@ -92,14 +92,12 @@ const graphActions = {
   },
 };
 
-function pageOf<T>(
-  values: readonly T[],
+function pageOf(
+  values: readonly JsonValue[],
   request: z.infer<typeof pageSchema> & { view: string },
   version: readonly unknown[],
 ) {
-  const revision = createHash("sha256")
-    .update(JSON.stringify(version))
-    .digest("hex");
+  const revision = hash("sha256", JSON.stringify(version));
   const offset = request.cursor?.offset ?? 0;
   if (
     request.cursor &&
@@ -118,20 +116,27 @@ function pageOf<T>(
   };
 }
 
+function rosterPage(
+  input: Extract<SourceWorkMutation, { operation: "append_roster_page" }>,
+  matchedPaths: number,
+) {
+  return {
+    search: input.search,
+    sourceRefs: input.sourceRefs,
+    matchedPaths,
+    declaredComplete: input.declaredComplete,
+    gaps: input.gaps,
+    resolutions: input.resolutions ?? [],
+  };
+}
+
 interface Roster {
   id: string;
   owner: string;
   paths: Set<string>;
   assignments: Map<string, string>;
   gaps: Map<string, string>;
-  pages: {
-    search: string;
-    sourceRefs: string[];
-    matchedPaths: number;
-    declaredComplete: boolean;
-    gaps: z.infer<typeof gapSchema>[];
-    resolutions: z.infer<typeof resolutionSchema>[];
-  }[];
+  pages: ReturnType<typeof rosterPage>[];
 }
 
 interface Partition {
@@ -262,14 +267,7 @@ export function createDependencySourceWorkTools(
       };
       roster.gaps = gaps;
       for (const path of received) roster.paths.add(path);
-      roster.pages.push({
-        search: input.search,
-        sourceRefs: input.sourceRefs,
-        matchedPaths: received.length,
-        declaredComplete: input.declaredComplete,
-        gaps: input.gaps,
-        resolutions: input.resolutions ?? [],
-      });
+      roster.pages.push(rosterPage(input, received.length));
       rosters.set(input.id, roster);
       return rosterSummary(roster);
     }
@@ -371,33 +369,18 @@ export function createDependencySourceWorkTools(
         summary.assignedFileCount,
         partitionIds,
       ];
-      if (input.page.view === "pages") {
-        const page = pageOf(roster.pages, input.page, version);
-        page.items = page.items.map((entry) => ({
-          ...entry,
-          sourceRefs: [...entry.sourceRefs],
-          gaps: entry.gaps.map((gap) => ({ ...gap })),
-          resolutions: entry.resolutions.map((resolution) => ({
-            ...resolution,
-          })),
-        }));
-        return { ...summary, page };
-      }
       const entries = {
+        pages: () => roster.pages,
         paths: () => [...roster.paths].sort(),
         unassigned: () => unassignedPaths(roster),
         gaps: () =>
           [...roster.gaps].map(([id, description]) => ({ id, description })),
         partitionIds: () => partitionIds,
       };
-      return {
-        ...summary,
-        page: pageOf<JsonValue>(
-          entries[input.page.view](),
-          input.page,
-          version,
-        ),
-      };
+      const page = pageOf(entries[input.page.view](), input.page, version);
+      // Search pages contain nested evidence retained across queries.
+      if (input.page.view === "pages") page.items = structuredClone(page.items);
+      return { ...summary, page };
     }
     if ("partitionId" in input) {
       const partition = getPartition(input.partitionId);

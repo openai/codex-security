@@ -3,7 +3,6 @@ import {
   type WorkflowSource,
   type WorkflowReviewBinding,
 } from "./finding-store.js";
-import { sha256Text } from "./contract-values.js";
 import {
   workflowReceipt,
   type WorkflowBinding,
@@ -16,7 +15,7 @@ import {
 import { isWithin } from "./trusted-executable.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
 import { resolve } from "node:path";
-import { resolveTargetPath } from "./targets.js";
+import { isPathTarget, resolveTargetPath } from "./targets.js";
 import type { ScanOptions } from "./api.js";
 import { DEFAULT_SCAN_MODE } from "./scan-settings.js";
 import type { LoadedContract } from "./contract.js";
@@ -24,7 +23,7 @@ import { CodexSecurityError, errorMessage } from "./errors.js";
 import { findingsBaseUrl } from "./findings-client.js";
 import { savedScanSource, scanLogSource } from "./scan-logs.js";
 import { requireSelectedScan } from "./saved-scan.js";
-import { canonicalJson, isRecord } from "./record.js";
+import { canonicalDigest as workflowDigest, isRecord } from "./record.js";
 import {
   bundledPluginRoot,
   expandHome,
@@ -35,6 +34,7 @@ import {
   type WorkbenchCommandOptions,
 } from "./runtime.js";
 
+export { workflowDigest };
 export type { DedupePendingWrite } from "./workflow-receipts.js";
 export type WorkflowStage = keyof WorkflowReceipts;
 export type { WorkflowState, WorkflowBinding } from "./workflow-receipts.js";
@@ -48,10 +48,6 @@ interface SourceSnapshotOptions {
   gitDisabled?: boolean;
   privateStatePaths?: readonly string[];
   evidence?: boolean;
-}
-
-export function workflowDigest(value: unknown): string {
-  return sha256Text(canonicalJson(value));
 }
 
 type ScanArtifacts = Pick<LoadedContract, "manifest" | "findings" | "review">;
@@ -96,7 +92,7 @@ export function scanRequestDigest(
       ...workflowOptions(options),
       telemetryContext: legacyTelemetryContext,
       ...(repository !== undefined &&
-        Array.isArray(target) && {
+        isPathTarget(target) && {
           target: {
             paths: target.map((path) =>
               resolveTargetPath(expandHome(path), repository),

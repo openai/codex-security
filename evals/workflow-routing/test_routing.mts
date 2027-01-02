@@ -1,13 +1,13 @@
+import { testDirectories } from "../../plugins/codex-security/mcp-app/tests/support/temporary-directories.ts";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { hash } from "node:crypto";
 import type {
   CommandExecutionItem,
   ThreadEvent,
-} from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
+} from "../../sdk/typescript/scripts/eval-sdk.mjs";
 import { cases, routingPrompt } from "./cases.mts";
 import {
   gradeRoutingTrace,
@@ -19,8 +19,7 @@ import {
   type Skill,
 } from "./harness.mts";
 
-const root = await mkdtemp(join(tmpdir(), "routing-contract-"));
-after(() => rm(root, { recursive: true, force: true }));
+const root = await testDirectories(test, false).create("routing-contract-");
 const prepared = await prepareRoutingEval(root);
 const skill = (name: string) =>
   prepared.skills.find((entry) => entry.name === name)!;

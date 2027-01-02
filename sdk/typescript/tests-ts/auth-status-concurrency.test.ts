@@ -35,14 +35,21 @@ async function expectLockWait(pending: Promise<unknown>) {
   return lockDelay.mock.calls[0]![2]?.signal;
 }
 
-for (const surface of ["CLI", "SDK"] as const) {
+for (const [surface, mode] of [
+  ["CLI", "chatgpt"],
+  ["CLI", "apikey"],
+  ["SDK", "chatgpt"],
+] as const) {
   test.each(["status", "logout"] as const)(
-    `${surface} serializes status import and logout when %s starts first`,
+    `${surface} serializes status import and logout for ${mode} when %s starts first`,
     async (first) => {
       await using root = await scopedTemporaryDirectory("auth-race-");
       const environment = credentialEnvironment(root.path);
       const source = join(environment.CODEX_HOME, "auth.json");
-      const content = '{"auth_mode":"chatgpt"}\n';
+      const content =
+        mode === "apikey"
+          ? '{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-stored"}\n'
+          : '{"auth_mode":"chatgpt"}\n';
       await fs.mkdir(environment.CODEX_HOME, { mode: 0o700 });
       await fs.writeFile(source, content, { mode: 0o600 });
       const home =
@@ -67,6 +74,7 @@ for (const surface of ["CLI", "SDK"] as const) {
       const authenticated = mock(() => existsSync(credentials));
       async function remove() {
         if (first === "logout") expect(existsSync(credentials)).toBe(false);
+        else expect(await fs.readFile(credentials, "utf8")).toBe(content);
         await fs.rm(credentials, { force: true });
         await pause("logout");
       }
@@ -93,7 +101,14 @@ for (const surface of ["CLI", "SDK"] as const) {
         const code = await cli.runCli(
           operation === "status" ? ["login", "status"] : ["logout"],
           {
-            ...dependencies({ environment }),
+            ...dependencies({
+              environment: {
+                ...environment,
+                HOME: root.path,
+                USERPROFILE: root.path,
+                CODEX_HOME: "~/ambient",
+              },
+            }),
             runCodex: async (args) => {
               if (args[0] === "logout") {
                 await remove();

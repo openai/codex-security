@@ -11,7 +11,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { pipedWorkbench } from "./support/commands.ts";
 import { createRemediationHistory } from "./workbench-repository-fixture.ts";
@@ -44,161 +43,142 @@ test(
     cliDb
       .prepare("UPDATE scans SET seal_manifest_digest=? WHERE id=?")
       .run(seal, id);
-    const copy = join(state, "other");
-    mkdirSync(copy);
-    const path = join(copy, "workbench.sqlite3");
-    cliDb.prepare("VACUUM INTO ?").run(path);
-    const native = new DatabaseSync(path);
-    try {
-      const update = "set-finding-remediation";
-      const action = "request-finding-remediation-action";
-      const patch = Buffer.from(
-        "diff --git a/fixture.py b/fixture.py\n--- a/fixture.py\n+++ b/fixture.py\n@@ -1 +1 @@\n-console.log('fixture');\n+console.log('fixed');\n",
-      );
-      const generate = {
-        ...grant,
-        expectedVersion: 1,
-        state: "generated",
-        assignedFinding: true,
-        patchStdin: true,
-      };
-      const patchPath = join(
-        dir,
-        "artifacts/remediation/test",
-        grant.requestId,
-        grant.actionToken + ".patch",
-      );
-      function run(name: string, fields: Fields, bytes?: Buffer) {
-        const payload = bytes
-          ? { ...fields, patchBase64: bytes.toString("base64") }
-          : fields;
-        // This fixture exercises ordinary Git text edits. Host-wide LFS
-        // or conversion filters require the conservative replay path.
-        return pipedWorkbench(copy, name, payload, {
-          ...process.env,
-          GIT_CONFIG_GLOBAL: "/dev/null",
-          GIT_CONFIG_NOSYSTEM: "1",
-        });
-      }
-      function withoutClock(value: unknown) {
-        return JSON.stringify(value, (key, v) =>
-          v && ["updatedAt", "actionClaimedAt"].includes(key) ? "clock" : v,
-        );
-      }
-      async function compare(name: string, fields: Fields, bytes?: Buffer) {
-        const result = run(name, fields, bytes);
-        const expected = await command(name, fields, bytes);
-        assert.deepEqual(
-          JSON.parse(withoutClock(result)),
-          JSON.parse(withoutClock(expected)),
-        );
-        for (const column of [
-          "state",
-          "version",
-          "patch_digest",
-          "applied_content_digest",
-          "pending_action_claim_token",
-        ]) {
-          const query = `SELECT ${column} FROM finding_remediation_attempts`;
-          assert.deepEqual(
-            native.prepare(query).get(),
-            cliDb.prepare(query).get(),
-          );
-        }
-      }
-      function version() {
-        return native
-          .prepare("SELECT version FROM finding_remediation_attempts")
-          .get()!.version;
-      }
-      assert.throws(
-        () => run(update, { ...generate, actionToken: randomUUID() }, patch),
-        /different action token/,
-      );
-      const incomplete = Buffer.concat([
-        patch,
-        Buffer.from("diff --git a/b b/b\n"),
-      ]);
-      assert.throws(
-        () => run(update, generate, incomplete),
-        /omits file content|Could not parse/,
-      );
-      const outside = join(state, "outside");
-      mkdirSync(outside);
-      const alias = join(dir, "artifacts/remediation");
-      mkdirSync(dirname(alias), { recursive: true });
-      symlinkSync(outside, alias);
-      assert.throws(() => run(update, generate, patch), /Could not save/);
-      assert.deepEqual(readdirSync(outside), []);
-      unlinkSync(alias);
-      writeFileSync(manifest, sealed + " ");
-      assert.throws(() => run(update, generate, patch), /manifest changed/);
-      writeFileSync(manifest, sealed);
-      native.exec("UPDATE scans SET seal_manifest_digest=NULL");
-      assert.throws(() => run(update, generate, patch), /Could not save/);
-      native.prepare("UPDATE scans SET seal_manifest_digest=?").run(seal);
-      assert.equal(version(), 1);
-      assert.equal(existsSync(patchPath), false);
-
-      await compare(update, generate, patch);
-      assert.deepEqual(readFileSync(patchPath), patch);
-      assert.equal(statSync(patchPath).mode & 0o777, 0o600);
-      await compare(action, { ...grant, action: "apply", expectedVersion: 2 });
-      const apply = {
-        ...grant,
-        assignedFinding: true,
-        state: "applied",
-        expectedVersion: 3,
-        baseRevision,
-      };
-      assert.throws(() => run(update, apply), /checkout is unchanged/);
-      const file = join(targetPath, "fixture.py");
-      writeFileSync(file, "console.log('different');\n");
-      assert.throws(() => run(update, apply), /does not contain the reviewed/);
-      writeFileSync(file, "console.log('fixed');\n");
-      writeFileSync(join(targetPath, "extra"), "untracked");
-      assert.throws(
-        () => run(update, apply),
-        /changes outside the reviewed patch/,
-      );
-      unlinkSync(join(targetPath, "extra"));
-      writeFileSync(patchPath, "tampered");
-      assert.throws(() => run(update, apply), /Patch digest/);
-      writeFileSync(patchPath, patch);
-      assert.equal(version(), 3);
-      await compare(update, apply);
-      await compare(action, { ...grant, action: "verify", expectedVersion: 4 });
-      await compare(update, {
-        ...apply,
-        state: "verifying",
-        expectedVersion: 5,
+    const update = "set-finding-remediation";
+    const action = "request-finding-remediation-action";
+    const patch = Buffer.from(
+      "diff --git a/fixture.py b/fixture.py\n--- a/fixture.py\n+++ b/fixture.py\n@@ -1 +1 @@\n-console.log('fixture');\n+console.log('fixed');\n",
+    );
+    const generate = {
+      ...grant,
+      expectedVersion: 1,
+      state: "generated",
+      assignedFinding: true,
+      patchStdin: true,
+    };
+    function run(name: string, fields: Fields, bytes?: Buffer) {
+      const payload = bytes
+        ? { ...fields, patchBase64: bytes.toString("base64") }
+        : fields;
+      // This fixture exercises ordinary Git text edits. Host-wide LFS
+      // or conversion filters require the conservative replay path.
+      return pipedWorkbench(state, name, payload, {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
       });
-      assert.throws(
-        () => run(update, { ...apply, state: "verified", expectedVersion: 6 }),
-        /verification summary/,
-      );
-      await compare(update, {
-        ...apply,
-        state: "failed",
-        summary: "Failure",
-        expectedVersion: 6,
-      });
-      await compare("claim-finding-remediation-resend", grant);
-      await compare(update, {
-        ...apply,
-        state: "verified",
-        verificationSummary: "Checked",
-        expectedVersion: 7,
-      });
-      assert.equal(
-        native
-          .prepare("SELECT summary FROM finding_remediation_attempts")
-          .get()!.summary,
-        null,
-      );
-    } finally {
-      native.close();
     }
+    function version() {
+      return cliDb
+        .prepare("SELECT version FROM finding_remediation_attempts")
+        .get()!.version;
+    }
+    assert.throws(
+      () => run(update, { ...generate, actionToken: randomUUID() }, patch),
+      /different action token/,
+    );
+    const incomplete = Buffer.concat([
+      patch,
+      Buffer.from("diff --git a/b b/b\n"),
+    ]);
+    assert.throws(
+      () => run(update, generate, incomplete),
+      /omits file content|Could not parse/,
+    );
+    const outside = join(state, "outside");
+    mkdirSync(outside);
+    const alias = join(dir, "artifacts/remediation");
+    mkdirSync(dirname(alias), { recursive: true });
+    symlinkSync(outside, alias);
+    assert.throws(() => run(update, generate, patch), /Could not save/);
+    assert.deepEqual(readdirSync(outside), []);
+    unlinkSync(alias);
+    writeFileSync(manifest, sealed + " ");
+    assert.throws(() => run(update, generate, patch), /manifest changed/);
+    writeFileSync(manifest, sealed);
+    cliDb.exec("UPDATE scans SET seal_manifest_digest=NULL");
+    assert.throws(() => run(update, generate, patch), /Could not save/);
+    cliDb.prepare("UPDATE scans SET seal_manifest_digest=?").run(seal);
+    assert.equal(version(), 1);
+    assert.equal(existsSync(alias), false);
+
+    const extra = join(targetPath, "extra");
+    writeFileSync(extra, "untracked");
+    assert.throws(() => run(update, generate, patch), /contents changed/);
+    unlinkSync(extra);
+    const generated = run(update, generate, patch).scan.findings[0]
+      .remediationState;
+    assert.equal(generated.patchDigest, "sha256:" + hash("sha256", patch));
+    const patchPath = join(dir, generated.patchPath);
+    assert.equal(
+      dirname(generated.patchPath),
+      join("artifacts/remediation", grant.occurrenceId, grant.requestId),
+    );
+    assert.match(generated.patchPath, /\.patch$/);
+    assert.deepEqual(readFileSync(patchPath), patch);
+    assert.equal(statSync(patchPath).mode & 0o777, 0o600);
+    const requestApply = { ...grant, action: "apply", expectedVersion: 2 };
+    writeFileSync(extra, "untracked");
+    assert.throws(() => run(action, requestApply), /contents changed/);
+    unlinkSync(extra);
+    run(action, requestApply);
+    const apply = {
+      ...grant,
+      assignedFinding: true,
+      state: "applied",
+      expectedVersion: 3,
+      baseRevision,
+    };
+    assert.throws(() => run(update, apply), /checkout is unchanged/);
+    const file = join(targetPath, "fixture.py");
+    writeFileSync(file, "console.log('different');\n");
+    assert.throws(() => run(update, apply), /does not contain the reviewed/);
+    writeFileSync(file, "console.log('fixed');\n");
+    writeFileSync(extra, "untracked");
+    assert.throws(
+      () => run(update, apply),
+      /changes outside the reviewed patch/,
+    );
+    unlinkSync(extra);
+    writeFileSync(patchPath, "tampered");
+    assert.throws(() => run(update, apply), /Patch digest/);
+    writeFileSync(patchPath, patch);
+    assert.equal(version(), 3);
+    run(update, apply);
+    run(action, { ...grant, action: "verify", expectedVersion: 4 });
+    run(update, {
+      ...apply,
+      state: "verifying",
+      expectedVersion: 5,
+    });
+    assert.throws(
+      () => run(update, { ...apply, state: "verified", expectedVersion: 6 }),
+      /verification summary/,
+    );
+    const failed = await command(update, {
+      ...apply,
+      state: "failed",
+      summary: "Failure",
+      expectedVersion: 6,
+    });
+    assert.equal(failed.scan.findings[0].remediationState.summary, "Failure");
+    run("claim-finding-remediation-resend", grant);
+    const verified = run(update, {
+      ...apply,
+      state: "verified",
+      verificationSummary: "Checked",
+      expectedVersion: 7,
+    });
+    const result = verified.scan.findings[0].remediationState;
+    assert.equal(result.state, "verified");
+    assert.equal(result.version, 8);
+    assert.equal(result.verificationSummary, "Checked");
+    assert.equal(result.summary, null);
+    assert.equal(
+      cliDb.prepare("SELECT summary FROM finding_remediation_attempts").get()!
+        .summary,
+      null,
+    );
+    assert.equal(result.pendingAction, null);
   },
 );
 
