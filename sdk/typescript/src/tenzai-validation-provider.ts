@@ -14,6 +14,7 @@ import {
   tenzaiConsoleId,
   tenzaiId,
   tenzaiOrigin,
+  tenzaiTerminalStatus,
   tenzaiTest,
 } from "./tenzai-api.js";
 import { testScope } from "./tenzai-findings.js";
@@ -360,14 +361,8 @@ export class TenzaiValidationProvider implements ValidationProvider {
     const terminalStatus =
       text(isRecord(status) ? status["type"] : status) ?? "UNKNOWN";
     if (RUNNING.has(terminalStatus)) return;
-    const failed = [
-      "ERROR",
-      "FAILED",
-      "TERMINATED",
-      "CANCELED",
-      "CANCELLED",
-    ].includes(terminalStatus);
-    if (!failed && terminalStatus !== "SUCCESS")
+    const failed = terminalStatus !== "SUCCESS";
+    if (!tenzaiTerminalStatus.validate(terminalStatus))
       throw new Error(
         `Unrecognized Tenzai test status ${terminalStatus}. Receipt retained.`,
       );
