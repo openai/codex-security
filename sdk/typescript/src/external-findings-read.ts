@@ -52,7 +52,7 @@ import { normalizeBlackDuckFindings } from "./blackduck-findings.js";
 import { normalizeContinuumFindings } from "./continuum-findings.js";
 import { readCheckmarxFindings } from "./checkmarx-findings.js";
 import { normalizeInspectorFindings } from "./inspector-findings.js";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord, isRecord, parseEvidenceJson } from "./record.js";
 import { readWizSelection } from "./wiz-findings.js";
 import { wizFindingRepository } from "./wiz-repository.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
@@ -298,15 +298,17 @@ export async function readExternalFindings(
   if (provider === "github")
     return { findings: await readGitHubFindings(path, target) };
   if (provider === "wiz") return readWizSelection(path, target);
+  if (provider === "armorcode") {
+    const input = await readScannerJson(path, parseEvidenceJson);
+    return {
+      findings: normalizeArmorCodeFindings(input, target, sourceRepositoryUrl),
+    };
+  }
   const input = await readScannerJson(path);
   if (provider === "snyk") {
     const findings = await normalizeSnykFile(input, target, references);
     return { findings, sourceRepositories: snykFileRepositories(input) };
   }
-  if (provider === "armorcode")
-    return {
-      findings: normalizeArmorCodeFindings(input, target, sourceRepositoryUrl),
-    };
   if (provider === "trivy")
     return {
       findings: normalizeTrivyFindings(input, target, options.trivyScanRoot),

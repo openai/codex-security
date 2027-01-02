@@ -40,6 +40,23 @@ export function canonicalNumber(token: string): string {
   return sign + mantissa + suffix;
 }
 
+function roundTrips(token: string, value: number): boolean {
+  const encoded = String(value);
+  return token === encoded || canonicalNumber(token) === encoded;
+}
+
+/** Leave lossy numbers as raw tokens for the row's identity and evidence checks. */
+export function parseEvidenceJson(source: string): unknown {
+  return JSON.parse(
+    source,
+    (_key: string, value: unknown, context?: { source: string }) => {
+      if (typeof value !== "number") return value;
+      const token = context!.source;
+      return roundTrips(token, value) ? value : wireJson.rawJSON(token);
+    },
+  );
+}
+
 /** Check the numeric value JSON emits before parsing can round a raw decimal. */
 export function checkEmittedJsonNumber(
   value: unknown,
@@ -53,7 +70,7 @@ export function checkEmittedJsonNumber(
   const token: unknown = JSON.parse(value.rawJSON);
   if (typeof token !== "number") return;
   check(token);
-  if (canonicalNumber(value.rawJSON) !== String(token))
+  if (!roundTrips(value.rawJSON, token))
     throw new Error(
       "Raw JSON number loses precision when converted to a JavaScript number. Export the value as a string to preserve it exactly.",
     );

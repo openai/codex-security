@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { normalizeArmorCodeFindings } from "../src/armorcode-findings.js";
+import { wireJson } from "../src/record.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
 import {
   createPublicationFixture,
@@ -257,6 +258,32 @@ test("ArmorCode excludes non-object rows without losing neighboring evidence", (
     })),
     findings: [{ source_finding_id: "42", evidence: { source_data: row } }],
   });
+});
+
+test("a rounded ArmorCode ID cannot displace an exact one", async () => {
+  await using fixture = await checkout();
+  const raw = wireJson.rawJSON;
+  await fixture.writeJson([
+    { id: raw("1.0000000000000001"), title: "Inexact" },
+    { findingId: raw("100e-2"), title: "Exact" },
+    { id: raw("9007199254740993"), title: "Unsafe" },
+    { id: "9007199254740993", title: "Text" },
+  ]);
+  const { preview } = await fixture.prepare();
+  expect(preview.findings.map((row) => row.source_finding_id)).toEqual([
+    "1",
+    "9007199254740993",
+  ]);
+  expect(preview.excluded.map((row) => row.position)).toEqual([1, 3]);
+});
+
+test("ArmorCode validates numeric data as report metadata", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson({
+    data: wireJson.rawJSON("0.10000000000000001"),
+    findings: [sca],
+  });
+  await expect(fixture.prepare()).rejects.toThrow("loses precision");
 });
 
 test("numeric and text aliases for the same ArmorCode ID exclude both rows", async () => {
