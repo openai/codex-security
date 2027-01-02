@@ -1650,6 +1650,7 @@ ignores directory symlinks.
 | PyPI      | `METADATA` in `*.dist-info` or `*.egg-info`, or `PKG-INFO` in `*.egg-info`                                                                                  | PyPI releases in `uv.lock`                                                  |
 | Go        | Vendored packages in `vendor/modules.txt`                                                                                                                   | `go.mod` requirements, accounting for exclusions and versioned replacements |
 | crates.io | `Cargo.toml` in vendored crates or a local `registry/src` tree                                                                                              | crates.io releases in `Cargo.lock`                                          |
+| Packagist | None                                                                                                                                                        | Packagist releases in `composer.lock`                                       |
 | Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | Direct dependencies in the project’s `pom.xml` files                        |
 
 Codex also reads Maven descriptors in WAR, EAR, and Jenkins plugin archives

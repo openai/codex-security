@@ -1,7 +1,7 @@
 import { compareDotted } from "./numeric-version.js";
 
 // Up to four numbers and an optional stability, such as v1.2 or 1.2.0-RC1.
-const release =
+export const composerRelease =
   /^v?(\d{1,5}(?:\.\d+){0,3})(?:[._-]?(stable|beta|b|rc|alpha|a|patch|pl|p)((?:[.-]?\d)*))?(?:\+\S+)?$/i;
 // A patch follows its release. Magento ships security fixes as 2.4.6-p1.
 // All allowed aliases share their full stability name's first letter.
@@ -9,7 +9,7 @@ const stabilities = ["alpha", "beta", "rc", "stable", "patch"];
 
 function parse(version: string) {
   const [, numeric, stability = "stable", serial = ""] =
-    release.exec(version.trim()) ?? [];
+    composerRelease.exec(version.trim()) ?? [];
   if (!numeric) return;
   const name = stability.toLowerCase();
   return {

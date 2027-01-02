@@ -47,6 +47,40 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
   ]);
 });
 
+test("composer.lock reads Packagist releases, not branches or other repositories", () => {
+  const pkg = (
+    name: string,
+    version: string,
+    notify = "https://packagist.org/downloads/",
+  ) => ({ name, version, "notification-url": notify });
+  const lock = {
+    packages: [
+      pkg("lib/codec", "v1.2.3"),
+      pkg("lib/patched", "2.4.6-p1"),
+      pkg("lib/older", "1.0.0", "http://packagist.org/downloads/"),
+      pkg("lib/branch", "dev-main"),
+      pkg("lib/alias", "2.x-dev"),
+      pkg("lib/mirror", "1.0.0", "https://repo.example.org/team/downloads/"),
+      { name: "lib/unmarked", version: "1.0.0" },
+      { ...pkg("lib/local", "1.0.0"), dist: { type: "path", url: "../lib" } },
+    ],
+    "packages-dev": [pkg("lib/runner", "10.0.0-RC1")],
+  };
+  const parse = lockfileParser("api/composer.lock")!;
+  expect(parse("\uFEFF" + JSON.stringify(lock))).toEqual([
+    { ecosystem: "Packagist", name: "lib/codec", version: "v1.2.3" },
+    { ecosystem: "Packagist", name: "lib/patched", version: "2.4.6-p1" },
+    { ecosystem: "Packagist", name: "lib/older", version: "1.0.0" },
+    { ecosystem: "Packagist", name: "lib/runner", version: "10.0.0-RC1" },
+  ]);
+  // Composer writes null when it locks no development packages.
+  expect(parse('{"packages": [], "packages-dev": null}')).toEqual([]);
+  expect(() => parse('{"content-hash": "a"}')).toThrow("package lists");
+  expect(() => parse('{"packages": ["lib/codec"]}')).toThrow(
+    "Composer package",
+  );
+});
+
 test("go.mod honors excludes, local forks and version-specific replacements", () => {
   const mod = `
 module example.org/app
@@ -135,6 +169,9 @@ source = {registry = "https://pypi.org/simple"}`,
       '[[package]]\nname = "private"\nsource = { registry = "https://private.example" }',
     ],
     ["Cargo.lock", "package = 1"],
+    ["composer.lock", '{"packages": [{"name": "lib/codec"}]}'],
+    ["composer.lock", '{"packages": [{"name": "lib/codec", "version": " "}]}'],
+    ["composer.lock", '{"packages": [], "packages-dev": [{"version": "1.0"}]}'],
     ["go.mod", "require (\nexample.org/lib v1.0.0"],
     ["go.mod", "require example.org/lib latest"],
     ["go.mod", "require shared latest"],

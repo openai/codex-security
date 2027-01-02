@@ -33,7 +33,7 @@ export interface DependencyPackage {
 }
 
 export const packagePin = z.object({
-  ecosystem: z.enum(["npm", "PyPI", "Go", "crates.io", "Maven"]),
+  ecosystem: z.enum(["npm", "PyPI", "Go", "crates.io", "Maven", "Packagist"]),
   name: z.string().trim().min(1),
   version: z.string().trim().min(1),
 });
@@ -76,7 +76,9 @@ export function packageKey({ ecosystem, name }: DependencyPackage) {
 
 export function releaseKey(pin: PackagePin) {
   const version =
-    pin.ecosystem === "npm" ? pin.version.replace(/^v/u, "") : pin.version;
+    pin.ecosystem === "npm" || pin.ecosystem === "Packagist"
+      ? pin.version.replace(/^v/iu, "")
+      : pin.version;
   return JSON.stringify([packageKey(pin), version]);
 }
 

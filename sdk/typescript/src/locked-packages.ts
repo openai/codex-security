@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import type { PackagePin } from "./validation/package.js";
+import { composerRelease } from "./validation/composer-version.js";
 import { goModule, packageRelease } from "./installed-metadata.js";
 import { npmPackages, pnpmPackages } from "./locked-node.js";
 import { asRecord } from "./record.js";
@@ -18,6 +19,7 @@ const parsers = new Map<string, Parser>([
   ["uv.lock", uvPackages],
   ["Cargo.lock", (text) => tomlPackages(text, "crates.io")],
   ["go.mod", goRequirements],
+  ["composer.lock", composerPackages],
 ]);
 
 // Recognize these names even when no parser is available so an empty result
@@ -33,7 +35,6 @@ export const lockfileNames = new Set([
   "pylock.toml",
   "gradle.lockfile",
   "Gemfile.lock",
-  "composer.lock",
   "packages.lock.json",
 ]);
 
@@ -88,6 +89,34 @@ function tomlPackages(
     if (!pin) throw new Error("Expected an exact registry package release.");
     if (index === undefined) pins.push(pin);
     else skip?.(pin, URL.parse(index)?.host || "unknown");
+  }
+  return pins;
+}
+
+// The download counter identifies Packagist releases, including legacy HTTP
+// entries. A local path override can retain that URL when it replaces dist.
+function composerPackages(text: string) {
+  const lock = asRecord(JSON.parse(text.replace(/^\uFEFF/u, "")));
+  const lists = [lock?.["packages"], lock?.["packages-dev"] ?? []];
+  if (!lists.every(Array.isArray))
+    throw new Error("Expected Composer package lists.");
+  const pins: PackagePin[] = [];
+  for (const list of lists) {
+    for (const row of list) {
+      const pkg = asRecord(row) ?? {};
+      const { name, version, dist, "notification-url": notify } = pkg;
+      const release = typeof version === "string" && version.trim();
+      if (typeof name !== "string" || !name.trim() || !release)
+        throw new Error("Expected a Composer package with a name and version.");
+      if (asRecord(dist)?.["type"] === "path") continue;
+      if (
+        (notify === "https://packagist.org/downloads/" ||
+          notify === "http://packagist.org/downloads/") &&
+        /^[a-z0-9][\w.-]*\/[a-z0-9][\w.-]*$/iu.test(name) &&
+        composerRelease.test(release)
+      )
+        pins.push({ ecosystem: "Packagist", name, version: release });
+    }
   }
   return pins;
 }

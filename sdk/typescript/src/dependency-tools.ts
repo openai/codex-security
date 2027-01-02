@@ -65,6 +65,10 @@ export interface DependencyResolution {
   run: LeadRun;
 }
 
+function supportsSource(pin: InstalledPackage) {
+  return pin.ecosystem !== "Packagist";
+}
+
 // External installations can fill gaps in the checkout's lockfiles. They
 // never contribute additional packages or versions to the advisory lookup.
 async function attachSources(
@@ -73,7 +77,9 @@ async function attachSources(
 ) {
   if (!dependencySources.length) return 0;
   const locked = new Map(
-    matches.filter((pin) => pin.lockfiles).map((pin) => [releaseKey(pin), pin]),
+    matches
+      .filter((pin) => pin.lockfiles && supportsSource(pin))
+      .map((pin) => [releaseKey(pin), pin]),
   );
   if (!locked.size) return 0;
   let external = 0;
@@ -427,20 +433,24 @@ function missingSources(
     .sort();
   const examples =
     names.slice(0, 3).join(", ") + (names.length > 3 ? ", …" : "");
-  const absent = missing.filter((pin) => !pin.locations.length);
+  const supported = missing.filter(supportsSource);
+  const absent = supported.filter((pin) => !pin.locations.length);
   const byEcosystem = Array.from(
     Map.groupBy(absent, (pin) => pin.ecosystem),
     ([ecosystem, versions]) => ecosystem + " " + versions.length,
   ).sort();
-  const message =
-    `Missing readable local source for ${missing.length} matched dependency version${missing.length === 1 ? "" : "s"} (${examples}). ` +
-    (absent.length
-      ? `Locked versions without a local installation (${byEcosystem.join(", ")}). `
-      : "") +
-    "Provide matching source in the checkout" +
-    (missing.some((pin) => pin.lockfiles)
-      ? " or pass --dependency-source <dir> for locked versions."
-      : ".");
+  let message = `Missing readable local source for ${missing.length} matched dependency version${missing.length === 1 ? "" : "s"} (${examples}).`;
+  if (supported.length < missing.length)
+    message +=
+      " Packagist source resolution is unavailable. Use cs dependency alerts to export Packagist matches.";
+  if (absent.length)
+    message += ` Locked versions without a local installation (${byEcosystem.join(", ")}).`;
+  if (supported.length)
+    message +=
+      " Provide matching source in the checkout" +
+      (supported.some((pin) => pin.lockfiles)
+        ? " or pass --dependency-source <dir> for locked versions."
+        : ".");
   if (!warn)
     throw new ConfigurationError(
       message +

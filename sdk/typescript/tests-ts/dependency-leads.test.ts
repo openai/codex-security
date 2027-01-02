@@ -22,7 +22,10 @@ import {
 } from "../src/dependency-tools.js";
 import { prepareDependencyReview } from "../src/native-dependency-review.js";
 import { installedPackages } from "../src/installed-packages.js";
-import { affectedByFrozenVersion } from "../src/validation/advisory.js";
+import {
+  affectedByFrozenVersion,
+  type FrozenDependencyAdvisory,
+} from "../src/validation/advisory.js";
 import { readJson, writeJson } from "./support/json.js";
 import { osvArchive, toolServer } from "./support/lead-tools.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -723,6 +726,39 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
+async function missingReleaseWarning(
+  repository: string,
+  affected: FrozenDependencyAdvisory["affected"],
+  strictError: string,
+  dependencySources?: string[],
+) {
+  await using output = await scopedTemporaryDirectory("missing-source-");
+  const onSources = mock<DependencyResolution["onSources"]>();
+  const run = mock<DependencyResolution["run"]>();
+  const options: DependencyResolution = {
+    scanDir: output.path,
+    repository,
+    dependencySources,
+    scope: ".",
+    excludePaths: [],
+    signal: new AbortController().signal,
+    onSources,
+    request: async () => osvArchive({ id: "GHSA-test", affected }),
+    run,
+  };
+  await expect(resolveDependencies(options)).rejects.toThrow(strictError);
+  expect(onSources).not.toHaveBeenCalled();
+  const warnings: string[] = [];
+  const alerts = await resolveDependencies({
+    ...options,
+    warn: (message) => warnings.push(message),
+  });
+  expect(run).not.toHaveBeenCalled();
+  expect(alerts).toEqual([]);
+  expect(warnings).toHaveLength(1);
+  return { warning: warnings[0]!, counts: onSources.mock.calls };
+}
+
 test("warns once for affected missing releases and fails before model work in strict mode", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-lock-");
   const names = ["a", "b", "c", "d", "unaffected"];
@@ -731,45 +767,50 @@ test("warns once for affected missing releases and fails before model work in st
       names.map((name) => ["node_modules/" + name, { version: "1.0.0" }]),
     ),
   });
-  const onSources = mock<DependencyResolution["onSources"]>();
-  const run = mock<DependencyResolution["run"]>();
-  const options: DependencyResolution = {
-    scanDir: tmp.path,
-    repository: tmp.path,
-    scope: "repository",
-    excludePaths: [],
-    signal: new AbortController().signal,
-    onSources,
-    async request() {
-      return osvArchive({
-        id: "GHSA-test",
-        affected: names.slice(0, 4).map((name) => ({
-          package: { ecosystem: "npm", name },
-          versions: ["1.0.0"],
-        })),
-      });
-    },
-    run,
-  };
-  await expect(resolveDependencies(options)).rejects.toThrow(
+  const { warning, counts } = await missingReleaseWarning(
+    tmp.path,
+    names.slice(0, 4).map((name) => ({
+      package: { ecosystem: "npm", name },
+      versions: ["1.0.0"],
+    })),
     "--on-lead-resolution-failure=warn",
   );
-  expect(onSources).not.toHaveBeenCalled();
-  const warnings: string[] = [];
-  const alerts = await resolveDependencies({
-    ...options,
-    warn: (message) => warnings.push(message),
-  });
-  expect(run).not.toHaveBeenCalled();
-  expect(onSources.mock.calls).toEqual([
+  expect(counts).toEqual([
     [{ installed: 0, locked: 5, external: 0, matched: 4, resolved: 0 }],
   ]);
-  expect(alerts).toEqual([]);
-  expect(warnings).toHaveLength(1);
-  expect(warnings[0]).toContain("4 matched dependency versions");
-  expect(warnings[0]).toContain("npm:a@1.0.0");
-  expect(warnings[0]).not.toContain("npm:d@");
-  expect(warnings[0]).toContain("--dependency-source");
+  expect(warning).toContain("4 matched dependency versions");
+  expect(warning).toContain("npm:a@1.0.0");
+  expect(warning).not.toContain("npm:d@");
+  expect(warning).toContain("--dependency-source");
+});
+
+test("Packagist matches point to advisory export when source cannot be resolved", async () => {
+  await using tmp = await scopedTemporaryDirectory("composer-lock-");
+  await using external = await scopedTemporaryDirectory("composer-source-");
+  // An unrelated installation cannot supply Composer source.
+  const module = join(external.path, "node_modules", "codec");
+  await mkdir(module, { recursive: true });
+  await writeFile(join(module, "package.json"), "{}", { mode: 0 });
+  const name = "lib/codec";
+  const notify = "https://packagist.org/downloads/";
+  await writeJson(join(tmp.path, "composer.lock"), {
+    packages: [{ name, version: "v1.2.3", "notification-url": notify }],
+  });
+  await mkdir(join(tmp.path, "sub"));
+  await writeJson(join(tmp.path, "sub", "composer.lock"), {
+    packages: [],
+    "packages-dev": [{ name, version: "1.2.3", "notification-url": notify }],
+  });
+  const { warning, counts } = await missingReleaseWarning(
+    tmp.path,
+    [{ package: { ecosystem: "Packagist", name }, versions: ["1.2.3"] }],
+    "dependency alerts",
+    [external.path],
+  );
+  expect(counts[0]?.[0]).toMatchObject({ locked: 1, matched: 1 });
+  expect(warning).toContain("Packagist:lib/codec@v1.2.3");
+  expect(warning).toContain("dependency alerts");
+  expect(warning).not.toContain("--dependency-source");
 });
 
 test("an external wheel supplies source only for a matching lockfile release", async () => {
