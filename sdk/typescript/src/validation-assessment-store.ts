@@ -17,9 +17,9 @@ import {
 } from "./runtime.js";
 import { nullIfMissingFile } from "./targets.js";
 
-// Earlier assessments could infer a match from issue membership or keywords.
-// Require explicit refresh for versions before the combined scoring and migration fixes.
-export const continuumAssessmentVersion = 7;
+// Older assessments could infer a match from membership or keywords, or
+// discard open duplicates. Require an explicit refresh before using them.
+export const continuumAssessmentVersion = 8;
 const versions = { continuum: continuumAssessmentVersion, tenzai: 1 };
 type Provider = keyof typeof versions;
 export type AssessmentStore = Awaited<ReturnType<typeof assessmentStore>>;

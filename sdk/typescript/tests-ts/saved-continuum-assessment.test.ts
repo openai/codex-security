@@ -293,6 +293,9 @@ test("neither a malformed cache nor an ambiguous identity frees the occurrence f
     { configuration: { ...config, extra: true } },
     { repositoryPath: "elsewhere" },
     { retry: undefined },
+    { schemaVersion: 1 },
+    { schemaVersion: 2.5 },
+    { schemaVersion: continuumAssessmentVersion + 1 },
     { records: { schemaVersion: 1, items: [null] } },
   ]) {
     await save([conclusion], extra);
@@ -471,7 +474,7 @@ test("each readable legacy plugin version pins the original submission without a
   await save([completed], { schemaVersion: 6 });
   expect(await selected()).toBeUndefined();
   expect(await saveCli([conclusion])).toBeUndefined();
-  for (const schemaVersion of [undefined, 2, 3, 4, 5, 6]) {
+  for (const schemaVersion of [undefined, 2, 3, 4, 5, 6, 7]) {
     await save([blocked, completed], { schemaVersion });
     const results = await read({ ids: ["occ_b", "occ_a"] });
     expect([...results], String(schemaVersion)).toEqual([
@@ -480,18 +483,19 @@ test("each readable legacy plugin version pins the original submission without a
   }
 });
 
-test("v6 CLI snapshots remain untouched and cannot mask a refreshed assessment", async () => {
-  // #2794 wrote version 6 in a separate directory.
+test("previous CLI snapshots stay intact and cannot mask a refreshed assessment", async () => {
+  const schemaVersion = continuumAssessmentVersion - 1;
   const repositoryPath = await fs.realpath(repo);
   const digest = (value: string) => hash("sha256", value);
   const directory = join(
     root,
-    "cli-continuum-v6-" + digest(JSON.stringify([repositoryPath, "scan"])),
+    `cli-continuum-v${schemaVersion}-` +
+      digest(JSON.stringify([repositoryPath, "scan"])),
   );
   await fs.mkdir(directory, { mode: 0o700 });
   const entries = [{ environmentId: "env", record: completed }];
   const raw = JSON.stringify({
-    schemaVersion: 6,
+    schemaVersion,
     repositoryPath,
     scanId: "scan",
     entries,

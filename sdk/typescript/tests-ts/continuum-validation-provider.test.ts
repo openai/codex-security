@@ -302,6 +302,37 @@ describe("Continuum validation provider", () => {
     expect(result.report).not.toContain("proved a related flaw");
   });
 
+  const { issueId } = recorded;
+  const open = "DUPLICATE_OF_OPEN_ISSUE";
+  const closed = "DUPLICATE_OF_CLOSED_ISSUE";
+  const duplicate = { duplicateOfIssueId: issueId };
+  const created = { createdIssueId: issueId };
+  const merged = { mergedIntoIssueId: issueId, duplicateOfIssueId: "old" };
+  const folded = { verdict: "EXPLOITABLE", resultScope: "issue", issueId };
+  const unlinked = { verdict: "UNAVAILABLE", issueUnlinked: true };
+  const discarded = { verdict: "DISCARDED" };
+  const declined = { verdict: "NOT_PURSUED" };
+  test.each([
+    ["DISCARDED", open, duplicate, "reportable", folded],
+    ["DISCARDED", closed, duplicate, "not_applicable", discarded],
+    ["NOT_PURSUED", open, duplicate, "not_applicable", declined],
+    ["DISCARDED", open, created, "deferred", unlinked],
+    ["DISCARDED", open, merged, "deferred", unlinked],
+  ] as const)(
+    "%s with reason %s and links %j is %s",
+    async (status, discardReason, links, disposition, expected) => {
+      const fake = structuredClone(recorded);
+      const current = { ...receipt, status, discardReason, ...links };
+      fake.findings[current.findingId] = current;
+      fake.issue.findingIds = ["original"];
+      const result = await provider(transport(fake)).validate(finding, context);
+      expect(result.disposition).toBe(disposition);
+      expect(result.record).toMatchObject(expected);
+      if (disposition === "not_applicable")
+        expect(result.record?.issueId).toBeUndefined();
+    },
+  );
+
   test.each(["deadline", "abort"])("batch order on %s", async (stop) => {
     const caller = new AbortController();
     const waiting = ["1", "2", "3", "4"];

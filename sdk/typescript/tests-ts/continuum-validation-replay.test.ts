@@ -137,6 +137,37 @@ test("a sparse score reads preconditions before impact and refuses an explicit n
   expect(invalid?.scoringArtifactId).toBeUndefined();
 });
 
+test("a folded duplicate follows the latest issue verdict with or without membership", async () => {
+  const fake = structuredClone(recorded);
+  const duplicate = fake.findings[finding.findingId];
+  delete duplicate.createdIssueId;
+  duplicate.status = "DISCARDED";
+  duplicate.discardReason = "DUPLICATE_OF_OPEN_ISSUE";
+  duplicate.duplicateOfIssueId = fake.issueId;
+
+  const rerun = structuredClone(fake.artifacts[proofId]);
+  rerun.artifactId = "rerun";
+  rerun.createdAt = "2026-11-06T15:45:00Z";
+  rerun.body.validationEvidence = {
+    terminalStatus: "COMPLETED",
+    exploitable: "UNCERTAIN",
+    perFindingResults: [
+      { findingId: "original", exploitable: "NOT_EXPLOITABLE" },
+    ],
+  };
+  addArtifact(fake, rerun);
+  for (const ids of [["original", finding.findingId], ["original"]]) {
+    fake.issue.findingIds = ids;
+    const result = await validate(fake);
+    expect(result.disposition).toBe("deferred");
+    expect(result.record).toMatchObject({
+      validationArtifactId: "rerun",
+      resultScope: "issue",
+      verdict: "UNCERTAIN",
+    });
+  }
+});
+
 test.each(["member", "failed issue", "sibling"])(
   "tied member and %s validations are independent of list order",
   async (competitor) => {

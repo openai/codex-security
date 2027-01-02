@@ -32,7 +32,6 @@ import {
   validationText as text,
 } from "./validation-provider.js";
 
-const TERMINAL_WITHOUT_ISSUE = new Set(["DISCARDED", "NOT_PURSUED"]);
 type Submission = ContinuumReceipt & {
   issueId?: string;
   issueArn?: string;
@@ -426,6 +425,7 @@ interface SelectedValidation {
 async function selectValidation(
   artifacts: ReturnType<typeof issueArtifacts>,
   findingId: string,
+  folded: boolean,
 ): Promise<SelectedValidation | undefined> {
   let issueFallback: SelectedValidation | undefined;
   const applicable: SelectedValidation[] = [];
@@ -437,9 +437,10 @@ async function selectValidation(
     const outcome = validationOutcome(perFinding ? member.artifact : artifact);
     if (perFinding || outcome.terminalStatus || outcome.verdict !== "UNKNOWN") {
       const results = validationBody(artifact)["perFindingResults"];
-      // A newer issue run supersedes earlier member results unless the
-      // bundle explicitly reports results only for other members.
+      // A folded duplicate follows the issue even when the run lists
+      // only the original findings. Keep member-specific results separate.
       const siblingOnly =
+        !folded &&
         !perFinding &&
         Array.isArray(results) &&
         results.length > 0 &&
@@ -689,7 +690,10 @@ export class ContinuumValidationProvider implements ValidationProvider {
         "Continuum returned another source finding while polling.",
       );
     const status = text(current["status"]);
-    const terminal = status && TERMINAL_WITHOUT_ISSUE.has(status);
+    const discarded = status === "DISCARDED";
+    const openDuplicate =
+      discarded && current["discardReason"] === "DUPLICATE_OF_OPEN_ISSUE";
+    const terminal = status === "NOT_PURSUED" || (discarded && !openDuplicate);
     const [issueId] = linkedIssueIds(current);
     if (terminal || !continuumId.validate(issueId)) {
       delete submission.issueId;
@@ -726,7 +730,9 @@ export class ContinuumValidationProvider implements ValidationProvider {
       throw new Error("Continuum returned a different issue while polling.");
     const ids = issue["findingIds"];
     if (!Array.isArray(ids)) return;
-    if (!ids.includes(findingId)) {
+    // Only the issue AWS names as the duplicate can omit this finding.
+    const folded = openDuplicate && current["duplicateOfIssueId"] === issueId;
+    if (!folded && !ids.includes(findingId)) {
       submission.issueUnlinked = true;
       return;
     }
@@ -734,6 +740,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
     const validation = await selectValidation(
       issueArtifacts(client, issueId, "VALIDATION_EVIDENCE"),
       findingId,
+      folded,
     );
     if (!validation) return;
     const { outcome, artifact, scope: resultScope } = validation;
