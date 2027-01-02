@@ -1683,20 +1683,26 @@ test.each(["inline", "global"])(
   },
 );
 
-test("refuses malformed Git metadata and identifies the failing non-ASCII path", async () => {
-  const { repository, root } = await fixture();
-  const name = "git-日本語-😀";
-  const metadata = join(root, name);
-  git(repository, "init", "-q", "--separate-git-dir", metadata);
-  git(repository, "config", "core.worktree", repository);
-  await writeFile(join(metadata, "index"), "broken index");
-  const response = mock(() => ({ components: pair }));
-  const plan = () => planComponents(repository, { codex: fakeCodex(response) });
-  await expect(plan()).rejects.toThrow(name);
-  await writeFile(join(metadata, "config"), "[broken config\n");
-  await expect(plan()).rejects.toThrow("bad config line");
-  expect(response).not.toHaveBeenCalled();
-});
+test.each(["root", "nested"])(
+  "refuses malformed %s Git metadata and identifies the failing non-ASCII path",
+  async (kind) => {
+    const { repository, root } = await fixture();
+    const checkout =
+      kind === "root" ? repository : join(repository, "apps/api");
+    const name = "git-日本語-😀";
+    const metadata = join(root, name);
+    git(checkout, "init", "-q", "--separate-git-dir", metadata);
+    git(checkout, "config", "core.worktree", checkout);
+    await writeFile(join(metadata, "index"), "broken index");
+    const response = mock(() => ({ components: pair }));
+    const plan = () =>
+      planComponents(repository, { codex: fakeCodex(response) });
+    await expect(plan()).rejects.toThrow(name);
+    await writeFile(join(metadata, "config"), "[broken config\n");
+    await expect(plan()).rejects.toThrow("bad config line");
+    expect(response).not.toHaveBeenCalled();
+  },
+);
 
 test("plans from a Git inventory without tools or ignored files", async () => {
   const paths = await fixture();
@@ -1790,7 +1796,7 @@ test.each(["submodule", "untracked repository", "clone in a plain folder"])(
   },
 );
 
-test("plans files beside Git metadata that Git cannot read", async () => {
+test("plans files beside an empty .git directory", async () => {
   const { repository } = await fixture();
   await mkdir(join(repository, "broken", ".git"), { recursive: true });
   await writeFile(join(repository, "broken", "refund.ts"), "export {};\n");

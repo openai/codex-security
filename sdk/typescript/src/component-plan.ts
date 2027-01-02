@@ -18,6 +18,7 @@ import {
   normalizeScanScope,
   normalizeTarget,
   readTargetDirectory,
+  resolveGitDirectory,
   resolveTargetPath,
   targetNameBytes,
   validatedGitEnvironment,
@@ -296,13 +297,11 @@ async function inventoryFiles(
   repository: string,
   skip: ((pathBytes: string) => boolean) | undefined,
   signal?: AbortSignal,
+  // Keep the whole scan root out of Git lookup, even in nested checkouts.
   scanRoot = repository,
 ): Promise<string[]> {
   signal?.throwIfAborted();
   if (skip?.(".")) return [];
-  // Never run a Git executable from the scanned folder, also for its clones.
-  const readGit = (directory: string, args: readonly string[]) =>
-    gitOutput(directory, args, signal, { protectedRoots: scanRoot });
   // Keep exclusions relative to the scan root while using the checkout's own
   // index and ignore rules.
   const inventoryCheckout = (checkout: string, path: string) =>
@@ -316,7 +315,8 @@ async function inventoryFiles(
   if (
     await enclosingGitWorktreeRoot(repository, signal, {
       requireIfPresent: true,
-      readGit,
+      readGit: (directory, args) =>
+        gitOutput(directory, args, signal, { protectedRoots: scanRoot }),
     })
   ) {
     validatedGitEnvironment();
@@ -371,12 +371,12 @@ async function inventoryFiles(
     const directory = pending.pop()!;
     const absolute = join(repository, directory);
     const entries = await readTargetDirectory(absolute);
-    // A clone inside a plain folder has its own index and ignore rules.
+    // Ignore .git placeholders, but let checkout inspection report a broken
+    // configuration instead of silently listing ignored files as source.
     if (
       directory &&
-      entries.some(({ name }) => targetNameBytes(name).toString() === ".git") &&
-      (await enclosingGitWorktreeRoot(absolute, signal, { readGit })) ===
-        absolute
+      entries.some(({ name }) => name.toString() === ".git") &&
+      (await resolveGitDirectory(join(absolute, ".git"), signal, scanRoot))
     ) {
       const path = pathBytes(directory);
       for (const file of await inventoryCheckout(absolute, path))

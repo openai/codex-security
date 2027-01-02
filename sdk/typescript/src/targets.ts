@@ -506,23 +506,34 @@ export async function isGitMetadataDirectory(
       return false;
     requireGitPointer(join(repository, "commondir"), common);
   }
+  const directory = await resolveGitDirectory(repository, signal);
+  return (
+    directory !== null &&
+    relative(await realpath(directory), await realpath(repository)) === ""
+  );
+}
+
+// Resolve a directory or gitfile without first loading its Git configuration.
+export async function resolveGitDirectory(
+  path: string,
+  signal?: AbortSignal,
+  protectedRoots?: string,
+) {
   try {
-    // Resolve from outside the candidate so Git does not load its configuration.
-    const directory = await gitOutput(
-      repository,
-      ["rev-parse", "--resolve-git-dir", repository],
+    return await gitOutput(
+      path,
+      ["rev-parse", "--resolve-git-dir", path],
       signal,
-      { overrides: { LC_ALL: "C" }, workingDirectory: dirname(repository) },
-    );
-    return (
-      relative(await realpath(directory), await realpath(repository)) === ""
+      {
+        overrides: { LC_ALL: "C" },
+        workingDirectory: dirname(path),
+        protectedRoots,
+      },
     );
   } catch (error) {
     throwIfAborted(signal);
-    if (
-      gitFatalMessage(error).trimEnd() === `fatal: not a gitdir '${repository}'`
-    )
-      return false;
+    if (gitFatalMessage(error).trimEnd() === `fatal: not a gitdir '${path}'`)
+      return null;
     throw error;
   }
 }

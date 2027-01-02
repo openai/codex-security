@@ -1500,9 +1500,10 @@ Existing absolute paths inside the repository are also accepted.
 
 Automatic planning respects Git ignore rules and includes omitted inventory
 files in `Other files` components. Files in initialized submodules and nested Git
-repositories are included, using each repository's own ignore rules. Large
-inventories require multiple planning calls and may produce more components.
-Planning leaves source unchanged.
+repositories are included, using each repository's own ignore rules. If Git
+cannot read a nested checkout's configuration or index, repair the checkout or
+exclude its directory before planning. Large inventories require multiple
+planning calls and may produce more components. Planning leaves source unchanged.
 
 Each component saves artifacts under `component-N/`. Combined `findings.json`
 groups high-confidence root-cause matches, keeping original IDs and the highest
