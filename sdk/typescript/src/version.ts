@@ -90,10 +90,10 @@ function resolveUpdate(
       ? entrypoint
       : entrypoint.replaceAll("\\", "/").toLowerCase();
 
-  if (invokedWithNpx(environment, path)) {
+  if (invokedWithNpx(environment, fromPnpmStore ? "" : path)) {
     return { command: `npx ${LATEST_PACKAGE}` } as const;
   }
-  if (path.includes("/.install/node_modules/")) {
+  if (!fromPnpmStore && path.includes("/.install/node_modules/")) {
     return {
       command:
         "download and extract the latest Codex Security CLI archive (npm-vX.Y.Z)",
@@ -142,18 +142,18 @@ function resolveUpdate(
   const globalManager = globalLayouts.find(([part]) =>
     installRoot.includes(part),
   )?.[1];
-  const global =
-    Boolean(globalManager) ||
-    // Newer pnpm global shims use a versioned hash link under any globalDir.
-    (fromPnpmStore && /\/v\d+\/[\da-f]{64}\/$/u.test(installRoot)) ||
-    (installRoot.endsWith("/lib/") && manifest === undefined) ||
-    installRoot.endsWith("/appdata/roaming/npm/") ||
-    (nodeModulesDirectory !== undefined &&
-      (path.startsWith(`${nodeModulesDirectory}/`) ||
-        // A custom npm prefix on Windows keeps command shims beside node_modules.
-        (modules >= 0 &&
-          manifest === undefined &&
-          existsSync(join(directory, `${CLI_NAME}.cmd`)))));
+  // For shared stores only a versioned hash link identifies a global install.
+  const global = fromPnpmStore
+    ? /\/v\d+\/[\da-f]{64}\/$/u.test(installRoot)
+    : Boolean(globalManager) ||
+      (installRoot.endsWith("/lib/") && manifest === undefined) ||
+      installRoot.endsWith("/appdata/roaming/npm/") ||
+      (nodeModulesDirectory !== undefined &&
+        (path.startsWith(`${nodeModulesDirectory}/`) ||
+          // A custom npm prefix on Windows keeps command shims beside node_modules.
+          (modules >= 0 &&
+            manifest === undefined &&
+            existsSync(join(directory, `${CLI_NAME}.cmd`)))));
   if (!global && modules < 0)
     return { command: `npx ${LATEST_PACKAGE}` } as const;
 
