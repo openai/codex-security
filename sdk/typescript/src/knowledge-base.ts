@@ -434,7 +434,6 @@ async function extractDocx(
       deletedBreak?: boolean;
       frame?: "initial" | "ordinary";
       start?: { target: string[]; index: number };
-      initial?: { target: string[]; index: number; text: string };
       ignored?: boolean;
       layout: boolean;
     }[] = [];
@@ -474,6 +473,12 @@ async function extractDocx(
       }
       return scope.story.join("");
     };
+    // A content control can wrap the next paragraph without starting a new story.
+    const initials = new WeakMap<string[], { index: number; text: string }>();
+    const clearInitial = () => {
+      const target = output();
+      if (target) initials.delete(target);
+    };
     parser.on("attribute", ({ name, value }) => {
       if (name !== "xmlns" && !name.startsWith("xmlns:")) return;
       const bindings = declarations.get(name) ?? [];
@@ -508,14 +513,19 @@ async function extractDocx(
       const target = wordName === "p" ? output() : undefined;
       elements.push({
         wordName,
-        start: target && { target, index: target.length },
         ignored,
+        start: target && { target, index: target.length },
         hidden: parent?.hidden,
         layout: drawingLayout.get(uri)?.has(localName) ?? false,
       });
       // Hidden wrappers can contain field markers that delimit visible results.
       if (ignored || (parent?.hidden && wordName !== "fldChar")) return;
-      if (wordName === "tbl" && parent?.initial) delete parent.initial;
+      if (localName === "sdt") placeholders.push(false);
+      else if (localName === "showingPlcHdr" && placeholders.length)
+        placeholders[placeholders.length - 1] = isEnabled(
+          wordAttribute(attributes, "val"),
+        );
+      if (wordName === "tbl") clearInitial();
       if (wordName === "framePr" && parent?.wordName === "pPr") {
         const paragraph = elements.at(-3);
         if (paragraph?.wordName === "p") {
@@ -524,11 +534,6 @@ async function extractDocx(
             drop === "drop" || drop === "margin" ? "initial" : "ordinary";
         }
       }
-      if (localName === "sdt") placeholders.push(false);
-      else if (localName === "showingPlcHdr" && placeholders.length)
-        placeholders[placeholders.length - 1] = isEnabled(
-          wordAttribute(attributes, "val"),
-        );
       const run = elements.at(-3);
       if (
         wordName === "vanish" &&
@@ -566,10 +571,9 @@ async function extractDocx(
       if (localName === "sdt") placeholders.pop();
       if (localName === "txbxContent") append(finishStory());
       if (localName === "instrText") instructionText = false;
-      // A drop cap belongs to the next non-frame paragraph in this container.
-      // Leave its break intact if the cell or field ends before the anchor.
-      const parent = elements.at(-1);
-      if (element?.start && parent) {
+      if (element?.wordName === "tc") clearInitial();
+      // Keep the initial's break until a non-frame paragraph can accept it.
+      if (element?.start) {
         const { target, index } = element.start;
         if (
           element.frame === "initial" &&
@@ -577,14 +581,14 @@ async function extractDocx(
           !element.deletedBreak
         ) {
           const text = target.splice(index).join("");
-          parent.initial = { target, index, text };
+          initials.set(target, { index, text });
           target.push(text + "\n");
           return;
         }
-        if (!element.frame && parent.initial) {
-          const initial = parent.initial;
-          delete parent.initial;
-          if (!isSelfClosing && target === initial.target) {
+        const initial = initials.get(target);
+        if (!element.frame && initial) {
+          initials.delete(target);
+          if (!isSelfClosing) {
             target.splice(index, 0, initial.text);
             target.splice(initial.index, 1);
           }
