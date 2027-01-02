@@ -24,8 +24,7 @@ function renderRepository(input: Parameters<typeof repositoryReport>[0]) {
 }
 
 function text(html: string) {
-  const content =
-    elements(html, ".workspace")[0] ?? elements(html, "article")[0];
+  const content = elements(html, "body")[0] ?? elements(html, "article")[0];
   if (!content) throw new Error("Missing report or finding");
   return content.text;
 }
@@ -65,41 +64,43 @@ function panel(html: string, id: string) {
 
 function reportSearch(html: string) {
   const links = elements(html, "[data-entry]", [
-    "data-entry",
+    "data-verdict",
     "data-search-text",
   ]).map(({ text, attrs }) => ({
     textContent: text,
     dataset: {
-      entry: attrs["data-entry"],
+      verdict: attrs["data-verdict"],
       searchText: attrs["data-search-text"],
     },
-    hidden: false,
-    setAttribute() {},
-    removeAttribute() {},
-    addEventListener() {},
+    parentElement: { hidden: false },
   }));
   const search = Object.assign(new EventTarget(), { value: "" });
+  const verdict = Object.assign(new EventTarget(), { value: "" });
+  const output = { textContent: "" };
+  const tools = {
+    hidden: true,
+    querySelector: (selector: string) =>
+      selector === "input" ? search : selector === "select" ? verdict : output,
+  };
   runInNewContext(reportInteractions, {
-    URL,
-    location: { href: "https://report.example/" },
-    history: { state: null, replaceState() {} },
-    matchMedia: () => ({ matches: false, addEventListener() {} }),
-    addEventListener() {},
     document: {
-      documentElement: { classList: { add() {} } },
-      addEventListener() {},
-      getElementById: (id: string) =>
-        id ? { id, closest: () => null, querySelector: () => null } : null,
       querySelector: (selector: string) =>
-        selector === "[data-search]" ? search : null,
+        selector === "[data-tools]" ? tools : null,
       querySelectorAll: (selector: string) =>
         selector === "[data-entry]" ? links : [],
     },
   });
-  return (query: string) => {
+  expect(tools.hidden).toBe(false);
+  return (query: string, state = "") => {
     search.value = query;
     search.dispatchEvent(new Event("input"));
-    return links.flatMap(({ hidden }, index) => (hidden ? [] : [index]));
+    verdict.value = state;
+    verdict.dispatchEvent(new Event("change"));
+    const visible = links.flatMap(({ parentElement }, index) =>
+      parentElement.hidden ? [] : [index],
+    );
+    expect(output.textContent).toBe(visible.length + " of " + links.length);
+    return visible;
   };
 }
 
@@ -117,6 +118,8 @@ test("report search finds composed and decomposed file names", () => {
     );
     expect(find("")).toEqual([0, 1, 2]);
     expect(find("PLAIN")).toEqual([0]);
+    expect(find("PLAIN", "ruled_out")).toEqual([]);
+    expect(find("plain", "unknown")).toEqual([0]);
     expect(find("src/re")).toEqual([]);
     for (const typed of ["NFC", "NFD"]) {
       expect(find("RÉSUMÉ".normalize(typed))).toEqual([1]);
@@ -181,7 +184,7 @@ test("first-party results keep the supplied identity, verdict and cited evidence
 test("renders untrusted source as escaped, numbered lines", () => {
   const source =
     'const item = "<img src=x onerror=alert(1)> & data";\r\n\nreturn item;\n';
-  const html = renderDependencyCode(source, "worker.ts", 17, new Set([19]));
+  const html = renderDependencyCode(source, 17, 19);
   expect(html).not.toContain("<img");
   expect(html).toContain("&lt;img src=x onerror=alert(1)&gt; &amp; data");
   expect(html).toContain("&#13;");
@@ -192,27 +195,19 @@ test("renders untrusted source as escaped, numbered lines", () => {
     "20",
   ]);
   expect(attributes(html, "[data-highlighted]", "data-line")).toEqual(["19"]);
-  expect(elements(html, ".tok-keyword").map((t) => t.text)).toEqual([
-    "const",
-    "return",
-  ]);
-  const plain = renderDependencyCode(source, "notes.txt", 17);
+  expect(elements(html, "pre code")).toHaveLength(1);
+  const plain = renderDependencyCode(source, 17);
   expect(plain).not.toContain("<img");
-  expect(plain).not.toContain("tok-");
+  expect(plain).not.toContain("data-highlighted");
 });
 
 test("marks only unambiguous expressions on the cited line and escapes syntax inside the mark", () => {
   const listing = (line: string, argument: string) =>
-    renderDependencyCode(line, "src.ts", 3, new Set([3]), {
-      line: 3,
-      expression: argument,
-    });
+    renderDependencyCode(line, 3, 3, argument);
   expect(listing("run(a, a)", "a")).not.toContain("<mark");
   expect(listing("run(payload)", "load")).not.toContain("<mark");
   const marked = listing('read(doc["<main>"])', 'doc["<main>"]');
-  expect(marked).toContain(
-    '<mark class="trace-argument">doc[<span class="tok-string">&quot;&lt;main&gt;&quot;</span>]</mark>',
-  );
+  expect(marked).toContain("<mark>doc[&quot;&lt;main&gt;&quot;]</mark>");
 });
 
 describe("call site report", () => {
@@ -290,6 +285,11 @@ describe("call site report", () => {
     expect(attributes(html, ".aggregate-result a", "href")).toEqual([
       "#use-1-2",
     ]);
+    const [resultId] = attributes(html, ".aggregate-result", "id");
+    expect(resultId).toBeTruthy();
+    expect(attributes(panel(html, "use-1-2"), "a", "href")).toContain(
+      "#" + resultId,
+    );
     expect(attributes(html, "a[data-entry]", "href")).toEqual([
       "#use-1-2",
       "#use-1-1",
@@ -385,6 +385,7 @@ describe("call site report", () => {
       expect(text(html)).toContain(v);
     expect(html).not.toContain(raw);
     expect(html).not.toContain('href="javascript:');
+    expect(attributes(html, "a[rel=noreferrer]", "href")).toEqual([url]);
     expect(html).toContain("&lt;img");
     expect(html).toContain("Link omitted (credentials in URL)");
     expect(html).not.toContain("synthetic-password");
@@ -473,7 +474,12 @@ describe("call site report", () => {
       "call",
       "call_site",
     ]);
-    expect(elements(html, "details.frame[open] [data-follow]")).toHaveLength(1);
+    expect(attributes(html, "details.frame [id]", "id")).toEqual([
+      "use-1-1-frame-0",
+      "use-1-1-frame-1",
+      "use-1-1-frame-2",
+    ]);
+    expect(elements(html, 'a[href="#use-1-1-frame-2"]')).toHaveLength(1);
     expect(
       attributes(html, "details.frame [data-related]", "data-line"),
     ).toEqual(["2", "1"]);
@@ -493,7 +499,7 @@ describe("call site report", () => {
     ).toHaveLength(0);
 
     for (const value of ["request.body", "doc", "payload"])
-      expect(html).toContain(`<mark class="trace-argument">${value}</mark>`);
+      expect(html).toContain(`<mark>${value}</mark>`);
   });
 
   test("never converts location labels into call frames or a coverage gap into a sink", () => {
@@ -521,4 +527,136 @@ describe("call site report", () => {
     expect(html).toContain("Which plugin handles the document?");
     expect(html).toContain("Bytes reach the parser.");
   });
+});
+
+test("the index and supporting links reach every assessment with long paths and repeated sites", () => {
+  const path = "src/" + "深".repeat(400) + "/same<file>.ts";
+  const uses = Array.from({ length: 250 }, (_, i) =>
+    reviewed(i, {
+      location: "Same caller",
+      evidence: [{ path, startLine: 4, endLine: 4, supports: [] }],
+      decidingEvidence: [sourceRef(path, 4)],
+    }),
+  );
+  const html = renderRepository(report(uses));
+  const ids = attributes(html, "[id]", "id");
+  expect(new Set(ids).size).toBe(ids.length);
+  const hrefs = new Set(attributes(html, "a[data-entry]", "href"));
+  expect(hrefs.size).toBe(uses.length);
+  for (const id of attributes(html, "article", "id"))
+    expect(hrefs.has("#" + id)).toBe(true);
+  for (const target of attributes(html, 'a[href^="#"]', "href"))
+    expect(ids.includes(target!.slice(1))).toBe(true);
+  expect(html).toContain("深".repeat(400) + "/same&lt;file&gt;.ts:4");
+  expect(elements(html, "article[hidden]")).toHaveLength(0);
+  expect(text(html)).toContain("Handler 249 reaches the codec");
+});
+
+test("a captured stack keeps sparse original indices and jumps only to a unique reviewed sink", () => {
+  const use = reviewed(1, {
+    observationId: "obs",
+    version: "2.0",
+    proof: {
+      sink: {
+        function: "decode",
+        callSite: { path: "src/handler-1.ts", line: 2 },
+      },
+      conditions: [],
+    },
+  });
+  const raw = repositoryReport(withExcerpts(report([use]), ["decode(bytes)"]));
+  const issue = raw.vulnerabilities[0]!;
+  issue.findings[0]!.analyzer = "stacks";
+  const analysis = issue.analyses[0]!;
+  analysis.analyzer = "stacks";
+  analysis.coverage!.observations = {
+    ids: ["obs"],
+    observed: 1,
+    noMatch: 0,
+    noCoverage: 0,
+  };
+  const selected = (index: number) => ({
+    receiptId: "capture",
+    originalPayloadSha256: "a".repeat(64),
+    selection: { textBlock: null, record: ["stack", "frames", index] },
+  });
+  for (const index of [3, 1])
+    issue.findings[0]!.decidingEvidence.push({
+      kind: "receipt",
+      ...selected(index),
+    });
+  const frame = (index: number, version: string, pkg = "sample-codec") => ({
+    ...selected(index),
+    server: "stack-packet",
+    tool: "capture",
+    result: {
+      name: "decode",
+      package: { name: pkg, version },
+      binary: "bin<worker>",
+      offset: 0,
+    },
+  });
+  const receipts = analysis.evidence!.receipts;
+  const capture = {
+    server: "stack-packet",
+    tool: "capture",
+    id: "obs",
+    receiptId: "capture",
+    status: "observed",
+    capturedFrameCount: 6,
+    sinkMatches: [
+      { rawIndex: 3, sinkId: "old" },
+      { rawIndex: 1, sinkId: "new" },
+    ],
+    leads: [],
+    origin: "profiler",
+    labels: { env: "worker" },
+    query: { coverage: "partial", selectors: { zone: "west" } },
+  };
+  receipts["capture"] = capture;
+  receipts["old"] = frame(3, "1.0");
+  receipts["new"] = frame(1, "2.0");
+  const html = renderDependencyReport(raw);
+  // Both bookmark formats must point inside the disclosure to open it.
+  expect(attributes(html, "details.frame > div[id]", "id")).toEqual([
+    "use-1-1-frame-0",
+    "use-1-1-frame-1",
+  ]);
+  expect(attributes(html, "details.frame > div [id]", "id")).toEqual([
+    "use-1-1-raw-3",
+    "use-1-1-raw-1",
+  ]);
+  expect(elements(html, 'a[href="#use-1-1-raw-1"]')[0]?.text).toContain(
+    "Jump to sink",
+  );
+  for (const value of [
+    "2 frames omitted",
+    "1 frame omitted from this report",
+    "1 frame omitted at the leaf",
+    "Partial or unknown search coverage",
+    "decode(bytes)",
+    "profiler",
+    "west",
+    "worker",
+    "old",
+    "new",
+  ])
+    expect(text(html)).toContain(value);
+  expect(html).toContain("bin&lt;worker&gt;");
+  receipts["old"] = frame(3, "2.0");
+  const ambiguous = renderDependencyReport(raw);
+  expect(ambiguous).not.toContain("Jump to sink");
+  expect(text(ambiguous)).toContain("does not identify a single sink frame");
+
+  // Without a catalog, a name alone cannot bind an unknown assessment.
+  capture.sinkMatches = [];
+  receipts["old"] = frame(3, "1.0", "other-codec");
+  expect(renderDependencyReport(raw)).toContain("Jump to sink");
+  receipts["new"] = frame(1, "2.0", "other-codec");
+  expect(renderDependencyReport(raw)).not.toContain("Jump to sink");
+  receipts["new"] = { ...frame(1, "2.0"), result: { name: "decode" } };
+  receipts["capture"] = { ...capture, leads: [{ rawIndex: 1, sinkId: "new" }] };
+  expect(
+    attributes(renderDependencyReport(raw), "details.frame", "data-role"),
+  ).toEqual(["call", "lead"]);
 });

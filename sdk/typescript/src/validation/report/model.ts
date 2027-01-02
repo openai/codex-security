@@ -147,7 +147,7 @@ const findingOrder = [
   "unresolved",
   "ruled_out",
 ] as const;
-export const verdictOrder: DependencyVerdict[] = findingOrder.filter(
+const verdictOrder: DependencyVerdict[] = findingOrder.filter(
   (state) => state !== "unresolved",
 );
 
