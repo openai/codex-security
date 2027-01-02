@@ -1,15 +1,9 @@
+import { bomEncoding } from "../xml-encoding.ts";
 import { decodePosixBytes } from "./posix-path.ts";
 import { readChunks } from "./helper-files.ts";
 
 export const PREVIEW_BYTES = 1024;
 export const PREVIEW_READ_BYTES = 64 * 1024;
-
-export const bomEncoding = (data: Buffer) =>
-  data[0] === 0xff && data[1] === 0xfe
-    ? "utf-16le"
-    : data[0] === 0xfe && data[1] === 0xff
-      ? "utf-16be"
-      : "utf-8";
 
 function decodeSource(data: Buffer): string {
   // Preview decoding historically ignores malformed or incomplete source units.

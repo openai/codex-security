@@ -2,7 +2,6 @@ import { posix } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import { findingPathMatcher, type FindingPathScope } from "./finding-scope.js";
-import { bomEncoding } from "./helpers/source-preview.js";
 import type { FindingLocation } from "./models.js";
 import {
   openScanReadRoot,
@@ -10,6 +9,7 @@ import {
   unsafeSourceLocation,
   type ScanFile,
 } from "./scan-read-root.js";
+import { bomEncoding } from "./xml-encoding.js";
 
 // Stop as soon as the last cited line exists. A trailing newline ends the
 // preceding line, including when a CRLF pair straddles two reads.

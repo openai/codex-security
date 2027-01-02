@@ -21,7 +21,7 @@ import { resolveInputPath, resolveParentTraversal } from "./runtime.js";
 import { inputFileRoots } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 import { decodeUtf8Input } from "./utf8.js";
-import { xmlEncoding } from "./xml-encoding.js";
+import { bomEncoding } from "./xml-encoding.js";
 import type { ScanPromptSettings } from "./scan-settings.js";
 
 /** Canonical source directories, or null when a checkout cannot be verified. */
@@ -130,7 +130,11 @@ export async function readTextInputFile(
   metadata?: Pick<BigIntStats, "isFile" | "dev" | "ino">,
 ): Promise<string> {
   const bytes = await readRegularInputFileBytes(path, repository, metadata);
-  return new TextDecoder(xmlEncoding(bytes)).decode(bytes);
+  const encoding = bomEncoding(bytes);
+  // Preserve the existing UTF-8 fallback for unmarked finding text.
+  return new TextDecoder(encoding, { fatal: encoding !== "utf-8" }).decode(
+    bytes,
+  );
 }
 
 export async function readRegularInputFile(

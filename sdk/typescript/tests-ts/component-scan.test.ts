@@ -2678,53 +2678,60 @@ test("CLI requires an explicitly selected API key before automatic planning", as
   expect(planComponentsMock).not.toHaveBeenCalled();
 });
 
-test.each(["utf8", "utf16le"] as const)(
-  "CLI forwards scan settings and accepts legacy scope notes (%s plan)",
-  async (encoding) => {
-    const paths = await fixture();
-    const planFile = join(paths.root, "plan.json");
-    await writeFile(
+test("CLI reads a UTF-16 component plan saved by Windows PowerShell", async () => {
+  const paths = await fixture();
+  const planFile = join(paths.root, "plan.json");
+  const plan = { components: [components[0]] };
+  await writeFile(planFile, "\uFEFF" + JSON.stringify(plan), "utf16le");
+  const result = await cli(paths, [
+    "--components-file",
+    planFile,
+    "--plan-only",
+  ]);
+  expect(result.code, result.stderr).toBe(0);
+  expect(await readJson(JSON.parse(result.stdout).planPath)).toEqual(plan);
+});
+
+test("CLI forwards scan settings and accepts legacy scope notes", async () => {
+  const paths = await fixture();
+  const planFile = join(paths.root, "plan.json");
+  await writeFile(
+    planFile,
+    `\uFEFF${JSON.stringify({ components: [components[0]] })}`,
+  );
+  const run = mock((repository: string, options: ScanOptions) =>
+    completed(repository, options, [], "partial"),
+  );
+  const createSecurity = mock(client(run));
+  const result = await cli(
+    paths,
+    [
+      "--components-file",
       planFile,
-      `\uFEFF${JSON.stringify({ components: [components[0]] })}`,
-      encoding,
-    );
-    const run = mock((repository: string, options: ScanOptions) =>
-      completed(repository, options, [], "partial"),
-    );
-    const createSecurity = mock(client(run));
-    const result = await cli(
-      paths,
-      [
-        "--components-file",
-        planFile,
-        "--model",
-        "gpt-5.6-terra",
-        "--effort",
-        "high",
-        "--max-cost",
-        "2",
-      ],
-      {
-        createSecurity,
-      },
-    );
-    expect(result.code).toBe(0);
-    expect(createSecurity.mock.lastCall?.[0]).toMatchObject({
-      codexOverrides: {
-        model: "gpt-5.6-terra",
-        model_reasoning_effort: "high",
-      },
-    });
-    expect(run.mock.lastCall?.[1]).toMatchObject({
-      target: [join(paths.repository, "apps/api")],
-      mode: "standard",
-      maxCostUsd: 2,
-    });
-    expect(JSON.parse(result.stdout)).toMatchObject({
-      completed: 1,
-    });
-  },
-);
+      "--model",
+      "gpt-5.6-terra",
+      "--effort",
+      "high",
+      "--max-cost",
+      "2",
+    ],
+    {
+      createSecurity,
+    },
+  );
+  expect(result.code).toBe(0);
+  expect(createSecurity.mock.lastCall?.[0]).toMatchObject({
+    codexOverrides: { model: "gpt-5.6-terra", model_reasoning_effort: "high" },
+  });
+  expect(run.mock.lastCall?.[1]).toMatchObject({
+    target: [join(paths.repository, "apps/api")],
+    mode: "standard",
+    maxCostUsd: 2,
+  });
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    completed: 1,
+  });
+});
 
 test("CLI reports a later matching failure and preserves earlier confirmed groups", async () => {
   const paths = await fixture();

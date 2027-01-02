@@ -1,8 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import { safeSourcePath, sourceReader } from "./source-scopes";
 import { parseJson } from "../helpers/json";
-import { bomEncoding, truncateUtf8 } from "../helpers/source-preview";
+import { truncateUtf8 } from "../helpers/source-preview";
 import { isRecord } from "../record";
+import { bomEncoding } from "../xml-encoding";
 import { databaseDecoder } from "./database";
 import { matchesGeneration, repositoryScope } from "./repository-scope";
 import { checkoutFailure, savedVolume } from "./scan-target";
