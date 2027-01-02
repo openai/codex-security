@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { delimiter, isAbsolute, join, resolve, sep } from 'node:path';
 import { runProcess, safeLogLines, type ProcessOptions } from './process.ts';
-import { safeDirectory } from './targets.ts';
+import { gitSettings, isolatedGit } from './targets.ts';
 import { cleanupRuntime, MARKER, ROOT_PREFIX } from './runtime-cleanup.ts';
 export { cleanupRuntime } from './runtime-cleanup.ts';
 import runtimeManifest from '../runtime/package.json' with { type: 'json' };
@@ -56,16 +56,14 @@ export interface Runtime {
   runnerLibraryPath?: string;
 }
 
-function gitConfig(repository?: string): Record<string, string> {
-  return {
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
-    GIT_CONFIG_COUNT: repository === undefined ? '4' : '5',
-    GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '',
-    GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',
-    GIT_CONFIG_KEY_2: 'core.fsmonitor', GIT_CONFIG_VALUE_2: 'false',
-    GIT_CONFIG_KEY_3: 'core.askPass', GIT_CONFIG_VALUE_3: '/bin/false',
-    ...(repository !== undefined && {GIT_CONFIG_KEY_4: 'safe.directory', GIT_CONFIG_VALUE_4: safeDirectory(repository)}),
-  };
+function gitConfig(repository?: string) {
+  const settings = gitSettings(repository);
+  const env: Record<string, string> = {...isolatedGit, GIT_CONFIG_COUNT: String(settings.length)};
+  for (const [i, [key, value]] of settings.entries()) {
+    env[`GIT_CONFIG_KEY_${i}`] = key;
+    env[`GIT_CONFIG_VALUE_${i}`] = value;
+  }
+  return env;
 }
 
 /** Deliberately construct a new environment: never copy process.env. */

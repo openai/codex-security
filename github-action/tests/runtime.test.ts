@@ -115,6 +115,7 @@ NODE
   assert.equal(invocation.env.OPENAI_API_KEY, undefined);
   assert.equal(invocation.env.GIT_CONFIG_KEY_4, undefined);
   assert.equal(sandboxInvocation.env.OPENAI_API_KEY, undefined);
+  assert.equal(sandboxInvocation.env.GIT_CONFIG_KEY_4, undefined);
   process.env.RUNNER_TRACKING_ID = 'synthetic-later-job';
   process.env.LD_LIBRARY_PATH = '/synthetic-later-library';
   const scanEnv = runtimeEnvironment(runtime, credentials, repository);

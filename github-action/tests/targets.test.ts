@@ -52,21 +52,25 @@ test('Git children retain the runner marker and surface failure diagnostics', as
   const run = await initGitFixture(path);
   process.env.RUNNER_TRACKING_ID = 'synthetic-git-runner-tracking';
   run('config', 'alias.capture-tracking', '!printf "%s" "$RUNNER_TRACKING_ID"');
-  assert.equal(await git(path, ['capture-tracking']), 'synthetic-git-runner-tracking');
-  await assert.rejects(git(path, ['show', 'missing-synthetic-revision']), /unknown revision|ambiguous argument/);
+  const checkout = {cwd: path, root: path};
+  assert.equal(await git(checkout, ['capture-tracking']), 'synthetic-git-runner-tracking');
+  await assert.rejects(git(checkout, ['show', 'missing-synthetic-revision']), /unknown revision|ambiguous argument/);
 });
 
 test('a checkout owned by another user is trusted, but other repositories are not', async t => {
   const f = await fixture(t, 'checkout');
   const other = await fixture(t);
   const head = await f.change();
+  const checkout = {cwd: f.path, root: f.path};
   simulateDifferentOwner(t);
   const target = await resolveTarget(f.inputs(), f.event(head));
   assert.equal(target.scannedSha, head); assert.equal(target.diffBase, f.base);
-  await assert.rejects(git(f.path, ['-C', other.path, 'rev-parse', 'HEAD']), /dubious ownership/);
+  await assert.rejects(git(checkout, ['-C', other.path, 'rev-parse', 'HEAD']), /dubious ownership/);
+  f.run('clone', '--quiet', '--local', '--no-hardlinks', '.', 'lib');
+  await assert.rejects(git({...checkout, cwd: join(f.path, 'lib')}, ['rev-parse', 'HEAD']), /dubious ownership/);
   // Repository configuration cannot extend that trust.
   f.run('config', 'safe.directory', '*'); other.run('config', 'safe.directory', '*');
-  await assert.rejects(git(f.path, ['-C', other.path, 'rev-parse', 'HEAD']), /dubious ownership/);
+  await assert.rejects(git(checkout, ['-C', other.path, 'rev-parse', 'HEAD']), /dubious ownership/);
 });
 
 test('a literal star checkout cannot authorize sibling repositories', async t => {
@@ -79,7 +83,7 @@ test('a literal star checkout cannot authorize sibling repositories', async t =>
   assert.equal((await select()).repository, f.path);
   simulateDifferentOwner(t);
   await assert.rejects(select(), /dubious ownership/);
-  await assert.rejects(git(f.path, ['-C', sibling, 'rev-parse', '--is-inside-work-tree']), /dubious ownership/);
+  await assert.rejects(git({cwd: sibling, root: f.path}, ['rev-parse', '--is-inside-work-tree']), /dubious ownership/);
 });
 
 async function divergedBranches(t: TestContext) {
