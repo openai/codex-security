@@ -99701,7 +99701,6 @@ async function runProcess(executable, args, options) {
       pendingStderr = pendingStderr.slice(boundary + 1);
     };
     let killTimer;
-    let stopped = false;
     let exited = false;
     const kill = (signal) => {
       if (!child.pid) return;
@@ -99718,11 +99717,10 @@ async function runProcess(executable, args, options) {
     };
     const stop = () => {
       if (exited) return closePipes();
-      if (stopped) return;
-      stopped = true;
-      kill("SIGTERM");
+      if (killTimer) return;
       killTimer = setTimeout(() => kill("SIGKILL"), 2e3);
       killTimer.unref();
+      kill("SIGTERM");
     };
     const timer = options.timeoutMs === void 0 ? void 0 : setTimeout(() => {
       timedOut = true;
@@ -99753,7 +99751,7 @@ async function runProcess(executable, args, options) {
       exited = true;
       clearTimeout(killTimer);
       kill("SIGKILL");
-      if (stopped) closePipes();
+      if (timedOut || interrupted) closePipes();
     };
     child.once("error", (error2) => {
       finish();

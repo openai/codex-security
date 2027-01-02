@@ -59,7 +59,6 @@ export async function runProcess(executable: string, args: readonly string[], op
       pendingStderr = pendingStderr.slice(boundary + 1);
     };
     let killTimer: NodeJS.Timeout | undefined;
-    let stopped = false;
     let exited = false;
     const kill = (signal: NodeJS.Signals): void => {
       if (!child.pid) return;
@@ -74,11 +73,10 @@ export async function runProcess(executable: string, args: readonly string[], op
     };
     const stop = (): void => {
       if (exited) return closePipes();
-      if (stopped) return;
-      stopped = true;
-      kill('SIGTERM');
+      if (killTimer) return;
       killTimer = setTimeout(() => kill('SIGKILL'), 2000);
       killTimer.unref();
+      kill('SIGTERM');
     };
     const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => { timedOut = true; stop(); }, options.timeoutMs);
     timer?.unref();
@@ -105,7 +103,7 @@ export async function runProcess(executable: string, args: readonly string[], op
       clearTimeout(killTimer);
       // Clean up the owned group immediately, before its ID can be reused.
       kill('SIGKILL');
-      if (stopped) closePipes();
+      if (timedOut || interrupted) closePipes();
     };
     child.once('error', (error) => { finish(); reject(error); });
     child.once('exit', finish);

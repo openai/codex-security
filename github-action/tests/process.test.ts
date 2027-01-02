@@ -103,8 +103,8 @@ for (const timeoutMs of [undefined, 1000]) {
   });
 }
 
-for (const reason of ['timeout', 'abort']) {
-  test(`${reason} releases pipes held by a detached descendant after child exit`, {
+for (const [reason, when] of [['timeout', 'after'], ['abort', 'after'], ['abort', 'before']] as const) {
+  test(`${reason} ${when} child exit releases pipes held by a detached descendant`, {
     timeout: 15_000, skip: process.platform === 'win32',
   }, async t => {
     t.mock.timers.enable({apis: ['setTimeout']});
@@ -116,12 +116,16 @@ for (const reason of ['timeout', 'abort']) {
       setTimeout(() => { clearInterval(pulse); console.error('expired'); }, 5000);
     `;
     const result = await runProcess(process.execPath, ['-e', `
+      if (${when === 'before'}) {
+        process.on('SIGTERM', () => process.exit(0));
+        setTimeout(() => process.exit(1), 5000);
+      }
+      process.stdout.write('result');
       require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}],
         {detached: true, stdio: ['ignore', 'inherit', 'inherit']}).unref();
-      process.stdout.write('result');
     `], {cwd: tmpdir(), env: {}, ...(reason === 'timeout' && {timeoutMs: 200}), signal: controller.signal, log: () => {
-      // Wait for the direct child's exit-time group cleanup, independent of startup speed.
-      if (!kill.mock.callCount()) return;
+      // The group cleanup signal tells us the child exited, independent of startup speed.
+      if (when === 'after' && !kill.mock.callCount()) return;
       if (reason === 'timeout') t.mock.timers.tick(200);
       else controller.abort();
     }});
@@ -131,7 +135,7 @@ for (const reason of ['timeout', 'abort']) {
     assert.equal(result.interrupted, reason === 'abort');
     assert.equal(result.stdout, 'result');
     assert.doesNotMatch(result.stderr, /expired/);
-    assert.deepEqual(kill.mock.calls.map(call => call.arguments[1]), ['SIGKILL']);
+    assert.deepEqual(kill.mock.calls.map(call => call.arguments[1]), when === 'before' ? ['SIGTERM', 'SIGKILL'] : ['SIGKILL']);
   });
 }
 
