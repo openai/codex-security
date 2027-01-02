@@ -355,6 +355,8 @@ const alternates = (choices: string[], fallback: string) =>
     .join("") +
   `<mc:Fallback>${fallback}</mc:Fallback></mc:AlternateContent></w:r>`;
 const mfaBox = textBox("<w:r><w:t>Require MFA.</w:t></w:r>");
+const repeatedBox = alternates([mfaBox], mfaBox);
+const nestedBox = textBox(repeatedBox);
 const accessBox = (label: string) =>
   `<w:t>${label} access: </w:t>${textBox("<w:r><w:t>Admins</w:t></w:r>")}`;
 
@@ -583,16 +585,13 @@ test.each([
   ],
   [
     "a repeated text box inside another repeated text box",
-    `<w:p>${alternates(
-      [textBox(alternates([mfaBox], mfaBox))],
-      textBox(alternates([mfaBox], mfaBox)),
-    )}</w:p>`,
+    `<w:p>${alternates([nestedBox], nestedBox)}</w:p>`,
     "Require MFA.\n\n\n",
   ],
   [
     "a repeated text box inside a field result",
     '<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:instrText>REF box</w:instrText><w:fldChar w:fldCharType="separate"/></w:r>' +
-      `${alternates([mfaBox], mfaBox)}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`,
+      `${repeatedBox}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`,
     "Require MFA.\n\n",
   ],
   [
@@ -624,7 +623,7 @@ test.each([
   ],
   [
     "separate text boxes with the same text",
-    `<w:p>${alternates([mfaBox], mfaBox)}${alternates([mfaBox], mfaBox)}</w:p>`,
+    `<w:p>${repeatedBox}${repeatedBox}</w:p>`,
     "Require MFA.\nRequire MFA.\n\n",
   ],
 ])("extracts visible DOCX text around %s", async (_, body, expected) => {

@@ -442,8 +442,6 @@ async function extractDocx(
       const key = colon < 0 ? "xmlns" : "xmlns:" + name.slice(0, colon);
       return declarations.get(key)?.at(-1) ?? "";
     };
-    type Branch = { target: string[]; start: number };
-    type Alternatives = Map<number, string | Set<string>>;
     const elements: {
       wordName?: string;
       hidden?: boolean;
@@ -451,8 +449,8 @@ async function extractDocx(
       ignored?: boolean;
       layout: boolean;
       ignoreWhitespace: boolean;
-      alternatives?: Alternatives;
-      branch?: Branch;
+      alternatives?: Map<number, string | Set<string>>;
+      branch?: { target: string[]; start: number };
     }[] = [];
     let documentElement = false;
     let instructionText = false;
@@ -481,31 +479,6 @@ async function extractDocx(
       return scope.result ?? (instructionText ? undefined : scope.literal);
     };
     const append = (value: string) => output()?.push(value);
-    // Word repeats a text box as DrawingML and VML. Drop a branch only when its
-    // visible text matches an earlier one, so differing text is never lost.
-    const finishBranch = (
-      { target, start }: Branch,
-      alternatives: Alternatives,
-    ) => {
-      // A field boundary can discard earlier text. Never use it to suppress
-      // a matching fallback in the new output.
-      if (output() !== target) {
-        alternatives.clear();
-        return;
-      }
-      // Avoid copying or hashing nested text until another branch has the
-      // same length. A Set avoids a linear search through many such choices.
-      const branch = target.splice(start).reduce((all, part) => all + part, "");
-      if (!branch) return;
-      const previous = alternatives.get(branch.length);
-      if (previous === branch) return;
-      if (previous === undefined) alternatives.set(branch.length, branch);
-      else if (typeof previous === "string")
-        alternatives.set(branch.length, new Set([previous, branch]));
-      else if (previous.has(branch)) return;
-      else previous.add(branch);
-      target.push(branch);
-    };
     const finishStory = () => {
       let scope = scopes.pop()!;
       while (!("story" in scope)) {
@@ -607,9 +580,28 @@ async function extractDocx(
         if (!bindings.length) declarations.delete(key);
       }
       if (element?.ignored || element?.hidden) return;
+      // Word can repeat a text box as DrawingML and VML in the same block.
       const alternatives = elements.at(-1)?.alternatives;
-      if (element?.branch && alternatives)
-        finishBranch(element.branch, alternatives);
+      if (element?.branch && alternatives) {
+        const { target, start } = element.branch;
+        // A field can discard earlier text. Compare only within one output.
+        if (output() !== target) {
+          alternatives.clear();
+          return;
+        }
+        // Concatenate without flattening nested text. Only equal lengths need hashing.
+        const text = target.splice(start).reduce((all, part) => all + part, "");
+        if (!text) return;
+        const seen = alternatives.get(text.length);
+        if (seen === text) return;
+        if (seen === undefined) alternatives.set(text.length, text);
+        else if (typeof seen === "string")
+          alternatives.set(text.length, new Set([seen, text]));
+        else if (seen.has(text)) return;
+        else seen.add(text);
+        target.push(text);
+        return;
+      }
       const localName = local(name);
       if (localName === "sdt") placeholders.pop();
       if (localName === "txbxContent") append(finishStory());
