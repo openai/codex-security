@@ -3,7 +3,7 @@ import { committedBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { basename } from "node:path";
 import {
-  canonicalManifestBytes,
+  canonicalManifestDigest,
   contractJson,
   parseContractJson,
 } from "../contract-json";
@@ -11,7 +11,7 @@ import { canPreviewFindings } from "./finding-page";
 import { recordSealedFindingUpdates } from "./finding-updates";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { isRecord } from "../record";
+import { asRecord, isRecord } from "../record";
 import {
   checkpointReviewState,
   prepareScanFinalization,
@@ -139,23 +139,6 @@ function pendingSnapshots(
   return writes;
 }
 
-function sourceState(
-  sources: Fields,
-  threatModel: unknown,
-  workerModel?: string,
-  sealedAggregate?: boolean,
-) {
-  if (!isRecord(threatModel) && !sealedAggregate)
-    return JSON.stringify(sources);
-  const state: Fields = { sources };
-  if (isRecord(threatModel))
-    state.threatModelSource =
-      workerModel ??
-      Object.keys(sources).find((path) => path.startsWith("checkpoints/"));
-  if (sealedAggregate) state.sealedAggregate = true;
-  return JSON.stringify(state);
-}
-
 // A legacy seal has the complete aggregate but no checkpoint head. Replay
 // just its verified documents, never a later live draft or worker result.
 function externalDeepInputs(
@@ -266,23 +249,25 @@ function deepCompletionInputs(
 
 function verifySealedFindings(
   prepared: PreparedScanFinalization,
-  digest: string | undefined,
+  sealed: PreparedScanFinalization,
+  completed: boolean,
   deep: boolean,
 ) {
+  const digest = sealed.inputDigests.get("findings.json");
   const receipt = prepared.manifest.scan.artifacts.find(
     (row) => row.path === "findings.json",
   );
   if (digest === receipt?.sha256) return;
-  // Replaying checkpoints can serialize 8.0 as 8. Retain the original
-  // decimal spellings only for identical findings and exact sealed bytes.
-  const bytes = deep && readCompletionFile(prepared.scanDir, "findings.json");
-  const original = bytes && parseContractJson(bytes);
+  // Prepared reports normalize empty fields. Legacy Deep reports can
+  // change decimal spelling only. In either case reproduce the sealed bytes.
+  const original = sealed.sealedFindings;
+  const expected = completed ? sealed.findings : original;
   if (
-    !bytes ||
     !receipt ||
-    !isDeepStrictEqual(original, prepared.findings) ||
-    hash("sha256", bytes) !== digest ||
-    !bytes.equals(canonicalManifestBytes(original))
+    !original ||
+    (!completed && !deep) ||
+    !isDeepStrictEqual(expected, prepared.findings) ||
+    canonicalManifestDigest(original) !== digest
   )
     throw new Error("Sealed findings changed after checkpoint selection.");
   Object.assign(prepared.findings, original);
@@ -322,6 +307,16 @@ export async function prepareRetention(
     isRecord(manifest?.scan) && manifestIsSealed(manifest.scan)
       ? manifest.scan
       : undefined;
+  // A stop can replace the completed manifest before either database
+  // transaction commits. Older selections have only the finalized review.
+  const pinnedDigest = retained?.completedFindingsDigest;
+  if (pinnedDigest && !sealed)
+    throw new Error("Sealed findings changed after checkpoint selection.");
+  const completedReport =
+    !!sealed &&
+    (retained
+      ? !!pinnedDigest || scan.finalized_review_json !== null
+      : sealed.status === "completed");
   const { completedAt, recover } = options;
   if (
     scan.mode === "deep" &&
@@ -362,7 +357,7 @@ export async function prepareRetention(
   let parent: Parent | undefined;
   let extension: ReturnType<typeof extendWorkerSelection>;
   let completionInputs: CheckpointSelection | undefined;
-  let sealedFiles: Map<string, string> | undefined;
+  let sealedReport: PreparedScanFinalization | undefined;
   if (hasSeal) {
     if (!isRecord(manifest?.scan) || manifest.scan.status !== outcome) return;
     if (retained?.replayingRecovery || !unchanged()) {
@@ -401,7 +396,12 @@ export async function prepareRetention(
     const digest = publishedManifestDigest(dir, existing.manifest);
     const review = completed ? finalizedReview(scan, digest) : undefined;
     if (completed && scan.finalized_review_json !== null && !review) return;
-    sealedFiles = existing.inputDigests;
+    if (
+      pinnedDigest &&
+      existing.inputDigests.get("findings.json") !== pinnedDigest
+    )
+      throw new Error("Sealed findings changed after checkpoint selection.");
+    sealedReport = existing;
     if (preparedDeep && review) {
       if (!retained) {
         // Inline retries must never infer a selection from a later live head.
@@ -466,6 +466,7 @@ export async function prepareRetention(
       {
         scanMode: String(scan.mode),
         findingScope,
+        completed: completedReport,
         ignoreInvalidParent: !!missingParent,
         ...selection,
         pendingSnapshots: retained?.pendingOrder
@@ -497,12 +498,21 @@ export async function prepareRetention(
       },
     };
   }
-  if (parent)
+  if (parent) {
+    // Checkpoints omit lead review. Once selected, the saved review takes
+    // precedence over an uncommitted manifest on disk.
+    const leadReview = retained
+      ? retained.leadReview
+      : asRecord(sealedReport?.manifest.scan.extensions)?.leadReview;
+    const body = parent.documents[0].scan;
+    if (scan.mode === "standard" && isRecord(leadReview) && isRecord(body))
+      body.extensions = { ...asRecord(body.extensions), leadReview };
     addStoppedReview(
       parent.documents[2],
       outcome,
       options.message ?? scan.failure_message,
     );
+  }
   const prepared = await prepareScanFinalization(dir, {
     expectedCoverageMode: binding.coverageMode,
     findingScope: parent || scan.mode === "diff" ? findingScope : undefined,
@@ -516,8 +526,8 @@ export async function prepareRetention(
   });
   if (!prepared || prepared.wasSealed !== !parent) return;
   // Keep every input of the previous seal bound until publication.
-  if (sealedFiles) {
-    for (const [name, digest] of sealedFiles) {
+  if (sealedReport) {
+    for (const [name, digest] of sealedReport.inputDigests) {
       if (
         prepared.inputDigests.has(name) &&
         prepared.inputDigests.get(name) !== digest
@@ -527,7 +537,8 @@ export async function prepareRetention(
     }
     verifySealedFindings(
       prepared,
-      sealedFiles.get("findings.json"),
+      sealedReport,
+      completedReport,
       scan.mode === "deep",
     );
   }
@@ -545,16 +556,24 @@ export async function prepareRetention(
     !isRecord(body.preservedCheckpointHeads)
   )
     return;
-  const sources =
-    parent && (hasSeal || retained?.pendingOrder)
-      ? sourceState(body.preservedSources, body.threatModel, parent.modelSource)
-      : (scan.retained_source_digests_json ??
-        sourceState(
-          body.preservedSources,
-          body.threatModel,
-          parent?.modelSource,
-          externalAggregate,
-        ));
+  let sources = scan.retained_source_digests_json;
+  if (sources === null || (parent && (hasSeal || retained?.pendingOrder))) {
+    const metadata: Fields = { sources: body.preservedSources };
+    if (isRecord(body.threatModel))
+      metadata.threatModelSource =
+        parent?.modelSource ??
+        Object.keys(body.preservedSources).find((path) =>
+          path.startsWith("checkpoints/"),
+        );
+    if (externalAggregate) metadata.sealedAggregate = true;
+    const leadReview = asRecord(body.extensions)?.leadReview;
+    if (scan.mode === "standard" && isRecord(leadReview))
+      metadata.leadReview = leadReview;
+    if (sealed?.status === "completed")
+      metadata.completedFindingsDigest =
+        sealedReport?.inputDigests.get("findings.json");
+    sources = JSON.stringify(metadata);
+  }
   const heads = JSON.stringify(body.preservedCheckpointHeads);
   const stored = storedCompletionWarnings(scan.completion_warnings_json);
   const warnings = stored.filter(
@@ -613,6 +632,8 @@ export async function prepareRetention(
           warnings,
           versions,
         );
+        // Index the normalized details, as for a completed CLI or SDK scan.
+        if (sealedReport) prepared.findings = sealedReport.findings;
         const digest = publishedManifestDigest(dir, prepared.manifest);
         if (!parent && digest !== scan.seal_manifest_digest)
           throw new Error(

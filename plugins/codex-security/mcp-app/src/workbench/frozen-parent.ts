@@ -2,7 +2,7 @@ import { committedBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { contractJson } from "../contract-json";
-import { isRecord } from "../record";
+import { asRecord, isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import {
   readCompletionFile,
@@ -65,6 +65,11 @@ export function retainedEvidence(scan: CompletionScan) {
   return {
     ...frozenInputs(sources, heads),
     sealedAggregate: state.sealedAggregate === true,
+    leadReview: asRecord(state.leadReview),
+    completedFindingsDigest:
+      typeof state.completedFindingsDigest === "string"
+        ? state.completedFindingsDigest
+        : undefined,
     replayingRecovery: isRecord(selected?.heads),
     modelSource: state.threatModelSource,
     pendingOrder:
