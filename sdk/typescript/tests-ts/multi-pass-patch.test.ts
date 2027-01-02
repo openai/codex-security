@@ -2104,3 +2104,21 @@ test.each([true, false])(
     expect(f.turns).toHaveLength(confirmed ? 6 : 16);
   },
 );
+
+test("a binary patch can replace CRLF in a Latin-1 file with LF", async () => {
+  const f = await fixture();
+  f.remote();
+  const repo = f.repository;
+  const file = join(repo, "value");
+  const legacy = Buffer.from("// Gr\xf6\xdfe\r\nint i = -1;\r\n", "latin1");
+  const fixed = Buffer.from("// Gr\xf6\xdfe\nint fixed = 0;\n", "latin1");
+  await writeFile(file, legacy);
+  git(repo, "add", "value");
+  git(repo, "commit", "-qm", "Commit CRLF");
+  git(repo, "config", "core.autocrlf", "input");
+  f.script.apply = (directory) => writeFile(join(directory, "value"), fixed);
+  const { exitCode, stderr } = await runPatch(f, true);
+  expect(exitCode, stderr).toBe(0);
+  expect(await readFile(file)).toEqual(fixed);
+  expect(git(repo, "status", "--porcelain")).toBe("");
+});

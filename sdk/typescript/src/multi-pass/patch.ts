@@ -164,6 +164,7 @@ async function matchesPatchPaths(
 /** Apply a terminal winner using the caller's temporary Git index. */
 export async function applyMultiPassWinner(
   repository: string,
+  patchPath: string,
   git: PatchGit,
   worktree: PatchGit,
   snapshot: (() => Promise<string>) | undefined,
@@ -236,8 +237,25 @@ export async function applyMultiPassWinner(
     throw new CodexSecurityError(
       "The checkout changed on a reviewed path. No patch was applied.",
     );
+  // A binary hunk has no CRLF context, so worktree-only git apply can
+  // normalize its preimage and reject it. Let Git render the verified trees
+  // directly to a private file, keeping non-UTF-8 text out of JS strings.
+  const binary = output.patch.includes("\nGIT binary patch\n");
+  if (binary)
+    await worktree([
+      "diff",
+      "--binary",
+      "--no-renames",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--output=" + patchPath,
+      before,
+      after,
+      "--",
+    ]);
   signal.throwIfAborted();
-  await worktree([...apply, "-"], output.patch);
+  if (binary) await worktree([...apply, "--", patchPath]);
+  else await worktree([...apply, "-"], output.patch);
   onApplied();
   if (
     !(await unchanged(after)) ||

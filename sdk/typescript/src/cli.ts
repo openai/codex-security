@@ -13911,6 +13911,7 @@ async function runMultiPassPatches(
         (git, worktree) =>
           applyMultiPassWinner(
             repository,
+            join(privateGit.GIT_DIR, "candidate.patch"),
             git,
             worktree,
             snapshot,
