@@ -189,10 +189,10 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
   git(repo, "-c", "commit.gpgSign=false", "commit", "-qm", "Add manifests");
   await run(["init", ...hypothesis, "--repo", repo]);
   await writeFile(join(repo, "worker", "package.json"), manifest("other"));
-  const trace = (file: string) =>
+  const trace = (file?: string) =>
     run(["trace-code"], {
       package: "sample-codec",
-      files: [file],
+      ...(file ? { files: [file] } : { paths: ["."] }),
       source_only: true,
       max_hops: 0,
       time_budget_ms: 30000,
@@ -210,6 +210,18 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
     coverage: {
       complete: false,
       limits: [expect.stringContaining("pinned revision")],
+    },
+  });
+  git(repo, "checkout", "-q", "--", "worker");
+  git(repo, "sparse-checkout", "set", "--no-cone", "/app/");
+  expect(git(repo, "status", "--short")).toBe("");
+  expect(await trace()).toMatchObject({
+    trace: [],
+    coverage: {
+      complete: false,
+      ...(Bun.which("rg")
+        ? { limits: [expect.stringContaining("full checkout")] }
+        : { partial: [{ reason: "ripgrep is unavailable." }] }),
     },
   });
   await run(["record-observations"], document("handler"));
@@ -233,6 +245,7 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
     [
       { result: "matches", completeness: "complete" },
       { result: "no_match", completeness: "complete" },
+      { result: "unknown", completeness: "partial" },
       { result: "unknown", completeness: "partial" },
     ],
   );

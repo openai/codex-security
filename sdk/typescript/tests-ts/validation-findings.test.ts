@@ -1,5 +1,12 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
-import { mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  symlink,
+  unlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { main } from "../src/cli.js";
 import { dependencies, type OnCodex } from "./cli-fixtures.js";
@@ -10,7 +17,9 @@ import { answer, promptPacket } from "./support/dependency-cli-fixture.js";
 import { checkReportSchema } from "./support/dependency-report-fixtures.js";
 import { throwing } from "./support/errors.js";
 import { readJson, readJsonLines, writeJson } from "./support/json.js";
+import { writeSource } from "./support/shell.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
+import { runTestInSubprocess } from "./support/test-subprocess.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "finding-check-");
 
@@ -26,11 +35,12 @@ async function fixture() {
     args: string[],
     onCodex: OnCodex,
     environment?: NodeJS.ProcessEnv,
+    currentDirectory = repo,
   ) {
     const { stdout, stderr, runCli } = createCliTest(main);
     const status = await runCli(
       args,
-      dependencies({ currentDirectory: repo, onCodex, environment }),
+      dependencies({ currentDirectory, onCodex, environment }),
     );
     return { status, stdout: stdout.text(), stderr: stderr.text() };
   }
@@ -565,6 +575,91 @@ test("validation keeps provider routing private and outside the checkout", async
       /model_providers=|synthetic-unused|provider\.invalid/u,
     );
   }
+});
+
+const globalIgnore =
+  "validation honors global Git excludes for untracked files";
+test(globalIgnore, async () => {
+  if (runTestInSubprocess(import.meta.path, globalIgnore)) return;
+  const { repo, validate } = await fixture();
+  const root = await temporaryDirectory();
+  const config = join(root, "gitconfig");
+  const ignore = join(root, "ignore");
+  await writeFile(ignore, "tool.log\n");
+  git(repo, "config", "--file", config, "core.excludesFile", ignore);
+  process.env["GIT_CONFIG_GLOBAL"] = config;
+
+  const check = () => validate(finding.title, respondWithAssessment);
+  writeSource(repo, "tool.log", "output");
+  const clean = await check();
+  expect(clean.status, clean.stderr).toBe(0);
+  writeSource(repo, "other.js", "export const page = render;\n");
+  expect((await check()).stderr).toContain("search scope differs");
+});
+
+test("checks a sparse checkout only where every tracked file is present", async () => {
+  const { repo, run } = await fixture();
+  writeSource(repo, "service/src.js", "export const page = render;\n");
+  writeSource(repo, "image.bin", Buffer.from([0, 1, 2]));
+  git(repo, "add", ".");
+  git(repo, "commit", "-qm", "Add service");
+  git(repo, "sparse-checkout", "set", "--no-cone", "/service/");
+  const reply = mock(respondWithAssessment);
+  const check = (directory: string) =>
+    run(["validate", finding.title, "--json"], reply, undefined, directory);
+  const root = await check(repo);
+  expect(root.status).not.toBe(0);
+  expect(root.stderr).toContain("git sparse-checkout disable");
+  expect(reply).not.toHaveBeenCalled();
+
+  const service = await check(join(repo, "service"));
+  expect(service.status, service.stderr).toBe(0);
+
+  // The same Git flag can also mark a file that is still on disk.
+  git(repo, "sparse-checkout", "disable");
+  git(repo, "update-index", "--skip-worktree", "service/src.js");
+  // A changed timestamp with identical contents must not refresh the index.
+  await utimes(join(repo, "image.bin"), 1, 1);
+  await utimes(join(repo, "service/src.js"), 1, 1);
+  const index = join(repo, ".git", "index");
+  const before = await readFile(index);
+  const flagged = await check(repo);
+  expect(flagged.status, flagged.stderr).toBe(0);
+  expect(reply).toHaveBeenCalledTimes(2);
+
+  writeSource(repo, "service/src.js", "export const page = other;\n");
+  expect((await check(repo)).stderr).toContain("search scope differs");
+  expect(await readFile(index)).toEqual(before);
+});
+
+test("an assume-unchanged caller cannot disappear from a clean search", async () => {
+  const { repo, validate } = await fixture();
+  writeSource(repo, "caller.js", "page(input);");
+  git(repo, "add", "caller.js");
+  git(repo, "commit", "-qm", "Add caller");
+  git(repo, "update-index", "--assume-unchanged", "caller.js");
+  const check = () => validate(finding.title, respondWithAssessment);
+  expect((await check()).status).toBe(0);
+  await unlink(join(repo, "caller.js"));
+  expect((await check()).stderr).toContain("search scope differs");
+});
+
+test("uncommitted changes in a submodule still invalidate a search", async () => {
+  const { repo, validate } = await fixture();
+  const child = join(repo, "lib");
+  initGitFixture(child, { "caller.js": "page(input);" });
+  git(
+    repo,
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    "160000," + git(child, "rev-parse", "HEAD") + ",lib",
+  );
+  git(repo, "commit", "-qm", "Add submodule");
+  const check = () => validate(finding.title, respondWithAssessment);
+  expect((await check()).status).toBe(0);
+  writeSource(child, "caller.js", "page(other);");
+  expect((await check()).stderr).toContain("search scope differs");
 });
 
 test("plain validation uses the standalone assessment before the first commit", async () => {

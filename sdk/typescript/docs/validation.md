@@ -31,7 +31,7 @@ Pass a description, a file or several findings together. The repository analyzer
 
 Run the command from the directory that finding paths refer to. If you run it in `services/payments`, a finding in `src/api.ts` refers to `services/payments/src/api.ts` in the Git repository. The report uses that repository-relative path.
 
-Use a clean checkout. The CLI checks cited files against the commit and rejects decisive verdicts if tracked changes or untracked source files could affect the search. You can keep the supplied findings and context files in the working directory. Save unrelated files and redirected output outside the search directory.
+Use a clean checkout. The CLI checks cited files against the commit and rejects decisive verdicts if tracked changes or untracked source files could affect the search. You can keep the supplied findings and context files in the working directory. Save unrelated files and redirected output outside the search directory. In a sparse checkout, run the command from a directory that is fully checked out.
 
 A `.json` file can contain a single finding object, an array of findings or a scan export with a top-level `findings` array. Give each finding a `title`, `summary` or `description`. For example, save these two claims as `findings.json`.
 
