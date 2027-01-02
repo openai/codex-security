@@ -371,14 +371,7 @@ export class DeepScanWorkerRunner {
         await persistUsage();
         validating = result;
         // Keep the validation promise boundary so a pending abort can precede acceptance.
-        draft = await validateDiscoveryArtifacts(
-          artifacts,
-          resultPath,
-          scanId,
-          run,
-        ).catch((cause) => {
-          throw withWorkerDiagnostics(cause, result, artifactDir);
-        });
+        draft = await validateWorkerResult(artifacts, resultPath, run, result);
         // Give pending cancellation a turn after validation. Once acceptance
         // begins, a failed write must not dispatch a replacement worker.
         await Promise.resolve();
@@ -518,6 +511,22 @@ export class DeepScanWorkerRunner {
       }),
     });
   }
+}
+
+export function validateWorkerResult(
+  artifacts: DeepScanArtifacts,
+  resultPath: string,
+  run: DeepScanRunState,
+  response: CodexWorkerResult,
+) {
+  return validateDiscoveryArtifacts(
+    artifacts,
+    resultPath,
+    run.scanId,
+    run,
+  ).catch((cause) => {
+    throw withWorkerDiagnostics(cause, response, dirname(resultPath));
+  });
 }
 
 /**

@@ -104,7 +104,6 @@ export interface CoordinatorOptions {
     draft: ScanDraftInput,
     signal: AbortSignal,
     publication: DeepScanPublication,
-    reviewDependencies: () => Promise<ScanDraftInput>,
   ) => Promise<void>;
   onStopped?: (run: DeepScanRunState) => Promise<void>;
   onStart?: (coordinator: DeepScanCoordinator) => void;
@@ -389,22 +388,32 @@ export class DeepScanCoordinator {
           "Deep Scan aggregate does not match its authoritative scan identity.",
         );
       }
-      await this.options.onComplete?.(
-        draft,
-        this.abortController.signal,
-        {
-          coordinatorGeneration: this.state.coordinatorGeneration,
-          resultPath: loopResult.resultPath ?? null,
-        },
-        () => this.reviewDependencies(draft, loopResult.result),
-      );
+      const manifestPath = join(this.state.scanDir, "scan-manifest.json");
+      // A new coordinator can take over after the reviewed draft was committed
+      // but before finish. The saved reducer contains only the code findings.
+      const publishedReview =
+        this.state.includeDependencies &&
+        this.state.manifestPath === manifestPath;
+      if (!publishedReview) {
+        const finalDraft = this.state.includeDependencies
+          ? await this.reviewDependencies(draft, loopResult.result)
+          : draft;
+        await this.options.onComplete?.(
+          finalDraft,
+          this.abortController.signal,
+          {
+            coordinatorGeneration: this.state.coordinatorGeneration,
+            resultPath: loopResult.resultPath ?? null,
+          },
+        );
+      }
       if (this.canceled || this.externallyFailed) return;
       await this.checkParentRefusal();
       this.abortController.signal.throwIfAborted();
       const completed = await this.options.store.finish({
         scanId: this.state.scanId,
         reason: loopResult.reason,
-        manifestPath: join(this.state.scanDir, "scan-manifest.json"),
+        manifestPath,
         omittedWorkerIds: [],
       });
       if (this.canceled || this.externallyFailed) return;

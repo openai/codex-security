@@ -220,7 +220,7 @@ export async function deepScanCommand(
         .prepare(
           `
         SELECT CAST(json_object('scanDir', s.scan_dir, 'scope', s.scope, 'targetPath', s.target_path,
-          'userContext', s.user_context) AS BLOB) AS scan, s.status = 'running' AS running, s.canceled_at, s.phase,
+          'userContext', s.user_context) AS BLOB) AS scan, s.status = 'running' AS running, s.canceled_at, s.phase, s.include_dependencies,
           CAST(s.recipe_json AS BLOB) AS recipe,
           s.handoff_status, CAST(s.handoff_claim_token AS BLOB) AS token,
           CAST(coalesce(nullif(s.deep_scan_owner_thread_id,''), w.thread_id) AS BLOB) AS owner, w.id AS workspace
@@ -379,6 +379,7 @@ export async function deepScanCommand(
             ...scan,
             ...state,
             sdkOwnsCompletion: row.recipe !== null,
+            ...(row.include_dependencies && { includeDependencies: true }),
             ...(recipe && "severityRubric" in recipe
               ? { severityRubric: recipe.severityRubric }
               : {}),

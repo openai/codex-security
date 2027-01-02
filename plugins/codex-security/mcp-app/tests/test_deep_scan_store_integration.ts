@@ -624,10 +624,11 @@ for (const [evidence, matched, disposition] of [
   ["missing index", false, "needs_follow_up"],
   ["missing verdict", true, "needs_follow_up"],
   ["review failure", true, "needs_follow_up"],
+  ["draft failure", true, "needs_follow_up"],
   ["deadline", true, "needs_follow_up"],
 ] as const) {
   test(`Deep Scan seals one report with dependency evidence: ${evidence}`, async (t) => {
-    const { request, runWorkbench, writeConfig, command } =
+    const { request, runWorkbench, writeConfig, command, openDatabase } =
       await createWorkbenchFixture(t);
     const deadline = evidence === "deadline";
     const passes = evidence === "duplicate" ? 2 : 1;
@@ -681,7 +682,15 @@ for (const [evidence, matched, disposition] of [
         path.join(scanDir, "artifacts", "deep_discovery"),
       );
       assert.notEqual(context.root, turn.workingDirectory);
-      if (evidence === "review failure") throw new Error("Worker failed");
+      if (evidence === "review failure" || reviews.length > 1)
+        throw new Error("Worker failed");
+      if (evidence === "draft failure")
+        return {
+          draftCall: "failed",
+          diagnostics: [
+            { code: "artifact_tool_failed", message: "Missing review notes" },
+          ],
+        };
       const draft = standardScanDraft(scanId, "codec", "library");
       const lead = {
         report: "input.sarif",
@@ -715,6 +724,20 @@ for (const [evidence, matched, disposition] of [
       const reply = await runWorkbench(args, input);
       if (args[0] === "write-scan-draft") {
         writes++;
+        if (writes === 1 && evidence === "dependency only") {
+          // Lose the coordinator after publication but before finish-deep-scan.
+          expireLease(openDatabase(), scanId);
+          const replacement = await startCoordinator(
+            run,
+            new WorkbenchDeepScanStore(viaCli(runWorkbench)),
+            publish,
+            threadId,
+            executor,
+            claim.claimToken,
+          );
+          const recovered = await replacement.settled();
+          assert.equal(recovered.status, "succeeded", recovered.error);
+        }
         if (writes === 1 && evidence === "duplicate")
           throw new Error("Lost acknowledgment after publication");
       }
@@ -746,6 +769,8 @@ for (const [evidence, matched, disposition] of [
     const sealed = await readJson(scanDir, "scan-manifest.json");
     const verdict = sealed.scan.extensions.dependencyChainReview;
     assert.equal(verdict.disposition, disposition);
+    if (evidence === "draft failure")
+      assert.match(verdict.deferred[0].reason, /Missing review notes/);
     const { findings } = await readJson(scanDir, "findings.json");
     if (deadline) return assert.deepEqual(findings, []);
     assert.equal(findings.length, 1);

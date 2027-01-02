@@ -8,7 +8,6 @@ import {
   incompleteDependencyEvidence,
   requireDependencyChainReview,
 } from "../workbench/dependency-chain-review.js";
-import { validateDiscoveryArtifacts } from "./artifact-validation.js";
 import {
   readJsonObject,
   writePrivateFile,
@@ -16,9 +15,14 @@ import {
 } from "./artifacts.js";
 import { DeepScanNonRetryableError, errorMessage } from "./errors.js";
 import { reviewInstructions } from "./templates.js";
-import type { CodexWorkerRequest, DeepScanRunState } from "./types.js";
+import type {
+  CodexWorkerRequest,
+  CodexWorkerResult,
+  DeepScanRunState,
+} from "./types.js";
 import {
   falsePositiveFeedbackPath,
+  validateWorkerResult,
   type AcceptedDiscovery,
 } from "./worker-runner.js";
 
@@ -72,7 +76,7 @@ export async function dependencyReview(
   pluginRoot: string,
   draft: ScanDraftInput,
   signal: AbortSignal,
-  execute: (request: CodexWorkerRequest) => Promise<unknown>,
+  execute: (request: CodexWorkerRequest) => Promise<CodexWorkerResult>,
 ): Promise<AcceptedDiscovery | undefined> {
   const {
     scanId,
@@ -136,7 +140,7 @@ export async function dependencyReview(
         "Use record_codex_security_scan_draft with complete: true for this review. Submit only findings supported by your checks and your reviewState. The host keeps earlier results and publishes the report.",
       ].join("\n\n"),
     );
-    await execute({
+    const response = await execute({
       kind: "discovery",
       promptPath,
       // Usage tracking locates unregistered workers by the scan's shared directory.
@@ -147,11 +151,11 @@ export async function dependencyReview(
     });
     signal.throwIfAborted();
     const resultPath = join(root, "result.json");
-    const result = await validateDiscoveryArtifacts(
+    const result = await validateWorkerResult(
       artifacts,
       resultPath,
-      scanId,
       run,
+      response,
     );
     requireDependencyChainReview(parseScanDraft(result).reviewState);
     return {

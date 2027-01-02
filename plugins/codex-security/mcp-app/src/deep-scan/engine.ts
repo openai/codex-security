@@ -62,7 +62,7 @@ export function startDeepScanEngine(options: {
       handoffClaimToken,
       threadId,
       checkFreshTarget,
-      onComplete: async (draft, signal, publication, reviewDependencies) => {
+      onComplete: async (draft, signal, publication) => {
         const context = await createScanArtifactContext(
           run.scanId,
           runWorkbench,
@@ -72,7 +72,6 @@ export function startDeepScanEngine(options: {
             pluginRoot,
           },
         );
-        if (context.includeDependencies) draft = await reviewDependencies();
         await recordCodexSecurityScanDraftViaWorkbench(
           context,
           {

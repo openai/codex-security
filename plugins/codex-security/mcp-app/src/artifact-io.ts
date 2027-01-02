@@ -45,7 +45,6 @@ export type StandaloneArtifactContext = ArtifactContextBase & {
 export type ParentArtifactContext = ArtifactContextBase & {
   layout: "scan";
   scanId: string;
-  includeDependencies?: boolean;
 };
 export type WorkerArtifactContext = ArtifactContextBase & {
   layout: "worker";
