@@ -7,12 +7,8 @@ import type { ScanTokenUsage } from "../../../cost-model.js";
 import { CodexSecurityError } from "../../../errors.js";
 import { prepareFindingPrompt } from "../../../finding-prompt.js";
 import { normalizeGitHubRecords } from "../../../github-findings.js";
-import {
-  asRecord,
-  canonicalNumber,
-  isRecord,
-  wireJson,
-} from "../../../record.js";
+import { parseHostedScannerJson } from "../../../hosted-scanner-http.js";
+import { asRecord, canonicalNumber, wireJson } from "../../../record.js";
 import {
   dependencyExclusions,
   type dependencyScopeSchema,
@@ -31,7 +27,12 @@ import {
 } from "../../source-identity.js";
 
 const optionalText = z.string().trim().nullish();
-const idField = optionalText.or(z.int().transform(String));
+const idField = z.preprocess((value) => {
+  if (!wireJson.isRawJSON(value)) return value;
+  const id = canonicalNumber(value.rawJSON);
+  const number = Number(id);
+  return Number.isSafeInteger(number) && String(number) === id ? id : value;
+}, optionalText);
 const finding = z.object({
   occurrenceId: idField,
   findingId: idField,
@@ -47,28 +48,20 @@ function findingRows({ contents, json }: FindingInput): unknown[] {
   if (!json) return [{ description: contents }];
   let document: unknown;
   try {
-    document = JSON.parse(
-      contents.replace(/^\uFEFF/u, ""),
-      // Keep the original digits in evidence and let each reader validate IDs.
-      (_key, value: unknown, context?: { source?: string }) =>
-        typeof value === "number" &&
-        context?.source &&
-        canonicalNumber(context.source) !== String(value)
-          ? wireJson.rawJSON(context.source)
-          : value,
-    );
+    document = parseHostedScannerJson(contents.replace(/^\uFEFF/u, ""));
   } catch {
     throw new CodexSecurityError("Expected valid JSON in the findings file.");
   }
   if (Array.isArray(document)) return document;
-  if (!isRecord(document) || !("findings" in document)) return [document];
-  if (document["findingsTruncated"] === true)
+  const report = evidenceObject(document);
+  if (!report || !("findings" in report)) return [document];
+  if (report["findingsTruncated"] === true)
     throw new CodexSecurityError(
       "This scan preview is truncated. Supply the full findings.json artifact or an explicit array of selected findings.",
     );
-  if (!Array.isArray(document["findings"]))
+  if (!Array.isArray(report["findings"]))
     throw new CodexSecurityError("Expected a findings array.");
-  return document["findings"];
+  return report["findings"];
 }
 
 // A raw number is a JavaScript object, but cannot be a scanner envelope.
@@ -76,22 +69,19 @@ function evidenceObject(value: unknown) {
   return wireJson.isRawJSON(value) ? undefined : asRecord(value);
 }
 
-function readFindings(inputs: FindingInput[]) {
+function findingMetadata(rows: unknown[]) {
   const ids = new Set<string>();
-  return inputs.flatMap(findingRows).map((row, index) => {
-    // Extract report metadata while keeping the original evidence for the model.
+  return rows.map((row, index) => {
     const record = evidenceObject(row);
     const evidence = evidenceObject(record?.["evidence"]);
     const retained = evidenceObject(record?.["source_data"]);
     const native = evidenceObject((retained ?? record)?.["finding"]);
     let fields = row;
     if (record?.["source"] === "github-code-scanning") {
-      const { findings, excluded } = normalizeGitHubRecords(
-        [row],
-        "local",
-        true,
-      );
-      const alert = findings[0];
+      const {
+        findings: [alert],
+        excluded,
+      } = normalizeGitHubRecords([row], "local", true);
       if (!alert)
         throw new CodexSecurityError(
           `Invalid GitHub alert at index ${index}: ${excluded[0]!.reason}`,
@@ -106,12 +96,11 @@ function readFindings(inputs: FindingInput[]) {
         ? { findingId: native["findingId"], ...record }
         : native;
     }
-    const parsed = finding.safeParse(fields);
-    if (!parsed.success)
+    const { success, data } = finding.safeParse(fields);
+    if (!success)
       throw new CodexSecurityError(
         `Invalid finding at index ${index}. Expected an object with text fields and IDs that are strings or safe integers.`,
       );
-    const data = parsed.data;
     const title = data.title || data.summary || data.description;
     if (!title)
       throw new CodexSecurityError(
@@ -122,7 +111,7 @@ function readFindings(inputs: FindingInput[]) {
     if (ids.has(id))
       throw new CodexSecurityError(`Duplicate finding ID: ${id}`);
     ids.add(id);
-    return { id, title, data: row };
+    return { id, title };
   });
 }
 
@@ -162,7 +151,8 @@ export async function checkFindings(
     ...settings
   } = options;
   const { directory, signal } = settings;
-  const rows = readFindings(inputs);
+  const findings = inputs.flatMap(findingRows);
+  const rows = findingMetadata(findings);
   const target = await readDependencyTarget(directory, signal);
   if (!target)
     throw new CodexSecurityError(
@@ -185,7 +175,6 @@ export async function checkFindings(
   };
   // Share checkout searches across all supplied claims. The subject and source
   // locations come from the caller, so no advisory discovery or synthesis is needed.
-  const findings = rows.map(({ data }) => data);
   const artifacts = new Set(nonSourcePaths);
   const stacks = stackInput
     ? await (
