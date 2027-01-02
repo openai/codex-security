@@ -468,9 +468,9 @@ A dry run checks local setup and requires `fail-on-severity: none`.
 Use the [required PR check](#scan-pull-requests) to handle skipped scan jobs as
 well as the Action's own results.
 
-The Action checks that required JSON reports identify the same scan as the CLI
-result. It verifies the saved manifest's target and status and checks that the
-saved finding count matches the CLI result.
+The Action checks the required JSON reports against the CLI result. It verifies
+the scan ID, manifest target and status, finding count, finding identities,
+severities and annotation locations.
 
 After an execution failure, the Action returns paths to usable reports and sets
 `sarif-upload-ready: false`. Invalid or missing required reports, a changed
@@ -486,8 +486,20 @@ and JSON reports remain available, and the scan outcome is preserved. This repor
 availability status does not describe scan coverage. A requested
 artifact upload that fails still fails the Action.
 
-The Action also withholds SARIF if a run's scan ID differs from the scan
-manifest. This check applies to both current and legacy CLI exports.
+The Action withholds the SARIF path and artifact and logs the reason if the
+export disagrees with the scan.
+
+- Each supplied scan ID must match the manifest. Codex Security schema `1.0`
+  requires `properties.codexSecurityScanId` or legacy `automationDetails.id`.
+  With a matching current ID, an automation ID ending in `/` is a GitHub category.
+- Reported target kind and invocation success must agree with the manifest.
+  Each supplied `versionControlProvenance[].revisionId` must match the scanned
+  commit or diff head. Older diff exports and scans without a remote can omit it.
+- Results across all runs must match the JSON finding count, regardless of order.
+  Schema `1.0` also requires matching occurrence IDs, rule IDs, finding IDs and
+  primary fingerprints. For unmarked exports, the Action compares shared IDs.
+  The Action also checks that rule indexes agree with result rule IDs and
+  compares `properties.severity` and primary location fields present in both reports.
 
 ### GitHub code scanning
 
