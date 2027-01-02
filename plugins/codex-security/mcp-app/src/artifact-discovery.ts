@@ -25,12 +25,12 @@ import {
   artifactDestination,
   type ArtifactPage,
   paginateArtifactRows,
-  replaceArtifactText,
+  replaceArtifactJsonl,
 } from "./artifact-io.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
 import {
   candidateLedgerPath,
-  readCandidateLedger,
+  readCandidateRows,
 } from "./artifact-candidate-ledger.js";
 
 const discoveryLabel = "discovery candidates";
@@ -100,7 +100,7 @@ export async function recordCodexSecurityDiscoveryCandidates(
       );
     },
   );
-  await replaceArtifactText(destination, rows.map(candidateLine).join(""));
+  await replaceArtifactJsonl(destination, rows, candidateLine);
   return { operation: "replace" as const, candidatesRecorded: rows.length };
 }
 
@@ -184,7 +184,7 @@ export async function listCodexSecurityCandidates(
   input: ArtifactPage,
   context: ArtifactContext,
 ) {
-  // The MCP registry validates paging before invoking this reader.
-  const rows = await readCandidateLedger(context, discoveryLabel);
-  return paginateArtifactRows([...rows.values()], input, discoveryLabel);
+  return paginateArtifactRows(input, discoveryLabel, (keep) =>
+    readCandidateRows(context, discoveryLabel, keep),
+  );
 }

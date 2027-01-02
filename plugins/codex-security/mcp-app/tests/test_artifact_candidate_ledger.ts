@@ -121,6 +121,28 @@ test("enrichment matches candidates by id and preserves discovery data, order an
   );
 });
 
+test("ledger updates retain large evidence integers and validate beyond the requested page", async () => {
+  const { context, ledger } = await fixture([]);
+  const first = { ...candidate("a"), evidence: "x".repeat(128 * 1024) };
+  const source = JSON.stringify(first).replace(
+    '"reviewer":"a"',
+    '"reviewer":9007199254740993',
+  );
+  await writeFile(ledger, source + "\n");
+  await writeValidations(context, {
+    validations: [{ candidateId: "a", validation }],
+  });
+  const saved = await readFile(ledger, "utf8");
+  assert.match(saved, /"reviewer":9007199254740993/);
+  const truncated = saved + '{"candidate_id":';
+  await writeFile(ledger, truncated);
+  await assert.rejects(
+    listCodexSecurityCandidates({ limit: 1 }, context),
+    /row 2 is not valid JSON/,
+  );
+  assert.equal(await readFile(ledger, "utf8"), truncated);
+});
+
 const eligible = { ...candidate("a"), validation };
 
 test("revalidation retires a deferred attack path only when the candidate becomes ineligible", async () => {

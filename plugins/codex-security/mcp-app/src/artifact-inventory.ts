@@ -12,6 +12,7 @@ import { decodeInventory } from "./helpers/normalize-candidates.js";
 import { runTool } from "./helpers/inventory-git";
 import { environmentValue } from "./helpers/helper-files";
 import { encodePosixPath } from "./helpers/posix-path";
+import { rawLines } from "./record-lines.js";
 import { asRecord } from "./record.js";
 
 const inventoryComponents = ["artifacts", "02_discovery", "in_scope_files.txt"];
@@ -122,7 +123,12 @@ export async function prepareCodexSecurityReviewItems(
     );
   }
 
-  return { reviewItemsTotal: (await readReviewItems(context)).length };
+  let reviewItemsTotal = 0;
+  await readReviewItems(context, () => {
+    reviewItemsTotal++;
+    return false;
+  });
+  return { reviewItemsTotal };
 }
 
 /** Return bounded source paths from the fixed scan or worker inventory. */
@@ -130,15 +136,12 @@ export async function listCodexSecurityReviewItems(
   context: ArtifactContext,
   page: ArtifactPage = {},
 ) {
-  const result = paginateArtifactRows(
-    await readReviewItems(context),
+  const { rows: items, ...cursor } = await paginateArtifactRows(
     page,
     label,
+    (keep) => readReviewItems(context, keep),
   );
-  return {
-    items: result.rows,
-    ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
-  };
+  return { items, ...cursor };
 }
 
 export async function readInventory(
@@ -152,11 +155,19 @@ export async function readInventory(
 
 async function readReviewItems(
   context: ArtifactContext,
+  keep: () => boolean,
 ): Promise<ReviewItem[]> {
-  const source = decodeInventory(await readInventory(context, label));
+  const stream = await readArtifactFile(
+    context,
+    inventoryComponents,
+    label,
+    (file) => file.takeReadStream(),
+  );
   const rows: ReviewItem[] = [];
-
-  for (const [index, line] of source.split(/\r?\n/u).entries()) {
+  let lineNumber = 0;
+  for await (const bytes of rawLines(stream)) {
+    lineNumber++;
+    const line = decodeInventory(bytes).replace(/\r?\n$/u, "");
     if (!line) continue;
 
     const parsed = reviewItemSchema.safeParse({ path: line });
@@ -164,10 +175,10 @@ async function readReviewItems(
       const issue = parsed.error.issues[0];
       const correction = issue?.message ? `: ${issue.message}` : ".";
       throw new Error(
-        `${label}: inventory row ${index + 1} has an unsafe repository path${correction}`,
+        `${label}: inventory row ${lineNumber} has an unsafe repository path${correction}`,
       );
     }
-    rows.push(parsed.data);
+    if (keep()) rows.push(parsed.data);
   }
 
   return rows;

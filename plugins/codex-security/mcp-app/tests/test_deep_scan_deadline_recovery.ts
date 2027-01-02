@@ -1481,3 +1481,54 @@ for (const repeated of [true, false])
       assert.equal(threatModel.summary, chosen);
     },
   );
+
+test("a deadline keeps an edited legacy task once after its ID changed", async () => {
+  const { restoreTaskIds } = await importSource("src/review-ids.ts");
+  const task = { id: "slot", candidateId: "left", reason: "Check caller." };
+  const other = { ...task, candidateId: "right", reason: "Check guard." };
+  const history = (checkpoints: (typeof task)[][]) =>
+    deadlineHistory(
+      checkpoints.map((deferred, index) => ({
+        path: String(index),
+        value: {
+          scanId,
+          complete: false,
+          findings: [],
+          reviewState: { deferred },
+        },
+      })),
+      [],
+    );
+  const recover = (reserved: (typeof task)[]) => {
+    const saved = [{ ...other }, ...reserved];
+    restoreTaskIds([
+      { reviewState: { deferred: [task] } },
+      { reviewState: { deferred: saved } },
+    ]);
+    return saved[0]!;
+  };
+  // An authored sibling can occupy the display suffix or a recovery ID.
+  const sibling = { ...other, id: "slot-2", reason: "Check sink." };
+  const fallback = recover([]).id;
+  const occupied = [
+    { ...sibling, id: fallback },
+    { ...task, id: fallback + "-2", candidateId: "fourth" },
+  ];
+  for (const reserved of [[], occupied]) {
+    const edited = { ...recover(reserved), reason: "Check new guard." };
+    assert.ok(![task, ...reserved].some((row) => row.id === edited.id));
+    const drafts = history([[task], [other, sibling, ...reserved], [edited]]);
+    const result = readWorkerDraft(
+      {},
+      drafts,
+      (review: unknown) => review,
+      true,
+    );
+    assert.deepEqual(result.review.deferred, [
+      task,
+      edited,
+      sibling,
+      ...reserved,
+    ]);
+  }
+});

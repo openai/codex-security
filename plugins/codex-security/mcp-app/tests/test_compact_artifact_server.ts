@@ -412,6 +412,34 @@ test("a worker accepts a checkpoint over the aggregate input limit and stays con
   });
   assert.equal(retry.findingCount, 2);
 });
+test("worker task ownership errors stay short for long saved IDs", async (t) => {
+  const { root, repo, connect } = await artifactFixture(t);
+  const output = path.join(root, "output");
+  const scanId = randomUUID();
+  await mkdir(output);
+  const client = await connect(workerEnvironment(repo, scanId, output));
+  const draft = workerDraft([], { scanId, complete: false });
+  const prefix = "x ".repeat(2000);
+  const input = (candidateId: string) => ({
+    ...draft,
+    reviewState: {
+      ...draft.reviewState,
+      deferred: [
+        { id: prefix + "1", candidateId: "first", reason: "Check caller." },
+        { id: prefix + "2", candidateId, reason: "Check guard." },
+      ],
+    },
+  });
+  await client.call(recordDraft, input("second"));
+  const text = await client.reject(recordDraft, input("other"), /belongs to/);
+  assert.ok(text.length < 256, `Received ${text.length} characters`);
+  assert.match(text, /reviewState\.deferred\[1\]/);
+  assert.deepEqual(
+    (await readJson(output, "result.json")).reviewState.deferred,
+    input("second").reviewState.deferred,
+  );
+});
+
 test("a restarted worker resolves retained review tasks", async (t) => {
   const { root, repo, connect } = await artifactFixture(t);
   const output = path.join(root, "output");

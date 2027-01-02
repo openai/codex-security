@@ -1,13 +1,16 @@
 import { isDeepStrictEqual } from "node:util";
 import {
-  assignSurfaceIds,
   closesCandidate,
   findingCandidateId,
-  genericDeferred,
   parseCurrentFindings,
 } from "../artifact-scan-draft";
 import { artifactSchemaDocuments } from "../artifact-contracts";
 import { isRecord } from "../record";
+import {
+  assignSurfaceIds,
+  genericDeferred,
+  repairTaskOwners,
+} from "../review-ids";
 import { registeredFindings, type CompletionScan } from "./completion-binding";
 import { retainedFinding } from "./worker-retention";
 
@@ -77,10 +80,15 @@ export function deadlineHistory(
       unselected,
       complete: terminal,
       review,
+      deferred: rows(review.deferred).map((row) => ({ ...row })),
       source,
       findings: value.findings,
     };
   });
+  repairTaskOwners(
+    history.map((item) => item.deferred),
+    "deadline",
+  );
   // A local collision suffix must not overwrite a named surface in another checkpoint.
   const historyIds = new Set(
     history.flatMap(({ source }) => source.map((row) => row.id)),
@@ -145,7 +153,14 @@ export function readWorkerDraft(
   const latest = new Map<string, number>();
   const links = new Map<Fields, (number | undefined)[]>();
   const selectedDecisions = new Set<Fields>();
-  for (const { complete, review, source, updates, unselected } of history) {
+  for (const {
+    complete,
+    review,
+    deferred: tasks,
+    source,
+    updates,
+    unselected,
+  } of history) {
     for (const [i, row] of updates.entries()) {
       const previous = surfaces.findIndex(
         (item) => item.id === row.id && item.candidateId === row.candidateId,
@@ -163,7 +178,7 @@ export function readWorkerDraft(
         selectedDecisions.add(row);
       surfaces[index] = row;
     }
-    for (const row of rows(review.deferred)) {
+    for (const row of tasks) {
       if (Array.isArray(row.surfaceIds))
         links.set(
           row,
@@ -243,9 +258,7 @@ export function readWorkerDraft(
   for (const draft of history) {
     const { updates, unselected } = draft;
     const current = rows(draft.findings);
-    const tasks = rows(draft.review.deferred)
-      .map((row) => row.candidateId)
-      .filter(Boolean);
+    const tasks = draft.deferred.map((row) => row.candidateId).filter(Boolean);
     // Selected tasks reopen work before this checkpoint's decisions apply.
     if (!unselected)
       for (const id of tasks) if (typeof id === "string") decisions.delete(id);

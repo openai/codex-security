@@ -4,7 +4,7 @@ import { hash } from "node:crypto";
 import { basename } from "node:path";
 import {
   canonicalManifestBytes,
-  contractJson,
+  contractJsonDigest,
   parseContractJson,
 } from "../contract-json";
 import { canPreviewFindings } from "./finding-page";
@@ -228,7 +228,7 @@ function deepCompletionInputs(
     if (
       !isRecord(row) ||
       row.scanId !== scan.id ||
-      observed.sources[path]?.digest !== hash("sha256", contractJson(row)) ||
+      observed.sources[path]?.digest !== contractJsonDigest(row) ||
       (row.complete !== undefined && row.complete !== true)
     )
       return;
@@ -564,7 +564,8 @@ export async function prepareRetention(
     warnings.push(
       "Saved parent manifest has no scan object. Recovered available worker evidence.",
     );
-  warnings.push(...(parent?.warnings ?? []), ...prepared.warnings);
+  for (const warning of parent?.warnings ?? []) warnings.push(warning);
+  for (const warning of prepared.warnings) warnings.push(warning);
 
   return async () => {
     await publishStoppedOutputs(

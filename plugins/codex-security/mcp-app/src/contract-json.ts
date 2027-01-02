@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Finding } from "./models.js";
+import { parseUniqueJson } from "./json-keys.js";
 import {
   compareCodePoints,
   escapeNonAscii,
@@ -36,8 +37,8 @@ export function needsNumberReviver(text: string) {
 
 export function parseContractJson(bytes: Buffer): unknown {
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  if (!needsNumberReviver(text)) return JSON.parse(text);
-  return JSON.parse(
+  if (!needsNumberReviver(text)) return parseUniqueJson(text);
+  return parseUniqueJson(
     text,
     function (
       this: object,
@@ -131,6 +132,15 @@ export function contractJson(
   const chunks: string[] = [];
   writeJson(value, pretty, sort, (part) => chunks.push(part));
   return chunks.join("");
+}
+
+export function contractJsonDigest(
+  value: unknown,
+  pretty: false | "spaced" = false,
+) {
+  const hash = createHash("sha256");
+  writeJson(value, pretty, true, (part) => hash.update(part));
+  return hash.digest("hex");
 }
 
 function writeManifest(value: unknown, flush: (part: string) => void) {

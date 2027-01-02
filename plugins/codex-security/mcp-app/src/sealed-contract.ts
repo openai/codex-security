@@ -15,6 +15,7 @@ import {
   normalizeFindingLines,
   needsNumberReviver,
 } from "./contract-json.js";
+import { parseUniqueJson } from "./json-keys.js";
 import { isRecord } from "./record.js";
 import { validateParsedJson } from "./validate-json.js";
 import type {
@@ -1489,10 +1490,12 @@ function parseJson(
   }
   let payload: unknown;
   try {
-    payload =
+    payload = parseUniqueJson(
+      text,
       preserveDecimals && needsNumberReviver(text)
-        ? JSON.parse(text, rememberDecimal)
-        : JSON.parse(text);
+        ? rememberDecimal
+        : undefined,
+    );
   } catch (error) {
     const message = `${path}: invalid JSON: ${String(error)}`;
     throw new ContractValidationError(

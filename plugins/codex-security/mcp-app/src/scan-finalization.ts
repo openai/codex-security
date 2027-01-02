@@ -405,7 +405,6 @@ export async function prepareScanFinalization(
         scan.coverageRef = coverageFile;
       populateManifest(manifest, binding);
     }
-    let findings = (await document(1, findingsFile)) as FindingsDocument;
     if (
       !draft &&
       !scan.coverageRef &&
@@ -419,7 +418,9 @@ export async function prepareScanFinalization(
         ? await document(2, coverageFile)
         : trackingReviewState(scan)
     ) as CoverageDocument;
+    let findings: FindingsDocument | undefined;
     if (!wasSealed) {
+      findings = (await document(1, findingsFile)) as FindingsDocument;
       populateDocuments(scan, findings, coverage, binding);
       if (options.expectedCoverageMode === "deep_repository")
         coverage.inventoryStrategy = "repository";
@@ -440,7 +441,13 @@ export async function prepareScanFinalization(
       if (options.recoverUnsealed) {
         const { recoverUnsealedCoverage } =
           await import("./workbench/retained-coverage");
-        recoverUnsealedCoverage(coverage, scanDir, warnings, discarded);
+        recoverUnsealedCoverage(
+          coverage,
+          scanDir,
+          warnings,
+          discarded,
+          scan.status,
+        );
       }
       populateReview(scan, coverage);
       if (options.recoverUnsealed || !("hardening" in scan)) {
@@ -477,7 +484,7 @@ export async function prepareScanFinalization(
       );
     if (binding) verifyBinding(scan, coverage, binding);
     const contract = finalizationContract();
-    if (wasSealed) {
+    if (findings === undefined) {
       const result = await contract.read(scanDir, {
         schemaDirectory: options.schemaDirectory,
         expectedManifestDigest: "sha256:" + inputDigests.get(manifestFile),
@@ -514,36 +521,31 @@ export async function prepareScanFinalization(
       throw new SealedContractError(
         "The sealed scan contains findings outside its requested scope; start a new scan to produce scoped results.",
       );
-    const groups = [selected];
-    if (selected.length !== findings.findings.length) {
-      const retained = new Set(selected);
-      groups.unshift(
-        findings.findings.filter((finding) => !retained.has(finding)),
-      );
-    }
+    // Scope filtering preserves order. Validate every original path, but only
+    // retained findings can claim a link or produce a warning.
     const canOmit = !wasSealed && options.allowMissingWriteups;
     const linked = new Set<string>();
-    // Check every path. Only retained findings can claim a link or produce a warning.
-    for (const group of groups) {
-      for (const [index, finding] of group.entries()) {
-        if (!finding.writeup) continue;
-        const { reportPath } = finding.writeup;
-        if (!available(reader, reportPath)) {
-          const message = `findings[${index}].writeup.reportPath: expected a file inside the scan directory`;
-          if (!canOmit) throw new SealedContractError(message);
+    let kept = 0;
+    for (const [index, finding] of findings.findings.entries()) {
+      const retained = selected[kept] === finding;
+      if (retained) kept++;
+      if (!finding.writeup) continue;
+      const { reportPath } = finding.writeup;
+      if (!available(reader, reportPath)) {
+        const message = `findings[${canOmit ? kept - 1 : index}].writeup.reportPath: expected a file inside the scan directory`;
+        if (!canOmit) throw new SealedContractError(message);
+        delete finding.writeup;
+        if (retained)
+          warnings.push(
+            `Skipped missing writeup for finding ${kept}: ${message}.`,
+          );
+      } else if (canOmit && retained && isReportable(finding)) {
+        if (linked.has(reportPath)) {
           delete finding.writeup;
-          if (group === selected)
-            warnings.push(
-              `Skipped missing writeup for finding ${index + 1}: ${message}.`,
-            );
-        } else if (canOmit && group === selected && isReportable(finding)) {
-          if (linked.has(reportPath)) {
-            delete finding.writeup;
-            warnings.push(
-              `Skipped repeated writeup for findings[${index}] in ${findingsFile}: ${reportPath}.`,
-            );
-          } else linked.add(reportPath);
-        }
+          warnings.push(
+            `Skipped repeated writeup for findings[${kept - 1}] in ${findingsFile}: ${reportPath}.`,
+          );
+        } else linked.add(reportPath);
       }
     }
     findings.findings = selected;
