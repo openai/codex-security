@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { DEFAULT_CODEX_CONFIG, scanModelConfiguration } from "../src/config.js";
+import { DEFAULT_CODEX_CONFIG } from "../src/config.js";
 import {
   runReadOnlyCodex,
   type ReadOnlyCodexOptions,
@@ -22,6 +22,8 @@ test("forwards resolved efforts through the SDK independently for concurrent thr
   await writeFile(
     preload,
     [
+      // Advertise the legacy config interface without waiting for prompt input.
+      'if (process.argv[2] === "--help") process.exit(0);',
       "for await (const _chunk of process.stdin) {}",
       "const send = (event) => console.log(JSON.stringify(event));",
       'send({ type: "thread.started", thread_id: "fixture-thread" });',
@@ -52,7 +54,6 @@ test("forwards resolved efforts through the SDK independently for concurrent thr
       },
     },
   };
-  const defaults = scanModelConfiguration(DEFAULT_CODEX_CONFIG);
   const cases: {
     options: ReadOnlyCodexOptions;
     model?: string;
@@ -61,8 +62,8 @@ test("forwards resolved efforts through the SDK independently for concurrent thr
     { options: {}, effort: "medium" },
     {
       options: { config: {} },
-      model: defaults.model,
-      effort: defaults.reasoningEffort,
+      model: String(DEFAULT_CODEX_CONFIG["model"]),
+      effort: String(DEFAULT_CODEX_CONFIG["model_reasoning_effort"]),
     },
     {
       options: {
@@ -108,11 +109,10 @@ test("forwards resolved efforts through the SDK independently for concurrent thr
       expect(
         args.filter((arg) => arg.startsWith("model_reasoning_effort=")),
       ).toEqual([`model_reasoning_effort=${JSON.stringify(effort)}`]);
-      if (model === undefined) {
-        expect(args).not.toContain("--model");
-      } else {
-        expect(args[args.indexOf("--model") + 1]).toBe(model);
-      }
+      const models = args.flatMap((arg, i) =>
+        arg === "--model" ? [args[i + 1]] : [],
+      );
+      expect(models).toEqual(model === undefined ? [] : [model]);
     }),
   );
 });

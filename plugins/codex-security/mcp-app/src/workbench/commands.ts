@@ -30,7 +30,9 @@ import {
   listExternalFindings,
   listExternalImports,
   storeExternalFindings,
+  type ExternalFindingsImport,
 } from "./external-findings";
+import { confirmTransaction } from "./transaction";
 import {
   listExternalFindingPublications,
   recordExternalFindingPublications,
@@ -79,7 +81,21 @@ export async function workbenchCommand(
   const request = parseJson(input) as {
     stateDirectory: string;
     payload: unknown;
+    checkedImport?: ExternalFindingsImport;
   };
+  if (command === "store-external-findings" && request.checkedImport) {
+    const batch = request.checkedImport;
+    return withWorkbenchDatabase(
+      workbenchDatabasePath(request.stateDirectory),
+      {},
+      (db) =>
+        storeExternalFindings(db, batch, new Date().toISOString(), () =>
+          confirmTransaction(
+            "Local import canceled before committing findings.",
+          ),
+        ),
+    );
+  }
   return dispatchWorkbench(
     command,
     request.stateDirectory,
