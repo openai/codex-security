@@ -93,6 +93,10 @@ test("no speedup without a passing sample on each side", (t) => {
 test("rejects unmatched cases, snapshots, questions, and historical timings that included grading", (t) => {
   const save = fixtures(t);
   const baseline = save([pass]);
+  assert.match(
+    run(baseline, baseline + "/.", "--", baseline).stderr,
+    /Repeated run/,
+  );
   for (const other of [
     save([{ ...pass, id: "other" }]),
     save([{ ...pass, sourceSha: "other" }]),

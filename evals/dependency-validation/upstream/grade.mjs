@@ -7,6 +7,7 @@ import {
   repositoryReport,
   sourceReader,
 } from "../grade.mjs";
+import { cases } from "./cases.mjs";
 import { checkoutPlacesV2 } from "./checkout-places-v2.mjs";
 
 // Pin a line when the same expression appears in several unrelated functions.
@@ -38,15 +39,24 @@ export function supported(anchor, citations) {
 // investigator's conclusion, never the caller scope copied into the report.
 export function namesCaller(scenario, reason, location) {
   if (!scenario.route) return true;
+  const siblings = cases
+    .filter(
+      (c) =>
+        c.suite === scenario.suite && c.route && c.route !== scenario.route,
+    )
+    .map((c) => c.route.split(" ")[1]);
   let found = false;
   for (const statement of [reason, location]) {
     if (typeof statement !== "string") continue;
     const text = statement.replaceAll("`", "").replaceAll("**", "");
-    for (const [, method, path] of text.matchAll(
-      /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+(\/[^\s,;:()"'\]]*)/gu,
+    for (const [, method, token] of text.matchAll(
+      /(?:\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+|(?<![\w/]))(\/[^\s()"'\]]*)/gu,
     )) {
-      if (method + " " + path.replace(/\.$/u, "") !== scenario.route)
-        return false;
+      const path = token.replace(/[.,;:]$/u, "");
+      // A contrast can omit the repeated verb: "POST /a but not /b".
+      if (siblings.includes(path)) return false;
+      if (!method) continue;
+      if (method + " " + path !== scenario.route) return false;
       if (statement === reason) found = true;
     }
   }

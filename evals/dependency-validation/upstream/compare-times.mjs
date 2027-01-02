@@ -1,6 +1,6 @@
 // Compare repeated invocations of the same cases. A quick incorrect answer or
 // failed process contributes to the counts, never to the successful latency.
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 
 const usage =
@@ -17,10 +17,12 @@ if (split < 1 || split === args.length - 1 || args.lastIndexOf("--") !== split)
 const inputs = new Map();
 async function collect(dirs) {
   const byCase = new Map();
+  const seen = new Set();
   for (const dir of dirs) {
-    const { timing, results } = JSON.parse(
-      await readFile(join(dir, "results.json"), "utf8"),
-    );
+    const file = await realpath(join(dir, "results.json"));
+    if (seen.has(file)) throw Error(`Repeated run in ${dir}`);
+    seen.add(file);
+    const { timing, results } = JSON.parse(await readFile(file, "utf8"));
     if (timing !== "invocation" || !results?.length)
       throw Error(`Expected a timed upstream run in ${dir}`);
     for (const row of results) {

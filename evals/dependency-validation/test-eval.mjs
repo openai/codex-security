@@ -670,6 +670,7 @@ for (const [suite, count] of [
   const suiteCases = cases.filter((c) => c.suite === suite);
   test(`${suite} questions share one pinned application`, async () => {
     const { questions } = await import("./upstream/skill-questions.mjs");
+    const { namesCaller } = await import("./upstream/grade.mjs");
     const first = suiteCases[0];
     assert.equal(new Set(suiteCases.map((c) => c.route)).size, count);
     for (const c of suiteCases) {
@@ -678,6 +679,12 @@ for (const [suite, count] of [
       assert.deepEqual(c.stage, first.stage);
       assert(questions.get(c.id).includes(c.route));
       assert(!JSON.stringify(c.stage).includes(c.route));
+      const sibling = suiteCases.find((other) => other !== c);
+      assert(namesCaller(c, c.route + ": get /srv/uploads", "handlers/image"));
+      assert(!namesCaller(c, c.route + ":resize"));
+      assert(
+        !namesCaller(c, c.route + " but not " + sibling.route.split(" ")[1]),
+      );
     }
   });
 
