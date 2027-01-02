@@ -303,17 +303,18 @@ describe("Continuum validation provider", () => {
   });
 
   test.each([
-    ["DUPLICATE_OF_OPEN_ISSUE", "EXPLOITABLE", "reportable"],
-    ["DUPLICATE_OF_CLOSED_ISSUE", "DISCARDED", "not_applicable"],
+    ["DISCARDED", "DUPLICATE_OF_OPEN_ISSUE", "EXPLOITABLE", "reportable"],
+    ["DISCARDED", "DUPLICATE_OF_CLOSED_ISSUE", "DISCARDED", "not_applicable"],
+    ["NOT_PURSUED", "DUPLICATE_OF_OPEN_ISSUE", "NOT_PURSUED", "not_applicable"],
   ] as const)(
-    "a finding discarded as %s has the verdict %s",
-    async (discardReason, verdict, disposition) => {
+    "a %s finding with reason %s has the verdict %s",
+    async (status, discardReason, verdict, disposition) => {
       const result = await provider(async (op, args) => {
         const response = await launch(op, args);
         if (op === "get-code-finding")
           return {
             ...response,
-            status: "DISCARDED",
+            status,
             discardReason,
             createdIssueId: undefined,
             duplicateOfIssueId: recorded.issueId,

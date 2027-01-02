@@ -690,7 +690,9 @@ export class ContinuumValidationProvider implements ValidationProvider {
       );
     const status = text(current["status"]);
     // AWS also discards a finding that it folds into an open issue.
-    const folded = current["discardReason"] === "DUPLICATE_OF_OPEN_ISSUE";
+    const folded =
+      status === "DISCARDED" &&
+      current["discardReason"] === "DUPLICATE_OF_OPEN_ISSUE";
     const terminal = status && TERMINAL_WITHOUT_ISSUE.has(status) && !folded;
     const [issueId] = linkedIssueIds(current);
     if (terminal || !continuumId.validate(issueId)) {
