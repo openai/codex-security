@@ -48,6 +48,11 @@ export async function collectScanUsage(
 ) {
   const scan = transaction(db, "BEGIN", () => usageScan(db, state, request));
   const { warnings } = scan;
+  // Only registered Deep workers and dedicated Standard scans resume a thread.
+  const continuation = scan.dedicated ? scan.continuation : null;
+  const resumable = threads(
+    scan.mode === "standard" ? [continuation] : scan.workers,
+  );
   // Only registered roots belong in history. Live requests can add other IDs.
   const links = request.sessionLinks;
   if (links)
@@ -106,10 +111,7 @@ export async function collectScanUsage(
       startedAt: started,
       completedAt: ended,
       completedTurnId: id === request.threadId ? completedTurnId : undefined,
-      resumeOwner:
-        scan.mode === "standard" &&
-        !!scan.dedicated &&
-        scan.continuation === id,
+      resumeOwner: resumable.has(id),
       isScanOwner: scan.mode === "deep" && scan.owner === id,
     }).catch(() => {
       missing.add(id);
@@ -154,9 +156,7 @@ export async function collectScanUsage(
       (id) => accepted.get(id)?.parent,
     );
     for (const parent of links.keys()) {
-      const shared =
-        scan.owners.includes(parent) &&
-        !(scan.dedicated && parent === scan.continuation);
+      const shared = scan.owners.includes(parent) && parent !== continuation;
       for (const id of children.get(parent) ?? [])
         if (
           id !== parent &&

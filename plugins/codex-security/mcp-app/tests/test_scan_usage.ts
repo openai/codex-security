@@ -421,6 +421,12 @@ test("state discovery selects numeric versions and literal explicit paths", asyn
   }
 });
 
+const event = (type: string, payload: unknown) =>
+  JSON.stringify({ timestamp: begin, type, payload }) + "\n";
+const start = (id: string) =>
+  event("session_meta", { id, timestamp: begin }) +
+  event("event_msg", { type: "task_started", turn_id: "turn" });
+
 test("completion usage is tied to its turn, retryable when missing, and immutable after collection", async (t) => {
   const { state, request, command, openDatabase } =
     await createWorkbenchFixture(t);
@@ -472,11 +478,6 @@ test("completion usage is tied to its turn, retryable when missing, and immutabl
   );
   const rollout = join(state, "turn.jsonl");
   graph.prepare("INSERT INTO threads VALUES (?,?)").run("owner", rollout);
-  const event = (type: string, payload: unknown) =>
-    JSON.stringify({ timestamp: begin, type, payload }) + "\n";
-  const start = (id: string) =>
-    event("session_meta", { id, timestamp: begin }) +
-    event("event_msg", { type: "task_started", turn_id: "turn" });
   const finish =
     event("event_msg", {
       type: "token_count",
@@ -526,6 +527,9 @@ test("worker attempts resolve saved receipt directory gaps", async () => {
   assert.deepEqual(recovered.coverageScope, ["worker-attempt:retry"]);
 });
 
+const insertWorkerThread =
+  "INSERT INTO deep_scan_worker_threads(scan_id,worker_id,sdk_thread_id) VALUES(?,?,?)";
+
 const counts = (total: number) => ({
   ...tokens,
   input_tokens: total - tokens.output_tokens,
@@ -574,7 +578,7 @@ async function sessionUsage(
       attemptId: "session-" + attempt,
     });
   }
-  return { db, state, index, collect, receipt };
+  return { db, state, index, collect, receipt, receipts };
 }
 
 test("saved session threads use the SQLite filename encoding", async (t) => {
@@ -733,9 +737,7 @@ test("a coordinator failure saves worker descendants but excludes other Desktop 
   await rollout("comparison", 5, { cwd });
   await rollout("worker", 5, { parent: "owner" });
   await rollout("verifier", 3, { parent: "worker", cwd });
-  db.prepare(
-    "INSERT INTO deep_scan_worker_threads(scan_id,worker_id,sdk_thread_id) VALUES(?,?,?)",
-  ).run(scanId, "discovery", "worker");
+  db.prepare(insertWorkerThread).run(scanId, "discovery", "worker");
   const fail = () =>
     command("fail-deep-scan", {
       scanId,
@@ -851,11 +853,73 @@ test("a damaged rollout path cannot select another file or erase other threads",
   assert.deepEqual(await collect(), partial);
 });
 
+test("only a registered Deep worker can reconcile a retry with matching counters", async (t) => {
+  const scan = await indexedUsage(t, "deep");
+  const cwd = join(scan.state, "scan", "artifacts", "deep_discovery");
+  const { path } = await scan.rollout("worker", 20, { cwd });
+  await writeReceipt(scan.receipts, null, { threadId: "worker" });
+
+  assert.equal((await scan.collect()).coverage, "complete");
+  const turn = (type: string, turn_id = "turn", error?: object) =>
+    event("event_msg", { type, turn_id, error });
+  const failed = turn("task_complete", "turn", { message: "unavailable" });
+  const usage = counts(20);
+  const missing = ["token_record_missing", "worker_usage_unavailable"];
+  const response = (response_id: string, thread_token_usage?: object) =>
+    event("token_usage_record", {
+      thread_id: "worker",
+      turn_id: "retry",
+      response_id,
+      usage,
+      thread_token_usage,
+    });
+  async function check(
+    ending: string,
+    counters?: object,
+    warnings?: string[],
+    next?: object,
+  ) {
+    await writeFile(
+      path,
+      start("worker") +
+        ending +
+        turn("task_started", "retry") +
+        response("response", counters) +
+        (next ? response("second", next) : "") +
+        turn("task_complete", "retry"),
+    );
+    const result = await scan.collect();
+    assert.equal(result.totalTokens, next ? 50 : 30);
+    assert.equal(result.coverage, warnings ? "partial" : "complete");
+    assert.deepEqual(result.warnings, warnings);
+  }
+
+  // Directory discovery alone finds the same 30 tokens.
+  await check(failed, usage, missing);
+  scan.db.prepare(insertWorkerThread).run(id, "discovery", "worker");
+  await check(failed, usage);
+  await check("", usage);
+  const both = {
+    ...counts(40),
+    input_tokens: 36,
+    output_tokens: 4,
+    cache_write_tokens: 2,
+  };
+  await check(failed, usage, undefined, both);
+  await check(failed, usage, missing, { ...both, cached_input_tokens: 1 });
+  await check(failed, undefined, missing);
+  await check(failed, counts(25), missing);
+  await check(failed, { ...usage, cached_input_tokens: 1 }, missing);
+  await check(
+    turn("turn_aborted"),
+    usage,
+    [...missing, "turn_interrupted"].sort(),
+  );
+});
+
 test("non-text worker identities leave valid usage visible but incomplete", async (t) => {
   const { db, collect } = await indexedUsage(t, "deep");
-  db.prepare(
-    "INSERT INTO deep_scan_worker_threads(scan_id,worker_id,sdk_thread_id) VALUES(?,?,?)",
-  ).run(id, "worker", Buffer.from("invalid"));
+  db.prepare(insertWorkerThread).run(id, "worker", Buffer.from("invalid"));
   const partial = await collect();
   assert.equal(partial.totalTokens, 10);
   assert.equal(partial.coverage, "partial");

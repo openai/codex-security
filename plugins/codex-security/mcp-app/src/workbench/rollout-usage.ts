@@ -139,6 +139,25 @@ export async function readRolloutUsage(
   let completionMeasured = false;
   let receipts: Tokens | undefined;
   let observed = emptyTokens();
+  let retryTotal: Tokens | undefined;
+
+  // Only the final report can confirm that every response on a retry
+  // accounts for the work left open or failed before it.
+  function finishRetry() {
+    const total = retryTotal;
+    retryTotal = undefined;
+    const responses = receipts;
+    if (
+      !total ||
+      !responses ||
+      !tokenFields.every(
+        (key) => total[key] === result.tokens[key] + responses[key],
+      )
+    )
+      return;
+    for (const id of open) if (id !== current) open.delete(id);
+    for (const id of failed) if (id !== current) closed.delete(id);
+  }
 
   // The requested completion turn can finish after the recorded end time.
   const pastEnd = (time: bigint, turn: unknown) =>
@@ -200,19 +219,8 @@ export async function readRolloutUsage(
       turn === current &&
       started.has(turn) &&
       (open.size > (open.has(turn) ? 1 : 0) || failed.size)
-    ) {
-      // A matching thread total accounts for work left open or failed on resume.
-      const cumulative = usageCounts(payload.thread_token_usage);
-      if (
-        cumulative &&
-        tokenFields.every(
-          (key) => cumulative[key] === result.tokens[key] + responses[key],
-        )
-      ) {
-        for (const id of open) if (id !== turn) open.delete(id);
-        for (const id of failed) if (id !== turn) closed.delete(id);
-      }
-    }
+    )
+      retryTotal = usageCounts(payload.thread_token_usage);
   }
 
   let lineNumber = 0;
@@ -275,6 +283,7 @@ export async function readRolloutUsage(
       }
     }
     if (message === "task_started") {
+      finishRetry();
       const time = timestamp(event.timestamp);
       if (time === undefined || !pastEnd(time, turn)) directControl = false;
       if (
@@ -347,6 +356,7 @@ export async function readRolloutUsage(
         measure(current, time);
     }
   }
+  finishRetry();
   legacy.finishTurn(receipts);
   if (!boundary) warnings.add("thread_ownership_unavailable");
   else if (result.tokensUpdatedAt === undefined && !directControl) {
