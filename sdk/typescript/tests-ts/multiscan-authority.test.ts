@@ -181,11 +181,8 @@ test("a new campaign ignores inaccessible attempts from other repositories", asy
   const { options, root, expectCompleted } = await fixture();
   await expectCompleted();
   await rm(options.outputDir, { recursive: true });
-  await writeRepositoryTask(
-    options.inputPath,
-    "other",
-    await repository(root, "other"),
-  );
+  const other = await repository(root, "other");
+  await writeRepositoryTask(options.inputPath, "other", other);
   const artifacts = join(options.outputDir, "artifacts");
   await mkdir(artifacts, { recursive: true });
   const old = join(artifacts, "repo");

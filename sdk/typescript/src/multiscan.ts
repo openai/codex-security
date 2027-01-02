@@ -774,10 +774,9 @@ async function runCampaign(
               : budget;
             reservation = pool?.tryReserve(limits.maxCostUsd);
             if (pool && !reservation) throw new AttemptDeferred();
-            return {
-              ...limits,
-              maxCostUsd: reservation?.maxCostUsd ?? limits.maxCostUsd,
-            };
+            const maxCostUsd = reservation?.maxCostUsd ?? limits.maxCostUsd;
+            if (saved) progress(task.id, attempt, "started", { maxCostUsd });
+            return { ...limits, maxCostUsd };
           };
           const recover = async (): Promise<BulkAttemptResult | undefined> => {
             if (!options.recoverScan) return;
@@ -793,13 +792,7 @@ async function runCampaign(
             const recovered = await options.recoverScan(scanDir, {
               ...options,
               scanId: registered.scanId,
-              startResume(settings) {
-                const limits = reserveBudget(settings);
-                progress(task.id, attempt, "started", {
-                  maxCostUsd: limits.maxCostUsd,
-                });
-                return limits;
-              },
+              startResume: reserveBudget,
               pluginRoot:
                 options.config.pluginPath === undefined
                   ? undefined
