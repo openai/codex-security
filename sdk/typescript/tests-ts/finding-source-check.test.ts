@@ -102,7 +102,12 @@ test("nested findings can cite shared code inside the checkout", async () => {
     { ...evidence, endLine: 2 },
   ]);
 
-  for (const file of [`../../../${basename(repo)}/${path}`, join(repo, path)]) {
+  for (const file of [
+    `../../../${basename(repo)}/${path}`,
+    join(repo, path),
+    `../../missing/../${path}`,
+    ` ../../${path}`,
+  ]) {
     const rejected = await validate(cite(evidence, { ...shared, path: file }));
     expect(rejected.status, file).toBe(2);
     expect(rejected.stderr).toContain("safe scan-relative POSIX path");

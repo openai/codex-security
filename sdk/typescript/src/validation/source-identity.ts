@@ -211,10 +211,13 @@ export function createFindingSourceCheck(
     },
     async verifyAndResolve(ranges: SourceRange[]) {
       const files = Map.groupBy(ranges, ({ path }) => {
-        // A relative join preserves excess ../ segments for Git path validation.
-        if (!path.startsWith("../"))
-          path = portableRelativePath(path, "Finding evidence path");
-        return posix.join(prefix, path);
+        // Validate the file before joining so "missing/../" cannot disappear.
+        const parents = path.match(/^(?:\.\.\/)+/u)?.[0] ?? "";
+        const file = portableRelativePath(
+          path.slice(parents.length),
+          "Finding evidence path",
+        );
+        return posix.join(prefix, parents, file);
       });
       for (const [file, citations] of files) {
         const { bytes, path } = await readDependencyGitSource(
