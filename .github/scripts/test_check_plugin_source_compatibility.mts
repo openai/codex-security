@@ -13,33 +13,35 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+  fixtureGit,
+  gitFixtureEnv,
+} from "../../plugins/codex-security/mcp-app/tests/support/git-fixture.mjs";
 
 const checker = fileURLToPath(
   new URL("./check_plugin_source_compatibility.mjs", import.meta.url),
 );
-function git(root: string, ...args: string[]): void {
-  const result = spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
-  assert.equal(result.status, 0, result.stderr);
-}
-
 function fixture(
   t: TestContext,
   files: Record<string, string | Buffer> = {},
 ): string {
   const root = mkdtempSync(join(tmpdir(), "plugin-source-check-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  git(root, "init", "--quiet");
+  fixtureGit(root, ["init", "--quiet"]);
   for (const [name, content] of Object.entries(files)) {
     const path = join(root, name);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, content);
   }
-  git(root, "add", ".");
+  fixtureGit(root, ["add", "."]);
   return root;
 }
 
 function runChecker(...args: string[]) {
-  return spawnSync(process.execPath, [checker, ...args], { encoding: "utf8" });
+  return spawnSync(process.execPath, [checker, ...args], {
+    encoding: "utf8",
+    env: gitFixtureEnv(),
+  });
 }
 
 test("reports every tracked violation in order after closed CRLF front matter and fences", (t) => {
@@ -119,35 +121,32 @@ test("checkout preserves LF source and launcher bytes with autocrlf", (t) => {
       "#!/bin/sh\nexit 0\n",
   };
   const root = fixture(t, files);
-  git(root, "config", "--local", "core.autocrlf", "true");
+  fixtureGit(root, ["config", "--local", "core.autocrlf", "true"]);
   for (const [name, expected] of Object.entries(files)) {
     if (name === ".gitattributes") continue;
     const path = join(root, name);
     unlinkSync(path);
-    git(root, "checkout-index", "--", name);
+    fixtureGit(root, ["checkout-index", "--", name]);
     assert.deepEqual(readFileSync(path), Buffer.from(expected), name);
   }
   const result = runChecker("--plugin-root", root);
   assert.equal(result.status, 0, result.stderr);
 });
 
-test(
-  "does not follow tracked symlinks outside the plugin",
-  { skip: process.platform === "win32" },
-  (t) => {
-    const outside = fixture(t, { "outside.md": "Wrapped\ntext." });
-    const root = fixture(t);
-    symlinkSync(join(outside, "outside.md"), join(root, "linked.md"));
-    git(root, "add", "--", "linked.md");
-    const result = runChecker("--plugin-root", root);
-    assert.equal(result.status, 0, result.stderr);
-  },
-);
+test("does not follow tracked symlinks outside the plugin", (t) => {
+  const outside = fixture(t, { "outside.md": "Wrapped\ntext." });
+  const root = fixture(t);
+  fixtureGit(root, ["config", "--local", "core.symlinks", "true"]);
+  symlinkSync(join(outside, "outside.md"), join(root, "linked.md"), "file");
+  fixtureGit(root, ["add", "--", "linked.md"]);
+  const result = runChecker("--plugin-root", root);
+  assert.equal(result.status, 0, result.stderr);
+});
 
 test("reports Git, missing tracked files, and invalid UTF-8 as check failures", (t) => {
   const root = fixture(t, { "README.md": Buffer.from([0xff]) });
   const noGit = spawnSync(process.execPath, [checker, "--plugin-root", root], {
-    env: { ...process.env, PATH: root },
+    env: { ...gitFixtureEnv(), PATH: root },
     encoding: "utf8",
   });
   assert.equal(noGit.status, 2);

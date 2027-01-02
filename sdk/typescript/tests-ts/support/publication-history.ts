@@ -6,7 +6,10 @@ import type { FindingsDocument } from "../../src/models.js";
 import { copyCompletedScanFixture, PLUGIN_ROOT } from "../plugin-root.js";
 import { readJson } from "./json.js";
 import { writePublicationFindings } from "./sealed-scan.js";
-import { createLegacyWorkbench } from "./workbench-fixtures.js";
+import {
+  createLegacyWorkbench,
+  workbenchInProcess,
+} from "./workbench-fixtures.js";
 
 export async function copyPublicationScan(
   scanDirectory: string,
@@ -40,7 +43,8 @@ export async function publicationHistory(
   const workbench = (args: readonly string[], input?: string) =>
     runWorkbench({ pluginRoot: PLUGIN_ROOT, environment }, args, input);
   if (databaseVersion !== "missing") {
-    if (databaseVersion === "current") await workbench(["database-info"]);
+    if (databaseVersion === "current")
+      await workbenchInProcess({ environment }, ["database-info"]);
     else await createLegacyWorkbench(stateDirectory, databaseVersion);
     if (seedScan) await seedPublicationScan(databasePath, scanDirectory);
   }

@@ -6,6 +6,7 @@ import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import {
   listLocalExternalFindings,
   prepareNormalizedLocalImport,
+  requireMatchingRepository,
   type NormalizedLocalImportOptions,
   type LocalExternalImportDependencies,
 } from "../src/external-findings-local.js";
@@ -131,6 +132,7 @@ const bindings: [string, string, string?][] = [
   [inspectorRepositoryUrl + "#", inspectorRepositoryUrl],
   [ssh + "?other", ssh + "?Other"],
   [ssh + "#blue", ssh + ".git#blue", ssh + "#blue.git"],
+  ["git@github.com:example/project?blue", ssh + ".git?blue", ssh + "?blue.git"],
   ["git://github.com/example/project?other", inspectorRepositoryUrl],
   ["ssh://git@github.com/~/../example/project", inspectorRepositoryUrl],
   ["alice@host.test:team/project#other", "bob@host.test:team/project#other"],
@@ -175,15 +177,19 @@ const bindings: [string, string, string?][] = [
 ];
 
 test.each(bindings)(
-  "normalized Inspector repository binding for %s",
+  "Inspector fetch URL %s rejects a different repository",
   async (remote, other, equivalent = remote) => {
-    await using f = await checkout(remote);
-    const prepare = (url: string) =>
-      f.replay([typedRow(url)], { sourceRepositoryUrl: undefined });
-    await expect(prepare(other)).rejects.toThrow(
+    const matches = (url: string) =>
+      requireMatchingRepository(".", "inspector", {
+        fetchRemotes: [{ name: "origin", url: remote }],
+        sources: [{ url }],
+        protectedRoot: [],
+        environment: {},
+      });
+    await expect(matches(other)).rejects.toThrow(
       "does not match a configured remote",
     );
-    expect((await prepare(equivalent)).preview.findings).toHaveLength(1);
+    expect(await matches(equivalent)).toBe(true);
   },
 );
 
@@ -268,6 +274,11 @@ test("replay rejects a foreign project even when both remotes are configured", a
     "local",
   ).findings[0]!;
   const forkUrl = "https://github.com/fork/project";
+  await expect(
+    f.replay([typedRow(inspectorRepositoryUrl + "?")], {
+      sourceRepositoryUrl: undefined,
+    }),
+  ).rejects.toThrow("does not match a configured remote");
   f.git("remote", "add", "fork", forkUrl);
   const rows = [row, typedRow(forkUrl)];
   await expect(f.replay(rows)).rejects.toThrow(

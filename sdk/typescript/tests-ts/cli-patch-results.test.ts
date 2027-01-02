@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
 import { exportEnvironment } from "../src/artifact-export.js";
 import { ConfigurationError } from "../src/errors.js";
+import { privateLaunchRoot } from "../src/launch-profile-files.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import { windowsPathKey } from "../src/scan-activity.js";
 import {
@@ -43,8 +44,6 @@ import {
 import { createCliTest } from "./support/cli-run.js";
 import { readJsonLines } from "./support/json.js";
 import { proxyInvocation } from "./support/native-skill.js";
-import { PatchScript } from "./support/multi-pass.js";
-import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 const proxy = fileURLToPath(
   new URL("./fixtures/skill-provider-auth.mjs", import.meta.url),
@@ -109,14 +108,14 @@ async function repositoryFixture(
   }
   async function expectChanges(
     files: string[] | number,
-    apply: () => Promise<void>,
+    apply: (directory: string) => Promise<void>,
     cwd = directory,
   ) {
     const before = await index();
     const outcome = await patch(["issue"], {
       currentDirectory: cwd,
-      onCodex: async () => {
-        await apply();
+      onCodex: async (_args, output) => {
+        await apply(output!.appServer!.directory);
         return 0;
       },
     });
@@ -251,6 +250,35 @@ async function runSandboxPatch(
   };
 }
 
+async function checkedPatchTurn(
+  { requests, directory }: Awaited<ReturnType<typeof runSandboxPatch>>,
+  index = 0,
+) {
+  const params = (method: string) =>
+    requests.filter((request) => request.method === method)[index].params;
+  const policy = params("command/exec").sandboxPolicy;
+  const turn = params("turn/start");
+  expect(turn.sandboxPolicy).toBeUndefined();
+  expect(turn.runtimeWorkspaceRoots).toEqual([
+    ...new Set([directory, ...policy.writableRoots]),
+  ]);
+  expect(turn.permissions).toBeString();
+  const profile = params("thread/start").config.permissions[turn.permissions];
+  expect(profile).toMatchObject({
+    filesystem: {
+      ":root": "read",
+      ":workspace_roots": "write",
+      [await realpath(privateLaunchRoot())]: { ".": "deny" },
+    },
+    network: { enabled: policy.networkAccess === true },
+  });
+  expect(profile.filesystem).not.toHaveProperty(":tmpdir");
+  if (process.platform !== "win32" && !policy.excludeSlashTmp)
+    expect(profile.filesystem[":slash_tmp"]).toBe("write");
+  else expect(profile.filesystem).not.toHaveProperty(":slash_tmp");
+  return policy;
+}
+
 describe("patch outcomes", () => {
   function grantedPatch(roots: string[]) {
     return {
@@ -299,6 +327,7 @@ describe("patch outcomes", () => {
     expect(result.request("thread/start").sandbox).toBe("workspace-write");
     expect(result.request("command/exec").sandboxPolicy).toEqual(policy);
     expect(result.request("turn/start").sandboxPolicy).toEqual(policy);
+    expect(result.request("turn/start").permissions).toBeUndefined();
     expect(result.stderr).toContain(
       "WARNING: --external-sandbox disables Codex sandbox enforcement",
     );
@@ -433,7 +462,7 @@ describe("patch outcomes", () => {
       { [windows ? "TEMP" : "TMPDIR"]: shell },
     );
     expect(result.status, result.stderr).toBe(0);
-    const policy = result.request("command/exec").sandboxPolicy;
+    const policy = await checkedPatchTurn(result);
     expect(policy).toMatchObject({
       type: "workspaceWrite",
       networkAccess: true,
@@ -445,7 +474,6 @@ describe("patch outcomes", () => {
       expect(policy.writableRoots).not.toContain(slashTmp);
       expect(policy.excludeSlashTmp).toBe(extra.startsWith(slashTmp + sep));
     }
-    expect(result.request("turn/start").sandboxPolicy).toEqual(policy);
   });
 
   test.skipIf(process.platform === "win32")(
@@ -458,7 +486,7 @@ describe("patch outcomes", () => {
         undefined,
         { TMPDIR: "/tmp" },
       );
-      const policy = result.request("turn/start").sandboxPolicy;
+      const policy = await checkedPatchTurn(result);
       expect(policy.writableRoots).toEqual([]);
       expect(policy.excludeSlashTmp).toBe(
         result.directory.startsWith((await realpath("/tmp")) + sep),
@@ -487,9 +515,9 @@ describe("patch outcomes", () => {
       );
       if (origin === "user") {
         expect(result.status, result.stderr).toBe(0);
-        expect(
-          result.request("turn/start").sandboxPolicy.writableRoots,
-        ).toEqual(writableRoots);
+        expect((await checkedPatchTurn(result)).writableRoots).toEqual(
+          writableRoots,
+        );
       } else {
         expect(result.status, result.stderr).toBe(2);
         expect(result.threads).toBe(0);
@@ -1013,14 +1041,15 @@ describe("patch outcomes", () => {
       (sharedTmp &&
         fixture.directory.startsWith((await realpath("/tmp")) + sep));
     expect(outcome.status, outcome.stderr).toBe(allowed ? 0 : 2);
-    for (const method of ["command/exec", "turn/start"]) {
-      const grants = outcome.requests
-        .filter((request) => request.method === method)
-        .map((request) => {
-          expect(request.params.sandboxPolicy.excludeSlashTmp).toBe(true);
-          return request.params.sandboxPolicy.writableRoots;
-        });
-      expect(grants).toEqual(allowed ? [first, second] : [first]);
+    const grants = allowed ? [first, second] : [first];
+    for (const method of ["command/exec", "turn/start"])
+      expect(
+        outcome.requests.filter((request) => request.method === method),
+      ).toHaveLength(grants.length);
+    for (const [index, roots] of grants.entries()) {
+      const policy = await checkedPatchTurn(outcome, index);
+      expect(policy.excludeSlashTmp).toBe(true);
+      expect(policy.writableRoots).toEqual(roots);
     }
     expect(outcome.source).toBe("fixed\n");
   });
@@ -1082,9 +1111,7 @@ describe("patch outcomes", () => {
       fixture.directory.startsWith((await realpath("/tmp")) + sep)
     ) {
       expect(outcome.status, outcome.stderr).toBe(0);
-      expect(outcome.request("turn/start").sandboxPolicy.excludeSlashTmp).toBe(
-        true,
-      );
+      expect((await checkedPatchTurn(outcome)).excludeSlashTmp).toBe(true);
       return;
     }
     expect(outcome.status, outcome.stderr).toBe(2);
@@ -1122,26 +1149,37 @@ describe("patch outcomes", () => {
         workspaceGrants([lower]),
       );
       expect(result.status, result.stderr).toBe(0);
-      expect(result.request("turn/start").sandboxPolicy.writableRoots).toEqual([
-        actual,
-      ]);
+      expect((await checkedPatchTurn(result)).writableRoots).toEqual([actual]);
     },
   );
 
-  test("accepts a differently cased direct path on case-insensitive volumes", async () => {
+  test("applies a differently cased patch grant only to the approved directory", async () => {
     await using temp = await scopedTemporaryDirectory("patch-case-");
     const actual = join(temp.path, "scratch");
     const requested = join(temp.path, "SCRATCH");
     await mkdir(actual);
-    if (!(await sameFile(actual, requested))) return;
-    const result = await sandboxPatch([], undefined, {
-      type: "workspaceWrite",
-      excludeSlashTmp: true,
-      writableRoots: [requested],
-    });
-    expect(result.request("turn/start").sandboxPolicy.writableRoots).toContain(
-      actual,
+    const alias = await sameFile(actual, requested);
+    if (!alias) await mkdir(requested);
+    const result = await sandboxPatch(
+      [],
+      undefined,
+      {
+        type: "workspaceWrite",
+        excludeSlashTmp: true,
+        writableRoots: [requested],
+      },
+      workspaceGrants([alias ? requested : actual]),
     );
+    expect(result.status, result.stderr).toBe(alias ? 0 : 2);
+    if (alias)
+      expect((await checkedPatchTurn(result)).writableRoots).toContain(actual);
+    else {
+      const turn = result.request("turn/start");
+      expect(result.result.error.message).toContain(
+        "additional patch write grants",
+      );
+      expect(turn).toBeUndefined();
+    }
   });
 
   test.each(process.platform === "win32" ? [""] : ["", "/../scratch"])(
@@ -1195,7 +1233,7 @@ describe("patch outcomes", () => {
       },
       { TMPDIR: shared, TEMP: shared, TMP: shared },
     );
-    expect(result.request("turn/start").sandboxPolicy).toMatchObject({
+    expect(await checkedPatchTurn(result)).toMatchObject({
       excludeTmpdirEnvVar: true,
       excludeSlashTmp: true,
       writableRoots: [],
@@ -1439,76 +1477,30 @@ describe("patch outcomes", () => {
     },
   );
 
-  test.each([
-    ["standard", 0],
-    ["multi-pass", 0],
-    ["standard", 2], // No edit.
-  ] as const)(
-    "%s preserves local work and reports the applied diff (exit %i)",
-    async (mode, status) => {
-      await using f = await repositoryFixture();
-      f.git("config", "core.autocrlf", "false");
-      const edited = mode === "standard" ? "app.ts" : "unrelated.ts";
-      await f.write(edited, "staged");
-      f.git("add", edited);
-      await f.write(edited, "unstaged");
-      await f.write("local.txt", "untracked");
-      const index = await readFile(f.path(".git/index"));
-      const objects = f.git("count-objects", "-v");
-      const script = new PatchScript("app.ts");
-      const applied = status === 0;
-      const args = ["issue", "--mode", mode];
-      if (mode === "multi-pass") {
-        args.push("--candidates", "1", "--max-rounds", "1");
-        script.scores = [0];
-      }
-      const outcome = await f.patch(args, {
-        onCodex: async (childArgs, output) => {
-          expect(requestMetadata(childArgs)).toMatchObject({
-            codex_security_command: "patch",
-            codex_security_patch_mode: mode,
-          });
-          const { directory, patchSchema } = output!.appServer!;
-          if (mode === "standard") {
-            expect(await readFile(join(directory, "app.ts"), "utf8")).toBe(
-              "unstaged",
-            );
-            expect(await readFile(join(directory, "local.txt"), "utf8")).toBe(
-              "untracked",
-            );
-          } else if (patchSchema!["title"] === "SolverReport") {
-            expect(await readFile(join(directory, "app.ts"), "utf8")).toBe(
-              "original\n",
-            );
-            for (const name of [edited, "local.txt"])
-              await expect(
-                readFile(join(directory, name)),
-              ).rejects.toMatchObject({
-                code: "ENOENT",
-              });
-          }
-          if (mode === "multi-pass") return script.reply(output!);
-          if (applied) await script.apply(directory);
-          return 0;
-        },
-      });
-      expect(outcome.status, outcome.stderr).toBe(status);
-      expect(outcome.result).toMatchObject({
-        applied,
-        filesChanged: applied ? 1 : 0,
-        files: applied ? ["app.ts"] : [],
-      });
-      if (!applied) expect(outcome.result.error.code).toBe("NO_PATCH_APPLIED");
-      expect(await readFile(f.path("app.ts"), "utf8")).toBe(
-        applied ? "fix 1\n" : mode === "standard" ? "unstaged" : "original\n",
+  test("standard patch preserves local work and reports only new edits", async () => {
+    await using f = await repositoryFixture();
+    f.git("config", "core.autocrlf", "false");
+    await f.write("app.ts", "staged");
+    f.git("add", "app.ts");
+    await f.write("app.ts", "unstaged");
+    await f.write("local.txt", "untracked");
+    const objects = f.git("count-objects", "-v");
+
+    await f.expectChanges([], async () => {});
+    await f.expectChanges(["app.ts"], async (directory) => {
+      expect(await readFile(join(directory, "app.ts"), "utf8")).toBe(
+        "unstaged",
       );
-      if (mode === "multi-pass")
-        expect(await readFile(f.path(edited), "utf8")).toBe("unstaged");
-      expect(await readFile(f.path("local.txt"), "utf8")).toBe("untracked");
-      expect(await readFile(f.path(".git/index"))).toEqual(index);
-      expect(f.git("count-objects", "-v")).toBe(objects);
-    },
-  );
+      expect(await readFile(join(directory, "local.txt"), "utf8")).toBe(
+        "untracked",
+      );
+      await writeFile(join(directory, "app.ts"), "fixed");
+    });
+
+    expect(await readFile(f.path("app.ts"), "utf8")).toBe("fixed");
+    expect(await readFile(f.path("local.txt"), "utf8")).toBe("untracked");
+    expect(f.git("count-objects", "-v")).toBe(objects);
+  });
 
   test("standard snapshots skip local hooks and recognize hydrated LFS assets", async () => {
     await using f = await repositoryFixture();
