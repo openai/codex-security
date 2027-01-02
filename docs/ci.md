@@ -104,11 +104,7 @@ job named in the gate output.
 
 ## Diagnostics and local checks
 
-The workflow-selection and gate tests run without installing dependencies:
-
-```bash
-node --test .github/scripts/test-ci-selection.mjs .github/scripts/test-verify-pr-source.mjs .github/scripts/test-release-guide.mjs
-```
+Run `node --run test:workflows` at the repository root to test workflow selection, releases and npm archive inspection without installing dependencies.
 
 The [SDK testing guide](../sdk/typescript/TESTING.md) describes local behavioral
 tests. For CI edits, also run actionlint and the repository's configured zizmor

@@ -49,21 +49,22 @@ test(
   "indexed findings and repository pages stay scoped across checkouts",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { state, compareRead, openDatabase, targetPath, linked, git, start } =
-      await createLinkedHistory(t);
-    async function compareFindings(filters: Filters = {}) {
-      const page = (await compareRead("list-global-findings", filters)) as {
-        findings: {
-          occurrenceId: string;
-          targetId: string;
-          title: string;
-          summary: string;
-        }[];
-      };
-      return page.findings;
+    const {
+      state,
+      command,
+      inProcess: list,
+      openDatabase,
+      targetPath,
+      linked,
+      git,
+      start,
+    } = await createLinkedHistory(t);
+    async function ids(filters: Filters) {
+      const { findings } = await list("list-global-findings", filters);
+      return findings.map((row: { occurrenceId: string }) => row.occurrenceId);
     }
-    async function compareRepositories(filters: Filters = {}) {
-      const page = (await compareRead("list-repositories", filters)) as {
+    async function repositories(filters: Filters = {}) {
+      const page = (await list("list-repositories", filters)) as {
         repositories: {
           duplicateName?: boolean;
           latestScan: { scanId: string } | null;
@@ -72,8 +73,8 @@ test(
       };
       return page.repositories;
     }
-    await compareFindings({ limit: 100 });
-    await compareRepositories({ offset: 1 });
+    assert.deepEqual(await ids({ limit: 100 }), []);
+    assert.deepEqual(await repositories({ offset: 1 }), []);
     assert.equal(existsSync(state), false);
 
     const clone = join(targetPath + "-other", basename(targetPath));
@@ -145,50 +146,50 @@ test(
 
     // The exact tie selects b's decision. Rediscovery as c reopens
     // the entire component, but the unrelated clone remains separate.
-    const page = await compareFindings();
+    const { findings } = await list("list-global-findings", {});
     assert.deepEqual(
-      page.map((row) => row.occurrenceId),
+      findings.map((row: { occurrenceId: string }) => row.occurrenceId),
       ["c", "d", "clone", "e"],
     );
-    assert.equal(page[0].title, "界".repeat(170));
-    assert.equal(page[0].summary, "test\0" + "界".repeat(665));
-    const targetId = page[0].targetId;
-    await compareFindings({
+    const { targetId } = findings[0];
+    assert.partialDeepStrictEqual(findings[0], {
+      matchedFindingIds: ["a", "b", "c"],
+      status: "open",
+      updatedAt: tie,
+      locationPath: "Straße.py",
+      title: wide.slice(0, 170),
+      summary: "test\0" + wide.slice(0, 665),
+    });
+    // Dropping either filter adds another page.
+    const lastOpen = await command("list-global-findings", {
       repository: linked,
       status: "open",
-      severity: "high",
-      limit: 1,
-    });
-    await compareFindings({ targetId, offset: 1, limit: 1 });
-    await compareFindings({ query: "\u0085STRASSE\u3000" });
-    // The literal percent sign is beyond the title preview.
-    const matches = await compareFindings({
-      repository: targetPath,
-      query: "%",
-    });
-    assert.deepEqual(
-      matches.map((row) => row.occurrenceId),
-      ["c"],
-    );
-    assert.equal(matches[0].title, page[0].title);
-
-    await compareRepositories();
-    await compareRepositories({ status: "not_scanned" });
-    await compareRepositories({
-      status: "open_findings",
-      sort: "updated_desc",
-      limit: 2,
-    });
-    await compareRepositories({
-      status: "scanned",
-      sort: "name_asc",
       offset: 1,
       limit: 1,
     });
-    const filtered = await compareRepositories({
+    assert.deepEqual(lastOpen.findings, [findings[1]]);
+    assert.equal(lastOpen.nextOffset, null);
+    assert.deepEqual(await ids({ targetId, offset: 1 }), ["d", "e"]);
+    assert.deepEqual(await ids({ severity: "medium" }), ["clone"]);
+    // The literal percent sign is beyond the title preview.
+    const matches = await list("list-global-findings", {
+      repository: targetPath,
+      query: "%",
+    });
+    assert.deepEqual(matches.findings, [findings[0]]);
+
+    const pending = await list("list-repositories", {
+      status: "not_scanned",
+      limit: 1,
+    });
+    assert.equal(pending.total, 1);
+    assert.equal(pending.repositories[0].targetId, "empty");
+
+    const { repositories: filtered } = await command("list-repositories", {
       query: "STRASSE",
       sort: "name_desc",
     });
+    assert.equal(filtered.length, 1);
     assert.equal(filtered[0].duplicateName, true);
     assert.equal(filtered[0].latestScan?.scanId, last);
 
@@ -198,27 +199,23 @@ test(
     db.prepare(
       "UPDATE finding_locations SET relative_path=? WHERE occurrence_id='c' AND sort_order=0",
     ).run(`src/${name}.py`);
-    assert.deepEqual(
-      (await compareFindings({ query })).map((row) => row.occurrenceId),
-      ["c"],
-    );
+    assert.deepEqual(await ids({ query }), ["c"]);
     db.prepare(
       "UPDATE security_targets SET display_name=? WHERE current_path=?",
     ).run(name, targetPath);
     assert.deepEqual(
-      (await compareRepositories({ query })).map(
-        (row) => row.latestScan?.scanId,
-      ),
+      (await repositories({ query })).map((row) => row.latestScan?.scanId),
       [last],
     );
-    assert.deepEqual(await compareFindings({ query: "\u1c89" }), []);
-    assert.deepEqual(await compareRepositories({ query: "\u1c89" }), []);
+    assert.deepEqual(await ids({ query: "\u1c89" }), []);
+    assert.deepEqual(await repositories({ query: "\u1c89" }), []);
     db.prepare("UPDATE scans SET repository_generation=NULL WHERE id=?").run(
       last,
     );
     // A legacy scan belongs to this target. An unrelated generation fails
     // validation even when the target path and checkout inode still match.
-    await compareFindings({ targetId });
+    // The cross-checkout comparison to b requires two explicit generations.
+    assert.deepEqual(await ids({ targetId }), ["c", "d", "e", "b"]);
     db.prepare(
       "UPDATE scans SET repository_generation='replaced' WHERE id=?",
     ).run(last);
@@ -226,11 +223,11 @@ test(
       () => pipedWorkbench(state, "list-global-findings", { targetId }),
       /checkout no longer matches/,
     );
-    const unavailable = await compareRepositories({
+    const unavailable = await repositories({
       targetId,
       sort: "updated_desc",
     });
     assert.equal(unavailable[0].countsAvailable, false);
-    await compareFindings({ repository: clone });
+    assert.deepEqual(await ids({ repository: clone }), ["clone"]);
   },
 );

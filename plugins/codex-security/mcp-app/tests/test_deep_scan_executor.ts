@@ -169,6 +169,7 @@ try {
       await check(t, testSdkInvocationAndThreadCapture);
       await check(t, testBedrockCredentialsReachWorker);
     }
+    await check(t, testExternalProviderCredentialsReachWorker);
   });
 
   await test("Deep worker executable selection", async (t) => {
@@ -2319,29 +2320,28 @@ async function testExternalProviderCredentialsReachWorker() {
               }),
             );
           }
-          const invocation = await readJson(fixture.markerPath);
-          assert.equal(
-            invocation.providerKey ?? invocation.providerHeaders[key],
-            selectedKey,
-          );
-          assert.deepEqual(invocation.openaiAuthentication, accountHeaders);
-          assertFlagPair(invocation.argv, "--profile", profile);
-          assertConfigOverrides(invocation.argv, {
+          const { argv, providerHeaders, providerKey, openaiAuthentication } =
+            await readJson(fixture.markerPath);
+          if (turn === "resumed")
+            assert.deepEqual(argv.slice(-3), ["resume", "--", "prior"]);
+          assert.equal(providerHeaders[key], selectedKey);
+          assert.equal(providerKey, undefined);
+          assert.deepEqual(openaiAuthentication, accountHeaders);
+          assertFlagPair(argv, "--profile", profile);
+          assertConfigOverrides(argv, {
             model_provider: provider,
             "mcp_servers.codex-security.enabled": false,
             "responses_api_metadata.codex_security_worker_role":
               turn === "compare" ? "compare" : "discovery",
           });
 
-          await writeFile(
-            deepPath,
-            stringifyToml({
-              worker_runtime: {
-                ...settings,
-                environment: { [key]: "changed-snapshot-key" },
-              },
-            }),
-          );
+          if (turn === "fresh") {
+            settings.environment = { [key]: "changed-snapshot-key" };
+            await writeFile(
+              deepPath,
+              stringifyToml({ worker_runtime: settings }),
+            );
+          }
         }
       } finally {
         restore();
@@ -2631,15 +2631,10 @@ async function testWorkerWriterPreflight() {
 async function testDraftCallTracking() {
   await withWorkerFixture(async (fixture, prompt, output) => {
     const run = writerFixture(fixture.root, prompt, output);
+    await writeFile(prompt, "original prompt");
     const call = (status: string, server = "cs_artifacts") => ({
       type: status === "in_progress" ? "item.started" : "item.completed",
-      item: {
-        id: "draft",
-        type: "mcp_tool_call",
-        server,
-        tool: "record_codex_security_scan_draft",
-        status,
-      },
+      item: { ...failedArtifactTool, id: "draft", server, status },
     });
     for (const [events, expected] of [
       [[call("failed")], "failed"],
@@ -2648,8 +2643,8 @@ async function testDraftCallTracking() {
       [[call("failed"), call("completed")], "completed"],
     ] as const) {
       const input = "STREAM_EVENTS\n" + JSON.stringify(events);
-      await writeFile(prompt, input);
       const result = await run("resumed", input);
+      assert.equal(result.threadId, "resumed");
       assert.equal(result.draftCall, expected);
     }
   });

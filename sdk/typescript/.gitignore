@@ -52,6 +52,7 @@
 /src/multi-pass/turn.ts
 /src/multi-pass/workers.ts
 /src/multi-pass/workspace.ts
+/src/preflight-helpers.ts
 /src/workbench/comparison-schema.ts
 /src/workbench/completion-time.ts
 /src/workbench/progress-phases.ts

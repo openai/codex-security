@@ -1,3 +1,4 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import fs from "node:fs";
@@ -44,8 +45,7 @@ function gitFixture(t: TestContext) {
   const scopesFile = join(root, "scopes.json");
   const out = join(root, "files.jsonl");
   fs.mkdirSync(repo);
-  const git = (...args: string[]) =>
-    childProcess.execFileSync("git", args, { cwd: repo });
+  const git = (...args: string[]) => fixtureGit(repo, args);
   git("init", "-q");
   git("config", "core.ignorecase", "true");
   const gitlink = (name: string) =>
@@ -61,6 +61,7 @@ function gitFixture(t: TestContext) {
     hosted = false,
   ) {
     fs.writeFileSync(scopesFile, JSON.stringify([scope]));
+    fs.writeFileSync(out, '{"path":"stale.ts"}');
     await generateInventory(
       hosted ? "make-hosted-repo-scope-input" : "make-repo-scope-input",
       { repo, scopesFile, out, excludePaths },
@@ -185,11 +186,7 @@ test("deep gitlink scopes fit the Windows command line", (t) => {
   gitlink(name);
   const query = gitlinkQuery(root, name + "/src", () => Buffer.from("true"));
   assert.ok(query.args.join(" ").length < 32_767);
-  assert.ok(
-    git(...query.args)
-      .toString()
-      .includes("\t" + name + "\0"),
-  );
+  assert.ok(git(...query.args).includes("\t" + name + "\0"));
 });
 
 test("scoped inventories include admitted gitlink descendants", async (t) => {
@@ -541,15 +538,9 @@ test("binary-only sampling retains just the BOM prefix and checks late NULs", ()
 
 test("Git returns only requested preview text and checks the whole blob for binary data", async (t) => {
   const cwd = directory(t);
-  childProcess.execFileSync("git", ["init", "-q"], { cwd });
+  fixtureGit(cwd, ["init", "-q"]);
   const blob = (contents: string) =>
-    childProcess
-      .execFileSync("git", ["hash-object", "-w", "--stdin"], {
-        cwd,
-        input: contents,
-        encoding: "utf8",
-      })
-      .trim();
+    fixtureGit(cwd, ["hash-object", "-w", "--stdin"], contents);
   const text = blob("résumé\n");
   const binary = blob("x".repeat(70_000) + "\0");
   assert.deepEqual(
