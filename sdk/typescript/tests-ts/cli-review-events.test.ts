@@ -191,6 +191,16 @@ test("loads the YAML cutoff for SDK and CLI callers and gives explicit CLI optio
   await expect(loadProjectConfig(file)).rejects.toThrow("decisions_cutoff");
 });
 
+test("partial project settings preserve explicit SDK defaults for omitted options", async () => {
+  const file = join(await temporaryDirectory(), "review.yaml");
+  await writeFile(file, "review_events:\n  screen_with_decisions: false\n");
+  const { reviewEvents } = await loadProjectConfig(file);
+  expect({ decisionsCutoff: 0.8, ...reviewEvents }).toEqual({
+    decisionsCutoff: 0.8,
+    screenWithDecisions: false,
+  });
+});
+
 test("rejects an out-of-range CLI cutoff", async () => {
   const deps = dependencies();
   deps.recordsInput = Readable.from([JSON.stringify(batch)]);

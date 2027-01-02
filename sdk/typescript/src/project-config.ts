@@ -34,6 +34,7 @@ import {
 } from "./project-config-schema.js";
 import { assertUniqueJsonKeys } from "./json-keys.js";
 import { asRecord, isRecord } from "./record.js";
+import type { ReviewSecurityEventsOptions } from "./review-events.js";
 import { resolveInputPath } from "./runtime.js";
 import { resolveLeadSources } from "./scan-leads.js";
 import {
@@ -71,10 +72,17 @@ export interface ResolvedProjectConfig {
 
 export function projectReviewEventSettings(
   settings: NonNullable<ProjectConfigInput["review_events"]>,
-) {
+): Pick<
+  ReviewSecurityEventsOptions,
+  "screenWithDecisions" | "decisionsCutoff"
+> {
   return {
-    screenWithDecisions: settings.screen_with_decisions,
-    decisionsCutoff: settings.decisions_cutoff,
+    ...(settings.screen_with_decisions === undefined
+      ? {}
+      : { screenWithDecisions: settings.screen_with_decisions }),
+    ...(settings.decisions_cutoff === undefined
+      ? {}
+      : { decisionsCutoff: settings.decisions_cutoff }),
   };
 }
 
