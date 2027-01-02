@@ -113,7 +113,7 @@ export async function prepareScanPublication(
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       expectedScanId: options.expectedScanId,
     });
-  const { chainMarkdown } = await contractHelper();
+  const { chainMarkdown, pathText } = await contractHelper();
   const uploadedAt = options.uploadedAt ?? new Date().toISOString();
   const scanId = contract.manifest.scan.id;
   let classification: SeverityClassification | undefined;
@@ -179,6 +179,7 @@ export async function prepareScanPublication(
           finding,
           uploadedAt,
           chainMarkdown(finding),
+          pathText,
           assessment,
         ),
         ...(priority === undefined ? {} : { priority }),
@@ -192,6 +193,7 @@ function renderFindingDescription(
   finding: Finding,
   uploadedAt: string,
   chains: string,
+  pathText: (path: string) => string,
   assessment?: SeverityAssessment,
 ): string {
   const { scan } = contract.manifest;
@@ -257,7 +259,8 @@ function renderFindingDescription(
     }
   }
 
-  lines.push(
+  const description = lines.map(preserveIdentifiers);
+  description.push(
     "",
     "---",
     "",
@@ -273,7 +276,7 @@ function renderFindingDescription(
     "",
     "## Scanned code",
     "",
-    `**Repository:** ${scan.target.displayName}`,
+    `**Repository:** ${preserveIdentifiers(scan.target.displayName)}`,
     ...field("Remote", scan.target.remote),
     ...field(
       scan.target.kind === "git_revision" ? "Revision" : "Base revision",
@@ -282,8 +285,8 @@ function renderFindingDescription(
     ...field("Diff base revision", scan.target.baseRevision),
     ...field("Diff head revision", scan.target.headRevision),
     ...field("Snapshot digest", scan.target.snapshotDigest),
-    `**Scanned scope:** ${scan.scope.includePaths.join(", ") || "entire repository"}`,
-    ...field("Excluded scope", scan.scope.excludePaths),
+    `**Scanned scope:** ${scan.scope.includePaths.map(pathText).join(", ") || "entire repository"}`,
+    ...field("Excluded scope", scan.scope.excludePaths.map(pathText)),
     `**Scan mode:** ${scanMode(contract.mode)}`,
     `**Started:** ${scan.startedAt}`,
     `**Completed:** ${scan.completedAt}`,
@@ -295,11 +298,10 @@ function renderFindingDescription(
       renderLocation(scan.target, location),
     ),
   );
-  return `${lines.map(preserveIdentifiers).join("\n")}\n`;
+  return `${description.join("\n")}\n`;
 }
 
-// Work on one field at a time so ambiguous Markdown in a finding cannot
-// suppress escaping in later fields such as the scanned paths.
+// Ambiguous Markdown in one field should not affect the next field.
 function preserveIdentifiers(field: string): string {
   if (!field.includes("_")) return field;
   const lines = field.split("\n");

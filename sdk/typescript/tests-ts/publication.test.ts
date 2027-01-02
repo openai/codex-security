@@ -579,8 +579,13 @@ test("Linear keeps identifiers and scan paths readable in rendered Markdown", as
     join(directory, "scan-manifest.json"),
   );
   const scope = {
-    includePaths: ["src", "pkg/__init__.py"],
-    excludePaths: ["src/__tests__", "pkg/_private_/index", "app/[id]"],
+    includePaths: ["src", "pkg/__init__.py", "@scope/pkg/__tests__"],
+    excludePaths: [
+      "src/__tests__",
+      "pkg/_private_/index",
+      "app/[id]",
+      "src/@scope/__init__.py",
+    ],
   };
   Object.assign(manifest.scan.scope, scope);
   const coverage = join(directory, "coverage.json");
@@ -601,8 +606,8 @@ test("Linear keeps identifiers and scan paths readable in rendered Markdown", as
     "Check __slots__, obj._value_ and <em>italics</em>.",
     "Inspect __all__",
     "<h3>__init__</h3>",
-    "src, pkg/__init__.py",
-    "src/__tests__, pkg/_private_/index, app/[id]",
+    "src, pkg/__init__.py, @scope/pkg/__tests__",
+    "src/__tests__, pkg/_private_/index, app/[id], src/@scope/__init__.py",
   ])
     expect(html).toContain(text);
 });
