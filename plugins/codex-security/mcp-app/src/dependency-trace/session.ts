@@ -51,11 +51,13 @@ export async function createDependencyGraphSession(
   checkout: string,
   catalogConfigured: boolean,
   {
+    bundledTools,
     traceScopeChanged,
     excludedSourcePaths,
     productionDiscovery = false,
     journal,
   }: {
+    bundledTools?: () => string | undefined;
     traceScopeChanged?: (
       paths: string[],
       signal?: AbortSignal,
@@ -68,7 +70,7 @@ export async function createDependencyGraphSession(
     ) => T | undefined;
   } = {},
 ) {
-  const bound = openTraceCheckout(checkout);
+  const bound = openTraceCheckout(checkout, bundledTools);
   const { root, readRoot } = bound;
   const sourceScope =
     productionDiscovery || excludedSourcePaths?.length

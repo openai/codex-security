@@ -81,7 +81,9 @@ export async function createDiscoveryScope(
     includeExactFile(path: string) {
       reopened.add(path);
     },
-    omit(files: readonly string[], structural: boolean): DiscoveryOmission[] {
+    // Share directory lookups across both phases of one search. A later
+    // search in the same session must see changes to SECURITY.md.
+    createFilter(structural: boolean) {
       const policies = new Map<string, string | undefined>();
       function policy(directory: string) {
         if (!policies.has(directory)) {
@@ -100,25 +102,26 @@ export async function createDiscoveryScope(
         }
         return policies.get(directory);
       }
-      return files.flatMap((file) => {
-        if (reopened.has(file)) return [];
+      return (file: string): DiscoveryOmission | undefined => {
+        if (reopened.has(file)) return;
         const applicablePolicy = () => policy(posix.dirname(file));
         const operator = structural ? operatorExclusion(file) : undefined;
         if (operator) {
           return applicablePolicy() === operator.policy
-            ? [{ path: file, excludedBy: operator.path }]
-            : [];
+            ? { path: file, excludedBy: operator.path }
+            : undefined;
         }
         const excludedBy = productionDiscovery
           ? productionDiscoveryExclusion(file)
           : undefined;
-        if (!excludedBy) return [];
+        if (!excludedBy) return;
         const localPolicy = applicablePolicy();
-        return localPolicy !== undefined &&
+        if (
+          localPolicy !== undefined &&
           localPolicy === policy(posix.dirname(excludedBy))
-          ? [{ path: file, excludedBy, basis: "production_default" }]
-          : [];
-      });
+        )
+          return { path: file, excludedBy, basis: "production_default" };
+      };
     },
   };
 }

@@ -1,5 +1,5 @@
 import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import {
   findExecutable,
   searchPath,
@@ -19,6 +19,7 @@ export async function resolveTrustedExecutable(
   name: TraceTool,
   environment: Readonly<Record<string, string | undefined>>,
   protectedRoot: string,
+  bundledTools?: () => string | undefined,
 ): Promise<TrustedExecutable | null> {
   const root = await realpath(protectedRoot).catch(() =>
     resolve(protectedRoot),
@@ -28,15 +29,23 @@ export async function resolveTrustedExecutable(
     searchPath(environment),
     protectedPath,
   );
-  const { executable, path } = await findExecutable(
-    name,
-    entries,
-    protectedPath,
-  );
+  const found = await findExecutable(name, entries, protectedPath);
+  let { executable } = found;
+  // Resolve the SDK fallback explicitly. Never append its directory to PATH.
+  if (!executable && name === "rg") {
+    const directory = bundledTools?.();
+    if (directory && isAbsolute(directory) && !protectedPath(directory)) {
+      const canonical = await realpath(directory).catch(() => null);
+      if (canonical && !protectedPath(canonical)) {
+        const file = join(canonical, "rg");
+        ({ executable } = await findExecutable(file, [], protectedPath));
+      }
+    }
+  }
   if (executable === null) return null;
   const sanitizedEnvironment = { ...environment };
   for (const key of Object.keys(sanitizedEnvironment))
     if (key.toUpperCase() === "PATH") delete sanitizedEnvironment[key];
-  sanitizedEnvironment["PATH"] = path;
+  sanitizedEnvironment["PATH"] = found.path;
   return { executable, environment: sanitizedEnvironment };
 }

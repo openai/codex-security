@@ -69,7 +69,7 @@ export interface NativeMatch extends RuleProvenance {
   end: { line: number; col: number; offset: number };
 }
 
-/** A literal search hit. Directory discovery may only know its path. */
+/** A text lead. Directory discovery reports the search term in `text`. */
 export interface TextMatch extends RuleProvenance {
   source: string;
   text: string;
@@ -88,9 +88,22 @@ export interface ScopeResult {
   reason?: string;
 }
 
+// Additional text leads can arrive incrementally, but never introduce hops.
+export type DiscoverText = () => Promise<
+  Pick<ScopeResult, "complete" | "reason">
+>;
+export interface Discovery {
+  hits: Pick<ScopeResult, "textMatches" | "omissions">;
+  finish?: DiscoverText;
+}
+
 export interface TraceProvider {
   close?(): void;
-  run(scope: TraceScope, signal: AbortSignal): Promise<ScopeResult>;
+  run(
+    scope: TraceScope,
+    signal: AbortSignal,
+    discovery?: Discovery,
+  ): Promise<ScopeResult>;
   fingerprint?(
     scope: TraceScope,
     signal: AbortSignal,
