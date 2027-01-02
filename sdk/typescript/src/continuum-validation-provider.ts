@@ -84,8 +84,9 @@ function object(value: unknown): Record<string, unknown> {
   return asRecord(value) ?? {};
 }
 
-function safeText(value: unknown, limit = 320): string {
-  return (text(value) ?? "not returned").replace(/\s+/gu, " ").slice(0, limit);
+function safeText(value: unknown, limit: number): string {
+  const line = typeof value === "string" ? value.replace(/\s+/gu, " ") : "";
+  return text(line, limit, "") ?? "not returned";
 }
 
 function severityLevel(finding: AnyFinding): string {

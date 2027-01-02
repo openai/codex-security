@@ -222,6 +222,19 @@ describe("Continuum validation provider", () => {
     expect(JSON.stringify(sent)).not.toContain("private artifact");
   });
 
+  test.each([
+    [159, ""],
+    [158, "🔒"],
+  ] as const)(
+    "keeps whole characters after %i title characters",
+    async (length, end) => {
+      const prefix = "A".repeat(length);
+      const title = prefix + "🔒 token leak";
+      const result = await provider().validate({ ...finding, title }, context);
+      expect(result.report).toContain("**" + prefix + end + "**");
+    },
+  );
+
   test("checks enriched descriptions and UTF-8 document size before submission", () => {
     const convert = (summary: string) =>
       findingToOcsf(

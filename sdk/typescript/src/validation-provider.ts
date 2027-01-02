@@ -172,11 +172,12 @@ export interface ValidationProviderContext {
     | Promise<(path: string) => string | null>;
 }
 
-export function validationText(input: unknown, limit?: number) {
+export function validationText(input: unknown, limit?: number, suffix = "…") {
   const value = typeof input === "string" ? input.trim() : undefined;
   if (!value) return;
   if (!limit || value.length <= limit) return value;
-  return value.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, "") + "…";
+  const prefix = value.slice(0, limit - suffix.length);
+  return prefix.replace(/[\uD800-\uDBFF]$/u, "") + suffix;
 }
 
 export type ValidationInput = Finding | Record<string, unknown> | string;
