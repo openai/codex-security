@@ -1,5 +1,12 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
-import { mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  symlink,
+  unlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { main } from "../src/cli.js";
 import { dependencies, type OnCodex } from "./cli-fixtures.js";
@@ -610,15 +617,17 @@ test("checks a sparse checkout only where every tracked file is present", async 
   // The same Git flag can also mark a file that is still on disk.
   git(repo, "sparse-checkout", "disable");
   git(repo, "update-index", "--skip-worktree", "service/src.js");
+  // A changed timestamp with identical contents must not refresh the index.
+  await utimes(join(repo, "service/src.js"), 1, 1);
+  const index = join(repo, ".git", "index");
+  const before = await readFile(index);
   const flagged = await check(repo);
   expect(flagged.status, flagged.stderr).toBe(0);
   expect(reply).toHaveBeenCalledTimes(2);
 
   writeSource(repo, "service/src.js", "export const page = other;\n");
   expect((await check(repo)).stderr).toContain("search scope differs");
-  expect(git(repo, "ls-files", "-t", "service/src.js")).toBe(
-    "S service/src.js",
-  );
+  expect(await readFile(index)).toEqual(before);
 });
 
 test("plain validation uses the standalone assessment before the first commit", async () => {

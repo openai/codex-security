@@ -76,8 +76,11 @@ export async function dependencyScopeChanged(
       gitConfig: [
         "core.sparseCheckout=true",
         "sparse.expectFilesOutsideOfPatterns=false",
+        // Even with optional locks disabled, diff can write cleared flags
+        // back to the index when only a file's timestamp changed.
+        "diff.autoRefreshIndex=false",
       ],
-      overrides: { ...localObjects, GIT_OPTIONAL_LOCKS: "0" },
+      overrides: localObjects,
     });
   const others = findingInputs ? ["--others", "--exclude-standard"] : [];
   const files = await git("ls-files", "--cached", "-t", "-z", ...others);
@@ -98,12 +101,12 @@ export async function dependencyScopeChanged(
         return true;
   const changes = await git(
     "diff",
-    "--name-only",
+    // Without automatic refresh, --name-only reports stat-only changes.
+    "--shortstat",
     "--no-ext-diff",
     "--no-textconv",
     "--no-renames",
     "--relative",
-    "-z",
     revision,
   );
   return changes.length > 0;
