@@ -697,6 +697,20 @@ describe("saved scan logs", () => {
     expect(await exportedEvents(home)).toEqual(scan);
   });
 
+  test("a turn ID first seen at the scan end cannot claim an interrupted turn", async () => {
+    const home = await temporaryHome();
+    const scan = [
+      taskEvent("task_started", undefined, during),
+      legacyMessage("scan reply"),
+    ];
+    await writeSession(home, "parent", [
+      ...scan,
+      userMessage("follow-up", finish),
+      { ...legacyMessage("private reply"), timestamp: later },
+    ]);
+    expect(await exportedEvents(home)).toEqual(scan);
+  });
+
   test("an in-scan compaction cannot re-export an earlier prompt", async () => {
     const home = await temporaryHome();
     const earlier = userMessage("earlier", before);

@@ -699,7 +699,8 @@ If any logs are available, the SDK creates a private `session-logs-*`
 directory under the local Codex Security state directory. Files preserve
 the original JSON lines, including from compressed logs. Each includes
 the session header and turns that overlap the scan, even if they finish
-later. The SDK omits unplaced turns and undated messages outside turns.
+later. A turn ID first seen at or after the scan end cannot identify an
+earlier turn. The SDK omits unplaced turns and undated messages outside turns.
 It skips compaction checkpoints and records carrying a delegated task's
 sender history. Those records can include prompts and replies from earlier
 turns or other conversations.

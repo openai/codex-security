@@ -555,8 +555,9 @@ async function* scanRecords(
       }
       replaying = false;
     }
+    const atOrAfterEnd = timeOrder(timestamp, end) >= 0;
     if (starting) {
-      if (timeOrder(timestamp, end) >= 0) break;
+      if (atOrAfterEnd) break;
       turn = {};
       // Another start interrupts the previous turn. Export undated turns only
       // when timestamps on both sides place them inside the scan.
@@ -567,7 +568,8 @@ async function* scanRecords(
     // A context or response item can identify a turn even when the previous
     // completion and the next start are missing.
     if (exporting && turn && typeof id === "string") {
-      turn.id ??= id;
+      // A later prompt cannot supply a missing ID for an interrupted turn.
+      if (!atOrAfterEnd) turn.id ??= id;
       if (turn.id !== id) {
         turn = undefined;
         pending.length = 0;
@@ -577,7 +579,7 @@ async function* scanRecords(
     if (!turn && (exporting || message || event["type"] === "response_item")) {
       const order = timeOrder(timestamp, start);
       if (exporting && Number.isNaN(order)) continue;
-      if (order < 0 || timeOrder(timestamp, end) >= 0) continue;
+      if (order < 0 || atOrAfterEnd) continue;
     }
     if (taskEnded) turn = undefined;
     if (start === undefined || (!starting && !pending.length)) {
@@ -589,7 +591,7 @@ async function* scanRecords(
     if (order >= 0) {
       // An undated start alone does not establish that a later prompt
       // belongs to the scan. A dated launching turn may span both bounds.
-      if (exporting && !beforeScan && timeOrder(timestamp, end) >= 0) break;
+      if (exporting && !beforeScan && atOrAfterEnd) break;
       reachedScan = true;
       yield* pending;
       pending.length = 0;
