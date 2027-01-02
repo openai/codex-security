@@ -103,6 +103,42 @@ for (const timeoutMs of [undefined, 1000]) {
   });
 }
 
+for (const [reason, when] of [['timeout', 'after'], ['abort', 'after'], ['abort', 'before']] as const) {
+  test(`${reason} ${when} child exit releases pipes held by a detached descendant`, {
+    timeout: 15_000, skip: process.platform === 'win32',
+  }, async t => {
+    t.mock.timers.enable({apis: ['setTimeout']});
+    const kill = t.mock.method(process, 'kill');
+    const controller = new AbortController();
+    const descendant = `
+      process.stderr.on('error', () => process.exit());
+      const pulse = setInterval(() => console.error('holding'), 25);
+      setTimeout(() => { clearInterval(pulse); console.error('expired'); }, 5000);
+    `;
+    const result = await runProcess(process.execPath, ['-e', `
+      if (${when === 'before'}) {
+        process.on('SIGTERM', () => process.exit(0));
+        setTimeout(() => process.exit(1), 5000);
+      }
+      process.stdout.write('result');
+      require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}],
+        {detached: true, stdio: ['ignore', 'inherit', 'inherit']}).unref();
+    `], {cwd: tmpdir(), env: {}, ...(reason === 'timeout' && {timeoutMs: 200}), signal: controller.signal, log: () => {
+      // The group cleanup signal tells us the child exited, independent of startup speed.
+      if (when === 'after' && !kill.mock.callCount()) return;
+      if (reason === 'timeout') t.mock.timers.tick(200);
+      else controller.abort();
+    }});
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.signal, null);
+    assert.equal(result.timedOut, reason === 'timeout');
+    assert.equal(result.interrupted, reason === 'abort');
+    assert.equal(result.stdout, 'result');
+    assert.doesNotMatch(result.stderr, /expired/);
+    assert.deepEqual(kill.mock.calls.map(call => call.arguments[1]), when === 'before' ? ['SIGTERM', 'SIGKILL'] : ['SIGKILL']);
+  });
+}
+
 test('timeout terminates an owned process group', async () => {
   const result = await runProcess(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { cwd: tmpdir(), env: {}, timeoutMs: 100 });
   assert.equal(result.timedOut, true);
@@ -127,6 +163,18 @@ test('AbortSignal stops a running child', async () => {
   assert.notEqual(result.exitCode, 0);
   assert.equal(result.interrupted, true);
 });
+
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  test(`repeated ${signal} stays handled until process cleanup finishes`, async () => {
+    const listeners = process.listenerCount(signal);
+    const running = runProcess(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], {cwd: tmpdir(), env: {}});
+    process.emit(signal);
+    const handled = process.emit(signal);
+    assert.equal((await running).interrupted, true);
+    assert.equal(handled, true);
+    assert.equal(process.listenerCount(signal), listeners);
+  });
+}
 
 test('process launch rejects relative and missing executables', async t => {
   const cwd = await testDirectory(t);

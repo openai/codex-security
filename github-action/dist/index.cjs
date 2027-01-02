@@ -99701,7 +99701,7 @@ async function runProcess(executable, args, options) {
       pendingStderr = pendingStderr.slice(boundary + 1);
     };
     let killTimer;
-    let stopped = false;
+    let exited = false;
     const kill = (signal) => {
       if (!child.pid) return;
       try {
@@ -99711,12 +99711,16 @@ async function runProcess(executable, args, options) {
         if (asRecord(error2)?.code !== "ESRCH") child.kill(signal);
       }
     };
+    const closePipes = () => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    };
     const stop = () => {
-      if (stopped) return;
-      stopped = true;
-      kill("SIGTERM");
+      if (exited) return closePipes();
+      if (killTimer) return;
       killTimer = setTimeout(() => kill("SIGKILL"), 2e3);
       killTimer.unref();
+      kill("SIGTERM");
     };
     const timer = options.timeoutMs === void 0 ? void 0 : setTimeout(() => {
       timedOut = true;
@@ -99727,20 +99731,27 @@ async function runProcess(executable, args, options) {
       interrupted = true;
       stop();
     };
-    process.once("SIGINT", interrupt);
-    process.once("SIGTERM", interrupt);
+    process.on("SIGINT", interrupt);
+    process.on("SIGTERM", interrupt);
     options.signal?.addEventListener("abort", interrupt, { once: true });
     for (const name of ["stdout", "stderr"]) child[name].on("data", (chunk) => {
       buffers[name].push(chunk);
       if (name === "stderr" && options.log) logStderr(stderrDecoder.write(chunk));
     });
-    const finish = () => {
+    const clearCancellation = () => {
       clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
       process.removeListener("SIGINT", interrupt);
       process.removeListener("SIGTERM", interrupt);
       options.signal?.removeEventListener("abort", interrupt);
+    };
+    child.once("close", clearCancellation);
+    child.once("error", clearCancellation);
+    const finish = () => {
+      if (exited) return;
+      exited = true;
+      clearTimeout(killTimer);
       kill("SIGKILL");
+      if (timedOut || interrupted) closePipes();
     };
     child.once("error", (error2) => {
       finish();

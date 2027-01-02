@@ -59,7 +59,7 @@ export async function runProcess(executable: string, args: readonly string[], op
       pendingStderr = pendingStderr.slice(boundary + 1);
     };
     let killTimer: NodeJS.Timeout | undefined;
-    let stopped = false;
+    let exited = false;
     const kill = (signal: NodeJS.Signals): void => {
       if (!child.pid) return;
       try {
@@ -67,31 +67,43 @@ export async function runProcess(executable: string, args: readonly string[], op
         else child.kill(signal);
       } catch (error) { if (asRecord(error)?.code !== 'ESRCH') child.kill(signal); }
     };
+    const closePipes = (): void => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    };
     const stop = (): void => {
-      if (stopped) return;
-      stopped = true;
-      kill('SIGTERM');
+      if (exited) return closePipes();
+      if (killTimer) return;
       killTimer = setTimeout(() => kill('SIGKILL'), 2000);
       killTimer.unref();
+      kill('SIGTERM');
     };
     const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => { timedOut = true; stop(); }, options.timeoutMs);
     timer?.unref();
     const interrupt = (): void => { interrupted = true; stop(); };
-    process.once('SIGINT', interrupt);
-    process.once('SIGTERM', interrupt);
+    process.on('SIGINT', interrupt);
+    process.on('SIGTERM', interrupt);
     options.signal?.addEventListener('abort', interrupt, { once: true });
     for (const name of ['stdout', 'stderr'] as const) child[name].on('data', (chunk: Buffer) => {
       buffers[name].push(chunk);
       if (name === 'stderr' && options.log) logStderr(stderrDecoder.write(chunk));
     });
-    const finish = (): void => {
+    const clearCancellation = (): void => {
       clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
       process.removeListener('SIGINT', interrupt);
       process.removeListener('SIGTERM', interrupt);
       options.signal?.removeEventListener('abort', interrupt);
-      // Terminate background descendants still in the owned process group.
+    };
+    // A detached descendant can hold the pipes open after exit. Keep cancellation active until close.
+    child.once('close', clearCancellation);
+    child.once('error', clearCancellation);
+    const finish = (): void => {
+      if (exited) return;
+      exited = true;
+      clearTimeout(killTimer);
+      // Clean up the owned group immediately, before its ID can be reused.
       kill('SIGKILL');
+      if (timedOut || interrupted) closePipes();
     };
     child.once('error', (error) => { finish(); reject(error); });
     child.once('exit', finish);

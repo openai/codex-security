@@ -73,6 +73,7 @@ try {
       '--bind', runtime, runtime, '--ro-bind', bin, bin, '--', node, ...args,
     ] : [node, ...args];
     const result = await runProcess(command, actual, {cwd:repository, env, timeoutMs:120_000});
+    assert.ok(!result.timedOut && !result.interrupted, 'Scanner canary timed out or was interrupted.');
     assert.equal(result.exitCode, 0, result.stderr + result.stdout);
     const report = JSON.parse(result.stdout);
     assert.equal(report.turn.mock, true);
