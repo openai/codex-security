@@ -713,6 +713,7 @@ function inRange(
   let start: Boundary;
   let end: Boundary;
   let latestNumbers: string | undefined;
+  let latestRank = -1;
   const unranked =
     ecosystem === "Maven" && !semver
       ? new Map<string, boolean | undefined>()
@@ -747,6 +748,7 @@ function inRange(
       if (numericOrder < 0) continue;
       if (numericOrder > 0) {
         latestNumbers = numeric;
+        latestRank = -1;
         start = end = undefined;
         unranked.clear();
       }
@@ -758,6 +760,13 @@ function inRange(
           affected = kinds.has("last_affected") ? false : undefined;
         unranked.set(boundary, affected);
         continue;
+      }
+      // Builds and numbered aliases can disagree only within their rank.
+      // Both supersede earlier transitions such as a release candidate.
+      if (qualifier.rank < latestRank) continue;
+      if (qualifier.rank > latestRank) {
+        latestRank = qualifier.rank;
+        start = end = undefined;
       }
     }
     if (name === "introduced") start = later(start, boundary);

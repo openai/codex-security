@@ -849,10 +849,13 @@ test("Maven ranges order only the latest reached group of releases", () => {
     expect(affectedByOsvEntry("Maven", "1185", entry)).toBe(true);
     expect(affectedByOsvEntry("Maven", "1190", entry)).toBe(false);
   }
-  const reopened: Event[] = [
+  const rc = "7.4.2-rc1";
+  const alias = "7.4.2-ga3";
+  const build = "7.4.2-1";
+  const reopened = [
     { introduced: "0" },
-    { fixed: "7.4.2-ga3" },
-    { introduced: "7.4.2-1" },
+    { fixed: alias },
+    { introduced: build },
   ];
   const cases: [Event[], boolean | undefined][] = [
     [
@@ -882,6 +885,8 @@ test("Maven ranges order only the latest reached group of releases", () => {
       false,
     ],
     [[{ introduced: "1184.v1a" }, { fixed: "1184.v1a" }], undefined],
+    [[{ fixed: rc }, { introduced: alias }, { introduced: build }], true],
+    [[{ introduced: rc }, { fixed: alias }, { fixed: build }], false],
     [reopened, undefined],
     [[...reopened, { fixed: "7.4.2-2" }], undefined],
   ];
