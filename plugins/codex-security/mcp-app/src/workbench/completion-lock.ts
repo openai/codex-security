@@ -72,7 +72,10 @@ async function withFlock<T>(path: string, action: () => T | Promise<T>) {
     child.stderr!.setEncoding("utf8").on("data", (chunk) => {
       diagnostic += chunk;
     });
-    const [code, signal] = await once(child, "close");
+    const [code, signal] = (await once(child, "close")) as [
+      number | null,
+      NodeJS.Signals | null,
+    ];
     if (code !== 0)
       throw new Error(diagnostic.trim() || `flock failed (${signal ?? code}).`);
     return await action();

@@ -40,6 +40,7 @@ const data = <T>(prompt: string): T =>
   JSON.parse(prompt.slice(prompt.lastIndexOf("\n") + 1)) as T;
 type CatalogueData = {
   page: number;
+  pageCount: number;
   findings: ScanComparisonInput;
 };
 type EvidenceData = {
@@ -371,21 +372,23 @@ describe("finding catalogue", () => {
         cyberAccessProgram: "daybreak_red",
       }),
     ).toEqual(empty);
-    expect(observed.calls.map(({ turn }) => turn.cyberAccessProgram)).toEqual([
-      "daybreak_red",
-      "daybreak_red",
-      "daybreak_red",
-    ]);
     expect(observed.startThread).toHaveBeenCalledTimes(1);
-    expect(
-      observed.calls.map(({ prompt }) => data<CatalogueData>(prompt).page),
-    ).toEqual([0, 2, 1]);
-    const seen = observed.calls.flatMap(({ prompt }) => {
+    const pages = observed.calls.map(({ prompt, turn }) => {
+      expect(turn.cyberAccessProgram).toBe("daybreak_red");
       expect(characters(prompt)).toBeLessThanOrEqual(1 << 20);
-      const page = data<CatalogueData>(prompt).findings;
-      return [...page.before, ...page.after].map((item) => item.occurrenceId);
+      const { page, pageCount, findings } = data<CatalogueData>(prompt);
+      expect(pageCount).toBe(3);
+      return {
+        page,
+        before: findings.before.map(({ occurrenceId }) => occurrenceId),
+        after: findings.after.map(({ occurrenceId }) => occurrenceId),
+      };
     });
-    expect(seen.toSorted()).toEqual(["a", "b", "c"]);
+    expect(pages).toEqual([
+      { page: 0, before: ["a"], after: [] },
+      { page: 2, before: [], after: ["c"] },
+      { page: 1, before: ["b"], after: [] },
+    ]);
   });
 
   test("reads every omitted description before accepting a no-match verdict", async () => {

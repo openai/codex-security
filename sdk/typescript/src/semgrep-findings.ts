@@ -54,22 +54,6 @@ function sourceRepository(options: Partial<SemgrepImportOptions>): string {
   return sourceRepositoryUrl(options?.sourceRepositoryUrl, "Semgrep");
 }
 
-const severityLevels = new Map([
-  ["CRITICAL", "critical"],
-  ["HIGH", "high"],
-  ["MEDIUM", "medium"],
-  ["LOW", "low"],
-  ["ERROR", "high"],
-  ["WARNING", "medium"],
-  ["INFO", "low"],
-]);
-
-function severity(value: unknown): string {
-  return typeof value === "string"
-    ? (severityLevels.get(value) ?? "unknown")
-    : "unknown";
-}
-
 function identity(
   rule: string,
   path: string,
@@ -181,11 +165,6 @@ export function normalizeSemgrepFindings(
   return normalizeSemgrepJson(document, options, target);
 }
 
-function semgrepLocation(raw: string) {
-  // Semgrep retains the scanner's path spelling after validation.
-  return nativeResultPath(raw) === null ? null : raw;
-}
-
 function normalizeSemgrepJson(
   document: Record<string, unknown>,
   options: Partial<SemgrepImportOptions>,
@@ -210,16 +189,11 @@ function normalizeSemgrepJson(
   return normalizeRecords(
     rows,
     (value) =>
-      projectNativeJsonResult(
-        parseNativeJsonResult(value, "Semgrep", semgrepLocation),
-        {
-          origin: "Semgrep",
-          repositoryUrl,
-          severity,
-          sourceData: (result) => structuredClone({ report: context, result }),
-          target,
-        },
-      ).evidence,
+      projectNativeJsonResult(parseNativeJsonResult(value, "Semgrep"), {
+        repositoryUrl,
+        sourceData: (result) => structuredClone({ report: context, result }),
+        target,
+      }).evidence,
     jsonIdentity,
     target,
   );
@@ -295,7 +269,9 @@ export function normalizeSemgrepSarif(
         typeof artifact["uri"] === "string" &&
         /^[a-z][a-z\d+.-]*:/iu.test(artifact["uri"]);
       const path =
-        rawPath === null || absoluteUri ? null : semgrepLocation(rawPath);
+        rawPath === null || absoluteUri
+          ? null
+          : nativeResultPath(rawPath, "Semgrep");
       return {
         title: ruleId,
         description:

@@ -557,6 +557,11 @@ test.each([
   ],
   ["gpt-6-astra", { provider: "gcp" }, false],
   ["openai/gpt-oss-120b-maas", { provider: "gcp" }, true],
+  [
+    "openai/gpt-oss-120b-maas",
+    { provider: "gcp", managedEndpoint: false },
+    false,
+  ],
 ] as const)(
   "shows cost for %s only where %j provides a rate",
   (model, pricingContext, priced) => {
@@ -565,11 +570,36 @@ test.each([
       pricingContext,
       showCost: true,
     });
-    expect(/^\s*COST\b/m.test(t.frame())).toBe(priced);
+    const cost = () => /^\s*COST\b(.*)/m.exec(t.frame())?.[1]?.trim();
+    expect(cost()).toBe(priced ? "waiting for usage" : undefined);
     t.dashboard.setMeasurement(measurementFromUsage(null, model));
-    expect(/COST\s+unavailable/.test(t.frame())).toBe(priced);
+    expect(cost()).toBe(priced ? "unavailable" : undefined);
   },
 );
+
+test("unpriced usage keeps the budget and coverage visible in details", () => {
+  const model = "openai/gpt-oss-120b-maas";
+  const pricingContext = { provider: "gcp", managedEndpoint: false } as const;
+  using t = terminal({
+    model: { model, reasoningEffort: "xhigh" },
+    pricingContext,
+    maxCostUsd: 20,
+  });
+  expect(t.frame()).toMatch(/COST\s+— \/ \$20\.00/);
+  const usage = { input_tokens: 100, output_tokens: 1 };
+  t.stream.rows = 8;
+  t.dashboard.setMeasurement({
+    ...measurementFromUsage(usage, model, pricingContext),
+    coverage: "partial",
+    missingThreadCount: 1,
+  });
+  expect(t.frame()).toMatch(/TOKENS\s+\(partial\)/);
+  expect(t.frame()).toContain("Full readings in details");
+  t.send("d");
+  expect(t.frame()).toMatch(/COST\s+\(partial\) — \/ \$20\.00/);
+  t.dashboard.setMeasurement(measurementFromUsage(null, model, pricingContext));
+  expect(t.frame()).toMatch(/COST\s+— \/ \$20\.00 \(usage unavailable\)/);
+});
 
 test("narrow cost ranges show why the estimate is uncertain", () => {
   using t = terminal({ showCost: true }, 60);
@@ -1543,7 +1573,7 @@ test("returning to live details during event capture keeps the newest result vis
   expect(t.frame()).not.toContain("above live");
 });
 
-test("a view change while measuring a detail still refreshes the scroll position", () => {
+test("switching to Activity during a Details update keeps the selected Activity rows", () => {
   using t = terminal({}, 90, 10);
   recordActions(t.dashboard, 10);
   for (let i = 0; i < 10; i++) toolOutput(t.dashboard, "row " + i);
@@ -1560,16 +1590,16 @@ test("a view change while measuring a detail still refreshes the scroll position
         if (!switched) {
           switched = true;
           t.send("d");
+          t.dashboard.scroll(3);
         }
         return { type: "function_call_output", output: "Newest result" };
       },
     },
   });
 
-  expect(switched).toBe(true);
-  const frame = t.frame();
+  expect(t.frame()).toContain("finding-7");
   t.dashboard.scroll(0);
-  expect(frame).toEqual(t.frame());
+  expect(t.frame()).toContain("3 lines above live");
 });
 
 test("scrolling and filtering details stays independent of live activity", () => {

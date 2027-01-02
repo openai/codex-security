@@ -73,7 +73,10 @@ async function investigate(
     threads: calls.filter((c) => c.method?.startsWith("thread/")),
     prompts: calls
       .filter((c) => c.method === "turn/start")
-      .map((c) => c.prompt),
+      .map((c) => {
+        expect(c.program).toBe("standard");
+        return c.prompt;
+      }),
     commits: calls.filter((c) => c.mutation === "committed").length,
   };
 }
