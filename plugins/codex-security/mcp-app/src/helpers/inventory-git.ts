@@ -1354,6 +1354,7 @@ export function gitlinkQuery(
   pathspec: string,
   ignoreCase: () => Buffer,
   descendants = false,
+  ...options: string[]
 ) {
   // Include enclosing gitlinks as well as descendants. A literal listing of
   // the selected directory can miss either after a case-only rename.
@@ -1379,6 +1380,7 @@ export function gitlinkQuery(
     "--no-literal-pathspecs",
     "ls-files",
     "--stage",
+    ...options,
     "-z",
     "--",
     ...paths,

@@ -332,6 +332,48 @@ test("a redirected index cannot restore ignored manifests", async (t) => {
   }
 });
 
+test("sparse checkout discovery never borrows trees from an alternate", async (t) => {
+  if (!gitAndRg) return t.skip("rg and git required");
+  const root = await testDirectories(t).create("trace-parent-");
+  const donor = await testDirectories(t).create("trace-objects-");
+  await writeSources(donor, {
+    ".gitignore": "private/\n",
+    "public/requirements.txt": "codec",
+    "private/package.json": "other",
+  });
+  fixtureGit(donor, ["init", "-q"]);
+  fixtureGit(donor, ["add", "-f", "."]);
+  fixtureGit(donor, ["commit", "-qm", "fixture"]);
+  fixtureGit(root, ["init", "-q"]);
+  const sub = join(root, "child");
+  fixtureGit(root, ["clone", "-q", "--shared", "--no-checkout", donor, sub]);
+  fixtureGit(sub, [
+    "sparse-checkout",
+    "set",
+    "--sparse-index",
+    "--cone",
+    "public",
+  ]);
+  fixtureGit(sub, ["checkout", "-q"]);
+  fixtureGit(sub, ["config", "advice.sparseIndexExpanded", "false"]);
+  assert.match(fixtureGit(sub, ["ls-files", "--sparse"]), /private\//);
+  const valid = await manifests(localProvider(root), "codec", "child");
+  assert.equal(valid.complete, true, valid.reason);
+  assert.deepEqual(valid.textMatches, [
+    { source: "child/public/requirements.txt", text: "codec" },
+  ]);
+  await writeSources(root, {
+    "requirements.txt": "codec",
+    "child/private/package.json": '{"dependencies":{"codec":"1"}}',
+  });
+  fixtureGit(sub, ["config", "sparse.expectFilesOutsideOfPatterns", "true"]);
+  const result = await manifests(localProvider(root), "codec");
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.textMatches, [
+    { source: "requirements.txt", text: "codec" },
+  ]);
+});
+
 test("the parent match survives a deadline while checking a submodule", async (t) => {
   if (!gitAndRg) return t.skip("rg and git required");
   const { root, name } = await submoduleFixture(t);
