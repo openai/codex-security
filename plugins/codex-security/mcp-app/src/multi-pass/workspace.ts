@@ -22,7 +22,7 @@ import { safeRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
 import { executablePathForSpawn } from "../executable-path.js";
 import { nullIfMissingFile } from "./host.js";
-import { safeDirectory } from "../git-worktree.js";
+import { safeDirectory } from "./environment.js";
 
 // The worker ships beside this module in source, the SDK and the bundled plugin.
 const snapshotPath = join(
@@ -161,8 +161,11 @@ async function readShallowFile(path: string, signal: AbortSignal) {
 export async function sourceGit(source: GitSource, ...args: string[]) {
   const { repository, git, environment, signal } = source;
   const directory = await safeDirectory(repository, git, environment, signal);
-  const run = localGit(source, repository);
-  return run("-c", "safe.directory=" + directory, ...args);
+  return localGit(source, repository)(
+    "-c",
+    "safe.directory=" + directory,
+    ...args,
+  );
 }
 
 async function gitHistory(source: WorkspaceSource) {
