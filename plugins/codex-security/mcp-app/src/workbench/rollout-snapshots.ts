@@ -109,7 +109,8 @@ export class LegacyCounters {
     cumulative: Tokens | undefined,
     prefix?: Record<string, unknown>,
   ) {
-    if (this.candidate === null) return;
+    // A different turn cannot extend or invalidate a measured prefix.
+    if (this.candidate === null || (this.hasCounter && !responses)) return;
     // A snapshot can cover just the first responses of a turn. Start from
     // its measured delta only when those responses match, and stop if the
     // thread total no longer accounts for all responses on this turn.

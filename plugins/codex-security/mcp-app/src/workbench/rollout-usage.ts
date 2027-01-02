@@ -138,6 +138,9 @@ export async function readRolloutUsage(
   let current: unknown;
   let completionMeasured = false;
   let receipts: Tokens | undefined;
+  // Late receipts count toward the scan, but only this turn's responses
+  // can match a prefix of its cumulative counter.
+  let turnReceipts = emptyTokens();
   let observed = emptyTokens();
 
   // The requested completion turn can finish after the recorded end time.
@@ -181,9 +184,10 @@ export async function readRolloutUsage(
     }
     responseIds.add(id);
     const cumulative = usageCounts(payload.thread_token_usage);
+    const sameTurn = typeof turn === "string" && turn === current;
     legacy.receipt(
       usage,
-      typeof turn === "string" && turn === current ? responses : undefined,
+      sameTurn ? turnReceipts : undefined,
       cumulative,
       time < startedAt && isRecord(payload.usage) ? payload.usage : undefined,
     );
@@ -197,10 +201,10 @@ export async function readRolloutUsage(
     if (turnUsage && tokenFields.some((key) => turnUsage[key] > observed[key]))
       warnings.add("token_record_incomplete");
     addTokens(responses, usage);
+    if (sameTurn) addTokens(turnReceipts, usage);
     if (
       resumeOwner &&
-      typeof turn === "string" &&
-      turn === current &&
+      sameTurn &&
       started.has(turn) &&
       (open.size > (open.has(turn) ? 1 : 0) || failed.size)
     ) {
@@ -287,6 +291,7 @@ export async function readRolloutUsage(
         break;
       legacy.finishTurn(receipts);
       receipts = undefined;
+      turnReceipts = emptyTokens();
       if (turn !== current) observed = emptyTokens();
       current = turn;
       if (typeof turn !== "string" || !turn || time === undefined)
