@@ -2184,18 +2184,7 @@ function normalizeRepository(repository: string, directory: string): string {
 const codeCommitHost =
   /^(?:vpce-[a-z0-9-]+\.)?git-codecommit(?:-fips)?\.[a-z]+(?:-[a-z]+)+-\d+\.(?:vpce\.)?amazonaws\.(?:com(?:\.cn)?|eu)$/u;
 
-// Check the rewritten transport and return an authority only for HTTPS.
-function fetchAuthority(
-  repository: string,
-  source: string,
-): string | undefined {
-  if (isAbsolute(repository)) {
-    if (source !== repository)
-      throw new Error(
-        "Git redirected the selected local bulk-scan repository.",
-      );
-    return;
-  }
+function remoteAuthority(source: string): string | undefined {
   if (/^(?:ssh|git\+ssh|ssh\+git):\/\//u.test(source) || scpRepository(source))
     return;
   const host = /^https:\/\/([^/?#]+)/u.exec(source)?.[1];
@@ -2267,8 +2256,9 @@ async function checkoutRevision(
   // Git on macOS can compose accents in arguments. Keep the local path
   // unchanged so lookup and fetch apply the same insteadOf rules.
   const { repository } = task;
+  const local = isAbsolute(repository);
   const sourceArgs = (...args: string[]) => [
-    ...(isAbsolute(repository) ? ["-c", "core.precomposeunicode=false"] : []),
+    ...(local ? ["-c", "core.precomposeunicode=false"] : []),
     ...args,
     "--",
     repository,
@@ -2282,7 +2272,9 @@ async function checkoutRevision(
     );
   // Git emits LF even on Windows. A preceding CR belongs to the URL.
   const source = sourceBytes.toString("utf8").replace(/\n$/u, "");
-  const authority = fetchAuthority(repository, source);
+  if (local && source !== repository)
+    throw new Error("Git redirected the selected local bulk-scan repository.");
+  const authority = local ? undefined : remoteAuthority(source);
   const github = authority === httpsAuthority(host);
   const credentials = github
     ? githubTokens

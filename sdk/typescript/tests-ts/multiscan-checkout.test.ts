@@ -1225,12 +1225,9 @@ describe("multiscan", () => {
       );
       expect(summary.failed).toBe(2);
       const events = await readJsonLines(trace);
-      // Neither lookup nor fetch should override Git's remote URL spelling.
-      expect(events).not.toContainEqual(
-        expect.objectContaining({
-          scope: "command",
-          param: "core.precomposeunicode",
-        }),
+      const overrides = events.filter(({ scope }) => scope === "command");
+      expect(overrides.map(({ param }) => param)).not.toContain(
+        "core.precomposeunicode",
       );
       const fetches = events.filter(
         ({ event, name }) => event === "cmd_name" && name === "fetch",
