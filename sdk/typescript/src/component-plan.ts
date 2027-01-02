@@ -1,6 +1,6 @@
 import { lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, posix, relative, sep } from "node:path";
+import { isAbsolute, join, posix } from "node:path";
 import { z } from "zod";
 import type { CodexSecuritySurface, ScanAuthMode } from "./api.js";
 import {
@@ -92,7 +92,9 @@ export async function planComponents(
   const skip = excluded.size
     ? (path: string) => coveredPath(path, excluded)
     : undefined;
-  const files = (await inventoryFiles(repository, skip, options.signal)).sort();
+  const files = (
+    await inventoryFiles(repository, scope.storedPath, skip, options.signal)
+  ).sort();
   if (files.length === 0)
     throw new Error("No files found to divide into components.");
   return withReadOnlyCodex(
@@ -294,6 +296,7 @@ function pathBytes(path: string): string {
 
 async function inventoryFiles(
   repository: string,
+  storedPath: (parent: string, path: string) => string,
   skip: ((pathBytes: string) => boolean) | undefined,
   signal?: AbortSignal,
 ): Promise<string[]> {
@@ -335,22 +338,23 @@ async function inventoryFiles(
       else if (metadata?.isDirectory()) {
         // Git reports a nested checkout as one entry. Keep exclusions relative
         // to the scan root while using the checkout's own index and ignore rules.
-        const name = utf8.decode(bytes);
+        const name = storedPath(repository, utf8.decode(bytes));
+        const stored = pathBytes(name);
+        if (skip?.(stored)) continue;
         const nested = await directGitChild(repository, name);
-        if (!nested) continue;
-        // The index may still use the old spelling after a case-only rename.
-        // Apply exclusions to the checkout before reading its own index.
-        const stored = pathBytes(
-          relative(repository, nested).split(sep).join("/"),
-        );
         if (
-          skip?.(stored) ||
+          !nested ||
           !(await lstat(join(nested, ".git")).catch(nullIfMissingFile))
         )
           continue;
         const skipChild =
           skip && ((child: string) => skip(stored + "/" + child));
-        for (const file of await inventoryFiles(nested, skipChild, signal))
+        for (const file of await inventoryFiles(
+          nested,
+          storedPath,
+          skipChild,
+          signal,
+        ))
           files.push(join(nested, file));
       }
     }
