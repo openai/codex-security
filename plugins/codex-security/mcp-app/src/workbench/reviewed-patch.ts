@@ -17,9 +17,9 @@ import { decodeGitPath, encodeGitPath } from "../helpers/inventory-git";
 import { linkedParent } from "../helpers/inventory-paths";
 import { fsPath, resolvedPathText } from "../helpers/helper-files";
 import {
-  accessDenied,
   checkoutGit,
   type CheckoutReplay,
+  deniedEntries,
   directoryContentDigest,
   gitSelection,
   retainedUnder,
@@ -258,11 +258,7 @@ export async function appliedDigest(
         // on decoded names but preserve POSIX bytes in every filesystem call.
         const entries = await readdir(fsPath(root), {
           encoding: "buffer",
-        }).catch((error: unknown) => {
-          // The snapshot leaves out the same contents.
-          if (gitDir || !prefix || !accessDenied(error)) throw error;
-          return [];
-        });
+        }).catch((error: unknown) => deniedEntries(error, prefix, !gitDir));
         for (const bytes of entries) {
           const part = decodeGitPath(bytes);
           const name = prefix + part;

@@ -355,9 +355,11 @@ function linkBytes(path: string) {
     : target;
 }
 
-export function accessDenied(error: unknown) {
+// Only plain checkout snapshots and their replay can omit a child's contents.
+export function deniedEntries(error: unknown, prefix: string, plain: boolean) {
   const { code } = error as NodeJS.ErrnoException;
-  return code === "EACCES" || code === "EPERM";
+  if (plain && prefix && (code === "EACCES" || code === "EPERM")) return [];
+  throw error;
 }
 
 export async function directoryContentDigest(
@@ -453,21 +455,15 @@ export async function directoryContentDigest(
       let parent = path;
       let entries: Buffer[];
       try {
-        if (process.platform !== "win32")
-          fd = openSync(fsPath(path), directoryFlags);
+        if (!windows) fd = openSync(fsPath(path), directoryFlags);
         if (process.platform === "linux") parent = "/proc/self/fd/" + fd;
         // Directory snapshots order decoded components, but hash the original
         // filename bytes, including any undecodable POSIX bytes.
         entries = readdirSync(fsPath(parent), { encoding: "buffer" });
       } catch (error) {
-        // Git skips untracked directories it cannot read. Outside a Git
-        // repository, record such a directory without its contents.
-        if (scope || !prefix || mode !== "checkout" || !accessDenied(error))
-          throw error;
-        return true;
+        entries = deniedEntries(error, prefix, mode === "checkout" && !scope);
       }
-      if (process.platform === "win32" && entries.some((name) => !isUtf8(name)))
-        return false;
+      if (windows && entries.some((name) => !isUtf8(name))) return false;
       for (const name of entries.map(decodeGitPath).sort(compareNames)) {
         const relative = prefix ? prefix + "/" + name : name;
         const local = relative.slice(base.length);

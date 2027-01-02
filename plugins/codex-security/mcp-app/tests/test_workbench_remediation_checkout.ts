@@ -1,4 +1,4 @@
-import { gitFixtureEnv } from "./support/git-fixture.mjs";
+import { fixtureGit, gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
@@ -23,6 +23,7 @@ import { createDeepScan } from "./workbench-command-fixture.ts";
 import {
   createRepositoryHistory,
   createRemediationHistory,
+  gitPath,
   legacyCheckout,
 } from "./workbench-repository-fixture.ts";
 
@@ -760,19 +761,49 @@ test("reversal preserves only pre-existing parents of added files", async (t) =>
 });
 
 test(
-  "a patch can be recorded in a folder with an unreadable directory",
+  "folder snapshots and patch replay omit unreadable subdirectory contents",
   { skip: process.platform === "win32" || process.getuid?.() === 0 },
   async (t) => {
     const { db, scanId, targetPath } = await createDeepScan(t);
     const locked = join(targetPath, "data", "locked");
     await mkdir(locked, { recursive: true });
-    await writeFile(join(locked, "private"), "x");
+    const file = join(locked, "private");
+    await writeFile(file, "before");
+    const digest = (mode?: "source" | "evidence") =>
+      directoryContentDigest(targetPath, [], mode, gitPath);
+    const readable = await digest();
     await chmod(locked, 0);
     try {
+      const before = await digest();
+      assert.ok(before);
+      assert.notEqual(before, readable);
       const attempt = await review(db, scanId, addedFile("data/added"));
       await writeFile(join(targetPath, "data", "added"), "new\n");
       await attempt.check();
+      await assert.rejects(digest("source"), /EACCES/);
+      await assert.rejects(digest("evidence"), /EACCES/);
+
+      // Permission changes count even if we still cannot list the directory.
+      await chmod(locked, 0o100);
+      await attempt.rejectDrift();
+      const searchable = await digest();
+      await writeFile(file, "changed");
+      assert.equal(await digest(), searchable);
+      await writeFile(join(targetPath, "fixture.py"), "changed");
+      assert.notEqual(await digest(), searchable);
+
+      await chmod(targetPath, 0);
+      await assert.rejects(digest(), /EACCES/);
+      await chmod(targetPath, 0o700);
+      await chmod(locked, 0o700);
+      fixtureGit(targetPath, ["init", "-q"]);
+      fixtureGit(targetPath, ["config", "core.ignorecase", "false"]);
+      fixtureGit(targetPath, ["add", "data"]);
+      fixtureGit(targetPath, ["commit", "--no-gpg-sign", "-qm", "track data"]);
+      await chmod(locked, 0);
+      await assert.rejects(digest(), /EACCES/);
     } finally {
+      await chmod(targetPath, 0o700);
       await chmod(locked, 0o700);
     }
   },
