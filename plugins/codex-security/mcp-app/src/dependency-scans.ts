@@ -15,6 +15,8 @@ const CHATGPT_LOGIN_ERROR =
   'Dependency scanning requires an existing ChatGPT login; use auth: "chatgpt" or --auth chatgpt.';
 
 type JsonObject = Record<string, unknown>;
+type DependencyScanJob = JsonObject & { jobId: string };
+export const dependencyScanJobId = /^dps_[A-Za-z0-9_-]+$/;
 
 export interface DependencyScanDependency {
   ecosystem: string;
@@ -94,18 +96,29 @@ export function resolveAardvarkBaseUrl(
 export async function submitDependencyScan(
   request: DependencyScanRequest,
   options: DependencyScanClientOptions = {},
-): Promise<JsonObject> {
+): Promise<DependencyScanJob> {
   const sendRequest = await prepareDependencyScanSubmission(request, options);
   return await sendRequest();
+}
+
+function registryOrigin(registry: string) {
+  // Keep the exact registry used by the local inventory, including an explicit port.
+  if (
+    !URL.canParse(registry) ||
+    !/^https:\/\/[^/?#@\\\s]+\/?$/i.test(registry)
+  ) {
+    throw new Error("Expected an HTTPS registry origin.");
+  }
+  return registry;
 }
 
 export async function prepareDependencyScanSubmission(
   request: DependencyScanRequest,
   options: DependencyScanClientOptions = {},
-): Promise<() => Promise<JsonObject>> {
+): Promise<() => Promise<DependencyScanJob>> {
   const dependencies = request.dependencies.map((dependency) => ({
     ecosystem: dependency.ecosystem,
-    registry: dependency.registry,
+    registry: registryOrigin(dependency.registry),
     package: dependency.package,
     old_version: dependency.oldVersion,
     new_version: dependency.newVersion,
@@ -157,8 +170,8 @@ export async function prepareDependencyScanSubmission(
 export async function getDependencyScan(
   jobId: string,
   options: DependencyScanClientOptions = {},
-): Promise<JsonObject> {
-  if (!/^dps_[A-Za-z0-9_-]+$/.test(jobId)) {
+): Promise<DependencyScanJob> {
+  if (!dependencyScanJobId.test(jobId)) {
     throw new Error("Invalid dependency scan job identifier.");
   }
 
@@ -167,14 +180,22 @@ export async function getDependencyScan(
     { method: "GET" },
     options,
   );
-  return await sendRequest();
+  const job = await sendRequest();
+  if (
+    job.jobId !== jobId ||
+    typeof job.status !== "string" ||
+    !job.status.trim()
+  ) {
+    throw new Error("Invalid dependency scan status response.");
+  }
+  return job;
 }
 
 async function prepareDependencyScanRequest(
   path: string,
   request: Pick<RequestInit, "body" | "method">,
   options: DependencyScanClientOptions,
-): Promise<() => Promise<JsonObject>> {
+): Promise<() => Promise<DependencyScanJob>> {
   const baseUrl = resolveAardvarkBaseUrl(options.baseUrl);
   const credentials = await readChatGptCredentials(options.codexHome);
   const headers: Record<string, string> = {
@@ -213,20 +234,24 @@ async function prepareDependencyScanRequest(
 
     let body: unknown;
     try {
-      body = await response.json();
+      body = toCamelCase(await response.json());
     } catch (error) {
       throw new Error(
         "Dependency scanning returned an invalid dependency scan response.",
         { cause: error },
       );
     }
-    if (!isJsonObject(body)) {
+    if (
+      !isJsonObject(body) ||
+      typeof body.jobId !== "string" ||
+      !dependencyScanJobId.test(body.jobId)
+    ) {
       throw new Error(
         "Dependency scanning returned an invalid dependency scan response.",
       );
     }
 
-    return toCamelCase(body) as JsonObject;
+    return body as DependencyScanJob;
   };
 }
 
