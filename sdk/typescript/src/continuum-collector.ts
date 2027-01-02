@@ -24,14 +24,6 @@ export const continuumId = z
     /^[a-z0-9]{1,64}$/u,
     "Use a short Continuum ID with lowercase letters and digits.",
   );
-// AWS also allows hyphens in integration IDs. A leading one would look like an
-// option to the AWS CLI.
-const continuumIntegrationId = z
-  .string()
-  .regex(
-    /^[a-z0-9][a-z0-9-]{0,63}$/u,
-    "Use a short Continuum integration ID that starts with a lowercase letter or digit and contains only lowercase letters, digits and hyphens.",
-  );
 export const continuumEnvironmentId = continuumId.describe(
   "Short Continuum environment ID.",
 );
@@ -87,7 +79,13 @@ const environmentSources = z.object({
     .optional(),
 });
 const repositorySource = z.object({
-  integrationId: continuumIntegrationId,
+  // AWS allows hyphens, but a leading one could be read as a CLI option.
+  integrationId: z
+    .string()
+    .regex(
+      /^[a-z0-9][a-z0-9-]{0,63}$/u,
+      "Use a short Continuum integration ID that starts with a lowercase letter or digit and contains only lowercase letters, digits and hyphens.",
+    ),
   repository: z.string().regex(/^[a-z0-9_.-]+(?:\/[a-z0-9_.-]+)+$/iu),
 });
 const gitLabIntegration = z.object({
@@ -107,7 +105,7 @@ function configuredSources(environment: Record<string, unknown>) {
 
 export async function singleRepositorySource(
   environment: Record<string, unknown>,
-  getIntegration: (id: string) => Promise<Record<string, unknown>>,
+  send: ContinuumRequest,
 ) {
   const { repositories, s3Sources } = configuredSources(environment);
   if (repositories.length !== 1)
@@ -115,7 +113,10 @@ export async function singleRepositorySource(
       `Continuum collection requires exactly one configured Git repository. This environment has ${repositories.length}.`,
     );
   const { integrationId, repository } = repositorySource.parse(repositories[0]);
-  const integration = await getIntegration(integrationId);
+  const integration = await send("get-integration", [
+    "--integration-id",
+    integrationId,
+  ]);
   const type = integration["integrationType"];
   if (type !== "GITHUB" && type !== "GITLAB")
     throw new CodexSecurityError(
@@ -190,11 +191,6 @@ export function continuumClient(environmentId: string, send: ContinuumRequest) {
   const getIssue = (id: string) => issueRequest("get-code-issue", id);
   return {
     getEnvironment: () => request("get-environment"),
-    getIntegration: (id: string) =>
-      send("get-integration", [
-        "--integration-id",
-        continuumIntegrationId.parse(id),
-      ]),
     listIssues: () => request("list-code-issues"),
     getIssue,
     getFinding: (id: string) =>
@@ -354,15 +350,10 @@ export async function collectContinuumIssues(
   runAws?: AwsCommand,
 ): Promise<z.infer<typeof continuumIssueExport>> {
   const { environmentId, signal } = options;
-  const client = continuumClient(
-    environmentId,
-    await continuumCommand(options, runAws),
-  );
+  const send = await continuumCommand(options, runAws);
+  const client = continuumClient(environmentId, send);
   const { url: sourceRepositoryUrl, gitOnly: includePatches } =
-    await singleRepositorySource(
-      await client.getEnvironment(),
-      client.getIntegration,
-    );
+    await singleRepositorySource(await client.getEnvironment(), send);
   const artifactTypes = ["EVIDENCE", "VALIDATION_EVIDENCE"];
   if (includePatches) artifactTypes.push("PATCH");
 
