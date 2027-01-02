@@ -99694,11 +99694,13 @@ async function runProcess(executable, args, options) {
       }
     };
     const logStderr = (text) => {
-      pendingStderr += text;
-      const boundary = pendingStderr.lastIndexOf("\n");
-      if (boundary < 0) return;
-      log2(pendingStderr.slice(0, boundary + 1));
-      pendingStderr = pendingStderr.slice(boundary + 1);
+      const boundary = text.lastIndexOf("\n");
+      if (boundary < 0) {
+        pendingStderr += text;
+        return;
+      }
+      log2(pendingStderr + text.slice(0, boundary + 1));
+      pendingStderr = text.slice(boundary + 1);
     };
     let killTimer;
     let stopped = false;

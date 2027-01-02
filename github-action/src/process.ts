@@ -51,12 +51,15 @@ export async function runProcess(executable: string, args: readonly string[], op
       }
     };
     const logStderr = (text: string): void => {
-      pendingStderr += text;
-      const boundary = pendingStderr.lastIndexOf('\n');
-      if (boundary < 0) return;
+      // The pending tail contains no newline, so only search the new chunk.
+      const boundary = text.lastIndexOf('\n');
+      if (boundary < 0) {
+        pendingStderr += text;
+        return;
+      }
       // Wait for complete lines so chunk boundaries cannot split UTF-8 or runner-command prefixes.
-      log(pendingStderr.slice(0, boundary + 1));
-      pendingStderr = pendingStderr.slice(boundary + 1);
+      log(pendingStderr + text.slice(0, boundary + 1));
+      pendingStderr = text.slice(boundary + 1);
     };
     let killTimer: NodeJS.Timeout | undefined;
     let stopped = false;
