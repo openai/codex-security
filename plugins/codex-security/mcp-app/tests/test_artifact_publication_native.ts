@@ -20,7 +20,11 @@ test("artifact reads and writes hold the selected directory through file lookup"
   t.after(() => reader.close());
   const publish = (text: string) =>
     reader.publishFile(name, Buffer.from(text), false, undefined, "parent");
-  publish("first");
+  for (const text of ["first", ""]) {
+    publish(text);
+    assert.deepEqual(fs.readdirSync(nested), ["worker.md"]);
+    assert.equal(fs.readFileSync(join(root, name), "utf8"), text);
+  }
   const sibling = join(base, "other-scan");
   let checked = false;
   if (process.platform === "win32") {

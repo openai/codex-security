@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
-import { syncBuiltinESMExports } from "node:module";
 import syncFs, { promises as fs } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
 import { applicationRoot } from "./build-server.ts";
-import { importSource } from "./import-module.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
 import { workbenchPath } from "./support/commands.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
 
@@ -31,16 +30,11 @@ test(
   async (t) => {
     const { openArtifactRoot } = await importSource("src/scan-read-root.ts");
     const exists = syncFs.existsSync;
-    const mock = t.mock.method(syncFs, "existsSync", (name: syncFs.PathLike) =>
+    t.mock.method(syncFs, "existsSync", (name: syncFs.PathLike) =>
       name === "/proc/self/fd" ? false : exists(name),
     );
-    syncBuiltinESMExports();
-    try {
-      assert.throws(() => openArtifactRoot("."), /requires \/proc\/self\/fd/);
-    } finally {
-      mock.mock.restore();
-      syncBuiltinESMExports();
-    }
+    syncBuiltinMocks(t);
+    assert.throws(() => openArtifactRoot("."), /requires \/proc\/self\/fd/);
   },
 );
 
@@ -120,7 +114,7 @@ test(
     await fs.rename(parent + ".old", parent);
 
     const spawn = childProcess.spawnSync;
-    const mock = t.mock.method(
+    const { mock } = t.mock.method(
       childProcess,
       "spawnSync",
       (...args: Parameters<typeof spawn>) => {
@@ -134,15 +128,29 @@ test(
         }
       },
     );
-    syncBuiltinESMExports();
-    try {
-      for (const action of [save, remove, rename])
-        assert.throws(action, /Scan path changed/);
-      await assert.rejects(restore, /Scan path changed/);
-    } finally {
-      mock.mock.restore();
-      syncBuiltinESMExports();
-    }
+    syncBuiltinMocks(t);
+    for (const action of [save, remove, rename])
+      assert.throws(action, /Scan path changed/);
+    await assert.rejects(restore, /Scan path changed/);
+
+    // On FAT a new empty file has a placeholder inode until the first write.
+    const fat = `
+      const fs = require("node:fs");
+      const stat = fs.fstatSync;
+      fs.fstatSync = (...args) => {
+        const file = stat(...args);
+        if (file.isFile() && file.size === 0n) file.ino = 999999999n;
+        return file;
+      };
+    `;
+    mock.mockImplementationOnce((...args: Parameters<typeof spawn>) => {
+      args[1] = args[1]?.map((arg, i, argv) =>
+        argv[i - 1] === "-e" ? fat + arg : arg,
+      );
+      return spawn(...args);
+    });
+    save();
+    assert.deepEqual(await fs.readFile(path.join(root, name)), bytes);
     assert.deepEqual(await fs.readdir(outside), []);
   },
 );

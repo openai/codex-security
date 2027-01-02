@@ -315,6 +315,7 @@ function mutateFromDirectory(
     const stat = name => fs.lstatSync(name, {bigint:true, throwIfNoEntry:false});
     const check = (a,b) => {
       if (!b || a.dev !== b.dev || a.ino !== b.ino) throw Error("Scan path changed while publishing");
+      return a;
     };
     process.chdir(root);
     check(info(3), stat("."));
@@ -346,7 +347,6 @@ function mutateFromDirectory(
     }
     const temp = ".codex-security-" + require("node:crypto").randomUUID();
     const out = fs.openSync(temp, "wx", 0o600);
-    const held = info(out);
     try {
       if (op.ownerReadWrite) fs.fchmodSync(out, 0o600);
       if (copy) {
@@ -366,20 +366,22 @@ function mutateFromDirectory(
       if (op.seconds !== undefined) fs.futimesSync(out, op.seconds, op.seconds);
       fs.fsyncSync(out);
       if (op.binding === "path") check(stat("."), stat(require("node:path").join(root, ...parts)));
-      check(held, stat(temp));
-      const staged = info(out);
+      // On FAT and exFAT the first write can change the file's inode.
+      const staged = check(info(out), stat(temp));
       if (expected !== undefined && version(stat(leaf)) !== expected) return changed();
       fs.renameSync(temp, leaf);
-      const installed = info(out);
+      const installed = check(info(out), stat(leaf));
       if (installed.size !== staged.size || installed.mtimeNs !== staged.mtimeNs) return changed();
-      check(held, stat(leaf));
       if (expected !== undefined) fs.writeSync(1, version(installed));
     } finally {
-      fs.closeSync(out);
-      const entry = stat(temp);
-      if (entry) {
-        check(held, entry);
-        fs.unlinkSync(temp);
+      try {
+        const entry = stat(temp);
+        if (entry) {
+          check(info(out), entry);
+          fs.unlinkSync(temp);
+        }
+      } finally {
+        fs.closeSync(out);
       }
     }
   }
