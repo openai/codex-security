@@ -7,6 +7,7 @@ import {
 } from "./host-streams.js";
 import type { ReviewFeedback } from "./review-feedback.js";
 import { z } from "zod";
+import { duplicateJsonKey } from "./json-keys.js";
 
 const rpcId = z.union([z.string(), z.int()]);
 const envelope = z.strictObject({ jsonrpc: z.literal("2.0") });
@@ -108,7 +109,7 @@ export async function runHostProtocol(
     return 2;
   }
   const { feedback } = operation;
-  let advertised = false;
+  let validationIds: Set<string | number> | undefined;
   let writingValidation = false;
   let queuedValidation: Validation | undefined;
   let rejectedByHost = false;
@@ -119,7 +120,6 @@ export async function runHostProtocol(
     | {
         id: string;
         validate?: (value: unknown) => void;
-        validationIds?: Set<string | number>;
         resolve(value: unknown): void;
         reject(error: Error): void;
         onProgress?: (event: unknown) => void;
@@ -262,7 +262,7 @@ export async function runHostProtocol(
       fail(-32600, message, { validationId: id });
     if (!feedback || !pending?.validate || pending.id !== params.requestId)
       return reject("Validation does not match the active review.");
-    if (!advertised) {
+    if (!validationIds) {
       void send({
         jsonrpc: "2.0",
         id,
@@ -273,8 +273,7 @@ export async function runHostProtocol(
       }).catch(outputError);
       return;
     }
-    const ids = (pending.validationIds ??= new Set());
-    if (ids.has(id)) return reject("Validation ID was already used.");
+    if (validationIds.has(id)) return reject("Validation ID was already used.");
     if (writingValidation) {
       if (queuedValidation)
         return reject(
@@ -283,7 +282,7 @@ export async function runHostProtocol(
       queuedValidation = { id, params };
       return;
     }
-    ids.add(id);
+    validationIds.add(id);
     try {
       const result = feedback.validate(pending.validate, params.result);
       const receipt = encode({ jsonrpc: "2.0", id, result });
@@ -312,6 +311,15 @@ export async function runHostProtocol(
       fail(-32700, "Invalid JSON.");
       return;
     }
+    const header =
+      feedback && runId !== undefined
+        ? validationHeader.safeParse(message).data
+        : undefined;
+    if (header && validationIds && feedback) feedback.enabled = true;
+    if (feedback && duplicateJsonKey(line) !== undefined)
+      return fail(-32600, "Duplicate JSON key in deduplication frame.", {
+        validationId: header?.id,
+      });
     const cancel = cancellation.safeParse(message);
     if (cancel.success) {
       if (runId === undefined || cancel.data.params.id !== runId)
@@ -348,7 +356,7 @@ export async function runHostProtocol(
               };
               const advertise =
                 feedback?.lineFeedOnly === true && validate !== undefined;
-              advertised ||= advertise;
+              if (advertise) validationIds ??= new Set();
               void send({
                 jsonrpc: "2.0",
                 id,
@@ -407,12 +415,7 @@ export async function runHostProtocol(
       } catch {}
       return;
     }
-    const header =
-      feedback &&
-      runId !== undefined &&
-      validationHeader.safeParse(message).data;
-    if (header && feedback) {
-      if (advertised) feedback.enabled = true;
+    if (header) {
       if (header.id === runId)
         return fail(-32600, "Validation ID conflicts with the active run.");
       const frame = validationEnvelope.safeParse(message);

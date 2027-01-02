@@ -970,6 +970,45 @@ test("malformed UTF-8 cannot change a decision after successful preflight", asyn
   ]);
 });
 
+test.each(["check", "final"])(
+  "contradictory slots cannot pass a %s frame",
+  async (stage) => {
+    const { input, check, answer, messages, done } = await openReview(true);
+    const frame = stage === "check" ? check("check") : answer;
+    const raw = JSON.stringify(frame).replace(
+      '"pair-1":',
+      '"pair-1":{"decision":"SAME","rationale":"same"},"pair-\\u0031":',
+    );
+    input.end(raw + "\n");
+    expect(await done).toBe(2);
+    expect(messages[1]).toMatchObject({
+      id: stage === "check" ? "check" : run.id,
+      error: { code: -32600 },
+    });
+  },
+);
+
+test("validation IDs remain unique when screening advances to pair review", async () => {
+  const host = fakeHost((message, send) => {
+    const result = answer(message.params!);
+    send({
+      method: "review.validate",
+      id: "check",
+      params: { requestId: message.id, result },
+    });
+    setImmediate(() => send({ id: message.id, result }));
+  });
+  const done = runHostRecordsProtocol("dedupe", host.input, host.output, {
+    lineFeedOnly: true,
+  });
+  host.send({ ...run, params: pair() });
+  expect(await done).toBe(2);
+  expect(host.messages.slice(-2)).toMatchObject([
+    { id: "check", error: { code: -32600 } },
+    { id: run.id, error: { code: -32600 } },
+  ]);
+});
+
 test("a queued validation is answered before the run is canceled", async () => {
   const { send, check, messages, done } = await openReview(true);
   send(check("first"));

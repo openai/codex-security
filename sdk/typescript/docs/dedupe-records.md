@@ -248,7 +248,7 @@ unterminated reply leaves an outstanding review uncertain. The default
 framing also accepts bare CR as a delimiter. Framing stays fixed for the run.
 
 To check a candidate while its tool call is still open, send the following
-request with the active review ID and a fresh ID for each validation.
+request with the active review ID and a fresh ID for each validation across the run.
 
 ```json
 {
@@ -368,7 +368,7 @@ EOF preserves a selected reply while it drains. Cancellation waits for validatio
 receipts already being written. Closing stdout or signaling the process
 interrupts a blocked write.
 
-Malformed JSON yields `-32700`; malformed envelopes, duplicate/unknown/mismatched
+Malformed JSON yields `-32700`. Duplicate JSON keys, malformed envelopes, duplicate/unknown/mismatched
 review responses, multiple runs, and mismatched cancellation yield `-32600`.
 Invalid run parameters yield `-32602`. Disconnects use `-32000`. Fatal errors
 use the active run ID, or `null` if no run was accepted, and provide no decisions.
