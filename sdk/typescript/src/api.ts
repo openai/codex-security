@@ -365,6 +365,8 @@ export interface DependencyCalculationOptions extends Pick<
   | "onObserverError"
   | "signal"
 > {
+  /** @internal Require package scan authentication when resolving a CLI selection. */
+  scanDependencies?: true;
   model?: string;
   reasoningEffort?: string;
 }

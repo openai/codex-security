@@ -848,7 +848,7 @@ scope, or settings requires a new workflow ID.
 
 Explicit selection is available only for current repository or path dependency
 scans. It cannot be combined with `--dependency-depth`, `--diff`,
-`--working-tree`, `--calculate-dependencies`, or `--dry-run`. Use
+`--working-tree`, `--calculate-dependencies`, `--mock`, or `--dry-run`. Use
 `--calculate-dependencies` to preview installed versions. Older saved graphs
 without selectable identities must be recalculated without `--dependency-graph`.
 Saved scan recipes retain the exact selection for reruns. Package vulnerability

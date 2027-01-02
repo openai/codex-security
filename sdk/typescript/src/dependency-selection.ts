@@ -10,7 +10,7 @@ export interface DependencyIdentity {
   newVersion: string;
 }
 
-export const MAX_SELECTED_DEPENDENCIES = 20;
+const MAX_SELECTED_DEPENDENCIES = 20;
 const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 const EXACT_VERSION =
   /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
@@ -76,38 +76,47 @@ export function parseSelectedDependencies(
   return identities;
 }
 
-export function selectDependencies(
-  requested: readonly string[],
-  inventory: DependencyIdentity[] | undefined,
+export function parseDependencySelectors(
+  selectors: readonly string[],
 ): DependencyIdentity[] {
+  return parseSelectedDependencies(
+    selectors.map((selector) => {
+      const split = selector.lastIndexOf("@");
+      if (split <= 0) {
+        throw new InvalidTargetError(
+          "Use --dependency with an exact name@version, including the scope for scoped npm packages.",
+        );
+      }
+      return {
+        ecosystem: "npm",
+        registry: "https://registry.npmjs.org",
+        package: selector.slice(0, split),
+        oldVersion: null,
+        newVersion: selector.slice(split + 1),
+      };
+    }),
+  );
+}
+
+export function requireInstalledDependencies(
+  requested: DependencyIdentity[],
+  inventory: DependencyIdentity[] | undefined,
+): void {
   if (inventory === undefined) {
     throw new InvalidTargetError(
       "The saved calculation has no selectable dependency inventory. Calculate dependencies again without --dependency-graph.",
     );
   }
-  return parseSelectedDependencies(
-    requested.map((selector) => {
-      const split = selector.lastIndexOf("@");
-      if (
-        split <= 0 ||
-        !EXACT_VERSION.test(selector.slice(split + 1)) ||
-        valid(selector.slice(split + 1)) === null
-      ) {
-        throw new InvalidTargetError(
-          "Use --dependency with an exact name@version, including the scope for scoped npm packages.",
-        );
-      }
-      const matches = inventory.filter(
-        (identity) =>
-          identity.package === selector.slice(0, split) &&
-          identity.newVersion === selector.slice(split + 1),
+  const installed = parseDependencyIdentities(inventory);
+  for (const { package: name, newVersion } of requested) {
+    if (
+      !installed.some(
+        (entry) => entry.package === name && entry.newVersion === newVersion,
+      )
+    ) {
+      throw new InvalidTargetError(
+        `Dependency selection ${JSON.stringify(name + "@" + newVersion)} must match exactly one installed public npm package in this scope.`,
       );
-      if (matches.length !== 1) {
-        throw new InvalidTargetError(
-          `Dependency selection ${JSON.stringify(selector)} must match exactly one installed public npm package in this scope.`,
-        );
-      }
-      return matches[0];
-    }),
-  );
+    }
+  }
 }

@@ -668,7 +668,7 @@ describe("CodexSecurity dependency scan API", () => {
               name: "@example/library",
               version: "1.2.3",
               resolved:
-                "https://registry.npmjs.org/@example/library/-/library-1.2.3.tgz",
+                "https://registry.npmjs.org/%40example/library/-/library-1%2E2%2E3.tgz",
             },
             "local-alias": {
               name: "example-aliased",
@@ -686,6 +686,11 @@ describe("CodexSecurity dependency scan API", () => {
               version: "2.0.0",
               resolved: "https://private.example/private/-/private-2.0.0.tgz",
             },
+            mismatch: {
+              version: "1.2.3",
+              resolved:
+                "https://registry.npmjs.org/mismatch/-/mismatch-1.2.4.tgz",
+            },
             unknown: { version: "3.0.0" },
             alias: {
               version: "1.2.3",
@@ -698,7 +703,7 @@ describe("CodexSecurity dependency scan API", () => {
       }),
     );
     expect(result).toEqual({
-      depthCounts: [5],
+      depthCounts: [6],
       dependencies: [
         selectedPackage,
         {
@@ -1307,6 +1312,9 @@ describe("CodexSecurity dependency scan API", () => {
         target: DiffTarget.refs({ base: "HEAD" }),
         scanDependencies: true,
       }),
+    ).rejects.toBeInstanceOf(AuthenticationRequiredError);
+    await expect(
+      client.calculateDependencies(repository, { scanDependencies: true }),
     ).rejects.toBeInstanceOf(AuthenticationRequiredError);
     expect(runtimeInitialized).toBe(false);
     await client.close();

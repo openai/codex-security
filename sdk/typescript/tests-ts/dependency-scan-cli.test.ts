@@ -43,7 +43,9 @@ describe("dependency scanning CLI", () => {
     sdk.createSecurity = (config) => ({
       ...createSecurity(config),
       async calculateDependencies(_repository, options) {
-        calls.push("calculate");
+        calls.push(
+          options?.scanDependencies ? "resolve selection" : "calculate",
+        );
         calculationTargets.push(options?.target);
         return {
           depthCounts: [2],
@@ -86,7 +88,7 @@ describe("dependency scanning CLI", () => {
         sdk,
       ),
     ).toBe(0);
-    expect(calls).toEqual(["calculate", "calculate", "scan"]);
+    expect(calls).toEqual(["calculate", "resolve selection", "scan"]);
     expect(calculationTargets).toEqual(["repository", ["services/api"]]);
     expect(observedOptions).toMatchObject({
       selectedDependencies: inventory,
@@ -209,8 +211,6 @@ describe("dependency scanning CLI", () => {
   test("refuses selectors that do not identify exactly one discovered package", async () => {
     for (const [selector, inventory] of [
       ["@example/library@1.2.4", [selectedPackage]],
-      ["@example/library", [selectedPackage]],
-      ["@example/library@^1.2.3", [selectedPackage]],
       ["@example/library@1.2.3", []],
       ["@example/library@1.2.3", undefined],
       ["@example/library@1.2.3", [selectedPackage, selectedPackage]],
@@ -307,13 +307,17 @@ describe("dependency scanning CLI", () => {
     },
   );
 
-  test("rejects selected packages with incompatible CLI options before calculation", async () => {
+  test("rejects invalid selections and incompatible options before calculation", async () => {
     for (const extra of [
       ["--diff", "HEAD"],
       ["--working-tree"],
       ["--dependency-depth", "all"],
       ["--calculate-dependencies"],
       ["--dry-run"],
+      ["--mock"],
+      ["--dependency", "@example/library"],
+      ["--dependency", "@example/library@^1.2.3"],
+      ["--dependency", "@example/library@1.2.3"],
     ]) {
       let calculated = false;
       const sdk = dependencies();
@@ -323,6 +327,9 @@ describe("dependency scanning CLI", () => {
         async calculateDependencies() {
           calculated = true;
           return { depthCounts: [], dependencyGraphPath: "unused" };
+        },
+        async scanDependencies() {
+          return fakeResult();
         },
       });
       expect(
@@ -339,7 +346,7 @@ describe("dependency scanning CLI", () => {
           sdk,
         ),
       ).toBe(2);
-      expect(calculated).toBe(false);
+      expect(calculated, extra.join(" ")).toBe(false);
     }
   });
 

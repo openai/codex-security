@@ -70,9 +70,9 @@ import {
   type ScanPreflight,
 } from "./api.js";
 import {
-  MAX_SELECTED_DEPENDENCIES,
+  parseDependencySelectors,
   parseSelectedDependencies,
-  selectDependencies,
+  requireInstalledDependencies,
   type DependencyIdentity,
 } from "./dependency-selection.js";
 import {
@@ -5728,10 +5728,11 @@ export async function main(
             !options.mock ||
             (!options.dryRun &&
               !options.patch &&
-              !options.calculateDependencies),
+              !options.calculateDependencies &&
+              !("dependency" in options && options.dependency?.length)),
           {
             message:
-              "--mock cannot be combined with --dry-run, --patch, or --calculate-dependencies.",
+              "--mock cannot be combined with --dry-run, --patch, --dependency, or --calculate-dependencies.",
           },
         ),
       examples: [
@@ -8425,10 +8426,11 @@ async function executeScan(
     const directory = dependencies.currentDirectory();
     repository = arguments_.repository ?? directory;
     const target = arguments_.target;
-    if (
-      (arguments_.dependency?.length ?? 0) > 0 ||
-      arguments_.selectedDependencies !== undefined
-    ) {
+    const requested = arguments_.dependency?.length
+      ? parseDependencySelectors(arguments_.dependency)
+      : undefined;
+    const selectedDependencies = requested ?? arguments_.selectedDependencies;
+    if (selectedDependencies !== undefined) {
       if (
         !arguments_.dependenciesOnly ||
         target instanceof DiffTarget ||
@@ -8436,11 +8438,6 @@ async function executeScan(
       ) {
         throw new InvalidTargetError(
           "--dependency requires dependency-scan with a current repository or path target.",
-        );
-      }
-      if ((arguments_.dependency?.length ?? 0) > MAX_SELECTED_DEPENDENCIES) {
-        throw new InvalidTargetError(
-          `Select at most ${MAX_SELECTED_DEPENDENCIES} dependencies.`,
         );
       }
       if (arguments_.dependencyDepth !== undefined) {
@@ -9014,8 +9011,7 @@ async function executeScan(
       if (security.scanDependencies === undefined) {
         throw new CodexSecurityError("Dependency scanning is unavailable.");
       }
-      let selectedDependencies = arguments_.selectedDependencies;
-      if ((arguments_.dependency?.length ?? 0) > 0) {
+      if (requested) {
         if (security.calculateDependencies === undefined) {
           throw new CodexSecurityError(
             "Dependency calculation is unavailable.",
@@ -9069,6 +9065,8 @@ async function executeScan(
             {
               target,
               auth,
+              scanDependencies: true,
+              safetyIdentifier: options.safetyIdentifier,
               dependencyGraphPath: options.dependencyGraphPath,
               model: arguments_.resolutionModel,
               reasoningEffort: arguments_.resolutionEffort,
@@ -9099,10 +9097,7 @@ async function executeScan(
           }
         }
         const calculationCost = calculation.costUsd;
-        selectedDependencies = selectDependencies(
-          arguments_.dependency!,
-          calculation.dependencies,
-        );
+        requireInstalledDependencies(requested, calculation.dependencies);
         options.dependencyGraphPath = calculation.dependencyGraphPath;
         if (options.maxCostUsd !== undefined) {
           options.maxCostUsd -= calculationCost;
