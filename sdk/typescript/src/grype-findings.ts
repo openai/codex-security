@@ -138,6 +138,11 @@ function relativeVirtualEnd(path: string, outer: string) {
   return end && relative(path.slice(0, end)) ? end : 0;
 }
 
+// A spelling can identify only one target. Undefined is unseen, null is ambiguous.
+function uniqueAlias(previous: string | null | undefined, key: string) {
+  return previous === undefined || previous === key ? key : null;
+}
+
 function parseSource(source: unknown) {
   const { type, target } = asRecord(source) ?? {};
   const directory = type === "directory";
@@ -149,10 +154,6 @@ function parseSource(source: unknown) {
   const checkout = directory && absoluteRoot;
   const fileTarget =
     type === "file" && absoluteRoot ? rootKey(root, windows) : "";
-  function relativeFileAlias(path: string) {
-    const suffix = relative(path);
-    return suffix && fileTarget.endsWith("/" + suffix) ? suffix : null;
-  }
   const id = type === "image" && asRecord(target)?.["imageID"];
   const imageID =
     typeof id === "string" && id.length <= "sha256:".length + 64 ? id : null;
@@ -229,7 +230,7 @@ function parseSource(source: unknown) {
   ) {
     const { path, accessPath, fullPath } = record(value, "Grype location");
     const physical = native(path, windowsNames);
-    const raw = unroot(local ? filesystemPath(physical) : physical);
+    let raw = unroot(local ? filesystemPath(physical) : physical);
     const boundary = java ? javaBoundary : memberBoundary;
     const known = [raw, declaredFile ?? ""];
     const { name: fullName, member: fullMember } = splitArchive(
@@ -294,7 +295,9 @@ function parseSource(source: unknown) {
       !/^[^@]+\.(?:jar|war|ear|zip)$/iu.test(candidate);
     const checkoutPath =
       directory && ((!ambiguous && relative(candidate)) || relative(raw));
-    const outer = rootKey(checkoutPath || raw || file, windowsNames);
+    raw = rootKey(raw, windowsNames);
+    file = rootKey(file, windowsNames);
+    const outer = checkoutPath || raw || file;
     if (!outer) return;
     const entry = extendMember(member, tail, java);
     return { path: checkoutPath, outer, raw: raw || outer, file, entry };
@@ -330,46 +333,43 @@ function parseSource(source: unknown) {
       for (const row of rows) {
         if (!row.path) continue;
         paths.add(row.path);
-        const raw = rootKey(row.raw, windowsNames);
-        const previous = aliases.get(raw);
-        if (!previous || row.outer < previous) aliases.set(raw, row.outer);
+        const previous = aliases.get(row.raw);
+        if (!previous || row.outer < previous) aliases.set(row.raw, row.outer);
       }
-      for (const row of rows)
-        row.outer = aliases.get(rootKey(row.raw, windowsNames)) ?? row.outer;
+      for (const row of rows) row.outer = aliases.get(row.raw) ?? row.outer;
     }
-    const candidates = new Set<string>();
+    let alias: string | null | undefined;
     if (file) {
       // The complete relative name must match exactly one absolute file
       // (or vice versa). Bind aliases before comparing archive owners.
       for (const row of rows) {
-        for (const key of [row.outer, rootKey(row.file, windowsNames)]) {
+        for (const key of [row.outer, row.file]) {
           if (key.includes("\0") || key.split("/").includes("..")) continue;
-          if (
-            fileTarget
-              ? relativeFileAlias(key)
-              : (key.startsWith("/") || windowsPath.test(key)) &&
-                key.endsWith("/" + file)
+          if (fileTarget) {
+            const suffix = relative(key);
+            if (suffix && fileTarget.endsWith("/" + suffix))
+              alias = uniqueAlias(alias, key);
+          } else if (
+            (key.startsWith("/") || windowsPath.test(key)) &&
+            key.endsWith("/" + file)
           )
-            candidates.add(key);
+            alias = uniqueAlias(alias, key);
         }
       }
-      const alias = candidates.size === 1 ? [...candidates][0] : undefined;
-      const bindings = new Map<string, boolean>();
-      const linked = new Set<string>();
-      for (const row of rows) {
-        const key = row.outer;
-        const access = rootKey(row.file, windowsNames);
+      let linked: string | null | undefined;
+      const conflicts = new Set<string>();
+      for (const { outer: key, file: access } of rows) {
         if (!access || access === key || key === file || key.includes("\0"))
           continue;
-        const bound = access === file || access === alias;
-        if (bound && key !== alias) linked.add(key);
-        if (bindings.get(key) !== false) bindings.set(key, bound);
+        if (access !== file && access !== alias) conflicts.add(key);
+        else if (key !== alias) linked = uniqueAlias(linked, key);
       }
-      for (const row of rows) {
-        // A single access path cannot identify two different symlink targets.
-        if (row.outer !== alias && linked.size > 1) continue;
-        if (bindings.get(row.outer) ?? row.outer === alias) row.outer = file;
-      }
+      for (const row of rows)
+        if (
+          (row.outer === alias || row.outer === linked) &&
+          !conflicts.has(row.outer)
+        )
+          row.outer = file;
     }
     if (!virtual) return { rows, unresolved: null };
     function name(s: string) {
@@ -431,7 +431,7 @@ function parseSource(source: unknown) {
         const outer = directory ? row.path : relative(row.outer);
         if (!outer) continue;
         // An observed absolute spelling outranks a suffix from another root.
-        if (outer === file && candidates.size) continue;
+        if (outer === file && alias !== undefined) continue;
         const end = relativeArchiveEnd(path, name(outer), first);
         if (!end || end === path.length) continue;
         if (owner && owner !== row.outer) return unbound;
@@ -439,41 +439,35 @@ function parseSource(source: unknown) {
         boundary = end;
       }
     }
-    if (owner) {
-      // Redundant outer rows and known parents describe the same member.
-      // Keep unrelated siblings, and interpret legacy separators only after
-      // the longest known prefix (which can contain a literal colon).
-      const tail = path.slice(boundary);
-      if (!tail) return { rows, unresolved: null };
-      const others: typeof rows = [];
-      let selected: (typeof rows)[number] | undefined;
-      let best = { parent: "", end: 0 };
-      for (const row of rows) {
-        const prefix =
-          row.outer === owner && memberPrefix(row.entry, tail, java);
-        if (!prefix) {
-          others.push(row);
-          continue;
-        }
-        // A legacy spelling can match different modern parents. Do not
-        // choose between a literal colon and a nested archive by row order.
-        const [shorter, longer] =
-          prefix.end > best.end ? [best, prefix] : [prefix, best];
-        if (
-          shorter.parent !== longer.parent &&
-          !longer.parent.startsWith(shorter.parent + "!/")
-        )
-          return unbound;
-        if (!selected || row.path) selected = row;
-        best = longer;
+    if (!owner) return unbound;
+    // Redundant outer rows and known parents describe the same member.
+    // Keep unrelated siblings, and interpret legacy separators only after
+    // the longest known prefix (which can contain a literal colon).
+    const tail = path.slice(boundary);
+    if (!tail) return { rows, unresolved: null };
+    const others: { outer: string; entry: string }[] = [];
+    let best = { parent: "", end: 0 };
+    for (const row of rows) {
+      const prefix = row.outer === owner && memberPrefix(row.entry, tail, java);
+      if (!prefix) {
+        others.push(row);
+        continue;
       }
-      if (selected) {
-        selected.entry = best.parent + modernMember(tail.slice(best.end));
-        others.push(selected);
-        return { rows: others, unresolved: null };
-      }
+      // A legacy spelling can match different modern parents. Do not
+      // choose between a literal colon and a nested archive by row order.
+      const [shorter, longer] =
+        prefix.end > best.end ? [best, prefix] : [prefix, best];
+      if (
+        shorter.parent !== longer.parent &&
+        !longer.parent.startsWith(shorter.parent + "!/")
+      )
+        return unbound;
+      best = longer;
     }
-    return unbound;
+    if (others.length === rows.length) return unbound;
+    const entry = best.parent + modernMember(tail.slice(best.end));
+    others.push({ outer: owner, entry });
+    return { rows: others, unresolved: null };
   }
   return { imageID, locations };
 }
