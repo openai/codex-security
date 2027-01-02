@@ -1,3 +1,4 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -69,10 +70,10 @@ test("inventory excludes directories through alternate scope spellings", async (
   await symlink("src/skip-other", join(repo, "deep"));
   await writeFile(join(repo, ".gitignore"), "ignored.py\n");
   await writeFile(join(repo, "src/skip/ignored.py"), "export {};\n");
-  execFileSync("git", ["init", "-q", repo]);
+  fixtureGit(repo, ["init", "-q"]);
   await symlink(".git", join(repo, "linked-metadata"));
   assert.equal(await inventory("linked-metadata"), "");
-  execFileSync("git", ["-C", repo, "add", "-f", "src/skip/ignored.py"]);
+  fixtureGit(repo, ["add", "-f", "src/skip/ignored.py"]);
   assert.equal(
     await inventory("deep/../skip", "skip"),
     "deep/../skip/app.py\nsrc/skip/ignored.py\n",
