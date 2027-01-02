@@ -736,6 +736,10 @@ describe("pre-1.0 release policy", () => {
       body: "BREAKING CHANGE:\n\n~~~sh\nmv old.conf new.conf\n~~~",
     },
     {
+      title: "fix: retire a flag",
+      body: "BREAKING CHANGE:\n\n  Remove --old.\n\n  Use --new instead.",
+    },
+    {
       title: "fix: change defaults",
       body: "Details.\n\nBREAKING CHANGE: remove the old flag\n\nSigned-off-by: Example",
     },
@@ -1341,12 +1345,18 @@ describe("read-only release previews and Git history", () => {
     fixture.github.pull(2).body = "```\nBREAKING CHANGE: example\n```";
     fixture.commit("main", {}, "fix!: retire the old mode\r\n\r\nDetails.\r\n");
     fixture.commit("main", {}, "docs: show a marker\nBREAKING CHANGE: sample");
+    fixture.commit(
+      "main",
+      {},
+      "fix: retire flags\n\nBREAKING CHANGE: remove --a.\nBREAKING-CHANGE:\n\nUse --b.",
+    );
     const { plan } = await fixture.run(true);
     expect(plan.changes).toMatchObject([
       { number: 1, breaking: true },
       { number: 2, breaking: false },
       { number: null, breaking: true },
       { number: null, breaking: false },
+      { number: null, breaking: true },
     ]);
   });
 

@@ -76,7 +76,10 @@ function hasBreakingFooter(body, isCommit = false) {
     if (fence) {
       if (delimiter?.[1].startsWith(fence) && !delimiter[2].trim()) fence = "";
       // A fenced migration can supply a value but never a new marker.
-      else if (trailer === "breaking" && line.trim()) breaking = true;
+      else if (trailer === "pending" && line.trim()) {
+        trailer = "complete";
+        breaking = true;
+      }
       continue;
     }
     if (delimiter && (delimiter[1][0] === "~" || !delimiter[2].includes("`"))) {
@@ -90,15 +93,19 @@ function hasBreakingFooter(body, isCommit = false) {
     if (!start && !trailer) continue;
     const marker = /^BREAKING[ -]CHANGE:(?:[ \t]|$)/u.exec(line);
     if (marker) {
-      trailer = "breaking";
-      breaking ||= !!line.slice(marker[0].length).trim();
+      trailer = line.slice(marker[0].length).trim() ? "complete" : "pending";
+      breaking ||= trailer === "complete";
     } else if (/^[\w-]+(?::[ \t]+| #)\S/u.test(line)) {
       // A sign-off can follow a footer but cannot be its description.
-      trailer = "other";
-    } else if (start) {
+      trailer = "complete";
+    } else if (trailer === "pending") {
+      // A blank line can precede the description of the current marker.
+      trailer = "complete";
+      breaking = true;
+    } else if (start && !/^[ \t]/u.test(line)) {
       trailer = null;
       breaking = false;
-    } else if (trailer === "breaking") breaking = true;
+    }
     start = false;
   }
   return breaking;
