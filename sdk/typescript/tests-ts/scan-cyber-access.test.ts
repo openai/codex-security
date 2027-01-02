@@ -1,6 +1,6 @@
 import { git } from "./git-fixture.js";
 import { execFileSync } from "node:child_process";
-import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { DEFAULT_DEPENDENCIES, scanPreflightCodexConfig } from "../src/api.js";
@@ -122,6 +122,27 @@ async function scanFixture() {
     resolveScanCyberAccessProgram,
   };
 }
+
+test("preflight resolves relative catalogs from the future scan directory", async () => {
+  const repository = await temporaryDirectory();
+  const { root, ...dependencies } = await scanFixture();
+  await writeJson(join(root, "catalog.json"), catalogFixture);
+  await using client = new TestClient(
+    {
+      codexOverrides: {
+        model: "gpt-test",
+        model_catalog_json: "../../catalog.json",
+      },
+    },
+    dependencies,
+  );
+  const preview = await client.preflight(repository, {
+    outputDir: join(root, "missing", "output"),
+    requireDaybreak: true,
+  });
+  expect(preview.cyberAccess?.program).toBe("daybreak_blue");
+  expect(await readdir(root)).not.toContain("missing");
+});
 
 test("online preflight checks the API-key catalog without registration or inference", async () => {
   const { root, ...dependencies } = await scanFixture();

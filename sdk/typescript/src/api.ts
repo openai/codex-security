@@ -1884,7 +1884,7 @@ export class CodexSecurity {
         ]);
         const { config } = selectedWorkerRuntimeConfig(
           session,
-          cwd,
+          inputs.outputDir ?? cwd,
           environment,
         );
         const cyberAccess = await inspectScanCyberAccess({
