@@ -1,5 +1,5 @@
 import type { JsonObject } from "./multi-pass/host.js";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord, isArray, isRecord } from "./record.js";
 
 export const PREFERRED_PATCH_MODEL = "gpt-6.2-astra";
 
@@ -73,8 +73,8 @@ export async function modelCyberAccess(
   const access = asRecord(entry?.["availableAccessPrograms"]);
   const programs = access?.["cyber"];
   return {
-    programs: Array.isArray(programs) ? programs : undefined,
-    modelReadRequired: access?.["daybreakAvailability"] === "modelReadRequired",
+    programs: isArray(programs) ? programs : undefined,
+    availability: access?.["daybreakAvailability"],
   };
 }
 

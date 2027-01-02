@@ -436,7 +436,9 @@ the saved workspace login and its `chatgpt_base_url`. The project's
 
 For API keys, automatic Daybreak discovery requires Models read permission
 (`api.model.read`). When Codex reports this permission is missing, the scan
-warns and requests Standard. Enabling discovery does not grant Daybreak access.
+warns and requests Standard. Codex 0.180.0 does not distinguish this case
+from an ordinary Standard-only result. Enabling discovery does not grant
+Daybreak access.
 
 If the remote catalog returns no programs for the selected model, the scan
 checks once more on the same connection before starting any workers.
