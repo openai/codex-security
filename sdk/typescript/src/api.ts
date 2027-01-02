@@ -3480,7 +3480,7 @@ export class CodexSecurity {
         const stopped = asRecord(completion["scan"]);
         notifyScanLifecycle(options, stopped);
         notifyCompletionWarnings(options, completion, undefined);
-        const limit = savedRecipe?.["maxCostUsd"];
+        const limit = asRecord(resumeRegistration["recipe"])?.["maxCostUsd"];
         const cost = recoveredScanCost.safeParse(stopped?.["cost"]).data;
         if (
           typeof limit !== "number" ||
