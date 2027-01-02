@@ -52,7 +52,7 @@ An npm upgrade updates the copy bundled with the standalone CLI.
 | Assess supplied findings against the source             | [`$triage-finding`](../plugins/codex-security/skills/triage-finding/SKILL.md) returns a verdict and any missing evidence for each claim.                                                                                                   | [`cs validate findings.json`](../sdk/typescript/docs/validation.md#check-first-party-findings) assesses each finding. |
 | Validate a finding with an external provider            | Select a trusted file with a Continuum default for [automatic validation](validation-providers.md). Paid Tenzai tests require the CLI.                                                                                                     | `cs validate --scan SCAN_ID -c FILE --provider NAME OCCURRENCE_ID`                                                    |
 | Compare saved assessments                               | Read [validation history](validation-providers.md#compare-saved-assessments) locally without contacting providers.                                                                                                                         | `cs validate --scan SCAN_ID --history`                                                                                |
-| Shrink a container image                                | Ask [`$codex-security:optimize-container`](../plugins/codex-security/skills/optimize-container/SKILL.md) to preserve monthly exports and test an upgrade.                                                                                  | `cs optimize-container --experimental --skill`                                                                        |
+| Shrink a container image                                | Ask [`$codex-security:optimize-container`](../plugins/codex-security/skills/optimize-container/SKILL.md) to preserve monthly exports and test an upgrade.                                                                                  | `cs optimize-container --skill`                                                                                       |
 | Review encryption and PQC readiness                     | Use [`$codex-security:encryption-pqc-audit`](../plugins/codex-security/skills/encryption-pqc-audit/SKILL.md) to save verified vulnerabilities in Findings and report PQC migration work separately.                                        | Use the interactive Codex CLI with the plugin enabled.                                                                |
 | Investigate a dependency alert                          | Give [`$resolve-dependency-alert`](../plugins/codex-security/skills/resolve-dependency-alert/SKILL.md) the alert and the checkout or image. It traces the dependency and proposes an upgrade or dismissal where the evidence supports one. | To retrieve a saved alert for that review, see below.                                                                 |
 | Prepare a fix                                           | Ask [`$fix-finding`](../plugins/codex-security/skills/fix-finding/SKILL.md) to patch a specific finding in the affected repository.                                                                                                        | [`cs patch --scan SCAN_ID`](../sdk/typescript/docs/cli.md#patch-existing-findings)                                    |
@@ -99,6 +99,17 @@ checker does not install the skill or require the plugin MCP server.
 
 ## Read the result
 
+Once the Standard scan has drafted its findings, it gives a fresh investigator
+their titles, summaries and locations to check against the source. The parent
+does this review when working alone. One weakness can give a caller what they
+need to exploit another. For example, a leaked job identifier may let a member
+download another team's private output if the download checks only the
+identifier. The scan reports the complete sequence alongside the individually
+fixable findings and grades it from the member's starting access.
+
+To skip the extra review for vulnerability chains, run `cs scan . --no-chaining`.
+The scan still validates each finding and assesses its impact.
+
 Open the report at the path in the completion summary for each finding's source
 locations and validation evidence. Additional exclusions are recorded in
 `scan-manifest.json` under `scan.review.excludedPaths`. The [retained scope list](#check-a-revision-range-scan-for-missing-files)
@@ -108,6 +119,13 @@ For new plugin-managed output, set `CODEX_SECURITY_SCAN_ROOT` to override the
 scan directory root. The default is `scans/` under `CODEX_SECURITY_STATE_DIR`,
 which defaults to `$CODEX_HOME/state/plugins/codex-security`. Relative overrides
 resolve from the plugin directory. Existing scans keep their saved paths.
+
+If the workbench refuses to reuse a checkout's history after a macOS volume
+remount, see [how to inspect saved findings and start a separate CLI history](../sdk/typescript/docs/cli.md#rescan-a-checkout-with-unverified-history).
+The plugin also uses `CODEX_SECURITY_STATE_DIR` if its host passes the setting
+when it launches the MCP server. It selects history for every checkout that
+server handles. Changing `CODEX_SECURITY_SCAN_ROOT` alone leaves the same
+history database in use.
 
 For consistent storage across processes, use a stable absolute path outside
 the scan target. On Linux, avoid `/proc/self/cwd` and symlinks through it.
@@ -197,10 +215,46 @@ model's capabilities, it lets the worker start. If `result.json` is missing,
 check the worker's last observed draft call and any tool error. A call that
 wasn't observed may still have run.
 
+## Follow reviewed findings during a scan
+
+In a host with the Codex Security plugin, call
+`list_codex_security_finding_updates` with the local scan's `scanId`.
+Standard and Diff scans publish findings from accepted review checkpoints.
+Deep publishes findings after the coordinator commits a merged batch of
+completed passes. Individual workers can finish before that batch appears.
+
+Older CLI and SDK scans between two Git revisions didn't record whether
+they ran locally or on a host. The feed rejects requests for those scans.
+You can still open their saved results.
+
+The first page starts at the beginning. Pass its `nextCursor` as
+`afterCursor` on the next call. Drain pages while `hasMore` is true. While
+the scan is running, poll again from the last cursor, even after an empty
+page. Keep a separate cursor for each scan and save it after processing the
+page to resume after a disconnect.
+
+Use `findingId` to follow an item through review. A `reviewed` update
+introduces a finding, `updated` carries its revised assessment,
+`withdrawn` removes it from the current view, and `finalized` gives the
+version in the completed result. A finding can first appear at finalization.
+An accepted identity correction withdraws the prior identity and introduces
+the corrected one. Omitting a finding from a Standard or Diff checkpoint alone
+does not withdraw it.
+For an `updated` event, `changedFields` names the revised fields, including
+changes to evidence outside the event's abbreviated preview.
+Deferred leads and candidates awaiting custom validation stay out of the
+reviewed feed. A stopped scan can contain reviewed updates without a final
+verdict. If a rejection receipt is unavailable when results are saved,
+Standard and Diff can restore a withdrawn finding. This produces a
+`finalized` update on completion or a `reviewed` update when retaining
+stopped results. Check the scan status and read the feed again after
+recovery.
+
 ## Recover an interrupted task
 
-If Codex stops waiting for a Deep Scan in chat, ask it to continue the same
-scan ID. The scan can keep running after the turn ends. If a scan reports an
+If chat disconnects during a Deep Scan, the scan can keep running. The last
+saved review counts can be stale. In the original conversation, ask Codex to
+continue the same scan by ID and wait for the report. If a scan reports an
 error, keep its ID, output directory, and error message.
 
 For terminal scans, use the scan ID to inspect the same run in each command:

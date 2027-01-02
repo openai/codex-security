@@ -4,8 +4,19 @@ import {
   hostedScannerHttp,
   type HostedScannerHttpOptions,
   hostedScannerToken,
+  parseHostedScannerJson,
+  stringifyHostedEvidence,
 } from "../src/hosted-scanner-http.js";
+import { canonicalJson } from "../src/record.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
+
+test("sorted scanner JSON distinguishes raw numbers from vendor objects", () => {
+  const response = parseHostedScannerJson('{"z":{"rawJSON":"1.00"},"a":1.00}');
+  expect(canonicalJson(response)).toBe('{"a":1.00,"z":{"rawJSON":"1.00"}}');
+  expect(stringifyHostedEvidence(response)).toBe(
+    '{"a":1,"z":{"rawJSON":"1.00"}}',
+  );
+});
 
 const url = new URL(
   "https://semgrep.dev/api/v1/deployments/example/findings?page=1",

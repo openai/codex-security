@@ -178,7 +178,7 @@ function trivyUrlArgument(url: string) {
   );
 }
 
-function localTrivySources(
+export function localTrivySources(
   input: ExternalFindings,
   references: readonly ExternalSourceRepository[],
 ) {
@@ -196,19 +196,18 @@ function localTrivySources(
 
 export async function matchTrivyCheckout(
   repository: string,
-  trivy: ExternalFindings,
-  references: readonly ExternalSourceRepository[],
+  sources: readonly string[],
   {
     protectedRoot,
     environment,
     signal,
   }: {
-    protectedRoot: string[];
+    protectedRoot: readonly string[];
     environment: NodeJS.ProcessEnv;
     signal?: AbortSignal | undefined;
   },
+  initial?: ExternalFindings,
 ): Promise<boolean> {
-  const sources = localTrivySources(trivy, references);
   const trivyKeys = new Set(sources.map((url) => trivyRemoteKey(url)));
   let remotes: string[] | undefined;
   if (await hasGitMetadata(repository, signal)) {
@@ -219,16 +218,11 @@ export async function matchTrivyCheckout(
     const root = resolve(
       await abortable(
         () =>
-          gitOutput(
-            repository,
-            ["rev-parse", "--show-toplevel"],
-            signal,
-            { LC_ALL: "C" },
-            undefined,
-            "utf8",
-            gitProtectedRoots,
-            environment,
-          ),
+          gitOutput(repository, ["rev-parse", "--show-toplevel"], signal, {
+            overrides: { LC_ALL: "C" },
+            protectedRoots: gitProtectedRoots,
+            sourceEnvironment: environment,
+          }),
         signal,
       ),
     );
@@ -248,7 +242,7 @@ export async function matchTrivyCheckout(
         trivyKeys,
       );
   }
-  if (remotes) trivyBatchSourceUrls(trivy, true);
+  if (remotes && initial) trivyBatchSourceUrls(initial, true);
   if (trivyKeys.size > 1)
     throw new CodexSecurityError(
       "Trivy source URLs identify different repositories.",

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { realpathSync, statSync } from "node:fs";
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 import { execFileSync, execSync } from "node:child_process";
@@ -62,16 +63,43 @@ export async function buildMcpApp({ output }) {
     statSync(join(sdk, "node_modules"), {
       throwIfNoEntry: false,
     })?.isDirectory()
-      ? { "#validation-runtime": validation }
+      ? {
+          "#validation-runtime": validation,
+          "#dependency-runtime": join(sdk, "src/native-dependency-review.ts"),
+        }
       : {};
 
   await writeRuntime("server", "main.ts");
   await writeRuntime("helpers", "helpers-main.ts");
+  await writeRuntime("collect-checkmarx", "src/helpers/checkmarx/collect.ts");
+  // The standalone collector bundles both parsers and their dependencies.
+  // saxes 6.0.0 omits its ISC license from npm, so keep the upstream copy.
+  const require = createRequire(join(root, "package.json"));
+  const licenses = {
+    saxes: join(root, "scripts/SAXES-LICENSE"),
+    xmlchars: createRequire(require.resolve("saxes")).resolve(
+      "xmlchars/LICENSE",
+    ),
+    yauzl: require.resolve("yauzl/LICENSE"),
+    pend: createRequire(require.resolve("yauzl")).resolve("pend/LICENSE"),
+  };
+  const notices = [];
+  for (const [name, file] of Object.entries(licenses))
+    notices.push(`${name}\n\n${await readFile(file, "utf8")}`);
+  await writeFile(
+    join(mcpDir, "collect-checkmarx-LICENSE.txt"),
+    notices.join("\n"),
+  );
   await build({
     bundle: true,
-    entryPoints: [join(root, "src/session-decompression.ts")],
+    entryPoints: [
+      join(root, "src/session-decompression.ts"),
+      join(root, "src/deep-scan/permission-profile-preflight.ts"),
+    ],
+    entryNames: "[name]",
     format: "esm",
-    outfile: join(mcpDir, "session-decompression.mjs"),
+    outdir: mcpDir,
+    outExtension: { ".js": ".mjs" },
     platform: "node",
     target: "node20",
   });
@@ -79,14 +107,6 @@ export async function buildMcpApp({ output }) {
     join(root, "node_modules/fzstd/LICENSE"),
     join(mcpDir, "fzstd-LICENSE.txt"),
   );
-  await build({
-    bundle: true,
-    entryPoints: [join(root, "src/deep-scan/permission-profile-preflight.ts")],
-    format: "esm",
-    outfile: join(mcpDir, "permission-profile-preflight.mjs"),
-    platform: "node",
-    target: "node20",
-  });
 
   async function writeRuntime(name, entryPoint) {
     const bundle = join(mcpDir, name + ".bundle.cjs");
@@ -149,14 +169,12 @@ if (isMain()) {
 function loader(payload) {
   return `import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { createRequire } from "node:module";
+import Module from "node:module";
 import { fileURLToPath } from "node:url";
 import { brotliDecompressSync } from "node:zlib";
 
 const compressedRuntime = await readFile(new URL("./${payload}", import.meta.url));
 const runtimeSource = brotliDecompressSync(compressedRuntime).toString("utf8");
-const require = createRequire(import.meta.url);
-const Module = require("node:module");
 const loaderPath = fileURLToPath(import.meta.url);
 const runtimeModule = new Module(loaderPath);
 runtimeModule.filename = loaderPath;

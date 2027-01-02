@@ -6,12 +6,11 @@ import type { JsonObject } from "../../src/config.js";
 import { PLUGIN_ROOT } from "../plugin-root.js";
 import { readJson } from "./json.js";
 
-export function osvArchive(...records: unknown[]) {
+export function osvArchive(
+  ...records: { id: string; [key: string]: unknown }[]
+) {
   const files = Object.fromEntries(
-    records.map((record, i) => [
-      i + ".json",
-      Buffer.from(JSON.stringify(record)),
-    ]),
+    records.map((r) => [r.id + ".json", Buffer.from(JSON.stringify(r))]),
   );
   return new Response(Buffer.from(zipSync(files)));
 }
@@ -43,10 +42,8 @@ export async function exampleLeadFinding() {
   });
 }
 
-export function toolServer(
-  overrides: readonly string[],
-  name = "dependency_investigation",
-) {
+export function toolServer(overrides: readonly string[]) {
+  const name = "dependency_investigation";
   const override = overrides.find(
     (value) => value.startsWith("mcp_servers") && value.includes(name),
   );
@@ -77,7 +74,8 @@ export function toolServer(
     const { result } = (await response.json()) as {
       result: { isError?: boolean; content: { text: string }[] };
     };
-    if (result.isError) throw new Error(result.content[0]!.text);
-    return true;
+    const text = result.content[0]!.text;
+    if (result.isError) throw new Error(text);
+    return JSON.parse(text) as unknown;
   };
 }

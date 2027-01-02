@@ -1,6 +1,8 @@
+import { windowsCredentialDenials } from "./support/windows-acl.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
+import { mkdirSync, renameSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
 import {
   chmod,
@@ -15,12 +17,13 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import Ajv, { type AnySchema } from "ajv";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { scanRuntimeCodexConfig } from "../src/api.js";
 import {
+  CodexSecurity,
   CodexSecurityError,
   InvalidTargetError,
   OutputDirectoryNotEmptyError,
@@ -33,13 +36,11 @@ import {
   type OperationTelemetryEvent,
 } from "../src/operation-telemetry.js";
 import { completedTurn } from "./support/api-events.js";
-import { InternalSecurity } from "./support/internal-security.js";
 import { createPolicyClient, policyEvents } from "./support/policy-client.js";
 import * as runtime from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import {
   POLICY,
-  PYTHON,
   addPolicySubmodule,
   createPolicyTestFixtures,
   createPolicyWorktree,
@@ -69,10 +70,11 @@ async function rejectsBeforeRuntime(
   f: PolicyFixture,
   message: string,
   path?: string,
+  policy?: string,
 ) {
-  await expect(f.generate({ path })).rejects.toThrow(message);
-  expect(f.prepare).not.toHaveBeenCalled();
-  expect(await readdir(f.outputDir)).toEqual([]);
+  await expect(f.generate({ path }), policy).rejects.toThrow(message);
+  expect(f.prepare, policy).not.toHaveBeenCalled();
+  expect(await readdir(f.outputDir), policy).toEqual([]);
 }
 
 function policyFilesystem(f: PolicyFixture) {
@@ -84,6 +86,44 @@ function policyFilesystem(f: PolicyFixture) {
     };
   };
   return permissions.codex_security_policy.filesystem;
+}
+
+async function rejectPolicyState(repository: string, stateDir: string) {
+  const observed: OperationTelemetryEvent[] = [];
+  await using client = new CodexSecurity(
+    {},
+    {
+      createCodex: throwing("Unexpected run"),
+      environment: { CODEX_SECURITY_STATE_DIR: stateDir },
+    },
+  );
+  await expect(client.preflightPolicy(repository)).rejects.toMatchObject({
+    pathKind: "state",
+  });
+  await expect(
+    client.generatePolicy(repository, {
+      onTelemetry: (event) => observed.push(event),
+    }),
+  ).rejects.toThrow("outside the protected scan root");
+  expect(observed).toMatchObject([
+    { type: "attempt_started" },
+    {
+      type: "attempt_finished",
+      outcome: "failed",
+      collection: { persisted: 0, writeFailures: 0 },
+    },
+  ]);
+  await expect(readdir(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
+}
+
+async function rejectAlternateState(repository: string, metadata: string) {
+  const objects = join(dirname(metadata), "external-objects");
+  await mkdir(join(objects, "info"), { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(metadata, "objects", "info", "alternates"),
+    `${objects}\n`,
+  );
+  await rejectPolicyState(repository, join(objects, "state"));
 }
 
 describe("CodexSecurity policy API", () => {
@@ -103,7 +143,7 @@ describe("CodexSecurity policy API", () => {
     expect(await runtime.codexExecutableReadPaths(selected)).toEqual([path]);
   });
 
-  test.skipIf(process.platform === "win32").each([
+  test.each([
     ["package", false, "bin"],
     ["package", true, "codex"],
     ["vendor", true, "bin"],
@@ -111,7 +151,8 @@ describe("CodexSecurity policy API", () => {
   ] as const)(
     "finds the npm launcher's native executable in %s (linked %s, binary directory %s)",
     async (layout, linked, binary) => {
-      const { root } = await fixture();
+      const files = await fixture();
+      const { root } = files;
       const modules = join(root, "node_modules", "@openai");
       const launcher = linked
         ? join(root, "linked-codex")
@@ -130,8 +171,15 @@ describe("CodexSecurity policy API", () => {
       const nativeRoot =
         layout === "vendor" ? launcher : join(dependency, platformPackage);
       const architecture = process.arch === "arm64" ? "aarch64" : "x86_64";
-      const target = `${architecture}-${process.platform === "darwin" ? "apple-darwin" : "unknown-linux-musl"}`;
-      const native = join(nativeRoot, "vendor", target, binary, "codex");
+      const windows = process.platform === "win32";
+      const target = `${architecture}-${process.platform === "darwin" ? "apple-darwin" : windows ? "pc-windows-msvc" : "unknown-linux-musl"}`;
+      const native = join(
+        nativeRoot,
+        "vendor",
+        target,
+        binary,
+        windows ? "codex.exe" : "codex",
+      );
       await mkdir(dirname(native), { recursive: true });
       await writeFile(native, "native");
       if (layout === "vendor")
@@ -141,17 +189,22 @@ describe("CodexSecurity policy API", () => {
           join(nativeRoot, "package.json"),
           JSON.stringify({ name: `@openai/${platformPackage}` }),
         );
-      const expected = [await realpath(selected), await realpath(native)];
+      const expected: [string, string] = [
+        await realpath(selected),
+        await realpath(native),
+      ];
       expect(await runtime.codexExecutableReadPaths(selected)).toEqual(
         expected,
       );
       if (layout === "package" && !linked) {
-        await using f = await setup({
-          environment: { CODEX_CLI_PATH: selected },
+        // Windows requires an .exe or .com file for CODEX_CLI_PATH.
+        await using f = createPolicyClient(files, {
+          environment: { CODEX_CLI_PATH: windows ? native : selected },
         });
         await f.generate();
         const roots = policyFilesystem(f);
-        for (const path of expected) {
+        if (windows) expect(roots[expected[0]]).toBeUndefined();
+        for (const path of windows ? [expected[1]] : expected) {
           expect(roots[path]).toEqual({ ".": "read" });
           expect(roots[dirname(path)]).toBeUndefined();
           expect(f.threads[0]!.additionalDirectories).not.toContain(
@@ -164,16 +217,22 @@ describe("CodexSecurity policy API", () => {
 
   test("limits policy turns to the selected runtime files and denies credentials", async () => {
     const executable = await realpath(runtime.resolveCodexCommand({}).command);
-    const { root } = await fixture();
+    const files = await fixture();
     const selected = join(
-      root,
+      files.root,
       process.platform === "win32" ? "codex.exe" : "codex",
     );
     await symlink(executable, selected, "file");
-    await using f = await setup({ environment: { CODEX_CLI_PATH: selected } });
+    await using f = createPolicyClient(files, {
+      environment: { CODEX_CLI_PATH: selected },
+    });
     const sharedConfigPath = join(f.runtime.codexHome, "config.toml");
     await writeCodexConfig(sharedConfigPath, scanRuntimeCodexConfig({}));
     const sharedConfig = await readFile(sharedConfigPath, "utf8");
+    const sharedConfigDeny =
+      process.platform === "win32"
+        ? { [await realpath(sharedConfigPath)]: { ".": "deny" } }
+        : {};
 
     await f.generate();
 
@@ -187,6 +246,9 @@ describe("CodexSecurity policy API", () => {
           ":root": "read",
           ":workspace_roots": "write",
           [await realpath(f.runtime.codexHome)]: { ".": "deny" },
+          [await runtime.preparePrivateLaunchRoot([])]: { ".": "deny" },
+          ...windowsCredentialDenials(),
+          ...sharedConfigDeny,
           [f.runtime.deepScanConfigPath!]: { ".": "deny" },
         },
       },
@@ -204,6 +266,9 @@ describe("CodexSecurity policy API", () => {
             : {}),
           [executable]: { ".": "read" },
           [await realpath(f.runtime.codexHome)]: { ".": "deny" },
+          [await runtime.preparePrivateLaunchRoot([])]: { ".": "deny" },
+          ...windowsCredentialDenials(),
+          ...sharedConfigDeny,
           ...(process.platform === "win32"
             ? { [f.ambientCredentialsGlob]: "deny" }
             : {}),
@@ -235,7 +300,10 @@ describe("CodexSecurity policy API", () => {
           "# Synthetic private provider configuration\n",
         );
         // Older runtimes can keep the worker snapshot outside the credential home.
-        f.runtime.deepScanConfigPath = join(f.root, "private-worker.toml");
+        const worker = join(f.root, "worker");
+        await mkdir(worker);
+        f.runtime.deepScanConfigDirectory = worker;
+        f.runtime.deepScanConfigPath = join(worker, "private-worker.toml");
         await writeFile(f.runtime.deepScanConfigPath, "synthetic = true\n");
         f.runtime.configPath = join(f.root, "config-preflight.toml");
         return { f, sandbox };
@@ -257,8 +325,12 @@ describe("CodexSecurity policy API", () => {
           expect(filesystem[path]).toEqual({ ".": "deny" });
         }
         for (const name of ["auth.json", "config.toml"]) {
-          expect(filesystem[join(f.ambientHome, name)]).toEqual(
-            process.platform === "win32" ? { ".": "deny" } : undefined,
+          // Windows also needs direct denials for files inside the home.
+          expect(filesystem[await realpath(join(f.ambientHome, name))]).toEqual(
+            process.platform !== "win32" &&
+              f.runtime.codexHome === f.ambientHome
+              ? undefined
+              : { ".": "deny" },
           );
         }
         expect(filesystem[f.ambientCredentialsGlob]).toBe(
@@ -318,63 +390,148 @@ describe("CodexSecurity policy API", () => {
     expect(await readdir(f.outputDir)).toEqual([]);
   });
 
+  function hideProcfs() {
+    const original = filesystem.realpath;
+    return spyOn(filesystem, "realpath").mockImplementation((async (
+      ...args: Parameters<typeof original>
+    ) => {
+      if (String(args[0]).startsWith("/proc/self/fd/"))
+        throw Object.assign(new Error("No procfs"), { code: "ENOENT" });
+      return original(...args);
+    }) as typeof original);
+  }
+
+  // Only Linux tries /proc/self/fd. Other systems always use the path guard.
+  const fallback = process.platform === "linux" ? ["no procfs"] : [];
+  test.each(["announcement", "stage callback", "policy turn", ...fallback])(
+    "rejects output directory substitution during %s",
+    async (when) => {
+      using _realpath = when === "no procfs" ? hideProcfs() : null;
+      const files = await fixture();
+      const archived = join(files.root, "archived");
+      function substitute() {
+        renameSync(files.outputDir, archived);
+        mkdirSync(files.outputDir, { mode: 0o700 });
+      }
+      await using f = createPolicyClient(files, {
+        stream: async function* (stage) {
+          if (stage === "policy" && when === "policy turn") substitute();
+          yield* policyEvents(stage, stageResult(stage));
+        },
+      });
+      const generation = f.generate({
+        onOutputDirReady: when === "announcement" ? substitute : undefined,
+        onStage: (stage) => {
+          if (
+            stage === "policy" &&
+            (when === "stage callback" || when === "no procfs")
+          )
+            substitute();
+        },
+      });
+      await expect(generation).rejects.toThrow(
+        "Policy output directory changed",
+      );
+      expect(await readdir(files.outputDir)).toEqual([]);
+      if (when === "announcement") expect(f.threads).toHaveLength(0);
+      else
+        expect(await policyCheckpoint({ outputDir: archived })).toMatchObject({
+          status: "threat_model_ready",
+        });
+    },
+  );
+
+  const modes = ["native", ...fallback];
+  test.each(modes)("rechecks a staged checkpoint (%s)", async (mode) => {
+    await using f = await setup();
+    using _realpath = mode === "no procfs" ? hideProcfs() : null;
+    const archived = join(f.root, "archived");
+    const context = join(f.root, "architecture.md");
+    await writeFile(context, "Private context");
+    let stagedPath = "";
+    let knowledge = "";
+    const open = filesystem.open;
+    using _opening = spyOn(filesystem, "open").mockImplementation(
+      async (...args: Parameters<typeof open>) => {
+        const file = await open(...args);
+        if (String(args[0]).includes(".policy-draft-")) {
+          const close = file.close.bind(file);
+          file.close = async () => {
+            await close();
+            renameSync(f.outputDir, archived);
+            mkdirSync(f.outputDir, { mode: 0o700 });
+            stagedPath = String(args[0]);
+            await writeFile(join(f.outputDir, basename(stagedPath)), "keep");
+            knowledge = basename(
+              f.configuration().env!["CODEX_SECURITY_KNOWLEDGE_BASE"]!,
+            );
+            await mkdir(join(f.outputDir, knowledge));
+            await writeFile(join(f.outputDir, knowledge, "sentinel"), "keep");
+          };
+        }
+        return file;
+      },
+    );
+    await expect(f.generate({ knowledgeBasePaths: [context] })).rejects.toThrow(
+      "Policy output directory changed",
+    );
+    if (mode === "no procfs") expect(dirname(stagedPath)).toBe(f.outputDir);
+    const name = basename(stagedPath);
+    expect((await readdir(f.outputDir)).sort()).toEqual([name, knowledge]);
+    expect(await readFile(join(f.outputDir, name), "utf8")).toBe("keep");
+    expect(
+      await readFile(join(f.outputDir, knowledge, "sentinel"), "utf8"),
+    ).toBe("keep");
+    if (stagedPath.startsWith("/proc/self/fd/")) {
+      expect(await readdir(archived)).not.toContain(name);
+      expect(await readdir(archived)).not.toContain(knowledge);
+    }
+    expect(await readdir(archived)).toContain("project-spec.md");
+  });
+
   test("keeps prompt data on one encoded line", async () => {
     const marker = "source\u0085line\u2028separator\u2029end";
-    const scope = `component-${marker}`;
+    const encoded = "source\\u0085line\\u2028separator\\u2029end";
+    const scope = "component-" + marker;
     await using f = await setup({
-      stream: async function* (stage) {
-        yield* policyEvents(stage, {
+      stream: (stage) =>
+        policyEvents(stage, {
           ...stageResult(stage),
-          questions: [marker],
+          questions: [stage + "-" + marker],
           reviewNotes: [marker],
-        });
-      },
+        }),
     });
     await mkdir(join(f.repository, scope));
-    await writeFile(join(f.repository, "SECURITY.md"), `# Policy\n${marker}\n`);
-    const draft = await f.security.generatePolicy(f.repository, {
+    await writeFile(join(f.repository, "SECURITY.md"), "# Policy-" + marker);
+    const draft = await f.generate({
       path: scope,
-      outputDir: f.outputDir,
-      answerQuestions: async () => marker,
+      answerQuestions: async () => "owner-" + marker,
     });
+    expect(f.prompts).toHaveLength(3);
     for (const prompt of f.prompts) {
       expect(prompt).not.toMatch(/[\u0085\u2028\u2029]/u);
-      expect(prompt).toContain("source\\u0085line\\u2028separator\\u2029end");
+      expect(prompt).toContain("component-" + encoded);
+      expect(prompt).toContain("Policy-" + encoded);
     }
+    for (const prompt of f.prompts.slice(1)) {
+      expect(prompt).toContain("architecture-" + encoded);
+      expect(prompt).toContain("owner-" + encoded);
+    }
+    expect(f.prompts[2]).toContain("threat_model-" + encoded);
     expect(draft.reviewNotes).toContain(marker);
   });
 
-  test("renders preview controls without resolving the client's Python", async () => {
+  test("renders preview controls and omits legacy options from the draft", async () => {
     const content = `${POLICY}\n\u001b]52;c;c3ludGhldGlj\u0007\u202eOwner note\n`;
     await using f = await setup({
       config: { pythonPath: "configured-policy-python" },
-      stream: async function* (stage) {
-        yield* policyEvents(stage, stageResult(stage, content));
-      },
+      stream: (stage) => policyEvents(stage, stageResult(stage, content)),
     });
-    const python = spyOn(runtime, "resolvePluginPython");
-    let draft;
-    try {
-      draft = await f.generate();
-      expect(python).toHaveBeenCalled();
-      for (const [selection] of python.mock.calls)
-        expect(selection).toMatchObject({
-          configuredPath: PYTHON,
-          protectedRoot: f.repository,
-        });
-    } finally {
-      python.mockRestore();
-    }
+    const draft = await f.generate();
     const preview = await f.security.previewPolicy(draft);
-    expect(f.pythonSelections).toHaveLength(1);
-    for (const selection of f.pythonSelections)
-      expect(selection).toMatchObject({
-        configuredPath: "configured-policy-python",
-        protectedRoot: f.repository,
-      });
     expect(preview).not.toMatch(/[\u001b\u0007\p{Bidi_Control}]/u);
     expect(preview).toContain("\\u001b]52;c;c3ludGhldGlj\\u0007\\u202e");
-    expect(await securityPolicyDiff(draft, PYTHON)).toContain(
+    expect(await securityPolicyDiff(draft)).toContain(
       "\u001b]52;c;c3ludGhldGlj\u0007\u202eOwner note",
     );
     expect(await readFile(draft.draftPath, "utf8")).toBe(content);
@@ -481,9 +638,10 @@ describe("CodexSecurity policy API", () => {
     await expect(f.generate({ path, outputDir: inside })).rejects.toThrow(
       "outside the protected scan root",
     );
-    await using stateInside = new InternalSecurity(
+    await using stateInside = new CodexSecurity(
       {},
       {
+        createCodex: throwing("Unexpected run"),
         environment: { CODEX_SECURITY_STATE_DIR: join(f.repository, "state") },
       },
     );
@@ -545,21 +703,7 @@ describe("CodexSecurity policy API", () => {
             f.security.generatePolicy(repository, { outputDir }),
           ).rejects.toThrow("outside the protected scan root");
         }
-        await using state = new InternalSecurity(
-          {},
-          { environment: { CODEX_SECURITY_STATE_DIR: outputDir } },
-        );
-        await expect(state.preflightPolicy(repository)).rejects.toMatchObject({
-          pathKind: "state",
-        });
-        if (kind === "linked" && metadata === gitDirectory) {
-          await expect(state.generatePolicy(repository)).rejects.toThrow(
-            "outside the protected scan root",
-          );
-        }
-        await expect(readdir(outputDir)).rejects.toMatchObject({
-          code: "ENOENT",
-        });
+        await rejectPolicyState(repository, outputDir);
       }
       expect(f.prepare).not.toHaveBeenCalled();
       expect(f.threads).toHaveLength(0);
@@ -569,35 +713,43 @@ describe("CodexSecurity policy API", () => {
         expect(thread.additionalDirectories).not.toContain(common);
         expect(thread.additionalDirectories).not.toContain(gitDirectory);
       }
+      if (kind === "separate") await rejectAlternateState(repository, common);
     }
   });
 
+  const repositoryLinks = [
+    [".", "child"],
+    ["component", "."],
+  ] as const;
   test.each([
-    [".", "child", "../outside.md", "outside the repository"],
-    ["component", ".", "../outside.md", "outside the repository"],
+    ["../outside.md", "outside the repository", repositoryLinks],
+    [".git/config", "Git metadata", repositoryLinks],
     [
-      "component",
-      "component/child",
       "notes.md",
       "outside the selected component",
+      [
+        ["component", "component/child"],
+        ["component", "."],
+        ["component", ".github"],
+        ["component", "docs"],
+      ],
     ],
-    ["component", ".", "notes.md", "outside the selected component"],
-    ["component", ".github", "notes.md", "outside the selected component"],
-    ["component", "docs", "notes.md", "outside the selected component"],
-    [".", "child", ".git/config", "Git metadata"],
-    ["component", ".", ".git/config", "Git metadata"],
   ] as const)(
-    "rejects guidance for %s through %s/SECURITY.md linked to %s before starting Codex",
-    async (scope, directory, destination, message) => {
+    "rejects guidance links to %s before starting Codex",
+    async (destination, message, links) => {
       await using f = await setup();
       policyGit(f.repository, "init", "--quiet");
-      await mkdir(join(f.repository, scope), { recursive: true });
-      await mkdir(join(f.repository, directory), { recursive: true });
       const file = join(f.repository, destination);
       if (destination !== ".git/config")
         await writeFile(file, "Unrelated notes");
-      await symlink(file, join(f.repository, directory, "SECURITY.md"), "file");
-      await rejectsBeforeRuntime(f, message, scope);
+      await mkdir(join(f.repository, "component"));
+      for (const [scope, directory] of links) {
+        const policy = join(f.repository, directory, "SECURITY.md");
+        await mkdir(dirname(policy), { recursive: true });
+        await symlink(file, policy, "file");
+        await rejectsBeforeRuntime(f, message, scope, policy);
+        await rm(policy);
+      }
     },
   );
 
@@ -614,50 +766,46 @@ describe("CodexSecurity policy API", () => {
     await rejectsBeforeRuntime(f, "outside the repository");
   });
 
-  test.each([".git", "git-data/config"])(
-    "preflight rejects inherited guidance linked to separate metadata at %s",
-    async (destination) => {
-      await using f = await setup();
-      await mkdir(join(f.repository, "component"));
-      policyGit(
-        f.repository,
-        "init",
-        "--quiet",
-        "--separate-git-dir",
-        join(f.repository, "git-data"),
-      );
-      await symlink(
-        join(f.repository, destination),
-        join(f.repository, "SECURITY.md"),
-        "file",
-      );
+  test("preflight rejects links to a separate gitfile and its metadata", async () => {
+    await using f = await setup();
+    await mkdir(join(f.repository, "component"));
+    policyGit(
+      f.repository,
+      "init",
+      "--quiet",
+      "--separate-git-dir",
+      join(f.repository, "git-data"),
+    );
+    const policy = join(f.repository, "SECURITY.md");
+    for (const destination of [".git", "git-data/config"]) {
+      await symlink(join(f.repository, destination), policy, "file");
       await expect(f.preflight({ path: "component" })).rejects.toThrow(
         "Git metadata",
       );
-    },
-  );
+      await rm(policy);
+    }
+  });
 
-  test.each([
-    ["component", "SECURITY.md", false],
-    [".", "child/SECURITY.md", false],
-    [".", ".github/SECURITY.md", false],
-    [".", "SECURITY.md", true],
-    ["component", "component/SECURITY.md", true],
-  ] as const)(
-    "rejects hard-linked policy evidence before starting Codex (%s, %s, ignored: %j)",
-    async (scope, policyPath, ignored) => {
-      await using f = await setup();
-      policyGit(f.repository, "init", "--quiet");
+  test("rejects hard-linked guidance and even ignored policy targets", async () => {
+    await using f = await setup();
+    policyGit(f.repository, "init", "--quiet");
+    await mkdir(join(f.repository, "component"));
+    for (const [scope, policyPath, ignored] of [
+      ["component", "SECURITY.md", false],
+      [".", "child/SECURITY.md", false],
+      [".", ".github/SECURITY.md", false],
+      [".", "SECURITY.md", true],
+      ["component", "component/SECURITY.md", true],
+    ] as const) {
       const target = join(f.repository, policyPath);
-      await mkdir(join(f.repository, scope), { recursive: true });
       await mkdir(dirname(target), { recursive: true });
       await link(join(f.repository, ".git", "config"), target);
       if (ignored)
         await writeFile(join(f.repository, ".gitignore"), `${policyPath}\n`);
-
-      await rejectsBeforeRuntime(f, "hard-linked", scope);
-    },
-  );
+      await rejectsBeforeRuntime(f, "hard-linked", scope, policyPath);
+      await rm(target);
+    }
+  });
 
   test.each(["SECURITY.md", "component/child/SECURITY.md"])(
     "rejects invalid UTF-8 in %s before starting Codex",
@@ -767,18 +915,14 @@ describe("CodexSecurity policy API", () => {
       const metadata = join(f.repository, "git-data[1]");
       const bare = join(component, "cache[1].git");
       const common = join(component, "shared-data");
-      const alternate = join(component, "object-cache[1]");
-      const bareAlternate = join(component, "bare-object-cache");
-      const commonAlternate = join(component, "common-object-cache");
+      const stores = [
+        [metadata, join(component, "object-cache[1]")],
+        [bare, join(component, "bare-object-cache")],
+        [common, join(component, "common-object-cache")],
+      ] as const;
       await mkdir(component);
       policyGit(component, "init", "--quiet", "--separate-git-dir", metadata);
       policyGit(component, "config", "core.worktree", component);
-      await mkdir(join(alternate, "info"), { recursive: true });
-      await mkdir(join(alternate, "pack"));
-      await writeFile(
-        join(metadata, "objects", "info", "alternates"),
-        `${alternate}\n`,
-      );
       await writeFile(join(component, "HEAD"), "Ordinary source\n");
       await mkdir(join(component, "objects"));
       await mkdir(join(component, "refs"));
@@ -789,10 +933,7 @@ describe("CodexSecurity policy API", () => {
       policyGit(component, "init", "--quiet", "--bare", bare);
       policyGit(component, "init", "--quiet", "--bare", common);
       await rm(join(common, "HEAD"));
-      for (const [store, objectDirectory] of [
-        [bare, bareAlternate],
-        [common, commonAlternate],
-      ] as const) {
+      for (const [store, objectDirectory] of stores) {
         await mkdir(join(objectDirectory, "info"), { recursive: true });
         await mkdir(join(objectDirectory, "pack"));
         await writeFile(
@@ -801,48 +942,34 @@ describe("CodexSecurity policy API", () => {
         );
       }
       await writeFile(join(bare, "SECURITY.md"), "Bare Git policy fixture");
-      await f.security.generatePolicy(f.repository, {
-        path: scope,
-        outputDir: f.outputDir,
-      });
+      await f.generate({ path: scope });
       const filesystem = policyFilesystem(f);
       for (const path of [
         join(f.repository, ".git"),
         join(component, ".git"),
-        metadata,
-        bare,
-        common,
-        alternate,
-        bareAlternate,
-        commonAlternate,
-      ]) {
-        expect(filesystem[path]).toEqual({ ".": "deny" });
-      }
-      await writeCodexConfig(
-        join(f.runtime.codexHome, "config.toml"),
-        f.configuration().config!,
-      );
-      if (scope === "component")
+        ...stores.flat(),
+      ])
+        expect(filesystem[path], path).toEqual({ ".": "deny" });
+      if (scope === "component") {
+        const { config, configOverrides } = f.configuration();
+        const { codexHome } = f.runtime;
+        await writeCodexConfig(join(codexHome, "config.toml"), config!);
+        const flags = configOverrides!.flatMap((entry) => ["--config", entry]);
         execFileSync(
           runtime.resolveCodexCommand({}).command,
-          [
-            ...f
-              .configuration()
-              .configOverrides!.flatMap((override) => ["--config", override]),
-            "features",
-            "list",
-          ],
+          [...flags, "features", "list"],
           {
             cwd: f.outputDir,
             env: {
               ...process.env,
-              CODEX_HOME: f.runtime.codexHome,
+              CODEX_HOME: codexHome,
               OPENAI_API_KEY: undefined,
               CODEX_API_KEY: undefined,
             },
             stdio: "pipe",
           },
         );
+      }
       expect(f.threads).toHaveLength(3);
       expect(f.prompts.join("\n")).not.toContain("Bare Git policy fixture");
       expect(f.prompts.join("\n")).toContain("Component policy fixture");
@@ -908,6 +1035,8 @@ describe("CodexSecurity policy API", () => {
         outputDir: join(metadata, "policy-output"),
       }),
     ).rejects.toThrow("outside");
+    await rejectPolicyState(f.repository, join(metadata, "state"));
+    await rejectAlternateState(f.repository, metadata);
     expect(f.threads).toHaveLength(0);
   });
 
@@ -920,28 +1049,19 @@ describe("CodexSecurity policy API", () => {
         join(f.repository, "SECURITY.md"),
         "# Root policy\nInherited guidance.\n",
       );
-      const options = { path: `./${scope}`, outputDir: f.outputDir };
-      const preflight = await f.security.preflightPolicy(f.repository, options);
+      const options = { path: "./" + scope };
+      const preflight = await f.preflight(options);
       expect(preflight.scope).toBe(scope);
       expect(preflight.targetPath).toBe(join(component, "SECURITY.md"));
       expect(f.prepare).not.toHaveBeenCalled();
-      const generated = await f.security.generatePolicy(f.repository, options);
+      const generated = await f.generate(options);
       expect(generated.scope).toBe(scope);
       expect(f.prompts[0]).toContain("Inherited guidance.");
-      expect(await securityPolicyDiff(generated, PYTHON)).toContain(
+      expect(await securityPolicyDiff(generated)).toContain(
         `b/${scope}/SECURITY.md`,
       );
       expect(await readdir(component)).toEqual([]);
     }
-  });
-
-  test("rejects a closed policy client before resolving its target", async () => {
-    await using f = await setup();
-    await f.security.close();
-    await expect(
-      f.security.preflightPolicy(join(f.root, "missing-repository")),
-    ).rejects.toThrow("CodexSecurity is closed");
-    expect(f.threads).toHaveLength(0);
   });
 
   test("does not load instructions from the artifact checkout", async () => {
@@ -1049,17 +1169,14 @@ describe("CodexSecurity policy API", () => {
       f.repository,
     );
     expect(f.configuration().env?.["CODEX_SECURITY_SCAN_ID"]).toBeUndefined();
-    expect(result.cost?.inputTokens).toBe(300);
-    expect(result.cost?.outputTokens).toBe(30);
-    expect(result.cost?.estimatedUsd).toBe(0.0024);
-    expect(result.cost?.estimatedUsdRange?.min).toBe(0.0024);
-    expect(result.cost?.estimatedUsdRange?.max).toBe(0.00435);
-    expect(result.cost?.estimatedUsdRange?.context).toBe("unknown");
-    expect(result.cost?.pricing?.longContextUsdPerMillionTokens?.input).toBe(
-      10,
-    );
-    expect(result.cost?.estimatedUsd).toBe(0.0024);
-    expect(costs).toEqual([0.0008, 0.0016, result.cost!.estimatedUsd]);
+    expect(result.cost).toMatchObject({
+      inputTokens: 300,
+      outputTokens: 30,
+      estimatedUsd: 0.0024,
+      estimatedUsdRange: { min: 0.0024, max: 0.00435, context: "unknown" },
+      pricing: { longContextUsdPerMillionTokens: { input: 10 } },
+    });
+    expect(costs).toEqual([0.0008, 0.0016, 0.0024]);
     expect(await readFile(result.draftPath, "utf8")).toBe(POLICY);
     expect(await readFile(result.targetPath, "utf8")).toContain(
       "Keep the reporting channel.",
@@ -1087,12 +1204,9 @@ describe("CodexSecurity policy API", () => {
         ...f.runtime.plugin,
         pluginRoot,
       };
-      await expect(
-        f.security.generatePolicy(f.repository, {
-          path: scope,
-          outputDir: f.outputDir,
-        }),
-      ).rejects.toThrow("changed after");
+      await expect(f.generate({ path: scope })).rejects.toThrow(
+        "changed after",
+      );
       expect(f.threads).toHaveLength(0);
       expect(await readFile(join(f.repository, "SECURITY.md"), "utf8")).toBe(
         "# Concurrent policy\n",
@@ -1101,50 +1215,35 @@ describe("CodexSecurity policy API", () => {
     }
   });
 
-  test("keeps the original checkpoint when a policy changes after guidance resolution", async () => {
-    let targetPath = "";
-    await using f = await setup({
-      onRevision: async () => {
-        await writeFile(targetPath, "# Concurrent policy\n");
-      },
-    });
-    targetPath = join(f.repository, "SECURITY.md");
-    const original = "# Original policy\n";
-    await writeFile(targetPath, original);
-    await expect(f.generate()).rejects.toThrow("changed after");
-    expect(f.prompts[0]).toContain(original.trim());
-    expect(
-      await readFile(join(f.outputDir, "previous-SECURITY.md"), "utf8"),
-    ).toBe(original);
-    expect(await policyCheckpoint(f)).toMatchObject({
-      status: "threat_model_ready",
-      threatModel: {
-        format: "markdown",
-        content: stageResult("threat_model").markdown,
-      },
-    });
-  });
-
-  test.each([".", "component"])(
-    "rejects governing policy changes during generation for %s and preserves documents",
-    async (scope) => {
-      let policyPath = "";
-      await using f = await setup({
+  test.each([
+    ["revision", undefined],
+    ["policy", "."],
+    ["policy", "component"],
+  ] as const)(
+    "rejects a governing policy change during %s with path=%p",
+    async (when, path) => {
+      const files = await fixture();
+      const policy = join(files.repository, "SECURITY.md");
+      const original = "# Original policy\n";
+      const change = () => writeFile(policy, "# Concurrent policy\n");
+      await writeFile(policy, original);
+      if (path === "component") await mkdir(join(files.repository, path));
+      await using f = createPolicyClient(files, {
+        onRevision: when === "revision" ? change : undefined,
         stream: async function* (stage) {
-          if (stage === "policy")
-            await writeFile(policyPath, "# Concurrent policy\n");
+          if (stage === when) await change();
           yield* policyEvents(stage);
         },
       });
-      await mkdir(join(f.repository, "component"));
-      policyPath = join(f.repository, "SECURITY.md");
-      await writeFile(policyPath, "# Original policy\n");
-      await expect(
-        f.security.generatePolicy(f.repository, {
-          path: scope,
-          outputDir: f.outputDir,
-        }),
-      ).rejects.toThrow("changed after");
+      const inherited = path === "component";
+      await expect(f.generate({ path })).rejects.toThrow(
+        inherited
+          ? "inherited SECURITY.md changed after"
+          : "SECURITY.md changed after its contents were read",
+      );
+      expect(f.prompts[0]).toContain(original.trim());
+      const previous = join(f.outputDir, "previous-SECURITY.md");
+      expect(await readFile(previous, "utf8")).toBe(inherited ? "" : original);
       expect(f.threads).toHaveLength(3);
       expect((await readdir(f.outputDir)).sort()).toEqual([
         "SECURITY.md",
@@ -1247,14 +1346,15 @@ describe("CodexSecurity policy API", () => {
   });
 
   test("rejects Codex override aliases before policy runtime setup", async () => {
-    for (const codexOverrides of [
+    const cases: import("../src/config.js").JsonObject[] = [
       { "features.plugins": true },
       { features: { '"apps"': true } },
       {
         profile: "selected",
         profiles: { selected: { "features.apps": true } },
       },
-    ]) {
+    ];
+    for (const codexOverrides of cases) {
       await using f = await setup({
         config: { codexOverrides },
       });
@@ -1291,22 +1391,6 @@ describe("CodexSecurity policy API", () => {
     const manifest = await policyCheckpoint(f);
     expect(manifest["customPlugin"]).toBe(true);
     expect(manifest).not.toHaveProperty("pluginPath");
-  });
-
-  test("keeps knowledge-base context with private review artifacts and removes it afterward", async () => {
-    await using f = await setup();
-    const context = join(f.root, "architecture.md");
-    await writeFile(context, "The synthetic service is private.\n");
-    await f.generate({ knowledgeBasePaths: [context] });
-    const extracted = f.configuration().env?.["CODEX_SECURITY_KNOWLEDGE_BASE"];
-    expect(extracted).toBeDefined();
-    expect(dirname(extracted!)).toBe(f.outputDir);
-    expect(f.threads[0]!.additionalDirectories).toContain(extracted);
-    expect(
-      f.prompts.every((prompt) => prompt.includes(JSON.stringify(extracted))),
-    ).toBe(true);
-    await expect(readFile(extracted!)).rejects.toThrow();
-    expect(await readdir(f.repository)).toEqual([]);
   });
 
   test("keeps unknown cache writes scoped to their policy stage in telemetry", async () => {

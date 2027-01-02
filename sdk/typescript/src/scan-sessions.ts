@@ -1,4 +1,6 @@
-import { isAbsolute, join, relative, sep } from "node:path";
+import { join, sep } from "node:path";
+import { relativeWithin } from "./windows-path.js";
+import { regexes } from "zod/v4/core";
 import { isRecord } from "./record.js";
 
 export function sessionStartedAt(timestamp: unknown): number | null {
@@ -25,14 +27,7 @@ export function sessionOwnsTurn(
 }
 
 function uuid7Order(value: unknown): bigint | null {
-  if (
-    typeof value !== "string" ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(
-      value,
-    )
-  ) {
-    return null;
-  }
+  if (typeof value !== "string" || !regexes.uuid7.test(value)) return null;
   return BigInt(`0x${value.replaceAll("-", "")}`);
 }
 
@@ -56,19 +51,18 @@ export function isScanArtifactDirectory(
   scanDirectory: string,
   workingDirectory: string,
 ): boolean {
-  const artifacts = join(scanDirectory, "artifacts");
-  if (relative(artifacts, workingDirectory) === "") return true;
-
-  const deepDirectory = join(artifacts, "deep_discovery");
-  if (relative(deepDirectory, workingDirectory) === "") return true;
-
-  const workers = join(deepDirectory, "workers");
-  const directory = relative(workers, workingDirectory);
-  const components = directory.split(sep);
+  const local = relativeWithin(
+    join(scanDirectory, "artifacts"),
+    workingDirectory,
+  );
+  if (local === undefined) return false;
+  const path = process.platform === "win32" ? local.toLowerCase() : local;
+  if (path === "" || path === "deep_discovery") return true;
+  const parts = path.split(sep);
   return (
-    !isAbsolute(directory) &&
-    components.length === 2 &&
-    components[0] !== ".." &&
-    relative(join(workers, components[0]!, "output"), workingDirectory) === ""
+    parts.length === 4 &&
+    parts[0] === "deep_discovery" &&
+    parts[1] === "workers" &&
+    parts[3] === "output"
   );
 }

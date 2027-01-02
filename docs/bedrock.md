@@ -220,33 +220,32 @@ model="openai.gpt-daybreak-blue-5.6-sol"
 Create a tiny public-search fixture with a known publication-filter bypass:
 
 ```bash
-cat > "$qa_root/repository/app.py" <<'PY'
-import json
-import sqlite3
-from urllib.parse import parse_qs
+cat > "$qa_root/repository/app.mjs" <<'JS'
+import { createServer } from "node:http";
+import { DatabaseSync } from "node:sqlite";
 
+const db = new DatabaseSync(":memory:");
+db.exec(`
+  CREATE TABLE notes (title TEXT, published INTEGER);
+  INSERT INTO notes VALUES ('Public introduction', 1), ('Unpublished synthetic draft', 0);
+`);
 
-def application(environ, start_response):
-    term = parse_qs(environ.get("QUERY_STRING", "")).get("q", [""])[0]
-    with sqlite3.connect(":memory:") as database:
-        database.execute("CREATE TABLE notes (title TEXT, published INTEGER)")
-        database.executemany("INSERT INTO notes VALUES (?, ?)", [
-            ("Public introduction", 1), ("Unpublished synthetic draft", 0)
-        ])
-        query = f"SELECT title FROM notes WHERE published = 1 AND title LIKE '%{term}%'"
-        body = json.dumps(database.execute(query).fetchall()).encode()
-    start_response("200 OK", [("Content-Type", "application/json")])
-    return [body]
-PY
+createServer((request, response) => {
+  const term = new URL(request.url, "http://localhost").searchParams.get("q") ?? "";
+  const query = `SELECT title FROM notes WHERE published = 1 AND title LIKE '%${term}%'`;
+  response.setHeader("Content-Type", "application/json");
+  response.end(JSON.stringify(db.prepare(query).all()));
+}).listen(8080, "127.0.0.1");
+JS
 cat > "$qa_root/repository/README.md" <<'MD'
 # Public note search
 
-The WSGI application accepts an unauthenticated query parameter `q` and returns
+The Node.js application accepts an unauthenticated query parameter `q` and returns
 matching published note titles. Unpublished titles must never be returned.
-All records are synthetic; the application uses only Python's standard library.
+The application uses synthetic records and built-in Node.js modules.
 MD
 git -C "$qa_root/repository" init
-git -C "$qa_root/repository" add app.py README.md
+git -C "$qa_root/repository" add app.mjs README.md
 git -C "$qa_root/repository" -c user.name="Test Fixture" \
   -c user.email="fixture@example.test" -c commit.gpgsign=false \
   commit -m "Add synthetic search fixture"

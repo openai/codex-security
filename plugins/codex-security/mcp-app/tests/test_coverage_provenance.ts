@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { hash } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
 import {
@@ -76,7 +77,7 @@ for (const [history, acceptedWorkers, outcome] of [
   ["restored legacy reducer", 2, "no parent"],
 ] as const) {
   test(`each accepted worker owns its linked coverage through ${history} and ${outcome}`, async (t) => {
-    const { scanDir, coverage, workers, terminal } =
+    const { scanDir, scanId, runWorkbench, coverage, workers, terminal } =
       await publishCoverageFixture(
         t,
         [
@@ -162,6 +163,28 @@ for (const [history, acceptedWorkers, outcome] of [
       assert.equal(runtime.question.trim(), reason + " runtime?");
       assert.equal(runtime.followUpPrompt, " Check the settings. ");
       assert.deepEqual(runtime.provenance, notes);
+    }
+    if (outcome === "no parent") {
+      const checkpoint = JSON.stringify({
+        scanId,
+        complete: false,
+        findings: [],
+        reviewState: {
+          surfaces: [],
+          deferred: [],
+          openQuestions: ["Late review"],
+        },
+      });
+      await writeFile(
+        path.join(
+          workers[0].artifactDir,
+          "checkpoints",
+          hash("sha256", checkpoint) + ".json",
+        ),
+        checkpoint,
+      );
+      const { scan } = await runWorkbench(["get-scan", "--scan-id", scanId]);
+      assert.equal(scan.resultsRecoveryNeeded, true);
     }
   });
 }

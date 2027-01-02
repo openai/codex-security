@@ -20,9 +20,14 @@
   "mcpServers": "./.mcp.json",
   "codexSecurity": {
     "directDeepScanEngine": 1,
+    "findingUpdates": 1,
     "hostedScopeInventory": 1,
+    "scopeFileExclusions": 1,
     "scopedInventoryReceipt": 1,
+    "standardFindingUpdates": 1,
     "standardScanHandoff": 1,
+    "stoppedScanPhaseObservation": 1,
+    "workbenchCli": 1,
     "workerProviderSnapshot": 4
   },
   "interface": {

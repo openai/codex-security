@@ -1,16 +1,24 @@
 import { endorSarif } from "./support/endor-import-fixtures.js";
 import { snykJson } from "./support/snyk-import-fixtures.js";
 import { gzipSync } from "node:zlib";
-import { access, symlink, unlink, writeFile } from "node:fs/promises";
+import * as fs from "node:fs/promises";
+import { access, rename, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import { readVendorFindings } from "../src/wiz-findings.js";
+import {
+  listLocalExternalImports,
+  prepareNormalizedLocalImport,
+} from "../src/external-findings-local.js";
+import { runWorkbench } from "../src/runtime.js";
+import { readWizSelection } from "../src/wiz-findings.js";
 import {
   expectLookupCancellation,
   localFindingsFixture,
   localReportFixture,
 } from "./external-findings-local-helpers.js";
+import { importedAlert } from "./support/github-import-fixtures.js";
 
 const selection = {
   provider: "wiz",
@@ -75,14 +83,237 @@ test("cancels preparation while the source file read is pending", async () => {
   await f.writeJson([packageRecord]);
   const controller = new AbortController();
   await expectLookupCancellation("readFile", f.file, controller, () =>
-    prepareLocalExternalImport(
-      f.file,
-      { ...selection, repository: f.repository },
-      { environment: f.environment, signal: controller.signal },
-    ),
+    f.prepare({ signal: controller.signal }),
   );
   await absent(f.stateDirectory);
 });
+
+test("a deferred import rechecks the previewed checkout before storing findings", async () => {
+  await using f = await report();
+  await using other = await report();
+  await f.writeJson([packageRecord]);
+  const prepared = await f.prepare();
+  const normalized = await prepareNormalizedLocalImport(
+    { read: 1, findings: prepared.preview.findings, excluded: [] },
+    { ...selection, repository: f.repository },
+    { environment: f.environment },
+  );
+  const original = join(f.root, "original");
+  await rename(f.repository, original);
+  await expect(prepared.import()).rejects.toThrow("Repository path changed");
+  await rename(other.repository, f.repository);
+  for (const pending of [prepared, normalized])
+    await expect(pending.import()).rejects.toThrow("Repository path changed");
+  await absent(f.stateDirectory);
+  await rename(f.repository, other.repository);
+  await rename(original, f.repository);
+  expect((await prepared.import()).counts.created).toBe(1);
+});
+
+test("a deferred GitHub import rechecks effective remotes and Git metadata", async () => {
+  const remote = "https://github.com/example/project";
+  await using f = await localReportFixture(
+    "alerts.json",
+    { provider: "github", sourceKey: "example/project" },
+    { remote },
+  );
+  await using other = await localFindingsFixture({ remote });
+  await f.writeJson([importedAlert()]);
+  const prepared = await f.prepare();
+  const normalized = await f.prepareNormalized(prepared.preview);
+  const redirected = "https://other.example.test/example/project";
+  for (const pending of [prepared, normalized])
+    pending.preview.findings[0]!.evidence.details!.repository!.url = redirected;
+
+  f.git("remote", "set-url", "origin", redirected);
+  for (const pending of [prepared, normalized])
+    await expect(pending.import()).rejects.toThrow(
+      "does not match a configured remote",
+    );
+  f.git("remote", "remove", "origin");
+  await expect(prepared.import()).rejects.toThrow("remotes changed");
+  f.git("remote", "add", "origin", remote);
+  const marker = join(f.repository, ".git");
+  const original = join(f.root, "original.git");
+  await rename(marker, original);
+  await rename(join(other.repository, ".git"), marker);
+  await expect(prepared.import()).rejects.toThrow("Repository path changed");
+  await absent(f.stateDirectory);
+  await rename(marker, join(other.repository, ".git"));
+  await rename(original, marker);
+  expect((await prepared.import()).counts.created).toBe(1);
+  expect((await f.read())[0]?.evidence.details?.repository?.url).toBe(remote);
+});
+
+test.each(["directory", "metadata", "origin", "late origin"] as const)(
+  "a checkout %s change after workbench dispatch leaves no findings or import history",
+  async (change) => {
+    const remote = "https://github.com/example/project";
+    const source = {
+      provider: "github",
+      sourceKey: "example/project",
+    } as const;
+    await using f = await localReportFixture("alerts.json", source, { remote });
+    await using other = await localFindingsFixture({ remote });
+    const alert = importedAlert();
+    await f.writeJson([alert]);
+    const { repository, environment } = f;
+    const setOrigin = (url: string) =>
+      f.git("remote", "set-url", "origin", url);
+    async function swapCheckout() {
+      async function swap(first: string, second: string) {
+        const temporary = join(f.root, "swap");
+        await rename(first, temporary);
+        await rename(second, first);
+        await rename(temporary, second);
+      }
+      // When changing just the directory, put each .git back at its original path.
+      if (change === "directory") await swap(repository, other.repository);
+      await swap(join(repository, ".git"), join(other.repository, ".git"));
+    }
+    let switched = false;
+    const prepared = await prepareLocalExternalImport(
+      f.file,
+      { ...source, repository },
+      {
+        environment,
+        runWorkbench: async (options, args, payload) => {
+          if (!switched && change !== "metadata") {
+            // The helper has written the rows and is waiting for commit approval.
+            const verify = options.verifyImport!;
+            options.verifyImport = async () => {
+              using writer = new DatabaseSync(
+                join(f.stateDirectory, "workbench.sqlite3"),
+              );
+              expect(() => writer.exec("BEGIN IMMEDIATE")).toThrow(/locked/i);
+              if (change === "origin")
+                setOrigin("https://other.example.test/example/project");
+              switched = true;
+              await verify();
+              // Change the directory while the helper waits for the reply,
+              // even after the parent finished its last check.
+              if (change === "directory") await swapCheckout();
+              if (change === "late origin")
+                setOrigin("https://other.example.test/example/project");
+            };
+          } else if (!switched) {
+            await swapCheckout();
+            switched = true;
+          }
+          return runWorkbench(options, args, payload);
+        },
+      },
+    );
+    await expect(prepared.import()).rejects.toThrow(
+      /Repository path changed|does not match a configured remote|checkout changed/i,
+    );
+    expect(switched).toBe(true);
+    expect(await f.read()).toEqual([]);
+    expect(
+      await listLocalExternalImports({ repository }, { environment }),
+    ).toEqual([]);
+
+    if (change === "origin" || change === "late origin") setOrigin(remote);
+    else await swapCheckout();
+    const saved = await prepared.import();
+    expect(saved.counts.created).toBe(1);
+    expect(saved.findings[0]).toMatchObject({
+      repository,
+      evidence: { url: alert.url },
+    });
+    expect((await prepared.import()).counts.unchanged).toBe(1);
+    expect(await f.read()).toEqual(saved.findings);
+  },
+);
+
+test("a recreated directory cannot reuse the previewed checkout's inode", async () => {
+  await using f = await report();
+  await f.writeJson([packageRecord]);
+  const prepared = await f.prepare();
+  const before = await fs.stat(f.repository, { bigint: true });
+  const original = join(f.root, "previous");
+  await rename(f.repository, original);
+  await fs.mkdir(f.repository);
+  await rename(join(original, ".git"), join(f.repository, ".git"));
+  // Model immediate inode reuse without depending on the filesystem allocator.
+  const stat = fs.stat;
+  using _stat = spyOn(fs, "stat").mockImplementation((async (
+    ...args: Parameters<typeof stat>
+  ) => {
+    const result = await stat(...args);
+    if (args[0] === f.repository && args[1]?.bigint)
+      Object.defineProperties(result, {
+        ino: { value: before.ino },
+        birthtimeNs: { value: before.birthtimeNs + 1n },
+      });
+    return result;
+  }) as typeof stat);
+  await expect(prepared.import()).rejects.toThrow("Repository path changed");
+  await absent(f.stateDirectory);
+});
+
+test("local file preparation captures the state directory before reading", async () => {
+  await using f = await report();
+  await f.writeJson([packageRecord]);
+  const environment = { ...f.environment };
+  const pending = prepareLocalExternalImport(
+    f.file,
+    { ...selection, repository: f.repository },
+    { environment },
+  );
+  environment.CODEX_SECURITY_STATE_DIR = join(f.root, "other-state");
+  expect((await (await pending).import()).counts.created).toBe(1);
+  expect(await f.read()).toHaveLength(1);
+  await absent(environment.CODEX_SECURITY_STATE_DIR);
+});
+
+test("a deferred import refuses a redirected state directory link", async () => {
+  await using f = await report();
+  await f.writeJson([packageRecord]);
+  const other = join(f.root, "other");
+  const link = join(f.root, "selected-state");
+  const type = process.platform === "win32" ? "junction" : "dir";
+  for (const path of [f.stateDirectory, other])
+    await fs.mkdir(path, { mode: 0o700 });
+  await symlink(f.stateDirectory, link, type);
+  const prepared = await prepareLocalExternalImport(
+    f.file,
+    { ...selection, repository: f.repository },
+    { environment: { ...f.environment, CODEX_SECURITY_STATE_DIR: link } },
+  );
+  await unlink(link);
+  await symlink(other, link, type);
+  await expect(prepared.import()).rejects.toThrow("state directory changed");
+  expect(await fs.readdir(other)).toEqual([]);
+  expect(await fs.readdir(f.stateDirectory)).toEqual([]);
+  await unlink(link);
+  await symlink(f.stateDirectory, link, type);
+  expect((await prepared.import()).counts.created).toBe(1);
+});
+
+test.skipIf(process.platform !== "linux")(
+  "state aliases preserve distinct POSIX paths that display as U+FFFD",
+  async () => {
+    await using f = await report();
+    await f.writeJson([packageRecord]);
+    const raw = (byte: number) =>
+      Buffer.concat([Buffer.from(f.root + "/"), Buffer.from([byte])]);
+    const sibling = join(f.root, "\ufffd");
+    for (const directory of [raw(0xfe), raw(0xff), sibling])
+      await fs.mkdir(directory, { mode: 0o700 });
+    await symlink(raw(0xfe), f.stateDirectory);
+    const prepared = await f.prepare();
+    await unlink(f.stateDirectory);
+    await symlink(raw(0xff), f.stateDirectory);
+    await expect(prepared.import()).rejects.toThrow("state directory changed");
+    await unlink(f.stateDirectory);
+    await symlink(raw(0xfe), f.stateDirectory);
+    expect((await prepared.import()).counts.created).toBe(1);
+    expect(await f.read()).toHaveLength(1);
+    expect(await fs.readdir(raw(0xff))).toEqual([]);
+    expect(await fs.readdir(sibling)).toEqual([]);
+  },
+);
 
 test("rejects a repository link that changes after the scanner findings are read", async () => {
   await using fixture = await localFindingsFixture();
@@ -146,8 +377,8 @@ test.each([
     else {
       await f.writeJson([record]);
       if (format === "normalized gzip") {
-        const { findings } = await readVendorFindings(f.file, "local");
-        await writeFile(f.file, gzipSync(JSON.stringify(findings[0])));
+        const { findings: parsed } = await readWizSelection(f.file, "local");
+        await writeFile(f.file, gzipSync(JSON.stringify(parsed.findings[0])));
       }
     }
     const prepared = await f.prepare();

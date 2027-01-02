@@ -10,10 +10,7 @@ import {
 } from "./semgrep-guardian-findings.js";
 import { parseHostedScannerJson } from "./hosted-scanner-http.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
-import {
-  cloudRepositoryUrlKey,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
+import { cloudRepositoryUrlKey } from "./external-import-contract.js";
 import type {
   ExternalFindings,
   ExternalSourceRepository,
@@ -29,8 +26,10 @@ import {
   weaknessIds,
 } from "./native-json-findings.js";
 import {
+  normalizeScannerFindings,
   acceptedSarifSuppression,
   array,
+  directSarifArtifactPath,
   normalizeRecords,
   optionalArray,
   readScannerJson,
@@ -42,6 +41,7 @@ import {
   resolveSarifResult,
   text,
 } from "./scanner-import.js";
+import { SHORT_CLI_NAME } from "./version.js";
 
 export interface SemgrepImportOptions {
   /** Independent source references from the SDK reader. */
@@ -52,22 +52,6 @@ export interface SemgrepImportOptions {
 
 function sourceRepository(options: Partial<SemgrepImportOptions>): string {
   return sourceRepositoryUrl(options?.sourceRepositoryUrl, "Semgrep");
-}
-
-const severityLevels = new Map([
-  ["CRITICAL", "critical"],
-  ["HIGH", "high"],
-  ["MEDIUM", "medium"],
-  ["LOW", "low"],
-  ["ERROR", "high"],
-  ["WARNING", "medium"],
-  ["INFO", "low"],
-]);
-
-function severity(value: unknown): string {
-  return typeof value === "string"
-    ? (severityLevels.get(value) ?? "unknown")
-    : "unknown";
 }
 
 function identity(
@@ -106,26 +90,6 @@ function jsonIdentity(value: unknown): string {
   );
 }
 
-function sarifArtifactUri(
-  artifact: Record<string, unknown>,
-  runContext: Record<string, unknown>,
-): string | null {
-  const base = artifact["uriBaseId"];
-  // Native Semgrep uses %SRCROOT% without defining a base. Keep other references raw.
-  if (
-    artifact["index"] !== undefined ||
-    (base !== undefined &&
-      (base !== "%SRCROOT%" ||
-        record(runContext["originalUriBaseIds"] ?? {}, "SARIF URI bases")[
-          base
-        ] !== undefined))
-  )
-    return null;
-  const uri = requiredText(artifact["uri"], "Semgrep artifact URI");
-  // Semgrep's native formatter copies filesystem paths without URI encoding.
-  return base === "%SRCROOT%" ? uri : decodeURIComponent(uri);
-}
-
 function primarySarifLocation(result: Record<string, unknown>) {
   const locations = array(result["locations"] ?? [], "Semgrep locations");
   if (locations.length !== 1)
@@ -148,7 +112,7 @@ function sarifIdentity(
   );
   if (supplied) return stableId("semgrep", [supplied]);
   const { physical, artifact } = primarySarifLocation(result);
-  const uri = sarifArtifactUri(artifact, runContext);
+  const uri = directSarifArtifactPath(artifact, runContext);
   if (uri === null)
     throw new Error(
       "Cannot derive a Semgrep CE identity from an indexed or unresolved base-relative artifact URI.",
@@ -182,7 +146,7 @@ export function normalizeSemgrepFindings(
   }
   if (document["format"] === "semgrep-platform-findings/v1")
     throw new Error(
-      "This Semgrep Platform export uses the retired v1 format. Recollect the findings with cs import semgrep.",
+      `This Semgrep Platform export uses the retired v1 format. Recollect the findings with ${SHORT_CLI_NAME} import semgrep.`,
     );
   if (isSemgrepPlatformFormat(document["format"])) {
     return normalizeSemgrepPlatformFindings(
@@ -199,11 +163,6 @@ export function normalizeSemgrepFindings(
       target,
     );
   return normalizeSemgrepJson(document, options, target);
-}
-
-function semgrepLocation(raw: string) {
-  // Semgrep retains the scanner's path spelling after validation.
-  return nativeResultPath(raw) === null ? null : raw;
 }
 
 function normalizeSemgrepJson(
@@ -230,16 +189,11 @@ function normalizeSemgrepJson(
   return normalizeRecords(
     rows,
     (value) =>
-      projectNativeJsonResult(
-        parseNativeJsonResult(value, "Semgrep", semgrepLocation),
-        {
-          origin: "Semgrep",
-          repositoryUrl,
-          severity,
-          sourceData: (result) => structuredClone({ report: context, result }),
-          target,
-        },
-      ).evidence,
+      projectNativeJsonResult(parseNativeJsonResult(value, "Semgrep"), {
+        repositoryUrl,
+        sourceData: (result) => structuredClone({ report: context, result }),
+        target,
+      }).evidence,
     jsonIdentity,
     target,
   );
@@ -269,7 +223,7 @@ export function normalizeSemgrepSarif(
     if (!isSemgrepSarifDriver(requiredText(driver["name"], "SARIF producer")))
       throw new Error("Expected a Semgrep SARIF producer.");
   });
-  return normalizeRecords(
+  return normalizeScannerFindings(
     entries,
     ({ result: value, context }) => {
       const result = record(value, "Semgrep result");
@@ -286,7 +240,7 @@ export function normalizeSemgrepSarif(
         );
       const { ruleId, rule, sourceData } = resolveSarifResult(context, result);
       const { physical, artifact } = primarySarifLocation(result);
-      const rawPath = sarifArtifactUri(artifact, context.runContext);
+      const rawPath = directSarifArtifactPath(artifact, context.runContext);
       const region = record(physical["region"], "Semgrep region");
       const line = position(region["startLine"], "Start line");
       const column = position(region["startColumn"] ?? 1, "Start column");
@@ -315,39 +269,37 @@ export function normalizeSemgrepSarif(
         typeof artifact["uri"] === "string" &&
         /^[a-z][a-z\d+.-]*:/iu.test(artifact["uri"]);
       const path =
-        rawPath === null || absoluteUri ? null : semgrepLocation(rawPath);
-      return validateExternalEvidence(
-        {
-          title: ruleId,
-          description:
-            text(message["markdown"]) ??
-            messageText(message["text"], "Semgrep"),
-          severity: mappedSeverity,
-          locations: path ? [{ path, line }] : [],
-          details: {
-            kind: "sast",
-            repository: { url: repositoryUrl },
-            scanner_origin: "Semgrep",
-            rule: { id: ruleId },
-            weakness_ids: weaknessIds(
-              record(rule?.["properties"] ?? {}, "Rule properties")["tags"],
+        rawPath === null || absoluteUri
+          ? null
+          : nativeResultPath(rawPath, "Semgrep");
+      return {
+        title: ruleId,
+        description:
+          text(message["markdown"]) ?? messageText(message["text"], "Semgrep"),
+        severity: mappedSeverity,
+        locations: path ? [{ path, line }] : [],
+        details: {
+          kind: "sast",
+          repository: { url: repositoryUrl },
+          scanner_origin: "Semgrep",
+          rule: { id: ruleId },
+          weakness_ids: weaknessIds(
+            record(rule?.["properties"] ?? {}, "Rule properties")["tags"],
+          ),
+          code: {
+            end_line: path ? endLine : null,
+            snippet: ungatedText(
+              record(region["snippet"] ?? {}, "Snippet")["text"],
             ),
-            code: {
-              end_line: path ? endLine : null,
-              snippet: ungatedText(
-                record(region["snippet"] ?? {}, "Snippet")["text"],
-              ),
-            },
-            source_status:
-              Array.isArray(result["suppressions"]) &&
-              result["suppressions"].some(acceptedSarifSuppression)
-                ? "suppressed"
-                : null,
           },
-          source_data: sourceData(),
+          source_status:
+            Array.isArray(result["suppressions"]) &&
+            result["suppressions"].some(acceptedSarifSuppression)
+              ? "suppressed"
+              : null,
         },
-        target,
-      );
+        source_data: sourceData(),
+      };
     },
     ({ result, context }) => sarifIdentity(result, context.runContext),
     target,

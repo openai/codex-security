@@ -12,7 +12,6 @@ import {
   realpath,
   rm,
   stat,
-  symlink,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
@@ -33,18 +32,18 @@ import {
   assertWorkerPermissionProfile,
 } from "./deep_scan_executor_fixture.ts";
 import { applicationRoot, buildServer } from "./build-server.ts";
+import { importPluginSource } from "./import-module.ts";
 import { readFixtureCoverage } from "./deep_scan_coverage_fixture.ts";
 import { readOnlyParentSandboxState } from "./sandbox-state.ts";
 import { finding } from "./scan-draft-fixture.ts";
 import { jsonLineInputSource } from "./support/json-line-input-source.ts";
 import { jsonLines, readJson } from "./support/json.ts";
-import { fixturePython } from "./support/python.ts";
 import { startRpcServer } from "./support/rpc-server.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 const sdk = path.resolve(applicationRoot, "../../../sdk/typescript");
 const pluginRoot = await realpath(path.join(sdk, "_bundled_plugin"));
-const workbenchPath = path.join(pluginRoot, "scripts", "workbench_db.py");
+const workbenchPath = path.join(pluginRoot, "scripts", "workbench_db.mjs");
 const serverBundle =
   process.platform === "win32"
     ? undefined
@@ -57,11 +56,15 @@ const serverBundle =
           },
         })
       ).outputFiles![0].contents;
+const { dispatchWorkbench } = await importPluginSource(
+  "src/workbench/commands.ts",
+);
 const exec = promisify(execFile);
 const threadId = "stdio-owner";
-// One lifecycle step can include several Python helpers and native subprocesses.
+// One lifecycle step can include several helper subprocesses.
 const lifecycleTimeoutMs = 60_000;
 const startTool = "start_codex_security_deep_scan";
+const contextTool = "get_codex_security_scan_context";
 const cancelTool = "cancel_codex_security_scan";
 const turnMetadata = "x-codex-turn-metadata";
 const sandboxMetadata = "codex/sandbox-state-meta";
@@ -135,8 +138,13 @@ function refusalEvent(turnId: string) {
 async function interruptDiscovery(fixture: Fixture) {
   const first = await fixture.connect();
   const { scanId } = await first.start({ targetPath: fixture.targetPath });
-  await fixture.workers(1);
+  const [worker] = await fixture.workers(1);
   await first.rpc.stop();
+  assert.throws(() => process.kill(worker.pid, 0), { code: "ESRCH" });
+  assert.equal(
+    (await fixture.scan(scanId)).progress.independentReviews.active,
+    0,
+  );
   await expireCoordinator(fixture, scanId);
   return scanId;
 }
@@ -174,6 +182,7 @@ for (const restart of [false, true])
       const state = await fixture.deep(scanId);
       assert.equal(state.status, "failed");
       assert.equal(state.error, refusal);
+      await server.checkDiscoveryContext({ scanId }, "failed");
       assert.ok(
         state.workers.every(
           (w: PersistedDeepScanWorker) =>
@@ -403,7 +412,7 @@ lifecycle(
       { code: "ENOENT" },
     );
     await server.success("update_codex_security_scan_progress", {
-      scanId,
+      scanId: scanId.toUpperCase(),
       phase: "discovery",
       reviewItemsTotal: 6,
       reviewItemsCompleted: 0,
@@ -415,7 +424,7 @@ lifecycle(
     server.detach(id);
     const waiters = [
       server.send(startTool, request),
-      server.send(startTool, { scanId }),
+      server.send(startTool, { scanId: scanId.toUpperCase() }),
     ];
     await waitFor(
       "both callers to rejoin after removing their config",
@@ -455,6 +464,7 @@ lifecycle(
     );
     const stopped = await fixture.deep(scanId);
     assert.equal(stopped.status, "canceled");
+    await server.checkDiscoveryContext({ scanId }, "canceled");
     assert.equal(stopped.cancelRequested, true);
     assert.deepEqual(
       stopped.workers.map((w: PersistedDeepScanWorker) => [w.kind, w.status]),
@@ -508,7 +518,10 @@ lifecycle(
     assert.equal(server.rpc.response(id), undefined);
     process.kill(worker.pid, 0);
     const message = "fixture unrecoverable failure\0source";
-    await server.success("fail_codex_security_scan", { scanId, message });
+    await server.success("fail_codex_security_scan", {
+      scanId: scanId.toUpperCase(),
+      message,
+    });
     const response = await server.rpc.waitForResponse(id);
     assert.equal(response.result?.structuredContent, undefined);
     assert.match(toolError(response), /fixture unrecoverable failure/);
@@ -516,10 +529,7 @@ lifecycle(
       toolError(response),
       /no successful discovery manifest was returned/,
     );
-    const { scan } = await server.success("get_codex_security_scan_context", {
-      scanId,
-    });
-    assert.equal(scan.progress.status, "failed");
+    await server.checkDiscoveryContext({ scanId }, "failed");
     await fixture.exited(worker.pid);
     await waitFor("failure cleanup", () =>
       server
@@ -541,15 +551,9 @@ lifecycle(
 );
 
 lifecycle(
-  "a restarted host reuses the completed review and seals after its caller detaches",
+  "a host restarted after SIGTERM reuses the completed review and seals after its caller detaches",
   async (fixture) => {
-    for (const dir of [
-      "scripts",
-      "references",
-      "schemas",
-      "shared",
-      ".codex-plugin",
-    ])
+    for (const dir of ["scripts", "references", "schemas", ".codex-plugin"])
       await cp(path.join(pluginRoot, dir), path.join(fixture.installed, dir), {
         recursive: true,
       });
@@ -582,7 +586,7 @@ lifecycle(
       reasoning_effort: "future_reasoning_effort_exampleAB-resumed",
     };
     await fixture.workerMode("complete-first");
-    await first.start(resume, {
+    const pending = await first.start(resume, {
       [turnMetadata]: before,
       "codex/turn-service-tier": "default",
     });
@@ -600,15 +604,31 @@ lifecycle(
     const draft = await readJson(completed.resultManifestPath);
     assert.equal(draft.scanId, scanId);
     assert.deepEqual(draft.findings, []);
+
+    first.detach(pending.id);
+    const snapshot = await first.checkDiscoveryContext(resume, "running");
+    assert.match(snapshot.content[0].text, /handoffClaimToken/);
+    assert.ok(!JSON.stringify(snapshot).includes(handoffClaimToken));
+    const rejoined = first.send(startTool, resume, { [turnMetadata]: before });
+    await waitFor("rejoin with the original handoff", () =>
+      first.events("coordinator_joined").some((e) => e.scanId === scanId),
+    );
+    assert.equal(first.rpc.response(rejoined), undefined);
+    assert.equal((await fixture.starts()).length, launches.length);
+
     // Another client replaces the shared install during discovery.
     await writeFile(
-      path.join(fixture.installed, "scripts/workbench_db.py"),
-      'raise RuntimeError("helper replaced during scan")\n',
+      path.join(fixture.installed, "scripts/workbench_db.mjs"),
+      'throw new Error("helper replaced during scan")\n',
     );
     for (const dir of ["references", "schemas"])
       await rm(path.join(fixture.installed, dir), { recursive: true });
-    await first.rpc.stop();
-    assert.throws(() => process.kill(first.rpc.pid!, 0), /ESRCH/);
+    const { pid } = launches[1];
+    process.kill(first.rpc.pid!, "SIGTERM");
+    await fixture.exited(pid);
+    await waitFor("SIGTERM exit", () => first.rpc.exitCode() !== null);
+    assert.equal(first.rpc.exitCode(), 143);
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
     const paused = await fixture.scan(scanId);
     assert.equal(paused.progress.status, "running");
     assert.equal(paused.progress.phase, "discovery");
@@ -705,7 +725,7 @@ lifecycle(
     const calls = await fixture.helpers();
     for (const name of ["get-scan", "write-scan-draft", "complete-scan"])
       assert.ok(calls.some((c) => c.command === name));
-    assertHelperLaunches(calls, ["-B", "-c"]);
+    assertHelperLaunches(calls);
     const workers = await fixture.starts();
     assert.equal(workers.length, 3);
     assert.equal(
@@ -719,25 +739,6 @@ lifecycle(
       assert.deepEqual(worker.context.includePaths, ["."]);
       assertConfigOverrides(worker.argv, { service_tier: "default" });
     }
-  },
-);
-
-lifecycle(
-  "SIGTERM stops the active worker and leaves the scan resumable",
-  async (fixture) => {
-    await fixture.workerMode("wait");
-    const { rpc, start } = await fixture.connect();
-    const { scanId } = await start({ targetPath: fixture.targetPath });
-    const [worker] = await fixture.workers(1);
-    process.kill(rpc.pid!, "SIGTERM");
-    await fixture.exited(worker.pid);
-    await waitFor("SIGTERM exit", () => rpc.exitCode() !== null);
-    assert.equal(rpc.exitCode(), 143);
-    assert.throws(() => process.kill(worker.pid, 0), /ESRCH/);
-    const scan = await fixture.scan(scanId);
-    assert.equal(scan.progress.status, "running");
-    assert.equal(scan.progress.independentReviews.active, 0);
-    assert.equal(scan.reportAvailable, false);
   },
 );
 
@@ -851,7 +852,7 @@ lifecycle(
     const pending = await fixture.scan(retryId);
     assert.equal(pending.progress.status, "running");
     assert.equal(pending.reportAvailable, false);
-    const beforeRetry = (await fixture.starts()).length;
+    assert.equal((await fixture.starts()).length, 2);
     await writeFile(
       path.join(targetPath, "fixture.py"),
       "# target changed after failure\n",
@@ -861,7 +862,7 @@ lifecycle(
     assert.equal(retry.completion.scan.progress.status, "complete");
     assert.equal(retry.completion.scan.reportAvailable, true);
     assert.equal(retry.reportPath, path.join(retry.scanDir, "report.md"));
-    assert.equal((await fixture.starts()).length, beforeRetry);
+    assert.equal((await fixture.starts()).length, 2);
   },
 );
 
@@ -912,13 +913,7 @@ lifecycle(
     assert.equal(code, 0, stderr);
     assert.ok(verbose.events.includes("discovery_accepted"));
     assert.ok(verbose.events.includes("coordinator_terminal"));
-    assertHelperLaunches(await fixture.helpers(), [
-      "-I",
-      "-X",
-      "utf8",
-      "-B",
-      "-c",
-    ]);
+    assertHelperLaunches(await fixture.helpers());
     const manifestPath = path.join(scanDir, "scan-manifest.json");
     assert.deepEqual(JSON.parse(stdout), { scanId, manifestPath });
     const workers = await fixture.starts();
@@ -968,7 +963,12 @@ lifecycle(
     ]);
     assert.ok(recovered.scan.warnings.includes(warning));
     const { scan } = await readJson(manifestPath);
-    assert.equal(scan.status, "completed");
+    assert.equal(scan.status, "failed");
+    assert.ok(
+      scan.scope.limitations.some((s: string) => s.includes("cost limit")),
+    );
+    const sarif = await readJson(path.join(scanDir, "exports/results.sarif"));
+    assert.equal(sarif.runs[0].invocations[0].executionSuccessful, false);
     assert.ok(scan.artifacts.length);
     assert.deepEqual(scan.scope.includePaths, paths);
     assert.ok(await readFile(report, "utf8"));
@@ -1023,7 +1023,7 @@ async function createFixture(t: TestContext) {
   const codexHome = at("codex [home]");
   const stateDir = at("state]");
   const scanRoot = at("scans ");
-  const python = at("python-wrapper ");
+  const preload = at("observe-helper.mjs");
   const codex = at("codex.mjs");
   const installed = path.join(codexHome, "plugins", "installed");
   const serverPath = path.join(installed, "mcp", "server.cjs");
@@ -1042,9 +1042,7 @@ async function createFixture(t: TestContext) {
     CODEX_SECURITY_PLUGIN_ROOT: pluginRoot,
     CODEX_SECURITY_SCAN_ROOT: scanRoot,
     CODEX_SECURITY_STATE_DIR: stateDir,
-    PYTHON: python,
-    CODEX_SECURITY_PYTHON_COMMAND: python,
-    REAL_PYTHON: fixturePython,
+    NODE_OPTIONS: "--import=" + pathToFileURL(preload).href,
     FAKE_CODEX_CONTROL: at("worker-mode"),
     FAKE_CODEX_START_LOG: at("workers.jsonl"),
     FAKE_CODEX_EXIT_LOG: at("exits.jsonl"),
@@ -1057,7 +1055,7 @@ async function createFixture(t: TestContext) {
   const helpers = () => readLogLines(env.FAKE_WORKBENCH_LAUNCH_LOG);
   const failNext = (op: string) => writeFile(env.FAKE_WORKBENCH_FAILURE, op);
   await mkdir(targetPath);
-  await writeFile(at("target", "fixture.py"), "print('fixture')\n");
+  await writeFile(at("target", "fixture.py"), "console.log('fixture');\n");
   await mkdir(path.join(codexHome, "codex-security"), { recursive: true });
   await writeFile(
     path.join(codexHome, "codex-security/config.toml"),
@@ -1065,8 +1063,7 @@ async function createFixture(t: TestContext) {
   );
   await writeFile(env.CODEX_SECURITY_CONFIG_PATH, runtimeConfig);
   await writeFakeCodex(codex);
-  await writePythonWrapper(python + ".mjs");
-  await symlink(python + ".mjs", python);
+  await writeHelperObserver(preload);
   await workerMode("complete");
   await mkdir(path.dirname(serverPath), { recursive: true });
   await writeFile(serverPath, serverBundle!);
@@ -1086,7 +1083,7 @@ async function createFixture(t: TestContext) {
   }
 
   async function workbench(args: string[], input?: object) {
-    const command = exec(fixturePython, [workbenchPath, ...args], {
+    const command = exec(process.execPath, [workbenchPath, ...args], {
       cwd: pluginRoot,
       env,
       timeout: 30_000,
@@ -1095,18 +1092,11 @@ async function createFixture(t: TestContext) {
     command.child.stdin!.end(JSON.stringify(input));
     return JSON.parse((await command).stdout);
   }
-  const scan = async (id: string) =>
-    (await workbench(["get-scan", "--scan-id", id])).scan;
-  const deep = async (id: string) =>
-    (
-      await workbench([
-        "get-deep-scan",
-        "--scan-id",
-        id,
-        "--thread-id",
-        threadId,
-      ])
-    ).deepScan;
+  const scan = async (scanId: string) =>
+    (await dispatchWorkbench("get-scan", stateDir, { scanId })).scan;
+  const deep = async (scanId: string) =>
+    (await dispatchWorkbench("get-deep-scan", stateDir, { scanId, threadId }))
+      .deepScan;
   const workers = (count: number) =>
     waitFor("worker launches", async () => {
       const records = await starts();
@@ -1143,7 +1133,6 @@ async function createFixture(t: TestContext) {
     stateDir,
     codexHome,
     credentialHome,
-    python,
     sandbox,
     projectConfigPath,
     targetPath,
@@ -1178,6 +1167,17 @@ async function initializeServer(
     assertNoError(answer);
     return answer.result.structuredContent;
   }
+  async function checkDiscoveryContext(
+    identity: { scanId: string; handoffClaimToken?: string },
+    status: string,
+  ) {
+    const reply = await call(contextTool, identity);
+    assertNoError(reply);
+    const { content, structuredContent } = reply.result;
+    assert.equal(structuredContent.scan.progress.status, status);
+    assert.equal(content[0].text.includes(startTool), status === "running");
+    return reply.result;
+  }
   const detach = (requestId: number) =>
     rpc.notify("notifications/cancelled", { requestId });
   const events = (name: string) =>
@@ -1202,6 +1202,7 @@ async function initializeServer(
     send,
     call,
     success,
+    checkDiscoveryContext,
     detach,
     events,
     start,
@@ -1296,12 +1297,11 @@ async function registerCli(fixture: Fixture, paths: string[] = []) {
 
 function assertHelperLaunches(
   calls: { flags: string[]; script: string; cwd: string }[],
-  flags: string[],
 ) {
   assert.ok(calls.length);
   for (const call of calls) {
-    assert.deepEqual(call.flags, flags);
-    assert.equal(call.script, workbenchPath);
+    assert.deepEqual(call.flags, ["--disable-warning=ExperimentalWarning"]);
+    assert.equal(call.script, path.join(pluginRoot, "mcp", "helpers.mjs"));
     assert.equal(call.cwd, pluginRoot);
   }
 }
@@ -1334,8 +1334,6 @@ function checkWorker(
     model_reasoning_effort: effort,
     model_reasoning_summary: "none",
     "mcp_servers.cs_artifacts.env.CODEX_SECURITY_PLUGIN_ROOT": pluginRoot,
-    "mcp_servers.cs_artifacts.env.CODEX_SECURITY_PYTHON_COMMAND":
-      fixture.python,
   });
   assert.ok(context.workerLabel);
   assert.equal(context.pluginRoot, pluginRoot);
@@ -1405,6 +1403,8 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
         result = { thread: { id: message.params.threadId, path: path.join(process.env.CODEX_HOME, message.params.threadId + '.jsonl') } };
       } else if (message.method === 'config/read') {
         result = { config: { default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: workerProfile } }, origins: {}, layers: null };
+      } else if (message.method === 'configRequirements/read') {
+        result = { requirements: null };
       } else if (message.method === 'permissionProfile/list') {
         result = { data: [{ id: 'codex_security_deep_scan_worker', description: null, allowed: true }], nextCursor: null };
       } else if (message.method === 'mcpServerStatus/list') {
@@ -1470,32 +1470,31 @@ setInterval(() => {}, 1000);
   await chmod(executablePath, 0o755);
 }
 
-async function writePythonWrapper(executablePath: string) {
+async function writeHelperObserver(executablePath: string) {
   await writeFile(
     executablePath,
-    `#!/usr/bin/env node
-import { appendFileSync, existsSync, readFileSync, unlinkSync } from "node:fs";
-import { spawnSync } from "node:child_process";
-const args = process.argv.slice(2);
-const input = Buffer.concat(await process.stdin.toArray());
-const workbenchArgs = args.at(-1).endsWith('workbench_db.py')
-  ? JSON.parse(input.subarray(0, input.indexOf(10)).toString('utf8'))
-  : [];
-if (workbenchArgs.length) {
-  const command = workbenchArgs[0];
-  const launch = { command, flags: args.slice(0, -2), script: args.at(-1), cwd: process.cwd() };
-  appendFileSync(process.env.FAKE_WORKBENCH_LAUNCH_LOG, JSON.stringify(launch) + '\\n');
-  const control = process.env.FAKE_WORKBENCH_FAILURE;
-  if (existsSync(control) && readFileSync(control, 'utf8') === command) {
-    unlinkSync(control);
-    console.error('injected ' + command + ' failure');
-    process.exit(1);
-  }
+    `
+import fs from "node:fs";
+import {syncBuiltinESMExports} from "node:module";
+if(process.argv[1]?.endsWith("/mcp/helpers.mjs")){
+  const original=fs.readFileSync;
+  fs.readFileSync=(file,...options)=>{
+    const bytes=original(file,...options);
+    if(file===0){
+      const command=process.argv[2]==="workbench-cli"?JSON.parse(bytes).args[0]:process.argv[2];
+      const launch={command,flags:process.execArgv,script:process.argv[1],cwd:process.cwd()};
+      fs.appendFileSync(process.env.FAKE_WORKBENCH_LAUNCH_LOG,JSON.stringify(launch)+"\\n");
+      const control=process.env.FAKE_WORKBENCH_FAILURE;
+      if(fs.existsSync(control)&&original(control,"utf8")===command){
+        fs.unlinkSync(control);
+        console.error("injected "+command+" failure");
+        process.exit(1);
+      }
+    }
+    return bytes;
+  };
+  syncBuiltinESMExports();
 }
-const result = spawnSync(process.env.REAL_PYTHON || 'python3', args, { input, stdio: ['pipe', 'inherit', 'inherit'] });
-if (result.error) throw result.error;
-process.exit(result.status ?? 1);
 `,
   );
-  await chmod(executablePath, 0o755);
 }

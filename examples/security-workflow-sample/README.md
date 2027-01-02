@@ -1,10 +1,10 @@
 # Security workflow sample
 
-The order API in this sample contains two flaws: cross-customer access and SQL
-injection. Scan the code, then compare the findings with the mock deployment to
-assess reachability. All identities, orders, and deployment names are invented.
-The local API listens on `127.0.0.1`, keeps data in memory, and needs Python 3.9
-or later.
+The order API in this sample allows cross-customer access and SQL injection.
+Scan the code, then compare the findings with the mock deployment to assess
+reachability. All identities, orders, and deployment names are invented.
+The local API listens on `127.0.0.1`, keeps data in memory, and needs Node.js
+22.18 or later.
 
 | Directory | Purpose |
 | --- | --- |
@@ -14,11 +14,11 @@ or later.
 
 ## Run and verify the sample
 
-From this directory:
+Run from this directory with `zip` and `unzip` installed for the packaging tests.
 
 ```bash
-python3 -m unittest discover -s qa -p 'test_*.py' -v
-python3 -m app.server
+node --test qa/test_*.mts
+node app/server.mts
 ```
 
 The server prints its loopback address. `app/README.md` lists the routes and

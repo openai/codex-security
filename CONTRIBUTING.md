@@ -13,10 +13,10 @@ change affects another process, stored state, or package.
 | Plugin instructions                             | [Skills](plugins/codex-security/skills/) and shared [references](plugins/codex-security/references/)                                                                                                                                   | [Portable plugin source checks](AGENTS.md#keep-it-simple)                                                                                                                                                                                               |
 | Artifact contracts and generated SDK models     | [Contract definitions](plugins/codex-security/mcp-app/src/artifact-contracts.ts), [canonical exports](plugins/codex-security/mcp-app/scripts/canonical-schemas.mts), and [model generator](sdk/typescript/scripts/generate-models.cjs) | [Canonical contract tests](plugins/codex-security/mcp-app/tests/test_canonical_artifact_contracts.ts), [MCP wire tests](plugins/codex-security/mcp-app/tests/test_compact_artifact_wire.ts), and [schema generation checks](#how-this-repository-works) |
 | Deep Scan scheduling and workers                | Shared [engine, coordinator, and executor](plugins/codex-security/mcp-app/src/deep-scan/), used by the MCP server and SDK launcher                                                                                                     | [MCP tests](plugins/codex-security/mcp-app/tests/) and [direct SDK integration](sdk/typescript/tests-ts/direct-deep-scan.test.ts)                                                                                                                       |
-| Durable scan state, checkpoints, and completion | [Python workbench](plugins/codex-security/scripts/workbench_db.py) and [Deep Scan persistence](plugins/codex-security/scripts/deep_scan_workbench.py)                                                                                  | [Python tests](plugins/codex-security/tests/) and [SDK workbench integration](sdk/typescript/tests-ts/deep-scan-workbench.test.ts)                                                                                                                      |
+| Durable scan state, checkpoints, and completion | [Workbench](plugins/codex-security/mcp-app/src/workbench/) and [Deep Scan persistence](plugins/codex-security/mcp-app/src/workbench/deep-state.ts)                                                                                     | [MCP tests](plugins/codex-security/mcp-app/tests/) and [SDK workbench integration](sdk/typescript/tests-ts/deep-scan-workbench.test.ts)                                                                                                                 |
 | Helper routing and stored-finding operations    | SDK [runtime routing](sdk/typescript/src/runtime.ts), plugin [helper entrypoint](plugins/codex-security/mcp-app/helpers-main.ts), and [Node workbench commands](plugins/codex-security/mcp-app/src/workbench/commands.ts)              | [SDK runtime tests](sdk/typescript/tests-ts/runtime.test.ts) and [MCP workbench tests](plugins/codex-security/mcp-app/tests/)                                                                                                                           |
 | Public CLI and SDK behavior                     | [CLI adapter](sdk/typescript/src/cli.ts), [SDK API](sdk/typescript/src/api.ts), and adjacent modules                                                                                                                                   | [SDK tests](sdk/typescript/tests-ts/) and the [installed-package checks](sdk/typescript/TESTING.md)                                                                                                                                                     |
-| Markdown report rendering                       | [Scan report projection](plugins/codex-security/scripts/report_projection.py) and [threat-model projection](plugins/codex-security/scripts/threat_model_projection.py)                                                                 | [Report tests](plugins/codex-security/tests/test_report_projection.py) and [threat-model tests](plugins/codex-security/tests/test_threat_model_projection.py)                                                                                           |
+| Markdown report rendering                       | [Scan report projection](plugins/codex-security/mcp-app/src/scan-report.ts) and [threat-model projection](plugins/codex-security/mcp-app/src/threat-model-render.ts)                                                                   | [Report tests](plugins/codex-security/mcp-app/tests/test_report_findings.ts) and [threat-model tests](plugins/codex-security/mcp-app/tests/test_threat_model_render.ts)                                                                                 |
 | Packaged plugin contents                        | [Plugin manifest](plugins/codex-security/plugin-files.json) and [SDK plugin builder](sdk/typescript/scripts/build-plugin.mjs)                                                                                                          | [Package inspection and installed consumers](sdk/typescript/TESTING.md)                                                                                                                                                                                 |
 
 For skill changes, keep evidence criteria, scope, and user choices in the skill.
@@ -29,18 +29,18 @@ level-two heading for each topic; text before the first heading applies to every
 topic in the catalog. Exercise the command on its supported platforms. For scan
 workflow changes, check SDK custom validation against the installed skill.
 
-The SDK routes some stored-finding and classification commands to the Node
-helper. Scan lifecycle commands use the Python workbench. Trace the command you
-are changing before editing either implementation. Put shared Deep Scan behavior
-in the plugin engine; change the MCP or SDK adapter when an entrypoint needs
-different behavior.
+The SDK and plugin share the TypeScript workbench for scan lifecycle and
+storage commands. Put shared Deep Scan behavior in the plugin engine.
+Change the MCP or SDK adapter when an entrypoint needs different behavior.
 
 ## How this repository works
 
 Make plugin changes in `plugins/codex-security/`, the source for the Codex
 Security plugin.
 
-To inspect the bundled npm plugin, run `pnpm --dir sdk/typescript run build:plugin` from the repository root. The build writes `sdk/typescript/_bundled_plugin/`. Packaging also generates this directory during `prepack`. Edit the plugin source and leave generated files out of commits.
+To inspect the bundled npm plugin, run `pnpm --dir sdk/typescript run build:plugin` from the repository root. The build writes `sdk/typescript/_bundled_plugin/`. Packaging also generates this directory during `prepack`. Leave this build directory out of commits.
+
+For readers that load one skill at a time, [security-references](plugins/codex-security/skills/security-references/SKILL.md) carries a copy of the plugin’s shared guides, schemas, examples and command templates. Edit the originals and run `node plugins/codex-security/mcp-app/scripts/generate-skill-references.mjs` to refresh the copies. When adding or removing a file, update both paths in `plugin-files.json`. The packaged plugin tests check that the copies match.
 
 For compact artifact contracts, edit `plugins/codex-security/mcp-app/src/artifact-contracts.ts`. Shared finding and threat-model definitions are in `finding-detail-schemas.ts` and `threat-model-schema.ts`. [`artifact-schema-loader.ts`](plugins/codex-security/mcp-app/src/artifact-schema-loader.ts) projects model-facing MCP schemas.
 
@@ -48,11 +48,13 @@ The canonical findings, scan-manifest, and coverage exports are in `mcp-app/scri
 
 After changing a contract, run `node plugins/codex-security/mcp-app/scripts/generate-artifact-schemas.mjs`. MCP `typecheck` verifies that generated resources are current. SDK models are generated from the canonical JSON exports.
 
-`pnpm --dir sdk/typescript run generate:models` also copies workbench argument
-encoding and executable path handling from the plugin source into the SDK. Edit the
-plugin helper, then regenerate its SDK copy. Historical finding normalization is
-maintained in the SDK.
-`pnpm --dir sdk/typescript run types` checks freshness.
+`pnpm --dir sdk/typescript run generate:models` updates the plugin's
+`mcp-app/src/models.ts` and stages the shared sources for the SDK.
+Edit shared helpers in the plugin. SDK prepare, build and test copy them
+via `sdk/typescript/scripts/sync-patchflow.mjs`. The GitHub Action reads the
+plugin's model types directly. The plugin normalizes historical findings in
+`mcp-app/src/finding-normalization.ts`. Run `pnpm --dir sdk/typescript run types`
+to check the generated models and helper contracts.
 
 The SDK build reads Deep Scan setting names from
 `plugins/codex-security/mcp-app/src/deep-scan-settings.ts`. If you build the
@@ -173,15 +175,36 @@ even minor updates can change CLI parsing.
 Give each shared action a named group with one exact pattern so workflow and
 composite pins update together and Dependabot can find the group on rebase.
 
-Workflow and composite-action changes run `workflow-quality` through
-`node-ci`. actionlint validates workflow syntax, and ShellCheck
-checks shell scripts in workflow `run` steps for warnings and errors. zizmor's
-offline checks at medium severity and above cover workflows and composite
-actions. The pinned tool versions are in `.github/workflows/workflow-quality.yml`;
-run these checks locally with:
+The [Oxlint rules](.oxlintrc.json) check promise and thenable handling, import
+cycles, control flow, and expressions that can fail or silently lose precision.
+A `default` branch counts as exhaustive for a switch over a union.
+Install the pinned tools from the repository root with
+`pnpm install --frozen-lockfile --ignore-scripts`. After
+[installing the SDK and MCP dependencies](sdk/typescript/TESTING.md#install-dependencies),
+return to the repository root and run `pnpm run lint`. For the GitHub Action, use Node 24, run
+`npm ci --prefix github-action --ignore-scripts`, then run `pnpm run lint:action`.
+
+Run `pnpm run knip` from the repository root. Unused production files and
+value exports in the SDK, MCP app, or GitHub Action fail CI. The
+[configuration](knip.ts) counts tests and build scripts as callers and
+lists public and dynamically loaded entry points. Check for indirect callers
+before removing an export. Keep declarations used within their own module
+and remove only the `export` keyword.
+
+Changes to workflows, composite actions, and operational shell scripts run
+`workflow-quality` through `node-ci`. actionlint validates workflow syntax.
+ShellCheck flags warnings and errors in workflow `run` steps. For tracked
+operational scripts, CI also blocks informational diagnostics, including
+command substitutions that hide a failed command's exit status (SC2312).
+zizmor checks workflows and composite actions offline at
+medium severity and above. To run these checks locally, use the versions in
+`.github/workflows/workflow-quality.yml`.
 
 ```bash
 SHELLCHECK_OPTS=--severity=warning actionlint
+SHELLCHECK_OPTS=--severity=warning actionlint github-action/examples/*.yml
+git ls-files -z -- '.devcontainer/*.sh' '.github/*.sh' 'docker/*.sh' 'github-action/*.sh' |
+  xargs -0 shellcheck --severity=info --enable=check-extra-masked-returns
 zizmor --offline --strict-collection --min-severity medium --config .github/zizmor.yml .github
 ```
 

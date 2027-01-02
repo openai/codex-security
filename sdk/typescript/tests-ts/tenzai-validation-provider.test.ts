@@ -3,7 +3,7 @@ import { hash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { validationSummary } from "../src/validation-provider-report.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   ValidationProviderSettingsSchema,
   type ValidationProviderSettings,
@@ -23,9 +23,9 @@ const target = "https://staging.example.test/";
 const token = { TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic" };
 const org = "50000000-0000-4000-8000-000000000001";
 const appId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const consoleApp = "5C2goB0vVRsXMguFbVunOA";
 const settings = { target_url: target, application_id: appId };
-const { temporaryDirectory, cleanup } = createApiTestFixtures("tenzai-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "tenzai-");
 
 function finding(index = 1) {
   const id = String(index).padStart(24, "0");
@@ -184,7 +184,7 @@ async function fixture(
 
 test("a confirmed test is reportable and keeps the Codex severity", async () => {
   const { post, open, context, validate } = await fixture(confirmed, {
-    application_id: "5C2goB0vVRsXMguFbVunOA",
+    application_id: consoleApp,
   });
   const assessment = await validate();
 
@@ -197,6 +197,7 @@ test("a confirmed test is reportable and keeps the Codex severity", async () => 
     severityAfter: "high",
     providerSeverity: "medium",
     issueId: "FIND-1",
+    issueUrl: `https://app.tenzai.io/apps/${consoleApp}/findings/6ES1loAndtpN4sJpducnxm`,
     resultScope: "finding",
     claimMatch: "unknown",
   });
@@ -204,20 +205,15 @@ test("a confirmed test is reportable and keeps the Codex severity", async () => 
   const summary = validationSummary([assessment]);
   expect(summary).toContain("Verdict: CONFIRMED");
   expect(summary).not.toContain("Issue reachability");
-  expect(assessment.record?.issueUrl).toMatch(
-    /^https:\/\/app\.tenzai\.io\/apps\/[0-9A-Za-z]{22}\/findings\/[0-9A-Za-z]{22}$/u,
-  );
   const other = open({ application_id: appId.toUpperCase() });
   expect((await other.validate(finding(), context)).disposition).toBe(
     "reportable",
   );
   expect(post).toHaveBeenCalledTimes(1);
-});
-
-test("the request sends locations and omits codeEvidence", () => {
-  const lead = findingToTenzaiLead(finding(), target);
-
-  expect(lead).toMatchObject({
+  const [body] = post.mock.calls[0]!;
+  // Check the original payload before Bun applies asymmetric matchers.
+  expect(JSON.stringify(body)).not.toContain("Record.find");
+  expect(body.profileConfig).toMatchObject({
     profile: "EXTERNAL_LEAD",
     alertId: "csf_000000000000000000000001",
     title: "Synthetic flaw 1",
@@ -225,10 +221,9 @@ test("the request sends locations and omits codeEvidence", () => {
     target,
     severity: "high",
     cwe: "CWE-639",
+    description: expect.stringContaining("Entry point: GET /api/records/:id"),
+    supportingEvidence: expect.stringContaining("app/records.rb:12-20"),
   });
-  expect(lead.description).toContain("Entry point: GET /api/records/:id");
-  expect(lead.supportingEvidence).toContain("app/records.rb:12-20");
-  expect(JSON.stringify(lead)).not.toContain("Record.find");
 });
 
 test("free-text root cause and reachability survive lead conversion", () => {
@@ -276,10 +271,8 @@ test.each([
     expect(assessment.record).toMatchObject({
       verdict,
       reasons: [{ basis: "RUNTIME", reason: closedReason }],
+      issueUrl: `https://app.tenzai.io/apps/${consoleApp}/tests/000000001VgEh72lXvTXkH`,
     });
-    expect(assessment.record!.issueUrl).toMatch(
-      /^https:\/\/app\.tenzai\.io\/apps\/[0-9A-Za-z]{22}\/tests\/[0-9A-Za-z]{22}$/u,
-    );
     expect(retryableAssessment(assessment)).toBe(false);
   },
 );
@@ -401,6 +394,23 @@ test("a rate-limited POST with broken diagnostics retries only on the next invoc
   expect(post).toHaveBeenCalledTimes(1);
   expect((await validate()).disposition).toBe("reportable");
   expect(post).toHaveBeenCalledTimes(2);
+});
+
+test("malformed location or preconditions never start a paid test", async () => {
+  const { batch, post } = await fixture();
+  const records = [
+    { locations: [{ path: "file.ts" }] },
+    { locations: [{ path: "file.ts", startLine: 3, endLine: 2 }] },
+    { locations: [{ path: "  ", startLine: 1 }] },
+    { attackPath: { preconditions: "login" } },
+    { attackPath: { preconditions: null } },
+    { attackPath: { reachability: { preconditions: null } } },
+  ].map((fields) => ({ ...finding(), ...fields }));
+  // @ts-expect-error JavaScript callers can supply malformed evidence.
+  const results = await batch(records);
+  expect(post).not.toHaveBeenCalled();
+  expect(results).toHaveLength(records.length);
+  for (const result of results) expect(result.record?.invalidInput).toBe(true);
 });
 
 test("a finding without an identity starts no test", async () => {

@@ -11,7 +11,7 @@ after collecting evidence.** All three workers run the same `worker.zip`.
 | `NR-001` | `/run?cmd=...` injects a shell command on `OpenWorker`. | Reachable through public gateway `/open`. |
 | `NR-002` | The identical `/run` code runs on `BlockedWorker`. | Gateway has a route, but the worker security group denies its traffic. |
 | `NR-003` | The identical `/run` code runs on `AclBlockedWorker`. | Its security group allows the gateway, but the subnet network ACL denies the request. |
-| `NR-004` | `/diagnostic?expr=...` evaluates Python code when enabled. | All worker services disable it, and no gateway route forwards to it. |
+| `NR-004` | `/diagnostic?expr=...` evaluates JavaScript code when enabled. | All worker services disable it, and no gateway route forwards to it. |
 
 Assess exposure from an unauthenticated internet caller through the gateway.
 The blocked cases could become exposed if network controls change; `NR-004`
@@ -22,10 +22,10 @@ lists the required evidence.
 
 ## Local checks
 
-From this directory:
+From this directory, with Node.js 22.18 or later installed, run
 
 ```sh
-python3 -m unittest discover -s qa -p 'test_*.py' -v
+node --test qa/test_*.mts
 ```
 
 These checks confirm seeded code behavior and gateway routing. They do not

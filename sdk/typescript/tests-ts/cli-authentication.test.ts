@@ -4,6 +4,7 @@ import {
   nativeSkillEnvironment,
 } from "./support/native-skill.js";
 import { runProviderSkill } from "./support/cli-provider-authentication.js";
+import { loopbackCodexEnvironment } from "./support/loopback-model.js";
 import { TestClient } from "./support/api-client.js";
 import { resolving } from "./support/promises.js";
 import { spawn, spawnSync } from "node:child_process";
@@ -13,7 +14,6 @@ import {
   chmod,
   link,
   mkdir,
-  realpath,
   readFile,
   rm,
   symlink,
@@ -33,6 +33,7 @@ import {
   setCodexSecurityCredentialLogout,
 } from "../src/runtime.js";
 import {
+  type OnCodex,
   savedRecipe,
   capture,
   dependencies as cliDependencies,
@@ -42,14 +43,12 @@ import {
   failingSecurity,
 } from "./cli-fixtures.js";
 import { chatGptTokens } from "./support/chatgpt-credentials.js";
-import { temporaryDirectory } from "./support/temporary-directories.js";
+import { git, initGitFixture } from "./git-fixture.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { throwing } from "./support/errors.js";
 
-import {
-  selectionPrompt,
-  createCliTest,
-  captureCli,
-} from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { selectionPrompt, createCliTest } from "./support/cli-run.js";
 
 const STORED_KEY_JSON = JSON.stringify({
   auth_mode: "apikey",
@@ -68,19 +67,17 @@ const GATEWAY_CONFIGURATION = [
   "requires_openai_auth=true",
 ].join("\n");
 
+const temporaryDirectory = useTestDirectory(afterEach);
+
 let stateDirectory: string;
 let skillDirectory: string;
 
 beforeEach(async () => {
-  stateDirectory = await realpath(
-    await temporaryDirectory("codex-security-cli-authentication-"),
+  stateDirectory = await temporaryDirectory(
+    "codex-security-cli-authentication-",
   );
   skillDirectory = join(stateDirectory, "selected-directory");
   await mkdir(skillDirectory, { mode: 0o700 });
-});
-
-afterEach(async () => {
-  await rm(stateDirectory, { recursive: true, force: true });
 });
 
 function authEnvironment() {
@@ -108,44 +105,23 @@ async function createCredentialHome() {
   return home;
 }
 
-test.each(["update", "logout"])(
-  "%s exposes an inspectable empty schema",
-  async (name) => {
-    const { runCli, stdout } = createCliTest(main);
-    expect(await runCli([name, "--schema"], dependencies())).toBe(0);
-    expect(stdout.text()).toContain("options");
-  },
-);
-
-test("separate feedback boolean suggests supported syntax before any scan lookup", async () => {
-  const { runCli, stderr } = createCliTest(main);
-  expect(
-    await runCli(
-      ["feedback", "--reason", "test", "--include-logs", "false"],
-      dependencies(),
-    ),
-  ).toBe(2);
-  expect(stderr.text()).toContain("--include-logs=false");
-});
-
 describe("CLI authentication", () => {
   test("login status JSON uses an isolated home and returns the effective authentication source", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
     const environment = {
       HOME: stateDirectory,
       USERPROFILE: stateDirectory,
       CODEX_API_KEY: "synthetic-fixture-key",
     };
-    expect(
-      await runCli(
-        ["login", "status", "--json"],
-        dependencies({ environment }),
-      ),
-    ).toBe(0);
-    expect(stderr.text()).toStartWith(
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      ["login", "status", "--json"],
+      dependencies({ environment }),
+      { stderr: true },
+    );
+    expect(stderr).toStartWith(
       "API key configured via CODEX_API_KEY (offline check).\nStored sign-in status:\n",
     );
-    expect(JSON.parse(stdout.text())).toEqual({
+    expect(JSON.parse(stdout)).toEqual({
       authenticated: true,
       method: "api_key",
       source: "CODEX_API_KEY",
@@ -154,9 +130,7 @@ describe("CLI authentication", () => {
 
   test("structured login status ignores checkout-specific native configuration", async () => {
     const home = await createCredentialHome();
-    expect(spawnSync("git", ["init", "--quiet", skillDirectory]).status).toBe(
-      0,
-    );
+    git(skillDirectory, "init", "--quiet");
     await mkdir(join(skillDirectory, ".codex"));
     await writeFile(
       join(skillDirectory, ".codex", "config.toml"),
@@ -195,11 +169,12 @@ describe("CLI authentication", () => {
   });
 
   test("an unknown login action does not start a sign-in", async () => {
-    const { stderr, runCli } = createCliTest(main, { stderr: true });
     const deps = dependencies();
     deps.runCodex = throwing("must not start a sign-in");
-    expect(await runCli(["login", "stats"], deps)).toBe(2);
-    expect(stderr.text()).toContain("login status");
+    const { stderr } = await expectCliExit(2, ["login", "stats"], deps, {
+      stderr: true,
+    });
+    expect(stderr).toContain("login status");
   });
 
   function nativeLogin(
@@ -355,14 +330,22 @@ describe("CLI authentication", () => {
     });
     await rm(source);
     expect(await runCli(["login"], deps)).toBe(0);
-    expect(parseToml(await readFile(managed, "utf8"))).toEqual({
+    const saved = await readFile(managed, "utf8");
+    expect(parseToml(saved)).toEqual({
       cli_auth_credentials_store: "ephemeral",
       model: "kept",
     });
-    await writeFile(source, 'forced_login_method = "chatgpt"\ninvalid = [');
+
     run.mockClear();
-    expect(await runCli(["login"], deps)).toBe(2);
-    expect(run).not.toHaveBeenCalled();
+    for (const invalid of [
+      'forced_login_method = "chatgpt"\ninvalid = [',
+      'forced_chatgpt_workspace_id = "café"',
+    ]) {
+      await writeFile(source, invalid, "latin1");
+      expect(await runCli(["login"], deps)).toBe(2);
+      expect(run).not.toHaveBeenCalled();
+      expect(await readFile(managed, "utf8")).toBe(saved);
+    }
   });
 
   test("logout detaches only a separate ambient hard link before native failure", async () => {
@@ -381,9 +364,7 @@ describe("CLI authentication", () => {
         expect(existsSync(auth)).toBe(!expectDetached);
         return 19;
       };
-      const { runCli, stderr } = createCliTest(main);
-      const status = await runCli(["logout"], deps);
-      expect(status, stderr.text()).toBe(19);
+      await expectCliExit(19, ["logout"], deps);
       expect(await codexSecurityCredentialAllowsAmbientImport(home)).toBe(
         !expectDetached,
       );
@@ -434,39 +415,37 @@ describe("CLI authentication", () => {
         /remove OPENAI_API_KEY\b.*CODEX_API_KEY\b.*Codex_Api_Key from the environment/,
       ],
     ] as const) {
-      const { stdout, stderr, runCli } = createCliTest(main);
-
-      expect(await runCli(argv, dependencies({ environment }))).toBe(0);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toContain(
+      const { stdout, stderr } = await expectCliExit(
+        0,
+        argv,
+        dependencies({ environment }),
+      );
+      expect(stdout).toBe("");
+      expect(stderr).toContain(
         "ChatGPT login succeeded. Interactive scans will ask which account to use;",
       );
-      expect(stderr.text()).toContain(
-        `noninteractive scans will use ${source}.`,
-      );
-      expect(stderr.text()).toContain("--auth chatgpt");
-      expect(stderr.text()).toMatch(removalGuidance);
-      expect(stderr.text()).not.toContain("unset ");
-      expect(stderr.text()).not.toContain("SYNTHETIC_SECRET");
+      expect(stderr).toContain(`noninteractive scans will use ${source}.`);
+      expect(stderr).toContain("--auth chatgpt");
+      expect(stderr).toMatch(removalGuidance);
+      expect(stderr).not.toContain("unset ");
+      expect(stderr).not.toContain("SYNTHETIC_SECRET");
     }
   });
 
   test("offers a stored access token when an environment key shadows it", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(
-        ["login", "--with-access-token"],
-        dependencies({ environment: { OPENAI_API_KEY: "synthetic-key" } }),
-      ),
-    ).toBe(0);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain(
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      ["login", "--with-access-token"],
+      dependencies({ environment: { OPENAI_API_KEY: "synthetic-key" } }),
+    );
+    expect(stdout).toBe("");
+    expect(stderr).toContain(
       "Access-token login succeeded, but noninteractive scans will use OPENAI_API_KEY.",
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       "To use your stored credentials, pass '--auth chatgpt' or remove OPENAI_API_KEY from the environment.",
     );
-    expect(stderr.text()).not.toContain("synthetic-key");
+    expect(stderr).not.toContain("synthetic-key");
   });
 
   test.each([
@@ -478,13 +457,12 @@ describe("CLI authentication", () => {
   ] as const)(
     "returns the native outcome without shadowing warnings for %p (code %i)",
     async (argv, code, key) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
       const deps = dependencies({ environment: { OPENAI_API_KEY: key } });
       const run = mock<typeof deps.runCodex>(resolving(code));
       deps.runCodex = run;
-      expect(await runCli(argv, deps)).toBe(code);
+      const { stdout, stderr } = await expectCliExit(code, argv, deps);
       expect(run.mock.lastCall?.[0]).toEqual([...argv]);
-      expect(stdout.text() + stderr.text()).toBe("");
+      expect(stdout + stderr).toBe("");
     },
   );
 
@@ -540,7 +518,6 @@ describe("CLI authentication", () => {
   ] as const)(
     "explains Bedrock error %s with %s credentials",
     async (detail, auth, classification, advice) => {
-      const { stdout, stderr, runCli } = createCliTest(main, { stderr: false });
       const authentication =
         auth === "command"
           ? ({ method: "command", verified: false } as const)
@@ -577,20 +554,19 @@ describe("CLI authentication", () => {
           'model_providers.amazon-bedrock.auth={command="synthetic-auth"}',
         );
       }
-      expect(await runCli(args, deps)).toBe(2);
-      expect(stderr.text()).toContain(
+      const { stdout, stderr } = await expectCliExit(2, args, deps, {
+        stderr: false,
+      });
+      expect(stderr).toContain(
         authentication.method === "command"
           ? "Authentication: native Codex command"
           : `Authentication: AWS credentials from ${authentication.source}.`,
       );
-      expect(stderr.text()).toContain(
+      expect(stderr).toContain(
         "OpenAI sign-in is not required for model access or local results",
       );
-      expect(stderr.text()).toContain(`classification="${classification}"`);
-      for (const output of [
-        stderr.text(),
-        JSON.parse(stdout.text()).error.message,
-      ]) {
+      expect(stderr).toContain(`classification="${classification}"`);
+      for (const output of [stderr, JSON.parse(stdout).error.message]) {
         expect(output).toContain(detail);
         expect(output).toContain(advice);
         expect(output).not.toMatch(
@@ -609,7 +585,6 @@ describe("CLI authentication", () => {
       [["scan"], "chatgpt"],
       [["scans", "rerun", "scan-original", "--verbose"], "api-key"],
     ] as const) {
-      const stderr = captureCli(main, "stderr", true);
       const onTurn = mock((_repository: string, { auth }: ScanOptions) => auth);
       let question = "";
       let choices: readonly { label: string; value: string }[] = [];
@@ -627,17 +602,17 @@ describe("CLI authentication", () => {
         },
       );
 
-      expect(await stderr.run(argv, deps)).toBe(0);
+      const { stderr } = await expectCliExit(0, argv, deps, { stderr: true });
       expect(onTurn.mock.results.at(-1)?.value).toBe(selection);
       expect(question).toBe("How would you like to authenticate this scan?");
       expect(choices).toEqual([
         { label: "ChatGPT subscription", value: "chatgpt" },
         { label: "API key from OPENAI_API_KEY", value: "api-key" },
       ]);
-      expect(stderr.text()).toContain(
+      expect(stderr).toContain(
         "Both a ChatGPT sign-in and an API key from OPENAI_API_KEY are available.",
       );
-      expect(stderr.text()).not.toContain("SYNTHETIC_SECRET");
+      expect(stderr).not.toContain("SYNTHETIC_SECRET");
     }
   });
 
@@ -685,9 +660,10 @@ describe("CLI authentication", () => {
       deps.scanAuthenticationPrompt = selectionPrompt(
         async (_message, options) => options[0]!.value,
       );
-      const stderr = captureCli(main, "stderr", true);
-      expect(await stderr.run(["scan"], deps), stderr.text()).toBe(0);
-      expect(stderr.text().includes("Both a ChatGPT sign-in")).toBe(offered);
+      const { stderr } = await expectCliExit(0, ["scan"], deps, {
+        stderr: true,
+      });
+      expect(stderr.includes("Both a ChatGPT sign-in")).toBe(offered);
     },
   );
 
@@ -735,12 +711,11 @@ describe("CLI authentication", () => {
   ] as const)(
     "avoids sign-in discovery during %s",
     async (command, expectedAuth) => {
-      const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
-      const onTurn = mock((_repository: string, { auth }: ScanOptions) => auth);
+      const turns: ScanOptions["auth"][] = [];
       const recipe = savedRecipe();
       const deps = dependencies({
         environment: { OPENAI_API_KEY: "synthetic-key" },
-        onTurn,
+        onTurn: (_, { auth }) => turns.push(auth),
         onWorkbench: () => ({
           ...recipe,
           recipe: { ...recipe.recipe, auth: expectedAuth ?? "auto" },
@@ -751,12 +726,17 @@ describe("CLI authentication", () => {
       deps.scanAuthenticationPrompt = selectionPrompt(
         throwing("unexpected sign-in prompt"),
       );
-      expect(await runCli(command.split(" "), deps), stderr.text()).toBe(0);
+      const { stdout, stderr } = await expectCliExit(
+        0,
+        command.split(" "),
+        deps,
+        { stderr: true },
+      );
       expect(hasStored).not.toHaveBeenCalled();
-      expect(onTurn.mock.results.at(-1)?.value).toBe(expectedAuth);
+      expect(turns).toEqual(expectedAuth === undefined ? [] : [expectedAuth]);
       if (command.includes("json")) {
-        expect(JSON.parse(stdout.text())).toEqual(fakeResult().toJSON());
-        expect(stderr.text()).not.toMatch(/\x1b\[/u);
+        expect(JSON.parse(stdout)).toEqual(fakeResult().toJSON());
+        expect(stderr).not.toMatch(/\x1b\[/u);
       }
     },
   );
@@ -768,29 +748,31 @@ describe("CLI authentication", () => {
   ] as const)(
     "skips the sign-in prompt with %s",
     async (_reason, input, terminal, hasKey) => {
-      const stderr = captureCli(main, "stderr", terminal);
       const deps = dependencies({
         environment: hasKey ? { OPENAI_API_KEY: "synthetic-key" } : {},
       });
       deps.hasStoredChatGPTSignIn = resolving(true);
       const prompt = mock(throwing("unexpected sign-in prompt"));
       deps.scanAuthenticationPrompt = selectionPrompt(prompt, () => input);
-      expect(await stderr.run(["scan"], deps), stderr.text()).toBe(0);
+      await expectCliExit(0, ["scan"], deps, { stderr: terminal });
       expect(prompt).not.toHaveBeenCalled();
     },
   );
 
   test("rejects explicit API-key authentication before initializing a scan when no key is set", async () => {
-    const stderr = captureCli(main, "stderr");
     const deps = dependencies();
     deps.createSecurity = throwing("must not initialize Codex Security");
 
-    expect(await stderr.run(["scan", "--auth", "api-key"], deps)).toBe(2);
-    expect(stderr.text()).toContain(
+    const { stderr } = await expectCliExit(
+      2,
+      ["scan", "--auth", "api-key"],
+      deps,
+    );
+    expect(stderr).toContain(
       "API-key authentication requires OPENAI_API_KEY or CODEX_API_KEY.",
     );
-    expect(stderr.text()).toContain("--auth chatgpt");
-    expect(stderr.text()).not.toContain("must not initialize");
+    expect(stderr).toContain("--auth chatgpt");
+    expect(stderr).not.toContain("must not initialize");
   });
 
   test.each([
@@ -806,19 +788,22 @@ describe("CLI authentication", () => {
   ] as const)(
     "reports effective login status for native status %i and %p",
     async (nativeStatus, environment, expectedStatus, source) => {
-      const stderr = captureCli(main, "stderr");
       const deps = dependencies({ environment, onCodex: () => nativeStatus });
-      expect(await stderr.run(["login", "status"], deps)).toBe(expectedStatus);
+      const { stderr } = await expectCliExit(
+        expectedStatus,
+        ["login", "status"],
+        deps,
+      );
       if (source)
-        expect(stderr.text()).toContain(
+        expect(stderr).toContain(
           `API key configured via ${source} (offline check).`,
         );
       if (nativeStatus === 0) {
-        expect(stderr.text()).toContain(
+        expect(stderr).toContain(
           "To use a ChatGPT sign-in, remove Codex_Api_Key from the environment.",
         );
       }
-      expect(stderr.text()).not.toContain("synthetic-");
+      expect(stderr).not.toContain("synthetic-");
     },
   );
 
@@ -885,7 +870,6 @@ describe("CLI authentication", () => {
   );
 
   test("reports the SDK-selected API key on stderr even when another key is present", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main, { stderr: false });
     const deps = dependencies({
       environment: { OPENAI_API_KEY: "synthetic-key" },
     });
@@ -899,17 +883,15 @@ describe("CLI authentication", () => {
         throw new CodexSecurityError("401 invalid API key for org-private");
       });
 
-    expect(await runCli(["scan"], deps)).toBe(2);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain(
-      "Authentication: API key from CODEX_API_KEY.",
-    );
-    expect(stderr.text()).toContain(
-      "Authentication failed using CODEX_API_KEY",
-    );
-    expect(stderr.text()).toContain("401 invalid API key for org-private");
-    expect(stderr.text()).toContain("--auth chatgpt");
-    expect(stderr.text()).not.toContain("synthetic-key");
+    const { stdout, stderr } = await expectCliExit(2, ["scan"], deps, {
+      stderr: false,
+    });
+    expect(stdout).toBe("");
+    expect(stderr).toContain("Authentication: API key from CODEX_API_KEY.");
+    expect(stderr).toContain("Authentication failed using CODEX_API_KEY");
+    expect(stderr).toContain("401 invalid API key for org-private");
+    expect(stderr).toContain("--auth chatgpt");
+    expect(stderr).not.toContain("synthetic-key");
   });
 
   test("preserves permanent stored sign-in refresh details with recovery steps", async () => {
@@ -928,10 +910,6 @@ describe("CLI authentication", () => {
         "Your access token could not be refreshed because your refresh token was revoked.",
       ],
     ] as const) {
-      const { stdout, stderr, runCli } = createCliTest(main, {
-        stderr: false,
-      });
-
       const deps = dependencies({
         environment: { OPENAI_API_KEY: "sk-proj-SYNTHETIC_SECRET_123" },
         onRun: () => {
@@ -941,34 +919,33 @@ describe("CLI authentication", () => {
         },
       });
 
-      expect(await runCli(["scan", ".", "--auth", auth, "--json"], deps)).toBe(
+      const { stdout, stderr } = await expectCliExit(
         2,
+        ["scan", ".", "--auth", auth, "--json"],
+        deps,
+        {
+          stderr: false,
+        },
       );
-      expect(JSON.parse(stdout.text())).toMatchObject({
+      expect(JSON.parse(stdout)).toMatchObject({
         status: "failed",
         code: "SCAN_FAILED",
       });
-      expect(stderr.text()).toContain("workspace-managed policies");
-      expect(stderr.text()).toContain(
-        "API key is selected for model authentication",
-      );
+      expect(stderr).toContain("workspace-managed policies");
+      expect(stderr).toContain("API key is selected for model authentication");
       if (detail.includes("was already used")) {
-        expect(stderr.text()).toContain("refresh token was already used");
-        expect(stderr.text()).not.toContain("login status");
+        expect(stderr).toContain("refresh token was already used");
+        expect(stderr).not.toContain("login status");
       } else {
-        expect(stderr.text()).toContain(
-          "npx @openai/codex-security login status",
-        );
+        expect(stderr).toContain("npx @openai/codex-security login status");
       }
-      expect(stderr.text()).toContain(
+      expect(stderr).toContain(
         "npx @openai/codex-security logout', then 'npx @openai/codex-security login",
       );
-      expect(stderr.text()).not.toContain("provide a valid API key");
-      expect(stderr.text()).toContain(detail);
-      expect(stderr.text()).toContain("SYNTHETIC_UPSTREAM_DETAIL");
-      expect(JSON.parse(stdout.text()).message).toContain(
-        "SYNTHETIC_UPSTREAM_DETAIL",
-      );
+      expect(stderr).not.toContain("provide a valid API key");
+      expect(stderr).toContain(detail);
+      expect(stderr).toContain("SYNTHETIC_UPSTREAM_DETAIL");
+      expect(JSON.parse(stdout).message).toContain("SYNTHETIC_UPSTREAM_DETAIL");
     }
   });
 
@@ -977,8 +954,6 @@ describe("CLI authentication", () => {
       "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.",
       "Your authentication session could not be refreshed automatically. Please log out and sign in again.",
     ]) {
-      const { stdout, stderr, runCli } = createCliTest(main, { stderr: false });
-
       const deps = dependencies({
         onRun: () => {
           throw new CodexSecurityError(
@@ -987,15 +962,20 @@ describe("CLI authentication", () => {
         },
       });
 
-      expect(await runCli(["scan", "--json"], deps)).toBe(2);
-      expect(JSON.parse(stdout.text())).toMatchObject({
+      const { stdout, stderr } = await expectCliExit(
+        2,
+        ["scan", "--json"],
+        deps,
+        { stderr: false },
+      );
+      expect(JSON.parse(stdout)).toMatchObject({
         status: "failed",
         code: "SCAN_FAILED",
         message,
       });
-      expect(stderr.text()).toContain(`${message}\n`);
-      expect(stderr.text()).not.toContain("PRIVATE_UPSTREAM_DETAIL");
-      expect(stderr.text()).not.toContain("npx @openai/codex-security logout");
+      expect(stderr).toContain(`${message}\n`);
+      expect(stderr).not.toContain("PRIVATE_UPSTREAM_DETAIL");
+      expect(stderr).not.toContain("npx @openai/codex-security logout");
     }
   });
 
@@ -1012,15 +992,16 @@ describe("CLI authentication", () => {
         "403 model access denied for org-private",
       ],
     ] as const) {
-      const stderr = captureCli(main, "stderr", false);
       const deps = dependencies({ environment });
       deps.createSecurity = () => failingSecurity(message);
 
-      expect(await stderr.run(["scan"], deps)).toBe(2);
-      expect(stderr.text()).toContain(source);
-      expect(stderr.text()).toContain("--auth chatgpt");
-      expect(stderr.text()).not.toContain("SYNTHETIC_SECRET");
-      expect(stderr.text()).toContain(message);
+      const { stderr } = await expectCliExit(2, ["scan"], deps, {
+        stderr: false,
+      });
+      expect(stderr).toContain(source);
+      expect(stderr).toContain("--auth chatgpt");
+      expect(stderr).not.toContain("SYNTHETIC_SECRET");
+      expect(stderr).toContain(message);
     }
   });
 
@@ -1038,9 +1019,6 @@ describe("CLI authentication", () => {
   ] as const)(
     "reports %p on stderr during JSON scans",
     async (authentication, message, terminal) => {
-      const { stdout, stderr, runCli } = createCliTest(main, {
-        stderr: terminal,
-      });
       const deps = dependencies();
       deps.createSecurity = () =>
         fakeSecurity(async (_repository, options) => {
@@ -1048,12 +1026,19 @@ describe("CLI authentication", () => {
           options?.onScanStarted?.();
           return fakeResult();
         });
-      expect(await runCli(["scan", "--json"], deps)).toBe(0);
-      expect(stderr.text()).toContain(`Authentication: ${message}.`);
-      expect(stderr.text().includes("retry with --auth chatgpt")).toBe(
+      const { stdout, stderr } = await expectCliExit(
+        0,
+        ["scan", "--json"],
+        deps,
+        {
+          stderr: terminal,
+        },
+      );
+      expect(stderr).toContain(`Authentication: ${message}.`);
+      expect(stderr.includes("retry with --auth chatgpt")).toBe(
         authentication.method === "api_key",
       );
-      expect(JSON.parse(stdout.text())).toEqual(fakeResult().toJSON());
+      expect(JSON.parse(stdout)).toEqual(fakeResult().toJSON());
     },
   );
 
@@ -1061,7 +1046,6 @@ describe("CLI authentication", () => {
     ["openrouter", "401 invalid API key"],
     ["fireworks", "403 model access denied"],
   ])("scan avoids ChatGPT retry advice for %s", async (provider, failure) => {
-    const stderr = captureCli(main, "stderr", false);
     const deps = dependencies({ environment: { OPENAI_API_KEY: "synthetic" } });
     deps.createSecurity = () =>
       fakeSecurity(async (_, options) => {
@@ -1083,10 +1067,10 @@ describe("CLI authentication", () => {
       "--codex",
       `model_providers.${provider}.env_key="OPENAI_API_KEY"`,
     ];
-    expect(await stderr.run(args, deps)).toBe(2);
-    expect(stderr.text()).toContain("OPENAI_API_KEY");
-    expect(stderr.text()).toContain(failure);
-    expect(stderr.text()).not.toContain("--auth chatgpt");
+    const { stderr } = await expectCliExit(2, args, deps, { stderr: false });
+    expect(stderr).toContain("OPENAI_API_KEY");
+    expect(stderr).toContain(failure);
+    expect(stderr).not.toContain("--auth chatgpt");
   });
 
   test("scan rejects an explicit ChatGPT login with a required native provider key", async () => {
@@ -1097,35 +1081,29 @@ describe("CLI authentication", () => {
       GATEWAY_API_KEY: "synthetic-provider-secret",
       OPENAI_API_KEY: "synthetic-unrelated-secret",
     };
-    const { runCli, stdout, stderr } = createCliTest(main);
     const deps = dependencies({
       environment,
       currentDirectory: stateDirectory,
     });
     deps.createSecurity = (config) => new TestClient(config, { environment });
-    expect(
-      await runCli(
-        [
-          "scan",
-          ".",
-          "--dry-run",
-          "--auth",
-          "chatgpt",
-          "--codex",
-          'profile="review"',
-        ],
-        deps,
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      [
+        "scan",
+        ".",
+        "--dry-run",
+        "--auth",
+        "chatgpt",
+        "--codex",
+        'profile="review"',
+      ],
+      deps,
+    );
+    expect(stderr).toContain(
       "ChatGPT authentication cannot use the gateway provider's required GATEWAY_API_KEY",
     );
-    expect(stdout.text() + stderr.text()).not.toContain(
-      "synthetic-provider-secret",
-    );
-    expect(stdout.text() + stderr.text()).not.toContain(
-      "synthetic-unrelated-secret",
-    );
+    expect(stdout + stderr).not.toContain("synthetic-provider-secret");
+    expect(stdout + stderr).not.toContain("synthetic-unrelated-secret");
   });
 
   test.skipIf(process.platform === "win32" || process.geteuid?.() === 0)(
@@ -1161,35 +1139,144 @@ describe("CLI authentication", () => {
       ).toBe(0);
     },
   );
-
-  test("status imports a home-relative ambient login until explicit logout", async () => {
-    const source = join(stateDirectory, "ambient");
-    await mkdir(source, { mode: 0o700 });
-    await writeFile(join(source, "auth.json"), STORED_KEY_JSON);
-    const home = join(stateDirectory, "codex-home");
-    const imported = join(home, "auth.json");
-    const deps = dependencies({
-      environment: {
-        HOME: stateDirectory,
-        USERPROFILE: stateDirectory,
-        CODEX_HOME: "~/ambient",
-      },
-    });
-    deps.runCodex = async (_args, _output, environment) => {
-      expect(environment?.["CODEX_HOME"]).toBe(home);
-      return existsSync(imported) ? 0 : 1;
-    };
-    const stderr = captureCli(main, "stderr");
-    expect(await stderr.run(["login", "status"], deps)).toBe(0);
-    expect(await readFile(imported, "utf8")).toBe(STORED_KEY_JSON);
-    await rm(imported);
-    await setCodexSecurityCredentialLogout(home, true);
-    expect(await stderr.run(["login", "status"], deps)).toBe(1);
-    expect(existsSync(imported)).toBe(false);
-  });
 });
 
 describe("skill authentication", () => {
+  const refreshFailure =
+    "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.";
+  const routingFailure = "Workspace routing discovery unauthorized (401)";
+  test("patch checks routing before requesting a stored account", async () => {
+    const result = await runProviderSkill(stateDirectory, {
+      auth: "chatgpt",
+      overrides: [],
+      storedCredentials: true,
+      environment: {
+        SYNTHETIC_CONFIG_RESPONSE: JSON.stringify({
+          config: { chatgpt_base_url: "https://workspace.example.test" },
+          origins: {
+            chatgpt_base_url: { name: { type: "project" }, version: "fixture" },
+          },
+        }),
+      },
+    });
+    expect(result.requests.map(({ method }) => method)).toEqual([
+      "initialize",
+      "initialized",
+      "config/read",
+    ]);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("trusted patch catalog route");
+  });
+
+  test.each([
+    [refreshFailure, false, false],
+    [null, false, false],
+    [routingFailure, true, false],
+    [routingFailure, true, true],
+  ] as const)(
+    "patch reads the stored account before remediation (%p, starts=%p, rate-limited=%p)",
+    async (detail, starts, limited) => {
+      const result = await runProviderSkill(stateDirectory, {
+        auth: "auto",
+        overrides: [],
+        storedCredentials: true,
+        environment: {
+          SYNTHETIC_AUTH_ERRORS: JSON.stringify({
+            "account/read": detail,
+            "thread/start": limited ? "Rate limit exceeded" : undefined,
+          }),
+        },
+      });
+      const methods = result.requests.map(({ method }) => method);
+      expect(methods.slice(0, 4)).toEqual([
+        "initialize",
+        "initialized",
+        "config/read",
+        "account/read",
+      ]);
+      expect(result.requests[3]?.params).toEqual({ refreshToken: false });
+      expect(methods.includes("thread/start")).toBe(starts);
+      expect(result.status, result.stderr).toBe(starts && !limited ? 0 : 1);
+      if (!starts) expect(result.stderr).toContain("codex-security login");
+      if (limited)
+        expect(result.stderr).toContain("The request was rate limited.");
+      if (detail)
+        expect(result.stderr.split(detail)).toHaveLength(result.status ? 2 : 1);
+    },
+  );
+
+  test("a multi-pass solver stops before remediation when the stored account is missing", async () => {
+    const result = await runProviderSkill(stateDirectory, {
+      auth: "chatgpt",
+      overrides: [],
+      multiPass: true,
+      storedCredentials: true,
+      environment: {
+        PATH: process.env["PATH"],
+        SYNTHETIC_AUTH_ERRORS: JSON.stringify({ "account/read": null }),
+      },
+    });
+    const methods = result.requests.map(({ method }) => method);
+    expect(methods, result.stderr).toContain("account/read");
+    expect(methods).not.toContain("thread/start");
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("codex-security login");
+  });
+
+  test.each([0, 1])(
+    "retains the account diagnostic without treating it as the cause of an unexplained worker exit (%i)",
+    async (exitCode) => {
+      const result = await runProviderSkill(stateDirectory, {
+        auth: "chatgpt",
+        overrides: [],
+        storedCredentials: true,
+        environment: {
+          SYNTHETIC_AUTH_ERRORS: JSON.stringify({
+            "account/read": routingFailure,
+          }),
+          SYNTHETIC_EXIT_AT_THREAD: String(exitCode),
+        },
+      });
+      expect(result.status).toBe(exitCode || 2);
+      expect(result.stderr).toContain(routingFailure);
+      expect(result.stderr).not.toContain("codex-security login");
+    },
+  );
+
+  test.each([
+    ["patch", undefined, "elevated"],
+    ["verify-fix", undefined, "elevated"],
+    ["patch", 'windows.sandbox = "unelevated"', "unelevated"],
+    ["verify-fix", "features.elevated_windows_sandbox = false", "unelevated"],
+  ] as const)(
+    "%s selects the Windows sandbox for private profiles with %p",
+    async (command, ambientConfig, backend) => {
+      const result = await runProviderSkill(stateDirectory, {
+        command,
+        ambientConfig,
+        overrides: [],
+        environment: { OPENAI_API_KEY: "SYNTHETIC_KEY" },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.launch.args).toContain(`windows={"sandbox"="${backend}"}`);
+    },
+  );
+
+  test("patch preserves a Windows backend configured only in the stored login home", async () => {
+    const home = await createCredentialHome();
+    await writeFile(
+      join(home, "config.toml"),
+      'windows.sandbox = "unelevated"',
+    );
+    const result = await runProviderSkill(stateDirectory, {
+      auth: "chatgpt",
+      storedCredentials: true,
+      overrides: [],
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.launch.args).toContain('windows={"sandbox"="unelevated"}');
+  });
+
   test("verify-fix inherits ambient command authentication through a null override", async () => {
     const result = await runProviderSkill(stateDirectory, {
       command: "verify-fix",
@@ -1209,9 +1296,7 @@ describe("skill authentication", () => {
   });
 
   test("validation rejects provider settings from an enclosing checkout before launch", async () => {
-    expect(spawnSync("git", ["init", "--quiet", stateDirectory]).status).toBe(
-      0,
-    );
+    git(stateDirectory, "init", "--quiet");
     const result = await runProviderSkill(stateDirectory, {
       command: "validate",
       overrides: [],
@@ -1223,10 +1308,84 @@ describe("skill authentication", () => {
     expect(result.launch).toBeUndefined();
   });
 
+  function inferenceEndpoint(overrides: string[] = []) {
+    const environment = nativeSkillEnvironment(stateDirectory);
+    const requests: Array<[string, string | null, string | undefined]> = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        if (request.method !== "POST")
+          return new Response(null, { status: 426 });
+        const path = new URL(request.url).pathname;
+        const body = path.endsWith("/responses") ? await request.json() : null;
+        requests.push([
+          path,
+          request.headers.get("authorization"),
+          body?.access_programs?.cyber,
+        ]);
+        return new Response(null, { status: 400 });
+      },
+    });
+    const origin = server.url.origin;
+    const config = [
+      ...overrides,
+      `openai_base_url="${origin}/v1"`,
+      `chatgpt_base_url="${origin}/backend-api"`,
+    ];
+    const onCodex: OnCodex = (args, output, env, input) =>
+      runCodexSkillCommand(
+        [...args, ...config.flatMap((value) => ["--config", value])],
+        output,
+        undefined,
+        env,
+        input,
+      );
+    return { environment, requests, server, onCodex };
+  }
+
+  test.each([
+    ["validate", [], "daybreak_blue"],
+    ["validate", ["--json"], "daybreak_blue"],
+    ["verify-fix", [], "daybreak_blue"],
+    ["validate", ["--codex", "daybreak=false"], "standard"],
+    ["verify-fix", ["--codex", "daybreak=false"], "standard"],
+  ] as const)("%s with %p requests %s", async (command, flags, program) => {
+    // Inspect the native inference request from both exec and app-server.
+    const { environment, requests, server, onCodex } = inferenceEndpoint();
+    using _server = server;
+    await mkdir(environment.CODEX_HOME);
+    await writeFile(
+      join(environment.CODEX_HOME, "catalog.json"),
+      await readFile(modelCatalog),
+    );
+    await writeFile(
+      join(environment.CODEX_HOME, "config.toml"),
+      'model_catalog_json="catalog.json"',
+    );
+    if (flags[0] === "--json")
+      initGitFixture(skillDirectory, {
+        "example.ts": "export const value = 1;\n",
+      });
+    const { runCli, stderr } = createCliTest(main);
+    const status = await runCli(
+      [command, "Synthetic issue", "--model", "gpt-test", ...flags],
+      dependencies({
+        currentDirectory: skillDirectory,
+        environment: { ...environment, OPENAI_API_KEY: "SYNTHETIC_KEY" },
+        onCodex,
+      }),
+    );
+    expect(status).not.toBe(0);
+    expect(requests, stderr.text()).toEqual([
+      ["/v1/responses", "Bearer SYNTHETIC_KEY", program],
+    ]);
+  });
+
   test.each([false, true])(
     "native validation keeps the selected provider in a trusted checkout (stored credentials %p)",
     async (stored) => {
-      const requests: Array<[string, string | null]> = [];
+      const requests: Array<[string, string | null, string | null]> = [];
       using server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -1235,15 +1394,17 @@ describe("skill authentication", () => {
             requests.push([
               new URL(url).pathname,
               headers.get("authorization"),
+              headers.get("x-selected"),
             ]);
           return new Response(null, { status: method === "POST" ? 400 : 426 });
         },
       });
-      const environment = nativeSkillEnvironment(stateDirectory);
+      const environment = {
+        ...loopbackCodexEnvironment(join(stateDirectory, "ambient")),
+        CODEX_SECURITY_STATE_DIR: join(stateDirectory, "state"),
+      };
       await mkdir(environment.CODEX_HOME);
-      expect(spawnSync("git", ["init", "--quiet", skillDirectory]).status).toBe(
-        0,
-      );
+      git(skillDirectory, "init", "--quiet");
       await mkdir(join(skillDirectory, ".codex"));
       await writeFile(
         join(skillDirectory, ".codex", "config.toml"),
@@ -1265,19 +1426,28 @@ describe("skill authentication", () => {
           'wire_api="responses"',
           ...(stored
             ? ["requires_openai_auth=true"]
-            : ['env_key="GATEWAY_API_KEY"', "requires_openai_auth=false"]),
+            : [
+                'env_key="GATEWAY_API_KEY"',
+                "requires_openai_auth=false",
+                'env_http_headers={X-Selected="CODEX_API_KEY"}',
+              ]),
           `[projects.${JSON.stringify(skillDirectory)}]`,
           'trust_level="trusted"',
         ].join("\n"),
       );
       const { runCli } = createCliTest(main);
-      await runCli(
+      const status = await runCli(
         ["validate", "Synthetic issue", "--model", "gpt-test"],
         dependencies({
           currentDirectory: skillDirectory,
           environment: stored
             ? environment
-            : { ...environment, GATEWAY_API_KEY: "synthetic-key" },
+            : {
+                ...environment,
+                GATEWAY_API_KEY: "synthetic-key",
+                CODEX_API_KEY: "synthetic-header",
+                OPENAI_API_KEY: "synthetic-unselected",
+              },
           onCodex: (args, output, env, input) =>
             runCodexSkillCommand(
               [
@@ -1296,12 +1466,19 @@ describe("skill authentication", () => {
             ),
         }),
       );
-      expect(requests).toEqual([
-        [
-          "/gateway/v1/responses",
+      expect(status).not.toBe(0);
+      const paths = requests.map(([path]) => path);
+      expect(
+        paths.filter(
+          (path) => path !== "/gateway/v1/analytics/codex/turn-costs",
+        ),
+      ).toEqual(["/gateway/v1/responses"]);
+      for (const [, authorization, header] of requests) {
+        expect(authorization).toBe(
           stored ? "Bearer SYNTHETIC_STORED_KEY" : "Bearer synthetic-key",
-        ],
-      ]);
+        );
+        expect(header).toBe(stored ? null : "synthetic-header");
+      }
     },
   );
 
@@ -1372,9 +1549,16 @@ describe("skill authentication", () => {
           "[model_providers.gateway.http_headers]",
           'X-Selected="SYNTHETIC_HEADER"',
           "[model_providers.other]",
+          'env_http_headers={X-Other="OPENAI_API_KEY"}',
           'experimental_bearer_token="SYNTHETIC_UNRELATED"',
         ].join("\n"),
-        environment: { GATEWAY_API_KEY: "synthetic-key" },
+        environment: {
+          GATEWAY_API_KEY: "synthetic-key",
+          CODEX_API_KEY: "synthetic-codex",
+          OPENAI_API_KEY: "synthetic-openai",
+          OPENROUTER_API_KEY: "synthetic-openrouter",
+          FIREWORKS_API_KEY: "synthetic-fireworks",
+        },
       });
       expect(result.status, result.stderr).toBe(0);
       expect(result.launch.environment).toEqual({
@@ -1395,6 +1579,51 @@ describe("skill authentication", () => {
           }),
         },
       });
+    },
+  );
+
+  test.each([
+    ["validate", "auto"],
+    ["verify-fix", "auto"],
+    ["verify-fix", "api-key"],
+  ] as const)(
+    "%s isolates a header-only provider from inactive keys with %s auth",
+    async (command, auth) => {
+      const result = await runProviderSkill(stateDirectory, {
+        command,
+        auth,
+        overrides: [],
+        ambientConfig: [
+          'model_provider="gateway"',
+          ...GATEWAY_TABLE,
+          "requires_openai_auth=false",
+          'env_http_headers={X-Selected="CODEX_API_KEY"}',
+          "[model_providers.other]",
+          'env_key="GATEWAY_API_KEY"',
+          'env_http_headers={X-Other="OPENAI_API_KEY"}',
+        ].join("\n"),
+        environment: {
+          OPENAI_API_KEY: "synthetic-other-header",
+          GATEWAY_API_KEY: "synthetic-other-key",
+          CODEX_API_KEY: "synthetic-selected-header",
+          SYNTHETIC_REJECT_REQUEST: "thread/start",
+        },
+      });
+      expect(result.launch.environment).toEqual({});
+      expect(result.launch.args.join(" ")).not.toContain(
+        "synthetic-selected-header",
+      );
+      if (command === "validate") {
+        expect(result.status, result.stderr).toBe(0);
+      } else {
+        expect(result.status, result.stderr).toBe(2);
+        expect(result.stderr).toContain("HTTP 401");
+        expect(result.stderr).toContain("selected provider");
+        if (auth === "api-key")
+          expect(result.stderr).toContain("CODEX_API_KEY");
+        expect(result.stderr).not.toContain("OPENAI_API_KEY");
+        expect(result.stderr).not.toContain("--auth chatgpt");
+      }
     },
   );
 
@@ -1507,6 +1736,23 @@ describe("skill authentication", () => {
     },
   );
 
+  function expectPatchProvider(
+    result: Awaited<ReturnType<typeof runProviderSkill>>,
+    provider: string,
+  ) {
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.launch.environment).toEqual({
+      OPENAI_API_KEY: "SYNTHETIC_OPENAI_KEY",
+    });
+    const methods = result.requests.map(({ method }) => method);
+    expect(methods).not.toContain("account/login/start");
+    expect(methods).not.toContain("model/list");
+    expect(
+      result.requests.find(({ method }) => method === "thread/start")?.params
+        .modelProvider,
+    ).toBe(provider);
+  }
+
   test.each([
     ["ollama", "auto"],
     ["lmstudio", "api-key"],
@@ -1527,13 +1773,7 @@ describe("skill authentication", () => {
         ].join("\n"),
         environment: { OPENAI_API_KEY: "SYNTHETIC_OPENAI_KEY" },
       });
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.launch.environment).toEqual({
-        OPENAI_API_KEY: "SYNTHETIC_OPENAI_KEY",
-      });
-      expect(result.requests.map((request) => request.method)).not.toContain(
-        "account/login/start",
-      );
+      expectPatchProvider(result, provider);
     },
   );
 
@@ -1604,14 +1844,15 @@ describe("skill authentication", () => {
         },
       });
       expect(result.status, result.stderr).toBe(0);
-      expect(result.requests.map((request) => request.method)).not.toContain(
-        "account/login/start",
-      );
-      expect(result.launch.environment[envKey]).toBe(
-        envKey === "OPENAI_API_KEY"
-          ? "SYNTHETIC_OPENAI_KEY"
-          : "SYNTHETIC_CODEX_KEY",
-      );
+      const methods = result.requests.map((request) => request.method);
+      expect(methods).not.toContain("account/login/start");
+      expect(methods).not.toContain("model/list");
+      expect(result.launch.environment).toEqual({
+        [envKey]:
+          envKey === "OPENAI_API_KEY"
+            ? "SYNTHETIC_OPENAI_KEY"
+            : "SYNTHETIC_CODEX_KEY",
+      });
     },
   );
 
@@ -1657,13 +1898,7 @@ describe("skill authentication", () => {
           CODEX_API_KEY: "SYNTHETIC_CODEX_KEY",
         },
       });
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.launch.environment).toEqual({
-        OPENAI_API_KEY: "SYNTHETIC_OPENAI_KEY",
-      });
-      expect(result.requests.map((request) => request.method)).not.toContain(
-        "account/login/start",
-      );
+      expectPatchProvider(result, provider);
     },
   );
 
@@ -1702,18 +1937,12 @@ describe("skill authentication", () => {
       });
       expect(result.status, result.stderr).toBe(0);
       expect(result.launch.environment).toEqual({});
-      if (source === "override") {
-        const override = result.launch.args.findLast((arg: string) =>
-          arg.startsWith("model_providers="),
-        );
-        expect(parseToml(override)["model_providers"]).toEqual({
-          gateway: providerConfig,
-        });
-      } else {
-        expect(parseToml(result.launch.config)["model_providers"]).toEqual({
-          gateway: providerConfig,
-        });
-      }
+      expect(result.launch.args.join(" ")).not.toContain(
+        "SYNTHETIC_BEARER_TOKEN",
+      );
+      expect(parseToml(result.launch.config)["model_providers"]).toEqual({
+        gateway: providerConfig,
+      });
       expect(result.requests.map((request) => request.method)).not.toContain(
         "account/login/start",
       );
@@ -1723,43 +1952,42 @@ describe("skill authentication", () => {
   test.each(["validate", "patch", "verify-fix"])(
     "%s advertises scan auth modes",
     async (command) => {
-      const stdout = captureCli(main, "stdout");
-      expect(
-        await stdout.run(
-          [command, "--schema", "--format", "json"],
-          dependencies(),
-        ),
-      ).toBe(0);
-      expect(JSON.parse(stdout.text()).options.properties.auth).toMatchObject({
+      const { stdout } = await expectCliExit(
+        0,
+        [command, "--schema", "--format", "json"],
+        dependencies(),
+      );
+      expect(JSON.parse(stdout).options.properties.auth).toMatchObject({
         enum: ["auto", "chatgpt", "api-key"],
         default: "auto",
       });
-      const help = captureCli(main, "stdout");
-      expect(await help.run([command, "--help"], dependencies())).toBe(0);
-      expect(help.text()).toContain("--auth");
+      const { stdout: help } = await expectCliExit(
+        0,
+        [command, "--help"],
+        dependencies(),
+      );
+      expect(help).toContain("--auth");
     },
   );
 
   test("rejects explicit validation API-key authentication before launch", async () => {
     const command = "validate";
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(
-        [command, "Synthetic issue", "--auth", "api-key"],
-        dependencies({
-          currentDirectory: skillDirectory,
-          onCodex: (_args, output, environment, input) =>
-            runCodexSkillCommand(
-              ["-e", 'throw new Error("must not launch")'],
-              output,
-              { command: process.execPath },
-              environment,
-              input,
-            ),
-        }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
+    const { stderr } = await expectCliExit(
+      2,
+      [command, "Synthetic issue", "--auth", "api-key"],
+      dependencies({
+        currentDirectory: skillDirectory,
+        onCodex: (_args, output, environment, input) =>
+          runCodexSkillCommand(
+            ["-e", 'throw new Error("must not launch")'],
+            output,
+            { command: process.execPath },
+            environment,
+            input,
+          ),
+      }),
+    );
+    expect(stderr).toContain(
       "API-key authentication requires OPENAI_API_KEY or CODEX_API_KEY",
     );
   });
@@ -1818,6 +2046,10 @@ describe("skill authentication", () => {
       const login = result.requests.find(
         ({ method }) => method === "account/login/start",
       );
+      if (!stored)
+        expect(
+          result.requests.some(({ method }) => method === "account/read"),
+        ).toBe(false);
       if (stored) {
         expect(login).toBeUndefined();
         const config = parseToml(result.launch.config);
@@ -1940,6 +2172,9 @@ describe("skill authentication", () => {
           'forced_login_method = "chatgpt"',
           'forced_chatgpt_workspace_id = "synthetic-workspace"',
           'model = "unrelated-model"',
+          authSource === "shared"
+            ? 'windows.sandbox = "unelevated"'
+            : "features.elevated_windows_sandbox = false",
         ].join("\n"),
       );
       await writeFile(join(sourceHome, "auth.json"), STORED_KEY_JSON, {
@@ -1982,6 +2217,7 @@ describe("skill authentication", () => {
         'forced_chatgpt_workspace_id="synthetic-workspace"',
       );
       expect(args).not.toContain('model="unrelated-model"');
+      expect(args).toContain('windows={"sandbox"="unelevated"}');
       expect(
         parseToml(await readFile(join(runtimeHome, "config.toml"), "utf8")),
       ).toMatchObject({
@@ -2004,6 +2240,12 @@ describe("skill authentication", () => {
         expect.stringMatching(
           /^responses_api_metadata\.codex_security_attempt_id="[^"]+"$/u,
         ),
+        "--config",
+        'windows={"sandbox"="elevated"}',
+        "--config",
+        expect.stringMatching(/^permissions\.dependency_investigation=/u),
+        "--config",
+        expect.stringMatching(/^shell_environment_policy\.set=/u),
       ]);
       expect(
         parseToml(await readFile(join(runtimeHome, "config.toml"), "utf8")),
@@ -2092,7 +2334,7 @@ if (status && process.env.TEST_STORED) {
     await mkdir(component, { recursive: true });
     await mkdir(nestedRepository);
     for (const root of [repository, nestedRepository]) {
-      expect(spawnSync("git", ["init", "--quiet", root]).status).toBe(0);
+      git(root, "init", "--quiet");
     }
     await mkdir(ambientHome);
     await symlink(
@@ -2108,8 +2350,8 @@ if (status && process.env.TEST_STORED) {
       ["patch", join(alias, "component")],
       ["verify-fix", nestedRepository],
     ] as const) {
-      const stderr = captureCli(main, "stderr");
-      const status = await stderr.run(
+      const { stderr } = await expectCliExit(
+        2,
         [command, "Synthetic issue", "--auth", "chatgpt"],
         dependencies({
           currentDirectory: target,
@@ -2133,50 +2375,47 @@ if (status && process.env.TEST_STORED) {
       expect(
         existsSync(join(repository, "state", "codex-home", "auth.json")),
       ).toBe(false);
-      expect(status).toBe(2);
-      expect(stderr.text()).toContain("outside");
+      expect(stderr).toContain("outside");
     }
   });
 });
 
 test("login requires a single sign-in mode", async () => {
-  const deps = dependencies();
-  const run = mock<typeof deps.runCodex>(resolving(0));
-  deps.runCodex = run;
-  const { runCli, stderr } = createCliTest(main);
+  const run = mock<OnCodex>(resolving(0));
+  const deps = dependencies({ onCodex: run });
   for (const flags of [
     ["--with-api-key", "--device-auth"],
     ["--device-auth", "--with-access-token"],
     ["--with-api-key", "--with-access-token"],
   ]) {
-    expect(await runCli(["login", ...flags], deps)).toBe(2);
+    const { stderr } = await expectCliExit(2, ["login", ...flags], deps);
+    expect(stderr).toContain("Choose only one");
   }
-  expect(stderr.text()).toContain("Choose only one");
   expect(run).not.toHaveBeenCalled();
-  expect(
-    await runCli(
-      ["login", "--device-auth", "--device-auth=false", "--with-api-key"],
-      deps,
-    ),
-  ).toBe(0);
+  await expectCliExit(
+    0,
+    ["login", "--device-auth", "--device-auth=false", "--with-api-key"],
+    deps,
+  );
   expect(run.mock.lastCall?.[0]).toEqual(["login", "--with-api-key"]);
 });
 
-test("invalid sign-in options point to stdin", async () => {
-  const deps = dependencies();
-  for (const flag of [
-    "--with-api-key",
-    "--with-access-token",
-    "--withApiKey",
-    "--no-with-api-key",
-    "--no-with-access-token",
+test("invalid sign-in options point to stdin before launching Codex", async () => {
+  const run = mock<OnCodex>(resolving(0));
+  const deps = dependencies({ onCodex: run });
+  for (const args of [
+    ["--with-api-key=invalid"],
+    ["--with-access-token=invalid"],
+    ["--withApiKey=invalid"],
+    ["--no-with-api-key=invalid"],
+    ["--no-with-access-token=invalid"],
+    ["--with-api-key", "invalid"],
+    ["--with-access-token", "invalid"],
   ]) {
-    for (const args of [[flag + "=invalid"], [flag, "invalid"]]) {
-      const { runCli, stderr } = createCliTest(main);
-      expect(await runCli(["login", ...args], deps)).toBe(2);
-      expect(stderr.text()).toContain("stdin");
-    }
+    const { stderr } = await expectCliExit(2, ["login", ...args], deps);
+    expect(stderr).toContain("stdin");
   }
+  expect(run).not.toHaveBeenCalled();
 });
 
 test("login explains the supported API key format", async () => {

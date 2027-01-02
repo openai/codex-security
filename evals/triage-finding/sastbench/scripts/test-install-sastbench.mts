@@ -5,7 +5,17 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { installSastBench, verifyInstallation } from "./install-sastbench.mts";
+import {
+  installSastBench,
+  parseArgs,
+  verifyInstallation,
+} from "./install-sastbench.mts";
+
+test("missing installation target cannot swallow a dry run", () => {
+  assert.throws(() => parseArgs(["--target", "--dry-run"]), {
+    code: "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
+  });
+});
 
 test("installation verifies the pinned pristine SastBench v0.1 checkout and dataset", () => {
   const valid = {

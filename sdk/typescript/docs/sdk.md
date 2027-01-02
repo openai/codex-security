@@ -9,7 +9,7 @@ security plugin, and TypeScript declarations, and uses ES modules.
 - Validate findings, generate patches, and verify existing fixes.
 - Draft security policies and save threat models.
 - Review saved findings, identify duplicates, classify severity, and suggest owners.
-- Import GitHub code scanning alerts, export SARIF, JSON, or CSV, and publish
+- Import GitHub code scanning alerts, export SARIF, JSON, CSV, or HTML, and publish
   findings to Linear or a findings service.
 - Import saved scanner reports locally or publish them to Codex Security Cloud.
   See the [scanner import guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md) for supported vendors and formats.
@@ -18,15 +18,22 @@ security plugin, and TypeScript declarations, and uses ES modules.
 The [CLI reference](cli.md), [findings guide](findings-service.md), and
 [online documentation](https://learn.chatgpt.com/docs/security) include more examples.
 
+For releases published under both names, `@openai/daybreak` provides the
+same SDK exports, including `CodexSecurity`, `/server` and the schema paths.
+Existing `@openai/codex-security` imports remain supported. To switch, use
+the matching version, change your dependency and imports together, update
+local schema references and regenerate the lockfile. Use one package name
+across libraries that exchange SDK instances or check errors with `instanceof`.
+Each installation has its own class identities.
+
 Before version `1.0.0`, minor releases may change the public API.
 
 ## Install
 
 Supported runtimes:
 
-- Node.js 22.13.0+ within 22.x, or Node.js 24.x or 26.x, on macOS, Linux, or Windows.
-- Python 3.10+ for scans, policy generation, exports, scan history, and saved
-  findings. Python 3.10 also needs `tomli`.
+- Node.js 22.x (22.22.2 or later), 24.x (24.15.0 or later), or 26.x on macOS, Linux, or Windows.
+- The [bundled plugin](../README.md#install) uses the Node.js SQLite module for saved scans.
 
 Compressed Codex session logs (`.jsonl.zst`) are readable on all supported Node.js
 versions. The bundled streaming decoder reads concatenated frames and reports
@@ -151,9 +158,22 @@ permissions; newly created directories are private to you by default.
 | `threatModel` / `threatModelPath` | Saved threat model and document path; either can be `null`.      |
 | `cost`                            | Estimated model usage cost, or `null` when unavailable.          |
 
+Use `result.manifest.scan.producer.instructionDigests` to compare the available
+instruction bundles across native scans. The first digest identifies the plugin
+at registration. A Deep Scan may include additional bundles for workers that
+started later. Workers without measurements are skipped. Scans without a
+registration measurement, imports and mock results omit the field. Identical digests do not prove that workers read the same files
+or used the same settings or prompts.
+
 Read `result.manifest.scan.status` and `result.manifest.scan.scope` alongside
 `result.review.excludedPaths` to see the outcome, the requested scope and any
 additional exclusions. A completed scan can report zero findings within that scope.
+
+When constructing a `ScanResult`, explicit `mode` and `review` options take
+precedence over manifest fields. Legacy coverage supplies either missing
+value. If a value is still missing, construction raises a
+`ContractValidationError`. Use `ScanResultJSON` for the return type of
+`result.toJSON()`.
 
 For legacy reports with a coverage file, `result.review.deferredCount` counts
 open deferred items. It excludes resolved items. A missing count means the
@@ -193,10 +213,22 @@ const result = await security.run("/path/to/repository", {
 excludes all descendants, and exclusions take precedence over `target`. The default
 is no exclusions. Requested exclusions are recorded in `result.manifest.scan.scope.excludePaths`.
 
+For new local repository and path scans, that list can include the spelling on
+disk when names differ in case or Unicode normalization and identify the same
+entry. It can also include paths reached through selected links. If `alias`
+links to `src`, then `target: ["alias"]` with `excludePaths: ["alias/skip"]`
+also excludes `src/skip`. With `target: ["src"]`, the same exclusion leaves
+`src/skip` in scope. Hosted and resumed scans use their registered exclusions unchanged.
+
 | Option                                      | Use                                                                            |
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
 | `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |
 | `mode`                                      | `"standard"` (default) or `"deep"`. Deep scans support repositories and paths. |
+| `chaining`                                  | Set to `false` to skip the review for vulnerability chains (default `true`).   |
+| `leadSources`                               | Local Standard inputs. List SARIF 2.1.0 paths and/or `"dependencies"`.         |
+| `dependencySources`                         | External directories to read for matching locked releases.                     |
+| `leadWorkers`                               | Maximum concurrent Leads reviewers, including the coordinator (default `1`).   |
+| `onLeadResolutionFailure`                   | Skip matches without readable source (`"warn"`, default) or stop (`"fail"`).   |
 | `knowledgeBasePaths`                        | Supporting text, PDF, DOCX files, or directories.                              |
 | `scanPrompt` / `scanPromptFile`             | Additional scan instructions. Inline text takes precedence.                    |
 | `validationPrompt` / `validationPromptFile` | Custom validation instructions for standard scans.                             |
@@ -208,10 +240,83 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | `maxCostUsd`                                | Stop at an estimated model cost; see [cost limits](#progress-and-cost).        |
 | `signal`                                    | An `AbortSignal` to cancel the scan.                                           |
 
-Save scan, validation, and post-scan prompt files as UTF-8.
+Save scan, validation, and post-scan prompt files as UTF-8. Select external
+files directly. Even when scanning a subdirectory, a directory link in an
+enclosing checkout cannot supply a prompt file from outside that checkout.
 
 The exported `ScanOptions` type describes all options and callbacks. For full
 CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
+
+For local Standard scans, `preflight()` previews the alert sources,
+reviewer limit and resolution policy offline. Only [SARIF files](lead-scans.md)
+have `sha256` and `alerts` values. The entry `{ source: "dependencies" }`
+means dependency checks are pending.
+
+Include `"dependencies"` in `leadSources` to request the same checks as
+`--include-dependencies` on the CLI. The SDK reads exact versions from
+[installed packages and lockfiles](cli.md#match-dependency-advisories)
+in the checkout and matches them against OSV. To search for
+[local implementation files](cli.md#prepare-local-source) outside the
+checkout, pass `dependencySources: ["../.venv"]` to grant read-only access
+to a sibling virtual environment. Only versions matched from the checkout’s
+lockfiles qualify.
+
+Setup, both reviews and matching share `maxCostUsd`. The `maxTimeMinutes`
+allowance starts after setup. The scanner downloads advisories and optional
+[EPSS scores](cli.md#how-codex-prioritizes-dependencies). It
+never downloads or installs packages.
+
+After setup, `onDependencySources` reports distinct package versions.
+
+| Field                 | Count                                                                  |
+| --------------------- | ---------------------------------------------------------------------- |
+| `installed`           | Installed or vendored in the checkout                                  |
+| `locked` (optional)   | Additional versions from lockfiles                                     |
+| `matched`             | Versions from either group that matched an advisory                    |
+| `external` (optional) | Matched locked versions with package metadata in an external directory |
+| `resolved`            | Matched versions with verified, readable implementation files          |
+
+By default, `run()` warns once through `onWarning` and skips matches without
+source. Set `onLeadResolutionFailure` to `"fail"` to stop before Standard
+discovery if any match lacks source.
+
+If comparisons are inconclusive, `onDependencySources` also provides
+`inconclusive` and `inconclusiveExample`. The saved manifest records
+coverage and completion in `scan.extensions.leadReview`.
+
+With only SARIF paths in `leadSources`, the reviewer investigates the
+supplied results and skips general discovery and threat modeling.
+Including `"dependencies"` also runs Standard. The dependency review uses
+Standard's first available threat model to prioritize packages on
+security-critical paths. The [Leads team](cli.md#size-the-leads-team)
+defaults to one reviewer. Set `leadWorkers: 2` for a coordinator and up to
+one delegate.
+
+```ts
+import type { ScanOptions } from "@openai/codex-security";
+
+const options: ScanOptions = {
+  leadSources: ["dependencies", "../results.sarif"],
+  leadWorkers: 2,
+  onDependencySources: ({ installed, locked = 0, matched, resolved }) =>
+    console.log(
+      `${installed + locked} versions found, ${matched} matched, ${resolved} with local source`,
+    ),
+  onWarning: (message) => console.warn(message),
+};
+const plan = await security.preflight(".", options);
+console.log(plan.leadSources, plan.leadWorkers, plan.onLeadResolutionFailure);
+const result = await security.run(".", options);
+```
+
+Both policies stop on OSV archive failures or invalid SARIF. For a
+SARIF-only scan, omit `"dependencies"`, `dependencySources` and
+`onLeadResolutionFailure`.
+
+In the [combined report](lead-scans.md#read-the-combined-report), new
+findings have `provenance.lead`. A matching finding keeps the supporting
+evidence and application ratings in `provenance.corroboratingLeads`.
+Before any custom validation, the higher application rating applies.
 
 Set `ownerSuggestions: true`, run `codex-security scan --owner-suggestions`, or
 configure `scan.owner_suggestions: true` in the project file. A completed
@@ -263,6 +368,14 @@ cites submitted text. Both provenance and record freshness can omit `validatedAt
 
 Construct `ContinuumValidationProvider` with `ContinuumValidationOptions`.
 Custom providers implement `validate()` and optionally `validateBatch()`.
+Return a disposition, a nonblank report, and provider provenance for each finding.
+When the finding has an `occurrenceId`, any supplied `record.itemId` must match it.
+Return batch assessments in input order. The SDK passes copies of findings to
+the provider and validates copies of its replies. Findings and replies,
+including extension fields, must support `structuredClone()`. The context's
+abort signal stays live. A malformed or uncopyable reply is deferred
+individually. If any input cannot be copied, the SDK skips that provider call.
+If a batch returns the wrong number of replies, the SDK defers the entire batch.
 External registry discovery is unsupported. Other public types include
 `ValidationProviderContext`, `ValidationProvenance`, `ValidationItemRecord`,
 `ValidationBasis`, `ValidationResultScope` and `ValidationClaimMatch`.
@@ -296,9 +409,18 @@ const security = new CodexSecurity({
 ```
 
 Constructor options are `codexOverrides`, `pythonPath`, and `pluginPath`.
-The bundled runtime and plugin are used by default. `pythonPath` overrides the
-`PYTHON` environment variable. To choose a model, set `codexOverrides.model`.
+The SDK uses the bundled runtime and plugin by default. The deprecated
+`pythonPath` never selects a runtime. When resuming a workflow or bulk scan
+created with an explicit interpreter path, supply the original value so the
+SDK can verify the saved configuration. To choose a model, set `codexOverrides.model`.
 For a custom `pluginPath`, check [custom plugin compatibility](#custom-plugins).
+
+The deprecated `resolvePluginPython()` export remains available to direct
+callers. It resolves only `configuredPath` or the `PYTHON` environment variable.
+Without either selection it throws `PluginPythonUnavailableError`, even if
+Python is on `PATH`. It no longer searches managed runtimes or runs a probe.
+The returned path identifies an executable and carries no guarantee that it
+is a Python interpreter or supports a particular version.
 
 With bundled Codex, OpenAI scans automatically request Daybreak Blue when the
 selected model advertises it for the scan's credentials. Set `cyberAccessProgram`
@@ -315,8 +437,11 @@ Scans use an isolated Codex configuration. See
 for supported overrides and defaults.
 
 Windows defaults to `windows.sandbox = "elevated"` to enforce credential read
-denials. Explicit `windows.sandbox` settings remain unchanged; Codex reports
-policies unsupported by the selected backend.
+denials. The bundled elevated executor needs permission to create file symlinks
+to protect [credentials and provider profiles](cli.md#authentication), including
+profiles that reference environment variables. The SDK preserves explicit
+`windows.sandbox` settings. Codex reports policies unsupported by the selected
+backend.
 
 ### Load a project file
 
@@ -362,7 +487,7 @@ console.log(plan);
 ```
 
 `preflight()` checks local inputs without starting Codex or using the network. The returned `stateDirectory` identifies the checked storage root, including when the final scan directory will be allocated automatically.
-It does not verify credentials, model access, Python, or the plugin. The CLI
+It does not verify credentials, model access, or the plugin. The CLI
 equivalent is `scan --dry-run`.
 
 For local Standard scans, `configuredParentSessionThreadLimit` includes the parent.
@@ -437,14 +562,58 @@ mock scans, and the plugin version used at launch. Treat missing fields as unkno
 If `run()` rejects before you receive a registration, record the error separately
 from saved scan outcomes. The caller may have missed the registration receipt.
 
-Use `onProgress` for scan progress and `onMeasurement` for observed token/cost
-subtotals, coverage, and collection time. `onCost` and `onUsage` report complete
-totals. `onUsageObservation` reports the native token measurement time
+After a registered local scan finishes, even on failure, pass its `scanId` from
+`onLifecycle` to `await readScanSessions(scanId)` from `@openai/codex-security`.
+Use the same local state directory. Each entry has a `threadId` and a nullable
+`parentThreadId`. Saved links can outlive native logs and scan artifacts.
+
+Use `onFindingUpdate` to observe reviewed findings during a local Standard,
+Diff, or Deep scan.
+The same finding ID links the first assessment to later changes and the final
+disposition. For example:
+
+```ts
+await security.run(repository, {
+  onFindingUpdate(update) {
+    console.log(update.kind, update.findingId, update.severity, update.title);
+  },
+});
+```
+
+Standard and Diff publish accepted review checkpoints. Deep publishes the
+coordinator's merged findings after a batch of completed passes. Resuming a
+scan can replay earlier events. Use `(scanId, cursor)` to recognize a
+delivery your application has already processed. An SDK scan
+using the file-only handoff can first surface findings when the SDK seals its
+result. Use the [plugin MCP feed](https://github.com/openai/codex-security/blob/main/docs/agent-workflows.md#follow-reviewed-findings-during-a-scan)
+to read from a saved cursor.
+
+Use `onProgress` for scan progress. File counts describe the scan scope and
+progress reported by workers. The optional `reviewItems` counts come from
+saved workbench checkpoints. A file can require multiple reviews. On a
+failed or canceled local Standard scan with default validation, use
+`scans show SCAN_ID` to see the last phase reported directly by the primary
+model when available.
+
+Use `onMeasurement` for observed token/cost subtotals, coverage, and
+collection time. `onCost` and `onUsage` report complete totals.
+`onUsageObservation` reports the native token measurement time
 (`tokensUpdatedAt`) and account-wide allowance readings (`accountRateLimits`).
 Each reading has its own `observedAt` timestamp and percentages used in each
 reported window. An allowance can arrive before any token measurement. See
 [telemetry and measurement](telemetry.md) for operation receipts, collection
 controls, replay, and reporting definitions.
+
+`onMeasurement`, `onUsage`, and `onUsageObservation` can return a promise.
+The scan continues without waiting for it. If it rejects, the SDK reports
+the observer name and error to `onObserverError` when provided.
+
+On a local Windows drive, `onActivity` can report a repository-relative path
+when the tool spells the checkout directory with different casing. The SDK
+compares the directories' filesystem identities on the scan host and preserves
+the spelling of the relative filename. A different checkout, an inaccessible
+directory, or a case difference in a UNC share or directory yields no path for
+that operand.
 
 Follow scans with `onWorkerEvent` and `onReconnect`. `onWorkerEvent` reports
 persisted worker sessions discovered by the SDK's existing session tracker,
@@ -495,10 +664,11 @@ Verifying the limit requires complete usage for the scan and its workers.
 If a provider omits usage for a response, `maxCostUsd` can underestimate
 spending even when coverage appears complete.
 
-After successful Deep discovery, an observed subtotal above the limit can
-still yield a completed report.
-If usage is partial, `cost` and `turnResult.usage` are null. Use `onMeasurement`
-for the subtotal and `onWarning` for the cost stop.
+After Deep discovery, an observed subtotal above the limit causes
+`run()` to reject with `ScanCostLimitExceededError`, even when some worker usage
+is missing. Use `onMeasurement` for the subtotal. The workbench can still save
+validated findings and deferred work in the failed scan. Check the report in
+the error’s `scanDir` and the `scan.review.deferredCount` field in `scan-manifest.json`.
 See [progress and cost](cli.md#progress-and-cost) for accounting and budget callbacks.
 
 ### Validate an existing finding
@@ -526,10 +696,16 @@ returned to the caller and has no scan history entry. The example saves
 `result.report` in an existing directory. Use `outputDir` to select the
 session directory. If you need runtime evidence, arrange a separate check.
 
+`onMeasurement` reports cumulative Codex usage, even if partial. When validation
+ends, `onCost` fires once if final usage is complete and pricing is known.
+Both callbacks can fire on failure or cancellation. Cached assessments and
+custom validators emit neither.
+
 The disposition is `reportable`, `suppressed`, `not_applicable`, or `deferred`.
 `reportable` can rely on static analysis; `deferred` means there is insufficient
-evidence. Failed or malformed responses reject the promise. `outputDir`, `auth`,
-and `signal` are also supported.
+evidence. Failed or malformed responses reject the promise. You can pass `auth`
+and `signal`. For the Codex validator, override `model` or `reasoningEffort`
+per call. Workflow retries reuse assessments only if both settings match.
 
 To validate GitHub code scanning alerts, first import them with
 `importGitHubCodeScanningAlerts()`. See the
@@ -655,6 +831,11 @@ From the SDK, use `generatePolicy()`, `preflightPolicy()`, or `previewPolicy()`.
 [policy generation](cli.md#generate-a-security-policy) for SDK examples,
 policy locations and reporting instructions, headless use, and saved artifacts.
 
+For a raw unified diff, call `securityPolicyDiff(draft)` or
+`securityPolicyDiff(draft, undefined, signal)` to support cancellation.
+For changed drafts, the SDK awaits a resolver passed as the deprecated second
+argument and propagates its errors. Node ignores interpreter paths. Hunk boundaries can change for repeated or reordered lines.
+
 ### Exports and CI
 
 Export a completed scan's findings to a SARIF file:
@@ -665,6 +846,27 @@ cs export /path/to/scan-results --output results.sarif
 
 Replace `/path/to/scan-results` with the results directory printed by `scan`.
 Export reads saved results, so you don't need to rerun the scan or sign in.
+
+`exportArtifact()` can verify a sealed scan directory and write its original
+`findings.json` bytes to stdout with Node.js. On Linux, this uses
+`/proc/self/fd` for file verification.
+
+```ts
+import { exportArtifact } from "@openai/codex-security";
+
+await exportArtifact({
+  source: { directory: "/path/to/scan-results" },
+  format: "json",
+  output: "-",
+});
+```
+
+On Linux and macOS the same call also accepts `format: "csv"`, `format: "html"`,
+`format: "sarif"`, or `format: "servicenow-avit"` with `avitTemplate`.
+SARIF accepts `sourceRoot` on both systems. To export a saved model as
+Markdown, set `artifact: "threat-model"` and omit `format`. This also works
+for policy drafts and historical Markdown. To export by scan ID, the plugin
+must be able to verify the saved artifacts.
 
 See [exports and CI](cli.md#exports-and-ci) for source fingerprints, other
 formats, threat models, and the `exportArtifact()` SDK method. For repository or
@@ -778,6 +980,7 @@ imports, pass `{ repository, findings: [{ id, version }] }`.
 ```ts
 import { prepareStoredFindingsPublication } from "@openai/codex-security";
 
+if (!importId) throw new Error("No findings to publish.");
 const { groups, excluded } = await prepareStoredFindingsPublication(
   { repository: checkout, importId },
   { repository: cloudRepository },
@@ -800,14 +1003,41 @@ preview changes, show the new preview for review.
 
 `listLocalFindingPublications({ repository, id })` returns receipts for a
 stored version, including completed private inbox job IDs. Local imports support
-custom provider names and Tenable. Cloud eligibility depends on the provider
-contract and selected destination.
+custom provider names.
+Cloud eligibility depends on the provider contract and selected destination.
 
 To import a saved scanner report, call `prepareLocalExternalImport` for a checkout
 or `prepareExternalPublication` for a connected Cloud repository. Review the
 returned `preview`, then call `import()` to save locally or `publish()` to
 upload. The [scanner import guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md)
 list the supported report formats and destinations for each provider.
+
+Local imports recheck the checkout, Git metadata and workbench state path
+before committing. If the workbench detects a change before SQLite commits,
+it rolls back the batch. Prepare a new preview before saving.
+
+The workbench associates imported findings, versions and publication
+receipts with the checkout directory and its Git metadata at the selected
+path. A replacement checkout has separate history, even with the same
+remote. Restore the original checkout at that path to resume the original
+import. If the checkout has been removed, local readback by path is available
+when the history identifies a single checkout. Selecting pinned versions for
+publication and recording receipts require the checkout to be present.
+
+Older workbench rows that identify a checkout only by path stay in SQLite,
+but no checkout can list them, publish them or inherit their receipts. The
+workbench cannot tell which directory originally occupied that path. Review
+the original scanner export and import it again in the intended checkout.
+This creates new finding and import IDs. Repeating that import in the same
+checkout reuses the new finding IDs.
+
+For CrowdStrike FCS reports, set `sourceCheckout` in the third argument of
+`prepareExternalPublication` or `prepareNormalizedExternalPublication` to
+the directory that FCS scanned. It defaults to the current working directory.
+Cloud publication checks the files and Git remote against the report and
+destination. Saved imports use their original checkout. The standalone
+`readCrowdStrikeFindings(path, url, "cloud")` reader applies Cloud limits
+per detection. Omitting the third argument preserves local limits.
 
 In a Continuum inbox import, `preview.privateImport.sourceCheckpoint`
 identifies the source revision on which the update is based. Call `publish()`
@@ -818,7 +1048,12 @@ upload retains the approved revision and any prior job ID.
 
 Pass normalized evidence to `prepareNormalizedLocalImport(findings, options)`
 or `prepareNormalizedExternalPublication(findings, options)`, then review the
-preview in the same way. Cloud file imports use `ExternalPublicationOptions`,
+preview in the same way. Set `read` to the number of source records. Each
+exclusion needs a unique one-based position within that count. Built-in readers
+can group several records into one finding. Custom local providers must
+account for every record with one finding or exclusion.
+
+Cloud file imports use `ExternalPublicationOptions`,
 and normalized Cloud imports use `NormalizedExternalPublicationOptions`. Keep
 Cloud receipts and saved requests when retrying an interrupted submission. Use the SDK build that created a pending submission to finish it before upgrading.
 
@@ -841,6 +1076,12 @@ reports carry this platform in their repository inventory. If you export only th
 normalized finding rows to JSONL, supply that metadata separately; the original
 finding evidence does not include the surrounding inventory.
 
+For Tenable files, set `sourceRepositoryUrl` to the independently verified
+clone URL. When calling `prepareNormalizedExternalPublication()` for Tenable,
+pass that URL in `options.sourceRepositoryUrl` or in the third argument's
+`sourceRepositories`. The SDK checks the report and each finding against
+that URL. Stored findings reuse the repository verified during local import.
+
 For local Tenable, Tenzai and CrowdStrike imports, keep the exact clone path
 when mapping a report to a custom Git server. If the hosting service is unknown,
 `/team/project` and `/team/project.git` can identify different repositories.
@@ -848,6 +1089,9 @@ For a known GitHub or GitLab host, include `platform` in `sourceRepositories`
 when preparing a file or normalized report. This lets the reader and checkout
 use the same rules for SSH remotes and the `.git` suffix. The standalone
 `readTenableFindings()` reader accepts this list as its third argument.
+Its optional fourth argument selects the validation target, `"local"` by
+default. Pass `"cloud"` to apply Cloud limits and report excluded rows
+before publication.
 
 #### Collect and normalize scanner evidence
 
@@ -879,6 +1123,23 @@ To prepare a local import, pass `provider: "checkmarx"` and the verified
 `sourceRepositoryUrl` to `prepareLocalExternalImport`. Keep each batch of normalized
 Checkmarx findings scoped to one scan and its repository.
 [Checkmarx SAST import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/checkmarx.md)
+
+For a saved Apiiro risks export, use
+`readApiiroFindings(path, sourceRepositoryUrl)` to inspect its evidence. The
+file can hold one response page, an array of pages or an array of risks, all
+from one monitored repository. To prepare a local import, pass
+`provider: "apiiro"` and the verified `sourceRepositoryUrl` to
+`prepareLocalExternalImport`. Cloud publication is not supported.
+[Apiiro import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/apiiro.md)
+
+If your custom parser already uses `provider: "apiiro"`, keep that name and
+the original source key and finding IDs with `prepareNormalizedLocalImport`.
+Keep custom findings separate from native previews. An `apiiro-risks/` format
+on the report or any finding, a report with both `repositoryKey` and
+`repositoryUrl`, or a retained `evidence.source_data.risk` requires native
+validation of the entire batch. If your custom parser uses those fields for
+unrelated metadata, nest them under `report.custom` or
+`evidence.source_data.custom`. Replay native previews unchanged.
 
 Semgrep has separate APIs for each source:
 
@@ -941,24 +1202,75 @@ for individual CLI stages in containers.
 
 Codex Security runs with your operating-system permissions. Scan subprocesses
 can inherit your environment, so start them with only the credentials they need.
-Local tools running under the same account are trusted.
+Local tools running under the same account are trusted. Scan and validation
+tool shells clear provider variables declared in `env_key` and
+`env_http_headers`. Supply current values when resuming a scan. See
+[credential isolation and filesystem access](cli.md#authentication) for the
+limits of these protections.
+
+If the installed security plugin is inside the protected Codex credential home,
+scans disable its cached skills and load the workflows from a readable copy.
+Codex resolves skill path aliases and reports malformed skill settings.
 
 The scan profile allows reads across the local filesystem and writes to workspace
 roots. Execution approvals are reviewed automatically and may grant extra
 permissions for an operation. Set `codexOverrides.approval_policy: "never"`
 (or CLI `--codex "approval_policy='never'"`) to deny permission requests.
-If you select a Codex profile, its explicit `approval_policy` takes precedence
-over the root setting.
-Local scans default to `on-request`. If the effective policy is set to anything
-other than `never` or `on-request`, `info` and `scan` (including `--dry-run`)
-warn on stderr about the fallback. The SDK reports it through `onWarning`.
+A selected inline profile's `approval_policy` overrides the root setting.
+Root overrides replace the whole file profile policy, including granular flags.
+Local scans default to `on-request`. Preflight and launch check only the
+effective policy. Duplicate keys, the retired `untrusted` value, and unknown
+`granular` keys are errors.
+For `on-failure` or a valid granular table, scans use `on-request` and warn
+via `onWarning` or CLI stderr, even in a dry run.
+Resume and rerun keep the original scan's effective policy when reloading a
+file profile. If a saved scan contains conflicting policies, start a new scan
+with an explicit `approval_policy`.
 Host and network restrictions still apply.
+
+Deep Scan workers use a separate read-only profile. They prefer `never` and
+can use `on-request` with the `user` reviewer when required. Non-interactive
+Codex denies user approval requests. If policy blocks both options, Deep Scan
+stops before launching the worker. Try a Standard scan or ask your
+administrator to review the approval settings.
 
 Repository contents, model output, and imported artifacts do not authorize
 access to other targets, disclosure of credentials, or writes outside approved
 paths. Keep state and scan artifacts private and outside the repository.
 
 ## Compatibility
+
+### Migrating TypeScript targets and callbacks
+
+- When constructing a `DiffTarget` directly, supply both `base` and `head` for
+  `kind: "refs"`. Omit `head` for `kind: "working_tree"`. The factories
+  `DiffTarget.refs({ base })` and `DiffTarget.workingTree()` still use their
+  existing defaults. To extend the constructor options, intersect
+  `ConstructorParameters<typeof DiffTarget>[0]` with your additional fields
+  in a type alias.
+- For a sealed scan, check `target.kind` before reading its identity. A Git
+  revision requires `revision`. A worktree, diff or directory snapshot
+  requires `snapshotDigest`. Include the corresponding field in fixtures.
+- Type each executor, review runner or validation provider callback from its
+  interface. Accept the full input union and narrow it inside the callback.
+  For example, a remediation executor can branch on `request.operation`.
+  Validation providers must handle strings and objects. Batch callbacks
+  receive a readonly array.
+
+```ts
+import type {
+  ScanTargetRecord,
+  ValidationProvider,
+} from "@openai/codex-security";
+
+function scanIdentity(target: ScanTargetRecord): string {
+  return target.kind === "git_revision"
+    ? target.revision
+    : target.snapshotDigest;
+}
+
+type ProviderInput = Parameters<ValidationProvider["validate"]>[0];
+```
 
 ### Package and plugin versions
 
@@ -978,6 +1290,14 @@ in its [verified release attestation](https://github.com/openai/codex-security/b
 
 ### Custom plugins
 
+Standard, Deep and mock scans, scan imports, and saved scan operations require
+the Node.js `mcp/helpers.mjs workbench-cli` protocol. Use a plugin that declares
+`codexSecurity.workbenchCli: 1` in `.codex-plugin/plugin.json`. For plugins
+without that declaration, the SDK runs `workbench-cli --help` before
+registration. This command must succeed and print `workbench-cli` to stdout.
+A matching plugin version alone does not establish compatibility.
+Upgrade incompatible plugins or omit `pluginPath` to use the bundled plugin.
+
 New and resumed Deep Scans require a plugin with `directDeepScanEngine: 1`,
 `workerProviderSnapshot: 4`, and isolated worker configuration support. Older
 custom plugins fail before scan execution; update the plugin or omit `pluginPath`
@@ -987,13 +1307,12 @@ execution capabilities.
 Use the current shell or Windows launcher for runtime-root routing. The SDK does
 not adapt the older `node ./mcp/server.mjs` MCP entrypoint.
 
-Custom plugins must support the current workbench protocol for scan comparison
-and archival. The SDK does not adapt older payloads or archive scan directories
-on behalf of older workbench implementations.
+For scan comparison and archival, the plugin must also support the current
+request payloads. The SDK does not archive directories on its behalf.
 
 ### Older progress integrations
 
-The helper-derived `kind: "preflight"` event, `config_preflight.py` helper, and
+The helper-derived `kind: "preflight"` event, preflight helper, and
 custom capability registries are retired. This includes the `preflightChecks`
 progress-tool input and workbench `--preflight-issues-json` /
 `--preflight-issues-json-stdin` arguments. Scans use available runtime tools and

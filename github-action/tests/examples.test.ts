@@ -7,7 +7,7 @@ import { parse } from 'yaml';
 const workflow = parse(readFileSync(new URL('../examples/pull-request.yml', import.meta.url), 'utf8'));
 const scan = workflow.jobs.security;
 const gate = workflow.jobs['required-review'];
-const step = gate.steps.find((value: {name: string}) => value.name === 'Require a completed review or an empty diff');
+const step = gate.steps.find((entry: {env?: Record<string, string>}) => entry.env?.SCAN_JOB_RESULT);
 
 function context(action: string, changes: Record<string, unknown> = {}, fork = false) {
   return {run_id: 42, token: 'synthetic-read-only-token', repository: 'example/repo', server_url: 'https://github.com', event: {
@@ -45,6 +45,8 @@ test('the required PR check runs even when the scan job is skipped', () => {
   assert.equal(checkout.with['persist-credentials'], false);
   const action = scan.steps.find((entry: {id?: string}) => entry.id === 'security');
   assert.equal(action.with['fail-on-severity'], 'high');
+  for (const required of [scan, action, gate, step]) assert.ok(!required['continue-on-error']);
+  assert.equal(step.if, undefined);
 });
 
 test('reviewable PR activity starts both jobs, metadata edits leave the required check alone', () => {
@@ -92,7 +94,7 @@ test('both jobs verify the PR before using its snapshot', () => {
   const verify = scan.steps[0];
   assert.deepEqual(gate.steps[0], verify);
   assert.ok(!verify['continue-on-error']);
-  assert.ok(!verify.if);
+  assert.equal(verify.if, undefined);
 });
 
 // Return GitHub-shaped responses and run the workflow's actual field selectors.
