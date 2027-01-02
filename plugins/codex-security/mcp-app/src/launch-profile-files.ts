@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { rm, symlink } from "node:fs/promises";
-import { homedir, userInfo } from "node:os";
+import { userInfo } from "node:os";
 import { isAbsolute, join, parse } from "node:path";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { asRecord } from "./record.js";
@@ -46,9 +46,11 @@ function osAccountHome(): string | null {
 
 let accountHome: string | undefined;
 export function privateLaunchRoot() {
-  // Only a UID without an account may rely on HOME in a container.
-  accountHome ??= osAccountHome() ?? homedir();
-  if (!isAbsolute(accountHome))
+  // Both Linux scanner images mount /state. All launches must deny the
+  // same directory even when a worker inherits a different HOME or none.
+  accountHome ??=
+    osAccountHome() ?? (process.platform === "linux" ? "/state" : undefined);
+  if (!accountHome || !isAbsolute(accountHome))
     throw new CodexSecurityError(
       "Private launches require an absolute home directory.",
     );

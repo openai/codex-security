@@ -676,6 +676,7 @@ for (const [mode, providerId, key, scenario, header] of providerCases)
 
     let nativeProfile: string | undefined;
     let workerProfile: string | undefined;
+    let workerDirectory: string | undefined;
     await using client = new TestClient(
       {
         pluginPath: await createPluginProbe(root, report),
@@ -712,6 +713,9 @@ for (const [mode, providerId, key, scenario, header] of providerCases)
             model_providers: { [providerId]: provider },
           });
           if (mode === "deep") {
+            workerDirectory = dirname(
+              env["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"]!,
+            );
             workerProfile = (await workerRuntimeSettings(env)).nativeProfile;
             expect(workerProfile).toBeDefined();
             const workerSettings = await readProviderProfile(
@@ -793,6 +797,7 @@ for (const [mode, providerId, key, scenario, header] of providerCases)
     if (mode === "deep")
       expect(await Bun.file(report).json()).toEqual({
         nativeProfile: workerProfile,
+        profileDirectory: workerDirectory,
         providerId,
         inherited: {
           SYNTHETIC_CUSTOM_API_KEY: null,
@@ -1769,6 +1774,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         "SYNTHETIC_REQUIRED_KEY", "SYNTHETIC_UNUSED_KEY", "CHEAPER_INFERENCE_API_KEY",
       ].map((name) => [name, process.env[name] ?? null])),
       nativeProfile: settings.nativeProfile,
+      profileDirectory: settings.profileDirectory,
       providerId: settings.config.model_provider,
       recovered: settings.environment,
     }));

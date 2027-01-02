@@ -59,12 +59,15 @@ test("Bun and Node protect the same launch directory with a different HOME", asy
   const home = await temporaryDirectory();
   const env = { ...process.env, HOME: home, USERPROFILE: home };
   const options = { cwd: home, env, encoding: "utf8" as const };
-  const accountHome = JSON.parse(
-    execFileSync(
-      "node",
-      ["-p", 'JSON.stringify(require("node:os").userInfo().homedir)'],
-      options,
-    ),
+  const built = await buildNodeModule("src/launch-profile-files.ts");
+  const nodeRoot = execFileSync(
+    "node",
+    [
+      "--input-type=module",
+      "-e",
+      `import { privateLaunchRoot } from ${JSON.stringify(pathToFileURL(built).href)}; process.stdout.write(privateLaunchRoot());`,
+    ],
+    { encoding: "utf8" },
   );
   const module = new URL("../src/launch-profile-files.ts", import.meta.url)
     .href;
@@ -84,10 +87,11 @@ test("Bun and Node protect the same launch directory with a different HOME", asy
     ],
     options,
   );
-  expect(root).toBe(join(accountHome, ".codex-security-launches"));
+  expect(root).toBe(nodeRoot);
+  expect(root).not.toBe(join(home, ".codex-security-launches"));
 });
 
-test("a user ID without an account entry keeps its launch directory in HOME", async () => {
+test("a Linux user ID without an account entry uses the scanner state directory regardless of HOME", async () => {
   const home = await temporaryDirectory();
   const module = await buildNodeModule("src/launch-profile-files.ts");
   const script = `
@@ -102,13 +106,14 @@ test("a user ID without an account entry keeps its launch directory in HOME", as
     const { privateLaunchRoot } = await import(${JSON.stringify(pathToFileURL(module).href)});
     assert.throws(privateLaunchRoot, { info });
     info.syscall = "uv_os_get_passwd";
-    process.stdout.write(privateLaunchRoot());
+    if (process.platform === "linux")
+      assert.equal(privateLaunchRoot(), "/state/.codex-security-launches");
+    else
+      assert.throws(privateLaunchRoot, /absolute home directory/);
   `;
-  const root = execFileSync("node", ["--input-type=module", "-e", script], {
+  execFileSync("node", ["--input-type=module", "-e", script], {
     env: { ...process.env, HOME: home, USERPROFILE: home },
-    encoding: "utf8",
   });
-  expect(root).toBe(join(home, ".codex-security-launches"));
 });
 
 test("private replay retains omitted nested settings and explicit resets", () => {
