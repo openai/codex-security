@@ -8356,7 +8356,7 @@ export async function main(
           .enum(["findings", "threat-model"])
           .default("findings")
           .describe("Saved artifact to export"),
-        scan: "Saved scan ID, unique prefix, or latest in this worktree.",
+        scan: "Saved scan ID, unique prefix, or 'latest' in this worktree.",
         exportFormat: z
           .enum(Object.keys(ARTIFACT_EXPORT_FILENAMES) as ExportFormat[])
           .optional()
@@ -8436,7 +8436,7 @@ export async function main(
             let scanId = options.scan;
             if (!scanId || scanId === "latest") {
               scanId = await latestCompletedScanId(
-                { ...dependencies, runWorkbench },
+                { currentDirectory: () => currentDirectory, runWorkbench },
                 "worktree",
                 "No completed scans found for the current repository.",
               );

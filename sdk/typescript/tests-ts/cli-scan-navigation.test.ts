@@ -89,13 +89,16 @@ async function history(root: string, status = "failed") {
 }
 
 describe("scan navigation", () => {
-  test.each(["patch", "verify-fix", "publish scan", "export"])(
-    "%s --scan latest refuses to fall back to a sibling worktree",
+  test.each([
+    "patch --scan latest",
+    "verify-fix --scan latest",
+    "publish scan --scan latest --to linear --linear-team EXAMPLE --dry-run",
+    "export",
+    "export --scan latest",
+  ])(
+    "%s refuses to fall back to a scan from a sibling worktree",
     async (command) => {
       const cli = createCliTest(main);
-      const args = [...command.split(" "), "--scan", "latest"];
-      if (command === "publish scan")
-        args.push("--to", "linear", "--linear-team", "EXAMPLE", "--dry-run");
       const requests: string[][] = [];
       const deps = dependencies({
         onWorkbench: (args) => {
@@ -103,7 +106,8 @@ describe("scan navigation", () => {
           return { scans: [{ scanId: latestId, inCurrentWorktree: false }] };
         },
       });
-      expect(await cli.runCli(args, deps)).toBe(2);
+      expect(await cli.runCli(command.split(" "), deps)).toBe(2);
+      expect(cli.stdout.text()).toBe("");
       expect(requests.map(([name]) => name)).toEqual(["list-scans"]);
       expect(requests[0]).toContain("--prefer-worktree");
       expect(cli.stderr.text()).toContain(`--scan ${latestId}`);

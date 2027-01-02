@@ -3881,9 +3881,9 @@ To select a saved scan by its ID and export JSON, run:
 codex-security export --scan SCAN_ID --export-format json --output findings.json
 ```
 
-Replace `SCAN_ID` with the ID printed by `scan`. If you omit both the results
-directory and `--scan`, `export` uses the most recent completed scan in this
-worktree. Use an ID to export a scan from another worktree.
+Replace `SCAN_ID` with the ID printed by `scan`. Both `export` and
+`export --scan latest` select the most recent completed scan in this worktree.
+To export from another worktree, pass its scan ID or results directory.
 
 When a scan records deferred review items, JSON, CSV, HTML, and ServiceNow AVIT
 exports print the count to stderr. HTML and SARIF include deferred review
