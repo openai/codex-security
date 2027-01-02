@@ -533,23 +533,35 @@ test("scan hints accept the author email Git shows through the committed mailmap
   repo.git("config", "mailmap.file", join(repo.path, ".mailmap"));
   repo.git("config", "mailmap.blob", "HEAD:.mailmap");
   mailmap("uncommitted@example.test");
-  const report = await suggestOwnersFromScan(
-    repo.path,
-    [shown, alex.email, "uncommitted@example.test", blair.email].map(
-      (email) => ({
+  const suggest = async (...emails: string[]) => {
+    const report = await suggestOwnersFromScan(
+      repo.path,
+      emails.map((email) => ({
         ...finding,
         extensions: {
           ownerSuggestion: { email, commit, reason: "Wrote the handler" },
         },
-      }),
-    ),
-    { model: "recorded-model", reasoningEffort: "recorded-effort" },
-  );
-  expect(report.results).toMatchObject([
+      })),
+      { model: "recorded-model", reasoningEffort: "recorded-effort" },
+    );
+    return report.results;
+  };
+  expect(
+    await suggest(shown, alex.email, "uncommitted@example.test", blair.email),
+  ).toMatchObject([
     { status: "identified", owner: alex },
     { status: "identified", owner: alex },
     { status: "error", owner: null },
     { status: "error", owner: null },
+  ]);
+
+  // Keep the same bytes, but commit them as the target of a symlink.
+  const blob = repo.git("rev-parse", "HEAD:.mailmap");
+  repo.git("update-index", "--cacheinfo", `120000,${blob},.mailmap`);
+  repo.git("commit", "-qm", "Link mailmap");
+  expect(await suggest(shown, alex.email)).toMatchObject([
+    { status: "error", owner: null },
+    { status: "identified", owner: alex },
   ]);
 });
 

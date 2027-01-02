@@ -110,7 +110,7 @@ export async function suggestOwnersInternal(
   decide?: (
     finding: OwnerFinding,
     context: OwnerContext,
-    mappedEmail: (commit: string) => Promise<string>,
+    mappedEmail: (commit: string) => Promise<string | undefined>,
   ) => unknown,
 ): Promise<OwnerSuggestions> {
   options.signal?.throwIfAborted();
@@ -253,25 +253,25 @@ export async function suggestOwnersFromScan(
         .object({ email: text, commit: text, reason: text })
         .parse(value);
       const email = hint.email.toLowerCase();
-      // Git keeps emails that differ only in case as separate identities.
-      for (const [identityIndex, identity] of context.identities.entries()) {
-        const cited = context.evidence.filter(
-          (item) =>
-            item.identityIndex === identityIndex &&
-            (item.kind === "blame" ? item.blameCommit : item.commit) ===
-              hint.commit,
-        );
-        if (cited.length === 0) continue;
-        if (
-          identity.email.toLowerCase() === email ||
-          (await mappedEmail(hint.commit)).toLowerCase() === email
-        )
-          return {
-            identityIndex,
-            reason: hint.reason,
-            evidenceIds: cited.map((item) => item.id),
-          };
-      }
+      // The cited commit selects the author, even when several authors map
+      // to the same email. Never ask Git about an unobserved commit.
+      const cited = context.evidence.filter(
+        (item) =>
+          item.identityIndex !== null &&
+          (item.kind === "blame" ? item.blameCommit : item.commit) ===
+            hint.commit,
+      );
+      const identityIndex = cited[0]?.identityIndex;
+      if (
+        identityIndex != null &&
+        (context.identities[identityIndex]!.email.toLowerCase() === email ||
+          (await mappedEmail(hint.commit))?.toLowerCase() === email)
+      )
+        return {
+          identityIndex,
+          reason: hint.reason,
+          evidenceIds: cited.map((item) => item.id),
+        };
       throw new CodexSecurityError(
         "The scan owner is not supported by the finding's Git evidence.",
       );
