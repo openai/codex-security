@@ -72,21 +72,21 @@ async function hookDirectory(
   }
   const common = await gitPath("--git-common-dir");
   const worktrees = await configuredWorktrees(common, environment, git);
+  // Git reports "./" for an empty hooks directory but looks for "/pre-commit".
+  const hooksPath = await git([
+    "config",
+    "--path",
+    "--default",
+    common,
+    "core.hooksPath",
+  ]);
+  if (!hooksPath) throw new Error("core.hooksPath cannot be empty.");
   if ((await git(["rev-parse", "--is-inside-work-tree"])) === "true") {
     worktrees.push(await gitPath("--show-toplevel"));
-  } else {
-    // At commit time a relative hooksPath starts in the checkout, not its admin directory.
-    const path = await git([
-      "config",
-      "--path",
-      "--default",
-      common,
-      "core.hooksPath",
-    ]);
-    if (!isAbsolute(path))
-      throw new Error(
-        "Pass the checkout to install-hook when core.hooksPath is relative.",
-      );
+  } else if (!isAbsolute(hooksPath)) {
+    throw new Error(
+      "Pass the checkout to install-hook when core.hooksPath is relative.",
+    );
   }
 
   for (const dir of new Set(executables.map(dirname))) {

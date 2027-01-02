@@ -122,6 +122,17 @@ test("linked configuration permits relative includes and protects offline worktr
   expect(fs.existsSync(hook)).toBe(false);
 });
 
+test("an empty core.hooksPath is different from an explicit checkout root", async () => {
+  const { repo } = await fixture();
+  const subdir = join(repo, "sub");
+  fs.mkdirSync(subdir);
+  git(repo, "config", "core.hooksPath", "");
+  await expect(install(subdir)).rejects.toThrow();
+  expect(fs.existsSync(join(subdir, "pre-commit"))).toBe(false);
+  git(repo, "config", "core.hooksPath", ".");
+  expect(await install(subdir)).toBe(join(repo, "pre-commit"));
+});
+
 posix(
   "rejects hook paths that Git cannot traverse at commit time",
   async () => {
