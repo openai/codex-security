@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { copyFile, open, rm, symlink, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import test, { after, type TestContext } from "node:test";
 import { fixtureGit } from "./support/git-fixture.mjs";
 import { createDependencyTracer } from "../src/dependency-trace/trace.ts";
@@ -242,8 +242,11 @@ test("an embedded checkout and a submodule with separate metadata own their mani
   await writeSources(root, {
     ".gitignore": "Cargo.lock\n",
     "Cargo.lock": "codec",
+    "embedded/docs/README.md": "parent",
   });
-  for (const name of ["embedded", "separate"]) {
+  fixtureGit(root, ["add", "embedded/docs/README.md"]);
+  const names = ["embedded", "separate", "untracked"];
+  for (const name of names) {
     const sub = join(root, name);
     await writeSources(sub, {
       "Cargo.lock": "codec",
@@ -269,10 +272,10 @@ test("an embedded checkout and a submodule with separate metadata own their mani
     }
   }
   const provider = localProvider(root);
-  for (const path of [".", "embedded", "separate"]) {
+  for (const path of [".", ...names]) {
     const result = await manifests(provider, "codec", path);
     assert.equal(result.complete, true, result.reason);
-    const expected = path === "." ? ["embedded", "separate"] : [path];
+    const expected = path === "." ? names : [path];
     assert.deepEqual(
       result.textMatches?.map((hit) => hit.source).sort(),
       expected.flatMap((dir) => [
@@ -295,21 +298,37 @@ test("a redirected index cannot restore ignored manifests", async (t) => {
   fixtureGit(donor, ["init", "-q"]);
   await writeSources(donor, { "private/dev-requirements.txt": "other" });
   fixtureGit(donor, ["add", "."]);
-  const index = join(
-    fixtureGit(sub, ["rev-parse", "--absolute-git-dir"]),
-    "index",
+  fixtureGit(sub, ["update-index", "--split-index"]);
+  const valid = await manifests(localProvider(root), "codec", name);
+  assert.equal(valid.complete, true, valid.reason);
+  assert.ok(
+    valid.textMatches?.some((hit) =>
+      hit.source.endsWith("/private/package.json"),
+    ),
   );
-  await rm(index);
-  await symlink(join(donor, ".git", "index"), index);
-  for (const [checkout, path] of [
-    [root, name],
-    [sub, "."],
-  ]) {
-    const result = await manifests(localProvider(checkout), "codec", path);
-    assert.equal(result.complete, false);
-    assert.match(result.reason ?? "", /index/);
-    assert.deepEqual(result.textMatches ?? [], []);
-    assert.deepEqual(result.next, []);
+
+  const metadata = fixtureGit(sub, ["rev-parse", "--absolute-git-dir"]);
+  const index = join(metadata, "index");
+  const foreign = join(donor, ".git", "index");
+  for (const split of [false, true]) {
+    await rm(index);
+    if (split) {
+      fixtureGit(donor, ["update-index", "--split-index"]);
+      const shared = fixtureGit(donor, ["rev-parse", "--shared-index-path"]);
+      await copyFile(foreign, index);
+      await symlink(resolve(donor, shared), join(metadata, basename(shared)));
+    } else await symlink(foreign, index);
+    assert.equal(fixtureGit(sub, ["ls-files"]), "private/dev-requirements.txt");
+    for (const [checkout, path] of [
+      [root, name],
+      [sub, "."],
+    ]) {
+      const result = await manifests(localProvider(checkout), "codec", path);
+      assert.equal(result.complete, false);
+      assert.match(result.reason ?? "", /index/);
+      assert.deepEqual(result.textMatches ?? [], []);
+      assert.deepEqual(result.next, []);
+    }
   }
 });
 

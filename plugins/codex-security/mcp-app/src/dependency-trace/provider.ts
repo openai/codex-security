@@ -9,7 +9,14 @@ import {
   readScanFile,
   type ScanFile,
 } from "../scan-read-root.ts";
-import { lstat, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
 import {
@@ -799,9 +806,10 @@ export function localProvider(
       args: string[],
       mode: GitMode | "grep" = "list",
       input?: string,
+      environment = tool.environment,
     ) {
       return invoke(
-        tool,
+        { ...tool, environment },
         ["--no-pager", "-c", "core.fsmonitor=false", "-C", repository, ...args],
         tmpdir(),
         signal,
@@ -811,23 +819,33 @@ export function localProvider(
     }
 
     // Git supplies filenames only. Contents come from the worktree.
-    function list(
+    async function list(
       selection: "--ignored" | "--others" | "untracked",
       paths: string[],
     ) {
       const embedded = selection === "untracked";
-      return run(
-        [
-          "--literal-pathspecs",
-          "ls-files",
-          ...(embedded ? ["--others"] : ["--cached", selection]),
-          "--exclude-standard",
-          "-z",
-          "--",
-          ...paths,
-        ],
-        embedded ? "untracked" : "list",
-      );
+      const args = [
+        "--literal-pathspecs",
+        "ls-files",
+        ...(embedded ? ["--others"] : ["--cached", selection]),
+        "--exclude-standard",
+        "-z",
+        "--",
+        ...paths,
+      ];
+      if (!embedded) return run(args);
+
+      // --others hides embedded checkouts when the parent tracks files
+      // inside them. Only list boundaries with an empty index.
+      const directory = await mkdtemp(join(tmpdir(), "trace-index-"));
+      try {
+        return await run(args, "untracked", undefined, {
+          ...tool.environment,
+          GIT_INDEX_FILE: join(directory, "index"),
+        });
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
     }
 
     // Git and ripgrep can disagree about case and configured ignore files.
@@ -925,10 +943,14 @@ export function localProvider(
       checkoutRealpathSync(metadata) !== metadata
     )
       throw new Error("Invalid Git metadata.");
-    // Git will follow an index symlink even when the worktree is correct.
-    // A new repository may not have an index yet.
-    const index = lstatSync(join(metadata, "index"), { throwIfNoEntry: false });
-    if (index && !index.isFile()) throw new Error("Invalid Git index.");
+    // Git can read and refresh a split index even during a read-only query.
+    // Check its possible backing files before asking Git to open the index.
+    const indexName =
+      /^(?:index|sharedindex\.(?:[a-f0-9]{40}|[a-f0-9]{64}))$/iu;
+    for (const entry of await readdir(metadata, { withFileTypes: true })) {
+      if (!entry.isFile() && indexName.test(entry.name))
+        throw new Error("Invalid Git index.");
+    }
     // With GIT_DIR set, Git defaults to the caller's directory when
     // core.worktree is absent. A gitfile must prove ownership independently.
     let probeFrom = child;
