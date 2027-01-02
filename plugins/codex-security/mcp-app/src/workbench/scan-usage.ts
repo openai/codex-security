@@ -41,10 +41,7 @@ function unavailable(
 export async function collectScanUsage(
   db: DatabaseSync,
   state: string,
-  request: UsageRequest & {
-    sessionLinks?: SessionLinks;
-    models?: Map<string, Tokens>;
-  },
+  request: UsageRequest & { sessionLinks?: SessionLinks; live?: boolean },
   env: NodeJS.ProcessEnv,
   observed: bigint,
   completedAt?: string,
@@ -148,7 +145,7 @@ export async function collectScanUsage(
       continue;
     }
     measure(id, usage.tokens, usage.tokensUpdatedAt);
-    if (request.models && usage.models.size) modelGroups.push(usage.models);
+    if (request.live && usage.models.size) modelGroups.push(usage.models);
   }
 
   // Directory matches may precede their parents. Follow verified spawn edges
@@ -216,6 +213,7 @@ export async function collectScanUsage(
   const byRole = { parent: emptyRole(), workers: emptyRole() };
   const tokens = emptyTokens();
   const scope = runtime.scope;
+  const models = new Map<string, Tokens>();
   try {
     for (const [id, count] of measured) {
       const role = scan.parents.has(id) ? byRole.parent : byRole.workers;
@@ -231,10 +229,8 @@ export async function collectScanUsage(
         return unavailable(noBreakdown, warnings, accountRateLimits);
       addTokens(tokens, role);
     }
-    if (request.models)
-      for (const group of modelGroups)
-        for (const [model, count] of group)
-          addModelTokens(request.models, model, count);
+    for (const group of modelGroups)
+      for (const [model, count] of group) addModelTokens(models, model, count);
   } catch (error) {
     // Individually safe counters can overflow when combined across threads.
     if (!(error instanceof UsageError)) throw error;
@@ -249,6 +245,11 @@ export async function collectScanUsage(
     updated > ended
   )
     ended = updated;
+  const byModel = Array.from(models, ([model, count]) => ({ model, ...count }));
+  // Live budget checks distinguish measured writes from legacy estimates.
+  if (request.live)
+    for (const count of [tokens, ...byModel])
+      count.cacheWriteInputTokensReported ??= true;
   return {
     coverage: warnings.size || missingThreadCount ? "partial" : "complete",
     source: usedReceipt ? "codex_runtime" : "codex_rollout",
@@ -256,6 +257,7 @@ export async function collectScanUsage(
     threadCount: measured.size,
     coverageScope: [...scope].sort(compareCodePoints),
     byRole,
+    ...(byModel.length ? { byModel } : {}),
     window: { startedAt: isoformat(started), endedAt: isoformat(ended) },
     observedAt: isoformat(observed),
     accountRateLimits,
@@ -296,27 +298,11 @@ export async function readScanUsage(
     throw new Error(
       "read-scan-usage requires a scanId, threadId and optional validationThreadId.",
     );
-  const models = new Map<string, Tokens>();
-  const usage = await collectScanUsage(
+  return collectScanUsage(
     db,
     state,
-    { ...request.data, models },
+    { ...request.data, live: true },
     process.env,
     BigInt(Date.now()) * 1000n,
   );
-  if (!("cacheWriteInputTokens" in usage)) return usage;
-  usage.cacheWriteInputTokensReported ??= true;
-  // Prices differ by model, so a budget check needs more than the total.
-  // Saved history keeps its existing format.
-  return models.size
-    ? {
-        ...usage,
-        byModel: Array.from(models, ([model, tokens]) => ({
-          model,
-          ...tokens,
-          cacheWriteInputTokensReported:
-            tokens.cacheWriteInputTokensReported ?? true,
-        })),
-      }
-    : usage;
 }

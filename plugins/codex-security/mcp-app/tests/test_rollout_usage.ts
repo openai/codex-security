@@ -68,14 +68,15 @@ const receipt = (
     time,
   );
 
+async function* rolloutLines(lines: string[]) {
+  for (const line of lines) yield Buffer.from(line);
+}
+
 async function readUsage(
   lines: string[],
   options: (typeof sessionCases)[number]["options"] & { isScanOwner?: boolean },
 ) {
-  async function* source() {
-    for (const line of lines) yield Buffer.from(line);
-  }
-  const result = await readRolloutUsage(source(), {
+  const result = await readRolloutUsage(rolloutLines(lines), {
     ...options,
     startedAt: timestamp(options.startedAt),
     completedAt: timestamp(options.completedAt),
@@ -725,21 +726,18 @@ test("usage counters retain their JSON spelling across Unicode encodings", () =>
 });
 
 test("response receipts are grouped by model without counting replays or earlier usage", async () => {
-  async function* lines() {
-    for (const line of [
-      meta,
-      task(owner),
-      receipt(owner, { response_id: "old", model: "first" }, before),
-      receipt(owner, { response_id: "a", model: "first" }),
-      receipt(owner, { response_id: "a", model: "first" }),
-      receipt(owner, { response_id: "b", model: "second" }),
-      receipt(owner, { response_id: "c", model: "first" }),
-      receipt(owner, { response_id: "d" }),
-      task(owner, "task_complete"),
-    ])
-      yield Buffer.from(line);
-  }
-  const { tokens, models } = await readRolloutUsage(lines(), {
+  const lines = rolloutLines([
+    meta,
+    task(owner),
+    receipt(owner, { response_id: "old", model: "first" }, before),
+    receipt(owner, { response_id: "a", model: "first" }),
+    receipt(owner, { response_id: "a", model: "first" }),
+    receipt(owner, { response_id: "b", model: "second" }),
+    receipt(owner, { response_id: "c", model: "first" }),
+    receipt(owner, { response_id: "d" }),
+    task(owner, "task_complete"),
+  ]);
+  const { tokens, models } = await readRolloutUsage(lines, {
     threadId: owner,
     startedAt: timestamp(start)!,
     isScanOwner: true,
