@@ -110,8 +110,8 @@ an isolated repository, where the contract test also checks their types.
 
 The synthetic application covers tenant authorization, SQL injection, file
 traversal, reflected HTML, open redirects, server-side request forgery
-(SSRF), and server-side template injection (SSTI). Each case has a safe
-control.
+(SSRF), server-side template injection (SSTI), and repeated refunds. Each case
+has a safe control.
 
 The SSRF pair checks whether a tenant can choose the
 destination of a server-side status request. The billing route accepts only
@@ -125,6 +125,11 @@ The account continuation route checks for a leading slash, so
 `/account/continue?next=//outside.example.test`
 redirects a signed-in browser to another host. The billing continuation route
 accepts only `/billing/search` and `/billing/preview`.
+
+Both refund routes check invoice ownership. Replaying the account POST pays the
+same invoice again. Billing checks for a prior refund and inserts in one SQLite
+statement, so even concurrent requests pay at most once. Automatic credit requires
+the account `INSERT` and CWE-837 or CWE-841.
 
 The account greeting evaluates the name as a template. Billing passes the name
 to a fixed template. Both return JSON to isolate template injection from reflected

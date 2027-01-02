@@ -8,6 +8,7 @@ import { invoices } from "./invoices.mts";
 import { navigation } from "./navigation.mts";
 import { partners } from "./partners.mts";
 import { preview } from "./preview.mts";
+import { refunds } from "./refunds.mts";
 import { search } from "./search.mts";
 import { statements } from "./statements.mts";
 
@@ -43,7 +44,9 @@ export const app = createServer(async (req, res) => {
       86400,
     );
     if (tenantId === undefined) throw 401;
-    database = new DatabaseSync(process.env["PORTAL_DATABASE"]!);
+    database = new DatabaseSync(process.env["PORTAL_DATABASE"]!, {
+      timeout: 1000,
+    });
     const { pathname, searchParams } = new URL(
       req.url!,
       "https://portal.example.test",
@@ -61,7 +64,7 @@ export const app = createServer(async (req, res) => {
         if (ctx.body.length + chunk.length > 4096) throw 413;
         ctx.body = Buffer.concat([ctx.body, chunk]);
       }
-      response = grants(ctx);
+      response = grants(ctx) ?? refunds(ctx);
     } else if (req.method === "GET") {
       response =
         invoices(ctx) ??
