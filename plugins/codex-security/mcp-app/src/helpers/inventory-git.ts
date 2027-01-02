@@ -65,7 +65,6 @@ import {
   isSourceMetadata,
   linkedParent,
   lstat,
-  regular,
   sameFile,
   sourceMetadata,
   windows,
@@ -1460,13 +1459,45 @@ export function diffEntries(fields: string[]) {
   return entries;
 }
 
-export function worktreeDiff(staged: Change[], current: Change[]) {
+export function worktreeDiff(
+  repo: string,
+  staged: Change[],
+  current: Change[],
+) {
   // A staged removal may have been undone. Keep removals from the worktree.
-  const files = new Map<string, string>();
+  const tracked = new Map<string, string>();
   for (const [path, status] of staged)
-    if (status !== "D") files.set(path, status);
-  for (const [path, status] of current) files.set(path, status);
-  return files;
+    if (status !== "D") tracked.set(path, status);
+  for (const [path, status] of current) tracked.set(path, status);
+
+  const files = new Map<string, string>();
+  function select(path: string, status: string) {
+    if (isSourceMetadata(path)) return;
+    const absolute = append(repo, path);
+    try {
+      // Git can report a deletion when it cannot search a parent. Let
+      // inventoryEntry distinguish missing or linked paths from access errors.
+      const entry = inventoryEntry(repo, absolute);
+      if (status === "D" || !entry) {
+        if ((status === "D" || status === "M") && !files.has(path))
+          files.set(path, "D");
+        return;
+      }
+      const stored = inside(repo, canonical(absolute));
+      if (isSourceMetadata(stored)) return;
+      if (entry.isDirectory()) return stored;
+      files.set(stored, status);
+    } catch (error) {
+      if (!isMissingPathError(error)) throw error;
+    }
+  }
+  // Only expand directories from Git's untracked listing. A staged file
+  // may have been replaced by a repository ignored by the parent checkout.
+  for (const change of tracked) select(...change);
+  return {
+    files,
+    addUntracked: (name: string) => select(name.replace(/\/$/u, ""), "A"),
+  };
 }
 
 async function changed(repo: string, args: string[]) {
@@ -1489,51 +1520,24 @@ export async function changedPaths(
   mode: string,
 ): Promise<Change[]> {
   if (mode === "revisions") return changed(repo, [`${base}..${head}`]);
-  function localStatus(path: string, status: string): string | undefined {
-    if (isSourceMetadata(path)) return;
-    if (status === "D") return status;
-    const absolute = append(repo, path);
-    try {
-      if (linkedParent(repo, absolute)) return status === "M" ? "D" : undefined;
-      return regular(absolute) ? status : undefined;
-    } catch (error) {
-      if (!isMissingPathError(error)) throw error;
-    }
-  }
-
-  const selected = worktreeDiff(
+  const { files, addUntracked } = worktreeDiff(
+    repo,
     await changed(repo, ["--cached", base]),
     await changed(repo, [base]),
   );
-  for (const [path, status] of selected) {
-    const chosen = localStatus(path, status);
-    if (chosen) selected.set(path, chosen);
-    else selected.delete(path);
-  }
   for (const path of paths(
     requireSuccess(
       await git(repo, ["ls-files", "--others", "--exclude-standard", "-z"]),
     ),
   )) {
-    if (!path.endsWith("/")) {
-      if (localStatus(path, "A")) selected.set(path, "A");
-      continue;
-    }
-    // Git reports an untracked nested repository as a single directory.
-    // Use the nested index and ignore rules, just like a directory scan.
-    if (isSourceMetadata(path)) continue;
-    const directory = append(repo, path.slice(0, -1));
-    if (linkedParent(repo, directory) || !lstat(directory).isDirectory())
-      continue;
-    const files = await directoryPaths(directory);
-    if (!files)
+    const directory = addUntracked(path);
+    if (!directory) continue;
+    const children = await directoryPaths(append(repo, directory));
+    if (!children)
       throw new Error("Could not inspect untracked directory: " + path);
-    for (const child of files) {
-      const name = inside(repo, child);
-      if (localStatus(name, "A")) selected.set(name, "A");
-    }
+    for (const child of children) addUntracked(inside(repo, child));
   }
-  return [...selected];
+  return [...files];
 }
 
 /** Return the requested text, or null for binary blobs. */

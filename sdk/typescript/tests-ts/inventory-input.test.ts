@@ -38,7 +38,7 @@ import {
   bundledCodexSdkEnvironment,
   definedEnvironment,
 } from "../src/codex-sdk-environment.js";
-import { normalizeScanScope } from "../src/targets.js";
+import { DiffTarget, normalizeScanScope } from "../src/targets.js";
 import { TestClient } from "./support/api-client.js";
 
 const inventory = "generate-in-scope-files";
@@ -358,6 +358,65 @@ test("SDK saves the same stored spelling for overlapping selections and exclusio
     scope.excludePaths,
   );
   expect(f.paths(...scope.normalized.paths)).toEqual(same ? [] : [stored]);
+});
+
+testPermissions(
+  "working-tree exclusions do not require listing unrelated changes",
+  async () => {
+    const f = fixture();
+    const tracked = "ignored/private/tracked";
+    const parent = dirname(f.write(tracked));
+    f.write("IGNORED/private/skip", "before");
+    const base = f.commit();
+    f.write("IGNORED/private/skip", "after");
+    f.write(".gitignore", "ignored/\n");
+    const skipped = "ignored/private/skip";
+    const link = "ignored/private/link";
+    symlinkSync("../../.gitignore", join(f.repo, link));
+    git(f.repo, "init", "-q", "nested");
+    f.write("nested/.gitignore", "ignored/\n");
+    const nested = "nested/" + skipped;
+    const child = dirname(f.write(nested));
+    const target = DiffTarget.workingTree({ base });
+    try {
+      chmodSync(parent, 0o100);
+      chmodSync(child, 0);
+      const paths = [tracked, link, nested];
+      expect(
+        (await normalizeScanScope(f.repo, target, paths)).excludePaths,
+      ).toEqual(paths);
+      chmodSync(parent, 0);
+      expect(
+        (await normalizeScanScope(f.repo, target, [skipped])).excludePaths,
+      ).toEqual([skipped]);
+    } finally {
+      chmodSync(parent, 0o700);
+      chmodSync(child, 0o700);
+    }
+  },
+);
+
+test("working-tree exclusions apply after a case-only rename", async () => {
+  const f = fixture();
+  f.write("src/File.ts", "original");
+  const base = f.commit();
+  renameSync(join(f.repo, "src/File.ts"), join(f.repo, "renamed"));
+  renameSync(join(f.repo, "renamed"), join(f.repo, "src/file.ts"));
+  const same = existsSync(join(f.repo, "src/File.ts"));
+  f.write("src/file.ts", "changed");
+  f.write("src/keep.ts", "added");
+  const { excludePaths } = await normalizeScanScope(
+    f.repo,
+    DiffTarget.workingTree({ base }),
+    ["src/File.ts"],
+  );
+  f.toolEnvironment["CODEX_SECURITY_LITERAL_EXCLUSIONS"] = "1";
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] =
+    JSON.stringify(excludePaths);
+  const rows = f.rows(ranking, rankArgs(base, "local-patch"));
+  expect(rows.map(({ path }) => path)).toEqual(
+    same ? ["src/keep.ts"] : ["src/file.ts", "src/keep.ts"],
+  );
 });
 
 test("exclusions preserve Unicode composition after case conversion", async () => {
@@ -2340,6 +2399,28 @@ test("retains ignored tracked paths within a component of a linked worktree", ()
     lines(f.success(inventory, ["--repo", selected, "--scope", "."])),
   ).toEqual(["./ignored/tracked"]);
 });
+
+test("local diffs skip paths that resolve to metadata", () => {
+  const f = fixture();
+  f.write("keep.ts");
+  const base = f.commit();
+  const stored = f.write(".svn/config");
+  const distinct = !existsSync(join(f.repo, ".SVN/config"));
+  const alias = f.write(".SVN/config");
+  const env = f.preload(`
+const fs = require("node:fs");
+const native = fs.realpathSync.native;
+fs.realpathSync.native = (path, options) =>
+  native(String(path) === ${JSON.stringify(alias)} ? ${JSON.stringify(stored)} : path, options);
+`);
+  const args = rankArgs(base, "local-patch");
+  if (distinct)
+    expect(f.rows(ranking, args).map(({ path }) => path)).toEqual([
+      ".SVN/config",
+    ]);
+  expect(f.rows(ranking, args, env)).toEqual([]);
+});
+
 test("local diffs exclude SVN metadata and revision diffs retain it", () => {
   const f = fixture();
   const paths = (state: string) => [

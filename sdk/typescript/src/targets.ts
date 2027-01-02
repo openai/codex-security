@@ -808,13 +808,10 @@ export async function normalizeScanScope(
     pathAncestors(posix.dirname(path)).some((parent) => exclusions.has(parent));
   // Findings are matched against the saved names without reading the checkout.
   // Keep missing paths literal and never follow links supplied as exclusions.
-  if (
-    exclusions.size &&
-    !exclusions.has(".") &&
-    (resolved.kind === "paths" || resolved.kind === "repository")
-  ) {
+  if (exclusions.size && !exclusions.has(".") && resolved.kind !== "refs") {
     const variants = Map.groupBy(exclusions, foldExclusion);
     const selections = overlapIndex(resolved.paths);
+    const workingTree = resolved.kind === "working_tree";
     const directories = new Map<string, Map<string, string[]>>();
     async function directoryNames(parent: string) {
       let names = directories.get(parent);
@@ -866,6 +863,9 @@ export async function normalizeScanScope(
         const info = await abortable(
           () =>
             lstat(child).catch(async (error) => {
+              // An inaccessible path has no live spelling. The diff and
+              // snapshot still check every selected change independently.
+              if (workingTree && nodeErrorCode(error) === "EACCES") return null;
               // The component may be too long for this volume. A long
               // checkout prefix can also cause this error, so verify absence.
               if (
@@ -877,7 +877,10 @@ export async function normalizeScanScope(
             }),
           signal,
         );
-        if (!info || (info.isSymbolicLink() && index < parts.length - 1))
+        if (
+          !info ||
+          (info.isSymbolicLink() && (workingTree || index < parts.length - 1))
+        )
           continue paths;
         current = child;
       }
@@ -889,6 +892,15 @@ export async function normalizeScanScope(
           await directoryNames(current);
         } catch (error) {
           if (nodeErrorCode(error) !== "EACCES") throw error;
+          // On a search-only parent use the same native spelling as the
+          // working-tree diff. The walk above ruled out links at every level.
+          if (workingTree) {
+            const name = basename(realpathSync.native(join(current, part)));
+            if (name !== part && !sameExclusionAlias(current, part, name))
+              throw error;
+            current = join(current, name);
+            continue;
+          }
           // Reuse a verified selection spelling under a search-only parent.
           // Broader scopes and conflicting spellings still need the listing.
           const prefix = parts.slice(0, index + 1).join("/");

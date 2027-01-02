@@ -1,14 +1,11 @@
-import { lstatSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { compareCodePoints } from "../helpers/json";
-import { fsPath, resolvedPathText } from "../helpers/helper-files";
 import {
   decodeGitPath,
   diffArgs,
   diffEntries,
   worktreeDiff,
 } from "../helpers/inventory-git";
-import { isSourceMetadata } from "../helpers/inventory-paths";
 import {
   checkoutGit,
   gitSelection,
@@ -75,42 +72,18 @@ export function diffPaths(git: string, root: string, diff: Diff) {
   const staged = changes(git, root, ["--cached", baseRevision]);
   const current = changes(git, root, [baseRevision]);
   if (!staged || !current) return;
-  // A deletion and an untracked replacement can share a name. Filter them
-  // independently so skipping a symlink cannot erase the deleted file.
-  const files = [...worktreeDiff(staged, current)];
   const untracked = untrackedNames(git, root);
   if (!untracked) return;
-  for (const name of untracked) files.push([name.replace(/\/$/u, ""), "A"]);
-  const selected = new Set<string>();
-  for (const [name, status] of files) {
-    if (isSourceMetadata(name)) continue;
-    if (status !== "D") {
-      const file = join(root, name);
-      const parent = dirname(file);
-      let entry;
-      try {
-        if (resolvedPathText(parent) !== parent) return;
-        entry = lstatSync(fsPath(file));
-      } catch (error) {
-        // A staged file or one of its parent directories can be gone.
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ENOTDIR") continue;
-        throw error;
-      }
-      // Git reports an untracked repository as a single directory. Expand it
-      // using its own index and exclusions, including any nested repositories.
-      if (entry.isDirectory() && status === "A") {
-        for (const child of gitSelection(git, file).names)
-          files.push([name + "/" + child, "A"]);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-    }
-    selected.add(name);
+  const { files, addUntracked } = worktreeDiff(root, staged, current);
+  for (const name of untracked) {
+    const directory = addUntracked(name);
+    if (!directory) continue;
+    for (const child of gitSelection(git, join(root, directory)).names)
+      untracked.push(directory + "/" + child);
   }
   // Sort path components individually so a directory precedes a sibling
   // with the same prefix even if the next character sorts before '/'.
-  return [...selected].sort((a, b) =>
+  return [...files.keys()].sort((a, b) =>
     compareCodePoints(a.replaceAll("/", "\0"), b.replaceAll("/", "\0")),
   );
 }

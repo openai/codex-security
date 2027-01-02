@@ -2,6 +2,7 @@ import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   mkdirSync,
   writeFileSync,
   readFileSync,
@@ -27,6 +28,7 @@ const { diffPaths } = await importSource(
 const { directoryContentDigest, worktreeContentDigest } = await importSource(
   "src/workbench/checkout-digest.ts",
 );
+const { changedPaths } = await importSource("src/helpers/inventory-git.ts");
 const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 const { inspectTarget } = await importSource(
   "src/workbench/setup-inspection.ts",
@@ -106,6 +108,68 @@ test("local diffs keep a file replacing a staged directory", async (t) => {
   rmSync(dir, { recursive: true });
   writeFileSync(dir, "replacement");
   assert.deepEqual(diffPaths(gitPath, root, working), ["new"]);
+});
+
+test("local diffs match the inventory when a link replaces a directory", async (t) => {
+  const { dir, root, git } = await checkout(t);
+  const source = join(root, "src");
+  mkdirSync(source);
+  writeFileSync(join(source, "old.ts"), "original");
+  git("add", "src");
+  git("commit", "--no-gpg-sign", "-qm", "add source");
+  writeFileSync(join(source, "new.ts"), "staged");
+  git("add", "src");
+  cpSync(source, join(dir, "outside"), { recursive: true });
+  renameSync(source, join(root, "moved"));
+  const expected = ["moved/new.ts", "moved/old.ts", "src/old.ts"];
+  for (const destination of ["moved", join(dir, "outside"), "src"]) {
+    symlinkSync(destination, source);
+    assert.deepEqual(diffPaths(gitPath, root, working), expected);
+    const inventory = await changedPaths(root, "HEAD", "HEAD", "worktree");
+    assert.deepEqual(
+      inventory.map(([path]: string[]) => path).sort(),
+      expected,
+    );
+    unlinkSync(source);
+  }
+});
+
+test(
+  "local diffs do not treat inaccessible files as deletions",
+  { skip: process.platform === "win32" || process.getuid?.() === 0 },
+  async (t) => {
+    const { root, git } = await checkout(t);
+    const parent = join(root, "private");
+    mkdirSync(parent);
+    writeFileSync(join(parent, "tracked"), "original");
+    git("add", "private");
+    git("commit", "--no-gpg-sign", "-qm", "track private file");
+    chmodSync(parent, 0);
+    try {
+      assert.throws(() => diffPaths(gitPath, root, working), /EACCES/);
+      await assert.rejects(
+        changedPaths(root, "HEAD", "HEAD", "worktree"),
+        /EACCES/,
+      );
+    } finally {
+      chmodSync(parent, 0o700);
+    }
+  },
+);
+
+test("a staged file replaced by an ignored repository stays out of local diffs", async (t) => {
+  const { root, git, init } = await checkout(t);
+  writeFileSync(join(root, ".git/info/exclude"), "nested/\n");
+  const file = join(root, "nested");
+  writeFileSync(file, "staged");
+  git("add", "nested");
+  unlinkSync(file);
+  init("repo/nested");
+  writeFileSync(join(root, "keep.ts"), "untracked");
+  assert.deepEqual(diffPaths(gitPath, root, working), ["keep.ts"]);
+  assert.deepEqual(await changedPaths(root, "HEAD", "HEAD", "worktree"), [
+    ["keep.ts", "A"],
+  ]);
 });
 
 test("an untracked replacement cannot hide a tracked deletion", async (t) => {
