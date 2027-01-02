@@ -796,12 +796,18 @@ test("Packagist matches point to advisory export when source cannot be resolved"
   await writeJson(join(tmp.path, "composer.lock"), {
     packages: [{ name, version: "v1.2.3", "notification-url": notify }],
   });
-  const { warning } = await missingReleaseWarning(
+  await mkdir(join(tmp.path, "sub"));
+  await writeJson(join(tmp.path, "sub", "composer.lock"), {
+    packages: [],
+    "packages-dev": [{ name, version: "1.2.3", "notification-url": notify }],
+  });
+  const { warning, counts } = await missingReleaseWarning(
     tmp.path,
     [{ package: { ecosystem: "Packagist", name }, versions: ["1.2.3"] }],
     "dependency alerts",
     [external.path],
   );
+  expect(counts[0]?.[0]).toMatchObject({ locked: 1, matched: 1 });
   expect(warning).toContain("Packagist:lib/codec@v1.2.3");
   expect(warning).toContain("dependency alerts");
   expect(warning).not.toContain("--dependency-source");

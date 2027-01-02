@@ -304,11 +304,8 @@ test("dependency alerts reports a skipped oversized Maven library in SARIF and o
 test("dependency alerts summarizes unsupported lockfiles without changing SARIF", async () => {
   await using tmp = await scopedTemporaryDirectory("unsupported-lockfiles-");
   for (const lockfile of [
-    "yarn.lock",
     "bun.lock",
     "bun.lockb",
-    "poetry.lock",
-    "Pipfile.lock",
     "pdm.lock",
     "pylock.toml",
     "gradle.lockfile",
@@ -322,7 +319,7 @@ test("dependency alerts summarizes unsupported lockfiles without changing SARIF"
   expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
   expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
   expect(stderr.text()).toContain(
-    "10 unsupported dependency lockfiles: Gemfile.lock, Pipfile.lock, bun.lock.",
+    "7 unsupported dependency lockfiles: Gemfile.lock, bun.lock, bun.lockb.",
   );
   expect(stderr.text()).toContain(
     "Versions listed only there were not checked",

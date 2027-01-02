@@ -76,7 +76,9 @@ export function packageKey({ ecosystem, name }: DependencyPackage) {
 
 export function releaseKey(pin: PackagePin) {
   const version =
-    pin.ecosystem === "npm" ? pin.version.replace(/^v/u, "") : pin.version;
+    pin.ecosystem === "npm" || pin.ecosystem === "Packagist"
+      ? pin.version.replace(/^v/iu, "")
+      : pin.version;
   return JSON.stringify([packageKey(pin), version]);
 }
 

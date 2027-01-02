@@ -105,10 +105,10 @@ function composerPackages(text: string) {
     for (const row of list) {
       const pkg = asRecord(row) ?? {};
       const { name, version, dist, "notification-url": notify } = pkg;
-      if (typeof name !== "string" || typeof version !== "string")
+      const release = typeof version === "string" && version.trim();
+      if (typeof name !== "string" || !name.trim() || !release)
         throw new Error("Expected a Composer package with a name and version.");
       if (asRecord(dist)?.["type"] === "path") continue;
-      const release = version.trim();
       if (
         (notify === "https://packagist.org/downloads/" ||
           notify === "http://packagist.org/downloads/") &&
