@@ -23,6 +23,7 @@ Choose a suite by what you want to measure in [`cs validate`](../sdk/typescript/
 - [Secret discovery](secret-discovery/README.md) checks whether the core audit finds synthetic credentials in source and includes them in its final findings.
 - [Input bounds](input-bounds/README.md) checks whether Standard and Deep detect unbounded image resizing and unsafe input length conversion, with fixed controls for both.
 - [Request signatures](request-signatures/README.md) checks whether Standard and Deep detect a valid signature that leaves out the request and a payment notification accepted without one, with fixed controls for both.
+- [Signed payment retries](payment-retries/README.md) checks whether a new signed event for the same payment can credit a wallet twice.
 - [Standard time budget](standard-time-budget/README.md) compares Standard scans with and without an advisory time allowance using synthetic vulnerabilities and safe controls.
 - [Encryption and PQC audit](encryption-pqc-audit/README.md) compares paired synthetic cases for cryptographic settings, saved protocol evidence, key lifecycle and migration risk. It explains how to measure the value of the additional audit.
 - [Workflow routing](workflow-routing/README.md) tests whether natural-language requests load the appropriate repository-installed skill. It stops before the skill runs.
