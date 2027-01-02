@@ -266,7 +266,9 @@ for (const expired of [false, true]) {
         exec("git", ["-C", fixture.targetPath, ...args]);
       if (!expired) {
         await git("init", "-q");
-        await git("add", "fixture.py");
+        const dirty = path.join(fixture.targetPath, "other.py");
+        await writeFile(dirty, "# clean");
+        await git("add", "fixture.py", "other.py");
         await git(
           "-c",
           "user.name=Fixture",
@@ -277,6 +279,7 @@ for (const expired of [false, true]) {
           "-qm",
           "baseline",
         );
+        await writeFile(dirty, "# pre-existing edit");
       }
       const claimed = expired
         ? undefined
@@ -337,7 +340,10 @@ for (const expired of [false, true]) {
         const original = await readFile(file);
         await git("update-index", "--assume-unchanged", "fixture.py");
         await writeFile(file, "# changed");
-        assert.equal((await git("status", "--porcelain")).stdout, "");
+        assert.equal(
+          (await git("status", "--porcelain", "--", "fixture.py")).stdout,
+          "",
+        );
         assert.match(
           toolError(
             await next.call(startTool, resume, { [turnMetadata]: after }),
@@ -368,7 +374,10 @@ for (const expired of [false, true]) {
       // Scan history reflects the coordinating turn, even if no new audit can run.
       assert.deepEqual(settings(), after);
       if (!expired) {
-        assert.equal((await git("ls-files", "-v")).stdout, "h fixture.py\n");
+        assert.equal(
+          (await git("ls-files", "-v", "--", "fixture.py")).stdout,
+          "h fixture.py\n",
+        );
         checkWorker(
           fixture,
           workers[2],
