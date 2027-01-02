@@ -2,12 +2,15 @@ import { expect, test } from "bun:test";
 import { estimateScanCost } from "../src/cost-model.js";
 
 // USD per million tokens in the AWS Standard short-context tables.
+const gov54 = [3.375, 0.3375, 3.375, 20.25] as const;
 const govCyber = [16.875, 1.6875, 21.09375, 101.25] as const;
 test.each([
   ["us.openai.gpt-5.4", "us-east-2", 2.75, 0.275, 2.75, 16.5],
   ["us.openai.gpt-5.5", "us-east-1", 5.5, 0.55, 5.5, 33],
-  ["openai.gpt-5.4", "us-gov-west-1", 3.375, 0.3375, 3.375, 20.25],
-  ["openai.gpt-5.4", "us-gov-east-1", 3.375, 0.3375, 3.375, 20.25],
+  ["openai.gpt-5.4", "us-gov-west-1", ...gov54],
+  ["openai.gpt-5.4", "us-gov-east-1", ...gov54],
+  ["us-gov.openai.gpt-5.4", "us-gov-east-1", ...gov54],
+  ["us-gov.openai.gpt-5.4", "us-gov-west-1", ...gov54],
   ["openai.gpt-5.6-cyber", "us-gov-east-1", ...govCyber],
   ["us-gov.openai.gpt-5.6-cyber", "us-gov-east-1", ...govCyber],
   ["us-gov.openai.gpt-5.6-cyber", "us-gov-west-1", ...govCyber],
@@ -69,7 +72,11 @@ test("keeps unverified Bedrock IDs, regions, and long-context rates unpriced", (
     ["openai.gpt-5.5-2026-04-23", "us-east-1"],
     ["openai.gpt-5.6-cyber", "us-gov-west-1"],
     ["us-gov.openai.gpt-5.6-cyber", "us-east-2"],
+    ["us-gov.openai.gpt-5.4", "us-east-2"],
     ["openai.gpt-daybreak-blue-5.6-sol", "us-gov-east-1"],
+    ["openai.gpt-daybreak-blue-5.6-sol", "us-east-1"],
+    ["us.openai.gpt-daybreak-blue-5.6-sol", "eu-west-1"],
+    ["global.openai.gpt-daybreak-blue-5.6-sol", "mx-central-1"],
     ["global.openai.gpt-5.6-terra", "us-gov-west-1"],
   ] as const) {
     expect(estimateScanCost(model, usage, region)).toBeNull();

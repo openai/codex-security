@@ -73,13 +73,22 @@ function card(slug: string, ...offers: Offer[]) {
 const awsPriceList =
   "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261222182239/index.json";
 
-const sol56 = [[5.5, 0.55, 6.875, 33], 49.5] as const;
 const gov54: Prices = [3.375, 0.3375, 3.375, 20.25];
 
-function daybreak(short: Prices, longOutput: number, region = "us-east-1") {
+function sol56(regional: string[]) {
   return {
     source: awsPriceList,
-    offers: [offer({ regional: [region] }, short, longOutput)],
+    offers: [
+      offer({ regional, us: usGeo }, [5.5, 0.55, 6.875, 33], 49.5),
+      offer({ global: gpt56Global }, [5, 0.5, 6.25, 30], 45),
+    ],
+  };
+}
+
+function daybreak6(short: Prices, longOutput: number) {
+  return {
+    source: awsPriceList,
+    offers: [offer({ regional: ["us-east-1"] }, short, longOutput)],
   };
 }
 
@@ -93,13 +102,16 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
     "54",
     offer({ regional: usMantle, us: usGeo }, [2.75, 0.275, 2.75, 16.5], 24.75),
     offer({ regional: ["us-gov-west-1"] }, gov54),
-    { ...offer({ regional: ["us-gov-east-1"] }, gov54), source: awsPriceList },
+    {
+      ...offer({ regional: ["us-gov-east-1"], "us-gov": gov }, gov54),
+      source: awsPriceList,
+    },
   ),
   "openai.gpt-5.5": card(
     "55",
     offer({ regional: usEast, us: usGeo }, [5.5, 0.55, 5.5, 33], 49.5),
   ),
-  "openai.gpt-daybreak-blue-5.6-sol": daybreak(...sol56, "us-east-2"),
+  "openai.gpt-daybreak-blue-5.6-sol": sol56(["us-east-2"]),
   "openai.gpt-5.6-cyber": card(
     "56-cyber",
     offer({ regional: ["us-east-2"] }, [13.75, 1.375, 17.1875, 82.5]),
@@ -110,12 +122,12 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
       [16.875, 1.6875, 21.09375, 101.25],
     ),
   ),
-  "openai.gpt-daybreak-blue-6-sol": daybreak([2.2, 0.22, 2.75, 11], 16.5),
-  "openai.gpt-daybreak-blue-6-luna": daybreak(
+  "openai.gpt-daybreak-blue-6-sol": daybreak6([2.2, 0.22, 2.75, 11], 16.5),
+  "openai.gpt-daybreak-blue-6-luna": daybreak6(
     [0.11, 0.011, 0.1375, 0.55],
     0.825,
   ),
-  "openai.gpt-6-cyber": daybreak([22, 2.2, 27.5, 110], 165),
+  "openai.gpt-6-cyber": daybreak6([22, 2.2, 27.5, 110], 165),
   "openai.gpt-5.6-luna": card(
     "56-luna",
     offer(mantleAndIndia, [0.22, 0.022, 0.275, 1.32], 1.98),
@@ -128,13 +140,7 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
     offer({ global: gpt56Global }, [2, 0.2, 2.5, 12], 18),
     offer({ regional: gov, "us-gov": gov }, [2.7, 0.27, 3.375, 16.2], 24.3),
   ),
-  "openai.gpt-5.6-sol": {
-    source: awsPriceList,
-    offers: [
-      offer({ regional: usEast, us: usGeo }, ...sol56),
-      offer({ global: gpt56Global }, [5, 0.5, 6.25, 30], 45),
-    ],
-  },
+  "openai.gpt-5.6-sol": sol56(usEast),
   "openai.gpt-6-astra": card(
     "6-astra",
     offer(

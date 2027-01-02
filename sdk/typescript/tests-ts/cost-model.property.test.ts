@@ -91,6 +91,8 @@ for (const [model, [short, long], min, max, source, asOf = "2026-12-04"] of [
   ["openai.gpt-6.1-sol", aws61Sol, 3.047, 5.544, card + "6-1-sol.html"],
   ["global.openai.gpt-6-sol", gpt6Sol, 2.79, 5.08, card + "6-sol.html"],
   ["openai.gpt-daybreak-blue-5.6-sol", aws56Sol, 8.2225, 14.795, ...aws],
+  ["us.openai.gpt-daybreak-blue-5.6-sol", aws56Sol, 8.2225, 14.795, ...aws],
+  ["global.openai.gpt-daybreak-blue-5.6-sol", gpt56, 7.475, 13.45, ...aws],
   ["openai.gpt-5.6-cyber", aws56Cyber, 20.55625, null, card + "56-cyber.html"],
   ["openai.gpt-daybreak-blue-6-sol", aws6Sol, 3.069, 5.588, ...aws],
   ["openai.gpt-daybreak-blue-6-luna", awsBlue6Luna, 0.15345, 0.2794, ...aws],
