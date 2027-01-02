@@ -287,8 +287,15 @@ describe("custom validation", () => {
     },
   );
 
-  test("applies dispositions and assessments without changing source identity or output permissions", async () => {
+  test("applies out-of-order assessments to the original candidates and keeps output permissions", async () => {
     const f = await fixture(4, []);
+    // Reportable beats deferred, deferred beats suppressed, and suppressed beats not applicable.
+    const shared = [[0], [0, 3, 1], [2, 1], [0, 3]];
+    for (const [index, ids] of shared.entries())
+      f.findings.findings[index]!.extensions = {
+        customValidationSurfaceIds: ids.map((id) => `surface-${id}`),
+      };
+    await save(join(f.scanDir, "findings.json"), f.findings);
     if (process.platform !== "win32") await chmod(f.scanDir, 0o755);
     const output = result(
       "reportable",
@@ -296,21 +303,22 @@ describe("custom validation", () => {
       "not_applicable",
       "deferred",
     );
+    const reported = output.validations[0]!;
+    output.validations.reverse();
     const counterEvidence =
       "The protected caller checks a separate precondition.";
     const limitations = "The alternate configuration was not exercised.";
-    output.validations[0]!.validation.counterevidence_or_proof_gap =
-      counterEvidence;
-    output.validations[0]!.validation.remaining_uncertainty = limitations;
-    output.validations[0]!.severity = {
+    reported.validation.counterevidence_or_proof_gap = counterEvidence;
+    reported.validation.remaining_uncertainty = limitations;
+    reported.severity = {
       level: "medium",
       rationale: "Requires an uncommon configuration.",
     };
-    output.validations[0]!.impact = {
+    reported.impact = {
       level: "high",
       rationale: "Can modify protected files.",
     };
-    output.validations[0]!.validation.artifact_paths = [
+    reported.validation.artifact_paths = [
       "artifacts/custom-validation/proof.txt",
     ];
     await runCustomValidation({
@@ -337,9 +345,9 @@ describe("custom validation", () => {
     expect(findings.findings[0]).toMatchObject({
       identity: f.findings.findings[0]!.identity,
       locations: f.findings.findings[0]!.locations,
-      severity: output.validations[0]!.severity,
+      severity: reported.severity,
       confidence: { level: "medium" },
-      attackPath: { impact: output.validations[0]!.impact },
+      attackPath: { impact: reported.impact },
       validation: {
         disposition: "reportable",
         counterEvidence: [counterEvidence],
@@ -359,7 +367,13 @@ describe("custom validation", () => {
     expect(coverage.surfaces[0]!.receiptRefs).toContain(
       "artifacts/custom-validation/proof.txt",
     );
-    expect(coverage.deferred).toHaveLength(1);
+    expect(coverage.deferred).toMatchObject([
+      {
+        id: "custom-validation-candidate-4",
+        surfaceIds: ["surface-0", "surface-3"],
+        reason: "The required service was unavailable.",
+      },
+    ]);
     expect(await json(join(f.scanDir, resultName))).toMatchObject({
       scanId: f.scanId,
       ...output,

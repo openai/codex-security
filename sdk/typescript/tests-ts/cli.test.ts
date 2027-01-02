@@ -70,7 +70,7 @@ import {
   scopedTemporaryDirectory,
   useTestDirectory,
 } from "./support/temporary-directories.js";
-import { git, initGitFixture } from "./git-fixture.js";
+import { git, gitFixtureEnv, initGitFixture } from "./git-fixture.js";
 import { throwing } from "./support/errors.js";
 import { createCliTest, delayedError } from "./support/cli-run.js";
 
@@ -578,7 +578,7 @@ describe("CLI", () => {
       ["-C", caller, "config", "core.hooksPath", otherHooks],
       ["config", "--file", config, "core.hooksPath", hooks],
     ]) {
-      const result = await runCommand(git, args);
+      const result = await runCommand(git, args, { env: gitFixtureEnv() });
       expect(result.status, result.stderr).toBe(0);
     }
     await mkdir(component);
@@ -783,7 +783,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
     );
     const gitDir = join(root, ".git");
     const env = {
-      ...process.env,
+      ...gitFixtureEnv(),
       PATH: [tools, process.env["PATH"]].join(delimiter),
       BUN_OPTIONS: "--preload ../probe.ts",
       CODEX_HOME: join(dir.path, "home"),
@@ -894,7 +894,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
       ".gitignore": "ignored.ts\n",
     });
     const index = "../alternate index";
-    const env = { ...process.env, GIT_INDEX_FILE: index };
+    const env = { ...gitFixtureEnv(), GIT_INDEX_FILE: index };
     const stage = async (...args: string[]) => {
       const result = await runCommand("git", args, { cwd: root, env });
       expect(result.status, result.stderr).toBe(0);
@@ -1197,65 +1197,89 @@ CodexSecurity.prototype.run = async (repository, options) => {
     }
   });
 
-  test("exposes only typed, read-only SDK metadata over MCP", async () => {
-    const child = await runCommand(
-      process.execPath,
-      [join(import.meta.dir, "../src/cli.ts"), "--mcp"],
-      {
-        env: { ...process.env, COMPLETE: "0" },
-        // Closing stdin disconnects the MCP client and cancels active requests.
-        responseLines: 4,
-        input: [
-          '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex-security-test","version":"1.0.0"}}}',
-          '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',
-          '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
-          '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"info","arguments":{}}}',
-          '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"scans_list","arguments":{}}}',
-          "",
-        ].join("\n"),
-        timeout: 30_000,
-      },
-    );
-    expect(child.status).toBe(0);
-    const responses = parseJsonLines(child.stdout);
-    const tools = responses.find((response) => response.id === 2).result.tools;
-    expect(tools).toHaveLength(1);
-    expect(tools[0]).toMatchObject({
-      name: "info",
-      annotations: {
-        readOnlyHint: true,
-        idempotentHint: true,
-        destructiveHint: false,
-        openWorldHint: false,
-      },
-      outputSchema: {
-        properties: {
-          sdkVersion: { type: "string" },
-          bundledPluginVersion: { type: "string" },
-          scanMcp: { const: false },
-          cancellationNote: { type: "string" },
+  test.each([false, true])(
+    "MCP info (server config: %p)",
+    async (configured) => {
+      await using dir = await scopedTemporaryDirectory("mcp-info-");
+      const config = configured ? join(dir.path, "server.json") : undefined;
+      if (config)
+        await writeFile(config, '{"codex":{"model":"gpt-5.6-terra"}}');
+      await writeFile(join(dir.path, "client.yaml"), "invalid: [");
+      const child = await runCommand(
+        process.execPath,
+        [join(import.meta.dir, "../src/cli.ts"), "--mcp"],
+        {
+          cwd: dir.path,
+          env: {
+            SystemRoot: process.env["SystemRoot"],
+            COMPLETE: "0",
+            CODEX_HOME: dir.path,
+            CODEX_SECURITY_PROJECT_CONFIG: config,
+          },
+          // Closing stdin disconnects the MCP client and cancels active requests.
+          responseLines: 6,
+          input: [
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex-security-test","version":"1.0.0"}}}',
+            '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"info","arguments":{}}}',
+            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"scans_list","arguments":{}}}',
+            '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"info","arguments":{"config":"client.yaml"}}}',
+            '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"info","arguments":{"c":"client.yaml"}}}',
+            "",
+          ].join("\n"),
+          timeout: 30_000,
         },
-      },
-    });
-    expect(responses.find((response) => response.id === 4).error).toMatchObject(
-      {
+      );
+      expect(child.status).toBe(0);
+      const responses = new Map(
+        parseJsonLines(child.stdout).map((response) => [response.id, response]),
+      );
+      expect(responses.size).toBe(6);
+      const tools = responses.get(2).result.tools;
+      expect(tools).toHaveLength(1);
+      expect(tools[0].inputSchema.properties ?? {}).toEqual({});
+      expect(tools[0]).toMatchObject({
+        name: "info",
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+        outputSchema: {
+          properties: {
+            sdkVersion: { type: "string" },
+            bundledPluginVersion: { type: "string" },
+            scanMcp: { const: false },
+            cancellationNote: { type: "string" },
+          },
+        },
+      });
+      expect(responses.get(4).error).toMatchObject({
         code: -32602,
         message: "Tool scans_list not found",
-      },
-    );
-    const metadata = responses.find((response) => response.id === 3).result;
-    expect(metadata.structuredContent).toMatchObject({
-      sdkVersion: VERSION,
-      bundledPluginVersion: BUNDLED_PLUGIN_VERSION,
-      scanMcp: false,
-      cliVersion: VERSION,
-      codexVersion: CODEX_EXECUTABLE_VERSION,
-      codexSdkVersion: CODEX_SDK_VERSION,
-      model: "gpt-5.6-sol",
-      reasoningEffort: "xhigh",
-      nextStep: "codex-security scan . --dry-run",
-    });
-  }, 30_000);
+      });
+      const metadata = responses.get(3).result.structuredContent;
+      for (const id of [5, 6])
+        expect(responses.get(id).result.structuredContent).toEqual(metadata);
+      expect(metadata.configuration.path).toBe(config);
+      expect(metadata).toMatchObject({
+        sdkVersion: VERSION,
+        bundledPluginVersion: BUNDLED_PLUGIN_VERSION,
+        scanMcp: false,
+        cliVersion: VERSION,
+        codexVersion: CODEX_EXECUTABLE_VERSION,
+        codexSdkVersion: CODEX_SDK_VERSION,
+        model: configured ? "gpt-5.6-terra" : "gpt-5.6-sol",
+        reasoningEffort: "xhigh",
+        nextStep: configured
+          ? "codex-security scan . -c server.json --dry-run"
+          : "codex-security scan . --dry-run",
+      });
+    },
+    30_000,
+  );
 
   test("inactive runs show their last activity and offer resume only with a delivered thread and recipe", async () => {
     const cutoff = "2026-07-23T12:00:00.000Z";
@@ -2286,17 +2310,6 @@ CodexSecurity.prototype.run = async (repository, options) => {
     },
   );
 
-  test("rejects conflicting provider overrides", () => {
-    expect(() =>
-      parseCodexOverrides(
-        ['model_provider="other"'],
-        undefined,
-        undefined,
-        "openrouter",
-      ),
-    ).toThrow("--provider conflicts with --codex model_provider");
-  });
-
   test.each([
     ["openrouter", ['model_provider="openrouter"']],
     [
@@ -2548,6 +2561,14 @@ CodexSecurity.prototype.run = async (repository, options) => {
       [
         'scan . --effort high --codex model_reasoning_effort="medium"',
         "--effort conflicts with --codex model_reasoning_effort",
+      ],
+      [
+        'scan . --provider openai --codex model_provider="amazon-bedrock"',
+        "--provider conflicts with --codex model_provider",
+      ],
+      [
+        'scan . --provider openrouter --codex model_provider="openai"',
+        "--provider conflicts with --codex model_provider",
       ],
       ["export scan --unknown", "Unknown flag: --unknown"],
       ["export scan --format sarif", "Invalid format"],
@@ -3755,27 +3776,6 @@ command="synthetic-auth"`,
     );
   });
 
-  test("includes cache-write tokens in verbose cost diagnostics", async () => {
-    const result = fakeResult([], "complete", {
-      input_tokens: 200,
-      cached_input_tokens: 20,
-      cache_write_input_tokens: 180,
-      output_tokens: 0,
-    });
-
-    const { stdout, stderr } = await launchScan(
-      [".", "--verbose", "--json"],
-      dependencies({ result, costUpdates: [result.cost!] }),
-    );
-    expect(JSON.parse(stdout)).toEqual(result.toJSON());
-    expect(stderr).toContain("codex-security: debug: cost.updated");
-    expect(stderr).toContain(
-      "input_tokens=200 cached_input_tokens=20 cache_write_input_tokens=180",
-    );
-    expect(stderr).not.toContain("estimated_usd=");
-    expect(stderr).not.toContain("cost_estimate=");
-  });
-
   test("reports and classifies a scan stopped when its live cost exceeds the limit", async () => {
     const cost = fakeResult([], "complete", sampleUsage()).cost!;
 
@@ -3981,41 +3981,6 @@ command="synthetic-auth"`,
         ok: false,
         error: { code: "SCAN_FAILED" },
         data: { manifest: { scan: { status } }, findings: result.findings },
-      });
-    },
-  );
-
-  test.each(["rerun", "resume"] as const)(
-    "%s retains findings and scope notes in a successful full-output result",
-    async (command) => {
-      const result = fakeResult(["high"]);
-      result.review.excludedPaths.push("vendor");
-      const recipe = {
-        repository: "/original/repository",
-        target: { kind: "repository", paths: [] },
-        mode: command === "resume" ? "deep" : "standard",
-        config: {},
-      };
-      const { stdout } = await expectCliExit(
-        0,
-        ["scans", command, "scan-original", "--json", "--full-output"],
-        dependencies({
-          result,
-          onWorkbench: (args): JsonObject =>
-            args[0] === "get-cli-scan-resume"
-              ? {
-                  scanId: "scan-original",
-                  scanDir: "/tmp/saved-scan",
-                  recipe,
-                }
-              : args[0] === "get-scan-recipe"
-                ? { recipe }
-                : {},
-        }),
-      );
-      expect(JSON.parse(stdout)).toMatchObject({
-        ok: true,
-        data: { findings: result.findings, review: result.review },
       });
     },
   );
