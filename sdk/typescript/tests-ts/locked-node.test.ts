@@ -82,6 +82,8 @@ test("npm and pnpm require the npmmirror CDN host and the locked release", () =>
     ["codec", `${cdn}/${tarball}`, true],
     ["@lib/codec", `${cdn}/@lib/${tarball}?cache=1`, true],
     ["@lib/codec", `${cdn}/%40lib/${tarball}`, true],
+    ["codec", `${cdn}/codec/1.0.0/codec%2D1.0.0.tgz`, true],
+    ["@lib/codec", `${cdn}/%40lib%2F${tarball}`, true],
     ["fork", `${cdn}/${tarball}`, false],
     ["codec", `${cdn}/codec/2.0.0/codec-2.0.0.tgz`, false],
     ["codec", `https://example.org/packages/${tarball}`, false],
@@ -94,7 +96,7 @@ test("npm and pnpm require the npmmirror CDN host and the locked release", () =>
 test("pnpm direct CDN installs need a matching URL key, version and tarball", () => {
   const name = "@lib/codec";
   const url =
-    "https://cdn.npmmirror.com/packages/%40lib/codec/1.0.0/codec-1.0.0.tgz";
+    "https://cdn.npmmirror.com/packages/%40lib%2fcodec/1.0.0/codec-1.0.0.tgz";
   const entry = `  '${name}@${url}':
     resolution: {tarball: ${url}}
     version: 1.0.0`;
@@ -256,11 +258,20 @@ test.each(["codec", "@lib/codec"])(
   '${name}@5.0.0': {resolution: {tarball: '${name}/download/${name}-5.0.0.tgz'}}
   '${name}@6.0.0': {resolution: {tarball: '${encoded}/download/${encoded}-6.0.0.tgz?cache=0'}}
   '${name}@7.0.0': {resolution: {tarball: '${name}/download/${name}-6.0.0.tgz'}}
+  '${name}@8.0.0': {resolution: {tarball: '${name}/%2D/codec-8.0.0.tgz'}}
   '${name}@9.0.0': {resolution: {tarball: '${encodedScope}/-/${encodedScope}-9.0.0.tgz'}}
   '${name}@10.0.0': {resolution: {tarball: '${encodedScope}/download/${encodedScope}-10.0.0.tgz'}}
   '${name}@11.0.0': {resolution: {tarball: '${encodedScope}/-/@fork%2fcodec-11.0.0.tgz'}}
 `;
-    const valid = ["1.0.0", "4.0.0+build", "5.0.0", "6.0.0", "9.0.0", "10.0.0"];
+    const valid = [
+      "1.0.0",
+      "4.0.0+build",
+      "5.0.0",
+      "6.0.0",
+      "8.0.0",
+      "9.0.0",
+      "10.0.0",
+    ];
     checkPnpmReleases(lock, name, valid, {
       unverifiedPnpmRegistry: true,
     });
@@ -380,6 +391,12 @@ snapshots:
 test("absolute registry tarballs must name the locked release", () => {
   for (const [name, path, matches] of [
     ["codec", "codec/-/codec-1.0.0.tgz", true],
+    ["codec", "codec/%2D/codec-1.0.0.tgz", true],
+    ["codec", "%63odec/-/codec-1.0.0.tgz", true],
+    ["@lib/codec", "%%34%30lib/codec/-/codec-1.0.0.tgz", false],
+    ["@lib/codec", "@lib%%32fcodec/-/codec-1.0.0.tgz", false],
+    ["codec", "codec%2F-%2Fcodec-1.0.0.tgz", false],
+    ["codec", "codec/%252D/codec-1.0.0.tgz", false],
     ["codec", "repository/npm-all/codec/-/codec-1.0.0.tgz", true],
     ["@lib/codec", "mirror/@lib/codec/-/codec-1.0.0.tgz", true],
     ["@lib/codec", "%40lib/codec/-/@lib/codec-1.0.0.tgz", true],

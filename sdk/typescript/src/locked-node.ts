@@ -4,11 +4,26 @@ import type { PackagePin } from "./validation/package.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
 
+// Decode unreserved characters and npm's scope marker in one pass.
+function registryPath(path: string, name?: string) {
+  const decoded = path.replace(/%[0-9a-f]{2}|%/giu, (escape) => {
+    // Keep a stray percent literal so %%32f cannot become a scope separator.
+    if (escape === "%") return "%25";
+    const char = String.fromCharCode(parseInt(escape.slice(1), 16));
+    return /[a-z0-9._~@-]/iu.test(char) ? char : escape;
+  });
+  // Only expand the locked name. Splitting a mirror prefix can hide a scope.
+  if (!name?.startsWith("@")) return decoded;
+  return decoded
+    .replaceAll(name.replace("/", "%2f"), name)
+    .replaceAll(name.replace("/", "%2F"), name);
+}
+
 // Private tarball servers can use the same generic packages/ layout.
 function matchesNpmmirror(cdn: URL | null, { name, version }: PackagePin) {
   return (
     cdn?.host === "cdn.npmmirror.com" &&
-    cdn.pathname.replace("%40", "@") ===
+    registryPath(cdn.pathname, name) ===
       `/packages/${name}/${version}/${posix.basename(name)}-${version}.tgz`
   );
 }
@@ -21,31 +36,18 @@ function registryTarball(url: unknown, pin: PackagePin) {
   // URL parsing resolves dot segments (including %2e) before checking the scope.
   const parsed = URL.parse(url);
   if (!parsed) return false;
-  return matchesNpmmirror(parsed, pin) || matchesTarball(parsed, pin);
-}
-
-// pnpm resolves relative tarballs against its configured registry. Only
-// absolute npm URLs can include a mirror prefix before the package name.
-function matchesTarball(url: URL | string, { name, version }: PackagePin) {
-  const absolute = url instanceof URL;
-  let path = absolute ? url.pathname.slice(1) : url.split("?", 1)[0]!;
-  path = path.replaceAll("%40", "@");
-  // Only expand the locked name. Splitting a mirror prefix can hide a scope.
-  if (name.startsWith("@"))
-    for (const slash of ["%2f", "%2F"])
-      path = path.replaceAll(name.replace("/", slash), name);
-  const start = absolute ? path.lastIndexOf(`/${name}/-/`) : -1;
-  if (start >= 0) {
-    const prefix = posix.basename(path.slice(0, start));
-    if (prefix.startsWith("@") && !name.startsWith("@")) return false;
-    path = path.slice(start + 1);
-  }
-  const published = version.split("+", 1)[0]!;
-  return (
-    matchesNpmTarball(path, name, published) ||
-    (absolute && matchesNpmTarball(path, name, version)) ||
-    path === `${name}/download/${name}-${version}.tgz` ||
-    path === `${name}/download/${name}-${published}.tgz`
+  const path = registryPath(parsed.pathname, pin.name);
+  if (path.startsWith("/packages/") && matchesNpmmirror(parsed, pin))
+    return true;
+  const { name, version } = pin;
+  const start = path.lastIndexOf(`/${name}/-/`);
+  if (start < 0) return matchesCnpmTarball(path.slice(1), pin);
+  // Strip mirror prefixes, but never strip a scope from a package name.
+  const prefix = posix.basename(path.slice(0, start));
+  if (prefix.startsWith("@") && !name.startsWith("@")) return false;
+  const tarball = path.slice(start + 1);
+  return [version, version.split("+", 1)[0]!].some((release) =>
+    matchesRegistryTarball(tarball, name, release),
   );
 }
 
@@ -311,19 +313,40 @@ function registryResolution(source: unknown, pin: PackagePin) {
   );
 }
 
-// Registries may repeat the scope in the filename. Older Gitea URLs
-// put the tarball in a directory named after the release.
+// Registries may repeat the scope in the tarball filename.
 function matchesNpmTarball(path: string, name: string, release: string) {
-  const file = `${posix.basename(name)}-${release}.tgz`;
   return (
-    path === `${name}/-/${file}` ||
-    path === `${name}/-/${name}-${release}.tgz` ||
-    path === `${name}/-/${release}/${file}`
+    path === `${name}/-/${posix.basename(name)}-${release}.tgz` ||
+    path === `${name}/-/${name}-${release}.tgz`
   );
 }
 
+// Older Gitea registries put the archive in a directory named for its release.
+function matchesRegistryTarball(path: string, name: string, release: string) {
+  return (
+    matchesNpmTarball(path, name, release) ||
+    path === `${name}/-/${release}/${posix.basename(name)}-${release}.tgz`
+  );
+}
+
+// A scoped name occurs twice and either @ can be URL-encoded.
+function matchesCnpmTarball(path: string, { name, version }: PackagePin) {
+  const published = version.split("+", 1)[0];
+  return [published, version].some(
+    (release) => path === `${name}/download/${name}-${release}.tgz`,
+  );
+}
+
+// pnpm resolves a relative tarball against the configured registry. A cnpm
+// registry has its own path and can add a query.
 function registryRelativeTarball(url: unknown, pin: PackagePin) {
-  return typeof url === "string" && matchesTarball(url, pin);
+  if (typeof url !== "string") return false;
+  const path = registryPath(url.split("?", 1)[0]!, pin.name);
+  const published = pin.version.split("+", 1)[0]!;
+  return (
+    matchesRegistryTarball(path, pin.name, published) ||
+    matchesCnpmTarball(path, pin)
+  );
 }
 
 // Compare URL origins and registry directory spellings. Preserve the exact
