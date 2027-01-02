@@ -207,15 +207,27 @@ test.each([
   { status: "verified", verification: undefined },
   { status: "verified", verification: "Checked", files: [] },
   { status: "no_change", verification: "Checked", files: ["guard.ts"] },
-  {
+  ...[
+    "/outside.ts",
+    "src/../../outside.ts",
+    "C:\\outside.ts",
+    "C:outside.ts",
+    "\\\\server\\share\\outside.ts",
+    "src/../",
+    "dir/",
+    "dir/.",
+    "src/dir/..",
+    "dir\\",
+    "dir\\.",
+    "src\\dir\\..",
+    "src/a\0.ts",
+    "./",
+    "src\\..\\",
+  ].map((file) => ({
     status: "verified",
     verification: "Checked",
-    files: ["src/../../outside.ts"],
-  },
-  { status: "verified", verification: "Checked", files: ["C:outside.ts"] },
-  { status: "verified", verification: "Checked", files: ["./"] },
-  { status: "verified", verification: "Checked", files: ["src\\..\\"] },
-  { status: "verified", verification: "Checked", files: ["a\0.ts"] },
+    files: [file],
+  })),
   { status: "failed", reason: "Test failed", files: ["..\\outside.ts"] },
   { status: "no_change", verification: " " },
   { status: "verified", verification: "\x1b[0m" },
@@ -244,7 +256,11 @@ test.each([
 });
 
 test.each([
-  { status: "verified", files: ["./src/a.ts"], verification: "Checked" },
+  {
+    status: "verified",
+    files: ["./src/a.ts", "lib\\b.ts"],
+    verification: "Checked",
+  },
   { status: "no_change", files: [], verification: "Already safe" },
   { status: "blocked", files: [], reason: "Unavailable source" },
   { status: "failed", files: ["src/guard.ts"], reason: "Test failed" },

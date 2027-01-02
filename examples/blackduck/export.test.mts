@@ -18,8 +18,11 @@ const href =
   "/vulnerable-bom-components";
 const media = "application/vnd.blackducksoftware.bill-of-materials-6+json";
 
-function exportPages(pages: unknown[]) {
-  let offset = 0;
+function exportPages(second: unknown) {
+  const pages = [
+    { offset: 0, body: first },
+    { offset: 2, body: second },
+  ];
   return exportBom(env, async (url, options) => {
     assert.equal(options?.redirect, "error");
     const headers = new Headers(options?.headers);
@@ -30,43 +33,54 @@ function exportPages(pages: unknown[]) {
     }
     assert.equal(headers.get("authorization"), "Bearer session");
     assert.equal(headers.get("accept"), media);
-    assert.equal(url, href + "?offset=" + offset + "&limit=250");
-    assert.ok(offset < pages.length);
-    return Response.json(pages[offset++], {
+    const page = pages.shift();
+    assert.ok(page);
+    assert.equal(url, href + "?offset=" + page.offset + "&limit=250");
+    return Response.json(page.body, {
       headers: { "Content-Type": media + "; charset=utf-8" },
     });
   });
 }
 
-const first = { _meta: { href }, items: [{ a: 1, b: 2 }], totalCount: 2 };
+const first = {
+  _meta: { href },
+  items: [{ a: 1, b: 2 }, { x: 0 }],
+  totalCount: 3,
+};
 const last = {
-  _meta: { href: href + "?offset=1" },
+  _meta: { href: href + "?offset=2" },
   items: [{ c: 3 }],
-  totalCount: 2,
+  totalCount: 3,
 };
 
 test("exports an authenticated complete BOM in page order", async () => {
-  assert.deepEqual(await exportPages([first, last]), {
+  assert.deepEqual(await exportPages(last), {
     _meta: { href },
-    totalCount: 2,
+    totalCount: 3,
     items: [...first.items, ...last.items],
   });
 });
 
 test("refuses ambiguous, inconsistent and repeated pages", async () => {
-  for (const [page, reason] of [
-    [
-      { ...last, _meta: { href: "https://other.example.test/bom" } },
+  const otherVersion = href.replace(
+    env.BLACKDUCK_VERSION_ID,
+    env.BLACKDUCK_PROJECT_ID,
+  );
+  for (const changed of [href.replace("scanner.", "other."), otherVersion])
+    await assert.rejects(
+      exportPages({ ...last, _meta: { href: changed } }),
       /different Black Duck collection/,
-    ],
+    );
+  for (const [page, reason] of [
+    [{ ...last, _meta: { href: href + "?offset=1" } }, /offset/],
     [
-      { ...last, _meta: { href: href + "?offset=1&offset=1" } },
+      { ...last, _meta: { href: href + "?offset=2&offset=2" } },
       /ambiguous offset/,
     ],
     [{ ...last, _meta: { href, links: [{ rel: "next" }] } }, /next link/],
-    [{ ...last, totalCount: 3 }, /changed/],
+    [{ ...last, totalCount: 4 }, /changed/],
     [{ ...last, items: [] }, /Incomplete/],
     [{ ...last, items: [{ b: 2, a: 1 }] }, /Repeated row/],
   ] as const)
-    await assert.rejects(exportPages([first, page]), reason);
+    await assert.rejects(exportPages(page), reason);
 });

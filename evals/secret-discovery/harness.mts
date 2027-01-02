@@ -266,6 +266,19 @@ export function codexSettings(
   };
 }
 
+export function skillEvalSettings(
+  home: string,
+  codexPath: string,
+  environment = process.env,
+) {
+  // Keep the caller's ~/.agents/skills out of discovery as well as their Codex config.
+  return codexSettings(home, codexPath, {
+    ...environment,
+    HOME: home,
+    ...(process.platform === "win32" ? { USERPROFILE: home } : {}),
+  });
+}
+
 function permissionProfile(home: string, codexPath: string) {
   return {
     filesystem: {
