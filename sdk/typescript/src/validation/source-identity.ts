@@ -120,7 +120,12 @@ export async function dependencyScopeChanged(
   const entries = tree
     .split("\0")
     .filter((row) => check.has(row.slice(row.indexOf("\t") + 1)));
-  if (entries.length !== check.size) return true;
+  // An added file has no entry. A gitlink cannot verify edits inside its checkout.
+  if (
+    entries.length !== check.size ||
+    entries.some((row) => row.startsWith("160000 "))
+  )
+    return true;
   try {
     await verifyTrackedFiles(
       repository,

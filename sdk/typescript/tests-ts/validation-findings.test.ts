@@ -644,6 +644,24 @@ test("an assume-unchanged caller cannot disappear from a clean search", async ()
   expect((await check()).stderr).toContain("search scope differs");
 });
 
+test("uncommitted changes in a submodule still invalidate a search", async () => {
+  const { repo, validate } = await fixture();
+  const child = join(repo, "lib");
+  initGitFixture(child, { "caller.js": "page(input);" });
+  git(
+    repo,
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    "160000," + git(child, "rev-parse", "HEAD") + ",lib",
+  );
+  git(repo, "commit", "-qm", "Add submodule");
+  const check = () => validate(finding.title, respondWithAssessment);
+  expect((await check()).status).toBe(0);
+  writeSource(child, "caller.js", "page(other);");
+  expect((await check()).stderr).toContain("search scope differs");
+});
+
 test("plain validation uses the standalone assessment before the first commit", async () => {
   const { repo, run } = await fixture();
   git(repo, "checkout", "-q", "--orphan", "empty-branch");
