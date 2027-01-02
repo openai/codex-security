@@ -123,7 +123,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     const value = {...fixture, sarifPath: configuration.missingSarif ? null : sarifPath, cost: {estimatedUsd: 0.125}};
     configuration.scanResult?.(value);
     await writeFile(join(runtime.resultsDirectory, 'findings.json'), JSON.stringify(value.findings));
-    await writeFile(join(runtime.resultsDirectory, 'coverage.json'), JSON.stringify(coverage));
+    if (value.coverage) await writeFile(join(runtime.resultsDirectory, 'coverage.json'), JSON.stringify(value.coverage));
     await writeFile(join(runtime.resultsDirectory, 'scan-manifest.json'), JSON.stringify(manifest));
     if (configuration.missingReport) await rm(join(runtime.resultsDirectory, configuration.missingReport));
     return JSON.stringify(value);
@@ -231,7 +231,7 @@ test('enterprise Bedrock PR forwards the captured session and threshold and reta
   assert.match(annotation[2], /filesystem write without containment validation/);
 });
 
-test('a Critical finding after 50 Low findings leads the PR summary and annotations', async (t) => {
+test('a locationless Critical finding after 50 Low findings leads the PR summary and annotations', async (t) => {
   const app = await harness(t, 'pr');
   app.setInput('fail-on-severity', 'high');
   app.setInput('annotations', 'true');
@@ -242,7 +242,7 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
     const lowFindings = Array.from({ length: 50 }, (_, i) => ({
       ...finding, title: `Low finding ${i + 1}`, severity: { level: 'low' },
     }));
-    value.findings.findings = [...lowFindings, { ...finding, title: 'Blocking finding', severity: { level: 'critical' } }];
+    value.findings.findings = [...lowFindings, { ...finding, locations: [], title: 'Blocking finding', severity: { level: 'critical' } }];
   }});
   assert.equal(result.outputs['policy-status'], 'failed');
   const headings = [...result.summary.matchAll(/<h3>([^<]+)<\/h3>/g)].map(match => match[1]);
@@ -251,7 +251,7 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
   assert.equal(annotations.length, 50);
   assert.deepEqual(headings.slice(0, 2), ['CRITICAL: Blocking finding', 'LOW: Low finding 1']);
   assert.ok(annotations[0] && annotations[1]);
-  assert.match(annotations[0], /title=CRITICAL%3A Blocking finding/);
+  assert.match(annotations[0], /^::warning title=CRITICAL%3A Blocking finding::.+$/);
   assert.match(annotations[1], /title=LOW%3A Low finding 1/);
 });
 
@@ -677,13 +677,15 @@ test('Action path input preserves leading and trailing filename spaces', async t
     requested.map(path => '--path=./' + path));
 });
 
-test('Action rejects surrounding tabs in a scan path before setup', async t => {
+test('Action rejects backslashes and tabs in paths before setup', async t => {
   const app = await harness(t);
-  app.setInput('paths', '\tname.txt\t');
-  const result = await app.run();
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.setups, 0);
-  assert.match(result.logs, /backslashes or control characters/u);
+  for (const path of ['slash\\name.txt', '\tname.txt\t']) {
+    app.setInput('paths', path);
+    const result = await app.run();
+    assert.equal(result.exitCode, 1, path);
+    assert.equal(result.setups, 0);
+    assert.match(result.logs, /backslashes or control characters/u);
+  }
 });
 
 test('scope conflict fails without runtime setup', async (t) => {
@@ -846,29 +848,38 @@ test('a scan with zero findings reports deferred items from the manifest', async
   assert.ok(result.summary.includes('**Deferred review items:** 2'));
 });
 
-test('the job summary shows scope limitations from a completed scan with zero findings', async t => {
+test('a completed scan with zero findings reports known and missing deferred counts alongside scope limitations', async t => {
   const app = await harness(t);
   app.setInput('fail-on-severity', 'high');
-  const result = await app.run({scanResult: value => {
-    value.findings.findings = [];
-    delete value.coverage;
-    delete value.manifest.scan.coverageRef;
-    value.review = {excludedPaths: []};
-    value.manifest.scan.scope.limitations = [
-      'Discovery stopped before any review completed.',
-      'Unreviewed directory: <example>.',
-    ];
-  }});
-  assert.equal(result.exitCode, 0);
-  assert.equal(result.outputs['scan-status'], 'completed');
-  assert.equal(result.outputs['policy-status'], 'passed');
-  assert.equal(result.outputs['sarif-upload-ready'], 'true');
-  for (const level of ['critical', 'high', 'medium', 'low', 'informational']) assert.equal(result.outputs[`${level}-count`], '0');
-  assert.equal(result.outputs['deferred-count'], '');
-  assert.ok(result.summary.includes('**Deferred review items:** unavailable'));
-  assert.ok(result.summary.includes('**Scope limitations**'));
-  assert.ok(result.summary.includes('Discovery stopped before any review completed.'));
-  assert.ok(result.summary.includes('Unreviewed directory: &lt;example&gt;.'));
+  for (const [review, manifest, expected] of [
+    [{}, {}, ''],
+    [{}, {deferredCount: 2}, '2'],
+    [{deferredCount: 0}, {deferredCount: 2}, '0'],
+  ] as const) {
+    const result = await app.run({scanResult: value => {
+      value.findings.findings = [];
+      delete value.coverage;
+      delete value.manifest.scan.coverageRef;
+      value.review = {excludedPaths: [], ...review};
+      value.manifest.scan.review = {excludedPaths: [], ...manifest};
+      value.manifest.scan.scope.limitations = [
+        'Discovery stopped before any review completed.',
+        'Unreviewed directory: <example>.',
+      ];
+    }});
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.outputs['scan-status'], 'completed');
+    assert.equal(result.outputs['policy-status'], 'passed');
+    assert.equal(result.outputs['sarif-upload-ready'], 'true');
+    for (const level of ['critical', 'high', 'medium', 'low', 'informational']) assert.equal(result.outputs[`${level}-count`], '0');
+    assert.equal(result.outputs['deferred-count'], expected);
+    const displayed = expected || 'unavailable';
+    assert.ok(result.summary.includes(`**Deferred review items:** ${displayed}\n`));
+    assert.ok(result.logs.includes(`Deferred review items: ${displayed}.`));
+    assert.ok(result.summary.includes('**Scope limitations**'));
+    assert.ok(result.summary.includes('Discovery stopped before any review completed.'));
+    assert.ok(result.summary.includes('Unreviewed directory: &lt;example&gt;.'));
+  }
 });
 
 test('changed checkout during a committed diff scan fails', async (t) => {
