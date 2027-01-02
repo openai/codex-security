@@ -63,38 +63,36 @@ test("line citations follow effective JSON keys, including escaped and duplicate
   assert.deepEqual(npmFacts("\uFEFF" + contents), facts);
 });
 
+function citations(name: string, request: string, workspace?: string) {
+  const json = `{"dependencies":{\n"${name}":"${request}"}}`;
+  const facts = dependencyEvidence(json, "package.json", name, () => workspace);
+  return facts.map(({ line, step }) => [line, step.to?.name]);
+}
+
 test("workspace ranges keep the declared package name", () => {
+  const ranges = [
+    "",
+    "*",
+    " *",
+    "x",
+    "X",
+    "1.x",
+    "1.2.3-rc.0",
+    "x.x",
+    "^",
+    "~",
+    "^1.2.0-beta.1",
+    ">=1 <3",
+    " ^1.2.0",
+    "^1.2.0",
+    "v1.2.3",
+  ];
   for (const name of ["codec", "@example/codec"]) {
-    for (const range of [
-      "",
-      "*",
-      "X",
-      "1.x",
-      "1.2.3-rc.0",
-      "x.x",
-      "^",
-      "~",
-      "^1.2.0-beta.1",
-      ">=1 <3",
-      " ^1.2.0",
-      "v1.2.3",
-      `${name}@`,
-      `${name}@*`,
-      `${name}@x`,
-      `${name}@^1.2.0`,
-      `${name}@ *`,
-      `${name}@v1.2.3`,
-    ]) {
-      const request = `workspace:${range}`;
-      const facts = npmFacts(
-        `{"dependencies":{\n"${name}":"${request}"}}`,
-        name,
-      );
-      assert.deepEqual(
-        facts.map(({ line, step }) => [line, step.to?.name]),
-        [[2, name]],
-        `${name}: ${request}`,
-      );
+    for (const prefix of ["workspace:", `workspace:${name}@`]) {
+      for (const range of ranges) {
+        const request = prefix + range;
+        assert.deepEqual(citations(name, request), [[2, name]], request);
+      }
     }
   }
 });
@@ -117,36 +115,17 @@ test("pnpm catalog lookups resolve YAML aliases, trimmed names, and workspace ra
     ["@example/codec", "catalog:mirror"],
     ["@example/codec", "catalog: mirror"],
   ] as const) {
-    const facts = dependencyEvidence(
-      `{"dependencies":{\n"${name}":"${request}"}}`,
-      "package.json",
-      name,
-      () => workspace,
-    );
-    assert.deepEqual(
-      facts.map(({ line, step }) => [line, step.to?.name]),
-      [[2, name]],
-      `${name}: ${request}`,
-    );
+    assert.deepEqual(citations(name, request, workspace), [[2, name]], request);
   }
 
-  for (const invalidWorkspace of [
+  for (const yaml of [
     "catalog:\n  codec: ^1.0.0\ncatalogs:\n  default:\n    codec: ^1.0.0\n",
     "catalog:\n  codec: *missing\n",
     "catalog:\n  codec: *later\n  later: &later ^1.0.0\n",
     "catalog:\n  other: &alias npm:other@1.0.0\n  codec: *alias\n",
     "catalog:\n  other: &ws workspace:other@*\n  codec: *ws\n",
   ]) {
-    assert.deepEqual(
-      dependencyEvidence(
-        '{"dependencies":{"codec":"catalog:"}}',
-        "package.json",
-        "codec",
-        () => invalidWorkspace,
-      ),
-      [],
-      invalidWorkspace,
-    );
+    assert.deepEqual(citations("codec", "catalog:", yaml), [], yaml);
   }
 });
 

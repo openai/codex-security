@@ -59,17 +59,23 @@ function declarationLine(contents: string, map: string, packageName: string) {
     : contents.slice(0, offset).split("\n").length;
 }
 
-function workspaceValue(
+function catalogEntry(
   workspace: ReturnType<typeof parseDocument>,
-  path: readonly string[],
+  name: string,
+  packageName: string,
 ) {
-  let node: unknown = workspace.contents;
-  for (const key of path) {
-    if (!isMap(node)) return undefined;
-    node = node.get(key, true);
-    if (isAlias(node)) node = node.resolve(workspace);
+  function get(map: unknown, key: string) {
+    if (!isMap(map)) return;
+    const node = map.get(key, true);
+    const value = isAlias(node) ? node.resolve(workspace) : node;
+    return isScalar(value) ? value.value : value;
   }
-  return isScalar(node) ? node.value : node;
+  const catalog = get(workspace.contents, "catalog");
+  const catalogs = get(workspace.contents, "catalogs");
+  if (catalog != null && get(catalogs, "default") != null) return;
+  const selected =
+    name === "default" && catalog != null ? catalog : get(catalogs, name);
+  return get(selected, packageName);
 }
 
 // Yarn can resolve a bare tag as a directory. Check the first range term
@@ -102,29 +108,19 @@ function npmDeclaration(
       workspace ??= parseDocument(readWorkspace?.() ?? "", {
         prettyErrors: false,
       });
-      if (
-        workspace.errors.length ||
-        workspace.warnings.length ||
-        (workspaceValue(workspace, ["catalog"]) != null &&
-          workspaceValue(workspace, ["catalogs", "default"]) != null)
-      )
-        continue;
+      if (workspace.errors.length || workspace.warnings.length) continue;
       const catalog = version.slice("catalog:".length).trim() || "default";
-      let entry = workspaceValue(workspace, ["catalogs", catalog, packageName]);
-      if (catalog === "default")
-        entry ??= workspaceValue(workspace, ["catalog", packageName]);
+      const entry = catalogEntry(workspace, catalog, packageName);
       if (typeof entry !== "string") continue;
       version = entry.trim();
     }
     if (version.startsWith("workspace:")) {
-      let range = version.slice("workspace:".length);
-      if (range.startsWith(packageName + "@"))
-        range = range.slice(packageName.length + 1);
-      range = range.trimStart();
+      const named = `workspace:${packageName}@`;
+      const prefix = version.startsWith(named) ? named : "workspace:";
+      version = version.slice(prefix.length).trimStart();
       // pnpm treats an omitted range as "*".
-      if (range.includes("@") || (range && !workspaceRange.test(range)))
+      if (version.includes("@") || (version && !workspaceRange.test(version)))
         continue;
-      version = range;
     }
     // Aliases, paths, tarballs and URLs can name a different package.
     if (/[:/\\]|^\.{1,2}$|\.(?:tgz|tar(?:\.gz)?)$/iu.test(version)) continue;

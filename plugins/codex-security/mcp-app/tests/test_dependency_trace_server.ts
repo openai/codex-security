@@ -85,6 +85,11 @@ test("catalog evidence follows edits to the nearest pnpm workspace", async (t) =
   assert.deepEqual(await lookup(), [path]);
   await writeFile(
     nested,
+    "catalog: {example: ^1.0.0}\ncatalogs: {default: {example: ^1.0.0}, legacy: {example: ^2.0.0}}",
+  );
+  assert.deepEqual(await lookup(), []);
+  await writeFile(
+    nested,
     [
       "catalogs:",
       "  shared: &shared",
@@ -94,11 +99,6 @@ test("catalog evidence follows edits to the nearest pnpm workspace", async (t) =
     ].join("\n"),
   );
   assert.deepEqual(await lookup(), [path]);
-  await writeFile(
-    nested,
-    "catalog: {example: ^1.0.0}\ncatalogs: {default: {example: ^1.0.0}, legacy: {example: ^2.0.0}}",
-  );
-  assert.deepEqual(await lookup(), []);
 });
 
 test(
