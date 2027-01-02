@@ -139,7 +139,11 @@ export function realSource(page, run) {
     const matches = page.jobs.filter((job) => job.name === name);
     if (matches.length !== 1) return false;
     const [job] = matches;
-    if (job.run_id !== run.id || job.run_attempt !== 1 || !successful(job))
+    if (
+      job.run_id !== run.id ||
+      job.run_attempt !== run.run_attempt ||
+      !successful(job)
+    )
       return false;
     return (
       name === "ci" ||
@@ -150,30 +154,61 @@ export function realSource(page, run) {
   });
 }
 
-function sourceCandidate(
-  runs,
-  { pr, sha, base, baseRef = pr.stack?.base.ref ?? pr.base.ref },
-) {
+// Fork approval can consume attempt 1 without executing any jobs. A real
+// retry, including a partial retry, must never inherit a previous result.
+async function approvalOnly(run, api) {
+  const path = `actions/runs/${run.id}/attempts/1`;
+  const first = await api(path);
+  if (
+    first.id !== run.id ||
+    first.run_attempt !== 1 ||
+    first.head_sha !== run.head_sha ||
+    first.status !== "completed" ||
+    first.conclusion !== "action_required"
+  )
+    return false;
+  const page = await api(`${path}/jobs?per_page=1`);
+  return page.total_count === 0 && page.jobs.length === 0;
+}
+
+function sourceCandidate(runs, input) {
+  const { pr, sha, base, baseRef = pr.stack?.base.ref ?? pr.base.ref } = input;
   // run-name uses github.base_ref, which is the stack's destination branch.
   const target = `PR #${pr.number} → ${baseRef}`;
   const source = `Source CI · ${target}`;
   const edit = `PR edit CI · ${target}`;
-  function identified(run, index) {
+  function identified(run, title) {
     const refs = run.referenced_workflows;
+    // GitHub omits PR associations for forks. Bind both repositories and
+    // the head branch directly, in addition to the PR-specific merge below.
+    const associated = run.pull_requests.length
+      ? run.pull_requests.some((p) =>
+          samePull(p, pr, baseRef === pr.base.ref ? base : undefined),
+        )
+      : pr.head.repo.id !== pr.base.repo.id &&
+        baseRef === pr.base.ref &&
+        run.repository?.id === pr.base.repo.id &&
+        run.head_repository?.id === pr.head.repo.id &&
+        run.head_branch === pr.head.ref;
     return (
       run.event === "pull_request" &&
       run.head_sha === pr.head.sha &&
-      run.run_attempt === 1 &&
-      run.pull_requests.some((p) =>
-        samePull(p, pr, baseRef === pr.base.ref ? base : undefined),
-      ) &&
+      associated &&
       refs?.length &&
       refs.every(
         (ref) => ref.sha === sha && ref.ref === `refs/pull/${pr.number}/merge`,
       ) &&
-      run.display_title === (index === 0 ? source : edit)
+      run.display_title === title
     );
   }
+  const current = runs.find((run) => run.id === input.runId);
+  if (
+    !current ||
+    current.run_attempt !== input.runAttempt ||
+    !identified(current, edit)
+  )
+    return "full";
+  runs = runs.filter((run) => run.id !== input.runId);
   // Updating both branches in a stack can start two source runs for the
   // same preview. GitHub cancels the first when the second is queued.
   const [prior, replacement] = runs;
@@ -181,47 +216,56 @@ function sourceCandidate(
     baseRef !== pr.base.ref &&
     prior?.status === "completed" &&
     prior.conclusion === "cancelled" &&
-    identified(prior, 0) &&
+    identified(prior, source) &&
     replacement?.display_title === source &&
     Date.parse(replacement.created_at) <= Date.parse(prior.updated_at)
   )
     runs = runs.slice(1);
-  if (!runs.length || !runs.every(identified)) return "full";
   const [first, ...later] = runs; // Oldest first.
+  if (
+    !first ||
+    !identified(first, source) ||
+    !later.every((r) => identified(r, edit))
+  )
+    return "full";
   if (runs.some((r) => r.status !== "completed")) return "pending";
   if (runs.every(successful)) return first;
   if (
     first.conclusion === "failure" &&
     later.every((r) => ["failure", "cancelled"].includes(r.conclusion))
   ) {
-    console.log(`Failed source CI: ${first.html_url}/attempts/1`);
+    console.log(
+      `Failed source CI: ${first.html_url}/attempts/${first.run_attempt}`,
+    );
     return "failed";
   }
   return "full";
 }
 
 async function verifyHistory(input, wait) {
-  // A retry keeps the ID of its potentially failed previous qualification.
-  if (input.runAttempt !== 1) return "full";
-  const { pr, runId, api } = input;
+  const { pr, api } = input;
+  // Only the completed approval record is immutable. Refresh live attempts
+  // on every poll and start with a fresh cache at the final gate.
+  const approved = new Set();
   async function candidate() {
     const page = await api(
       `actions/workflows/node-ci.yml/runs?event=pull_request&head_sha=${pr.head.sha}&per_page=100`,
     );
-    if (
-      page.total_count !== page.workflow_runs.length ||
-      !page.workflow_runs.some(
-        (run) => run.id === runId && run.run_attempt === 1,
-      )
-    )
-      return "full";
-    // A head may belong to several PRs. Keep unassociated runs so ambiguous histories go full.
+    if (page.total_count !== page.workflow_runs.length) return "full";
+    // A head may belong to several PRs. Keep unassociated runs for verification.
     const runs = page.workflow_runs.filter(
       (run) =>
-        run.id !== runId &&
-        (!run.pull_requests.length ||
-          run.pull_requests.some((p) => p.number === pr.number)),
+        !run.pull_requests.length ||
+        run.pull_requests.some((p) => p.number === pr.number),
     );
+    for (const run of runs) {
+      if (run.run_attempt === 1) continue;
+      if (run.run_attempt !== 2 || pr.head.repo.id === pr.base.repo.id)
+        return "full";
+      if (approved.has(run.id)) continue;
+      if (!(await approvalOnly(run, api))) return "full";
+      approved.add(run.id);
+    }
     return sourceCandidate(
       runs.sort((a, b) => a.run_number - b.run_number),
       input,
@@ -237,7 +281,9 @@ async function verifyHistory(input, wait) {
   if (!realSource(page, source)) return "full";
   const latest = await candidate();
   if (latest === "failed") return "failed";
-  return latest.id === source.id ? source.id : "full";
+  return latest.id === source.id && latest.run_attempt === source.run_attempt
+    ? source.id
+    : "full";
 }
 
 export async function verifyEdit(input, wait) {
@@ -290,13 +336,9 @@ if (isMain(import.meta.url)) {
       Number(env.CLASSIFIER_ATTEMPT),
     );
   else {
-    // Leave five minutes of the 40-minute classifier budget for ordinary full selection.
-    const deadline = Date.now() + 35 * 60_000;
-    const result = await verifyEdit(input, async () => {
-      if (Date.now() >= deadline) return false;
-      await sleep(30_000);
-      return true;
-    });
+    // The classifier timeout bounds the wait. A busy runner queue isn't a
+    // reason to submit another copy of the same work.
+    const result = await verifyEdit(input, () => sleep(30_000, true));
     console.log(`Source qualification: ${result}`);
     appendFileSync(env.GITHUB_OUTPUT, `edit-attempt=${input.runAttempt}\n`);
     if (result === "failed") process.exitCode = 1;

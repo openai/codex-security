@@ -1,5 +1,6 @@
 import { expect, expectTypeOf, test } from "bun:test";
 import { execFile } from "node:child_process";
+import { hash } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -8,21 +9,17 @@ import {
   DependencyAttemptStore,
   dependencyRecordHash,
 } from "../src/validation/attempt-store.js";
-import { dependencyRecordHash as canonicalHash } from "../src/validation/record-hash.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-
-test("the store and receipt readers share the same canonical hash", () => {
-  expect(dependencyRecordHash).toBe(canonicalHash);
-  expect(dependencyRecordHash({ b: 2, a: 1 })).toBe(
-    canonicalHash({ a: 1, b: 2 }),
-  );
-});
 
 test("an attempt reopens with its original evidence and only accepts the same repository and commit", async () => {
   await using directory = await scopedTemporaryDirectory("dependency-attempt-");
   const file = join(directory.path, "attempt.sqlite");
   const identity = { repo: directory.path, sha: "a".repeat(40) };
-  const input = { kind: "coverage" as const, limitations: ["Version unknown"] };
+  const input = { limitations: ["Version unknown"], kind: "coverage" as const };
+  const key = hash(
+    "sha256",
+    '{"kind":"coverage","limitations":["Version unknown"]}',
+  );
   const store = new DependencyAttemptStore(file);
   const receipt = {
     server: "package",
@@ -61,10 +58,10 @@ test("an attempt reopens with its original evidence and only accepts the same re
     expect(previous).toEqual({
       id: "version",
       revision: 1,
-      hash: dependencyRecordHash(input),
+      hash: key,
       value: input,
     });
-    expect(reopened.get("evidence", receipt.sha256)).toEqual(receipt);
+    expect(reopened.get("evidence", key)).toEqual(receipt);
     expect(reopened.values("evidence")).toEqual([receipt]);
   } finally {
     reopened.close();

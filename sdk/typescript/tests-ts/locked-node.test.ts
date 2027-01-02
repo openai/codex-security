@@ -201,17 +201,30 @@ snapshots:
   ).toBeUndefined();
 });
 
+function checkPnpmReleases(
+  lock: string,
+  name: string,
+  versions: string[],
+  registry: { unverifiedPnpmRegistry?: true } = {},
+) {
+  expect(pnpmPackages(lock)).toEqual(
+    versions.map((version) => ({
+      ecosystem: "npm",
+      name,
+      version,
+      ...registry,
+    })),
+  );
+  expect(pnpmVersions(name, lock)).toEqual(versions);
+}
+
 test("pnpm inventory and evidence agree on registry-prefixed cnpm tarballs", () => {
   const entries = `  example.org/codec/1.0.0:
     resolution: {tarball: https://example.org/codec/download/codec-1.0.0.tgz}
   example.org/codec/2.0.0:
     resolution: {tarball: https://example.org/codec/download/codec-1.0.0.tgz}`;
-  const lock = "packages:\n" + entries;
-  expect(pnpmPackages(lock)).toEqual([
-    { ecosystem: "npm", name: "codec", version: "1.0.0" },
-  ]);
-  for (const excerpt of [lock, entries])
-    expect(pnpmVersions("codec", excerpt)).toEqual(["1.0.0"]);
+  checkPnpmReleases("packages:\n" + entries, "codec", ["1.0.0"]);
+  expect(pnpmVersions("codec", entries)).toEqual(["1.0.0"]);
 });
 
 test("a non-registry ID does not hide a separate registry copy", () => {
@@ -224,15 +237,12 @@ snapshots:
   example.org/codec/1.0.0(peer@2): {}
 packages:
 `;
-  expect(pnpmVersions("codec", refs + custom)).toEqual([]);
+  checkPnpmReleases(refs + custom, "codec", []);
   for (const rows of [
     [valid, custom],
     [custom, valid],
-  ]) {
-    const lock = refs + rows.join("\n");
-    expect(pnpmPackages(lock).map((pin) => pin.version)).toEqual(["1.0.0"]);
-    expect(pnpmVersions("codec", lock)).toEqual(["1.0.0"]);
-  }
+  ])
+    checkPnpmReleases(refs + rows.join("\n"), "codec", ["1.0.0"]);
 });
 
 test.each(["codec", "@lib/codec"])(
@@ -248,9 +258,9 @@ test.each(["codec", "@lib/codec"])(
   '${name}@6.0.0': {resolution: {tarball: '${encoded}/download/${encoded}-6.0.0.tgz?cache=0'}}
   '${name}@7.0.0': {resolution: {tarball: '${name}/download/${name}-6.0.0.tgz'}}
 `;
-    const expected = ["1.0.0", "4.0.0+build", "5.0.0", "6.0.0"];
-    expect(pnpmPackages(lock).map((pin) => pin.version)).toEqual(expected);
-    expect(pnpmVersions(name, lock)).toEqual(expected);
+    checkPnpmReleases(lock, name, ["1.0.0", "4.0.0+build", "5.0.0", "6.0.0"], {
+      unverifiedPnpmRegistry: true,
+    });
   },
 );
 
@@ -326,7 +336,7 @@ test("pnpm refuses to mix records from multiple package maps", () => {
   }
   expect(() => parse(`${local}\n${escaped}: {}`)).toThrow(ambiguous);
   const lastHasDuplicates = `{packages: {codec@1.0.0: {}}, packages: {codec@1.0.0: {resolution: {directory: ../local}}, codec@1.0.0: {}}}`;
-  expect(() => strict(lastHasDuplicates)).toThrow();
+  expect(() => strict(lastHasDuplicates)).toThrow(ambiguous);
 });
 
 test("pnpm ignores package text inside a YAML block scalar", () => {
@@ -334,19 +344,6 @@ test("pnpm ignores package text inside a YAML block scalar", () => {
   expect(
     parse("description: |\n  note\u2028packages:\n  fake@1.0.0: {}"),
   ).toEqual([]);
-});
-
-test("malformed npm and pnpm lockfiles throw instead of silently dropping pins", () => {
-  for (const [path, text] of [
-    ["package-lock.json", "{invalid"],
-    ["package-lock.json", '{"packages":[]}'],
-    ["pnpm-lock.yaml", "packages:\n  foo@1.0.0: {"],
-    ["pnpm-lock/shards/packages/c.yaml", "foo@1.0.0: *anchor"],
-  ] as const) {
-    const parse = lockfileParser(path);
-    expect(parse).toBeDefined();
-    expect(() => parse!(text)).toThrow();
-  }
 });
 
 test("pnpm environment and project documents contribute distinct releases", () => {

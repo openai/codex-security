@@ -7,6 +7,7 @@ import type { JsonObject, JsonValue } from "../src/config.js";
 import {
   deepScanParentToolOverrides,
   readDeepScanParentConfig,
+  windowsDeepScanServer,
 } from "../src/deep-scan.js";
 import { localFetchProtectionRoots } from "../src/local-git-metadata.js";
 import { resolveCodexCommand } from "../src/runtime.js";
@@ -17,6 +18,51 @@ import { preparedRuntime } from "./support/api-events.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach);
+
+test("Windows routes only the installed Deep coordinator's stdio server through the sandbox executor", async () => {
+  const root = await temporaryDirectory();
+  const plugin = preparedRuntime(root).plugin;
+  plugin.installedRoot = join(root, "installed");
+  const owner = "codex-security";
+  const server = {
+    command: "./scripts/launch_codex_security_mcp_sdk",
+    cwd: ".",
+    env_vars: ["CODEX_HOME", "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"],
+    disabled_tools: ["disabled"],
+  };
+  const route = (config: JsonObject, settings: JsonObject = {}) =>
+    windowsDeepScanServer(
+      config,
+      { [owner]: { ...server, ...settings }, peer: { command: "peer" } },
+      plugin,
+      "windows",
+    );
+  expect(route({ mcp_servers: { peer: { command: "other" } } })).toEqual({
+    [owner]: {
+      ...server,
+      command: join(
+        plugin.installedRoot,
+        "scripts",
+        "launch_codex_security_mcp_sdk.cmd",
+      ),
+      cwd: plugin.installedRoot,
+      environment_id: "windows",
+    },
+  });
+  expect(
+    route({ mcp_servers: { [owner]: { command: "custom" } } }),
+  ).toBeUndefined();
+  expect(route({ features: { plugins: false } })).toBeUndefined();
+  expect(
+    route({
+      plugins: { [`${owner}@${plugin.marketplaceName}`]: { enabled: false } },
+    }),
+  ).toBeUndefined();
+  expect(route({}, { enabled: false })).toBeUndefined();
+  expect(route({}, { environment_id: "other" })).toBeUndefined();
+  expect(route({}, { cwd: ".." })).toBeUndefined();
+  expect(route({}, { command: "../other" })).toBeUndefined();
+});
 
 test("a colliding MCP server leaves only the original coordinator's namespace direct", () => {
   const owner = "codex-security";

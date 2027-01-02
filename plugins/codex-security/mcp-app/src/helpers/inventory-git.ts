@@ -1,5 +1,6 @@
 import { unicodeEscape } from "./json.ts";
-import { isWithin } from "../trusted-executable.ts";
+import { windowsToolPaths } from "../executable-path.ts";
+import { isWithin, ordinaryWindowsPath } from "../windows-path.ts";
 import {
   changedVersionFields,
   sameFileMetadata,
@@ -225,13 +226,6 @@ function interpreterCheck(
   return allows;
 }
 
-// libuv can return Win32 link targets using the extended drive or UNC spelling.
-function windowsLinkPath(path: string): string {
-  return path
-    .replace(/^\\\\[?.]\\UNC\\/iu, "\\\\")
-    .replace(/^\\\\[?.]\\(?=[a-z]:\\)/iu, "");
-}
-
 function linkTarget(path: string): string | undefined {
   if (sep === "\\") {
     let info: ReturnType<typeof lstat>;
@@ -243,7 +237,7 @@ function linkTarget(path: string): string | undefined {
       throw error;
     }
     if (!info.isSymbolicLink()) return;
-    return windowsLinkPath(
+    return ordinaryWindowsPath(
       decodeUtf8(readlinkSync(fsPath(path), { encoding: "buffer" })),
     );
   }
@@ -254,7 +248,7 @@ function linkTarget(path: string): string | undefined {
 
 function canonicalComponent(path: string): string {
   return sep === "\\"
-    ? windowsLinkPath(canonical(path, false))
+    ? ordinaryWindowsPath(canonical(path, false))
     : decodePosixBytes(resolvePosixPath(encodePosixPath(path), false));
 }
 
@@ -271,7 +265,7 @@ export function campaignPathResolver(
     // Win32 normalizes drive-relative and rooted names before filesystem
     // lookup. POSIX processes ".." after following the preceding symlink.
     const path =
-      sep === "\\" ? resolve(directory, windowsLinkPath(target)) : target;
+      sep === "\\" ? resolve(directory, ordinaryWindowsPath(target)) : target;
     const root = parse(path).root;
     let parent =
       root && sep === "\\" ? canonicalComponent(root) : root || directory;
@@ -521,7 +515,7 @@ function protectedPathBoundary(
   aliases?: ReturnType<typeof patchGrantAliases>,
 ) {
   const key = (path: string) =>
-    sep === "\\" ? windowsLinkPath(path).toLowerCase() : path;
+    sep === "\\" ? ordinaryWindowsPath(path).toLowerCase() : path;
   const boundaries = new Set(roots.map(key));
   return (entry: string) => {
     for (const parent of ancestors(entry))
@@ -671,16 +665,13 @@ function* trustedTools(
     );
   const searchPath =
     environmentValue("PATH") ?? (windows ? ".;C:\\bin" : "/usr/bin:/bin");
-  const directories =
-    windows && name === "rg"
-      ? windowsToolPaths(searchPath)
-      : searchPath.split(delimiter);
+  const directories = windows
+    ? windowsToolPaths(searchPath)
+    : searchPath.split(delimiter);
   const candidates =
     configured !== undefined
       ? [configured]
-      : directories.flatMap((entry) => {
-          const directory =
-            windows && name === "git" ? entry.replace(/^"|"$/gu, "") : entry;
+      : directories.flatMap((directory) => {
           const names = windows
             ? name === "rg"
               ? ["rg.com", "rg.exe"]
@@ -747,24 +738,6 @@ function* trustedTools(
   }
   if (lookupDenied)
     throw Object.assign(new Error("spawn rg EACCES"), { code: "EACCES" });
-}
-
-function windowsToolPaths(searchPath: string): string[] {
-  const paths: string[] = [];
-  for (let start = 0; start < searchPath.length;) {
-    let end = start;
-    const quote = searchPath[start];
-    if (quote === '"' || quote === "'") {
-      end = searchPath.indexOf(quote, start + 1);
-      if (end < 0) end = searchPath.length;
-    }
-    end = searchPath.indexOf(";", end);
-    if (end < 0) end = searchPath.length;
-    const entry = searchPath.slice(start, end).replace(/^["']|["']$/gu, "");
-    if (entry) paths.push(entry);
-    start = end + 1;
-  }
-  return paths;
 }
 
 type ToolOptions = SpawnOptions & {
@@ -990,6 +963,7 @@ function gitProcess(repo: string, args: string[]) {
 export async function runRipgrep(
   args: string[],
   repo: string,
+  cwd: string,
 ): Promise<ToolResult> {
   const root = protectedToolRoot(repo);
   const inherited = inheritedToolPaths([
@@ -1004,7 +978,7 @@ export async function runRipgrep(
           command,
           args,
           {
-            cwd: repo,
+            cwd,
             stdio: ["ignore", "pipe", "pipe"],
           },
           inherited,
@@ -1110,7 +1084,7 @@ export async function git(repo: string, args: string[]): Promise<ToolResult> {
   return unavailableGit;
 }
 
-export { decodeGitPath, encodeGitPath };
+export { decodeGitPath, encodeGitPath, paths as decodePaths };
 
 export function gitLine(data: Buffer): string {
   return decodeGitPath(data).replace(windows ? /\r?\n$/u : /\n$/u, "");
@@ -1231,59 +1205,72 @@ export async function directoryPaths(
   target: string,
   excluded?: (path: string, literalOnly?: boolean) => boolean,
 ): Promise<string[] | undefined> {
-  const root = await git(target, ["rev-parse", "--show-toplevel"]);
-  if (root.status !== 0 || !root.stdout.length) return undefined;
-  const repository = canonical(gitLine(root.stdout));
-  const prefix = decodeGitPath(
-    requireSuccess(await git(target, ["rev-parse", "--show-prefix"])),
-  )
-    .replace(/\n$/u, "")
-    .replace(/\/$/u, "");
-  const scope = prefix ? append(repository, prefix) : repository;
-  inside(repository, canonical(scope));
-  if (!sameFile(scope, target))
-    throw new Error("Scan target must stay inside its Git working tree.");
-  const ignoreCase = (
-    await git(repository, ["config", "--bool", "core.ignorecase"])
-  ).stdout;
-  const { args, selected } = scopedGitListing(
-    repository,
-    target,
-    prefix,
-    ignoreCase,
-    excluded,
-  );
-  async function inGitlink(scope: string) {
-    const query = gitlinkQuery(repository, scope, () => ignoreCase);
-    const entries = paths(requireSuccess(await git(repository, query.args)));
-    return !query.entries(entries).next().done;
-  }
-  if (prefix && selected(prefix) !== undefined && (await inGitlink(prefix)))
-    return gitlinkPaths(target, excluded);
-  const listing = paths(requireSuccess(await git(repository, args)));
   const found = new Set<string>();
-  for (const name of listing) {
-    const parts = selected(name);
-    if (!parts?.length) continue;
-    const path = append(target, parts.join(sep));
-    // Reject linked entries before looking up any exclusion spellings.
-    const metadata = inventoryEntry(target, path);
-    if (!metadata || excluded?.(path)) continue;
-    found.add(path);
-    if (metadata.isDirectory()) {
-      // The parent index still identifies a gitlink at a mount boundary.
-      // Children of a replaced file are already in the filtered listing.
-      const nested = hasMetadata(path)
-        ? await directoryPaths(path, excluded)
-        : (await inGitlink([prefix, ...parts].filter(Boolean).join("/")))
-          ? await gitlinkPaths(path, excluded)
-          : [];
-      if (!nested)
-        throw new Error("Could not inspect the nested Git working tree.");
-      for (const child of nested) found.add(child);
+  async function visitGitlink(directory: string) {
+    for (const name of gitlinkEntries(
+      directory,
+      (path, symlink) => symlink || !!excluded?.(path),
+    )) {
+      const path = append(directory, name.replace(/\/$/u, ""));
+      found.add(path);
+      if (name.endsWith("/")) await visitCheckout(path);
     }
   }
-  return [...found];
+  async function visitCheckout(directory: string): Promise<boolean> {
+    const root = await git(directory, ["rev-parse", "--show-toplevel"]);
+    if (root.status !== 0 || !root.stdout.length) {
+      // Only the initial scope may fall back to a non-Git inventory.
+      if (directory === target) return false;
+      throw new Error("Could not inspect the nested Git working tree.");
+    }
+    const repository = canonical(gitLine(root.stdout));
+    const prefix = decodeGitPath(
+      requireSuccess(await git(directory, ["rev-parse", "--show-prefix"])),
+    )
+      .replace(/\n$/u, "")
+      .replace(/\/$/u, "");
+    const scope = prefix ? append(repository, prefix) : repository;
+    inside(repository, canonical(scope));
+    if (!sameFile(scope, directory))
+      throw new Error("Scan target must stay inside its Git working tree.");
+    const ignoreCase = (
+      await git(repository, ["config", "--bool", "core.ignorecase"])
+    ).stdout;
+    const { args, selected } = scopedGitListing(
+      repository,
+      directory,
+      prefix,
+      ignoreCase,
+      excluded,
+    );
+    async function inGitlink(scope: string) {
+      const query = gitlinkQuery(repository, scope, () => ignoreCase);
+      const entries = paths(requireSuccess(await git(repository, query.args)));
+      return !query.entries(entries).next().done;
+    }
+    if (prefix && selected(prefix) !== undefined && (await inGitlink(prefix))) {
+      await visitGitlink(directory);
+      return true;
+    }
+    const listing = paths(requireSuccess(await git(repository, args)));
+    for (const name of listing) {
+      const parts = selected(name);
+      if (!parts?.length) continue;
+      const path = append(directory, parts.join(sep));
+      // Reject linked entries before looking up any exclusion spellings.
+      const metadata = inventoryEntry(directory, path);
+      if (!metadata || excluded?.(path)) continue;
+      found.add(path);
+      if (!metadata.isDirectory()) continue;
+      // The parent index still identifies a gitlink at a mount boundary.
+      // Children of a replaced file are already in the filtered listing.
+      if (hasMetadata(path)) await visitCheckout(path);
+      else if (await inGitlink([prefix, ...parts].filter(Boolean).join("/")))
+        await visitGitlink(path);
+    }
+    return true;
+  }
+  return (await visitCheckout(target)) ? [...found] : undefined;
 }
 
 // List a deinitialized gitlink like Git lists a worktree. Nested repositories
@@ -1309,27 +1296,6 @@ export function* gitlinkEntries(
     }
   }
   yield* visit(target, "");
-}
-
-async function gitlinkPaths(
-  target: string,
-  excluded?: (path: string) => boolean,
-) {
-  const found: string[] = [];
-  for (const name of gitlinkEntries(
-    target,
-    (path, symlink) => symlink || !!excluded?.(path),
-  )) {
-    const path = append(target, name.replace(/\/$/u, ""));
-    found.push(path);
-    if (name.endsWith("/")) {
-      const nested = await directoryPaths(path, excluded);
-      if (!nested)
-        throw new Error("Could not inspect the nested Git working tree.");
-      for (const child of nested) found.push(child);
-    }
-  }
-  return found;
 }
 
 // Empty .git placeholders occur in directory fixtures. A gitfile, dangling
@@ -1570,16 +1536,11 @@ export async function changedPaths(
   return [...selected];
 }
 
-interface BlobPreview {
-  binary: boolean;
-  preview: string;
-}
-
-/** Classify the complete blob, retaining only the requested text between blobs. */
+/** Return the requested text, or null for binary blobs. */
 export async function blobPreviews(
   repo: string,
-  requests: { name: string; previewBytes: number }[],
-): Promise<(BlobPreview | undefined)[]> {
+  requests: { name: string; previewBytes: number; allowMissing?: boolean }[],
+): Promise<(string | null)[]> {
   if (!requests.length) return [];
   const names = requests.map(({ name }) => name);
   const nulInput = names.some((name) => /[\r\n]/u.test(name));
@@ -1596,7 +1557,7 @@ export async function blobPreviews(
   child.stderr.resume();
   child.stdin.on("error", () => {});
   child.stdin.end(encodeGitPath(names.join(separator) + separator));
-  const result: (BlobPreview | undefined)[] = [];
+  const result: (string | null)[] = [];
   let pending: Buffer = Buffer.alloc(0),
     remaining: number | undefined,
     previewBytes = 0,
@@ -1609,22 +1570,30 @@ export async function blobPreviews(
         if (remaining === undefined) {
           const end = pending.indexOf(0x0a);
           if (end < 0) break;
+          const request = requests[result.length];
+          if (!request) throw new Error("Invalid Git blob framing");
           const header = /^[0-9a-f]+ blob (\d+)$/u.exec(
-            pending.subarray(0, end).toString("utf8"),
+            pending.toString("utf8", 0, end),
           );
           if (!header) {
             // Even with -z, Git echoes missing names verbatim, including newlines.
-            const missing = encodeGitPath(`${names[result.length]} missing\n`);
+            const missing = encodeGitPath(`${request.name} missing\n`);
             if (pending.length < missing.length) break;
             if (!pending.subarray(0, missing.length).equals(missing))
               throw new Error("Invalid Git cat-file response");
+            if (!request.allowMissing)
+              throw new Error(
+                `Unable to read committed diff blob: ${request.name}`,
+              );
             pending = pending.subarray(missing.length);
-            result.push(undefined);
+            result.push("");
             continue;
           }
           pending = pending.subarray(end + 1);
           remaining = Number(header[1]);
-          previewBytes = requests[result.length]?.previewBytes ?? 0;
+          if (!Number.isSafeInteger(remaining))
+            throw new Error("Invalid Git blob framing");
+          previewBytes = request.previewBytes;
           sampler = createSourceSampler({ preview: previewBytes > 0 });
         }
         if (remaining > 0) {
@@ -1639,10 +1608,7 @@ export async function blobPreviews(
         if (pending[0] !== 0x0a) throw new Error("Invalid Git blob framing");
         pending = pending.subarray(1);
         const [sample, binary] = sampler.finish();
-        result.push({
-          binary,
-          preview: binary ? "" : renderTextPreview(sample, previewBytes),
-        });
+        result.push(binary ? null : renderTextPreview(sample, previewBytes));
         remaining = undefined;
       }
     }
