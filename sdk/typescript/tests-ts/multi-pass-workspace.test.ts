@@ -295,6 +295,57 @@ test("patch capture ignores solver Git filters and index changes", async () => {
   });
 });
 
+test("edits to source files in other encodings keep their bytes and stay readable to reviewers", async () => {
+  const source = await fixture();
+  const name =
+    process.platform === "win32" ? "src/reçu [1].php" : "src/reçu [1]\x01.php";
+  const php = (value: string) =>
+    Buffer.from(
+      `<?php\n// Requ\xeate\nfunction id($id) {\n  return ${value};\n}\n`,
+      "latin1",
+    );
+  await mkdir(join(source.repository, "src"));
+  await writeFile(join(source.repository, name), php("$id"));
+  await writeFile(
+    join(source.repository, ".gitattributes"),
+    "*.php diff=php\n*.txt diff=exact-bytes\n",
+  );
+  git(source.repository, "add", ".");
+  git(source.repository, "commit", "-qm", "Add a Latin-1 file");
+  source.commit = git(source.repository, "rev-parse", "HEAD");
+
+  const patch = await reviewCachedAndFresh(
+    source,
+    async (repo) => {
+      await writeFile(join(repo, name), php("(int) $id"));
+      await writeFile(join(repo, "target.txt"), "reçu\n");
+    },
+    async (repo) => {
+      expect(await readFile(join(repo, name))).toEqual(php("(int) $id"));
+      expect(git(repo, "diff", "HEAD")).toContain("+  return (int) $id;");
+    },
+  );
+  expect(patch.match(/^GIT binary patch$/gmu)).toHaveLength(1);
+  expect(patch).toContain("+reçu\n");
+});
+
+test("checking a changed index never writes through linked Git attributes", async () => {
+  const source = await fixture();
+  const patch = await proposal(source);
+  const outside = join(source.root, "outside");
+  await writeFile(outside, "unchanged");
+  await expect(
+    withCheckout(source, patch, async (repo) => {
+      const info = join(repo, ".git", "info");
+      await mkdir(info, { recursive: true });
+      await filesystem.link(outside, join(info, "attributes"));
+      await writeFile(join(repo, "target.txt"), Buffer.from([0x81, 0x0a]));
+      git(repo, "add", ".");
+    }),
+  ).rejects.toThrow(/utf-8/iu);
+  expect(await readFile(outside, "utf8")).toBe("unchanged");
+});
+
 // Model a surviving solver writing just after Git restores the private index.
 async function captureDuringRewrite(
   capturePatch: () => Promise<string>,

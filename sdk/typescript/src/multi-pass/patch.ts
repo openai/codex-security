@@ -236,8 +236,30 @@ export async function applyMultiPassWinner(
     throw new CodexSecurityError(
       "The checkout changed on a reviewed path. No patch was applied.",
     );
+  // A binary hunk has no CRLF context, so worktree-only git apply can
+  // normalize its preimage and reject it. Let Git render the verified trees
+  // directly to a private file, keeping non-UTF-8 text out of JS strings.
+  const input = output.patch.includes("\nGIT binary patch\n")
+    ? undefined
+    : output.patch;
+  if (input === undefined) {
+    const directory = await worktree(["rev-parse", "--absolute-git-dir"]);
+    const patchPath = join(directory, "candidate.patch");
+    await worktree([
+      "diff",
+      "--binary",
+      "--no-renames",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--output=" + patchPath,
+      before,
+      after,
+      "--",
+    ]);
+    apply.push("--", patchPath);
+  }
   signal.throwIfAborted();
-  await worktree([...apply, "-"], output.patch);
+  await worktree(apply, input);
   onApplied();
   if (
     !(await unchanged(after)) ||

@@ -1044,9 +1044,26 @@ test("a saved batch publishes the reviewed patch and reports unconfirmed and con
   expect(drafts).toHaveLength(2);
 });
 
-test("the earlier winner is applied at its reassessed score", async () => {
+test("the earlier winner is applied at its reassessed score and keeps its Latin-1 bytes", async () => {
   const f = await fixture();
   f.script.scores = [8, 6, 7];
+  const path = join(f.repository, "legacy.c");
+  // Only the later diff includes the non-UTF-8 comment in its context.
+  const legacy = (comment: string, size: number) =>
+    Buffer.from(
+      `// ${comment}\n${"\n".repeat(9)}int size = ${size};\n`,
+      "latin1",
+    );
+  await writeFile(path, legacy("Grüße", -1));
+  git(f.repository, "add", "legacy.c");
+  git(f.repository, "commit", "-qm", "Add a Latin-1 file");
+  const winner = legacy("Grüße", 0);
+  const rounds = [winner, legacy("Grüße in Bytes", 0)];
+  const apply = f.script.apply.bind(f.script);
+  f.script.apply = async (directory) => {
+    await apply(directory);
+    await writeFile(join(directory, "legacy.c"), rounds.shift()!);
+  };
   const { result, exitCode, stderr } = await f.cli(
     [...serial, "--max-rounds", "2"],
     { environment: { ...f.environment, NO_COLOR: "1" } },
@@ -1059,6 +1076,7 @@ test("the earlier winner is applied at its reassessed score", async () => {
     score: 7,
   });
   expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 1\n");
+  expect(await readFile(path)).toEqual(winner);
   expect(stderr).toContain("8/10   Revise");
   expect(stderr).toMatch(/Round 1\/2.*7\/10.*Selected/u);
   expect(stderr).toContain("APPLIED · 7/10 · Round 1 of 2");
@@ -2074,3 +2092,24 @@ test.each([true, false])(
     expect(f.turns).toHaveLength(confirmed ? 6 : 16);
   },
 );
+
+test("a binary patch can replace CRLF in a Latin-1 file with LF", async () => {
+  const f = await fixture();
+  f.remote();
+  const repo = f.repository;
+  const file = join(repo, "value");
+  const legacy = Buffer.from("// Gr\xf6\xdfe\r\nint i = -1;\r\n", "latin1");
+  const fixed = Buffer.from("// Gr\xf6\xdfe\nint fixed = 0;\n", "latin1");
+  const callerPatch = join(repo, ".git", "candidate.patch");
+  await writeFile(callerPatch, "untouched");
+  await writeFile(file, legacy);
+  git(repo, "add", "value");
+  git(repo, "commit", "-qm", "Commit CRLF");
+  git(repo, "config", "core.autocrlf", "input");
+  f.script.apply = (directory) => writeFile(join(directory, "value"), fixed);
+  const { exitCode, stderr } = await runPatch(f, true);
+  expect(exitCode, stderr).toBe(0);
+  expect(await readFile(file)).toEqual(fixed);
+  expect(await readFile(callerPatch, "utf8")).toBe("untouched");
+  expect(git(repo, "status", "--porcelain")).toBe("");
+});
