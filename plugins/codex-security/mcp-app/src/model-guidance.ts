@@ -55,8 +55,9 @@ export async function scanModelCatalog(extra: { signal: AbortSignal }) {
           (profile?.model_catalog_json ?? settings.model_catalog_json) != null
         )
           return;
-        return readScanModels((method, params) =>
-          client.request(method, params),
+        return readScanModels(
+          (method, params) => client.request(method, params),
+          (profile?.daybreak ?? settings.daybreak) === true,
         );
       },
     );

@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { listEntries, type AppServerRequest } from "./cli-daybreak.js";
+import {
+  daybreakUnavailable,
+  listEntries,
+  type AppServerRequest,
+} from "./cli-daybreak.js";
 
 const catalogModel = z.object({
   id: z.string().min(1),
@@ -7,7 +11,10 @@ const catalogModel = z.object({
   hidden: z.boolean(),
   isDefault: z.boolean().optional(),
   availableAccessPrograms: z
-    .object({ cyber: z.array(z.string()).nullish() })
+    .object({
+      cyber: z.array(z.string()).nullish(),
+      daybreakAvailability: z.string().nullish(),
+    })
     .nullish(),
   upgrade: z.string().nullish(),
   upgradeInfo: z.object({ model: z.string() }).nullish(),
@@ -16,13 +23,32 @@ const catalogModel = z.object({
 
 export type CatalogModel = z.infer<typeof catalogModel>;
 
-export async function readScanModels(request: AppServerRequest) {
+export async function readScanModels(
+  request: AppServerRequest,
+  daybreak?: boolean,
+) {
   const models: CatalogModel[] = [];
   // Hidden source models may still point to a visible replacement.
   for await (const row of listEntries(request, "model/list", {
     includeHidden: true,
   })) {
-    models.push(catalogModel.parse(row));
+    const entry = catalogModel.parse(row);
+    const access = entry.availableAccessPrograms;
+    const programs = access?.cyber;
+    // The CLI selects Blue automatically. The plugin follows the host toggle.
+    // Keep incompatible rows as links, never as recommendations.
+    const blue = programs?.includes("daybreakBlue");
+    const useDaybreak = daybreak ?? blue;
+    if (useDaybreak) {
+      if (
+        (!blue && !programs?.includes("daybreakRed")) ||
+        daybreakUnavailable(access?.daybreakAvailability)
+      )
+        entry.hidden = true;
+    } else if (programs?.length && !programs.includes("standard")) {
+      entry.hidden = true;
+    }
+    models.push(entry);
   }
   return models;
 }

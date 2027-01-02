@@ -93,3 +93,19 @@ test("rejects repeated cursors and malformed picker metadata", async () => {
   ])
     await assert.rejects(readScanModels(async () => ({ data: [item] })));
 });
+
+test("upgrade advice keeps the selected access and follows links through incompatible models", async () => {
+  const data = [
+    row("old", { upgrade: "standard" }),
+    row("standard", {
+      availableAccessPrograms: { cyber: ["standard"] },
+      upgrade: "blue",
+    }),
+    row("blue", { availableAccessPrograms: { cyber: ["daybreakBlue"] } }),
+  ];
+  for (const daybreak of [false, true]) {
+    const models = await readScanModels(async () => ({ data }), daybreak);
+    const advice = scanModelGuidance({ model: "old" }, models);
+    assert.match(advice, daybreak ? /use blue\?/ : /use standard\?/);
+  }
+});
