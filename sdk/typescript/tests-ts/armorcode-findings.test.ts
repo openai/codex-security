@@ -277,6 +277,15 @@ test("a rounded ArmorCode ID cannot displace an exact one", async () => {
   expect(preview.excluded.map((row) => row.position)).toEqual([1, 3]);
 });
 
+test("ArmorCode validates numeric data as report metadata", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson({
+    data: wireJson.rawJSON("0.10000000000000001"),
+    findings: [sca],
+  });
+  await expect(fixture.prepare()).rejects.toThrow("loses precision");
+});
+
 test("numeric and text aliases for the same ArmorCode ID exclude both rows", async () => {
   await using fixture = await checkout();
   await fixture.writeJson([

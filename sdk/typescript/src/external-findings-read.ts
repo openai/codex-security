@@ -298,18 +298,17 @@ export async function readExternalFindings(
   if (provider === "github")
     return { findings: await readGitHubFindings(path, target) };
   if (provider === "wiz") return readWizSelection(path, target);
-  const input = await readScannerJson(
-    path,
-    provider === "armorcode" ? parseEvidenceJson : undefined,
-  );
+  if (provider === "armorcode") {
+    const input = await readScannerJson(path, parseEvidenceJson);
+    return {
+      findings: normalizeArmorCodeFindings(input, target, sourceRepositoryUrl),
+    };
+  }
+  const input = await readScannerJson(path);
   if (provider === "snyk") {
     const findings = await normalizeSnykFile(input, target, references);
     return { findings, sourceRepositories: snykFileRepositories(input) };
   }
-  if (provider === "armorcode")
-    return {
-      findings: normalizeArmorCodeFindings(input, target, sourceRepositoryUrl),
-    };
   if (provider === "trivy")
     return {
       findings: normalizeTrivyFindings(input, target, options.trivyScanRoot),

@@ -3,7 +3,7 @@ import { validateEnrichedExternalEvidence } from "./external-import-contract.js"
 import type { ExternalFindings } from "./external-findings.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
-import { isRecord } from "./record.js";
+import { isRecord, wireJson } from "./record.js";
 import {
   locationLine,
   normalizeRecords,
@@ -117,7 +117,7 @@ export function normalizeArmorCodeFindings(
   const report = { ...document };
   delete report["findings"];
   delete report["issues"];
-  if (isRecord(report["data"])) {
+  if (isRecord(report["data"]) && !wireJson.isRawJSON(report["data"])) {
     const data = { ...report["data"] };
     delete data["findings"];
     if (Object.keys(data).length) report["data"] = data;

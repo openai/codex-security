@@ -73,7 +73,8 @@ precise decimals as strings if converting a `JSON.rawJSON()` number to a
 JavaScript number would round its value. Saved ArmorCode and Tenzai reports
 exclude individual findings whose evidence would lose numeric precision.
 For example, the ArmorCode reader excludes a numeric ID of `1.0000000000000001`
-before it can collide with ID `1`.
+before it can collide with ID `1`. A lossy number in retained ArmorCode
+report metadata stops the whole import. Quote it before importing.
 
 When you supply normalized findings to the SDK, new imports use their JSON
 representation. For example, `new Number(7)` exports as `7`. If its `toJSON()`

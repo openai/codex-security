@@ -33,10 +33,15 @@ test("only the Tenzai finding with a lossy score is excluded", async () => {
       { ...finding, id: anotherId, cvssV4Score: raw("69e-1") },
     ],
   });
-  expect(result.excluded[0]?.reason).toContain("loses precision");
-  expect(result.findings[0]?.evidence.source_data).toMatchObject({
-    finding: { cvssV4Score: 6.9 },
-  });
+  expect(result.excluded).toMatchObject([
+    { position: 1, reason: expect.stringContaining("loses precision") },
+  ]);
+  expect(result.findings).toMatchObject([
+    {
+      source_finding_id: anotherId,
+      evidence: { source_data: { finding: { cvssV4Score: 6.9 } } },
+    },
+  ]);
 });
 
 test("Tenzai accepts a complete items page and rejects missing or inconsistent pagination", async () => {
