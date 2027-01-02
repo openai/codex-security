@@ -2,6 +2,6 @@
   "name": "codex-security-sdk-reports",
   "private": true,
   "devDependencies": {
-    "@microsoft/api-extractor": "7.61.1"
+    "@microsoft/api-extractor": "7.61.2"
   }
 }

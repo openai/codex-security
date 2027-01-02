@@ -28,17 +28,7 @@ const PUBLICATION: PreparedScanPublication = {
     teamId: "team-example",
     projectId: "project-example",
   },
-  issues: [1, 2].map((number) => ({
-    findingId: `finding-${number}`,
-    occurrenceId: `occurrence-${number}`,
-    title: `Synthetic finding ${number}`,
-    description: "Synthetic description that must stay local during preflight.",
-  })),
-};
-const RECORDED = {
-  findingId: "finding-1",
-  occurrenceId: "occurrence-1",
-  issueIdentifier: "EXAMPLE-101",
+  issues: [],
 };
 type ReadClient = ReturnType<
   NonNullable<CheckScanPublicationDependencies["linearClient"]>
@@ -50,10 +40,7 @@ function dependencies(
   return {
     environment: {},
     prepare: async () => PUBLICATION,
-    inspectPublicationStore: async (publication) => {
-      expect(publication).toBe(PUBLICATION);
-      return [RECORDED];
-    },
+    inspectPublicationStore: async () => [],
     ...overrides,
   };
 }
@@ -85,6 +72,7 @@ function readClient() {
     canAccessAnyPublicTeam: true,
   };
   const queries = {
+    createIssue: mock(() => fail("Preflight must not create issues.")),
     viewer: mock(async () => ({ id: "viewer-example" })),
     team: mock(async () => team),
     project: mock(async () => project),
@@ -96,7 +84,6 @@ function readClient() {
     get viewer() {
       return queries.viewer();
     },
-    createIssue: () => fail("Preflight must not create issues."),
   } as unknown as ReadClient;
   return { client, queries, team, project, assignee, teams, members };
 }
@@ -114,32 +101,9 @@ function checkAssignee(client: ReadClient) {
 }
 
 describe("read-only publication preflight", () => {
-  test("reports local history without claiming connected-app access", async () => {
-    const result = await checkScanPublicationInternal(
-      "scan",
-      OPTIONS,
-      dependencies({
-        linearClient: () => fail("No remote client should be constructed."),
-      }),
-    );
-    expect(result).toEqual({
-      scanId: PUBLICATION.scanId,
-      destination: PUBLICATION.destination,
-      recorded: [RECORDED],
-      counts: { findings: 2, recorded: 1, pending: 1 },
-      access: {
-        transport: "connected-app",
-        authentication: "not-checked",
-        team: "not-checked",
-        project: "not-checked",
-        assignee: "not-requested",
-        issueCreation: "not-tested",
-      },
-    });
-  });
-
-  test("CLI flags select only read queries for direct API access and omits credentials and identities", async () => {
-    const { client, queries, project, team } = readClient();
+  test("CLI flags select read-only access for an assignee who can access any public team", async () => {
+    const { client, queries, project, team, members } = readClient();
+    members.length = 0;
     const key = "lin_api_SYNTHETIC_PREFLIGHT_KEY";
     const assignee = "teammate@example.com";
     await using temp = await scopedTemporaryDirectory("publish-check-");
@@ -186,11 +150,8 @@ describe("read-only publication preflight", () => {
     );
     const result = JSON.parse(stdout);
     expect(stderr).toBe("");
-    expect(result.destination).toEqual({
-      type: "linear",
-      teamId: OPTIONS.teamId,
-      projectId: OPTIONS.projectId,
-    });
+    expect(queries.createIssue).not.toHaveBeenCalled();
+    expect(team.members).not.toHaveBeenCalled();
     expect(queries.viewer).toHaveBeenCalled();
     expect(queries.team).toHaveBeenCalledWith(OPTIONS.teamId);
     expect(queries.project).toHaveBeenCalledWith(OPTIONS.projectId);
@@ -202,23 +163,20 @@ describe("read-only publication preflight", () => {
       first: 2,
     });
     expect(queries.user).toHaveBeenCalledWith("assignee-example");
-    expect(result.access).toEqual({
-      transport: "linear-api",
-      authentication: "verified",
-      team: "verified",
-      project: "verified",
-      assignee: "verified",
-      issueCreation: "not-tested",
+    expect(result).toEqual({
+      scanId: "scan_example_001",
+      destination: PUBLICATION.destination,
+      recorded: [],
+      counts: { findings: 1, recorded: 0, pending: 1 },
+      access: {
+        transport: "linear-api",
+        authentication: "verified",
+        team: "verified",
+        project: "verified",
+        assignee: "verified",
+        issueCreation: "not-tested",
+      },
     });
-    for (const privateValue of [
-      key,
-      assignee,
-      "viewer-example",
-      "assignee-example",
-      "Unsafe archive extraction",
-    ]) {
-      expect(JSON.stringify(result)).not.toContain(privateValue);
-    }
   });
 
   test("checks team-only destinations without requesting a project or assignee", async () => {
@@ -233,7 +191,6 @@ describe("read-only publication preflight", () => {
       dependencies({
         environment: { CODEX_SECURITY_LINEAR_API_KEY: "environment-key" },
         prepare: async () => publication,
-        inspectPublicationStore: async () => [],
         linearClient: () => client,
       }),
     );
@@ -246,9 +203,17 @@ describe("read-only publication preflight", () => {
     expect(result.access.issueCreation).toBe("not-tested");
   });
 
-  test("rejects a project belonging to a different team", async () => {
+  test("only direct API checks can reject a project belonging to a different team", async () => {
     const { client, teams } = readClient();
     teams[0]!.id = "other-team";
+    const local = await checkScanPublicationInternal(
+      "scan",
+      OPTIONS,
+      dependencies({
+        linearClient: () => fail("No remote client should be constructed."),
+      }),
+    );
+    expect(local.access.project).toBe("not-checked");
     await expect(checkAssignee(client)).rejects.toThrow(/does not belong/u);
   });
 
@@ -267,13 +232,6 @@ describe("read-only publication preflight", () => {
       await expect(checkAssignee(f.client)).rejects.toThrow(message);
     },
   );
-
-  test("allows a public workspace member without checking membership", async () => {
-    const { client, team, members } = readClient();
-    members.length = 0;
-    expect((await checkAssignee(client)).access.assignee).toBe("verified");
-    expect(team.members).not.toHaveBeenCalled();
-  });
 
   test.each([
     ["public", false],

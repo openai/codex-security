@@ -47,6 +47,8 @@ export async function completedUsageFixture(
   await writeFile(
     childScript,
     `
+    // The SDK probes exec --help without sending a prompt or closing stdin.
+    if (process.argv[2] === "--help") process.exit(0);
     for await (const _chunk of process.stdin) {}
     for (const event of ${JSON.stringify(events)}) console.log(JSON.stringify(event));
     if (${ending.startsWith("canceled")}) {

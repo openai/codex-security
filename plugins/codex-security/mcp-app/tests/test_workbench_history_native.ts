@@ -1,3 +1,4 @@
+import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
@@ -15,22 +16,21 @@ import fs, {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, parse, resolve } from "node:path";
+import { dirname, join, parse, resolve, toNamespacedPath } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { filesystemId } from "../src/workbench/git-generation.ts";
 import { macVolumes } from "../src/workbench/mac-volume.ts";
-import {
-  importModule,
-  importPluginSource,
-  syncBuiltinMocks,
-} from "./import-module.ts";
+import { importModule, syncBuiltinMocks } from "./import-module.ts";
 import { installedPlugin } from "./support/commands.ts";
 import { replaceEnvironment, setEnv } from "./support/environment.ts";
 import { open } from "./workbench-database-fixture.ts";
 
 const {
   setupTools,
+  startScan,
+  archiveTransaction,
+  archivedPath,
   registerCliScan,
   scanFeedback,
   listGlobalFindings,
@@ -46,6 +46,9 @@ const {
   stdin: {
     contents: `
       export { setupTools } from "./repository-scope";
+      export { startScan } from "./scan-start";
+      export { archiveTransaction } from "./scan-archive";
+      export { archivedPath } from "./deep-manifest";
       export { registerCliScan } from "./scan-registration";
       export { scanFeedback } from "./scan-feedback";
       export { listGlobalFindings, listRepositories } from "./finding-index";
@@ -78,7 +81,9 @@ function checkout(t: TestContext, source?: string) {
   assert.ok(tools?.git, "could not discover a trusted Git");
   process.env.CODEX_SECURITY_GIT = tools.git;
   const git = (...args: string[]) =>
-    execFileSync(tools.git, ["-C", repository, ...args]);
+    execFileSync(tools.git, ["-C", repository, ...args], {
+      env: gitFixtureEnv(),
+    });
   git("init", "--quiet");
   if (source) {
     writeFileSync(join(repository, source), "fixture");
@@ -112,7 +117,14 @@ function checkout(t: TestContext, source?: string) {
       resolve(import.meta.dirname, "../.."),
     );
   }
-  return { repository, linked, outputs, path, start, git: tools.git };
+  const prompt = (scanRoot = outputs) =>
+    startScan(path, "start-prompt-only-scan", {
+      targetPath: repository,
+      scanRoot,
+      mode: "standard",
+      threadId: "owner",
+    });
+  return { repository, linked, outputs, path, start, prompt, git: tools.git };
 }
 
 function completeFirstScanWithFeedback(db: DatabaseSync) {
@@ -137,7 +149,7 @@ if (process.platform !== "win32")
     const { repository: repo, git } = checkout(t, "source.txt");
     const outer = dirname(repo);
     const prefix = join(outer, "brew");
-    execFileSync(git, ["init", "-q", prefix]);
+    execFileSync(git, ["init", "-q", prefix], { env: gitFixtureEnv() });
     const plugin = join(prefix, "lib/node_modules/plugin");
     mkdirSync(join(plugin, "mcp"), { recursive: true });
     mkdirSync(join(prefix, "Cellar/git/1/bin"), { recursive: true });
@@ -237,9 +249,48 @@ if (process.platform !== "win32")
 
     // A portable installation inside a project cannot exempt that project.
     process.env.CODEX_SECURITY_GIT = brewGit;
-    execFileSync(git, ["init", "-q", outer]);
+    execFileSync(git, ["init", "-q", outer], { env: gitFixtureEnv() });
     assert.throws(() => app.setupTools(repo), refused);
   });
+
+test("long scan directories retain their owner and literal artifact names during archival", async (t) => {
+  const { outputs, path, prompt } = checkout(t);
+  let scanRoot = outputs;
+  while (scanRoot.length < 260) scanRoot = join(scanRoot, "nested-output");
+  const {
+    scan: { scanId, scanDir },
+  } = await prompt(scanRoot);
+  assert.equal(dirname(scanDir), join(scanRoot, "repository"));
+  const db = new DatabaseSync(path);
+  try {
+    const legacy = toNamespacedPath(scanDir);
+    db.prepare("UPDATE scans SET scan_dir=? WHERE id=?").run(legacy, scanId);
+    const options = { scanDir, archiveExisting: true };
+    const archive = () =>
+      archiveTransaction(db, options, "now", (move: () => string) => move());
+    assert.throws(archive, /running scan/);
+    db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(scanId);
+    const base = process.platform === "win32" ? legacy.toUpperCase() : legacy;
+    const file = join(base, "Report.md.");
+    writeFileSync(file, "original");
+    writeFileSync(join(scanDir, "Report.md"), "different");
+    db.prepare(
+      "INSERT INTO scan_artifacts(scan_id,kind,path,created_at) VALUES (?,'markdownReport',?,'now')",
+    ).run(scanId, file);
+    const archived = archive();
+    const row = db
+      .prepare(
+        "SELECT scan_dir,path FROM scans JOIN scan_artifacts ON scans.id=scan_id WHERE scans.id=?",
+      )
+      .get(scanId)!;
+    assert.equal(row.scan_dir, archived);
+    assert.equal(row.path, join(toNamespacedPath(archived), "Report.md."));
+    assert.equal(archivedPath(archived, file), row.path);
+    assert.equal(readFileSync(String(row.path), "utf8"), "original");
+  } finally {
+    db.close();
+  }
+});
 
 test("fresh and linked scans keep feedback bound to the same Git checkout generation", async (t) => {
   const { repository, linked, outputs, path, start } = checkout(t);
@@ -416,7 +467,9 @@ test("a fresh history can register a checkout without rebinding unverified legac
 
   const original = join(dirname(path), "original-checkout");
   renameSync(repository, original);
-  execFileSync(git, ["clone", "--quiet", "--no-local", original, repository]);
+  execFileSync(git, ["clone", "--quiet", "--no-local", original, repository], {
+    env: gitFixtureEnv(),
+  });
   await assert.rejects(
     start(repository, "replacement", fresh),
     /refusing to reuse/,
@@ -434,7 +487,7 @@ const serials: [type: string, high: bigint][] =
     : [];
 for (const [type, high] of serials)
   test(`Windows history saved by Python with ${type} volume serials stays available`, async (t) => {
-    const { repository, linked, outputs, path, start } = checkout(t);
+    const { repository, linked, outputs, path, start, prompt } = checkout(t);
     await start(repository, "python");
     const db = new DatabaseSync(path);
     const { dev, ino } = statSync(repository, { bigint: true });
@@ -475,16 +528,6 @@ for (const [type, high] of serials)
       assert.equal(await list(repository), 2);
       assert.equal(await list(linked), 2);
 
-      const { startScan } = await importPluginSource(
-        "src/workbench/scan-start.ts",
-      );
-      const prompt = () =>
-        startScan(path, "start-prompt-only-scan", {
-          targetPath: repository,
-          scanRoot: outputs,
-          mode: "standard",
-          threadId: "owner",
-        });
       const created = await prompt();
       save(dev);
       const joined = await prompt();
@@ -624,7 +667,7 @@ if (process.platform === "win32")
     // Git inventories sorted the complete native path instead.
     rmSync(link);
     const git = process.env.CODEX_SECURITY_GIT!;
-    execFileSync(git, ["init", "--quiet", root]);
+    execFileSync(git, ["init", "--quiet", root], { env: gitFixtureEnv() });
     const command = join(repository, "run.CMD");
     writeFileSync(command, "x");
     const saved = digest([
