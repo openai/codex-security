@@ -33,7 +33,11 @@ import {
 } from "../helpers/inventory-git";
 import { fsPath } from "../helpers/helper-files";
 import { gitPathResolver, inside, sameFile } from "../helpers/inventory-paths";
-import { compareCodePoints, escapeControls } from "../helpers/json";
+import {
+  compareCodePoints,
+  escapeControls,
+  unicodeEscape,
+} from "../helpers/json";
 import { openScanReadRoot } from "../scan-read-root";
 
 const format = "codex-security-snapshot/v1";
@@ -866,7 +870,13 @@ export async function worktreeContentDigest(
       if (diff.status === 0) return trackedHash(output, stable, hash);
       // Remediation comparisons return no digest when Git cannot compare.
       if (!options.reportDiffError) return;
-      const reason = diff.stderr?.toString().trim().replace(/\r?\n/gu, "; ");
+      // Git diagnostics can include raw POSIX filename bytes.
+      const reason =
+        diff.stderr &&
+        decodeGitPath(diff.stderr)
+          .trim()
+          .replace(/\r?\n/gu, "; ")
+          .replace(/[\ud800-\udfff]/gu, unicodeEscape);
       throw new SnapshotDiffError(
         "Could not snapshot the selected working-tree changes" +
           (reason ? ": " + escapeControls(reason) : "."),

@@ -143,7 +143,13 @@ test(
     await writeFile(join(repository, "fixture.py"), "edited");
     assert.match((await resume()).unavailable, /contents changed/);
     // Bulk recovery prints the decoded JSON message on the terminal.
-    git("mv", "fixture.py", "fixture\u202e.py");
+    const renamed = Buffer.concat([
+      Buffer.from(join(repository, "fixture\u202e")),
+      Buffer.from("\xff.py", "latin1"),
+    ]);
+    await rename(join(repository, "fixture.py"), renamed);
+    git("add", "-A", "--", "fixture*");
+    await writeFile(renamed, "edited again");
     git("config", "filter.broken.clean", "false");
     git("config", "filter.broken.required", "true");
     await writeFile(
@@ -151,7 +157,7 @@ test(
       "* filter=broken\n",
     );
     const failure =
-      /Could not snapshot the selected working-tree changes: .*fixture\\u202e\.py.*'broken'/u;
+      /Could not snapshot the selected working-tree changes: .*fixture\\u202e\\udcff\.py.*'broken'/u;
     await assert.rejects(registerScan("broken", {}), failure);
     assert.match((await resume()).unavailable, failure);
     await rename(repository, repository + "-moved");
