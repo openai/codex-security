@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { mkdir, realpath, symlink, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { testDirectories } from "./support/temporary-directories.ts";
 import { executor } from "./support/deep-scan-executor-module.ts";
@@ -250,7 +250,9 @@ test("clips parent grants to a literal directory and retains narrower permission
     );
   } else {
     const tmp = inherit(restricted([root, special("slash_tmp", "write")]));
-    assert.ok(await scratch(tmp, "/tmp/worker-scratch", target));
+    // The executor resolves the temporary root before choosing a scratch leaf.
+    const candidate = join(await realpath("/tmp"), "worker-scratch");
+    assert.equal((await scratch(tmp, candidate, target))?.writePath, candidate);
   }
 });
 

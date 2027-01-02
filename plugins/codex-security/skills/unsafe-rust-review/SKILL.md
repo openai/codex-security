@@ -7,6 +7,8 @@ description: Review Rust unsafe code and safe abstractions for soundness, undefi
 
 Read [the upstream review method](references/unsafe-rust-review.md) and apply its proof obligations to the actual code, including safe callers, callbacks, traits, constructors, mutation, drop, and panic paths. During an existing security scan, add these soundness checks to the full security review of Rust files. Continue the calling workflow's other vulnerability checks, including application logic and trust boundaries. The calling workflow retains its target, permissions, scan ownership, reporting format, and validation responsibilities. Do not start another scan or produce a second set of scan reports.
 
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
+
 ## Review intent
 
 For security scans, use safety comments and documentation as claims to verify, not as a documentation checklist. Find concrete unsoundness, undefined behavior, and correctness failures with a plausible security impact. Missing comments, stylistic differences, or an incomplete written proof alone are not vulnerabilities. Establish what safe, type-correct callers or external inputs can actually trigger. Caller-provided safe traits and callbacks may lie, panic, reenter, or mutate accessible state; their semantic promises cannot justify unchecked memory operations. Conversely, a caller violating a genuine unsafe precondition does not by itself demonstrate an unsound abstraction.

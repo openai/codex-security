@@ -363,6 +363,7 @@ export async function deepScanCommand(
           throw new Error(
             "A capped Deep Scan without completed discoveries requires an empty candidate ledger.",
           );
+        const reviewMethod = registeredReviewMethod(db, scanId);
         const saved = workers(db, scanId, decode);
         if (basename(scan.scanDir).includes(".previous-")) {
           for (const worker of saved) {
@@ -379,7 +380,7 @@ export async function deepScanCommand(
           deepScan: {
             ...scan,
             ...state,
-            reviewMethod: registeredReviewMethod(db, scanId),
+            ...(reviewMethod ? { reviewMethod } : {}),
             sdkOwnsCompletion: row.recipe !== null,
             ...(recipe && "severityRubric" in recipe
               ? { severityRubric: recipe.severityRubric }
