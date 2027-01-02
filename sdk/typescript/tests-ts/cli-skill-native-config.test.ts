@@ -1,5 +1,6 @@
+import { git } from "./git-fixture.js";
 import { readJsonLines } from "./support/json.js";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { watch } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -88,7 +89,7 @@ const disabledDaybreakFeatures = {
 async function storedApiKey(root: string) {
   const repository = join(root, "repository");
   await mkdir(repository);
-  execFileSync("git", ["init", "--quiet", repository]);
+  git(repository, "init", "--quiet");
   const environment: Record<string, string> = nativeSkillEnvironment(root);
   const ambientHome = environment["CODEX_HOME"]!;
   const sharedHome = await prepareCodexSecurityCredentialHome(environment);

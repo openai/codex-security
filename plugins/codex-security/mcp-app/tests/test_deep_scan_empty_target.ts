@@ -1,3 +1,4 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
@@ -218,21 +219,9 @@ test("only registered paths determine whether the target is empty", async () => 
   await mkdir(left, { recursive: true });
   await mkdir(right);
   await writeFile(join(run.targetPath, "outside.py"), "");
-  const git = (...args: string[]) =>
-    execFileSync("git", ["-C", run.targetPath, ...args], { stdio: "pipe" });
-  git("init", "-q");
-  git("add", "outside.py");
-  git(
-    "-c",
-    "user.name=Fixture",
-    "-c",
-    "user.email=fixture@example.com",
-    "-c",
-    "commit.gpgsign=false",
-    "commit",
-    "-qm",
-    "outside selection",
-  );
+  git(run.targetPath, "init", "-q");
+  git(run.targetPath, "add", "outside.py");
+  git(run.targetPath, "commit", "--no-gpg-sign", "-qm", "outside selection");
   await assert.rejects(
     inspect({ ...run, targetPath: left, includePaths: undefined }),
     /target is empty.*no security audit/iu,
@@ -250,7 +239,7 @@ test("only registered paths determine whether the target is empty", async () => 
     inspect({ ...explicit, excludePaths: ["right"] }),
     /target is empty/iu,
   );
-  git("add", "-f", "--", ignored);
+  git(run.targetPath, "add", "-f", "--", ignored);
   await assert.rejects(
     inspect({ ...run, excludePaths: [ignored] }),
     /target is empty/iu,
@@ -490,7 +479,7 @@ function check(targetPath: string, includePaths = ["."]) {
   return checkSelectedTargets({ targetPath, includePaths, filePaths: [] });
 }
 function git(root: string, ...args: string[]) {
-  execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
+  fixtureGit(root, args);
 }
 
 test("metadata is ignored during discovery but explicit files remain eligible", async () => {
@@ -693,17 +682,7 @@ test("snapshots cover admitted gitlink targets or reject a committed gitlink", a
     assert.notEqual(after, before);
     await writeFile(file, "old");
   }
-  git(
-    targetPath,
-    "-c",
-    "user.name=Fixture",
-    "-c",
-    "user.email=fixture@example.invalid",
-    "commit",
-    "--no-gpg-sign",
-    "-qm",
-    "gitlink",
-  );
+  git(targetPath, "commit", "--no-gpg-sign", "-qm", "gitlink");
   check(source);
   await assert.rejects(
     checkoutSnapshot(inspectTarget(source)).digest(),
@@ -740,13 +719,8 @@ for (const layout of ["single", "untracked", "gitlink"]) {
     if (layout === "gitlink") {
       git(
         checkout,
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.com",
-        "-c",
-        "commit.gpgsign=false",
         "commit",
+        "--no-gpg-sign",
         "--allow-empty",
         "-qm",
         "nested",
