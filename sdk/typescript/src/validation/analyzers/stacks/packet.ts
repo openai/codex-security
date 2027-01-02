@@ -389,10 +389,14 @@ export async function readStackCaptures(
     );
   const directory = selected?.isDirectory() ? input : undefined;
   const paths = directory
-    ? (await readdir(directory))
-        .filter((name) => name.endsWith(".json"))
+    ? (await readdir(directory, { withFileTypes: true }))
+        .filter(
+          (entry) =>
+            entry.name.endsWith(".json") &&
+            (entry.isFile() || !reservedNames.has(entry.name)),
+        )
+        .map(({ name }) => join(directory, name))
         .sort()
-        .map((name) => join(directory, name))
     : await explicitFiles(input, signal, selected?.isFile());
   const captures: StackCapture[] = [];
   const localInput = isWithin(repository, input);

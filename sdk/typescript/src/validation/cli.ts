@@ -273,7 +273,7 @@ export async function runInvestigation(
         ...destination,
         progressEvents,
       },
-      async (emit) => {
+      async (emit, progressPath) => {
         const check = projectValidation(project?.input);
         const scope = check?.scope;
         // Config limits eligibility. Only analyzers whose inputs are
@@ -311,9 +311,7 @@ export async function runInvestigation(
               ...target.inputs.map((input) => input.path),
               ...(target.contextPaths ?? []),
               project?.path,
-              stackInput,
-              destination.reportFile,
-              progressEvents,
+              progressPath,
             ].filter((path): path is string => path !== undefined),
             inputs: target.inputs,
             context: target.context,

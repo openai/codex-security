@@ -196,8 +196,8 @@ test("validate saves an HTML validation report for first-party findings", async 
   const next = await validate(input, respondWithAssessment);
   expect(next.status, next.stderr).toBe(0);
 
-  // An unrelated template with the very same name still counts as source.
-  await writeFile(path, "<p>{{ user.name }}</p>");
+  // Appending template code preserves the report header.
+  await writeFile(path, html + "<p>{{ user.name }}</p>");
   const changed = await validate(input, respondWithAssessment);
   expect(changed.status).toBe(2);
   expect(changed.stderr).toContain("source search scope differs");
@@ -232,7 +232,54 @@ test("input files in the checkout do not count as source changes", async () => {
   expect(changed.status).toBe(2);
   expect(changed.stderr).toContain("source search scope differs");
   expect((await check()).status).toBe(0);
+
+  const catalog = join(capture, "sinks.json");
+  await unlink(catalog);
+  await symlink(await temporaryDirectory(), catalog, "junction");
+  expect((await check()).status).toBe(2);
+  await unlink(catalog);
 });
+
+test("only a newly created progress file is exempt from the search", async () => {
+  const { repo, validate } = await fixture();
+  const linked = join(await temporaryDirectory(), "checkout");
+  await symlink(repo, linked, "junction");
+  const progress = join(linked, "caller.js");
+  const withProgress = () =>
+    validate(
+      finding.title,
+      respondWithAssessment,
+      "--progress-events",
+      progress,
+    );
+  expect((await withProgress()).status).toBe(0);
+  await writeFile(progress, "render(input);");
+  const occupied = await withProgress();
+  expect(occupied.stderr).toContain("Could not write dependency progress");
+  expect(occupied.status).toBe(2);
+  expect(occupied.stderr).toContain("source search scope differs");
+});
+
+test.skipIf(process.platform !== "linux")(
+  "an undecodable name cannot alias a context file",
+  async () => {
+    const { repo, validate } = await fixture();
+    const context = join(repo, "context-\ufffd");
+    await writeFile(context, "gateway");
+    const other = Buffer.concat([
+      Buffer.from(join(repo, "context-")),
+      Buffer.from([255]),
+    ]);
+    await writeFile(other, "render(input);");
+    const result = await validate(
+      finding.title,
+      respondWithAssessment,
+      "--context-file",
+      context,
+    );
+    expect(result.stderr).toContain("source search scope differs");
+  },
+);
 
 test("the report filter returns assessment text in a committed checkout", async () => {
   const { run } = await fixture();

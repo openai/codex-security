@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { createHash, hash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
@@ -186,14 +187,19 @@ export async function readDependencySourceCitation(
 
 const reportName = /^(?:validation|exploitability)_report_\d{8}T\d{9}Z\.html$/u;
 
-// A template can share a report name. Read only the renderer's header.
+// A template can share a report name. Check both ends without reading the body.
 async function isSavedReport(file: string, sourceRoot: string) {
   if (!reportName.test(basename(file))) return false;
-  const { htmlReportHeader } = await import("./report/renderer.js");
+  const { htmlReportHeader, htmlReportFooter } =
+    await import("./report/renderer.js");
   return withRegularInputFile(file, sourceRoot, async (handle) => {
     const header = Buffer.alloc(Buffer.byteLength(htmlReportHeader));
     await handle.read(header);
-    return header.toString() === htmlReportHeader;
+    if (header.toString() !== htmlReportHeader) return false;
+    const footer = Buffer.alloc(Buffer.byteLength(htmlReportFooter));
+    const { size } = await handle.stat();
+    await handle.read(footer, 0, footer.length, size - footer.length);
+    return footer.toString() === htmlReportFooter;
   }).catch(() => false);
 }
 
@@ -224,9 +230,11 @@ export function createFindingSourceCheck(
         repository,
         ["ls-files", "--others", "--exclude-standard", "-z", "--", scope],
         signal,
-        { overrides: localObjects },
+        { overrides: localObjects, encoding: "buffer" },
       );
-      for (const path of untracked.split("\0")) {
+      // An undecodable name cannot be one of the caller's UTF-8 inputs.
+      if (!isUtf8(untracked)) return true;
+      for (const path of untracked.toString().split("\0")) {
         if (!path) continue;
         const file = join(repository, path);
         if (nonSourcePaths.has(file)) continue;

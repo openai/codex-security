@@ -382,7 +382,7 @@ export async function withDependencyCheckOutput<T extends schema.CheckReport>(
     signal: AbortSignal;
     warn: (message: string) => void;
   },
-  run: (emit: DependencyProgressSink) => Promise<T>,
+  run: (emit: DependencyProgressSink, progressPath?: string) => Promise<T>,
 ): Promise<T> {
   const { reportFile, progressEvents, signal } = options;
   if (reportFile) {
@@ -465,7 +465,10 @@ export async function withDependencyCheckOutput<T extends schema.CheckReport>(
       }
     }
     signal.throwIfAborted();
-    const result = await run(emit);
+    const result = await run(
+      emit,
+      fd === undefined ? undefined : progressEvents,
+    );
     signal.throwIfAborted();
     if (result.status === "blocked") {
       emit("finished", options.subject, { outcome: "blocked" });

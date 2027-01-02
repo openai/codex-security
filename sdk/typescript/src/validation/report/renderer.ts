@@ -476,6 +476,7 @@ function content(section: model.Section, e: Entry) {
 
 const hash = createHash("sha256").update(reportInteractions).digest("base64");
 const policy = `default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-${hash}'; base-uri 'none'; form-action 'none'`;
+export const htmlReportFooter = "</script></body></html>\n";
 export const htmlReportHeader = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="${policy}"><meta name="referrer" content="no-referrer">`;
@@ -506,5 +507,5 @@ export function renderDependencyReport(value: unknown): string {
 <body><header class="masthead"><span class="brand">Codex Security</span><span class="product">Validation report</span>${checkout(report.target)}</header>
 <div class="workspace">${rail(groups)}
   <main class="reader"><p data-no-results hidden>No findings match these filters.</p>${pages || empty}</main>
-</div><script>${reportInteractions}</script></body></html>\n`;
+</div><script>${reportInteractions}${htmlReportFooter}`;
 }
