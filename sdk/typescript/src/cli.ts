@@ -8830,6 +8830,8 @@ export async function main(
   const routeVerbIndex = firstNonGlobal(route, groupIndex + 1);
   const verb = route[routeVerbIndex];
   const helpRequested = argv.includes("--help") || argv.includes("-h");
+  const manifestRequested =
+    argv.includes("--llms") || argv.includes("--llms-full");
   if (legacy && verb === undefined && helpRequested) {
     writeOptionalDiagnostic(
       errorOutput,
@@ -10058,23 +10060,29 @@ export async function main(
   }
   if (
     (command === "scans" || command === "findings") &&
-    !argv.includes("--help") &&
-    !argv.includes("-h") &&
-    !argv.some((arg) => arg === "--llms" || arg === "--llms-full") &&
+    !helpRequested &&
+    !manifestRequested &&
     (following === undefined || following.startsWith("-"))
   ) {
     argv = argv.toSpliced(verbIndex, 0, "list");
     following = "list";
   }
+  const selection = selectCommand(entry, argv, commandIndex);
   const {
     commandPath,
     selected,
     selectedIndex,
-    unknownCommand,
+    unknownVerb,
     optionFields,
     dependencyReport,
-  } = selectCommand(entry, argv, commandIndex);
+  } = selection;
   const subcommand = selectedIndex === commandIndex ? undefined : following;
+  const implicitMenu =
+    !argv.includes("--version") &&
+    (command === undefined
+      ? firstNonGlobal(argv, 0) === argv.length
+      : selection.group && !selected && unknownVerb === undefined);
+  const showMenu = !manifestRequested && (helpRequested || implicitMenu);
   type Protocol = (signal: AbortSignal) => Promise<number>;
   function selectProtocol(): Protocol | string | undefined {
     const records = isRecordCommand(commandPath);
@@ -10138,28 +10146,27 @@ export async function main(
       return "Select a command before --.";
     if (importArgs.error) return importArgs.error;
     if (frameworkFlags.argumentError) return frameworkFlags.argumentError;
-    if (inspection && unknownCommand)
-      return `Unknown command ${diagnosticValue(unknownCommand)}.`;
+    if (helpRequested && frameworkFlags.tokenError)
+      return frameworkFlags.tokenError;
     if (command === undefined) return frameworkFlags.tokenError;
-    if (!entry) {
+    if (
+      !entry ||
+      (helpRequested &&
+        firstNonGlobal(argv, 0, command === "scan") !== commandIndex)
+    ) {
       if (["skills", "skill", "mcp", "completions"].includes(command))
         return frameworkFlags.tokenError;
       if (inspection)
         return `Unknown command ${diagnosticValue(command)}. Use ${CLI_NAME} --help.`;
       return frameworkFlags.tokenError;
     }
-    if (
-      "_group" in entry &&
-      !entry.root &&
-      following &&
-      !following.startsWith("-") &&
-      selectedIndex === commandIndex
-    )
-      // Discovery otherwise widens an unknown path to its parent. Execution
-      // already reports unknown verbs with Incur's spelling suggestions.
-      return inspection
-        ? `Unknown command ${diagnosticValue(command + " " + following)}. Use ${CLI_NAME} ${command} --help.`
-        : undefined;
+    if (unknownVerb && (helpRequested || !unknownVerb.startsWith("-"))) {
+      // Discovery must not widen an unresolved path to its parent menu.
+      if (inspection)
+        return `Unknown command ${diagnosticValue(commandPath + " " + unknownVerb)}. Use ${CLI_NAME} ${commandPath} --help.`;
+      // Let Incur suggest spellings for top-level groups on execution.
+      if (selectedIndex === commandIndex) return;
+    }
     if (typeof protocol === "string") return protocol;
     const structuredOutput = frameworkFlags.formats.some(isJsonFormat);
     if (structuredOutput && !supportsJsonOutput(commandPath) && !inspection) {
@@ -10451,6 +10458,7 @@ export async function main(
           .catch(() => undefined)
       : undefined;
 
+  let plainText = false;
   let notice: UpdateNotice | undefined;
   try {
     const serveOptions: Cli.serve.Options = {
@@ -10480,17 +10488,25 @@ export async function main(
       return await reportError(
         "Unsupported shell in COMPLETE. Unset it to run commands.",
       );
-    } else if (
-      !(await serveIntegration(
+    } else {
+      const integration = await serveIntegration(
         frameworkArgv,
         cli,
         cliOptions,
         serveOptions,
         command,
         literalArgs,
-      ))
-    ) {
-      await withPatchToolPath(() => cli.serve(frameworkArgv, serveOptions));
+      );
+      if (integration) {
+        plainText = integration === "text";
+      } else if (showMenu && !frameworkFlags.invalidFormat) {
+        plainText = true;
+        serveOptions.stdout?.(
+          formatCliHelp(cliOptions, commands, selection, output.columns),
+        );
+      } else {
+        await withPatchToolPath(() => cli.serve(frameworkArgv, serveOptions));
+      }
     }
     if (pendingUpdate !== undefined) {
       notice = await Promise.race([pendingUpdate, Promise.resolve(undefined)]);
@@ -10506,21 +10522,6 @@ export async function main(
   )
     onInterruptedSignIn?.();
   let frameworkOutput = frameworkCapture.text();
-  if (
-    command !== undefined &&
-    (argv.includes("--help") || argv.includes("-h")) &&
-    frameworkOutput.includes(`\nUsage: ${CLI_NAME} <command>\n`)
-  ) {
-    // Incur returns the root menu for unresolved application help paths.
-    const parent = commands.get(command);
-    const group = parent && "_group" in parent ? command : undefined;
-    const path = group && following ? `${group} ${following}` : command;
-    return reportError(
-      `Unknown command ${diagnosticValue(path)}. Use ${CLI_NAME}${group ? ` ${group}` : ""} --help.`,
-      "COMMAND_NOT_FOUND",
-    );
-  }
-
   if (escapeFrameworkOutput)
     frameworkOutput = escapeTerminalText(frameworkOutput, true);
   const writeUpdateNotice = () => {
@@ -10671,19 +10672,9 @@ export async function main(
         }
       }
     }
-    const help = formatCliHelp(
-      frameworkOutput,
-      output.columns,
-      dependencyReport,
-    );
-    let response = renderedOutput ?? help ?? frameworkOutput;
-    // Incur writes menus and completion scripts directly as plain text.
-    if (
-      jsonFormat &&
-      !inspection &&
-      exitCode === 0 &&
-      (help !== undefined || command === "completions")
-    ) {
+    let response = renderedOutput ?? frameworkOutput;
+    // Menus and completion scripts bypass Incur's output formatter.
+    if (plainText && jsonFormat && !inspection && exitCode === 0) {
       response =
         Formatter.format(
           fullOutput
@@ -10949,11 +10940,9 @@ function parseFrameworkArguments(
       "--filter-output requires a structured result. Use --json with --filter-output.";
   // Preserve a valid request for JSON diagnostics if a later operand fails.
   const choices = cliOutputFormats(dependencyReport);
-  if (dependencyReport) {
-    const invalid = formats.find((name) => !choices.includes(name));
-    if (invalid)
-      argumentError ??= `Invalid format: ${diagnosticValue(invalid)}. Expected one of: ${choices.join(", ")}`;
-  }
+  const invalidFormat = formats.find((name) => !choices.includes(name));
+  if (dependencyReport && invalidFormat)
+    argumentError ??= `Invalid format: ${diagnosticValue(invalidFormat)}. Expected one of: ${choices.join(", ")}`;
   const format = formats.findLast((value) => choices.includes(value));
   const jsonFormat = isJsonFormat(format) ? format : undefined;
   const transformFlag = filters.length
@@ -10980,6 +10969,7 @@ function parseFrameworkArguments(
   return {
     args,
     formats,
+    invalidFormat,
     scanFormat,
     reportFormat,
     htmlReport,

@@ -1,18 +1,12 @@
+import { Cli, Help, z } from "incur";
 import {
   cliOutputFormats,
   integrationDescriptions,
+  optionSpelling,
+  type selectCommand,
+  supportsJsonOutput,
 } from "./cli-integrations.js";
-import { DEEP_SCAN_SETTINGS, DeepScanSettingsSchema } from "./scan-settings.js";
 import { CLI_NAME } from "./version.js";
-
-type Row = { label: string; description: string };
-
-// Static groups list names in display order. Generated groups already supply arrays.
-type Group = string | readonly string[];
-
-function groupNames(group: Group) {
-  return typeof group === "string" ? group.split(/\s+/u) : group;
-}
 
 const COMMAND_GROUPS = {
   "Scan and fix": "scan dependency policy validate patch verify-fix",
@@ -22,38 +16,9 @@ const COMMAND_GROUPS = {
   "Configure and troubleshoot": "login logout init info feedback update",
 };
 
-const SCAN_GROUPS = {
-  "Scope (at most one: --path, --diff, --working-tree)":
-    "path diff head working-tree base",
-  Configuration: "config mode chaining knowledge-base dry-run",
-  "Dependencies and leads (local scans)":
-    "include-dependencies dependency-source dependency-workers leads lead-workers on-lead-resolution-failure",
-  "Model and authentication": "auth model effort provider",
-  "Deep Scan (deep mode only)": DEEP_SCAN_SETTINGS.flatMap(([, , , flag]) =>
-    flag === null ? [] : [flag.slice(2)],
-  ),
-  "Results, progress, and limits":
-    "output-dir archive-existing owner-suggestions max-cost max-time show-cost fail-on-severity headless verbose",
-  "Patch after scanning": "patch patch-severity create-pr",
-};
-
-const PUBLISH_GROUPS = {
-  Input: "scan scan-dir finding-id workflow-id",
-  Destination: "to findings-url",
-  Linear: "linear-team linear-project linear-assignee linear-api-key project",
-  Publishing: "dry-run skip-existing",
-};
-
-const VALIDATE_GROUPS = {
-  Investigation: "package sources sinks analyzer-input config",
-  "Finding context": "context context-file knowledge-base",
-  Reports: "report-file progress-events output-schema",
-  "Saved scans and integrations": "scan provider history records",
-  "Model and authentication": "model effort auth cyber-access-program codex",
-};
-
 const FLAGS_BY_VALUE_LABEL = {
   function: "sources sinks",
+  "ecosystem:name": "package",
   "name=path": "analyzer-input",
   file:
     "progress-events context-file output-schema report-file config scan-prompt-file validation-prompt-file " +
@@ -62,10 +27,8 @@ const FLAGS_BY_VALUE_LABEL = {
   path: "path knowledge-base output-dir scan-dir plugin-path source-root python",
   "file.sarif": "leads",
   dir: "dependency-source",
-  count: "dependency-workers lead-workers token-limit token-offset",
   "fail|warn": "on-lead-resolution-failure",
   ref: "diff head base",
-  model: "model",
   "key=value": "codex",
   usd: "max-cost max-total-cost",
   minutes: "max-time",
@@ -75,307 +38,226 @@ const FLAGS_BY_VALUE_LABEL = {
   id: "finding-id",
   url: "findings-url",
   format: "export-format",
-  keys: "filter-output",
   destination: "to",
 };
 const VALUE_LABELS = Object.fromEntries(
   Object.entries(FLAGS_BY_VALUE_LABEL).flatMap(([label, group]) =>
-    groupNames(group).map((name) => [name, label] as const),
+    group.split(" ").map((name) => [name, label] as const),
   ),
 );
 
-const OUTPUT_FLAGS = ["format", "json", "filter-output", "full-output"];
-
-const OUTPUT_GROUPS = {
-  "Help and version": "help version",
-  Output: OUTPUT_FLAGS,
-};
-
-const IMPORT_CHOICES: Row[] = Object.entries({
-  "Live provider": "Run one of the collectors listed below.",
+const IMPORT_CHOICES = {
+  "Live provider": "Run one of the listed collectors.",
   "CLI, API, or MCP source":
     "Ask Codex to import findings with the publish-findings skill.",
   "Workbench findings":
     "Ask Codex to publish a stored import or selected versions of its findings.",
   "Saved vendor report": `Run ${CLI_NAME} publish findings --help for local import and publication options.`,
   "Codex Security CSV or JSON": `Run ${CLI_NAME} scan import --help to add the export to local scan history.`,
-}).map(([label, description]) => ({ label, description }));
+};
 
-function rowName(row: Row): string {
-  return row.label.match(/--([\w-]+)/u)?.[1] ?? row.label;
-}
-
-function parseRows(lines: string[]): Row[] {
-  return lines.map((line) => {
-    const match = line.trim().match(/^(.*?)\s{2,}(.*)$/u);
-    return { label: match?.[1] ?? line.trim(), description: match?.[2] ?? "" };
-  });
-}
-
-function wrap(text: string, width: number, prefix = "", next = prefix): string {
-  const lines: string[] = [];
-  let line = prefix;
-  let indent = prefix.length;
-  for (const word of text.split(/\s+/u)) {
-    if (line.length > indent && line.length + 1 + word.length > width) {
-      lines.push(line);
-      line = next;
-      indent = next.length;
-    }
-    line += `${line.length > indent ? " " : ""}${word}`;
-  }
-  lines.push(line);
-  return lines.join("\n");
-}
-
-function renderRows(title: string, rows: Row[], width: number): string {
-  // Keep long option names from moving every description across the terminal.
-  const column = Math.min(
-    30,
-    Math.floor(width / 2),
-    Math.max(...rows.map((row) => row.label.length)) + 4,
-  );
-  return [
-    `${title}:`,
-    ...rows.map(({ label, description }) => {
-      if (!description) return `  ${label}`;
-      if (label.length + 4 > column) {
-        return `  ${label}\n${wrap(description, width, "    ")}`;
-      }
-      return wrap(
-        description,
-        width,
-        `  ${label}`.padEnd(column),
-        " ".repeat(column),
-      );
-    }),
-  ].join("\n");
-}
-
-function optionRow(row: Row, command: string): Row {
-  const name = rowName(row);
-  let { label, description } = row;
-  label = label.replace(/<([^>]+)>/u, (_, type: string) => {
-    const choices = type.split("|");
-    if (choices.length > 1) {
-      description += `${description.endsWith(".") ? "" : "."} Choices: ${choices.join(", ")}.`;
-    }
-    if (command === "validate" && name === "package") return "<ecosystem:name>";
-    return `<${VALUE_LABELS[name] ?? (type === "number" ? "count" : name)}>`;
-  });
-  if (name === "token-limit")
-    description =
-      "Maximum tokens to show in the text view (nonnegative integer).";
-  if (name === "token-offset")
-    description = "Start the text view at this token (nonnegative integer).";
-  label = label.replace(/^--([\w-]+), (-\w)/u, "$2, --$1");
-  if (command === "scan" && !/default:/iu.test(description)) {
-    const setting = DEEP_SCAN_SETTINGS.find(
-      ([, , , flag]) => flag === `--${name}`,
-    );
-    if (setting) {
-      const value =
-        DeepScanSettingsSchema.shape[setting[0]].meta()?.["default"];
-      if (value !== undefined) description += ` (default: ${value})`;
-    }
-  }
-  return { label, description };
-}
-
-function globalRows(
-  rows: Row[],
-  command: string,
-  dependencyReport: boolean,
-  scan: boolean,
-): Row[] {
-  const plainOutput = ["login", "logout", "export"].includes(command);
-  const visible = rows.filter(({ label }) => {
-    if (label === "--update") return false;
-    if (scan && label.startsWith("--filter-output")) return false;
-    return !(
-      plainOutput &&
-      /^(--format |--filter-output |--full-output$|--json$|--token-)/u.test(
-        label,
-      )
-    );
-  });
-  const formats = visible.find((row) => rowName(row) === "format");
-  if (formats)
-    formats.label = `--format <${cliOutputFormats(dependencyReport, command).join("|")}>`;
-  return visible.map((row) =>
-    optionRow(
-      row.label === "--help" ? { ...row, label: "-h, --help" } : row,
-      command,
-    ),
+function shellKeys<T>(fields: Record<string, T>) {
+  return Object.fromEntries(
+    Object.entries(fields).map(([key, value]) => [optionSpelling(key), value]),
   );
 }
 
-/** Present Incur's generated help without changing its routing or command output. */
+/** Use the same command and schemas as dispatch, without interpreting stdout. */
 export function formatCliHelp(
-  text: string,
+  cli: Cli.create.Options,
+  commands: NonNullable<ReturnType<typeof Cli.toCommands.get>>,
+  {
+    commandPath,
+    selected,
+    group,
+    dependencyReport,
+  }: ReturnType<typeof selectCommand>,
   columns = 80,
-  dependencyReport = false,
-): string | undefined {
-  const header = text.match(
-    /^((?:codex-security|daybreak)(?:@[^\s]+)?((?: [a-z][a-z-]*)*))(?: — ([^\n]*))?\n\nUsage: /u,
-  );
-  if (!header) return undefined;
-  const command = header[2]!.trim();
-  const scan = command === "scan" || command === "scan import";
-  // Presentation width only; long paths and copyable commands remain intact.
+): string {
+  const root = commandPath === CLI_NAME;
+  const name = root ? CLI_NAME : `${CLI_NAME} ${commandPath}`;
+  const command = selected && "run" in selected ? selected : undefined;
   const width = columns > 0 ? columns : 80;
-  const sections = [
-    [header[1], header[3] && wrap(header[3], width)].filter(Boolean).join("\n"),
-  ];
-  const paragraph = (text: string) => sections.push(wrap(text, width));
-  function table(title: string, rows: Row[], groups?: Record<string, Group>) {
-    if (!groups) {
-      sections.push(renderRows(title, rows, width));
-      return;
-    }
-    const remaining = new Map(rows.map((row) => [rowName(row), row]));
-    for (const [heading, group] of Object.entries(groups)) {
-      const selected: Row[] = [];
-      for (const name of groupNames(group)) {
-        const row = remaining.get(name);
-        if (row) selected.push(row);
-        remaining.delete(name);
+  function wrap(text: string, indent = 0) {
+    // Keep shell arguments and filenames intact, even in narrow columns.
+    const next = indent > width / 2 ? 0 : indent;
+    const lines: string[] = [];
+    let line = "";
+    for (const word of text.split(/\s+/u)) {
+      if (line && indent + line.length + 1 + word.length > width) {
+        lines.push(line);
+        line = "";
+        indent = next;
       }
-      if (selected.length) sections.push(renderRows(heading, selected, width));
+      line += line ? " " + word : word;
     }
-    if (remaining.size)
-      sections.push(renderRows(title, [...remaining.values()], width));
+    return [...lines, line].join("\n" + " ".repeat(next));
   }
-  const blocks = text.trimEnd().split(/\n\n/u);
-  const examples = blocks.find((block) => block.startsWith("Examples:\n"));
-  for (const block of blocks.slice(1)) {
-    const [title = "", ...lines] = block.split("\n");
-    if (title.startsWith("Usage: ")) {
-      let usage = block.replace(
-        /([a-z])([A-Z])/gu,
-        (_, lower: string, upper: string) => `${lower}-${upper.toLowerCase()}`,
-      );
-      if (command === "scans" || command === "findings") {
-        usage = usage.replace("<command>", "[command]");
-        usage += "\nDefault command: list";
-      }
-      sections.push(
-        usage
-          .split("\n")
-          .map((line) =>
-            wrap(
-              line.trimStart(),
-              width,
-              line.startsWith("       ") ? "       " : "",
-              "       ",
-            ),
-          )
-          .join("\n"),
-      );
-      if (command === "") {
-        sections.push(
-          [
-            "Get started:",
-            `  ${CLI_NAME} scan . --dry-run`,
-            `  ${CLI_NAME} login`,
-            `  ${CLI_NAME} scan .`,
-            `  ${CLI_NAME} scans show`,
-          ].join("\n"),
-        );
-      } else if (command === "import") {
-        table("Choose your input", IMPORT_CHOICES);
-      } else if (examples) {
-        sections.push(examples);
-      }
-    } else if (title === "Examples:") {
-      continue;
-    } else if (title === "Commands:") {
-      const rows = parseRows(lines);
-      if (command) table("Commands", rows);
-      else {
-        // The standalone launcher handles this command outside the scan router.
-        rows.push({
-          label: "optimize-container",
-          description: "Test replacement container images with Docker.",
-        });
-        table("Other commands", rows, COMMAND_GROUPS);
-      }
-    } else if (title === "Options:") {
-      const options = parseRows(lines)
-        .filter(
-          (row) =>
-            !(command === "publish scan" && rowName(row) === "csv") &&
-            !(command === "publish check" && rowName(row) === "to"),
-        )
-        .map((row) => optionRow(row, command));
+  const sections: string[] = [];
+  const descriptionColumn = (labels: string[]) =>
+    Math.max(0, ...labels.map((label) => label.length)) + 4;
+  function section(title: string, rows: Record<string, string>) {
+    const labels = Object.keys(rows);
+    if (!labels.length) return;
+    const column = Math.min(
+      30,
+      Math.floor(width / 2),
+      descriptionColumn(labels),
+    );
+    const lines = labels.map((label) => {
+      const long = label.length + 4 > column;
+      const prefix = long ? `  ${label}\n    ` : `  ${label}`.padEnd(column);
+      return prefix + wrap(rows[label]!, long ? 4 : column);
+    });
+    sections.push([title + ":", ...lines].join("\n"));
+  }
 
-      const { current = [], deprecated = [] } = Object.groupBy(
-        options,
-        (row) =>
-          row.description.startsWith("[deprecated]") ? "deprecated" : "current",
-      );
-      if (command === "scan") table("Advanced", current, SCAN_GROUPS);
-      else if (command === "validate")
-        table("Options", current, VALIDATE_GROUPS);
-      else if (command === "publish scan")
-        table("Options", current, PUBLISH_GROUPS);
-      else table("Options", current);
-      if (deprecated.length) table("Deprecated options", deprecated);
-    } else if (title === "Global Options:") {
-      const rows = globalRows(
-        parseRows(lines),
-        command,
-        dependencyReport,
-        scan,
-      );
-      if (!command) {
-        table("Agent options", rows, OUTPUT_GROUPS);
-        continue;
-      }
-      const output = rows.filter((row) => {
-        const name = rowName(row);
-        return (
-          OUTPUT_FLAGS.includes(name) || (scan && name.startsWith("token-"))
-        );
-      });
-      if (output.length) table("Output", output);
-      if (scan)
-        paragraph(
-          "--no-json, --no-full-output and --no-token-count cancel the matching output switch. The last switch wins. --no-json leaves --format unchanged.",
-        );
-      paragraph(`See ${CLI_NAME} --help for shared help and agent options.`);
-    } else if (
-      ["Arguments:", "Integrations:", "Environment Variables:"].includes(title)
-    ) {
-      const rows = parseRows(lines).map((row) => ({
-        ...row,
-        description:
-          title === "Integrations:"
-            ? (integrationDescriptions[row.label] ?? row.description)
-            : row.description,
-        label:
-          title === "Arguments:"
-            ? row.label.replace(/([a-z])([A-Z])/gu, "$1-$2").toLowerCase()
-            : row.label,
-      }));
-      table(title.slice(0, -1), rows);
-    } else {
-      sections.push(
-        block
-          .split("\n")
-          .map((line) => (line.startsWith("  ") ? line : wrap(line, width)))
-          .join("\n"),
-      );
-    }
+  const children: Record<string, string> = {};
+  for (const [key, child] of root ? commands : (group?.commands ?? [])) {
+    if (!("_alias" in child)) children[key] = child.description ?? "";
   }
-  if (command === "completions") {
-    paragraph(
-      "Shell setup: https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/cli.md#shell-completions",
+  const childColumn = descriptionColumn(Object.keys(children));
+  const list = commandPath === "scans" || commandPath === "findings";
+  const usage = command
+    ? command.usage
+    : [{ suffix: list ? "[command]" : "<command>" }];
+  const args = shellKeys<z.ZodType>(command?.args?.shape ?? {});
+  const argumentColumn = descriptionColumn(Object.keys(args));
+  for (const [key, field] of Object.entries(args)) {
+    if (field.description)
+      args[key] = field.describe(wrap(field.description, argumentColumn));
+  }
+  const description = root
+    ? cli.description
+    : (command?.description ?? group?.description);
+  const version = root ? cli.version : undefined;
+  const title = version ? `${name}@${version}` : name;
+  sections.push(
+    Help.formatCommand(name, {
+      version,
+      description: description && wrap(description, title.length + 3),
+      aliases: root ? cli.aliases : command?.aliases,
+      args: command?.args && z.object(args),
+      env: command?.env,
+      commands: root
+        ? undefined
+        : Object.entries(children).map(([name, text]) => ({
+            name,
+            description: wrap(text, childColumn),
+          })),
+      usage: usage?.map(({ args, options, prefix, suffix }) => ({
+        args: args && shellKeys(args),
+        options: options && shellKeys(options),
+        prefix,
+        suffix: suffix && wrap(suffix, name.length + 8),
+      })),
+      examples: root
+        ? ["scan . --dry-run", "login", "scan .", "scans show"].map(
+            (command) => ({ command }),
+          )
+        : Cli.formatExamples(command?.examples),
+      // Keep [options] in the synopsis. Below, show units and choices separately.
+      options: command?.options && z.object({}),
+      hideGlobalOptions: true,
+    }),
+  );
+  if (list) sections.push("Default command: list");
+  if (commandPath === "import") section("Choose your input", IMPORT_CHOICES);
+  if (root) {
+    // The standalone launcher owns this command outside the scan router.
+    children["optimize-container"] =
+      "Test replacement container images with Docker.";
+    for (const [title, names] of Object.entries(COMMAND_GROUPS)) {
+      const rows: Record<string, string> = {};
+      for (const key of names.split(" ")) {
+        if (key in children) rows[key] = children[key]!;
+        delete children[key];
+      }
+      section(title, rows);
+    }
+    section("Other commands", children);
+    section("Integrations", integrationDescriptions);
+  }
+
+  if (command?.options) {
+    const current: Record<string, string> = {};
+    const deprecated: Record<string, string> = {};
+    const { properties } = z.toJSONSchema(command.options);
+    for (const [key, field] of Object.entries(properties ?? {})) {
+      if (
+        typeof field === "boolean" ||
+        (commandPath === "publish scan" && key === "csv") ||
+        (commandPath === "publish check" && key === "to")
+      )
+        continue;
+      const flag = optionSpelling(key);
+      const short = command.alias?.[key];
+      let label = short ? `-${short}, --${flag}` : `--${flag}`;
+      const numeric = field.type === "number" || field.type === "integer";
+      if (field.type !== "boolean")
+        label += ` <${VALUE_LABELS[flag] ?? (numeric ? "count" : flag)}>`;
+      let description = field.description ?? "";
+      if (field.enum)
+        description += `${description.endsWith(".") ? "" : "."} Choices: ${field.enum.join(", ")}.`;
+      const value = field.default;
+      if (
+        value !== undefined &&
+        value !== false &&
+        !Array.isArray(value) &&
+        !description.includes("default:")
+      )
+        description += ` (default: ${value})`;
+      if (field.deprecated) deprecated[label] = description;
+      else current[label] = description;
+    }
+    section("Options", current);
+    section("Deprecated options", deprecated);
+  }
+  if (command?.hint)
+    sections.push(
+      command.hint
+        .split("\n")
+        .map((line) =>
+          line.startsWith("  ") || !line.includes(" ") ? line : wrap(line),
+        )
+        .join("\n"),
+    );
+
+  const scan = commandPath === "scan" || commandPath === "scan import";
+  if (supportsJsonOutput(commandPath) && commandPath !== "export") {
+    const output: Record<string, string> = {};
+    for (const { flag, desc } of Help.globalFlags(root, undefined, true)) {
+      if (flag.startsWith("--format")) {
+        output["--format <format>"] =
+          `${desc}. Choices: ${cliOutputFormats(dependencyReport, commandPath).join(", ")}.`;
+      } else if (flag.startsWith("--filter-output")) {
+        if (!scan) output[flag] = desc;
+      } else if (
+        root ||
+        flag === "--json" ||
+        flag === "--full-output" ||
+        (scan && flag.startsWith("--token-"))
+      ) {
+        output[flag === "--help" ? "-h, --help" : flag] = desc;
+      }
+    }
+    section(root ? "Global options" : "Output", output);
+  }
+  if (scan)
+    sections.push(
+      wrap(
+        "--no-json, --no-full-output and --no-token-count cancel the matching output switch. The last switch wins. --no-json leaves --format unchanged.",
+      ),
+    );
+  if (root) {
+    sections.push(
+      wrap(`Use ${CLI_NAME} <command> --help for options and examples.`),
+      "Docs: https://learn.chatgpt.com/docs/security/cli",
+    );
+  } else {
+    sections.push(
+      wrap(`See ${CLI_NAME} --help for shared help and agent options.`),
     );
   }
-  if (!command) {
-    paragraph(`Use ${CLI_NAME} <command> --help for options and examples.`);
-    sections.push("Docs: https://learn.chatgpt.com/docs/security/cli");
-  }
-  return `${sections.join("\n\n")}\n`;
+  return sections.join("\n\n") + "\n";
 }

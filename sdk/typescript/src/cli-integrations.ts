@@ -182,6 +182,7 @@ export function firstNonGlobal(
 
 type Commands = NonNullable<ReturnType<typeof Cli.toCommands.get>>;
 type CommandEntry = ReturnType<Commands["get"]>;
+type CommandGroup = Extract<CommandEntry, { _group: true }>;
 
 // Incur erases the specific Zod object types when it stores commands in the registry.
 export type CommandSchema = z.ZodObject<Record<string, z.ZodType>>;
@@ -194,16 +195,18 @@ export function selectCommand(
 ): {
   commandPath: string;
   selected: CommandEntry;
+  group: CommandGroup | undefined;
   selectedIndex: number;
-  unknownCommand: string | undefined;
+  unknownVerb: string | undefined;
   optionFields: Record<string, unknown> | undefined;
   dependencyReport: boolean;
 } {
   const command = argv[commandIndex];
   let commandPath = command ?? CLI_NAME;
   let selected = entry;
+  let group: CommandGroup | undefined;
   let selectedIndex = commandIndex;
-  let unknownCommand: string | undefined;
+  let unknownVerb: string | undefined;
   while (selected && "_group" in selected) {
     const nextIndex = firstNonGlobal(
       argv,
@@ -213,8 +216,8 @@ export function selectCommand(
     const token = argv[nextIndex];
     const next = token === undefined ? undefined : selected.commands.get(token);
     if (!next) {
-      if (selected !== entry && token && !token.startsWith("-"))
-        unknownCommand = commandPath + " " + token;
+      if (!selected.root) unknownVerb = token;
+      group = selected;
       selected = selected.root;
       break;
     }
@@ -235,8 +238,9 @@ export function selectCommand(
   return {
     commandPath,
     selected,
+    group,
     selectedIndex,
-    unknownCommand,
+    unknownVerb,
     optionFields,
     dependencyReport,
   };
@@ -484,15 +488,16 @@ export async function serveIntegration(
   output: Cli.serve.Options,
   command: string | undefined,
   literalArgs: readonly string[],
-): Promise<boolean> {
+): Promise<"served" | "text" | undefined> {
+  const llms = argv.includes("--llms") || argv.includes("--llms-full");
   const manifest =
-    (argv.includes("--llms") || argv.includes("--llms-full")) &&
+    llms &&
     !argv.some((arg) =>
       ["--help", "-h", "--version", "--schema"].includes(arg),
     );
   const group = command === "skill" ? "skills" : command;
   const integration = group === "mcp" || group === "skills";
-  if (!integration && !manifest && group !== "completions") return false;
+  if (!integration && !manifest && group !== "completions") return;
   if (group === "completions") {
     const [, shell, ...extra] = [
       ...parseArgs({
@@ -521,7 +526,7 @@ export async function serveIntegration(
         argv.filter((arg) => arg !== group && arg !== shell),
         output,
       );
-      return true;
+      return "served";
     }
     if (!manifest) {
       if (
@@ -529,10 +534,14 @@ export async function serveIntegration(
         !argv.some((arg) => INSPECTION_FLAGS.includes(arg))
       ) {
         output.stdout?.(completeCli(cli, cliOptions, parsed.data, []) + "\n");
-        return true;
+        return "text";
       }
       await cli.serve([...argv, ...literalArgs], output);
-      return true;
+      if (llms) return "served";
+      output.stdout?.(
+        "\nShell setup: https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/cli.md#shell-completions\n",
+      );
+      return "text";
     }
   }
   const { tokens, positionals, values } = parseArgs({
@@ -560,7 +569,7 @@ export async function serveIntegration(
       );
     if (verb && !Cli.toCommands.get(section)!.has(verb)) {
       await cli.serve([group, verb, "--help"], output);
-      return true;
+      return "served";
     }
   }
   if (manifest) {
@@ -577,9 +586,9 @@ export async function serveIntegration(
       ],
       output,
     );
-    return true;
+    return "served";
   }
-  if (!integration) return false;
+  if (!integration) return;
   if (!verb && !values["version"]) {
     const invalid = tokens.find(
       (token) =>
@@ -600,7 +609,7 @@ export async function serveIntegration(
         commands: children,
       }) + "\n",
     );
-    return true;
+    return "text";
   }
   // The public flag names a scope directly. Incur reserves --no-* for
   // negation; pass its schema's field name after Node tokenizes the CLI flag.
@@ -614,5 +623,5 @@ export async function serveIntegration(
   }
   args.splice(groupToken.index, 1);
   await section.serve(args, output);
-  return true;
+  return "served";
 }

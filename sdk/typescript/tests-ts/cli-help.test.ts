@@ -48,7 +48,10 @@ async function manifestCommands(...args: string[]) {
 }
 
 function option(helpText: string, flag: string): string {
-  const row = new RegExp(`^  (?:-\\w, )?${flag}(?: .*)?(?:\\n {3,}.*)*$`, "mu");
+  const row = new RegExp(
+    `^  (?:-\\w, )?${flag}(?:, -\\w)?(?: .*)?(?:\\n {3,}.*)*$`,
+    "mu",
+  );
   return (helpText.match(row)?.[0] ?? "").replace(/\s+/gu, " ");
 }
 
@@ -90,6 +93,20 @@ describe("CLI help", () => {
         }
       }
     }
+  });
+
+  test("leaves filtered command output that looks like help untouched", async () => {
+    const feedbackId =
+      "codex-security scan — Feedback\n\nUsage: custom text\n\nOptions:\n  --example  unchanged";
+    const deps = dependencies({ onWorkbench: () => ({ scans: [] }) });
+    deps.sendFeedback = async () => ({
+      feedbackId,
+      scanId: null,
+      includedLogs: false,
+    });
+    const args = ["feedback", "--reason", "test", "--filter-output=feedbackId"];
+    const { stdout } = await expectCliExit(0, args, deps);
+    expect(stdout).toBe(feedbackId + "\n");
   });
 
   test("patch run exposes resumable steps alongside ordinary patching", async () => {
@@ -479,6 +496,9 @@ describe("CLI help", () => {
       ["bogus", "--llms-full"],
       ["scans", "--json", "bogus", "--llms"],
       ["mcp", "bogus", "--llms-full"],
+      ["mcp", "bogus", "--help"],
+      ["skill", "bogus", "-h"],
+      ["patch", "run", "--bad", "--help"],
       ["info", "extra", "--help"],
       ["info", "extra", "--schema"],
       ["info", "extra", "--llms"],
@@ -526,6 +546,7 @@ describe("CLI help", () => {
     { command: [], expected: "Usage: codex-security" },
     { command: ["skills"], expected: "Usage: codex-security skills" },
     { command: ["import"], expected: "Usage: codex-security import" },
+    { command: ["patch", "run"], expected: "Usage: codex-security patch run" },
     { command: ["completions", "zsh"], expected: "#compdef" },
   ])(
     "serializes the text from $command as JSON",
@@ -537,6 +558,17 @@ describe("CLI help", () => {
       );
     },
   );
+
+  test("keeps manifest precedence and format errors on the framework path", async () => {
+    const commands = await manifestCommands("--help", "--llms", "--json");
+    expect(commands.map(({ name }) => name)).toContain("scan");
+    const { stderr } = await expectCliExit(
+      2,
+      ["info", "--help", "--format=invalid"],
+      dependencies(),
+    );
+    expect(stderr).toContain("Invalid format");
+  });
 
   test("generated completion scripts preserve file fallback", async () => {
     const fish = await commandOutput(["completions", "fish"]);
@@ -784,6 +816,7 @@ describe("CLI help", () => {
       expect(login).toMatch(/^    codex-security login$/mu);
       const scan = await help(["scan", "--help"], columns);
       expect(scan).toMatch(/^  codex-security scan \.(?:\s+#.*)?$/mu);
+      expect(scan).toContain(`"model_reasoning_effort='high'"`);
       const root = await help(["--help"], columns);
       for (const text of [root, login, scan]) {
         expect(text).not.toMatch(/\u001b\[/u);
