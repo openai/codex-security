@@ -1,3 +1,4 @@
+import { hash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   mkdir,
@@ -296,6 +297,8 @@ const nativeResolverOutput =
       second: { version: "3.0.0" },
     },
   }) + "\n";
+
+const graphDigest = hash("sha256", nativeResolverOutput);
 
 function calculationEvents(
   result: unknown = { depthCounts: [2, 1] },
@@ -989,9 +992,11 @@ describe("CodexSecurity dependency scan API", () => {
     expect(prompt).not.toContain("This exhaustive scan authorizes");
 
     environment["CODEX_SECURITY_DEPENDENCY_ARTIFACT_SCAN"] = "1";
-    await expect(client.run(repository, { target })).rejects.toThrow(
-      "prompt captured",
-    );
+    const scanPrompt = "Check the install hook.";
+    await expect(
+      client.run(repository, { target, scanPrompt }),
+    ).rejects.toThrow("prompt captured");
+    expect(prompt).toContain(scanPrompt);
     expect(prompt).toContain("$codex-security:security-diff-scan");
     expect(prompt).not.toContain("$codex-security:dependency-update-scan");
     expect(prompt).toContain("This is a published dependency artifact scan");
@@ -1313,6 +1318,7 @@ describe("CodexSecurity dependency scan API", () => {
           target: normalizedTarget,
           targetRevision: "deadbeef",
           snapshotDigest: null,
+          graphDigest,
           depthCounts: [2, 1],
         });
         const configuration = harness.runtimeConfigs[0];
@@ -1449,6 +1455,7 @@ describe("CodexSecurity dependency scan API", () => {
           target: { kind: "paths", paths: ["src", "package.json", "src"] },
           targetRevision: "deadbeef",
           snapshotDigest: null,
+          graphDigest,
           depthCounts: [2, 1],
         }),
       );
@@ -1702,6 +1709,7 @@ describe("CodexSecurity dependency scan API", () => {
           },
           targetRevision,
           snapshotDigest,
+          graphDigest,
           depthCounts: [2, 1],
         }),
       );
@@ -1772,6 +1780,7 @@ describe("CodexSecurity dependency scan API", () => {
             target: preflight.target,
             targetRevision: "deadbeef",
             snapshotDigest: null,
+            graphDigest,
             depthCounts: [2, 1],
           }),
         );
@@ -1824,6 +1833,7 @@ describe("CodexSecurity dependency scan API", () => {
       "different snapshot",
       "different diff base",
       "different diff head",
+      "changed graph",
       "missing graph",
       "missing sidecar",
     ])("warns and resolves normally for %s", async (mismatch) => {
@@ -1845,6 +1855,7 @@ describe("CodexSecurity dependency scan API", () => {
         target: { ...preflight.target, paths: [...preflight.target.paths] },
         targetRevision: "deadbeef",
         snapshotDigest: null as string | null,
+        graphDigest,
         depthCounts: [2, 1],
       };
       if (mismatch === "different repository")
@@ -1859,7 +1870,10 @@ describe("CodexSecurity dependency scan API", () => {
       if (mismatch === "different diff head")
         setup.target.head = "previous-head";
       if (mismatch !== "missing graph")
-        await writeFile(saved, nativeResolverOutput);
+        await writeFile(
+          saved,
+          mismatch === "changed graph" ? "{}" : nativeResolverOutput,
+        );
       if (mismatch !== "missing sidecar")
         await writeFile(`${saved}.setup.json`, JSON.stringify(setup));
       const warnings: string[] = [];
