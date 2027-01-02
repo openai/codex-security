@@ -1,14 +1,14 @@
-export function textEncoding(bytes: Uint8Array) {
-  const [first, second] = bytes;
-  if (first === 0xff && second === 0xfe) return "utf-16le";
-  if (first === 0xfe && second === 0xff) return "utf-16be";
-  return "utf-8";
-}
+export const bomEncoding = (data: Uint8Array) =>
+  data[0] === 0xff && data[1] === 0xfe
+    ? "utf-16le"
+    : data[0] === 0xfe && data[1] === 0xff
+      ? "utf-16be"
+      : "utf-8";
 
-// Only XML can signal its byte order with the opening '<' code unit.
+// XML can also signal its byte order with the opening '<' code unit.
 export function xmlEncoding(bytes: Uint8Array) {
   const [first, second] = bytes;
   if (first === 0x3c && second === 0) return "utf-16le";
   if (first === 0 && second === 0x3c) return "utf-16be";
-  return textEncoding(bytes);
+  return bomEncoding(bytes);
 }

@@ -33,7 +33,7 @@ import {
   nullIfMissingFile,
 } from "./targets.js";
 import { isWindowsUnsafePathComponent } from "./windows-path.js";
-import { textEncoding, xmlEncoding } from "./xml-encoding.js";
+import { bomEncoding, xmlEncoding } from "./xml-encoding.js";
 
 const DOCUMENT_EXTENSIONS = new Set([
   ".md",
@@ -299,7 +299,7 @@ async function isAppleDouble(path: string): Promise<boolean> {
 function decodeText(
   path: string,
   bytes: Uint8Array,
-  encoding = textEncoding(bytes),
+  encoding = bomEncoding(bytes),
 ) {
   const binary = `Knowledge base document contains binary data: ${path}`;
   if (encoding === "utf-8" && bytes.includes(0)) throw new Error(binary);

@@ -1010,8 +1010,9 @@ Use the separate `suggest-owners` command for explicit owner-only jobs.
 Repeat `--knowledge-base PATH` for context: text files (including JSON and
 SARIF), PDF, DOCX, or directories. Save text as UTF-8 or as UTF-16 with a byte
 order mark, as Windows PowerShell 5.1 does with `>`.
-Directory traversal skips other binary files. Selecting an unsupported binary
-file directly fails. Supplying `--knowledge-base`
+Directories skip binary files with unrecognized extensions. An unsupported binary
+file fails the scan if selected directly or named like a text document (e.g. `notes.txt`).
+Supplying `--knowledge-base`
 replaces the configured context list. CLI context, prompt, and output paths resolve
 from the invocation directory. Bulk scans share this context with every repository.
 Select external documents directly. Links in a checkout
