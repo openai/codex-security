@@ -36,7 +36,7 @@ import {
   normalizeExcludedPaths,
   normalizeScanScope,
 } from "../src/targets.js";
-import { git, trackLfsPointers } from "./git-fixture.js";
+import { git, gitFixtureEnv, trackLfsPointers } from "./git-fixture.js";
 import { readJsonLines } from "./support/json.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
@@ -95,15 +95,19 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
   },
 );
 
-test("a denied listing can reuse a verified selection with different case", async () => {
+test("a denied listing reuses another spelling only for the same selection", async () => {
   const root = await temporaryDirectory();
   await writeFile(join(root, "File.ts"), "");
-  if (!existsSync(join(root, "file.ts"))) return;
+  const alias = existsSync(join(root, "file.ts"));
+  if (!alias)
+    await writeFile(join(root, "file.ts"), "different", { flag: "wx" });
   using _listing = spyOn(fsPromises, "readdir").mockRejectedValue(
     Object.assign(new Error("permission denied"), { code: "EACCES" }),
   );
   const scope = await normalizeScanScope(root, ["File.ts"], ["file.ts"]);
-  expect(scope.excludePaths).toEqual(["file.ts", "File.ts"]);
+  expect(scope.excludePaths).toEqual(
+    alias ? ["file.ts", "File.ts"] : ["file.ts"],
+  );
 });
 
 describe("abortable", () => {
@@ -481,25 +485,6 @@ describe("scan target normalization", () => {
     });
   });
 
-  test("binds ref and working-tree targets to commit IDs", async () => {
-    const repo = await repository();
-    const revision = git(repo, "rev-parse", "HEAD");
-    const refs = await normalizeTarget(repo, DiffTarget.refs({ base: "HEAD" }));
-    expect(refs).toMatchObject({
-      kind: "refs",
-      base: revision,
-      head: revision,
-      baseRef: "HEAD",
-      headRef: "HEAD",
-    });
-    const worktree = await normalizeTarget(repo, DiffTarget.workingTree());
-    expect(worktree).toMatchObject({
-      kind: "working_tree",
-      base: revision,
-      head: revision,
-    });
-  });
-
   test("preserves user Git settings while removing repository overrides", async () => {
     const repo = await repository();
     const root = join(repo, "..");
@@ -555,6 +540,8 @@ describe("scan target normalization", () => {
       kind: "refs",
       base: parent,
       head: revision,
+      baseRef: "HEAD^",
+      headRef: "HEAD",
     });
     const events = await readJsonLines<{ param?: string; value?: string }>(
       trace,
@@ -866,7 +853,7 @@ describe("scan target normalization", () => {
     }
   });
 
-  test("keeps the requested base and head when refs diverge", async () => {
+  test("binds divergent refs and the default working tree at the checkout root", async () => {
     const repo = await repository();
     git(repo, "checkout", "-b", "feature");
     git(repo, "commit", "--allow-empty", "-m", "feature");
@@ -887,10 +874,15 @@ describe("scan target normalization", () => {
       baseRef: "main",
       headRef: "feature",
     });
-  });
-
-  test("requires the Git worktree root", async () => {
-    const repo = await repository();
+    expect(await normalizeTarget(repo, DiffTarget.workingTree())).toMatchObject(
+      {
+        kind: "working_tree",
+        base,
+        head: base,
+        baseRef: "HEAD",
+        headRef: "HEAD",
+      },
+    );
     await expect(
       normalizeTarget(join(repo, "src"), DiffTarget.refs({ base: "HEAD" })),
     ).rejects.toThrow("Git worktree root");
@@ -918,7 +910,7 @@ describe("scan target normalization", () => {
       Object.assign(refs, { kind: "typo", head: undefined }),
     ).toThrow();
 
-    const repo = await repository();
+    const repo = await temporaryDirectory();
     const forged = (kind: string, base: unknown, head: unknown): DiffTarget =>
       Object.assign(Object.create(DiffTarget.prototype), { kind, base, head });
     await expect(
@@ -959,7 +951,7 @@ describe("scan target normalization", () => {
   });
 
   test("honors cancellation before repository and Git validation", async () => {
-    const repo = await repository();
+    const repo = join(await temporaryDirectory(), "missing");
     const controller = new AbortController();
     const reason = new DOMException("canceled", "AbortError");
     controller.abort(reason);
@@ -1058,7 +1050,7 @@ test("invalid diff refs retain the Git diagnostic", async () => {
       "--end-of-options",
       "missing-fixture-ref^{commit}",
     ],
-    { encoding: "utf8" },
+    { encoding: "utf8", env: gitFixtureEnv() },
   );
   expect(original.status).not.toBe(0);
   expect(original.stderr.trim()).not.toBe("");
@@ -1108,9 +1100,9 @@ test("nested checkouts include outer worktrees past an empty Git marker", async 
   const outer = await realpath(await temporaryDirectory());
   const middle = join(outer, "placeholder");
   const inner = join(middle, "inner");
-  execFileSync("git", ["init", "-q", outer]);
+  git(outer, "init", "-q");
   await mkdir(join(middle, ".git"), { recursive: true });
-  execFileSync("git", ["init", "-q", inner]);
+  git(outer, "init", "-q", inner);
   expect((await enclosingGitWorktreeRoots(inner)).slice(0, 2)).toEqual([
     inner,
     outer,
