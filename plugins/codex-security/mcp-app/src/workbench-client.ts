@@ -1,6 +1,5 @@
 import {
-  commands,
-  isCommand,
+  workbenchTimeout,
   type PayloadCommand,
 } from "./workbench/cli-options.js";
 import { execFile } from "node:child_process";
@@ -125,13 +124,6 @@ function exitMessage(error: unknown, command: string, timeout: number) {
     return `${operation} was terminated by signal ${error.signal}.`;
   if (typeof error.code === "number")
     return `${operation} exited with code ${error.code}.`;
-}
-
-function workbenchTimeout(command: string, returnsContext: boolean): number {
-  const contextHandoff = command === "mark-handoff-delivered" && returnsContext;
-  const longRunningCommand =
-    isCommand(command) && commands[command].longRunning;
-  return contextHandoff || longRunningCommand ? 300_000 : 30_000;
 }
 
 async function executeWorkbench(

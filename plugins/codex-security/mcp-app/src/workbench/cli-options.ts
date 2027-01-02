@@ -5,7 +5,7 @@ import { remediationAction, remediationState } from "./remediation-options.ts";
 import { phaseSchema, phaseProgressUnitSchema } from "./progress-phases.ts";
 
 type Rules = {
-  longRunning?: boolean;
+  timeoutMs?: number;
   description?: string;
   choices?: Record<string, readonly string[]>;
   exclusive?: [string, boolean][];
@@ -19,8 +19,10 @@ function command(required = "", optional = "", rules: Rules = {}) {
   return { ...rules, required: names, options: [...names, ...words(optional)] };
 }
 
+const longTimeoutMs = 300_000;
+
 function longCommand(...args: Parameters<typeof command>) {
-  return { ...command(...args), longRunning: true };
+  return { ...command(...args), timeoutMs: longTimeoutMs };
 }
 
 function inGroup<T extends object>(group: T) {
@@ -51,10 +53,11 @@ const scanStarts = {
       exclusive: [userContext],
     },
   ),
-  "start-headless-standard-scan": longCommand(
+  // Registration hashes the working tree twice before writing the scan.
+  "start-headless-standard-scan": command(
     "thread-id target-path scope",
     "target-summary join-only validation-project-json user-context user-context-stdin scan-root model reasoning-effort",
-    { exclusive: [userContext] },
+    { exclusive: [userContext], timeoutMs: 600_000 },
   ),
 };
 export type ScanStartName = keyof typeof scanStarts;
@@ -89,7 +92,7 @@ const findingActions = {
       },
     },
   ),
-  "request-finding-remediation": { ...remediation, longRunning: true },
+  "request-finding-remediation": { ...remediation, timeoutMs: longTimeoutMs },
   "request-finding-remediation-action": longCommand(
     "occurrence-id request-id expected-version action action-token",
     "",
@@ -310,6 +313,13 @@ export const isCommand = inGroup(commands);
 export const workbenchHelpers = Object.keys(commands).filter(
   (name) => !cliOnly.some((cli) => cli === name),
 );
+
+export function workbenchTimeout(command: string, returnsContext: boolean) {
+  if (command === "mark-handoff-delivered" && returnsContext)
+    return longTimeoutMs;
+  const timeout = isCommand(command) ? commands[command].timeoutMs : undefined;
+  return timeout ?? 30_000;
+}
 
 export function payloadKey(name: string) {
   return name.replace(/-([a-z])/gu, (_, letter: string) =>

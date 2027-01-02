@@ -37,9 +37,12 @@ test("workbench timeouts retain diagnostics and other process errors pass throug
     syncBuiltinESMExports();
   });
   syncBuiltinESMExports();
-  const { runWorkbench } = await importSource("src/workbench-client.ts", {
-    define: { __dirname: JSON.stringify(import.meta.dirname) },
-  });
+  const { runWorkbench, savedScanCommand } = await importSource(
+    "src/workbench-client.ts",
+    {
+      define: { __dirname: JSON.stringify(import.meta.dirname) },
+    },
+  );
 
   const publication = [
     ["cancel-scan"],
@@ -58,6 +61,18 @@ test("workbench timeouts retain diagnostics and other process errors pass throug
       cause: failure,
     });
     assert.equal(timeout, 300_000, args.join(" "));
+  }
+  const headless = "start-headless-standard-scan";
+  for (const launch of [
+    () => savedScanCommand(headless, { targetPath: "/fixture" }),
+    () => runWorkbench([headless, "--target-path", "/fixture"]),
+  ]) {
+    await assert.rejects(launch(), {
+      message:
+        /start-headless-standard-scan.*timed out.*600.*helper diagnostic/,
+      cause: failure,
+    });
+    assert.equal(timeout, 600_000);
   }
   for (const name of ["inspect-target", "mark-handoff-delivered"]) {
     await assert.rejects(runWorkbench([name]), /timed out.*30 /);
