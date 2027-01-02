@@ -72,41 +72,32 @@ export function hasTriageJson(text: string) {
       // Ignore quoted prose that is not a JSON field.
     }
   }
-  for (const { start, end } of objectSpans(text)) {
-    try {
-      const result = JSON.parse(text.slice(start, end));
-      if (
-        !("schema_version" in result) &&
-        Array.isArray(result.findings) &&
-        (result.findings.length === 0 ||
-          result.findings.some(
-            (finding: { message?: unknown } | null) =>
-              typeof finding?.message !== "string",
-          ))
-      )
-        return true;
-    } catch {
-      // Keep prose and incomplete JSON out of the findings-envelope check.
+  let depth = 0;
+  let start = 0;
+  for (const match of text.matchAll(
+    /\\["'\\]|"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'|[{}]/g,
+  )) {
+    if (match[0] === "{") {
+      if (depth++ === 0) start = match.index;
+    } else if (match[0] === "}" && depth > 0 && --depth === 0) {
+      try {
+        const result = JSON.parse(text.slice(start, match.index + 1));
+        if (
+          !("schema_version" in result) &&
+          Array.isArray(result.findings) &&
+          (result.findings.length === 0 ||
+            result.findings.some(
+              (finding: { message?: unknown } | null) =>
+                typeof finding?.message !== "string",
+            ))
+        )
+          return true;
+      } catch {
+        // Keep prose and incomplete JSON out of the findings-envelope check.
+      }
     }
   }
   return false;
-}
-
-function* objectSpans(text: string, standalone = false) {
-  const starts: number[] = [];
-  // Unmatched braces or quotes in prose must not hide a later verdict.
-  const tokens = standalone
-    ? /\\["'\\]|"(?:\\.|[^"\\\r\n])*"|(?<!\w)'(?:\\.|[^'\\\r\n])*'|[{}]/g
-    : /\\["'\\]|"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'|[{}]/g;
-  for (const match of text.matchAll(tokens)) {
-    if (match[0] === "{") {
-      starts.push(match.index);
-    } else if (match[0] === "}") {
-      const start = starts.pop();
-      if (start !== undefined && (standalone || !starts.length))
-        yield { start, end: match.index + 1 };
-    }
-  }
 }
 
 export function parseExpected(
@@ -129,23 +120,39 @@ function parseTriageJson(candidate: string) {
   }
 }
 
-function atLineBoundary(text: string, index: number, step: -1 | 1) {
-  // Stop at the next non-space instead of rescanning a compact JSON line.
-  while (index >= 0 && index < text.length && text[index] !== "\n") {
-    if (/\S/.test(text[index])) return false;
-    index += step;
-  }
-  return true;
-}
-
+// An unfenced result can invalidate a fenced answer, but prose around a
+// single JSON object does not make it a valid SastBench answer by itself.
 function hasStandaloneResult(text: string) {
-  for (const { start, end } of objectSpans(text, true)) {
-    if (
-      atLineBoundary(text, start - 1, -1) &&
-      atLineBoundary(text, end, 1) &&
-      parseTriageJson(text.slice(start, end))
-    )
-      return true;
+  const objects: { start: number; possibleResult: boolean }[] = [];
+  // Scan strings one line at a time. An unfinished quote or brace in prose
+  // must not hide a later object occupying whole lines.
+  for (const line of text.matchAll(/[^\r\n]+/g)) {
+    const content = line[0].trim();
+    for (const match of content.matchAll(/\\["\\]|"(?:\\.|[^"\\])*"|[{}]/g)) {
+      const token = match[0];
+      if (token === "{") {
+        objects.push({
+          start: match.index === 0 ? line.index : -1,
+          possibleResult: false,
+        });
+      } else if (token === "}") {
+        const object = objects.pop();
+        if (
+          object?.possibleResult &&
+          object.start >= 0 &&
+          match.index === content.length - 1 &&
+          parseTriageJson(
+            text.slice(object.start, line.index + line[0].length).trim(),
+          )
+        )
+          return true;
+      } else if (token === '"schema_version"' || token.includes("\\u")) {
+        // Don't reparse every parent of a nested example. Escaped keys
+        // still need JSON.parse to decide whether this is a result.
+        const object = objects.at(-1);
+        if (object) object.possibleResult = true;
+      }
+    }
   }
   return false;
 }
@@ -159,41 +166,34 @@ export function extractTriageResult(
   const plain = parseTriageJson(text);
   if (plain) return plain;
   let selected: ReturnType<typeof parseTriageJson>;
-  let fenceStart = -1;
+  let start = 0;
   let fenceLength = 0;
-  let outsideStart = 0;
   let extraResult = false;
   for (const match of text.matchAll(/^[\t ]*(`{3,})([^\r\n]*)\r?$/gm)) {
-    if (fenceStart < 0) {
-      if (
-        requireSingle &&
-        hasStandaloneResult(text.slice(outsideStart, match.index))
-      ) {
-        extraResult = true;
-      }
+    if (!fenceLength) {
+      if (requireSingle)
+        extraResult ||= hasStandaloneResult(text.slice(start, match.index));
       fenceLength = match[1].length;
-      fenceStart = match.index + match[0].length;
-    } else if (match[1].length >= fenceLength && /^[\t ]*$/.test(match[2])) {
-      const parsed = parseTriageJson(text.slice(fenceStart, match.index));
+    } else {
+      // Other graders retain their exact three-backtick closing rule.
+      const closes = requireSingle
+        ? match[1].length >= fenceLength
+        : match[1].length === 3;
+      if (!closes || !/^[\t ]*$/.test(match[2])) continue;
+      const parsed = parseTriageJson(text.slice(start, match.index));
       if (parsed) {
         if (!requireSingle) return parsed;
-        if (selected) {
-          throw new Error("Invalid triage result: multiple result blocks");
-        }
+        if (selected) extraResult = true;
         selected = parsed;
+        if (extraResult) break;
       }
-      fenceStart = -1;
-      outsideStart = match.index + match[0].length;
+      fenceLength = 0;
     }
+    start = match.index + match[0].length;
   }
-  if (selected) {
-    if (
-      extraResult ||
-      (fenceStart < 0 && hasStandaloneResult(text.slice(outsideStart)))
-    ) {
-      throw new Error("Invalid triage result: multiple result blocks");
-    }
-    return selected;
+  if (!selected) throw new Error(failureMessage);
+  if (extraResult || (!fenceLength && hasStandaloneResult(text.slice(start)))) {
+    throw new Error("Invalid triage result: multiple result blocks");
   }
-  throw new Error(failureMessage);
+  return selected;
 }
