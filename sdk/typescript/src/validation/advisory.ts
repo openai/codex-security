@@ -944,27 +944,20 @@ function githubRange(
   const compare = releaseComparator(ecosystem, semver);
   if (!compare) return;
   const boundary = (v: string) => (semver ? semverBoundary(v) : v);
+  // Each alternative must agree with the same reported fix.
+  const release = patched?.trim().match(/^(?:>=\s*)?([^\s,<>=|*]+)$/u)?.[1];
+  const fix = release ? compare(version, boundary(release)) : undefined;
   const checkFix = (affected: boolean) => {
     if (!patched) return affected;
-    // Do not clear the gap before a fix or mark a reported fix vulnerable.
-    const release = /^(?:>=\s*)?([^\s,<>=|*]+)$/u.exec(patched.trim())?.[1];
-    if (!release) return;
-    const fix = compare(version, boundary(release));
     if (fix === undefined || (affected ? fix >= 0 : fix < 0)) return;
     return affected;
   };
 
   if (ecosystem === "npm") {
-    const current = semverValid(version);
     const intervals = githubNpmIntervals(range);
-    if (!current || !intervals) return;
-    if (intervals.some((interval) => interval.test(current)))
-      return checkFix(true);
-
-    // A release below all alternatives is unaffected. Above an interval,
-    // it may be in the gap before the first fix.
-    let pastEnd = false;
-    for (const interval of intervals) {
+    if (!intervals || !semverValid(version)) return;
+    function match(interval: SemVerRange) {
+      if (interval.test(version)) return checkFix(true);
       // Test the first possible release. Strict bounds can leave no version
       // between them, e.g. >1.2.0 and <1.2.1-0 when prereleases count.
       let first = "0.0.0-0";
@@ -977,9 +970,10 @@ function githubRange(
             : semverInc(first, "prepatch")!;
       }
       if (!interval.test(first)) return;
-      pastEnd ||= semverCompare(current, first) > 0;
+      // Only releases past the interval can be in the gap before the fix.
+      return semverCompare(version, first) < 0 ? false : checkFix(false);
     }
-    return pastEnd ? checkFix(false) : false;
+    return anyAffected(intervals.map(match));
   }
 
   // Other GitHub ranges describe a single interval.
