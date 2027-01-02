@@ -11,7 +11,8 @@ import {
 } from "node:path";
 import { openScanReadRoot } from "../scan-read-root";
 import { checkedPath } from "./deep-workers";
-import { previousSibling } from "./scan-archive";
+import { archiveSource } from "../scan-archive-path";
+import { rebaseArchivePath } from "./scan-archive";
 
 // Older archive rows can still name the directory now owned by another scan.
 // Relocate the saved paths lexically, even if the archived file is missing.
@@ -20,9 +21,8 @@ export function archivedPath(dir: string, path: string | null): string | null;
 export function archivedPath(dir: string, path: string | null) {
   if (!path || !basename(dir).includes(".previous-") || resolve(path) !== path)
     return path;
-  const parent = dirname(dir);
-  const [name, ...parts] = relative(parent, path).split(sep);
-  return previousSibling(join(parent, name), dir) ? join(dir, ...parts) : path;
+  const original = archiveSource(dir, path);
+  return original ? (rebaseArchivePath(original, dir, path) ?? path) : path;
 }
 
 export function discoveryArtifacts(dir: string, required: boolean) {

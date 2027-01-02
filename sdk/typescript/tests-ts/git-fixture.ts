@@ -1,17 +1,14 @@
 import { hash } from "node:crypto";
-import { gitText, writeSource } from "./support/shell.js";
+import {
+  fixtureGit,
+  gitFixtureEnv,
+} from "../../../plugins/codex-security/mcp-app/tests/support/git-fixture.mjs";
+import { writeSource } from "./support/shell.js";
+
+export { gitFixtureEnv };
 
 export function git(repository: string, ...args: string[]): string {
-  return gitText(
-    [
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=fixture@example.com",
-      ...args,
-    ],
-    { cwd: repository },
-  ).trim();
+  return fixtureGit(repository, args);
 }
 
 export function initGitFixture(

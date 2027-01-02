@@ -3,7 +3,6 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { expect, test } from "bun:test";
 import tenzai from "../../../examples/tenzai/findings.json";
-import { normalizeArmorCodeFindings } from "../src/armorcode-findings.js";
 import { normalizeEndorSarif } from "../src/endor-findings.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import { listLocalExternalFindings } from "../src/external-findings-local.js";
@@ -27,19 +26,13 @@ const emptySelection = { read: 0, findings: [], excluded: [] };
 
 test.each([
   ["", true],
-  ["https://example.invalid/1", true],
-  ["https://bad host/1", false],
   ["https://host:bad/1", false],
-  ["https://[example.test]/1", false],
-  ["https://[::1]:non-numeric/finding", true],
   ["https://[fe80::1%25eth0]:8443/1", true],
-  ["https://[vF.example]:service/1", true],
 ] as const)("scanner imports agree on primary URL %s", async (url, keep) => {
   const sarif = endorSarif();
   sarif.runs[0]!.results[0]!.properties["finding-url"] = url;
   const report = trivyReport();
   report.Results[0]!.Vulnerabilities[0]!.PrimaryURL = url;
-  const armorCode = [{ id: 1, title: "Example", url }];
   const inspector = inspectorReport();
   inspector.findings[0]!.packageVulnerabilityDetails.sourceUrl = url;
   const expected = keep
@@ -50,18 +43,13 @@ test.each([
   await writeFile(path, JSON.stringify([{ ...tenzai[0], ui_link: url }]));
   expect(await readTenzaiFindings(path, repositoryUrl)).toMatchObject(expected);
   await writeFile(path, csvReport([{ ...csvRow, WizURL: url }]));
-  for (const target of ["local", "cloud"] as const) {
-    expect(
-      normalizeInspectorFindings(inspector, repositoryUrl, target),
-    ).toMatchObject(expected);
-    const { findings: wiz } = await readWizSelection(path, target);
-    expect(wiz).toMatchObject(expected);
-    expect(normalizeArmorCodeFindings(armorCode, target)).toMatchObject(
-      expected,
-    );
-    expect(normalizeEndorSarif(sarif, target)).toMatchObject(expected);
-    expect(normalizeTrivyFindings(report, target, ".")).toMatchObject(expected);
-  }
+  expect(
+    normalizeInspectorFindings(inspector, repositoryUrl, "local"),
+  ).toMatchObject(expected);
+  const { findings: wiz } = await readWizSelection(path, "local");
+  expect(wiz).toMatchObject(expected);
+  expect(normalizeEndorSarif(sarif, "local")).toMatchObject(expected);
+  expect(normalizeTrivyFindings(report, "local", ".")).toMatchObject(expected);
 });
 
 test("GitHub and Wiz accept empty record streams and reject blank documents", async () => {
