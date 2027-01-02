@@ -327,6 +327,28 @@ function runInNode(entrypoint: string, script: string, heapMiB = 64) {
   );
 }
 
+test("Trivy releases each manifest's package index before reading the next", () => {
+  const result = runInNode(
+    "trivy-findings",
+    `
+    const report = ${JSON.stringify(trivyReport())};
+    const [manifest] = report.Results;
+    const Packages = Array.from({length: 2000}, (_, i) => ({
+      ID: "pkg@" + i, Name: "pkg", Version: String(i),
+    }));
+    Packages.push(manifest.Packages[0]);
+    report.Results = Array.from({length: 120}, (_, i) => ({
+      ...manifest, Target: "apps/" + i + "/package-lock.json", Packages,
+    }));
+    const {findings, excluded} = module.exports.normalizeTrivyFindings(report, "local", ".");
+    process.stdout.write(JSON.stringify([
+      findings.length, excluded.length, findings.every(row => row.evidence.locations[0].line === 12),
+    ]));
+    `,
+  );
+  expect(JSON.parse(result)).toEqual([120, 0, true]);
+});
+
 test("Cloud excludes an oversized Trivy package shared by 200 advisories in a 64 MiB Node heap", () => {
   const result = runInNode(
     "trivy-findings",

@@ -358,15 +358,14 @@ function agreesWhenPresent(detected: unknown, inventoried: unknown): boolean {
   return !text(detected) || !text(inventoried) || detected === inventoried;
 }
 
-interface Entry {
+interface ResultContext {
   result: { Target?: string; Type: string; Class: string };
   packages: PackageIndex;
-  value: unknown;
+  inventory: Map<NativeRecord, PackageProjection>;
 }
 
-function occurrence(entry: Entry | string, root: string) {
-  if (typeof entry === "string") throw new Error(entry);
-  const vulnerability = record(entry.value, "Trivy vulnerability");
+function occurrence(entry: ResultContext, value: unknown, root: string) {
+  const vulnerability = record(value, "Trivy vulnerability");
   const { Target, Type } = entry.result;
   const advisory = requiredText(
     vulnerability["VulnerabilityID"],
@@ -480,98 +479,6 @@ function retainMatch(
   group.rows.set(rank, evidence);
 }
 
-function groupVersions(
-  entries: (Entry | string)[],
-  root: string,
-  project: (
-    row: ReturnType<typeof occurrence>,
-    group: VersionGroup,
-    inventory: Map<NativeRecord, PackageProjection>,
-  ) => void,
-  target: ExternalImportTarget,
-  report: NativeRecord,
-): ExternalFindings {
-  const output: ExternalFindings = {
-    read: entries.length,
-    findings: [],
-    excluded: [],
-  };
-  const groups = new Map<string, VersionGroup>();
-  // A result's advisories all read the same inventory. Keep one projection
-  // per package here so rejected groups retain only their input positions.
-  const inventory = new Map<NativeRecord, PackageProjection>();
-  const projected = new Set<string>();
-  let result: Entry["result"] | undefined;
-  for (const [index, entry] of entries.entries()) {
-    let id: string | null = null;
-    try {
-      const row = occurrence(entry, root);
-      id = row.id;
-      if (result !== row.result) {
-        result = row.result;
-        inventory.clear();
-        projected.clear();
-      }
-      const group: VersionGroup = groups.get(id) ?? {
-        rows: new Map(),
-        positions: [],
-        nativeBytes: 0,
-      };
-      // Validate before comparing JSON so malformed values such as Infinity
-      // cannot masquerade as a previously accepted null.
-      const native = structuredClone(row.vulnerability);
-      validateExternalEvidenceJson(native, "local");
-      const key = canonicalDigest(native);
-      if (!projected.has(key)) {
-        project({ ...row, vulnerability: native }, group, inventory);
-        projected.add(key);
-        groups.set(id, group);
-      }
-      group.positions.push(index + 1);
-    } catch (error) {
-      output.excluded.push({
-        position: index + 1,
-        source_finding_id: id,
-        reason: exclusionReason(error),
-      });
-    }
-  }
-  inventory.clear();
-  const trivySourceIds = Array<string | null>(entries.length).fill(null);
-  for (const [id, { rows, positions, error }] of groups) {
-    try {
-      if (error) throw error;
-      const ordered = [...rows.keys()].sort().map((key) => rows.get(key)!);
-      rows.clear();
-      const evidence =
-        ordered.length === 1
-          ? ordered[0]!
-          : combineVersions(
-              ordered,
-              target === "cloud" ? cloudLocationLimit : Infinity,
-            );
-      if (target === "cloud" || ordered.length > 1)
-        validateExternalEvidence(evidence, target);
-      // Give callers independently editable findings after checking limits.
-      output.findings.push({
-        source_finding_id: id,
-        evidence: structuredClone(evidence),
-      });
-      for (const position of positions) trivySourceIds[position - 1] = id;
-    } catch (error) {
-      const reason = exclusionReason(error);
-      for (const position of positions)
-        output.excluded.push({ position, source_finding_id: id, reason });
-    }
-  }
-  output.excluded.sort((left, right) => left.position - right.position);
-  if (!output.findings.length) output.report = report;
-  else if (output.findings.length + output.excluded.length < output.read) {
-    output.report = { ...report, trivySourceIds };
-  }
-  return output;
-}
-
 function distinct<T>(values: T[]): T[] {
   return [
     ...new Map(values.map((value) => [canonicalJson(value), value])).values(),
@@ -638,11 +545,20 @@ export function normalizeTrivyFindings(
   // whose declarations still have to agree with the destination at import.
   const root = resolveScanRoot(scanRoot, matchingTrivyRemotes(urls));
 
-  const entries: (Entry | string)[] = [];
-  for (const group of array(document["Results"] ?? [], "Trivy Results")) {
-    const result = record(group, "Trivy result");
+  const output: ExternalFindings = { read: 0, findings: [], excluded: [] };
+  const groups = new Map<string, VersionGroup>();
+  function unsupported(reason: string) {
+    output.excluded.push({
+      position: ++output.read,
+      source_finding_id: null,
+      reason,
+    });
+  }
+
+  for (const item of array(document["Results"] ?? [], "Trivy Results")) {
+    const result = record(item, "Trivy result");
     if (result["Class"] !== "lang-pkgs") {
-      entries.push(
+      unsupported(
         `Unsupported Trivy result class: ${text(result["Class"]) ?? "(missing)"}. Only lang-pkgs vulnerabilities are imported.`,
       );
       continue;
@@ -656,7 +572,7 @@ export function normalizeTrivyFindings(
       "ExperimentalModifiedFindings",
     ])
       if (array(result[field] ?? [], `Trivy ${field}`).length)
-        entries.push(`Unsupported Trivy ${field} in lang-pkgs result.`);
+        unsupported(`Unsupported Trivy ${field} in lang-pkgs result.`);
 
     const vulnerabilities = array(
       result["Vulnerabilities"] ?? [],
@@ -671,107 +587,174 @@ export function normalizeTrivyFindings(
       Type: requiredText(result["Type"], "Trivy result Type"),
       Class: result["Class"],
     };
-    const packages = indexPackages(result["Packages"]);
-    for (const value of vulnerabilities)
-      entries.push({ result: context, packages, value });
+    // Only occurrences span results. Package lookups and identical rows are
+    // shared within one result, whose inventory supplies the declaration lines.
+    const entry: ResultContext = {
+      result: context,
+      packages: indexPackages(result["Packages"]),
+      inventory: new Map(),
+    };
+    const projected = new Set<string>();
+    for (const value of vulnerabilities) {
+      const position = ++output.read;
+      let id: string | null = null;
+      try {
+        const row = occurrence(entry, value, root);
+        id = row.id;
+        const group: VersionGroup = groups.get(id) ?? {
+          rows: new Map(),
+          positions: [],
+          nativeBytes: 0,
+        };
+        // Validate before comparing JSON so malformed values such as Infinity
+        // cannot masquerade as a previously accepted null.
+        row.vulnerability = structuredClone(row.vulnerability);
+        validateExternalEvidenceJson(row.vulnerability, "local");
+        const key = canonicalDigest(row.vulnerability);
+        if (!projected.has(key)) {
+          project(row, group);
+          projected.add(key);
+          groups.set(id, group);
+        }
+        group.positions.push(position);
+      } catch (error) {
+        output.excluded.push({
+          position,
+          source_finding_id: id,
+          reason: exclusionReason(error),
+        });
+      }
+    }
   }
 
-  return groupVersions(
-    entries,
-    root,
-    (row, group, inventory) => {
-      const { result, packages, vulnerability, advisory, name, targetPath } =
-        row;
-      const identifier = vulnerability["PkgIdentifier"];
-      const purl = isRecord(identifier) ? text(identifier["PURL"]) : null;
-      const ecosystem =
-        purl?.match(/^pkg:([a-z][a-z\d.+-]*)\//iu)?.[1]?.toLowerCase() ??
-        result.Type;
-      const pkg = matchingPackage(vulnerability, packages);
-      const manifest = nonManifestTypes.has(result.Type) ? null : targetPath;
-      // Trivy uses the same spelling for archive members and files in exploded archives.
-      let declaration = row.pkgPath ? row.packagePath : manifest;
-      if (
-        result.Type === "jar" &&
-        row.pkgPath !== null &&
-        javaArchiveAncestor.test(row.pkgPath) &&
-        /\.(?:jar|ear|war)$/u.test(row.pkgPath)
-      )
-        declaration = null;
-      let cached = pkg ? inventory.get(pkg) : undefined;
-      // Archive paths can match the same inventory entry but omit a declaration.
-      const paths = JSON.stringify([targetPath, declaration]);
-      const shared = cached?.locations.get(paths);
-      const locations = shared ?? [];
-      if (!shared && targetPath && targetPath !== declaration)
-        locations.push({ path: targetPath, line: null });
-      if (!shared && declaration) {
-        // The scan target already consumes a slot when it differs from this declaration.
-        const lineLimit = locationLimit - locations.length;
-        const lines = new Set<number>();
-        for (const range of array(
-          pkg?.["Locations"] ?? [],
-          "Trivy package Locations",
-        )) {
-          const start = locationLine(isRecord(range) && range["StartLine"]);
-          if (start !== null && lines.size < lineLimit) lines.add(start);
-        }
-        if (!lines.size) locations.push({ path: declaration, line: null });
-        for (const line of lines) locations.push({ path: declaration, line });
+  const trivySourceIds = Array<string | null>(output.read).fill(null);
+  for (const [id, { rows, positions, error }] of groups) {
+    try {
+      if (error) throw error;
+      const ordered = [...rows.keys()].sort().map((key) => rows.get(key)!);
+      rows.clear();
+      const evidence =
+        ordered.length === 1
+          ? ordered[0]!
+          : combineVersions(ordered, locationLimit);
+      if (target === "cloud" || ordered.length > 1)
+        validateExternalEvidence(evidence, target);
+      // Give callers independently editable findings after checking limits.
+      output.findings.push({
+        source_finding_id: id,
+        evidence: structuredClone(evidence),
+      });
+      for (const position of positions) trivySourceIds[position - 1] = id;
+    } catch (error) {
+      const reason = exclusionReason(error);
+      for (const position of positions)
+        output.excluded.push({ position, source_finding_id: id, reason });
+    }
+  }
+  output.excluded.sort((left, right) => left.position - right.position);
+  if (!output.findings.length) output.report = report;
+  else if (output.findings.length + output.excluded.length < output.read) {
+    output.report = { ...report, trivySourceIds };
+  }
+  return output;
+
+  function project(row: ReturnType<typeof occurrence>, group: VersionGroup) {
+    const {
+      result,
+      packages,
+      inventory,
+      vulnerability,
+      advisory,
+      name,
+      targetPath,
+    } = row;
+    const identifier = vulnerability["PkgIdentifier"];
+    const purl = isRecord(identifier) ? text(identifier["PURL"]) : null;
+    const ecosystem =
+      purl?.match(/^pkg:([a-z][a-z\d.+-]*)\//iu)?.[1]?.toLowerCase() ??
+      result.Type;
+    const pkg = matchingPackage(vulnerability, packages);
+    const manifest = nonManifestTypes.has(result.Type) ? null : targetPath;
+    // Trivy uses the same spelling for archive members and files in exploded archives.
+    let declaration = row.pkgPath ? row.packagePath : manifest;
+    if (
+      result.Type === "jar" &&
+      row.pkgPath !== null &&
+      javaArchiveAncestor.test(row.pkgPath) &&
+      /\.(?:jar|ear|war)$/u.test(row.pkgPath)
+    )
+      declaration = null;
+    let cached = pkg ? inventory.get(pkg) : undefined;
+    // Archive paths can match the same inventory entry but omit a declaration.
+    const paths = JSON.stringify([targetPath, declaration]);
+    const shared = cached?.locations.get(paths);
+    const locations = shared ?? [];
+    if (!shared && targetPath && targetPath !== declaration)
+      locations.push({ path: targetPath, line: null });
+    if (!shared && declaration) {
+      // The scan target already consumes a slot when it differs from this declaration.
+      const lineLimit = locationLimit - locations.length;
+      const lines = new Set<number>();
+      for (const range of array(
+        pkg?.["Locations"] ?? [],
+        "Trivy package Locations",
+      )) {
+        const start = locationLine(isRecord(range) && range["StartLine"]);
+        if (start !== null && lines.size < lineLimit) lines.add(start);
       }
-      if (pkg && !cached) {
-        const native = structuredClone(
-          pick(pkg, [
-            "ID",
-            "Name",
-            "Version",
-            "Identifier",
-            "FilePath",
-            "Relationship",
-            "Locations",
-          ]),
-        );
-        cached = { native, locations: new Map() };
-        inventory.set(pkg, cached);
-      }
-      if (!shared) cached?.locations.set(paths, locations);
-      const evidence: ExternalFindingEvidence = {
-        title: text(vulnerability["Title"]) ?? `${advisory} in ${name}`,
-        severity: reportableScannerSeverity(vulnerability["Severity"]),
-        description: text(vulnerability["Description"]),
-        url: scannerPrimaryUrl(vulnerability["PrimaryURL"], "Trivy"),
-        advisory_ids: [
-          ...new Set([advisory, ...strings(vulnerability["VendorIDs"])]),
-        ],
-        packages: [
-          {
-            name,
-            ecosystem,
-            manifest_path: manifest,
-            installed_version: text(vulnerability["InstalledVersion"]),
-            fixed_versions:
-              text(vulnerability["FixedVersion"])
-                ?.split(",")
-                .map((version) => version.trim())
-                .filter(Boolean) ?? [],
-          },
-        ],
-        locations,
-        branch: text(metadata["Branch"]),
-        source_scan_id: text(document["ReportID"]),
-        source_data: {
-          scanRoot: root,
-          report,
-          result: { ...result },
-          vulnerability,
-          ...(cached && { package: cached.native }),
+      if (!lines.size) locations.push({ path: declaration, line: null });
+      for (const line of lines) locations.push({ path: declaration, line });
+    }
+    if (pkg && !cached) {
+      const native = structuredClone(
+        pick(pkg, [
+          "ID",
+          "Name",
+          "Version",
+          "Identifier",
+          "FilePath",
+          "Relationship",
+          "Locations",
+        ]),
+      );
+      cached = { native, locations: new Map() };
+      inventory.set(pkg, cached);
+    }
+    if (!shared) cached?.locations.set(paths, locations);
+    const evidence: ExternalFindingEvidence = {
+      title: text(vulnerability["Title"]) ?? `${advisory} in ${name}`,
+      severity: reportableScannerSeverity(vulnerability["Severity"]),
+      description: text(vulnerability["Description"]),
+      url: scannerPrimaryUrl(vulnerability["PrimaryURL"], "Trivy"),
+      advisory_ids: [
+        ...new Set([advisory, ...strings(vulnerability["VendorIDs"])]),
+      ],
+      packages: [
+        {
+          name,
+          ecosystem,
+          manifest_path: manifest,
+          installed_version: text(vulnerability["InstalledVersion"]),
+          fixed_versions:
+            text(vulnerability["FixedVersion"])
+              ?.split(",")
+              .map((version) => version.trim())
+              .filter(Boolean) ?? [],
         },
-      };
-      retainMatch(group, evidence, cached, target);
-    },
-    target,
-    report,
-  );
+      ],
+      locations,
+      branch: text(metadata["Branch"]),
+      source_scan_id: text(document["ReportID"]),
+      source_data: {
+        scanRoot: root,
+        report,
+        result: { ...result },
+        vulnerability,
+        ...(cached && { package: cached.native }),
+      },
+    };
+    retainMatch(group, evidence, cached, target);
+  }
 }
 
 /** Read a saved Trivy JSON or gzip report and normalize its dependency findings. */
