@@ -1455,24 +1455,35 @@ export const indexPath = [
   "index",
 ];
 
-// Preserve staged paths and stats for ordinary files. Check for a concurrent
-// git add after using the copy, since the live index may have been replaced.
-export function comparisonIndex(records: string[] | undefined) {
+// Observe the live index before ls-files. A concurrent git rm --cached can
+// otherwise be undone when we reinsert the old entry into a newer index.
+export function indexVersion(location: Buffer) {
+  const path = fsPath(gitLine(location));
+  const version = () =>
+    lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  const before = version();
+  return {
+    path: before && path,
+    unchanged: () => sameVersion(before, version()),
+  };
+}
+
+// Preserve staged paths and cached stats for ordinary files.
+export function comparisonIndex(
+  source: ReturnType<typeof indexVersion>,
+  records: string[] | undefined,
+  refresh = false,
+) {
   if (!records) throw new Error("Could not inspect the Git index.");
   const input = encodeGitPath(flaggedEntries(records));
-  if (!input.length) return;
+  if (!input.length && !refresh) return;
   const directory = mkdtempSync(resolve(tmpdir(), "codex-security-git-index-"));
   const file = join(directory, "index");
   return {
     file,
     input,
-    copy(location: Buffer) {
-      const path = fsPath(gitLine(location));
-      const version = () =>
-        lstatSync(path, { bigint: true, throwIfNoEntry: false });
-      const before = version();
-      copyFileSync(path, file);
-      return () => sameVersion(before, version());
+    copy() {
+      if (source.path) copyFileSync(source.path, file);
     },
     remove: () => rmSync(directory, { recursive: true, force: true }),
   };
@@ -1547,19 +1558,22 @@ export async function changedPaths(
     }
   }
 
+  const source = indexVersion(requireSuccess(await run(repo, indexPath)));
   const staged = await changed(["--cached", base]);
   const args = [...trackedEntries, "--others", "--exclude-standard"];
   const listing = paths(requireSuccess(await run(repo, args)));
   // A staged removal may have been undone. Keep removals from the worktree.
   const selected = new Map(staged.filter(([, status]) => status !== "D"));
-  const index = comparisonIndex(listing);
+  // Raw diff needs refresh to omit stat-only changes. Git can rewrite the
+  // index despite GIT_OPTIONAL_LOCKS=0, even when no files are flagged.
+  const index = comparisonIndex(source, listing, true);
   try {
-    const unchanged = index?.copy(requireSuccess(await run(repo, indexPath)));
-    if (index)
+    index?.copy();
+    if (index?.input.length)
       requireSuccess(await run(repo, replaceEntries, index.file, index.input));
     for (const change of await changed([base], index?.file))
       selected.set(...change);
-    if (unchanged && !unchanged())
+    if (!source.unchanged())
       throw new Error("The Git index changed while reading the diff.");
   } finally {
     index?.remove();

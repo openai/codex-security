@@ -28,6 +28,7 @@ import {
   checkoutGitFlags,
   comparisonIndex,
   indexPath,
+  indexVersion,
   decodeGitPath,
   encodeGitPath,
   gitLine,
@@ -719,20 +720,24 @@ async function appendUntracked(
   }
 }
 
+function checkoutIndex(git: string, root: string, replay?: NodeJS.ProcessEnv) {
+  const location = checkoutGit(git, root, indexPath, replay);
+  if (location.status !== 0) throw new Error("Could not locate the Git index.");
+  return indexVersion(location.stdout);
+}
+
 function prepareIndex(
   git: string,
   root: string,
   index: ReturnType<typeof comparisonIndex>,
   replay?: NodeJS.ProcessEnv,
 ) {
-  if (!index) return;
-  const location = checkoutGit(git, root, indexPath, replay);
-  if (location.status !== 0) throw new Error("Could not locate the Git index.");
-  const unchanged = index.copy(location.stdout);
+  if (!index) return replay;
+  index.copy();
   const env = { ...replay, GIT_INDEX_FILE: index.file };
   if (checkoutGit(git, root, replaceEntries, env, index.input).status !== 0)
     throw new Error("Could not prepare the comparison index.");
-  return { env, unchanged };
+  return env;
 }
 
 export function checkSubmodules(git: string, root: string, pathspec: string) {
@@ -761,7 +766,8 @@ export function checkSubmodules(git: string, root: string, pathspec: string) {
         "Initialized Git submodules must be checked out at the revision recorded by the parent repository: " +
           name,
       );
-    const index = comparisonIndex(checkSubmodules(git, child, "."));
+    const source = checkoutIndex(git, child);
+    const index = comparisonIndex(source, checkSubmodules(git, child, "."));
     try {
       const status = checkoutGit(
         git,
@@ -773,9 +779,9 @@ export function checkSubmodules(git: string, root: string, pathspec: string) {
           "--untracked-files=all",
           "--ignore-submodules=dirty",
         ],
-        prepareIndex(git, child, index)?.env,
+        prepareIndex(git, child, index),
       );
-      if (status.status !== 0)
+      if (status.status !== 0 || !source.unchanged())
         throw new Error("Could not inspect Git submodule contents: " + name);
       if (status.stdout.length)
         throw new Error(
@@ -804,6 +810,7 @@ export async function worktreeContentDigest(
   const { replay: copy, order, fullCheckout } = options;
   const replay = copy?.repositories.get(root);
   if (copy && !replay) return;
+  const source = checkoutIndex(git, root, replay);
   // A replay contains only files already checked in the original worktree.
   const records = replay
     ? gitRecords(git, root, [...trackedEntries, "--", pathspec], replay)
@@ -825,9 +832,8 @@ export async function worktreeContentDigest(
     ":(top,glob,exclude)**/.svn",
     ":(top,glob,exclude)**/.svn/**",
   ];
-  let index: ReturnType<typeof prepareIndex>;
+  let env: NodeJS.ProcessEnv | undefined;
   function trackedDiff(stable: boolean, hash?: Hash) {
-    const env = index?.env ?? replay;
     const config = stable
       ? [
           "-c",
@@ -923,7 +929,7 @@ export async function worktreeContentDigest(
     // HEAD can stay put while reading untracked files yields to other writers.
     if (
       trackedDiff(stable) !== diff ||
-      (index && !index.unchanged()) ||
+      !source.unchanged() ||
       !isDeepStrictEqual(untrackedNames(git, root, paths, replay), names)
     )
       return;
@@ -936,9 +942,9 @@ export async function worktreeContentDigest(
     throw new Error(
       "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
     );
-  const temporary = comparisonIndex(records);
+  const index = comparisonIndex(source, records);
   try {
-    index = prepareIndex(git, root, temporary, replay);
+    env = prepareIndex(git, root, index, replay);
     // A component-ordered launch snapshot can differ only inside a nested Git inventory.
     if (order) {
       if (
@@ -952,7 +958,7 @@ export async function worktreeContentDigest(
       calculate(false),
     );
     if (fullCheckout && index) {
-      const refreshed = checkoutGit(git, root, refreshIndex, index.env);
+      const refreshed = checkoutGit(git, root, refreshIndex, env);
       if (refreshed.status === 1)
         throw new Error(
           "A tracked file marked assume-unchanged changed since the scan. Run a new scan before validating its findings.",
@@ -962,6 +968,6 @@ export async function worktreeContentDigest(
     }
     return digest;
   } finally {
-    temporary?.remove();
+    index?.remove();
   }
 }

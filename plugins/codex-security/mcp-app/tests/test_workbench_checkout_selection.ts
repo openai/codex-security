@@ -138,6 +138,41 @@ for (const flag of [
   });
 }
 
+test("a stat-only change stays out of local diffs without refreshing the live index", async (t) => {
+  const { root } = await checkout(t);
+  utimesSync(join(root, "README.md"), 1, 1);
+  const index = join(root, ".git/index");
+  const before = readFileSync(index);
+  assert.deepEqual(await diffPaths(gitPath, root, working), []);
+  assert.deepEqual(readFileSync(index), before);
+});
+
+test(
+  "staging a deletion after listing flagged files invalidates the comparison",
+  linux,
+  async (t) => {
+    const { root, git, dir } = await checkout(t);
+    git("update-index", "--assume-unchanged", "README.md");
+    writeFileSync(join(root, ".git/info/exclude"), "README.md\n");
+    // Keep the file on disk. Reusing its stale entry would undo the staged
+    // deletion in the private index and make the checkout look clean.
+    const wrapper = join(dir, "git");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+set -e
+/usr/bin/git "$@"
+case " $* " in
+  *" ls-files "*" --stage "*) /usr/bin/git -C "$(dirname "$0")/repo" rm -q --cached README.md ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    assert.equal(await worktreeContentDigest(wrapper, root, "."), undefined);
+    assert.equal(git("status", "--porcelain"), "D  README.md\n");
+  },
+);
+
 test("large patches keep their v1 digest without a patch-sized string", async (t) => {
   const { root, git } = await checkout(t);
   const file = join(root, "README.md");
