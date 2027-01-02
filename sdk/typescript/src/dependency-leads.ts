@@ -184,6 +184,14 @@ export interface InconclusiveComparison {
   affected: Parameters<typeof affectedByOsvEntry>[2];
 }
 
+// Keep the installed spelling in reports. PyPI reports have always used the
+// normalized distribution name.
+function packageLabel(pin: InstalledPackage) {
+  return pin.ecosystem === "PyPI"
+    ? packageKey(pin)
+    : `${pin.ecosystem}:${pin.name}`;
+}
+
 export async function matchDependencies(
   pins: InstalledPackage[],
   signal: AbortSignal,
@@ -217,7 +225,7 @@ export async function matchDependencies(
             affected.push(pin);
             matches.add(pin);
           } else if (match === undefined) {
-            undecided.push({ key: packageKey(pin), pin, entry });
+            undecided.push({ key: packageLabel(pin), pin, entry });
           }
         }
         if (!affected.length) continue;
@@ -278,13 +286,15 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
   const resolved = [];
   for (const { key, record, entries } of advisories) {
     const affected = [];
-    const copies = new Map<string, T>();
+    // Multiple entries can match the same pin. Distinct pins for one version
+    // can each contribute locations to the exported alert.
+    const copies = new Map<InstalledPackage, T>();
     for (const { severity, symbols, pins } of entries) {
       const matches = [];
       for (const pin of pins) {
         const copy = select(pin);
         if (!copy) continue;
-        copies.set(pin.version, copy);
+        copies.set(pin, copy);
         matches.push({
           version: pin.version,
           source: copy.source,
@@ -298,11 +308,12 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
       if (matches.length) affected.push({ severity, matches, symbols });
     }
     if (!affected.length) continue;
-    const versions = [...copies.keys()].sort();
+    const byVersion = Map.groupBy(copies.values(), (pin) => pin.version);
+    const versions = [...byVersion.keys()].sort();
     resolved.push({
       key,
       versions,
-      copies: versions.map((version) => copies.get(version)!),
+      copies: versions.flatMap((version) => byVersion.get(version)!),
       advisory: { ...record, affected },
     });
   }
@@ -313,7 +324,8 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
   );
   const alerts = [];
   for (const group of releases.values()) {
-    const { key, versions, copies } = group[0]!;
+    const { versions, copies } = group[0]!;
+    const label = packageLabel(copies[0]!);
     const records = group.map((entry) => entry.advisory);
     const uncertain = copies.filter((pin) => pin.unverifiedPnpmRegistry);
     const registryNote = uncertain.length
@@ -331,10 +343,10 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
         copies,
         message: {
           text:
-            (advisories[0]!.summary || `${ruleId} affects ${key}`) +
+            (advisories[0]!.summary || `${ruleId} affects ${label}`) +
             registryNote,
         },
-        properties: { package: key, advisories },
+        properties: { package: label, advisories },
       });
     }
   }

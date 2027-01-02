@@ -17,6 +17,7 @@ import {
 } from "../src/validation/analyzers/stacks/sinks.js";
 import {
   matchesPackage,
+  packageKey,
   parseDependencyPackage,
 } from "../src/validation/package.js";
 import { versionTools } from "../src/validation/version-tools.js";
@@ -313,6 +314,8 @@ test.each(caseAliases)(
   (ecosystem, name, alias) => {
     const pkg = { ecosystem, name },
       alternate = { ecosystem, name: alias };
+    // Inventory and alert grouping must agree with advisory lookup.
+    expect(packageKey(pkg)).toBe(packageKey(alternate));
     expect(matchesPackage(pkg, alternate)).toBe(true);
     expect(matchesPackage(alternate, pkg)).toBe(true);
     expect(matchesPackage(pkg, { name: alias })).toBe(true);
@@ -355,6 +358,8 @@ test("Packagist folds package names only within the same repository", () => {
     affected: [{ package: entry, versions: [i === 0 ? "1.0" : "2.0"] }],
   }));
   expect(issueScopes(advisories, "a".repeat(40))).toHaveLength(2);
+  expect(packageKey(pkg)).toBe(packageKey(alias));
+  expect(packageKey(pkg)).not.toBe(packageKey(other));
   expect(affectedByFrozenVersion(alias, "1.0", advisories)).toBe(true);
   expect(affectedByFrozenVersion(other, "1.0", advisories)).toBe(false);
   expect(matchesPackage(pkg, { ...alias, ecosystem: "Packagist" })).toBe(false);

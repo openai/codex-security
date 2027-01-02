@@ -76,7 +76,9 @@ export function pythonName(name: string) {
 }
 
 export function packageKey({ ecosystem, name }: DependencyPackage) {
-  return ecosystem + ":" + (ecosystem === "PyPI" ? pythonName(name) : name);
+  // Cargo keeps separate installed crates even when OSV treats them as aliases.
+  if (ecosystem !== "crates.io") name = canonicalName(name, ecosystem);
+  return ecosystem + ":" + name;
 }
 
 export function releaseKey(pin: PackagePin) {
