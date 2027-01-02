@@ -23,11 +23,12 @@ import {
   releaseKey,
 } from "./validation/package.js";
 import { findJavaSource } from "./installed-maven.js";
-import { installedMetadata, pythonMetadataRoot } from "./installed-metadata.js";
+import { installedMetadata } from "./installed-metadata.js";
 import {
   installedPackages,
   isMavenArtifact,
   mavenArchive,
+  pythonInstallation,
 } from "./installed-packages.js";
 import { startLeadTools, type LeadRun } from "./lead-tools.js";
 import { isLockfile } from "./locked-packages.js";
@@ -91,7 +92,7 @@ async function attachSources(
       if (!pin) continue;
       for (const location of pkg.locations) {
         if (pkg.ecosystem === "PyPI") {
-          const site = posix.dirname(pythonMetadataRoot(location));
+          const { site } = pythonInstallation(location);
           if (pkg.roots && !pkg.roots.includes(site)) continue;
           pin.roots?.push(posix.join(prefix, site));
         }
@@ -204,15 +205,16 @@ async function ownsPythonSource(
   { path: local, repository, excludePaths = [], prefix = "" }: SourceFile,
   requireRecord = false,
 ) {
-  for (const metadata of pin.locations) {
-    const root = pythonMetadataRoot(metadata);
-    const site = posix.dirname(root);
+  const installations = pin.locations
+    .filter((path) => path.startsWith(prefix))
+    .map(pythonInstallation);
+  for (const { site, directory } of installations) {
     if (pin.roots && !pin.roots.includes(site)) continue;
-    if (!isWithin(site, local) || isWithin(root, local)) continue;
+    if (!isWithin(site, local)) continue;
     const file = posix.relative(site, local);
-    if (!metadata.startsWith(prefix)) continue;
-    if (root !== metadata) {
-      const record = posix.join(root, "RECORD");
+    if (directory) {
+      if (isWithin(directory, local)) continue;
+      const record = posix.join(directory, "RECORD");
       if (excludePaths.some((path) => isWithin(path, record))) continue;
       try {
         const csv = await readRegularInputFile(
@@ -230,7 +232,13 @@ async function ownsPythonSource(
     if (requireRecord) continue;
     // Without a file list only trust a direct name match.
     const name = file.split("/")[0]!.replace(/\.py$/u, "");
-    if (pythonName(name) === pythonName(pin.name)) return true;
+    if (pythonName(name) !== pythonName(pin.name)) continue;
+    // A standalone egg cannot override a file list at the same site.
+    if (
+      directory ||
+      !installations.some((other) => other.site === site && other.directory)
+    )
+      return true;
   }
   return false;
 }
@@ -243,16 +251,15 @@ async function wheelSource(
 ) {
   const name = pythonName(pin.name).replaceAll("-", "_");
   for (const metadata of pin.locations) {
-    const root = pythonMetadataRoot(metadata);
-    if (root === metadata) continue;
-    const wheel = posix.join(root, "WHEEL");
+    const { site, directory } = pythonInstallation(metadata);
+    if (!directory) continue;
+    const wheel = posix.join(directory, "WHEEL");
     const manifest = await readSource(options, wheel);
     if (
       manifest?.path !== wheel ||
       !/^Root-Is-Purelib:\s*true\s*$/imu.test(manifest.text)
     )
       continue;
-    const site = posix.dirname(root);
     const path = posix.join(site, name, "__init__.py");
     const file = await readSource(options, path);
     if (file?.path === path && (await ownsPythonSource(pin, file, true)))

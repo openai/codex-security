@@ -9,7 +9,7 @@ import {
 } from "./validation/package.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
-import { installedMetadata, pythonMetadataRoot } from "./installed-metadata.js";
+import { installedMetadata } from "./installed-metadata.js";
 import {
   lockfileNames,
   lockfileParser,
@@ -366,6 +366,14 @@ function examples(values: Set<string>) {
   );
 }
 
+// A standalone egg has an installation site but no metadata directory.
+export function pythonInstallation(path: string) {
+  const directory = path.endsWith(".egg-info")
+    ? undefined
+    : posix.dirname(path);
+  return { site: posix.dirname(directory ?? path), directory };
+}
+
 function assignPythonSites(packages: InstalledPackage[]) {
   // Stale Python metadata can name two releases for the same installed
   // module. Keep both matches but only accept source from unambiguous sites.
@@ -378,7 +386,7 @@ function assignPythonSites(packages: InstalledPackage[]) {
     for (const pin of versions) {
       pin.roots = [];
       for (const path of pin.locations) {
-        const site = posix.dirname(pythonMetadataRoot(path));
+        const { site } = pythonInstallation(path);
         const prior = owners.get(site);
         owners.set(site, prior === undefined || prior === pin ? pin : null);
       }

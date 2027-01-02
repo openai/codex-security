@@ -28,11 +28,6 @@ export function packageRelease(
   return [{ ecosystem, name, version: version.trim() }];
 }
 
-// A legacy .egg-info file sits directly in the installation directory.
-export function pythonMetadataRoot(path: string) {
-  return path.endsWith(".egg-info") ? path : posix.dirname(path);
-}
-
 function distribution(text: string): PackagePin[] {
   // Stop at the first empty line before normalizing the headers. Email treats
   // CRLF, LF and CR as line endings, but Unicode separators as field content.

@@ -641,6 +641,57 @@ test("resolves an installed wheel from its own file list before delegating", asy
   await expect(resolveDependencies(options)).rejects.toThrow("needs resolver");
 });
 
+test("ties implementations to installed releases across vendor trees", async () => {
+  await using tmp = await scopedTemporaryDirectory("source-ownership-");
+  const repository = tmp.path;
+  const add = (name: string, contents: string) =>
+    writeFixture(repository, name, contents);
+  for (const [copy, v] of [
+    ["old", "1.0.0"],
+    ["fixed", "2.0.0"],
+  ] as const) {
+    const dist = copy + "/site/codec-" + v + ".dist-info/";
+    await add(dist + "METADATA", "Name: codec\nVersion: " + v);
+    await add(dist + "RECORD", '"shared/lib,codec.py",,\n');
+    await add(
+      "mixed/codec-" + v + ".dist-info/METADATA",
+      "Name: codec\nVersion: " + v,
+    );
+    await add(
+      copy + "/vendor/codec/Cargo.toml",
+      '[package]\nname = "codec"\nversion = "' + v + '"',
+    );
+    await add(
+      copy + "/vendor/modules.txt",
+      "# demo.test/mod v1.0.0 => demo.test/fork v" +
+        v +
+        "\ndemo.test/mod/sub\n",
+    );
+  }
+  // A stale standalone egg must not override the wheel's RECORD.
+  await add("old/site/codec-1.0.0.egg-info", "Name: codec\nVersion: 1.0.0");
+  const packages = await installedPackages({
+    repository,
+    excludePaths: [],
+    signal: new AbortController().signal,
+  });
+  expect(packages).toHaveLength(6);
+  for (const [ecosystem, file] of [
+    ["Go", "vendor/demo.test/mod/sub/lib.go"],
+    ["PyPI", "site/shared/lib,codec.py"],
+    ["crates.io", "vendor/codec/src/lib.rs"],
+  ]) {
+    const pin = packages.find(
+      (pkg) => pkg.ecosystem === ecosystem && pkg.version.endsWith("1.0.0"),
+    )!;
+    const owned = (path: string) => ownsSource(pin, { path, repository });
+    expect(await owned("old/" + file)).toBe(true);
+    expect(await owned("fixed/" + file)).toBe(false);
+    expect(await owned("mixed/codec/lib.py")).toBe(false);
+    expect(await owned("old/site/codec/unlisted.py")).toBe(false);
+  }
+});
+
 test("single-file egg metadata identifies only its own Python installation", async () => {
   await using tmp = await scopedTemporaryDirectory("flat-egg-");
   const repository = tmp.path;
@@ -678,55 +729,6 @@ test("single-file egg metadata identifies only its own Python installation", asy
     (pin) => pin.version === "1.0",
   );
   expect(ambiguous?.roots).toEqual([]);
-});
-
-test("ties implementations to installed releases across vendor trees", async () => {
-  await using tmp = await scopedTemporaryDirectory("source-ownership-");
-  const repository = tmp.path;
-  const add = (name: string, contents: string) =>
-    writeFixture(repository, name, contents);
-  for (const [copy, v] of [
-    ["old", "1.0.0"],
-    ["fixed", "2.0.0"],
-  ] as const) {
-    const dist = copy + "/site/codec-" + v + ".dist-info/";
-    await add(dist + "METADATA", "Name: codec\nVersion: " + v);
-    await add(dist + "RECORD", '"shared/lib,codec.py",,\n');
-    await add(
-      "mixed/codec-" + v + ".dist-info/METADATA",
-      "Name: codec\nVersion: " + v,
-    );
-    await add(
-      copy + "/vendor/codec/Cargo.toml",
-      '[package]\nname = "codec"\nversion = "' + v + '"',
-    );
-    await add(
-      copy + "/vendor/modules.txt",
-      "# demo.test/mod v1.0.0 => demo.test/fork v" +
-        v +
-        "\ndemo.test/mod/sub\n",
-    );
-  }
-  const packages = await installedPackages({
-    repository,
-    excludePaths: [],
-    signal: new AbortController().signal,
-  });
-  expect(packages).toHaveLength(6);
-  for (const [ecosystem, file] of [
-    ["Go", "vendor/demo.test/mod/sub/lib.go"],
-    ["PyPI", "site/shared/lib,codec.py"],
-    ["crates.io", "vendor/codec/src/lib.rs"],
-  ]) {
-    const pin = packages.find(
-      (pkg) => pkg.ecosystem === ecosystem && pkg.version.endsWith("1.0.0"),
-    )!;
-    const owned = (path: string) => ownsSource(pin, { path, repository });
-    expect(await owned("old/" + file)).toBe(true);
-    expect(await owned("fixed/" + file)).toBe(false);
-    expect(await owned("mixed/codec/lib.py")).toBe(false);
-    expect(await owned("old/site/codec/unlisted.py")).toBe(false);
-  }
 });
 
 test.skipIf(process.platform !== "linux")(
