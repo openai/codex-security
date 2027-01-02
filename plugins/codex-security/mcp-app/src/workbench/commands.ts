@@ -62,7 +62,7 @@ import {
   workspaceCommand,
   type WorkspaceSetup,
 } from "./workspace-setup";
-import { savedExport } from "./saved-exports";
+import { findingForSharing, savedExport } from "./saved-exports";
 import {
   checkFindingScope,
   completionCommand,
@@ -190,6 +190,7 @@ export async function dispatchWorkbench(
     "list-unmatched-scan-pairs": () => withPath(listUnmatchedScanPairs),
     "compare-scans": () => withPath(compareScans),
     "export-findings": () => withPath(savedExport),
+    "get-finding-for-sharing": () => withPath(findingForSharing),
     "list-global-findings": () => withPath(listGlobalFindings),
     "get-finding": () => withPath(getFinding),
     "list-repositories": () => withPath(listRepositories),

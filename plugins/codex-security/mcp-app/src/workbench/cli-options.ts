@@ -234,6 +234,7 @@ export const commands = {
   }),
   "list-finding-updates": longCommand("scan-id", "after-cursor limit"),
   "get-finding": longCommand("occurrence-id"),
+  "get-finding-for-sharing": longCommand("scan-id occurrence-id"),
   "list-findings": longCommand(
     "scan-id",
     "query occurrence-hash sort severity status offset limit",

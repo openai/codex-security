@@ -1681,6 +1681,17 @@ export function createCodexSecurityServer(): McpServer {
       ),
   );
 
+  appTools.read(
+    "get_codex_security_finding_for_sharing",
+    { ...scanSchema, occurrenceId: occurrenceIdSchema },
+    "Get Codex Security Finding for Sharing",
+    "App-only. Return one canonical finding from a verified saved scan without sharing or uploading it.",
+    workbenchAction(
+      "get-finding-for-sharing",
+      "Loaded the selected saved finding.",
+    ),
+  );
+
   appTools.write(
     "export_codex_security_findings",
     findingsExportSchema,

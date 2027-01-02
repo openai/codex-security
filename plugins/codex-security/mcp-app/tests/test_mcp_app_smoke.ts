@@ -65,6 +65,7 @@ const getScan = "get_codex_security_scan";
 const updateContext = "update_codex_security_scan_context";
 const updateProgress = "update_codex_security_scan_progress";
 const completeScan = "complete_codex_security_scan";
+const shareFinding = "get_codex_security_finding_for_sharing";
 const cancelScan = "cancel_codex_security_scan";
 const failScan = "fail_codex_security_scan";
 const saveArtifact = "save_codex_security_artifact";
@@ -362,6 +363,7 @@ test("the managed launcher exposes the intended stdio catalog without a system r
       "cancel_codex_security_finding_remediation_request",
       "mark_codex_security_finding_remediation_delivered",
       "export_codex_security_findings",
+      shareFinding,
       listFindings,
     ],
   };
@@ -1324,6 +1326,11 @@ test("a headless standard scan joins with its owner, resumes its budget and conv
   assert.equal((await readJson(feedbackPath))[0].sourceScanId, scanId);
 
   const ownerScan = await complete(second, "security_scan");
+  await server.reject(
+    shareFinding,
+    { scanId, occurrenceId: ownerScan.findings[0].occurrenceId },
+    /not found/,
+  );
   assert.deepEqual(ownerScan.usage.completion, {
     threadId: owner,
     turnId,
@@ -1898,6 +1905,59 @@ test("an empty report explains deferred review without publishing raw evidence a
     assert.equal(result.structuredContent.export.deferredCount, 1);
     assert.match(result.content[0].text, /Deferred review items: 1/);
   }
+});
+
+test("sharing reads only the selected sealed finding without publishing artifacts", async (t) => {
+  const { server, stateDir, scan } = await completedScan(t);
+  const { scanId, scanDir } = scan;
+  const pathToFindings = path.join(scanDir, "findings.json");
+  const pathToManifest = path.join(scanDir, "scan-manifest.json");
+  const report = path.join(scanDir, "report.md");
+  const document = await readJson(pathToFindings);
+  const [first, selected] = document.findings;
+  const input = { scanId, occurrenceId: selected.occurrenceId };
+  const expected = {
+    documentType: document.documentType,
+    schemaVersion: document.schemaVersion,
+    scanId,
+    findings: [selected],
+  };
+  assert.deepEqual(await server.read(shareFinding, input), expected);
+
+  // An older scan can have a valid seal without a digest recorded in SQLite.
+  withDatabase(stateDir, (db) =>
+    db
+      .prepare("UPDATE scans SET seal_manifest_digest=NULL WHERE id=?")
+      .run(scanId),
+  );
+  const manifest = await readJson(pathToManifest);
+  const receipt = manifest.scan.artifacts.find(
+    (item: { path: string }) => item.path === "findings.json",
+  );
+  async function reseal() {
+    await writeJson(pathToFindings, document);
+    receipt.sha256 = hash("sha256", await readFile(pathToFindings));
+    await writeJson(pathToManifest, manifest);
+  }
+  document.notes = { otherFinding: first };
+  selected.extension = { retained: true };
+  await reseal();
+  await writeFile(report, "Newer report from recovery");
+  assert.deepEqual(await server.read(shareFinding, input), expected);
+  assert.equal(await readFile(report, "utf8"), "Newer report from recovery");
+  assert.deepEqual(
+    await readFile(pathToManifest, "utf8"),
+    JSON.stringify(manifest),
+  );
+
+  selected.summary = "Changed since indexing";
+  await writeJson(pathToFindings, document);
+  await server.reject(shareFinding, input, /sealed artifact changed/);
+  await reseal();
+  await server.reject(shareFinding, input, /does not match the sealed scan/);
+  manifest.scan.artifacts = [];
+  await writeJson(pathToManifest, manifest);
+  await server.reject(shareFinding, input, /requires a sealed scan/);
 });
 
 test("native indexes filter before paging and exports point to the selected scan", async (t) => {

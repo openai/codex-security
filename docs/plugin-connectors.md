@@ -60,6 +60,13 @@ they use the same state directory. For CLI publication to Linear,
 `--skip-existing` consults that history. See
 [Linear publication](../sdk/typescript/docs/cli.md#publish-completed-scans-to-linear).
 
+## Read one finding in an app
+
+If the plugin lists the app-only MCP tool `get_codex_security_finding_for_sharing`,
+pass the saved `scanId` and the selected `occurrenceId`. It verifies the sealed
+results of a completed or preserved stopped scan and returns a findings document
+containing only that occurrence. The lookup does not upload anything.
+
 ## CLI integrations
 
 Use the `codex-security` CLI for these workflows.

@@ -2,6 +2,7 @@ import { hash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import * as z from "zod/v4";
 import { csvCandidateId } from "../findings-csv";
 import { canonicalManifestBytes, parseContractJson } from "../contract-json";
@@ -22,7 +23,8 @@ import {
   readCompletionFile,
   verifyManifestBinding,
 } from "./completion-binding";
-import { withWorkbenchDatabase } from "./database";
+import { readHistory, withWorkbenchDatabase } from "./database";
+import { occurrenceFields } from "./findings";
 import { transaction } from "./transaction";
 import {
   bindFinalizationInputs,
@@ -33,7 +35,7 @@ import { trustedRoot } from "./finding-artifacts";
 import { scanResult, workspaceState } from "./scan-context";
 import { finalizedReview } from "./scan-manifest";
 import { verifyCompletionFiles } from "./completion-parent";
-import { resolveScanId } from "./scan-thread";
+import { requireScanHistory, resolveScanId } from "./scan-thread";
 
 const request = z.strictObject({
   scanId: z.string(),
@@ -136,6 +138,83 @@ function publish(
   }
 }
 
+function savedManifest(
+  db: DatabaseSync,
+  scanId: string,
+  artifact: "findings" | "threat-model",
+) {
+  const id = resolveScanId(db, scanId);
+  const scan = completionScan(db, id);
+  if (
+    artifact === "findings" &&
+    scan.status !== "complete" &&
+    !(scan.status === "failed" && scan.seal_manifest_digest)
+  )
+    throw new Error(
+      "Findings can be exported after the scan completes or preserves stopped results.",
+    );
+  const dir = String(scan.scan_dir);
+  const bytes = readCompletionFile(dir, "scan-manifest.json");
+  if (!bytes) throw new Error("Missing scan-manifest.json.");
+  const digest = "sha256:" + hash("sha256", bytes);
+  if (
+    scan.seal_manifest_digest !== null &&
+    scan.seal_manifest_digest !== digest
+  )
+    throw new Error("The sealed scan manifest changed after completion.");
+  const manifest = parseContractJson(bytes) as ScanManifest;
+  verifyManifestBinding(scan, manifest);
+  return { id, scan, dir, bytes, digest, manifest };
+}
+
+async function savedFindings(
+  { dir, id, scan }: ReturnType<typeof savedManifest>,
+  digest: string,
+  findingsFormat: "json" | "csv" | "sarif",
+) {
+  const sealed = await loadSealedContract(dir, {
+    expectedScanId: id,
+    expectedManifestDigest: digest,
+    profile: "findings-export",
+    findingsFormat,
+  });
+  const { contract, scanIdentity } = sealed;
+  if (!scanIdentity || contract.mode !== expectedCoverageMode(scan))
+    throw new Error("Saved scan coverage does not match the registered mode.");
+  return { ...sealed, scanIdentity };
+}
+
+export async function findingForSharing(
+  path: string,
+  { scanId, occurrenceId }: { scanId: string; occurrenceId: string },
+) {
+  requireScanHistory(path, scanId);
+  const { saved, fields } = await readHistory(path, (db) => {
+    const saved = savedManifest(db, scanId, "findings");
+    const row = db
+      .prepare(
+        `SELECT json_array(id, finding_id, title, summary, severity, confidence, remediation) AS fields
+         FROM finding_occurrences WHERE scan_id=? AND id=?`,
+      )
+      .get(saved.id, occurrenceId);
+    if (!row) throw new Error("Finding not found in the selected scan.");
+    return { saved, fields: JSON.parse(String(row.fields)) };
+  });
+
+  // A lookup must never finalize a draft or republish a report during recovery.
+  const { contract } = await savedFindings(saved, saved.digest, "json");
+  const { documentType, schemaVersion, findings } = contract.findings;
+  const selected = findings.find((item) => item.occurrenceId === occurrenceId);
+  if (!selected || !isDeepStrictEqual(occurrenceFields(selected), fields))
+    throw new Error("The finding does not match the sealed scan.");
+  return {
+    documentType,
+    schemaVersion,
+    scanId: saved.id,
+    findings: [selected],
+  };
+}
+
 export async function savedExport(path: string, payload: unknown) {
   const {
     artifact,
@@ -151,27 +230,9 @@ export async function savedExport(path: string, payload: unknown) {
   if (!lstatSync(path, { throwIfNoEntry: false }))
     throw new Error("Codex Security scan not found.");
   return withWorkbenchDatabase(path, {}, async (db) => {
-    const id = resolveScanId(db, scanId);
-    const scan = completionScan(db, id);
-    if (
-      artifact === "findings" &&
-      scan.status !== "complete" &&
-      !(scan.status === "failed" && scan.seal_manifest_digest)
-    )
-      throw new Error(
-        "Findings can be exported after the scan completes or preserves stopped results.",
-      );
-    const dir = String(scan.scan_dir);
-    const bytes = readCompletionFile(dir, "scan-manifest.json");
-    if (!bytes) throw new Error("Missing scan-manifest.json.");
-    let digest = "sha256:" + hash("sha256", bytes);
-    if (
-      scan.seal_manifest_digest !== null &&
-      scan.seal_manifest_digest !== digest
-    )
-      throw new Error("The sealed scan manifest changed after completion.");
-    let manifest = parseContractJson(bytes) as ScanManifest;
-    verifyManifestBinding(scan, manifest);
+    const saved = savedManifest(db, scanId, artifact);
+    const { id, scan, dir, bytes } = saved;
+    let { digest, manifest } = saved;
     let body = manifest.scan;
     const deferred =
       artifact === "findings" &&
@@ -287,17 +348,8 @@ export async function savedExport(path: string, payload: unknown) {
       );
       return { ...response, export: { artifact, format, path: output } };
     }
-    const sealed = await loadSealedContract(dir, {
-      expectedScanId: id,
-      expectedManifestDigest: digest,
-      profile: "findings-export",
-      findingsFormat: format,
-    });
+    const sealed = await savedFindings(saved, digest, format);
     const { contract, scanIdentity } = sealed;
-    if (!scanIdentity || contract.mode !== expectedCoverageMode(scan))
-      throw new Error(
-        "Saved scan coverage does not match the registered mode.",
-      );
     const count = body.coverageRef
       ? contract.review.deferredCount
       : (body.review?.deferredCount ?? savedCount);
