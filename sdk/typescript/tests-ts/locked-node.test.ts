@@ -383,6 +383,7 @@ test("absolute registry tarballs must name the locked release", () => {
     ["codec", "codec/%2D/codec-1.0.0.tgz", true],
     ["codec", "%63odec/-/codec-1.0.0.tgz", true],
     ["@lib/codec", "%%34%30lib/codec/-/codec-1.0.0.tgz", false],
+    ["@lib/codec", "@lib%%32fcodec/-/codec-1.0.0.tgz", false],
     ["codec", "codec%2F-%2Fcodec-1.0.0.tgz", false],
     ["codec", "codec/%252D/codec-1.0.0.tgz", false],
     ["codec", "repository/npm-all/codec/-/codec-1.0.0.tgz", true],

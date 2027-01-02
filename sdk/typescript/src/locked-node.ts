@@ -7,7 +7,9 @@ import { asRecord, isRecord } from "./record.js";
 // Decode unreserved characters and npm's scope marker in one pass.
 // Leave separators and percent signs encoded to preserve path boundaries.
 function registryPath(path: string) {
-  return path.replace(/%[0-9a-f]{2}/giu, (escape) => {
+  return path.replace(/%[0-9a-f]{2}|%/giu, (escape) => {
+    // Keep a stray percent literal so %%32f cannot become a scope separator.
+    if (escape === "%") return "%25";
     const char = String.fromCharCode(parseInt(escape.slice(1), 16));
     return /[a-z0-9._~@-]/iu.test(char) ? char : escape;
   });
