@@ -317,8 +317,10 @@ function continuesWord(left: TextItem, right: TextItem): boolean {
   if (left.dir !== "ltr" || right.dir !== "ltr") return false;
   const [a, b, , , x, y] = left.transform;
   const [nextA, nextB, , , nextX, nextY] = right.transform;
-  // Perpendicular or reversed labels can touch without continuing the word.
-  if (a * nextA + b * nextB <= 0) return false;
+  // An angled form label can touch a word's endpoint. Allow less than a
+  // tenth of a unit of sideways drift per unit along the baseline.
+  const forward = a * nextA + b * nextB;
+  if (Math.abs(a * nextB - b * nextA) >= forward / 10) return false;
   // Follow the text direction so rotated pages work too.
   const scale = left.width / Math.hypot(a, b);
   const gap = Math.hypot(nextX - x - a * scale, nextY - y - b * scale);

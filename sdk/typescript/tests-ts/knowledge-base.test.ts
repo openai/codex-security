@@ -316,6 +316,17 @@ test("preserves PDF line breaks and separates words in a form", async () => {
   ]);
 });
 
+test("keeps an angled form label separate at a touching endpoint", async () => {
+  const path = await document(
+    "labels.pdf",
+    pdfContent(
+      "BT /F1 12 Tf 72 720 Td (one) Tj ET q 0.6 -0.8 0.8 0.6 92.016 720 cm /Word Do Q",
+      "BT /F1 12 Tf (two) Tj ET",
+    ),
+  );
+  expect(await documents(path)).toEqual(["one two"]);
+});
+
 const upright = "1 0 0 1 72 720";
 test.each([
   [upright, "(Call get) Tj /F2 12 Tf (User) Tj", "Call getUser"],
