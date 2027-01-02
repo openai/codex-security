@@ -10,6 +10,8 @@ import type {
   ExternalFindingContracts,
   FindingImportRequest,
 } from "./external-import-models.js";
+import { isGitHubCloudHost } from "./git-remote.js";
+import { stripGitSuffix } from "./repository-origin.js";
 import { checkEmittedJsonNumber, isRecord } from "./record.js";
 export { checkEmittedJsonNumber } from "./record.js";
 
@@ -70,18 +72,17 @@ function githubCaseKey(value: string): string {
  * GitHub repository paths are case-insensitive; unknown VCS hosts stay strict.
  * Keep protocols and explicit ports distinct, matching the Cloud URL contract. */
 export function repositoryUrlKey(value: string): string {
-  const normalized = value.replace(/\/$/u, "").replace(/\.git$/u, "");
-  const parts = /^(https?):\/\/([^/?#]+)((?:\/[^?#]*)?)((?:[?#].*)?)$/iu.exec(
-    normalized,
-  );
-  if (!parts) return normalized;
-  const authority = parts[2]!.toLowerCase();
-  const hostname = authority.replace(/:\d+$/u, "");
-  const path =
-    hostname === "github.com" || hostname.endsWith(".ghe.com")
-      ? githubCaseKey(parts[3]!)
-      : parts[3]!;
-  return `${parts[1]!.toLowerCase()}://${authority}${path}${parts[4]!}`;
+  return repositoryAddressKey(value, true);
+}
+
+export function repositoryAddressKey(value: string, knownSuffix: boolean) {
+  const parts = /^(https?:\/\/)([^/?#]+)([^?#]*)(.*)$/isu.exec(value);
+  let path = (parts?.[3] ?? value).replace(/\/$/u, "");
+  if (knownSuffix) path = stripGitSuffix(path);
+  if (!parts) return path;
+  const host = parts[2]!.toLowerCase();
+  if (isGitHubCloudHost(host.replace(/:\d+$/u, ""))) path = githubCaseKey(path);
+  return parts[1]!.toLowerCase() + host + path + parts[4]!;
 }
 
 // Cloud's import catalog contains GitHub repositories, including custom Enterprise
@@ -220,7 +221,8 @@ function validator<K extends keyof ImportModels>(
         normalizeEvidenceDetails(input.evidence, target);
       if (model === "request" && "items" in input && Array.isArray(input.items))
         for (const item of input.items)
-          normalizeEvidenceDetails(item?.evidence, target);
+          if (isRecord(item))
+            normalizeEvidenceDetails(item["evidence"], target);
     }
     if (!check(input))
       throw new Error(
@@ -456,7 +458,7 @@ function validateRawEvidence(
     ancestors.length = depth;
     if (ancestors.includes(value)) continue;
     ancestors[depth] = value;
-    for (const child of Object.values(value)) {
+    for (const child of Object.values(value) as unknown[]) {
       if (target === "cloud" && depth >= 20)
         throw new CloudEvidenceDepthError();
       if (typeof child === "number") evidenceNumber(child);

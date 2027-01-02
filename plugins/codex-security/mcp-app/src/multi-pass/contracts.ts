@@ -6,7 +6,7 @@ import { flow, reviewerRole } from "./prompts.js";
 export type ReviewerRole = z.infer<typeof reviewerRole>;
 
 const text = z.string().regex(/\S/);
-const patchId = z.string().regex(/^[0-9a-f]{4}$/);
+export const patchId = z.string().regex(/^[0-9a-f]{4}$/);
 const count = z.int().positive();
 
 const report = z.strictObject({
@@ -17,7 +17,12 @@ const report = z.strictObject({
 export const solverReportSchema = report
   .extend({
     outcome: z.literal("patch"),
-    pr_desc_md: text.nullable(),
+    // Older workers can omit the description or send whitespace on correction.
+    pr_desc_md: z.preprocess(
+      (value) =>
+        typeof value === "string" && !value.trim() ? null : (value ?? null),
+      text.nullable(),
+    ),
   })
   .meta({ title: "SolverReport" });
 export const initialSolverReportSchema = solverReportSchema

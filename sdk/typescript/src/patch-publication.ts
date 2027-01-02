@@ -58,7 +58,7 @@ export function resolvePatchReviewPublisher(
     throw new Error("Expected a single push URL for origin.");
   const destination = parsePublicationRemote(remote);
   if (isGitLabRepository(destination, environment))
-    return createGitLabPatchPublisher(run, destination);
+    return createPatchPublisher(run, "glab", gitlabProjectUrl(destination));
   const push = githubRepository(destination);
   if (push.host.startsWith("www."))
     throw new Error(
@@ -101,7 +101,7 @@ export function resolvePatchReviewPublisher(
     throw new Error(
       "Set GH_HOST to the origin push host and HTTPS port to use an enterprise token. On retry, leave GH_REPO unchanged.",
     );
-  return createGitHubPatchPublisher(run, review.qualified, upstream && push);
+  return createPatchPublisher(run, "gh", review.qualified, upstream && push);
 }
 
 type GitHubRepository = ReturnType<typeof githubRepository>;
@@ -179,6 +179,15 @@ function githubRepository({ url, path }: GitRemote) {
     project,
     qualified: host + "/" + project,
   };
+}
+
+function gitlabProjectUrl({ url, path, scpStyle }: GitRemote) {
+  // glab authenticates separately. Never put HTTP userinfo in its argv.
+  const project =
+    url.protocol === "https:" || url.protocol === "http:"
+      ? url.origin + url.pathname
+      : url.href;
+  return scpStyle ? `${project}/${path}` : project;
 }
 
 function sameGitHubProject(
@@ -264,99 +273,48 @@ function existingReview(
   return "";
 }
 
-function createGitHubPatchPublisher(
+function createPatchPublisher(
   run: RunPatchReviewCommand,
+  command: "gh" | "glab",
   repository: string,
   fork?: GitHubRepository,
 ): PatchReviewPublisher {
-  return {
-    label: "Pull request",
-    findExisting: async (branch, commit) =>
-      existingReview(
-        await run("gh", [
-          "pr",
-          "list",
-          "--head",
-          branch,
-          "--state",
-          "all",
-          "--limit",
-          String(reviewPageSize),
-          "--json",
-          fork
-            ? "url,headRefOid,headRepositoryOwner,headRepository,state"
-            : "url,headRefOid,isCrossRepository,state",
-          "--repo",
-          repository,
-        ]),
-        commit,
-        false,
-        fork,
-      ),
-    createDraft: ({ branch, title, body }) =>
-      run("gh", [
-        "pr",
-        "create",
-        "--draft",
-        "--head",
-        fork ? fork.owner + ":" + branch : branch,
-        "--title",
-        title,
-        "--body",
-        body,
-        "--repo",
-        repository,
-      ]),
-  };
-}
+  const gitlab = command === "glab";
+  const review = (...args: string[]) =>
+    run(command, [gitlab ? "mr" : "pr", ...args, "--repo", repository]);
 
-function createGitLabPatchPublisher(
-  run: RunPatchReviewCommand,
-  { url, path, scpStyle }: GitRemote,
-): PatchReviewPublisher {
-  // glab authenticates separately. Never put HTTP userinfo in its argv.
-  const project =
-    url.protocol === "https:" || url.protocol === "http:"
-      ? url.origin + url.pathname
-      : url.href;
-  const repository = scpStyle ? `${project}/${path}` : project;
+  const limit = String(reviewPageSize);
+  const fields = fork
+    ? "url,headRefOid,headRepositoryOwner,headRepository,state"
+    : "url,headRefOid,isCrossRepository,state";
+  const filter = gitlab ? ["--all", "--source-branch"] : ["--head"];
+  const listOptions = gitlab
+    ? ["--per-page", limit, "--output", "json"]
+    : ["--state", "all", "--limit", limit, "--json", fields];
+
   return {
-    label: "Merge request",
-    findExisting: async (branch, commit) =>
-      existingReview(
-        await run("glab", [
-          "mr",
-          "list",
-          "--all",
-          "--source-branch",
-          branch,
-          "--per-page",
-          String(reviewPageSize),
-          "--output",
-          "json",
-          "--repo",
-          repository,
-        ]),
-        commit,
-        true,
-      ),
-    createDraft: ({ branch, title, body }) =>
-      run("glab", [
-        "mr",
+    label: gitlab ? "Merge request" : "Pull request",
+    async findExisting(branch, commit) {
+      const raw = await review("list", ...filter, branch, ...listOptions);
+      return existingReview(raw, commit, gitlab, fork);
+    },
+    createDraft({ branch, title, body }) {
+      const head = gitlab
+        ? [repository, "--source-branch", branch]
+        : [fork ? fork.owner + ":" + branch : branch];
+      const description = gitlab
+        ? ["--description", gitlabPatchDescription(body), "--yes"]
+        : ["--body", body];
+      return review(
         "create",
         "--draft",
         "--head",
-        repository,
-        "--source-branch",
-        branch,
+        ...head,
         "--title",
         title,
-        "--description",
-        gitlabPatchDescription(body),
-        "--yes",
-        "--repo",
-        repository,
-      ]),
+        ...description,
+      );
+    },
   };
 }
 

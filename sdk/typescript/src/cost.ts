@@ -13,10 +13,12 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord, isRecord, nodeErrorCode } from "./record.js";
 import { errorMessage } from "./errors.js";
 import type { ActivityObservations } from "./observed-activities.js";
 import { writeAtomicJson } from "./publication-state.js";
+import { retryWindowsRename } from "./retry-windows-rename.js";
+import { nullIfMissingFile } from "./targets.js";
 import { sessionFiles, sessionLines } from "./session-lines.js";
 import {
   addTokenUsage,
@@ -172,6 +174,7 @@ interface SessionReceipt {
   threadId: string;
   attemptId: string;
   startedAt: string;
+  observedAt: string;
   usage: ScanTokenUsage | null;
 }
 
@@ -1841,19 +1844,22 @@ export class ScanCostTracker {
       (!normalized || !shouldReplaceUsage(previous.usage, normalized, true))
     )
       return;
+    const observedAt = new Date().toISOString();
     const receipt = {
       kind,
       threadId,
-      startedAt: previous?.startedAt ?? new Date().toISOString(),
+      observedAt,
+      startedAt: previous?.startedAt ?? observedAt,
       attemptId: previous?.attemptId ?? `session-${randomUUID()}`,
       usage: normalized,
     };
     this.#receipts.set(threadId, receipt);
     const store = this.#options.workerReceipts;
-    if (store)
-      this.#pendingUsage = this.#pendingUsage
-        .then(() => writeSessionReceipt(store, receipt))
-        .catch((error) => this.#options.onError?.(error));
+    if (!store) return;
+    const write = () => writeSessionReceipt(store, receipt);
+    this.#pendingUsage = this.#pendingUsage
+      .then(() => retryWindowsRename(write))
+      .catch((error) => this.#options.onError?.(error));
   }
 
   // Inventory can start polling before Standard supplies its session ID.
@@ -2758,10 +2764,14 @@ async function writeSessionReceipt(
   if (basename(directory) !== scanId)
     throw new Error("Invalid scan usage directory.");
   for (const path of [dirname(directory), directory]) {
-    await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "EEXIST") throw error;
-    });
-    if (!(await lstat(path)).isDirectory())
+    let entry = await lstat(path).catch(nullIfMissingFile);
+    if (!entry) {
+      await mkdir(path, { mode: 0o700 }).catch((error) => {
+        if (error.code !== "EEXIST") throw error;
+      });
+      entry = await lstat(path);
+    }
+    if (!entry.isDirectory())
       throw new Error(`Expected a real usage directory: ${path}`);
   }
   await writeAtomicJson(join(directory, `${receipt.attemptId}.json`), {
@@ -2770,7 +2780,6 @@ async function writeSessionReceipt(
     usageScope: "thread_cumulative",
     scanId,
     ...receipt,
-    observedAt: new Date().toISOString(),
   });
 }
 
@@ -2824,7 +2833,7 @@ async function readWorkerReceipts(
           await readFile(join(directory, entry.name), "utf8"),
         );
       } catch (error) {
-        if (!isMissingFile(error)) errors.push(error);
+        if (nodeErrorCode(error) !== "ENOENT") errors.push(error);
         continue;
       }
       if (
@@ -2849,7 +2858,7 @@ async function readWorkerReceipts(
       retained.set(receipt["attemptId"], { threadId, usage });
     }
   } catch (error) {
-    if (!isMissingFile(error)) errors.push(error);
+    if (nodeErrorCode(error) !== "ENOENT") errors.push(error);
   }
 }
 
@@ -2870,7 +2879,7 @@ async function readSessionUsage(
         if (metadataOnly && session.threadId !== null) return;
       }
     } catch (error) {
-      if (isMissingFile(error)) return;
+      if (nodeErrorCode(error) === "ENOENT") return;
       throw error;
     }
     session.compressedRead = true;
@@ -2883,7 +2892,7 @@ async function readSessionUsage(
     if (throughOffset === "file-size") throughOffset = metadata.size;
     file = await open(path, "r");
   } catch (error) {
-    if (isMissingFile(error)) return;
+    if (nodeErrorCode(error) === "ENOENT") return;
     throw error;
   }
   try {
@@ -2927,8 +2936,4 @@ function isBlockedLogRead(error: unknown): boolean {
       error["code"] === "EIO") &&
     (error["syscall"] === "open" || error["syscall"] === "read")
   );
-}
-
-function isMissingFile(error: unknown): boolean {
-  return isRecord(error) && error["code"] === "ENOENT";
 }
