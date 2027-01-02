@@ -199,23 +199,23 @@ test("updates from a shared pnpm store follow the launched installation", async 
   const store = join(dir.path, "v11/links", name, "0.9.0", "a1".repeat(32));
   const entrypoint = join(store, "node_modules", name, "dist/version.js");
   const globalLink = join("v11", "b2".repeat(32), bin);
+  const windowsLink = win32.join("D:/custom home/global", globalLink);
+  const global = `pnpm add -g ${latest}`;
+  const project = `pnpm add ${latest}`;
+  const both = `${global} (global) or ${project} (project)`;
   const argv = process.argv;
   try {
     for (const [path, command] of [
-      [win32.join("D:/custom home/global", globalLink), "pnpm add -g"],
-      [join(dir.path, "custom globalDir", globalLink), "pnpm add -g"],
-      [join(dir.path, "v11/global-project", bin), "pnpm add"],
-      [join(dir.path, bin), "pnpm add --workspace-root --save-dev"],
+      [windowsLink, global],
+      [windowsLink.toUpperCase(), global],
+      [join(dir.path, "custom globalDir", globalLink), global],
+      [join(dir.path, "v11/global-project", bin), project],
+      [join(dir.path, bin), `pnpm add --workspace-root --save-dev ${latest}`],
+      [join(store, bin), both],
+      [join(dir.path, "launcher.mjs"), both],
     ] as const) {
       process.argv = [process.execPath, path];
-      expect(updateCommand({}, entrypoint), path).toBe(command + " " + latest);
-    }
-    // Both global and project shims can launch the shared store directly.
-    for (const path of [join(store, bin), join(dir.path, "launcher.mjs")]) {
-      process.argv = [process.execPath, path];
-      const command = updateCommand({}, entrypoint);
-      expect(command).toContain("pnpm add -g " + latest);
-      expect(command).toContain("pnpm add " + latest);
+      expect(updateCommand({}, entrypoint), path).toBe(command);
       await expect(installUpdate({}, entrypoint)).rejects.toThrow(command);
     }
   } finally {

@@ -78,14 +78,11 @@ function resolveUpdate(
     ? realpathSync(process.execPath)
     : undefined,
 ) {
-  // pnpm 11 projects and global installs can resolve to the same store.
-  // Use the launcher to find the installation that owns this invocation.
-  const sharedStore =
+  // Use the launcher to find the owner of a package in pnpm's shared store.
+  const storePath =
     /[\\/]@openai(?:[\\/][^\\/]+){2}[\\/][\da-f]{64}[\\/]node_modules[\\/]/u;
-  const pnpmStore = sharedStore.test(entrypoint);
-  const launched = process.argv[1];
-  if (pnpmStore && launched && /[\\/]node_modules[\\/]/u.test(launched))
-    entrypoint = launched;
+  const fromPnpmStore = storePath.test(entrypoint);
+  if (fromPnpmStore) entrypoint = process.argv[1] ?? entrypoint;
   const windowsPath =
     !entrypoint.startsWith("/") && win32.isAbsolute(entrypoint);
   const path =
@@ -95,13 +92,6 @@ function resolveUpdate(
 
   if (invokedWithNpx(environment, path)) {
     return { command: `npx ${LATEST_PACKAGE}` } as const;
-  }
-  // Older pnpm global shims can point straight into the store, just like
-  // project shims. Neither the store nor the caller's cwd identifies the owner.
-  if (pnpmStore && sharedStore.test(entrypoint)) {
-    return {
-      command: `pnpm add -g ${LATEST_PACKAGE} (global) or pnpm add ${LATEST_PACKAGE} (project)`,
-    } as const;
   }
   if (path.includes("/.install/node_modules/")) {
     return {
@@ -118,6 +108,12 @@ function resolveUpdate(
           .replaceAll("\\", "/")
           .toLowerCase();
   const modules = path.indexOf("/node_modules/");
+  // Both global and project shims can launch the store directly.
+  if (fromPnpmStore && (modules < 0 || storePath.test(path))) {
+    return {
+      command: `pnpm add -g ${LATEST_PACKAGE} (global) or pnpm add ${LATEST_PACKAGE} (project)`,
+    } as const;
+  }
   const directory =
     modules < 0 ? dirname(entrypoint) : entrypoint.slice(0, modules + 1);
   const installRoot = modules < 0 ? path : path.slice(0, modules + 1);
@@ -148,8 +144,8 @@ function resolveUpdate(
   )?.[1];
   const global =
     Boolean(globalManager) ||
-    // Global pnpm shims use a versioned hash link, even with a custom globalDir.
-    (pnpmStore && /\/v\d+\/[\da-f]{64}\/$/u.test(installRoot)) ||
+    // Newer pnpm global shims use a versioned hash link under any globalDir.
+    (fromPnpmStore && /\/v\d+\/[\da-f]{64}\/$/u.test(installRoot)) ||
     (installRoot.endsWith("/lib/") && manifest === undefined) ||
     installRoot.endsWith("/appdata/roaming/npm/") ||
     (nodeModulesDirectory !== undefined &&
@@ -164,7 +160,7 @@ function resolveUpdate(
   // A manager-specific store takes precedence over manifests, lockfiles, and
   // the shell's user agent. Global installs are independent of the caller.
   const managers = ["pnpm", "yarn", "bun"];
-  let manager = pnpmStore
+  let manager = fromPnpmStore
     ? "pnpm"
     : (globalManager ?? managers.find((name) => path.includes(`/.${name}/`)));
   if (!manager && !global) {
