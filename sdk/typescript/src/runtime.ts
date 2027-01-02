@@ -32,6 +32,7 @@ import {
 import type { AbsolutePath } from "./config-path.js";
 import { isNonEmptyString, notify } from "./value.js";
 import {
+  execFile,
   spawn,
   type ChildProcessWithoutNullStreams,
   type SpawnOptionsWithoutStdio,
@@ -2238,13 +2239,63 @@ export async function preparePrivateLaunchRoot(
   return root;
 }
 
+export async function createPrivateExportDirectory(
+  parent: string,
+  prefix: string,
+) {
+  if (process.platform !== "win32")
+    return createPrivateDirectory(join(parent, prefix));
+  // Windows ignores mkdir's mode. Protect the directory before creating any files
+  // so they never inherit a shared parent's read access.
+  const path = join(parent, prefix + randomUUID());
+  const root = process.env["SystemRoot"] ?? "C:\\Windows";
+  const shell = join(root, "System32", "WindowsPowerShell", "v1.0");
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$sid)")
+    $dir = [IO.Directory]::CreateDirectory($env:EXPORT_DIRECTORY, $acl)
+    if (!$dir.GetAccessControl().AreAccessRulesProtected) {
+      throw 'The export directory does not support private permissions.'
+    }
+  `;
+  await promisify(execFile)(
+    join(shell, "powershell.exe"),
+    [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-EncodedCommand",
+      Buffer.from(script, "utf16le").toString("base64"),
+    ],
+    {
+      env: {
+        SystemRoot: root,
+        PSModulePath: join(shell, "Modules"),
+        EXPORT_DIRECTORY: path,
+      },
+    },
+  );
+  await requireSecureCredentialHome(path);
+  return path;
+}
+
 export async function createIsolatedHome(
   temporaryRoot: string = tmpdir(),
   validateLocation?: (path: string) => void,
 ): Promise<string> {
-  const path = await mkdtemp(
+  return createPrivateDirectory(
     join(temporaryRoot, "openai-codex-security-home-"),
+    validateLocation,
   );
+}
+
+async function createPrivateDirectory(
+  prefix: string,
+  validateLocation?: (path: string) => void,
+) {
+  const path = await mkdtemp(prefix);
   try {
     if ((process.umask() & 0o700) !== 0) await chmod(path, 0o700);
     const home = await validatePreparedOutputDir(path, validateLocation);

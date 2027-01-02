@@ -2,6 +2,7 @@ import { join, sep } from "node:path";
 import { relativeWithin } from "./windows-path.js";
 import { regexes } from "zod/v4/core";
 import { isRecord } from "./record.js";
+import { compareTimestamps } from "./timestamps.js";
 
 export function sessionStartedAt(timestamp: unknown): number | null {
   const startedAt =
@@ -9,21 +10,38 @@ export function sessionStartedAt(timestamp: unknown): number | null {
   return Number.isFinite(startedAt) ? startedAt : null;
 }
 
+// Undated records are unordered. Neither boundary comparison matches them.
+export function timeOrder(timestamp: unknown, boundary: unknown) {
+  return typeof timestamp === "string" && typeof boundary === "string"
+    ? compareTimestamps(timestamp, boundary)
+    : NaN;
+}
+
 export function sessionOwnsTurn(
   session: { threadId: string | null; startedAt: number | null },
   payload: Readonly<Record<string, unknown>>,
   timestamp?: unknown,
+  exporting = false,
 ): boolean {
   // Fresh Codex worker thread/turn IDs share a same-process monotonic UUIDv7 generator.
   const threadOrder = uuid7Order(session.threadId);
   const turnOrder = uuid7Order(payload["turn_id"]);
-  return threadOrder === null
-    ? typeof payload["started_at"] === "number" &&
-        session.startedAt !== null &&
-        payload["started_at"] >= Math.floor(session.startedAt / 1_000) &&
-        // Copied events can have new timestamps, but an older one rules out ownership.
-        (sessionStartedAt(timestamp) ?? session.startedAt) >= session.startedAt
-    : turnOrder !== null && turnOrder >= threadOrder;
+  if (threadOrder !== null)
+    return turnOrder !== null && turnOrder >= threadOrder;
+  const started = payload["started_at"];
+  const { startedAt } = session;
+  if (typeof started !== "number" || startedAt === null) return false;
+  const second = Math.floor(startedAt / 1_000);
+  const recordedAt = sessionStartedAt(timestamp);
+  // Copies can receive fresh event timestamps. For a raw export, only the
+  // original turn start can establish ownership. Its whole-second precision
+  // leaves the worker's creation second ambiguous.
+  if (exporting)
+    return (
+      Math.floor(started) > second &&
+      (recordedAt === null || recordedAt >= started * 1_000)
+    );
+  return started >= second && (recordedAt ?? startedAt) >= startedAt;
 }
 
 function uuid7Order(value: unknown): bigint | null {

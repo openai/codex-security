@@ -1,21 +1,26 @@
 import { scanLookup, workbenchArgs } from "./workbench-arguments.js";
 import { isNonEmptyString } from "./value.js";
-import { lstat } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
+import { chmod, lstat, rm, writeFile } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
 import type { JsonObject } from "./config.js";
 import { CodexSecurityError } from "./errors.js";
 import { isRecord as isJsonObject } from "./record.js";
-import { bundledPluginRoot, expandHome } from "./runtime.js";
-import { scanLogSource, type ScanSession } from "./scan-logs.js";
+import { configuredCodexHome } from "./auth.js";
+import {
+  bundledPluginRoot,
+  codexSecurityCredentialHome,
+  codexSecurityStateDirectory,
+  createPrivateExportDirectory,
+  expandHome,
+} from "./runtime.js";
+import { savedRollouts, scanLogSource, type ScanSession } from "./scan-logs.js";
 import { savedScanWorkbench } from "./saved-scan-bootstrap.js";
 
 export type SavedScan = JsonObject & { scanId: string; scanDir: string };
 
-/** Read the saved thread associations for a scan ID reported by onLifecycle. */
-export async function readScanSessions(
-  scanId: string,
-  options: { environment?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
-): Promise<ScanSession[]> {
+type SessionOptions = { environment?: NodeJS.ProcessEnv; signal?: AbortSignal };
+
+async function sessionSource(scanId: string, options: SessionOptions) {
   const workbench = await savedScanWorkbench(scanId, {
     environment: options.environment ?? process.env,
     pluginRoot: await bundledPluginRoot(),
@@ -23,7 +28,57 @@ export async function readScanSessions(
     signal: options.signal,
   });
   const { scan } = await workbench(workbenchArgs("get-scan", { scanId }));
-  return scanLogSource.parse(scan).rolloutSessions ?? [];
+  return scanLogSource.parse(scan);
+}
+
+/** Read the saved thread associations for a scan ID reported by onLifecycle. */
+export async function readScanSessions(
+  scanId: string,
+  options: SessionOptions = {},
+): Promise<ScanSession[]> {
+  return (await sessionSource(scanId, options)).rolloutSessions ?? [];
+}
+
+/** Export selected local rollout records. A null path means the log is unavailable. */
+export async function exportScanSessions(
+  scanId: string,
+  options: SessionOptions & { threadIds: readonly string[] },
+): Promise<{ threadId: string; path: string | null }[]> {
+  const { environment = process.env, signal } = options;
+  const selected = new Set(options.threadIds);
+  if (!selected.size) return [];
+  const scan = await sessionSource(scanId, options);
+  const homes = [
+    codexSecurityCredentialHome(environment),
+    configuredCodexHome(environment),
+  ];
+  const rollouts = savedRollouts(scan, homes, selected, signal);
+  const paths = new Map<string, string>();
+  let directory: string | undefined;
+  try {
+    for await (const { threadId, lines } of rollouts) {
+      directory ??= await createPrivateExportDirectory(
+        codexSecurityStateDirectory(environment),
+        "session-logs-",
+      );
+      // Keep session IDs out of paths, even for imported or legacy IDs.
+      const path = join(directory, `session-${paths.size + 1}.jsonl`);
+      signal?.throwIfAborted();
+      await writeFile(path, lines, { mode: 0o600, flag: "wx", signal });
+      if (process.platform !== "win32" && (process.umask() & 0o600) !== 0)
+        await chmod(path, 0o600);
+      paths.set(threadId, path);
+    }
+    signal?.throwIfAborted();
+    return Array.from(selected, (threadId) => ({
+      threadId,
+      path: paths.get(threadId) ?? null,
+    }));
+  } catch (error) {
+    if (directory)
+      await rm(directory, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 export interface SavedScanDependencies {

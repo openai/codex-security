@@ -562,11 +562,6 @@ mock scans, and the plugin version used at launch. Treat missing fields as unkno
 If `run()` rejects before you receive a registration, record the error separately
 from saved scan outcomes. The caller may have missed the registration receipt.
 
-After a registered local scan finishes, even on failure, pass its `scanId` from
-`onLifecycle` to `await readScanSessions(scanId)` from `@openai/codex-security`.
-Use the same local state directory. Each entry has a `threadId` and a nullable
-`parentThreadId`. Saved links can outlive native logs and scan artifacts.
-
 Use `onFindingUpdate` to observe reviewed findings during a local Standard,
 Diff, or Deep scan.
 The same finding ID links the first assessment to later changes and the final
@@ -670,6 +665,50 @@ is missing. Use `onMeasurement` for the subtotal. The workbench can still save
 validated findings and deferred work in the failed scan. Check the report in
 the error’s `scanDir` and the `scan.review.deferredCount` field in `scan-manifest.json`.
 See [progress and cost](cli.md#progress-and-cost) for accounting and budget callbacks.
+
+### Export saved session logs
+
+After a local scan finishes or fails, use the `scanId` from `onLifecycle`
+and the same local state directory. `readScanSessions(scanId)` lists each
+`threadId` and its nullable `parentThreadId`. Choose the IDs to keep.
+
+```ts
+import { exportScanSessions } from "@openai/codex-security";
+
+const [session] = await exportScanSessions(scanId, { threadIds: [threadId] });
+console.log(session?.path ?? "Log unavailable");
+```
+
+You get one `{ threadId, path }` per distinct ID in request order. An ID
+outside the index rejects the request before writing. A null path means
+the log is unavailable or the scan lacks reliable time bounds. The SDK uses the
+final log timestamp or the recorded completion time. Progress updates
+alone cannot establish when a scan ended.
+
+Reverting a thread can leave several logs with the same ID. The SDK uses
+the copy covering the scan, preferring a longer copy when it preserves
+the same records. If the copies disagree about the scan, you get a null path.
+
+Worker logs can include copies of parent messages with new timestamps.
+The SDK uses ordered UUIDv7 IDs to identify the worker's own turns.
+For older workers, the original turn start time must fall after the
+worker's creation second. If no worker turns can be verified within the
+scan, the path is null.
+
+If any logs are available, the SDK creates a private `session-logs-*`
+directory under the local Codex Security state directory. Files preserve
+the original JSON lines, including from compressed logs. Each includes
+the session header and turns that overlap the scan, even if they finish
+later. If the start record lacks a turn ID, only a record dated before
+the scan end can supply one. Once a record reaches that cutoff, a user
+prompt without a turn ID ends the export. The SDK omits unplaced turns and undated
+messages outside turns.
+It skips compaction checkpoints and records carrying a delegated task's
+sender history. Those records can include prompts and replies from earlier
+turns or other conversations.
+
+Review files before sharing. They can contain source code, prompts, tool
+output and credentials. Delete the directory when you finish.
 
 ### Validate an existing finding
 

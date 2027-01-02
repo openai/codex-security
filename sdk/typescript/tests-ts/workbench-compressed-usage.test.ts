@@ -1,19 +1,34 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import {
+  appendFile,
+  mkdir,
+  readFile,
+  readdir,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { PLUGIN_ROOT } from "./plugin-root.js";
+import { runPowerShell } from "./support/windows-acl.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
+import * as runtime from "../src/runtime.js";
+import { exportScanSessions } from "../src/index.js";
 import { readSavedScanLogs, scanLogSource } from "../src/scan-logs.js";
 import {
   appendRecords,
+  childUuid7Thread,
+  higherUuid7Turn,
+  legacyMessage,
   legacyUsageRecord,
+  lowerUuid7Turn,
   writeSessionEvents,
 } from "./support/usage-rollout.js";
 import {
@@ -165,19 +180,24 @@ function indexRollouts(
   for (const [parent, child] of edges) link.run(parent, child);
 }
 
-test("an interrupted scan recovers a verifier after both parent logs expire", async () => {
-  const { command, env, native, scanId } = await setup("owner");
+async function interruptedScan(verifier = "verifier", turnId = "turn") {
+  const { command, env, native, scanId, open } = await setup("owner");
   const args = ["--scan-id", scanId];
   await command(["set-scan-thread", ...args, "--thread-id", "owner"]);
   const home = env.CODEX_HOME;
+  const timestamp = "2026-01-01T00:00:02Z";
   const task = {
     type: "event_msg",
-    timestamp: "2026-01-01T00:00:02Z",
-    payload: { type: "task_started", turn_id: "turn" },
+    timestamp,
+    payload: {
+      type: "task_started",
+      turn_id: turnId,
+      started_at: Date.parse(timestamp) / 1000,
+    },
   };
   const edges: [string, string][] = [
     ["owner", "worker"],
-    ["worker", "verifier"],
+    ["worker", verifier],
   ];
   const threads: Thread[] = [
     ["owner", await writeSessionEvents(home, "owner")],
@@ -185,18 +205,263 @@ test("an interrupted scan recovers a verifier after both parent logs expire", as
   for (const [parent, id] of edges) {
     const path = await writeSessionEvents(home, id, [task], {
       parent,
-      timestamp: task.timestamp,
+      timestamp: "2026-01-01T00:00:01Z",
     });
     threads.push([id, path]);
   }
   indexRollouts(native, threads, edges);
   const { scan } = await command(["fail-scan", ...args, "--message=stopped"]);
   for (const [, path] of threads.slice(0, 2)) await unlink(path);
-  const logs = await readSavedScanLogs(scanLogSource.parse(scan), home, {
+  return {
+    scan: scanLogSource.parse(scan),
+    env,
+    scanId,
+    home,
+    open,
+    select: (...threadIds: string[]) =>
+      exportScanSessions(scanId, { threadIds, environment: env }),
+    path: threads[2]![1],
+    task,
+  };
+}
+
+test("an interrupted scan recovers a verifier after both parent logs expire", async () => {
+  const { scan, home } = await interruptedScan();
+  const logs = await readSavedScanLogs(scan, home, {
     includeSavedSessions: true,
     allowMissingRoot: true,
   });
   expect(logs.sessions.map(({ threadId }) => threadId)).toEqual(["verifier"]);
+});
+
+test("an interrupted scan exports only selected records and reports missing logs", async () => {
+  const { env, select, home, path, task } = await interruptedScan();
+  const raw =
+    '{ "type": "event_msg", "payload": { "value": 9007199254740993 } }\n';
+  const expected = (await readFile(path, "utf8")) + raw;
+  await appendFile(path, raw);
+  await appendRecords(path, [{ ...task, timestamp: "2100-01-01T00:00:00Z" }]);
+  await writeSessionEvents(home, "unrelated");
+  await expect(select("verifier", "unrelated")).rejects.toThrow("not indexed");
+  expect(await select()).toEqual([]);
+  expect(await select("worker")).toEqual([{ threadId: "worker", path: null }]);
+  const entries = await readdir(env.CODEX_SECURITY_STATE_DIR);
+  expect(entries.some((name) => name.startsWith("session-logs-"))).toBe(false);
+
+  const result = await select("worker", "verifier", "verifier");
+  expect(result).toEqual([
+    { threadId: "worker", path: null },
+    { threadId: "verifier", path: expect.any(String) },
+  ]);
+  const output = result[1]!.path!;
+  expect(await readFile(output, "utf8")).toBe(expected);
+  expect(await readdir(dirname(output))).toHaveLength(1);
+  if (process.platform === "win32") {
+    // Check both the protected directory and the actual inherited file ACL.
+    const privateAccess = await runPowerShell(
+      `
+      $ErrorActionPreference = 'Stop'
+      $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+      $dir = [IO.Directory]::GetAccessControl($env:LOG_DIR)
+      $file = [IO.File]::GetAccessControl($env:LOG_FILE)
+      if (!$dir.AreAccessRulesProtected) { throw 'Inherited directory ACL' }
+      foreach ($acl in $dir, $file) {
+        $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        $rules.Count -eq 1 -and $rules[0].IdentityReference -eq $sid
+      }
+    `,
+      { LOG_DIR: dirname(output), LOG_FILE: output },
+    );
+    expect(privateAccess.split(/\s+/u)).toEqual(["True", "True"]);
+  } else {
+    expect((await stat(dirname(output))).mode & 0o777).toBe(0o700);
+    expect((await stat(output)).mode & 0o777).toBe(0o600);
+  }
+});
+
+test("a selected worker skips copied turns even without parent metadata in the replay", async () => {
+  const { home, select, task } = await interruptedScan(
+    childUuid7Thread,
+    higherUuid7Turn,
+  );
+  const copied = [
+    { ...legacyMessage("copied preamble"), timestamp: task.timestamp },
+    { ...task, payload: { ...task.payload, turn_id: lowerUuid7Turn } },
+    legacyMessage("private parent"),
+  ];
+  const owned = [task, legacyMessage("worker")];
+  for (const parentField of ["source", "forked_from_id"] as const) {
+    const path = await writeSessionEvents(home, childUuid7Thread, [], {
+      parent: "worker",
+      parentField,
+      timestamp: task.timestamp,
+    });
+    const header = await readFile(path, "utf8");
+    await appendRecords(path, [...copied, ...owned]);
+    const [result] = await select(childUuid7Thread);
+    expect(await readFile(result!.path!, "utf8")).toBe(
+      header + owned.map((event) => JSON.stringify(event) + "\n").join(""),
+    );
+  }
+});
+
+test("a worker-only export cannot claim a first-seen parent turn by its replay time", async () => {
+  const { home, select, task } = await interruptedScan();
+  const parent = "worker";
+  const turn_id = "parent-turn";
+  const inherited = (timestamp: string) => [
+    {
+      type: "event_msg",
+      timestamp,
+      payload: { type: "task_started", turn_id },
+    },
+    {
+      type: "event_msg",
+      timestamp,
+      payload: { type: "user_message", message: "parent prompt" },
+    },
+    { ...legacyMessage("parent reply"), timestamp },
+    {
+      type: "event_msg",
+      timestamp,
+      payload: { type: "task_complete", turn_id },
+    },
+  ];
+  await writeSessionEvents(home, parent, inherited("2026-01-01T00:00:00Z"));
+  const path = await writeSessionEvents(home, "verifier", [], {
+    parent,
+    timestamp: "2026-01-01T00:00:01Z",
+  });
+  const header = await readFile(path, "utf8");
+  await appendRecords(path, inherited(task.timestamp));
+  expect(await select("verifier")).toEqual([
+    { threadId: "verifier", path: null },
+  ]);
+
+  const owned = [task, legacyMessage("worker reply")];
+  await appendRecords(path, owned);
+  const [result] = await select("verifier");
+  expect(await readFile(result!.path!, "utf8")).toBe(
+    header + owned.map((event) => JSON.stringify(event) + "\n").join(""),
+  );
+});
+
+test("a selected receiver's file excludes the sender's prompts and replies", async () => {
+  const { select, task, home } = await interruptedScan();
+  const delivery = {
+    type: "response_item",
+    timestamp: task.timestamp,
+    payload: {
+      type: "function_call_output",
+      id: "delivery",
+      namespace: "codex_app",
+      name: "send_message_to_thread",
+      output: "Review the fixture.",
+      internal_chat_message_metadata_passthrough: {
+        turn_id: task.payload.turn_id,
+      },
+    },
+    metadata: {
+      sender_user_messages: {
+        receiver_turn_id: task.payload.turn_id,
+        receiver_message_id: "delivery",
+        text: "user: private prompt\nassistant: private reply",
+      },
+    },
+  };
+  const ordinary = { ...delivery, metadata: { user_input_order: 2 } };
+  await writeSessionEvents(home, "owner", [task, delivery, ordinary]);
+  const [result] = await select("owner");
+  const contents = await readFile(result!.path!, "utf8");
+  expect(contents).not.toContain("private prompt");
+  expect(contents).not.toContain("private reply");
+  expect(contents).toContain(JSON.stringify(ordinary));
+});
+
+test("conflicting records within the same scan make just that export unavailable", async () => {
+  const { select, task, home } = await interruptedScan();
+  const metadata = { timestamp: task.timestamp };
+  await writeSessionEvents(
+    home,
+    "owner",
+    [task, legacyMessage("first")],
+    metadata,
+  );
+  await writeSessionEvents(home, "owner", [task, legacyMessage("second")], {
+    ...metadata,
+    archived: true,
+  });
+  expect(await select("owner", "verifier")).toEqual([
+    { threadId: "owner", path: null },
+    { threadId: "verifier", path: expect.any(String) },
+  ]);
+});
+
+test("raw exports need a saved window and keep only turns that overlap it", async () => {
+  const { scanId, home, open, select } = await interruptedScan();
+  const time = (second: number) => `2026-01-01T00:00:0${second}Z`;
+  const event = (type: string, second?: number) => ({
+    type: "event_msg",
+    ...(second !== undefined && { timestamp: time(second) }),
+    payload: { type },
+  });
+  const scan = [
+    event("task_started", 0),
+    event("user_message", 1),
+    event("task_complete", 3),
+  ];
+  const path = await writeSessionEvents(home, "owner", scan);
+  const expected = await readFile(path, "utf8");
+  await appendRecords(path, [
+    { type: "turn_context", timestamp: time(4), payload: { private: true } },
+    event("task_started"),
+    event("user_message", 4),
+  ]);
+  using db = open();
+  const read = async (
+    log: string | null,
+    completion: string | null,
+    updated = time(5),
+  ) => {
+    db.query(
+      "UPDATE scans SET log_completed_at=?, completed_at=? WHERE id=?",
+    ).run(log, completion, scanId);
+    db.query("UPDATE scan_progress SET updated_at=? WHERE scan_id=?").run(
+      updated,
+      scanId,
+    );
+    const [result] = await select("owner");
+    return result!.path && readFile(result!.path, "utf8");
+  };
+  expect(await read(null, null, "")).toBeNull();
+  expect(await read("invalid", time(2))).toBe(expected);
+  expect(await read(null, "invalid")).toBeNull();
+  expect(await read(null, null)).toBeNull();
+  expect(await read(time(2), time(5))).toBe(expected);
+});
+
+test("canceling a session export removes its new private directory", async () => {
+  const { scanId, env } = await interruptedScan();
+  const controller = new AbortController();
+  const create = runtime.createPrivateExportDirectory;
+  let created: string | undefined;
+  using _spy = spyOn(
+    runtime,
+    "createPrivateExportDirectory",
+  ).mockImplementation(async (...args) => {
+    created = await create(...args);
+    controller.abort(new Error("canceled export"));
+    return created;
+  });
+  await expect(
+    exportScanSessions(scanId, {
+      threadIds: ["verifier"],
+      environment: env,
+      signal: controller.signal,
+    }),
+  ).rejects.toThrow("canceled export");
+  expect(created).toBeDefined();
+  expect(existsSync(created!)).toBe(false);
 });
 
 async function nodeReader({

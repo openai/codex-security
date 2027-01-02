@@ -19,6 +19,8 @@ import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   savedScanLogBoundaries,
+  savedRollouts,
+  type ScanLogSource,
   findScanSession,
   readSavedScanLogs,
   readScanLogs,
@@ -36,6 +38,7 @@ function parentScan() {
     scanId: "scan-1",
     continuationThreadId: "parent",
     executionThreadIds: ["parent"],
+    rolloutSessions: [{ threadId: "parent", parentThreadId: null }],
   };
 }
 
@@ -56,11 +59,39 @@ function commandEvent(command: string, id: string, timestamp?: string) {
   };
 }
 
-function taskEvent(type: string, turnId: string, timestamp?: string) {
+function taskEvent(
+  type: string,
+  turnId: string | undefined,
+  timestamp?: string,
+) {
   return {
     type: "event_msg",
     ...(timestamp === undefined ? {} : { timestamp }),
     payload: { type, turn_id: turnId },
+  };
+}
+
+function legacyStart(turnId: string, timestamp: string) {
+  const event = taskEvent("task_started", turnId, timestamp);
+  return {
+    ...event,
+    payload: {
+      ...event.payload,
+      started_at: Math.floor(Date.parse(timestamp) / 1000),
+    },
+  };
+}
+
+function userMessage(turnId: string | undefined, timestamp?: string) {
+  return {
+    type: "response_item",
+    timestamp,
+    payload: {
+      type: "message",
+      role: "user",
+      content: [{ type: "input_text", text: `Prompt for ${turnId}` }],
+      internal_chat_message_metadata_passthrough: { turn_id: turnId },
+    },
   };
 }
 
@@ -81,6 +112,32 @@ const desktop = {
   executionThreadIds: ["worker"],
 };
 const allowMissingRoot = { allowMissingRoot: true };
+
+async function parentRollout(
+  homes: string[],
+  overrides: Partial<ScanLogSource> = {},
+) {
+  const scan = {
+    ...parentScan(),
+    lifecycle: { startedAt: start, finishedAt: finish },
+    progress: completion,
+    ...overrides,
+  };
+  const logs = await Array.fromAsync(
+    savedRollouts(scan, homes, new Set(["parent"])),
+    ({ threadId, lines }) => {
+      expect(threadId).toBe("parent");
+      return Array.fromAsync(lines);
+    },
+  );
+  expect(logs).toHaveLength(1);
+  return logs[0]!;
+}
+
+async function exportedEvents(home: string, scan?: ScanLogSource) {
+  const lines = await parentRollout([home], scan);
+  return lines.slice(1).map((line) => JSON.parse(line));
+}
 
 describe("saved scan logs", () => {
   const call = commandEvent('type "c:/WORK/repo/Src/A.ts"', "call-1", during);
@@ -262,6 +319,10 @@ describe("saved scan logs", () => {
       join(archive, relative(sessions, path + ".zst")),
     ]);
     expect(result.events.slice(1).map((e) => e["event"])).toEqual([a, b, b, c]);
+    const lines = await parentRollout([compressed, first, second], {
+      lifecycle: { startedAt: before, finishedAt: "2026-08-12T00:00:00Z" },
+    });
+    expect(lines.join("")).toBe(contents.toString() + "\n");
   });
 
   test("does not export a later turn from a replaced worker log", async () => {
@@ -301,6 +362,91 @@ describe("saved scan logs", () => {
     expect((await readParentLogs(homes)).sessions.map((s) => s.path)).toEqual([
       original,
     ]);
+  });
+
+  test("a revert keeps the generation covering the scan in either discovery order", async () => {
+    const original = await temporaryHome();
+    const replacement = await temporaryHome();
+    const prior = [
+      taskEvent("task_started", "prior", before),
+      userMessage("prior", before),
+      taskEvent("task_complete", "prior", before),
+    ];
+    const scan = [
+      taskEvent("task_started", "scan", start),
+      userMessage("scan", during),
+      taskEvent("task_complete", "scan", later),
+    ];
+    const oldPath = await writeSession(original, "parent", prior, {
+      timestamp: before,
+    });
+    const newPath = await writeSession(replacement, "parent", scan, {
+      timestamp: start,
+    });
+    for (const homes of [
+      [original, replacement],
+      [replacement, original],
+    ]) {
+      const current = await parentRollout(homes);
+      expect(current.join("")).toBe(await readFile(newPath, "utf8"));
+      const previous = await parentRollout(homes, {
+        lifecycle: { startedAt: before, finishedAt: start },
+      });
+      expect(previous.join("")).toBe(await readFile(oldPath, "utf8"));
+    }
+  });
+
+  test("a divergent copy cannot change worker ownership during export", async () => {
+    const original = await temporaryHome();
+    const other = await temporaryHome();
+    await writeSession(original, "parent", [], { timestamp: before });
+    await writeSession(
+      other,
+      "parent",
+      [
+        taskEvent("task_started", "foreign", during),
+        userMessage("foreign", during),
+      ],
+      {
+        timestamp: start,
+        parent: "another-thread",
+      },
+    );
+    const scan = {
+      ...parentScan(),
+      lifecycle: { startedAt: start, finishedAt: finish },
+      progress: completion,
+    };
+    const logs = savedRollouts(scan, [original, other], new Set(["parent"]));
+    expect(await Array.fromAsync(logs)).toEqual([]);
+  });
+
+  test("an expired parent does not hide a worker's in-scan generation", async () => {
+    const old = await temporaryHome();
+    const active = await temporaryHome();
+    const parent = "expired";
+    const owned = legacyStart("worker", during);
+    await writeSession(
+      old,
+      "child",
+      [taskEvent("task_started", "private", before)],
+      { parent, timestamp: before },
+    );
+    const path = await writeSession(active, "child", [owned], {
+      parent,
+      timestamp: start,
+    });
+    const scan = {
+      scanId: "scan-1",
+      rolloutSessions: [{ threadId: "child", parentThreadId: parent }],
+      lifecycle: { startedAt: start, finishedAt: finish },
+      progress: completion,
+    };
+    const records = await Array.fromAsync(
+      savedRollouts(scan, [old, active], new Set(["child"])),
+      async ({ lines }) => (await Array.fromAsync(lines)).join(""),
+    );
+    expect(records).toEqual([await readFile(path, "utf8")]);
   });
 
   test("collects Desktop and worker logs across homes, traversing only execution threads", async () => {
@@ -511,6 +657,136 @@ describe("saved scan logs", () => {
     expect(logs.events.slice(1).map(({ event }) => event)).toEqual(scan);
   });
 
+  test.each(["task_started", "turn_context"])(
+    "an ID change ends an interrupted turn first identified by %s",
+    async (source) => {
+      const home = await temporaryHome();
+      const context = (turn_id: string, timestamp = later) => ({
+        type: "turn_context",
+        timestamp,
+        payload: { turn_id },
+      });
+      const expected = [
+        taskEvent(
+          "task_started",
+          source === "task_started" ? "scan" : undefined,
+          during,
+        ),
+        context("scan", during),
+        context("scan"),
+      ];
+      await writeSession(home, "parent", [
+        ...expected,
+        context("other"),
+        { ...legacyMessage("private"), timestamp: later },
+      ]);
+      expect(await exportedEvents(home)).toEqual(expected);
+    },
+  );
+
+  const scanReply = legacyMessage("scan reply");
+  const lateReply = { ...scanReply, timestamp: later };
+  const followup = userMessage("other", later);
+  test.each([
+    { id: "scan", reply: userMessage("scan", later), next: followup },
+    { reply: scanReply, next: userMessage("other", finish) },
+    { reply: lateReply, next: userMessage("other") },
+    { reply: lateReply, next: userMessage("other", "invalid") },
+    { id: "scan", reply: lateReply, next: userMessage(undefined, later) },
+    {
+      id: "scan",
+      reply: lateReply,
+      next: taskEvent("user_message", undefined),
+    },
+  ])(
+    "an interrupted turn excludes a later prompt %o",
+    async ({ id, reply, next }) => {
+      const home = await temporaryHome();
+      const scan = [taskEvent("task_started", id, during), reply];
+      await writeSession(home, "parent", [
+        ...scan,
+        next,
+        { ...legacyMessage("private reply"), timestamp: later },
+      ]);
+      expect(await exportedEvents(home)).toEqual(scan);
+    },
+  );
+
+  test("an in-scan compaction cannot re-export an earlier prompt", async () => {
+    const home = await temporaryHome();
+    const earlier = userMessage("earlier", before);
+    const launch = taskEvent("task_started", "scan", before);
+    const reply = legacyMessage("scan reply");
+    const checkpoint = {
+      type: "compacted",
+      timestamp: during,
+      payload: { message: "summary", replacement_history: [earlier.payload] },
+    };
+    await writeSession(home, "parent", [
+      taskEvent("task_started", "earlier", before),
+      earlier,
+      taskEvent("task_complete", "earlier", before),
+      launch,
+      checkpoint,
+      reply,
+    ]);
+    // The checkpoint dates the overlapping turn even though it isn't exported.
+    expect(await exportedEvents(home)).toEqual([launch, reply]);
+    const logs = await readParentLogs(home);
+    expect(logs.events.map(({ event }) => event)).toContainEqual(checkpoint);
+  });
+
+  test("a delegated response can place a turn without exporting the sender's history", async () => {
+    const home = await temporaryHome();
+    const launch = taskEvent("task_started", "receiver", before);
+    const delivery = {
+      type: "response_item",
+      timestamp: during,
+      payload: {
+        type: "function_call_output",
+        namespace: "codex_app",
+        name: "send_message_to_thread",
+        output: "Review the fixture.",
+        internal_chat_message_metadata_passthrough: { turn_id: "receiver" },
+      },
+      metadata: {
+        sender_user_messages: {
+          text: "user: earlier prompt\nassistant: earlier reply",
+        },
+      },
+    };
+    const reply = legacyMessage("scan reply");
+    await writeSession(home, "parent", [launch, delivery, reply]);
+    expect(await exportedEvents(home)).toEqual([launch, reply]);
+    expect(
+      (await readParentLogs(home)).events.map(({ event }) => event),
+    ).toContainEqual(delivery);
+  });
+
+  test.each(["task_complete", "turn_aborted"])(
+    "an orphan event cannot place a closed turn with undated %s",
+    async (end) => {
+      const home = await temporaryHome();
+      const usage = taskEvent("token_count", undefined, during);
+      const closed = (timestamp?: string) => [
+        taskEvent("task_started", "old", timestamp),
+        { ...legacyMessage("private"), timestamp },
+        taskEvent(end, "old"),
+        usage,
+      ];
+      const scan = [
+        taskEvent("task_started", "scan", during),
+        legacyMessage("scan"),
+      ];
+      await writeSession(home, "parent", [
+        ...closed(before),
+        ...closed(),
+        ...scan,
+      ]);
+      expect(await exportedEvents(home)).toEqual([usage, usage, ...scan]);
+    },
+  );
+
   test("a persisted boundary keeps the launching and finishing turns and excludes other work", async () => {
     const home = await temporaryHome();
     const cwd = join(home, "artifacts");
@@ -592,6 +868,13 @@ describe("saved scan logs", () => {
       ]);
       expect(parentEvents(legacy)).toEqual(history);
     }
+    // Raw export uses the legacy completion time when there is no final turn.
+    const failed = {
+      ...scan,
+      lifecycle: { startedAt: start, finishedAt: finish },
+      progress: { status: "failed", updatedAt: later },
+    };
+    expect(await exportedEvents(home, failed)).toEqual(finishing);
     const invalid = await readSavedScanLogs(
       { ...scan, logCompletedAt: "invalid" },
       home,
@@ -703,6 +986,138 @@ describe("saved scan logs", () => {
         .slice(1)
         .map((e) => e["event"]),
     ).toEqual(owned);
+  });
+
+  const time = (digits: string) => `2026-08-11T12:02:00.${digits}Z`;
+  test("a saved worker link requires each exported turn to belong to that worker", async () => {
+    const home = await temporaryHome();
+    const owned = [
+      legacyStart("worker", during),
+      legacyMessage("worker reply"),
+      taskEvent("task_complete", "worker", during),
+    ];
+    const followup = legacyStart("follow-up", during);
+    // A registered worker can lose the parent link in its native header.
+    await writeSession(
+      home,
+      "parent",
+      [
+        taskEvent("task_started", "copied", during),
+        legacyMessage("copied prompt"),
+        ...owned,
+        userMessage("unverified", during),
+        taskEvent("task_started", "other", during),
+        legacyMessage("other reply"),
+        legacyStart("copied", during),
+        legacyMessage("repeated prompt"),
+        followup,
+        userMessage("different-turn", during),
+        legacyMessage("different reply"),
+      ],
+      { timestamp: time("200") },
+    );
+    const scan = {
+      ...parentScan(),
+      rolloutSessions: [{ threadId: "parent", parentThreadId: "original" }],
+      lifecycle: { startedAt: start, finishedAt: finish },
+      progress: completion,
+    };
+    expect(await exportedEvents(home, scan)).toEqual([...owned, followup]);
+  });
+
+  test("a later timestamp cannot transfer a copied legacy turn to the worker", async () => {
+    const home = await temporaryHome();
+    const owned = [legacyStart("worker", during), legacyMessage("worker")];
+    const copied = (id: string) => [
+      legacyStart(id, during),
+      legacyMessage("private " + id),
+      taskEvent("task_complete", id),
+    ];
+    await writeSession(
+      home,
+      "parent",
+      [
+        taskEvent("task_started", "first", time("100")),
+        taskEvent("task_complete", "first"),
+        taskEvent("task_started", "second", time("150")),
+        taskEvent("turn_aborted", "second"),
+        {
+          type: "turn_context",
+          timestamp: time("180"),
+          payload: { turn_id: "third" },
+        },
+        taskEvent("task_started", undefined, time("190")),
+        taskEvent("task_complete", "fourth"),
+        taskEvent("task_started", undefined, time("195")),
+        taskEvent("turn_aborted", "fifth"),
+        userMessage("sixth", time("199")),
+        ...copied("first"),
+        ...copied("second"),
+        ...copied("third"),
+        ...copied("fourth"),
+        ...copied("fifth"),
+        ...copied("sixth"),
+        ...owned,
+      ],
+      { parent: "original", timestamp: time("200") },
+    );
+    expect(await exportedEvents(home)).toEqual(owned);
+  });
+
+  test.each([
+    [time("950"), time("960"), time("900")],
+    [time("100"), time("200"), time("900")],
+    [undefined, time("200"), time("900")],
+    ["invalid", time("200"), time("900")],
+    [time("900100"), time("900500"), time("900900")],
+  ] as const)(
+    "excludes same-second parent replay starting at %s",
+    async (timestamp, prompt, created) => {
+      const home = await temporaryHome();
+      const turn = (timestamp?: string) => ({
+        type: "event_msg",
+        timestamp,
+        payload: {
+          type: "task_started",
+          started_at: Date.parse(time("000")) / 1000,
+        },
+      });
+      const copied = [
+        turn(timestamp),
+        { ...legacyMessage("private"), timestamp: prompt },
+      ];
+      const owned = [legacyStart("worker", during), legacyMessage("worker")];
+      const metadata = { parent: "original", timestamp: created };
+      await writeSession(
+        home,
+        "parent",
+        [
+          { type: "session_meta", payload: { id: "original" } },
+          ...copied,
+          ...owned,
+        ],
+        metadata,
+      );
+      expect(await exportedEvents(home)).toEqual(owned);
+
+      // Legacy forks can omit the parent header entirely.
+      await writeSession(
+        home,
+        "parent",
+        [...copied, taskEvent("task_complete", undefined), ...owned],
+        { ...metadata, parentField: "forked_from_id" },
+      );
+      expect(await exportedEvents(home)).toEqual(owned);
+    },
+  );
+
+  test("malformed metadata does not admit a copied prompt", async () => {
+    const home = await temporaryHome();
+    await writeSession(home, "parent", [
+      { type: "session_meta", payload: null, timestamp: during },
+      { ...legacyMessage("private"), timestamp: during },
+    ]);
+    expect(await exportedEvents(home)).toEqual([]);
   });
 
   test("legacy links recover worker turns after a pause without shared or later private work", async () => {
