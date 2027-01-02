@@ -9,6 +9,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rename,
   symlink,
@@ -439,20 +440,92 @@ exec "$@"
 }
 
 test(
-  "inventory reports helper termination and leaves the prior inventory intact",
+  "invalid filenames leave the last valid inventory available until a successful refresh",
   { skip: process.platform === "win32" },
   async () => {
-    const { root, scan, scanInventory } = await createFixture();
-    const pluginRoot = path.join(root, "broken plugin");
-    await writeInventory(
-      path.join(pluginRoot, "mcp/helpers.mjs"),
-      'process.kill(process.pid,"SIGTERM");',
-    );
-    await writeInventory(scanInventory, "previous.py\n");
-    await assert.rejects(prepare({ ...scan, pluginRoot }), /SIGTERM/);
-    assert.equal(await readFile(scanInventory, "utf8"), "previous.py\n");
+    const fixture = await createFixture(true);
+    const { scanInventory, repoRoot, writeRepositoryFile } = fixture;
+    const scan = diff(fixture.scan, "working_tree", fixture.commit());
+    await writeRepositoryFile("a.ts", "");
+    await checkInventory(scan, ["a.ts"]);
+    const previous = await readFile(scanInventory);
+    for (const name of ["bad\\name.ts", "bad\tname.ts"]) {
+      await writeRepositoryFile(name, "");
+      await assert.rejects(prepare(scan), /inventory row 2 has an unsafe/);
+      assert.deepEqual(await list(scan), { items: [{ path: "a.ts" }] });
+      assert.deepEqual(await readFile(scanInventory), previous);
+      assert.deepEqual(await readdir(path.dirname(scanInventory)), [
+        "in_scope_files.txt",
+      ]);
+      await unlink(path.join(repoRoot, name));
+    }
+    await writeRepositoryFile("b.ts", "");
+    await checkInventory(scan, ["a.ts", "b.ts"]);
+    assert.deepEqual(await readdir(path.dirname(scanInventory)), [
+      "in_scope_files.txt",
+    ]);
   },
 );
+
+test("a missing helper output cannot replace an inventory but a completed empty one can", async () => {
+  const { root, scan, scanInventory } = await createFixture();
+  const pluginRoot = path.join(root, "no-op plugin");
+  await writeInventory(path.join(pluginRoot, "mcp/helpers.mjs"), "");
+  await writeInventory(scanInventory, "previous.py\n");
+  await assert.rejects(
+    prepare({ ...scan, pluginRoot }),
+    /review_items.*unavailable/,
+  );
+  assert.equal(await readFile(scanInventory, "utf8"), "previous.py\n");
+  await checkInventory(scan, []);
+  assert.equal(await readFile(scanInventory, "utf8"), "");
+  assert.deepEqual(await readdir(path.dirname(scanInventory)), [
+    "in_scope_files.txt",
+  ]);
+});
+
+for (const interrupted of [true, false]) {
+  test(
+    interrupted
+      ? "a terminated inventory helper cannot publish partial output"
+      : "a successful helper cannot publish a row beyond the schema length limit",
+    async (t) => {
+      const { root, scan, scanInventory, writeRepositoryFile } =
+        await createFixture();
+      await writeRepositoryFile("partial.py", "");
+      const previous = Buffer.from("previous.py\r\n");
+      await writeInventory(scanInventory, previous);
+      const preload = path.join(root, "interrupt.cjs");
+      await writeFile(
+        preload,
+        `const fs = require("node:fs");
+        const write = fs.writeFileSync;
+        fs.writeFileSync = (fd, data, ...args) => {
+          write(fd, data, ...args);
+          if (String(data) !== "./partial.py\\n") return;
+          if (!${interrupted}) return write(fd, "x".repeat(4097));
+          if (process.platform === "win32") process.exit(17);
+          process.kill(process.pid, "SIGTERM");
+        };
+        require("node:module").syncBuiltinESMExports();`,
+      );
+      t.after(
+        replaceEnvironment({
+          NODE_OPTIONS: "--require " + JSON.stringify(preload),
+        }),
+      );
+      await assert.rejects(
+        prepare(scan),
+        interrupted ? /SIGTERM|status 17/ : /inventory row 2 has an unsafe/,
+      );
+      assert.deepEqual(await readFile(scanInventory), previous);
+      assert.deepEqual(await readdir(path.dirname(scanInventory)), [
+        "in_scope_files.txt",
+      ]);
+    },
+  );
+}
+
 test("an unsafe inventory row prevents returning a partial page", async () => {
   const fixture = await createFixture();
   await writeInventory(

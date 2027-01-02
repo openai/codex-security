@@ -1,7 +1,9 @@
 import * as z from "zod/v4";
-import { join } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { basename, dirname, join, toNamespacedPath } from "node:path";
 import {
   artifactDestination,
+  publishArtifact,
   readArtifactFile,
   paginateArtifactRows,
   type ArtifactContext,
@@ -68,6 +70,36 @@ export async function prepareCodexSecurityReviewItems(
     inventoryComponents,
     label,
   );
+  const helper = join(context.pluginRoot, "mcp", "helpers.mjs");
+  // The helper renames its own temporary file on success. Isolate both paths
+  // so we can discard an interrupted write without touching the live inventory.
+  const prefix = join(dirname(destination), ".inventory-");
+  const staging = await mkdtemp(toNamespacedPath(prefix));
+  try {
+    const components = [
+      ...inventoryComponents.slice(0, -1),
+      basename(staging),
+      "items",
+    ];
+    const temporary = join(context.root, ...components);
+    await generateReviewItems(context, helper, temporary);
+    const reviewItemsTotal = (await readReviewItems(context, components))
+      .length;
+    await publishArtifact(temporary, destination);
+    return { reviewItemsTotal };
+  } finally {
+    await rm(staging, { recursive: true, force: true, maxRetries: 3 }).catch(
+      (error) =>
+        console.error("Could not remove inventory staging directory:", error),
+    );
+  }
+}
+
+async function generateReviewItems(
+  context: ArtifactContext,
+  helper: string,
+  destination: string,
+) {
   const windows = process.platform === "win32";
   const arguments_ = [
     "generate-in-scope-files",
@@ -88,7 +120,6 @@ export async function prepareCodexSecurityReviewItems(
   try {
     if (arguments_.some((argument) => argument.includes("\0")))
       throw new TypeError("Process arguments must not contain NUL bytes");
-    const helper = join(context.pluginRoot, "mcp", "helpers.mjs");
     const home = environmentValue("HOME");
     const input = windows
       ? undefined
@@ -121,8 +152,6 @@ export async function prepareCodexSecurityReviewItems(
       { cause: error },
     );
   }
-
-  return { reviewItemsTotal: (await readReviewItems(context)).length };
 }
 
 /** Return bounded source paths from the fixed scan or worker inventory. */
@@ -144,16 +173,20 @@ export async function listCodexSecurityReviewItems(
 export async function readInventory(
   context: ArtifactContext,
   label: string,
+  components = inventoryComponents,
 ): Promise<Buffer> {
-  return readArtifactFile(context, inventoryComponents, label, (file) =>
+  return readArtifactFile(context, components, label, (file) =>
     file.readBytes(),
   );
 }
 
 async function readReviewItems(
   context: ArtifactContext,
+  components = inventoryComponents,
 ): Promise<ReviewItem[]> {
-  const source = decodeInventory(await readInventory(context, label));
+  const source = decodeInventory(
+    await readInventory(context, label, components),
+  );
   const rows: ReviewItem[] = [];
 
   for (const [index, line] of source.split(/\r?\n/u).entries()) {
