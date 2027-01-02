@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { git } from "./git-fixture.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import {
   chmod,
@@ -66,8 +66,8 @@ function docxBody(
   return zipSync({ "word/document.xml": bytes });
 }
 
-function pdfContent(stream: string, form: string): Uint8Array {
-  const font = "/Font << /F1 4 0 R >>";
+function pdfContent(stream: string, form: string, extraFont = ""): Uint8Array {
+  const font = `/Font << /F1 4 0 R ${extraFont} >>`;
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
     "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -113,7 +113,7 @@ test.each(["linked", "initialized", "independent"] as const)(
     const directory = join(root, ".GIT"),
       marker = join(root, ".git");
     if (kind === "initialized") {
-      execFileSync("git", ["init", "--quiet", "--template=", root]);
+      git(root, "init", "--quiet", "--template=");
       await filesystem.rename(marker, directory);
     }
     const metadata = await source(
@@ -316,6 +316,25 @@ test("preserves PDF line breaks and separates words in a form", async () => {
   ]);
 });
 
+test.each([
+  ["90ms-RKSJ-H", "Japan1", "8ac7979d8ed2", "管理者"],
+  ["UniJIS-UTF16-H", "Japan1", "7ba174068005", "管理者"],
+  ["GBK-EUC-H", "GB1", "b9dcc0edd4b1", "管理员"],
+  ["ETen-B5-H", "CNS1", "badeb27aadfb", "管理員"],
+  ["KSCms-UHC-H", "Korea1", "b0fcb8aec0da", "관리자"],
+])(
+  "reads PDF text in the predefined %s encoding",
+  async (encoding, ordering, code, expected) => {
+    const font = `/F2 << /Type /Font /Subtype /Type0 /BaseFont /Sample /Encoding /${encoding}
+      /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Sample
+        /CIDSystemInfo << /Registry (Adobe) /Ordering (${ordering}) /Supplement 2 >>
+        /FontDescriptor << /Type /FontDescriptor /FontName /Sample /Flags 4 >> >>] >>`;
+    const stream = `BT /F1 12 Tf 72 720 Td (Refund approval:) Tj /F2 12 Tf 0 -20 Td <${code}> Tj ET`;
+    const path = await document("guide.pdf", pdfContent(stream, "", font));
+    expect(await documents(path)).toEqual([`Refund approval:\n${expected}`]);
+  },
+);
+
 test.each(["LE", "BE"] as const)(
   "reads UTF-16%s DOCX document XML with and without a byte order mark",
   async (order) => {
@@ -394,6 +413,14 @@ test.each([
       "</w:txbxContent></v:textbox></v:rect></w:pict></w:r>" +
       '<w:r><w:fldChar w:fldCharType="end"/><w:instrText>Main-after</w:instrText></w:r></w:p>',
     "Main-before Text-box guidance.\nMain-after\n",
+  ],
+  [
+    "stray text-box field markers and a repeated outer separator",
+    '<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:t>Hidden</w:t>' +
+      '<w:txbxContent><w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/></w:txbxContent>' +
+      '<w:t>Also hidden</w:t><w:fldChar w:fldCharType="separate"/><w:t>Keep </w:t>' +
+      '<w:fldChar w:fldCharType="separate"/><w:t>both</w:t><w:fldChar w:fldCharType="end"/></w:r></w:p>',
+    "Keep both\n",
   ],
   [
     "independent fields in sibling text boxes",
@@ -523,25 +550,36 @@ test.each([
 
 test("rejects inconsistent DOCX sizes and truncated central directories", async () => {
   const xml = "<document>visible</document>";
+  const path = join(await temporaryDirectory(), "size.docx");
   for (const level of [0, 8] as const) {
     const archive = Buffer.from(
       zipSync({ "word/document.xml": strToU8(xml + " ") }, { level }),
     );
+    await writeFile(path, archive);
+    expect(await documents(path)).toEqual(["visible"]);
     const end = archive.length - 22;
     const central = archive.readUInt32LE(end + 16);
     // The prefix alone is valid XML, so a parser would accept truncated output.
-    for (const size of [xml.length, xml.length + 2, 25 * 1024 * 1024 + 1]) {
+    for (const size of [xml.length, xml.length + 2]) {
       const modified = Buffer.from(archive);
       modified.writeUInt32LE(size, central + 24);
       modified.writeUInt32LE(size, 22);
-      const path = await document("size.docx", modified);
+      await writeFile(path, modified);
       await expect(documents(path)).rejects.toThrow("Cannot extract text");
     }
     archive.writeUInt16LE(2, end + 8);
     archive.writeUInt16LE(2, end + 10);
-    const path = await document("count.docx", archive);
+    await writeFile(path, archive);
     await expect(documents(path)).rejects.toThrow("Cannot extract text");
   }
+});
+
+test("rejects a deflated DOCX part just over 25 MiB", async () => {
+  const part = Buffer.alloc(25 * 1024 * 1024 + 1, " ");
+  part.write("<document>visible</document>");
+  const archive = zipSync({ "word/document.xml": part }, { level: 1 });
+  const path = await document("oversized.docx", archive);
+  await expect(documents(path)).rejects.toThrow("Cannot extract text");
 });
 
 test("reads only the DOCX document part and rejects ambiguous or corrupt text", async () => {

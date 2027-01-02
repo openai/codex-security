@@ -8,7 +8,6 @@ import { canonicalJson, isRecord } from "./record.js";
 import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import {
   messageText,
-  nativeResultPath,
   parseNativeJsonResult,
   projectNativeJsonResult,
   sourceRepositoryUrl,
@@ -29,7 +28,7 @@ export interface OpenGrepImportOptions {
 
 // Occurrences are sorted by ID and can retain traces from nonadjacent input rows.
 const sourcePositions = new WeakMap<
-  ExternalFindings["findings"],
+  readonly unknown[],
   ReadonlyMap<string, readonly number[]>
 >();
 
@@ -146,9 +145,7 @@ function projectOpenGrepResults(
   }
   function projectTrace(trace: Trace, rawBytes?: number) {
     return projectNativeJsonResult(trace.parsed, {
-      origin: "OpenGrep",
       repositoryUrl,
-      severity: () => "unknown",
       additionalCloudBytes: rawBytes ?? 0,
       sourceData: (result) =>
         sourceDataFor(rawBytes === undefined ? [result] : []),
@@ -213,11 +210,7 @@ function projectOpenGrepResults(
   for (const [index, value] of values.entries()) {
     let id: string | null = null;
     try {
-      const parsed = parseNativeJsonResult(
-        structuredClone(value),
-        "OpenGrep",
-        nativeResultPath,
-      );
+      const parsed = parseNativeJsonResult(structuredClone(value), "OpenGrep");
       // Native fingerprint counters change when another analysis pass adds matches.
       // A source move creates a new occurrence; this is not cross-revision matching.
       id = stableId("opengrep-location", [

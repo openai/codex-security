@@ -15,6 +15,9 @@ import {
 } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
+const { dispatchWorkbench } = await importPluginSource(
+  "src/workbench/commands.ts",
+);
 const linux = {
   skip: process.platform !== "linux" || !existsSync("/usr/bin/flock"),
 };
@@ -32,24 +35,25 @@ async function setup(t: TestContext, diff?: "working_tree" | "refs") {
     ...scan,
     db: fixture.openDatabase(),
     invoke: scanCommand(fixture.state, scan.scanId),
+    state: fixture.state,
     command: fixture.command,
     repository: fixture.targetPath,
   };
 }
 
-for (const kind of ["working_tree", "refs", "standard"] as const) {
-  for (const [explicit, candidate] of [
-    [false, false],
-    [true, false],
-    [false, true],
-    [true, true],
-  ]) {
-    if (kind === "standard" && !candidate) continue;
+for (const [kind, candidate] of [
+  ["working_tree", false],
+  ["working_tree", true],
+  ["refs", false],
+  ["refs", true],
+  ["standard", true],
+] as const) {
+  for (const explicit of [false, true])
     test(
       `stopped ${kind} scans skip malformed ${candidate ? "candidate " : ""}duplicates on ${explicit ? "explicit recovery" : "failure"}`,
       linux,
       async (t) => {
-        const { scanId, scanDir, findings, db, invoke, command } = await setup(
+        const { scanId, scanDir, findings, db, invoke, state } = await setup(
           t,
           kind === "standard" ? undefined : kind,
         );
@@ -88,6 +92,7 @@ for (const kind of ["working_tree", "refs", "standard"] as const) {
         const sealed = await readJson(scanDir, "scan-manifest.json");
         assert.equal(sealed.scan.review.deferredCount, 2);
         assert.equal(result.scan.findings.length, 1);
+        assert.equal(result.scan.findings[0].summary, valid.summary);
         assert.match(
           result.scan.warnings.join("\n"),
           /Skipped malformed finding \d: .*severity/,
@@ -96,14 +101,14 @@ for (const kind of ["working_tree", "refs", "standard"] as const) {
         assert.equal(saved.summary, valid.summary);
         assert.deepEqual(saved.severity, valid.severity);
         assert.deepEqual(saved.provenance, valid.provenance);
-        assert.deepEqual(
-          result,
-          await command("recover-scan-results", { scanId }),
-        );
-        assert.deepEqual(result, invoke("preserve-scan-results"));
+
+        for (const action of ["recover-scan-results", "preserve-scan-results"])
+          assert.deepEqual(
+            await dispatchWorkbench(action, state, { scanId }),
+            result,
+          );
       },
     );
-  }
 }
 
 test(
@@ -202,7 +207,6 @@ for (const kind of ["working_tree", "refs"] as const) {
         result,
         await command("recover-scan-results", { scanId }),
       );
-      assert.deepEqual(result, invoke("recover-scan-results"));
     },
   );
 }
@@ -350,7 +354,6 @@ test(
     assert.equal(result.scan.findings.length, 1);
     assert.deepEqual(await readFile(head), original);
     assert.deepEqual(result, await command("recover-scan-results", { scanId }));
-    assert.deepEqual(result, invoke("recover-scan-results"));
   },
 );
 
@@ -438,7 +441,6 @@ test(
     assert.equal(result.scan.findings.length, 1);
     assert.equal(result.scan.resultsRecoveryNeeded, false);
     assert.deepEqual(result, await command("recover-scan-results", { scanId }));
-    assert.deepEqual(result, invoke("recover-scan-results"));
     assert.throws(
       () => invoke("preserve-scan-results", { threadId: "other" }),
       /owning Codex thread/,
@@ -696,70 +698,51 @@ test(
   },
 );
 
-test(
-  "an indexing error restores outputs while leaving a recoverable parent snapshot",
-  linux,
-  async (t) => {
-    const { db, scanId, scanDir, manifest, invoke, command } = await setup(t);
-    const original = await readFile(manifest);
-    db.exec(
-      "CREATE TRIGGER block_publication BEFORE INSERT ON scan_artifacts BEGIN SELECT RAISE(ABORT,'fixture'); END",
-    );
-    const result = invoke("fail-scan", { message: "stopped" });
-    assert.equal(result.scan.progress.status, "failed");
-    assert.equal(result.scan.sealManifestDigest, null);
-    assert.equal(result.scan.resultsRecoveryNeeded, true);
-    assert.deepEqual(await readFile(manifest), original);
-    db.exec("DROP TRIGGER block_publication");
-    await writeFile(join(scanDir, "findings.json"), '{"findings":[]}');
-    const retry = invoke("recover-scan-results");
-    assert.ok(retry.scan?.sealManifestDigest);
-    assert.equal(retry.scan.findings.length, 1);
-    assert.equal(retry.scan.resultsRecoveryNeeded, false);
-    assert.deepEqual(retry, await command("preserve-scan-results", { scanId }));
-  },
-);
-
-test(
-  "canceled publication retries use the frozen parent even after a late draft",
-  linux,
-  async (t) => {
-    const { db, scanId, scanDir, manifest, invoke } = await setup(t);
-    const original = await readFile(manifest);
-    db.exec(
-      "CREATE TRIGGER interrupt_cancel BEFORE INSERT ON scan_artifacts BEGIN SELECT RAISE(ABORT,'interrupted cancellation'); END",
-    );
-    const result = invoke("cancel-scan");
-    assert.equal(result.results.progress.status, "canceled");
-    assert.equal(result.results.sealManifestDigest, null);
-    assert.ok(
-      result.results.warnings.some((w: string) =>
-        w.includes("interrupted cancellation"),
-      ),
-    );
-    assert.deepEqual(await readFile(manifest), original);
-    db.exec("DROP TRIGGER interrupt_cancel");
-    await writeFile(join(scanDir, "findings.json"), '{"findings":[]}');
-    const retry = invoke("preserve-scan-results");
-    assert.ok(retry.scan.sealManifestDigest);
-    assert.equal(retry.scan.progress.status, "canceled");
-    assert.equal(retry.scan.findings.length, 1);
-    assert.equal(retry.scan.resultsRecoveryNeeded, false);
-    assert.equal((await readJson(manifest)).scan.status, "canceled");
-    assert.equal(
-      db
-        .prepare(
-          "SELECT count(*) AS count FROM finding_occurrences WHERE scan_id=?",
-        )
-        .get(scanId)?.count,
-      1,
-    );
-    assert.equal(
-      invoke("preserve-scan-results").scan.sealManifestDigest,
-      retry.scan.sealManifestDigest,
-    );
-  },
-);
+for (const status of ["failed", "canceled"]) {
+  test(
+    `an interrupted ${status} publication restores outputs and retries the frozen parent`,
+    linux,
+    async (t) => {
+      const { db, scanId, scanDir, manifest, findings, invoke, command } =
+        await setup(t);
+      const original = await readFile(manifest);
+      const indexed = db.prepare(
+        "SELECT title FROM finding_occurrences WHERE scan_id=?",
+      );
+      db.exec(
+        "CREATE TRIGGER block_publication BEFORE INSERT ON scan_artifacts BEGIN SELECT RAISE(ABORT,'interrupted publication'); END",
+      );
+      const failed = status === "failed";
+      const stopped = failed
+        ? invoke("fail-scan", { message: "stopped" }).scan
+        : invoke("cancel-scan").results;
+      assert.equal(stopped.progress.status, status);
+      assert.equal(stopped.sealManifestDigest, null);
+      assert.match(stopped.warnings.join("\n"), /interrupted publication/);
+      if (failed) assert.equal(stopped.resultsRecoveryNeeded, true);
+      assert.deepEqual(indexed.all(scanId), []);
+      assert.deepEqual(await readFile(manifest), original);
+      db.exec("DROP TRIGGER block_publication");
+      await writeFile(join(scanDir, "findings.json"), '{"findings":[]}');
+      const retry = invoke(
+        failed ? "recover-scan-results" : "preserve-scan-results",
+      );
+      assert.ok(retry.scan.sealManifestDigest);
+      assert.equal(retry.scan.progress.status, status);
+      assert.equal(retry.scan.resultsRecoveryNeeded, false);
+      assert.equal(retry.scan.findings.length, 1);
+      assert.equal((await readJson(manifest)).scan.status, status);
+      assert.deepEqual(
+        indexed.all(scanId).map((row) => row.title),
+        [findings[0].title],
+      );
+      assert.deepEqual(
+        retry,
+        await command("preserve-scan-results", { scanId }),
+      );
+    },
+  );
+}
 
 test(
   "cancellation still succeeds after a scoped scan directory becomes a symlink loop",

@@ -22,6 +22,7 @@ import {
   type OperationTelemetryEvent,
 } from "../src/operation-telemetry.js";
 import { runWorkbench } from "../src/runtime.js";
+import { workbenchInProcess } from "./support/workbench-fixtures.js";
 
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { git } from "./git-fixture.js";
@@ -126,6 +127,7 @@ describe("CodexSecurity finding validation", () => {
     }
     const fixture = await persistedValidationClient(events);
     const request = await fixture.workflowRequest();
+    fixture.workbench.mockImplementation(workbenchInProcess);
     return {
       ...fixture,
       request: { ...request, outputDir: fixture.options.outputDir },
@@ -157,14 +159,11 @@ describe("CodexSecurity finding validation", () => {
     }
     const request = { ...fixture.request, outputDir: undefined };
     const first = await client.validate(request);
-    fixture.workbench.mockImplementation(runWorkbench);
+    fixture.workbench.mockImplementation(workbenchInProcess);
     if (change === "deleted output")
       await rm(first.outputDir, { recursive: true });
     if (change === "changed Git metadata")
-      await writeFile(
-        join(first.outputDir, ".git", "HEAD"),
-        "Changed metadata",
-      );
+      await writeFile(join(first.outputDir, ".git", "HEAD"), "Evidence X");
     const second = await client.validate(request);
     expect(await fixture.readProof(second.outputDir)).toBe("Evidence 2");
     expect(await client.validate(request)).toEqual(second);
@@ -264,7 +263,6 @@ describe("CodexSecurity finding validation", () => {
     const second = await client.validate(request);
     expect(second.outputDir).toBe(await realpath(outputDir));
     expect(await fixture.readProof(outputDir)).toBe("Evidence 2");
-    expect(await client.validate(request)).toEqual(second);
     expect(await client.validate({ ...request, outputDir: undefined })).toEqual(
       second,
     );
@@ -273,10 +271,10 @@ describe("CodexSecurity finding validation", () => {
     const { events } = await readOperationTelemetry(fixture.stateDirectory);
     // The rejected nonempty destination and its retry are the same review.
     expect(summarizeOperationTelemetry(events)).toMatchObject({
-      attempts: 5,
+      attempts: 4,
       operations: 2,
       successfulOperations: 2,
-      reusedAttempts: 2,
+      reusedAttempts: 1,
     });
   });
 
@@ -379,60 +377,49 @@ describe("CodexSecurity finding validation", () => {
       expect(ids.get(event.attemptId)).toBe(event.operationId);
   });
 
-  type Settings = Pick<
-    ValidationOptions,
-    "safetyIdentifier" | "cyberAccessProgram" | "model" | "reasoningEffort"
-  >;
-  const settingsCases: [string, Settings[]][] = [
-    [
-      "model and effort",
-      [{ model: "alternate" }, { reasoningEffort: "low" }, {}],
-    ],
-    [
-      "access program",
-      [
-        {},
-        { cyberAccessProgram: "daybreak_blue" },
-        { cyberAccessProgram: "daybreak_red" },
-      ],
-    ],
-    [
-      "safety identifier",
-      [{ safetyIdentifier: "first" }, { safetyIdentifier: "second" }, {}],
-    ],
-  ];
-
-  test.each(settingsCases)(
-    "persists distinct assessments by %s across clients",
-    async (_name, variants) => {
-      const original = await persistedValidationClient();
-      await using originalClient = original.client;
-      const request = await original.workflowRequest();
-      const saved = [];
-      for (const settings of variants) {
-        const options = { ...request, ...settings };
-        const result = await originalClient.validate(options);
-        expect(original.captured.codex?.env?.["CODEX_SAFETY_IDENTIFIER"]).toBe(
-          options.safetyIdentifier,
-        );
-        saved.push({ options, result });
-      }
-      expect(original.model).toHaveBeenCalledTimes(variants.length);
-      await originalClient.close();
-
-      const resumed = await persistedValidationClient(
-        undefined,
-        PLUGIN_ROOT,
-        original.root,
+  test("reopens the distinct report for each per-call validation setting without another turn or charge", async () => {
+    let report = "";
+    const original = await persistedValidationClient(() =>
+      validationEvents(JSON.stringify({ disposition: "reportable", report })),
+    );
+    await using originalClient = original.client;
+    const request = await original.workflowRequest();
+    original.workbench.mockImplementation(workbenchInProcess);
+    const saved = [];
+    for (const settings of [
+      {},
+      { model: "alternate" },
+      { reasoningEffort: "low" },
+      { cyberAccessProgram: "daybreak_blue" },
+      { cyberAccessProgram: "daybreak_red" },
+      { safetyIdentifier: "first" },
+      { safetyIdentifier: "second" },
+    ] as const) {
+      const options: ValidationOptions = { ...request, ...settings };
+      report = "Assessment for " + JSON.stringify(settings);
+      const result = await originalClient.validate(options);
+      expect(result.report).toBe(report);
+      expect(original.captured.codex?.env?.["CODEX_SAFETY_IDENTIFIER"]).toBe(
+        options.safetyIdentifier,
       );
-      await using client = resumed.client;
-      const observe = mock();
-      for (const { options, result } of saved) {
-        const replay = { ...options, onCost: observe, onMeasurement: observe };
-        expect(await client.validate(replay)).toEqual(result);
-      }
-      expect(observe).not.toHaveBeenCalled();
-      expect(resumed.model).not.toHaveBeenCalled();
-    },
-  );
+      saved.push({ options, result });
+    }
+    expect(original.model).toHaveBeenCalledTimes(saved.length);
+    await originalClient.close();
+
+    const resumed = await persistedValidationClient(
+      undefined,
+      PLUGIN_ROOT,
+      original.root,
+    );
+    resumed.workbench.mockImplementation(workbenchInProcess);
+    await using client = resumed.client;
+    const observe = mock();
+    for (const { options, result } of saved.reverse()) {
+      const replay = { ...options, onCost: observe, onMeasurement: observe };
+      expect(await client.validate(replay)).toEqual(result);
+    }
+    expect(observe).not.toHaveBeenCalled();
+    expect(resumed.model).not.toHaveBeenCalled();
+  });
 });

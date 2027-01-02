@@ -239,11 +239,11 @@ function renderMap({scenario:s, roles, applicable, inspected, blocker, stop}, ro
     ...visibleEdges.filter(e=>e.label).map(e=>({id:'edge:'+e.id,kind:'edge',priority:edgeStates.get(e.id).highlighted?1:3,text:e.label,size:13,weight:400,widths:[180,140,220,100],edge:e,anchor:[e.labelX,e.labelY-4]})),
     ...(M.regions||[]).map(r=>({id:'region:'+r.id,kind:'region',priority:2,text:r.title,size:14,weight:600,widths:[...new Set([Math.max(40,r.w-24),Math.min(420,r.w+96),...[360,220,160,120,90].map(w=>Math.max(40,Math.min(w,r.w-24)))])],region:r,anchor:[r.x+12+Math.min(measureSvgText(r.title,14,600).w,r.w-24)/2,r.y+17]}))
   ];
-  const layoutEdges=visibleEdges.map(e=>{
-    const {highlighted,split}=edgeStates.get(e.id);
-    return {...e,layoutActive:highlighted,layoutActivePoints:split ? split.before : e.points};
+  const layoutEdges=visibleEdges.map(({id,points})=>{
+    const {highlighted,split}=edgeStates.get(id);
+    return {id,points,layoutActive:highlighted,layoutActivePoints:split?.before};
   });
-  const layoutKey=JSON.stringify([captionItems,M.nodes.map(n=>[n.x,n.y,n.w,n.h]),layoutEdges.map(e=>[e.id,e.points,e.layoutActive,e.layoutActivePoints]),M.canvas,typeof getComputedStyle==='function'?getComputedStyle($('map')).fontFamily:'Arial,sans-serif']);
+  const layoutKey=JSON.stringify([captionItems,M.nodes.map(n=>[n.x,n.y,n.w,n.h]),layoutEdges,M.canvas,typeof getComputedStyle==='function'?getComputedStyle($('map')).fontFamily:'Arial,sans-serif']);
   let layout=mapLayoutCache.get(layoutKey);
   if(!layout){
     layout=SvgLayout.plan(captionItems,M.nodes,layoutEdges,M.canvas,measureSvgText);
