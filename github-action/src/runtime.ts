@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { delimiter, isAbsolute, join, resolve, sep } from 'node:path';
 import { runProcess, safeLogLines, type ProcessOptions } from './process.ts';
-import { gitSettings, isolatedGit } from './targets.ts';
+import { git, gitSettings, isolatedGit, safeDirectory } from './targets.ts';
 import { cleanupRuntime, MARKER, ROOT_PREFIX } from './runtime-cleanup.ts';
 export { cleanupRuntime } from './runtime-cleanup.ts';
 import runtimeManifest from '../runtime/package.json' with { type: 'json' };
@@ -56,10 +56,19 @@ export interface Runtime {
   runnerLibraryPath?: string;
 }
 
-function gitConfig(repository?: string) {
-  const settings = gitSettings(repository);
-  const env: Record<string, string> = {...isolatedGit, GIT_CONFIG_COUNT: String(settings.length)};
-  for (const [i, [key, value]] of settings.entries()) {
+// The CLI drops GIT_* for some worktree checks but retains the private HOME.
+// Let Git quote literal paths and reset any inherited system ownership exceptions.
+export async function writeCheckoutTrust(home: string, repository: string) {
+  const file = join(home, '.gitconfig');
+  await writeFile(file, '[safe]\n\tdirectory =\n', {mode: 0o600, flag: 'wx'});
+  await git({cwd: home, root: repository}, ['config', '--file', file, '--add', 'safe.directory', safeDirectory(repository)]);
+}
+
+function gitConfig(home: string) {
+  const env: Record<string, string> = {
+    ...isolatedGit, GIT_CONFIG_GLOBAL: join(home, '.gitconfig'), GIT_CONFIG_COUNT: String(gitSettings.length),
+  };
+  for (const [i, [key, value]] of gitSettings.entries()) {
     env[`GIT_CONFIG_KEY_${i}`] = key;
     env[`GIT_CONFIG_VALUE_${i}`] = value;
   }
@@ -67,7 +76,7 @@ function gitConfig(repository?: string) {
 }
 
 /** Deliberately construct a new environment: never copy process.env. */
-export function runtimeEnvironment(paths: Pick<Runtime, 'root' | 'home' | 'codexHome' | 'stateDirectory' | 'runnerPath' | 'runnerTrackingId' | 'runnerLibraryPath'>, credentials?: ScanCredentials, repository?: string): NodeJS.ProcessEnv {
+export function runtimeEnvironment(paths: Pick<Runtime, 'root' | 'home' | 'codexHome' | 'stateDirectory' | 'runnerPath' | 'runnerTrackingId' | 'runnerLibraryPath'>, credentials?: ScanCredentials): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     PATH: `${join(paths.root, 'bin')}:${paths.runnerPath ?? '/usr/bin:/bin'}`,
     HOME: paths.home, CODEX_HOME: paths.codexHome,
@@ -76,7 +85,7 @@ export function runtimeEnvironment(paths: Pick<Runtime, 'root' | 'home' | 'codex
     XDG_CONFIG_HOME: join(paths.home, '.config'), XDG_CACHE_HOME: join(paths.home, '.cache'),
     CI: 'true', NO_COLOR: '1', TERM: 'dumb', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8',
     CODEX_SECURITY_NO_UPDATE_NOTICE: '1', NO_UPDATE_NOTIFIER: '1',
-    ...gitConfig(repository),
+    ...gitConfig(paths.home),
   };
   if (paths.runnerTrackingId !== undefined) {
     env.RUNNER_TRACKING_ID = paths.runnerTrackingId;
@@ -224,11 +233,11 @@ export async function checkSandbox(nodePath: string, cliPath: string, options: P
 }
 
 /** Codex clears Git settings and the runner tracking marker for MCP children. */
-export function writeNodeLauncher(path: string, trackingId: string | undefined, repository: string) {
+export function writeNodeLauncher(path: string, trackingId: string | undefined, home: string) {
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
   const tracking = trackingId === undefined ? '' : `export RUNNER_TRACKING_ID=${quote(trackingId)}\n`;
   // The installer already has its own Git settings without checkout trust.
-  const git = Object.entries(gitConfig(repository)).map(([key, value]) => `  export ${key}=${quote(value)}`).join('\n');
+  const git = Object.entries(gitConfig(home)).map(([key, value]) => `  export ${key}=${quote(value)}`).join('\n');
   return writeFile(path, `#!/bin/sh
 ${tracking}if [ -z "$GIT_CONFIG_COUNT" ]; then
 ${git}
@@ -259,8 +268,8 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
     ...(runnerLibraryPath !== undefined && {runnerLibraryPath}) };
   try {
     for (const dir of [home, codexHome, stateDirectory, join(root, 'tmp'), join(root, 'bin'), join(root, 'install')]) await mkdir(dir, { mode: 0o700 });
-    await writeNodeLauncher(join(root, 'bin', 'node'), runnerTrackingId, options.repository);
-    const env = runtimeEnvironment(paths);
+    await writeNodeLauncher(join(root, 'bin', 'node'), runnerTrackingId, home);
+    const env = {...runtimeEnvironment(paths), GIT_CONFIG_GLOBAL: '/dev/null'};
     const source = join(actionRoot, 'runtime');
     const lockPath = await regularFile(join(source, 'package-lock.json'));
     const packagePath = await regularFile(join(source, 'package.json'));
@@ -296,6 +305,7 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
       try { options.log?.('Codex sandbox probe succeeded without model calls.'); }
       catch { /* Optional progress must not interrupt runtime preparation. */ }
     }
+    await writeCheckoutTrust(home, options.repository);
     // Private reports deliberately live outside the disposable credentials/runtime
     // root so downstream upload-sarif remains usable after the post action.
     const resultsDirectory = await mkdtemp(join(tempRoot, 'codex-security-reports-'));

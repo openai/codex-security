@@ -99800,14 +99800,14 @@ function validateEvent(event) {
   return void 0;
 }
 var isolatedGit = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
-function gitSettings(repository) {
-  return Object.entries({
-    "credential.helper": "",
-    "core.hooksPath": "/dev/null",
-    "core.fsmonitor": "false",
-    "core.askPass": "/bin/false",
-    ...repository !== void 0 && !repository.endsWith("/*") && { "safe.directory": repository }
-  });
+var gitSettings = Object.entries({
+  "credential.helper": "",
+  "core.hooksPath": "/dev/null",
+  "core.fsmonitor": "false",
+  "core.askPass": "/bin/false"
+});
+function safeDirectory(root) {
+  return root.endsWith("/*") ? "" : root;
 }
 function gitEnvironment() {
   return {
@@ -99821,7 +99821,9 @@ function gitEnvironment() {
 }
 async function gitResult(checkout, args, acceptedExitCodes = [0]) {
   const result = await runProcess("/usr/bin/git", [
-    ...gitSettings(checkout.root).flatMap(([key, value]) => ["-c", key + "=" + value]),
+    ...gitSettings.flatMap(([key, value]) => ["-c", key + "=" + value]),
+    "-c",
+    "safe.directory=" + safeDirectory(checkout.root),
     "-c",
     "core.untrackedCache=false",
     "-c",
@@ -99999,16 +100001,24 @@ function scanCredentials(provider, source) {
   for (const name of AWS_ENVIRONMENT_VARIABLES) if (source[name] !== void 0) environment[name] = source[name];
   return { provider, environment };
 }
-function gitConfig(repository) {
-  const settings = gitSettings(repository);
-  const env = { ...isolatedGit, GIT_CONFIG_COUNT: String(settings.length) };
-  for (const [i, [key, value]] of settings.entries()) {
+async function writeCheckoutTrust(home, repository) {
+  const file = (0, import_node_path4.join)(home, ".gitconfig");
+  await (0, import_promises3.writeFile)(file, "[safe]\n	directory =\n", { mode: 384, flag: "wx" });
+  await git({ cwd: home, root: repository }, ["config", "--file", file, "--add", "safe.directory", safeDirectory(repository)]);
+}
+function gitConfig(home) {
+  const env = {
+    ...isolatedGit,
+    GIT_CONFIG_GLOBAL: (0, import_node_path4.join)(home, ".gitconfig"),
+    GIT_CONFIG_COUNT: String(gitSettings.length)
+  };
+  for (const [i, [key, value]] of gitSettings.entries()) {
     env[`GIT_CONFIG_KEY_${i}`] = key;
     env[`GIT_CONFIG_VALUE_${i}`] = value;
   }
   return env;
 }
-function runtimeEnvironment(paths, credentials, repository) {
+function runtimeEnvironment(paths, credentials) {
   const env = {
     PATH: `${(0, import_node_path4.join)(paths.root, "bin")}:${paths.runnerPath ?? "/usr/bin:/bin"}`,
     HOME: paths.home,
@@ -100026,7 +100036,7 @@ function runtimeEnvironment(paths, credentials, repository) {
     LC_ALL: "C.UTF-8",
     CODEX_SECURITY_NO_UPDATE_NOTICE: "1",
     NO_UPDATE_NOTIFIER: "1",
-    ...gitConfig(repository)
+    ...gitConfig(paths.home)
   };
   if (paths.runnerTrackingId !== void 0) {
     env.RUNNER_TRACKING_ID = paths.runnerTrackingId;
@@ -100160,11 +100170,11 @@ async function checkSandbox(nodePath, cliPath, options, env) {
     throw new Error(message);
   }
 }
-function writeNodeLauncher(path6, trackingId, repository) {
+function writeNodeLauncher(path6, trackingId, home) {
   const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
   const tracking = trackingId === void 0 ? "" : `export RUNNER_TRACKING_ID=${quote(trackingId)}
 `;
-  const git2 = Object.entries(gitConfig(repository)).map(([key, value]) => `  export ${key}=${quote(value)}`).join("\n");
+  const git2 = Object.entries(gitConfig(home)).map(([key, value]) => `  export ${key}=${quote(value)}`).join("\n");
   return (0, import_promises3.writeFile)(path6, `#!/bin/sh
 ${tracking}if [ -z "$GIT_CONFIG_COUNT" ]; then
 ${git2}
@@ -100200,8 +100210,8 @@ async function setupRuntime(options) {
   };
   try {
     for (const dir of [home, codexHome, stateDirectory, (0, import_node_path4.join)(root, "tmp"), (0, import_node_path4.join)(root, "bin"), (0, import_node_path4.join)(root, "install")]) await (0, import_promises3.mkdir)(dir, { mode: 448 });
-    await writeNodeLauncher((0, import_node_path4.join)(root, "bin", "node"), runnerTrackingId, options.repository);
-    const env = runtimeEnvironment(paths);
+    await writeNodeLauncher((0, import_node_path4.join)(root, "bin", "node"), runnerTrackingId, home);
+    const env = { ...runtimeEnvironment(paths), GIT_CONFIG_GLOBAL: "/dev/null" };
     const source = (0, import_node_path4.join)(actionRoot, "runtime");
     const lockPath = await regularFile((0, import_node_path4.join)(source, "package-lock.json"));
     const packagePath = await regularFile((0, import_node_path4.join)(source, "package.json"));
@@ -100256,6 +100266,7 @@ ${details}`);
       } catch {
       }
     }
+    await writeCheckoutTrust(home, options.repository);
     const resultsDirectory = await (0, import_promises3.mkdtemp)((0, import_node_path4.join)(tempRoot, "codex-security-reports-"));
     await (0, import_promises3.chmod)(resultsDirectory, 448);
     return { ...paths, nodePath, cliPath, resultsDirectory };
@@ -100792,7 +100803,7 @@ async function runAction(actionRoot, overrides = {}) {
       try {
         execution = await deps.runProcess(runtime.nodePath, [runtime.cliPath, ...args], {
           cwd: target.repository,
-          env: runtimeEnvironment(runtime, inputs.dryRun ? void 0 : credentials, target.repository),
+          env: runtimeEnvironment(runtime, inputs.dryRun ? void 0 : credentials),
           // Stream stderr with terminal controls escaped; structured stdout is consumed below.
           ...diagnostics
         });

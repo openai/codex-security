@@ -13,7 +13,7 @@ import { parseInputs, scanArguments } from '../src/inputs.ts';
 import { asRecord, isRecord } from '../src/json.ts';
 import { parseSarif } from '../src/sarif.ts';
 import { analyzeResults } from '../src/results.ts';
-import { captureRunnerPath, checkSandbox, runtimeEnvironment, scanCredentials, SandboxUnavailableError, SUPPORTED_CLI_VERSION, writeNodeLauncher } from '../src/runtime.ts';
+import { captureRunnerPath, checkSandbox, runtimeEnvironment, scanCredentials, SandboxUnavailableError, SUPPORTED_CLI_VERSION, writeCheckoutTrust, writeNodeLauncher } from '../src/runtime.ts';
 import { initGitFixture } from '../tests/fixtures.ts';
 
 const [candidatePackage, candidateVersion] = process.argv.slice(2);
@@ -35,16 +35,17 @@ try {
   await mkdir(join(root, 'bin'));
   await mkdir(join(root, 'tmp'));
   const nodeLauncher = join(root, 'bin', 'node');
-  await writeNodeLauncher(nodeLauncher, 'synthetic-cli-job', repository);
+  await writeNodeLauncher(nodeLauncher, 'synthetic-cli-job', home);
   function runtimePaths(home: string) {
     return {root, home, codexHome: join(home, '.codex'), stateDirectory: join(home, 'state'),
       runnerPath, runnerTrackingId: 'synthetic-cli-job', runnerLibraryPath: libraryPath};
   }
   const runtime = runtimePaths(home);
-  const env = runtimeEnvironment(runtime, undefined, repository);
+  const env = runtimeEnvironment(runtime);
   const stripped = {...env, LD_LIBRARY_PATH: undefined};
   await mkdir(runtime.codexHome, {recursive: true, mode: 0o700});
   const git = await initGitFixture(repository);
+  await writeCheckoutTrust(home, repository);
   await writeFile(join(repository, 'example.ts'), 'export const example = 1;\n');
   git('add', '.');
   git('commit', '-m', 'Base');
@@ -136,7 +137,11 @@ try {
     assert.equal(result.reasoningEffort, production.effort);
     return result;
   }
+  // Simulate a mounted checkout even for CLI Git commands that clear GIT_*.
+  const mountedGit = join(root, 'bin', 'git');
+  await writeFile(mountedGit, '#!/bin/sh\nexport GIT_TEST_ASSUME_DIFFERENT_OWNER=1\nexec /usr/bin/git "$@"\n', {mode:0o700});
   const diff = await example('pull-request', {'cyber-access-program': 'daybreak_red'});
+  await rm(mountedGit);
   assert.equal(diff.mode, 'standard');
   assert.equal(diff.target.base, diffBase);
   assert.equal(diff.target.head, scannedSha);
@@ -193,7 +198,7 @@ try {
       ]) args.push('--codex', override);
       const failure = await promisify(execFile)(process.execPath, [cli, ...args], {
         cwd:repository, timeout:120_000, maxBuffer:8 * 1024 * 1024,
-        env: {...runtimeEnvironment(paths, credentials, repository),
+        env: {...runtimeEnvironment(paths, credentials),
           HTTP_PROXY: endpoint, HTTPS_PROXY: endpoint, ALL_PROXY: endpoint, NO_PROXY: '127.0.0.1'},
       }).then(() => assert.fail('The synthetic request must fail'), error => error);
       assert.equal(failure.code, 2, failure.stderr);

@@ -45,12 +45,13 @@ export function validateEvent(event: EventContext) {
 }
 export const isolatedGit = {GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0'};
 
-export function gitSettings(repository?: string) {
+export const gitSettings = Object.entries({
+  'credential.helper': '', 'core.hooksPath': '/dev/null', 'core.fsmonitor': 'false', 'core.askPass': '/bin/false',
+});
+
+export function safeDirectory(root: string) {
   // Git interprets a final /* as a wildcard that would also trust sibling repositories.
-  return Object.entries({
-    'credential.helper': '', 'core.hooksPath': '/dev/null', 'core.fsmonitor': 'false', 'core.askPass': '/bin/false',
-    ...(repository !== undefined && !repository.endsWith('/*') && {'safe.directory': repository}),
-  });
+  return root.endsWith('/*') ? '' : root;
 }
 
 export function gitEnvironment(): NodeJS.ProcessEnv {
@@ -64,7 +65,8 @@ export function gitEnvironment(): NodeJS.ProcessEnv {
 type Checkout = {cwd: string; root: string};
 async function gitResult(checkout: Checkout, args: string[], acceptedExitCodes = [0]): Promise<ProcessResult> {
   const result = await runProcess('/usr/bin/git', [
-    ...gitSettings(checkout.root).flatMap(([key, value]) => ['-c', key + '=' + value]),
+    ...gitSettings.flatMap(([key, value]) => ['-c', key + '=' + value]),
+    '-c', 'safe.directory=' + safeDirectory(checkout.root),
     '-c', 'core.untrackedCache=false', '-c', 'core.warnAmbiguousRefs=true', ...args,
   ], { cwd: checkout.cwd, env: gitEnvironment(), timeoutMs: 30_000 });
   if (!acceptedExitCodes.includes(result.exitCode) || result.timedOut || result.interrupted || result.signal)

@@ -1,7 +1,6 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmod, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { basename, join } from 'node:path';
@@ -14,7 +13,7 @@ import { parse } from 'yaml';
 import { SUPPORTED_CLI_VERSION, type Runtime } from '../src/runtime.ts';
 import type { ProcessResult } from '../src/process.ts';
 import type { ScanResults } from '../src/results.ts';
-import { type ScanFixture, differentOwner, initGitFixture, outputValues, simulateDifferentOwner, testDirectory, preserveEnvironment, scanFixture } from './fixtures.ts';
+import { type ScanFixture, initGitFixture, outputValues, testDirectory, preserveEnvironment, scanFixture } from './fixtures.ts';
 
 const enterprise = 'https://example-enterprise.ghe.com';
 
@@ -170,21 +169,6 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     },
   };
 }
-
-test('the CLI trusts only the checkout when another user owns it', async t => {
-  const app = await harness(t);
-  const other = join(app.repository, '../other');
-  await initGitFixture(other);
-  simulateDifferentOwner(t);
-  const result = await app.run();
-  assert.equal(result.exitCode, 0);
-  const root = (path: string) => execFileSync('/usr/bin/git', ['-C', path, 'rev-parse', '--is-inside-work-tree'],
-    {env: {...result.environment, ...differentOwner}, encoding: 'utf8', stdio: 'pipe'});
-  assert.equal(root(app.repository), 'true\n');
-  assert.throws(() => root(other), /dubious ownership/);
-  assert.equal(result.environment.GIT_CONFIG_GLOBAL, '/dev/null');
-  assert.equal(result.environment.GIT_CONFIG_NOSYSTEM, '1');
-});
 
 test('enterprise Bedrock PR forwards the captured session and threshold and retains SARIF on policy failure', async (t) => {
   const app = await harness(t, 'pr', enterprise);

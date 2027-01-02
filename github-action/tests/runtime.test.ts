@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { mkdir, writeFile, readFile, realpath, symlink, rm, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { captureRunnerPath, checkSandbox, ensureSandbox, cleanupRuntime, resolveNpm, runtimeEnvironment, SandboxUnavailableError, scanCredentials, setupRuntime, writeNodeLauncher } from '../src/runtime.ts';
+import { captureRunnerPath, checkSandbox, ensureSandbox, cleanupRuntime, resolveNpm, runtimeEnvironment, SandboxUnavailableError, scanCredentials, setupRuntime, writeCheckoutTrust, writeNodeLauncher } from '../src/runtime.ts';
 import { runProcess } from '../src/process.ts';
-import { testDirectory, preserveEnvironment } from './fixtures.ts';
+import { differentOwner, initGitFixture, testDirectory, preserveEnvironment } from './fixtures.ts';
 
 test('tool discovery preserves the selected PATH launcher spelling', async (t) => {
   preserveEnvironment(t);
@@ -30,6 +31,22 @@ test('tool discovery preserves the selected PATH launcher spelling', async (t) =
   assert.equal(selected.stdout, 'original-workspace');
   await rm(join(bin, 'npm'));
   await assert.rejects(resolveNpm(), /npm/);
+});
+
+function checkOwnership(path: string, env: NodeJS.ProcessEnv) {
+  return execFileSync('/usr/bin/git', ['-C', path, 'rev-parse', '--is-inside-work-tree'],
+    {env: {...env, ...differentOwner}, encoding: 'utf8', stdio: 'pipe'});
+}
+
+test('the CLI trusts only the literal checkout even when it strips Git variables', async t => {
+  const home = await testDirectory(t);
+  const repository = join(home, 'repo "x"\n[safe]\n directory = *');
+  const other = join(home, 'other');
+  await initGitFixture(repository);
+  await initGitFixture(other);
+  await writeCheckoutTrust(home, repository);
+  assert.equal(checkOwnership(repository, {HOME: home}), 'true\n');
+  assert.throws(() => checkOwnership(other, {HOME: home}), /dubious ownership/);
 });
 
 for (const useRunnerNpmConfig of [false, true]) test(`isolated installation through the npm shim (runner config: ${useRunnerNpmConfig})`, async t => {
@@ -113,12 +130,12 @@ NODE
   assert.deepEqual(JSON.parse(sandboxInvocation.env.PROBE_CONFIG), {overrides:['analytics.enabled=false'], model:'example/model', provider:'openrouter'});
   assert.equal(sandboxInvocation.env.PATH, invocation.env.PATH);
   assert.equal(invocation.env.OPENAI_API_KEY, undefined);
-  assert.equal(invocation.env.GIT_CONFIG_KEY_4, undefined);
+  assert.equal(invocation.env.GIT_CONFIG_GLOBAL, '/dev/null');
   assert.equal(sandboxInvocation.env.OPENAI_API_KEY, undefined);
-  assert.equal(sandboxInvocation.env.GIT_CONFIG_KEY_4, undefined);
+  assert.equal(sandboxInvocation.env.GIT_CONFIG_GLOBAL, '/dev/null');
   process.env.RUNNER_TRACKING_ID = 'synthetic-later-job';
   process.env.LD_LIBRARY_PATH = '/synthetic-later-library';
-  const scanEnv = runtimeEnvironment(runtime, credentials, repository);
+  const scanEnv = runtimeEnvironment(runtime, credentials);
   assert.equal(scanEnv.PYTHON, undefined);
   assert.equal(fs.existsSync(join(runtime.root, 'bin', 'python3')), false);
   assert.equal(scanEnv.CODEX_MCP_NODE_PATH, join(runtime.root, 'bin', 'node'));
@@ -130,7 +147,10 @@ NODE
   assert.equal(child.exitCode, 0, child.stderr);
   const childEnv = JSON.parse(child.stdout);
   assert.equal(childEnv.RUNNER_TRACKING_ID, 'synthetic-first-job');
-  assert.equal(childEnv.GIT_CONFIG_VALUE_4, repository);
+  assert.equal(childEnv.GIT_CONFIG_GLOBAL, join(runtime.home, '.gitconfig'));
+  assert.equal(childEnv.GIT_CONFIG_NOSYSTEM, '1');
+  await initGitFixture(repository);
+  assert.equal(checkOwnership(repository, childEnv), 'true\n');
   for (const [name, value] of Object.entries(scanEnv)) {
     if (name.startsWith('GIT_')) assert.equal(childEnv[name], value, name);
   }
@@ -266,11 +286,11 @@ test('private Node launchers restore per-scan runner tracking and preserve liter
   for (const tracking of [undefined, 'synthetic-other-job']) {
     const results = await Promise.all(launchers.map(launcher => runProcess(launcher, ['-e',
       `const child = require('node:child_process').execFileSync(process.execPath, ['-e', 'process.stdout.write(process.env.RUNNER_TRACKING_ID)'], {encoding:'utf8'});
-       console.log(JSON.stringify({node:process.execPath,tracking:process.env.RUNNER_TRACKING_ID,repository:process.env.GIT_CONFIG_VALUE_4,child,args:process.argv.slice(1)}))`,
+       console.log(JSON.stringify({node:process.execPath,tracking:process.env.RUNNER_TRACKING_ID,config:process.env.GIT_CONFIG_GLOBAL,child,args:process.argv.slice(1)}))`,
       '--', ...arguments_], {cwd:root, env:{RUNNER_TRACKING_ID:tracking}})));
     for (const [index, result] of results.entries()) {
       assert.equal(result.exitCode, 0, result.stderr);
-      assert.deepEqual(JSON.parse(result.stdout), {node:process.execPath, tracking:markers[index], repository:join(root, markers[index]!), child:markers[index], args:arguments_});
+      assert.deepEqual(JSON.parse(result.stdout), {node:process.execPath, tracking:markers[index], config:join(root, markers[index]!, '.gitconfig'), child:markers[index], args:arguments_});
     }
   }
 });
