@@ -559,43 +559,36 @@ test("an empty import claims no analyzed surface and requires its unchanged seal
   );
 });
 
-test.each(["csv", "json"] as const)(
-  "previews %s saved by Windows PowerShell without persisting it",
-  async (format) => {
+test.each([
+  ["csv", "export columns"],
+  ["json", "Findings JSON could not be parsed"],
+] as const)(
+  "validates UTF-8 and UTF-16 %s imports before any workbench access",
+  async (format, parseError) => {
     const { run, source, sourcePath, stateDirectory } = await fixture(format);
+    const unexpected = rejecting("Unexpected persistence");
+    const check = (dryRun = true) =>
+      run({ dryRun }, { runWorkbench: unexpected });
+    const utf8 = Buffer.from("\uFEFF" + source);
     const little = Buffer.from("\uFEFF" + source, "utf16le");
-    for (const bytes of [little, Buffer.from(little).swap16()]) {
+    for (const bytes of [utf8, little, Buffer.from(little).swap16()]) {
       await writeFile(sourcePath, bytes);
-      expect(await run({ dryRun: true })).toMatchObject({
+      expect(await check()).toEqual({
+        dryRun: true,
+        inputPath: sourcePath,
         format,
         findingCount: 2,
       });
     }
+    utf8[utf8.indexOf("café")] = 0xff;
+    await writeFile(sourcePath, utf8);
+    await expect(check(false)).rejects.toThrow(TypeError);
+    expect(await readFile(sourcePath)).toEqual(utf8);
+    await writeFile(sourcePath, "not,a,findings,header\n");
+    await expect(check()).rejects.toThrow(parseError);
     await missing(stateDirectory);
   },
 );
-
-test("preview validates the actual UTF-8 source before any workbench access", async () => {
-  const { run, source, sourcePath, stateDirectory } = await fixture();
-  const bytes = Buffer.from("\uFEFF" + source);
-  const unexpected = rejecting("Unexpected persistence");
-  const check = (dryRun = true) =>
-    run({ dryRun }, { runWorkbench: unexpected });
-  await writeFile(sourcePath, bytes);
-  expect(await check()).toEqual({
-    dryRun: true,
-    inputPath: sourcePath,
-    format: "csv",
-    findingCount: 2,
-  });
-  bytes[bytes.indexOf("café")] = 0xff;
-  await writeFile(sourcePath, bytes);
-  await expect(check(false)).rejects.toThrow(TypeError);
-  expect(await readFile(sourcePath)).toEqual(bytes);
-  await writeFile(sourcePath, "not,a,findings,header\n");
-  await expect(check()).rejects.toThrow("export columns");
-  await missing(stateDirectory);
-});
 
 test("rejects nonregular sources and linked ancestors before persistence", async () => {
   const { root, run, sourcePath, stateDirectory } = await fixture();

@@ -609,7 +609,7 @@ test("re-exported chains link only cited advisories and retain OSV aliases", asy
       refs: rules.map(ref),
       resolve: indexLeadReports(new Map([bare, exported])).resolveChain,
       markdown: await readFile(join(review.scanDir, "report.md"), "utf8"),
-      results: JSON.parse(exported[1].content.toString()).runs[0].results,
+      results: JSON.parse(exported[1].content).runs[0].results,
     };
   }
   const prior = await save("prior", [

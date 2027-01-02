@@ -53,7 +53,7 @@ export async function readScanLeadInputs(
 ) {
   const sources = new Set(resolveLeadSources(leadSources, process.cwd()));
   const inputs: LeadSourcePreview[] = [];
-  const supplied = new Map<string, LeadReport & { content: Buffer }>();
+  const supplied = new Map<string, LeadReport & { content: string }>();
   for (const source of sources) {
     if (source === "dependencies") {
       inputs.push({ source });
@@ -172,7 +172,7 @@ async function dependencyReport(options: DependencyResolution) {
     properties: { ...properties, epss: scores?.[ruleId] },
   }));
   return {
-    content: Buffer.from(JSON.stringify(dependencySarif(results))),
+    content: JSON.stringify(dependencySarif(results)),
     runs: [
       alerts.map(({ ruleId, properties, versions, ids, copies }, result) => ({
         ruleId,
@@ -262,12 +262,8 @@ function activeReport(bytes: Buffer) {
       runs.push(ids);
       if (inactive) run["results"] = active;
     }
-    return {
-      alerts,
-      runs,
-      // Reviewers read every report as UTF-8.
-      content: Buffer.from(inactive ? JSON.stringify(report) : input),
-    };
+    const content = inactive ? JSON.stringify(report) : input;
+    return { alerts, runs, content };
   } catch (cause) {
     throw new ConfigurationError(
       `Invalid SARIF 2.1.0 leads file: ${errorMessage(cause)}`,
