@@ -12,7 +12,7 @@ import sdkManifest from '../../sdk/typescript/package.json' with { type: 'json' 
 const [tarball] = process.argv.slice(2);
 assert.ok(tarball && process.argv.length === 3, 'Expected one packed SDK tarball');
 const sdk = resolve(import.meta.dirname, '../../sdk/typescript');
-const omitted = ['ink', 'react', 'add-mcp'];
+const omitted = 'add-mcp';
 const candidate = await mkdtemp(join(process.env.RUNNER_TEMP || tmpdir(), 'action-headless-'));
 try {
   execFileSync('tar', ['-xzf', resolve(tarball), '--strip-components=1', '-C', candidate]);
@@ -22,11 +22,9 @@ try {
   // Derive only the production importer. Keep every locked resolution and integrity.
   const lock = parse(await readFile(join(sdk, 'pnpm-lock.yaml'), 'utf8'));
   const locked = lock.importers['.'].dependencies;
-  for (const dep of omitted) {
-    assert.equal(manifest.dependencies[dep], locked[dep].specifier, `Packed ${dep} differs from the SDK lock`);
-    delete manifest.dependencies[dep];
-    delete locked[dep];
-  }
+  assert.equal(manifest.dependencies[omitted], locked[omitted].specifier, `Packed ${omitted} differs from the SDK lock`);
+  delete manifest.dependencies[omitted];
+  delete locked[omitted];
   await writeFile(manifestPath, JSON.stringify(manifest));
   await writeFile(join(candidate, 'pnpm-lock.yaml'), stringify(lock));
   await copyFile(join(sdk, 'pnpm-workspace.yaml'), join(candidate, 'pnpm-workspace.yaml'));
@@ -34,7 +32,7 @@ try {
 
   const fromCandidate = createRequire(manifestPath);
   const inventory = await readdir(join(candidate, 'node_modules/.pnpm'));
-  for (const dep of omitted) {
+  for (const dep of ['ink', 'react', omitted]) {
     assert.throws(() => fromCandidate.resolve(dep), {code: 'MODULE_NOT_FOUND'});
     assert.ok(!inventory.some(entry => entry.startsWith(`${dep}@`)), `Unexpected transitive ${dep}`);
   }

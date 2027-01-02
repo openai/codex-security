@@ -1,7 +1,6 @@
 {
   "include": [
     "src/**/*.ts",
-    "src/**/*.tsx",
     "tests-ts/**/*.ts",
     "tests-ts/**/*.mts",
     "../../.github/scripts/*.mts",
@@ -17,7 +16,6 @@
     "checkJs": false,
     "incremental": true,
     "isolatedModules": true,
-    "jsx": "react-jsx",
     "lib": ["esnext", "dom"],
     "module": "esnext",
     "moduleResolution": "bundler",

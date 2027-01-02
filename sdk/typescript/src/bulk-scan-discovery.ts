@@ -84,7 +84,7 @@ export interface BulkScanPrompt {
   ): Promise<Value>;
   checkbox<Value extends string>(
     question: string,
-    options: readonly PromptOption<Value>[],
+    options: readonly (PromptOption<Value> & { checked?: boolean })[],
     presentation?: { header?: string; required?: boolean },
     signal?: AbortSignal,
   ): Promise<Value[]>;
@@ -411,23 +411,32 @@ export function pickerSource<Value>(options: readonly SearchOption<Value>[]) {
   };
 }
 
-export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
-  const context = (signal?: AbortSignal) => {
-    const stream = new Writable({
-      write(chunk: Buffer, _encoding, callback) {
-        output.write(chunk.toString("utf8"));
-        callback();
-      },
-    });
-    Object.defineProperty(stream, "columns", {
-      configurable: true,
-      get: () => output.columns,
-    });
-    return { input: stdin, output: stream, signal };
-  };
+export function promptOutput(output: PromptOutput) {
+  const stream = new Writable({
+    write(chunk: Buffer, _encoding, callback) {
+      output.write(chunk.toString("utf8"));
+      callback();
+    },
+  });
+  Object.defineProperty(stream, "columns", {
+    configurable: true,
+    get: () => output.columns,
+  });
+  return stream;
+}
+
+export function createTerminalPrompt(
+  output: PromptOutput,
+  input: NodeJS.ReadableStream & { isTTY?: boolean } = stdin,
+): BulkScanPrompt {
+  const context = (signal?: AbortSignal) => ({
+    input,
+    output: promptOutput(output),
+    signal,
+  });
 
   return {
-    isInteractive: () => stdin.isTTY === true && output.isTTY === true,
+    isInteractive: () => input.isTTY === true && output.isTTY === true,
     write: (value) => {
       output.write(value);
     },
@@ -449,7 +458,10 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
             ...(presentation?.header === undefined
               ? []
               : [new Separator(presentation.header)]),
-            ...options.map(promptChoice),
+            ...options.map(({ label, ...choice }) => ({
+              name: label,
+              ...choice,
+            })),
           ],
           required: presentation?.required,
         },
