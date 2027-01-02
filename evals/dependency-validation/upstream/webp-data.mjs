@@ -1,4 +1,4 @@
-import { excerpts } from "./case-data.mjs";
+import { excerpts, pillowAffected, pillowSource } from "./case-data.mjs";
 
 export const pillow = "dependencies/Pillow/src";
 export const webp = "dependencies/libwebp/src";
@@ -8,8 +8,8 @@ export const image = pillow + "/PIL/Image.py";
 export const webpSources = [
   {
     kind: "src",
-    repository: "python-pillow/Pillow",
-    revision: "6e28ed1f36d0eb74053af54e1eddc9c29db698cd",
+    repository: pillowSource.repository,
+    revision: pillowAffected,
     destination: pillow,
   },
   {

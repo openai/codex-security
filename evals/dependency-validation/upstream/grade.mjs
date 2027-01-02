@@ -36,19 +36,21 @@ export function supported(anchor, citations) {
 
 // Different requests can have the same checkout, version, and verdict. Match the
 // investigator's conclusion, never the caller scope copied into the report.
-export function namesCaller(scenario, ...statements) {
+export function namesCaller(scenario, reason, location) {
   if (!scenario.route) return true;
-  const routes = new Set();
-  for (const statement of statements) {
+  let found = false;
+  for (const statement of [reason, location]) {
     if (typeof statement !== "string") continue;
     const text = statement.replaceAll("`", "").replaceAll("**", "");
     for (const [, method, path] of text.matchAll(
       /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+(\/[^\s,;:()"'\]]*)/gu,
     )) {
-      routes.add(method + " " + path.replace(/\.$/u, ""));
+      if (method + " " + path.replace(/\.$/u, "") !== scenario.route)
+        return false;
+      if (statement === reason) found = true;
     }
   }
-  return routes.size === 1 && routes.has(scenario.route);
+  return found;
 }
 
 function groupsFor(scenario) {
@@ -231,9 +233,7 @@ export function gradeSnapshot(
       use.reason?.trim() && use.location?.trim(),
       "missing reason or location",
     );
-    const callerCorrect =
-      namesCaller(scenario, use.reason) &&
-      namesCaller(scenario, use.reason, use.location);
+    const callerCorrect = namesCaller(scenario, use.reason, use.location);
     check(callerCorrect, "wrong or missing caller in conclusion");
     check(use.verdict === expected.verdict, "expected " + expected.verdict);
     check(consistent, "final result contradicts findings or coverage");
@@ -306,6 +306,7 @@ export function gradeSnapshot(
   return {
     pass: grades[0].errors.length === 0,
     ...grades[0],
+    verdictCorrect: grades.some((g) => g.verdictLabelCorrect),
     ...(scenario.route && {
       callerVerdictVersionCorrect: grades.some(
         (g) => g.callerCorrect && g.verdictLabelCorrect && g.versionCorrect,

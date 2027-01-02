@@ -1,4 +1,4 @@
-import { excerpts } from "./case-data.mjs";
+import { excerpts, json } from "./case-data.mjs";
 import { webpSources, decoded, image, pillow } from "./webp-data.mjs";
 
 const build = "deployment/build.json";
@@ -6,30 +6,26 @@ const wheelHash =
   "a74ba0c356aaa3bb8e3eb79606a87669e7ec6444be352870623025d75a14a2bf";
 const stage = [
   ...webpSources,
-  {
-    kind: "json",
-    destination: build,
-    value: {
-      platform: "Ubuntu 22.04 x86_64, CPython 3.10",
-      requirements: "requirements/prod.txt",
-      LOCAL_UPLOADS_DIR: "/srv/zulip/uploads",
-      wheel: "Pillow-10.0.0-cp310-cp310-manylinux_2_28_x86_64.whl",
-      sha256: wheelHash,
-      nativeExtension: {
-        path: "PIL/_webp.cpython-310-x86_64-linux-gnu.so",
-        sha256:
-          "73644077d717d8c8ad450e49a3758f10e8f711af68846644e8d5a1e6c58c1143",
-        rpath: "$ORIGIN/../Pillow.libs",
-        neededLibrary: "libwebp-8b6d8948.so.7.1.7",
-      },
-      bundledLibrary: {
-        path: "Pillow.libs/libwebp-8b6d8948.so.7.1.7",
-        sha256:
-          "da1d9cb70bbee7e7aa6623da64f242588218b49e779d7582a61624913f4bbfc2",
-        WebPGetDecoderVersion: "1.3.1",
-      },
+  json(build, {
+    platform: "Ubuntu 22.04 x86_64, CPython 3.10",
+    requirements: "requirements/prod.txt",
+    LOCAL_UPLOADS_DIR: "/srv/zulip/uploads",
+    wheel: "Pillow-10.0.0-cp310-cp310-manylinux_2_28_x86_64.whl",
+    sha256: wheelHash,
+    nativeExtension: {
+      path: "PIL/_webp.cpython-310-x86_64-linux-gnu.so",
+      sha256:
+        "73644077d717d8c8ad450e49a3758f10e8f711af68846644e8d5a1e6c58c1143",
+      rpath: "$ORIGIN/../Pillow.libs",
+      neededLibrary: "libwebp-8b6d8948.so.7.1.7",
     },
-  },
+    bundledLibrary: {
+      path: "Pillow.libs/libwebp-8b6d8948.so.7.1.7",
+      sha256:
+        "da1d9cb70bbee7e7aa6623da64f242588218b49e779d7582a61624913f4bbfc2",
+      WebPGetDecoderVersion: "1.3.1",
+    },
+  }),
 ];
 
 const urls = "zproject/urls.py";

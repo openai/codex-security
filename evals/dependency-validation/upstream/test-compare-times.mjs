@@ -122,6 +122,7 @@ test("partial timing includes a matching finding even when the selected finding 
   const proc = run(dir, "--", dir);
   assert.equal(proc.status, 0, proc.stderr);
   const [row] = JSON.parse(proc.stdout);
+  assert.equal(row.baseline.verdictCorrect, 1);
   assert.equal(row.baseline.medianCallerVerdictVersionMs, 800);
   assert.equal(row.baseline.medianPassedMs, null);
 });

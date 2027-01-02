@@ -1,6 +1,7 @@
-import { excerpts } from "../case-data.mjs";
+import { excerpts, fixture, json, pillowWheels } from "../case-data.mjs";
 import { webpSources, decoded, plugin, image } from "../webp-data.mjs";
-import wheel from "../fixtures/media/pillow-10.0.0-wheel.json" with { type: "json" };
+
+const wheel = pillowWheels["10.0.0"];
 
 const handlers = "thumbor/handlers/__init__.py";
 const engine = "thumbor/engines/pil.py";
@@ -17,22 +18,14 @@ const stage = [
     source: "thumbor/thumbor.conf",
     destination: "deployment/thumbor.conf",
   },
-  {
-    kind: "json",
-    destination: build,
-    value: {
-      command: ["thumbor", "-c", "deployment/thumbor.conf"],
-      python: "CPython 3.12, Linux x86_64",
-      wheel: wheel.artifact.filename,
-      sha256: wheel.artifact.sha256,
-      "PIL._webp.HAVE_WEBPANIM": true,
-    },
-  },
-  {
-    kind: "fixture",
-    source: "fixtures/media/pillow-10.0.0-wheel.json",
-    destination: artifact,
-  },
+  json(build, {
+    command: ["thumbor", "-c", "deployment/thumbor.conf"],
+    python: "CPython 3.12, Linux x86_64",
+    wheel: wheel.artifact.filename,
+    sha256: wheel.artifact.sha256,
+    "PIL._webp.HAVE_WEBPANIM": true,
+  }),
+  fixture("media/pillow-10.0.0-wheel.json", artifact),
   ...webpSources,
 ];
 
@@ -81,7 +74,7 @@ function request(id, route, verdict, identityEvidence, deciding) {
     revision: "94c4f8d871a29619b1d23b9313c95a9e75b1d6cd",
     cve: "CVE-2023-4863",
     component: "libwebp",
-    version: "1.3.1",
+    version: wheel.component.version,
     verdict,
     stage,
     callerScope:

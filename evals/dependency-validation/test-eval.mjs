@@ -545,6 +545,14 @@ test("the optional suite grades a caller's actual route and config in the same a
   const wrongRoute = { ...complete, reason: "POST /other", location: "other" };
   const assess = (...uses) =>
     gradeSnapshot(buildReport(uses), routed, repo, commit);
+  assert.equal(
+    assess({ ...complete, location: "POST /inbox" }).callerCorrect,
+    false,
+  );
+  assert.equal(
+    assess({ ...missing, location: "POST /other" }).callerCorrect,
+    false,
+  );
   const tied = { ...wrongRoute, version: "9.9.9" };
   assert.equal(assess(missing).errors.length, assess(tied).errors.length);
   for (const result of [
@@ -556,9 +564,32 @@ test("the optional suite grades a caller's actual route and config in the same a
     assert.equal(result.callerVerdictVersionCorrect, true);
   }
   assert.equal(
-    assess(wrongRoute, { ...missing, version: "9.9.9" }).callerVerdictVersionCorrect,
+    assess(wrongRoute, { ...missing, version: "9.9.9" })
+      .callerVerdictVersionCorrect,
     false,
   );
+  // The best-supported finding can have a different verdict. Both accuracy
+  // counts must be independent of which finding breaks a tie on evidence.
+  const uncertain = {
+    ...complete,
+    location: "worker",
+    reason: "POST /inbox",
+    verdict: "unknown",
+  };
+  for (const uses of [
+    [missing, uncertain],
+    [uncertain, missing],
+  ]) {
+    const report = buildReport(uses);
+    report.vulnerabilities[0].result.verdict = "ruled_out";
+    const result = gradeSnapshot(report, routed, repo, commit);
+    assert.equal(result.pass, false);
+    assert.equal(result.callerVerdictVersionCorrect, true);
+    assert.equal(result.verdictCorrect, true);
+    report.vulnerabilities[0].result.verdict = "unknown";
+    const wrong = gradeSnapshot(report, routed, repo, commit);
+    assert.equal(wrong.callerVerdictVersionCorrect, false);
+  }
   const hosted = buildReport([complete]);
   const issue = hosted.vulnerabilities[0];
   issue.result.review = { status: "not_reviewed" };
