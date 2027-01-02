@@ -1,5 +1,5 @@
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { afterEach, expect, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
 import { capture, dependencies, FakeSignals } from "./cli-fixtures.js";
@@ -128,15 +128,28 @@ test("preflights and generates a component policy with the selected model and ef
   expect(cli.stderr).toContain("$0.00096–$0.00174 (standard, context unknown)");
   expect(cli.stderr).not.toContain("Requests must be authorized");
   expect(select).not.toHaveBeenCalled();
-  expect(f.client()!.configuration().apiKey).toBe("synthetic-private-key");
-  expect(f.client()!.configuration().config).toMatchObject({
+  const client = f.client()!;
+  expect(client.configuration().apiKey).toBe("synthetic-private-key");
+  expect(client.configuration().config).toMatchObject({
     model: "gpt-5.6-terra",
     model_reasoning_effort: "high",
   });
-  expect(f.client()!.prompts[0]).toContain(
-    "Read the user-supplied knowledge base",
-  );
-  await expect(f.client()!.preflight()).rejects.toThrow("closed");
+  const extracted =
+    client.configuration().env!["CODEX_SECURITY_KNOWLEDGE_BASE"]!;
+  expect(dirname(extracted)).toBe(f.outputDir);
+  expect(client.threads[0]!.additionalDirectories).toContain(extracted);
+  expect(client.prompts).toHaveLength(3);
+  for (const prompt of client.prompts) {
+    expect(prompt).toContain("Read the user-supplied knowledge base");
+    expect(prompt).toContain(JSON.stringify(extracted));
+  }
+  await expect(lstat(extracted)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await readdir(f.repository)).toEqual(["component"]);
+  const threads = client.threads.length;
+  await expect(
+    client.security.preflightPolicy(join(f.root, "missing-repository")),
+  ).rejects.toThrow("CodexSecurity is closed");
+  expect(client.threads).toHaveLength(threads);
 });
 
 test("file profiles with command authentication and automated calls skip the credential chooser", async () => {

@@ -9,7 +9,7 @@ export function fakeCodexSource(
   markerPath: string,
 ): string {
   return `#!/usr/bin/env node
-import { existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, realpathSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 const preflightProfile = process.env.FAKE_CODEX_PREFLIGHT_PROFILE ? JSON.parse(process.env.FAKE_CODEX_PREFLIGHT_PROFILE) : ${
@@ -94,7 +94,8 @@ let scopeInput;
 }
 
 const profileIndex = process.argv.indexOf('--profile');
-const profileContents = profileIndex === -1 ? undefined : readFileSync(join(process.env.CODEX_HOME, process.argv[profileIndex + 1] + '.config.toml'), 'utf8');
+const profileFile = profileIndex === -1 ? undefined : realpathSync(join(process.env.CODEX_HOME, process.argv[profileIndex + 1] + '.config.toml'));
+const profileContents = profileFile && readFileSync(profileFile, 'utf8');
 const openaiAuthentication = stdin.includes('CAPTURE_SYNTHETIC_OPENAI_AUTH') ? pick('OPENAI_API_KEY', 'CODEX_API_KEY') : undefined;
 const configuration = stdin.includes('CAPTURE_SYNTHETIC_OPENAI_AUTH') ? readFileSync(process.env.CODEX_SECURITY_CONFIG_PATH ?? join(process.env.CODEX_HOME, 'config.toml'), 'utf8') : undefined;
 const bedrockAuthentication = stdin.includes('CAPTURE_SYNTHETIC_BEDROCK_AUTH') ? pick(...JSON.parse(env.FAKE_CODEX_BEDROCK_ENV_KEYS)) : undefined;
@@ -109,7 +110,7 @@ const knowledgePath = stdin.includes('synthetic worker configuration fixture') ?
 const knowledgeDocuments = knowledgePath === undefined ? undefined : Object.fromEntries(readdirSync(knowledgePath).map(name => [name, readFileSync(join(knowledgePath, name), 'utf8')]));
 const deepConfig = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH ? readFileSync(process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, 'utf8') : undefined;
 writeFileSync(env.FAKE_CODEX_MARKER ?? ${JSON.stringify(markerPath)}, JSON.stringify({
-  ...launch, stdin, scopeInput, profileContents, configuration, knowledgeDocuments,
+  ...launch, stdin, scopeInput, profileFile, profileContents, configuration, knowledgeDocuments,
   openaiAuthentication, bedrockAuthentication, runtimeEnvironment, deepConfig, codexConfig,
   deepConfigPath: env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, bundledTool: toolProbe?.stdout.trim(), scanExclusions: env.CODEX_SECURITY_EXCLUDE_PATHS,
   originator: env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE,

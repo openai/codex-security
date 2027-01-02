@@ -437,8 +437,11 @@ Scans use an isolated Codex configuration. See
 for supported overrides and defaults.
 
 Windows defaults to `windows.sandbox = "elevated"` to enforce credential read
-denials. Explicit `windows.sandbox` settings remain unchanged; Codex reports
-policies unsupported by the selected backend.
+denials. The bundled elevated executor needs permission to create file symlinks
+to protect [credentials and provider profiles](cli.md#authentication), including
+profiles that reference environment variables. The SDK preserves explicit
+`windows.sandbox` settings. Codex reports policies unsupported by the selected
+backend.
 
 ### Load a project file
 
@@ -1009,6 +1012,25 @@ returned `preview`, then call `import()` to save locally or `publish()` to
 upload. The [scanner import guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md)
 list the supported report formats and destinations for each provider.
 
+Local imports recheck the checkout, Git metadata and workbench state path
+before committing. If the workbench detects a change before SQLite commits,
+it rolls back the batch. Prepare a new preview before saving.
+
+The workbench associates imported findings, versions and publication
+receipts with the checkout directory and its Git metadata at the selected
+path. A replacement checkout has separate history, even with the same
+remote. Restore the original checkout at that path to resume the original
+import. If the checkout has been removed, local readback by path is available
+when the history identifies a single checkout. Selecting pinned versions for
+publication and recording receipts require the checkout to be present.
+
+Older workbench rows that identify a checkout only by path stay in SQLite,
+but no checkout can list them, publish them or inherit their receipts. The
+workbench cannot tell which directory originally occupied that path. Review
+the original scanner export and import it again in the intended checkout.
+This creates new finding and import IDs. Repeating that import in the same
+checkout reuses the new finding IDs.
+
 For CrowdStrike FCS reports, set `sourceCheckout` in the third argument of
 `prepareExternalPublication` or `prepareNormalizedExternalPublication` to
 the directory that FCS scanned. It defaults to the current working directory.
@@ -1180,7 +1202,11 @@ for individual CLI stages in containers.
 
 Codex Security runs with your operating-system permissions. Scan subprocesses
 can inherit your environment, so start them with only the credentials they need.
-Local tools running under the same account are trusted.
+Local tools running under the same account are trusted. Scan and validation
+tool shells clear provider variables declared in `env_key` and
+`env_http_headers`. Supply current values when resuming a scan. See
+[credential isolation and filesystem access](cli.md#authentication) for the
+limits of these protections.
 
 If the installed security plugin is inside the protected Codex credential home,
 scans disable its cached skills and load the workflows from a readable copy.

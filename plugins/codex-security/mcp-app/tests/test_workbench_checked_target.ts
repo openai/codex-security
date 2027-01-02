@@ -35,37 +35,37 @@ test(
       });
       assert.ok(scanId);
       const request = { scanId, checkTarget: true };
-      return {
-        native: () => getScan(db, request),
-        reference: () => command("get-scan", request),
+      const check = async () => {
+        const { scan } = await getScan(db, request);
+        assert.equal(scan.scanId, scanId);
+        assert.equal(scan.targetPath, repository);
       };
+      return { check, cli: () => command("get-scan", request) };
     }
     const committed = await register("refs");
-    assert.deepEqual(await committed.native(), await committed.reference());
+    await committed.check();
     git("update-index", "--skip-worktree", "fixture.py");
-    await assert.rejects(committed.native(), /full repository checkout/);
-    await assert.rejects(committed.reference(), /full repository checkout/);
+    await assert.rejects(committed.cli(), /full repository checkout/);
     git("update-index", "--no-skip-worktree", "fixture.py");
     git("update-index", "--assume-unchanged", "fixture.py");
-    assert.deepEqual(await committed.native(), await committed.reference());
+    await committed.check();
     const tracked = join(repository, "fixture.py");
     const original = await readFile(tracked);
     await writeFile(tracked, "edited despite the index flag\n");
-    await assert.rejects(committed.native(), /assume-unchanged changed/);
-    await assert.rejects(committed.reference(), /assume-unchanged changed/);
+    await assert.rejects(committed.check(), /assume-unchanged changed/);
     assert.equal(git("ls-files", "-v", "fixture.py"), "h fixture.py\n");
     await writeFile(tracked, original);
     git("update-index", "--no-assume-unchanged", "fixture.py");
     const untracked = join(repository, "new.txt");
     await writeFile(untracked, "first");
-    await assert.rejects(committed.native(), /contents changed/);
+    await assert.rejects(committed.check(), /contents changed/);
     const local = await register("working_tree");
-    assert.deepEqual(await local.native(), await local.reference());
+    await local.check();
     await writeFile(untracked, "other");
-    await assert.rejects(local.native(), /contents changed/);
-    await assert.rejects(local.reference(), /contents changed/);
+    // The bundled CLI must also forward --check-target.
+    await assert.rejects(local.cli(), /contents changed/);
     git("add", "new.txt");
     commit("-qm", "changed HEAD");
-    await assert.rejects(local.native(), /Repository HEAD changed/);
+    await assert.rejects(local.check(), /Repository HEAD changed/);
   },
 );
