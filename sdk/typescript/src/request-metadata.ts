@@ -12,6 +12,7 @@ interface RequestContextOptions {
   attemptId?: string;
   parentAttemptId?: string;
   mode?: ScanMode;
+  patchMode?: "standard" | "multi-pass";
   /** False when this caller leaves provider selection to native config layers. */
   providerResolved?: boolean;
 }
@@ -24,8 +25,7 @@ export function codexSecurityRequestContext(
 ) {
   const resolved = resolveCodexProfile(config);
   const configured = resolved["responses_api_metadata"];
-  const metadata = Object.freeze({
-    ...(isRecord(configured) ? configured : {}),
+  const attribution = Object.freeze({
     codex_security_surface: context.surface,
     codex_security_command: context.command,
     codex_security_package_version: VERSION,
@@ -49,8 +49,16 @@ export function codexSecurityRequestContext(
     ...(context.mode === undefined
       ? {}
       : { codex_security_scan_mode: context.mode }),
-  }) as Readonly<Record<string, string>>;
+    ...(context.command === "patch"
+      ? { codex_security_patch_mode: context.patchMode ?? "standard" }
+      : {}),
+  });
+  const metadata: Readonly<JsonObject> = Object.freeze({
+    ...(isRecord(configured) ? configured : {}),
+    ...attribution,
+  });
   return Object.freeze({
+    attribution,
     metadata,
     // The SDK's structured config flattens literal dotted keys into nested tables.
     configOverride: `responses_api_metadata=${inlineToml(metadata)}`,
@@ -61,9 +69,11 @@ function providerFamily(provider: unknown): string {
   if (typeof provider !== "string")
     return provider === undefined ? "openai" : "custom";
   switch (provider) {
+    case "amazon-bedrock-runtime":
+      return "amazon-bedrock";
     case "openai":
     case "amazon-bedrock":
-    case "cheaperinference":
+    case "gcp":
     case "openrouter":
     case "fireworks":
     case "ollama":

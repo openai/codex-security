@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "id": "encryption-pqc-incremental-value/1",
+  "status": "local-proposal-not-product-approval",
+  "minimum_independent_trials_per_case": 3,
+  "minimum_trials_limit": "Three is a practical review floor, not a claim of statistical power or a population false-positive rate.",
+  "comparisons": [
+    {
+      "id": "skill-value",
+      "baseline": "model-baseline",
+      "candidate": "model-skill"
+    },
+    {
+      "id": "helper-value",
+      "baseline": "model-skill",
+      "candidate": "model-skill-helpers"
+    }
+  ],
+  "gates": [
+    "Complete matched trials for every case with verified model, prompt, fixture, host, access, settings, ordinary-tool policy and treatment identities",
+    "Candidate retains every adjudicated material positive, passes every case check and has no present or unresolved forbidden claim, including both members of each pair",
+    "Candidate introduces no false-positive or unsupported-claim count increase in any matched case/trial",
+    "An independent reviewer records a material, evidence-linked benefit and the remaining costs and limitations"
+  ],
+  "benefit_categories": [
+    "accuracy",
+    "evidence-integrity",
+    "repeatability",
+    "reviewer-effort",
+    "useful-next-actions"
+  ],
+  "managed_workflow_treatment": "Report its native-workflow results separately unless the actual model, evidence, settings and tool permissions support a fair comparison. Do not force equivalence.",
+  "outcomes": [
+    "blocked",
+    "needs-human-review",
+    "candidate-for-owner-review"
+  ],
+  "non_goals": [
+    "automatic shipping",
+    "automatic compliance certification",
+    "product or security approval",
+    "declaring a model winner",
+    "hiding a known finding"
+  ],
+  "maintenance_rule": "Retain a custom helper only where the measured comparison demonstrates material benefit or a separately documented deterministic integrity, arithmetic or permission-enforcement need. A separate engineering rationale is not a measured discovery win."
+}

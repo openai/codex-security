@@ -103,8 +103,8 @@ Resources:
   OrderFunction:
     Type: AWS::Lambda::Function
     Properties:
-      Runtime: python3.12
-      Handler: app.lambda_handler.handler
+      Runtime: nodejs24.x
+      Handler: app/lambda_handler.handler
       Role: !GetAtt ExecutionRole.Arn
       Code:
         S3Bucket: !Ref ArtifactBucket
@@ -115,7 +115,7 @@ Resources:
   BillingFunction:
     Type: AWS::Lambda::Function
     Properties:
-      Runtime: python3.12
+      Runtime: nodejs24.x
       Handler: service.handler
       Role: !GetAtt ExecutionRole.Arn
       Code:
@@ -130,7 +130,7 @@ Resources:
   AnalyticsFunction:
     Type: AWS::Lambda::Function
     Properties:
-      Runtime: python3.12
+      Runtime: nodejs24.x
       Handler: worker.handler
       Role: !GetAtt ExecutionRole.Arn
       Code:

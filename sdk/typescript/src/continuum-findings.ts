@@ -11,9 +11,20 @@ import {
   validateExternalEvidence,
   validateExternalEvidenceJson,
 } from "./external-import-contract.js";
-import type { ImportedPackage, Provider } from "./external-import-models.js";
-import { isRecord } from "./record.js";
+import type {
+  ImportedLocation,
+  ImportedPackage,
+  Provider,
+} from "./external-import-models.js";
+import { isArray, isRecord } from "./record.js";
 import {
+  linkedIssueIds,
+  issueEvidenceDescriptor,
+  selectFindingValidationArtifact,
+  singleFindingValidationIssue,
+} from "./continuum-validation-evidence.js";
+import {
+  locationLine,
   array,
   awsTimestampSeconds,
   concreteVersion,
@@ -38,7 +49,15 @@ const findingArn =
 const issueArn =
   /^(arn:[a-z0-9-]+:continuum:[a-z0-9-]+:\d{12}:environments\/([a-z0-9]+))\/code-issues\/([a-z0-9]+)$/u;
 
-export function findingIdentity(value: unknown) {
+interface ExpectedIdentity {
+  id: string;
+  scope: string;
+}
+
+export function findingIdentity(
+  value: unknown,
+  expected?: ExpectedIdentity | { id: string; environmentId: string },
+) {
   const row = record(value, "Continuum finding");
   const arn = requiredText(row["findingArn"], "Continuum finding ARN");
   const match = findingArn.exec(arn);
@@ -50,15 +69,29 @@ export function findingIdentity(value: unknown) {
     throw new Error(
       "Expected a Continuum finding ARN matching its environmentId and findingId.",
     );
+  if (expected) {
+    const matches =
+      "scope" in expected
+        ? expected.scope === match[1]
+        : expected.environmentId === row["environmentId"];
+    if (!matches || expected.id !== match[3])
+      throw new CodexSecurityError(
+        `Unexpected detail for Continuum finding ${expected.id}.`,
+      );
+  }
   return { arn, scope: match[1]!, id: match[3]! };
 }
 
-export function issueIdentity(value: unknown) {
+export function issueIdentity(value: unknown, expected?: ExpectedIdentity) {
   const issue = record(value, "Continuum issue");
   const arn = requiredText(issue["issueArn"], "Continuum issue ARN");
   const match = issueArn.exec(arn);
   if (!match || issue["issueId"] !== match[3])
     throw new Error("Expected a Continuum issue ARN matching its issueId.");
+  if (expected && (expected.scope !== match[1] || expected.id !== match[3]))
+    throw new CodexSecurityError(
+      `Unexpected detail for Continuum issue ${expected.id}.`,
+    );
   return { arn, scope: match[1]!, environmentId: match[2]!, id: match[3]! };
 }
 
@@ -144,12 +177,6 @@ function* findingCodeLocations(
   }
 }
 
-function locationLine(value: unknown): number | null {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
-    ? value
-    : null;
-}
-
 function codeLocations(
   ranges: Iterable<{
     filePath: unknown;
@@ -158,27 +185,27 @@ function codeLocations(
     code?: unknown;
   }>,
 ) {
-  const locations: { path: string; line: number | null }[] = [];
-  const seen = new Set<string>();
+  const locations = new Map<string, Required<ImportedLocation>>();
+  let primary: string | undefined;
   let endLine: number | null = null;
   let snippet: string | null = null;
   for (const range of ranges) {
     const path = repositoryFilePath(range.filePath);
     if (!path) continue;
     const line = locationLine(range.startLine);
-    const end = locationLine(range.endLine);
     const key = JSON.stringify([path, line]);
-    if (!seen.has(key)) {
-      seen.add(key);
-      locations.push({ path, line });
-    }
+    locations.set(key, { path, line });
     // The flat location and first nested location can describe the same range.
-    if (locations[0]!.path === path && locations[0]!.line === line) {
-      if (line !== null && end !== null && end >= line) endLine ??= end;
+    primary ??= key;
+    if (key === primary) {
+      endLine ??= locationLine(range.endLine, line);
       snippet ??= text(range.code);
     }
   }
-  return { locations, code: { end_line: endLine, snippet } };
+  return {
+    locations: [...locations.values()],
+    code: { end_line: endLine, snippet },
+  };
 }
 
 function reportRows(input: unknown) {
@@ -230,6 +257,9 @@ export function readPatch(value: unknown) {
     patch,
     patchSha256,
     sizeBytes,
+    ...(artifact["issueArn"] !== undefined && {
+      issueArn: requiredText(artifact["issueArn"], "Continuum patch issue ARN"),
+    }),
     ...(artifact["format"] !== undefined && {
       format: requiredText(artifact["format"], "Continuum patch format"),
     }),
@@ -240,6 +270,34 @@ export function readPatch(value: unknown) {
       ),
     }),
   };
+}
+
+export function checkRetainedContinuumPatches(
+  data: ExternalFinding["evidence"]["source_data"],
+) {
+  if (isRecord(data?.["finding"]) && Array.isArray(data["patches"]))
+    findingPatchDestination(data["finding"], data["patches"]);
+}
+
+function findingPatchDestination(
+  finding: Record<string, unknown>,
+  patches: readonly unknown[],
+) {
+  const links = linkedIssueIds(finding);
+  const destination = text(links[0]) ?? undefined;
+  if (!patches.length) return destination;
+  if (!destination)
+    throw new Error("Continuum patches require a finding linked to an issue.");
+  const expected = `${findingIdentity(finding).scope}/code-issues/${destination}`;
+  // Older collectors could have fetched a merged finding's patch from the original issue.
+  for (const patch of patches) {
+    const arn = record(patch, "Continuum patch artifact")["issueArn"];
+    if (arn !== expected && (arn !== undefined || links.length > 1))
+      throw new Error(
+        "Cannot confirm the patch belongs to the destination issue. Recollect this finding with import continuum ENVIRONMENT_ID --finding-id FINDING_ID --source-root CHECKOUT before publishing.",
+      );
+  }
+  return destination;
 }
 
 interface ArtifactGroups {
@@ -399,7 +457,7 @@ function issueFindingEvidence(
 ) {
   const dependencyFields = (row: Record<string, unknown>) => ({
     cveId: text(row["cveId"]),
-    affectedPackages: Array.isArray(row["affectedPackages"])
+    affectedPackages: isArray(row["affectedPackages"])
       ? row["affectedPackages"]
       : [],
   });
@@ -450,69 +508,6 @@ function issueEvidenceBody(artifact: Record<string, unknown>) {
     "Continuum evidence signals",
   ).map((signal) => record(signal, "Continuum evidence signal"));
   return { prevalidationSignals: { ...projection, signals } };
-}
-
-function issueEvidenceDescriptor(artifact: Record<string, unknown>) {
-  return {
-    artifactId: requiredText(
-      artifact["artifactId"],
-      "Continuum evidence artifact ID",
-    ),
-    artifactType: artifact["artifactType"],
-    ...(artifact["createdAt"] != null && { createdAt: artifact["createdAt"] }),
-    ...(artifact["mediaType"] != null && { mediaType: artifact["mediaType"] }),
-    ...(artifact["producer"] != null && { producer: artifact["producer"] }),
-  };
-}
-
-export function singleFindingValidationIssue(
-  issue: unknown,
-  issueId: unknown,
-  finding: ReturnType<typeof findingIdentity>,
-) {
-  if (!isRecord(issue) || typeof issueId !== "string") return null;
-  const arn = `${finding.scope}/code-issues/${issueId}`;
-  const ids = issue["findingIds"];
-  if (
-    issue["issueArn"] !== arn ||
-    issue["issueId"] !== issueId ||
-    !Array.isArray(ids) ||
-    ids.length !== 1 ||
-    ids[0] !== finding.id
-  )
-    return null;
-  return { issueArn: arn, issueId, findingIds: [finding.id] };
-}
-
-export function selectFindingValidationArtifact(
-  artifact: Record<string, unknown>,
-  findingId: unknown,
-) {
-  if (artifact["artifactType"] !== "VALIDATION_EVIDENCE") return;
-  const body = issueEvidenceBody(artifact);
-  if (!body) return;
-  const results = body.validationEvidence?.["perFindingResults"];
-  if (results === undefined) return { scope: "issue", artifact };
-  // A bundle's top-level proof can belong to a different finding.
-  const matches = array(results, "Continuum per-finding results")
-    .map((value) => record(value, "Continuum per-finding result"))
-    .filter((result) => result["findingId"] === findingId);
-  if (matches.length === 0) return;
-  return {
-    scope: "finding",
-    artifact: {
-      ...issueEvidenceDescriptor(artifact),
-      body: {
-        validationEvidence: {
-          ...(matches.length === 1 &&
-            "exploitable" in matches[0]! && {
-              exploitable: matches[0]!["exploitable"],
-            }),
-          perFindingResults: matches,
-        },
-      },
-    },
-  };
 }
 
 function issueEvidenceArtifacts(artifacts: Record<string, unknown>[]) {
@@ -772,8 +767,7 @@ export function normalizeContinuumFindings(
         capture?.["patches"],
         "Continuum patches",
       ).map(readPatch);
-      const linkedIssue =
-        text(row["createdIssueId"]) ?? text(row["duplicateOfIssueId"]);
+      const linkedIssue = findingPatchDestination(row, patches);
       let validationIssue:
         ReturnType<typeof singleFindingValidationIssue> | undefined;
       const evidenceArtifacts = issueEvidenceArtifacts(
@@ -797,9 +791,9 @@ export function normalizeContinuumFindings(
           return [selected.artifact];
         }),
       );
-      if ((patches.length || evidenceArtifacts.length) && !linkedIssue)
+      if (evidenceArtifacts.length && !linkedIssue)
         throw new Error(
-          `Continuum ${patches.length ? "patches" : "validation artifacts"} require a finding linked to an issue.`,
+          "Continuum validation artifacts require a finding linked to an issue.",
         );
       if (
         row["type"] !== "CONTINUUM_CODE_VULN" &&
@@ -827,7 +821,7 @@ export function normalizeContinuumFindings(
         ...new Set(strings(all.map((item) => item["cveId"]))),
       ];
       const packages = all.flatMap((item) =>
-        Array.isArray(item["affectedPackages"]) ? item["affectedPackages"] : [],
+        isArray(item["affectedPackages"]) ? item["affectedPackages"] : [],
       );
       const packageFinding = advisoryIds.length > 0 || packages.length > 0;
       const posture =

@@ -25,7 +25,7 @@ test('node-ci owns pull requests and main pushes; forks can qualify their own pu
     ['schedule', upstream, 'refs/heads/main', undefined, true, true],
   ]) {
     const github = { event_name: event, repository, ref, event: { pull_request: { head: { repo: { full_name: headRepo } } } } };
-    for (const [id, expected] of [['validate', validate], ['dependencies', validate], ['smoke', smoke]]) {
+    for (const [id, expected] of [['validate', validate], ['windows', validate], ['dependencies', validate], ['smoke', smoke]]) {
       const condition = workflow.jobs[id].if ?? 'true';
       assert.equal(new Function('github', `return (${condition})`)(github), expected, `${event} ${repository} ${ref}: ${id}`);
     }
@@ -38,7 +38,7 @@ test('the called workflow requires every eligible job to finish successfully', (
   for (const headRepo of [upstream, fork]) {
     const github = { event_name: 'pull_request', repository: upstream, event: { pull_request: { head: { repo: { full_name: headRepo } } } } };
     // A skipped job never sets its outputs. Only fork PR smoke may be skipped.
-    const expected = { validate: 'success', dependencies: 'success', smoke: headRepo === fork ? '' : 'success' };
+    const expected = { validate: 'success', windows: 'success', dependencies: 'success', smoke: headRepo === fork ? '' : 'success' };
     for (const [id, expectedStatus] of Object.entries(expected)) {
       assert.equal(workflow.jobs[id].outputs.result, '${{ job.status }}');
       for (const status of ['success', 'failure', 'cancelled', '']) {
@@ -57,4 +57,11 @@ test('hosted smoke uses the shipped sandbox setup without a CI-only prerequisite
   }
   assert.ok(workflow.jobs.validate.steps.some(step => step.run === 'node scripts/linux-smoke.mjs'));
   assert.ok(workflow.jobs.smoke.steps.some(step => step.uses === './'));
+});
+
+test('scanner probes exercise both the runtime pin and the packed CLI', async () => {
+  assert.ok(workflow.jobs.validate.steps.some(step => step.run === 'node scripts/scanner-canary.mjs'));
+  const candidate = parse(await readFile(new URL('../../.github/actions/check-action-candidate/action.yml', import.meta.url), 'utf8'));
+  const install = candidate.runs.steps.find(step => step.run?.includes('npm install --prefix "$consumer"'));
+  assert.ok(install.run.includes('node github-action/scripts/scanner-canary.mjs "$consumer/node_modules"'));
 });

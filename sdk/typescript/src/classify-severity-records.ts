@@ -1,6 +1,10 @@
+import type { ReviewRequest, ReviewRunner } from "./record-review.js";
 import { SCAN_SEVERITIES } from "./scan-settings.js";
-import { defaultSeverityRubric } from "./default-severity-rubric.js";
-import { createHash, randomUUID } from "node:crypto";
+import {
+  bundledSeverityRubric,
+  severityRubricSchema,
+} from "./severity-rubric.js";
+import { hash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { abortable } from "./targets.js";
 import { notify } from "./value.js";
@@ -10,69 +14,52 @@ import {
   reviewRunsOption,
   severityDecisionSchema,
   severityReviewInstructions,
-  type SeverityDecision,
+  type RubricAssessment,
 } from "./severity-review.js";
 
 const text = z
   .string()
   .refine((value) => value.trim().length > 0, "Must not be blank.");
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
-const revision = z.number().int().nonnegative();
-export const severityRubricSnapshotSchema = z.strictObject({
-  revision: revision.positive(),
-  markdown: text,
-  sha256: digest,
+const revision = z.int().nonnegative();
+
+const reportSchema = z.looseObject({
+  findingId: text,
+  title: text,
+  summary: text,
+  occurrenceId: text.optional(),
+  severity: z
+    .looseObject({
+      level: z.enum(SCAN_SEVERITIES),
+      rationale: z.string().optional(),
+      changeConditions: z.string().optional(),
+    })
+    .optional(),
 });
 
-const reportSchema = z
-  .object({
-    findingId: text,
-    title: text,
-    summary: text,
-    occurrenceId: text.optional(),
-    severity: z
-      .object({
-        level: z.enum(SCAN_SEVERITIES),
-        rationale: z.string().optional(),
-        changeConditions: z.string().optional(),
-      })
-      .passthrough()
-      .optional(),
-  })
-  .passthrough();
-
 /** Versioned input for repository-free classification of canonical records. */
-export const classifySeverityRecordsInputSchema = z
-  .object({
-    version: z.literal(1),
-    rubric: severityRubricSnapshotSchema.optional(),
-    model: text,
-    effort: z.string(),
-    records: z.array(
-      z
-        .object({
-          id: text,
-          revision,
-          findingJson: text,
-          inputSha256: digest,
-        })
-        .strict(),
-    ),
-  })
-  .strict();
+export const classifySeverityRecordsInputSchema = z.strictObject({
+  version: z.literal(1),
+  rubric: severityRubricSchema.optional(),
+  model: text,
+  effort: z.string(),
+  records: z.array(
+    z.strictObject({
+      id: text,
+      revision,
+      findingJson: text,
+      inputSha256: digest,
+    }),
+  ),
+});
 
 export type ClassifySeverityRecordsInput = z.infer<
   typeof classifySeverityRecordsInputSchema
 >;
 
-export interface SeverityClassificationReviewRequest {
-  requestId: string;
+export interface SeverityClassificationReviewRequest extends ReviewRequest {
   stage: "severity-classification";
-  model: string;
   effort: ClassifySeverityRecordsInput["effort"];
-  trustedInstructions: string;
-  prompt: string;
-  schema: unknown;
 }
 
 export type SeverityRecordDiagnosticCode =
@@ -97,19 +84,11 @@ export interface ClassifySeverityRecordsOptions {
   onDiagnostic?: (code: SeverityRecordDiagnosticCode, ordinal?: number) => void;
   /** Independent reviews per record: integer 1–10, default 3. */
   classificationRuns?: number;
-  reviewRunner: {
-    run(
-      request: SeverityClassificationReviewRequest,
-      options?: { signal?: AbortSignal },
-    ): Promise<unknown>;
-  };
+  reviewRunner: ReviewRunner<SeverityClassificationReviewRequest>;
   signal?: AbortSignal;
 }
 
-export type CanonicalSeverityAssessment = Omit<
-  SeverityDecision,
-  "findingId"
-> & {
+export type CanonicalSeverityAssessment = RubricAssessment & {
   id: string;
   revision: number;
   inputSha256: string;
@@ -135,29 +114,16 @@ export type ClassifySeverityRecordsResult = RecordsResultBinding &
       }
   );
 
-function sha256(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
-}
-
-function validateRecords(
-  input: ClassifySeverityRecordsInput,
-  requestedRuns?: number,
-) {
+function validateRecords(input: unknown, requestedRuns?: number) {
   const classificationRuns = reviewRunsOption.parse(requestedRuns);
-  const data = classifySeverityRecordsInputSchema.parse(structuredClone(input));
-  const rubric = data.rubric ?? {
-    revision: 1,
-    markdown: defaultSeverityRubric,
-    sha256: sha256(defaultSeverityRubric),
-  };
-  if (sha256(rubric.markdown) !== rubric.sha256)
-    throw new Error("Rubric SHA-256 does not match its exact UTF-8 Markdown.");
+  const data = classifySeverityRecordsInputSchema.parse(input);
+  const rubric = data.rubric ?? bundledSeverityRubric;
   const ids = new Set<string>();
   for (const record of data.records) {
     if (ids.has(record.id))
       throw new Error("Canonical record IDs must be unique.");
     ids.add(record.id);
-    if (sha256(record.findingJson) !== record.inputSha256)
+    if (hash("sha256", record.findingJson) !== record.inputSha256)
       throw new Error("Finding SHA-256 does not match its exact UTF-8 JSON.");
     const report = reportSchema.parse(JSON.parse(record.findingJson));
     if (report.findingId !== record.id)
@@ -172,8 +138,16 @@ function validateRecords(
  * Classify immutable host-provided reports. No filesystem, auth, local model,
  * repository access, retries, or persistence. The host owns those lifecycles.
  */
-export async function classifySeverityRecords(
+export function classifySeverityRecords(
   input: ClassifySeverityRecordsInput,
+  options: ClassifySeverityRecordsOptions,
+): Promise<ClassifySeverityRecordsResult> {
+  return classifySeverityRecordsInternal(input, options);
+}
+
+/** @internal */
+export async function classifySeverityRecordsInternal(
+  input: unknown,
   options: ClassifySeverityRecordsOptions,
 ): Promise<ClassifySeverityRecordsResult> {
   options.signal?.throwIfAborted();

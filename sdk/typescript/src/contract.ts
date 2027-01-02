@@ -1,16 +1,19 @@
 import { constants, type BigIntStats, type Stats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { ContractValidationError, abortReason } from "./errors.js";
-import type {
-  CoverageDocument,
-  FindingsDocument,
-  ScanManifest,
-} from "./models.js";
+import {
+  ContractValidationError,
+  IncompleteScanError,
+  throwIfAborted,
+} from "./errors.js";
+import { isRecord } from "./record.js";
+import type { CoverageDocument, ScanManifest } from "./models.js";
 import type { NormalizedTarget, ScanMode } from "./targets.js";
-import { bundledPluginRoot } from "./runtime.js";
-import { safeScopePath as sharedSafeScopePath } from "./contract-values.js";
+import { contractHelper } from "./bundled-plugin.js";
+import type { ContractHelpers } from "./contract-helpers.js";
+import {
+  type LoadedContract,
+  safeScopePath as sharedSafeScopePath,
+} from "./contract-values.js";
 export {
   DEFERRED_PATH_LOCATION,
   SEALED_DEFERRED_PATH_RULE,
@@ -30,12 +33,7 @@ export interface ScanExpectation {
   pluginVersion: string;
 }
 
-export interface LoadedContract {
-  mode: NonNullable<ScanManifest["scan"]["mode"]>;
-  manifest: ScanManifest;
-  findings: FindingsDocument;
-  review: NonNullable<ScanManifest["scan"]["review"]>;
-}
+export type { LoadedContract } from "./contract-values.js";
 
 // Hosted receipts compare reread files with the bytes that passed validation.
 export const validatedFileDigests = new WeakMap<
@@ -45,41 +43,86 @@ export const validatedFileDigests = new WeakMap<
 
 export class ContractSchemaError extends ContractValidationError {}
 
+/** Require the document envelope before the plugin validates draft contents. */
+export function draftObject(value: unknown, context: string) {
+  if (!isRecord(value))
+    throw new IncompleteScanError(
+      `Expected a scan draft object at ${context}.`,
+    );
+  return value;
+}
+
+export function parseDraftObject(
+  bytes: Uint8Array,
+  name: string,
+  context = name,
+) {
+  let value: unknown;
+  try {
+    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch (cause) {
+    throw new IncompleteScanError(`Invalid JSON in scan draft ${name}.`, {
+      cause,
+    });
+  }
+  return draftObject(value, context);
+}
+
 type LoadContractOptions = {
   pluginRoot: string;
   expectedScanId?: string;
+  expectedManifestDigest?: string;
   expectation?: ScanExpectation;
   workbenchValidated?: boolean;
   signal?: AbortSignal;
 };
 
-async function contractHelper() {
-  return (
-    await import(
-      pathToFileURL(join(await bundledPluginRoot(), "mcp/helpers.mjs")).href
-    )
-  ).default;
-}
-
 async function translateContractError<T>(
-  operation: () => Promise<T>,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  operation: (helper: ContractHelpers) => Promise<T>,
 ): Promise<T> {
   try {
-    return await operation();
+    return await operation(await contractHelper());
   } catch (error) {
-    if (signal?.aborted) throw abortReason(signal);
-    if (error instanceof ContractValidationError) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    if (error instanceof Error && error.name === "SealedContractSchemaError")
-      throw new ContractSchemaError(message, { cause: error.cause });
-    throw new ContractValidationError(message, {
-      cause:
-        error instanceof Error && error.name === "SealedContractError"
-          ? error.cause
-          : error,
-    });
+    throwIfAborted(signal);
+    throw contractError(error);
   }
+}
+
+export function contractError(error: unknown) {
+  if (error instanceof ContractValidationError) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof Error && error.name === "SealedContractSchemaError")
+    return new ContractSchemaError(message, { cause: error.cause });
+  return new ContractValidationError(message, {
+    cause:
+      error instanceof Error && error.name === "SealedContractError"
+        ? error.cause
+        : error,
+  });
+}
+
+export const digestScanFiles: ContractHelpers["digestSealedScanFiles"] = (
+  ...args
+) =>
+  translateContractError(undefined, (helper) =>
+    helper.digestSealedScanFiles(...args),
+  );
+
+export async function snapshotHostedSources(
+  scanDirectory: string,
+  manifest: ScanManifest,
+): Promise<void> {
+  const sources = manifest.scan["preservedSources"];
+  if (!isRecord(sources)) return;
+  // Checkpoint seals describe parsed content. Hash the bytes on disk at
+  // validation so receipt collection can detect later changes.
+  const expected = new Map(validatedFileDigests.get(manifest));
+  const paths = Object.keys(sources).filter((path) => !expected.has(path));
+  if (!paths.length) return;
+  const files = await digestScanFiles(scanDirectory, paths, expected);
+  for (const { path, sha256 } of files) expected.set(path, sha256);
+  validatedFileDigests.set(manifest, expected);
 }
 
 export async function loadContract(
@@ -91,19 +134,16 @@ export async function loadContract(
 
 export async function loadContractWithScanDirectory(
   scanDirectory: string,
-  options: LoadContractOptions,
+  options: LoadContractOptions & { validateRecoveryCoverage?: boolean },
 ): Promise<{ contract: LoadedContract; scanDirectory: string }> {
-  return translateContractError(async () => {
-    const helper = await contractHelper();
-    const result = (await helper.loadSealedContract(scanDirectory, {
+  return translateContractError(options.signal, async (helper) => {
+    const result = await helper.loadSealedContract(scanDirectory, {
       pluginRoot: options.pluginRoot,
       expectedScanId: options.expectedScanId,
+      expectedManifestDigest: options.expectedManifestDigest,
+      validateRecoveryCoverage: options.validateRecoveryCoverage,
       signal: options.signal,
-    })) as {
-      contract: LoadedContract;
-      scanDirectory: string;
-      fileDigests: ReadonlyMap<string, string>;
-    };
+    });
     if (options.expectation !== undefined)
       validateExpectation(
         result.contract.manifest,
@@ -116,7 +156,7 @@ export async function loadContractWithScanDirectory(
       contract: result.contract,
       scanDirectory: result.scanDirectory,
     };
-  }, options.signal);
+  });
 }
 
 export async function requireScanFile(
@@ -125,35 +165,20 @@ export async function requireScanFile(
   context: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  return translateContractError(
-    async () =>
-      (await contractHelper()).requireSealedScanFile(
-        scanDirectory,
-        relativePath,
-        context,
-        signal,
-      ),
-    signal,
+  return translateContractError(signal, (helper) =>
+    helper.requireSealedScanFile(scanDirectory, relativePath, context, signal),
   );
 }
 
-export async function readScanFile(
-  scanDirectory: string,
-  relativePath: string,
-  context: string,
-  signal?: AbortSignal,
-): Promise<Buffer> {
-  return translateContractError(
-    async () =>
-      (await contractHelper()).readSealedScanFile(
-        scanDirectory,
-        relativePath,
-        context,
-        signal,
-      ),
-    signal,
+export const readScanFile: ContractHelpers["readSealedScanFile"] = (
+  directory,
+  path,
+  context,
+  signal,
+) =>
+  translateContractError(signal, (helper) =>
+    helper.readSealedScanFile(directory, path, context, signal),
   );
-}
 
 export function safeScopePath(value: string): string {
   try {
@@ -248,7 +273,7 @@ function validateExpectation(
   }
 }
 
-function expectedCoverageMode(
+export function expectedCoverageMode(
   target: NormalizedTarget,
   mode: ScanMode,
 ): CoverageDocument["mode"] {

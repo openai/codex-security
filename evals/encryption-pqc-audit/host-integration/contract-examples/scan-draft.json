@@ -1,0 +1,92 @@
+{
+  "scanId": "11111111-1111-4111-8111-111111111111",
+  "complete": false,
+  "scope": {
+    "summary": "Assigned fictional records client",
+    "artifactsReviewed": [
+      "examples/records/client.py",
+      "examples/records/SECURITY.md",
+      "operating-context.json"
+    ],
+    "runtimeStatus": "not run",
+    "limitations": [
+      "PQC session state and key management unknown."
+    ]
+  },
+  "findings": [
+    {
+      "ruleId": "improper-certificate-validation",
+      "identity": {"anchor": "records-client.fetch-records"},
+      "title": "Records client skips upstream certificate verification",
+      "summary": "Upstream server identity is not checked.",
+      "severity": {
+        "level": "high",
+        "rationale": "The supplied synthetic lower-trust transit path can intercept confidential records and its scoped token.",
+        "changeConditions": "A verified control on this exact leg or a different effective implementation could change the conclusion."
+      },
+      "confidence": {
+        "level": "high",
+        "rationale": "Exact source and supplied context support the static path; no runtime test was run."
+      },
+      "taxonomy": {
+        "category": "improper certificate validation",
+        "cwe": [
+          "CWE-295"
+        ]
+      },
+      "locations": [
+        {
+          "path": "examples/records/client.py",
+          "startLine": 8,
+          "role": "root_control"
+        }
+      ],
+      "codeEvidence": [
+        {
+          "id": "verify-off",
+          "label": "Server verification disabled",
+          "path": "examples/records/client.py",
+          "startLine": 8,
+          "endLine": 8,
+          "code": "        verify=False,",
+          "language": "python",
+          "explanation": "The client disables certificate checks on a request carrying its bearer token."
+        }
+      ],
+      "rootCause": {
+        "summary": "The records request explicitly disables upstream certificate verification.",
+        "evidenceRefs": ["verify-off"]
+      },
+      "remediation": "Use a trusted CA configuration and server-name validation on the records request. Test rejection of untrusted and wrong-name servers in separately approved staging.",
+      "provenance": {
+        "source": "local_plugin",
+        "candidateId": "synthetic-candidate-1"
+      },
+      "validation": {
+        "method": "static source review",
+        "limitations": [
+          "Synthetic evidence only; no live validation."
+        ]
+      }
+    }
+  ],
+  "reviewState": {
+    "surfaces": [
+      {
+        "label": "records upstream authentication",
+        "disposition": "reported"
+      },
+      {
+        "label": "PQC session properties",
+        "disposition": "needs_follow_up"
+      }
+    ],
+    "explicitExclusions": [],
+    "deferred": [
+      {
+        "id": "upstream-session-proof",
+        "reason": "Current negotiated group and accepted protocol range remain unknown."
+      }
+    ]
+  }
+}

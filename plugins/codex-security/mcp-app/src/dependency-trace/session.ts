@@ -1,5 +1,4 @@
 import * as z from "zod/v4";
-import { canonicalDirectory } from "../artifact-context.js";
 import { safeRelativePath } from "../contract-values.js";
 import { createDiscoveryScope } from "./discovery-scope.js";
 import {
@@ -7,72 +6,99 @@ import {
   boundGraphResponse,
   type ServiceResolution,
 } from "./graph.js";
-import { findProjectReferences, localProvider } from "./provider.js";
-import { boundTraceResponse, traceResponse } from "./response.js";
+import { localProvider, openTraceCheckout } from "./provider.js";
+import {
+  boundTraceResponse,
+  traceHistory,
+  traceResponse,
+  traceSearch,
+} from "./response.js";
 import {
   graphQuerySchema,
+  serviceAnswerSchema,
   serviceInputSchema,
   traceInputSchema,
 } from "./schema.js";
 import { createDependencyTracer } from "./trace.js";
 import type { TraceObservation } from "./types.ts";
 
-export const dependencyGraphTools = {
-  trace_codex_security_code: {
+// Replay only graph inputs. Traces and catalog lookups must never run again
+// just to reopen the graph in another process.
+type GraphChange =
+  | { trace: Parameters<EvidenceGraph["addTrace"]>; files?: string[] }
+  | { paths: string[]; project?: string }
+  | { answer: ServiceResolution }
+  | { observations: Parameters<EvidenceGraph["recordObservations"]> };
+
+const dependencyGraphTools = {
+  "trace-code": {
     description:
-      "Search source files and dependency manifests in this checkout. Use source_terms with a required symbol and optional directory paths to select files for OpenGrep. When supplying exact files, omit source_terms. The graph retains cited dependency declarations, candidate calls, and same-file flows.",
+      "Search source files and dependency manifests in the current working tree, including local edits. Use source_terms with a required symbol and optional directory paths to select files for OpenGrep. When supplying exact files, omit source_terms. The graph retains cited dependency declarations, candidate calls, and same-file flows.",
     schema: traceInputSchema,
+    search: traceSearch,
   },
-  resolve_codex_security_services: {
-    description:
-      "Request service lookup for checkout-relative files through the configured service catalogs. A project by itself searches local configuration for source references.",
-    schema: serviceInputSchema,
-  },
-  query_codex_security_graph: {
-    description:
-      "Read the graph and service lookup status. Search names or give a node ID for static paths and citations. Sampled stacks are separate witnesses: select a witness to inspect ordered frames, or node plus witness for its adjacent observed calls. Calls from different witnesses do not form an observed path; missing sampled calls do not prove absence.",
+  "query-graph": {
+    description: `Read the graph and service lookup status. ${traceHistory} Search names or give a node ID for static paths and citations. Sampled stacks are separate witnesses: select a witness to inspect ordered frames, or node plus witness for its adjacent observed calls. Calls from different witnesses do not form an observed path; missing sampled calls do not prove absence.`,
     schema: graphQuerySchema,
+    search: () => ({
+      source: "Dependency evidence graph",
+      details: [traceHistory],
+    }),
   },
 };
-
-function catalogInput(args: unknown) {
-  const { paths, project } = serviceInputSchema.parse(args);
-  return {
-    paths: paths?.map((path) => safeRelativePath(path, "Service question")),
-    project:
-      project === undefined
-        ? undefined
-        : safeRelativePath(project, "Service project", paths !== undefined),
-  };
-}
 
 export async function createDependencyGraphSession(
   checkout: string,
   catalogConfigured: boolean,
   {
-    fullTraceReply = false,
+    traceScopeChanged,
     excludedSourcePaths,
     productionDiscovery = false,
+    journal,
   }: {
-    fullTraceReply?: boolean;
+    traceScopeChanged?: (
+      paths: string[],
+      signal?: AbortSignal,
+    ) => Promise<boolean>;
     excludedSourcePaths?: readonly string[];
     productionDiscovery?: boolean;
+    journal?: <T>(
+      apply: (entry: GraphChange) => T,
+      next?: GraphChange,
+    ) => T | undefined;
   } = {},
 ) {
-  const root = await canonicalDirectory(checkout, "Dependency trace checkout");
+  const bound = openTraceCheckout(checkout);
+  const { root, readRoot } = bound;
   const sourceScope =
     productionDiscovery || excludedSourcePaths?.length
       ? await createDiscoveryScope(
           root,
+          readRoot,
           excludedSourcePaths ?? [],
           productionDiscovery,
-        )
+        ).catch((error) => {
+          readRoot.close();
+          throw error;
+        })
       : undefined;
-  const tracer = createDependencyTracer(
-    root,
-    sourceScope ? localProvider(root, sourceScope) : undefined,
-  );
+  const provider = localProvider(bound, sourceScope);
+  const tracer = createDependencyTracer(root, provider);
   const graph = new EvidenceGraph();
+
+  function apply(entry: GraphChange) {
+    if ("trace" in entry) {
+      for (const file of entry.files ?? []) sourceScope?.includeExactFile(file);
+      graph.addTrace(...entry.trace);
+    } else if ("paths" in entry) {
+      graph.requestServices(entry.paths, entry.project, true);
+    } else if ("answer" in entry) {
+      graph.recordCatalogResolution(entry.answer);
+    } else return graph.recordObservations(...entry.observations);
+  }
+  function update(entry: GraphChange) {
+    return journal ? journal(apply, entry) : apply(entry);
+  }
 
   function serviceResolution() {
     return {
@@ -91,17 +117,19 @@ export async function createDependencyGraphSession(
   }
 
   return {
-    boundTraceResponse,
     tools: Object.entries(dependencyGraphTools).map(
-      ([name, { description, schema }]) => ({
+      ([name, { description, schema, search }]) => ({
+        search,
+        ...(schema === traceInputSchema && { bound: boundTraceResponse }),
         name,
         description,
         inputSchema: z.toJSONSchema(schema, { io: "input" }),
       }),
     ),
     async call(name: string, args: unknown, signal?: AbortSignal) {
+      journal?.(apply);
       switch (name) {
-        case "trace_codex_security_code": {
+        case "trace-code": {
           const request = traceInputSchema.parse(args);
           const paths = request.paths?.map((path) =>
             safeRelativePath(path, "Trace scope", true),
@@ -113,24 +141,41 @@ export async function createDependencyGraphSession(
             { ...request, paths, files },
             signal,
           );
-          if (sourceScope && files)
-            for (const file of files) sourceScope.includeExactFile(file);
-          graph.addTrace(result, catalogConfigured && !request.source_only);
-          const response = reply(traceResponse(result));
-          return fullTraceReply ? response : boundTraceResponse(response);
+          if (result.complete && traceScopeChanged) {
+            const targets = [...(paths ?? []), ...(files ?? [])];
+            if (await traceScopeChanged(targets, signal)) {
+              result.complete = false;
+              result.limits.push(
+                "The traced worktree differs from the pinned revision. Repeat the search in a clean checkout.",
+              );
+            }
+          }
+          update({
+            trace: [result, catalogConfigured && !request.source_only],
+            files,
+          });
+          return reply(traceResponse(result));
         }
-        case "resolve_codex_security_services": {
-          const { paths, project } = catalogInput(args);
-          if (paths !== undefined) {
-            if (catalogConfigured) graph.requestServices(paths, project, true);
+        case "resolve-services": {
+          const request = serviceInputSchema.parse(args);
+          if ("paths" in request) {
+            const paths = request.paths.map((path) =>
+              safeRelativePath(path, "Service question"),
+            );
+            const project =
+              request.project === undefined
+                ? undefined
+                : safeRelativePath(request.project, "Service project", true);
+            if (catalogConfigured) update({ paths, project });
             return boundGraphResponse(reply(graph.query()));
           }
+          const project = safeRelativePath(request.project, "Service project");
           return reply({
             project,
-            ...(await findProjectReferences(root, project!, signal)),
+            ...(await provider.findProjectReferences(project, signal)),
           });
         }
-        case "query_codex_security_graph": {
+        case "query-graph": {
           const { node, witness, search } = graphQuerySchema.parse(args);
           return boundGraphResponse(
             reply(graph.query(node, { witness, search })),
@@ -144,15 +189,16 @@ export async function createDependencyGraphSession(
     recordCatalogResolution(answer: ServiceResolution) {
       if (!catalogConfigured)
         throw new Error("Service catalogs are unavailable.");
-      const { paths, project } = catalogInput({
-        paths: [answer.path],
-        project: answer.project,
+      const { path, project } = serviceAnswerSchema.parse(answer);
+      update({
+        answer: {
+          ...answer,
+          path: safeRelativePath(path, "Service question"),
+          ...(project !== undefined && {
+            project: safeRelativePath(project, "Service project", true),
+          }),
+        },
       });
-      const path = paths![0]!;
-      graph.requestServices([path], project, true);
-      graph.resolveServices([
-        { ...answer, path, ...(project !== undefined && { project }) },
-      ]);
       return boundGraphResponse(reply(graph.query()));
     },
     // The host reads observation receipts off-model and owns graph ingestion.
@@ -163,12 +209,9 @@ export async function createDependencyGraphSession(
       recordPrefix: readonly (string | number)[] = ["observations"],
       textBlock: number | null = 0,
     ) {
-      return graph.recordObservations(
-        observations,
-        receiptId,
-        recordPrefix,
-        textBlock,
-      );
+      return update({
+        observations: [observations, receiptId, recordPrefix, textBlock],
+      })!;
     },
     close: () => tracer.close(),
   };

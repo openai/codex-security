@@ -1,3 +1,4 @@
+const { deepStrictEqual } = require("node:assert");
 const { readFileSync, writeFileSync, existsSync } = require("node:fs");
 const { join, resolve } = require("node:path");
 const { compile } = require("json-schema-to-typescript");
@@ -22,6 +23,20 @@ function modelSchema(value, root = value) {
   );
 }
 
+function targetSchema({ allOf, ...target }) {
+  const oneOf = allOf.map((rule) => ({
+    ...target,
+    properties: { ...target.properties, kind: rule.if.properties.kind },
+    required: [...target.required, ...rule.then.required],
+  }));
+  // Each sealed kind must be covered by exactly one identity requirement.
+  const kinds = oneOf.flatMap(
+    ({ properties: { kind } }) => kind.enum ?? kind.const,
+  );
+  deepStrictEqual(kinds.sort(), [...target.properties.kind.enum].sort());
+  return { oneOf };
+}
+
 async function generate() {
   const documents = [
     ["scan-manifest.schema.json", "ScanManifest"],
@@ -31,9 +46,12 @@ async function generate() {
   const models = await Promise.all(
     documents.map(async ([filename, name]) => {
       // json-schema-to-typescript drops object fields when allOf uses contains or if/then.
-      const input = modelSchema(
-        JSON.parse(readFileSync(join(schemas, filename), "utf8")),
-      );
+      const schema = JSON.parse(readFileSync(join(schemas, filename), "utf8"));
+      if (name === "ScanManifest") {
+        const fields = schema.properties.scan.properties;
+        fields.target = targetSchema(fields.target);
+      }
+      const input = modelSchema(schema);
       input.title = name;
       return compile(input, name, {
         bannerComment: "",
@@ -87,29 +105,12 @@ async function generate() {
 }
 
 generate().then((models) => {
-  const pluginSource = "../../plugins/codex-security/mcp-app/src";
-  const shared = [
-    "workbench-arguments",
-    "executable-path",
-    "contract-values",
-    "windows-path",
-  ].map((name) => [
-    `src/${name}.ts`,
-    `/* Generated from plugin ${name}.ts. Run \`pnpm generate:models\`. */\n` +
-      readFileSync(join(packageRoot, pluginSource, `${name}.ts`), "utf8"),
-  ]);
-  const outputs = [
-    [`${pluginSource}/models.ts`, models],
-    ["src/models.ts", models],
-    ...shared,
-  ];
-  for (const [name, content] of outputs) {
-    const output = join(packageRoot, name);
-    if (process.argv.includes("--check")) {
-      if (readFileSync(output, "utf8").replaceAll("\r\n", "\n") !== content) {
-        console.error(`${name} is out of date. Run \`pnpm generate:models\`.`);
-        process.exitCode = 1;
-      }
-    } else writeFileSync(output, content);
-  }
+  const path = "../../plugins/codex-security/mcp-app/src/models.ts";
+  const output = join(packageRoot, path);
+  if (process.argv.includes("--check")) {
+    if (readFileSync(output, "utf8").replaceAll("\r\n", "\n") !== models) {
+      console.error(`${path} is out of date. Run \`pnpm generate:models\`.`);
+      process.exitCode = 1;
+    }
+  } else writeFileSync(output, models);
 });

@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { parseDocument } from "yaml";
 import { isRecord } from "../record.ts";
 import type { TraceEntity, TraceEvidence } from "./types.ts";
 
@@ -43,7 +44,7 @@ function declarationLine(contents: string, map: string, packageName: string) {
     if (token === "{" || token === "[") depth++;
     else if (token === "}" || token === "]") depth--;
     else if (depth <= 2 && token.endsWith(":")) {
-      const key: string = JSON.parse(token.slice(0, -1));
+      const key: unknown = JSON.parse(token.slice(0, -1));
       if (depth === 1) {
         inMap = key === map;
         // Like JSON.parse, take the last value for a duplicate key.
@@ -62,24 +63,38 @@ function npmDeclaration(
   contents: string,
   file: string,
   packageName: string,
+  readWorkspace?: () => string | undefined,
 ): TraceEvidence[] {
   let manifest: unknown;
   try {
-    manifest = JSON.parse(contents);
+    manifest = JSON.parse(contents.replace(/^\uFEFF/u, ""));
   } catch {
     return [];
   }
   if (!isRecord(manifest)) return [];
+  // Resolve all catalog entries against the same workspace snapshot.
+  let workspace: ReturnType<typeof parseDocument> | undefined;
   for (const name of dependencyMaps) {
     const map = manifest[name];
     if (!isRecord(map) || !Object.hasOwn(map, packageName)) continue;
     const request = map[packageName];
+    if (typeof request !== "string") continue;
+    let version = request.trim();
+    if (version.startsWith("catalog:")) {
+      workspace ??= parseDocument(readWorkspace?.() ?? "", {
+        prettyErrors: false,
+      });
+      if (workspace.errors.length || workspace.warnings.length) continue;
+      const catalog = version.slice("catalog:".length) || "default";
+      let entry = workspace.getIn(["catalogs", catalog, packageName]);
+      if (catalog === "default")
+        entry ??= workspace.getIn(["catalog", packageName]);
+      if (typeof entry !== "string") continue;
+      version = entry.trim();
+    }
+    version = version.replace(/^workspace:(?=[*^~<>=\d][^@]*$)/u, "");
     // Aliases, paths, tarballs and URLs can name a different package.
-    if (
-      typeof request !== "string" ||
-      /[:/\\]|^\.{1,2}$|\.(?:tgz|tar(?:\.gz)?)$/iu.test(request.trim())
-    )
-      continue;
+    if (/[:/\\]|^\.{1,2}$|\.(?:tgz|tar(?:\.gz)?)$/iu.test(version)) continue;
     const line = declarationLine(contents, name, packageName);
     if (line !== undefined)
       return [dependsOn({ kind: "file", name: file }, packageName, file, line)];
@@ -87,19 +102,39 @@ function npmDeclaration(
   return [];
 }
 
+// Both managers accept literal names such as g++. Alpine also publishes R.
+const aptName = /^[a-z0-9](?:[a-z0-9.+_-]*[a-z0-9+])?$/;
+const apkName = new RegExp(aptName, "i");
+const aptFlags = ["-y", "--yes", "--assume-yes", "--no-install-recommends"];
+const apkFlags = ["--no-cache"];
+
 // Only recognize a shell-form RUN with a literal package list. Options with
 // operands, substitutions and shell control flow need a different analysis.
 function installsPackage(command: string[], packageName: string) {
-  const [manager, action, ...operands] = command;
-  const apt = manager === "apt-get" && action === "install";
-  const apk = manager === "apk" && action === "add";
-  if (!apt && !apk) return false;
-  if (operands[0] === (apt ? "-y" : "--no-cache")) operands.shift();
-  return (
-    operands.includes(packageName) &&
-    operands.every((name) => /^[a-z0-9]+(?:[.+_-][a-z0-9]+)*$/u.test(name))
-  );
+  const apt = command[0] === "apt-get";
+  if (!apt && command[0] !== "apk") return false;
+  const flags = apt ? aptFlags : apkFlags;
+  let index = 1;
+  while (flags.includes(command[index])) index++;
+  if (command[index] !== (apt ? "install" : "add")) return false;
+  index++;
+  while (flags.includes(command[index])) index++;
+
+  const literal = apt ? aptName : apkName;
+  let found = false;
+  for (; index < command.length; index++) {
+    const operand = command[index];
+    if (operand.endsWith("-")) return false;
+    // Both managers accept name=version. A version may end in a wildcard.
+    const name = operand.replace(/=[A-Za-z0-9][A-Za-z0-9.+~:_-]*\*?$/u, "");
+    if (!literal.test(name)) return false;
+    if (name === packageName) found = true;
+  }
+  return found;
 }
+
+const officialDockerfileSyntax =
+  /^#\s*syntax\s*=\s*docker\/dockerfile:1(?:\.\d+){0,2}(?:@sha256:[0-9a-f]{64})?$/iu;
 
 function buildDeclarations(
   contents: string,
@@ -112,8 +147,7 @@ function buildDeclarations(
     const line = raw.trim();
     // Alternate frontends, escape characters, continued instructions and
     // heredoc bodies can change which physical lines are instructions.
-    if (/^#\s*syntax\s*=\s*docker\/dockerfile:1(?:\.\d+){0,2}$/iu.test(line))
-      continue;
+    if (officialDockerfileSyntax.test(line)) continue;
     if (/^#\s*(?:syntax|escape)\s*=/iu.test(line)) break;
     if (!line || line.startsWith("#")) continue;
     if (line.includes("<<") || line.endsWith("\\") || /^SHELL\b/iu.test(line))
@@ -121,9 +155,11 @@ function buildDeclarations(
     const [word, ...args] = line.split(/[ \t]+/u);
     const instruction = word.toUpperCase();
     if (instruction === "FROM") {
+      // Flags are case-sensitive. Quotes and escapes must not consume the image.
+      if (/^--platform=(["']?)[^"'\\\s]+\1$/u.test(args[0])) args.shift();
       const from =
-        /^FROM[ \t]+[a-z0-9][a-z0-9._:/@-]*(?:[ \t]+AS[ \t]+([a-z][a-z0-9._-]*))?$/iu.exec(
-          line,
+        /^[a-z0-9][a-z0-9._:/@-]*(?: AS ([a-z][a-z0-9._-]*))?$/iu.exec(
+          args.join(" "),
         );
       stage = from
         ? {
@@ -154,9 +190,10 @@ export function dependencyEvidence(
   contents: string,
   file: string,
   packageName: string,
+  readWorkspace?: () => string | undefined,
 ): TraceEvidence[] {
   if (!isDependencyManifest(file)) return [];
   return basename(file) === "package.json"
-    ? npmDeclaration(contents, file, packageName)
+    ? npmDeclaration(contents, file, packageName, readWorkspace)
     : buildDeclarations(contents, file, packageName);
 }

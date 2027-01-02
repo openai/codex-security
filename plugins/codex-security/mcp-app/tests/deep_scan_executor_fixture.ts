@@ -1,26 +1,75 @@
 import assert from "node:assert/strict";
-import type { CodexSdkWorkerExecutor as Executor } from "../src/deep-scan/executor.js";
+import childProcess, { type SpawnOptions } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+import { parse as parseToml } from "smol-toml";
 import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
 import { assertConfigOverrides } from "./assertions.ts";
-import { executor } from "./support/deep-scan-executor-module.ts";
 import { createFakeCodexFixture } from "./support/fake-codex-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
-
-export const {
-  resolveCodexPath,
-  snapshotWorkerEnvironment,
-  appendItemDiagnostic,
-  parseDeepScan,
-} = executor;
-
-export const CodexSdkWorkerExecutor: typeof Executor =
-  executor.CodexSdkWorkerExecutor;
 
 export const temporaryDirectories = createTemporaryDirectories(true);
 export const fakeCodexFixture = createFakeCodexFixture.bind(
   null,
   temporaryDirectories,
 );
+
+export type FakeCodexFixture = Awaited<ReturnType<typeof fakeCodexFixture>>;
+
+interface WorkerLaunch {
+  command: string;
+  args: readonly string[];
+  environment: NodeJS.ProcessEnv;
+  markerPath: string;
+}
+
+// The caller restores spawn after all configurations. Never wrap a previous recorder.
+export function captureWorkerLaunches(
+  originalSpawn: typeof childProcess.spawn,
+  fixture: FakeCodexFixture,
+  permissionProfile?: (configPath: string | undefined) => object,
+) {
+  const launches: WorkerLaunch[] = [];
+  childProcess.spawn = ((
+    command: string,
+    args: readonly string[],
+    options: SpawnOptions,
+  ) => {
+    const markerPath = path.join(
+      fixture.root,
+      `invocation-${launches.length}.json`,
+    );
+    const environment: NodeJS.ProcessEnv = {
+      ...options.env,
+      FAKE_CODEX_MARKER: markerPath,
+    };
+    if (permissionProfile)
+      environment.FAKE_CODEX_PREFLIGHT_PROFILE = JSON.stringify(
+        permissionProfile(options.env?.CODEX_SECURITY_CONFIG_PATH),
+      );
+    launches.push({ command, args, environment, markerPath });
+    return originalSpawn(
+      command,
+      command === process.execPath ||
+        command === path.toNamespacedPath(process.execPath)
+        ? [fixture.executablePath, ...args]
+        : args,
+      { ...options, env: environment },
+    );
+  }) as typeof childProcess.spawn;
+  syncBuiltinESMExports();
+  return launches;
+}
+
+export function assertWorkerPermissionProfile(
+  args: readonly string[],
+  expected: object,
+) {
+  const { permissions } = parseToml(workerPermissionProfileOverride(args));
+  assert.deepEqual(JSON.parse(JSON.stringify(permissions)), {
+    codex_security_deep_scan_worker: expected,
+  });
+}
 
 export function workerRequest(
   promptPath: string,
@@ -77,6 +126,7 @@ export function assertWorkerSubagentPolicy(
   assertConfigOverrides(args, {
     "features.multi_agent_v2.enabled": false,
     "features.multi_agent_v2.max_concurrent_threads_per_session": subagents + 1,
+    "agents.enabled": subagents === 0 ? false : undefined,
     "features.multi_agent": undefined,
     "features.code_mode.excluded_tool_namespaces":
       codeMode?.excluded_tool_namespaces,

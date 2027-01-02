@@ -1,3 +1,4 @@
+import type { ReviewRequest, ReviewRunner } from "./record-review.js";
 import { randomUUID } from "node:crypto";
 import Ajv2020 from "ajv/dist/2020.js";
 import { z } from "zod";
@@ -20,28 +21,26 @@ const inputSchema = z.strictObject({
 
 export interface ValidateRecordsInput extends z.infer<typeof inputSchema> {}
 
-export interface ValidationReviewRequest {
-  requestId: string;
-  model: string;
-  effort: string;
-  trustedInstructions: string;
-  prompt: string;
+export interface ValidationReviewRequest extends ReviewRequest {
   schema: Record<string, unknown>;
 }
 
 export interface ValidateRecordsOptions {
-  reviewRunner: {
-    run(
-      request: ValidationReviewRequest,
-      options?: { signal?: AbortSignal },
-    ): Promise<unknown>;
-  };
+  reviewRunner: ReviewRunner<ValidationReviewRequest>;
   signal?: AbortSignal;
 }
 
 /** Source-only validation; the host owns source access, execution, and persistence. */
-export async function validateRecords(
+export function validateRecords(
   input: ValidateRecordsInput,
+  options: ValidateRecordsOptions,
+): Promise<unknown> {
+  return validateRecordsInternal(input, options);
+}
+
+/** @internal */
+export async function validateRecordsInternal(
+  input: unknown,
   options: ValidateRecordsOptions,
 ): Promise<unknown> {
   options.signal?.throwIfAborted();
@@ -61,9 +60,10 @@ export async function validateRecords(
     effort: data.effort ?? defaults.reasoningEffort,
     trustedInstructions: await standaloneValidationPrompt(
       await bundledPluginRoot(),
+      "json",
     ),
     prompt: [
-      "Assess every supplied finding against source evidence. Preserve the host-provided IDs. Return only JSON matching the supplied output schema.",
+      "Assess every supplied finding against source evidence. Preserve the host-provided IDs.",
       ...(data.context === undefined
         ? []
         : [

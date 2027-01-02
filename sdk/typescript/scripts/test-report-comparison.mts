@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 import { SaxesParser, type SaxesTagNS } from "saxes";
 
 type Output = Pick<Console, "log" | "error">;
-type TestStatus = "passed" | "skipped" | "failed";
+type TestStatus = "passed" | "skipped" | "todo" | "failed";
 type TestIdentity = [file: string, classname: string, name: string];
 type TestOutcome = [
   ...TestIdentity,
@@ -36,11 +36,17 @@ function seconds(value: string): number {
   return Number(number.replace(/inf(?:inity)?/iu, "Infinity"));
 }
 
-function readReport(path: string, output: Output) {
+function collectReport(
+  path: string,
+  cases: Map<string, number>,
+  output: Output,
+) {
   const parser = new SaxesParser({ xmlns: true, fileName: path });
   let root: SaxesTagNS | undefined;
   const stack: Array<TestRecord | undefined> = [];
-  const records: TestRecord[] = [];
+  let count = 0;
+  let skipped = 0;
+  let failed = false;
   const suites: SaxesTagNS[] = [];
   parser.on("opentag", (node) => {
     root ??= node;
@@ -49,24 +55,23 @@ function readReport(path: string, output: Output) {
     if (parent) {
       if (name === "failure" || name === "error") parent.status = "failed";
       else if (name === "skipped" && parent.status === "passed")
-        parent.status = "skipped";
+        parent.status =
+          node.attributes["message"]?.value === "TODO" ? "todo" : "skipped";
     }
     let record: TestRecord | undefined;
     if (name === "testcase") {
       record = { attributes: node.attributes, status: "passed" };
-      records.push(record);
     }
     if (name === "testsuite" || name === "testsuites") suites.push(node);
     stack.push(record);
   });
-  parser.on("closetag", () => stack.pop());
-  const content = new TextDecoder("utf-8", { fatal: true }).decode(
-    readFileSync(path),
-  );
-  parser.write(content).close();
-
-  const cases = new Map<string, number>();
-  for (const { attributes, status } of records) {
+  parser.on("closetag", () => {
+    const record = stack.pop();
+    if (!record) return;
+    const { attributes, status } = record;
+    count++;
+    if (status === "skipped" || status === "todo") skipped++;
+    if (status === "failed") failed = true;
     const identity: TestIdentity = [
       (attributes["file"]?.value ?? "")
         .replaceAll("\\", "/")
@@ -81,32 +86,30 @@ function readReport(path: string, output: Output) {
         : integer(reportedAssertions).toString();
     const key = JSON.stringify([...identity, status, assertions]);
     cases.set(key, (cases.get(key) ?? 0) + 1);
-  }
-  if (!cases.size) throw new Error(`${path}: no test cases`);
+  });
+  const content = new TextDecoder("utf-8", { fatal: true }).decode(
+    readFileSync(path),
+  );
+  parser.write(content).close();
+
+  if (!count) throw new Error(`${path}: no test cases`);
+
   if (
-    integer(root!.attributes["tests"]?.value ?? String(records.length)) !==
-    BigInt(records.length)
+    integer(root!.attributes["tests"]?.value ?? String(count)) !== BigInt(count)
   ) {
     throw new Error(`${path}: reported test count does not match test cases`);
   }
-  const failed =
-    records.some(({ status }) => status === "failed") ||
-    suites.some((node) =>
-      ["failures", "errors"].some(
-        (field) => integer(node.attributes[field]?.value ?? "0") !== 0n,
-      ),
-    );
+  failed ||= suites.some((node) =>
+    ["failures", "errors"].some(
+      (field) => integer(node.attributes[field]?.value ?? "0") !== 0n,
+    ),
+  );
   if (failed) output.error(`${path}: test run failed`);
   const duration = seconds(root!.attributes["time"]?.value ?? "0");
-  const skipped = records.filter(({ status }) => status === "skipped").length;
   output.log(
-    `| ${basename(path)} | ${records.length} | ${skipped} | ${duration.toFixed(2)} |`,
+    `| ${basename(path)} | ${count} | ${skipped} | ${duration.toFixed(2)} |`,
   );
-  return {
-    cases,
-    duration,
-    failed,
-  };
+  return { duration, failed };
 }
 
 function readReports(paths: string[], group: string, output: Output) {
@@ -115,10 +118,8 @@ function readReports(paths: string[], group: string, output: Output) {
   const durations: number[] = [];
   let failed = false;
   for (const path of paths) {
-    const report = readReport(path, output);
+    const report = collectReport(path, cases, output);
     failed ||= report.failed;
-    for (const [identity, count] of report.cases)
-      cases.set(identity, (cases.get(identity) ?? 0) + count);
     durations.push(report.duration);
   }
   return { cases, durations, failed };
