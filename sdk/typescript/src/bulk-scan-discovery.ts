@@ -75,7 +75,6 @@ export interface BulkScanPrompt {
     question: string,
     defaultValue?: string,
     signal?: AbortSignal,
-    prefill?: "editable",
   ): Promise<string>;
   select<Value extends string>(
     question: string,
@@ -412,23 +411,29 @@ export function pickerSource<Value>(options: readonly SearchOption<Value>[]) {
   };
 }
 
+export function promptOutput(output: PromptOutput) {
+  const stream = new Writable({
+    write(chunk: Buffer, _encoding, callback) {
+      output.write(chunk.toString("utf8"));
+      callback();
+    },
+  });
+  Object.defineProperty(stream, "columns", {
+    configurable: true,
+    get: () => output.columns,
+  });
+  return stream;
+}
+
 export function createTerminalPrompt(
   output: PromptOutput,
   input: NodeJS.ReadableStream & { isTTY?: boolean } = stdin,
 ): BulkScanPrompt {
-  const context = (signal?: AbortSignal) => {
-    const stream = new Writable({
-      write(chunk: Buffer, _encoding, callback) {
-        output.write(chunk.toString("utf8"));
-        callback();
-      },
-    });
-    Object.defineProperty(stream, "columns", {
-      configurable: true,
-      get: () => output.columns,
-    });
-    return { input, output: stream, signal };
-  };
+  const context = (signal?: AbortSignal) => ({
+    input,
+    output: promptOutput(output),
+    signal,
+  });
 
   return {
     isInteractive: () => input.isTTY === true && output.isTTY === true,
@@ -439,12 +444,9 @@ export function createTerminalPrompt(
       const { default: confirm } = await import("@inquirer/confirm");
       return confirm({ message, default: defaultValue }, context(signal));
     },
-    async input(message, defaultValue, signal, prefill) {
+    async input(message, defaultValue, signal) {
       const { default: input } = await import("@inquirer/input");
-      return input(
-        { message, default: defaultValue, prefill },
-        context(signal),
-      );
+      return input({ message, default: defaultValue }, context(signal));
     },
     async checkbox(message, options, presentation, signal) {
       const { default: checkbox, Separator } =

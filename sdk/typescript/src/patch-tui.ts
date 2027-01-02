@@ -2,8 +2,9 @@ import { readFileSync, realpathSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { emitKeypressEvents, type Key } from "node:readline";
 import { PassThrough } from "node:stream";
-import { styleText } from "node:util";
-import { createTerminalPrompt } from "./bulk-scan-discovery.js";
+import { stripVTControlCharacters, styleText } from "node:util";
+import ask from "@inquirer/input";
+import { createTerminalPrompt, promptOutput } from "./bulk-scan-discovery.js";
 import { safePatchText } from "./remediation.js";
 import type { Finding, FindingCodeEvidence } from "./models.js";
 import {
@@ -172,8 +173,10 @@ export async function runPatchTui(
   // after every character.
   function flushText() {
     if (!editor || !pendingText) return;
-    const sequence = safePatchText(pendingText);
+    const text = stripVTControlCharacters(pendingText);
     pendingText = "";
+    editor.text += text;
+    const sequence = safePatchText(text);
     if (sequence) input.emit("keypress", sequence, { sequence });
   }
   // Readline treats pasted newlines as Enter. Keep the original note, but give
@@ -213,7 +216,6 @@ export async function runPatchTui(
         input.write("\x7f".repeat([...safePatchText(last.segment)].length));
       }
     } else if (paste || (text && !key.ctrl && !key.meta)) {
-      editor.text += key.sequence;
       pendingText += key.sequence;
     }
   });
@@ -264,15 +266,16 @@ export async function runPatchTui(
       const previous = notes.get(id);
       if (previous)
         prompt.write(`Current instructions: ${safePatchText(previous)}\n`);
-      const note = { text: pendingText, saved: false };
-      pendingText = "";
+      const note = { text: "", saved: false };
       editor = note;
-      await prompt.input(
-        "Instructions (optional, Enter to save, Esc to discard)",
-        safePatchText(note.text),
-        undefined,
-        "editable",
+      // Install the prompt before delivering any buffered text. The note
+      // and its display must see the same edits, including during startup.
+      const answer = ask(
+        { message: "Instructions (optional, Enter to save, Esc to discard)" },
+        { input, output: promptOutput(stdout), keepKeypressBuffer: true },
       );
+      flushText();
+      await answer;
       if (note.saved) notes.set(id, note.text.trim());
     }
     const ids = await prompt.checkbox(

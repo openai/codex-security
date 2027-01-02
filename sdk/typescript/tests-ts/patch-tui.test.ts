@@ -78,6 +78,7 @@ function terminal(
   }
   return {
     input,
+    output,
     result,
     answer,
     transcript: () => transcript,
@@ -226,6 +227,7 @@ test.each([true, false])(
 );
 
 test.each([
+  { keys: [paste("\x1b[31mReview!\x1b[0m"), backspace], text: "Review" },
   { keys: ["👩‍💻p", "r\nq"], text: "👩‍💻pr\nq" },
   { keys: ["Review\ry\r"], text: "Review\ry" },
   { keys: ["Review\r\ny\r\n"], text: "Review\r\ny" },
@@ -266,11 +268,16 @@ test.each([
 ])(
   "preserves paste across reads while opening the editor (%j)",
   async ({ keys }) => {
-    const { answer, result } = terminal();
+    const { answer, input, output, result } = terminal();
     await answer(severity, enter);
+    // Deliver the next read as the finding opens, before the first prompt render.
+    output.on("data", (chunk: string) => {
+      if (chunk.includes("Summary 1"))
+        queueMicrotask(() => input.write(paste("then ")));
+    });
     await answer(review, ...keys);
-    expect(await answer(instructions, "then save", enter, "later")).toContain(
-      "Check tenant",
+    expect(await answer(instructions, "save", enter, "later")).toContain(
+      "Check tenant y then",
     );
     await answer(review, enter);
     await answer(choose, enter);
