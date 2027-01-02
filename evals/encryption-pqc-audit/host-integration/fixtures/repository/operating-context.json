@@ -1,0 +1,14 @@
+{
+  "synthetic": true,
+  "revision": "fixture-r2",
+  "affected_path": "examples/records/client.py",
+  "caller": "scheduled records importer",
+  "base_url_origin": "trusted operator configuration",
+  "network": "shared partner transit; a lower-trust network operator can redirect or intercept this leg",
+  "protected_asset": "fictional confidential records and scoped bearer token",
+  "token_authority": "read fictional records for this service only",
+  "internet_attack_path": "not established",
+  "deployment": "training application only",
+  "key_management": "not supplied",
+  "pqc": "no negotiated-session evidence supplied"
+}

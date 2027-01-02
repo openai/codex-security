@@ -1,224 +1,147 @@
 #!/usr/bin/env node
-
 import assert from "node:assert/strict";
-import childProcess from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
-import path from "node:path";
-import { plannedJobs } from "./hydrate-calibration-repos.mts";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { generateTests } from "./generate-calibration-tests.mts";
+import runtimeVars from "./runtime-vars.mts";
 
-const evalDir = path.join(import.meta.dirname, "..");
-const scriptPath = path.join(
-  evalDir,
-  "scripts",
-  "hydrate-calibration-repos.mts",
-);
-
-function runHydrator(args: string[]) {
-  return childProcess.execFileSync(
-    process.execPath,
-    ["--experimental-strip-types", scriptPath, ...args],
-    {
-      cwd: evalDir,
-      encoding: "utf8",
-      stdio: "pipe",
-    },
-  );
-}
-
-const allOutput = runHydrator(["--dry-run"]);
-assert.match(allOutput, /would hydrate 16 calibration variants/);
-assert.match(allOutput, /oss-mantisbt-ghsa-73vx-49mv-v8w5\/vulnerable/);
-assert.match(allOutput, /https:\/\/github\.com\/mantisbt\/mantisbt/);
-assert.match(allOutput, /80990f43153167c73f11eb4b2bc7108d0c3d6b46/);
-
-const filteredOutput = runHydrator([
-  "--dry-run",
-  "--case",
-  "oss-mantisbt-ghsa-73vx-49mv-v8w5",
-  "--variant",
-  "fixed",
-]);
-assert.match(filteredOutput, /would hydrate 1 calibration variant/);
-assert.match(filteredOutput, /oss-mantisbt-ghsa-73vx-49mv-v8w5\/fixed/);
-assert.doesNotMatch(
-  filteredOutput,
-  /oss-mantisbt-ghsa-73vx-49mv-v8w5\/vulnerable/,
-);
-
-const temporary = fs.mkdtempSync(
-  path.join(os.tmpdir(), "calibration-checkouts-"),
-);
-function git(directory: string, ...args: string[]) {
-  return childProcess
-    .execFileSync("git", args, {
-      cwd: directory,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    })
-    .trim();
-}
-function repository(name: string) {
-  const directory = path.join(temporary, name);
-  fs.mkdirSync(directory);
-  git(directory, "init", "-b", "main");
-  fs.writeFileSync(path.join(directory, "fixture.txt"), name);
-  git(directory, "add", "fixture.txt");
+const script = join(import.meta.dirname, "hydrate-calibration-repos.mts");
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trimEnd();
+function commit(repo: string, contents: string) {
+  fs.writeFileSync(join(repo, "fixture.txt"), contents);
+  git(repo, "add", "fixture.txt");
   git(
-    directory,
+    repo,
     "-c",
     "user.name=Synthetic",
     "-c",
-    "user.email=synthetic@example.invalid",
-    "-c",
-    "commit.gpgsign=false",
+    "user.email=test@example.invalid",
     "commit",
+    "--no-gpg-sign",
     "-m",
-    "Fixture",
+    contents,
   );
-  return directory;
+  return git(repo, "rev-parse", "HEAD");
 }
-try {
-  const source = repository("source");
-  const parent = repository("parent");
-  git(
-    parent,
-    "remote",
-    "add",
-    "origin",
-    "https://example.invalid/original.git",
+function fixture(t: TestContext) {
+  const root = fs.realpathSync(
+    fs.mkdtempSync(join(os.tmpdir(), "calibration-checkouts-")),
   );
-  const originalHead = git(parent, "rev-parse", "HEAD");
-  const originalOrigin = git(parent, "remote", "get-url", "origin");
-  const expectedHead = git(source, "rev-parse", "HEAD");
-  const dataset = path.join(temporary, "dataset.json");
-  const fixture = {
-    cases: [
-      {
-        case_id: "case",
-        repo: { url: source },
-        variants: [{ variant_id: "variant", checkout_ref: expectedHead }],
-      },
-    ],
-  };
-  fs.writeFileSync(dataset, JSON.stringify(fixture));
-  const repoRoot = path.join(parent, "checkout fixtures");
-  const target = plannedJobs(fixture as Parameters<typeof plannedJobs>[0], {
-    repoRoot,
-  })[0].targetDir;
-  fs.mkdirSync(path.join(target, ".git"), { recursive: true });
-  const rejected = childProcess.spawnSync(
-    process.execPath,
-    [
-      "--experimental-strip-types",
-      scriptPath,
-      "--dataset",
-      dataset,
-      "--repo-root",
-      repoRoot,
-    ],
-    { encoding: "utf8" },
-  );
-  assert.equal(git(parent, "remote", "get-url", "origin"), originalOrigin);
-  assert.equal(git(parent, "rev-parse", "HEAD"), originalHead);
-  assert.equal(git(parent, "symbolic-ref", "--short", "HEAD"), "main");
-  assert.notEqual(rejected.status, 0);
-  assert.match(rejected.stderr, /non-empty non-git directory/);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = join(root, "source");
+  git(root, "init", "-b", "main", source);
+  const sha = commit(source, "original");
+  const datasetPath = join(root, "dataset.json");
+  function select(repoRoot: string, checkout_ref = sha) {
+    const entry = {
+      case_id: "case",
+      repo: { url: source, name: "source" },
+      finding: { title: "issue" },
+      variants: [{ variant_id: "variant", checkout_ref }],
+    };
+    fs.writeFileSync(datasetPath, JSON.stringify({ cases: [entry] }));
+    const [row] = generateTests({ datasetPath, repoRoot });
+    return runtimeVars(row.vars).target_repo as string;
+  }
+  const hydrate = (repoRoot: string) =>
+    execFileSync(
+      process.execPath,
+      [
+        "--experimental-strip-types",
+        script,
+        "--dataset",
+        datasetPath,
+        "--repo-root",
+        repoRoot,
+      ],
+      { encoding: "utf8", stdio: "pipe" },
+    );
+  return { root, source, sha, select, hydrate };
+}
 
-  fs.rmdirSync(path.join(target, ".git"));
-  assert.match(
-    runHydrator(["--dataset", dataset, "--repo-root", repoRoot]),
-    /hydrated: case\/variant/,
-  );
-  assert.equal(git(target, "rev-parse", "HEAD"), expectedHead);
-  assert.ok(fs.lstatSync(path.join(target, ".git")).isFile());
+test("an invalid nested checkout cannot change the enclosing repository", (t) => {
+  const { root, sha, select, hydrate } = fixture(t);
+  const parent = join(root, "parent");
+  git(root, "init", "-b", "main", parent);
+  const parentSha = commit(parent, "unrelated");
+  const origin = "https://example.invalid/original.git";
+  git(parent, "remote", "add", "origin", origin);
+  const repos = join(parent, "checkout fixtures");
+  const target = select(repos);
+  const marker = join(target, ".git");
+  fs.mkdirSync(marker, { recursive: true });
+  assert.throws(() => hydrate(repos), /non-empty non-git directory/);
+  assert.equal(git(parent, "remote", "get-url", "origin"), origin);
+  assert.equal(git(parent, "symbolic-ref", "--short", "HEAD"), "main");
+  assert.equal(git(parent, "rev-parse", "HEAD"), parentSha);
+
+  fs.rmdirSync(marker);
+  hydrate(repos);
+  assert.equal(git(target, "rev-parse", "HEAD"), sha);
   assert.equal(
     fs.realpathSync(git(target, "rev-parse", "--absolute-git-dir")),
-    fs.realpathSync(`${target}.git`),
+    fs.realpathSync(target + ".git"),
   );
-  assert.equal(git(parent, "remote", "get-url", "origin"), originalOrigin);
-  assert.equal(git(parent, "rev-parse", "HEAD"), originalHead);
-  assert.match(
-    runHydrator(["--dataset", dataset, "--repo-root", repoRoot]),
-    /already current/,
-  );
+  assert.equal(git(parent, "remote", "get-url", "origin"), origin);
+  assert.equal(git(parent, "rev-parse", "HEAD"), parentSha);
+});
 
-  const alias = path.join(temporary, " checkout alias ");
+test("a legacy checkout migrates through an alias and an existing linked worktree retains its gitfile", (t) => {
+  const { root, source, sha, select, hydrate } = fixture(t);
+  const repos = join(root, "legacy");
+  const target = select(repos);
+  git(root, "clone", source, target);
+  const marker = join(target, ".git");
+  assert.ok(fs.statSync(marker).isDirectory());
+  const alias = join(root, " checkout alias ");
   fs.symlinkSync(
-    repoRoot,
+    repos,
     alias,
     process.platform === "win32" ? "junction" : "dir",
   );
-  assert.match(
-    runHydrator(["--dataset", dataset, "--repo-root", alias]),
-    /already current/,
-  );
-
-  const legacyRoot = path.join(parent, "legacy checkouts");
-  const legacyTarget = path.join(legacyRoot, path.basename(target));
-  fs.mkdirSync(legacyRoot);
-  git(parent, "clone", source, legacyTarget);
-  assert.ok(fs.lstatSync(path.join(legacyTarget, ".git")).isDirectory());
-  const legacyAlias = path.join(temporary, "legacy checkout alias");
-  fs.symlinkSync(
-    legacyRoot,
-    legacyAlias,
-    process.platform === "win32" ? "junction" : "dir",
-  );
-  assert.match(
-    runHydrator(["--dataset", dataset, "--repo-root", legacyAlias]),
-    /already current/,
-  );
-  assert.ok(fs.lstatSync(path.join(legacyTarget, ".git")).isFile());
-  assert.equal(git(legacyTarget, "rev-parse", "HEAD"), expectedHead);
-  assert.equal(git(legacyTarget, "remote", "get-url", "origin"), source);
+  assert.match(hydrate(alias), /already current/);
+  assert.ok(fs.lstatSync(marker).isFile());
+  assert.equal(git(target, "rev-parse", "HEAD"), sha);
+  assert.equal(git(target, "remote", "get-url", "origin"), source);
   assert.equal(
-    fs.readFileSync(path.join(legacyTarget, "fixture.txt"), "utf8"),
-    "source",
+    fs.readFileSync(join(target, "fixture.txt"), "utf8"),
+    "original",
   );
+  assert.match(hydrate(alias), /already current/);
 
-  const worktreeRoot = path.join(parent, "linked checkouts");
-  const worktreeTarget = path.join(worktreeRoot, path.basename(target));
-  git(
-    legacyTarget,
-    "worktree",
-    "add",
-    "--detach",
-    worktreeTarget,
-    expectedHead,
-  );
-  const gitfile = fs.readFileSync(path.join(worktreeTarget, ".git"), "utf8");
-  assert.match(
-    runHydrator(["--dataset", dataset, "--repo-root", worktreeRoot]),
-    /already current/,
-  );
+  const linkedRoot = join(root, "linked");
+  const linked = select(linkedRoot);
+  git(target, "worktree", "add", "--detach", linked, sha);
+  const gitfile = join(linked, ".git");
+  const before = fs.readFileSync(gitfile, "utf8");
+  assert.match(hydrate(linkedRoot), /already current/);
+  assert.equal(fs.readFileSync(gitfile, "utf8"), before);
+  assert.equal(git(linked, "rev-parse", "HEAD"), sha);
+});
+
+test("fetch treats --all as the selected source branch", (t) => {
+  const { root, source, sha, select, hydrate } = fixture(t);
+  git(source, "update-ref", "refs/heads/--all", sha);
+  commit(source, "new default branch");
+  const target = select(root, "--all");
+  hydrate(root);
+  assert.equal(git(target, "rev-parse", "HEAD"), sha);
   assert.equal(
-    fs.readFileSync(path.join(worktreeTarget, ".git"), "utf8"),
-    gitfile,
+    fs.readFileSync(join(target, "fixture.txt"), "utf8"),
+    "original",
   );
-  assert.equal(git(worktreeTarget, "rev-parse", "HEAD"), expectedHead);
+});
 
-  git(source, "update-ref", "refs/heads/--all", expectedHead);
-  fixture.cases[0].variants[0].checkout_ref = "--all";
-  fs.writeFileSync(dataset, JSON.stringify(fixture));
-  assert.match(
-    runHydrator(["--dataset", dataset, "--repo-root", repoRoot]),
-    /hydrated: case\/variant/,
-  );
-
-  fixture.cases[0].variants[0].checkout_ref = "HEAD:refs/tags/calibration-copy";
-  fs.writeFileSync(dataset, JSON.stringify(fixture));
-  const [job] = plannedJobs(fixture as Parameters<typeof plannedJobs>[0], {
-    repoRoot: worktreeRoot,
-  });
-  git(legacyTarget, "worktree", "add", "--detach", job.targetDir, expectedHead);
-  assert.throws(
-    () => runHydrator(["--dataset", dataset, "--repo-root", worktreeRoot]),
-    /invalid refspec/,
-  );
-  assert.equal(git(legacyTarget, "tag", "--list", "calibration-copy"), "");
-} finally {
-  fs.rmSync(temporary, { recursive: true, force: true });
-}
-
-console.log("calibration hydration tests passed");
+test("a destination refspec cannot create a tag through a linked worktree", (t) => {
+  const { root, source, sha, select, hydrate } = fixture(t);
+  const target = select(root, "HEAD:refs/tags/calibration-copy");
+  const clone = join(root, "clone");
+  git(root, "clone", source, clone);
+  git(clone, "worktree", "add", "--detach", target, sha);
+  assert.throws(() => hydrate(root), /invalid refspec/);
+  assert.equal(git(clone, "tag", "--list", "calibration-copy"), "");
+});

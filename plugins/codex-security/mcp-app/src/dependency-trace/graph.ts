@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
-import { posix } from "node:path";
+import { isRecord } from "../record.ts";
 import { executionSummary } from "./rule-config.ts";
 import type {
   TraceEntity,
   TraceObservation,
   TraceResult,
   TraceStep,
-  RuleExecution,
+  ReplayExecution,
   NativeMatch,
 } from "./types.ts";
 
@@ -16,12 +16,12 @@ export interface CatalogReceiptSelection {
   record: (string | number)[];
 }
 
-interface ResolvedServiceResolution {
+const INCOMPLETE_COVERAGE = "Catalog coverage is incomplete.";
+
+export interface ServiceResolution {
   path: string;
   project?: string;
-  status?: undefined;
   complete?: boolean;
-  directory?: string;
   services: readonly {
     name: string;
     scope?: string;
@@ -30,26 +30,26 @@ interface ResolvedServiceResolution {
   }[];
   receiptSelections?: CatalogReceiptSelection[];
   source?: string;
-  reason?: string;
-  line?: number;
 }
 
-interface UnresolvedServiceResolution {
-  path: string;
-  project?: string;
-  status: "unresolved";
-  reason: string;
-  source?: string;
+function requireFileAnswer(answer: ServiceResolution) {
+  if ("directory" in answer)
+    throw new Error("Service catalog answers cannot specify a directory.");
+  if (
+    "status" in answer ||
+    "reason" in answer ||
+    "line" in answer ||
+    !Array.isArray(answer.services)
+  )
+    throw new Error(
+      "Invalid catalog answer. Provide services and an optional complete flag.",
+    );
 }
-
-export type ServiceResolution =
-  ResolvedServiceResolution | UnresolvedServiceResolution;
 
 interface ServiceQuestion {
   status: "pending" | "checked" | "unresolved";
   projects: Set<string>;
   project?: string;
-  reason?: string;
   source?: string;
 }
 
@@ -62,7 +62,6 @@ interface Fact extends Omit<TraceStep, "from" | "to"> {
   from: GraphNode;
   to?: GraphNode;
   source: string;
-  reason?: string;
   line?: number;
   match?: NativeMatch;
   receiptSelections?: CatalogReceiptSelection[];
@@ -85,7 +84,7 @@ interface ObservedCall {
   witnesses: Map<string, number[]>;
 }
 
-export interface ObservationSummary {
+export type ObservationSummary = {
   received: number;
   retained: number;
   already_recorded: number;
@@ -93,7 +92,7 @@ export interface ObservationSummary {
   witnesses_found: number;
   observed_calls_found: number;
   truncated?: true;
-}
+};
 
 function entityKey({ kind, name, scope }: TraceEntity) {
   return JSON.stringify([kind, name, scope]);
@@ -104,83 +103,96 @@ function staticEntity(entity: TraceEntity) {
 }
 
 // Keep a single model-visible reply within the same observation count as a trace.
-const MAX_ITEMS = 128;
+export const MAX_ITEMS = 128;
 
 // Native MCP output has truncated large profile replies at about 58 KiB.
 // Leave room for the tool envelope as well as bounding the item count.
 export const MAX_GRAPH_RESPONSE_BYTES = 32 * 1024;
 
-/** Omit whole details, never shorten a citation or silently clip a name. */
-export function boundGraphResponse<T extends object>(
-  result: T,
-): T & {
+const detailFields = [
+  "scope",
+  "name",
+  "native_id",
+  "source",
+  "reason",
+  "calleeText",
+  "sourceText",
+  "text",
+] as const;
+type Detail = (typeof detailFields)[number];
+const removable = new Set<string>(detailFields);
+
+// Only detail fields can disappear. Arrays may lose whole items, including
+// citations, but the fields of each retained citation remain intact.
+type Projection<T> = T extends readonly (infer Item)[]
+  ? Projection<Item>[]
+  : T extends object
+    ? {
+        [K in keyof T as K extends Detail ? never : K]: Projection<T[K]>;
+      } & Partial<Pick<T, Extract<keyof T, Detail>>> & {
+          omitted_fields?: Detail[];
+        }
+    : T;
+type Omissions = {
   truncated?: true;
   response_omitted_items?: number;
   response_omitted_fields?: number;
-} {
+};
+
+/** Omit whole details, never shorten a citation or silently clip a name. */
+export function boundGraphResponse<T extends object>(
+  result: T,
+): Projection<T> & Omissions;
+export function boundGraphResponse(result: object) {
   const bytes = (value: unknown) =>
     Buffer.byteLength(JSON.stringify(value) ?? "null");
   if (bytes(result) <= MAX_GRAPH_RESPONSE_BYTES) return result;
-  const bounded = structuredClone(result) as T & {
-    truncated?: true;
-    response_omitted_items?: number;
-    response_omitted_fields?: number;
-  };
+  const bounded: object & Omissions = structuredClone(result);
   bounded.truncated = true;
-  const detailFields = new Set([
-    "scope",
-    "name",
-    "native_id",
-    "source",
-    "reason",
-    "calleeText",
-    "sourceText",
-  ]);
+  function omitItem(items: unknown[]) {
+    items.pop();
+    bounded.response_omitted_items = (bounded.response_omitted_items ?? 0) + 1;
+  }
   while (bytes(bounded) > MAX_GRAPH_RESPONSE_BYTES) {
     let largest = 0;
     let omit: (() => void) | undefined;
     let citationFallback: (() => void) | undefined;
-    function visit(value: unknown) {
-      if (!value || typeof value !== "object") return;
-      if (Array.isArray(value)) {
-        for (const item of value) visit(item);
-        return;
-      }
-      const object = value as Record<string, unknown>;
+    function visit(object: unknown) {
+      if (Array.isArray(object)) return object.forEach(visit);
+      if (!isRecord(object)) return;
       for (const [key, child] of Object.entries(object)) {
         if (key === "omitted_fields") continue;
         if (key === "receiptSelections") {
-          const selections = child as CatalogReceiptSelection[];
-          // Only a citation larger than the entire response budget needs this.
-          // Drop the whole selection rather than return an invalid selector.
-          if (selections.length)
-            citationFallback = () => {
-              selections.pop();
-              bounded.response_omitted_items =
-                (bounded.response_omitted_items ?? 0) + 1;
-            };
+          // A citation must be retained or dropped as a whole.
+          if (Array.isArray(child) && child.length)
+            citationFallback = () => omitItem(child);
           continue;
         }
-        const size = bytes(child);
-        if (detailFields.has(key) && size > largest) {
+        if (removable.has(key)) {
+          // Scope is opaque producer metadata. Omit it whole, without
+          // interpreting nested keys as graph fields or receipt selections.
+          const size = bytes(child);
+          if (size <= largest) continue;
           largest = size;
           omit = () => {
             delete object[key];
-            ((object.omitted_fields ??= []) as string[]).push(key);
+            const fields = object.omitted_fields;
+            if (Array.isArray(fields)) fields.push(key);
+            else object.omitted_fields = [key];
             bounded.response_omitted_fields =
               (bounded.response_omitted_fields ?? 0) + 1;
           };
+          continue;
         }
         if (Array.isArray(child) && child.length > 1) {
           const size = bytes(child.at(-1));
           if (size > largest) {
             largest = size;
             omit = () => {
-              child.pop();
-              bounded.response_omitted_items =
-                (bounded.response_omitted_items ?? 0) + 1;
-              object[`${key}_omitted`] =
-                Number(object[`${key}_omitted`] ?? 0) + 1;
+              omitItem(child);
+              const counter = key + "_omitted";
+              const count = object[counter];
+              object[counter] = typeof count === "number" ? count + 1 : 1;
             };
           }
         }
@@ -197,21 +209,6 @@ export function boundGraphResponse<T extends object>(
   return bounded;
 }
 
-function* parents(path: string) {
-  for (let dir = posix.dirname(path); ; dir = posix.dirname(dir)) {
-    yield dir;
-    if (posix.dirname(dir) === dir) return;
-  }
-}
-
-function hasDirectory(path: string, directories: Set<string>) {
-  if (directories.size) {
-    for (const parent of parents(path))
-      if (directories.has(parent)) return true;
-  }
-  return false;
-}
-
 // Estimate retained JSON values, including object/array/string overhead. Shared
 // graph references are accounted separately, rather than charging their full
 // serialized names again for every occurrence in a sampled stack.
@@ -221,7 +218,10 @@ function retainedValueBytes(value: unknown): number {
   if (Array.isArray(value))
     return (
       32 +
-      value.reduce((bytes, item) => bytes + 8 + retainedValueBytes(item), 0)
+      value.reduce<number>(
+        (bytes, item) => bytes + 8 + retainedValueBytes(item),
+        0,
+      )
     );
   return Object.entries(value).reduce(
     (bytes, [key, item]) =>
@@ -234,7 +234,7 @@ export class EvidenceGraph {
   private nodes = new Map<string, GraphNode>();
   private facts = new Map<string, Fact>();
   private paths = new Set<Fact>();
-  private ruleExecutions = new Map<string, RuleExecution>();
+  private ruleExecutions = new Map<string, ReplayExecution>();
   private witnesses = new Map<string, Witness>();
   private observedCalls = new Map<string, ObservedCall>();
   private runtimeNodes = new Set<GraphNode>();
@@ -242,8 +242,6 @@ export class EvidenceGraph {
   // An investigated but unresolved question is distinct from a confirmed
   // association.
   private questions = new Map<string, ServiceQuestion>();
-  private coveredDirectories = new Set<string>();
-  private directoryMappings = new Set<Fact>();
   private revision = 0;
   private bytesLeft: number;
   private full = false;
@@ -307,30 +305,14 @@ export class EvidenceGraph {
         frames: frames.map(({ id }) => id),
         receiptSelections: [selection],
       };
-      const calls = new Map<
-        string,
-        { call: ObservedCall; positions: number[]; isNew: boolean }
-      >();
-      for (let position = 0; position + 1 < frames.length; position++) {
-        const from = frames[position]!;
-        const to = frames[position + 1]!;
-        const key = JSON.stringify([from.id, to.id]);
-        let pending = calls.get(key);
-        if (!pending) {
-          const existing = this.observedCalls.get(key);
-          pending = {
-            call: existing ?? {
-              from,
-              to,
-              relation: "observed_call",
-              witnesses: new Map(),
-            },
-            positions: [],
-            isNew: existing === undefined,
-          };
-          calls.set(key, pending);
-        }
-        pending.positions.push(position);
+      // Positions identify both endpoints. Defer creating edges until the
+      // entire witness fits in the graph.
+      const calls = new Map<string, number[]>();
+      for (let i = 0; i + 1 < frames.length; i++) {
+        const key = JSON.stringify([frames[i].id, frames[i + 1].id]);
+        const positions = calls.get(key);
+        if (positions) positions.push(i);
+        else calls.set(key, [i]);
       }
       const { frames: frameIds, ...metadata } = witness;
       // Charge the witness and its ordered ID references, each new node/edge
@@ -339,8 +321,9 @@ export class EvidenceGraph {
       let bytes = 96 + retainedValueBytes(metadata) + 8 * frameIds.length;
       for (const [key, node] of newNodes)
         bytes += 96 + retainedValueBytes(key) + retainedValueBytes(node);
-      for (const [key, { positions, isNew }] of calls) {
-        if (isNew) bytes += 160 + retainedValueBytes(key);
+      for (const [key, positions] of calls) {
+        if (!this.observedCalls.has(key))
+          bytes += 160 + retainedValueBytes(key);
         bytes += 96 + 8 * positions.length;
       }
       if (!this.reserve(bytes)) {
@@ -352,8 +335,18 @@ export class EvidenceGraph {
         this.runtimeNodes.add(node);
       }
       this.witnesses.set(id, witness);
-      for (const [key, { call, positions, isNew }] of calls) {
-        if (isNew) this.observedCalls.set(key, call);
+      for (const [key, positions] of calls) {
+        let call = this.observedCalls.get(key);
+        if (!call) {
+          const first = positions[0];
+          call = {
+            from: frames[first],
+            to: frames[first + 1],
+            relation: "observed_call",
+            witnesses: new Map(),
+          };
+          this.observedCalls.set(key, call);
+        }
         call.witnesses.set(id, positions);
       }
       retained++;
@@ -379,7 +372,8 @@ export class EvidenceGraph {
     );
   }
 
-  private witnessSummary({ frames, ...witness }: Witness) {
+  private witnessSummary(item: Witness) {
+    const { frames, ...witness } = item;
     return {
       ...witness,
       frame_count: frames.length,
@@ -387,11 +381,7 @@ export class EvidenceGraph {
       // A whole observation can contain thousands of frames. Reviewers should
       // read only metadata and the adjacent frames cited by a graph query.
       receiptSelections: [
-        ...this.witnessSelections({ ...witness, frames }, [
-          ["id"],
-          ["kind"],
-          ["scope"],
-        ]),
+        ...this.witnessSelections(item, [["id"], ["kind"], ["scope"]]),
         ...witness.receiptSelections.map((selection) => ({
           ...selection,
           record: [...selection.record.slice(0, -2), "frame_order"],
@@ -410,7 +400,7 @@ export class EvidenceGraph {
     return true;
   }
 
-  private node(key: string, entity: TraceEntity) {
+  private node(entity: TraceEntity, key = entityKey(entity)) {
     let node = this.nodes.get(key);
     if (!node) {
       const prefix = entity.kind === "service" ? "svc" : "node";
@@ -423,11 +413,9 @@ export class EvidenceGraph {
   private record(
     { from, to, ...observation }: TraceStep,
     source: string,
-    line: number | undefined,
-    reason?: string,
-    receiptSelections?: CatalogReceiptSelection[],
-    match?: NativeMatch,
+    citation: Pick<Fact, "line" | "receiptSelections" | "match">,
   ) {
+    const { line, receiptSelections, match } = citation;
     const a = entityKey(from);
     const b = to && entityKey(to);
     const key = JSON.stringify([
@@ -441,7 +429,6 @@ export class EvidenceGraph {
         : [observation.ruleExecutionId, observation.nativeRuleId]),
       source,
       line,
-      ...(reason === undefined ? [] : [reason]),
       ...(receiptSelections === undefined ? [] : [receiptSelections]),
       ...(match === undefined ? [] : [match]),
     ]);
@@ -452,11 +439,10 @@ export class EvidenceGraph {
     const bytes = 640 + 8 * key.length;
     if (!this.reserve(bytes)) return;
     const fact: Fact = {
-      from: this.node(a, from),
+      from: this.node(from, a),
       ...observation,
-      ...(b && to && { to: this.node(b, to) }),
+      ...(b && to && { to: this.node(to, b) }),
       source,
-      ...(reason === undefined ? {} : { reason }),
       ...(line !== undefined && { line }),
       ...(match === undefined ? {} : { match }),
       ...(receiptSelections === undefined ? {} : { receiptSelections }),
@@ -474,7 +460,16 @@ export class EvidenceGraph {
     return fact;
   }
 
-  addTrace(result: TraceResult, queueServices = true) {
+  addTrace(
+    result: {
+      scopes: Array<
+        Pick<TraceResult["scopes"][number], "evidence" | "textMatches"> & {
+          ruleExecution?: ReplayExecution;
+        }
+      >;
+    },
+    queueServices = true,
+  ) {
     for (const { evidence, textMatches, ruleExecution } of result.scopes) {
       if (
         ruleExecution &&
@@ -482,25 +477,20 @@ export class EvidenceGraph {
         this.reserve(retainedValueBytes(ruleExecution))
       )
         this.ruleExecutions.set(ruleExecution.id, ruleExecution);
-      for (const {
-        source,
-        text,
-        line,
-        ruleExecutionId,
-        nativeRuleId,
-      } of textMatches ?? []) {
-        if (ruleExecutionId !== undefined)
-          this.record(
-            {
-              from: { kind: "file", name: source },
-              relation: "unresolved_lead",
-              sourceText: text,
-              ruleExecutionId,
-              nativeRuleId,
-            },
-            source,
-            line,
-          );
+      for (const hit of textMatches ?? []) {
+        const { source, text, line, ruleExecutionId, nativeRuleId } = hit;
+        if (ruleExecutionId === undefined) continue;
+        this.record(
+          {
+            from: { kind: "file", name: source },
+            relation: "unresolved_lead",
+            sourceText: text,
+            ruleExecutionId,
+            nativeRuleId,
+          },
+          source,
+          { line },
+        );
       }
       for (const { step, source, line, match } of evidence) {
         const fact = this.record(
@@ -510,10 +500,7 @@ export class EvidenceGraph {
             to: step.to && staticEntity(step.to),
           },
           source,
-          line,
-          undefined,
-          undefined,
-          match,
+          { line, match },
         );
         if (!fact) continue;
         const candidate =
@@ -522,8 +509,7 @@ export class EvidenceGraph {
         if (candidate) this.paths.add(fact);
         if (candidate || step.relation === "depends_on") {
           // A caller or build may be the subject instead of the cited file.
-          const file = { kind: "file", name: source };
-          this.node(entityKey(file), file);
+          this.node({ kind: "file", name: source });
           if (queueServices) this.requestServices([source]);
         }
       }
@@ -540,37 +526,35 @@ export class EvidenceGraph {
             existing.projects.add(project);
           }
           existing.project = project;
-          if (existing.status !== "pending") {
-            existing.status = "pending";
-            delete existing.reason;
-            delete existing.source;
-          }
-          this.revision++;
-        } else if (retryUnresolved && existing.status === "unresolved") {
-          existing.status = "pending";
-          delete existing.reason;
-          delete existing.source;
-          this.revision++;
+        } else if (!retryUnresolved || existing.status !== "unresolved") {
+          continue;
         }
+        existing.status = "pending";
+        delete existing.source;
+        this.revision++;
         continue;
       }
-      if (
-        !this.reserve(
-          384 +
-            8 * path.length +
-            (project === undefined ? 0 : 128 + 8 * project.length),
-        )
-      )
-        continue;
+      const projectBytes = project === undefined ? 0 : 128 + 8 * project.length;
+      if (!this.reserve(384 + 8 * path.length + projectBytes)) continue;
       this.questions.set(path, {
         status: "pending",
         projects: new Set(project === undefined ? [] : [project]),
         ...(project === undefined ? {} : { project }),
       });
-      const file = { kind: "file", name: path };
-      this.node(entityKey(file), file);
+      this.node({ kind: "file", name: path });
       this.revision++;
     }
+  }
+
+  recordCatalogResolution(answer: ServiceResolution) {
+    requireFileAnswer(answer);
+    const question = this.questions.get(answer.path);
+    // A receipt can introduce a lookup, but a late answer must not replace
+    // the explicit project of a pending request.
+    if (question?.status !== "pending" || question.project === undefined) {
+      this.requestServices([answer.path], answer.project, true);
+    }
+    this.resolveServices([answer]);
   }
 
   resolveServices(answers: readonly ServiceResolution[]) {
@@ -580,75 +564,28 @@ export class EvidenceGraph {
       const { path } = answer;
       if (!this.questions.has(path))
         throw new Error(`No service question for ${path}.`);
-      if (answer.status === "unresolved") {
-        if (!answer.reason.trim())
-          throw new Error("An unresolved service question needs a reason.");
-        continue;
-      }
-      const { directory, services } = answer;
-      if (
-        directory !== undefined &&
-        ((!services.length && answer.complete !== false) ||
-          !(directory === "." || path.startsWith(directory + "/")))
-      ) {
-        throw new Error(
-          "A directory mapping must cover the requested file and identify a service.",
-        );
-      }
+      requireFileAnswer(answer);
     }
     for (const answer of answers) {
       const { path, source = "configured service catalog" } = answer;
-      const partial =
-        answer.status !== "unresolved" && answer.complete === false;
-      const reason =
-        answer.reason ??
-        (partial ? "Catalog coverage is incomplete." : undefined);
+      const incomplete = answer.complete === false;
+      const hasServices = answer.services.length > 0;
+      const status = incomplete ? "unresolved" : "checked";
       const question = this.questions.get(path)!;
       // A newer hint may arrive during a lookup. Retain older positive evidence,
       // but only the current context can settle the question or its uncertainty.
       const currentContext = answer.project === question.project;
-      if (
-        !currentContext &&
-        (answer.status === "unresolved" || answer.services.length === 0)
-      )
-        continue;
-      const changedExplanation =
+      if (!currentContext && !hasServices) continue;
+      const changed =
         currentContext &&
-        (question.reason !== reason || question.source !== source);
-      if (
-        changedExplanation &&
-        !this.reserve(128 + 8 * ((reason?.length ?? 0) + source.length))
-      )
-        continue;
-      if (answer.status === "unresolved") {
-        if (question.status !== "unresolved" || changedExplanation)
-          this.revision++;
-        question.status = "unresolved";
-        question.reason = answer.reason;
-        question.source = source;
-        continue;
-      }
-      const { directory, services, line } = answer;
-      const target =
-        directory === undefined
-          ? { kind: "file", name: path }
-          : { kind: "directory", name: directory };
+        (question.status !== status || question.source !== source);
+      const detailLength =
+        source.length + (incomplete ? INCOMPLETE_COVERAGE.length : 0);
+      if (changed && !this.reserve(128 + 8 * detailLength)) continue;
+      const target = { kind: "file", name: path };
       const before = this.facts.size;
-      const beforeMappings = this.directoryMappings.size;
-      if (services.length === 0) {
-        if (
-          !partial &&
-          !this.record(
-            { from: target, relation: "no_service_found" },
-            source,
-            line,
-            reason,
-            answer.receiptSelections,
-          )
-        )
-          continue;
-      } else {
-        const retained = services.map(
+      if (hasServices) {
+        const retained = answer.services.map(
           ({ source: citation, receiptSelections, ...service }) =>
             this.record(
               {
@@ -657,85 +594,45 @@ export class EvidenceGraph {
                 to: target,
               },
               citation ?? source,
-              line,
-              answer.reason,
-              receiptSelections,
+              { receiptSelections },
             ),
         );
-        if (!retained.every((fact): fact is Fact => fact !== undefined))
-          continue;
-        if (directory !== undefined) {
-          if (!partial) this.coveredDirectories.add(directory);
-          for (const fact of retained) this.directoryMappings.add(fact);
-        }
-      }
-      if (!currentContext) {
-        if (
-          this.facts.size !== before ||
-          this.directoryMappings.size !== beforeMappings
-        )
-          this.revision++;
+        if (retained.includes(undefined)) continue;
+      } else if (
+        !incomplete &&
+        !this.record({ from: target, relation: "no_service_found" }, source, {
+          receiptSelections: answer.receiptSelections,
+        })
+      ) {
         continue;
       }
-      const status = partial ? "unresolved" : "checked";
-      if (
-        question.status !== status ||
-        changedExplanation ||
-        this.facts.size !== before ||
-        this.directoryMappings.size !== beforeMappings
-      )
-        this.revision++;
+      if (this.facts.size !== before || changed) this.revision++;
+      if (!currentContext) continue;
       question.status = status;
-      if (reason === undefined) delete question.reason;
-      else question.reason = reason;
       question.source = source;
     }
   }
 
-  private lookupState(path: string) {
-    const question = this.questions.get(path);
-    if (question === undefined) return undefined;
-    return hasDirectory(path, this.coveredDirectories)
-      ? "checked"
-      : question.status;
-  }
-
   serviceResolution() {
-    let pending = 0;
-    let checked = 0;
-    let unresolved = 0;
+    const counts = { pending: 0, checked: 0, unresolved: 0 };
     const paths: string[] = [];
-    const unresolvedPaths: {
-      path: string;
-      reason: string;
-      source?: string;
-    }[] = [];
+    const unresolvedPaths = [];
     for (const [path, question] of this.questions) {
-      switch (this.lookupState(path)) {
-        case "checked":
-          checked++;
-          break;
-        case "unresolved":
-          unresolved++;
-          if (unresolvedPaths.length < MAX_ITEMS)
-            unresolvedPaths.push({
-              path,
-              reason: question.reason!,
-              ...(question.source === undefined
-                ? {}
-                : { source: question.source }),
-            });
-          break;
-        default:
-          pending++;
-          if (paths.length < MAX_ITEMS) paths.push(path);
+      const { status } = question;
+      counts[status]++;
+      if (counts[status] > MAX_ITEMS) continue;
+      if (status === "pending") paths.push(path);
+      if (status === "unresolved") {
+        unresolvedPaths.push({
+          path,
+          reason: INCOMPLETE_COVERAGE,
+          source: question.source,
+        });
       }
     }
     return {
       revision: this.revision,
-      pending,
-      checked,
-      unresolved,
+      ...counts,
       paths,
       unresolved_paths: unresolvedPaths,
       ...(this.full && { truncated: true as const }),
@@ -757,6 +654,12 @@ export class EvidenceGraph {
       this.full || size > MAX_ITEMS ? { truncated: true } : {};
     if (options.witness !== undefined && !witness)
       return { matches: [], witness_found: false, ...limit(0) };
+    const witnessPage = (items: Witness[]) => ({
+      witnesses_found: items.length,
+      witnesses: items
+        .slice(0, MAX_ITEMS)
+        .map((item) => this.witnessSummary(item)),
+    });
     const matchingWitnesses = (ids: Set<string>) =>
       [...this.witnesses.values()].filter(({ frames }) =>
         frames.some((id) => ids.has(id)),
@@ -768,27 +671,23 @@ export class EvidenceGraph {
       return boundGraphResponse({
         matches_found: nodes.length,
         matches: nodes.slice(0, MAX_ITEMS),
-        witnesses_found: witnesses.length,
-        witnesses: witnesses
-          .slice(0, MAX_ITEMS)
-          .map((item) => this.witnessSummary(item)),
+        ...witnessPage(witnesses),
         ...limit(Math.max(nodes.length, witnesses.length)),
       });
     }
     if (node === undefined && witness) {
+      const frames = witness.frames.slice(0, MAX_ITEMS);
       return boundGraphResponse({
         witness: this.witnessSummary(witness),
-        frames: witness.frames.slice(0, MAX_ITEMS),
+        frames,
         frame_order: "root_first" as const,
         nodes: nodes.slice(0, MAX_ITEMS),
-        frame_receipts: witness.frames
-          .slice(0, MAX_ITEMS)
-          .map((_, position) => ({
-            position,
-            receiptSelections: this.witnessSelections(witness, [
-              ["frames", position],
-            ]),
-          })),
+        frame_receipts: frames.map((_, position) => ({
+          position,
+          receiptSelections: this.witnessSelections(witness, [
+            ["frames", position],
+          ]),
+        })),
         ...limit(Math.max(witness.frames.length, nodes.length)),
       });
     }
@@ -878,45 +777,27 @@ export class EvidenceGraph {
       const witnesses = matchingWitnesses(new Set([subject.id]));
       return boundGraphResponse({
         ...detail,
-        witnesses_found: witnesses.length,
-        witnesses: witnesses
-          .slice(0, MAX_ITEMS)
-          .map((item) => this.witnessSummary(item)),
+        ...witnessPage(witnesses),
         ...limit(witnesses.length),
       });
     }
     const evidence = new Set<Fact>();
     const paths: Fact[] = [];
     const files = new Set<string>();
-    const directories = new Set<string>();
     const localFile = subject.kind === "file" && subject.scope === undefined;
-    const fileParents = localFile ? new Set(parents(subject.name)) : undefined;
-    const lookup = localFile ? this.lookupState(subject.name) : undefined;
     const question = localFile ? this.questions.get(subject.name) : undefined;
     if (localFile) files.add(subject.name);
     for (const fact of this.facts.values()) {
-      if (
-        fact.from !== subject &&
-        fact.to !== subject &&
-        !(
-          this.directoryMappings.has(fact) &&
-          fact.to &&
-          fileParents?.has(fact.to.name)
-        )
-      )
-        continue;
+      if (fact.from !== subject && fact.to !== subject) continue;
       if (!this.paths.has(fact)) evidence.add(fact);
       if (subject.kind !== "service") continue;
       const other = fact.from === subject ? fact.to : fact.from;
       if (other?.kind === "file") files.add(other.name);
-      if (other && this.directoryMappings.has(fact))
-        directories.add(other.name);
     }
     for (const fact of this.facts.values()) {
       const candidate = this.paths.has(fact);
       if (!candidate && fact.relation !== "depends_on") continue;
-      const fromFile =
-        files.has(fact.source) || hasDirectory(fact.source, directories);
+      const fromFile = files.has(fact.source);
       if (candidate) {
         if (fromFile || fact.from === subject || fact.to === subject)
           paths.push(fact);
@@ -926,17 +807,13 @@ export class EvidenceGraph {
     }
     return boundGraphResponse({
       node: subject,
-      ...(lookup && { service_lookup: lookup }),
-      ...(question?.reason && question.status === lookup
-        ? {
-            service_lookup_detail: {
-              reason: question.reason,
-              ...(question.source === undefined
-                ? {}
-                : { source: question.source }),
-            },
-          }
-        : {}),
+      ...(question && { service_lookup: question.status }),
+      ...(question?.status === "unresolved" && {
+        service_lookup_detail: {
+          reason: INCOMPLETE_COVERAGE,
+          source: question.source,
+        },
+      }),
       paths: paths.slice(0, MAX_ITEMS),
       evidence: [...evidence].slice(0, MAX_ITEMS),
       ...limit(Math.max(evidence.size, paths.length)),

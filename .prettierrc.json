@@ -5,6 +5,10 @@
       "options": {
         "proseWrap": "never"
       }
+    },
+    {
+      "files": "sdk/typescript/scripts/test-timings.json",
+      "options": { "printWidth": 120 }
     }
   ]
 }

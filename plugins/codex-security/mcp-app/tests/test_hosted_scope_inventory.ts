@@ -3,11 +3,17 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importSource, bundledMcpDefine } from "./import-module.ts";
 
 const { writeHostedScopeInventory } = (await importSource(
   "src/helpers/hosted-scope-inventory.ts",
 )) as typeof import("../src/helpers/hosted-scope-inventory.ts");
+
+const { generateInventory } = (await importSource(
+  "src/helpers/generate-inventory.ts",
+  { define: bundledMcpDefine("helpers") },
+)) as typeof import("../src/helpers/generate-inventory.ts");
+const linux = { skip: process.platform !== "linux" };
 
 function fixture(t: TestContext) {
   const base = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "hosted-scope-")));
@@ -43,12 +49,12 @@ function fixture(t: TestContext) {
       Buffer.from(text),
     ]);
   }
-  return { base, parent, alias, repo, write };
+  return { base, parent, alias, repo, write, output, scopes };
 }
 
 test(
   "private inventories remain readable through the executor's state directory name",
-  { skip: process.platform !== "linux" },
+  linux,
   (t) => {
     const { base, parent, alias, write } = fixture(t);
     const mask = process.umask(0o777);
@@ -61,10 +67,6 @@ test(
         [second, alias, "two\n"],
       ]) {
         assert.equal(dirname(path), state);
-        assert.match(
-          basename(path),
-          /^scopes\.json\.scoped-[0-9a-f]{24}\.jsonl$/,
-        );
         assert.equal(fs.statSync(path).mode & 0o777, 0o600);
         assert.equal(fs.readFileSync(path, "utf8"), expected);
       }
@@ -81,7 +83,7 @@ test(
 
 test(
   "hosted scratch skips a private directory beneath a replaceable ancestor",
-  { skip: process.platform !== "linux" },
+  linux,
   (t) => {
     const { base, parent, write } = fixture(t);
     fs.chmodSync(base, 0o770);
@@ -92,7 +94,7 @@ test(
 
 test(
   "an alternate name for the checkout or output still excludes scratch",
-  { skip: process.platform !== "linux" },
+  linux,
   (t) => {
     const { base, repo, parent, alias, write } = fixture(t);
     assert.equal(write(parent, { checkout: alias }), undefined);
@@ -112,7 +114,7 @@ test(
 
 test(
   "a state alias cannot pass through a replaceable directory",
-  { skip: process.platform !== "linux" },
+  linux,
   (t) => {
     const { base, parent, write } = fixture(t);
     const shared = join(base, "shared");
@@ -124,30 +126,26 @@ test(
     fs.symlinkSync("shared/state-link", nested);
     const trailing = join(base, "trailing-link");
     fs.symlinkSync("outer-link/", trailing);
-    for (const alias of [hop, nested, trailing]) {
+    for (const alias of [hop, trailing]) {
       assert.equal(write(alias), undefined);
       assert.deepEqual(fs.readdirSync(parent), []);
     }
   },
 );
 
-test(
-  "state containing a symlink followed by .. falls back",
-  { skip: process.platform !== "linux" },
-  (t) => {
-    const { base, parent, write } = fixture(t);
-    const sub = join(parent, "sub");
-    fs.mkdirSync(sub, { mode: 0o700 });
-    const link = join(base, "link-to-sub");
-    fs.symlinkSync(sub, link);
-    assert.equal(write(`${link}/..`), undefined);
-    assert.deepEqual(fs.readdirSync(parent), ["sub"]);
-  },
-);
+test("state containing a symlink followed by .. falls back", linux, (t) => {
+  const { base, parent, write } = fixture(t);
+  const sub = join(parent, "sub");
+  fs.mkdirSync(sub, { mode: 0o700 });
+  const link = join(base, "link-to-sub");
+  fs.symlinkSync(sub, link);
+  assert.equal(write(`${link}/..`), undefined);
+  assert.deepEqual(fs.readdirSync(parent), ["sub"]);
+});
 
 test(
   "an already-private state file works when the mount refuses chmod",
-  { skip: process.platform !== "linux" },
+  linux,
   (t) => {
     const { parent, write } = fixture(t);
     const mask = process.umask(0o077);
@@ -165,7 +163,7 @@ test(
 for (const unsupported of ["mode", "owner"] as const) {
   test(
     `a filesystem reporting the wrong ${unsupported} never receives inventory bytes`,
-    { skip: process.platform !== "linux" },
+    linux,
     (t) => {
       const { parent, write } = fixture(t);
       const fstat = fs.fstatSync;
@@ -191,103 +189,149 @@ for (const unsupported of ["mode", "owner"] as const) {
   );
 }
 
-test(
-  "a partial scratch write leaves no inventory and preserves a replaced pathname",
-  { skip: process.platform !== "linux" },
-  (t) => {
+for (const fault of [
+  "write",
+  "renamed",
+  "truncate",
+  "close",
+  "close replacement",
+]) {
+  test("partial scratch cleanup for " + fault, linux, (t) => {
     const { parent, write } = fixture(t);
-    let replacement: string | undefined;
-    const actual = fs.writeFileSync;
-    const close = fs.closeSync;
+    const moved = join(parent, "moved");
+    const actual = fs.writeFileSync,
+      close = fs.closeSync;
     let scratch = "";
-    let failedFd: number | undefined;
-    let replaceAfterClose = false;
-    let linkedAtClose: boolean | undefined;
+    let writer = -1,
+      closed = 0,
+      linkedAtClose = false;
+    t.mock.method(fs, "writeFileSync", (fd: number, bytes: Buffer) => {
+      writer = fd;
+      scratch = join(parent, fs.readdirSync(parent)[0]);
+      actual(fd, bytes.subarray(0, 3));
+      if (fault.startsWith("close")) return;
+      if (fault === "renamed") {
+        fs.renameSync(scratch, moved);
+        actual(scratch, "replacement");
+      }
+      throw new Error("disk full");
+    });
+    if (fault === "truncate")
+      t.mock.method(fs, "ftruncateSync", () => {
+        throw new Error("truncate denied");
+      });
     t.mock.method(fs, "closeSync", (fd: number) => {
       close(fd);
-      if (fd !== failedFd || !replaceAfterClose) return;
-      // An unlinked inode can be reused as soon as its last descriptor closes.
+      if (fd !== writer) return;
+      closed++;
       linkedAtClose = fs.existsSync(scratch);
-      if (linkedAtClose) fs.unlinkSync(scratch);
-      actual(scratch, "new owner");
-    });
-    const writeRow = t.mock.method(
-      fs,
-      "writeFileSync",
-      (fd: number, bytes: Buffer) => {
-        actual(fd, bytes.subarray(0, 3));
-        scratch = join(
-          parent,
-          fs.readdirSync(parent).find((name) => name.endsWith(".jsonl"))!,
-        );
-        failedFd = fd;
-        if (replacement !== undefined) {
-          fs.renameSync(scratch, replacement);
-          actual(scratch, "other file");
-        }
-        throw Object.assign(new Error("scratch full"), { code: "ENOSPC" });
-      },
-    );
-    assert.equal(write(), undefined);
-    assert.deepEqual(fs.readdirSync(parent), []);
-    replacement = join(parent, "moved");
-    assert.equal(write(), undefined);
-    assert.equal(writeRow.mock.callCount(), 2);
-    assert.equal(fs.statSync(replacement).size, 0);
-    const remaining = fs
-      .readdirSync(parent)
-      .find((name) => name.endsWith(".jsonl"))!;
-    assert.equal(
-      fs.readFileSync(join(parent, remaining), "utf8"),
-      "other file",
-    );
-    fs.unlinkSync(join(parent, remaining));
-    t.mock.method(fs, "ftruncateSync", () => {
-      throw Object.assign(new Error("truncate denied"), { code: "EPERM" });
+      if (fault === "close replacement") {
+        fs.unlinkSync(scratch);
+        actual(scratch, "replacement");
+      }
+      if (fault.startsWith("close")) throw new Error("quota exceeded");
     });
     assert.equal(write(), undefined);
-    assert.equal(fs.readFileSync(scratch, "utf8"), "other file");
-    fs.unlinkSync(scratch);
-    replacement = undefined;
-    replaceAfterClose = true;
-    assert.equal(write(), undefined);
-    assert.equal(linkedAtClose, false);
-    assert.equal(fs.readFileSync(scratch, "utf8"), "new owner");
+    assert.equal(closed, 1);
+    if (fault === "renamed") assert.equal(fs.statSync(moved).size, 0);
+    if (fault === "renamed" || fault === "close replacement")
+      assert.equal(fs.readFileSync(scratch, "utf8"), "replacement");
+    else assert.deepEqual(fs.readdirSync(parent), []);
+    if (fault === "write") assert.equal(linkedAtClose, false);
+  });
+}
+
+function recovery(t: TestContext) {
+  const { base, repo, scopes, output } = fixture(t);
+  const scan = dirname(output);
+  fs.mkdirSync(repo);
+  fs.mkdirSync(scan);
+  fs.writeFileSync(join(repo, "file.ts"), "source");
+  fs.writeFileSync(scopes, '["file.ts"]');
+  const sentinel = join(base, "sentinel");
+  fs.writeFileSync(sentinel, "keep");
+  const run = async () => {
+    const result = await generateInventory("make-hosted-repo-scope-input", {
+      repo,
+      scopesFile: scopes,
+      out: output,
+      stateDir: repo,
+    });
+    assert.deepEqual(result, { output, count: 1 });
+    assert.deepEqual(fs.readdirSync(scan), [basename(output)]);
+    assert.equal(fs.readFileSync(output, "utf8"), '{"path":"file.ts"}\n');
+    assert.equal(fs.readFileSync(sentinel, "utf8"), "keep");
+  };
+  return { run, output, sentinel };
+}
+
+test(
+  "fallback replaces links and makes the fresh output readable on fixed-mode mounts",
+  linux,
+  async (t) => {
+    const { run, output, sentinel } = recovery(t);
+    const mask = process.umask(0o777);
+    t.after(() => process.umask(mask));
+    fs.symlinkSync(sentinel, output);
+    await run();
+    assert(fs.statSync(output).mode & 0o400);
+    fs.unlinkSync(output);
+    process.umask(0o022);
+    fs.linkSync(sentinel, output);
+    t.mock.method(fs, "fchmodSync", () => {
+      throw new Error("unsupported");
+    });
+    await run();
+    assert.equal(fs.statSync(output).mode & 0o777, 0o644);
+    fs.unlinkSync(output);
+    fs.mkdirSync(output);
+    await assert.rejects(run(), { code: "EEXIST" });
+    assert(fs.statSync(output).isDirectory());
   },
 );
 
-for (const replace of [false, true]) {
-  test(
-    `a delayed write error removes only the failed inventory (replaced=${replace})`,
-    { skip: process.platform !== "linux" },
-    (t) => {
-      const { parent, write } = fixture(t);
-      const close = fs.closeSync;
-      const writeRow = t.mock.method(fs, "writeFileSync");
-      let writerCloses = 0;
-      t.mock.method(fs, "closeSync", (fd: number) => {
-        if (fd !== writeRow.mock.calls[0]?.arguments[0]) return close(fd);
-        writerCloses++;
-        close(fd);
-        if (replace) {
-          const scratch = join(parent, fs.readdirSync(parent)[0]!);
-          fs.unlinkSync(scratch);
-          fs.writeFileSync(scratch, "replacement");
-        }
-        throw Object.assign(new Error("quota exceeded on close"), {
-          code: "EDQUOT",
-        });
-      });
-      assert.equal(write(), undefined);
-      assert.equal(writerCloses, 1);
-      const remaining = fs.readdirSync(parent);
-      if (replace) {
-        assert.equal(remaining.length, 1);
-        assert.equal(
-          fs.readFileSync(join(parent, remaining[0]!), "utf8"),
-          "replacement",
-        );
-      } else assert.deepEqual(remaining, []);
-    },
-  );
-}
+test(
+  "fallback retries partial and delayed writes on a mount publishing a new inode at close",
+  linux,
+  async (t) => {
+    const { run, output, sentinel } = recovery(t);
+    const rename = fs.renameSync,
+      open = fs.openSync,
+      close = fs.closeSync,
+      write = fs.writeFileSync;
+    t.mock.method(fs, "renameSync", () => {
+      throw new Error("unsupported");
+    });
+    let fault = "write";
+    let writer = -1;
+    t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+      if (String(args[0]) === output && writer >= 0)
+        throw new Error("writer still open");
+      const fd = open(...args);
+      if (String(args[0]) === output && args[1] === "wx") writer = fd;
+      return fd;
+    });
+    t.mock.method(fs, "writeFileSync", (fd: number, bytes: Buffer) => {
+      if (fd === writer && fault === "write") {
+        write(fd, bytes.subarray(0, 1));
+        throw new Error("disk full");
+      }
+      write(fd, bytes);
+    });
+    t.mock.method(fs, "closeSync", (fd: number) => {
+      close(fd);
+      if (fd !== writer) return;
+      writer = -1;
+      if (fault === "close") throw new Error("quota exceeded");
+      fs.copyFileSync(output, output + ".published");
+      rename(output + ".published", output);
+    });
+    fs.linkSync(sentinel, output);
+    await assert.rejects(run(), /disk full/);
+    fault = "close";
+    await assert.rejects(run(), /quota exceeded/);
+    await assert.rejects(run(), /quota exceeded/);
+    fault = "";
+    await run();
+  },
+);

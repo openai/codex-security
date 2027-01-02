@@ -6,8 +6,14 @@
 
 ## Changes
 
-<!-- Identify implementation decisions or affected interfaces that need reviewer attention. If maintainers need to update
-https://learn.chatgpt.com/docs/security, you can name the affected page or workflow and suggest an edit. -->
+<!-- Identify implementation decisions or affected interfaces that need reviewer attention. -->
+
+## Documentation
+
+<!-- Link the guides and examples you updated, or explain why no update is needed.
+Human authors and reviewers should check the root README.md overview and quick
+start. Agents should flag needed root README edits by section. For changes to
+https://learn.chatgpt.com/docs/security, name the page or workflow and suggest the edit. -->
 
 ## Testing
 

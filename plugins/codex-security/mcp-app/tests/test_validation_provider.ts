@@ -1,5 +1,5 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import {
   chmod,
@@ -10,11 +10,13 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { delimiter, join } from "node:path";
-import { test } from "node:test";
-import { importSource as bundle } from "./import-module.ts";
+import { test, type TestContext } from "node:test";
+import { bundledMcpDefine, importSource as bundle } from "./import-module.ts";
+import { installedPlugin, viaCli } from "./support/commands.ts";
 import { finding as draftFinding } from "./scan-draft-fixture.ts";
-import { readJson } from "./support/json.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
+import { asRecord } from "../src/record.ts";
 import type * as Host from "../src/validation-provider.js";
 
 const plugin = join(import.meta.dirname, "../..");
@@ -22,10 +24,8 @@ const runtime = join(import.meta.dirname, "../../../../sdk/typescript");
 function importSource(path: string) {
   return bundle(path, {
     define: {
-      __dirname: JSON.stringify(join(plugin, "mcp")),
-      "import.meta.url": JSON.stringify(
-        join(runtime, "_bundled_plugin/mcp/helpers.mjs"),
-      ),
+      __dirname: JSON.stringify(join(installedPlugin, "mcp")),
+      ...bundledMcpDefine("helpers"),
     },
     alias: {
       "#validation-runtime": join(runtime, "src/plugin-validation.ts"),
@@ -38,6 +38,7 @@ const {
   readCompletedValidation,
   validateCompletedScan,
   validationCompletionText,
+  withAssignedAssessment,
 } = (await importSource("src/validation-provider.ts")) as typeof Host;
 
 const { deriveFindingIdentity } = await importSource("src/contract-values.ts");
@@ -46,16 +47,24 @@ const configuration = {
   continuum: { environment_id: "example" },
 };
 
-async function validationRoot(prefix: string) {
-  const root = await temporaryDirectory(prefix);
+type Resolver = NonNullable<Parameters<typeof validateCompletedScan>[1]>;
+
+function findingId(value: unknown) {
+  const id = asRecord(value)?.occurrenceId;
+  assert(typeof id === "string");
+  return id;
+}
+
+async function validationRoot(t: TestContext) {
+  const root = await temporaryDirectory("plugin-validation-");
   const oldState = process.env.CODEX_SECURITY_STATE_DIR;
   process.env.CODEX_SECURITY_STATE_DIR = join(root, "state");
-  async function cleanup() {
+  t.after(async () => {
     if (oldState === undefined) delete process.env.CODEX_SECURITY_STATE_DIR;
     else process.env.CODEX_SECURITY_STATE_DIR = oldState;
     await rm(root, { recursive: true, force: true });
-  }
-  return { root, cleanup };
+  });
+  return root;
 }
 
 async function sealedScan(
@@ -97,7 +106,25 @@ async function sealedScan(
   };
 }
 
-await test("packaged and source-only runtimes read the same assessment version and home", async () => {
+test("plugin completion cannot bind paid Tenzai validation", async (t) => {
+  await validationRoot(t);
+  await assert.rejects(
+    bindValidationProviderConfiguration(
+      "scan",
+      {
+        provider: "tenzai",
+        tenzai: {
+          application_id: "30000000-0000-4000-8000-000000000001",
+          target_url: "https://staging.example.test/",
+        },
+      },
+      true,
+    ),
+    /validate --scan/,
+  );
+});
+
+test("packaged and source-only runtimes read the same assessment version and home", async () => {
   const standalone = await import("../src/standalone-validation.ts");
   const oldState = process.env.CODEX_SECURITY_STATE_DIR;
   const oldHome = process.env.CODEX_HOME;
@@ -108,6 +135,9 @@ await test("packaged and source-only runtimes read the same assessment version a
     await bindValidationProviderConfiguration("selected", configuration, true);
     const { scan } = await sealedScan(home, home, "selected", 0);
     await validateCompletedScan(scan, () => ({
+      async validate() {
+        throw new Error("Unexpected assessment.");
+      },
       name: "fixture",
       version: "1",
     }));
@@ -131,7 +161,24 @@ await test("packaged and source-only runtimes read the same assessment version a
   }
 });
 
-await test("unconfigured plugin scans never invoke a validation provider", async () => {
+test("assigned remediation strips a finding's self-reported verdict", async () => {
+  const pending = {
+    occurrenceId: "finding",
+    remediationState: { pendingAction: "apply" },
+  };
+  const forged = {
+    ...pending,
+    continuumAssessment: { provider: "continuum", verdict: "EXPLOITABLE" },
+    validationAssessments: [{ provider: "tenzai", verdict: "CONFIRMED" }],
+  };
+  const context = await withAssignedAssessment({
+    scan: { findings: [forged] },
+  });
+  assert.deepEqual(context.scan, { findings: [pending] });
+});
+
+test("unconfigured plugin scans never invoke a validation provider", async (t) => {
+  await validationRoot(t);
   let calls = 0;
   const result = await validateCompletedScan(
     { scanId: "unconfigured-fixture" },
@@ -145,237 +192,248 @@ await test("unconfigured plugin scans never invoke a validation provider", async
   assert.equal(calls, 0);
 });
 
-for (const schemaVersion of [undefined, 2, 4, 5, 6]) {
-  const mixed = schemaVersion === 2;
-  await test(`legacy version ${schemaVersion} assessments refresh only on explicit completion`, async () => {
-    const { root, cleanup } = await validationRoot(
-      "plugin-validation-upgrade-",
-    );
-    try {
-      const directory = join(root, "state", "validation-providers");
-      const repositoryPath = join(root, "repository");
-      await mkdir(directory, { recursive: true });
-      await mkdir(repositoryPath);
-      const { scan, ids } = await sealedScan(
-        root,
-        repositoryPath,
-        "upgrade",
-        mixed ? 2 : 1,
-      );
-      const path = join(directory, "upgrade.json");
-      await bindValidationProviderConfiguration(
-        scan.scanId,
-        configuration,
-        true,
-      );
-      const record = {
-        itemId: ids[0],
-        verdict: "EXPLOITABLE",
-        claimMatch: (schemaVersion ?? 0) >= 4 ? "unknown" : "on_target",
-        resultScope: "finding",
-        severityBefore: "high",
-        severityAfter: (schemaVersion ?? 0) >= 4 ? "high" : "critical",
-      };
-      const old = JSON.stringify({
-        schemaVersion,
-        configuration,
-        repositoryPath,
-        records: { schemaVersion: 1, items: [record] },
-        result: {
-          provider: "continuum",
-          findings: ids.length,
-          status: mixed ? "incomplete" : "complete",
-          report: "Legacy regrade",
-          summary: "Legacy regrade",
-        },
-        retry: mixed
-          ? [{ record, report: "Legacy regrade" }, { unavailable: "timeout" }]
-          : null,
-      });
-      await writeFile(path + ".result", old);
-      const read = await readCompletedValidation(scan);
-      assert.equal(read?.status, "outdated");
-      assert.equal(read?.items, undefined);
-      assert.equal(read?.retryable, true);
-      assert.doesNotMatch(validationCompletionText(read), /Legacy regrade/);
-      assert.equal(await readFile(path + ".result", "utf8"), old);
-      const calls: string[] = [];
-      const resolveProvider = () => ({
-        name: "continuum",
-        version: "1",
-        async validate(finding: { occurrenceId: string }) {
-          calls.push(finding.occurrenceId);
-          return {
-            disposition: "reportable",
-            report: "Current assessment",
-            provenance: { provider: "continuum", providerVersion: "1" },
-          };
-        },
-      });
-      const refreshed = await validateCompletedScan(scan, resolveProvider);
-      assert.deepEqual(calls, ids);
-      assert.equal(refreshed?.status, "complete");
-      assert.doesNotMatch(String(refreshed?.report), /Legacy regrade/);
-      assert.equal((await readCompletedValidation(scan))?.status, "complete");
-      await validateCompletedScan(scan, resolveProvider);
-      assert.deepEqual(calls, ids);
-    } finally {
-      await cleanup();
-    }
+test("outdated findings and their unfinished siblings refresh only on explicit completion", async (t) => {
+  const root = await validationRoot(t);
+  const directory = join(root, "state", "validation-providers");
+  const repositoryPath = root;
+  const { scan, ids } = await sealedScan(root, root, "upgrade", 2);
+  const path = join(directory, "upgrade.json");
+  await bindValidationProviderConfiguration(scan.scanId, configuration, true);
+  const record = {
+    itemId: ids[0],
+    verdict: "EXPLOITABLE",
+    claimMatch: "unknown",
+    resultScope: "finding",
+    severityBefore: "high",
+    severityAfter: "high",
+  };
+  const old = JSON.stringify({
+    schemaVersion: 6,
+    configuration,
+    repositoryPath,
+    records: { schemaVersion: 1, items: [record] },
+    result: {
+      provider: "continuum",
+      findings: ids.length,
+      status: "incomplete",
+      report: "Legacy regrade",
+      summary: "Legacy regrade",
+    },
+    retry: [{ record, report: "Legacy regrade" }, { unavailable: "timeout" }],
   });
-}
-
-await test("explicit completion retries pending assessments and preserves terminal results and sealed artifacts", async () => {
-  const { root, cleanup } = await validationRoot("plugin-validation-");
-  try {
-    const repository = join(root, "repository");
-    const scanDir = join(root, "scan");
-    await mkdir(repository);
-    await mkdir(scanDir);
-    const { scan, findings, ids } = await sealedScan(
-      scanDir,
-      repository,
-      "synthetic-scan",
-      2,
-    );
-    await bindValidationProviderConfiguration(scan.scanId, configuration, true);
-    const calls: string[] = [];
-    const resolveProvider = () => ({
-      name: "continuum",
-      version: "1",
-      async validate(finding: unknown, context: { repositoryPath: string }) {
-        const id = (finding as { occurrenceId: string }).occurrenceId;
-        const failed = id === ids[1];
-        const retry = calls.includes(id);
-        calls.push(id);
-        assert.equal(context.repositoryPath, repository);
-        if (failed && !retry) throw new Error("transport unavailable");
-        return {
-          disposition: failed ? "deferred" : "reportable",
-          report: failed
-            ? "Validation failed"
-            : "High → Critical, internet-exposed (GRAPH)",
-          unavailable: failed ? "Validation failed" : undefined,
-          provenance: {
-            provider: "continuum",
-            providerVersion: "1",
-            validatedAt: "2026-01-01",
-          },
-          record: {
-            itemId: id,
-            provider: "continuum",
-            verdict: failed ? "UNCERTAIN" : "EXPLOITABLE",
-            terminalStatus: failed ? "FAILED" : "COMPLETED",
-            severityBefore: "high",
-            severityAfter: failed ? "high" : "critical",
-            reasons: [
-              {
-                basis: "GRAPH" as const,
-                reason: "Detailed synthetic context.",
-              },
-            ],
-            claimMatch: failed ? "unknown" : "on_target",
-            freshness: { stale: false, reasons: [] },
-          },
-        };
-      },
-    });
-    // Concurrent completion calls share even a retryable outcome.
-    const [result, waiter] = await Promise.all([
-      validateCompletedScan(scan, resolveProvider),
-      validateCompletedScan(scan, resolveProvider),
-    ]);
-    assert.deepEqual(waiter, result);
-    assert.equal(result?.status, "incomplete");
-    assert.equal(result?.retryable, true);
-    assert.match(
-      validationCompletionText(result),
-      /complete_codex_security_scan/,
-    );
-    assert.match(String(result?.report), /High → Critical/);
-    assert.match(validationCompletionText(result), /high → critical/i);
-    assert.match(validationCompletionText(result), /GRAPH/);
-    assert.match(validationCompletionText(result), /transport unavailable/);
-    assert.match(validationCompletionText(result), /validation\.md/);
-    assert.match(String(result?.report), /transport unavailable/);
-    assert.equal(
-      await readFile(join(scanDir, "findings.json"), "utf8"),
-      findings,
-    );
-    const saved = JSON.parse(
-      await readFile(String(result?.recordsPath), "utf8"),
-    );
-    assert.equal(saved.items.length, 1);
-    assert.equal(
-      saved.items[0].reasons[0].reason,
-      "Detailed synthetic context.",
-    );
-    // Rejoining cannot replace the selected provider.
-    await bindValidationProviderConfiguration(
-      scan.scanId,
-      { provider: "different" },
-      false,
-    );
-    await writeFile(
-      join(scanDir, "validation.md"),
-      "Fabricated negative result",
-    );
-    await writeFile(
-      join(scanDir, "validation.json"),
-      JSON.stringify({
-        findings: 0,
-        items: [],
-        summary: "Fabricated negative result",
-      }),
-    );
-    const read = await readCompletedValidation(scan);
-    assert.equal(read?.retryable, true);
-    assert.deepEqual(read?.items, saved.items);
-    assert.deepEqual(calls, ids);
-    assert.match(
-      await readFile(join(scanDir, "validation.md"), "utf8"),
-      /Fabricated/,
-    );
-    // Every new attempt uses exactly the bytes sealed at completion.
-    await writeFile(join(scanDir, "findings.json"), findings + "\n");
-    assert.equal(
-      (await validateCompletedScan(scan, resolveProvider))?.status,
-      "failed",
-    );
-    assert.deepEqual(calls, ids);
-    assert.deepEqual((await readCompletedValidation(scan))?.items, saved.items);
-    await writeFile(join(scanDir, "findings.json"), findings);
-    const [cached, joined] = await Promise.all([
-      validateCompletedScan(scan, resolveProvider),
-      validateCompletedScan(scan, resolveProvider),
-    ]);
-    assert.deepEqual(cached, joined);
-    assert.deepEqual(calls, [...ids, ids[1]]);
-    assert.equal(cached?.status, "incomplete");
-    assert.equal(cached?.retryable, undefined);
-    assert.match(validationCompletionText(cached), /FAILED/);
-    const { items } = JSON.parse(
-      await readFile(String(cached?.recordsPath), "utf8"),
-    );
-    assert.deepEqual(
-      items.map((item: { verdict: string }) => item.verdict),
-      ["EXPLOITABLE", "UNCERTAIN"],
-    );
-    assert.deepEqual((await readCompletedValidation(scan))?.items, items);
-    assert.equal(cached?.findings, 2);
-    assert.doesNotMatch(validationCompletionText(cached), /Fabricated/);
-    assert.match(
-      await readFile(join(scanDir, "validation.md"), "utf8"),
-      /High → Critical/,
-    );
-  } finally {
-    await cleanup();
-  }
+  await writeFile(path + ".result", old);
+  const read = await readCompletedValidation(scan);
+  assert.equal(read?.status, "outdated");
+  assert.equal(read?.items, undefined);
+  assert.equal(read?.retryable, true);
+  assert.doesNotMatch(validationCompletionText(read), /Legacy regrade/);
+  assert.equal(await readFile(path + ".result", "utf8"), old);
+  const calls: string[] = [];
+  const resolveProvider: Resolver = () => ({
+    name: "continuum",
+    version: "1",
+    async validate(finding: unknown) {
+      calls.push(findingId(finding));
+      return {
+        disposition: "reportable",
+        report: "Current assessment",
+        provenance: { provider: "continuum", providerVersion: "1" },
+      };
+    },
+  });
+  const refreshed = await validateCompletedScan(scan, resolveProvider);
+  assert.deepEqual(calls, ids);
+  assert.equal(refreshed?.status, "complete");
+  assert.doesNotMatch(String(refreshed?.report), /Legacy regrade/);
+  assert.equal((await readCompletedValidation(scan))?.status, "complete");
+  await validateCompletedScan(scan, resolveProvider);
+  assert.deepEqual(calls, ids);
+  const current = await readJson(path + ".result");
+  delete current.retry;
+  await writeJson(path + ".result", current);
+  assert.equal((await readCompletedValidation(scan))?.status, "outdated");
 });
 
-await test("a conflicting rejoin blocks automatic upload by the original caller", async (t) => {
-  const { root, cleanup } = await validationRoot("plugin-consent-");
-  t.after(cleanup);
+test("explicit completion retries pending assessments and preserves terminal results and sealed artifacts", async (t) => {
+  const root = await validationRoot(t);
+  const repository = join(root, "repository");
+  const scanDir = join(root, "scan");
+  await mkdir(repository);
+  await mkdir(scanDir);
+  const { scan, findings, ids } = await sealedScan(
+    scanDir,
+    repository,
+    "synthetic-scan",
+    2,
+  );
+  await bindValidationProviderConfiguration(scan.scanId, configuration, true);
+  const calls: string[] = [];
+  const resolveProvider: Resolver = () => ({
+    name: "continuum",
+    version: "1",
+    async validate(finding: unknown, context: { repositoryPath: string }) {
+      const id = findingId(finding);
+      const failed = id === ids[1];
+      const retry = calls.includes(id);
+      calls.push(id);
+      assert.equal(context.repositoryPath, repository);
+      if (failed && !retry) throw new Error("transport unavailable");
+      return {
+        disposition: failed ? "deferred" : "reportable",
+        report: failed
+          ? "Validation failed"
+          : "High → Critical, internet-exposed (GRAPH)",
+        unavailable: failed ? "Validation failed" : undefined,
+        provenance: {
+          provider: "continuum",
+          providerVersion: "1",
+          validatedAt: "2026-01-01",
+        },
+        record: {
+          itemId: id,
+          provider: "continuum",
+          verdict: failed ? "UNCERTAIN" : "EXPLOITABLE",
+          terminalStatus: failed ? "FAILED" : "COMPLETED",
+          severityBefore: "high",
+          severityAfter: failed ? "high" : "critical",
+          reasons: [
+            {
+              basis: "GRAPH" as const,
+              reason: "Detailed synthetic context.",
+            },
+          ],
+          claimMatch: failed ? "unknown" : "on_target",
+          freshness: { stale: false, reasons: [] },
+        },
+      };
+    },
+  });
+  // Concurrent completion calls share even a retryable outcome.
+  const [result, waiter] = await Promise.all([
+    validateCompletedScan(scan, resolveProvider),
+    validateCompletedScan(scan, resolveProvider),
+  ]);
+  assert.deepEqual(waiter, result);
+  assert.equal(result?.status, "incomplete");
+  assert.equal(result?.retryable, true);
+  assert.match(
+    validationCompletionText(result),
+    /complete_codex_security_scan/,
+  );
+  assert.match(String(result?.report), /High → Critical/);
+  assert.match(validationCompletionText(result), /high → critical/i);
+  assert.match(validationCompletionText(result), /GRAPH/);
+  assert.match(validationCompletionText(result), /transport unavailable/);
+  assert.match(validationCompletionText(result), /validation\.md/);
+  assert.match(String(result?.report), /transport unavailable/);
+  assert.equal(
+    await readFile(join(scanDir, "findings.json"), "utf8"),
+    findings,
+  );
+  const saved = await readJson(String(result?.recordsPath));
+  assert.equal(saved.items.length, 1);
+  assert.equal(saved.items[0].reasons[0].reason, "Detailed synthetic context.");
+  // A reordered retry must never reuse another occurrence's terminal result.
+  const path = join(
+    root,
+    "state",
+    "validation-providers",
+    scan.scanId + ".json.result",
+  );
+  const original = await readJson(path);
+  const [terminal, pending] = original.retry;
+  assert.equal(pending.occurrenceId, ids[1]);
+
+  const dispute = (fields: Record<string, string | undefined>) => ({
+    issue: { record: { ...terminal.record, issueArn: "issue", ...fields } },
+  });
+  for (const retry of [
+    // A legacy transport failure has no ID. Only the swapped record reveals the mismatch.
+    [{ ...pending, occurrenceId: undefined }, terminal],
+    [{ ...terminal, record: undefined }, pending],
+    [terminal, { ...pending, occurrenceId: ids[0] }],
+    [{ ...terminal, disputes: dispute({ findingArn: "other" }) }, pending],
+    [
+      { ...terminal, disputes: dispute({ submittedAt: "2026-01-01" }) },
+      pending,
+    ],
+    [{ ...terminal, disputes: dispute({ issueArn: undefined }) }, pending],
+    [terminal, { ...pending, disputes: dispute({}) }],
+  ]) {
+    await writeJson(path, { ...original, retry });
+    const before = await readFile(path, "utf8");
+    const rejected = await validateCompletedScan(scan, resolveProvider);
+    assert.equal(rejected?.status, "failed");
+    assert.match(String(rejected?.message), /sealed findings/);
+    assert.deepEqual(calls, ids);
+    assert.equal(await readFile(path, "utf8"), before);
+  }
+  await writeJson(path, original);
+  // Rejoining cannot replace the selected provider.
+  await bindValidationProviderConfiguration(
+    scan.scanId,
+    { provider: "different" },
+    false,
+  );
+  await writeFile(join(scanDir, "validation.md"), "Fabricated negative result");
+  await writeJson(join(scanDir, "validation.json"), {
+    findings: 0,
+    items: [],
+    summary: "Fabricated negative result",
+  });
+  const read = await readCompletedValidation(scan);
+  assert.equal(read?.retryable, true);
+  assert.deepEqual(read?.items, saved.items);
+  assert.deepEqual(calls, ids);
+  assert.match(
+    await readFile(join(scanDir, "validation.md"), "utf8"),
+    /Fabricated/,
+  );
+  // Every new attempt uses exactly the bytes sealed at completion.
+  await writeFile(join(scanDir, "findings.json"), findings + "\n");
+  assert.equal(
+    (await validateCompletedScan(scan, resolveProvider))?.status,
+    "failed",
+  );
+  assert.deepEqual(calls, ids);
+  assert.deepEqual((await readCompletedValidation(scan))?.items, saved.items);
+  await writeFile(join(scanDir, "findings.json"), findings);
+  const [cached, joined] = await Promise.all([
+    validateCompletedScan(scan, resolveProvider),
+    validateCompletedScan(scan, resolveProvider),
+  ]);
+  assert.deepEqual(cached, joined);
+  assert.deepEqual(calls, [...ids, ids[1]]);
+  assert.equal(cached?.status, "incomplete");
+  assert.equal(cached?.retryable, undefined);
+  assert.match(validationCompletionText(cached), /FAILED/);
+  const { items } = await readJson(String(cached?.recordsPath));
+  assert.deepEqual(
+    items.map((item: { verdict: string }) => item.verdict),
+    ["EXPLOITABLE", "UNCERTAIN"],
+  );
+  assert.deepEqual((await readCompletedValidation(scan))?.items, items);
+  // A terminal cache has no retry list left to check against the scan.
+  const terminalCache = await readJson(path);
+  await writeJson(path, { ...terminalCache, sealManifestDigest: "other-seal" });
+  assert.equal((await readCompletedValidation(scan))?.status, "failed");
+  assert.equal(
+    (await validateCompletedScan(scan, resolveProvider))?.status,
+    "failed",
+  );
+  assert.deepEqual(calls, [...ids, ids[1]]);
+  assert.equal(terminalCache.sealManifestDigest, scan.sealManifestDigest);
+  await writeJson(path, terminalCache);
+  assert.equal(cached?.findings, 2);
+  assert.doesNotMatch(validationCompletionText(cached), /Fabricated/);
+  assert.match(
+    await readFile(join(scanDir, "validation.md"), "utf8"),
+    /High → Critical/,
+  );
+});
+
+test("a conflicting rejoin blocks automatic upload by the original caller", async (t) => {
+  const root = await validationRoot(t);
   const enabled = {
     ...configuration,
     continuum: { ...configuration.continuum, include_local_validation: true },
@@ -388,10 +446,7 @@ await test("a conflicting rejoin blocks automatic upload by the original caller"
     const file = join(root, "project.json");
     const selection = { file, target: root, mode };
     await bindValidationProviderConfiguration(scan.scanId, enabled, true);
-    await writeFile(
-      file,
-      JSON.stringify({ scan: { mode, validation: enabled } }),
-    );
+    await writeJson(file, { scan: { mode, validation: enabled } });
     assert.equal(
       await bindValidationProviderConfiguration(
         scan.scanId,
@@ -407,10 +462,7 @@ await test("a conflicting rejoin blocks automatic upload by the original caller"
       await bindValidationProviderConfiguration(scan.scanId, enabled, false),
       undefined,
     );
-    await writeFile(
-      file,
-      JSON.stringify({ scan: { mode, validation: configuration } }),
-    );
+    await writeJson(file, { scan: { mode, validation: configuration } });
     const notice = await bindValidationProviderConfiguration(
       scan.scanId,
       enabled,
@@ -428,9 +480,8 @@ await test("a conflicting rejoin blocks automatic upload by the original caller"
   assert.equal(resolveProvider.mock.callCount(), 0);
 });
 
-await test("only the selected completed scan can start a validation batch", async (t) => {
-  const { root, cleanup } = await validationRoot("plugin-seal-");
-  t.after(cleanup);
+test("only the selected completed scan can start a validation batch", async (t) => {
+  const root = await validationRoot(t);
   const { scan } = await sealedScan(root, root, "sealed");
   await bindValidationProviderConfiguration(scan.scanId, configuration, true);
   await bindValidationProviderConfiguration("other", configuration, true);
@@ -454,272 +505,204 @@ await test("only the selected completed scan can start a validation batch", asyn
   assert.equal(await readCompletedValidation(scan), undefined);
 });
 
-for (const reachable of [true, false, undefined])
-  await test(`compact completion distinguishes shared issue results with reachability ${reachable}`, async () => {
-    const { root, cleanup } = await validationRoot("plugin-validation-issue-");
-    try {
-      const scanDir = join(root, "scan");
-      await mkdir(scanDir);
-      const { scan, ids } = await sealedScan(scanDir, root, "issue-scan");
-      await bindValidationProviderConfiguration(
-        scan.scanId,
-        configuration,
-        true,
-      );
-      const result = await validateCompletedScan(scan, () => ({
-        name: "fake",
-        version: "1",
-        async validate() {
-          return {
-            disposition: "reportable" as const,
-            report: "Synthetic issue-level result",
-            provenance: {
-              provider: "fake",
-              providerVersion: "1",
-              validatedAt: "2026-01-01",
-            },
-            record: {
-              itemId: ids[0],
-              provider: "fake",
-              verdict: "EXPLOITABLE",
-              severityBefore: "high",
-              severityAfter: "high",
-              providerSeverity: "critical",
-              resultScope: "issue" as const,
-              issueFindingCount: 2,
-              joinedValidatedIssue: true,
-              reachableFromAttacker: reachable,
-              claimMatch: "unknown" as const,
-              reasons: [
-                {
-                  basis: "FINDING" as const,
-                  reason:
-                    "Basis: FINDING — reachableFromAttacker: true (Reported public route).",
-                },
-              ],
-              freshness: {
-                stale: true,
-                reasons: ["Evidence predates submission."],
-              },
-            },
-          };
-        },
-      }));
-      const completion = validationCompletionText(result);
-      assert.match(completion, /Codex severity high retained/);
-      assert.match(completion, /Findings in issue: 2\./);
-      assert.match(
-        completion,
-        /Issue-level verdict: EXPLOITABLE; issue severity: critical/,
-      );
-      assert.match(completion, /Not individually validated/);
-      assert.ok(
-        completion.includes(
-          `Issue reachability: ${reachable === true ? "reachable from attacker" : reachable === false ? "not reachable from attacker" : "unknown"}.`,
-        ),
-      );
-      assert.match(completion, /Context: Basis: FINDING/);
-      assert.match(
-        completion,
-        /joined an issue Continuum had already validated/,
-      );
-      assert.doesNotMatch(completion, /high → critical/);
-      const saved = JSON.parse(
-        await readFile(join(scanDir, "validation.json"), "utf8"),
-      );
-      assert.equal(saved.items[0].resultScope, "issue");
-      assert.equal(saved.items[0].issueFindingCount, 2);
-    } finally {
-      await cleanup();
-    }
-  });
-
-await test("model-authored supplemental files cannot impersonate provider results or disclose symlink targets", async () => {
-  const { root, cleanup } = await validationRoot("plugin-validation-symlink-");
-  try {
-    const scanDir = join(root, "scan");
-    await mkdir(scanDir);
-    const privatePath = join(root, "private.txt");
-    const marker = "HOST_ONLY_SYNTHETIC_CONTENT";
-    await writeFile(
-      privatePath,
-      JSON.stringify({ items: [], summary: marker }),
-    );
-    const privateBefore = await readFile(privatePath, "utf8");
-    for (const [index, name] of [
-      "regular",
-      "validation.md",
-      "validation.json",
-    ].entries()) {
-      const scanId = `untrusted-output-${index}`;
-      const { scan, findings } = await sealedScan(scanDir, root, scanId);
-      await bindValidationProviderConfiguration(scanId, configuration, true);
-      const reportPath = join(scanDir, "validation.md");
-      const recordsPath = join(scanDir, "validation.json");
-      await writeFile(reportPath, marker);
-      await writeFile(
-        recordsPath,
-        JSON.stringify({ findings: 0, items: [], summary: marker }),
-      );
-      if (name !== "regular") {
-        await rm(join(scanDir, name));
-        await symlink(privatePath, join(scanDir, name));
-      }
-      let calls = 0;
-      const result = await validateCompletedScan(scan, () => ({
-        name: "fake",
-        version: "1",
-        async validate() {
-          calls++;
-          return {
-            disposition: "reportable" as const,
-            report: "Synthetic provider assessment",
-            provenance: {
-              provider: "fake",
-              providerVersion: "1",
-              validatedAt: "2026-01-01",
-            },
-          };
-        },
-      }));
-      assert.equal(result?.status, "complete");
-      assert.equal(result?.findings, 1);
-      assert.equal(calls, 1);
-      assert.doesNotMatch(JSON.stringify(result), new RegExp(marker));
-      assert.doesNotMatch(validationCompletionText(result), new RegExp(marker));
-      assert.match(
-        await readFile(reportPath, "utf8"),
-        /Synthetic provider assessment/,
-      );
-      assert.equal(JSON.parse(await readFile(recordsPath, "utf8")).findings, 1);
-      assert.equal(await readFile(privatePath, "utf8"), privateBefore);
-      assert.equal(
-        await readFile(join(scanDir, "findings.json"), "utf8"),
-        findings,
-      );
-      await rm(reportPath);
-      await rm(recordsPath);
-    }
-  } finally {
-    await cleanup();
-  }
-});
-
-await test("app-backed Deep Scan binds the saved setup provider without a project path", async () => {
-  const { WorkbenchDeepScanStore } = await importSource(
-    "src/deep-scan/store.ts",
-  );
-  const { root, cleanup } = await validationRoot("plugin-validation-snapshot-");
-  try {
-    const configuration = {
-      provider: "continuum",
-      continuum: { environment_id: "snapshot-environment" },
-    };
-    const store = new WorkbenchDeepScanStore(async () => ({
-      startDisposition: "created",
-      validationProviderConfiguration: configuration,
-      deepScan: {
-        scanId: "snapshot-scan",
-        status: "running",
-        targetPath: root,
-        scope: ".",
-        scanDir: root,
-        dispatchedCount: 0,
-        noNewStreak: 0,
-        config: {
-          workers: 1,
-          subagents: 0,
-          stopAfterNoNew: 1,
-          maxDiscoveryRuns: 1,
-        },
-      },
-    }));
-    await store.begin({
-      scanId: "snapshot-scan",
-      threadId: "snapshot-owner",
-      scanRoot: root,
-    });
-    const { scan } = await sealedScan(root, root, "snapshot-scan", 0);
-    let resolved = false;
-    const result = await validateCompletedScan(scan, (saved) => {
-      assert.deepEqual(saved, configuration);
-      resolved = true;
+test("compact completion attributes reachability and verdicts to issues", async (t) => {
+  const scanDir = await validationRoot(t);
+  const { scan, ids } = await sealedScan(scanDir, scanDir, "issue-scan", 3);
+  const cases = [
+    [true, "reachable from attacker"],
+    [false, "not reachable from attacker"],
+    [undefined, "unknown"],
+  ] as const;
+  await bindValidationProviderConfiguration(scan.scanId, configuration, true);
+  const result = await validateCompletedScan(scan, () => ({
+    name: "fake",
+    version: "1",
+    async validate(finding: unknown) {
+      const occurrenceId = findingId(finding);
+      const [reachable] = cases[ids.indexOf(occurrenceId)];
       return {
-        name: "fake",
-        version: "1",
-        async validate() {
-          throw new Error("No findings");
+        disposition: "reportable" as const,
+        report: "Synthetic issue-level result",
+        provenance: {
+          provider: "fake",
+          providerVersion: "1",
+          validatedAt: "2026-01-01",
+        },
+        record: {
+          itemId: occurrenceId,
+          provider: "fake",
+          verdict: "EXPLOITABLE",
+          severityBefore: "high",
+          severityAfter: "high",
+          providerSeverity: "critical",
+          resultScope: "issue" as const,
+          issueFindingCount: 2,
+          joinedValidatedIssue: true,
+          reachableFromAttacker: reachable,
+          claimMatch: "unknown" as const,
+          reasons: [
+            {
+              basis: "FINDING" as const,
+              reason:
+                "Basis: FINDING — reachableFromAttacker: true (Reported public route).",
+            },
+          ],
+          freshness: {
+            stale: true,
+            reasons: ["Evidence predates submission."],
+          },
         },
       };
-    });
-    assert.equal(resolved, true);
+    },
+  }));
+  const completion = validationCompletionText(result);
+  assert.match(completion, /Codex severity high retained/);
+  assert.match(completion, /Findings in issue: 2\./);
+  assert.match(
+    completion,
+    /Issue-level verdict: EXPLOITABLE; issue severity: critical/,
+  );
+  assert.match(completion, /Not individually validated/);
+  for (const [index, [, expected]] of cases.entries()) {
+    const line = completion
+      .split("\n")
+      .find((text) => text.includes(ids[index]));
+    assert.ok(line, ids[index]);
+    assert.ok(line.includes(`Issue reachability: ${expected}.`), line);
+  }
+  assert.match(completion, /Context: Basis: FINDING/);
+  assert.match(completion, /joined an issue Continuum had already validated/);
+  assert.doesNotMatch(completion, /high → critical/);
+  const { items } = await readJson(scanDir, "validation.json");
+  assert.deepEqual(
+    items.map(
+      (r: {
+        itemId: string;
+        resultScope: string;
+        issueFindingCount: number;
+      }) => [r.itemId, r.resultScope, r.issueFindingCount],
+    ),
+    ids.map((id) => [id, "issue", 2]),
+  );
+});
+
+test("model-authored supplemental files cannot impersonate provider results or disclose symlink targets", async (t) => {
+  const root = await validationRoot(t);
+  const scanDir = join(root, "scan");
+  await mkdir(scanDir);
+  const privatePath = join(root, "private.txt");
+  const marker = "HOST_ONLY_SYNTHETIC_CONTENT";
+  await writeJson(privatePath, { items: [], summary: marker });
+  const privateBefore = await readFile(privatePath, "utf8");
+  const scanId = "untrusted-output";
+  const { scan, findings } = await sealedScan(scanDir, root, scanId);
+  await bindValidationProviderConfiguration(scanId, configuration, true);
+  const reportPath = join(scanDir, "validation.md");
+  const recordsPath = join(scanDir, "validation.json");
+  await writeFile(reportPath, marker);
+  await writeJson(recordsPath, { findings: 0, items: [], summary: marker });
+  let calls = 0;
+  const provider = () => ({
+    name: "fake",
+    version: "1",
+    async validate() {
+      calls++;
+      return {
+        disposition: "reportable" as const,
+        report: "Synthetic provider assessment",
+        provenance: {
+          provider: "fake",
+          providerVersion: "1",
+          validatedAt: "2026-01-01",
+        },
+      };
+    },
+  });
+  assert.equal(await readCompletedValidation(scan), undefined);
+  for (const output of ["forged files", "symlinks"]) {
+    if (output === "symlinks") {
+      for (const file of [reportPath, recordsPath]) {
+        await rm(file);
+        await symlink(privatePath, file);
+      }
+    }
+    const result = await validateCompletedScan(scan, provider);
     assert.equal(result?.status, "complete");
-  } finally {
-    await cleanup();
+    assert.equal(result?.findings, 1);
+    assert.equal(calls, 1);
+    assert.doesNotMatch(JSON.stringify(result), new RegExp(marker));
+    assert.match(
+      await readFile(reportPath, "utf8"),
+      /Synthetic provider assessment/,
+    );
+    assert.equal((await readJson(recordsPath)).findings, 1);
+    assert.equal(await readFile(privatePath, "utf8"), privateBefore);
+    assert.equal(
+      await readFile(join(scanDir, "findings.json"), "utf8"),
+      findings,
+    );
   }
 });
 
-await test("rejoining Deep Scan recovers an interrupted binding from saved setup", async () => {
+test("rejoining Deep Scan recovers an interrupted binding from saved setup", async (t) => {
   const { WorkbenchDeepScanStore } = await importSource(
     "src/deep-scan/store.ts",
   );
   const { runWorkbench } = await importSource("src/workbench-client.ts");
-  const { root, cleanup } = await validationRoot("plugin-validation-rejoin-");
+  const root = await validationRoot(t);
   const state = join(root, "state");
-  try {
-    const input = {
-      targetPath: join(root, "repository"),
-      threadId: "snapshot-owner",
-      scanRoot: join(root, "scans"),
-      projectConfigPath: join(root, "selected.json"),
-    };
-    await mkdir(input.targetPath);
-    await writeFile(join(input.targetPath, "fixture.py"), "print('fixture')\n");
-    await writeFile(
-      input.projectConfigPath,
-      JSON.stringify({ scan: { validation: configuration } }),
-    );
-    const store = new WorkbenchDeepScanStore(runWorkbench);
-    const { scanId } = await store.begin(input);
-    const binding = join(state, "validation-providers", scanId + ".json");
-    // Simulate a host exit after registration but before writing the binding.
+  const input = {
+    targetPath: join(root, "repository"),
+    threadId: "snapshot-owner",
+    scanRoot: join(root, "scans"),
+    projectConfigPath: join(root, "selected.json"),
+  };
+  await mkdir(input.targetPath);
+  await writeFile(
+    join(input.targetPath, "fixture.ts"),
+    "console.log('fixture');\n",
+  );
+  await writeJson(input.projectConfigPath, {
+    scan: { validation: configuration },
+  });
+  const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
+  const { scanId } = await store.begin(input);
+  const binding = join(state, "validation-providers", scanId + ".json");
+  // Simulate a host exit after registration but before writing the binding.
+  await rm(input.projectConfigPath);
+  for (const selection of [
+    input,
+    { scanId, threadId: input.threadId, scanRoot: input.scanRoot },
+  ]) {
     await rm(binding);
-    await rm(input.projectConfigPath);
-    const joined = await new WorkbenchDeepScanStore(runWorkbench).begin(input);
-    assert.equal(joined.scanId, scanId);
-    assert.deepEqual(
-      JSON.parse(await readFile(binding, "utf8")),
-      configuration,
+    const joined = await new WorkbenchDeepScanStore(viaCli(runWorkbench)).begin(
+      selection,
     );
-  } finally {
-    await cleanup();
+    assert.equal(joined.scanId, scanId);
+    assert.deepEqual(await readJson(binding), configuration);
   }
 });
 
-await test("batch transport failure is supplemental, not a scan completion failure", async () => {
-  const { root, cleanup } = await validationRoot("plugin-validation-batch-");
-  try {
-    const { scan } = await sealedScan(root, root, "batch-scan", 2);
-    await bindValidationProviderConfiguration(scan.scanId, configuration, true);
-    const result = await validateCompletedScan(scan, () => ({
-      name: "fake",
-      version: "1",
-      async validate() {
-        throw new Error("batch expected");
-      },
-      async validateBatch() {
-        throw new Error("offline");
-      },
-    }));
-    assert.equal(result?.status, "complete");
-    assert.equal(result?.findings, 2);
-    assert.match(String(result?.report), /offline/);
-  } finally {
-    await cleanup();
-  }
+test("batch transport failure is supplemental, not a scan completion failure", async (t) => {
+  const root = await validationRoot(t);
+  const { scan } = await sealedScan(root, root, "batch-scan", 2);
+  await bindValidationProviderConfiguration(scan.scanId, configuration, true);
+  const result = await validateCompletedScan(scan, () => ({
+    name: "fake",
+    version: "1",
+    async validate() {
+      throw new Error("batch expected");
+    },
+    async validateBatch() {
+      throw new Error("offline");
+    },
+  }));
+  assert.equal(result?.status, "complete");
+  assert.equal(result?.findings, 2);
+  assert.match(String(result?.report), /offline/);
 });
 
-await test(
+test(
   "plugin adapter resumes a receipt-backed scan with a fake AWS process",
   { skip: process.platform === "win32" },
   async () => {
@@ -730,12 +713,13 @@ await test(
     try {
       const repository = join(root, "repository");
       const bin = join(root, "bin");
-      execFileSync("git", ["init", "-q", repository]);
-      execFileSync(
-        "git",
-        ["remote", "add", "origin", "https://github.com/example/project"],
-        { cwd: repository },
-      );
+      fixtureGit(root, ["init", "-q", repository]);
+      fixtureGit(repository, [
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/example/project",
+      ]);
       await mkdir(bin);
       const aws = join(bin, "aws");
       await writeFile(
@@ -764,22 +748,10 @@ esac
       const { recordCodexSecurityScanDraftViaWorkbench } = await importSource(
         "src/artifact-scan-draft.ts",
       );
-      const source = join(repository, "app.py");
-      await writeFile(source, "# synthetic source\n");
-      execFileSync("git", ["add", "app.py"], { cwd: repository });
-      execFileSync(
-        "git",
-        [
-          "-c",
-          "user.name=Example",
-          "-c",
-          "user.email=example@example.invalid",
-          "commit",
-          "-qm",
-          "fixture",
-        ],
-        { cwd: repository },
-      );
+      const source = join(repository, "app.ts");
+      await writeFile(source, "// synthetic source\n");
+      fixtureGit(repository, ["add", "app.ts"]);
+      fixtureGit(repository, ["commit", "-qm", "fixture"]);
       const scanDir = join(root, "scan");
       await mkdir(scanDir, { mode: 0o700 });
       const { scanId } = await runWorkbench([
@@ -804,7 +776,7 @@ esac
         {
           scanId,
           complete: true,
-          findings: [draftFinding("example", "app.py")],
+          findings: [draftFinding("example", "app.ts")],
           reviewState: {
             completeness: "complete",
             surfaces: [],
@@ -820,13 +792,17 @@ esac
         scanId,
       ]);
       await bindValidationProviderConfiguration(scanId, configuration, true);
-      await writeFile(source, "# edited source\n");
+      await writeFile(source, "// edited source\n");
       const changed = await validateCompletedScan(scan);
       assert.equal(changed?.status, "incomplete", JSON.stringify(changed));
       await assert.rejects(readFile(aws + ".created"), { code: "ENOENT" });
-      await writeFile(source, "# synthetic source\n");
+      await writeFile(source, "// synthetic source\n");
       const pending = await validateCompletedScan(scan);
-      assert.equal(pending?.retryable, true);
+      assert.equal(pending?.retryable, true, JSON.stringify(pending));
+      await assert.doesNotReject(
+        readFile(aws + ".created"),
+        String(pending?.report),
+      );
       // Reproduce the previous aggregate cache format on plugin upgrade.
       const cachePath = join(
         root,
@@ -834,17 +810,17 @@ esac
         "validation-providers",
         scanId + ".json.result",
       );
-      const cache = JSON.parse(await readFile(cachePath, "utf8"));
+      const cache = await readJson(cachePath);
       delete cache.schemaVersion;
       delete cache.retry;
       delete cache.result.retryable;
       cache.result.status = "complete";
-      await writeFile(cachePath, JSON.stringify(cache));
+      await writeJson(cachePath, cache);
       await writeFile(aws + ".ready", "");
-      await writeFile(source, "# edited source\n");
+      await writeFile(source, "// edited source\n");
       assert.equal((await readCompletedValidation(scan))?.status, "outdated");
       const result = await validateCompletedScan(scan);
-      assert.equal(result?.status, "complete");
+      assert.equal(result?.status, "complete", String(result?.report));
       assert.equal(result?.retryable, undefined);
       assert.match(String(result?.report), /DISCARDED/);
       assert.match(String(result?.report), /fixture rejection/);

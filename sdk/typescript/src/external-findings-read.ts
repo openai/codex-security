@@ -3,12 +3,29 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
+import {
+  declaredScannerRepositoryUrl,
+  localScannerRepository,
+} from "./scanner-repository-url.js";
 import { readScannerJson, sarifRunRepositories } from "./scanner-import.js";
 import type { Provider } from "./external-import-models.js";
 import { CodexSecurityError } from "./errors.js";
+import {
+  modelscanReportFormat,
+  readModelScanFindings,
+} from "./modelscan-findings.js";
 import { readTenableFindings } from "./tenable-findings.js";
 import { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
-import { readTenzaiFindings } from "./tenzai-findings.js";
+import {
+  readTenzaiFindings,
+  tenzaiReportFormat,
+  tenzaiSourceRepository,
+} from "./tenzai-findings.js";
+import {
+  readApiiroFindings,
+  apiiroReportFormat,
+  apiiroSourceRepository,
+} from "./apiiro-findings.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import {
@@ -21,7 +38,7 @@ import {
   normalizeSemgrepFindings,
   readSemgrepReport,
 } from "./semgrep-findings.js";
-import { semgrepPlatformReportRepository } from "./semgrep-platform-findings.js";
+import { semgrepPlatformReportScope } from "./semgrep-platform-findings.js";
 import { normalizeTrivyFindings } from "./trivy-findings.js";
 import { readOpenGrepFindings } from "./opengrep-findings.js";
 import {
@@ -35,17 +52,46 @@ import { normalizeBlackDuckFindings } from "./blackduck-findings.js";
 import { normalizeContinuumFindings } from "./continuum-findings.js";
 import { readCheckmarxFindings } from "./checkmarx-findings.js";
 import { normalizeInspectorFindings } from "./inspector-findings.js";
-import { isRecord } from "./record.js";
-import { readWizSelection, wizFindingRepository } from "./wiz-findings.js";
+import { asRecord, isRecord } from "./record.js";
+import { readWizSelection } from "./wiz-findings.js";
+import { wizFindingRepository } from "./wiz-repository.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
-/** Readers whose findings Cloud does not accept, with their display names. */
+export interface LocalReaderContext {
+  repository: string;
+  references: readonly ExternalSourceRepository[];
+  signal?: AbortSignal;
+}
+
 export const LOCAL_ONLY_PROVIDERS = {
-  tenable: "Tenable",
-  crowdstrike: "CrowdStrike",
-  tenzai: "Tenzai",
+  modelscan: {
+    name: "ModelScan",
+    format: modelscanReportFormat,
+    read: readModelScanFindings,
+    checkout: (
+      _input: ExternalFindings,
+      url: string | undefined,
+      references: readonly ExternalSourceRepository[],
+    ) => localScannerRepository(url, references, "ModelScan").source,
+  },
+  tenzai: {
+    name: "Tenzai",
+    format: tenzaiReportFormat,
+    read: (path: string, url = "") => readTenzaiFindings(path, url),
+    checkout: tenzaiSourceRepository,
+  },
+  apiiro: {
+    name: "Apiiro",
+    format: apiiroReportFormat,
+    read: (path: string, url = "") => readApiiroFindings(path, url),
+    checkout: apiiroSourceRepository,
+  },
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
+
+export function isLocalOnly(provider: string): provider is LocalOnlyProvider {
+  return Object.hasOwn(LOCAL_ONLY_PROVIDERS, provider);
+}
 
 export type LocalFindingProvider = Provider | LocalOnlyProvider;
 
@@ -69,6 +115,8 @@ export const EXTERNAL_FINDINGS_PROVIDERS = {
   tenable: "tenable",
   crowdstrike: "crowdstrike",
   tenzai: "tenzai",
+  apiiro: "apiiro",
+  modelscan: "modelscan",
 } as const satisfies Record<string, LocalFindingProvider>;
 
 export type ExternalFindingsReader = keyof typeof EXTERNAL_FINDINGS_PROVIDERS;
@@ -82,9 +130,9 @@ export function requireCloudReader(
 ): asserts options is ExternalFindingsReaderOptions & {
   provider: CloudFindingsReader;
 } {
-  if (Object.hasOwn(LOCAL_ONLY_PROVIDERS, options.provider))
+  if (isLocalOnly(options.provider))
     throw new CodexSecurityError(
-      `${LOCAL_ONLY_PROVIDERS[options.provider as LocalOnlyProvider]} findings require a local import (--to local).`,
+      `${LOCAL_ONLY_PROVIDERS[options.provider].name} findings require a local import (--to local).`,
     );
 }
 
@@ -104,6 +152,19 @@ export interface ExternalFindingsReaderOptions {
 export interface ReadExternalFindings {
   findings: ExternalFindings;
   sourceRepositories?: ExternalSourceRepository[];
+}
+
+/** These readers leave the caller's whole-selection mapping to the importer. */
+export function fileSourceDeclaration(
+  provider: LocalFindingProvider,
+  url: string | undefined,
+  target: ExternalImportTarget,
+): string | undefined {
+  if (
+    url !== undefined &&
+    (provider === "endor" || provider === "github" || provider === "wiz")
+  )
+    return declaredScannerRepositoryUrl(url, provider, target);
 }
 
 /** Repository references retained by a provider's individual finding. */
@@ -146,27 +207,14 @@ export function semgrepSarifRepositories(
     !isRecord(data?.["result"])
   )
     return [];
-  const context = data["runContext"];
-  const references = isRecord(context)
-    ? context["versionControlProvenance"]
-    : undefined;
-  return Array.isArray(references)
-    ? references.flatMap((reference) =>
-        isRecord(reference) &&
-        typeof reference["repositoryUri"] === "string" &&
-        reference["repositoryUri"].trim()
-          ? [
-              {
-                url: reference["repositoryUri"],
-                ...(!partial &&
-                  typeof reference["branch"] === "string" && {
-                    branch: reference["branch"],
-                  }),
-              },
-            ]
-          : [],
-      )
-    : [];
+  const references = asRecord(data["runContext"])?.["versionControlProvenance"];
+  if (!Array.isArray(references)) return [];
+  return references.flatMap((reference) => {
+    if (!isRecord(reference)) return [];
+    const { repositoryUri: url, branch } = reference;
+    if (typeof url !== "string" || !url.trim()) return [];
+    return [!partial && typeof branch === "string" ? { url, branch } : { url }];
+  });
 }
 
 /** A run may name a repository even when it produces no findings. */
@@ -194,27 +242,28 @@ export async function readExternalFindings(
   path: string,
   options: ExternalFindingsReaderOptions,
   target: ExternalImportTarget = "cloud",
-  references: readonly ExternalSourceRepository[] = [],
+  local?: LocalReaderContext,
 ): Promise<ReadExternalFindings> {
-  const { provider } = options;
-  const url = options.sourceRepositoryUrl ?? "";
-  if (provider === "tenable") {
+  const { provider, sourceRepositoryUrl } = options;
+  if (isLocalOnly(provider)) {
     if (target === "cloud") requireCloudReader(options);
-    return { findings: await readTenableFindings(path, url) };
+    const { read } = LOCAL_ONLY_PROVIDERS[provider];
+    return { findings: await read(path, sourceRepositoryUrl, local) };
   }
-  if (provider === "tenzai") {
-    if (target === "cloud") requireCloudReader(options);
-    return { findings: await readTenzaiFindings(path, url) };
-  }
-  if (provider === "crowdstrike") {
-    if (target === "cloud") requireCloudReader(options);
+  if (provider === "crowdstrike")
     return {
       findings: await readCrowdStrikeFindings(
         path,
-        options.sourceRepositoryUrl,
+        sourceRepositoryUrl,
+        target,
       ),
     };
-  }
+  const references = local?.references ?? [];
+  const url = sourceRepositoryUrl ?? "";
+  if (provider === "tenable")
+    return {
+      findings: await readTenableFindings(path, url, references, target),
+    };
   if (provider === "sonar") {
     const findings = await readSonarFindings(path, url, target);
     const binding = findings.report?.["repositoryUrl"];
@@ -230,50 +279,34 @@ export async function readExternalFindings(
         : await readCheckmarxFindings(path, url, target);
     return { findings, sourceRepositories: [{ url }] };
   }
-  if (provider === "snyk") {
-    const input = await readScannerJson(path);
-    const findings = await normalizeSnykFile(input, target, references);
-    return { findings, sourceRepositories: snykFileRepositories(input) };
-  }
   if (provider === "semgrep") {
     const input = await readSemgrepReport(path);
     const findings = normalizeSemgrepFindings(
       input,
       {
-        sourceRepositoryUrl: options.sourceRepositoryUrl,
+        sourceRepositoryUrl,
         sourceRepositories: references,
       },
       target,
     );
-    if (semgrepPlatformReportRepository(findings)) return { findings };
+    if (semgrepPlatformReportScope(findings)?.url) return { findings };
     const sourceRepositories = sarifFileRepositories(input, "Semgrep") ?? [];
-    if (!sourceRepositories.length && options.sourceRepositoryUrl)
-      sourceRepositories.push({ url: options.sourceRepositoryUrl });
+    if (!sourceRepositories.length && sourceRepositoryUrl)
+      sourceRepositories.push({ url: sourceRepositoryUrl });
     return { findings, sourceRepositories };
-  }
-  if (provider === "armorcode") {
-    const input = await readScannerJson(path);
-    return {
-      findings: normalizeArmorCodeFindings(
-        input,
-        target,
-        options.sourceRepositoryUrl,
-      ),
-    };
   }
   if (provider === "github")
     return { findings: await readGitHubFindings(path, target) };
-  if (provider === "wiz") {
-    const wiz = await readWizSelection(path, target);
-    const sourceRepositories = wiz.findings.findings.flatMap((finding) =>
-      localFindingRepositories("wiz", finding),
-    );
-    return {
-      findings: wiz.findings,
-      sourceRepositories: [...wiz.sourceRepositories, ...sourceRepositories],
-    };
-  }
+  if (provider === "wiz") return readWizSelection(path, target);
   const input = await readScannerJson(path);
+  if (provider === "snyk") {
+    const findings = await normalizeSnykFile(input, target, references);
+    return { findings, sourceRepositories: snykFileRepositories(input) };
+  }
+  if (provider === "armorcode")
+    return {
+      findings: normalizeArmorCodeFindings(input, target, sourceRepositoryUrl),
+    };
   if (provider === "trivy")
     return {
       findings: normalizeTrivyFindings(input, target, options.trivyScanRoot),

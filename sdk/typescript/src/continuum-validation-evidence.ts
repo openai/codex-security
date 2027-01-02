@@ -1,5 +1,5 @@
 import { isRecord } from "./record.js";
-import { text } from "./scanner-import.js";
+import { requiredText } from "./scanner-import.js";
 import type { ValidationItemRecord } from "./validation-provider.js";
 
 export type ContinuumObservation = {
@@ -8,25 +8,21 @@ export type ContinuumObservation = {
   issueChanged?: boolean;
 };
 
-// CLI and workbench receive the original record. Keep retry metadata out of
-// the public SDK result, including IDs of skipped evidence for other findings.
+// Keep retry metadata out of the public SDK result, including IDs of skipped
+// evidence for other findings.
 export const continuumObservations = new WeakMap<
   ValidationItemRecord,
   ContinuumObservation
 >();
 
-/** Distinct issue links in destination-first order. */
+/** Keep malformed destinations ahead of old links until the caller validates them. */
 export function linkedIssueIds(finding: Record<string, unknown>) {
   const ids = [
-    text(finding["mergedIntoIssueId"]),
-    text(finding["duplicateOfIssueId"]),
-    text(finding["createdIssueId"]),
+    finding["mergedIntoIssueId"],
+    finding["duplicateOfIssueId"],
+    finding["createdIssueId"],
   ];
-  return [...new Set(ids.filter((id) => id !== null))];
-}
-
-export function linkedIssueId(finding: Record<string, unknown>) {
-  return linkedIssueIds(finding)[0];
+  return [...new Set(ids.filter((id) => id != null))];
 }
 
 export function singleFindingValidationIssue(
@@ -55,6 +51,22 @@ function readVerdict(value: unknown) {
     value === "UNCERTAIN"
   )
     return value;
+}
+
+export function issueEvidenceDescriptor(
+  artifact: Record<string, unknown>,
+  artifactId = requiredText(
+    artifact["artifactId"],
+    "Continuum evidence artifact ID",
+  ),
+) {
+  return {
+    artifactId,
+    artifactType: artifact["artifactType"],
+    ...(artifact["createdAt"] != null && { createdAt: artifact["createdAt"] }),
+    ...(artifact["mediaType"] != null && { mediaType: artifact["mediaType"] }),
+    ...(artifact["producer"] != null && { producer: artifact["producer"] }),
+  };
 }
 
 /** Project a bundle to the finding's result or the issue verdict alone. */
@@ -95,15 +107,7 @@ export function selectFindingValidationArtifact(
   return {
     scope: findingVerdict ? "finding" : "issue",
     artifact: {
-      artifactId: artifactId.trim(),
-      artifactType: artifact["artifactType"],
-      ...(artifact["createdAt"] != null && {
-        createdAt: artifact["createdAt"],
-      }),
-      ...(artifact["mediaType"] != null && {
-        mediaType: artifact["mediaType"],
-      }),
-      ...(artifact["producer"] != null && { producer: artifact["producer"] }),
+      ...issueEvidenceDescriptor(artifact, artifactId.trim()),
       body: {
         validationEvidence: {
           ...(typeof validation["terminalStatus"] === "string" && {

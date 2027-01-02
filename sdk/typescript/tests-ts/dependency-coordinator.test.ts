@@ -1,22 +1,25 @@
 import { expect, test } from "bun:test";
 import { PassThrough, Writable } from "node:stream";
+import { addTokenUsage } from "../src/cost.js";
+import { dependencyTokenUsageSchema } from "../src/validation/reachability.js";
+import type { ScanTokenUsage } from "../src/cost-model.js";
 import {
   createDependencyCoordinatorSession,
+  DependencyCoordinatorRecovery,
   dependencyCoordinatorPermissionsMatch,
-} from "../src/exploitability/analyzers/repository/coordinator.js";
+} from "../src/validation/analyzers/repository/coordinator.js";
 import { readSkillCommandOutput } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
 import {
   createDependencyEvidenceCapture,
   isCommandEvidence,
   type DependencyEvidenceRecord,
-  type Sample,
-} from "../src/exploitability/evidence-sources.js";
-import { createDependencyLinkedResourceCapture } from "../src/exploitability/linked-resources.js";
+} from "../src/validation/evidence-sources.js";
+import { createDependencyLinkedResourceCapture } from "../src/validation/linked-resources.js";
 import {
   evidencePreviews,
   evidencePage,
-} from "../src/exploitability/investigation-session.js";
+} from "../src/validation/investigation-session.js";
 
 const profile = {
   filesystem: { ":root": "read" },
@@ -34,6 +37,7 @@ test("the coordinator collects commands and linked evidence only from its own th
   const commandOutputs: unknown[] = [];
   const errors: string[] = [];
   const usage: unknown[] = [];
+  let usageAtAnswer: number | undefined;
   const original = "frame\n".repeat(12_000) + "last witness";
   const link = {
     type: "resource_link",
@@ -80,19 +84,20 @@ test("the coordinator collects commands and linked evidence only from its own th
         expect(req.params).toMatchObject({
           permissions: "dependency_investigation",
           approvalPolicy: "never",
-          ephemeral: true,
+          ephemeral: false,
         });
         expect(req.params.sandbox).toBeUndefined();
         write({
           id: req.id,
           result: {
-            thread: { id: "root", ephemeral: true },
+            thread: { id: "root", ephemeral: false },
             activePermissionProfile: { id: "dependency_investigation" },
             model: "fixture",
             modelProvider: "fixture",
           },
         });
       } else if (req.method === "turn/start") {
+        expect(req.params.cyberAccessProgram).toBe("daybreakBlue");
         write({ id: req.id, result: { turn: { id: "turn" } } });
         notify("thread/started", {
           thread: { id: "child", parentThreadId: "root" },
@@ -114,10 +119,16 @@ test("the coordinator collects commands and linked evidence only from its own th
         event("other", "sampled");
         event("child", "unselected");
         event("child", "sampled");
-        notify("thread/tokenUsage/updated", {
-          threadId: "child",
-          tokenUsage: { total: { inputTokens: 7, outputTokens: 4 } },
-        });
+        // The final snapshot is stale and must not affect the completed report.
+        for (const [inputTokens, outputTokens] of [
+          [2, 1],
+          [7, 4],
+          [5, 3],
+        ])
+          notify("thread/tokenUsage/updated", {
+            threadId: "child",
+            tokenUsage: { total: { inputTokens, outputTokens } },
+          });
         notify("item/completed", {
           threadId: "root",
           turnId: "turn",
@@ -147,15 +158,19 @@ test("the coordinator collects commands and linked evidence only from its own th
     directory: "/fixture",
     prompt: "Investigate",
     threadSource: "security_validation",
-    cyberAccessProgram: "standard",
+    cyberAccessProgram: "daybreak_blue",
+    async onCoordinatorAnswer() {
+      usageAtAnswer = usage.length;
+      return undefined;
+    },
     linkedEvidence: {
-      async item(event, read, invocation) {
+      async item(event, invocation) {
         const origin = capture(event);
         if (!origin) return;
         if (isCommandEvidence(origin))
           commandOutputs.push(origin.result.output);
         else records.push(origin);
-        await linked(origin, read, invocation);
+        await linked(origin, invocation);
       },
       usage(v) {
         usage.push(v);
@@ -182,9 +197,9 @@ test("the coordinator collects commands and linked evidence only from its own th
     result: { contents: [{ text: original }] },
   });
   expect(JSON.stringify(requests)).not.toContain("last witness");
-  expect(JSON.stringify(evidencePreviews([records[1]!])).length).toBeLessThan(
-    9000,
-  );
+  expect(
+    JSON.stringify(evidencePreviews([records[1]!], () => true)).length,
+  ).toBeLessThan(9000);
   expect(
     evidencePage(records[1]!, {
       id: records[1]!.sha256,
@@ -193,7 +208,11 @@ test("the coordinator collects commands and linked evidence only from its own th
     }).text,
   ).toContain("last witness");
   expect(errors).toEqual([]);
-  expect(usage).toMatchObject([{ input_tokens: 7, output_tokens: 4 }]);
+  expect(usageAtAnswer).toBe(2);
+  expect(usage).toMatchObject([
+    { input_tokens: 2, output_tokens: 1 },
+    { input_tokens: 5, output_tokens: 3 },
+  ]);
 });
 
 test("evidence pages require exact, own JSON paths", () => {
@@ -236,73 +255,100 @@ test("native permission table merging cannot silently widen linked evidence sess
   expect(dependencyCoordinatorPermissionsMatch(config, [])).toBe(false);
 });
 
-test("native sampling rejects tool calls and stale turns, and cancels pending requests", async () => {
-  const sent: Record<string, unknown>[] = [];
-  const abort = new AbortController();
-  let turn = "turn-1";
-  let sample: Sample | undefined;
-  const totals: number[] = [];
-  const session = createDependencyCoordinatorSession(
-    {
-      async item() {},
-      sampler: (fn) => {
-        sample = fn;
-      },
-      signal: abort.signal,
-      usage: (value) => totals.push(value.total_tokens),
-    },
-    (request) => sent.push(request),
-    undefined,
-    () => turn,
-  );
-  session.register("root");
-  const ask = () => sample!("lookup");
-  function reply(text: string | null, sourceTurnId = turn) {
+function replayUsage() {
+  const deltas: ScanTokenUsage[] = [];
+  const recovery = new DependencyCoordinatorRecovery();
+  recovery.sent = true;
+  function connect() {
+    const session = createDependencyCoordinatorSession(
+      { async item() {}, usage: (value) => deltas.push(value) },
+      () => {},
+      recovery,
+    );
+    session.register("root");
+    return session;
+  }
+  let session = connect();
+  function update(
+    inputTokens: number,
+    outputTokens: number,
+    cacheWriteInputTokens?: number,
+    cachedInputTokens = 0,
+  ) {
     session.receive({
-      id: sent.at(-1)!["id"],
-      result: { sourceTurnId, text, inputTokens: 5, outputTokens: 1 },
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "root",
+        tokenUsage: {
+          total: {
+            inputTokens,
+            outputTokens,
+            cacheWriteInputTokens,
+            cachedInputTokens,
+          },
+        },
+      },
     });
   }
 
-  const toolAttempt = ask();
-  expect(sent[0]).toMatchObject({
-    method: "thread/sample",
-    params: {
-      threadId: "root",
-      expectedTurnId: turn,
-      allowInProgressTurn: true,
-      disableMcp: true,
-      prompt: "lookup",
-    },
-  });
-  reply(null);
-  expect(await toolAttempt).toBeUndefined();
-  expect(sent).toHaveLength(1);
+  function reconnect() {
+    session.close();
+    session = connect();
+  }
+  return { deltas, update, reconnect, close: () => session.close() };
+}
 
-  session.receive({
-    method: "turn/completed",
-    params: { threadId: "root", turn: { id: turn } },
-  });
-  const completed = ask();
-  reply("complete");
-  expect(await completed).toBe("complete");
-  expect(totals).toEqual([6, 6]);
-  const wrong = ask();
-  reply("complete", "wrong");
-  expect(await wrong).toBeUndefined();
-  const stale = ask();
-  turn = "turn-2";
-  reply("complete", "turn-1");
-  expect(await stale).toBeUndefined();
+test.each([0, 8])(
+  "coordinator recovery preserves %i measured writes at unchanged totals",
+  (writes) => {
+    const { deltas, update, reconnect, close } = replayUsage();
+    update(15, 4, writes);
+    reconnect();
+    update(15, 4);
+    if (writes > 0) update(15, 4, 5);
+    update(16, 5, writes === 0 ? 1 : writes);
+    close();
+    expect(deltas.map((delta) => delta.total_tokens)).toEqual([19, 2]);
+    expect(deltas[1]?.cache_write_input_tokens).toBe(writes === 0 ? 1 : 0);
+    expect(deltas[1]?.cache_write_input_tokens_reported).not.toBe(false);
+  },
+);
 
-  const pending = ask();
-  const requestId = sent.at(-1)!["id"];
-  abort.abort();
-  expect(await pending).toBeUndefined();
-  expect(sent.at(-1)).toMatchObject({
-    method: "thread/sample/cancel",
-    params: { requestId },
-  });
-  session.close();
-  expect(sample).toBeUndefined();
-});
+test.each([
+  { reads: 0, stale: false, writes: 1 },
+  { reads: 0, stale: true, writes: 0 },
+  { reads: 2, stale: false, writes: 3 },
+])(
+  "coordinator bounds missing writes across reconnects %o",
+  ({ reads, stale, writes }) => {
+    const { deltas, update, reconnect, close } = replayUsage();
+    update(10, 2, 5);
+    update(12, 3, undefined, reads);
+    reconnect();
+    update(12, 3, undefined, reads);
+    if (stale) {
+      update(12, 3, 4, reads);
+      update(13, 3, undefined, reads);
+    }
+    update(15, 4, 8, reads);
+    reconnect();
+    update(15, 4, undefined, reads);
+    update(15, 4, 5, reads);
+    update(16, 5, 8, reads);
+    close();
+    expect(deltas.map((delta) => delta.total_tokens)).toEqual(
+      stale ? [12, 3, 1, 3, 2] : [12, 3, 4, 2],
+    );
+    expect(deltas.map((delta) => delta.cache_write_input_tokens)).toEqual(
+      stale ? [5, 0, 0, 0, 0] : [5, 0, writes, 0],
+    );
+    const total = deltas.reduce(addTokenUsage, undefined);
+    expect(dependencyTokenUsageSchema.parse(total)).toMatchObject({
+      input_tokens: 16,
+      output_tokens: 5,
+      cached_input_tokens: reads,
+      cache_write_input_tokens: 5 + writes,
+      cache_write_input_tokens_reported: false,
+    });
+  },
+);

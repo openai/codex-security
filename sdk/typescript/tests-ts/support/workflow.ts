@@ -8,6 +8,7 @@ export interface WorkflowStep {
   run?: string;
   if?: string;
   shell?: string;
+  "working-directory"?: string;
   env?: Record<string, unknown>;
   "continue-on-error"?: boolean;
 }
@@ -51,11 +52,67 @@ export interface Workflow {
   jobs: Record<string, WorkflowJob>;
 }
 
-export function workflowSource(name: string) {
+function workflowSource(name: string) {
   return readFileSync(
     new URL(`../../../../.github/workflows/${name}.yml`, import.meta.url),
     "utf8",
   );
+}
+
+// These workflow expressions use boolean/string operators shared with JavaScript.
+// Evaluate the YAML itself so routing and check-name regressions are exercised.
+export function expression(
+  source: string,
+  context: Record<string, unknown>,
+): unknown {
+  // The GitHub notation permits a hyphen inside a property name.
+  const body = source
+    .trim()
+    .replace(/^\$\{\{|\}\}$/g, "")
+    .replace(/'[^']*'|\.([\w]+(?:-[\w]+)+)/g, (token, key?: string) =>
+      key ? "['" + key + "']" : token,
+    );
+  return new Function(...Object.keys(context), `return (${body});`)(
+    ...Object.values(context),
+  );
+}
+
+export function interpolate(
+  source: string,
+  context: Record<string, unknown>,
+): string {
+  return source.replace(/\$\{\{(.*?)\}\}/gs, (_, value: string) =>
+    String(expression(value, context) ?? ""),
+  );
+}
+
+export function bindValues(
+  fields: Record<string, unknown> | undefined,
+  context: Record<string, unknown>,
+) {
+  return Object.fromEntries(
+    Object.entries(fields ?? {}).map(([key, value]) => [
+      key,
+      interpolate(String(value), context),
+    ]),
+  );
+}
+
+export function namedStep(steps: WorkflowStep[], stepName: string) {
+  const step = steps.find((step) => step.name === stepName);
+  if (!step) throw new Error("Missing workflow step " + stepName);
+  return step;
+}
+
+export function stepEnabled(
+  step: WorkflowStep,
+  context: unknown,
+  cancelled = false,
+) {
+  return expression(step.if!, {
+    cancelled: () => cancelled,
+    steps: context,
+  });
 }
 
 export function parseWorkflow(source: string) {

@@ -1,14 +1,14 @@
-import { decodeUtf8 } from "./utf8";
-import { readFile, writeFile } from "./helper-files";
+import { writeFileSync } from "node:fs";
+import { manifestIsSealed } from "../sealed-contract";
+import { fsPath, loadScopes, readFile } from "./helper-files";
 import { object, parseJson, stringifyJson } from "./json";
+import { decodeUtf8 } from "./utf8";
 import {
   argumentsFor,
   print,
   reportCommandError,
   worklistPath,
-} from "./rank-worklists";
-
-const read = (path: string) => parseJson(decodeUtf8(readFile(path)));
+} from "./command";
 
 export function bindRepoScopesCommand(
   args: string[],
@@ -19,31 +19,17 @@ export function bindRepoScopesCommand(
     "usage: launch_codex_security_mcp[.cmd] --helper bind-repo-scopes [-h] --scopes-file PATH --manifest PATH";
   try {
     const values = argumentsFor(args, required);
-    if (values.help) {
+    if (!values) {
       print(
         `${usage}\n\nCopy SDK scoped-path targets into the unsealed manifest.\n\noptions:\n  -h, --help  show this help message and exit\n${required.map((name) => `  --${name} PATH`).join("\n")}`,
       );
       return 0;
     }
-    const scopesPath = worklistPath(values["scopes-file"] as string, posixHome);
-    let scopes: unknown;
-    try {
-      scopes = read(scopesPath);
-    } catch {
-      throw new Error(`Unable to read scopes file: ${scopesPath}`);
-    }
-    if (
-      !Array.isArray(scopes) ||
-      scopes.length === 0 ||
-      scopes.some((scope: unknown) => typeof scope !== "string" || !scope)
-    )
-      throw new Error(
-        `Scopes file must contain a non-empty JSON string array: ${scopesPath}`,
-      );
-    const manifestPath = worklistPath(values.manifest as string, posixHome);
+    const scopes = loadScopes(worklistPath(values["scopes-file"]!, posixHome));
+    const manifestPath = worklistPath(values.manifest!, posixHome);
     let manifest: unknown;
     try {
-      manifest = read(manifestPath);
+      manifest = parseJson(decodeUtf8(readFile(manifestPath)));
       if (
         !object(manifest) ||
         !object(manifest.scan) ||
@@ -53,8 +39,12 @@ export function bindRepoScopesCommand(
     } catch {
       throw new Error("Unable to bind requested scopes into the scan contract");
     }
+    if (manifestIsSealed(manifest.scan))
+      throw new Error(
+        "Cannot bind requested scopes to a sealed scan manifest.",
+      );
     manifest.scan.scope.includePaths = scopes;
-    writeFile(manifestPath, [Buffer.from(stringifyJson(manifest) + "\n")]);
+    writeFileSync(fsPath(manifestPath), stringifyJson(manifest) + "\n");
     print(`Bound ${scopes.length} requested scopes into the scan contract`);
     return 0;
   } catch (error) {
