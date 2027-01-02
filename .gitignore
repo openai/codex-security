@@ -1,8 +1,9 @@
 node_modules/
 /reports/
 dist/
-__pycache__/
-.pytest_cache/
+# GitHub Actions executes these checked-in bundles without a build step.
+!/github-action/dist/
+/github-action/build/
 *.egg-info/
 .env
 .DS_Store
@@ -19,8 +20,16 @@ __pycache__/
 # Never publish internal-only plugin data.
 .internal/
 
+# Emitted by the standalone plugin build.
+/plugins/codex-security/mcp/
+
 # Emitted by sdk/typescript's build:ci script.
 /.github/scripts/check_plugin_source_compatibility.mjs
+/.github/scripts/compare_npm_capabilities.mjs
+/.github/scripts/invoice-desk-metrics.mjs
+/.github/scripts/require_native_report.mjs
+/.github/scripts/test_compare_npm_capabilities.mjs
+/.github/scripts/test_require_native_report.mjs
 /.github/scripts/test_check_plugin_source_compatibility.mjs
 
 # Emitted by sdk/typescript's build:examples script.

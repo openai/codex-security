@@ -1,6 +1,6 @@
 # Upstream method
 
-The review method in [unsafe-rust-review.md](unsafe-rust-review.md) comes from [Google's rust-skills repository](https://github.com/google/rust-skills), file [`unsafe_rust_review/SKILL.md`](https://github.com/google/rust-skills/blob/4b4f8b25d19c5ad3ad78b23c4c55ac35adad75a3/unsafe_rust_review/SKILL.md), pinned at commit `4b4f8b25d19c5ad3ad78b23c4c55ac35adad75a3`. It is distributed under the [Apache License 2.0](https://github.com/google/rust-skills/blob/4b4f8b25d19c5ad3ad78b23c4c55ac35adad75a3/LICENSE.md). The plugin ships the shared license text at `mcp/native/licenses/Apache-2.0.txt`.
+The review method in [unsafe-rust-review.md](unsafe-rust-review.md) comes from [Google's rust-skills repository](https://github.com/google/rust-skills), file [`unsafe_rust_review/SKILL.md`](https://github.com/google/rust-skills/blob/4b4f8b25d19c5ad3ad78b23c4c55ac35adad75a3/unsafe_rust_review/SKILL.md), pinned at commit `4b4f8b25d19c5ad3ad78b23c4c55ac35adad75a3`. It is distributed under the [Apache License 2.0](https://github.com/google/rust-skills/blob/4b4f8b25d19c5ad3ad78b23c4c55ac35adad75a3/LICENSE.md). The plugin ships [the license text](LICENSE.txt) with this method.
 
 Original skill SHA-256: `0b2b19fec6f669f7d984518fbf4b7cc194d095aa920459a0ef6e2846e0c91348`.
 

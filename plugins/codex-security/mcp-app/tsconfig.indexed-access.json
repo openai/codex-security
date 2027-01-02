@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true
+  },
+  "include": [
+    "src/workbench/patch-sections.ts",
+    "src/multi-pass",
+    "src/contract-*.ts",
+    "src/finding-detail-schemas.ts"
+  ]
+}

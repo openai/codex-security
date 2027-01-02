@@ -1,10 +1,15 @@
 version: 2
 updates:
   - package-ecosystem: npm
+    labels: [dependencies]
     directories:
+      - /
+      - /github-action
       - /sdk/typescript
+      - /sdk/mutation
+      - /sdk/reports
       - /plugins/codex-security/mcp-app
-      - /plugins/codex-security/skills/triage-finding/evals
+      - /evals/triage-finding
     schedule:
       interval: cron
       cronjob: "0 9 * * *"
@@ -30,6 +35,9 @@ updates:
       third-party:
         patterns:
           - "*"
+        exclude-patterns:
+          - incur
+          - promptfoo
         update-types:
           - minor
           - patch
@@ -38,20 +46,26 @@ updates:
       include: scope
 
   - package-ecosystem: pip
-    directory: /plugins/codex-security
+    directory: /sdk/reports
+    labels: [dependencies]
     schedule:
-      interval: cron
-      cronjob: "0 9 * * *"
+      interval: weekly
     cooldown:
       default-days: 7
-      exclude:
-        - openai
+    groups:
+      diff-cover:
+        patterns: ["*"]
     commit-message:
       prefix: chore
       include: scope
 
   - package-ecosystem: github-actions
-    directory: /
+    labels: [dependencies]
+    directories:
+      - /
+      - "/.github/actions/*"
+      - /examples/github-actions
+      - /github-action/examples
     schedule:
       interval: cron
       cronjob: "0 9 * * *"
@@ -59,5 +73,38 @@ updates:
       default-days: 7
       exclude:
         - "openai/*"
+    groups:
+      setup-node:
+        patterns: [actions/setup-node]
+      action-setup:
+        patterns: [pnpm/action-setup]
+      upload-sarif:
+        patterns: [github/codeql-action/upload-sarif]
+      configure-aws-credentials:
+        patterns: [aws-actions/configure-aws-credentials]
     commit-message:
       prefix: ci
+
+  - package-ecosystem: docker
+    labels: [dependencies]
+    directory: /
+    schedule:
+      interval: cron
+      cronjob: "0 9 * * *"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope
+
+  - package-ecosystem: devcontainers
+    labels: [dependencies]
+    directory: /
+    schedule:
+      interval: cron
+      cronjob: "0 9 * * *"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope

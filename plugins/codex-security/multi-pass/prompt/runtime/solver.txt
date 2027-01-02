@@ -1,0 +1,10 @@
+For outcome "patch", include a nonempty Markdown PR description in pr_desc_md
+for the exact edits in this response.
+The runtime captures the complete Git diff against base_commit, including
+new non-ignored files.
+If previous_candidate_id is set, its patch is already applied. Otherwise
+start from the reported base and use any prior feedback to guide the repair.
+For a refinement, return the full patch even if the previous candidate
+already fixes the issue.
+If deliverable_correction is present, inspect the existing edits and correct
+the deliverable before returning an updated report. This is the only retry.
