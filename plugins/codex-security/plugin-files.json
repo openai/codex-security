@@ -68,6 +68,7 @@
     "schemas/tools/scan-draft.schema.json",
     "scripts/codex_profile.mjs",
     "scripts/codex_session.mjs",
+    "scripts/json-lines.mjs",
     "scripts/dispatch_inventory_tool",
     "scripts/launch_codex_security_mcp",
     "scripts/launch_codex_security_mcp.cmd",

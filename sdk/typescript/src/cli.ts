@@ -64,6 +64,7 @@ import {
   unwrapJsonFence,
 } from "./value.js";
 import { assertUniqueJsonKeys } from "./json-keys.js";
+import { jsonLines } from "./json-lines.js";
 import { contractHelper } from "./bundled-plugin.js";
 import { compareTimestamps } from "./timestamps.js";
 
@@ -111,7 +112,6 @@ import {
   win32,
 } from "node:path";
 import { cwd } from "node:process";
-import { createInterface } from "node:readline";
 import { Readable, Writable as NodeWritable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14905,7 +14905,7 @@ export async function readSkillCommandOutput(
     });
   }
 
-  for await (const line of createInterface({ input: Readable.from(stream) })) {
+  for await (const line of jsonLines(Readable.from(stream))) {
     if (connectionClosed || line.trim().length === 0) continue;
     const value = asRecord(parseJson(() => line));
     if (!value) continue;

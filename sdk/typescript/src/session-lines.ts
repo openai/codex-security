@@ -1,10 +1,10 @@
 import { createReadStream } from "node:fs";
 import { readdir } from "node:fs/promises";
 import zlib from "node:zlib";
-import { createInterface } from "node:readline";
 import { pipeline, type Transform } from "node:stream";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { jsonLines } from "./json-lines.js";
 import { bundledPluginRoot } from "./runtime.js";
 import { parseJson } from "./value.js";
 import { asRecord, nodeErrorCode } from "./record.js";
@@ -48,15 +48,13 @@ export async function* sessionLines(
   const file = createReadStream(path);
   const stream =
     decompressor !== null ? pipeline(file, decompressor, () => {}) : file;
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
   try {
-    yield* lines;
+    yield* jsonLines(stream);
   } catch (error) {
     const decodeError = decompressor?.decodeError;
     if (!damage || !decodeError || error !== decodeError) throw error;
     damage.error ??= decodeError;
   } finally {
-    lines.close();
     stream.destroy();
   }
 }

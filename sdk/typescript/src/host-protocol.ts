@@ -1,7 +1,7 @@
-import { createInterface } from "node:readline";
-import { isErrored, type Readable, Transform, Writable } from "node:stream";
+import { isErrored, type Readable, Writable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { z } from "zod";
+import { jsonLineStream } from "./json-lines.js";
 
 const rpcId = z.union([z.string(), z.int()]);
 const envelope = z.strictObject({ jsonrpc: z.literal("2.0") });
@@ -113,36 +113,9 @@ export async function runHostProtocol(
     complete(2);
     stream?.destroy();
   };
-  // readline alone silently substitutes U+FFFD in request IDs and paths.
-  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  const decode = (chunk?: Buffer) => {
-    try {
-      return decoder.decode(chunk, { stream: chunk !== undefined });
-    } catch {
-      fail(-32700, "Invalid UTF-8.");
-      return "";
-    }
-  };
-  const decoded = new Transform({
-    transform(chunk: Buffer, _encoding, done) {
-      // Deliver each complete record before decoding the next. An invalid
-      // suffix must not discard a receipt that arrived in the same read.
-      let start = 0;
-      for (let i = 0; i < chunk.length; i++) {
-        if (chunk[i] !== 10 && chunk[i] !== 13) continue;
-        this.push(decode(chunk.subarray(start, i + 1)));
-        start = i + 1;
-      }
-      done(null, decode(chunk.subarray(start)));
-    },
-    flush: (done) => done(null, decode()),
-  });
+  // Substituting U+FFFD can change request IDs and paths.
+  const lines = jsonLineStream(input, () => fail(-32700, "Invalid UTF-8."));
   let activeRun: Promise<void> | undefined;
-  const lines = createInterface({
-    input: decoded,
-    crlfDelay: Infinity,
-    terminal: false,
-  });
   const send = async (message: object, onFlushed?: () => void) => {
     // Optional metadata rides the required write. It never opens another
     // process or stream and cannot hold the protocol open at exit.
@@ -232,7 +205,7 @@ export async function runHostProtocol(
   lines.on("error", inputError);
   output.on?.("error", outputError);
   signal?.addEventListener("abort", interrupted, { once: true });
-  lines.on("line", (line) => {
+  lines.on("data", (line: string) => {
     let message: unknown;
     try {
       message = JSON.parse(line);
@@ -348,7 +321,7 @@ export async function runHostProtocol(
     else execution.resolve(reply.data.result);
   });
   if (signal?.aborted) interrupted();
-  else input.pipe(decoded);
+  else input.pipe(lines);
   if (input.readableEnded || input.destroyed) disconnected();
   try {
     const code = await completion;
@@ -366,12 +339,11 @@ export async function runHostProtocol(
     }
     return code;
   } finally {
-    lines.removeAllListeners("line");
+    lines.removeAllListeners("data");
     lines.removeListener("close", disconnected);
     lines.removeListener("error", inputError);
-    lines.close();
-    input.unpipe(decoded);
-    decoded.destroy();
+    input.unpipe(lines);
+    lines.destroy();
     input.pause();
     input.removeListener("error", inputError);
     input.removeListener("close", disconnected);

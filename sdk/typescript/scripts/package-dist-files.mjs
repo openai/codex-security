@@ -249,6 +249,7 @@ const distModules = [
   "installed-metadata",
   "installed-packages",
   "import-scan",
+  "json-lines",
   "knowledge-base",
   "lead-findings",
   "lead-reports",

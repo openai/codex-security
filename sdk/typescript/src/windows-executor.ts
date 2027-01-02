@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { createInterface } from "node:readline";
+import { jsonLines } from "./json-lines.js";
 import type { Readable, Writable } from "node:stream";
 import { withCredentialHomeLock } from "./runtime.js";
 import { logonQuietPeriods, waitForWindowsSetup } from "./windows-sandbox.js";
@@ -126,8 +126,11 @@ export async function relayWindowsExecutor(
     active = undefined;
   }
 
+  // Match readline's async iterator, which paused above 1024 queued lines.
+  // Pausing after just 16 can hide EOF behind one pipe read during a blocked write.
+  const readAhead = 1024 + 1;
   async function requests() {
-    for await (const line of createInterface({ input: client.input })) {
+    for await (const line of jsonLines(client.input, readAhead)) {
       const request: Message = JSON.parse(line);
       observeProcess(request);
       const { id, method } = request;
@@ -156,7 +159,7 @@ export async function relayWindowsExecutor(
   }
 
   async function responses() {
-    for await (const line of createInterface({ input: server.input })) {
+    for await (const line of jsonLines(server.input, readAhead)) {
       const response: Message = JSON.parse(line);
       observeProcess(response);
       if (
@@ -175,9 +178,17 @@ export async function relayWindowsExecutor(
     }
   }
 
-  const streams = [client.input, client.output, server.input, server.output];
+  const inputs = [client.input, server.input];
+  function onClose(this: Readable | Writable) {
+    // At clean EOF, let jsonLines forward buffered messages this turn.
+    // Still interrupt writes if the other side has stopped reading.
+    if (inputs.some((input) => input === this && input.readableEnded))
+      setImmediate(stopped.resolve);
+    else stopped.resolve();
+  }
+  const streams = [...inputs, client.output, server.output];
   for (const stream of streams)
-    stream.on("error", stopped.reject).once("close", stopped.resolve);
+    stream.on("error", stopped.reject).once("close", onClose);
   try {
     await Promise.race([requests(), responses(), stopped.promise]);
   } finally {
@@ -185,7 +196,7 @@ export async function relayWindowsExecutor(
     active?.done();
     await queue.catch(() => {});
     for (const stream of streams)
-      stream.off("error", stopped.reject).off("close", stopped.resolve);
+      stream.off("error", stopped.reject).off("close", onClose);
   }
 }
 

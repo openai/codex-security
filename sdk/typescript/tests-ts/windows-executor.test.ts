@@ -1,15 +1,19 @@
 import { expect, spyOn, test } from "bun:test";
-import { createInterface } from "node:readline";
+import { jsonLines } from "../src/json-lines.js";
 import { PassThrough } from "node:stream";
+import { text } from "node:stream/consumers";
 import * as sandbox from "../src/windows-sandbox.js";
 import { relayWindowsExecutor } from "../src/windows-executor.js";
 import { withCredentialHomeLock } from "../src/runtime.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
+function pipes() {
+  return { input: new PassThrough(), output: new PassThrough() };
+}
+
 function peer() {
-  const input = new PassThrough();
-  const output = new PassThrough();
-  const lines = createInterface({ input: output })[Symbol.asyncIterator]();
+  const { input, output } = pipes();
+  const lines = jsonLines(output)[Symbol.asyncIterator]();
   return {
     input,
     output,
@@ -42,10 +46,11 @@ test("Windows executors share native startup across clients without waiting for 
 
     // Neither a server callback with the same ID nor an unrelated reply
     // acknowledges the launch. Full-duplex traffic must still flow.
-    const callback = '{"id":1,"method":"networkPolicy/decide","params":{}}';
+    const callback =
+      '{"id":1,"method":"networkPolicy/decide","params":{"text":"one\u2028two"}}';
     first.send(callback);
     expect(await a.read()).toBe(callback);
-    const answer = '{"id":1,"result":{}}';
+    const answer = '{"id":1,"result":{"text":"one\u2029two"}}';
     a.send(answer);
     expect(await first.read()).toBe(answer);
     const read =
@@ -82,6 +87,40 @@ test("Windows executors share native startup across clients without waiting for 
     second.input.end();
   }
   await withCredentialHomeLock(home.path, async () => {});
+});
+
+test.each(["client", "server"] as const)(
+  "forwards buffered Windows executor messages at %s EOF",
+  async (side) => {
+    await using home = await scopedTemporaryDirectory("windows-exec-");
+    const client = pipes();
+    const server = pipes();
+    const [sender, receiver] =
+      side === "client" ? [client, server] : [server, client];
+    const running = relayWindowsExecutor(home.path, client, server);
+    const messages = '{"id":1,"result":{}}\n{"id":2,"result":{"text":"last"}}';
+    sender.input.end(messages);
+    await running;
+    receiver.input.end();
+    expect(await text(receiver.output.end())).toBe(messages + "\n");
+  },
+);
+
+test("Windows executor input EOF interrupts a blocked write", async () => {
+  await using home = await scopedTemporaryDirectory("windows-exec-");
+  const client = pipes();
+  const server = {
+    input: new PassThrough(),
+    output: new PassThrough({ highWaterMark: 1 }),
+  };
+  const running = relayWindowsExecutor(home.path, client, server);
+  // A full pipe read can pause the input before its final chunk and EOF.
+  const message = '{"id":1,"method":"process/read"}'.padEnd(2047) + "\n";
+  client.input.write(message.repeat(32));
+  client.input.end("{}\n");
+  await running;
+  server.input.end();
+  expect(await text(server.output.end())).toBe(message);
 });
 
 test("Windows logon lock is released if the executor disconnects during a blocked write", async () => {
