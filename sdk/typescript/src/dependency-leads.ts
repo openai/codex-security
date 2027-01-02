@@ -156,16 +156,8 @@ async function* fetchAdvisories(
   }
 }
 
-type ResolvedPackage = InstalledPackage & { source: string };
-
-export interface DependencyAlert<T extends InstalledPackage = ResolvedPackage> {
-  ruleId: string;
-  ids: string[];
-  versions: string[];
-  copies: T[];
-  message: { text: string };
-  properties: { package: string; advisories: unknown[] };
-}
+type Matches = Awaited<ReturnType<typeof matchDependencies>>;
+export type DependencyAlert = ReturnType<Matches["alerts"]>[number];
 
 interface MatchedAdvisory {
   key: string;
@@ -274,7 +266,7 @@ export async function matchDependencies(
 function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
   advisories: MatchedAdvisory[],
   select: (pin: InstalledPackage) => T | undefined,
-): DependencyAlert<T>[] {
+) {
   const resolved = [];
   for (const { key, record, entries } of advisories) {
     const affected = [];

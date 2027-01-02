@@ -1,3 +1,5 @@
+import type { SeverityLevel } from "./models.js";
+
 export const ARTIFACT_EXPORT_FILENAMES = {
   csv: "findings.csv",
   html: "findings.html",
@@ -8,6 +10,17 @@ export const ARTIFACT_EXPORT_FILENAMES = {
 } as const;
 export type ExportFormat = keyof typeof ARTIFACT_EXPORT_FILENAMES;
 export type ExportArtifactKind = "findings" | "threat-model";
+
+export const sarifSeverity: Record<
+  SeverityLevel,
+  { level: string; score: number }
+> = {
+  critical: { level: "error", score: 9.5 },
+  high: { level: "error", score: 8 },
+  medium: { level: "warning", score: 5 },
+  low: { level: "note", score: 2 },
+  informational: { level: "note", score: 0 },
+};
 
 type JsonValue =
   string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };

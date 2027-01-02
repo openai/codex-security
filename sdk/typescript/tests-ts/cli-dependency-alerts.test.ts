@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { main } from "../src/cli.js";
 import { installedPackages } from "../src/installed-packages.js";
 import { MAX_ZIP_ENTRY_SIZE } from "../src/runtime.js";
+import { readScanLeadInputs } from "../src/scan-leads.js";
 import { dependencies } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
@@ -344,4 +345,74 @@ test("dependency alerts reports an OSV outage instead of an empty report", async
   expect(await runCli(["dependency", "alerts"], deps)).toBe(2);
   expect(stdout.text()).toBe("");
   expect(stderr.text()).toContain("OSV advisories for npm (HTTP 503)");
+});
+
+test("dependency SARIF ranks aliases per result and shares the highest score per rule", async () => {
+  await using tmp = await scopedTemporaryDirectory("dependency-sarif-");
+  const shared = "CVE-2099-7777";
+  const advisories = [
+    ["GHSA-a", "alpha", undefined, shared],
+    ["GHSA-b", "beta", "LOW", shared],
+    ["GHSA-c", "beta", "critical", shared],
+    ["GHSA-d", "low", "LOW"],
+    ["GHSA-e", "moderate", "MODERATE"],
+    ["GHSA-f", "medium", "MEDIUM"],
+    ["GHSA-g", "unknown", "UNRECOGNIZED"],
+    ["GHSA-h", "low", "LOW", shared],
+  ] as const;
+  const version = "1.0.0";
+  await writeJson(join(tmp.path, "package-lock.json"), {
+    packages: Object.fromEntries(
+      advisories.map(([, name]) => [`node_modules/${name}`, { version }]),
+    ),
+  });
+  const records = advisories.map(([id, name, severity, ...aliases]) => ({
+    id,
+    aliases,
+    affected: [
+      {
+        package: { name, ecosystem: "npm" },
+        versions: [version],
+        ...(severity && { database_specific: { severity } }),
+      },
+    ],
+  }));
+  const deps = dependencies({ currentDirectory: tmp.path });
+  deps.requestLeadData = async () => osvArchive(...records);
+  const { runCli, stdout, stderr } = createCliTest(main);
+  expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
+  const { results, tool } = JSON.parse(stdout.text()).runs[0];
+  expect(tool.driver.rules).toHaveLength(5);
+  const rankings = [];
+  for (const { ruleId, ruleIndex, level, properties } of results) {
+    const rule = tool.driver.rules[ruleIndex];
+    expect(rule.id).toBe(ruleId);
+    expect(rule.fullDescription.text).toContain(ruleId);
+    expect(rule.help.text).toContain(ruleId);
+    rankings.push([
+      properties.package,
+      ruleId,
+      level,
+      rule.properties["security-severity"],
+    ]);
+    if (properties.package === "npm:beta")
+      expect(properties.advisories).toMatchObject([
+        { id: "GHSA-b", affected: [{ severity: "LOW" }] },
+        { id: "GHSA-c", affected: [{ severity: "CRITICAL" }] },
+      ]);
+  }
+  expect(rankings.sort()).toEqual([
+    ["npm:alpha", shared, "warning", "9.5"],
+    ["npm:beta", shared, "error", "9.5"],
+    ["npm:low", shared, "note", "9.5"],
+    ["npm:low", "GHSA-d", "note", "2"],
+    ["npm:medium", "GHSA-f", "warning", "5"],
+    ["npm:moderate", "GHSA-e", "warning", "5"],
+    ["npm:unknown", "GHSA-g", "warning", undefined],
+  ]);
+
+  const file = join(tmp.path, "alerts.sarif");
+  await writeFile(file, stdout.text());
+  const { inputs } = await readScanLeadInputs([file], tmp.path);
+  expect(inputs[0]?.alerts).toBe(7);
 });

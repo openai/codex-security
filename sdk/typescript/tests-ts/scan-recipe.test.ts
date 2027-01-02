@@ -553,10 +553,15 @@ function mixedSarif(run = semgrepSarif().runs[0]!) {
 }
 
 function dependencyAlert(scan: Launch) {
-  const { results } = scan
+  const { results, tool } = scan
     .leads!.reports.flatMap((report) => report.runs)
     .find((run) => run.tool.driver.name === "OSV");
   expect(results).toHaveLength(1);
+  expect(results[0].level).toBe("error");
+  expect(tool.driver.rules[results[0].ruleIndex]).toMatchObject({
+    id: results[0].ruleId,
+    properties: { "security-severity": "8" },
+  });
   return results[0].properties;
 }
 
