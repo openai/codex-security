@@ -89,15 +89,12 @@ export interface ScopeResult {
 }
 
 // Additional text leads can arrive incrementally, but never introduce hops.
-export type PublishDiscovery = (hit: TextMatch | DiscoveryOmission) => void;
-export type DiscoverText = (
-  publish: PublishDiscovery,
-) => Promise<Pick<ScopeResult, "complete" | "reason">>;
-export type DeferDiscovery = (work: DiscoverText) => void;
-
+export type DiscoverText = () => Promise<
+  Pick<ScopeResult, "complete" | "reason">
+>;
 export interface Discovery {
-  publish: PublishDiscovery;
-  defer: DeferDiscovery;
+  hits: Pick<ScopeResult, "textMatches" | "omissions">;
+  finish?: DiscoverText;
 }
 
 export interface TraceProvider {

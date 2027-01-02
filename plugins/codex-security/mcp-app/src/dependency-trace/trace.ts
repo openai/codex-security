@@ -1,15 +1,10 @@
 import { availableParallelism } from "node:os";
 import { createTraceCache } from "./cache.ts";
 import { scopeSummary } from "./rule-config.ts";
-import {
-  discoveryPublisher,
-  localProvider,
-  sourceFileScopes,
-} from "./provider.ts";
+import { localProvider, sourceFileScopes } from "./provider.ts";
 import type {
-  DeferDiscovery,
+  Discovery,
   DiscoverText,
-  PublishDiscovery,
   ScopeResult,
   TraceProvider,
   TraceRequest,
@@ -51,8 +46,7 @@ function scopeKey(scope: TraceScope) {
 type Lookup = (
   scope: TraceScope,
   signal: AbortSignal,
-  defer: DeferDiscovery,
-  publish: PublishDiscovery,
+  discovery: Discovery,
 ) => Promise<ScopeResult>;
 
 export async function processTrace(
@@ -116,26 +110,18 @@ export async function processTrace(
   const running = new Set<Promise<void>>();
   async function run(entry: Scheduled, finish?: DiscoverText) {
     const { node } = entry;
-    const publish = discoveryPublisher(node, stopped);
     try {
       if (finish) {
-        const status = await finish(publish);
+        const status = await finish();
         if (!stopped.aborted) {
           node.complete = status.complete;
           node.reason = status.reason;
         }
       } else {
-        let additional: DiscoverText | undefined;
-        const result = await lookup(
-          node.scope,
-          stopped,
-          (work) => {
-            additional = work;
-          },
-          publish,
-        );
+        const discovery: Discovery = { hits: node };
+        const result = await lookup(node.scope, stopped, discovery);
         if (stopped.aborted) return;
-        node.complete = result.complete && !additional;
+        node.complete = result.complete && !discovery.finish;
         node.reason = result.reason;
         node.evidence = result.evidence;
         if (result.ruleExecution) node.ruleExecution = result.ruleExecution;
@@ -143,7 +129,7 @@ export async function processTrace(
         if (result.omissions) node.omissions = result.omissions;
         entry.children = result.next;
         expand(entry);
-        if (additional) deferred.set(entry, additional);
+        if (discovery.finish) deferred.set(entry, discovery.finish);
       }
     } catch (error) {
       if (!stopped.aborted) {
@@ -257,7 +243,7 @@ export function createDependencyTracer(
   const cache = createTraceCache();
   const lifetime = new AbortController();
 
-  const lookup: Lookup = async (scope, signal, defer, publish) => {
+  const lookup: Lookup = async (scope, signal, discovery) => {
     signal.throwIfAborted();
     const fingerprint = () =>
       provider.fingerprint?.(scope, signal).catch(() => undefined);
@@ -269,7 +255,7 @@ export function createDependencyTracer(
       if (cached) return cached;
     }
     signal.throwIfAborted();
-    const result = await provider.run(scope, signal, { publish, defer });
+    const result = await provider.run(scope, signal, discovery);
     if (result.complete && result.fingerprint) {
       signal.throwIfAborted();
       if (result.fingerprint !== (await fingerprint())) {

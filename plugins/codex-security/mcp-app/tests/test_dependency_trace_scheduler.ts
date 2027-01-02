@@ -213,14 +213,16 @@ test("a blocked structural lookup leaves a free worker for supplemental discover
   const started: string[] = [];
   const result = await processTrace(
     { ...request, paths: ["a"] },
-    async ({ path }, signal, defer) => {
+    async ({ path }, signal, discovery) => {
       if (path === "a") {
-        defer(async (publish) => {
+        discovery.finish = async () => {
           started.push("text");
-          publish({ source: "a/requirements/base.txt", text: "sample" });
+          discovery.hits.textMatches = [
+            { source: "a/requirements/base.txt", text: "sample" },
+          ];
           release.resolve();
           return { complete: true };
-        });
+        };
         return finished(file("a/demo.py"));
       }
       started.push("structure");
@@ -242,8 +244,8 @@ test("a slow directory leaves the other worker free for remaining text searches"
   const started: string[] = [];
   const result = await processTrace(
     { ...request, paths: ["a", "b", "c"] },
-    async ({ path }, signal, defer) => {
-      defer(async () => {
+    async ({ path }, signal, discovery) => {
+      discovery.finish = async () => {
         started.push(path ?? "");
         if (path === "a") {
           signal.addEventListener("abort", () => release.resolve(), {
@@ -253,7 +255,7 @@ test("a slow directory leaves the other worker free for remaining text searches"
         }
         if (path === "c") release.resolve();
         return finished();
-      });
+      };
       return finished();
     },
     2,

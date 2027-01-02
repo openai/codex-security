@@ -37,10 +37,7 @@ export async function resolveTrustedExecutable(
     if (directory && isAbsolute(directory) && !protectedPath(directory)) {
       const canonical = await realpath(directory).catch(() => null);
       if (canonical && !protectedPath(canonical)) {
-        const file = join(
-          canonical,
-          process.platform === "win32" ? "rg.exe" : "rg",
-        );
+        const file = join(canonical, "rg");
         ({ executable } = await findExecutable(file, [], protectedPath));
       }
     }

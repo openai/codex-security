@@ -649,16 +649,30 @@ test("discovery preserves valid matches when Git lists a non-UTF-8 path", async 
   if (process.platform !== "darwin")
     for (const dir of [root, join(root, "vendor")])
       await writeFile(rawPath(dir, invalidName), "image_lib");
-  const result = await localProvider(root).run(
-    { kind: "search", package: "image_lib", path: "." },
-    signal,
-  );
+  const provider = localProvider(root);
+  const request = { kind: "search", package: "image_lib", path: "." } as const;
+  const result = await provider.run(request, signal);
   assert.deepEqual(result.textMatches?.map(({ source }) => source).sort(), [
     "vendor/keep.js",
     "visible.js",
   ]);
   assert.equal(result.complete, false);
   assert.match(result.reason ?? "", /UTF-8/u);
+
+  // The replacement is now visible. Its hit must not mask the invalid
+  // index entry even when that entry is absent from the worktree.
+  if (process.platform !== "darwin")
+    for (const dir of [root, join(root, "vendor")])
+      await rm(rawPath(dir, invalidName));
+  await writeFile(join(root, ".gitignore"), "vendor/*\n!vendor/\uFFFD.js\n");
+  const visible = await provider.run(request, signal);
+  assert.deepEqual(visible.textMatches?.map(({ source }) => source).sort(), [
+    "vendor/keep.js",
+    "vendor/\uFFFD.js",
+    "visible.js",
+  ]);
+  assert.equal(visible.complete, false);
+  assert.match(visible.reason ?? "", /UTF-8/u);
 });
 
 test("scoped traces return a nearby declared Backstage component and system", async (t) => {

@@ -21,12 +21,70 @@ const { createDiscoveryScope } = await importSource(
   "src/dependency-trace/discovery-scope.ts",
 );
 const rg = await available("rg");
+const gitAndRg = rg && (await available("git"));
 const signal = new AbortController().signal;
 
 function localProvider(root: string) {
   const provider = createProvider(root);
   after(provider.close);
   return provider;
+}
+
+function manifests(
+  provider: ReturnType<typeof createProvider>,
+  pkg: string,
+  path = ".",
+) {
+  return provider.run({ kind: "manifests", package: pkg, path }, signal);
+}
+
+// Advance only the trace deadline. The selected open or read still runs.
+async function traceUntil(
+  t: TestContext,
+  root: string,
+  pkg: string,
+  expire: (name: string) => "open" | "read" | undefined,
+  production?: boolean,
+) {
+  const checkout = openTraceCheckout(root);
+  const scope =
+    production === undefined
+      ? undefined
+      : await createDiscoveryScope(
+          checkout.root,
+          checkout.readRoot,
+          [],
+          production,
+        );
+  const tracer = createDependencyTracer(
+    root,
+    createProvider(checkout, scope),
+    1,
+  );
+  t.after(() => tracer.close());
+  const budget = 5000;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const openFile = checkout.readRoot.openFile.bind(checkout.readRoot);
+  t.mock.method(checkout.readRoot, "openFile", (name: string) => {
+    const when = expire(name);
+    if (when === "open") t.mock.timers.tick(budget);
+    const handle = openFile(name);
+    if (when === "read" && handle) {
+      const read = handle.read.bind(handle);
+      t.mock.method(handle, "read", (buffer: Buffer) => {
+        const chunk = read(buffer);
+        t.mock.timers.tick(budget);
+        return chunk;
+      });
+    }
+    return handle;
+  });
+  const result = traceResponse(
+    await tracer.trace({ package: pkg, max_hops: 1, time_budget_ms: budget }),
+  );
+  assert.deepEqual(result.coverage.limits, ["time budget"]);
+  assert.equal(result.coverage.complete, false);
+  return result;
 }
 
 test("requirements directories are relative to the checkout, even for nested scopes", async (t) => {
@@ -44,10 +102,7 @@ test("requirements directories are relative to the checkout, even for nested sco
   });
   const provider = localProvider(root);
   for (const path of [".", "app/requirements/extras"]) {
-    const result = await provider.run(
-      { kind: "manifests", package: "image_lib", path },
-      signal,
-    );
+    const result = await manifests(provider, "image_lib", path);
     assert.equal(result.complete, true, result.reason);
     assert.deepEqual(result.textMatches, [
       { source: manifest, text: "image_lib" },
@@ -57,7 +112,7 @@ test("requirements directories are relative to the checkout, even for nested sco
 });
 
 test("an ignored scope inside requirements returns only tracked files in that scope", async (t) => {
-  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  if (!gitAndRg) return t.skip("rg and git required");
   const root = await testDirectories(t).create("trace-ignored-split-");
   const path = "app/requirements/extras";
   const tracked = `${path}/redis.txt`;
@@ -72,17 +127,14 @@ test("an ignored scope inside requirements returns only tracked files in that sc
   fixtureGit(root, ["add", "-f", tracked, sibling]);
   await writeFile(join(root, tracked), "redis==3\n");
 
-  const result = await localProvider(root).run(
-    { kind: "manifests", package: "redis", path },
-    signal,
-  );
+  const result = await manifests(localProvider(root), "redis", path);
   assert.equal(result.complete, true, result.reason);
   assert.deepEqual(result.textMatches, [{ source: tracked, text: "redis" }]);
   assert.deepEqual(result.next, []);
 });
 
 test("Git's case rules apply to both passes in parent and nested searches", async (t) => {
-  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  if (!gitAndRg) return t.skip("rg and git required");
   const root = await testDirectories(t).create("trace-ignore-case-");
   const dir = "app/requirements";
   const tracked = [
@@ -136,16 +188,24 @@ test("Git's case rules apply to both passes in parent and nested searches", asyn
     assert.ok(!ignored.includes(call.arguments[0]), call.arguments[0]);
 });
 
+function registerSubmodule(root: string, name: string) {
+  fixtureGit(join(root, name), [
+    "-c",
+    "commit.gpgSign=false",
+    "commit",
+    "-qm",
+    "Dependency",
+  ]);
+  // Use a real gitlink without cloning or transport.
+  fixtureGit(root, ["submodule", "add", "-q", "./local-repo", name]);
+}
+
 function initSubmodule(root: string, name: string) {
   const sub = join(root, name);
-  const git = (directory: string, ...args: string[]) =>
-    fixtureGit(directory, args);
-  git(sub, "init", "-q");
-  git(sub, "add", "-f", ".");
-  git(sub, "-c", "commit.gpgSign=false", "commit", "-qm", "Dependency");
-  // Use a real gitlink and absorbed gitfile without cloning or transport.
-  git(root, "submodule", "add", "-q", "./local-repo", name);
-  git(root, "submodule", "absorbgitdirs", "--", name);
+  fixtureGit(sub, ["init", "-q"]);
+  fixtureGit(sub, ["add", "-f", "."]);
+  registerSubmodule(root, name);
+  fixtureGit(root, ["submodule", "absorbgitdirs", "--", name]);
 }
 
 async function submoduleFixture(t: TestContext) {
@@ -176,7 +236,7 @@ async function submoduleFixture(t: TestContext) {
 }
 
 test("an embedded checkout and a submodule with separate metadata own their manifests", async (t) => {
-  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  if (!gitAndRg) return t.skip("rg and git required");
   const root = await testDirectories(t).create("trace-embedded-");
   fixtureGit(root, ["init", "-q"]);
   await writeSources(root, {
@@ -199,23 +259,11 @@ test("an embedded checkout and a submodule with separate metadata own their mani
         : []),
     ]);
     fixtureGit(sub, ["add", "-f", "Cargo.lock", "requirements/base.txt"]);
-    if (name === "separate") {
-      fixtureGit(sub, [
-        "-c",
-        "commit.gpgSign=false",
-        "commit",
-        "-qm",
-        "Dependency",
-      ]);
-      fixtureGit(root, ["submodule", "add", "-q", "./local-repo", name]);
-    }
+    if (name === "separate") registerSubmodule(root, name);
   }
   const provider = localProvider(root);
   for (const path of [".", "embedded", "separate"]) {
-    const result = await provider.run(
-      { kind: "manifests", path, package: "codec" },
-      signal,
-    );
+    const result = await manifests(provider, "codec", path);
     assert.equal(result.complete, true, result.reason);
     const expected = path === "." ? ["embedded", "separate"] : [path];
     assert.deepEqual(
@@ -229,21 +277,11 @@ test("an embedded checkout and a submodule with separate metadata own their mani
 });
 
 test("the parent match survives a deadline while checking a submodule", async (t) => {
-  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  if (!gitAndRg) return t.skip("rg and git required");
   const { root, name } = await submoduleFixture(t);
-  const checkout = openTraceCheckout(root);
-  const tracer = createDependencyTracer(root, createProvider(checkout), 1);
-  t.after(() => tracer.close());
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const openFile = checkout.readRoot.openFile.bind(checkout.readRoot);
-  t.mock.method(checkout.readRoot, "openFile", (path: string) => {
-    if (path === name + "/.git") t.mock.timers.tick(5000);
-    return openFile(path);
-  });
-  const response = traceResponse(
-    await tracer.trace({ package: "codec", max_hops: 1, time_budget_ms: 5000 }),
+  const response = await traceUntil(t, root, "codec", (path) =>
+    path === name + "/.git" ? "open" : undefined,
   );
-  assert.deepEqual(response.coverage.limits, ["time budget"]);
   assert.deepEqual(
     response.textMatches.map((hit) => hit.source),
     ["requirements.txt"],
@@ -251,7 +289,7 @@ test("the parent match survives a deadline while checking a submodule", async (t
 });
 
 test("case-insensitive Git negations restore visible requirements", async (t) => {
-  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  if (!gitAndRg) return t.skip("rg and git required");
   const root = await testDirectories(t).create("trace-negation-");
   fixtureGit(root, ["init", "-q"]);
   fixtureGit(root, ["config", "core.ignorecase", "true"]);
@@ -261,10 +299,7 @@ test("case-insensitive Git negations restore visible requirements", async (t) =>
     "requirements/local.txt": "redis",
     "requirements.txt": "redis",
   });
-  const result = await localProvider(root).run(
-    { kind: "manifests", path: ".", package: "redis" },
-    signal,
-  );
+  const result = await manifests(localProvider(root), "redis");
   assert.equal(result.complete, true, result.reason);
   assert.deepEqual(result.textMatches?.map((hit) => hit.source).sort(), [
     "requirements.txt",
@@ -273,7 +308,7 @@ test("case-insensitive Git negations restore visible requirements", async (t) =>
 });
 
 test("initialized submodules use their own ignores, index and worktree for discovery", async (t) => {
-  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  if (!gitAndRg) return t.skip("rg and git required");
   const { root, name } = await submoduleFixture(t);
   const provider = localProvider(root);
   const launches = t.mock.method(childProcess, "spawn");
@@ -323,7 +358,7 @@ test("initialized submodules use their own ignores, index and worktree for disco
 });
 
 test("a conflicted parent index cannot cause a nested checkout to be searched twice", async (t) => {
-  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  if (!gitAndRg) return t.skip("rg and git required");
   const { root, sub, name } = await submoduleFixture(t);
   const child = join(sub, "nested");
   await writeSources(child, { "Cargo.lock": "nested-codec" });
@@ -364,7 +399,7 @@ test("a conflicted parent index cannot cause a nested checkout to be searched tw
 });
 
 test("a gitfile cannot borrow an ordinary sibling checkout's index", async (t) => {
-  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  if (!gitAndRg) return t.skip("rg and git required");
   const { root, sub, name } = await submoduleFixture(t);
   const sibling = join(root, "ordinary");
   await writeSources(sibling, { "private/dev-requirements.txt": "other" });
@@ -372,16 +407,13 @@ test("a gitfile cannot borrow an ordinary sibling checkout's index", async (t) =
   fixtureGit(sibling, ["add", "."]);
   await rm(join(sub, ".git"));
   await writeFile(join(sub, ".git"), `gitdir: ${join(sibling, ".git")}\n`);
-  const result = await localProvider(root).run(
-    { kind: "manifests", path: name, package: "codec" },
-    signal,
-  );
+  const result = await manifests(localProvider(root), "codec", name);
   assert.equal(result.complete, false);
   assert.deepEqual(result.textMatches ?? [], []);
 });
 
 test("a redirected submodule cannot use a sibling's index to publish ignored files", async (t) => {
-  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  if (!gitAndRg) return t.skip("rg and git required");
   const { root, name, sub } = await submoduleFixture(t);
   const sibling = "components/other";
   const tracked = `${sibling}/private/dev-requirements.txt`;
@@ -411,7 +443,7 @@ test("a redirected submodule cannot use a sibling's index to publish ignored fil
 });
 
 test("an invalid submodule checkout withholds its hits without hiding verified siblings", async (t) => {
-  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  if (!gitAndRg) return t.skip("rg and git required");
   const { root, sub, name } = await submoduleFixture(t);
   const outside = await testDirectories(t).create("trace-outside-");
   fixtureGit(outside, ["init", "-q"]);
@@ -420,10 +452,7 @@ test("an invalid submodule checkout withholds its hits without hiding verified s
   await writeFile(join(sub, ".git"), `gitdir: ${join(outside, ".git")}\n`);
   const provider = localProvider(root);
   for (const path of [".", name]) {
-    const result = await provider.run(
-      { kind: "manifests", path, package: "codec" },
-      signal,
-    );
+    const result = await manifests(provider, "codec", path);
     assert.equal(result.complete, false);
     assert.match(result.reason ?? "", /submodule/i);
     assert.deepEqual(
@@ -463,7 +492,7 @@ async function withUnreadableFile(
 }
 
 test("a gitlink ignore warning retains verified matches in the parent and submodule", async (t) => {
-  if (!rg || !(await available("git")) || process.geteuid?.() === 0)
+  if (!gitAndRg || process.geteuid?.() === 0)
     return t.skip("requires ripgrep, git and an unprivileged user");
   const { root, sub, name } = await submoduleFixture(t);
   await writeFile(join(root, "requirements.txt"), "parent-codec");
@@ -477,10 +506,7 @@ test("a gitlink ignore warning retains verified matches in the parent and submod
         ["parent-codec", "requirements.txt"],
         ["child-codec", `${name}/Cargo.lock`],
       ]) {
-        const result = await provider.run(
-          { kind: "manifests", package: pkg, path: "." },
-          signal,
-        );
+        const result = await manifests(provider, pkg);
         assert.equal(result.complete, false);
         assert.match(result.reason ?? "", /\.gitignore/);
         assert.deepEqual(result.textMatches, [{ source, text: pkg }]);
@@ -490,7 +516,7 @@ test("a gitlink ignore warning retains verified matches in the parent and submod
 });
 
 test("Git ignore read warnings leave scoped discovery incomplete and withhold unchecked hits", async (t) => {
-  if (!rg || !(await available("git")) || process.geteuid?.() === 0)
+  if (!gitAndRg || process.geteuid?.() === 0)
     return t.skip("requires ripgrep, git and an unprivileged user");
   const root = await testDirectories(t).create("trace-ignore-read-");
   const tracked = "app/requirements/base.txt";
@@ -528,7 +554,7 @@ test("Git ignore read warnings leave scoped discovery incomplete and withhold un
 });
 
 test("an ignore read failure in the split pass retains verified primary matches", async (t) => {
-  if (!rg || !(await available("git")) || process.geteuid?.() === 0)
+  if (!gitAndRg || process.geteuid?.() === 0)
     return t.skip("requires ripgrep, git and an unprivileged user");
   const root = await testDirectories(t).create("trace-split-ignore-");
   fixtureGit(root, ["init", "-q"]);
@@ -596,7 +622,7 @@ test("unreadable text files affect coverage only for eligible manifests", async 
 });
 
 test("tracked requirements.txt survives a deadline during the first structural lookup", async (t) => {
-  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  if (!gitAndRg) return t.skip("rg and git required");
   const root = await testDirectories(t).create("trace-tracked-");
   await writeSources(root, {
     ".gitignore": "/requirements.txt\n",
@@ -606,23 +632,9 @@ test("tracked requirements.txt survives a deadline during the first structural l
   });
   fixtureGit(root, ["init", "-q"]);
   fixtureGit(root, ["add", "-f", "requirements.txt"]);
-  const checkout = openTraceCheckout(root);
-  const tracer = createDependencyTracer(root, createProvider(checkout), 1);
-  t.after(() => tracer.close());
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const openFile = checkout.readRoot.openFile.bind(checkout.readRoot);
-  t.mock.method(checkout.readRoot, "openFile", (name: string) => {
-    if (name === "package.json") t.mock.timers.tick(5000);
-    return openFile(name);
-  });
-  const result = traceResponse(
-    await tracer.trace({
-      package: "sample",
-      max_hops: 1,
-      time_budget_ms: 5000,
-    }),
+  const result = await traceUntil(t, root, "sample", (name) =>
+    name === "package.json" ? "open" : undefined,
   );
-  assert.deepEqual(result.coverage.limits, ["time budget"]);
   assert.deepEqual(result.textMatches.map(({ source }) => source).sort(), [
     "package.json",
     "requirements.txt",
@@ -631,7 +643,7 @@ test("tracked requirements.txt survives a deadline during the first structural l
 
 for (const production of [false, true]) {
   test(`primary deadline retains verified ${production ? "omissions" : "matches"} from tracked requirements`, async (t) => {
-    if (!rg || !(await available("git"))) return t.skip("rg and git required");
+    if (!gitAndRg) return t.skip("rg and git required");
     const root = await testDirectories(t).create("trace-primary-");
     const prefix = production ? "docs/" : "";
     const a = prefix + "dev-requirements-a.txt";
@@ -645,42 +657,13 @@ for (const production of [false, true]) {
     });
     fixtureGit(root, ["init", "-q"]);
     fixtureGit(root, ["add", "-f", a, b]);
-    const checkout = openTraceCheckout(root);
-    const scope = await createDiscoveryScope(
+    const result = await traceUntil(
+      t,
       root,
-      checkout.readRoot,
-      [],
+      "sample",
+      (name) => (name === b ? "read" : undefined),
       production,
     );
-    const tracer = createDependencyTracer(
-      root,
-      createProvider(checkout, scope),
-      1,
-    );
-    t.after(() => tracer.close());
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const openFile = checkout.readRoot.openFile.bind(checkout.readRoot);
-    t.mock.method(checkout.readRoot, "openFile", (name: string) => {
-      const handle = openFile(name);
-      if (name === b && handle) {
-        const read = handle.read.bind(handle);
-        t.mock.method(handle, "read", (buffer: Buffer) => {
-          const chunk = read(buffer);
-          t.mock.timers.tick(5000);
-          return chunk;
-        });
-      }
-      return handle;
-    });
-    const result = traceResponse(
-      await tracer.trace({
-        package: "sample",
-        max_hops: 1,
-        time_budget_ms: 5000,
-      }),
-    );
-    assert.deepEqual(result.coverage.limits, ["time budget"]);
-    assert.equal(result.coverage.complete, false);
     assert.deepEqual(result.coverage.searched_paths, []);
     assert.deepEqual(
       result.textMatches.map(({ source }) => source).sort(),
@@ -696,7 +679,7 @@ for (const production of [false, true]) {
 }
 
 test("bundled ripgrep cannot bypass an ignored directory when Git is unavailable", async (t) => {
-  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  if (!gitAndRg) return t.skip("rg and git required");
   const root = await testDirectories(t).create("trace-bundled-git-");
   const tool = await resolveTrustedExecutable("rg", process.env, root);
   assert.ok(tool);
@@ -740,16 +723,13 @@ test("bundled ripgrep cannot bypass an ignored directory when Git is unavailable
 });
 
 test("a failed git check-ignore stops scoped discovery", async (t) => {
-  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  if (!gitAndRg) return t.skip("rg and git required");
   const root = await testDirectories(t).create("trace-broken-git-");
   await writeSources(root, {
     ".git": "gitdir: missing\n",
     "app/package.json": '{"dependencies":{"image_lib":"1"}}',
   });
-  const result = await localProvider(root).run(
-    { kind: "manifests", package: "image_lib", path: "app" },
-    signal,
-  );
+  const result = await manifests(localProvider(root), "image_lib", "app");
   assert.equal(result.complete, false);
   assert.deepEqual(result.textMatches ?? [], []);
   assert.deepEqual(result.next, []);
@@ -778,10 +758,7 @@ test("a requirements read error preserves matches in the same and later batches"
     }
     return handle;
   });
-  const result = await provider.run(
-    { kind: "manifests", package: "image_lib", path: "." },
-    signal,
-  );
+  const result = await manifests(provider, "image_lib");
   assert.equal(result.complete, false);
   assert.match(result.reason ?? "", /Input\/output error/);
   assert.deepEqual(
@@ -844,35 +821,18 @@ for (const production of [false, true]) {
       "docs/requirements/one.txt": "image_lib",
       "docs/requirements/two.txt": "image_lib",
     });
-    const checkout = openTraceCheckout(root);
-    const filter = production
-      ? await createDiscoveryScope(checkout.root, checkout.readRoot, [], true)
-      : undefined;
-    const tracer = createDependencyTracer(
-      root,
-      createProvider(checkout, filter),
-      1,
-    );
-    t.after(() => tracer.close());
     let first: string | undefined;
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const openFile = checkout.readRoot.openFile.bind(checkout.readRoot);
-    t.mock.method(checkout.readRoot, "openFile", (name: string) => {
-      if (name.startsWith("docs/requirements/")) {
-        if (first) t.mock.timers.tick(5000);
-        else first = name;
-      }
-      return openFile(name);
-    });
-    const response = traceResponse(
-      await tracer.trace({
-        package: "image_lib",
-        max_hops: 1,
-        time_budget_ms: 5000,
-      }),
+    const response = await traceUntil(
+      t,
+      root,
+      "image_lib",
+      (name) => {
+        if (!name.startsWith("docs/requirements/")) return;
+        if (first) return "open";
+        first = name;
+      },
+      production ? true : undefined,
     );
-    assert.equal(response.coverage.complete, false);
-    assert.deepEqual(response.coverage.limits, ["time budget"]);
     assert.deepEqual(response.coverage.searched_paths, []);
     assert.ok(first);
     assert.deepEqual(response.textMatches.map((hit) => hit.source).sort(), [
