@@ -1609,9 +1609,21 @@ dependencies:
       "version",
     );
   }
-  await verify(`${deployed} with Maven:test:fixture-parser@1.0.0`, {
+  const maven = {
     scope: { ...f.scope, ecosystem: "Maven", component: "test:fixture-parser" },
-  });
+    evidence: copyEvidence("gradle.lockfile", 1),
+  };
+  await verify(`${deployed} with Maven:test:fixture-parser@1.0.0`, maven);
+  const project = `${deployed} with test:fixture-parser -> project :fixture-parser`;
+  const locked = { ...maven, version: "4.0.8" };
+  await verify(project, locked);
+  await verify(
+    `${deployed} with test:fixture-parser -> other:parser:2.0.0`,
+    locked,
+  );
+  await expect(
+    verify(project, { ...maven, version: "project" }),
+  ).rejects.toThrow("version");
   // Fields inside a coordinate cannot establish another package's version.
   for (const [path, endLine, component, version] of [
     ["maven-tree.txt", 3, "fixture-parser:jar", "4.2.3"],

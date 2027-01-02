@@ -319,7 +319,7 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
       const unresolved = String.raw`(?:->[ \t]+\S+[ \t]+)?(?:\(n\)|FAILED\b)`;
       const gradle = new RegExp(
         String.raw`(${coordinate})(?::(?:\{[^{}\n]*\}|[^\s:{}]*))?[ \t]+` +
-          String.raw`(?:(${unresolved})|->[ \t]+(?:${name.source}:)?)`,
+          String.raw`(?:${unresolved}|->[ \t]+(project[ \t]+:\S*|\S+))`,
         "gu",
       );
       // Maven prints type[:classifier]:version:scope. Managed ranges before
@@ -330,7 +330,12 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
         "gu",
       );
       quote = quote
-        .replace(gradle, (_, id, failed) => (failed ? "" : `${id}:`))
+        .replace(gradle, (_, id, selected) => {
+          if (!selected) return "";
+          // Only a bare version belongs to the requested coordinate.
+          // A substituted project or module carries its own name.
+          return selected.includes(":") ? selected : `${id}:${selected}`;
+        })
         .replace(
           maven,
           (_, id, version, selected) => `${id}:${selected ?? version}`,
