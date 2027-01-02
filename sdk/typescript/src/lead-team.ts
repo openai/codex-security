@@ -71,19 +71,25 @@ export async function startLeadTeam(
   });
 
   // Accepted findings that the saved draft does not contain yet.
-  let unsaved: DraftFinding[] = [];
+  let unsaved: LeadDraft["submission"];
   function onAccepted(findings: DraftFinding[]) {
-    unsaved = findings;
+    unsaved = { findings };
   }
-  async function append(...args: Parameters<typeof appendLeadFindings>) {
-    const saved = await appendLeadFindings(...args);
-    if (saved) unsaved = [];
+  async function append(
+    ...[draft, leads, compare]: Parameters<typeof appendLeadFindings>
+  ) {
+    const saved = await appendLeadFindings(
+      { ...draft, submission: unsaved },
+      leads,
+      compare,
+    );
+    if (saved) unsaved = undefined;
     return saved;
   }
   // Saving starts no model turn, so only exact duplicates are merged and no
   // chain review runs.
   async function saveStopped(draft: LeadDraft) {
-    if (!unsaved.length) return;
+    if (!unsaved?.findings.length) return;
     const reason = "The scan stopped before the lead review finished.";
     await append(
       {
@@ -92,7 +98,7 @@ export async function startLeadTeam(
         warn,
         leadReview: { ...outcome, status: "incomplete", reason },
       },
-      unsaved,
+      unsaved.findings,
     );
   }
 

@@ -167,6 +167,8 @@ export interface LeadDraft {
   standalone?: boolean;
   /** The scan is stopping. Its draft can be partial or missing. */
   stopped?: boolean;
+  /** Accepted leads and the combined findings sent to the workbench. */
+  submission?: { findings: DraftFinding[]; attempted?: ParsedFinding[] };
   customValidation?: boolean;
   forChainReview?: boolean;
   leadReview?: {
@@ -328,6 +330,14 @@ export async function appendLeadFindings(
   validateDraft(helper, scanId, draft);
   const { scan } = draft.manifest;
   const standard = draft.findings.findings;
+  // A committed comparison can have folded a lead into another finding.
+  // Replaying just the exact matches would add that lead a second time.
+  if (
+    options.stopped &&
+    options.submission?.attempted &&
+    canonicalJson(standard) === canonicalJson(options.submission.attempted)
+  )
+    return standard;
 
   let standardInScope = standard;
   if (leads.length || (options.forChainReview && standard.length)) {
@@ -405,6 +415,8 @@ export async function appendLeadFindings(
     };
   }
   helper.parseCanonicalScanDraft({ scanId, ...draft });
+  if (options.submission)
+    options.submission.attempted = draft.findings.findings;
   if (!(await writeDraft(options, expectedDraftDigest, draft))) return false;
   return [...standardInScope, ...additions];
 }

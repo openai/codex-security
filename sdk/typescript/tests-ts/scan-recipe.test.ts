@@ -736,8 +736,8 @@ async function scanBanner({
     fixture: Awaited<ReturnType<typeof bannerFixture>>,
   ) => Promise<unknown>;
   maxCostUsd?: number;
-  /** Cancel during this turn, after the last submission. */
-  stop?: "standard" | "chain";
+  /** Cancel after submission or before the final write is acknowledged. */
+  stop?: "standard" | "chain" | "chain-write";
   /** Whether Standard's saved draft is complete. */
   complete?: boolean;
 } = {}) {
@@ -793,9 +793,18 @@ async function scanBanner({
     environment,
     now: () => clock,
     prepareRuntime: async () => runtime,
-    runWorkbench: (options, args, input) => {
+    runWorkbench: async (options, args, input) => {
       options.signal?.throwIfAborted();
-      return workbench(args, input);
+      const result = await workbench(args, input);
+      if (
+        stop === "chain-write" &&
+        args[0] === "write-scan-draft" &&
+        turns.includes("comparison")
+      ) {
+        controller.abort();
+        options.signal?.throwIfAborted();
+      }
+      return result;
     },
     requestLeadData: async () => osvArchive(codecAdvisory),
     createCodex: ({ env, configOverrides }) => {
@@ -818,9 +827,20 @@ async function scanBanner({
         return codexWithStream(async () => {
           turns.push("comparison");
           async function* decision() {
+            const matches =
+              stop === "chain-write"
+                ? [
+                    {
+                      beforeOccurrenceIds: ["standard-1"],
+                      afterOccurrenceIds: ["lead-0"],
+                      confidence: "high",
+                      reason: "Same file overwrite and fix.",
+                    },
+                  ]
+                : [];
             yield completedMessage(
-              "distinct",
-              JSON.stringify({ matches: [], uncertain: [], related: [] }),
+              "comparison",
+              JSON.stringify({ matches, uncertain: [], related: [] }),
             );
           }
           return finish("comparison", decision());
@@ -955,6 +975,19 @@ test("a one-worker scan charges for chain review and its duplicate check", async
   });
   expect(turns).toEqual(["dependency", "chain", "comparison"]);
   expect(cost).toMatchObject({ inputTokens: 50, outputTokens: 15 });
+});
+
+test("canceling after a draft commit keeps a matched chain only once", async () => {
+  const { findings, turns, status, chain } = await scanBanner({
+    stop: "chain-write",
+    chain: (submit, { execution }) => submit(execution),
+  });
+  expect(status).toBe("canceled");
+  expect(turns).toEqual(["dependency", "chain", "comparison"]);
+  expect(findings[1]!.provenance["corroboratingLeads"]).toMatchObject([
+    { chainDescription: chain.chainDescription },
+  ]);
+  expect(findings).toHaveLength(2);
 });
 
 const dependency = ["dependency"];
