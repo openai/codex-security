@@ -24,7 +24,8 @@ const prose = (value: string) =>
       /`[^`]+`|(?::\/\/|www\.|(?<=^|[\s`])[^\s`]+@)(?:\\.|[^\s`]|`[^\s`]+`)*|\\.|[\p{L}\p{N}]_+(?=[\p{L}\p{N}])|_/giu,
       (token) => (token === "_" ? "\\_" : token),
     )
-    .replace(/^([#>+-]+)(?=\s)/u, "\\$1");
+    .replace(/^([#>+-]+)(?=\s)/u, "\\$1")
+    .replace(/^(\d{1,9})([.)])(?=\s|$)/u, "$1\\$2");
 function code(value: string) {
   if (!value) return '`""`';
   const line = value.replace(/[\r\n]+/gu, " ");
