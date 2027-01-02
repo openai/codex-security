@@ -70,6 +70,7 @@ test("npm and pnpm require the npmmirror CDN host and the locked release", () =>
     ["codec", `${cdn}/${tarball}`, true],
     ["@lib/codec", `${cdn}/@lib/${tarball}?cache=1`, true],
     ["@lib/codec", `${cdn}/%40lib/${tarball}`, true],
+    ["codec", `${cdn}/codec/1.0.0/codec%2D1.0.0.tgz`, true],
     ["fork", `${cdn}/${tarball}`, false],
     ["codec", `${cdn}/codec/2.0.0/codec-2.0.0.tgz`, false],
     ["codec", `https://example.org/packages/${tarball}`, false],
@@ -253,10 +254,16 @@ test.each(["codec", "@lib/codec"])(
   '${name}@5.0.0': {resolution: {tarball: '${name}/download/${name}-5.0.0.tgz'}}
   '${name}@6.0.0': {resolution: {tarball: '${encoded}/download/${encoded}-6.0.0.tgz?cache=0'}}
   '${name}@7.0.0': {resolution: {tarball: '${name}/download/${name}-6.0.0.tgz'}}
+  '${name}@8.0.0': {resolution: {tarball: '${name}/%2D/codec-8.0.0.tgz'}}
 `;
-    checkPnpmReleases(lock, name, ["1.0.0", "4.0.0+build", "5.0.0", "6.0.0"], {
-      unverifiedPnpmRegistry: true,
-    });
+    checkPnpmReleases(
+      lock,
+      name,
+      ["1.0.0", "4.0.0+build", "5.0.0", "6.0.0", "8.0.0"],
+      {
+        unverifiedPnpmRegistry: true,
+      },
+    );
   },
 );
 
@@ -373,6 +380,12 @@ snapshots:
 test("absolute registry tarballs must name the locked release", () => {
   for (const [name, path, matches] of [
     ["codec", "codec/-/codec-1.0.0.tgz", true],
+    ["codec", "codec/%2D/codec-1.0.0.tgz", true],
+    ["codec", "%63odec/-/codec-1.0.0.tgz", true],
+    ["@lib/codec", "%%34%30lib/codec/-/codec-1.0.0.tgz", false],
+    ["@lib/codec", "@lib%%32fcodec/-/codec-1.0.0.tgz", false],
+    ["codec", "codec%2F-%2Fcodec-1.0.0.tgz", false],
+    ["codec", "codec/%252D/codec-1.0.0.tgz", false],
     ["codec", "repository/npm-all/codec/-/codec-1.0.0.tgz", true],
     ["@lib/codec", "mirror/@lib/codec/-/codec-1.0.0.tgz", true],
     ["@lib/codec", "%40lib/codec/-/@lib/codec-1.0.0.tgz", true],
