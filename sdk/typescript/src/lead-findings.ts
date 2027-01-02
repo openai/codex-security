@@ -41,7 +41,7 @@ function duplicateKey({
 
 // Give even a single site the same ID it would get alongside siblings. A
 // positional suffix can transfer an earlier dismissal to the surviving site.
-function siteInstance(finding: ParsedFinding) {
+export function siteInstance(finding: ParsedFinding) {
   return "site-" + hash("sha256", duplicateKey(finding)).slice(0, 24);
 }
 
@@ -53,7 +53,7 @@ function identifySite(reviews: DraftFinding[]): DraftFinding {
     identity: { ...finding.identity, instance: siteInstance(finding) },
     provenance: {
       ...provenance,
-      preservedIdentity: identity,
+      preservedIdentity: provenance["preservedIdentity"] ?? identity,
       originalSeverity: provenance["originalSeverity"] ?? finding.severity,
     },
   };
@@ -258,6 +258,28 @@ async function readDraft(
   if (scan["reviewState"]) digest.update("coverage.json", undefined);
   const expectedDraftDigest = digest.finish();
   return { draft: { manifest, findings, reviewState }, expectedDraftDigest };
+}
+
+// Read the interrupted batch before Standard can replace the active draft.
+// Earlier reviews and exact matches have no pending comparison.
+export async function pendingLeadFindings(options: LeadDraft) {
+  const helper = await contractHelper();
+  const saved = await readDraft({ ...options, mode: "checkpoint" }, helper);
+  if (!saved || saved.initial) return [];
+  const { draft } = saved;
+  validateDraft(helper, options.scanId, draft);
+  const extensions = asRecord(draft.manifest.scan["extensions"]);
+  const review = asRecord(extensions?.["leadReview"]);
+  const pending = review?.["pendingComparison"];
+  if (review?.["status"] !== "incomplete" || !isArray(pending)) return [];
+  const sites = new Set(pending);
+  return draft.findings.findings.filter(
+    (row): row is DraftFinding =>
+      !!row.provenance["lead"] &&
+      !!row.identity?.instance &&
+      sites.has(row.identity.instance) &&
+      row.identity.instance === siteInstance(row),
+  );
 }
 
 async function writeDraft(

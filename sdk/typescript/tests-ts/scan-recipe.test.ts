@@ -774,6 +774,23 @@ async function saveStandard(
   await workbench(workbenchArgs("write-scan-draft", { scanId, draftPath }));
 }
 
+async function* comparison(match?: string) {
+  const matches = match
+    ? [
+        {
+          beforeOccurrenceIds: [match],
+          afterOccurrenceIds: ["lead-0"],
+          confidence: "high",
+          reason: "Same upload path and fix.",
+        },
+      ]
+    : [];
+  yield completedMessage(
+    "comparison",
+    JSON.stringify({ matches, uncertain: [], related: [] }),
+  );
+}
+
 async function scanBanner({
   withSarif = true,
   expireBefore,
@@ -873,24 +890,10 @@ async function scanBanner({
       if (!env!["CODEX_SECURITY_REPOSITORY"])
         return codexWithStream(async () => {
           turns.push("comparison");
-          async function* decision() {
-            const matches =
-              stop === "chain-write"
-                ? [
-                    {
-                      beforeOccurrenceIds: ["standard-1"],
-                      afterOccurrenceIds: ["lead-0"],
-                      confidence: "high",
-                      reason: "Same file overwrite and fix.",
-                    },
-                  ]
-                : [];
-            yield completedMessage(
-              "comparison",
-              JSON.stringify({ matches, uncertain: [], related: [] }),
-            );
-          }
-          return finish("comparison", decision());
+          return finish(
+            "comparison",
+            comparison(stop === "chain-write" ? "standard-1" : undefined),
+          );
         });
       if (!call)
         return codexWithStream(async (prompt: string) => {
@@ -1098,26 +1101,34 @@ test.each([
   },
 );
 
-for (const kind of ["SARIF", "dependency", "matching dependency"])
+for (const kind of [
+  "SARIF",
+  "dependency",
+  "matching dependency",
+  "overlapping dependency",
+  "overlapping dependency with new SARIF",
+])
   test(`resuming a disconnected ${kind} review keeps accepted evidence once`, async () => {
     const mixed = kind !== "SARIF";
-    const matched = kind === "matching dependency";
+    const extra = kind === "overlapping dependency with new SARIF";
+    const overlap = kind === "overlapping dependency" || extra;
+    const matched = kind === "matching dependency" || overlap;
     const { root, repository, home, scanDir, environment } =
       await directories();
     const workbench = workbenchCommand(environment);
-    const { ordinary, overwrite } = await bannerFixture(repository, false);
-    const inputs = mixed
-      ? ["--include-dependencies"]
-      : ["--leads", await writeExampleSarif(root)];
-    const lead = mixed
-      ? overwrite
-      : {
-          report: "report.sarif",
-          run: 0,
-          result: 0,
-          ruleId: "example.synthetic-rule",
-          finding: ordinary,
-        };
+    const { ordinary, overwrite } = await bannerFixture(repository, extra);
+    const inputs = mixed ? ["--include-dependencies"] : [];
+    if (!mixed || extra) inputs.push("--leads", await writeExampleSarif(root));
+    const alert = {
+      report: "report.sarif",
+      run: 0,
+      result: 0,
+      ruleId: "example.synthetic-rule",
+      finding: ordinary,
+    };
+    const lead = mixed ? overwrite : alert;
+    const replay = extra ? [alert] : [];
+    let comparisons = 0;
     const runtime = await leadRuntime(home);
     let resumeScanId: string | undefined;
     let finishing = false;
@@ -1125,6 +1136,12 @@ for (const kind of ["SARIF", "dependency", "matching dependency"])
     const createCodex: ConstructorParameters<
       typeof TestClient
     >[1]["createCodex"] = ({ env, configOverrides }) => {
+      if (!env!["CODEX_SECURITY_REPOSITORY"]) {
+        comparisons++;
+        return codexWithStream(async () => ({
+          events: completedEvents("comparison", comparison("standard-0")),
+        }));
+      }
       const call = toolServer(configOverrides!);
       const work = env!["CODEX_SECURITY_SCAN_DIR"]!;
       const index = env!["CODEX_SECURITY_LEAD_INDEX"];
@@ -1141,9 +1158,10 @@ for (const kind of ["SARIF", "dependency", "matching dependency"])
       async function runStreamed() {
         if (call) {
           const submission = call("submit_lead_findings", {
-            findings: finishing ? [] : [lead],
+            findings: finishing ? replay : [lead],
           });
-          if (finishing) await submission;
+          if (finishing)
+            expect(await submission).toEqual({ accepted: replay.length });
           else await submission.then(() => reviewed.resolve(), reviewed.reject);
           if (mixed) return { events: completedEvents("inventory") };
         }
@@ -1161,7 +1179,13 @@ for (const kind of ["SARIF", "dependency", "matching dependency"])
               threatModel: { summary: "Members upload archives." },
             },
             matched
-              ? { ...overwrite.finding, severity: { level: "low" } }
+              ? {
+                  ...overwrite.finding,
+                  ...(overlap && {
+                    identity: { anchor: "standard-upload-guard" },
+                  }),
+                  severity: { level: "low" },
+                }
               : ordinary,
           );
         }
@@ -1179,7 +1203,14 @@ for (const kind of ["SARIF", "dependency", "matching dependency"])
         };
       }
       return {
-        ...codexWithStream(runStreamed),
+        ...codexWithStream(
+          mixed && call
+            ? async () => {
+                await call("submit_lead_findings", { findings: [] });
+                return { events: completedEvents("chain") };
+              }
+            : runStreamed,
+        ),
         resumeThread: (id) => ({ id, runStreamed }),
       };
     };
@@ -1227,7 +1258,7 @@ for (const kind of ["SARIF", "dependency", "matching dependency"])
       identity ??= saved.identity;
       expect(saved.identity).toEqual(identity);
     }
-    // The final reviewer has nothing to add.
+    // The final reviewer omits the accepted lead, even with a new alert.
     finishing = true;
     await run();
     const result = await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
@@ -1236,9 +1267,17 @@ for (const kind of ["SARIF", "dependency", "matching dependency"])
     expect(result.manifest.scan["extensions"]).toMatchObject({
       leadReview: { status: "completed" },
     });
+    expect(comparisons).toBe(overlap ? 1 : 0);
     expect(result.findings.findings).toHaveLength(
-      kind === "dependency" ? 2 : 1,
+      kind === "dependency" || extra ? 2 : 1,
     );
+    if (extra)
+      expect(result.findings.findings).toContainEqual(
+        expect.objectContaining({
+          title: ordinary["title"],
+          codeEvidence: ordinary.codeEvidence,
+        }),
+      );
     const kept = result.findings.findings.find(
       (row) => row.title === lead.finding["title"],
     )!;

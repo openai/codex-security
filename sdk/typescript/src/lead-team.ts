@@ -7,6 +7,8 @@ import type { DependencyResolution } from "./dependency-tools.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import {
   appendLeadFindings,
+  pendingLeadFindings,
+  siteInstance,
   summarizePriorFindings,
   type LeadDraft,
   type DraftFinding,
@@ -26,6 +28,7 @@ type LeadTurn =
 export interface LeadSession extends Omit<DependencyResolution, "run"> {
   pluginRoot: string;
   draft: LeadDraft;
+  resuming: boolean;
   context(): string;
   includePaths: readonly string[];
   features: unknown;
@@ -44,6 +47,7 @@ export async function startLeadTeam(
     features,
     warn,
     draft,
+    resuming,
     pluginRoot,
     ...resolution
   }: LeadSession,
@@ -70,12 +74,21 @@ export async function startLeadTeam(
       run({ kind: "inventory" }, prompt, [...overrides, cap(1)], signal),
   });
 
+  const mixed = leads.recipe.leadSources.includes("dependencies");
+
   // Receipt of a nonempty batch promises a durable checkpoint, even if
   // the process exits before this reviewer finishes its turn.
   async function checkpoint(findings: DraftFinding[]) {
     if (!findings.length) return;
     const reason = "The scan stopped before the lead review finished.";
-    const leadReview = { ...outcome, status: "incomplete" as const, reason };
+    const leadReview = {
+      ...outcome,
+      status: "incomplete" as const,
+      reason,
+      pendingComparison: mixed
+        ? [...new Set(findings.map(siteInstance))]
+        : undefined,
+    };
     const saved = await appendLeadFindings(
       { ...draft, mode: "checkpoint", leadReview },
       findings,
@@ -83,7 +96,7 @@ export async function startLeadTeam(
     if (!saved) throw new Error("Could not checkpoint lead findings. Retry.");
   }
 
-  if (!leads.recipe.leadSources.includes("dependencies")) {
+  if (!mixed) {
     if (!staged)
       throw new ConfigurationError(
         "No active leads in the supplied SARIF reports.",
@@ -122,6 +135,7 @@ export async function startLeadTeam(
     };
   }
 
+  const unresolved = resuming ? await pendingLeadFindings(draft) : [];
   const cancel = new AbortController();
   const reviewSignal = AbortSignal.any([signal, cancel.signal]);
   let standardFinished = false;
@@ -202,6 +216,7 @@ export async function startLeadTeam(
       run: (prompt, overrides, signal) =>
         run({ kind }, prompt, [...overrides, cap(limit)], signal),
       signal: reviewSignal,
+      unresolved: prior ? undefined : unresolved,
       checkpoint,
     });
   }

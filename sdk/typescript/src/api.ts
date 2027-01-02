@@ -3936,6 +3936,7 @@ export class CodexSecurity {
         };
 
         leadTeam = await startLeadTeam(leads, reports, {
+          resuming: options.resumeScanId !== undefined,
           pluginRoot: shellPluginRoot,
           draft: {
             scanDir,

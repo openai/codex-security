@@ -111,6 +111,7 @@ interface Review {
   excludePaths: readonly string[];
   context: string;
   kind: "standalone" | "review" | "chain";
+  unresolved?: DraftFinding[];
   checkpoint?(findings: DraftFinding[]): Promise<void>;
 }
 
@@ -238,8 +239,9 @@ export async function prepareLeadReview(review: Review) {
         throw new Error("Lead findings already accepted.");
       saving = true;
       try {
-        await review.checkpoint?.(checked);
-        findings = checked;
+        const batch = review.unresolved?.concat(checked) ?? checked;
+        await review.checkpoint?.(batch);
+        findings = batch;
       } finally {
         saving = false;
       }
