@@ -80,6 +80,7 @@ const listScans = "list_codex_security_scans";
 const listFindings = "list_codex_security_findings";
 const listGlobalFindings = "list_codex_security_global_findings";
 const listRepositories = "list_codex_security_repositories";
+const guidance = "get_codex_security_model_guidance";
 const daybreak = "get_codex_security_daybreak_access";
 const owner = { "openai/threadId": "fixture-thread" };
 const other = { "openai/threadId": "other" };
@@ -324,6 +325,7 @@ test("the managed launcher exposes the intended stdio catalog without a system r
   const roles = {
     model: [
       daybreak,
+      guidance,
       getContext,
       requestInput,
       startPromptOnly,
@@ -485,6 +487,7 @@ test("the managed launcher exposes the intended stdio catalog without a system r
     listGlobalFindings,
     listRepositories,
     requestInput,
+    guidance,
     daybreak,
   ])
     assert.equal(tool(name).annotations.readOnlyHint, true, name);
@@ -550,6 +553,35 @@ test("the managed launcher exposes the intended stdio catalog without a system r
   assert.match(description(failScan), /unrecoverable/);
   assert.match(description(failScan), /use cancel_codex_security_scan/i);
 });
+test("scan guidance uses the current turn and needs no scan or picker", async (t) => {
+  const { connect } = await fixture(t);
+  const { call } = await connect();
+  for (const [model, reasoning_effort, warning, question] of [
+    ["provider/cyber-preview", "high", true, true],
+    ["example-cyber", "xhigh", true, false],
+    ["scan-current", "medium", false, true],
+    ["astra-cyber-preview", "xhigh", false, false],
+    ["scan-current", "ultra", false, false],
+    [undefined, undefined, false, false],
+  ] as const) {
+    const response = await call(
+      guidance,
+      {},
+      {
+        "x-codex-turn-metadata": { model, reasoning_effort },
+      },
+    );
+    const text = response.content[0].text;
+    assert.equal(text.includes("dynamic exploitation"), warning);
+    assert.equal(text.includes("blocking input form"), question);
+    assert.equal(text.includes("if your model supports it"), question);
+    assert.equal(
+      text.includes("continue without requesting input"),
+      warning && !question,
+    );
+  }
+});
+
 test("Daybreak access is derived only from the current host request", async (t) => {
   const { connect } = await fixture(t);
   const { call, reject } = await connect();

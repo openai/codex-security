@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { jsonLineInputSource } from "./support/json-line-input-source.ts";
 import { jsonLines, readJson, readJsonLines } from "./support/json.ts";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
@@ -38,6 +39,7 @@ const {
   readDeepScanRuntimeConfig,
   readDeepScanParentTurn,
   prepareCliDeepScanSession,
+  withPreflightClient,
 } = await importSource("src/deep-scan/permission-profile-preflight.ts");
 
 const expectedProfile = {
@@ -58,6 +60,110 @@ const rawOverrides = [
 const unsupportedConfiguration = (error: Error) =>
   error?.name === "Error" &&
   error.message.includes("with this Codex configuration");
+
+test("scan model advice uses the ChatGPT picker without starting a turn", async () => {
+  const { scanModelCatalog } = await importSource("src/model-guidance.ts");
+  const first = {
+    id: "old",
+    model: "old",
+    hidden: true,
+    upgrade: "new",
+    supportedReasoningEfforts: [],
+  };
+  const second = {
+    ...first,
+    id: "new",
+    model: "new",
+    hidden: false,
+    upgrade: null,
+  };
+  const pages = [{ data: [first], nextCursor: "more" }, { data: [second] }];
+  for (const scenario of [
+    { pages, streamResponses: true },
+    { accountResult: { account: { type: "apiKey" } } },
+    {
+      configResult: {
+        config: {
+          profile: "local",
+          profiles: { local: { model_provider: "other" } },
+        },
+      },
+    },
+    {
+      configResult: { config: { model_catalog_json: "/fixture/models.json" } },
+    },
+    {
+      methodErrors: { "model/list": { code: -32601, message: "Unavailable" } },
+    },
+  ]) {
+    await withFakeCodex(
+      {
+        accountResult: { account: { type: "chatgpt" } },
+        configResult: { config: {} },
+        ...scenario,
+      },
+      async ({ codexPath, cwd, callsPath, children }) => {
+        const previous = process.env.CODEX_CLI_PATH;
+        process.env.CODEX_CLI_PATH = codexPath;
+        try {
+          const result = await scanModelCatalog({
+            signal: new AbortController().signal,
+            _meta: {
+              "codex/sandbox-state-meta": {
+                sandboxCwd: pathToFileURL(cwd).href,
+              },
+            },
+          });
+          assert.deepEqual(
+            result,
+            scenario.pages ? [first, second] : undefined,
+          );
+          const calls = await readJsonLines(callsPath);
+          const methods = ["initialize", "initialized", "account/read"];
+          if (!scenario.accountResult) methods.push("config/read");
+          if (!scenario.accountResult && !scenario.configResult)
+            methods.push("model/list");
+          if (scenario.pages) {
+            methods.push("model/list");
+            assert.deepEqual(calls.at(-1).params, {
+              includeHidden: true,
+              cursor: "more",
+            });
+          }
+          assert.deepEqual(
+            calls.map((call) => call.method),
+            methods,
+          );
+          assert.ok(
+            children[0].exitCode !== null || children[0].signalCode !== null,
+          );
+        } finally {
+          if (previous === undefined) delete process.env.CODEX_CLI_PATH;
+          else process.env.CODEX_CLI_PATH = previous;
+        }
+      },
+    );
+  }
+});
+
+test("a catalog EOF rejects the pending read even when the process stays alive", async () => {
+  await withFakeCodex({ eof: true }, async ({ codexPath, cwd }) => {
+    await assert.rejects(
+      withPreflightClient(
+        {
+          codexPath,
+          cwd,
+          configOverrides: [],
+          context: "scan-catalog",
+          signal: AbortSignal.timeout(5000),
+        },
+        (client: { request(method: string): Promise<unknown> }) =>
+          client.request("model/list"),
+      ),
+      /could not exchange app-server JSON-RPC/,
+    );
+  });
+});
 
 test(async function testAllowedProfileAcrossPaginatedStream() {
   const codexHome = "/fixture/canonical-codex-home";
@@ -1051,6 +1157,7 @@ async function withFakeCodex(
       ) {
         return originalSpawn(command, args, options);
       }
+      assert.equal(options.windowsHide, true);
       // Reuse the protocol script without replacing or normalizing the executable.
       const child = originalSpawn(
         command,
@@ -1177,6 +1284,14 @@ function handle(message) {
     send(message.id, scenario.configResult);
     return;
   }
+  if (message.method === "model/list") {
+    if (scenario.eof) {
+      process.stdout.end();
+      return;
+    }
+    send(message.id, scenario.pages[catalogIndex++]);
+    return;
+  }
   if (message.method === "permissionProfile/list") {
     send(message.id, scenario.catalogResults?.[catalogIndex++] ?? { data: [], nextCursor: null });
     return;
@@ -1200,7 +1315,7 @@ function send(id, result, error) {
     // Exercise blank lines, ignored notifications/requests, CRLF framing,
     // coalesced messages, and a UTF-8 character split across writes.
     const notification = { jsonrpc: "2.0", method: "fixture/notice", params: { message: "☃" } };
-    const request = { jsonrpc: "2.0", id: "server-request", method: "fixture/request" };
+    const request = { jsonrpc: "2.0", id, method: "fixture/request" };
     const output = Buffer.from("\\r\\n" + JSON.stringify(notification) + "\\r\\n"
       + JSON.stringify(request) + "\\r\\n" + JSON.stringify(message) + "\\r\\n");
     const split = output.indexOf(Buffer.from("☃")) + 1;

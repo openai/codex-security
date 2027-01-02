@@ -1,3 +1,4 @@
+import { scanModelCatalog, scanModelGuidance } from "./src/model-guidance.js";
 import * as lists from "./src/workbench/collection-filters.js";
 import type { WorkbenchFields } from "./src/workbench-arguments.js";
 import type {
@@ -520,6 +521,26 @@ export function createCodexSecurityServer(): McpServer {
         clientSurface,
       });
       return { content: [{ type: "text", text }] };
+    },
+  );
+  server.registerTool(
+    "get_codex_security_model_guidance",
+    {
+      title: "Get Codex Security Model Guidance",
+      description:
+        "Read scan settings and the Codex model catalog once before a top-level scan, unless the launcher already handled model guidance. For a new desktop scan in chat, present any actionable suggestion in one blocking input form before creating the scan. This result does not change settings or deliver the guidance to the user.",
+      inputSchema: z.strictObject({}),
+      annotations: { ...readingAnnotations, openWorldHint: true },
+      _meta: modelTools.meta(),
+    },
+    async (_input, extra) => {
+      const settings = codexModelSettingsFromExtra(extra);
+      const catalog = settings.model
+        ? await scanModelCatalog(extra)
+        : undefined;
+      return {
+        content: [{ type: "text", text: scanModelGuidance(settings, catalog) }],
+      };
     },
   );
   server.registerTool(

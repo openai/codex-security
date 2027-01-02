@@ -9,6 +9,8 @@ The host runs Standard audits and merges their findings. Workers in the same sca
 
 If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
 
+Before starting a top-level scan, follow [scan model guidance](../../references/model-guidance.md) once.
+
 Use the host-supplied scan runtime instructions for startup, progress, checkpoint storage and completion. For a native invocation, resolve the `deep-scan` topic as described in `../../references/skill-runtime.md` before reviewing source. Preserve authoritative ownership throughout the scan.
 
 1. Preserve the exact authorized target, scope and user context. Follow `../../references/scan-prologue.md` for source access and recovery. `max_discovery_runs` counts each Standard scan, including failures and parallel scans. On resume, exclude runs interrupted by coordinator shutdown.

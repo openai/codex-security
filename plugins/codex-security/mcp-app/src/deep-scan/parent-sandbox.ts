@@ -126,7 +126,7 @@ export function resolveDeepWorkerParentSandbox(
   };
 }
 
-function trustedSandboxState(extra: unknown): Record<string, unknown> {
+export function trustedSandboxState(extra: unknown): Record<string, unknown> {
   const request = record(extra);
   const direct = record(request?._meta)?.[CODEX_SANDBOX_STATE_META_CAPABILITY];
   const requestInfo = record(request?.requestInfo);

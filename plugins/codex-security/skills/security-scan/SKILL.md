@@ -9,6 +9,8 @@ Find vulnerabilities an attacker could actually exploit. Start from code that ac
 
 If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
 
+Before starting a top-level scan, follow [scan model guidance](../../references/model-guidance.md) once.
+
 Use [the core audit](../../references/core-scan.md) for the independent baseline, focused investigations, and validation. Give reviewers the authorized source and security context. Keep scan administration in the parent. Report findings with source lines and concrete impact. Record what you reviewed and what remains uncertain.
 
 ## Run the audit
