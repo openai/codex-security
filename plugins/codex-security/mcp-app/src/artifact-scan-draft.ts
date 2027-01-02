@@ -301,6 +301,9 @@ export type ArchivedDraft = NamedDraft & { source: string };
 const findingIdentitySchema = draftDefinitions.identity;
 const findingProvenanceSchema = draftDefinitions.finding.shape.provenance;
 
+export const splitFindingAdvice =
+  "Keep one finding unchanged per group. On the first correction, give each distinct sibling a new identity.instance and copy all its saved versions directly into provenance.previousFindings, omitting nested previousFindings. For a final draft, submit the correction with complete: true. If a checkpoint already saved that sibling under both identities, report the conflict instead.";
+
 /** Stage a parent draft, then publish it under the workbench completion lock. */
 export async function recordCodexSecurityScanDraftViaWorkbench(
   context: ArtifactContext,
@@ -360,7 +363,8 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
     // Coordinator publication also carries retained historical payloads.
     if (finalDeepDraft && publication === undefined)
       requireFiniteNumbers({ ...parsed, findings: scopedFindings });
-    const findings = buildFindings(scopedFindings, context.mode);
+    const conflicts: string[] = [];
+    const findings = buildFindings(scopedFindings, context.mode, conflicts);
     const reviewState = buildCoverage(
       context,
       mode,
@@ -397,7 +401,7 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
       ? { ...reconciled, findings: scopedFindings }
       : parsed;
     const expectedDigest = preserved.previousDigest;
-    let documentWarnings: string[] | undefined;
+    const warnings = preserved.warnings ?? [];
     const checkpointPath = await artifactDestination(
       context,
       ["drafts", `${randomUUID()}.checkpoint.json`],
@@ -430,14 +434,12 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
       });
       const publish = async () => {
         const result = await runWorkbench(arguments_);
-        return Array.isArray(result?.warnings)
-          ? result.warnings.filter(
-              (warning): warning is string => typeof warning === "string",
-            )
-          : undefined;
+        if (!Array.isArray(result?.warnings)) return;
+        for (const warning of result.warnings)
+          if (typeof warning === "string") warnings.push(warning);
       };
       try {
-        documentWarnings = await publish();
+        await publish();
       } catch (error) {
         const accepted =
           context.mode === "deep" && publication !== undefined
@@ -457,7 +459,7 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
           )
         ) {
           signal?.throwIfAborted();
-          documentWarnings = await publish();
+          await publish();
         } else {
           if (!workbenchScanDraftConflict(error)) throw error;
           signal?.throwIfAborted();
@@ -473,23 +475,23 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
           .catch(() => {}),
       ]);
     }
-    const references =
-      context.mode === "standard"
-        ? await sourceReferenceWarnings(
-            context.repoRoot,
-            parsed.findings,
-            findingScope,
-          )
-        : [];
+    if (context.mode === "standard") {
+      const references = await sourceReferenceWarnings(
+        context.repoRoot,
+        parsed.findings,
+        findingScope,
+      );
+      for (const reference of references) warnings.push(reference);
+    }
+    if (conflicts.length)
+      warnings.push(
+        `findings.json: Cannot complete while these rows share a ruleId and identity (${conflicts.join(", ")}). ${splitFindingAdvice}`,
+      );
     const result = draftResult(
       reconciled.scanId,
       findings.length,
       reviewState,
-      [
-        ...(preserved.warnings ?? []),
-        ...(documentWarnings ?? []),
-        ...references,
-      ],
+      warnings,
     );
     // A late progress save may leave an accepted final intact or reopen it.
     if (context.mode === "standard")
@@ -3884,6 +3886,7 @@ function buildScope(
 export function buildFindings<Row extends JsonObject>(
   findings: Row[],
   mode?: string,
+  conflicts?: string[],
 ) {
   const counts = new Map<string, number>();
   const anchors = findings.map((finding, index) => {
@@ -3928,11 +3931,12 @@ export function buildFindings<Row extends JsonObject>(
   });
   const suffixes = new Map<string, number>();
   return identified.map((finding, index) => {
-    if (
-      owners.get(keys[index]) === index ||
-      (mode !== "deep" && authored(index))
-    )
+    const owner = owners.get(keys[index]);
+    if (owner === index) return finding;
+    if (mode !== "deep" && authored(index)) {
+      conflicts?.push(`findings[${owner}] and findings[${index}]`);
       return finding;
+    }
     const { identity } = finding;
     const base = `${identity.instance ?? "saved"}`;
     const distinct = { ...finding, identity: { ...identity, instance: base } };

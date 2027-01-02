@@ -5,6 +5,7 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import {
   findingsWithinScope,
   parseCurrentFindings,
+  splitFindingAdvice,
 } from "./artifact-scan-draft";
 import {
   canonicalManifestBytes,
@@ -280,7 +281,7 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
       );
       if (seen.has(finding.occurrenceId))
         throw new SealedContractError(
-          `findings[${index}]: Duplicate occurrence identity; use identity.instance to split siblings.`,
+          `findings[${index}]: Duplicate occurrence identity. ${splitFindingAdvice}`,
         );
       seen.add(finding.occurrenceId);
       normalizeFindingLines(finding);

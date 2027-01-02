@@ -555,6 +555,37 @@ test("no checkpoint or canonical artifact becomes visible before the workbench a
   assert.deepEqual(await snapshotFiles(f.root), []);
 });
 
+for (const mode of ["standard", "diff"] as const) {
+  test(`${mode}: splitting saved findings preserves both revisions of the sibling`, async (t) => {
+    const f = await fixture(t, mode);
+    const first = { ...finding, identity: independent.identity };
+    const revised = { ...independent, summary: "Updated evidence." };
+    const receipt = await f.writeFindings([first, independent]);
+    assert.match(
+      (receipt.warnings ?? []).join(),
+      /findings\[0\] and findings\[1\].*identity\.instance.*provenance\.previousFindings/,
+    );
+
+    const split = {
+      ...revised,
+      identity: { ...revised.identity, instance: "restore" },
+      provenance: {
+        ...revised.provenance,
+        previousFindings: [independent, revised],
+      },
+    };
+    await f.writeFindings([first, revised], { complete: true });
+    // A progress save cannot replace a final draft with no pending work.
+    const late = await f.writeFindings([first, split]);
+    assert.match(late.warnings.join(), /complete: true/);
+    const repaired = await f.writeFindings([first, split], { complete: true });
+    assert.doesNotMatch((repaired.warnings ?? []).join(), /identity\.instance/);
+    const { findings } = await readJson(f.findingsPath);
+    assert.equal(findings.length, 2);
+    assert.partialDeepStrictEqual(findings, [first, split]);
+  });
+}
+
 const conflict = Object.assign(new Error("Conflict"), {
   stderr: "scan_draft_conflict",
 });
@@ -1101,7 +1132,12 @@ for (const layout of ["standard", "deep"] as const) {
             undefined,
           ]
         : Array(8).fill(undefined);
-    await f.writeFindings(findings, { complete: true });
+    const receipt = await f.writeFindings(findings, { complete: true });
+    const warnings = (receipt.warnings ?? []).join();
+    assert.equal(
+      warnings.match(/identity\.instance/g)?.length ?? 0,
+      layout === "deep" ? 0 : 1,
+    );
     const rows = (await readJson(f.findingsPath)).findings;
     assert.deepEqual(
       rows.map((r: { identity: unknown }) => r.identity),
