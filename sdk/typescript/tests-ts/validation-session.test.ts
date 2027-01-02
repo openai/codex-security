@@ -799,6 +799,7 @@ test("an unbound sink cannot use one fixed frame to dismiss another affected cop
             { frames: [fixed, affected] },
             { frames: [fixed, { name: "decode" }] },
             { frames: [fixed, { ...affected, name: "caller" }] },
+            { frames: [affected, { ...fixed, name: "caller" }] },
           ],
         },
       ],
@@ -815,10 +816,14 @@ test("an unbound sink cannot use one fixed frame to dismiss another affected cop
     "decode",
   ]);
   const { observations } = await run(["next"]);
-  function submit(index: number, indices = [0, 1]) {
+  function submit(index: number, indices = [0, 1], sink = "decode") {
     const { id, receiptId } = observations[index];
     const use = {
       ...handler,
+      proof: {
+        sink: sink ? { ...handler.proof.sink, function: sink } : undefined,
+        conditions: [],
+      },
       version: "2.0.0",
       verdict: "ruled_out",
       remainingQuestions: [],
@@ -831,7 +836,9 @@ test("an unbound sink cannot use one fixed frame to dismiss another affected cop
   }
   await expect(submit(0)).rejects.toThrow("verified fixed");
   await expect(submit(0, [0])).rejects.toThrow("verified fixed");
+  await expect(submit(0, [0], "")).rejects.toThrow("verified fixed");
   await expect(submit(1)).rejects.toThrow("verified fixed");
+  await expect(submit(3, [1], "caller")).rejects.toThrow("verified fixed");
   await submit(2);
   expect(lookup).toHaveBeenCalledTimes(1);
 });

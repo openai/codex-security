@@ -874,7 +874,8 @@ export function affectedByOsvEntry(
     return affectedActionVersion(version, entry);
   // A range or tag can select a listed release without equaling it.
   const semver = ecosystem !== "SwiftURL" && semverEcosystems.has(ecosystem);
-  if (semver && !semverValid(version)) return;
+  const release = semver && semverValid(version);
+  if (semver && !release) return;
   if (ecosystem === "SwiftURL" && /^v?\d/u.test(version)) {
     const tag = version.startsWith("v") ? version.slice(1) : `v${version}`;
     if (versions.includes(tag)) return true;
@@ -890,6 +891,8 @@ export function affectedByOsvEntry(
     ecosystem === "PyPI" && versions.length
       ? [pythonListMatches(version, versions, publicRange)]
       : versions.map((listed) => {
+          // An npm build suffix does not identify a separate registry release.
+          if (ecosystem === "npm") return semverValid(listed) === release;
           if (semver)
             return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
           if (ecosystem === "NuGet")

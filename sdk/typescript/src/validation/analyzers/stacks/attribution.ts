@@ -208,11 +208,17 @@ export function verifyAttribution(
     );
   if (!index.sinks.size) {
     if (use.verdict !== "ruled_out") return;
-    // An unbound sink can recur in a different copy of the same package.
-    // A selected caller or an unrelated package is not another occurrence.
-    const operation = use.proof.sink?.function;
+    // The requested sinks take precedence over the proposed attribution.
+    // Without a filter, check repeated calls even if the proof omits the sink.
+    const operations = new Set(
+      index.packet.endpointScope?.sinks ??
+        [...indices]
+          .filter((i) => !mismatches.has(i))
+          .map((i) => stack.frames[i]!.name),
+    );
+    let found = false;
     for (const [i, frame] of stack.frames.entries()) {
-      if (operation ? frame.name !== operation : !indices.has(i)) continue;
+      if (!operations.has(frame.name)) continue;
       if (frame.package && !matchesPackage(use.pkg, frame.package)) continue;
       if (
         !indices.has(i) ||
@@ -220,8 +226,9 @@ export function verifyAttribution(
         (!frame.package?.version && !use.versionVerified)
       )
         return false;
+      found = true;
     }
-    return true;
+    return found;
   }
 
   const matches = [...item.sinkMatches, ...item.leads];
