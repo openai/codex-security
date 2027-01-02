@@ -56,16 +56,38 @@ test('Git children retain the runner marker and surface failure diagnostics', as
   await assert.rejects(git(path, ['show', 'missing-synthetic-revision']), /unknown revision|ambiguous argument/);
 });
 
+async function divergedBranches(t: TestContext) {
+  const f = await fixture(t);
+  const app = await f.change();
+  f.run('checkout', '--detach', f.base);
+  const policy = await f.change('SECURITY.md', 'Updated policy.\n');
+  return {f, app, policy};
+}
+
 test('PR target resolves merge base and preserves exact upload head identity', async t => {
-  const f=await fixture(t); const head=await f.change();
-  f.run('checkout','-b','updated-base',f.base);
-  const updatedBase=await f.change('SECURITY.md','Updated policy.\n');
-  f.run('checkout','--detach',head);
-  const event=f.event(head);
-  event.payload.pull_request!.base.sha=updatedBase;
-  const target=await resolveTarget(f.inputs(),event);
-  assert.equal(target.diffBase,f.base); assert.equal(target.scannedSha,head);
+  const {f, app, policy} = await divergedBranches(t);
+  f.run('checkout', '--detach', app);
+  const target = await resolveTarget(f.inputs(), eventContext(app, 'pull_request', policy));
+  assert.equal(target.diffBase,f.base); assert.equal(target.scannedSha,app);
   assert.equal(target.analysisRef,'refs/pull/7/head'); assert.equal(target.publishable,true);
+});
+test('a PR with multiple merge bases must not silently skip a changed file', async t => {
+  const {f, app, policy} = await divergedBranches(t);
+  // Both commits share two parents. Comparing the PR to policy would hide the app change.
+  const merge = (tree: string) => f.run('commit-tree', tree + '^{tree}', '-p', app, '-p', policy, '-m', 'merge');
+  const base = merge(app);
+  const head = merge(policy);
+  f.run('checkout', '--detach', head);
+  const event = eventContext(head, 'pull_request', base);
+  await assert.rejects(resolveTarget(f.inputs(), event), /unique PR merge base.*diff-base/i);
+  const target = await resolveTarget(f.inputs({scope: 'diff', 'diff-base': base}), event);
+  assert.equal(target.diffBase, base);
+  assert.equal(target.emptyDiff, false);
+
+  // Updating from the target branch should recover the same diff without an override.
+  f.run('merge', '--no-edit', '-s', 'ours', base);
+  const updated = eventContext(f.run('rev-parse', 'HEAD'), 'pull_request', base);
+  assert.deepEqual(await resolveTarget(f.inputs(), updated), {...target, scannedSha: updated.sha});
 });
 test('GitHub Cloud matches HTTPS, SSH and SCP origin spellings for each event host', () => {
   for (const [host, sshUser] of [['github.com', 'git'], ['example-enterprise.ghe.com', 'example-enterprise']] as const) {

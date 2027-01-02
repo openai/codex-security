@@ -1,9 +1,76 @@
 import {
+  assessSavings,
   fleetCosts,
   refreshBytes,
   selectPair,
   scoreSavings,
 } from "./layers.mjs";
+
+// A later pair or deployment can require a config that contradicts an
+// earlier history estimate. Retry all prices against the same evidence.
+export function priceComparison(
+  measureLayers,
+  prices,
+  services,
+  byId,
+  configurations,
+) {
+  // Return the cleanup error and resource IDs without further Docker calls.
+  if (services.some((service) => service.cleanupFailed)) return;
+  const measured = services.filter(
+    ({ source }) => source.update && !source.error,
+  );
+  const images = new Set(configurations ? byId.values() : []);
+  for (const pricing of prices.values())
+    for (const image of pricing.images) images.add(image);
+  for (const { source } of measured) {
+    images.add(byId.get(source.id));
+    images.add(byId.get(source.update));
+  }
+  return measureLayers(images, (meter) => {
+    // Keeping the original has a price even if no pair reached pricing.
+    for (const service of measured) {
+      service.sourceUpdateBytes = meter.additional(
+        [byId.get(service.source.update)],
+        [byId.get(service.source.id)],
+      );
+    }
+    for (const service of services) {
+      for (const candidate of service.candidates) {
+        const pricing = prices.get(candidate);
+        if (!pricing) continue;
+        candidate.layerCosts = pricing.price(meter, service.sourceUpdateBytes);
+        if (candidate.compatible)
+          candidate.savings = assessSavings(service.source.bytes, candidate);
+      }
+      if (!service.error) service.selected = selectPair(service.candidates);
+    }
+    if (configurations)
+      return selectDeployment(
+        services,
+        configurations,
+        services[0].coInstalled.map((id) => byId.get(id)),
+        byId,
+        meter,
+        services[0].hosts,
+      );
+  });
+}
+
+// A retained original serves both roles and follows the source rebuild,
+// whether the price is for local storage or registry transfer.
+export function roleImages(byId, pairs, sources, updatedSources) {
+  function images(id, originals) {
+    return pairs.map((pair, i) => (pair ? byId.get(id(pair)) : originals[i]));
+  }
+  return {
+    apps: images((pair) => pair.id, sources),
+    devs: images((pair) => pair.dev, sources),
+    updatedApps:
+      updatedSources &&
+      images((pair) => pair.layerCosts.update.app, updatedSources),
+  };
+}
 
 export function selectDeployment(
   services,
@@ -20,13 +87,9 @@ export function selectDeployment(
   const retained = [...coInstalled, ...sources];
   const measured = Boolean(services[0].source.update);
 
-  function rebuilds(pairs = []) {
-    if (measured)
-      return services.map(({ source }, i) =>
-        byId.get(pairs[i] ? pairs[i].layerCosts.update.app : source.update),
-      );
-  }
-  const updatedSources = rebuilds();
+  const updatedSources = measured
+    ? services.map(({ source }) => byId.get(source.update))
+    : undefined;
   const sourceUpdateBytes = refreshBytes(meter, sources, updatedSources);
 
   function evaluate(indexes) {
@@ -41,29 +104,21 @@ export function selectDeployment(
         error: `Service ${failed} candidate ${indexes[failed]} is incompatible`,
       };
 
-    // A retained original still serves both roles. Recompute the union for
-    // each configuration since even individually larger pairs can share layers.
-    const apps = pairs.map((pair, i) =>
-      pair ? byId.get(pair.id) : sources[i],
-    );
-    const devs = pairs.map((pair, i) =>
-      pair ? byId.get(pair.dev) : sources[i],
-    );
+    // Even individually larger pairs can share layers across services.
+    const roles = roleImages(byId, pairs, sources, updatedSources);
+    const { apps, devs, updatedApps } = roles;
     const bytes = additional(apps);
     const savedBytes =
       sourceBytes === null || bytes === null ? null : sourceBytes - bytes;
     const pairBytes = additional([...apps, ...devs], coInstalled);
-    const updatedApps = rebuilds(pairs);
     const updateBytes = refreshBytes(meter, apps, updatedApps);
     const layerCosts = { appIncrementalBytes: additional(apps, retained) };
     if (hosts)
       layerCosts.fleet = fleetCosts(hosts, meter, {
         coInstalled,
         sources,
-        apps,
-        devs,
         updatedSources,
-        updatedApps,
+        ...roles,
       });
     return {
       indexes,

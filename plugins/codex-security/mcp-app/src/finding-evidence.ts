@@ -44,7 +44,7 @@ export function mergeCauses(value: Fields) {
   const sections: Fields[] = details.map((v) =>
     typeof v === "string" ? { summary: v } : v,
   );
-  const merged: Fields = Object.create(null);
+  const merged: Fields = { __proto__: null };
   for (const section of sections) {
     for (const [key, item] of Object.entries(section)) {
       if (specialKeys.has(key) || (textKeys.has(key) && !nonblank(item)))

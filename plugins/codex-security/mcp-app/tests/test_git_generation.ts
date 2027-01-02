@@ -1,3 +1,4 @@
+import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
@@ -23,7 +24,8 @@ import { migrationsThrough, open } from "./workbench-database-fixture.ts";
 
 const temporary = testDirectories(test);
 const posix = { skip: process.platform === "win32" };
-const git = (...args: string[]) => execFileSync("/usr/bin/git", args);
+const git = (...args: string[]) =>
+  execFileSync("/usr/bin/git", args, { env: gitFixtureEnv() });
 
 test("a Windows share root stays protected even without a visible .git", (t) => {
   const share = "\\\\server\\share\\";
