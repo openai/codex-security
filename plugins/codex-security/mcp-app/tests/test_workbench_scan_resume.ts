@@ -628,7 +628,11 @@ test(
   "direct and CLI restore agree at the archive name byte boundary",
   linux,
   async (t) => {
-    for (const name of ["a".repeat(237), "a".repeat(238), "é".repeat(119)]) {
+    for (const [name, legacy] of [
+      ["a".repeat(237), true],
+      ["a".repeat(238), false],
+      ["é".repeat(119), false],
+    ] as const) {
       const { scanDir, openDatabase, register, command } = await archiveFixture(
         t,
         "standard",
@@ -638,6 +642,7 @@ test(
       const { scanId, archivedScanDir } = await register({
         archiveExisting: true,
       });
+      assert.equal(archivedScanDir.startsWith(scanDir + ".previous-"), legacy);
       const expected = await command("restore-cli-scan-archive", {
         scanDir,
         archivedScanDir,

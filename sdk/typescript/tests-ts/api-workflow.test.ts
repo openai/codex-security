@@ -631,7 +631,8 @@ test.each([
       expect(onLifecycle).toHaveBeenCalledWith(
         expect.objectContaining({ scanId, status: "completed" }),
       );
-      await client.run(repository, options);
+      const replay = await client.run(repository, options);
+      expect(replay.toJSON()["cost"]).toEqual(expected);
     }
     expect(onLifecycle).toHaveBeenCalledTimes(
       scenario === "lost receipt" ? 1 : 0,
