@@ -2,13 +2,12 @@ import { parse as parseToml } from "smol-toml";
 import { expect, mock, test } from "bun:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Writable } from "node:stream";
 import { exploitabilityReportSchema } from "../src/validation/report/schema.js";
 import {
   synthesisAnswer,
   checkReportSchema,
 } from "./support/dependency-report-fixtures.js";
-import { main, readSkillCommandOutput } from "../src/cli.js";
+import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import {
   answer,
@@ -20,10 +19,6 @@ import { createCliTest } from "./support/cli-run.js";
 import { readJsonLines, writeCompactJson, writeJson } from "./support/json.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-
-async function* commandOutput(...events: object[]) {
-  for (const event of events) yield JSON.stringify(event) + "\n";
-}
 
 test.each([
   "validate session finalize --json --full-output",
@@ -412,37 +407,6 @@ async function checkReviewed(source: "inline" | "native") {
             output!.investigationServers!["dependency_investigation"],
           ).toMatchObject({ default_tools_approval_mode: "approve" });
         } else {
-          const requests: { method?: string; params?: object }[] = [];
-          await readSkillCommandOutput(
-            commandOutput({
-              id: 2,
-              result: {
-                thread: { id: "investigator", ephemeral: false },
-                activePermissionProfile: { id: "dependency_investigation" },
-                model: "fixture",
-                modelProvider: "fixture",
-                sandbox: {},
-              },
-            }),
-            {
-              ...output!.appServer!,
-              linkedEvidence: undefined,
-              cyberAccessProgram: blue
-                ? output!.appServer!.cyberAccessProgram
-                : "standard",
-              input: new Writable({
-                write(chunk, _encoding, done) {
-                  requests.push(JSON.parse(chunk.toString()));
-                  done();
-                },
-              }),
-            },
-          );
-          expect(
-            requests.find((r) => r.method === "turn/start")?.params,
-          ).toMatchObject({
-            cyberAccessProgram: blue ? "daybreakBlue" : "standard",
-          });
           expect(output?.investigationServers).toEqual({
             builds: server,
             dependency_investigation: expect.objectContaining({

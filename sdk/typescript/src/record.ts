@@ -8,6 +8,9 @@ export function asRecord(value: unknown): Record<string, unknown> | undefined {
   return isRecord(value) ? value : undefined;
 }
 
+// Narrow unknown elements without losing type checking to Array.isArray's any[].
+export const isArray: (value: unknown) => value is unknown[] = Array.isArray;
+
 // The minimum Node version supports raw JSON, but the TypeScript library lacks its types.
 type RawJson = { readonly rawJSON: string };
 export const wireJson = JSON as JSON & {

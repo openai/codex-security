@@ -1,4 +1,4 @@
-export { gitText } from "../../../../plugins/codex-security/mcp-app/scripts/git.mjs";
+export { gitText } from "../../../../plugins/codex-security/mcp-app/tests/support/git-fixture.mjs";
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";

@@ -36,6 +36,7 @@ import {
   preflightProviderDefinitions,
   profileConfigOverrides,
 } from "../../../scripts/codex_profile.mjs";
+import { providerEnvironmentNames } from "../launch-profile-files.js";
 import { DEEP_SCAN_SETTINGS } from "../deep-scan-settings.js";
 import {
   configuredExecutableValue,
@@ -49,6 +50,7 @@ import {
   mergeConfigTables,
   takePrivateProfile,
   createTemporaryProfile,
+  sdkWorkerProfileDirectory,
 } from "./private-profile.js";
 import { workerTokenUsage } from "./usage-receipt.js";
 import {
@@ -100,12 +102,17 @@ interface BoundCodexExecutable {
   readonly sha256?: string;
 }
 
+const accountKeys = ["OPENAI_API_KEY", "CODEX_API_KEY"];
+
 interface CodexSdkWorkerRuntimeSettings {
+  artifactEnvironmentId?: string;
+  providerKeys?: string[];
   hasProviderEnvKey?: boolean;
   environment?: Record<string, string>;
   config: Record<string, unknown>;
   preflightProviderOverrides?: string[];
   nativeProfile?: string;
+  profileDirectory?: string;
   profileOverlay?: Record<string, unknown>;
   profileMcpServerNames?: string[];
   profileWriterSettings?: ReturnType<typeof writerSettings>;
@@ -139,6 +146,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         this.runtimeSettings = undefined;
         throw error;
       }));
+    // In an SDK snapshot even an absent credential is intentional. A
+    // coordinator can still have a peer's key or a value from a prior turn.
+    if (runtimeSettings.profileDirectory && runtimeSettings.providerKeys) {
+      const normalize = (name: string) =>
+        process.platform === "win32" ? name.toUpperCase() : name;
+      const keys = new Set(runtimeSettings.providerKeys.map(normalize));
+      for (const name of Object.keys(childEnv))
+        if (keys.has(normalize(name))) delete childEnv[name];
+    }
     for (const [name, value] of Object.entries(
       runtimeSettings.environment ?? {},
     )) {
@@ -243,7 +259,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     const includePaths = artifactContext?.includePaths;
     let deepConfigFile: string | undefined;
     let includePathsFile: string | undefined;
-    let overlayPath: string | undefined;
+    let removeOverlay: (() => Promise<void>) | undefined;
     try {
       request.signal.throwIfAborted();
       const parentSandbox = this.modelSettings.parentSandbox;
@@ -347,6 +363,19 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       }
       const configOverrides = profileConfigOverrides({
         ...inherited,
+        // Codex needs credentials for inference. Its shell must not inherit
+        // them, including through explicit shell assignments in an overlay.
+        shell_environment_policy: {
+          ...(isRecord(inherited.shell_environment_policy)
+            ? inherited.shell_environment_policy
+            : {}),
+          set: Object.fromEntries(
+            (runtimeSettings.providerKeys ?? accountKeys).map((name) => [
+              name,
+              "",
+            ]),
+          ),
+        },
         responses_api_metadata: {
           codex_security_surface: "plugin",
           codex_security_command: "scan",
@@ -468,6 +497,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         discovery &&
         this.compactArtifactServer(
           discovery,
+          runtimeSettings.artifactEnvironmentId,
           includePaths && includePathsFile,
           deepConfigFile,
         );
@@ -534,9 +564,10 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           workerCodexHome(childEnv),
           runtimeSettings.profileOverlay,
           "worker",
+          runtimeSettings.profileDirectory,
         );
         nativeProfile = profile.name;
-        overlayPath = profile.path;
+        removeOverlay = profile.cleanup;
       }
       const limit = artifactServer && config?.stopAfterConsecutiveErrors;
       // Every worker can stop reading at turn.completed. The native adapter
@@ -651,10 +682,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             if (event.type === "thread.started") {
               // Codex has loaded the profile. Discard the copy before a long
               // turn so a coordinator crash cannot strand it during inference.
-              if (overlayPath !== undefined) {
-                await fs.rm(overlayPath, { force: true });
-                overlayPath = undefined;
-              }
+              await removeOverlay?.();
+              removeOverlay = undefined;
               await request.onThreadStarted?.(event.thread_id);
             } else if (event.type === "item.completed") {
               appendItemDiagnostic(diagnostics, event.item);
@@ -721,7 +750,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       // A failed revocation must not leave provider credentials behind.
       // Wait for every cleanup before the coordinator can reuse this output.
       const cleanup = await Promise.allSettled([
-        overlayPath && fs.rm(overlayPath, { force: true }),
+        removeOverlay?.(),
         deepConfigFile && finishWorkerDrafts(deepConfigFile),
         includePathsFile && fs.rm(includePathsFile, { force: true }),
       ]);
@@ -731,6 +760,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
 
   private compactArtifactServer(
     request: CodexWorkerRequest,
+    environmentId?: string,
     includePathsFile?: string,
     attemptFile?: string,
   ) {
@@ -746,6 +776,12 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     return {
       // Keep every qualified worker tool within Codex's existing name limit.
       cs_artifacts: {
+        // The shared Windows executor has no local stdio fallback. Route the
+        // writer and its preflight to the same executor as the worker.
+        ...(environmentId && {
+          environment_id: environmentId,
+          cwd: scan.pluginRoot,
+        }),
         command: process.execPath,
         args: [
           join(scan.pluginRoot, "mcp", "server.mjs"),
@@ -1168,11 +1204,14 @@ export async function workerRuntimeSettings(
     ? parseToml(await fs.readFile(workerConfigPath, "utf8")).worker_runtime
     : undefined;
   const {
+    artifact_environment_id: artifactEnvironmentId,
     environment: workerEnvironment,
     native_profile: nativeProfile,
     model_providers: legacyProviders,
     ...workerConfig
   } = isRecord(snapshot) ? snapshot : {};
+  if (typeof artifactEnvironmentId === "string")
+    settings.artifactEnvironmentId = artifactEnvironmentId;
   if (workerEnvironment !== undefined) {
     if (!isStringEnvironment(workerEnvironment))
       throw new DeepScanNonRetryableError(
@@ -1205,6 +1244,10 @@ export async function workerRuntimeSettings(
       );
     }
     if (isRecord(nativeProfileConfig.model_providers)) {
+      settings.providerKeys = [
+        ...accountKeys,
+        ...providerEnvironmentNames(nativeProfileConfig.model_providers),
+      ];
       const providerId = workerConfig.model_provider ?? selected.model_provider;
       const provider =
         typeof providerId === "string"
@@ -1273,6 +1316,9 @@ export async function workerRuntimeSettings(
     settings.config,
     nativeProfileConfig,
   );
+  if ((settings.profileOverlay || settings.providerKeys) && workerConfigPath)
+    settings.profileDirectory =
+      await sdkWorkerProfileDirectory(workerConfigPath);
   const parentScanDirectory = environmentVariable(
     environment,
     "CODEX_SECURITY_SCAN_DIR",
@@ -1429,7 +1475,8 @@ function environmentVariable(
 ): string | undefined {
   const value = env[name];
   if (value !== undefined || platform !== "win32") return value;
-  return Object.entries(env).find(([key]) => key.toUpperCase() === name)?.[1];
+  const upper = name.toUpperCase();
+  return Object.entries(env).find(([key]) => key.toUpperCase() === upper)?.[1];
 }
 
 function isBareCommandName(value: string): boolean {
