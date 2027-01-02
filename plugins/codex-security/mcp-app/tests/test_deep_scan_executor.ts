@@ -958,10 +958,16 @@ async function testRuntimeSnapshotReadRetry() {
 }
 
 async function testReportOnlyComparison() {
-  return withWorkerFixture(async (fixture, _promptPath, workingDirectory) => {
+  const fixture = await fakeCodexFixture();
+  let worker: ChildProcess | undefined;
+  const restore = mockWorkerSpawn(fixture.executablePath, (child) => {
+    worker = child;
+  });
+  try {
     const executor = new CodexSdkWorkerExecutor({
       model: "fixture-model",
       reasoningEffort: "high",
+      deepScanConfig: DEFAULT_DEEP_SCAN_SETTINGS,
       parentSandbox: trustedParentSandbox,
       artifactContext: {
         pluginRoot: fixture.root,
@@ -969,16 +975,18 @@ async function testReportOnlyComparison() {
         scanId: "fixture-scan",
       },
     });
-    const input = "Compare the two supplied reports.";
+    const input = "Compare the two supplied reports. COMPLETE_THEN_HANG";
     const onThreadStarted = mock.fn();
     const onUsage = mock.fn();
     const response = await executor.compareFindings(
       input,
-      workingDirectory,
+      fixture.root,
       new AbortController().signal,
       { type: "object", properties: { reviews: { type: "array" } } },
       { attemptId: "fixture-comparison", onThreadStarted, onUsage },
     );
+    assert.ok(worker);
+    assert.notEqual(worker.exitCode ?? worker.signalCode, null);
     assert.equal(
       onThreadStarted.mock.calls[0]?.arguments[0],
       "fixture-thread-id",
@@ -1040,7 +1048,10 @@ async function testReportOnlyComparison() {
     const server = JSON.parse(effective.stdout);
     assert.equal(server.enabled, false);
     assert.equal(server.transport.command, "fixture-command");
-  });
+  } finally {
+    worker?.kill("SIGKILL");
+    restore();
+  }
 }
 
 async function testOpenAiCredentialsReachWorker() {

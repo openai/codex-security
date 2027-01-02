@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readCodexSessionTurn } from "../../scripts/codex_session.mjs";
+import { normalizeTokenUsage } from "../src/token-usage.ts";
 import { importSource } from "./import-module.ts";
 
 const { workerTokenUsage } = await importSource(
@@ -30,7 +31,7 @@ test("session callbacks can receive a completion without token usage", async () 
   assert.equal(result.usage, null);
 });
 
-test("worker receipts distinguish defaulted, measured and legacy cache writes", () => {
+test("worker and SDK usage distinguish defaulted, measured and legacy cache writes", () => {
   const zero = { cache_write_input_tokens: 0 };
   for (const [writes, defaulted, expected, reported] of [
     [{}, false, 0, false],
@@ -58,7 +59,11 @@ test("worker receipts distinguish defaulted, measured and legacy cache writes", 
       false,
     ],
   ] as const) {
-    const receipt = workerTokenUsage({ ...usage, ...writes }, defaulted);
+    const counters = { ...usage, ...writes };
+    const receipt = defaulted
+      ? normalizeTokenUsage(counters, true)
+      : workerTokenUsage(counters);
+    assert.ok(receipt);
     assert.equal(receipt.cache_write_input_tokens, expected);
     assert.equal(receipt.cache_write_input_tokens_reported, reported);
   }

@@ -52,13 +52,8 @@ export function createWorkerUsageReceipt(
 }
 
 /** Retain numeric usage only; model and diagnostic text are not receipt fields. */
-export function workerTokenUsage(
-  value: unknown,
-  cacheWritesMayBeDefaulted = false,
-): WorkerTokenUsage | null {
-  return isRecord(value)
-    ? normalizeTokenUsage(value, cacheWritesMayBeDefaulted)
-    : null;
+export function workerTokenUsage(value: unknown): WorkerTokenUsage | null {
+  return isRecord(value) ? normalizeTokenUsage(value) : null;
 }
 
 export async function writeWorkerUsageReceipt(
