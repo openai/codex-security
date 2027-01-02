@@ -15472,12 +15472,16 @@ async function chooseScanSettings(
     settings.effective ??
     (await mergedCodexConfig(config, configuredCodexHome(environment)));
   const current = scanModelConfiguration(effective);
-  const provider = scanProviderAuth(effective);
+  const resolved = resolveCodexProfile(effective);
+  const provider = scanProviderAuth(effective, resolved);
+  const file = resolved["model_catalog_json"];
   let catalog: CatalogModel[] | undefined;
   signal.throwIfAborted();
   if (
     scanModels &&
     !settings.cyberAccessProgram &&
+    // The scan resolves relative catalogs from its future output directory.
+    (typeof file !== "string" || isAbsolute(expandHome(file, environment))) &&
     (provider.modelProvider ?? "openai") === "openai" &&
     !provider.commandAuth &&
     !provider.providerManaged

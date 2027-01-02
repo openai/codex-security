@@ -161,16 +161,15 @@ test("a failed sign-in or canceled confirmation cannot start a scan or poison th
   expect((await run()).settings?.model).toBe("scan-new");
 });
 
-test.each([
-  { cyber: ["daybreakRed"] },
-  { cyber: ["daybreakBlue"], daybreakAvailability: "enrollmentRequired" },
-  {
-    cyber: ["daybreakBlue", "standard"],
-    daybreakAvailability: "unavailableForModel",
-  },
-])(
-  "automatic scans skip incompatible upgrades (%p)",
-  async (availableAccessPrograms) => {
+test("automatic scans skip incompatible upgrades", async () => {
+  for (const availableAccessPrograms of [
+    { cyber: ["daybreakRed"] },
+    { cyber: ["daybreakBlue"], daybreakAvailability: "enrollmentRequired" },
+    {
+      cyber: ["daybreakBlue", "standard"],
+      daybreakAvailability: "unavailableForModel",
+    },
+  ]) {
     const result = await run([], {
       catalog: () =>
         readScanModels(async () => ({
@@ -183,13 +182,21 @@ test.each([
       reasoningEffort: "xhigh",
     });
     expect(result.stderr).not.toContain("scan-new");
-  },
-);
+  }
+});
 
-test("an explicit access program keeps its model and an unsupported effort is never offered", async () => {
-  const pinned = await run(["--cyber-access-program", "daybreak_blue"]);
-  expect(pinned.scanModels).not.toHaveBeenCalled();
-  expect(pinned.settings?.model).toBe("scan-old");
+test("keep the model for explicit access and scan-relative catalogs", async () => {
+  for (const args of [
+    ["--cyber-access-program", "daybreak_blue"],
+    ["--codex", 'model_catalog_json="catalog.json"'],
+  ]) {
+    const result = await run(args);
+    expect(result.scanModels).not.toHaveBeenCalled();
+    expect(result.settings?.model).toBe("scan-old");
+  }
+});
+
+test("an unsupported effort is never offered", async () => {
   const unsupported = await run([], {
     catalog: async () => [
       model("scan-old", {
