@@ -1,30 +1,40 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { cleanup, render } from "ink-testing-library";
 import { act, createElement } from "react";
-import type { Finding, SeverityLevel } from "../src/index.js";
-import { PatchTui, type PatchSelection } from "../src/patch-tui.js";
+import {
+  PatchTui,
+  runPatchTui,
+  type PatchSelection,
+} from "../src/patch-tui.js";
+import {
+  isReportableFinding,
+  type FailureSeverity,
+  type ReportableFinding,
+} from "../src/scan-settings.js";
 import { graphemes } from "../src/terminal-columns.js";
-import { fakeResult } from "./cli-fixtures.js";
+import { resultWithFindings } from "./cli-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-import { runTestInSubprocess } from "./support/test-subprocess.js";
+import {
+  buildNodeModule,
+  runTestInSubprocess,
+} from "./support/test-subprocess.js";
 afterEach(cleanup);
 
-function findings(severities: readonly SeverityLevel[]): Finding[] {
-  return fakeResult(severities).findings.findings.map((finding, index) => ({
-    ...finding,
-    occurrenceId: "occ_" + (index + 1),
-    title: "Finding " + (index + 1),
-    summary: "Issue " + (index + 1),
-  }));
+function findings(severities: readonly FailureSeverity[]) {
+  const rows = resultWithFindings(severities).findings.findings;
+  assert(rows.every(isReportableFinding));
+  return rows;
 }
 
 function renderSelection(
-  inputFindings: Finding[],
+  inputFindings: ReportableFinding[],
   repository = "/work/example",
   options: { color?: boolean; createPullRequest?: boolean } = { color: false },
 ) {
@@ -64,6 +74,11 @@ async function press(app: App, ...keys: string[]) {
   for (const key of keys) await update(() => app.stdin.write(key));
 }
 
+async function resize(app: App, size: { columns?: number; rows?: number }) {
+  Object.defineProperties(app.stdout, Object.getOwnPropertyDescriptors(size));
+  await update(() => app.stdout.emit("resize"));
+}
+
 async function readDetails(app: App) {
   const frames = [app.lastFrame()];
   for (let page = 0; page < 12; page++) {
@@ -92,10 +107,10 @@ test("orders findings by severity while keeping navigation and selection aligned
     "MEDIUM Finding 3",
     "LOW Finding 1",
   ]);
-  expect(app.lastFrame()).toContain("Issue 4");
+  expect(app.lastFrame()).toContain("Summary 4");
 
   await press(app, "n", " ", "j");
-  expect(app.lastFrame()).toContain("Issue 2");
+  expect(app.lastFrame()).toContain("Summary 2");
   await press(app, " ", enter);
 
   expect(selected).toEqual([
@@ -187,8 +202,7 @@ test("caches the selected source excerpt across resize and excludes links outsid
   const { app } = renderSelection([finding!], repository);
   // Resizing rewraps the source excerpt already displayed for this finding.
   await writeFile(join(repository, "src", "finding-1.ts"), "file changed");
-  Object.defineProperty(app.stdout, "columns", { value: 110 });
-  await update(() => app.stdout.emit("resize"));
+  await resize(app, { columns: 110 });
 
   const reviewed = await readDetails(app);
   expect(reviewed).toContain("src/finding-1.ts:5–6 · sink");
@@ -211,6 +225,7 @@ test("combines the high severity preset, individual selection and an optional dr
   const { app, selected } = renderSelection(
     findings(["high", "medium", "low"]),
   );
+  expect(app.lastFrame()).toContain("1 critical · 2 high · 3 medium · 4 low");
   await press(app, "2");
   expect(app.lastFrame()).toContain("1/3 selected");
   await press(app, down + " ", "r");
@@ -229,19 +244,14 @@ test("submits the current selection when keys arrive together", async () => {
   for (const [keys, expected] of [
     ["n" + enter, null],
     [
+      "n34" + enter,
+      { severity: "low", occurrenceIds: ["occ_1", "occ_2", "occ_3"] },
+    ],
+    [
       "r" + enter,
       {
         severity: "low",
         occurrenceIds: ["occ_1", "occ_2", "occ_3"],
-        createPullRequest: true,
-      },
-    ],
-    [
-      "1iUse middleware" + enter + "r" + enter,
-      {
-        severity: "critical",
-        occurrenceIds: ["occ_1"],
-        instructions: { occ_1: "Use middleware" },
         createPullRequest: true,
       },
     ],
@@ -284,19 +294,44 @@ test("buffered editing and PR toggles cannot submit stale instructions or consen
 });
 
 test("modified keys cannot submit a patch or enable publication", async () => {
+  const { app, selected } = renderSelection(findings(["high"]));
   // Ctrl, Alt, and Kitty protocol Shift with P, R, or Enter.
   for (const keys of [
     ["\u0010", "\u0012"],
     ["\u001bp", "\u001br"],
     ["\u001b[112;2u", "\u001b[114;2u", "\u001b[13;2u"],
   ]) {
-    const { app, selected } = renderSelection(findings(["high"]));
     await press(app, ...keys);
     expect(selected).toEqual([]);
-    await press(app, enter);
-    expect(selected).toEqual([{ severity: "high", occurrenceIds: ["occ_1"] }]);
+    expect(app.lastFrame()).toContain("[ ] Create draft pull request");
   }
+  await press(app, enter);
+  expect(selected).toEqual([{ severity: "high", occurrenceIds: ["occ_1"] }]);
 });
+
+test.each([
+  { keys: ["1i", "👩‍💻p", "r\nq"], text: "👩‍💻pr\nq" },
+  { keys: ["1i", "Review\rr\r"], text: "Review\rr" },
+  { keys: ["1i\r", "p"], text: "p" },
+  { keys: ["1iReview\r\nr\r\n"], text: "Review\r\nr" },
+])(
+  "unbracketed paste stays in the editor until a separate Enter",
+  async ({ keys, text }) => {
+    const { app, selected } = renderSelection(findings(["critical", "high"]));
+    await press(app, ...keys);
+    expect(app.lastFrame()).toContain("Enter save");
+    await press(app, enter);
+    expect(selected).toEqual([]);
+    await press(app, enter);
+    expect(selected).toEqual([
+      {
+        severity: "critical",
+        occurrenceIds: ["occ_1"],
+        instructions: { occ_1: text },
+      },
+    ]);
+  },
+);
 
 test("bracketed paste is text only and cannot authorize a patch", async () => {
   const { app, selected } = renderSelection(findings(["high"]));
@@ -304,6 +339,8 @@ test("bracketed paste is text only and cannot authorize a patch", async () => {
   await press(app, paste("p"), paste("r"), paste("r" + enter));
   expect(selected).toEqual([]);
   await press(app, "i" + paste("p\nr\rp") + enter + enter);
+  expect(selected).toEqual([]);
+  await press(app, enter, enter);
   expect(selected).toEqual([
     {
       severity: "high",
@@ -331,29 +368,30 @@ test("wraps a long mixed-width line without segmenting each remaining suffix", (
 test("wraps wide details and preserves controls after a narrow resize", async () => {
   const item = findings(["high"])[0]!;
   item.title = "日".repeat(24) + "TAIL";
-  item.summary = "漢".repeat(25) + "IMPORTANT-END";
+  item.summary = "界👩‍💻".repeat(12) + "IMPORTANT-END";
   const { app } = renderSelection([item]);
   for (const [columns, rows] of [
     [80, 24],
     [60, 15],
+    [40, 16],
     [32, 10],
-  ]) {
-    Object.defineProperties(app.stdout, {
-      columns: { configurable: true, value: columns },
-      rows: { configurable: true, value: rows },
-    });
-    await update(() => app.stdout.emit("resize"));
+  ] as const) {
+    await resize(app, { columns, rows });
     const frame = app.lastFrame()!;
     expect(frame).toContain("q skip");
     expect(frame).toContain("r toggle");
-    expect(frame.split("\n").length).toBeLessThan(rows!);
+    expect(frame.split("\n").length).toBeLessThan(rows);
     if (columns === 80) {
       expect(frame).toContain("TAIL");
       expect(frame).toContain("IMPORTANT-END");
-    } else if (columns === 60) expect(frame).toContain("DETAILS");
-    else {
+    } else if (columns === 60) {
+      expect(frame).toContain("DETAILS");
+      expect(frame).toContain("1–4 critical to low");
+    } else {
       await press(app, "\t");
       expect(app.lastFrame()).toContain("DETAILS");
+      if (columns === 40)
+        expect(app.lastFrame()!.match(/👩‍💻/gu)).toHaveLength(12);
       await press(app, "\u001B[Z"); // Shift+Tab
       expect(app.lastFrame()).toContain("FINDINGS");
     }
@@ -404,25 +442,19 @@ test("shows the final source line of a large excerpt under Node", async () => {
     "x\n".repeat(lineCount - 1) + "last source line\n",
   );
   const finding = {
-    ...fakeResult(["high"]).findings.findings[0]!,
+    ...findings(["high"])[0]!,
     title: "Large excerpt",
     occurrenceId: "occ_large",
     locations: [{ path, startLine: 1, endLine: lineCount }],
   };
-  const built = await Bun.build({
-    entrypoints: [
-      join(import.meta.dirname, "fixtures", "patch-large-excerpt.ts"),
-    ],
-    target: "node",
-    packages: "external",
-  });
-  expect(built.success).toBe(true);
+  const module = await buildNodeModule(
+    "tests-ts/fixtures/patch-large-excerpt.ts",
+  );
   const result = spawnSync(
     "node",
-    ["--input-type=module", "-", repository.path, JSON.stringify(finding)],
+    [module, repository.path, JSON.stringify(finding)],
     {
       cwd: join(import.meta.dirname, ".."),
-      input: await built.outputs[0]!.text(),
       encoding: "utf8",
     },
   );
@@ -445,14 +477,12 @@ test("uses the current finding and viewport for every buffered scroll key", asyn
   expect(app.lastFrame()).toContain("DETAILS  30–42/");
 
   const wideRows = Number(detailRange()[2]);
-  Object.defineProperty(app.stdout, "columns", { value: 50 });
-  await update(() => app.stdout.emit("resize"));
+  await resize(app, { columns: 50 });
   expect(Number(detailRange()[2])).toBeGreaterThan(wideRows);
   await press(app, pageDown.repeat(40));
   expect(app.lastFrame()).toContain("occ_2");
   const lastPageStart = Number(detailRange()[1]);
-  Object.defineProperty(app.stdout, "rows", { value: 38 });
-  await update(() => app.stdout.emit("resize"));
+  await resize(app, { rows: 38 });
   expect(app.lastFrame()).toContain(`DETAILS  ${lastPageStart - 10}–`);
   await press(app, pageDown + pageUp);
   const previousPage = app.lastFrame();
@@ -460,19 +490,18 @@ test("uses the current finding and viewport for every buffered scroll key", asyn
   await press(app, pageDown);
   await press(app, pageUp);
   expect(app.lastFrame()).toBe(previousPage);
+
+  // Return to a finding that fits in the resized pane.
+  await press(app, "\tk\t" + pageDown);
+  expect(app.lastFrame()).toContain("Summary 1");
 });
 
-test("allows selecting none and canceling without patching", async () => {
-  for (const input of ["q", "\r"]) {
-    const { app, selected } = renderSelection(findings(["high"]));
-    if (input === "\r") {
-      await press(app, "n");
-      expect(app.lastFrame()).toContain("0/1 selected");
-    }
-    await press(app, input);
-    expect(selected).toEqual([null]);
-    app.unmount();
-  }
+test("submitting an empty selection skips patching", async () => {
+  const { app, selected } = renderSelection(findings(["high"]));
+  await press(app, "n");
+  expect(app.lastFrame()).toContain("0/1 selected");
+  await press(app, enter);
+  expect(selected).toEqual([null]);
 });
 
 test("strips terminal escapes and preserves credential-shaped finding details", () => {
@@ -512,3 +541,37 @@ for (const color of [true, false]) {
     }
   });
 }
+
+test.each(["q", "\x03", "i\x03"])(
+  "patch review distinguishes a skip from Ctrl+C even while editing (%j)",
+  async (keys) => {
+    const input = Object.assign(new PassThrough(), {
+      isTTY: true,
+      isRaw: false,
+      setRawMode(raw: boolean) {
+        this.isRaw = raw;
+      },
+      ref() {},
+      unref() {},
+    });
+    const output = Object.assign(new PassThrough(), {
+      isTTY: true,
+      columns: 80,
+      rows: 24,
+    });
+    let written = "";
+    output.on("data", (chunk) => (written += chunk));
+    const selection = runPatchTui("/work/project", findings(["high"]), {
+      stdin: input as unknown as NodeJS.ReadStream,
+      stdout: output as unknown as NodeJS.WriteStream,
+    });
+    input.write(keys);
+    if (keys === "q") await expect(selection).resolves.toBeNull();
+    else
+      await expect(selection).rejects.toMatchObject({
+        name: "ExitPromptError",
+      });
+    expect(input.isRaw).toBe(false);
+    expect(written).toMatch(/\x1b\[\?1049h.*\x1b\[\?1049l/su);
+  },
+);

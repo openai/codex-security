@@ -11,7 +11,7 @@ const rubricFields = z.strictObject({
   markdown: z
     .string()
     .refine((value) => value.trim().length > 0, "Rubric must not be blank."),
-  revision: z.number().int().positive(),
+  revision: z.int().positive(),
 });
 const rubricConfigSchema = rubricFields.extend({
   markdown: rubricFields.shape.markdown.refine(
@@ -55,7 +55,7 @@ export async function readSeverityRubricFile(
 }
 
 export const bundledSeverityRubric = Object.freeze(
-  rubricSnapshot({ markdown: defaultSeverityRubric, revision: 1 }),
+  rubricSnapshot({ markdown: defaultSeverityRubric, revision: 2 }),
 );
 
 /** Resolve once per operation; callers retain this snapshot for retries and workers. */

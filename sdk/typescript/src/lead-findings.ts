@@ -1,29 +1,26 @@
-import { createHash, hash, randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { contractHelper } from "./bundled-plugin.js";
 import type { JsonObject } from "./config.js";
-import { readScanFile } from "./contract.js";
+import { draftObject, parseDraftObject, readScanFile } from "./contract.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
 import { IncompleteScanError, errorMessage } from "./errors.js";
 import type { Finding } from "./models.js";
-import { asRecord, canonicalJson } from "./record.js";
-import { meetsSeverity } from "./scan-settings.js";
+import type { ContractHelpers, ParsedFinding } from "./contract-helpers.js";
+import { asRecord, canonicalJson, isArray } from "./record.js";
+import { atOrAboveSeverity } from "./scan-settings.js";
 import { matchScanFindingsInternal } from "./scan-comparison.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
-export type DraftFinding = Partial<Finding> &
-  Pick<
-    Finding,
-    "ruleId" | "identity" | "title" | "locations" | "severity" | "provenance"
-  >;
+export type DraftFinding = ParsedFinding & Pick<Finding, "identity">;
 
 function duplicateKey({
   ruleId,
   identity,
   locations,
   provenance,
-}: DraftFinding) {
+}: ParsedFinding) {
   const original = provenance["lead"]
     ? asRecord(provenance["preservedIdentity"])
     : undefined;
@@ -43,14 +40,15 @@ function duplicateKey({
 
 // Give even a single site the same ID it would get alongside siblings. A
 // positional suffix can transfer an earlier dismissal to the surviving site.
+function siteInstance(finding: ParsedFinding) {
+  return "site-" + hash("sha256", duplicateKey(finding)).slice(0, 24);
+}
+
 function identifySite(finding: DraftFinding): DraftFinding {
   const { identity, provenance } = finding;
   return {
     ...finding,
-    identity: {
-      ...identity,
-      instance: "site-" + hash("sha256", duplicateKey(finding)).slice(0, 24),
-    },
+    identity: { ...finding.identity, instance: siteInstance(finding) },
     provenance: {
       ...provenance,
       preservedIdentity: identity,
@@ -59,13 +57,8 @@ function identifySite(finding: DraftFinding): DraftFinding {
   };
 }
 
-function assessment({
-  provenance,
-  severity,
-  locations,
-  codeEvidence,
-  summary,
-}: DraftFinding) {
+function assessment(finding: ParsedFinding) {
+  const { provenance, severity, locations, codeEvidence, summary } = finding;
   const lead = asRecord(provenance["lead"]);
   if (lead)
     return {
@@ -74,15 +67,25 @@ function assessment({
       locations,
       codeEvidence,
       summary,
+      ...(Array.isArray(lead["chain"]) && {
+        affectedControl: {
+          ruleId: finding.ruleId,
+          identity: { ...finding.identity, instance: siteInstance(finding) },
+        },
+        attackPath: finding.attackPath,
+        validation: finding.validation,
+        remediation: finding.remediation,
+        remediationTests: finding.remediationTests,
+      }),
     };
 }
 
 // Both exact and semantic matches retain each reviewer’s application rating.
 // Until validation revises it, CI uses the highest supported application severity.
-function corroborate(kept: DraftFinding, reviews: DraftFinding[]) {
+function corroborate(kept: ParsedFinding, reviews: DraftFinding[]) {
   const { provenance } = kept;
   const existing = provenance["corroboratingLeads"];
-  const evidence: unknown[] = Array.isArray(existing) ? [...existing] : [];
+  const evidence: unknown[] = isArray(existing) ? [...existing] : [];
   const seen = new Set(evidence.map(canonicalJson));
   const primary = assessment(kept);
   if (primary) seen.add(canonicalJson(primary));
@@ -97,7 +100,7 @@ function corroborate(kept: DraftFinding, reviews: DraftFinding[]) {
     provenance["originalSeverity"] ??= kept.severity;
     if (
       row.severity.level !== kept.severity.level &&
-      meetsSeverity(row, kept.severity.level)
+      atOrAboveSeverity(kept.severity.level)(row)
     )
       kept.severity = row.severity;
   }
@@ -109,7 +112,7 @@ function corroborate(kept: DraftFinding, reviews: DraftFinding[]) {
 type CompareLeads = (prompt: string, schema: object) => Promise<string>;
 
 async function matchLeads(
-  standard: DraftFinding[],
+  standard: ParsedFinding[],
   leads: DraftFinding[],
   compare: CompareLeads,
   signal?: AbortSignal,
@@ -120,15 +123,15 @@ async function matchLeads(
       row.locations.map(({ path }) => posix.normalize(path)),
     ]),
   );
-  const files = (row: DraftFinding) => pathsByFinding.get(row)!;
+  const files = (row: ParsedFinding) => pathsByFinding.get(row)!;
   const shared = new Set(standard.flatMap(files)).intersection(
     new Set(leads.flatMap(files)),
   );
-  const matches = new Map<DraftFinding, DraftFinding[]>();
+  const matches = new Map<ParsedFinding, ParsedFinding[]>();
   if (!shared.size) return matches;
 
-  const byId = new Map<string, DraftFinding>();
-  const overlapping = (rows: DraftFinding[], side: string) =>
+  const byId = new Map<string, ParsedFinding>();
+  const overlapping = (rows: ParsedFinding[], side: string) =>
     rows.flatMap((row, index) => {
       if (!files(row).some((file) => shared.has(file))) return [];
       const occurrenceId = `${side}-${index}`;
@@ -162,6 +165,7 @@ export interface LeadDraft {
   scanId: string;
   standalone?: boolean;
   customValidation?: boolean;
+  forChainReview?: boolean;
   leadReview?: {
     status: "completed" | "incomplete" | "skipped";
     reason?: string;
@@ -172,7 +176,41 @@ export interface LeadDraft {
   signal?: AbortSignal;
 }
 
-async function readDraft({ scanDir, signal, standalone }: LeadDraft) {
+export async function summarizePriorFindings(findings: ParsedFinding[]) {
+  const { chainReferences } = await contractHelper();
+  return findings.map((finding) => {
+    const { title, summary, locations } = finding;
+    const chains = chainReferences(finding);
+    return {
+      title,
+      summary,
+      counterEvidence: finding.validation?.counterEvidence,
+      locations: locations.map(({ path, startLine }) => ({ path, startLine })),
+      ...(chains.length && { chains }),
+    };
+  });
+}
+
+type Draft = Parameters<ContractHelpers["parseCanonicalScanDraft"]>[0];
+
+// The semantic parser validates these rows but omits host IDs in its output.
+// Retain the original objects, including older findings without an identity.
+function validateDraft(
+  helper: ContractHelpers,
+  scanId: string,
+  draft: Draft,
+): asserts draft is Draft & {
+  manifest: { scan: Record<string, unknown> };
+  findings: { findings: ParsedFinding[] };
+  reviewState: { surfaces: unknown[] };
+} {
+  helper.parseCanonicalScanDraft({ scanId, ...draft });
+}
+
+async function readDraft(
+  { scanDir, signal, standalone }: LeadDraft,
+  helper: ContractHelpers,
+): Promise<{ draft: Draft; expectedDraftDigest?: string } | undefined> {
   // A standalone review writes the first draft. The workbench fills in the
   // registered target and scope, just as it does for a Standard draft.
   if (standalone)
@@ -184,35 +222,38 @@ async function readDraft({ scanDir, signal, standalone }: LeadDraft) {
       },
     };
   // write-scan-draft checks these original bytes under the completion lock.
-  const digest = createHash("sha256");
+  const digest = helper.createDraftDigest();
   async function read(name: string) {
     const bytes = await readScanFile(scanDir, name, name, signal);
-    digest.update(`${name}\0present\0`).update(bytes).update("\0");
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    digest.update(name, bytes);
+    return parseDraftObject(bytes, name);
   }
   const manifest = await read("scan-manifest.json");
-  const { scan } = manifest;
+  const scan = draftObject(manifest["scan"], "manifest.scan");
   const { artifacts } = scan;
   const sealed = Array.isArray(artifacts)
     ? artifacts.length > 0
     : artifacts != null;
   if (
-    scan.complete === false ||
-    (scan.status && scan.status !== "completed") ||
+    scan["complete"] === false ||
+    (scan["status"] && scan["status"] !== "completed") ||
     sealed
   )
     return;
   const findings = await read("findings.json");
-  const reviewState = scan.reviewState ?? (await read("coverage.json"));
-  if (scan.reviewState) digest.update("coverage.json\0missing\0");
-  const expectedDraftDigest = digest.digest("hex");
+  const reviewState =
+    scan["reviewState"] == null
+      ? await read("coverage.json")
+      : draftObject(scan["reviewState"], "manifest.scan.reviewState");
+  if (scan["reviewState"]) digest.update("coverage.json", undefined);
+  const expectedDraftDigest = digest.finish();
   return { draft: { manifest, findings, reviewState }, expectedDraftDigest };
 }
 
 async function writeDraft(
   options: LeadDraft,
   expectedDraftDigest: string | undefined,
-  draft: JsonObject,
+  draft: Draft,
 ) {
   const { scanDir, scanId, signal, workbench } = options;
   const artifactPath = `drafts/${randomUUID()}.json`;
@@ -271,7 +312,8 @@ export async function appendLeadFindings(
   compare?: CompareLeads,
 ) {
   const { scanId, signal, workbench, warn, customValidation } = options;
-  const savedDraft = await readDraft(options);
+  const helper = await contractHelper();
+  const savedDraft = await readDraft(options, helper);
   if (!savedDraft) {
     warn?.(
       "Could not append lead findings to an incomplete or sealed Standard report.",
@@ -279,19 +321,14 @@ export async function appendLeadFindings(
     return false;
   }
   const { draft, expectedDraftDigest } = savedDraft;
+  validateDraft(helper, scanId, draft);
   const { scan } = draft.manifest;
-  const helper = await contractHelper();
-  // Keep the original documents and host IDs, which the semantic parser omits.
-  helper.parseCanonicalScanDraft({ scanId, ...draft });
-  const standard: DraftFinding[] = draft.findings.findings;
+  const standard = draft.findings.findings;
 
   let standardInScope = standard;
-  if (
-    leads.length &&
-    (scan.mode !== "repository" || scan.scope?.excludePaths?.length)
-  ) {
-    // Compare only in-scope findings. Keep the full Standard draft for
-    // custom validation and let the workbench apply its final filter.
+  if (leads.length || (options.forChainReview && standard.length)) {
+    // Use the registered scope for comparison. The draft can have stale exclusions.
+    // Preserve the full Standard draft for custom validation and final filtering.
     const locations = [...standard, ...leads].map((row) => row.locations);
     const { included } = await workbench(
       workbenchArgs("check-finding-scope", { scanId }),
@@ -310,7 +347,7 @@ export async function appendLeadFindings(
   const candidates = [...groups].flatMap(([key, rows]) =>
     originals.has(key) ? [] : [rows[0]!],
   );
-  let citationTargets = new Map<DraftFinding, DraftFinding[]>();
+  let citationTargets = new Map<ParsedFinding, ParsedFinding[]>();
   if (compare && candidates.length) {
     try {
       citationTargets = await matchLeads(
@@ -328,7 +365,7 @@ export async function appendLeadFindings(
   }
 
   const additions = [];
-  const reviewsByFinding = new Map<DraftFinding, DraftFinding[]>();
+  const reviewsByFinding = new Map<ParsedFinding, DraftFinding[]>();
   for (const [key, reviews] of groups) {
     const first = reviews[0]!;
     const exact = originals.get(key);
@@ -352,7 +389,10 @@ export async function appendLeadFindings(
 
   draft.findings.findings = [...standard, ...additions];
   if (options.leadReview)
-    scan.extensions = { ...scan.extensions, leadReview: options.leadReview };
+    scan["extensions"] = {
+      ...asRecord(scan["extensions"]),
+      leadReview: options.leadReview,
+    };
   if (customValidation && additions.length) {
     const surfaces = additions.map(assignValidationSurface);
     draft.reviewState = {
@@ -361,5 +401,6 @@ export async function appendLeadFindings(
     };
   }
   helper.parseCanonicalScanDraft({ scanId, ...draft });
-  return writeDraft(options, expectedDraftDigest, draft);
+  if (!(await writeDraft(options, expectedDraftDigest, draft))) return false;
+  return [...standardInScope, ...additions];
 }

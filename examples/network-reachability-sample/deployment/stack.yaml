@@ -296,14 +296,15 @@ Resources:
           set -eux
           mkdir -p /opt/reachability
           aws s3 cp s3://${ArtifactBucket}/${WorkerKey} /tmp/worker.zip
-          python3 -m zipfile -e /tmp/worker.zip /opt/reachability
+          dnf install -y nodejs22 unzip
+          unzip -oq /tmp/worker.zip -d /opt/reachability
           cat > /etc/systemd/system/reachability.service <<'UNIT'
           [Unit]
           Description=Synthetic reachability worker
           After=network-online.target
           [Service]
           Environment=ENABLE_DIAGNOSTIC=0
-          ExecStart=/usr/bin/python3 /opt/reachability/worker.py
+          ExecStart=/usr/bin/node-22 /opt/reachability/worker.mjs
           Restart=always
           [Install]
           WantedBy=multi-user.target
@@ -331,14 +332,15 @@ Resources:
           set -eux
           mkdir -p /opt/reachability
           aws s3 cp s3://${ArtifactBucket}/${WorkerKey} /tmp/worker.zip
-          python3 -m zipfile -e /tmp/worker.zip /opt/reachability
+          dnf install -y nodejs22 unzip
+          unzip -oq /tmp/worker.zip -d /opt/reachability
           cat > /etc/systemd/system/reachability.service <<'UNIT'
           [Unit]
           Description=Synthetic reachability worker
           After=network-online.target
           [Service]
           Environment=ENABLE_DIAGNOSTIC=0
-          ExecStart=/usr/bin/python3 /opt/reachability/worker.py
+          ExecStart=/usr/bin/node-22 /opt/reachability/worker.mjs
           Restart=always
           [Install]
           WantedBy=multi-user.target
@@ -370,14 +372,15 @@ Resources:
           set -eux
           mkdir -p /opt/reachability
           aws s3 cp s3://${ArtifactBucket}/${WorkerKey} /tmp/worker.zip
-          python3 -m zipfile -e /tmp/worker.zip /opt/reachability
+          dnf install -y nodejs22 unzip
+          unzip -oq /tmp/worker.zip -d /opt/reachability
           cat > /etc/systemd/system/reachability.service <<'UNIT'
           [Unit]
           Description=Synthetic reachability worker
           After=network-online.target
           [Service]
           Environment=ENABLE_DIAGNOSTIC=0
-          ExecStart=/usr/bin/python3 /opt/reachability/worker.py
+          ExecStart=/usr/bin/node-22 /opt/reachability/worker.mjs
           Restart=always
           [Install]
           WantedBy=multi-user.target
@@ -405,7 +408,8 @@ Resources:
           set -eux
           mkdir -p /opt/reachability
           aws s3 cp s3://${ArtifactBucket}/${GatewayKey} /tmp/gateway.zip
-          python3 -m zipfile -e /tmp/gateway.zip /opt/reachability
+          dnf install -y nodejs22 unzip
+          unzip -oq /tmp/gateway.zip -d /opt/reachability
           cat > /etc/systemd/system/reachability.service <<'UNIT'
           [Unit]
           Description=Synthetic public reachability gateway
@@ -414,7 +418,7 @@ Resources:
           Environment=OPEN_WORKER_HOST=${OpenWorker.PrivateIp}
           Environment=BLOCKED_WORKER_HOST=${BlockedWorker.PrivateIp}
           Environment=ACL_BLOCKED_WORKER_HOST=${AclBlockedWorker.PrivateIp}
-          ExecStart=/usr/bin/python3 /opt/reachability/gateway.py
+          ExecStart=/usr/bin/node-22 /opt/reachability/gateway.mjs
           Restart=always
           [Install]
           WantedBy=multi-user.target

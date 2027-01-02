@@ -1,4 +1,3 @@
-import { isUtf8 } from "node:buffer";
 import { constants, type BigIntStats } from "node:fs";
 import {
   lstat,
@@ -19,7 +18,9 @@ import {
 import { sameCheckedFileDevice } from "./contract.js";
 import { CodexSecurityError } from "./errors.js";
 import { resolveInputPath, resolveParentTraversal } from "./runtime.js";
+import { inputFileRoots } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
+import { decodeUtf8Input } from "./utf8.js";
 import type { ScanPromptSettings } from "./scan-settings.js";
 
 /** Canonical source directories, or null when a checkout cannot be verified. */
@@ -113,12 +114,6 @@ export async function checkDocumentPath(
   }
 }
 
-export function decodeUtf8Input(bytes: Buffer, path: string): string {
-  if (!isUtf8(bytes))
-    throw new CodexSecurityError(`Input file must be valid UTF-8: ${path}`);
-  return bytes.toString("utf8");
-}
-
 export async function readUtf8InputFile(
   path: string,
   repository: string | DocumentRootSource,
@@ -161,43 +156,66 @@ export async function withRegularInputFile<T>(
   if (!selected.isFile()) {
     throw new CodexSecurityError("Input files must be regular files.");
   }
-  const canonical = join(
-    await realpath(await resolveParentTraversal(dirname(path))),
-    basename(path),
+  const resolveDirectory = async (path: string) =>
+    realpath(await resolveParentTraversal(path));
+  const canonical = join(await resolveDirectory(dirname(path)), basename(path));
+  // A saved checkout must still exist even when the file is selected directly.
+  if (typeof repository === "string")
+    repository = await resolveDirectory(repository);
+  await checkDocumentPath(path, canonical, async () => {
+    if (typeof repository === "string") return inputFileRoots(repository);
+    if (typeof repository === "function") return repository();
+    return repository && Promise.all(repository.map(resolveDirectory));
+  });
+  return withCheckedFile(
+    canonical,
+    selected,
+    "Input files must remain regular files.",
+    read,
   );
-  const roots = typeof repository === "string" ? [repository] : repository;
-  await checkDocumentPath(
+}
+
+/** Read the selected file after the caller has checked its directory links. */
+export async function readCheckedFileBytes(
+  path: string,
+  metadata: Pick<BigIntStats, "dev" | "ino">,
+  mismatchMessage: string,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  return withCheckedFile(
     path,
-    canonical,
-    Array.isArray(roots)
-      ? await Promise.all(
-          roots.map(async (root: string) =>
-            realpath(await resolveParentTraversal(root)),
-          ),
-        )
-      : roots,
+    metadata,
+    mismatchMessage,
+    (file) => file.readFile({ signal }),
+    signal,
   );
+}
+
+async function withCheckedFile<T>(
+  path: string,
+  metadata: Pick<BigIntStats, "dev" | "ino">,
+  mismatchMessage: string,
+  read: (file: FileHandle) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
   const file = await open(
-    canonical,
+    path,
     constants.O_RDONLY |
       (constants.O_NOFOLLOW ?? 0) |
       (constants.O_NONBLOCK ?? 0),
   );
   try {
+    signal?.throwIfAborted();
     const opened = await file.stat({ bigint: true });
-    const current = await lstat(canonical, { bigint: true });
+    const current = await lstat(path, { bigint: true });
     if (
       !opened.isFile() ||
       !current.isFile() ||
-      current.dev !== selected.dev ||
-      current.ino !== selected.ino ||
-      !(await sameCheckedFileDevice(
-        file,
-        { path: canonical, metadata: selected },
-        opened,
-      ))
+      current.dev !== metadata.dev ||
+      current.ino !== metadata.ino ||
+      !(await sameCheckedFileDevice(file, { path, metadata }, opened))
     ) {
-      throw new CodexSecurityError("Input files must remain regular files.");
+      throw new CodexSecurityError(mismatchMessage);
     }
     return await read(file);
   } finally {

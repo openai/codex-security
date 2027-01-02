@@ -1,7 +1,7 @@
 import { expectCliExit } from "./support/cli-expect.js";
-import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { readCodexHomeConfig } from "../src/auth.js";
 import { ContractValidationError, IncompleteScanError } from "../src/errors.js";
 import { completedEvents, runEvents } from "./support/api-events.js";
@@ -9,7 +9,9 @@ import { runWorkbench } from "../src/runtime.js";
 import { PLUGIN_ROOT, copyCompletedScan } from "./plugin-root.js";
 import { dependencies } from "./cli-fixtures.js";
 import { throwing } from "./support/errors.js";
-import { temporaryDirectory } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
+
+const temporaryDirectory = useTestDirectory(afterEach);
 
 const controls = "\u001b]52;c;U1lOVEhFVElD\u0007\u009b2J";
 const detail = `Synthetic sk-proj-SYNTHETIC_KEY_123 ${controls}\nsecond diagnostic line`;
@@ -19,67 +21,58 @@ const escapedSingleLineDetail =
   "Synthetic sk-proj-SYNTHETIC_KEY_123  ]52;c;U1lOVEhFVElD  2J second diagnostic line";
 
 test("scans list retains actual SQLite diagnostics and recovery advice", async () => {
-  const root = await temporaryDirectory("history-database-diagnostic-", true);
+  const root = await temporaryDirectory("history-database-diagnostic-");
   const stateDirectory = join(root, "state");
   const database = join(stateDirectory, "workbench.sqlite3");
-  try {
-    await mkdir(database, { recursive: true });
-    const environment = {
-      ...process.env,
-      CODEX_SECURITY_STATE_DIR: stateDirectory,
-    };
-    const { stdout, stderr } = await expectCliExit(
-      2,
-      ["scans", "list"],
-      dependencies({
-        currentDirectory: root,
-        environment,
-        onWorkbench: (args, input, signal) =>
-          runWorkbench(
-            { pluginRoot: PLUGIN_ROOT, environment, signal },
-            args,
-            input,
-          ),
-      }),
-    );
-    expect(stdout).toBe("");
-    expect(stderr).toContain("Traceback");
-    expect(stderr).toContain(
-      "sqlite3.OperationalError: unable to open database file",
-    );
-    expect(stderr).toContain(database);
-    expect(stderr).toContain("SQLite journal files are writable");
-    expect(stderr.match(/CODEX_SECURITY_STATE_DIR/gu)).toHaveLength(1);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
+  await mkdir(database, { recursive: true });
+  const environment = {
+    ...process.env,
+    CODEX_SECURITY_STATE_DIR: stateDirectory,
+  };
+  const { stdout, stderr } = await expectCliExit(
+    2,
+    ["scans", "list"],
+    dependencies({
+      currentDirectory: root,
+      environment,
+      onWorkbench: (args, input, signal) =>
+        runWorkbench(
+          { pluginRoot: PLUGIN_ROOT, environment, signal },
+          args,
+          input,
+        ),
+    }),
+  );
+  expect(stdout).toBe("");
+  expect(stderr).toContain(
+    "Could not run the Codex Security workbench: unable to open database file",
+  );
+  expect(stderr).toContain(`Workbench database: ${database}`);
+  expect(stderr).toContain("SQLite journal files are writable");
+  expect(stderr.match(/CODEX_SECURITY_STATE_DIR/gu)).toHaveLength(1);
 });
 
 test("feedback escapes real config diagnostics only at the text output boundary", async () => {
-  const root = await temporaryDirectory("feedback-config-diagnostic-", true);
+  const root = await temporaryDirectory("feedback-config-diagnostic-");
   const environment = { CODEX_HOME: root };
-  try {
-    await writeFile(join(root, "config.toml"), `broken = "${controls}"\n`, {
-      mode: 0o600,
-    });
-    const failure = await readCodexHomeConfig(environment).catch(
-      (error: unknown) => error,
-    );
-    expect(failure).toBeInstanceOf(Error);
-    expect((failure as Error).message).toContain(controls);
-    expect(((failure as Error).cause as Error).message).toContain(controls);
-    const { stdout, stderr } = await expectCliExit(
-      2,
-      ["feedback", "--reason", "Synthetic problem"],
-      dependencies({ environment }),
-    );
-    expect(stdout).toBe("");
-    expect(stderr).toContain("Could not read the configured Codex provider");
-    expect(stderr).toContain("]52;c;U1lOVEhFVElD");
-    expect(stderr).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
+  await writeFile(join(root, "config.toml"), `broken = "${controls}"\n`, {
+    mode: 0o600,
+  });
+  const failure = await readCodexHomeConfig(environment).catch(
+    (error: unknown) => error,
+  );
+  expect(failure).toBeInstanceOf(Error);
+  expect((failure as Error).message).toContain(controls);
+  expect(((failure as Error).cause as Error).message).toContain(controls);
+  const { stdout, stderr } = await expectCliExit(
+    2,
+    ["feedback", "--reason", "Synthetic problem"],
+    dependencies({ environment }),
+  );
+  expect(stdout).toBe("");
+  expect(stderr).toContain("Could not read the configured Codex provider");
+  expect(stderr).toContain("]52;c;U1lOVEhFVElD");
+  expect(stderr).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u);
 });
 
 test.each(
@@ -208,34 +201,27 @@ test("successful raw exports preserve terminal controls as artifact bytes", asyn
 
 for (const command of ["import", "owners"] as const) {
   test(`${command} escapes actual malformed JSON diagnostics`, async () => {
-    const root = await temporaryDirectory("malformed-json-diagnostic-", true);
-    try {
-      const source = "\u009b2J";
-      const input = join(root, "findings.json");
-      await writeFile(input, source);
-      const { stdout, stderr } = await expectCliExit(
-        2,
-        command === "import"
-          ? ["scan", "import", "--json", input, "--dry-run", "--format", "json"]
-          : ["suggest-owners", input],
-        dependencies({ currentDirectory: root }),
-      );
-      expect(stderr).toContain("Findings JSON");
-      expect(stderr).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u);
-      expect(stdout).toBe("");
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+    const root = await temporaryDirectory("malformed-json-diagnostic-");
+    const source = "\u009b2J";
+    const input = join(root, "findings.json");
+    await writeFile(input, source);
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      command === "import"
+        ? ["scan", "import", "--json", input, "--dry-run", "--format", "json"]
+        : ["suggest-owners", input],
+      dependencies({ currentDirectory: root }),
+    );
+    expect(stderr).toContain("Findings JSON");
+    expect(stderr).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u);
+    expect(stdout).toBe("");
   });
 }
 
 test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
   "preserves artifact permission failures through the SDK and CLI",
   async () => {
-    const root = await temporaryDirectory(
-      "artifact-permission-diagnostic-",
-      true,
-    );
+    const root = await temporaryDirectory("artifact-permission-diagnostic-");
     const scanDir = await copyCompletedScan(root);
     try {
       await chmod(scanDir, 0o600);
@@ -262,7 +248,6 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       expect((failure as Error).cause).toBe(cause);
     } finally {
       await chmod(scanDir, 0o700);
-      await rm(root, { recursive: true, force: true });
     }
   },
 );

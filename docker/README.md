@@ -158,10 +158,23 @@ namespaces.
 
 The bundled Compose seccomp profile allows direct socket calls for Unix sockets,
 IPv4, IPv6, and the route netlink sockets Bubblewrap uses to configure loopback.
-It blocks the legacy IPv4 packet socket type and limits direct socket pairs to
-Unix sockets. Normal IP networking remains available. Use a network policy to
-restrict outbound destinations. On amd64, 32-bit i386 programs retain a legacy
-socket interface whose arguments seccomp cannot filter.
+It blocks the legacy packet socket type for both IP families and limits direct
+socket pairs to Unix sockets. Normal IP networking remains available. Use a
+network policy to restrict outbound destinations. On amd64, 32-bit i386 programs
+retain a legacy socket interface whose arguments seccomp cannot filter.
+
+If all your tools run as native 64-bit programs, you can disable compatibility
+ABIs for either Compose file. From the root of the Codex Security checkout,
+generate the profile with `jq` and select it in the shell that starts Compose.
+
+```sh
+jq -f docker/native-seccomp.jq docker/codex-security-seccomp.json > seccomp-native.json
+export CODEX_SECURITY_SECCOMP="$PWD/seccomp-native.json"
+```
+
+Regenerate the file after updating Codex Security. With this profile, 32-bit
+programs cannot run in the container. To restore compatibility, unset
+`CODEX_SECURITY_SECCOMP` and recreate the container.
 
 The profile also blocks `ptrace`, `process_vm_readv`, and `process_vm_writev`.
 Debuggers and other tools that rely on these calls may fail inside the container.

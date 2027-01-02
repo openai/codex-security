@@ -1,9 +1,9 @@
 {
-  "baseVersion": "0.14.0",
-  "baseCommit": "1a9a7881a31f83096d8cb7c2f55b03fd7643c7cc",
+  "baseVersion": "0.16.0",
+  "baseCommit": "b7e421bfdec5440a253ea59807fc3d93ecded955",
   "sections": {
     "highlights": {
-      "generatedHash": "d096add5ef5de1a5b39f248b570415c2d2446ed89fece3819ea7c4da17b40adc",
+      "generatedHash": "fdbc5dd7822ccc4b72c8d7f10c5823bda5f69f06bad9f193c7084242599ee24d",
       "humanOwned": true
     },
     "upgrades": {

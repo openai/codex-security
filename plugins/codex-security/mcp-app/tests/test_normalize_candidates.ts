@@ -1,18 +1,27 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
-import { temporaryDirectory } from "./support/temporary-directories.ts";
+import { readJson } from "./support/json.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const { normalizeCandidateBatch, normalizeCandidatesCommand } =
   await importSource("src/helpers/normalize-candidates.ts", {
     define: bundledMcpDefine("helpers"),
   });
 
+function candidate(path: string, start_line = 1) {
+  return {
+    cwe_ids: ["CWE-20"],
+    locations: [{ path, start_line, role: "entrypoint" }],
+    summary: "Synthetic candidate",
+    evidence: "Synthetic evidence",
+  };
+}
+
 test("normalizer preserves filename whitespace and accepts a missing scope file only with the diff option", async (t) => {
-  const root = await temporaryDirectory("normalize-candidates-");
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await testDirectories(t, false).create("normalize-candidates-");
   const repo = join(root, "repo");
   await mkdir(repo);
   const file = " file.ts";
@@ -20,15 +29,7 @@ test("normalizer preserves filename whitespace and accepts a missing scope file 
   const inventory = join(root, "inventory.txt");
   const input = join(root, "input.jsonl");
   const output = join(root, "output.jsonl");
-  await writeFile(
-    input,
-    JSON.stringify({
-      cwe_ids: ["CWE-20"],
-      locations: [{ path: file, start_line: 1, role: "entrypoint" }],
-      summary: "Synthetic candidate",
-      evidence: "Synthetic evidence",
-    }),
-  );
+  await writeFile(input, JSON.stringify(candidate(file)));
   const args = [
     "--input",
     input,
@@ -54,20 +55,15 @@ test("normalizer preserves filename whitespace and accepts a missing scope file 
     normalizeCandidatesCommand([...args, "--allow-missing-in-scope"]),
     0,
   );
-  assert.equal(
-    JSON.parse(await readFile(output, "utf8")).locations[0].path,
-    file,
-  );
+  assert.equal((await readJson(output)).locations[0].path, file);
   await writeFile(inventory, file + "\r\n");
   assert.equal(normalizeCandidatesCommand(args), 0);
 });
 
 test("line 1 anchors an empty changed file, on disk or at a revision", async (t) => {
-  const repoRoot = await temporaryDirectory("empty-policy-");
-  t.after(() => rm(repoRoot, { recursive: true, force: true }));
+  const repoRoot = await testDirectories(t, false).create("empty-policy-");
   const path = "policy.conf";
-  const scopePath = join(repoRoot, "inventory.txt");
-  await writeFile(scopePath, path);
+  const inventory = Buffer.from(path);
   await writeFile(join(repoRoot, path), "");
   for (const sources of [
     undefined,
@@ -76,17 +72,10 @@ test("line 1 anchors an empty changed file, on disk or at a revision", async (t)
     const submit = (line: number) =>
       normalizeCandidateBatch({
         repoRoot,
-        scopePath,
+        inventory,
         sources,
         allowMissing: false,
-        candidates: [
-          {
-            cwe_ids: ["CWE-862"],
-            locations: [{ path, start_line: line, role: "entrypoint" }],
-            summary: "The empty policy disables access checks.",
-            evidence: "The deny rule was removed.",
-          },
-        ],
+        candidates: [candidate(path, line)],
       });
     assert.doesNotThrow(() => submit(1));
     assert.throws(() => submit(2), /exceeds/);
@@ -94,18 +83,11 @@ test("line 1 anchors an empty changed file, on disk or at a revision", async (t)
 });
 
 test("reports the candidate field that invalidates the second batch row", async (t) => {
-  const root = await temporaryDirectory("normalize-candidates-");
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const scopePath = join(root, "inventory.txt");
-  await writeFile(scopePath, "source.ts\n");
+  const root = await testDirectories(t, false).create("normalize-candidates-");
+  const inventory = Buffer.from("source.ts\n");
   await writeFile(join(root, "source.ts"), "one\ntwo\n");
-  const location = { path: "source.ts", start_line: 2, role: "entrypoint" };
-  const valid = {
-    cwe_ids: ["CWE-89"],
-    locations: [location],
-    summary: "Synthetic candidate",
-    evidence: "Synthetic evidence",
-  };
+  const valid = candidate("source.ts", 2);
+  const location = valid.locations[0];
 
   for (const [change, error] of [
     [{ cwe_ids: null }, "cwe_ids: expected an array"],
@@ -148,7 +130,7 @@ test("reports the candidate field that invalidates the second batch row", async 
       () =>
         normalizeCandidateBatch({
           repoRoot: root,
-          scopePath,
+          inventory,
           allowMissing: false,
           candidates: [valid, { ...valid, ...change }],
         }),
@@ -156,3 +138,32 @@ test("reports the candidate field that invalidates the second batch row", async 
     );
   }
 });
+
+test(
+  "POSIX inventories distinguish CRLF from a literal trailing carriage return",
+  {
+    skip: process.platform === "win32",
+  },
+  async (t) => {
+    const repoRoot = await testDirectories(t, false).create("scope-endings-");
+    for (const name of ["file", "file\r", "plain", "literal\r"])
+      await writeFile(join(repoRoot, name), "one\n");
+    const normalize = (inventory: string, path: string, allowMissing = false) =>
+      normalizeCandidateBatch({
+        repoRoot,
+        inventory: Buffer.from(inventory),
+        allowMissing,
+        candidates: [candidate(path)],
+      });
+    const ambiguous = /in-scope file row 1: ambiguous carriage-return paths/;
+    assert.throws(() => normalize("file\r\n", "file"), ambiguous);
+    assert.throws(() => normalize("literal\r\n", "literal\r", true), ambiguous);
+    assert.doesNotThrow(() => normalize("file\r\nplain\r\n", "file"));
+    assert.doesNotThrow(() => normalize("file\r\nliteral\r\n", "file\r"));
+    assert.throws(
+      () => normalize("file\r\nplain\r\nliteral\r\n", "file"),
+      ambiguous,
+    );
+    assert.doesNotThrow(() => normalize("file\r", "file\r"));
+  },
+);

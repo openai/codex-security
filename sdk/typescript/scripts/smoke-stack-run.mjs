@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -10,6 +11,11 @@ export async function smokeStackRun({
   consumer,
   run,
 }) {
+  const require = createRequire(join(consumer, "package.json"));
+  assert.deepEqual(
+    require("@openai/codex-security/schemas/validation-report.schema.json"),
+    require("@openai/codex-security/schemas/exploitability-report.schema.json"),
+  );
   const root = join(consumer, "investigation");
   const repository = join(root, "target");
   await mkdir(repository, { recursive: true });
@@ -32,7 +38,7 @@ export async function smokeStackRun({
     join(repository, "app.js"),
     'import {decode} from "sample-codec";\nexport const handler = req => decode(req.body);\n',
   );
-  const decoy = join(repository, "docs", "dependency-exploitability");
+  const decoy = join(repository, "docs", "validation-session");
   await mkdir(decoy, { recursive: true });
   await writeFile(join(decoy, "SKILL.md"), "UNTRUSTED_TARGET_SKILL");
   git("add", "app.js", "docs");
@@ -54,7 +60,7 @@ export async function smokeStackRun({
     }),
   );
   const { lookupDependencyAdvisory } = await import(
-    pathToFileURL(join(installedRoot, "dist/exploitability/advisory.js")).href
+    pathToFileURL(join(installedRoot, "dist/validation/advisory.js")).href
   );
   const advisory = {
     id: cve,
@@ -80,14 +86,9 @@ export async function smokeStackRun({
     }),
   );
   const state = join(root, "attempt.sqlite");
-  const env = {
-    ...process.env,
-    CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
-  };
   const hosted = [launcher, "validate", "session"];
   const skill = run(process.execPath, [...hosted, "skill"], {
     cwd: repository,
-    env,
     capture: true,
   });
   assert.match(skill, /record-observations/u);
@@ -103,7 +104,7 @@ export async function smokeStackRun({
         ...args,
         ...(input === undefined ? [] : ["--json-stdin"]),
       ],
-      { cwd: root, env, capture: true, input: JSON.stringify(input) },
+      { cwd: root, capture: true, input: JSON.stringify(input) },
     );
   }
   const command = (verb, input, args = []) =>

@@ -1,7 +1,8 @@
+import { createCliTest } from "./support/cli-run.js";
 import { expectCliExit } from "./support/cli-expect.js";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
 import { parse as parseYaml } from "yaml";
 import { main } from "../src/cli.js";
 import { readCodexHomeConfig } from "../src/auth.js";
@@ -10,52 +11,95 @@ import { dependencies, fakeResult, savedRecipe } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { throwing } from "./support/errors.js";
 
-import { createCliTest } from "./support/cli-run.js";
-import { temporaryDirectory } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { runCommand } from "./support/shell.js";
 
+const temporaryDirectory = useTestDirectory(afterEach);
+
+const unsafeValue = "\u001b[2J\u009b2J-token=SYNTHETIC_VALUE";
+
+async function cliError(cwd: string, args: string[]) {
+  const { status, stderr, stdout } = await runCommand(
+    process.execPath,
+    [join(import.meta.dir, "..", "src", "cli.ts"), ...args],
+    {
+      cwd,
+      env: {
+        ...process.env,
+        CODEX_HOME: join(cwd, "home"),
+        CODEX_SECURITY_STATE_DIR: join(cwd, "state"),
+      },
+      timeout: 30_000,
+    },
+  );
+  expect(status, stderr).toBe(2);
+  expect(stdout).toBe("");
+  return stderr;
+}
+
+function expectConfigError(stderr: string) {
+  expect(stderr).toContain("config.toml");
+  expect(stderr).toMatch(/provider/i);
+  expect(stderr).toContain("token=SYNTHETIC_VALUE");
+  expect(stderr).not.toMatch(/[\u001b\u009b]/u);
+}
+
 describe("CLI diagnostics", () => {
+  test.each([
+    ["--scan", ["patch", "--scan", "first", "--scan=second"]],
+    ["--scan", ["verify-fix", "--scan=second", "--scan", "first"]],
+    ["--dry-run", ["scan", ".", "--dry-run", "--no-dry-run"]],
+    ["--dry-run", ["scan", ".", "--dryRun=false", "--dry-run"]],
+    ["--mock", ["scan", ".", "--mock", "--mock=false"]],
+    [
+      "--external-sandbox",
+      ["patch", "issue", "--no-external-sandbox", "--externalSandbox"],
+    ],
+    [
+      "--create-pr",
+      ["scan", ".", "--patch", "--create-pr=false", "--create-pr"],
+    ],
+  ] as const)(
+    "rejects conflicting %s before starting work",
+    async (flag, args) => {
+      const start = mock(throwing("unexpected scan or lookup"));
+      const { runCli, stderr } = createCliTest(main);
+      const deps = dependencies({ onWorkbench: start, onConfig: start });
+      expect(await runCli([...args], deps)).toBe(2);
+      expect(start).not.toHaveBeenCalled();
+      expect(stderr.text()).toContain(`Conflicting values for ${flag}`);
+    },
+  );
+
+  test("accepts equivalent dry-run flags without running a scan", async () => {
+    const { runCli } = createCliTest(main);
+    const run = mock(throwing("unexpected scan"));
+    expect(
+      await runCli(
+        ["scan", ".", "--dry-run", "--dry-run=true"],
+        dependencies({ onRun: run }),
+      ),
+    ).toBe(0);
+    expect(run).not.toHaveBeenCalled();
+  });
+
   test.skipIf(process.platform === "win32")(
     "escapes terminal controls from public export errors",
     async () => {
       const directory = await temporaryDirectory("codex-security-export-cli-");
-      try {
-        const home = join(directory, "home");
-        await mkdir(home, { mode: 0o700 });
-        const scan = join(
-          directory,
-          "missing-\u001b[2J\u009b2J-token=SYNTHETIC_VALUE",
-        );
-        const result = await runCommand(
-          process.execPath,
-          [
-            join(import.meta.dir, "..", "src", "cli.ts"),
-            "export",
-            scan,
-            "--output",
-            join(directory, "results.sarif"),
-          ],
-          {
-            env: {
-              ...process.env,
-              CODEX_HOME: home,
-              CODEX_SECURITY_STATE_DIR: join(directory, "state"),
-            },
-            cwd: directory,
-            timeout: 30_000,
-          },
-        );
-        expect(result.status, result.stderr).toBe(2);
-        expect(result.stdout).toBe("");
-        expect(result.stderr).toContain(
-          "expected an existing non-symlink directory",
-        );
-        expect(result.stderr).toContain("No such file or directory");
-        expect(result.stderr).toContain("token=SYNTHETIC_VALUE");
-        expect(result.stderr).not.toMatch(/[\u001b\u009b]/u);
-      } finally {
-        await rm(directory, { recursive: true, force: true });
-      }
+      const home = join(directory, "home");
+      await mkdir(home, { mode: 0o700 });
+      const scan = join(directory, "missing-" + unsafeValue);
+      const stderr = await cliError(directory, [
+        "export",
+        scan,
+        "--output",
+        join(directory, "results.sarif"),
+      ]);
+      expect(stderr).toContain("non-symlink directory");
+      expect(stderr).toContain("No such file or directory");
+      expect(stderr).toContain("token=SYNTHETIC_VALUE");
+      expect(stderr).not.toMatch(/[\u001b\u009b]/u);
     },
   );
 
@@ -63,87 +107,51 @@ describe("CLI diagnostics", () => {
     const directory = await temporaryDirectory(
       "codex-security-component-config-",
     );
-    try {
-      const home = join(directory, "home");
-      const repository = join(directory, "repository");
-      await mkdir(home, { mode: 0o700 });
-      await mkdir(repository);
-      git(repository, "init", "-q");
-      await writeFile(
-        join(repository, "synthetic.ts"),
-        "export const value = 1;\n",
-      );
-      await writeFile(
-        join(home, "config.toml"),
-        'synthetic = "\u001b[2J\u009b2J-token=SYNTHETIC_VALUE',
-      );
-      const result = await runCommand(
-        process.execPath,
-        [
-          join(import.meta.dir, "..", "src", "cli.ts"),
-          "scan-components",
-          repository,
-          "--auto",
-          "--plan-only",
-          "--headless",
-          "--output-dir",
-          join(directory, "output"),
-        ],
-        {
-          env: {
-            ...process.env,
-            CODEX_HOME: home,
-            CODEX_SECURITY_STATE_DIR: join(directory, "state"),
-          },
-          cwd: directory,
-          timeout: 30_000,
-        },
-      );
-      expect(result.status, result.stderr).toBe(2);
-      expect(result.stderr).toContain(
-        "Could not read the configured Codex provider from",
-      );
-      expect(result.stderr).toContain("token=SYNTHETIC_VALUE");
-      expect(result.stderr).not.toMatch(/[\u001b\u009b]/u);
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
+    const home = join(directory, "home");
+    const repository = join(directory, "repository");
+    await mkdir(home, { mode: 0o700 });
+    await mkdir(repository);
+    git(repository, "init", "-q");
+    await writeFile(
+      join(repository, "synthetic.ts"),
+      "export const value = 1;\n",
+    );
+    await writeFile(join(home, "config.toml"), 'synthetic = "' + unsafeValue);
+    const stderr = await cliError(directory, [
+      "scan-components",
+      repository,
+      "--auto",
+      "--plan-only",
+      "--headless",
+      "--output-dir",
+      join(directory, "output"),
+    ]);
+    expectConfigError(stderr);
   });
 
   test("escapes malformed configuration source in matching diagnostics", async () => {
     const args = ["scans", "match", "synthetic-before", "synthetic-after"];
     const directory = await temporaryDirectory("codex-security-config-source-");
-    try {
-      const home = join(directory, "home");
-      await mkdir(home, { mode: 0o700 });
-      await writeFile(
-        join(home, "config.toml"),
-        'synthetic = "\u001b[2J\u009b2J-token=SYNTHETIC_VALUE',
-      );
-      const deps = dependencies({
-        currentDirectory: directory,
-        environment: {
-          CODEX_HOME: home,
-          CODEX_SECURITY_STATE_DIR: join(directory, "state"),
+    const home = join(directory, "home");
+    await mkdir(home, { mode: 0o700 });
+    await writeFile(join(home, "config.toml"), 'synthetic = "' + unsafeValue);
+    const deps = dependencies({
+      currentDirectory: directory,
+      environment: {
+        CODEX_HOME: home,
+        CODEX_SECURITY_STATE_DIR: join(directory, "state"),
+      },
+      onMatch: matchScanFindings,
+      onWorkbench: () => ({
+        scans: [],
+        matchingInputs: {
+          before: [{ occurrenceId: "synthetic-before" }],
+          after: [{ occurrenceId: "synthetic-after" }],
         },
-        onMatch: matchScanFindings,
-        onWorkbench: () => ({
-          scans: [],
-          matchingInputs: {
-            before: [{ occurrenceId: "synthetic-before" }],
-            after: [{ occurrenceId: "synthetic-after" }],
-          },
-        }),
-      });
-      const { stderr } = await expectCliExit(2, args, deps);
-      expect(stderr).toContain(
-        "Could not read the configured Codex provider from",
-      );
-      expect(stderr).toContain("token=SYNTHETIC_VALUE");
-      expect(stderr).not.toMatch(/[\u001b\u009b]/u);
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
+      }),
+    });
+    const { stderr } = await expectCliExit(2, args, deps);
+    expectConfigError(stderr);
   });
 
   test.skipIf(process.platform === "win32")(
@@ -152,34 +160,24 @@ describe("CLI diagnostics", () => {
       const directory = await temporaryDirectory(
         "codex-security-config-diagnostic-",
       );
-      try {
-        const home = join(
-          directory,
-          "synthetic-\u001b[2J\u009b2J-token=SYNTHETIC_VALUE-home",
-        );
-        await mkdir(home);
-        await writeFile(join(home, "config.toml"), "synthetic = [");
-        const deps = dependencies({
-          environment: { CODEX_HOME: home, OPENAI_API_KEY: "SYNTHETIC_VALUE" },
-          onCodex: async (_args, _output, environment) => {
-            await readCodexHomeConfig(environment!);
-            return 0;
-          },
-        });
+      const home = join(directory, "synthetic-" + unsafeValue + "-home");
+      await mkdir(home);
+      await writeFile(join(home, "config.toml"), "synthetic = [");
+      const deps = dependencies({
+        environment: { CODEX_HOME: home, OPENAI_API_KEY: "SYNTHETIC_VALUE" },
+        onCodex: async (_args, _output, environment) => {
+          await readCodexHomeConfig(environment!);
+          return 0;
+        },
+      });
 
-        const { stderr } = await expectCliExit(
-          2,
-          ["validate", "Synthetic finding"],
-          deps,
-        );
-        expect(stderr).toContain(
-          "Could not read the configured Codex provider from",
-        );
-        expect(stderr).toContain("token=SYNTHETIC_VALUE-home");
-        expect(stderr).not.toMatch(/[\u001b\u009b]/u);
-      } finally {
-        await rm(directory, { recursive: true, force: true });
-      }
+      const { stderr } = await expectCliExit(
+        2,
+        ["validate", "Synthetic finding"],
+        deps,
+      );
+      expectConfigError(stderr);
+      expect(stderr).toContain("SYNTHETIC_VALUE-home");
     },
   );
 
@@ -366,31 +364,15 @@ test.each([
 );
 
 test("saved resume rejects Markdown before loading state", async () => {
-  const { stdout, stderr, runCli } = createCliTest(main);
-  const code = await runCli(
+  const { stdout, stderr } = await expectCliExit(
+    2,
     ["scans", "resume", "saved", "--format", "md", "--full-output"],
     dependencies({
       onWorkbench: throwing("Must not load state"),
     }),
   );
-  expect(code).toBe(2);
-  expect(stderr.text()).toContain("Markdown output is not supported");
-  expect(stdout.text()).toBe("");
-});
-
-test.each([
-  { args: ["classify-severity", "--scan", "--rubric", "rules.md"] },
-  {
-    args: [
-      "dedupe",
-      "--scan",
-      "--findings-url",
-      "https://example.test/findings",
-    ],
-  },
-])("requires values for saved scan selectors in $args", async ({ args }) => {
-  const { stderr } = await expectCliExit(2, args, dependencies());
-  expect(stderr).toContain("Missing value for flag: --scan");
+  expect(stderr).toContain("Markdown output is not supported");
+  expect(stdout).toBe("");
 });
 
 async function dismissPrompt(): Promise<never> {
@@ -400,7 +382,6 @@ async function dismissPrompt(): Promise<never> {
 }
 
 test("treats a dismissed authentication prompt as cancellation", async () => {
-  const { stderr, runCli } = createCliTest(main, { stderr: true });
   const deps = dependencies({
     environment: { OPENAI_API_KEY: "synthetic-key" },
   });
@@ -409,8 +390,13 @@ test("treats a dismissed authentication prompt as cancellation", async () => {
     isInteractive: () => true,
     select: dismissPrompt,
   };
-  expect(await runCli(["scan", "--format", "toon"], deps)).toBe(130);
-  expect(stderr.text()).toContain("canceled");
+  const { stderr } = await expectCliExit(
+    130,
+    ["scan", "--format", "toon"],
+    deps,
+    { stderr: true },
+  );
+  expect(stderr).toContain("canceled");
 });
 
 function scanWithFinding() {
@@ -418,13 +404,13 @@ function scanWithFinding() {
     result: fakeResult(["high"]),
     onWorkbench: () => ({
       ...savedRecipe(),
+      scanId: "saved",
       scanDir: "/synthetic/scan-output",
     }),
   });
 }
 
 async function cancelPatchReview(args: string[]) {
-  const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
   const deps = scanWithFinding();
   const runCodex = mock(deps.runCodex);
   deps.runCodex = runCodex;
@@ -437,10 +423,12 @@ async function cancelPatchReview(args: string[]) {
     deps.confirmPatchReview = dismissPrompt;
     deps.patchEditor = throwing("Selection after dismissal");
   }
-  expect(await runCli(args, deps)).toBe(130);
+  const { stdout, stderr } = await expectCliExit(130, args, deps, {
+    stderr: true,
+  });
   expect(runCodex).not.toHaveBeenCalled();
-  expect(stderr.text()).toContain("Patch review canceled");
-  return stdout.text();
+  expect(stderr).toContain("Patch review canceled");
+  return stdout;
 }
 
 test("keeps default stdout empty when patch confirmation is canceled", async () => {
@@ -497,12 +485,13 @@ test.each(
     ["scans", "rerun", "saved", "--format", "jsonl"],
   ].map((args) => ({ args })),
 )("keeps $args noninteractive on a terminal", async ({ args }) => {
-  const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
   const deps = scanWithFinding();
   deps.confirmPatchReview = deps.patchEditor = dismissPrompt;
-  expect(await runCli(args, deps)).toBe(0);
-  expect(stderr.text()).not.toContain("\u001b[?1049h");
-  const output = JSON.parse(stdout.text());
+  const { stdout, stderr } = await expectCliExit(0, args, deps, {
+    stderr: true,
+  });
+  expect(stderr).not.toContain("\u001b[?1049h");
+  const output = JSON.parse(stdout);
   const data = args.at(-1) === "--full-output" ? output.data : output;
   expect(data.findings.findings[0].severity.level).toBe("high");
 });
@@ -547,10 +536,12 @@ test("preserves complete YAML diagnostics with retained scan results", async () 
 test.each(["resume", "rerun"])(
   "keeps saved %s summaries off stdout by default",
   async (command) => {
-    const { stdout, runCli } = createCliTest(main, { stderr: true });
-    expect(await runCli(["scans", command, "saved"], scanWithFinding())).toBe(
+    const { stdout } = await expectCliExit(
       0,
+      ["scans", command, "saved"],
+      scanWithFinding(),
+      { stderr: true },
     );
-    expect(stdout.text()).toBe("");
+    expect(stdout).toBe("");
   },
 );

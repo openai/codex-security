@@ -30,9 +30,10 @@
     "pf:view": "PROMPTFOO_CONFIG_DIR=.promptfoo PROMPTFOO_DISABLE_WAL_MODE=true node --experimental-strip-types scripts/run-promptfoo.mts view"
   },
   "dependencies": {
-    "@openai/codex-sdk": "0.177.4",
+    "@openai/codex-sdk": "0.180.0",
     "ajv": "8.20.0",
-    "promptfoo": "0.127.0"
+    "promptfoo": "0.128.0",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "yaml": "2.9.1"

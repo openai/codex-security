@@ -3,11 +3,8 @@ import assert from "node:assert/strict";
 import { cp, readFile } from "node:fs/promises";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import {
-  artifactFixture,
-  pluginRoot,
-  type ScanClaim,
-} from "./artifact-server-fixture.ts";
+import { artifactFixture, type ScanClaim } from "./artifact-server-fixture.ts";
+import { installedPlugin as pluginRoot } from "./support/commands.ts";
 
 const cases = new URL(
   "../../../../evals/encryption-pqc-audit/",
@@ -114,4 +111,137 @@ test("a migration plan can be saved separately after a zero-finding audit", asyn
   assert.notEqual(saved.directory, scanDir);
   assert.equal(await readFile(saved.path, "utf8"), content);
   assert.deepEqual(await json(path.join(scanDir, "findings.json")), doc);
+});
+
+test("PQC report requires domain coverage, evidence for ratings and traceable guidance", async () => {
+  const schema = await json(
+    path.join(
+      pluginRoot,
+      "skills/encryption-pqc-audit/assets/report.schema.json",
+    ),
+  );
+  const ajv = new Ajv2020({
+    strict: false,
+    formats: {
+      "date-time": (value: string) => Number.isFinite(Date.parse(value)),
+    },
+  });
+  assert.ok(ajv.validateSchema(schema));
+  const field = (name: string) =>
+    ajv.compile({ $defs: schema.$defs, ...schema.properties[name] });
+
+  const coverage = field("key_management");
+  const rows = schema.$defs.key_coverage.properties.domain.enum
+    .map((domain: string) => ({
+      domain,
+      evidence_refs: [],
+      status: "unknown",
+      scope: "app",
+      statement: "",
+      limit: "",
+      next_check: "",
+    }))
+    .reverse();
+  assert.equal(coverage(rows), true);
+  rows[0] = { ...rows[1], statement: "Another observation" };
+  assert.ok(!coverage(rows));
+
+  const observations = field("observations");
+  const ref = {
+    source_id: "edge",
+    locator: "edge.conf:3",
+    sha256: null,
+    evidence_role: "configured",
+  };
+  const control = {
+    id: "one",
+    category: "configuration",
+    status: "observed",
+    title: "No peer check",
+    assertion: "Verification disabled",
+    limit: "Saved config",
+    evidence_refs: [ref],
+    risk: { status: "not-assessed", basis: "No likelihood assessment" },
+    recommended_action: "Verify peers",
+    owner: null,
+    next_check: "Confirm deployment",
+  };
+  const valid = (change: object) => observations([{ ...control, ...change }]);
+  const native_finding = {
+    scanId: "example",
+    findingId: "csf_" + "a".repeat(24),
+    occurrenceId: "occ_" + "b".repeat(24),
+  };
+  assert.ok(valid({}));
+  assert.ok(valid({ native_finding }));
+  assert.ok(!valid({ native_finding, status: "review-candidate" }));
+  assert.ok(
+    !valid({ native_finding: { ...native_finding, severity: "high" } }),
+  );
+  for (const category of ["pqc-migration", "policy", "coverage-gap"]) {
+    assert.ok(valid({ category }));
+    assert.ok(!valid({ category, native_finding }));
+  }
+
+  const factor = {
+    level: "High",
+    rationale: "Test scenario",
+    evidence_refs: [ref],
+  };
+  const risk = {
+    status: "rated",
+    basis: "Known path",
+    nist_result: "High",
+    scenario: { asset: "edge" },
+    confidence: { level: "high" },
+    impact: factor,
+    likelihood: { initiation: factor, adverse_impact: factor, overall: "High" },
+    what_would_change_rating: "An override",
+  };
+  assert.ok(valid({ risk }));
+  for (const status of [
+    "unknown",
+    "review-candidate",
+    "conflicting-evidence",
+    "human-review-required",
+  ])
+    assert.ok(!valid({ risk, status }));
+  assert.ok(!valid({ risk, category: "coverage-gap" }));
+  for (const evidence_refs of [
+    [],
+    [{ ...ref, locator: " " }],
+    [{ ...ref, source_id: " " }],
+  ])
+    assert.ok(!valid({ risk, evidence_refs }));
+  for (const change of [
+    { severity: "High" },
+    { scenario: {} },
+    { confidence: null },
+    { confidence: {} },
+    { basis: " " },
+    { what_would_change_rating: "" },
+    { impact: { ...factor, rationale: " " } },
+  ])
+    assert.ok(!valid({ risk: { ...risk, ...change } }));
+  const unrated = { status: "inconclusive", basis: "No deployment evidence" };
+  assert.ok(valid({ risk: unrated, status: "unknown", evidence_refs: [] }));
+  for (const key of ["nist_result", "severity"])
+    assert.ok(!valid({ risk: { ...unrated, [key]: "High" } }));
+
+  const guidance = field("guidance");
+  const record = {
+    catalog_id: "FIPS 203",
+    url: "https://csrc.nist.gov/pubs/fips/203/final",
+    revision: "2024",
+    published_at: "2024-08-13",
+    retrieved_at: null,
+    publication_status: "final",
+    authority_type: "standard",
+    scope: "ML-KEM",
+    applicability: "Key establishment",
+    currency_status: "Offline, confirm errata",
+  };
+  assert.ok(guidance([record]));
+  for (const key of ["catalog_id", "url", "currency_status", "retrieved_at"])
+    assert.ok(!guidance([{ ...record, [key]: " " }]));
 });

@@ -4,7 +4,7 @@ import {
   startInvestigationTools,
   toolRegistry,
   type Tool,
-} from "./exploitability/investigation-session.js";
+} from "./validation/investigation-session.js";
 
 export type LeadRun = (
   prompt: string,
@@ -12,6 +12,7 @@ export type LeadRun = (
   signal: AbortSignal,
 ) => Promise<unknown>;
 
+/** @internal */
 export async function startLeadTools(signal: AbortSignal, ...tools: Tool[]) {
   const bridge = await startInvestigationTools(async () =>
     toolRegistry(tools, signal),

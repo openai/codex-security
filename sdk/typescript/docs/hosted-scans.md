@@ -177,8 +177,10 @@ requests without exclusions retain the previous scope shape.
 
 Repository and path scans can start with local changes at the requested commit.
 The manifest records a `git_worktree` target with the revision and snapshot
-digest when those changes affect the snapshot. A detected change during the
-scan still fails the receipt, even when HEAD stays the same.
+digest when those changes affect the snapshot. If files change during the scan,
+the workbench saves a warning. The host can still receive a completed report
+when HEAD matches the requested commit. Findings may reflect local edits.
+Committed diff scans still require a clean checkout.
 
 Every included path must exist at the frozen revision and resolve inside the
 repository before execution. A missing path, including one that exists only in
@@ -194,7 +196,7 @@ required `params.requestId`. Params contain `version: 2`, normalized
 
 - `pluginRoot` and `pluginVersion`: the matching bundled plugin.
 - `stateDirectory` and `outputDirectory`: writable paths outside the repository.
-- `environment`: explicit runtime paths and interpreter settings, never host
+- `environment` carries runtime paths and settings. The executor supplies
   inference credentials.
 
 The CLI and executor must share these filesystem paths or explicitly transfer
@@ -209,7 +211,11 @@ the same state. This includes:
 - The temporary files named by `CODEX_SECURITY_CONFIG_PATH` and, for path scans,
   `CODEX_SECURITY_TARGET_PATHS_FILE` in `runtime.environment`. These are required
   by preflight and scope binding, even though they can live outside the state
-  and output directories. The supplied interpreter paths must also resolve.
+  and output directories.
+
+Keep the supplied Node.js executable and plugin settings on the executor.
+Select executables from the trusted host environment and keep them outside
+the target checkout.
 
 Keep these paths available throughout the invocation. The CLI removes its
 temporary config/scope files when the invocation closes; caller-owned state
@@ -242,11 +248,39 @@ Preserve `_meta["x-codex-turn-metadata"].parent_thread_id` on subagent calls.
 A subagent can write only to a scan already assigned to it. Have the parent
 save the final draft for its own scan.
 
+For Standard repository and path scans, the draft tool returns `complete`
+for the draft saved by that call after merging prior work. A `draft_written`
+receipt can describe a progress save. The MCP server processes draft writes
+for the same scan in arrival order. Use one writer per scan. Servers
+sharing a workbench serialize Standard parent saves after authorization.
+Across servers a final save can still reach validation first. Wait for a
+checkpoint's receipt before resolving a task it introduces.
+
+Before ending the turn, wait for all calls to finish and check both
+`scan-manifest.json` and `findings.json`. A later save can reopen the
+draft. If `scan.complete` is explicitly false, finish the
+outstanding review and save an updated final draft in the same turn. A final
+manifest can omit the flag. Leave blocked reviews incomplete. The CLI cannot
+request another turn after the executor returns.
+
 Before using the bundled diff review tools, the host must bind `scanId` to
-the executor's thread. Run
-`scripts/workbench_db.py set-scan-thread --scan-id ID --thread-id THREAD`
-from `pluginRoot` with the supplied Python interpreter and environment. Send
-the same thread ID in MCP request metadata (`_meta["openai/threadId"]`).
+the executor's thread. On Linux, run
+`scripts/launch_codex_security_mcp --helper set-scan-thread` from `pluginRoot`
+with the supplied environment. Pass the absolute state directory, registered
+scan ID and executor thread ID as JSON on standard input.
+
+```json
+{
+  "stateDirectory": "/path/to/state",
+  "payload": { "scanId": "ID", "threadId": "THREAD" }
+}
+```
+
+The equivalent command from the installed plugin directory is
+`node scripts/workbench_db.mjs set-scan-thread --scan-id ID --thread-id THREAD`.
+Confirm that the binding succeeded before using
+the tools. Send the same thread ID in MCP request metadata
+(`_meta["openai/threadId"]`).
 
 Run the plugin stdio server from
 `pluginRoot/scripts/launch_codex_security_mcp --stdio` with the supplied

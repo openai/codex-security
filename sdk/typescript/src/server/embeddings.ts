@@ -37,7 +37,7 @@ export type EmbeddingUsageObserver = (
 ) => void;
 
 interface Chunk {
-  findingIndex: number;
+  vector: number[];
   input: number[] | string;
 }
 
@@ -93,7 +93,9 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
         : undefined;
   }
 
-  async embed(findings: readonly Finding[]): Promise<FindingEmbedding[]> {
+  async embed<T extends Pick<Finding, "findingId">>(
+    findings: readonly T[],
+  ): Promise<FindingEmbedding[]> {
     if (findings.length === 0) return [];
     // null explicitly selects an endpoint without bearer authentication.
     if (this.apiKey !== null && !this.apiKey) {
@@ -108,7 +110,8 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     const vectors: number[][] = findings.map(() => []);
     let chunks: Chunk[] = [];
     let requestTokens = 0;
-    for (const [findingIndex, finding] of findings.entries()) {
+    for (const [index, finding] of findings.entries()) {
+      const vector = vectors[index]!;
       const json = JSON.stringify(finding);
       const inputs = this.encode ? tokenChunks(this.encode(json)) : [json];
       for (const input of inputs) {
@@ -119,15 +122,15 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
           chunks.length === MAX_REQUEST_INPUTS ||
           (chunks.length > 0 && requestTokens + size > MAX_REQUEST_TOKENS)
         ) {
-          await this.embedChunks(chunks, vectors);
+          await this.embedChunks(chunks);
           chunks = [];
           requestTokens = 0;
         }
-        chunks.push({ findingIndex, input });
+        chunks.push({ vector, input });
         requestTokens += size;
       }
     }
-    if (chunks.length > 0) await this.embedChunks(chunks, vectors);
+    if (chunks.length > 0) await this.embedChunks(chunks);
 
     return vectors.map((vector) => {
       const norm = vector.reduce((length, x) => Math.hypot(length, x), 0);
@@ -140,17 +143,29 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     });
   }
 
-  private async embedChunks(
-    chunks: Chunk[],
-    vectors: number[][],
-  ): Promise<void> {
+  private async embedChunks(chunks: Chunk[]): Promise<void> {
     const started = performance.now();
     let inputTokens: number | null = null;
     let outcome: EmbeddingUsageObservation["outcome"] = "failed";
     try {
-      await this.requestChunks(chunks, vectors, (tokens) => {
+      const payload = await this.requestChunks(chunks);
+      const tokens = payload?.usage?.prompt_tokens;
+      if (
+        typeof tokens === "number" &&
+        Number.isSafeInteger(tokens) &&
+        tokens >= 0
+      )
         inputTokens = tokens;
-      });
+      if (payload?.model !== this.model) {
+        const returned =
+          typeof payload?.model === "string"
+            ? `model ${JSON.stringify(payload.model)}`
+            : "no model name";
+        throw invalidEmbeddingResponse(
+          `${returned}. Expected ${JSON.stringify(this.model)}`,
+        );
+      }
+      poolVectors(chunks, payload.data, this.dimensions);
       outcome = "completed";
     } finally {
       const observation = Object.freeze({
@@ -167,11 +182,7 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     }
   }
 
-  private async requestChunks(
-    chunks: Chunk[],
-    vectors: number[][],
-    onUsage: (inputTokens: number) => void,
-  ): Promise<void> {
+  private async requestChunks(chunks: Chunk[]) {
     let response: Response;
     try {
       this.signal?.throwIfAborted();
@@ -216,68 +227,45 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
       );
     }
 
-    let payload: {
-      model?: unknown;
-      data?: unknown;
-      usage?: { prompt_tokens?: unknown };
-    } | null;
     try {
-      payload = (await response.json()) as typeof payload;
+      return (await response.json()) as {
+        model?: unknown;
+        data?: unknown;
+        usage?: { prompt_tokens?: unknown };
+      } | null;
     } catch {
       this.signal?.throwIfAborted();
       throw invalidEmbeddingResponse();
     }
-    const inputTokens = payload?.usage?.prompt_tokens;
-    if (
-      typeof inputTokens === "number" &&
-      Number.isSafeInteger(inputTokens) &&
-      inputTokens >= 0
-    )
-      onUsage(inputTokens);
-    if (payload?.model !== this.model) {
-      const returned =
-        typeof payload?.model === "string"
-          ? `model ${JSON.stringify(payload.model)}`
-          : "no model name";
+  }
+}
+
+function poolVectors(chunks: Chunk[], data: unknown, dimensions: number): void {
+  if (!Array.isArray(data) || data.length !== chunks.length) {
+    throw invalidEmbeddingResponse();
+  }
+  // With equal counts, finding every input index also rules out duplicates.
+  const embeddings = new Map(
+    data.map((item) => [item?.index, item?.embedding]),
+  );
+  for (const [index, { vector, input }] of chunks.entries()) {
+    const embedding: unknown = embeddings.get(index);
+    if (!Array.isArray(embedding)) throw invalidEmbeddingResponse();
+    if (embedding.length !== dimensions) {
       throw invalidEmbeddingResponse(
-        `${returned}. Expected ${JSON.stringify(this.model)}`,
+        `a vector of length ${embedding.length}. Expected ${dimensions}`,
       );
     }
-    if (!Array.isArray(payload.data) || payload.data.length !== chunks.length) {
+    if (
+      !embedding.every(Number.isFinite) ||
+      embedding.every((value) => value === 0)
+    ) {
       throw invalidEmbeddingResponse();
     }
-    const seen = new Set<number>();
-    for (const item of payload.data) {
-      const index: unknown = item?.index;
-      const embedding: unknown = item?.embedding;
-      if (!Array.isArray(embedding)) throw invalidEmbeddingResponse();
-      if (embedding.length !== this.dimensions) {
-        throw invalidEmbeddingResponse(
-          `a vector of length ${embedding.length}. Expected ${this.dimensions}`,
-        );
-      }
-      if (
-        typeof index !== "number" ||
-        !Number.isInteger(index) ||
-        index < 0 ||
-        index >= chunks.length ||
-        seen.has(index) ||
-        !embedding.every(
-          (value: unknown) =>
-            typeof value === "number" && Number.isFinite(value),
-        ) ||
-        embedding.every((value) => value === 0)
-      ) {
-        throw invalidEmbeddingResponse();
-      }
-      seen.add(index);
-      const chunk = chunks[index]!;
-      const vector = vectors[chunk.findingIndex]!;
-      const weight = typeof chunk.input === "string" ? 1 : chunk.input.length;
-      for (let dimension = 0; dimension < embedding.length; dimension++) {
-        vector[dimension] =
-          (vector[dimension] ?? 0) + embedding[dimension]! * weight;
-      }
+    const weight = typeof input === "string" ? 1 : input.length;
+    for (let dimension = 0; dimension < embedding.length; dimension++) {
+      vector[dimension] =
+        (vector[dimension] ?? 0) + embedding[dimension]! * weight;
     }
   }
 }

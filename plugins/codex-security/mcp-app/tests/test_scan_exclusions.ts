@@ -1,3 +1,4 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -24,7 +25,7 @@ test("inventory excludes directories through alternate scope spellings", async (
   const out = join(root, "inventory.txt");
   for (const dir of ["src/skip", "src/skip-other"]) {
     await mkdir(join(repo, dir), { recursive: true });
-    await writeFile(join(repo, dir, "app.py"), "print('fixture')\n");
+    await writeFile(join(repo, dir, "app.py"), "console.log('fixture');\n");
   }
   function run(args: string[], exclude = "src/skip", base = repo) {
     return execFileSync(
@@ -68,11 +69,11 @@ test("inventory excludes directories through alternate scope spellings", async (
   if (process.platform === "win32") return;
   await symlink("src/skip-other", join(repo, "deep"));
   await writeFile(join(repo, ".gitignore"), "ignored.py\n");
-  await writeFile(join(repo, "src/skip/ignored.py"), "pass\n");
-  execFileSync("git", ["init", "-q", repo]);
+  await writeFile(join(repo, "src/skip/ignored.py"), "export {};\n");
+  fixtureGit(repo, ["init", "-q"]);
   await symlink(".git", join(repo, "linked-metadata"));
   assert.equal(await inventory("linked-metadata"), "");
-  execFileSync("git", ["-C", repo, "add", "-f", "src/skip/ignored.py"]);
+  fixtureGit(repo, ["add", "-f", "src/skip/ignored.py"]);
   assert.equal(
     await inventory("deep/../skip", "skip"),
     "deep/../skip/app.py\nsrc/skip/ignored.py\n",

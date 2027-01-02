@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { matchScanFindings } from "../src/scan-comparison.js";
 import { jsonCodex } from "./support/codex.js";
 import { propertyOptions } from "./support/property.js";
@@ -15,15 +15,15 @@ function ids(findings: Array<{ occurrenceId: string }>) {
   return findings.map(({ occurrenceId }) => occurrenceId);
 }
 
-test("keeps transitive identity groups separate across repeated occurrences", async () => {
+test("keeps transitive identity groups separate across repeated occurrences", () => {
   const count = fc.integer({ min: 0, max: 4 });
   const counts = fc.array(fc.tuple(count, count), {
     minLength: 1,
     maxLength: 20,
   });
   const codex = jsonCodex(() => ({ matches: [], uncertain: [] }));
-  await fc.assert(
-    fc.asyncProperty(counts, async (counts) => {
+  return fc.assert(
+    fc.property(counts, async (counts) => {
       const groups = counts.map(([before, after], i) => ({
         before: occurrences(`old-${i}`, before),
         after: occurrences(`new-${i}`, after),
@@ -62,6 +62,6 @@ test("keeps transitive identity groups separate across repeated occurrences", as
         expect(uncertain).toEqual([]);
       }
     }),
-    propertyOptions,
+    propertyOptions(),
   );
 });

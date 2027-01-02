@@ -3,6 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { prepareScanLeads } from "../src/scan-leads.js";
 import { reviewLeads } from "../src/lead-review.js";
+import { indexLeadReports } from "../src/lead-reports.js";
 import { writeJson } from "./support/json.js";
 import { exampleLeadFinding, toolServer } from "./support/lead-tools.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -76,6 +77,71 @@ test("lead citations resolve named SARIF extensions and reject conflicting refer
   );
 });
 
+test("OSV-Scanner exposes aliases on the resolved SARIF rule", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
+  const file = join(tmp.path, "input.sarif");
+  const id = "PYSEC-2099-1";
+  const cve = "CVE-2099-1234";
+  const message = { text: "Affected release" };
+  const rules = [{ id, deprecatedIds: [id, cve] }];
+  const other = {
+    tool: { driver: { name: "scanner" } },
+    results: [{ ruleId: cve, message }],
+  };
+  async function resolve(name: string) {
+    const run = {
+      tool: { driver: { name, rules } },
+      results: [{ ruleIndex: 0, message }],
+    };
+    await writeJson(file, { version: "2.1.0", runs: [run, other] });
+    const scan = (await prepareScanLeads({ leadSources: [file] }, tmp.path))!;
+    const [report] = scan.supplied.keys();
+    const ref = { report: report!, run: 0, result: 0, ruleId: id };
+    return indexLeadReports(scan.supplied).resolveChain([
+      ref,
+      { ...ref, run: 1, ruleId: cve },
+    ]);
+  }
+  await expect(resolve("osv-scanner")).rejects.toThrow("same advisory");
+  // Other tools can rename rules that flag many independent sites.
+  expect(await resolve("scanner")).toHaveLength(2);
+});
+
+test("a Flawfinder report that links to the CWE taxonomy supplies its inline results", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
+  const file = join(tmp.path, "flawfinder.sarif");
+  const cwe = { name: "CWE", guid: "ffc64c90-42b6-44ce-8beb-f6b7dae649e5" };
+  const taxonomies = [
+    { location: { uri: "https://example.com/CWE.sarif" }, guid: cwe.guid },
+  ];
+  const target = { id: "CWE-78", toolComponent: cwe };
+  const rules = [
+    { id: "FF1044", relationships: [{ target, kinds: ["relevant"] }] },
+  ];
+  const read = async (externalPropertyFileReferences: object) => {
+    await writeJson(file, {
+      version: "2.1.0",
+      runs: [
+        {
+          tool: {
+            driver: { name: "Flawfinder", rules, supportedTaxonomies: [cwe] },
+          },
+          results: [{ ruleId: "FF1044", message: { text: "Check system()." } }],
+          externalPropertyFileReferences,
+        },
+      ],
+    });
+    return prepareScanLeads({ leadSources: [file] }, tmp.path);
+  };
+  const leads = (await read({ taxonomies }))!;
+  const [report] = leads.supplied.values();
+  expect(leads.preview.leadSources[0]!.alerts).toBe(1);
+  expect(report!.runs[0]![0]).toMatchObject({ ruleId: "FF1044", result: 0 });
+
+  const results = [{ location: { uri: "results.sarif" } }];
+  await expect(read({ taxonomies, results })).rejects.toThrow("self-contained");
+});
+
 test("a link from another run preserves result positions without exposing suppressed alerts", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
   const file = join(tmp.path, "linked.sarif");
@@ -110,6 +176,21 @@ test("a link from another run preserves result positions without exposing suppre
   expect(report!.runs[0]![0]).toBeUndefined();
   expect(report!.runs[0]![1]).toMatchObject({ ruleId: "active", result: 1 });
 });
+
+function standalone(repository: string, workers = 1) {
+  return {
+    kind: "standalone" as const,
+    workers,
+    repository,
+    includePaths: [],
+    excludePaths: [],
+    signal: new AbortController().signal,
+    context: "",
+    warn(message: string) {
+      throw new Error(message);
+    },
+  };
+}
 
 test("lead reviewer can correct invalid submissions and cite original filtered and unnamed alerts", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
@@ -148,16 +229,8 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
     "Extracting the archive replaces the file read by the next handler.";
   const next = { ...reference, result: 1, ruleId: null };
   const rows = await reviewLeads({
-    reports: new Map([[first.report, report!]]),
-    workers: leads.recipe.leadWorkers,
-    repository,
-    includePaths: [],
-    excludePaths: [],
-    warn(message) {
-      throw new Error(message);
-    },
-    signal: new AbortController().signal,
-    context: "",
+    inputs: indexLeadReports(new Map([[first.report, report!]])),
+    ...standalone(repository, leads.recipe.leadWorkers),
     async run(prompt, overrides) {
       // The coordinator counts toward the maximum.
       expect(prompt).toContain("Delegate 1 ");
@@ -177,6 +250,7 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
         { validation: { disposition: "deferred" } },
         { identity: undefined },
         { identity: { anchor: "not a slug" } },
+        { identity: { anchor: "valid", extra: "not permitted" } },
         { findingId: "forged" },
         { provenance: { source: "forged" } },
         { ruleId: ruleId.toLowerCase() },
@@ -222,7 +296,7 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
             finding: { ...finding, summary: "Caller: host:8080" },
           },
         ),
-      ).toBe(true);
+      ).toMatchObject({ accepted: 4 });
     },
   });
   expect(rows[0]).toMatchObject({
@@ -252,6 +326,64 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
   expect(rows[3]).toMatchObject({
     summary: "Caller: host:8080",
     provenance: { lead: { ruleId: ":" } },
+  });
+});
+
+test("standalone chains need source evidence for every located SARIF step", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
+  const finding = await exampleLeadFinding();
+  const write = finding.codeEvidence[0]!;
+  const read = {
+    ...write,
+    id: "read",
+    path: "src/load.py",
+    code: "config = load(destination)",
+    label: "Configuration read",
+    explanation: "The handler trusts the replaced file.",
+  };
+  const results = [write, read].map(({ id, path, startLine }, result) => ({
+    result,
+    ruleId: id,
+    context: { sites: [{ path, startLine }] },
+  }));
+  const report = "report.sarif";
+  const first = { report, run: 0, result: 0, ruleId: write.id };
+  const chain = {
+    ...first,
+    chain: [{ ...first, result: 1, ruleId: read.id }],
+    chainDescription: "Archive extraction replaces the file the handler loads.",
+  };
+  const inputs = indexLeadReports(
+    new Map([[report, { sha256: "a".repeat(64), runs: [results] }]]),
+  );
+  await reviewLeads({
+    inputs,
+    ...standalone(tmp.path),
+    async run(_prompt, overrides) {
+      const call = toolServer(overrides)!;
+      const submit = (...codeEvidence: (typeof write)[]) =>
+        call("submit_lead_findings", {
+          findings: [
+            { ...first, finding },
+            { ...chain, finding: { ...finding, codeEvidence } },
+          ],
+        });
+      await expect(submit(write)).rejects.toThrow(read.path);
+      await expect(submit(read)).rejects.toThrow(write.path);
+      await mkdir(join(tmp.path, "src"));
+      const save = ({ path, code, startLine }: typeof write) => {
+        const text = "\n".repeat(startLine - 1) + code + "\n";
+        return writeFile(join(tmp.path, path), text);
+      };
+      await save(write);
+      await expect(submit(write, read)).rejects.toThrow(
+        /findings\[1\].*load\.py/u,
+      );
+      await save({ ...read, startLine: read.startLine - 1 });
+      await expect(submit(write, read)).rejects.toThrow(read.path);
+      await save(read);
+      await submit(write, read);
+    },
   });
 });
 
@@ -285,6 +417,7 @@ test.each([false, true])(
     }
     const ruleId = "CVE-2099-1234";
     const report = "report.sarif";
+    const alias = { result: 0, ruleId: "GHSA-example" };
     const chainDescription =
       "An uploaded archive replaces the verification key. The signer then accepts the attacker's package.";
     const alert = {
@@ -314,19 +447,20 @@ test.each([false, true])(
       locations: [prefix + "node_modules/signer/package.json"],
       source: signer.path,
     };
+    const matched = [
+      { ...alert, match: { copies: [copy], ids: [ruleId, alias.ruleId] } },
+      { ...second, match: { copies: [signerCopy], ids: [second.ruleId] } },
+    ];
     const warnings: string[] = [];
     const rows = await reviewLeads({
-      reports: new Map([
-        [
-          report,
-          {
-            hasScores: false,
-            runs: [[alert, second]],
-            copies: [[copy], [signerCopy]],
-          },
-        ],
-        ["supplied.sarif", { sha256: "a".repeat(64), runs: [[alert]] }],
-      ]),
+      inputs: indexLeadReports(
+        new Map([
+          [report, { hasScores: false, runs: [matched] }],
+          ["unmatched.sarif", { hasScores: false, runs: [[alert]] }],
+          ["supplied.sarif", { sha256: "a".repeat(64), runs: [[alias]] }],
+        ]),
+      ),
+      kind: "review",
       workers: 1,
       repository,
       dependencySources: external ? [root] : [],
@@ -338,8 +472,9 @@ test.each([false, true])(
       async run(_, overrides) {
         const call = toolServer(overrides)!;
         const first = { report, run: 0, result: 0, ruleId };
+        const supplied = { report: "supplied.sarif", run: 0, ...alias };
         const submit = (path: string, evidence: object[], citation = first) => {
-          const site = { ...caller, path };
+          const site = { ...caller, path: path.replace(/^\.\//, "") };
           const finding = {
             ...example,
             locations: [{ path, startLine: 1 }],
@@ -355,15 +490,19 @@ test.each([false, true])(
         await expect(submit("other.js", [implementation])).rejects.toThrow(
           "caller",
         );
+        await expect(
+          submit(caller.path, [implementation], {
+            ...first,
+            report: "unmatched.sarif",
+          }),
+        ).rejects.toThrow("no matched releases");
         if (external) {
-          await expect(submit(fixed, [implementation])).rejects.toThrow(
-            "locations",
-          );
+          for (const path of [fixed, "./" + fixed])
+            await expect(submit(path, [implementation])).rejects.toThrow(
+              "locations",
+            );
           await expect(
-            submit(caller.path, [implementation], {
-              ...first,
-              report: "supplied.sarif",
-            }),
+            submit(caller.path, [implementation], supplied),
           ).rejects.toThrow("matched dependency");
         }
         await expect(
@@ -382,26 +521,38 @@ test.each([false, true])(
           submit(caller.path, [implementation, signer], chained),
         ).rejects.toThrow("chainDescription");
         const explained = { ...chained, chainDescription };
+        const duplicate = { ...explained, chain: [supplied] };
+        await expect(
+          submit(caller.path, [implementation], duplicate),
+        ).rejects.toThrow("same advisory");
         for (const onlyOne of [implementation, signer])
           await expect(
             submit(caller.path, [onlyOne], explained),
           ).rejects.toThrow("implementation");
-        expect(
-          await submit(caller.path, [implementation, signer], explained),
-        ).toBe(true);
+        await submit(
+          external ? "./" + caller.path : caller.path,
+          [implementation, signer],
+          explained,
+        );
         throw new Error("lost connection");
       },
     });
     expect(warnings[0]).toContain("lost connection");
-    expect(rows[0]?.provenance?.["lead"]).toMatchObject({
-      ruleId,
+    expect(rows[0]?.provenance?.["lead"]).toEqual({
+      ...alert,
       versions: ["1.0.0"],
+      report,
+      run: 0,
+      advisoryIds: [ruleId, "GHSA-EXAMPLE"],
+      advisoryAliasGroups: [[ruleId, "GHSA-EXAMPLE"]],
       implementations: [{ version: "1.0.0", path: source }],
       cveIds: [ruleId, second.ruleId],
       chainDescription,
       chain: [
         {
           ...second,
+          versions: ["2.0.0"],
+          advisoryIds: [second.ruleId],
           report,
           run: 0,
           implementations: [{ version: "2.0.0", path: signer.path }],

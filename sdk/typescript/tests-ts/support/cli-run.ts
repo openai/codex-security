@@ -25,28 +25,6 @@ export function createCliTest(
   };
 }
 
-export function captureCli(
-  main: Main,
-  channel: "stdout" | "stderr",
-  isTTY: boolean | null = false,
-) {
-  const output = capture(isTTY);
-  return Object.assign(output, {
-    run: (args: Parameters<Main>[0], dependencies: Parameters<Main>[3]) =>
-      channel === "stdout"
-        ? main(args, output.stream, capture().stream, dependencies)
-        : main(args, capture().stream, output.stream, dependencies),
-  });
-}
-
-export function runCapturedCli(
-  main: Main,
-  args: Parameters<Main>[0],
-  dependencies: Parameters<Main>[3],
-) {
-  return main(args, capture().stream, capture().stream, dependencies);
-}
-
 export function selectionPrompt(
   select: BulkScanPrompt["select"],
   isInteractive = () => true,

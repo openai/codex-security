@@ -1,4 +1,8 @@
-import { completedMessage, scanProgress } from "./support/usage-rollout.js";
+import {
+  completedMessage,
+  progressMarker,
+  scanProgress,
+} from "./support/usage-rollout.js";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
 import { once } from "node:events";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -8,7 +12,15 @@ import {
   type McpToolCallItem,
   type ThreadEvent,
 } from "@openai/codex-sdk";
-import { afterEach, describe, expect, test, mock } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  test,
+  mock,
+} from "bun:test";
 import {
   CodexSecurityError,
   ContractValidationError,
@@ -27,17 +39,19 @@ import {
   runEvents,
   type ScanObserverName,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
+import { writePublicationFindings } from "./support/sealed-scan.js";
 import { throwing } from "./support/errors.js";
 import { runScanEvents } from "../src/api.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
+const temporaryDirectory = useTestDirectory(afterEach);
 
-afterEach(cleanup);
-
-async function completedScan() {
-  return await copyCompletedScan(await temporaryDirectory());
-}
+// Event-only cases validate the same artifacts. Tests that change files or permissions use separate copies.
+const suiteDirectory = useTestDirectory(afterAll);
+let completedScan: string;
+beforeAll(async () => {
+  completedScan = await copyCompletedScan(await suiteDirectory());
+});
 
 async function* stream(...events: ThreadEvent[]) {
   yield* events;
@@ -86,7 +100,7 @@ async function runTacEvents(
   const warnings: string[] = [];
   const statuses: ScanTrustedAccessStatus[] = [];
   const result = await runEvents(
-    await completedScan(),
+    completedScan,
     completedEvents("thread-1", tacEvents(items)),
     {
       onWarning: (warning) => warnings.push(warning),
@@ -100,8 +114,7 @@ async function runTacEvents(
 
 describe("one-shot scan events", () => {
   test("validates completed scan artifacts", async () => {
-    const scanDir = await completedScan();
-    const result = await runEvents(scanDir, completedEvents());
+    const result = await runEvents(completedScan, completedEvents());
 
     expect(result.threadId).toBe("thread-1");
     expect(result.turnResult).toMatchObject({
@@ -119,10 +132,20 @@ describe("one-shot scan events", () => {
     });
   });
 
+  test("rejects another sealed scan installed during finalization", async () => {
+    const scanDir = await copyCompletedScan(await temporaryDirectory());
+    await expect(
+      runEvents(scanDir, completedEvents(), {
+        async onFinalize() {
+          await writePublicationFindings(scanDir, "scan_example_002", 1);
+        },
+      }),
+    ).rejects.toThrow("do not match selected scan scan_example_001");
+  });
+
   test.each([null, undefined])(
     "preserves completed scans when the real Codex SDK receives %p token usage",
     async (usage) => {
-      const scanDir = await completedScan();
       const thread = new Codex({
         codexPathOverride: process.execPath,
       }).startThread();
@@ -136,7 +159,7 @@ describe("one-shot scan events", () => {
       };
 
       const { events } = await thread.runStreamed("Scan the repository.");
-      const result = await runEvents(scanDir, events);
+      const result = await runEvents(completedScan, events);
 
       expect(result.threadId).toBe("thread-1");
       expect(result.turnResult).toMatchObject({
@@ -148,24 +171,15 @@ describe("one-shot scan events", () => {
   );
 
   test("does not suppress unrelated SDK stream failures", async () => {
-    const scanDir = await completedScan();
     async function* failedEvents(): AsyncGenerator<ThreadEvent> {
       yield { type: "thread.started", thread_id: "thread-1" };
       yield streamError("Reconnecting... 2/5");
       throw new TypeError("Cannot read properties of null (reading 'message')");
     }
 
-    await expect(runEvents(scanDir, failedEvents())).rejects.toThrow(
+    await expect(runEvents(completedScan, failedEvents())).rejects.toThrow(
       "reading 'message'",
     );
-  });
-
-  test("reports granted access once without a warning", async () => {
-    const item = tacToolCall("granted");
-    expect(await runTacEvents([item, item])).toEqual({
-      statuses: ["granted"],
-      warnings: [],
-    });
   });
 
   const personal = "https://chatgpt.com/cyber";
@@ -280,33 +294,23 @@ describe("one-shot scan events", () => {
     }
   });
 
-  test("does not trust similarly named tools from other MCP servers", async () => {
+  test("reports granted access once and ignores unrelated tools and servers", async () => {
     const { warnings, statuses } = await runTacEvents([
       tacToolCall("not_granted", { server: "untrusted_server" }),
       tacToolCall("not_granted", { tool: "unrelated_tool" }),
+      tacToolCall("granted"),
       tacToolCall("granted"),
     ]);
     expect(warnings).toEqual([]);
     expect(statuses).toEqual(["granted"]);
   });
 
-  test("captures warning observers before payload evaluation and isolates failures", async () => {
-    const scanDir = await completedScan();
+  test("captures observers before evaluating a warning and isolates their failures", async () => {
     const observerErrors: Array<[ScanObserverName, string]> = [];
+    const receivers: unknown[] = [];
     const replacement = mock();
     let warningPending = false;
-    let onWarning: () => void = function (this: void) {
-      expect(this).toBeUndefined();
-      throw new Error("TAC warning observer failed");
-    };
-    let onObserverError = function (
-      this: void,
-      observer: ScanObserverName,
-      error: unknown,
-    ) {
-      expect(this).toBeUndefined();
-      observerErrors.push([observer, (error as Error).message]);
-    };
+    // Pass the getter directly so it runs during the scan, not during fixture setup.
     const result = await runScanEvents({
       thread: { id: null },
       events: completedEvents(
@@ -314,7 +318,8 @@ describe("one-shot scan events", () => {
         tacEvents([tacToolCall("not_granted")]),
       ),
       signal: new AbortController().signal,
-      scanDir,
+      scanDir: completedScan,
+      scanId: "scan_example_001",
       pluginRoot: PLUGIN_ROOT,
       expectation: {
         repository: "/repository",
@@ -325,43 +330,35 @@ describe("one-shot scan events", () => {
       },
       get onTrustedAccessStatus() {
         warningPending = true;
-        return undefined;
+        return throwing("TAC status observer failed");
       },
       get authentication() {
         if (warningPending) {
-          onWarning = replacement;
-          onObserverError = replacement;
+          this.onWarning = replacement;
+          this.onObserverError = replacement;
         }
         return undefined;
       },
-      get onWarning() {
-        return onWarning;
+      onWarning(this: unknown) {
+        receivers.push(this);
+        throw new Error("TAC warning observer failed");
       },
-      get onObserverError() {
-        return onObserverError;
+      onObserverError(this: unknown, name, error) {
+        receivers.push(this);
+        observerErrors.push([name, (error as Error).message]);
       },
     });
     expect(result.turnResult.status).toBe("completed");
+    expect(receivers).toEqual([undefined, undefined, undefined]);
     expect(observerErrors).toEqual([
+      ["onTrustedAccessStatus", "TAC status observer failed"],
       ["onWarning", "TAC warning observer failed"],
     ]);
     expect(replacement).not.toHaveBeenCalled();
   });
 
-  test("isolates trusted cyber access status observer failures", async () => {
-    const observerErrors: Array<[ScanObserverName, string]> = [];
-
-    await runTacEvents([tacToolCall("granted")], {
-      onObserverError: collectObserverErrors(observerErrors),
-      onTrustedAccessStatus: throwing("TAC status observer failed"),
-    });
-    expect(observerErrors).toEqual([
-      ["onTrustedAccessStatus", "TAC status observer failed"],
-    ]);
-  });
-
   test("lets the workbench seal the report before validating the result", async () => {
-    const scanDir = await completedScan();
+    const scanDir = await copyCompletedScan(await temporaryDirectory());
     const report = join(scanDir, "report.md");
     await rm(report);
     const result = await runEvents(scanDir, completedEvents(), {
@@ -393,7 +390,7 @@ describe("one-shot scan events", () => {
       expect(onScanStarted).toHaveBeenCalledTimes(1);
       yield* completedEvents();
     }
-    await runEvents(await completedScan(), events(), {
+    await runEvents(completedScan, events(), {
       onScanStarted,
       onObserverError: collectObserverErrors(errors),
     });
@@ -434,7 +431,6 @@ describe("one-shot scan events", () => {
 
   test("isolates synchronous and asynchronous progress-observer failures", async () => {
     for (const asynchronous of [false, true]) {
-      const scanDir = await completedScan();
       const observerErrors: Array<[ScanObserverName, string]> = [];
       async function* reconnectingEvents(): AsyncGenerator<ThreadEvent> {
         yield { type: "thread.started", thread_id: "thread-1" };
@@ -443,7 +439,7 @@ describe("one-shot scan events", () => {
       }
 
       await expect(
-        runEvents(scanDir, reconnectingEvents(), {
+        runEvents(completedScan, reconnectingEvents(), {
           onReconnect: () => {
             const error = new Error("observer exploded");
             if (asynchronous) return Promise.reject(error);
@@ -462,7 +458,6 @@ describe("one-shot scan events", () => {
   test("reports readable failures after reconnect or completion and hides malformed failure payloads", async () => {
     const fallback =
       "The Codex Security scan turn failed without a readable error message.";
-    const scanDir = await completedScan();
     for (const [error, message] of [
       [{ message: "retry budget exhausted" }, "retry budget exhausted"],
       [null, fallback],
@@ -476,7 +471,7 @@ describe("one-shot scan events", () => {
         completedTurn(),
         { type: "turn.failed", error } as ThreadEvent,
       );
-      await expect(runEvents(scanDir, events)).rejects.toMatchObject({
+      await expect(runEvents(completedScan, events)).rejects.toMatchObject({
         name: CodexSecurityError.name,
         message,
       });
@@ -484,7 +479,6 @@ describe("one-shot scan events", () => {
   });
 
   test("classifies reconnect causes and bounds the reported retry delay", async () => {
-    const scanDir = await completedScan();
     const onReconnect = mock();
     async function* events(): AsyncGenerator<ThreadEvent> {
       yield streamError("Reconnecting… 1/10 (ECONNRESET org-private)");
@@ -503,7 +497,7 @@ describe("one-shot scan events", () => {
         yield { type: "error", message };
       yield* completedEvents();
     }
-    await runEvents(scanDir, events(), { onReconnect });
+    await runEvents(completedScan, events(), { onReconnect });
     expect(onReconnect.mock.calls).toEqual([
       [1, 10, { reason: "network" }],
       [2, 10, { reason: "rate_limit", retryAfterSeconds: 1.2 }],
@@ -552,11 +546,9 @@ describe("one-shot scan events", () => {
       ),
       streamError("Reconnecting... waiting for network"),
     );
-    await runEvents(
-      await completedScan(),
-      completedEvents("thread-1", events),
-      { onReconnect },
-    );
+    await runEvents(completedScan, completedEvents("thread-1", events), {
+      onReconnect,
+    });
     expect(onReconnect).not.toHaveBeenCalled();
   });
 
@@ -576,16 +568,20 @@ describe("one-shot scan events", () => {
     expect(onScanStarted).not.toHaveBeenCalled();
   });
 
-  test("forwards command transitions and individual reasoning summaries", async () => {
+  test("keeps command output out of activity summaries and emits progress on completion", async () => {
     const activities: ScanActivity[] = [];
+    const updates: Array<[ScanProgress, unknown]> = [];
     const command = {
       id: "file-review",
       type: "command_execution",
       command: 'nl -ba "$CODEX_SECURITY_REPOSITORY/routes/login.ts"',
-      aggregated_output: "",
+      status: "in_progress",
+      aggregated_output:
+        'PRIVATE_COMMAND_OUTPUT\nCODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":2,"filesTotal":8}',
     } as const;
     const events = stream(
-      { type: "item.started", item: { ...command, status: "in_progress" } },
+      { type: "item.started", item: { ...command, aggregated_output: "" } },
+      { type: "item.updated", item: command },
       { type: "item.completed", item: { ...command, status: "completed" } },
       {
         type: "item.completed",
@@ -596,11 +592,14 @@ describe("one-shot scan events", () => {
         },
       },
     );
-    await runEvents(
-      await completedScan(),
-      completedEvents("thread-1", events),
-      { onActivity: (activity) => activities.push(activity) },
-    );
+    await runEvents(completedScan, completedEvents("thread-1", events), {
+      onActivity: (activity) => activities.push(activity),
+      onProgress: (progress, { event }) =>
+        updates.push([progress, event?.["type"]]),
+    });
+    expect(updates).toEqual([
+      [scanProgress("discovery", 2, 8), "item.completed"],
+    ]);
     const file = {
       id: "file-review",
       kind: "command",
@@ -608,6 +607,7 @@ describe("one-shot scan events", () => {
       paths: ["routes/login.ts"],
     };
     expect(activities).toEqual([
+      { ...file, status: "running" },
       { ...file, status: "running" },
       { ...file, status: "completed" },
       expect.objectContaining({
@@ -628,30 +628,19 @@ describe("one-shot scan events", () => {
     const updates: ScanProgress[] = [];
     const events = stream(
       completedMessage(
-        "dispatch",
-        'CODEX_SECURITY_WORKER_STATUS {"phase":"ranking","planned":6,"started":3}',
-      ),
-      completedMessage(
-        "start",
-        'CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":0,"filesTotal":8}',
-      ),
-      completedMessage(
-        "review",
-        'CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":3,"filesTotal":8}',
-      ),
-      completedMessage(
-        "phase",
-        'CODEX_SECURITY_SCAN_PROGRESS {"phase":"validation","filesCompleted":8,"filesTotal":8}',
+        "update",
+        [
+          'CODEX_SECURITY_WORKER_STATUS {"phase":"ranking","planned":6,"started":3}',
+          progressMarker("discovery", 0, 8),
+          progressMarker("discovery", 3, 8),
+          progressMarker("validation", 8, 8),
+        ].join("\n"),
       ),
     );
-    await runEvents(
-      await completedScan(),
-      completedEvents("thread-1", events),
-      {
-        onWorkerStatus: (status) => statuses.push(status),
-        onProgress: (progress) => updates.push(progress),
-      },
-    );
+    await runEvents(completedScan, completedEvents("thread-1", events), {
+      onWorkerStatus: (status) => statuses.push(status),
+      onProgress: (progress) => updates.push(progress),
+    });
     expect(statuses).toEqual([
       { kind: "dispatch", phase: "ranking", planned: 6, started: 3 },
     ]);
@@ -661,6 +650,23 @@ describe("one-shot scan events", () => {
       scanProgress("validation", 8, 8),
     ]);
   });
+});
+
+test.each([
+  ["scan-manifest.json", "null"],
+  ["scan-manifest.json", "{}"],
+  ["scan-manifest.json", '{"scan":{"reviewState":[]}}'],
+  ["findings.json", "["],
+  ["findings.json", Buffer.from([0x22, 0xff, 0x22])],
+] as const)("rejects invalid draft %s containing %p", async (file, bytes) => {
+  const scanDir = await copyCompletedScan(await temporaryDirectory());
+  await writeFile(join(scanDir, file), bytes);
+  const result = runEvents(scanDir, completedEvents());
+  await expect(result).rejects.toBeInstanceOf(IncompleteScanError);
+  if (file === "findings.json")
+    await expect(result).rejects.toThrow(
+      "Invalid JSON in scan draft findings.json",
+    );
 });
 
 test("preserves the reason a required scan artifact cannot be read", async () => {
@@ -676,7 +682,7 @@ test("preserves the reason a required scan artifact cannot be read", async () =>
 test.each(["scan-manifest.json", "findings.json", "report.md"])(
   "missing required artifact %s remains an incomplete scan",
   async (name) => {
-    const scanDir = await completedScan();
+    const scanDir = await copyCompletedScan(await temporaryDirectory());
     await rm(join(scanDir, name));
     await expect(runEvents(scanDir, completedEvents())).rejects.toMatchObject({
       name: IncompleteScanError.name,
@@ -732,7 +738,7 @@ test("admission uses the reconciled artifacts and target identity from the workb
 test.skipIf(process.platform === "win32")(
   "preserves unsafe scan-root diagnostics instead of reporting missing files",
   async () => {
-    const scanDir = await completedScan();
+    const scanDir = await copyCompletedScan(await temporaryDirectory());
     const parent = dirname(scanDir);
     await chmod(parent, 0o777);
     try {

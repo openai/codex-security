@@ -18,6 +18,8 @@ Codex Security is a thin wrapper around Codex and its security plugin.
   let Codex and the selected model/provider validate supplied values. Use
   upstream capability discovery for suggested choices. Preserve credential
   protections, worker permissions, and per-scan configuration isolation.
+- When updating any model, ask whether the CLI or skill should also change
+  its default models for multi-pass solvers, reviewers, or judges.
 - Mention another `openai/` repository in comments or pull request descriptions
   only after checking that it is public. If you cannot confirm its visibility,
   leave it out.
@@ -29,8 +31,7 @@ Run the commands in order from the repository root. `build:ci` compiles the trac
 `.mts` source checks into the generated `.mjs` entrypoints used below.
 
 ```bash
-python -m ruff check --config plugins/codex-security/pyproject.toml plugins/codex-security
-python -m ruff format --check --config plugins/codex-security/pyproject.toml plugins/codex-security
+pnpm --dir plugins/codex-security/mcp-app run typecheck
 pnpm --dir sdk/typescript run build:ci
 node .github/scripts/check_plugin_source_compatibility.mjs
 node --test .github/scripts/test_check_plugin_source_compatibility.mjs

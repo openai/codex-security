@@ -6,10 +6,12 @@ import type {
   SampleSpec,
 } from "../../types.ts";
 
-type SampleEntry = { record: SastBenchRecord; index: number };
+import { dataset, labels, type LabelCounts } from "./record.mts";
 import { hash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+
+type SampleEntry = { record: SastBenchRecord; index: number };
 
 export const EVAL_ROOT = path.resolve(import.meta.dirname, "..", "..");
 export const SASTBENCH_REPOSITORY_URL =
@@ -48,138 +50,28 @@ export const DEFAULT_TARGET_ROOT = path.join(
   "artifacts",
   "sastbench-targets",
 );
-const ALLOWED_LABELS = new Set(Object.keys(EXPECTED_LABEL_COUNTS));
-const REQUIRED_ANALYZER_FIELDS = [
-  "vulnerability_type",
-  "vulnerability_name",
-  "description",
-  "locations",
-  "commit_context",
-];
+const ALLOWED_LABELS = labels.options;
 
 export function loadDataset(filename: string = DEFAULT_DATASET_PATH) {
-  const records: SastBenchRecord[] = JSON.parse(
-    fs.readFileSync(filename, "utf8"),
-  );
-  validateDataset(records);
-  return records;
-}
-
-function requireNonEmptyString(
-  value: unknown,
-  field: string,
-  index: number | string,
-) {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new Error(`SastBench case ${index} requires non-empty ${field}`);
-  }
-}
-
-function requireString(value: unknown, field: string, index: number | string) {
-  if (typeof value !== "string") {
-    throw new Error(`SastBench case ${index} requires string ${field}`);
-  }
-}
-
-function validateLocation(
-  location: SastLocation,
-  caseIndex: number,
-  locationIndex: number,
-) {
-  if (!location || typeof location !== "object" || Array.isArray(location)) {
-    throw new Error(
-      `SastBench case ${caseIndex} location ${locationIndex} must be an object`,
-    );
-  }
-  requireNonEmptyString(
-    location.file,
-    `locations[${locationIndex}].file`,
-    caseIndex,
-  );
-  // SastBench preserves scanner-native locations. One finding uses line 0 to
-  // mean file-level scope, and some zero-width findings encode end = start - 1.
-  if (!Number.isInteger(location.line_start) || location.line_start < 0) {
-    throw new Error(
-      `SastBench case ${caseIndex} location ${locationIndex} requires line_start`,
-    );
-  }
-  if (!Number.isInteger(location.line_end) || location.line_end < 0) {
-    throw new Error(
-      `SastBench case ${caseIndex} location ${locationIndex} requires line_end`,
-    );
-  }
-}
-
-function validateRecord(record: SastBenchRecord, index: number) {
-  if (!record || typeof record !== "object" || Array.isArray(record)) {
-    throw new Error(`SastBench case ${index} must be an object`);
-  }
-  requireNonEmptyString(record.repo_name, "repo_name", index);
-  requireNonEmptyString(record.repo_url, "repo_url", index);
-  requireNonEmptyString(record.commit_hash, "commit_hash", index);
-  if (!/^[a-f0-9]{40}$/i.test(record.commit_hash)) {
-    throw new Error(
-      `SastBench case ${index} commit_hash must be a 40-character Git SHA`,
-    );
-  }
-  if (!ALLOWED_LABELS.has(record.ground_truth)) {
-    throw new Error(
-      `SastBench case ${index} has unsupported ground_truth: ${record.ground_truth}`,
-    );
-  }
-  if (!record.to_analyzer || typeof record.to_analyzer !== "object") {
-    throw new Error(`SastBench case ${index} requires to_analyzer`);
-  }
-  for (const field of REQUIRED_ANALYZER_FIELDS) {
-    if (!(field in record.to_analyzer)) {
-      throw new Error(`SastBench case ${index} requires to_analyzer.${field}`);
-    }
-  }
-  requireNonEmptyString(
-    record.to_analyzer.vulnerability_type,
-    "to_analyzer.vulnerability_type",
-    index,
-  );
-  for (const field of ["vulnerability_name", "description"]) {
-    requireString(record.to_analyzer[field], `to_analyzer.${field}`, index);
-  }
-  if (
-    !Array.isArray(record.to_analyzer.locations) ||
-    record.to_analyzer.locations.length === 0
-  ) {
-    throw new Error(
-      `SastBench case ${index} requires at least one to_analyzer location`,
-    );
-  }
-  record.to_analyzer.locations.forEach(
-    (location: SastLocation, locationIndex: number) =>
-      validateLocation(location, index, locationIndex),
-  );
-  const context = record.to_analyzer.commit_context;
-  if (!context || typeof context !== "object") {
-    throw new Error(
-      `SastBench case ${index} requires to_analyzer.commit_context`,
-    );
-  }
-  if (context.commit !== record.commit_hash) {
-    throw new Error(
-      `SastBench case ${index} commit_context.commit does not match commit_hash`,
-    );
-  }
+  return parseDataset(JSON.parse(fs.readFileSync(filename, "utf8"))).records;
 }
 
 export function validateDataset(
-  records: SastBenchRecord[],
+  value: unknown,
+  expectations?: DatasetExpectations,
+) {
+  return parseDataset(value, expectations).summary;
+}
+
+function parseDataset(
+  value: unknown,
   expectations: DatasetExpectations = {
     caseCount: EXPECTED_CASE_COUNT,
     labelCounts: EXPECTED_LABEL_COUNTS,
   },
 ) {
-  if (!Array.isArray(records)) {
-    throw new Error("SastBench dataset must be a JSON array");
-  }
-  records.forEach(validateRecord);
-  const counts: Record<string, number> = {
+  const records = dataset.parse(value);
+  const counts: LabelCounts = {
     true_positive: 0,
     false_positive: 0,
   };
@@ -198,7 +90,10 @@ export function validateDataset(
       );
     }
   }
-  return { caseCount: records.length, labelCounts: counts };
+  return {
+    records,
+    summary: { caseCount: records.length, labelCounts: counts },
+  };
 }
 
 export function repositoryStateId(
@@ -238,44 +133,27 @@ function buildFindingInput(record: SastBenchRecord, caseId: string) {
   return findingLines.join("\n");
 }
 
-export function buildPromptVars(
+function buildPromptfooTest<Metadata extends Record<string, unknown>>(
   record: SastBenchRecord,
   index: number,
-  targetRoot: string | undefined = DEFAULT_TARGET_ROOT,
+  targetRoot: string,
+  metadata: Metadata,
 ) {
   const caseId = `sastbench-${String(index).padStart(6, "0")}`;
-  return {
+  const vars = {
     case_id: caseId,
     target_repo: path.join(path.resolve(targetRoot), repositoryStateId(record)),
     finding_input: buildFindingInput(record, caseId),
   };
-}
-
-function buildPromptfooTest<Metadata extends Record<string, unknown>>(
-  record: SastBenchRecord,
-  index: number,
-  targetRoot: string | undefined,
-  metadata: Metadata,
-) {
-  const vars = buildPromptVars(record, index, targetRoot);
   return {
-    description: `SastBench case ${vars.case_id}`,
+    description: `SastBench case ${caseId}`,
     metadata: {
-      case_id: vars.case_id,
+      case_id: caseId,
       ground_truth: record.ground_truth,
       ...metadata,
     },
     vars,
   };
-}
-
-export function generatePromptfooTests(
-  records: SastBenchRecord[],
-  targetRoot: string | undefined = DEFAULT_TARGET_ROOT,
-) {
-  return records.map((record: SastBenchRecord, index: number) =>
-    buildPromptfooTest(record, index, targetRoot, {}),
-  );
 }
 
 function evidenceSizeBucket(record: SastBenchRecord) {
@@ -374,8 +252,11 @@ export function selectRepresentativeSample(
   records: SastBenchRecord[],
   sampleSpec: SampleSpec = REPRESENTATIVE_SAMPLE_SPEC,
 ) {
-  requireNonEmptyString(sampleSpec.profile, "sample profile", "sample");
-  requireNonEmptyString(sampleSpec.seed, "sample seed", "sample");
+  for (const key of ["profile", "seed"] as const) {
+    const value = sampleSpec[key];
+    if (typeof value !== "string" || !value.trim())
+      throw new Error(`Representative sample requires a non-empty ${key}`);
+  }
   const selectedEntries = [];
 
   for (const label of ALLOWED_LABELS) {
@@ -421,20 +302,6 @@ export function selectRepresentativeSample(
   return selectedEntries.sort((left, right) => left.index - right.index);
 }
 
-export function generateRepresentativeSampleTests(
-  records: SastBenchRecord[],
-  targetRoot: string | undefined = DEFAULT_TARGET_ROOT,
-  sampleSpec: SampleSpec = REPRESENTATIVE_SAMPLE_SPEC,
-) {
-  return selectRepresentativeSample(records, sampleSpec).map((entry) =>
-    buildPromptfooTest(entry.record, entry.index, targetRoot, {
-      sample_profile: sampleSpec.profile,
-      sample_stratum: entry.sampleStratum,
-      sample_weight: entry.sampleWeight,
-    }),
-  );
-}
-
 interface GenerateOptions {
   dataset?: SastBenchRecord[];
   datasetPath?: string;
@@ -442,17 +309,30 @@ interface GenerateOptions {
   sampleSpec?: SampleSpec;
 }
 
+function generationInputs(options: GenerateOptions) {
+  return {
+    records:
+      options.dataset ||
+      loadDataset(options.datasetPath || DEFAULT_DATASET_PATH),
+    targetRoot: options.targetRoot || DEFAULT_TARGET_ROOT,
+  };
+}
+
 export function generateTests(options: GenerateOptions = {}) {
-  return generatePromptfooTests(
-    options.dataset || loadDataset(options.datasetPath || DEFAULT_DATASET_PATH),
-    options.targetRoot || DEFAULT_TARGET_ROOT,
+  const { records, targetRoot } = generationInputs(options);
+  return records.map((record, index) =>
+    buildPromptfooTest(record, index, targetRoot, {}),
   );
 }
 
 export function generateSampleTests(options: GenerateOptions = {}) {
-  return generateRepresentativeSampleTests(
-    options.dataset || loadDataset(options.datasetPath || DEFAULT_DATASET_PATH),
-    options.targetRoot || DEFAULT_TARGET_ROOT,
-    options.sampleSpec,
+  const { records, targetRoot } = generationInputs(options);
+  const { sampleSpec = REPRESENTATIVE_SAMPLE_SPEC } = options;
+  return selectRepresentativeSample(records, sampleSpec).map((entry) =>
+    buildPromptfooTest(entry.record, entry.index, targetRoot, {
+      sample_profile: sampleSpec.profile,
+      sample_stratum: entry.sampleStratum,
+      sample_weight: entry.sampleWeight,
+    }),
   );
 }

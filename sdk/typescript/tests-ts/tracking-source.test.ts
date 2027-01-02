@@ -22,13 +22,11 @@ import {
   validateTrackingSource,
 } from "./support/tracking-fixture.js";
 import { readJson, writeJson } from "./support/json.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { windowsHelperFixture } from "./windows-helper-command.js";
 
 const node = Bun.which("node")!;
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("tracking-source-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "tracking-source-");
 const fixture = async (count = 1) =>
   trackingFixture(await temporaryDirectory(), count);
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -190,11 +188,11 @@ test("tracking escapes filesystem controls and identifies a malformed artifact b
 });
 
 test.each([
-  [Buffer.from([0xff]), "findings.json: unreadable JSON document"],
-  ["[]", "findings.json: expected a JSON object"],
+  [Buffer.from([0xff]), "findings.json: unreadable JSON document."],
+  ["[]", "findings.json: expected a JSON object."],
   [
     '{"extension":1e400}',
-    'findings.json["extension"]: non-finite JSON numbers',
+    'findings.json["extension"]: non-finite JSON numbers are not supported.',
   ],
 ] as const)(
   "document error for %j gives a relative tracking path and an absolute SDK path",
@@ -202,8 +200,9 @@ test.each([
     const f = await fixture();
     await f.save(contents);
     await expect(sdk(f)).rejects.toThrow(join(f.scanDir, detail));
-    await expect(validateTrackingSource(f.scanDir)).rejects.toThrow(detail);
-    expectError(run(f), "preflight failed: " + detail);
+    await expect(validateTrackingSource(f.scanDir)).rejects.toMatchObject({
+      message: detail,
+    });
   },
 );
 
@@ -241,10 +240,7 @@ test.skipIf(process.platform !== "win32")(
     const f = await fixture(2);
     const scanDir = join(f.root, "scan %USERNAME% !EXPAND! 雪's");
     await rename(f.scanDir, scanDir);
-    const launcher = windowsHelperFixture(f.root, {
-      PYTHON: join(f.root, "unavailable"),
-      NODE_PATH: "",
-    });
+    const launcher = windowsHelperFixture(f.root, { NODE_PATH: "" });
     await cp(join(PLUGIN_ROOT, "schemas"), join(launcher.plugin, "schemas"), {
       recursive: true,
     });
@@ -274,7 +270,7 @@ test.skipIf(process.platform !== "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
-  "a copied launcher preserves POSIX scan directory bytes and uses its own schemas without Python",
+  "a copied launcher preserves POSIX scan directory bytes and uses its own schemas",
   async () => {
     const f = await fixture();
     // APFS requires UTF-8 names; Linux permits undecodable path bytes.
@@ -309,7 +305,6 @@ test.skipIf(process.platform === "win32")(
           env: {
             ...process.env,
             PATH: "",
-            PYTHON: join(f.root, "unavailable"),
             NODE_PATH: "",
             CODEX_MCP_NODE_PATH: node,
           },

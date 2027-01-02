@@ -7,6 +7,8 @@ description: Develop evidence-backed structural security hardening proposals fro
 
 Identify structural changes that address demonstrated security problems, compare meaningful alternatives, and recommend a proportionate next step. A supplied disclosure or source tree is enough to begin; a Codex Security scan is optional.
 
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
+
 ## Evidence and scope
 
 Use the supplied findings, disclosures, source, threat model, and constraints. Read the underlying evidence rather than relying on summaries. If a scan ID is available through the workbench, load its context with `get_codex_security_scan_context`.

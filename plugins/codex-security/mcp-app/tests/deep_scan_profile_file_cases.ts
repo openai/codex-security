@@ -6,9 +6,9 @@ import { mockWorkerSpawn } from "./deep_scan_cancellation_cases.ts";
 import { readJson } from "./support/json.ts";
 import { assertConfigOverrides, assertFlagPair } from "./assertions.ts";
 import { trustedParentSandbox } from "./support/fake-codex-fixture.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
+import { CodexSdkWorkerExecutor } from "./support/deep-scan-executor-module.ts";
 import {
-  CodexSdkWorkerExecutor,
   assertWorkerSubagentPolicy,
   fakeCodexFixture,
   workerRequest,

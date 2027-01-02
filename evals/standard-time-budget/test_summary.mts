@@ -47,6 +47,10 @@ test("arm subtotals count measured tokens without filling gaps in paired results
       }),
       usage: {
         coverage: "partial",
+        // Stale top-level totals must not supersede the explicit subtotal.
+        input_tokens: 5,
+        output_tokens: 4,
+        cached_input_tokens: 1,
         knownUsage: {
           input_tokens: 1000,
           cached_input_tokens: 400,
@@ -71,6 +75,17 @@ test("arm subtotals count measured tokens without filling gaps in paired results
   assert.equal(arms.baseline.usage.missingUsageRuns, 1);
   assert.equal(arms["time-aware"].usage.known_tokens, null);
   assert.equal(paired.meanDelta.total_tokens, null);
+});
+
+test("an unlabeled known subtotal does not imply complete usage", () => {
+  const { arms } = summarizeRuns([
+    {
+      ...completed(1, "baseline"),
+      usage: { knownUsage: { input_tokens: 17, output_tokens: 5 } },
+    },
+  ]);
+  assert.equal(arms.baseline.usage.known_tokens, 22);
+  assert.equal(arms.baseline.usage.total_tokens, null);
 });
 
 test("measured zero differs from absent usage", () => {
@@ -300,33 +315,21 @@ test("duplicate arms cannot silently bias results", () => {
 });
 
 test("delivery counts failed attempts even when completed pairs favor treatment", () => {
-  const baseline = { expectedCount: 5, foundCount: 4, recall: 0.8 };
-  const usage = {
-    input_tokens: 80,
-    cached_input_tokens: 40,
-    output_tokens: 20,
-  };
+  const both = { foundCount: 2, recall: 1 };
   const { arms, paired } = summarizeRuns([
-    { ...completed(1, "baseline", baseline), usage },
-    { ...completed(2, "baseline", baseline), usage },
-    {
-      ...completed(1, "time-aware", {
-        expectedCount: 5,
-        foundCount: 5,
-        recall: 1,
-      }),
-      usage,
-    },
+    completed(1, "baseline", { foundCount: 1, recall: 0.5 }),
+    completed(2, "baseline", both),
+    completed(1, "time-aware", both),
     {
       ...attempt(2, "time-aware"),
       status: "failed",
-      expectedCount: 5,
+      expectedCount: 2,
       error: "scan failed",
-      usage: { ...usage, input_tokens: 140 },
+      usage: { input_tokens: 140, cached_input_tokens: 40, output_tokens: 20 },
     },
   ]);
   assert.equal(paired.completedPairs, 1);
-  assert.equal(paired.meanDelta.recall, 1 - 0.8);
+  assert.equal(paired.meanDelta.recall, 0.5);
   const clean = {
     needsAdjudication: 0,
     safeControlFindings: 0,
@@ -336,17 +339,17 @@ test("delivery counts failed attempts even when completed pairs favor treatment"
   };
   assert.deepEqual(arms.baseline.delivery, {
     reportQuality: { ...clean, reports: 2 },
-    foundCount: 8,
-    expectedCount: 10,
-    recall: 0.8,
-    tokensPerFound: 25,
+    foundCount: 3,
+    expectedCount: 4,
+    recall: 0.75,
+    tokensPerFound: 80,
   });
   assert.deepEqual(arms["time-aware"].delivery, {
     reportQuality: { ...clean, reports: 1 },
-    foundCount: 5,
-    expectedCount: 10,
+    foundCount: 2,
+    expectedCount: 4,
     recall: 0.5,
-    tokensPerFound: 52,
+    tokensPerFound: 140,
   });
 });
 
@@ -381,6 +384,7 @@ test("cleanup failures retain archived grades only in delivery totals", () => {
   assert.partialDeepStrictEqual(arms.baseline, {
     completed: 1,
     failed: 1,
+    pairsNeedingAdjudication: [2],
     meanRecall: 0.5,
     foundCount: 1,
     safeControlFindings: 1,
