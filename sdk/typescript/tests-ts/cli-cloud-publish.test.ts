@@ -66,7 +66,8 @@ async function savedScansFixture(count: number) {
         scanId,
         scanDir,
         inCurrentWorktree: true,
-        targetSummary: `example/repo-${index}`,
+        targetPath: join(root, "project"),
+        targetSummary: `Commit ${scanId.slice(0, 7)}`,
         progress: { status: "complete" },
         findingCount: 1,
       };
@@ -409,8 +410,11 @@ describe("publish scan to Cloud", () => {
           required: true,
         });
         expect(choices.map(({ value }) => String(value))).toEqual(ids);
-        for (const [i, choice] of choices.entries())
-          expect(choice.label).not.toContain(scans[i]!.scanDir);
+        for (const [i, choice] of choices.entries()) {
+          const { targetSummary, scanDir } = scans[i]!;
+          expect(choice.label).toContain(`project · ${targetSummary}`);
+          expect(choice.label).not.toContain(scanDir);
+        }
         return choices.slice(1).map(({ value }) => value);
       },
     };

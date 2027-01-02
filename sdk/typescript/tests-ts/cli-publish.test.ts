@@ -858,6 +858,7 @@ describe("publish scan", () => {
               scanId: firstId,
               scanDir: first,
               targetPath: join(root, "project"),
+              targetSummary: "Commit\n\u001b[2J27409f8",
               findingCount: 1,
               completedAt: "20260815T030500+0200",
               progress: complete,
@@ -875,7 +876,8 @@ describe("publish scan", () => {
             {
               scanId: "stale",
               scanDir: second,
-              targetSummary: "stale",
+              targetPath: join(root, "stale"),
+              targetSummary: " stale ",
               progress: complete,
             },
           ],
@@ -896,8 +898,13 @@ describe("publish scan", () => {
           stripVTControlCharacters(label).replace(/ +/gu, " "),
         );
         expect(labels.slice(0, 2)).toEqual([
-          "project 1 finding 1 hour ago ...abc123",
+          "project · Commit 27409f8 1 finding 1 hour ago ...abc123",
           "payments-api service 3 findings 2 minutes ago ...def456",
+        ]);
+        expect(choices.map((choice) => choice.searchText)).toEqual([
+          "project · Commit 27409f8",
+          "payments-api service",
+          "stale",
         ]);
         expect(choices[1]!.label).not.toMatch(
           /\u001b\[(?:2J|31m)|[\u0007\u0008]/u,
@@ -1011,7 +1018,8 @@ describe("publish scan", () => {
             {
               scanId: "scan-abc123",
               scanDir: scanDir!,
-              targetSummary: repository,
+              targetPath: join("checkout", repository),
+              targetSummary: "Commit 27409f8",
               findingCount: 12,
               progress: { status: "complete" },
             },
@@ -1021,7 +1029,9 @@ describe("publish scan", () => {
       deps.publishPrompt = selectionPrompt(
         async (_question, choices, presentation) => {
           const choice = choices[0]!;
-          expect(choice.searchText).toBe(repository);
+          expect(choice.searchText).toBe(`${repository} · Commit 27409f8`);
+          expect(choice.label).toContain("Commit 27409f8");
+          expect(choice.short).toContain("Commit 27409f8");
           expect(choice.label).toContain("...abc123");
           expect(choice.label).toContain("12 findings");
           expect(choice.label).toContain("…");

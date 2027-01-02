@@ -5329,15 +5329,15 @@ export async function main(
               errorOutput.isTTY === true &&
               supportsColor(dependencies.environment);
             const rows = scans.map(({ scan, scanId, scanDir }) => {
-              const targetSummary = scan["targetSummary"];
-              const targetPath = scan["targetPath"];
-              const repository = publicationLabel(
-                typeof targetSummary === "string" && targetSummary.trim()
-                  ? targetSummary.trim()
-                  : typeof targetPath === "string" && targetPath.trim()
-                    ? basename(targetPath)
-                    : "unknown repository",
-              ).trim();
+              const { targetSummary, targetPath } = scan;
+              const summary = isNonEmptyString(targetSummary)
+                ? publicationLabel(targetSummary).trim()
+                : "";
+              const folder = isNonEmptyString(targetPath)
+                ? publicationLabel(basename(targetPath)).trim()
+                : "";
+              const repository = folder || summary || "unknown repository";
+              const change = summary === repository ? "" : summary;
               const timestamp = [
                 scan["completedAt"],
                 scan["startedAt"],
@@ -5350,6 +5350,8 @@ export async function main(
                   : "unknown findings";
               return {
                 repository,
+                change,
+                target: change ? `${repository} · ${change}` : repository,
                 findings,
                 age: publicationScanAge(timestamp ?? "unknown date", now),
                 shortId: `...${publicationLabel(scanId).slice(-6)}`,
@@ -5364,7 +5366,7 @@ export async function main(
             }
             const columnWidth = (
               heading: string,
-              field: "repository" | "findings" | "age" | "shortId",
+              field: "target" | "findings" | "age" | "shortId",
             ) =>
               Math.max(
                 stringWidth(heading),
@@ -5382,7 +5384,7 @@ export async function main(
             const remaining = width - findingsWidth - ageWidth - idWidth - 6;
             const stacked = remaining < "REPOSITORY".length;
             const repositoryWidth = Math.min(
-              columnWidth("REPOSITORY", "repository"),
+              columnWidth("REPOSITORY", "target"),
               stacked ? Math.max(1, width - idWidth - 2) : remaining,
             );
             const cells = (
@@ -5400,19 +5402,26 @@ export async function main(
               ].join("  ");
             const header = cells("REPOSITORY", "FINDINGS", "AGE", "SCAN ID");
             const choices = rows.map((row) => {
-              const fitted = fitLine(row.repository, repositoryWidth);
-              const repository = emphasizeRepository
+              const { target, findings, age, shortId } = row;
+              // Keep the commit visible even if the folder fills the column.
+              const inline = stringWidth(target) <= repositoryWidth;
+              const fitted = inline
+                ? target
+                : fitLine(row.repository, repositoryWidth);
+              const detail = inline ? "" : fitLine(row.change, width);
+              const name = emphasizeRepository
                 ? `\u001B[1m${fitted}\u001B[22m`
                 : fitted;
-
               return {
-                searchText: row.repository,
-                label:
-                  cells(repository, row.findings, row.age, row.shortId) +
-                  (stacked
-                    ? "\n  " + fitLine(row.findings + " · " + row.age, width)
-                    : ""),
-                short: `${repository} · ${row.shortId}`,
+                searchText: target,
+                label: [
+                  cells(name, findings, age, shortId),
+                  stacked && fitLine(`${findings} · ${age}`, width),
+                  detail,
+                ]
+                  .filter(Boolean)
+                  .join("\n  "),
+                short: [name, detail, shortId].filter(Boolean).join(" · "),
                 value: row.scanId,
               };
             });
