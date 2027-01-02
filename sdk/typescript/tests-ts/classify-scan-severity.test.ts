@@ -7,7 +7,6 @@ import {
   chmod,
   mkdir,
   readFile,
-  realpath,
   rename,
   rm,
   symlink,
@@ -51,7 +50,7 @@ async function writeRubric(root: string) {
     path,
     "Assign Medium to bounded harm. Exclude administrative records.",
   );
-  return realpath(path);
+  return path;
 }
 
 async function fixture(
