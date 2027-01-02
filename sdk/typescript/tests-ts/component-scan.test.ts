@@ -1683,20 +1683,48 @@ test.each(["inline", "global"])(
   },
 );
 
-test("refuses malformed Git metadata and identifies the failing non-ASCII path", async () => {
-  const { repository, root } = await fixture();
-  const name = "git-日本語-😀";
-  const metadata = join(root, name);
-  git(repository, "init", "-q", "--separate-git-dir", metadata);
-  git(repository, "config", "core.worktree", repository);
-  await writeFile(join(metadata, "index"), "broken index");
-  const response = mock(() => ({ components: pair }));
-  const plan = () => planComponents(repository, { codex: fakeCodex(response) });
-  await expect(plan()).rejects.toThrow(name);
-  await writeFile(join(metadata, "config"), "[broken config\n");
-  await expect(plan()).rejects.toThrow("bad config line");
-  expect(response).not.toHaveBeenCalled();
-});
+test.each(["root", "nested"])(
+  "refuses malformed %s Git metadata and identifies the failing non-ASCII path",
+  async (kind) => {
+    const { repository, root } = await fixture();
+    const checkout =
+      kind === "root" ? repository : join(repository, "apps/api");
+    const name = "git-日本語-😀";
+    const metadata = join(root, name);
+    git(checkout, "init", "-q", "--separate-git-dir", metadata);
+    git(checkout, "config", "core.worktree", checkout);
+    await writeFile(join(metadata, "index"), "broken index");
+    const response = mock(() => ({ components: pair }));
+    const plan = () =>
+      planComponents(repository, { codex: fakeCodex(response) });
+    await expect(plan()).rejects.toThrow(name);
+    await writeFile(join(metadata, "config"), "[broken config\n");
+    await expect(plan()).rejects.toThrow("bad config line");
+    expect(response).not.toHaveBeenCalled();
+  },
+);
+
+test.each([".git directory", "gitfile"])(
+  "rejects a linked commondir before probing a nested %s",
+  async (kind) => {
+    const { repository, root } = await fixture();
+    const checkout = join(repository, "apps/api");
+    const metadata =
+      kind === "gitfile" ? join(root, "metadata") : join(checkout, ".git");
+    if (kind === "gitfile") {
+      git(checkout, "init", "-q", "--separate-git-dir", metadata);
+      git(checkout, "config", "core.worktree", checkout);
+    } else git(checkout, "init", "-q");
+    const target = join(root, "common");
+    await writeFile(target, ".\n");
+    await symlink(target, join(metadata, "commondir"), "file");
+    const { codex, calls } = recordingCodex({ components: pair });
+    await expect(planComponents(repository, { codex })).rejects.toThrow(
+      "Unexpected symbolic link in Git metadata",
+    );
+    expect(calls).toHaveLength(0);
+  },
+);
 
 test("plans from a Git inventory without tools or ignored files", async () => {
   const paths = await fixture();
@@ -1746,7 +1774,7 @@ test("plans from a Git inventory without tools or ignored files", async () => {
   }
 });
 
-test.each(["submodule", "untracked repository"])(
+test.each(["submodule", "untracked repository", "clone in a plain folder"])(
   "includes files from a nested %s in the component inventory",
   async (kind) => {
     const { root, repository } = await fixture();
@@ -1754,7 +1782,8 @@ test.each(["submodule", "untracked repository"])(
     await mkdir(join(source, "src"), { recursive: true });
     await writeFile(join(source, ".gitignore"), "ignored.ts\n");
     await writeFile(join(source, "src", "refund.ts"), "export {};\n");
-    for (const directory of [source, repository]) {
+    const plain = kind === "clone in a plain folder";
+    for (const directory of plain ? [source] : [source, repository]) {
       git(directory, "init", "-q");
       commit(directory);
     }
@@ -1788,6 +1817,19 @@ test.each(["submodule", "untracked repository"])(
     expect(plan.components.at(-1)!.paths).toContain("libs");
   },
 );
+
+test("plans files beside an empty .git directory", async () => {
+  const { repository } = await fixture();
+  await mkdir(join(repository, "broken", ".git"), { recursive: true });
+  await writeFile(join(repository, "broken", "refund.ts"), "export {};\n");
+  const plan = await planComponents(repository, {
+    codex: codexWithRun(async (prompt) => {
+      expect(prompt).toContain('{"path":"broken","fileCount":1}');
+      return { finalResponse: JSON.stringify({ components: pair }) };
+    }),
+  });
+  expect(plan.components.at(-1)!.paths).toContain("broken");
+});
 
 test.each(["selected", "omitted"])(
   "auto skips an excluded submodule index and scans its %s sibling once",
@@ -2787,11 +2829,19 @@ test("requires exactly one component source before opening files or planning", a
   expect(planComponents).not.toHaveBeenCalled();
 });
 
-(process.platform === "win32" ? test.skip : test)(
-  "component inventory excludes checkout-local Git when planning a subdirectory",
-  async () => {
+(process.platform === "win32" ? test.skip : test).each([
+  "a subdirectory",
+  "a clone in a plain folder",
+])(
+  "component inventory excludes checkout-local Git when planning %s",
+  async (kind) => {
     const paths = await fixture();
-    git(paths.repository, "init", "-q");
+    const api = join(paths.repository, "apps", "api");
+    const [checkout, target] =
+      kind === "a subdirectory"
+        ? [paths.repository, api]
+        : [api, paths.repository];
+    git(checkout, "init", "-q");
     const actualGit = Bun.which("git")!;
     const bin = join(paths.repository, "bin");
     const marker = join(paths.root, "local-git-called");
@@ -2804,10 +2854,9 @@ test("requires exactly one component source before opening files or planning", a
     const previous = process.env["PATH"];
     process.env["PATH"] = bin + delimiter + previous;
     try {
-      const plan = await planFromProposal(
-        join(paths.repository, "apps", "api"),
-        { components: [{ name: "Source", paths: ["."] }] },
-      );
+      const plan = await planFromProposal(target, {
+        components: [{ name: "Source", paths: ["."] }],
+      });
       expect(plan.components).toHaveLength(1);
       expect(await stat(marker).catch(() => null)).toBeNull();
     } finally {

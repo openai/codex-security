@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, posix } from "node:path";
 import { z } from "zod";
 import type { CodexSecuritySurface, ScanAuthMode } from "./api.js";
+import { hasWorktreeMetadata } from "./local-git-metadata.js";
 import {
   withReadOnlyCodex,
   type ReadOnlyCodexOptions,
@@ -296,13 +297,26 @@ async function inventoryFiles(
   repository: string,
   skip: ((pathBytes: string) => boolean) | undefined,
   signal?: AbortSignal,
+  // Keep the whole scan root out of Git lookup, even in nested checkouts.
+  scanRoot = repository,
 ): Promise<string[]> {
   signal?.throwIfAborted();
   if (skip?.(".")) return [];
+  // Keep exclusions relative to the scan root while using the checkout's own
+  // index and ignore rules.
+  const inventoryCheckout = (checkout: string, path: string) =>
+    inventoryFiles(
+      checkout,
+      skip && ((child) => skip(`${path}/${child}`)),
+      signal,
+      scanRoot,
+    );
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   if (
     await enclosingGitWorktreeRoot(repository, signal, {
       requireIfPresent: true,
+      readGit: (directory, args) =>
+        gitOutput(directory, args, signal, { protectedRoots: scanRoot }),
     })
   ) {
     validatedGitEnvironment();
@@ -319,7 +333,7 @@ async function inventoryFiles(
         ".",
       ],
       signal,
-      { encoding: "buffer" },
+      { encoding: "buffer", protectedRoots: scanRoot },
     );
     const files: string[] = [];
     const rootBytes = pathBytes(repository);
@@ -333,8 +347,7 @@ async function inventoryFiles(
       ).catch(nullIfMissingFile);
       if (metadata?.isFile()) files.push(join(repository, utf8.decode(bytes)));
       else if (metadata?.isDirectory()) {
-        // Git reports a nested checkout as one entry. Keep exclusions relative
-        // to the scan root while using the checkout's own index and ignore rules.
+        // Git reports a nested checkout as one entry.
         const name = utf8.decode(bytes);
         const nested = await directGitChild(repository, name);
         if (
@@ -342,8 +355,7 @@ async function inventoryFiles(
           !(await lstat(join(nested, ".git")).catch(nullIfMissingFile))
         )
           continue;
-        const skipChild = skip && ((child: string) => skip(path + "/" + child));
-        for (const file of await inventoryFiles(nested, skipChild, signal))
+        for (const file of await inventoryCheckout(nested, path))
           files.push(join(nested, file));
       }
     }
@@ -357,9 +369,21 @@ async function inventoryFiles(
   while (pending.length > 0) {
     signal?.throwIfAborted();
     const directory = pending.pop()!;
-    for (const entry of await readTargetDirectory(
-      join(repository, directory),
-    )) {
+    const absolute = join(repository, directory);
+    const entries = await readTargetDirectory(absolute);
+    // Ignore .git placeholders, but let checkout inspection report a broken
+    // configuration instead of silently listing ignored files as source.
+    if (
+      directory &&
+      entries.some(({ name }) => name.toString() === ".git") &&
+      (await hasWorktreeMetadata(absolute, signal))
+    ) {
+      const path = pathBytes(directory);
+      for (const file of await inventoryCheckout(absolute, path))
+        files.push(`${directory}/${file}`);
+      continue;
+    }
+    for (const entry of entries) {
       if (!entry.isDirectory() && !entry.isFile()) continue;
       const name = utf8.decode(targetNameBytes(entry.name));
       if (name === ".git") continue;
