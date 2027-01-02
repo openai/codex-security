@@ -17,21 +17,18 @@ If you run `cs patch` in standard mode (the default) or use `cs scan --patch`, c
 
 ## Upgrade notes
 
-**Breaking change for standard patches.** Install Codex Security, its bundled Codex and Node outside the entire checkout and any other directory the worker can write to, including shared `/tmp` when enabled. Unset `CODEX_CLI_PATH` if it selects a wrapper or a separate Codex installation. The override must resolve to the bundled native executable, directly or through its npm launcher. These restrictions don’t apply to scan-only or multi-pass runs.
+**Breaking change for standard patches.** Install Codex Security, its bundled Codex and Node outside the checkout and any other directory the worker can write to, including shared `/tmp` when enabled. In Git checkouts, keep Git and its helpers outside writable directories too. If set, `CODEX_CLI_PATH` must resolve to the bundled native Codex executable directly or through its npm launcher. Scan-only and multi-pass runs are unaffected.
 
-Both Unix examples run from the same checkout. Set `VERSION` to the release you’re deploying.
+On Unix, switch from `./node_modules/.bin/cs` to a global installation. Set `VERSION` to the release you’re deploying and run this from the checkout.
 
 ```sh
-# Before (0.17.0)
-CODEX_CLI_PATH=/opt/codex/bin/codex ./node_modules/.bin/cs patch ./finding.md
-
-# After
-npm install -g --include=optional "@openai/codex-security@${VERSION:?}"
-unset CODEX_CLI_PATH
-"$(npm prefix -g)/bin/cs" patch ./finding.md
+npm install -g --include=optional "@openai/codex-security@${VERSION:?}" &&
+  prefix=$(npm prefix -g) &&
+  unset CODEX_CLI_PATH &&
+  "$prefix/bin/cs" patch ./finding.md
 ```
 
-- **Patch runners.** Keep Codex homes and operator configuration outside writable directories. Use the built-in `workspace-write` policy. If tools need extra writable directories, list them in the user’s `sandbox_workspace_write.writable_roots` before the batch starts. A later request for broader access stops the batch. `TMPDIR`, `TEMP` and `TMP` alone no longer grant writes. See [sandbox setup for CI, Windows and containers](https://github.com/openai/codex-security/blob/2c190bec4a98c1a3bcf7f2e8743f07b7cce3d359/sdk/typescript/docs/cli.md#standard-patch).
+- **Patch runners.** Keep Codex homes and operator configuration outside writable directories. Use the built-in `workspace-write` policy. List extra directories in `sandbox_workspace_write.writable_roots` before starting a batch. A later request for broader access stops the batch. `TMPDIR`, `TEMP` and `TMP` alone no longer grant writes. See [sandbox setup for stored logins, CI, Windows and containers](https://github.com/openai/codex-security/blob/31a2670cf56183d064b06a4a704995d3781e2ec0/sdk/typescript/docs/cli.md#standard-patch).
 - **File inputs.** Pass external findings, prompts, context and schemas by their direct paths. Directory links that lead outside an enclosing checkout are rejected even when you run from a subdirectory.
 
 **Breaking change for MCP clients.** The CLI’s `info` tool now ignores client-supplied `config` and `c` arguments. Send `"arguments": {}`. To load a project file, set `CODEX_SECURITY_PROJECT_CONFIG` to its absolute path in the server environment and restart the server. Local `cs info --config FILE` and `cs info -c FILE` still work.
