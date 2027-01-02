@@ -314,12 +314,17 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
   },
 );
 
-test("reads complete compressed frames without PATH using the current or configured Node", async () => {
+test("reads complete compressed frames with the running Node when PATH is empty or points into the repository", async () => {
   const scan = await setup("compressed");
   const path = join(scan.root, "compressed.jsonl.zst");
   indexRollouts(scan.native, [["compressed", path]]);
+  const executable = process.platform === "win32" ? "node.exe" : "node";
+  await writeFile(join(scan.root, "repository", executable), "not a runtime", {
+    mode: 0o700,
+  });
   const readInNode = await nodeReader(scan);
   for (const [mode, bytes, expected] of [
+    ["untrusted", firstFrame, counts(10, 2)],
     ["automatic", firstFrame.subarray(0, -3), null],
     ["automatic", firstFrame, counts(10, 2)],
     [
@@ -340,22 +345,6 @@ test("reads complete compressed frames without PATH using the current or configu
       expect(usage).not.toHaveProperty("totalTokens");
     }
   }
-}, 30000);
-
-test("the compressed usage reader ignores a repository-provided Node on PATH", async () => {
-  const scan = await setup("compressed");
-  const path = join(scan.root, "compressed.jsonl.zst");
-  indexRollouts(scan.native, [["compressed", path]]);
-  await writeFile(path, firstFrame);
-  const executable = process.platform === "win32" ? "node.exe" : "node";
-  await writeFile(join(scan.root, "repository", executable), "not a runtime", {
-    mode: 0o700,
-  });
-  const readInNode = await nodeReader(scan);
-  expect(await readInNode("untrusted")).toMatchObject({
-    ...complete,
-    ...counts(10, 2),
-  });
 }, 30000);
 
 test.skipIf(process.platform !== "linux")(

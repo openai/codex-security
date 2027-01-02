@@ -176,9 +176,12 @@ test.skipIf(process.platform !== "win32").each(["&", "^"])(
   },
 );
 
-test.each(["node", "./scripts/launch_codex_security_mcp"])(
-  "initializes an installed plugin using %s",
-  async (command) => {
+test.each([
+  ["node", "wrong-id"],
+  ["./scripts/launch_codex_security_mcp", "wrong-server"],
+] as const)(
+  "initializes an installed plugin using %s and rejects %s",
+  async (command, mismatch) => {
     const pluginRoot = await temporaryDirectory(
       "published plugin smoke %SystemRoot% & ",
     );
@@ -200,8 +203,20 @@ import { readFileSync, realpathSync } from "node:fs";
 assert.equal(process.argv[2], "--stdio");
 assert.equal(realpathSync(process.cwd()), realpathSync(process.env.SMOKE_PLUGIN_ROOT));
 const request = JSON.parse(readFileSync(0, "utf8"));
+assert.equal(request.jsonrpc, "2.0");
 assert.equal(request.method, "initialize");
-console.log(JSON.stringify({ id: request.id, result: { serverInfo: { name: "codex-security" } } }));
+assert.equal(typeof request.params.protocolVersion, "string");
+const mismatch = process.env.SMOKE_MISMATCH;
+const name = mismatch === "wrong-server" ? mismatch : "codex-security";
+console.log(JSON.stringify({
+  jsonrpc: "2.0",
+  id: mismatch === "wrong-id" ? mismatch : request.id,
+  result: {
+    protocolVersion: request.params.protocolVersion,
+    capabilities: { tools: {} },
+    serverInfo: { name, version: "1.0.0" },
+  },
+}));
 `,
     );
     if (command !== "node") {
@@ -215,10 +230,16 @@ console.log(JSON.stringify({ id: request.id, result: { serverInfo: { name: "code
         { mode: 0o755 },
       );
     }
-    await verifyInstalledPlugin(pluginRoot, {
+    const environment = {
       ...process.env,
       CODEX_MCP_NODE_PATH: process.execPath,
       SMOKE_PLUGIN_ROOT: pluginRoot,
-    });
+      SMOKE_MISMATCH: "",
+    };
+    await verifyInstalledPlugin(pluginRoot, environment);
+    environment.SMOKE_MISMATCH = mismatch;
+    await expect(
+      verifyInstalledPlugin(pluginRoot, environment),
+    ).rejects.toThrow(mismatch);
   },
 );
