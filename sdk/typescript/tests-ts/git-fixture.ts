@@ -64,7 +64,9 @@ for arg do
 done
 # Neither role Git nor the workbench should inherit unrelated caller settings.
 if [ "$1" = --no-replace-objects ] || [ "$GIT_OPTIONAL_LOCKS" = 0 ]; then
-  [ "$GIT_CONFIG_VALUE_0" != synthetic-header ] || exit 42
+  for value in "$GIT_CONFIG_VALUE_0" "$GIT_CONFIG_VALUE_1" "$GIT_CONFIG_VALUE_2" "$@"; do
+    case "$value" in synthetic-header|/unrelated|safe.directory=/unrelated|'*'|safe.directory='*') exit 42 ;; esac
+  done
 fi
 exec ${quote(Bun.which("git")!)} "$@"
 `,

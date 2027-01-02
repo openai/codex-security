@@ -137,7 +137,13 @@ test.skipIf(process.platform === "win32").each(["file", "environment"])(
     const source = await fixture();
     const root = await temporaryDirectory();
     const config = join(root, "gitconfig");
-    await writeFile(config, "");
+    await writeFile(
+      config,
+      Buffer.from(
+        "[safe]\ndirectory = /unrelated\ndirectory = /\xff\ndirectory = *\n",
+        "latin1",
+      ),
+    );
     source.git = await otherOwnerGit(root, source.repository);
     source.environment["GIT_CONFIG_GLOBAL"] = config;
     await expect(proposal(source)).rejects.toThrow("dubious ownership");
@@ -148,6 +154,7 @@ test.skipIf(process.platform === "win32").each(["file", "environment"])(
         "config",
         "--file",
         config,
+        "--add",
         "safe.directory",
         source.repository,
       );
@@ -160,6 +167,10 @@ test.skipIf(process.platform === "win32").each(["file", "environment"])(
         GIT_CONFIG_VALUE_1: source.repository,
       });
     expect(await proposal(source)).toContain("+new\n");
+    if (setting === "file") {
+      git(root, "config", "--file", config, "--add", "safe.directory", "");
+      await expect(proposal(source)).rejects.toThrow("dubious ownership");
+    }
   },
 );
 

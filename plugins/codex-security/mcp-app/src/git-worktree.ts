@@ -1,17 +1,21 @@
 import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
-import { parse } from "node:path";
+import { parse, sep } from "node:path";
 import { promisify } from "node:util";
 import { localToolEnvironment } from "./multi-pass/environment.ts";
 import { executablePathForSpawn } from "./executable-path.ts";
 
 // Only Git reads the caller's config. Do not copy unrelated settings such as
 // http.extraHeader, filters or hooks into a private checkout or helper.
-export async function safeDirectories(
+export async function safeDirectory(
+  repository: string,
   git: string,
   environment: NodeJS.ProcessEnv,
   signal?: AbortSignal,
 ) {
+  const checkout = repository.replaceAll(sep, "/");
+  // Git interprets a trailing /* as a grant for every checkout below it.
+  if (checkout.endsWith("/*")) return "";
   const env = localToolEnvironment(environment);
   for (const key of Object.keys(env))
     if (/^GIT_(?!CONFIG_)/iu.test(key)) delete env[key];
@@ -37,15 +41,18 @@ export async function safeDirectories(
     if (error.code === 1) return { stdout: Buffer.alloc(0) }; // No entries.
     throw error;
   });
-  const fields = new TextDecoder("utf-8", { fatal: true })
-    .decode(stdout)
-    .split("\0");
-  const directories: string[] = [];
-  // Git treats an empty value as a reset. Keep the protected scopes in order.
-  for (let i = 0; i + 1 < fields.length; i += 2)
-    if (["system", "global", "command"].includes(fields[i]!))
-      directories.push(fields[i + 1]!);
-  return directories;
+  // Unrelated paths need not be UTF-8. Compare the exact bytes of this checkout.
+  const fields = stdout.toString("latin1").split("\0");
+  const expected = Buffer.from(checkout).toString("latin1");
+  let directory = "";
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    if (!["system", "global", "command"].includes(fields[i]!)) continue;
+    const path = fields[i + 1]!.replaceAll(sep, "/");
+    if (!path)
+      directory = ""; // An empty entry resets earlier grants.
+    else if (path === expected || path === expected + "/") directory = checkout;
+  }
+  return directory;
 }
 
 const worktreeCommands = new Set([

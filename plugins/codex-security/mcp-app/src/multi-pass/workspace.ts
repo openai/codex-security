@@ -22,7 +22,7 @@ import { safeRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
 import { executablePathForSpawn } from "../executable-path.js";
 import { nullIfMissingFile } from "./host.js";
-import { safeDirectories } from "../git-worktree.js";
+import { safeDirectory } from "../git-worktree.js";
 
 // The worker ships beside this module in source, the SDK and the bundled plugin.
 const snapshotPath = join(
@@ -86,7 +86,7 @@ function gitEnvironment(environment: NodeJS.ProcessEnv) {
   return env;
 }
 
-export function localGit(
+function localGit(
   source: Pick<WorkspaceSource, "git" | "environment" | "signal">,
   cwd: string,
   metadata?: string,
@@ -164,13 +164,15 @@ export async function sourceGit(
   >,
   ...args: string[]
 ) {
-  const paths = await safeDirectories(
+  const directory = await safeDirectory(
+    source.repository,
     source.git,
     source.environment,
     source.signal,
   );
   return localGit(source, source.repository)(
-    ...paths.flatMap((path) => ["-c", "safe.directory=" + path]),
+    "-c",
+    "safe.directory=" + directory,
     ...args,
   );
 }
