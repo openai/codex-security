@@ -43,6 +43,9 @@ const DOCUMENT_EXTENSIONS = new Set([
   ".docx",
 ]);
 
+const MARKUP_COMPATIBILITY =
+  "http://schemas.openxmlformats.org/markup-compatibility/2006";
+
 export interface PreparedKnowledgeBase {
   path: string;
   sources: string[];
@@ -420,6 +423,18 @@ async function extractDocx(
       "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
       "http://purl.oclc.org/ooxml/wordprocessingml/main",
     ]);
+    const markupNamespaces = new Set([
+      ...wordNamespaces,
+      ...drawingLayout.keys(),
+      MARKUP_COMPATIBILITY,
+      "http://schemas.openxmlformats.org/drawingml/2006/main",
+      "http://purl.oclc.org/ooxml/drawingml/main",
+      "http://schemas.microsoft.com/office/drawing/2010/main",
+      "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
+      "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+      "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas",
+      "urn:schemas-microsoft-com:vml",
+    ]);
     // Saxes namespace mode walks all ancestor tags per name. Index declarations
     // by prefix and decode once so deeply nested document XML stays linear.
     const declarations = new Map<string, string[]>();
@@ -434,6 +449,9 @@ async function extractDocx(
       deletedBreak?: boolean;
       ignored?: boolean;
       layout: boolean;
+      ignoreWhitespace: boolean;
+      alternatives?: Map<number, string | Set<string>>;
+      branch?: { target: string[]; start: number };
     }[] = [];
     let documentElement = false;
     let instructionText = false;
@@ -456,12 +474,12 @@ async function extractDocx(
     };
     const isEnabled = (value: string) =>
       !["0", "false", "off"].includes(value.trim());
-    const append = (value: string) => {
+    const output = () => {
       const scope = scopes.at(-1)!;
-      if ("story" in scope) scope.story.push(value);
-      else if (scope.result) scope.result.push(value);
-      else if (!instructionText) scope.literal.push(value);
+      if ("story" in scope) return scope.story;
+      return scope.result ?? (instructionText ? undefined : scope.literal);
     };
+    const append = (value: string) => output()?.push(value);
     const finishStory = () => {
       let scope = scopes.pop()!;
       while (!("story" in scope)) {
@@ -507,9 +525,24 @@ async function extractDocx(
         ignored,
         hidden: parent?.hidden,
         layout: drawingLayout.get(uri)?.has(localName) ?? false,
+        ignoreWhitespace:
+          localName !== "t" &&
+          localName !== "instrText" &&
+          markupNamespaces.has(uri),
       });
       // Hidden wrappers can contain field markers that delimit visible results.
       if (ignored || (parent?.hidden && wordName !== "fldChar")) return;
+      if (uri === MARKUP_COMPATIBILITY) {
+        const element = elements.at(-1)!;
+        if (localName === "AlternateContent") element.alternatives = new Map();
+        else if (
+          parent?.alternatives &&
+          (localName === "Choice" || localName === "Fallback")
+        ) {
+          const target = output();
+          if (target) element.branch = { target, start: target.length };
+        }
+      }
       if (localName === "sdt") placeholders.push(false);
       else if (localName === "showingPlcHdr" && placeholders.length)
         placeholders[placeholders.length - 1] = isEnabled(
@@ -548,6 +581,28 @@ async function extractDocx(
         if (!bindings.length) declarations.delete(key);
       }
       if (element?.ignored || element?.hidden) return;
+      // Word can repeat a text box as DrawingML and VML in the same block.
+      const alternatives = elements.at(-1)?.alternatives;
+      if (element?.branch && alternatives) {
+        const { target, start } = element.branch;
+        // A field can discard earlier text. Compare only within one output.
+        if (output() !== target) {
+          alternatives.clear();
+          return;
+        }
+        // Concatenate without flattening nested text. Only equal lengths need hashing.
+        const text = target.splice(start).reduce((all, part) => all + part, "");
+        if (!text) return;
+        const seen = alternatives.get(text.length);
+        if (seen === text) return;
+        if (seen === undefined) alternatives.set(text.length, text);
+        else if (typeof seen === "string")
+          alternatives.set(text.length, new Set([seen, text]));
+        else if (seen.has(text)) return;
+        else seen.add(text);
+        target.push(text);
+        return;
+      }
       const localName = local(name);
       if (localName === "sdt") placeholders.pop();
       if (localName === "txbxContent") append(finishStory());
@@ -560,14 +615,8 @@ async function extractDocx(
       const element = elements.at(-1);
       if (!element || element.layout || element.ignored || element.hidden)
         return;
-      // Pretty-printing between runs must not split words or add blank lines.
-      if (
-        element.wordName &&
-        element.wordName !== "t" &&
-        element.wordName !== "instrText" &&
-        /^[ \t\r\n]+$/.test(value)
-      )
-        return;
+      // XML indentation differs between drawings and their VML fallbacks.
+      if (element.ignoreWhitespace && /^[ \t\r\n]+$/.test(value)) return;
       append(value);
     };
     parser.on("text", (value) => appendCharacters(decodeXml(value)));

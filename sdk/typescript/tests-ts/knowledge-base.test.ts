@@ -346,6 +346,20 @@ test.each(["LE", "BE"] as const)(
   },
 );
 
+const textBox = (runs: string) =>
+  `<w:txbxContent><w:p>${runs}</w:p></w:txbxContent>`;
+const alternates = (choices: string[], fallback: string) =>
+  '<w:r><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">' +
+  choices
+    .map((choice) => `<mc:Choice Requires="wps">${choice}</mc:Choice>`)
+    .join("") +
+  `<mc:Fallback>${fallback}</mc:Fallback></mc:AlternateContent></w:r>`;
+const mfaBox = textBox("<w:r><w:t>Require MFA.</w:t></w:r>");
+const repeatedBox = alternates([mfaBox], mfaBox);
+const nestedBox = textBox(repeatedBox);
+const accessBox = (label: string) =>
+  `<w:t>${label} access: </w:t>${textBox("<w:r><w:t>Admins</w:t></w:r>")}`;
+
 test.each([
   [
     "indented Word XML with a split word and a preserved space",
@@ -542,6 +556,77 @@ test.each([
       "<w:drawing><d:anchor><d:positionH><d:posOffset>25400</d:posOffset></d:positionH></d:anchor></w:drawing>" +
       "<w:t> After.</w:t></w:r></w:p>",
     "Before Rule 12700.\nRule 12700. After.\n",
+  ],
+  [
+    "an indented DrawingML text box and its VML fallback",
+    `<w:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml">${alternates(
+      [
+        `<w:drawing><a:graphic>
+          <a:graphicData><wpc:wpc xmlns:wpc="http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas">
+            <wps:wsp>
+              <wps:txbx>${textBox('<w:r><w:t>Require</w:t><w:t xml:space="preserve"> </w:t><w:t>MFA.</w:t></w:r>')}</wps:txbx>
+            </wps:wsp>
+          </wpc:wpc></a:graphicData>
+        </a:graphic></w:drawing>`,
+      ],
+      `<w:pict><v:shape>
+        <v:textbox>${mfaBox}</v:textbox>
+      </v:shape></w:pict>`,
+    )}<w:r><w:t>Audit weekly.</w:t></w:r></w:p>`,
+    "Require MFA.\nAudit weekly.\n",
+  ],
+  [
+    "distinct equal-length choices and a fallback matching the second",
+    `<w:p>${alternates([accessBox("Read"), accessBox("Edit")], accessBox("Edit"))}</w:p>`,
+    "Read access: Admins\nEdit access: Admins\n\n",
+  ],
+  [
+    "a text box repeated in two choices and a fallback",
+    `<w:p>${alternates([mfaBox, mfaBox], mfaBox)}</w:p>`,
+    "Require MFA.\n\n",
+  ],
+  [
+    "a repeated text box inside another repeated text box",
+    `<w:p>${alternates([nestedBox], nestedBox)}</w:p>`,
+    "Require MFA.\n\n\n",
+  ],
+  [
+    "a repeated text box inside a field result",
+    '<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:instrText>REF box</w:instrText><w:fldChar w:fldCharType="separate"/></w:r>' +
+      `${repeatedBox}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`,
+    "Require MFA.\n\n",
+  ],
+  [
+    "a choice without text and a readable fallback",
+    `<w:p>${alternates(["<w:drawing/>"], mfaBox)}</w:p>`,
+    "Require MFA.\n\n",
+  ],
+  [
+    "a choice whose text a field discards and a readable fallback",
+    `<w:p>${alternates(
+      [
+        '<w:fldChar w:fldCharType="begin"/><w:instrText>AUTHOR</w:instrText><w:t>Require MFA.</w:t><w:fldChar w:fldCharType="end"/>',
+      ],
+      mfaBox,
+    )}</w:p>`,
+    "Require MFA.\n\n",
+  ],
+  [
+    "a field separator between discarded text and a matching visible fallback",
+    '<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>' +
+      alternates([mfaBox, '<w:fldChar w:fldCharType="separate"/>'], mfaBox) +
+      '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>',
+    "Require MFA.\n\n",
+  ],
+  [
+    "alternatives that label the same text box differently",
+    `<w:p>${alternates([accessBox("Read")], accessBox("Write"))}</w:p>`,
+    "Read access: Admins\nWrite access: Admins\n\n",
+  ],
+  [
+    "separate text boxes with the same text",
+    `<w:p>${repeatedBox}${repeatedBox}</w:p>`,
+    "Require MFA.\nRequire MFA.\n\n",
   ],
 ])("extracts visible DOCX text around %s", async (_, body, expected) => {
   const path = await document("guide.docx", docxBody(body));
