@@ -384,6 +384,7 @@ test("cleanup failures retain archived grades only in delivery totals", () => {
   assert.partialDeepStrictEqual(arms.baseline, {
     completed: 1,
     failed: 1,
+    pairsNeedingAdjudication: [2],
     meanRecall: 0.5,
     foundCount: 1,
     safeControlFindings: 1,

@@ -12,12 +12,17 @@ const findingFields = [
   "severity",
   "state",
 ];
-const aliases = {
-  finding_detection_name: "finding_name",
-  finding_severity: "severity",
-  finding_solution: "solution",
-  finding_description: "description",
+const optionalFields = ["description", "solution"];
+const vendorNames: Record<string, string> = {
+  severity: "finding_severity",
+  description: "finding_description",
+  solution: "finding_solution",
 };
+export const findingProperties = [...findingFields, ...optionalFields].map(
+  (name) => vendorNames[name] ?? name,
+);
+// CSV exports can also use the default title header.
+const aliases = { finding_name: "finding_detection_name", ...vendorNames };
 type Chunks = AsyncIterable<readonly [string, Uint8Array]>;
 
 // A quote only opens at the start of a field.
@@ -81,7 +86,7 @@ async function* rows(
       sourceColumns.filter((column) => !index.has(column)),
     );
     if (kind === "finding") {
-      for (const [source, name] of Object.entries(aliases))
+      for (const [name, source] of Object.entries(aliases))
         if (index.has(source) && !index.has(name))
           index.set(name, index.get(source)!);
     }
@@ -163,7 +168,7 @@ export async function readFindings(
       throw new Error(
         context + ": duplicate finding_id in the selected export",
       );
-    for (const field of ["description", "solution"])
+    for (const field of optionalFields)
       if (get(field)) finding[field] = get(field);
     const file = path && get(path);
     if (file.trim()) finding["code_file_path"] = file;
