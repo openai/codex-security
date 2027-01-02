@@ -213,6 +213,13 @@ const result = await security.run("/path/to/repository", {
 excludes all descendants, and exclusions take precedence over `target`. The default
 is no exclusions. Requested exclusions are recorded in `result.manifest.scan.scope.excludePaths`.
 
+For new local repository and path scans, that list can include the spelling on
+disk when names differ in case or Unicode normalization and identify the same
+entry. It can also include paths reached through selected links. If `alias`
+links to `src`, then `target: ["alias"]` with `excludePaths: ["alias/skip"]`
+also excludes `src/skip`. With `target: ["src"]`, the same exclusion leaves
+`src/skip` in scope. Hosted and resumed scans use their registered exclusions unchanged.
+
 | Option                                      | Use                                                                            |
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
 | `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |
@@ -233,7 +240,9 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | `maxCostUsd`                                | Stop at an estimated model cost; see [cost limits](#progress-and-cost).        |
 | `signal`                                    | An `AbortSignal` to cancel the scan.                                           |
 
-Save scan, validation, and post-scan prompt files as UTF-8.
+Save scan, validation, and post-scan prompt files as UTF-8. Select external
+files directly. Even when scanning a subdirectory, a directory link in an
+enclosing checkout cannot supply a prompt file from outside that checkout.
 
 The exported `ScanOptions` type describes all options and callbacks. For full
 CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
@@ -428,8 +437,11 @@ Scans use an isolated Codex configuration. See
 for supported overrides and defaults.
 
 Windows defaults to `windows.sandbox = "elevated"` to enforce credential read
-denials. Explicit `windows.sandbox` settings remain unchanged; Codex reports
-policies unsupported by the selected backend.
+denials. The bundled elevated executor needs permission to create file symlinks
+to protect [credentials and provider profiles](cli.md#authentication), including
+profiles that reference environment variables. The SDK preserves explicit
+`windows.sandbox` settings. Codex reports policies unsupported by the selected
+backend.
 
 ### Load a project file
 
@@ -550,6 +562,11 @@ mock scans, and the plugin version used at launch. Treat missing fields as unkno
 If `run()` rejects before you receive a registration, record the error separately
 from saved scan outcomes. The caller may have missed the registration receipt.
 
+After a registered local scan finishes, even on failure, pass its `scanId` from
+`onLifecycle` to `await readScanSessions(scanId)` from `@openai/codex-security`.
+Use the same local state directory. Each entry has a `threadId` and a nullable
+`parentThreadId`. Saved links can outlive native logs and scan artifacts.
+
 Use `onFindingUpdate` to observe reviewed findings during a local Standard,
 Diff, or Deep scan.
 The same finding ID links the first assessment to later changes and the final
@@ -586,6 +603,10 @@ Each reading has its own `observedAt` timestamp and percentages used in each
 reported window. An allowance can arrive before any token measurement. See
 [telemetry and measurement](telemetry.md) for operation receipts, collection
 controls, replay, and reporting definitions.
+
+`onMeasurement`, `onUsage`, and `onUsageObservation` can return a promise.
+The scan continues without waiting for it. If it rejects, the SDK reports
+the observer name and error to `onObserverError` when provided.
 
 On a local Windows drive, `onActivity` can report a repository-relative path
 when the tool spells the checkout directory with different casing. The SDK
@@ -959,6 +980,7 @@ imports, pass `{ repository, findings: [{ id, version }] }`.
 ```ts
 import { prepareStoredFindingsPublication } from "@openai/codex-security";
 
+if (!importId) throw new Error("No findings to publish.");
 const { groups, excluded } = await prepareStoredFindingsPublication(
   { repository: checkout, importId },
   { repository: cloudRepository },
@@ -989,6 +1011,25 @@ or `prepareExternalPublication` for a connected Cloud repository. Review the
 returned `preview`, then call `import()` to save locally or `publish()` to
 upload. The [scanner import guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md)
 list the supported report formats and destinations for each provider.
+
+Local imports recheck the checkout, Git metadata and workbench state path
+before committing. If the workbench detects a change before SQLite commits,
+it rolls back the batch. Prepare a new preview before saving.
+
+The workbench associates imported findings, versions and publication
+receipts with the checkout directory and its Git metadata at the selected
+path. A replacement checkout has separate history, even with the same
+remote. Restore the original checkout at that path to resume the original
+import. If the checkout has been removed, local readback by path is available
+when the history identifies a single checkout. Selecting pinned versions for
+publication and recording receipts require the checkout to be present.
+
+Older workbench rows that identify a checkout only by path stay in SQLite,
+but no checkout can list them, publish them or inherit their receipts. The
+workbench cannot tell which directory originally occupied that path. Review
+the original scanner export and import it again in the intended checkout.
+This creates new finding and import IDs. Repeating that import in the same
+checkout reuses the new finding IDs.
 
 For CrowdStrike FCS reports, set `sourceCheckout` in the third argument of
 `prepareExternalPublication` or `prepareNormalizedExternalPublication` to
@@ -1083,6 +1124,23 @@ To prepare a local import, pass `provider: "checkmarx"` and the verified
 Checkmarx findings scoped to one scan and its repository.
 [Checkmarx SAST import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/checkmarx.md)
 
+For a saved Apiiro risks export, use
+`readApiiroFindings(path, sourceRepositoryUrl)` to inspect its evidence. The
+file can hold one response page, an array of pages or an array of risks, all
+from one monitored repository. To prepare a local import, pass
+`provider: "apiiro"` and the verified `sourceRepositoryUrl` to
+`prepareLocalExternalImport`. Cloud publication is not supported.
+[Apiiro import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/apiiro.md)
+
+If your custom parser already uses `provider: "apiiro"`, keep that name and
+the original source key and finding IDs with `prepareNormalizedLocalImport`.
+Keep custom findings separate from native previews. An `apiiro-risks/` format
+on the report or any finding, a report with both `repositoryKey` and
+`repositoryUrl`, or a retained `evidence.source_data.risk` requires native
+validation of the entire batch. If your custom parser uses those fields for
+unrelated metadata, nest them under `report.custom` or
+`evidence.source_data.custom`. Replay native previews unchanged.
+
 Semgrep has separate APIs for each source:
 
 - `collectSelectedSemgrepGuardianFindings` [captures selected Code or Supply Chain findings](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#import-selected-guardian-findings) through a connected Guardian MCP client using the user's Guardian sign-in.
@@ -1144,7 +1202,11 @@ for individual CLI stages in containers.
 
 Codex Security runs with your operating-system permissions. Scan subprocesses
 can inherit your environment, so start them with only the credentials they need.
-Local tools running under the same account are trusted.
+Local tools running under the same account are trusted. Scan and validation
+tool shells clear provider variables declared in `env_key` and
+`env_http_headers`. Supply current values when resuming a scan. See
+[credential isolation and filesystem access](cli.md#authentication) for the
+limits of these protections.
 
 If the installed security plugin is inside the protected Codex credential home,
 scans disable its cached skills and load the workflows from a readable copy.
@@ -1177,6 +1239,38 @@ access to other targets, disclosure of credentials, or writes outside approved
 paths. Keep state and scan artifacts private and outside the repository.
 
 ## Compatibility
+
+### Migrating TypeScript targets and callbacks
+
+- When constructing a `DiffTarget` directly, supply both `base` and `head` for
+  `kind: "refs"`. Omit `head` for `kind: "working_tree"`. The factories
+  `DiffTarget.refs({ base })` and `DiffTarget.workingTree()` still use their
+  existing defaults. To extend the constructor options, intersect
+  `ConstructorParameters<typeof DiffTarget>[0]` with your additional fields
+  in a type alias.
+- For a sealed scan, check `target.kind` before reading its identity. A Git
+  revision requires `revision`. A worktree, diff or directory snapshot
+  requires `snapshotDigest`. Include the corresponding field in fixtures.
+- Type each executor, review runner or validation provider callback from its
+  interface. Accept the full input union and narrow it inside the callback.
+  For example, a remediation executor can branch on `request.operation`.
+  Validation providers must handle strings and objects. Batch callbacks
+  receive a readonly array.
+
+```ts
+import type {
+  ScanTargetRecord,
+  ValidationProvider,
+} from "@openai/codex-security";
+
+function scanIdentity(target: ScanTargetRecord): string {
+  return target.kind === "git_revision"
+    ? target.revision
+    : target.snapshotDigest;
+}
+
+type ProviderInput = Parameters<ValidationProvider["validate"]>[0];
+```
 
 ### Package and plugin versions
 

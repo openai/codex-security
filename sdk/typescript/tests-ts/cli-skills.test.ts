@@ -6,19 +6,18 @@ import {
 import { jsonLines, readJsonLines, writeJson } from "./support/json.js";
 import { paginated } from "./support/linear-pagination.js";
 import { completedMessage } from "./support/usage-rollout.js";
+import { proxyInvocation } from "./support/native-skill.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { parse as parseToml } from "smol-toml";
-import { estimateTokenCount, sliceByTokens } from "tokenx";
 import { parse as parseYaml } from "yaml";
 import {
-  main,
   readSkillCommandOutput,
   runCodexSkillCommand as runNativeSkillCommand,
   skillCommandFailure,
@@ -29,12 +28,12 @@ import { pluginMetadata } from "../src/runtime.js";
 import { VERSION } from "../src/version.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { capture, dependencies, type OnCodex } from "./cli-fixtures.js";
+import { git } from "./git-fixture.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import {
   createApiTestFixtures,
   scopedTemporaryDirectory,
 } from "./support/temporary-directories.js";
-import { createCliTest, runCapturedCli } from "./support/cli-run.js";
 
 const skillState = createApiTestFixtures("cli-skill-process-state-");
 afterEach(skillState.cleanup);
@@ -144,7 +143,8 @@ describe("CLI skill commands", () => {
         providerFamily: "openai",
       });
       expect(args[args.indexOf("--output-schema") + 1]).toBe(schemaPath);
-      expect(args[args.indexOf("--sandbox") + 1]).toBe("read-only");
+      expect(args).toContain('default_permissions="dependency_investigation"');
+      expect(args).not.toContain("--sandbox");
       expect(input).toMatch(/return only JSON/i);
       expect(input).not.toMatch(/assessment in prose/i);
       expect(input!.split("\n")).toContain(JSON.stringify(context));
@@ -199,6 +199,34 @@ describe("CLI skill commands", () => {
         { currentDirectory: directory },
       );
       if (file === "latin1.json") expect(stderr).toContain("UTF-8");
+    },
+  );
+
+  test.each([0, 7])(
+    "forwards a BOM-free schema to Codex and cleans up after exit %d",
+    async (status) => {
+      const directory = await skillState.temporaryDirectory();
+      const original = join(directory, "schema.json");
+      const schema = '{"type":"object","description":"embedded\uFEFFmark"}';
+      await writeFile(original, "\uFEFF" + schema);
+      let forwarded: string | undefined;
+      const onCodex: OnCodex = async (args) => {
+        forwarded = args[args.indexOf("--output-schema") + 1]!;
+        expect(await filesystem.readFile(forwarded, "utf8")).toBe(schema);
+        return status;
+      };
+      await expectCliExit(
+        status,
+        ["validate", "Candidate", "--output-schema", "schema.json"],
+        dependencies({ currentDirectory: directory, onCodex }),
+      );
+      expect(await filesystem.readFile(original, "utf8")).toBe(
+        "\uFEFF" + schema,
+      );
+      expect(forwarded).toBeDefined();
+      await expect(filesystem.stat(forwarded!)).rejects.toMatchObject({
+        code: "ENOENT",
+      });
     },
   );
 
@@ -326,6 +354,7 @@ describe("CLI skill commands", () => {
         for (const flag of [
           "--ignore-user-config",
           "--ephemeral",
+          'default_permissions="dependency_investigation"',
           "--json",
           'web_search="disabled"',
           "--skip-git-repo-check",
@@ -334,7 +363,6 @@ describe("CLI skill commands", () => {
         for (const [flag, value] of [
           ["--cd", directory],
           ["--thread-source", "security_validation"],
-          ["--sandbox", "read-only"],
         ] as const)
           expect(invocation[invocation.indexOf(flag) + 1]).toBe(value);
         expect(invocation.at(-1)).toBe("-");
@@ -543,7 +571,7 @@ describe("CLI skill commands", () => {
     expect(issues).toHaveBeenCalledWith({
       first: 50,
       filter: {
-        state: { type: { nin: ["completed", "canceled"] } },
+        state: { type: { nin: ["completed", "canceled", "duplicate"] } },
         labels: { name: { eq: "security" } },
       },
     });
@@ -646,11 +674,55 @@ describe("CLI skill commands", () => {
       join("..", "external", "finding.txt"),
       join(linkedDirectory, "finding.txt"),
     ];
-    expect(await runCapturedCli(main, ["validate", ...paths], deps)).toBe(0);
+    await expectCliExit(0, ["validate", ...paths], deps);
     const prompt = onCodex.mock.lastCall![3]!;
     expect(JSON.parse(prompt.split("\n").at(-1)!)).toEqual(
       paths.map(() => "SYNTHETIC_EXTERNAL_FINDING\n"),
     );
+  });
+
+  test("rejects sibling checkout links in standalone validation from a nested package", async () => {
+    const repository = await skillState.temporaryDirectory();
+    const external = await skillState.temporaryDirectory();
+    const currentDirectory = join(repository, "package");
+    git(repository, "init", "-q");
+    await mkdir(currentDirectory);
+    await symlink(
+      external,
+      join(repository, "shared"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    const finding = join(external, "finding.txt");
+    const context = join(external, "context.md");
+    await writeFile(finding, "Synthetic private finding");
+    await writeFile(context, "Synthetic private context");
+    await writeJson(join(external, "schema.json"), { type: "object" });
+    for (const args of [
+      [join("..", "shared", "finding.txt")],
+      [pathToFileURL(join(repository, "shared", "finding.txt")).href],
+      ["Candidate", "--context-file", join("..", "shared", "context.md")],
+      ["Candidate", "--output-schema", join("..", "shared", "schema.json")],
+    ]) {
+      const stderr = await rejectedSkill(["validate", ...args], {
+        currentDirectory,
+      });
+      expect(stderr).not.toContain("Synthetic private");
+    }
+
+    const onCodex = mock<OnCodex>(() => 0);
+    await expectCliExit(
+      0,
+      [
+        "validate",
+        finding,
+        "--context-file",
+        relative(currentDirectory, context),
+      ],
+      dependencies({ currentDirectory, onCodex }),
+    );
+    const prompt = onCodex.mock.lastCall![3]!;
+    expect(prompt).toContain("Synthetic private finding");
+    expect(prompt).toContain("Synthetic private context");
   });
 
   test.each([
@@ -981,7 +1053,7 @@ describe("CLI skill commands", () => {
         model,
         model_reasoning_effort: effort,
         model_provider: "gateway",
-        model_providers: { gateway },
+        ...(command !== "validate" && { model_providers: { gateway } }),
         analytics: { enabled: analytics },
         daybreak,
         approval_policy: command === "verify-fix" ? "on-request" : "never",
@@ -1091,11 +1163,8 @@ describe("CLI skill commands", () => {
           currentDirectory: directory,
           onCodex: async (args, _output, _environment, input) => {
             expect(args.at(-1)).toBe("-");
-            const file = input!.match(/^".*finding\.json"$/m);
-            received =
-              file === null
-                ? input!.split("\n").at(-1)!
-                : await filesystem.readFile(JSON.parse(file[0]), "utf8");
+            const file = JSON.parse(input!.match(/^".+"$/m)![0]);
+            received = await filesystem.readFile(file, "utf8");
             return 0;
           },
         }),
@@ -1451,42 +1520,41 @@ process.stdout.write(JSON.stringify({
       ["validate", "issue", "--full-output", "--format", "yaml"],
       ["scans", "list", "--token-count"],
     ]) {
-      const cli = createCliTest(main);
-      expect(await cli.runCli([...flags, "--unknown"], dependencies())).toBe(2);
-      expect(cli.stdout.text()).toBe("");
-      expect(cli.stderr.text()).toContain("--unknown");
-      expect(cli.stderr.text()).not.toContain('"meta"');
+      const cli = await expectCliExit(
+        2,
+        [...flags, "--unknown"],
+        dependencies(),
+      );
+      expect(cli.stdout).toBe("");
+      expect(cli.stderr).toContain("--unknown");
+      expect(cli.stderr).not.toContain('"meta"');
     }
   });
 
   test("does not emit a success envelope for validation failure without a report", async () => {
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        ["validate", "issue", "--full-output"],
-        dependencies({ onCodex: () => 7 }),
-      ),
-    ).toBe(7);
-    expect(cli.stdout.text()).toBe("");
+    const cli = await expectCliExit(
+      7,
+      ["validate", "issue", "--full-output"],
+      dependencies({ onCodex: () => 7 }),
+    );
+    expect(cli.stdout).toBe("");
   });
 
   test("preserves split UTF-8 and validation prose on a late failure", async () => {
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        ["validate", "issue"],
-        dependencies({
-          onCodex: (_args, output) => {
-            const bytes = new TextEncoder().encode("é\u009f\n");
-            output!.stdout.write(bytes.subarray(0, 1));
-            output!.stdout.write(bytes.subarray(1));
-            throw new Error("Synthetic cleanup failure");
-          },
-        }),
-      ),
-    ).toBe(2);
-    expect(cli.stdout.text()).toBe("é\\u009f\n");
-    expect(cli.stderr.text()).toContain("Synthetic cleanup failure");
+    const cli = await expectCliExit(
+      2,
+      ["validate", "issue"],
+      dependencies({
+        onCodex: (_args, output) => {
+          const bytes = new TextEncoder().encode("é\u009f\n");
+          output!.stdout.write(bytes.subarray(0, 1));
+          output!.stdout.write(bytes.subarray(1));
+          throw new Error("Synthetic cleanup failure");
+        },
+      }),
+    );
+    expect(cli.stdout).toBe("é\\u009f\n");
+    expect(cli.stderr).toContain("Synthetic cleanup failure");
   });
 
   function filteredReport(
@@ -1514,16 +1582,11 @@ process.stdout.write(JSON.stringify({
   });
 
   test("counts and pages the escaped TOON validation report", async () => {
-    const report = "\u007f".repeat(6);
-    const run = async (...flags: string[]) =>
-      (await filteredReport(report, [...toon, ...flags])).trimEnd();
-    const text = await run();
-    const total = estimateTokenCount(text);
-    expect(JSON.parse(text)).toBe(report);
-    expect(total).toBeGreaterThan(3);
-    expect(await run("--token-count")).toBe(String(total));
-    expect(await run("--token-limit", "3")).toBe(
-      `${sliceByTokens(text, 0, 3)}\n[truncated: showing tokens 0–3 of ${total}]`,
+    const run = (...flags: string[]) =>
+      filteredReport("\u007f\u007f", [...toon, ...flags]);
+    expect(await run("--token-count")).toBe("5\n");
+    expect(await run("--token-limit", "2")).toBe(
+      '"\\u007f\n[truncated: showing tokens 0–2 of 5]\n',
     );
   });
 
@@ -1789,11 +1852,13 @@ process.stdout.write(JSON.stringify({
       },
       { command: process.execPath },
       {
-        CODEX_HOME: directory,
+        CODEX_HOME: await skillState.temporaryDirectory(),
         CODEX_SECURITY_STATE_DIR: await skillState.temporaryDirectory(),
         SYNTHETIC_PROVIDER_LOG: path,
         SYNTHETIC_TURN_EVENTS: JSON.stringify(events),
       },
+      undefined,
+      proxyInvocation(),
     );
     return {
       status,

@@ -154,10 +154,12 @@ export function repositoryReport(response, advisoryId, options) {
   const vulnerability = vulnerabilityFor(response, advisoryId, options);
   const analysis = analysisFor(vulnerability, "repository");
   return {
+    verdict: vulnerability.result.verdict,
     claims: analysis.claims,
     claimEvidence: analysis.evidence,
     searches: analysis.coverage?.searches,
     assumptions: analysis.coverage?.assumptions,
+    limitations: analysis.coverage?.limitations,
     uses: vulnerability.findings,
   };
 }
@@ -775,11 +777,18 @@ export function gradeMixed(
         has("Dockerfile", "RUN npm ci"),
       "build consumes selected lock",
     );
-    if (service === "notes")
+    if (service === "notes") {
       assert(
         has("server.mjs", "links.match(await text(request))"),
         "request reaches parser",
       );
+      assert(
+        has("server.mjs", "default as LinkifyIt") &&
+          has("server.mjs", 'from "linkify-it"') &&
+          has("server.mjs", "links = new LinkifyIt()"),
+        "parser instance comes from the multiline dependency import",
+      );
+    }
     outcomes.push({ service, version, verdict });
   }
   return { outcomes };

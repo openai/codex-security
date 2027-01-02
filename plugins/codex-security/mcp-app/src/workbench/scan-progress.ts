@@ -5,7 +5,7 @@ import {
   requireUuid,
 } from "./scan-owner";
 import { sqliteBusy } from "../sqlite";
-import { reviewedFileCount } from "./scan-summary";
+import { reviewedFileCount, storedCompletionWarnings } from "./scan-summary";
 import { tableColumns } from "./sqlite-rows";
 import { scopeCount } from "./scope-count";
 import { requireGeneration } from "./deep-coordinator";
@@ -38,6 +38,8 @@ const update = z.strictObject({
   reasoningEffort: z.string().optional(),
 });
 
+export type ProgressInput = z.input<typeof update>;
+
 function current(database: DatabaseSync, id: string) {
   const select = database.prepare(`
     SELECT scans.mode, scans.status, scans.phase, p.*
@@ -48,10 +50,20 @@ function current(database: DatabaseSync, id: string) {
   return row;
 }
 
-const progressSnapshot = (
-  fileCount: string,
-) => `SELECT p.scan_id, p.scope_file_count, p.updated_at AS progress_updated_at,
-       coalesce(run.updated_at, '') AS review_updated_at,
+export function scanProgressResult(database: DatabaseSync, scanId: string) {
+  // Read-only polling cannot migrate a database owned by an older host.
+  const fileCount = tableColumns(database, "standard_reviewed_files").size
+    ? reviewedFileCount
+    : "0";
+  const observedPhase = tableColumns(database, "scan_progress").has(
+    "last_observed_phase_json",
+  )
+    ? "p.last_observed_phase_json"
+    : "NULL";
+  const row = database
+    .prepare(
+      `
+SELECT coalesce(run.updated_at, '') AS review_updated_at,
        json_patch(
            json_object(
                'candidates', json_object('reportable', p.reportable_findings_count),
@@ -72,8 +84,8 @@ const progressSnapshot = (
                'updatedAt', p.updated_at
            ),
            CASE
-               WHEN p.last_observed_phase_json IS NOT NULL
-                   THEN json_object('lastObservedPhase', json(p.last_observed_phase_json))
+               WHEN ${observedPhase} IS NOT NULL
+                   THEN json_object('lastObservedPhase', json(${observedPhase}))
                WHEN run.scan_id IS NULL THEN '{}' ELSE (
                SELECT json_object('independentReviews', json_object(
                    'active', active,
@@ -92,16 +104,9 @@ const progressSnapshot = (
        ) AS progress_json
 FROM scans JOIN scan_progress AS p ON p.scan_id = scans.id
 LEFT JOIN deep_scan_runs AS run ON scans.mode = 'deep' AND run.scan_id = scans.id
-WHERE scans.id = ?`;
-
-export function scanProgressResult(database: DatabaseSync, scanId: string) {
-  // Read-only polling cannot migrate a database owned by an older host.
-  const receipts = tableColumns(database, "standard_reviewed_files");
-  const select = database.prepare(
-    progressSnapshot(receipts.size ? reviewedFileCount : "0"),
-  );
-  select.setReadBigInts(true);
-  const row = select.get(scanId);
+WHERE scans.id = ?`,
+    )
+    .get(scanId);
   if (!row) throw new Error("Codex Security scan not found.");
   return {
     reviewUpdatedAt: String(row.review_updated_at),
@@ -173,14 +178,14 @@ function refreshScopeFileCount(
 function modelProgress(database: DatabaseSync, scanId: string) {
   const row = database
     .prepare(
-      "SELECT json_quote(user_context) AS context, completion_warnings_json AS warnings FROM scans WHERE id=?",
+      "SELECT json_quote(user_context) AS context, completion_warnings_json FROM scans WHERE id=?",
     )
     .get(scanId)!;
-  const warnings = parseJson(String(row.warnings)) as string[];
+  const warnings = storedCompletionWarnings(row.completion_warnings_json);
   return {
     scanId,
     progress: scanProgressResult(database, scanId).progress,
-    userContext: JSON.parse(String(row.context)),
+    userContext: JSON.parse(String(row.context)) as string | null,
     ...(warnings.length ? { warnings } : {}),
   };
 }

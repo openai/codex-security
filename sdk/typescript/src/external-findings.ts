@@ -10,6 +10,7 @@ import {
   requireJsonNumber,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
+import type { SnykIssuesFindings } from "./snyk-rest-findings.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
 
 /** A provider occurrence and its evidence, independent of a Codex assessment. */
@@ -127,7 +128,7 @@ export function validateSourceRecords(
 
 export const sourceSummarySchema = sourceRecords.omit({ findings: true });
 
-export function hasNoExternalRecords(input: ExternalFindings): boolean {
+function hasNoExternalRecords(input: ExternalFindings): boolean {
   return input.read === 0 && !input.findings.length && !input.excluded.length;
 }
 
@@ -173,7 +174,7 @@ export function reportForJson(report: ExternalFindings["report"]) {
 }
 
 const isScannerError = Error.isError ?? isNativeError;
-export const nativeErrorStackGetter = Object.getOwnPropertyDescriptor(
+const nativeErrorStackGetter = Object.getOwnPropertyDescriptor(
   new Error(),
   "stack",
 )?.get;
@@ -181,6 +182,8 @@ export const nativeErrorStackGetter = Object.getOwnPropertyDescriptor(
 function cloneScannerDiagnostic(source: Error): Error {
   const message = Object.getOwnPropertyDescriptor(source, "message");
   const stack = Object.getOwnPropertyDescriptor(source, "stack");
+  const value: unknown = message?.value;
+  const text = typeof value === "string" ? value : undefined;
   try {
     if (
       (!message || Object.hasOwn(message, "value")) &&
@@ -190,8 +193,8 @@ function cloneScannerDiagnostic(source: Error): Error {
     // Keep the native error type and data-valued cause without running a
     // caller-supplied message or stack getter while restoring diagnostics.
     const cause = Object.getOwnPropertyDescriptor(source, "cause");
-    const clean = new Error(message?.value, { cause: cause?.value });
-    const name = Object.getOwnPropertyDescriptor(
+    const clean = new Error(text, { cause: cause?.value });
+    const name: unknown = Object.getOwnPropertyDescriptor(
       Object.getPrototypeOf(source),
       "name",
     )?.value;
@@ -203,17 +206,27 @@ function cloneScannerDiagnostic(source: Error): Error {
     return structuredClone(clean);
   } catch {
     // A noncloneable cause does not prevent JSON export.
-    return new Error(message?.value);
+    return new Error(text);
   }
 }
 
 /** @internal Capture fresh input once, so preview, limits and storage use the same JSON. */
-export function snapshotNormalizedFindings<T extends Partial<ExternalFindings>>(
-  input: T,
+export function snapshotNormalizedFindings(
+  input: ExternalFindings,
+  checkEvidenceNumber?: (value: number) => void,
+  target?: ExternalImportTarget,
+  provider?: string,
+): ExternalFindings & Partial<SnykIssuesFindings>;
+/** @internal */
+export function snapshotNormalizedFindings(
+  input: Pick<ExternalFindings, "report">,
+): Pick<ExternalFindings, "report">;
+export function snapshotNormalizedFindings(
+  input: Partial<ExternalFindings>,
   checkEvidenceNumber = (value: number) => requireJsonNumber(value, "Evidence"),
   target: ExternalImportTarget = "local",
   provider?: string,
-): T {
+): Partial<ExternalFindings> {
   const fields = new Map<string, unknown>();
   const errors: { path: string[]; error: Error }[] = [];
   let root: unknown;
@@ -273,11 +286,11 @@ export function snapshotNormalizedFindings<T extends Partial<ExternalFindings>>(
       return null;
     },
   );
-  const result = JSON.parse(envelope);
+  const result = JSON.parse(envelope) as Record<string, unknown>;
   for (const [key, value] of fields) result[key] = value;
   for (const { path, error: source } of errors) {
     const key = path.pop()!;
-    let parent = result as unknown as Record<string, unknown>;
+    let parent: Record<string, unknown> = result;
     for (const field of path) parent = parent[field] as Record<string, unknown>;
     const error = cloneScannerDiagnostic(source);
     Object.defineProperties(
@@ -297,7 +310,7 @@ export function snapshotNormalizedFindings<T extends Partial<ExternalFindings>>(
         key in input &&
         !Object.prototype.propertyIsEnumerable.call(input, key)
       )
-        result[key] = structuredClone(Reflect.get(input, key));
+        result[key] = structuredClone(Reflect.get(input, key) as unknown);
   }
   return result;
 }
@@ -313,7 +326,9 @@ export function importSummary(input: ExternalFindings) {
 }
 
 /** @internal Clone owned values without serializing the evidence again in every preview view. */
-export function cloneImportPreview<T extends ExternalFindings>(input: T): T {
+export function cloneImportPreview<T extends ExternalFindings>(
+  input: T,
+): Omit<T, "report"> & Pick<ExternalFindings, "report"> {
   if (input.report === undefined) return structuredClone(input);
   return {
     ...structuredClone({ ...input, report: undefined }),

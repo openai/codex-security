@@ -15,14 +15,17 @@ test("session callbacks can receive a completion without token usage", async () 
   }> {
     throw new TypeError("Cannot read cache_write_input_tokens of null");
   }
+  let completions = 0;
   const result = await readCodexSessionTurn({
     thread: { id: "test" },
     events: events(),
     onEvent(event) {
       const expected: typeof event = { type: "turn.completed", usage: null };
       assert.deepEqual(event, expected);
+      completions++;
     },
   });
+  assert.equal(completions, 1);
   assert.equal(result.status, "completed");
   assert.equal(result.usage, null);
 });

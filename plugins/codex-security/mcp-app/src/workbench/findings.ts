@@ -14,7 +14,7 @@ import type {
   FindingStoreCommands,
 } from "../finding-store";
 import { requireSqliteText } from "./database";
-import { transaction } from "./transaction";
+import { transaction, type SyncValue } from "./transaction";
 
 export const findingIdentity = z.looseObject({
   findingId: z.string(),
@@ -47,7 +47,7 @@ export const findingTable = {
 
 class FindingConflict extends Error {}
 
-export function writeFindingState<T>(
+export function writeFindingState<T extends SyncValue>(
   database: DatabaseSync,
   update: () => T,
 ): T | { error: "finding_conflict" } {

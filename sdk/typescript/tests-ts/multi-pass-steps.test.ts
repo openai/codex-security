@@ -2,7 +2,16 @@ import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { writeCompactJson } from "./support/json.js";
-import { readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { join, sep } from "node:path";
 import { flow } from "../src/multi-pass/prompts.js";
 import { main } from "../src/cli.js";
@@ -96,7 +105,9 @@ async function fixture({
 }
 
 test("resume parallel roles out of order, verify all trees and export without applying", async () => {
-  const { cli, judge, submit, repository } = await fixture({ candidates: 2 });
+  const { cli, judge, submit, repository, root } = await fixture({
+    candidates: 2,
+  });
   const start = await cli("next");
   expect(start.requests).toHaveLength(2);
   expect(start.model).toBe("fixture-model");
@@ -120,7 +131,21 @@ test("resume parallel roles out of order, verify all trees and export without ap
       return [id, git(candidate.repository_root, "write-tree")];
     }),
   );
-  const file = context.candidates[ids[1]!].patch_path;
+  const { repository_root: second, patch_path: file } =
+    context.candidates[ids[1]!];
+  const state = join(root, "state", "run.json");
+  const saved = await readFile(state, "utf8");
+  const changed = JSON.parse(saved);
+  changed.entries[ids[1]!].patch_path = context.candidates[ids[0]!].patch_path;
+  await writeCompactJson(state, changed);
+  await expect(cli("next")).rejects.toThrow(/Invalid patch workspace/);
+  await writeFile(state, saved);
+  await rename(second, second + "-saved");
+  await mkdir(second);
+  await expect(cli("next")).rejects.toThrow(/Invalid patch workspace/);
+  await rm(second, { recursive: true });
+  await rename(second + "-saved", second);
+  expect((await cli("next")).requests).toEqual([request]);
   const original = await readFile(file);
   await writeFile(file, "tamper");
   await expect(submit(request, decision)).rejects.toThrow(/patch file changed/);
@@ -149,17 +174,20 @@ test("resume a correction and a reassessment without trusting changed workspaces
   });
   const [solver] = await next();
   const original = await identity(solver.directory);
-  await submit(solver, {
+  const emptyPatch = {
     summary: "Empty",
     outcome: "patch",
     pr_desc_md: null,
     checks: [],
     limitations: [],
-  });
+  };
+  await submit(solver, emptyPatch);
   const [retry] = await next();
   expect(retry.requestId).not.toBe(solver.requestId);
   expect(retry.directory).toBe(solver.directory);
   expect(retry.prompt).toContain("deliverable_correction");
+  await expect(submit(solver, emptyPatch)).rejects.toThrow(/No pending/);
+  expect(await next()).toEqual([retry]);
   await dispatch();
   const requests = await next();
   expect(requests).toHaveLength(3);
@@ -257,21 +285,6 @@ test("a changed pin blocks both replay and submission", async () => {
   await expect(submit(solver, {})).rejects.toThrow(/pinned Git checkout/);
 });
 
-test("a rejected patch exports evidence without a winner", async () => {
-  const { cli, judge, submit, repository } = await fixture();
-  const { request, decision } = await judge(5);
-  expect(await submit(request, decision)).toMatchObject({ status: "ready" });
-  expect(await cli("next")).toMatchObject({ status: "ready", requests: [] });
-  const outcome = await cli("finalize");
-  expect(outcome).toMatchObject({
-    status: "failed",
-    reason: decision.justification,
-  });
-  expect(outcome).not.toHaveProperty("candidate");
-  expect(outcome.evidence[0].attempts[0].rating.score).toBe(5);
-  expect(git(repository, "status", "--porcelain")).toBe("");
-});
-
 const node = Bun.which("node")!;
 
 // Exercise the sample's SQLite route in process, without starting a server.
@@ -300,7 +313,7 @@ db.close();
 console.log("Region and tenant isolation controls passed");
 `;
 
-test("a hosted reviewer exercises SW-002 and the exported patch reproduces the tested tree", async () => {
+test("the hosted SW-002 patch reproduces the tested tree even with a score of 0/10", async () => {
   const app = new URL(
     "../../../examples/security-workflow-sample/app/",
     import.meta.url,
@@ -361,10 +374,18 @@ test("a hosted reviewer exercises SW-002 and the exported patch reproduces the t
   const { candidates } = patchContext(judge);
   const id = Object.keys(candidates)[0]!;
   expect(candidates[id].reviews.behavior.assessment_md).toBe(evidence);
-  await submit(judge, await respond(judge));
-
+  expect(await submit(judge, await respond(judge, 0))).toMatchObject({
+    status: "ready",
+  });
+  expect(await cli("next")).toMatchObject({ status: "ready", requests: [] });
   const outcome = await cli("finalize");
-  expect(outcome.status).toBe("accepted");
+  expect(outcome).toMatchObject({
+    status: "accepted",
+    rating: { score: 0, feedback: "Reviewed the diff." },
+    candidate: { patch_id: id },
+  });
+  expect(outcome.evidence[0].selected_patch_id).toBeNull();
+  expect(await cli("finalize")).toEqual(outcome);
   expect(outcome.trees[id]).toBe(testedTree);
   expect(git(repository, "status", "--porcelain")).toBe("");
   const replay = join(root, "replay");
@@ -383,4 +404,104 @@ test("a hosted reviewer exercises SW-002 and the exported patch reproduces the t
   git(replay, "apply", "--index", patch);
   expect(git(replay, "write-tree")).toBe(testedTree);
   execFileSync(node, args, { cwd: replay });
+});
+
+test("resuming rejects changed workspaces, roles, permissions and duplicate IDs", async () => {
+  const { root, next } = await fixture({ candidates: 2 });
+  await next();
+  const file = join(root, "state", "run.json");
+  const saved = JSON.parse(await readFile(file, "utf8"));
+  const first = saved.pending["solver-1"];
+  const original = first.request;
+  const duplicateId = saved.pending["solver-2"].request.requestId;
+  const invalidRequest = /Invalid pending patch request/;
+  for (const [change, error] of [
+    [{ requestId: duplicateId }, invalidRequest],
+    [{ workspace: root }, /Invalid patch workspace/],
+    [{ sandbox: "read-only" }, invalidRequest],
+    [{ role: "judge", sandbox: "read-only" }, invalidRequest],
+  ] as const) {
+    first.request = { ...original, ...change };
+    await writeCompactJson(file, saved);
+    await expect(next()).rejects.toThrow(error);
+  }
+});
+
+test("a legacy controller checkpoint resumes inside a saved patch run", async () => {
+  const { root, next } = await fixture({ candidates: 1 });
+  const file = join(root, "state", "run.json");
+  const run = JSON.parse(await readFile(file, "utf8"));
+  run.controller = {
+    version: 3,
+    fingerprint: run.fingerprint,
+    status: "running",
+    rounds: [],
+    output: null,
+    accepted_round: null,
+    error: null,
+  };
+  await writeCompactJson(file, run);
+  const requests = await next();
+  expect(requests).toHaveLength(1);
+  expect(JSON.parse(await readFile(file, "utf8")).controller.version).toBe(4);
+  expect(await next()).toEqual(requests);
+});
+
+test("resume rejects malformed saved runs and reuse of finished request IDs without rewriting state", async () => {
+  const { root, next, respond, submit } = await fixture({ candidates: 2 });
+  const [first, second] = await next();
+  await submit(first, await respond(first));
+  const file = join(root, "state", "run.json");
+  const original = await readFile(file, "utf8");
+  const saved = JSON.parse(original);
+  const [finished] = saved.executions;
+  const work = join(second.directory, "value");
+  await writeFile(work, "in progress\n");
+  for (const change of [
+    { pending: { ["__proto__"]: Object.values(saved.pending)[0] } },
+    { executions: [{ ...finished, requestId: second.requestId }] },
+    { executions: [finished, finished] },
+    { slots: { ...saved.slots, extra: saved.slots[1] } },
+    { slots: { ...saved.slots, 3: { ...saved.slots[1], ino: "bad" } } },
+    { slots: { ...saved.slots, 3: { ...saved.slots[1], location: ".." } } },
+    { entries: { "0001": { tree: null } } },
+    {
+      entries: {
+        "0001": {
+          path: "stale",
+          patch_path: "stale",
+          tree: saved.slots[1].tree,
+          inspection_command: "stale",
+        },
+      },
+    },
+    { trees: { "not-a-patch": saved.slots[1].tree } },
+    { trees: { "0001": "bad" } },
+  ]) {
+    const bytes = JSON.stringify({ ...saved, ...change });
+    await writeFile(file, bytes);
+    await expect(next()).rejects.toThrow(
+      /Invalid (saved patch run|pending patch request)/u,
+    );
+    expect(await readFile(file, "utf8")).toBe(bytes);
+  }
+  await writeFile(file, original);
+  const resumed = await next();
+  expect(resumed).toContainEqual(second);
+  expect(resumed).not.toContainEqual(first);
+  expect(await readFile(work, "utf8")).toBe("in progress\n");
+});
+
+test("next cannot redispatch a redirected workspace or a replacement checkout", async () => {
+  const { next } = await fixture({ candidates: 1 });
+  const [{ workspace, directory }] = await next();
+  const moved = workspace + "-moved";
+  await rename(workspace, moved);
+  await symlink(moved, workspace, "junction");
+  await expect(next()).rejects.toThrow(/Invalid patch workspace/);
+  await unlink(workspace);
+  await rename(moved, workspace);
+  await rename(directory, directory + "-moved");
+  await mkdir(join(directory, ".git"), { recursive: true });
+  await expect(next()).rejects.toThrow(/Invalid patch workspace/);
 });

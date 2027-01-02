@@ -220,9 +220,10 @@ async function pollPlugin(item: Item | Error, occurrences = ["occ_a"]) {
     () => ({
       name: "continuum",
       version: "1",
-      async validate({ occurrenceId }: Record<string, unknown>) {
+      async validate(input) {
         if (item instanceof Error) throw item;
-        if (occurrenceId !== item.itemId) throw Error("Submission failed");
+        if (typeof input === "string" || input["occurrenceId"] !== item.itemId)
+          throw Error("Submission failed");
         return {
           disposition:
             item.unavailable || item.scoringPending ? "deferred" : "reportable",
@@ -462,16 +463,20 @@ test("a corrupted newer snapshot invalidates only its own occurrence across cach
 });
 
 test("each readable legacy plugin version pins the original submission without admitting its verdict", async () => {
-  const versions = [undefined, 2, 3, 4, 5, 6];
-  await saveCli([resubmitted]);
-  for (const schemaVersion of versions) {
-    await save([completed], { schemaVersion });
-    expect(await selected(), String(schemaVersion)).toBeUndefined();
-  }
-  await saveCli([conclusion]);
-  for (const schemaVersion of versions) {
-    await save([completed], { schemaVersion });
-    expect(await selected(), String(schemaVersion)).toEqual(expected);
+  const blocked = { ...foreign, itemId: "occ_b" };
+  await saveCli([
+    resubmitted,
+    { ...blocked, submittedAt: resubmitted.submittedAt },
+  ]);
+  await save([completed], { schemaVersion: 6 });
+  expect(await selected()).toBeUndefined();
+  expect(await saveCli([conclusion])).toBeUndefined();
+  for (const schemaVersion of [undefined, 2, 3, 4, 5, 6]) {
+    await save([blocked, completed], { schemaVersion });
+    const results = await read({ ids: ["occ_b", "occ_a"] });
+    expect([...results], String(schemaVersion)).toEqual([
+      ["occ_a", [expected]],
+    ]);
   }
 });
 

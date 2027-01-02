@@ -6,7 +6,14 @@ import { parse } from "smol-toml";
 import {
   type AttackPathDataflow,
   type AttackPathReachability,
+  type DeduplicationReviewRequest,
+  type DeduplicationReviewRunner,
+  type RemediationExecutionRequest,
+  type RemediationExecutor,
+  type ScanTargetRecord,
+  type ValidationProvider,
   CodexSecurity,
+  type ScanOptions,
 } from "../src/index.js";
 import { bashCommand, runCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -16,12 +23,37 @@ describe("TypeScript package skeleton", () => {
   const ci = workflow("node-ci");
   const quality = workflow("test-quality");
 
+  type Revision = Extract<ScanTargetRecord, { kind: "git_revision" }>;
+  type Snapshot = Exclude<ScanTargetRecord, Revision>;
+  expectTypeOf<Revision["revision"]>().toEqualTypeOf<string>();
+  expectTypeOf<Snapshot["snapshotDigest"]>().toEqualTypeOf<string>();
+
+  type Handler<T> = (input: T) => never;
+  type PatchOnly = Extract<RemediationExecutionRequest, { operation: "patch" }>;
+  expectTypeOf<Handler<PatchOnly>>().not.toExtend<RemediationExecutor["run"]>();
+  expectTypeOf<Handler<string>>().not.toExtend<
+    ValidationProvider["validate"]
+  >();
+  expectTypeOf<Handler<string[]>>().not.toExtend<
+    NonNullable<ValidationProvider["validateBatch"]>
+  >();
+  type Screening = DeduplicationReviewRequest & { stage: "screening" };
+  expectTypeOf<Handler<Screening>>().not.toExtend<
+    DeduplicationReviewRunner["run"]
+  >();
+
   expectTypeOf<AttackPathDataflow["transformations"]>().toEqualTypeOf<
     string[] | undefined
   >();
   expectTypeOf<AttackPathReachability["attacker"]>().toEqualTypeOf<
     string | undefined
   >();
+
+  test("usage observer types expose asynchronous completion", () => {
+    type Name = "onMeasurement" | "onUsage" | "onUsageObservation";
+    type Results = { [K in Name]: ReturnType<NonNullable<ScanOptions[K]>> };
+    expectTypeOf<Results>().toEqualTypeOf<Record<Name, void | Promise<void>>>();
+  });
 
   test("advertises the tested Node.js 22, 24, and 26 release lines", () => {
     for (const version of ["22.22.2", "24.15.0", "26.0.0"]) {
@@ -248,16 +280,41 @@ describe("TypeScript package skeleton", () => {
     const steps = Object.values(ci.jobs).flatMap((job) => job.steps ?? []);
     expect(ci.jobs["static-checks"]?.needs).toBe("classify-changes");
     expect(ci.jobs["package"]?.needs).toBe("classify-changes");
-    for (const [name, job] of [
-      ["Check plugin source boundary", "package"],
-      ["Typecheck", "static-checks"],
-      ["Check formatting", "static-checks"],
-      ["Check MCP formatting", "static-checks"],
-      ["Audit production dependencies", "static-checks"],
+    for (const [name, job, command] of [
+      [
+        "Check plugin source boundary",
+        "package",
+        "node sdk/typescript/scripts/check-plugin-source.mjs",
+      ],
+      ["Typecheck", "static-checks", "pnpm --dir sdk/typescript run types"],
+      [
+        "Check unused files and exports with Knip",
+        "static-checks",
+        "pnpm run knip",
+      ],
+      [
+        "Check formatting",
+        "static-checks",
+        "pnpm --dir sdk/typescript run format",
+      ],
+      [
+        "Check MCP formatting",
+        "static-checks",
+        'pnpm --dir plugins/codex-security/mcp-app exec prettier --check "**/*.{cjs,cts,js,jsx,mjs,mts,ts,tsx}"',
+      ],
+      [
+        "Audit production dependencies",
+        "static-checks",
+        "pnpm --dir sdk/typescript run audit:prod",
+      ],
     ] as const) {
-      expect(
-        ci.jobs[job]!.steps!.filter((step) => step.name === name),
-      ).toHaveLength(1);
+      const check = ci.jobs[job]!;
+      expect(check["continue-on-error"]).toBeFalsy();
+      const matches = check.steps!.filter((step) => step.name === name);
+      expect(matches).toHaveLength(1);
+      expect(matches[0]!.if).toBeUndefined();
+      expect(matches[0]!["continue-on-error"]).toBeFalsy();
+      expect(matches[0]!.run?.trim()).toBe(command);
     }
     for (const name of [
       "Upload test reports",

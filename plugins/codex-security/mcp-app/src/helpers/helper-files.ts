@@ -19,10 +19,12 @@ import {
 } from "./posix-path.ts";
 import { escapeControls } from "./json.ts";
 import {
+  decodePath,
+  encodePath,
   parsedPath,
   resolvedPath,
   windowsPathForFs,
-} from "./resolve-security-md.ts";
+} from "./filesystem-path.ts";
 import { decodeUtf8 } from "./utf8.ts";
 
 // The packaged helper replaces import.meta.url with its CommonJS filename.
@@ -54,9 +56,7 @@ export const fsPath = (path: string) =>
   process.platform === "win32" ? windowsPathForFs(path) : encodePosixPath(path);
 
 export function resolvedPathText(path: string, strict = true): string {
-  if (process.platform === "win32")
-    return resolvedPath(Buffer.from(path), strict).toString();
-  return decodePosixBytes(resolvedPath(encodePosixPath(path), strict));
+  return decodePath(resolvedPath(encodePath(path), strict));
 }
 
 export function resolvedStoragePath(

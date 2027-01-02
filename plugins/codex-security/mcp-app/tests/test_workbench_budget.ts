@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { isRecord } from "../src/record.ts";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -12,13 +13,18 @@ import {
   writePrivateFile,
 } from "./workbench-command-fixture.ts";
 
-const { budgetDraft } = await importSource(
-  "src/workbench/completion-budget.ts",
-  { define: bundledMcpDefine("helpers") },
-);
-const { registerCliScan } = await importPluginSource(
-  "src/workbench/scan-registration.ts",
-);
+const {
+  completionScan,
+}: typeof import("../src/workbench/completion-binding.ts") =
+  await importPluginSource("src/workbench/completion-binding.ts");
+const { budgetDraft }: typeof import("../src/workbench/completion-budget.ts") =
+  await importSource("src/workbench/completion-budget.ts", {
+    define: bundledMcpDefine("helpers"),
+  });
+const {
+  registerCliScan,
+}: typeof import("../src/workbench/scan-registration.ts") =
+  await importPluginSource("src/workbench/scan-registration.ts");
 
 async function fixture(t: TestContext) {
   const {
@@ -47,9 +53,7 @@ async function fixture(t: TestContext) {
   ]);
   assert.equal(registered.scopeFileCount, null);
   const db = openDatabase();
-  const scan = db
-    .prepare("SELECT * FROM scans WHERE id=?")
-    .get(registered.scanId)!;
+  const scan = completionScan(db, registered.scanId);
   const discovery = join(scanDir, "artifacts", "02_discovery");
   const ledger = join(discovery, "candidate_ledger.jsonl");
   await writePrivateFile(
@@ -62,15 +66,25 @@ async function fixture(t: TestContext) {
     manifest_path: join(discovery, "discovery.json"),
   };
   const measured = { estimatedUsd: 2 };
-  const draft = (manifest?: unknown) =>
+  const draft = (manifest?: Parameters<typeof budgetDraft>[4]) =>
     budgetDraft(scan, run, measured, "Budget warning.", manifest);
   return { scanDir, ledger, scan, run, measured, draft };
 }
 
 test("budget recovery requires a running Deep scan, excess cost, and finished discovery", async (t) => {
   const { scan, run, measured } = await fixture(t);
-  const prepare = (fields = {}, discovery = {}, cost = measured) =>
-    budgetDraft({ ...scan, ...fields }, { ...run, ...discovery }, cost);
+  const prepare = (
+    fields: Partial<typeof scan> = {},
+    discovery: Partial<NonNullable<Parameters<typeof budgetDraft>[1]>> = {},
+    cost = measured,
+  ) =>
+    budgetDraft(
+      { ...scan, ...fields },
+      { ...run, ...discovery },
+      cost,
+      undefined,
+      undefined,
+    );
   assert.throws(() => prepare({ mode: "standard" }), /running CLI Deep Scan/);
   assert.throws(() => prepare({ status: "complete" }), /running CLI Deep Scan/);
   for (const estimatedUsd of [1, Number.NaN, Number.POSITIVE_INFINITY])
@@ -130,19 +144,23 @@ test("budget recovery respects current validation and preserves supporting paths
     documents: [, findings, coverage],
   } = draft();
   assert.deepEqual(findings.findings, []);
+  assert.ok(
+    Array.isArray(coverage.surfaces) && coverage.surfaces.every(isRecord),
+  );
+  assert.ok(
+    Array.isArray(coverage.deferred) && coverage.deferred.every(isRecord),
+  );
   assert.deepEqual(
-    coverage.surfaces.map((row: { id: string; disposition: string }) => [
-      row.id,
-      row.disposition,
-    ]),
+    coverage.surfaces.map((row) => [row.id, row.disposition]),
     cases.map(([id, , , status]) => ["candidate-" + id, status]),
   );
   assert.deepEqual(
-    coverage.deferred.map((row: { id: string }) => row.id),
+    coverage.deferred.map((row) => row.id),
     cases.filter((row) => row[3] === "needs_follow_up").map((row) => row[0]),
   );
   for (const item of coverage.deferred) {
     assert.deepEqual(item.paths, ["shared/control.ts", "fixture.py"]);
+    assert.ok(typeof item.reason === "string");
     assert.match(
       item.reason,
       /cost limit: Unverified input. Evidence: Source line/,

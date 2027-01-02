@@ -127,15 +127,9 @@ test("worker updates read only the requested worker", async () => {
   }
 });
 
-test("manifest writes use the selected workbench", async () => {
+test("manifest writes use the selected workbench", async (t) => {
   const manifestPath = "manifest.json";
-  const saved = async (command: string, fields: Record<string, unknown>) => {
-    assert.equal(fields.manifestPath, manifestPath);
-    if (command === "finish-deep-scan")
-      assert.equal(fields.stagedManifestPath, "staged.json");
-    else assert.equal(command, "fail-deep-scan");
-    return state();
-  };
+  const saved = t.mock.fn(async () => state());
   const store = new WorkbenchDeepScanStore(saved);
   await store.finish({
     scanId,
@@ -145,6 +139,15 @@ test("manifest writes use the selected workbench", async () => {
     omittedWorkerIds: [],
   });
   await store.fail(scanId, "failure", "failed", manifestPath);
+  assert.equal(saved.mock.callCount(), 2);
+  assert.partialDeepStrictEqual(saved.mock.calls[0].arguments, [
+    "finish-deep-scan",
+    { scanId, manifestPath, stagedManifestPath: "staged.json" },
+  ]);
+  assert.partialDeepStrictEqual(saved.mock.calls[1].arguments, [
+    "fail-deep-scan",
+    { scanId, manifestPath },
+  ]);
 });
 
 test("a failed write releases queued progress and begin calls with the original claim", async () => {

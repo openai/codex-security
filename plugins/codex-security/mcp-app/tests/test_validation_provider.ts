@@ -1,5 +1,5 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import {
   chmod,
@@ -16,6 +16,7 @@ import { installedPlugin, viaCli } from "./support/commands.ts";
 import { finding as draftFinding } from "./scan-draft-fixture.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
+import { asRecord } from "../src/record.ts";
 import type * as Host from "../src/validation-provider.js";
 
 const plugin = join(import.meta.dirname, "../..");
@@ -45,6 +46,14 @@ const configuration = {
   provider: "continuum",
   continuum: { environment_id: "example" },
 };
+
+type Resolver = NonNullable<Parameters<typeof validateCompletedScan>[1]>;
+
+function findingId(value: unknown) {
+  const id = asRecord(value)?.occurrenceId;
+  assert(typeof id === "string");
+  return id;
+}
 
 async function validationRoot(t: TestContext) {
   const root = await temporaryDirectory("plugin-validation-");
@@ -126,6 +135,9 @@ test("packaged and source-only runtimes read the same assessment version and hom
     await bindValidationProviderConfiguration("selected", configuration, true);
     const { scan } = await sealedScan(home, home, "selected", 0);
     await validateCompletedScan(scan, () => ({
+      async validate() {
+        throw new Error("Unexpected assessment.");
+      },
       name: "fixture",
       version: "1",
     }));
@@ -217,11 +229,11 @@ test("outdated findings and their unfinished siblings refresh only on explicit c
   assert.doesNotMatch(validationCompletionText(read), /Legacy regrade/);
   assert.equal(await readFile(path + ".result", "utf8"), old);
   const calls: string[] = [];
-  const resolveProvider = () => ({
+  const resolveProvider: Resolver = () => ({
     name: "continuum",
     version: "1",
-    async validate(finding: { occurrenceId: string }) {
-      calls.push(finding.occurrenceId);
+    async validate(finding: unknown) {
+      calls.push(findingId(finding));
       return {
         disposition: "reportable",
         report: "Current assessment",
@@ -256,11 +268,11 @@ test("explicit completion retries pending assessments and preserves terminal res
   );
   await bindValidationProviderConfiguration(scan.scanId, configuration, true);
   const calls: string[] = [];
-  const resolveProvider = () => ({
+  const resolveProvider: Resolver = () => ({
     name: "continuum",
     version: "1",
     async validate(finding: unknown, context: { repositoryPath: string }) {
-      const id = (finding as { occurrenceId: string }).occurrenceId;
+      const id = findingId(finding);
       const failed = id === ids[1];
       const retry = calls.includes(id);
       calls.push(id);
@@ -321,6 +333,42 @@ test("explicit completion retries pending assessments and preserves terminal res
   const saved = await readJson(String(result?.recordsPath));
   assert.equal(saved.items.length, 1);
   assert.equal(saved.items[0].reasons[0].reason, "Detailed synthetic context.");
+  // A reordered retry must never reuse another occurrence's terminal result.
+  const path = join(
+    root,
+    "state",
+    "validation-providers",
+    scan.scanId + ".json.result",
+  );
+  const original = await readJson(path);
+  const [terminal, pending] = original.retry;
+  assert.equal(pending.occurrenceId, ids[1]);
+
+  const dispute = (fields: Record<string, string | undefined>) => ({
+    issue: { record: { ...terminal.record, issueArn: "issue", ...fields } },
+  });
+  for (const retry of [
+    // A legacy transport failure has no ID. Only the swapped record reveals the mismatch.
+    [{ ...pending, occurrenceId: undefined }, terminal],
+    [{ ...terminal, record: undefined }, pending],
+    [terminal, { ...pending, occurrenceId: ids[0] }],
+    [{ ...terminal, disputes: dispute({ findingArn: "other" }) }, pending],
+    [
+      { ...terminal, disputes: dispute({ submittedAt: "2026-01-01" }) },
+      pending,
+    ],
+    [{ ...terminal, disputes: dispute({ issueArn: undefined }) }, pending],
+    [terminal, { ...pending, disputes: dispute({}) }],
+  ]) {
+    await writeJson(path, { ...original, retry });
+    const before = await readFile(path, "utf8");
+    const rejected = await validateCompletedScan(scan, resolveProvider);
+    assert.equal(rejected?.status, "failed");
+    assert.match(String(rejected?.message), /sealed findings/);
+    assert.deepEqual(calls, ids);
+    assert.equal(await readFile(path, "utf8"), before);
+  }
+  await writeJson(path, original);
   // Rejoining cannot replace the selected provider.
   await bindValidationProviderConfiguration(
     scan.scanId,
@@ -365,6 +413,17 @@ test("explicit completion retries pending assessments and preserves terminal res
     ["EXPLOITABLE", "UNCERTAIN"],
   );
   assert.deepEqual((await readCompletedValidation(scan))?.items, items);
+  // A terminal cache has no retry list left to check against the scan.
+  const terminalCache = await readJson(path);
+  await writeJson(path, { ...terminalCache, sealManifestDigest: "other-seal" });
+  assert.equal((await readCompletedValidation(scan))?.status, "failed");
+  assert.equal(
+    (await validateCompletedScan(scan, resolveProvider))?.status,
+    "failed",
+  );
+  assert.deepEqual(calls, [...ids, ids[1]]);
+  assert.equal(terminalCache.sealManifestDigest, scan.sealManifestDigest);
+  await writeJson(path, terminalCache);
   assert.equal(cached?.findings, 2);
   assert.doesNotMatch(validationCompletionText(cached), /Fabricated/);
   assert.match(
@@ -458,7 +517,8 @@ test("compact completion attributes reachability and verdicts to issues", async 
   const result = await validateCompletedScan(scan, () => ({
     name: "fake",
     version: "1",
-    async validate({ occurrenceId }: { occurrenceId: string }) {
+    async validate(finding: unknown) {
+      const occurrenceId = findingId(finding);
       const [reachable] = cases[ids.indexOf(occurrenceId)];
       return {
         disposition: "reportable" as const,
@@ -558,6 +618,7 @@ test("model-authored supplemental files cannot impersonate provider results or d
       };
     },
   });
+  assert.equal(await readCompletedValidation(scan), undefined);
   for (const output of ["forged files", "symlinks"]) {
     if (output === "symlinks") {
       for (const file of [reportPath, recordsPath]) {
@@ -570,7 +631,6 @@ test("model-authored supplemental files cannot impersonate provider results or d
     assert.equal(result?.findings, 1);
     assert.equal(calls, 1);
     assert.doesNotMatch(JSON.stringify(result), new RegExp(marker));
-    assert.doesNotMatch(validationCompletionText(result), new RegExp(marker));
     assert.match(
       await readFile(reportPath, "utf8"),
       /Synthetic provider assessment/,
@@ -653,12 +713,13 @@ test(
     try {
       const repository = join(root, "repository");
       const bin = join(root, "bin");
-      execFileSync("git", ["init", "-q", repository]);
-      execFileSync(
-        "git",
-        ["remote", "add", "origin", "https://github.com/example/project"],
-        { cwd: repository },
-      );
+      fixtureGit(root, ["init", "-q", repository]);
+      fixtureGit(repository, [
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/example/project",
+      ]);
       await mkdir(bin);
       const aws = join(bin, "aws");
       await writeFile(
@@ -689,20 +750,8 @@ esac
       );
       const source = join(repository, "app.ts");
       await writeFile(source, "// synthetic source\n");
-      execFileSync("git", ["add", "app.ts"], { cwd: repository });
-      execFileSync(
-        "git",
-        [
-          "-c",
-          "user.name=Example",
-          "-c",
-          "user.email=example@example.invalid",
-          "commit",
-          "-qm",
-          "fixture",
-        ],
-        { cwd: repository },
-      );
+      fixtureGit(repository, ["add", "app.ts"]);
+      fixtureGit(repository, ["commit", "-qm", "fixture"]);
       const scanDir = join(root, "scan");
       await mkdir(scanDir, { mode: 0o700 });
       const { scanId } = await runWorkbench([

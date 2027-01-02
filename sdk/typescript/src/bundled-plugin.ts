@@ -45,10 +45,15 @@ export async function bundledPluginRoot(): Promise<string> {
   );
 }
 
+/** @internal */
 export async function contractHelper(): Promise<
   ContractHelpers & InvestigationHelpers
 > {
   const root = await bundledPluginRoot();
-  return (await import(pathToFileURL(join(root, "mcp/helpers.mjs")).href))
-    .default;
+  const helpers = (await import(
+    pathToFileURL(join(root, "mcp/helpers.mjs")).href
+  )) as {
+    default: ContractHelpers & InvestigationHelpers;
+  };
+  return helpers.default;
 }

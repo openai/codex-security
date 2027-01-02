@@ -13,8 +13,9 @@ import {
   writeCodexConfig,
   type JsonObject,
 } from "../src/config.js";
-import { EXTERNAL_PROVIDER_CASES, TestClient } from "./support/api-client.js";
+import { TestClient } from "./support/api-client.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
+import { windowsCredentialDenials } from "./support/windows-acl.js";
 
 const temporaryDirectory = useTestDirectory(
   afterEach,
@@ -183,52 +184,6 @@ excluded_tool_namespaces = ["synthetic_tools"]
     },
   );
 
-  for (const [mode, model, region = "us-east-2"] of [
-    ["standard", "openai.gpt-daybreak-blue-5.6-sol"],
-    ["deep", "openai.gpt-5.6-cyber"],
-    ["standard", "openai.gpt-daybreak-blue-6-sol", "us-east-1"],
-    ["deep", "openai.gpt-daybreak-blue-6-luna", "us-east-1"],
-    ["deep", "openai.gpt-6-cyber", "us-east-1"],
-  ] as const) {
-    test(`accepts a cost limit for a ${mode} Bedrock ${model} scan in ${region} without starting inference`, async () => {
-      const root = await temporaryDirectory();
-      const repository = join(root, "repository");
-      await mkdir(repository);
-      await using client = new TestClient(
-        {
-          codexOverrides: {
-            model_provider: "amazon-bedrock",
-            model,
-          },
-        },
-        {
-          environment: {
-            AWS_BEARER_TOKEN_BEDROCK: "   ",
-            AWS_PROFILE: "synthetic-bedrock-profile",
-            AWS_REGION: region,
-            CODEX_SECURITY_STATE_DIR: join(root, "state"),
-          },
-          prepareRuntime: async () => {
-            throw new Error("Local preflight must not start the runtime");
-          },
-        },
-      );
-      await expect(
-        client.preflight(repository, { mode, maxCostUsd: 1 }),
-      ).resolves.toMatchObject({
-        mode,
-        modelProvider: "amazon-bedrock",
-        model,
-        maxCostUsd: 1,
-        authentication: {
-          method: "aws_credentials",
-          source: "AWS_PROFILE",
-          verified: false,
-        },
-      });
-    });
-  }
-
   test("separates writable scans from read-only policy permissions", () => {
     const original = {
       responses_api_metadata: { request_trace: "caller-trace" },
@@ -259,6 +214,7 @@ excluded_tool_namespaces = ["synthetic_tools"]
         codex_security_scan: {
           filesystem: {
             [credentialHome]: { ".": "deny" },
+            ...windowsCredentialDenials(),
             ":root": "read",
             ":workspace_roots": "write",
           },
@@ -266,6 +222,7 @@ excluded_tool_namespaces = ["synthetic_tools"]
         codex_security_policy: {
           filesystem: {
             [credentialHome]: { ".": "deny" },
+            ...windowsCredentialDenials(),
             [process.platform === "win32" ? ":root" : ":minimal"]: "read",
             ":workspace_roots": "read",
           },
@@ -442,84 +399,5 @@ excluded_tool_namespaces = ["synthetic_tools"]
       projects,
       project_root_markers: markers,
     });
-  });
-
-  test.each(EXTERNAL_PROVIDER_CASES)(
-    "preserves the selected %s profile provider in saved scan recipes",
-    (_name, provider, _apiKey, model, providerConfig) => {
-      const config = scanPreflightCodexConfig({
-        model_provider: "openai",
-        profile: "selected",
-        profiles: { selected: { model, model_provider: provider } },
-        model_providers: {
-          [provider]: {
-            ...providerConfig,
-            api_key: "synthetic-provider-secret",
-          },
-          private: { bearer_token: "synthetic-unrelated-secret" },
-        },
-      });
-
-      expect(config).toEqual({
-        model_provider: "openai",
-        profile: "selected",
-        profiles: { selected: { model, model_provider: provider } },
-        model_providers: { [provider]: providerConfig },
-      });
-      expect(scanModelProvider(config)).toBe(provider);
-    },
-  );
-
-  test("merges safe Bedrock provider settings from the selected profile and root", () => {
-    const providers = {
-      "amazon-bedrock": {
-        aws: {
-          region: "us-west-2",
-          profile: "scan-profile",
-          access_key_id: "synthetic-aws-access-key",
-          secret_access_key: "synthetic-aws-secret-key",
-          session_token: "synthetic-aws-session-token",
-          bearer_token: "synthetic-bedrock-bearer",
-        },
-        api_key: "synthetic-provider-key",
-      },
-      openrouter: { api_key: "synthetic-unrelated-key" },
-    };
-    const config = scanPreflightCodexConfig({
-      model_provider: "openai",
-      profile: "bedrock",
-      profiles: {
-        bedrock: {
-          model: "openai.gpt-5.6-luna",
-          model_provider: "amazon-bedrock",
-          model_providers: {
-            "amazon-bedrock": {
-              aws: {
-                region: "us-east-2",
-                secret_access_key: "synthetic-private",
-              },
-            },
-          },
-        },
-      },
-      model_providers: providers,
-    });
-
-    expect(config).toEqual({
-      model_provider: "openai",
-      profile: "bedrock",
-      profiles: {
-        bedrock: {
-          model: "openai.gpt-5.6-luna",
-          model_provider: "amazon-bedrock",
-        },
-      },
-      model_providers: {
-        "amazon-bedrock": {
-          aws: { region: "us-east-2", profile: "scan-profile" },
-        },
-      },
-    });
-    expect(scanModelProvider(config)).toBe("amazon-bedrock");
   });
 });

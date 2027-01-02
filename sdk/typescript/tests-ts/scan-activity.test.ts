@@ -347,16 +347,16 @@ describe("scan activity", () => {
         'cat "/code/scan project/src/a b.ts" "$CODEX_SECURITY_REPOSITORY/src/a b.ts"',
       paths: ["src/a  b.ts", "src/a\u00a0b.ts"],
     };
-    expect(
-      command("/bin/zsh -lc '" + script + "'", undefined, repository),
-    ).toMatchObject(expected);
-    expect(
-      call(
-        "exec_command",
-        { cmd: "/usr/bin/sh -c '" + script + "'" },
-        repository,
-      ),
-    ).toMatchObject(expected);
+    for (const launcher of [
+      "/bin/zsh -lc",
+      "/usr/bin/sh -c",
+      "/opt/homebrew/bin/zsh -lc",
+      "/nix/store/abc-bash-5.3/bin/bash -lc",
+    ]) {
+      const cmd = `${launcher} '${script}'`;
+      expect(command(cmd, undefined, repository)).toMatchObject(expected);
+      expect(call("exec_command", { cmd }, repository)).toMatchObject(expected);
+    }
   });
 
   test("extracts operands from partially quoted launcher output", () => {
@@ -402,6 +402,7 @@ describe("scan activity", () => {
       "/bin/zsh -lc unquoted-script",
       "/bin/zsh -oNoRcs '/repo/my file.zsh'",
       "/bin/sh -i 'text'",
+      "/opt/bin/notbash -lc 'text'",
       "echo /bin/zsh -lc 'code'",
       "pwsh -File 'example.ps1'",
       "pwsh -f example.ps1 -c 'argument'",
@@ -584,6 +585,27 @@ describe("scan activity", () => {
       "spawn_agent",
       { task: "fallback", message: task + "ab" },
       "spawn_agent · " + task + "…",
+    );
+
+    const prefix = "x".repeat(998);
+    for (const cluster of ["e\u0301", "👩‍💻", "🇨🇦"]) {
+      check(
+        "spawn_agent",
+        { task: prefix + cluster + " rest" },
+        "spawn_agent · " + prefix + "…",
+      );
+    }
+    const exact = prefix + "e\u0301";
+    check("spawn_agent", { task: exact }, "spawn_agent · " + exact);
+    check(
+      "followup_task",
+      { recipient: "worker-2", text: exact + "x" },
+      "followup_task → worker-2: " + prefix + "…",
+    );
+    check(
+      "send_message",
+      { target: "worker-4", message: "e" + "\u0301".repeat(1_000) },
+      "send_message → worker-4: …",
     );
   });
 

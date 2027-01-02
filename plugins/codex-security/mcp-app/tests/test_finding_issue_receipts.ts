@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importSource, bundledMcpDefine } from "./import-module.ts";
 import { readJson } from "./support/json.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import {
   migrationsThrough,
   open,
@@ -19,8 +19,7 @@ const tracker = { type: "linear", teamId: "équipe-example" };
 const jira = { type: "jira", cloudId: "site", projectId: "10001" };
 
 async function fixture(t: TestContext) {
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
+  const dirs = testDirectories(t);
   const root = await dirs.create("issues-");
   const path = join(root, "workbench.sqlite3");
   const scanDirectory = join(root, "scan");

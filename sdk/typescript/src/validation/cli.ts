@@ -1,9 +1,9 @@
 import { dirname } from "node:path";
+import { buffer } from "node:stream/consumers";
 import { text, filePath } from "./schemas.js";
 import { endpointScope } from "./caller-scope.js";
 import { investigationSubject } from "./package.js";
 import { Cli, type Formatter, z } from "incur";
-import type { CyberAccessProgram } from "@openai/codex-sdk";
 import {
   analyzerInputOptions,
   htmlReportFilename,
@@ -26,9 +26,8 @@ import {
 import { checkReportSchema } from "./report/schema.js";
 import { synthesizeVulnerabilityResult } from "./report/synthesis.js";
 import { formatSecurityPolicyText } from "../security-policy.js";
-import { prepareDependencyReport } from "./report/model.js";
 import {
-  summarizeDependencyReport,
+  renderDependencyReportSummary,
   renderDependencyReportMarkdown,
 } from "./report/text.js";
 import { CodexSecurityError } from "../errors.js";
@@ -62,10 +61,6 @@ export interface DependencyAgentRequest {
   outputSchemaPath?: string;
   directory: string;
   signal: AbortSignal;
-  model?: string;
-  effort?: string;
-  codex?: string[];
-  cyberAccessProgram?: CyberAccessProgram;
   stackTarget?: string;
   readOnly?: boolean;
   coordinator?: boolean;
@@ -91,6 +86,11 @@ export type InvestigationAgent = (
   request: DependencyAgentRequest,
 ) => Promise<string>;
 
+export type InvestigationOverrides = Pick<
+  z.infer<typeof checkOptions>,
+  "model" | "effort" | "codex" | "cyberAccessProgram"
+>;
+
 export interface DependencyCliContext {
   outputFilters: readonly (string | undefined)[];
   htmlReportRequested?(): boolean;
@@ -104,6 +104,7 @@ export interface DependencyCliContext {
   createAgent(
     project: ProjectConfigSource | undefined,
     checkoutOwned: boolean,
+    overrides: InvestigationOverrides,
   ): Promise<InvestigationAgent>;
 }
 
@@ -173,7 +174,7 @@ function presentDependencyResult<T>(
     context.htmlReportRequested?.() ||
     (format === "md" && options.savedPath)
   ) {
-    const summary = summarizeDependencyReport(prepareDependencyReport(result));
+    const summary = renderDependencyReportSummary(result);
     // A blocked investigation has no completed artifact to link.
     return options.savedPath
       ? summary + "\n\n" + formatSecurityPolicyText(options.savedPath)
@@ -181,7 +182,7 @@ function presentDependencyResult<T>(
   }
   if (format === "md") return renderDependencyReportMarkdown(result).trimEnd();
   if (options.summary && format === "toon")
-    return summarizeDependencyReport(prepareDependencyReport(result));
+    return renderDependencyReportSummary(result);
   return result;
 }
 
@@ -247,14 +248,13 @@ export async function runInvestigation(
       project?.path !== undefined &&
       ((await gitProtectionRoots(dirname(path), signal, true)).length > 0 ||
         (await gitMarkerRoot(project.path, signal, "nearest", true)) !== null);
-    const runAgent = await context.createAgent(project, checkoutOwned);
-    const settings = {
+    const runAgent = await context.createAgent(project, checkoutOwned, {
       model: options.model,
       effort: options.effort,
       codex: options.codex,
       cyberAccessProgram:
         options.cyberAccessProgram ?? project?.input.scan?.cyber_access_program,
-    };
+    });
     const destination = dependencyReportDestination(
       cwd,
       options.reportFile,
@@ -305,7 +305,6 @@ export async function runInvestigation(
           const { checkFindings } =
             await import("./analyzers/repository/findings.js");
           return checkFindings({
-            ...settings,
             directory: repository,
             sourceRoot: dir,
             nonSourcePaths: [
@@ -349,7 +348,6 @@ export async function runInvestigation(
                     evidenceSources: check?.evidence_sources,
                     onProgress,
                     signal,
-                    ...settings,
                   },
                   { runAgent },
                 ),
@@ -371,7 +369,7 @@ export async function runInvestigation(
             endpointScope: endpoints,
             repository,
             signal,
-            runAgent: (request) => runAgent({ ...request, ...settings }),
+            runAgent,
           });
           plans.push({
             name,
@@ -385,7 +383,6 @@ export async function runInvestigation(
             synthesizeVulnerabilityResult(vulnerability, {
               directory: repository,
               signal,
-              ...settings,
               runAgent,
             }),
         });
@@ -516,10 +513,9 @@ export function createValidationSessionCli(
           const dir = context.currentDirectory();
           let input: unknown;
           if ("jsonStdin" in opts && opts.jsonStdin) {
-            const chunks: Buffer[] = [];
-            for await (const data of context.recordsInput)
-              chunks.push(Buffer.from(data));
-            input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            const json = (await buffer(context.recordsInput)).toString("utf8");
+            // PowerShell can prefix piped input with a BOM; 5.1 can add two.
+            input = JSON.parse(json.replace(/^\uFEFF+/u, ""));
           } else if (needsInput && tool.name !== "init") {
             throw new CodexSecurityError(
               "Use --json-stdin to provide input for " + tool.name + ".",

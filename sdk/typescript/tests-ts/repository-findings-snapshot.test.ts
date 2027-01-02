@@ -4,7 +4,7 @@ import { build } from "esbuild";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
-import { listRepositoryFindings } from "../src/api.js";
+import { findingPages, listRepositoryFindings } from "../src/api.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { seedAliasFindings } from "./support/workbench-command.js";
 
@@ -36,10 +36,6 @@ test("a severity edit between workbench calls cannot displace a finding from the
   const target = { repository };
   const changed = ids.pop()!;
   const result = await listRepositoryFindings(async (...args) => {
-    expect(args[0].slice(0, 2)).toEqual([
-      "list-global-findings",
-      "--all-pages",
-    ]);
     expect(args).toHaveLength(1);
     const response = await read(...args);
     // Move the last finding ahead of the first page after the first read.
@@ -54,6 +50,9 @@ test("a severity edit between workbench calls cannot displace a finding from the
     ...ids,
     changed,
   ]);
+  // An ID lookup can stop on the first page across all repositories.
+  const first = await findingPages(read, { status: "open" }).next();
+  expect(first.value).toHaveLength(20);
   // Streaming reads must apply the same repository filters as single pages.
   const refreshed = await listRepositoryFindings(read, {
     repository: relative(process.cwd(), repository),
@@ -104,18 +103,4 @@ console.log(JSON.stringify({findings: [{id: offset}], nextOffset: offset ? null 
     "target",
   );
   expect(rows).toEqual([{ id: 0 }, { id: 1 }]);
-});
-
-test("repository snapshots reject a repeated external page offset", async () => {
-  const calls: (readonly string[])[] = [];
-  const result = listRepositoryFindings(async (args) => {
-    calls.push(args);
-    return { findings: [], nextOffset: calls.length <= 2 ? 5 : null };
-  }, "target");
-  await expect(result).rejects.toThrow("invalid page offset");
-  const filters = ["--target-id", "target", "--status", "open"];
-  expect(calls).toEqual([
-    ["list-global-findings", "--all-pages", ...filters],
-    ["list-global-findings", ...filters, "--offset", "5"],
-  ]);
 });

@@ -1,7 +1,7 @@
 import type {
   Codex,
   ThreadEvent,
-} from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
+} from "../../sdk/typescript/scripts/eval-sdk.mjs";
 import type { EvalCodex } from "../secret-discovery/harness.mts";
 import type { RoutingCodex } from "./harness.mts";
 

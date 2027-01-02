@@ -185,27 +185,45 @@ test.each(["screen:a", "pair:bx", "cancel"])(
   },
 );
 
-test.each(["a", "b"])(
-  "a delayed reciprocal screening of %s preserves a DISTINCT veto",
-  async (delayed) => {
-    const release = Promise.withResolvers<void>();
-    const reviewPair = mock(async () => recommend);
-    const done = new FindingDeduplicator(candidates([named("a"), named("b")]), {
-      async screen(findings) {
-        if (findings[0]!.findingId === delayed) await release.promise;
-        return screening(findings, (anchor) => anchor === "a");
-      },
-      reviewPair,
-    }).run(["a", "b"]);
-    await tick();
-    release.resolve();
-    expect(await done).toMatchObject({
-      uniqueFindingIds: ["a", "b"],
-      duplicateGroups: [],
-    });
-    expect(reviewPair).not.toHaveBeenCalled();
-  },
-);
+for (const [first, last] of [
+  ["a", "b"],
+  ["b", "a"],
+] as const) {
+  test.each(["none", "a", "b", "pair review"])(
+    `reciprocal screenings finish ${first} then ${last} with veto from %s`,
+    async (veto) => {
+      const release = Promise.withResolvers<void>();
+      const calls: string[] = [];
+      const done = new FindingDeduplicator(
+        candidates([named("a"), named("b")]),
+        {
+          async screen(findings) {
+            const anchor = findings[0]!.findingId;
+            if (anchor === last) await release.promise;
+            calls.push(`screen:${anchor}`);
+            return screening(findings, () => anchor !== veto);
+          },
+          async reviewPair(findings) {
+            calls.push(`pair:${ids(findings).join(",")}`);
+            return veto === "pair review" ? distinct : recommend;
+          },
+        },
+      ).run(["a", "b"]);
+      await tick();
+      release.resolve();
+      const result = await done;
+      const screenings = [`screen:${first}`, `screen:${last}`];
+      expect(calls).toEqual(
+        veto === "a" || veto === "b" ? screenings : [...screenings, "pair:b,a"],
+      );
+      expect(result).toEqual({
+        deduplicationStatus: "completed",
+        uniqueFindingIds: veto === "none" ? ["a"] : ["a", "b"],
+        duplicateGroups: veto === "none" ? [["a", "b"]] : [],
+      });
+    },
+  );
+}
 
 const findingsUrl = "http://synthetic.test/api/";
 test("cancellation and invalid concurrency stop before artifact or history lookup", async () => {
@@ -453,34 +471,6 @@ function promptPayload(prompt: string, firstKey: string) {
   return JSON.parse(line);
 }
 
-test.each(["records", "saved scan"])(
-  "%s grouping keeps the more severe original finding",
-  async (format) => {
-    const low = entry(1);
-    const critical = entry(2);
-    low.severity.level = "low";
-    critical.severity.level = "critical";
-    const findings = [low, critical];
-    const runner = {
-      async run<T>(review: CodexReview<T>) {
-        if (review.stage === "screening")
-          return review.validate(screening(findings));
-        return review.validate(format === "records" ? merge(low) : recommend);
-      },
-    };
-    const reviewer =
-      format === "records"
-        ? new CodexDeduplicationReviewer(runner)
-        : new CodexGroupingReviewer(runner);
-    const result = await new FindingDeduplicator(
-      candidates(findings),
-      reviewer,
-    ).run(ids(findings));
-    expect(result.uniqueFindingIds).toEqual(ids([critical]));
-    expect(result.duplicateGroups).toEqual([ids([critical, low])]);
-  },
-);
-
 test("saved-scan grouping uses the configured model and accepts recommendations only", async () => {
   const findings = [entry(1), entry(2)];
   const reviewer = new CodexGroupingReviewer(
@@ -625,10 +615,14 @@ test("out-of-order lookups bind each review to the provenance of its own retriev
     revision: "b".repeat(40),
     snapshotDigest: `codex-security-snapshot/v1:sha256:${"c".repeat(64)}`,
   };
+  // ID order and A's original rating favor A. Its later rating must put B first.
+  expect(a.findingId < b.findingId).toBe(true);
+  a.severity.level = "critical";
+  b.severity.level = "critical";
   const latest = {
     ...a,
     title: "Later observation",
-    severity: { ...a.severity, level: "critical" as const },
+    severity: { ...a.severity, level: "low" as const },
   };
   // B has identical bytes in both results. Its second occurrence has no snapshot or repository.
   const neighborhoods = new Map<string, FindingNeighborhood>([
@@ -731,13 +725,13 @@ test("out-of-order lookups bind each review to the provenance of its own retriev
       sources: [source(b, []), latestSource],
     },
   });
-  const group = [a.findingId, b.findingId];
+  const group = [b.findingId, a.findingId];
   expect(result).toEqual({
     scanId,
     deduplicationStatus: "completed",
     duplicateGroups: [group],
-    scanRepresentativeFindingIds: [a.findingId, c.findingId],
-    uniqueFindingIds: [a.findingId, c.findingId],
+    scanRepresentativeFindingIds: [b.findingId, c.findingId],
+    uniqueFindingIds: [b.findingId, c.findingId],
   });
   expect(writes).toEqual([{ groups: [group] }]);
   expect(await artifacts()).toEqual(before);

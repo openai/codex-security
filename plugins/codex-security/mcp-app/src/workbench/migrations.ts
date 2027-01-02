@@ -31,11 +31,7 @@ export const migrations: readonly Migration[] = history.filter(
     version <= 72 ||
     version === 78 ||
     (version >= 81 && version <= 87) ||
-    version === 89 ||
-    version === 90 ||
-    version === 91 ||
-    version === 92 ||
-    version === 93,
+    (version >= 89 && version <= 96),
 );
 const migration = (version: number) =>
   migrations.find((item) => item.version === version)!;
@@ -218,7 +214,7 @@ function migrateWorkflowResults(database: DatabaseSync): void {
         dedupe: LegacyStage & { pendingWrite?: unknown };
       };
     };
-    const results: Record<string, unknown> = Object.create(null);
+    const results = Object.create(null) as Record<string, unknown>;
     // Migration 38 requires the three named stages. Preserve any extra results too.
     for (const [stage, value] of Object.entries(stages)) {
       if ("result" in value) results[stage] = value.result;
@@ -292,7 +288,9 @@ export function applyMigrations(
         if (!applied.has(91) && process.platform === "darwin")
           upgradeMacVolumes(database);
       } else if (
-        [69, 70, 71, 81, 82, 83, 85, 86, 87, 92, 93].includes(item.version)
+        [69, 70, 71, 81, 82, 83, 85, 86, 87, 92, 93, 94, 95, 96].includes(
+          item.version,
+        )
       ) {
         // These migrations are additive. Keep partially recorded previews.
         repairSchema(database, item.version);

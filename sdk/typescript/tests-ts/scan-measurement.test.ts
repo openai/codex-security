@@ -96,6 +96,28 @@ test("distinguishes a missing stage from unpriced measured usage", () => {
   expect(combineMeasurements([priced, unpriced]).cost).toBeNull();
 });
 
+test("combined stages stop reporting a total past the safe integer range", () => {
+  const max = Number.MAX_SAFE_INTEGER;
+  const stage = (input_tokens: number) =>
+    measurementFromUsage(
+      { input_tokens, output_tokens: 0 },
+      "synthetic-unpriced-model",
+    );
+  expect(combineMeasurements([stage(max - 2), stage(2)])).toMatchObject({
+    usage: { total_tokens: max },
+    coverage: "complete",
+  });
+  // A later stage must not restart the total.
+  const combined = combineMeasurements([stage(max), stage(2), stage(3)]);
+  expect(combined).toMatchObject({
+    usage: null,
+    cost: null,
+    coverage: "unavailable",
+    threadCount: 3,
+  });
+  expect(measuredScanCost(combined)).toBeNull();
+});
+
 test("a legacy stage keeps the baseline but leaves the upper estimate unknown", () => {
   const priced = measurementFromUsage(
     { ...usage, cache_write_input_tokens: 0 },

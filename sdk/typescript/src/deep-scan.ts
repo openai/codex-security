@@ -1,5 +1,10 @@
+import type { z } from "zod";
+import {
+  sessionSchema,
+  type engineInputSchema,
+} from "./deep-scan/session-schema.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { CodexOptions } from "@openai/codex-sdk";
 import { parse } from "smol-toml";
 import {
@@ -10,10 +15,12 @@ import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   deepMerge,
   inlineToml,
+  isConfigTable,
+  isJsonSetting,
   type JsonObject,
   type JsonValue,
 } from "./config.js";
-import { isRecord } from "./record.js";
+import { asRecord, isArray, isRecord } from "./record.js";
 import { notify } from "./value.js";
 import {
   captureCommandOutput,
@@ -21,8 +28,9 @@ import {
   PLUGIN_NAME,
   runCodexCommand,
   type CodexCommand,
+  type PluginInstall,
 } from "./runtime.js";
-import { resolveTrustedExecutable } from "./trusted-executable.js";
+import { isWithin, resolveTrustedExecutable } from "./trusted-executable.js";
 import {
   nativePermissionPreflight,
   nativeProfileClient,
@@ -51,7 +59,7 @@ function suppliedParentRouting(
   overrides: readonly string[],
 ): JsonObject | undefined {
   try {
-    const config: JsonObject = Object.create(null);
+    const config: JsonObject = { __proto__: null };
     for (const override of overrides) {
       const equals = override.indexOf("=");
       const key = override.slice(0, equals).trim();
@@ -66,7 +74,7 @@ function suppliedParentRouting(
             ? codeModeTable(next)
             : next;
         table = table[part] = Object.assign(
-          Object.create(null),
+          { __proto__: null },
           isRecord(child) ? child : {},
         );
       }
@@ -121,7 +129,7 @@ export async function readDeepScanParentConfig(
     plugin?: { marketplacePath: string; pluginName: string };
     pluginServers?: Record<string, unknown>;
   },
-): Promise<JsonObject | undefined> {
+): Promise<Record<string, unknown> | undefined> {
   const { codexOptions } = options;
   const config = codexOptions.config ?? {};
   const overrides = await preflightConfigOverrides(
@@ -172,16 +180,54 @@ export async function readDeepScanParentConfig(
         context: "parent-config",
         plugin: options.plugin,
       },
-      (
-        config: JsonObject,
-        hasEmptyCatalog: (server: string) => Promise<boolean>,
-      ) => inspectFilteredPeers(config, options.pluginServers, hasEmptyCatalog),
+      (config, hasEmptyCatalog) =>
+        inspectFilteredPeers(config, options.pluginServers, hasEmptyCatalog),
     ),
   );
 }
 
 const bareNamespace = normalizedServerName(PLUGIN_NAME);
 const prefixedNamespace = `mcp__${bareNamespace}`;
+
+/**
+ * @internal The managed Windows executor replaces "local", the default for
+ * stdio MCP. A native registration takes precedence over the plugin and must
+ * supply its entire transport. Keep the launcher, allowlist and tool policy.
+ */
+export function windowsDeepScanServer(
+  config: Record<string, unknown>,
+  pluginServers: Record<string, unknown>,
+  { installedRoot, marketplaceName }: PluginInstall,
+  environmentId: string,
+): JsonObject | undefined {
+  const server = pluginServers[PLUGIN_NAME];
+  const plugin = asRecord(config["plugins"])?.[
+    `${PLUGIN_NAME}@${marketplaceName}`
+  ];
+  if (
+    asRecord(config["features"])?.["plugins"] === false ||
+    asRecord(plugin)?.["enabled"] === false ||
+    Object.hasOwn(asRecord(config["mcp_servers"]) ?? {}, PLUGIN_NAME) ||
+    !isConfigTable(server) ||
+    server["enabled"] === false ||
+    server["environment_id"] !== undefined ||
+    typeof server["command"] !== "string" ||
+    (server["cwd"] !== undefined && typeof server["cwd"] !== "string")
+  )
+    return;
+  const cwd = resolve(installedRoot, server["cwd"] ?? ".");
+  if (!isWithin(installedRoot, cwd)) return;
+  let command = server["command"];
+  if (!isAbsolute(command) && /[\\/]/u.test(command)) {
+    if (command === "./scripts/launch_codex_security_mcp_sdk")
+      command += ".cmd";
+    command = resolve(installedRoot, command);
+    if (!isWithin(installedRoot, command)) return;
+  }
+  return {
+    [PLUGIN_NAME]: { ...server, command, cwd, environment_id: environmentId },
+  };
+}
 
 function* competingPeers(servers: Record<string, unknown>) {
   for (const [name, settings] of Object.entries(servers)) {
@@ -205,7 +251,7 @@ function* competingPeers(servers: Record<string, unknown>) {
 }
 
 function parentRegistrations(
-  config: JsonObject,
+  config: Record<string, unknown>,
   pluginServers?: Record<string, unknown>,
 ) {
   // Native registrations take precedence over the selected plugin's entries.
@@ -228,10 +274,10 @@ function parentRegistrations(
 }
 
 async function inspectFilteredPeers(
-  config: JsonObject,
+  config: Record<string, unknown>,
   pluginServers: Record<string, unknown> | undefined,
   hasEmptyCatalog: (server: string) => Promise<boolean>,
-): Promise<JsonObject> {
+): Promise<Record<string, unknown>> {
   const registrations = parentRegistrations(config, pluginServers);
   if (!registrations || registrations.editable) return config;
   const { configured, peers } = registrations;
@@ -245,13 +291,17 @@ async function inspectFilteredPeers(
   return { ...config, mcp_servers: routing };
 }
 
+function isJsonArray(value: unknown): value is JsonValue[] {
+  return isArray(value) && value.every(isJsonSetting);
+}
+
 function normalizedServerName(server: string): string {
   return server.replace(/[-.:@/]/gu, "_");
 }
 
 /** Keep direct dispatch scoped to the original SDK coordinator turn and MCP server. */
 export function deepScanParentToolOverrides(
-  config: JsonObject,
+  config: Record<string, unknown>,
   pluginServers: Record<string, unknown>,
 ): string[] {
   const features = config["features"] ?? {};
@@ -261,7 +311,7 @@ export function deepScanParentToolOverrides(
     return [];
   const direct =
     (isRecord(mode) ? mode["direct_only_tool_namespaces"] : undefined) ?? [];
-  if (!Array.isArray(direct)) return [];
+  if (!isJsonArray(direct)) return [];
 
   const owner = PLUGIN_NAME;
   let required = [prefixedNamespace, bareNamespace];
@@ -270,7 +320,7 @@ export function deepScanParentToolOverrides(
   if (!registrations) return [];
   const { peers, omitted, editable } = registrations;
   if (editable) {
-    if (omitted != null && !Array.isArray(omitted)) return [];
+    if (omitted != null && !isJsonArray(omitted)) return [];
     const surfaces = omitted ?? [];
     if (surfaces.includes("code_mode") && surfaces.includes("deferred"))
       return [];
@@ -292,7 +342,7 @@ export function deepScanParentToolOverrides(
   const current = namespace(owner);
   if (occupied.has(current)) {
     const excluded = isRecord(mode) ? mode["excluded_tool_namespaces"] : null;
-    const routed = Array.isArray(excluded) ? [...direct, ...excluded] : direct;
+    const routed = isArray(excluded) ? [...direct, ...excluded] : direct;
     // Moving the owner also renames its peers. Keep names that the caller
     // explicitly routed or excluded from Code Mode.
     if (
@@ -310,7 +360,7 @@ export function deepScanParentToolOverrides(
     overrides.push(
       `features.non_prefixed_mcp_tool_names=${inlineToml({
         enabled: true,
-        server_names: [...(Array.isArray(selected) ? selected : []), owner],
+        server_names: [...(isJsonArray(selected) ? selected : []), owner],
       })}`,
     );
     required = [bareNamespace];
@@ -344,10 +394,8 @@ export async function* runDeepScan(
   const profile = await nativeProfileClient(options.pluginRoot);
   const configured = options.codexOptions;
   const { command, environment } = await deepScanLaunch(options);
-  const session = (await withCodexPreflightLock(
-    environment,
-    options.signal,
-    () =>
+  const session = sessionSchema.parse(
+    await withCodexPreflightLock(environment, options.signal, () =>
       native.prepareCliDeepScanSession({
         codexPath: command.command,
         commandArgs: command.args,
@@ -364,12 +412,8 @@ export async function* runDeepScan(
           options.prompt +
           "\n\nThe host runs this Deep Scan coordinator directly and owns finalization. This saved request supplies context for later follow-up; do not start a replacement scan.",
       }),
-  )) as {
-    threadId: string;
-    model: string;
-    reasoningEffort?: string;
-    permissionProfile: unknown;
-  };
+    ),
+  );
   yield { type: "thread.started", thread_id: session.threadId };
   options.signal.throwIfAborted();
   const node = process.versions["bun"]
@@ -377,15 +421,16 @@ export async function* runDeepScan(
     : undefined;
   if (node === null)
     throw new CodexSecurityError("Node.js is not available on PATH.");
+  const request: z.input<typeof engineInputSchema> = {
+    ...session,
+    scanId: options.scanId,
+  };
+  if (options.onDiagnostic) request.diagnosticsVersion = 1;
   const output = await runEngine(
     node?.executable ?? process.execPath,
     [join(options.pluginRoot, "mcp", "server.mjs"), "--deep-scan-engine"],
     node?.environment ?? environment,
-    JSON.stringify({
-      scanId: options.scanId,
-      ...session,
-      ...(options.onDiagnostic && { diagnosticsVersion: 1 }),
-    }),
+    JSON.stringify(request),
     options.signal,
     options.onDiagnostic,
   );

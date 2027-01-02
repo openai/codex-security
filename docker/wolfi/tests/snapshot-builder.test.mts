@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import {
   mkdirSync,
-  mkdtempSync,
+  mkdtempDisposableSync,
   readFileSync,
   readdirSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,9 +33,9 @@ function apk(name: string, signed: boolean) {
   };
 }
 
-test("stage exact signed and unsigned APK bytes only after both validate", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "apk-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+test("stage exact signed and unsigned APK bytes only after both validate", async () => {
+  using temp = mkdtempDisposableSync(join(tmpdir(), "apk-"));
+  const root = temp.path;
   const first = apk("first", false);
   const second = apk("second", true);
   const lock = { version: "v1", contents: { packages: [first, second] } };
@@ -61,26 +60,27 @@ test("stage exact signed and unsigned APK bytes only after both validate", async
   await assert.rejects(stage("SCCDDD"), /new or empty/);
 });
 
-test("reject gaps and unlocked origins", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "apk-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+test("reject gaps and unlocked origins before downloading", async (t) => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "apk-"));
+  const download = t.mock.fn(async () => new Response("CCDDD"));
   const pkg = apk("first", false);
-  const stage = () =>
+  const stage = (entry: typeof pkg) =>
     snapshot(
-      { version: "v1", contents: { packages: [pkg] } },
-      root,
-      async () => new Response("CCDDD"),
+      { version: "v1", contents: { packages: [entry] } },
+      root.path,
+      download,
     );
-  pkg.control.range = "bytes=1-1";
-  await assert.rejects(stage(), /invalid control range/);
-  pkg.url = "https://example.org/first-1-r0.apk";
-  await assert.rejects(stage(), /Unexpected package source/);
-  assert.deepEqual(readdirSync(root), []);
+  const control = { ...pkg.control, range: "bytes=1-1" };
+  await assert.rejects(stage({ ...pkg, control }), /invalid control range/);
+  const url = "https://example.org/first-1-r0.apk";
+  await assert.rejects(stage({ ...pkg, url }), /Unexpected package source/);
+  assert.equal(download.mock.callCount(), 0);
+  assert.deepEqual(readdirSync(root.path), []);
 });
 
-test("stage locked apko cache segments and reject a missing or corrupt segment before publication", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "cached-apk-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+test("stage locked apko cache segments and reject a missing or corrupt segment before publication", async () => {
+  using temp = mkdtempDisposableSync(join(tmpdir(), "cached-apk-"));
+  const root = temp.path;
   const output = join(root, "repository");
   const packages = [apk("unsigned", false), apk("signed", true)];
   const lock = { version: "v1", contents: { packages } };
