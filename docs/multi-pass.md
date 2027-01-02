@@ -42,6 +42,16 @@ an existing fix. Each report needs an empty diff, an explanation and results
 from a successful command. The judge checks the base even if all solvers
 agree. Only a confirmed fix with no qualifying patch yields `already_fixed`.
 
+Reviewers check other paths to the reported root cause and any regressions
+the patch introduces, exposes or worsens. Independent security issues on the
+base have no effect on scoring or selection. The judge collects those leads
+across all rounds, including reassessments. Each patch result in CLI JSON
+has an `additionalFindings` list with location, title and evidence, including
+when no patch is applied. For each location and title, the CLI keeps the
+latest evidence. It omits these lists from solver history and draft PRs.
+A model can still repeat a lead in free text, so check the description and
+feedback.
+
 ## Propose a patch in the plugin
 
 Select [Fix Security Finding (Multipass)](../plugins/codex-security/skills/fix-finding-multipass/SKILL.md)

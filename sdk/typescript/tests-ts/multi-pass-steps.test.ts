@@ -152,11 +152,23 @@ test("resume parallel roles out of order, verify all trees and export without ap
   expect((await cli("next")).requests).toEqual([request]);
   await writeFile(file, original);
   await expect(submit(request, decision, { commands: [] })).rejects.toThrow();
-  await submit(request, decision);
+  const lead = {
+    location: "parser.ts:read",
+    title: "Missing limit",
+    evidence: "A separate parser accepts oversized headers on the base.",
+  };
+  await expect(
+    submit(request, {
+      ...decision,
+      additional_findings: [{ ...lead, evidence: "" }],
+    }),
+  ).rejects.toThrow(/evidence/);
+  await submit(request, { ...decision, additional_findings: [lead] });
   await expect(submit(request, decision)).rejects.toThrow(/No pending/);
   expect(existsSync(request.workspace)).toBe(false);
   const outcome = await cli("finalize");
   expect(await cli("finalize")).toEqual(outcome);
+  expect(outcome.additional_findings).toEqual([lead]);
   expect(outcome.executions).toHaveLength(9);
   expect(outcome.evidence[0].cli_tree_checks).toBe(2);
   expect(outcome.evidence[0].aggregator_container_calls).toBeUndefined();
@@ -198,6 +210,12 @@ test("resume a correction and a reassessment without trusting changed workspaces
   }
   const [review] = requests;
   const answer = await respond(review);
+  await expect(
+    submit(review, answer, {
+      finalResponse:
+        '{"assessment_md":"Checked","additional_findings":[{"location":"b.c","title":"Missing limit","evidence":"Fails on base"}],"additional_findings":[]}',
+    }),
+  ).rejects.toThrow(/Duplicate/);
   const path = join(review.directory, "value");
   const bytes = await readFile(path);
   await writeFile(path, "changed\n");

@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { sha256Text } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
-import { duplicateJsonKey } from "../json-keys.js";
+import { assertUniqueJsonKeys, duplicateJsonKey } from "../json-keys.js";
 import type { JsonObject } from "./host.js";
 import { runPatchTurn, type PatchRole, type RunPatchTurn } from "./turn.js";
 import { flow } from "./prompts.js";
@@ -180,9 +180,11 @@ export function createBackend(
             role,
             repo,
             context,
-            reviewSchema,
+            reviewSchema.required().meta({ title: "ReviewResult" }),
           );
-          return JSON.parse(message) as unknown;
+          const review: unknown = JSON.parse(message);
+          assertUniqueJsonKeys(message);
+          return review;
         },
         "reviewer",
         slot,
@@ -244,6 +246,7 @@ export function createBackend(
           };
           // Codex requires explicit properties for every submitted ID.
           const schema = (hasReports ? initialJudgmentSchema : judgmentSchema)
+            .required()
             .extend({
               ratings: z.strictObject(
                 Object.fromEntries(

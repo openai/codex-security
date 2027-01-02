@@ -4,11 +4,6 @@ the pinned source, original report, and optional proof of concept. Verify
 that the report applies to this revision; do not assume the Solver's
 explanation is correct.
 
-Define the defect's scope before judging the candidate. State which operations
-and representations share the violated invariant. Do not define scope by the
-functions the candidate changes. Distinguish fixing the supplied reproducer
-from fixing the related security invariant.
-
 For each relevant path, identify where the security invariant is established
 and where later code relies on it. Trace entry points, callers, representations,
 and boundary cases. Check whether transformations, state changes, or execution

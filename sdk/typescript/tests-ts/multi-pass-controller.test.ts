@@ -86,6 +86,53 @@ async function fixture(
   };
 }
 
+test.each([undefined, 2])(
+  "separate findings survive refinement and resume without reaching the solver (%s candidates)",
+  async (count) => {
+    const f = await fixture(count, 2);
+    const lead = {
+      location: "a.c:write",
+      title: "Header overflow",
+      evidence: "Present on base",
+    };
+    const later = { ...lead, title: "Checksum overflow" };
+    f.backend.review = async () => ({
+      assessment_md: "Checked the original defect.",
+      additional_findings: [lead],
+    });
+    const solve = f.backend.solve;
+    f.backend.solve = async (history, ...args) => {
+      expect(JSON.stringify(history)).not.toContain(lead.title);
+      if (history.length)
+        expect(JSON.stringify(history)).toContain(
+          "Checked the original defect.",
+        );
+      return solve(history, ...args);
+    };
+    f.backend.rank = async (attempts, history, reassess, _signal, round) => {
+      for (const attempt of attempts)
+        expect(attempt.reviews.behavior.additional_findings).toEqual([lead]);
+      if (history.length) expect(JSON.stringify(history)).toContain(lead.title);
+      const latest = { ...lead, evidence: "Reproduced on base" };
+      return {
+        ...scoreAll(attempts, count && round === 2 ? 9 : 6),
+        additional_findings: reassess
+          ? [later]
+          : round === 1
+            ? [lead]
+            : [latest],
+      };
+    };
+    const result = await f.run();
+    expect(result.status).toBe("accepted");
+    expect(result.additional_findings).toEqual([
+      { ...lead, evidence: "Reproduced on base" },
+      ...(count ? [] : [later]),
+    ]);
+    expect(await f.run()).toEqual(result);
+  },
+);
+
 const existingFix = {
   summary: "The parser already enforces the limit.",
   checks: [{ command: "cat parser", result: "Limit enforced" }],

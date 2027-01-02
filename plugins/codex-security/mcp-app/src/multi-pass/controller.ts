@@ -98,6 +98,17 @@ function roundHistory(record: Round, parallelFirst = false): RoundRecord {
   };
 }
 
+// Reviewers can flag separate base defects for the judge without assigning
+// them to the next solver. A parallel round also carries unselected attempts.
+function solverHistory(history: RoundRecord[]) {
+  const copy = structuredClone(history);
+  for (const round of copy)
+    for (const proposal of [round, ...(round.attempts ?? [])])
+      for (const review of Object.values(proposal.reviews))
+        delete review.additional_findings;
+  return copy;
+}
+
 // A pending slot still counts toward generation. Only completed no-op
 // reports are excluded from patch IDs, reviews and ratings.
 function patchProposals(record: Round) {
@@ -471,7 +482,12 @@ export async function runController(
 
   const completed = verifyCheckpoint(state, input, used, actionFor);
   for (const record of state.rounds) progress(record, undefined, true);
-  if (completed) return completed;
+  function withFindings(result: MultiPassPatchResult) {
+    return state.additional_findings
+      ? { ...result, additional_findings: state.additional_findings }
+      : result;
+  }
+  if (completed) return withFindings(completed);
 
   // Serialize writes so a slow reviewer cannot replace a newer checkpoint.
   let writing = Promise.resolve();
@@ -527,7 +543,18 @@ export async function runController(
       reports,
     );
     signal.throwIfAborted();
-    return validateDecision(response, attempts, reports.length > 0);
+    const decision = validateDecision(response, attempts, reports.length > 0);
+    if (decision.additional_findings?.length) {
+      const findings = [
+        ...(state.additional_findings ?? []),
+        ...decision.additional_findings,
+      ];
+      const byIssue = new Map(
+        findings.map((f) => [JSON.stringify([f.location, f.title]), f]),
+      );
+      state.additional_findings = [...byIssue.values()];
+    }
+    return decision;
   }
 
   async function repair(record: Round) {
@@ -545,7 +572,7 @@ export async function runController(
         if (!target.candidate && !target.already_fixed) {
           signal.throwIfAborted();
           const solved = await backend.solve(
-            history,
+            solverHistory(history),
             previous,
             signal,
             record.round,
@@ -629,7 +656,7 @@ export async function runController(
     retain(state, result);
     state.status = result.status;
     await save();
-    return result;
+    return withFindings(result);
   } catch (error) {
     if (error instanceof PendingPatchTurn) throw error;
     state.error = errorMessage(error);
