@@ -249,7 +249,9 @@ describe("TypeScript package skeleton", () => {
       expect(result.status, result.stdout + result.stderr).toBe(0);
       output += result.stdout;
     }
-    for (const file of files) expect(output).toContain(`ran ${file}`);
+    expect(output.match(/ran \S+/g)?.toSorted()).toEqual(
+      files.map((file) => `ran ${file}`).sort(),
+    );
     expect(output).toContain(
       "contracts --cli sdk/typescript/bin/codex-security.mjs",
     );
