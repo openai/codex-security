@@ -1393,9 +1393,10 @@ describe("release proposal pauses", () => {
     expect(fixture.github.writes).toEqual([]);
   });
 
-  test("only resumes after a retargeted, then closed proposal is reopened on main", async () => {
+  test("tracks a retargeted, closed and reopened proposal across repository casing changes", async () => {
     const { fixture, first, pull } = await Fixture.withInitialPull();
     fixture.merge("fix: later fix");
+    pull.head.repo.full_name = "example/Release-Fixture";
     pull.base.ref = "maintenance";
     for (const state of ["open", "closed"]) {
       pull.state = state;
@@ -1451,7 +1452,7 @@ describe("release proposal pauses", () => {
   });
 
   test.each([
-    [repository, "docs: add an example", "held"],
+    [repository.toUpperCase(), "docs: add an example", "held"],
     ["contributor/release-fixture", "chore(release): 0.1.24", "held"],
     ["contributor/release-fixture", "docs: add an example", "updated"],
   ] as const)(
