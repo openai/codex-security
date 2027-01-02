@@ -335,7 +335,7 @@ test.skipIf(!windows)(
     const result = await resolveTrustedExecutable(
       "tool",
       {
-        pAtH: [repository, alias, trusted]
+        pAtH: [repository, alias, "a;" + root + ";b", trusted]
           .map((v) => '"' + v + '"')
           .join(delimiter),
         PATHEXT,

@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempDisposableSync,
+  readdirSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
@@ -58,11 +59,7 @@ test("publish only verified OCI blobs and reject duplicate or tampered members",
       archive,
       "-C",
       src,
-      config.digest,
-      manifest.digest,
-      "index.json",
-      "manifest.json",
-      "layer",
+      ...readdirSync(src),
       ...extra,
     ]);
   const publish = () => convert(archive, report, output);
@@ -75,7 +72,7 @@ test("publish only verified OCI blobs and reject duplicate or tampered members",
   await rejectsWithoutPublishing(/single Docker tag/);
   tags("codex-security:wolfi-amd64");
   mkdirSync(join(src, "directory"));
-  pack("directory", "directory");
+  pack("directory");
   await rejectsWithoutPublishing(/duplicate/);
   pack("layer");
   await rejectsWithoutPublishing(/duplicate/);
@@ -84,11 +81,14 @@ test("publish only verified OCI blobs and reject duplicate or tampered members",
   await rejectsWithoutPublishing(/descriptor/);
   writeFileSync(join(src, "layer"), "verified layer");
   pack();
-  writeFileSync(
-    report,
-    JSON.stringify({ ...expected, platform: "linux/arm64" }),
-  );
-  await rejectsWithoutPublishing(/platform/);
+  for (const [mismatch, error] of [
+    [{ platform: "linux/arm64" }, /platform/],
+    [{ oci_manifest: config.digest }, /manifest/],
+    [{ config_digest: manifest.digest }, /configuration/],
+  ] as const) {
+    writeFileSync(report, JSON.stringify({ ...expected, ...mismatch }));
+    await rejectsWithoutPublishing(error);
+  }
   writeFileSync(report, JSON.stringify(expected));
   assert.equal(await publish(), manifest.digest);
   assert.equal(

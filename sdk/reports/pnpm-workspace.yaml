@@ -3,3 +3,6 @@ minimumReleaseAgeExclude:
   - openai
   - "@openai/*"
 trustLockfile: true
+
+overrides:
+  "semver@7.7.4": 7.8.6
