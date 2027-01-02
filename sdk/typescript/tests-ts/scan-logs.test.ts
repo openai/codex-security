@@ -82,7 +82,7 @@ function legacyStart(turnId: string, timestamp: string) {
   };
 }
 
-function userMessage(turnId: string, timestamp?: string) {
+function userMessage(turnId: string | undefined, timestamp?: string) {
   return {
     type: "response_item",
     timestamp,
@@ -686,19 +686,26 @@ describe("saved scan logs", () => {
 
   const scanReply = legacyMessage("scan reply");
   const lateReply = { ...scanReply, timestamp: later };
+  const followup = userMessage("other", later);
   test.each([
-    { id: "scan", reply: userMessage("scan", later), followup: later },
-    { id: undefined, reply: scanReply, followup: finish },
-    { id: undefined, reply: lateReply, followup: undefined },
-    { id: undefined, reply: lateReply, followup: "invalid" },
+    { id: "scan", reply: userMessage("scan", later), next: followup },
+    { reply: scanReply, next: userMessage("other", finish) },
+    { reply: lateReply, next: userMessage("other") },
+    { reply: lateReply, next: userMessage("other", "invalid") },
+    { id: "scan", reply: lateReply, next: userMessage(undefined, later) },
+    {
+      id: "scan",
+      reply: lateReply,
+      next: taskEvent("user_message", undefined),
+    },
   ])(
     "an interrupted turn excludes a later prompt %o",
-    async ({ id, reply, followup }) => {
+    async ({ id, reply, next }) => {
       const home = await temporaryHome();
       const scan = [taskEvent("task_started", id, during), reply];
       await writeSession(home, "parent", [
         ...scan,
-        userMessage("follow-up", followup),
+        next,
         { ...legacyMessage("private reply"), timestamp: later },
       ]);
       expect(await exportedEvents(home)).toEqual(scan);

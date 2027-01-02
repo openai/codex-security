@@ -700,7 +700,8 @@ directory under the local Codex Security state directory. Files preserve
 the original JSON lines, including from compressed logs. Each includes
 the session header and turns that overlap the scan, even if they finish
 later. If the start record lacks a turn ID, only a record dated before
-the scan end can supply one. The SDK omits unplaced turns and undated
+the scan end can supply one. Once a record reaches that cutoff, a user
+prompt without a turn ID ends the export. The SDK omits unplaced turns and undated
 messages outside turns.
 It skips compaction checkpoints and records carrying a delegated task's
 sender history. Those records can include prompts and replies from earlier

@@ -502,7 +502,7 @@ async function* scanRecords(
   let turnStart = 0;
   let reachedScan = false;
   let beforeScan = false;
-  let turn: { id?: string } | undefined;
+  let turn: { id?: string; pastEnd?: boolean } | undefined;
   const worker = exporting?.worker;
   let replaying = false;
   const copiedTurns =
@@ -565,16 +565,25 @@ async function* scanRecords(
       beforeScan = false;
       turnStart = pending.length;
     }
+    if (exporting && turn && endOrder >= 0) turn.pastEnd = true;
     // A context or response item can identify a turn even when the previous
     // completion and the next start are missing.
     if (exporting && turn && typeof id === "string") {
       // An undated follow-up cannot identify an interrupted scan turn.
-      if (starting || endOrder < 0) turn.id ??= id;
+      if (starting || (!turn.pastEnd && endOrder < 0)) turn.id ??= id;
       if (turn.id !== id) {
         turn = undefined;
         pending.length = 0;
         if (worker) continue;
       }
+    } else if (
+      turn?.pastEnd &&
+      (message?.["type"] === "user_message" ||
+        (event["type"] === "response_item" && payload?.["role"] === "user"))
+    ) {
+      // A late reply can finish the scan, but an untagged prompt can start
+      // unrelated work when both turn boundaries are missing.
+      break;
     }
     if (!turn && (exporting || message || event["type"] === "response_item")) {
       const order = timeOrder(timestamp, start);
