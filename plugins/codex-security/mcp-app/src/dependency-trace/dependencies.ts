@@ -64,10 +64,18 @@ function catalogEntry(
   name: string,
   packageName: string,
 ) {
-  function get(map: unknown, key: string) {
+  function resolve(node: unknown) {
+    return isAlias(node) ? node.resolve(workspace) : node;
+  }
+  function get(map: unknown, name: string) {
     if (!isMap(map)) return;
-    const node = map.get(key, true);
-    const value = isAlias(node) ? node.resolve(workspace) : node;
+    // pnpm reads mapping keys as strings, including numeric catalog names.
+    const entries = map.items.filter((pair) => {
+      const key = resolve(pair.key);
+      return isScalar(key) && String(key.value) === name;
+    });
+    if (entries.length !== 1) return;
+    const value = resolve(entries[0].value);
     return isScalar(value) ? value.value : value;
   }
   const catalog = get(workspace.contents, "catalog");

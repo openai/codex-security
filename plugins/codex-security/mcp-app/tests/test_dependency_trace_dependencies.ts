@@ -107,11 +107,14 @@ test("pnpm catalog lookups resolve YAML aliases, trimmed names, and workspace ra
     "    codec: *shared",
     '    "@example/codec": "workspace:@example/codec@^1.2.0"',
     "  mirror: *group",
+    "  keys: {base: &key codec}",
+    "  18: {*key : *shared}",
   ].join("\n");
   for (const [name, request] of [
     ["codec", "catalog:"],
     ["codec", "catalog: default"],
     ["codec", "catalog: mirror"],
+    ["codec", "catalog:18"],
     ["@example/codec", "catalog:mirror"],
     ["@example/codec", "catalog: mirror"],
   ] as const) {
@@ -120,6 +123,7 @@ test("pnpm catalog lookups resolve YAML aliases, trimmed names, and workspace ra
 
   for (const yaml of [
     "catalog:\n  codec: ^1.0.0\ncatalogs:\n  default:\n    codec: ^1.0.0\n",
+    "catalog: {base: &key codec, *key : ^1, codec: 'npm:other@2'}",
     "catalog:\n  codec: *missing\n",
     "catalog:\n  codec: *later\n  later: &later ^1.0.0\n",
     "catalog:\n  other: &alias npm:other@1.0.0\n  codec: *alias\n",
