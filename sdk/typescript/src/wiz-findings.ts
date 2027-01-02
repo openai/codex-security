@@ -6,7 +6,7 @@ import {
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import type { ImportedRepositoryReference } from "./external-import-models.js";
-import { asRecord, canonicalJson } from "./record.js";
+import { asRecord, canonicalJson, isArray } from "./record.js";
 import {
   calendarTimestampSeconds,
   exclusionReason,
@@ -141,20 +141,22 @@ type InputRecord = {
 
 type RepositoryMetadata = Required<ImportedRepositoryReference>;
 
+type InventoryRepository = RepositoryMetadata & { platform: string | null };
 type FindingInput = {
   records: InputRecord[];
-  repositories: Map<string, RepositoryMetadata & { platform: string | null }>;
+  repositories: Map<string, InventoryRepository>;
 };
 
 // Wiz's documented inventory platform establishes custom GitHub host semantics.
 // Keep this context separate from the repository metadata published as evidence.
-function inventoryRepositoryUrlKey(
-  value: string,
-  platform: string | null | undefined,
-): string {
-  return platform === "GITHUB"
-    ? cloudRepositoryUrlKey(value)
-    : repositoryUrlKey(value);
+function matchesInventory(
+  url: string,
+  inventory: InventoryRepository,
+): boolean {
+  if (url === inventory.url) return true;
+  const key =
+    inventory.platform === "GITHUB" ? cloudRepositoryUrlKey : repositoryUrlKey;
+  return key(url) === key(inventory.url);
 }
 
 function sourceRepository(
@@ -164,12 +166,7 @@ function sourceRepository(
   const id = text(repository?.["id"]);
   const inventory = id ? repositories.get(id) : undefined;
   const suppliedUrl = text(repository?.["url"]);
-  if (
-    suppliedUrl &&
-    inventory &&
-    inventoryRepositoryUrlKey(suppliedUrl, inventory.platform) !==
-      inventoryRepositoryUrlKey(inventory.url, inventory.platform)
-  )
+  if (suppliedUrl && inventory && !matchesInventory(suppliedUrl, inventory))
     throw new Error(
       "The finding and repository inventory have conflicting repository URLs.",
     );
@@ -313,7 +310,7 @@ function repositoryFinding(
 
 function records(payload: unknown): FindingInput {
   const repositories: FindingInput["repositories"] = new Map();
-  if (Array.isArray(payload))
+  if (isArray(payload))
     return { records: payload.map((value) => ({ value })), repositories };
   const envelope = asRecord(payload);
   if (!envelope)
@@ -385,10 +382,7 @@ function records(payload: unknown): FindingInput {
     }
     for (const entry of entries) {
       const resolved = repositories.get(entry.id)!;
-      if (
-        inventoryRepositoryUrlKey(entry.url, resolved.platform) !==
-        inventoryRepositoryUrlKey(resolved.url, resolved.platform)
-      )
+      if (!matchesInventory(entry.url, resolved))
         throw new Error(
           `Repository inventory contains conflicting URLs for ${JSON.stringify(entry.id)}.`,
         );
@@ -430,13 +424,6 @@ function records(payload: unknown): FindingInput {
   );
 }
 
-export async function readVendorFindings(
-  path: string,
-  target: ExternalImportTarget = "cloud",
-): Promise<VendorFindings> {
-  return (await readWizSelection(path, target)).findings;
-}
-
 /** @internal Reopen a native JSON selection with the same rules as a Wiz file. */
 export function normalizeWizJson(
   payload: unknown,
@@ -455,8 +442,7 @@ function inventorySource(
   // Use the emitted spelling so typed evidence and reader hints share it.
   if (
     inventory?.platform === "GITHUB" &&
-    cloudRepositoryUrlKey(repository.url) ===
-      cloudRepositoryUrlKey(inventory.url)
+    matchesInventory(repository.url, inventory)
   )
     return { url: repository.url, platform: "github" };
 }

@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
-import { git } from "./git-fixture.js";
+import { git, gitFixtureEnv } from "./git-fixture.js";
 import { writeSource } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
@@ -18,7 +18,7 @@ const classifier = ci.jobs["classify-changes"]!;
 const gate = ci.jobs["ci"]!;
 const confirmation = gate.steps!.at(-1)!;
 const checks = Object.entries(ci.jobs).filter(
-  ([name]) => name !== "classify-changes" && name !== "ci",
+  ([name]) => !["classify-changes", "ci", "sdk-reports"].includes(name),
 );
 
 function eventContext(action: string, changes: Record<string, unknown> = {}) {
@@ -122,6 +122,21 @@ test("all source jobs depend on classification and titles cannot block source ch
   expect(classifier.if).toBeUndefined();
 });
 
+test("SDK reports only follow successful PR shards and cannot block the gate", () => {
+  const reports = ci.jobs["sdk-reports"]!;
+  expect(reports.needs).toContain("test");
+  expect(reports["continue-on-error"]).toBe(true);
+  expect(gate.needs).not.toContain("sdk-reports");
+  const runs = (event: string, result: string) =>
+    expression(reports.if!, {
+      github: { event_name: event },
+      needs: { test: { result } },
+    });
+  expect(runs("pull_request", "success")).toBe(true);
+  expect(runs("pull_request", "skipped")).toBe(false);
+  expect(runs("push", "success")).toBe(false);
+});
+
 test("requires every selected source validation in the centralized gate", async () => {
   const checkout = classifier.steps!.find(({ uses }) =>
     uses?.startsWith("actions/checkout@"),
@@ -156,16 +171,26 @@ test("requires every selected source validation in the centralized gate", async 
   const jobs = Object.keys(selectChecks([], { event: "push" }).required);
   expect(new Set(jobs)).toEqual(new Set(checks.map(([name]) => name)));
   const classifierOutputs = classifier.outputs!;
-  expect(classifierOutputs["source-run"]).toBe(
-    "${{ steps.proof.outputs.source-run }}",
-  );
-  expect(classifierOutputs["required"]).toBe(
-    "${{ steps.scope.outputs.required || '{}' }}",
-  );
+  const outputs = bindValues(classifierOutputs, {
+    steps: {
+      proof: { outputs: { "source-run": "7", "edit-attempt": "1" } },
+      scope: { outputs: {} },
+    },
+  });
+  expect(
+    bindValues(confirmation.env, {
+      github: {},
+      needs: { "classify-changes": { outputs } },
+    }),
+  ).toMatchObject({ VERIFIED_SOURCE_RUN: "7", CLASSIFIER_ATTEMPT: "1" });
+  expect(JSON.parse(outputs["required"]!)).toEqual({});
   for (const enabled of [undefined, ...jobs]) {
-    const outputs = {
-      required: JSON.stringify(enabled ? { [enabled]: true } : {}),
-    };
+    const required = JSON.stringify(enabled ? { [enabled]: true } : {});
+    const outputs = bindValues(classifierOutputs, {
+      ...eventContext("synchronize"),
+      steps: { proof: { outputs: {} }, scope: { outputs: { required } } },
+    });
+    expect(outputs["source-run"]).toBe("");
     const context = {
       ...eventContext("synchronize"),
       needs: {
@@ -201,7 +226,23 @@ test("title corrections validate independently on every target branch", () => {
   expect(pull_request!.types).toEqual(ci.on.pull_request!.types);
 });
 
-test("classification uses the merge diff for source changes and all checks for retargets", async () => {
+test("a verified edit skips selection and passes its source and attempt to the required gate", () => {
+  const scope = classifier.steps!.find(({ id }) => id === "scope")!;
+  for (const source of ["", "123"]) {
+    const proof = { outputs: { "source-run": source, "edit-attempt": "2" } };
+    const steps = { proof, scope: { outputs: {} } };
+    expect(expression(scope.if!, { steps })).toBe(!source);
+    const outputs = bindValues(classifier.outputs, { steps });
+    expect(outputs["required"]).toBe("{}");
+    const needs = { "classify-changes": { outputs } };
+    expect(bindValues(confirmation.env, { github: {}, needs })).toMatchObject({
+      VERIFIED_SOURCE_RUN: source,
+      CLASSIFIER_ATTEMPT: "2",
+    });
+  }
+});
+
+test("classification uses both sides of a merge rename and all checks for retargets", async () => {
   const scope = classifier.steps!.find(
     (step) => step.name === "Select required checks",
   )!;
@@ -209,14 +250,17 @@ test("classification uses the merge diff for source changes and all checks for r
   expect(command).toBe("node");
   await using fixture = await scopedTemporaryDirectory("ci-merge-diff-");
   const repository = join(fixture.path, "repository");
-  writeSource(repository, "README.md", "Original documentation\n");
+  const guide = "sdk/typescript/docs/hosted-scans.md";
+  writeSource(repository, guide, "Packaged guide\n");
   git(repository, "init", "-b", "main");
   git(repository, "config", "commit.gpgsign", "false");
   git(repository, "add", ".");
   git(repository, "commit", "-m", "Initial fixture");
   git(repository, "checkout", "-qb", "docs");
-  writeSource(repository, "README.md", "Updated documentation\n");
-  git(repository, "commit", "-am", "Update documentation");
+  await mkdir(join(repository, "github-action"));
+  git(repository, "config", "diff.renames", "true");
+  git(repository, "mv", guide, "github-action/README.md");
+  git(repository, "commit", "-m", "Rename packaged guide");
   git(repository, "checkout", "-q", "main");
   writeSource(repository, "runtime.ts", "export const value = 1;\n");
   git(repository, "add", ".");
@@ -234,7 +278,7 @@ test("classification uses the merge diff for source changes and all checks for r
       {
         cwd: repository,
         env: {
-          ...process.env,
+          ...gitFixtureEnv(),
           ...bindValues(scope.env, context),
           GITHUB_OUTPUT: output,
         },
@@ -245,7 +289,10 @@ test("classification uses the merge diff for source changes and all checks for r
       Object.fromEntries(
         checks.map(([name]) => [
           name,
-          action === "edited" || name === "static-checks",
+          action === "edited" ||
+            ["static-checks", "package", "compatibility", "action-ci"].includes(
+              name,
+            ),
         ]),
       ),
     );

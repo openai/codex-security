@@ -10,7 +10,7 @@ Native `analytics` and `otel` settings keep their Codex semantics. Scan profiles
 project settings, and explicit overrides keep their native precedence. Per-scan
 settings are not merged into shared credential configuration. Discovery, reducer,
 and resumed workers inherit their scan's settings. Worker runtime snapshots live
-under the credential home denied to model tools. OTel exporter configuration can
+in the [private launch directory](cli.md#authentication). OTel exporter configuration can
 contain authentication headers, so it is excluded from model-readable preflight
 files and saved scan recipes while remaining available to native execution.
 

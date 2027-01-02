@@ -2,8 +2,10 @@ import { stringify as stringifyToml } from "smol-toml";
 import type { ScanAuthMode } from "./scan-settings.js";
 import {
   declaredProviderEnvironment,
+  filterProviderEnvironment,
   scanAuthentication,
   selectedScanEnvironment,
+  usesHostAuth,
   type ScanAuthentication,
 } from "./scan-environment.js";
 import { environmentEntry, withoutProviderKeys } from "./auth.js";
@@ -17,8 +19,10 @@ import {
   isExternalModelProvider,
   modelProviderConfigOverride,
   scanModelProvider,
+  scanProviderAuth,
   type JsonObject,
 } from "./config.js";
+import { aliasProviderHeaders } from "./provider-profile.js";
 import { AuthenticationRequiredError } from "./errors.js";
 
 /** Resolve a skill's authentication before preparing homes or launching Codex. */
@@ -50,6 +54,15 @@ export function resolveSkillAuthentication(
     return isConfigTable(entry) ? entry : undefined;
   }
   const providerConfiguration = selectedProvider(config);
+  const route = scanProviderAuth(
+    typeof provider === "string" ? { model_provider: provider } : {},
+    config,
+  );
+  processEnvironment = filterProviderEnvironment(
+    processEnvironment,
+    config["model_providers"],
+    provider,
+  );
   const providerEnvKey =
     typeof providerConfiguration?.["env_key"] === "string"
       ? providerConfiguration["env_key"]
@@ -110,7 +123,28 @@ export function resolveSkillAuthentication(
     authentication = scanAuthentication(processEnvironment, options.auth, {
       modelProvider: provider,
       commandAuth,
+      providerManaged: route.providerManaged,
+      headerKeys: route.headerKeys,
     });
+    if (usesHostAuth(route, options.auth) && typeof provider === "string") {
+      // The account-key names can serve as header inputs without selecting
+      // workspace credentials. Keep only the aliases in the native process.
+      const aliases = aliasProviderHeaders(providerConfiguration, selected);
+      selected = { ...withoutProviderKeys(selected), ...aliases };
+      const headers = providerConfiguration?.["env_http_headers"];
+      if (headers && Object.keys(aliases).length) {
+        // Validation writes the resolved definition into its private home.
+        // Patch and verification load ambient settings, so override just the
+        // header mapping without copying private fields to their arguments.
+        configOverrides = modelProviderConfigOverride(
+          deepMerge(overrides, {
+            model_providers: {
+              [provider]: { env_http_headers: headers },
+            },
+          }),
+        );
+      }
+    }
   }
   if (authentication.method === "stored_credentials" && external) {
     const externalProvider = EXTERNAL_CODEX_PROVIDERS[provider];

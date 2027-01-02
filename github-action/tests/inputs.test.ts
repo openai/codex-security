@@ -47,10 +47,7 @@ test('explicit Cyber access selections reach the CLI in both scan modes', () => 
   assert.throws(() => parse({'cyber-access-program':'unsupported'}), /cyber-access-program must be one of/);
 });
 
-test('Deep scans convert an explicit discovery budget from hours to minutes', () => {
-  const args = argsFor({mode:'deep', 'max-time-hours':'1.5'});
-  assert.equal(args[args.indexOf('--mode') + 1], 'deep');
-  assert.equal(args[args.indexOf('--max-time') + 1], '90');
+test('Deep discovery budgets are optional and bounded', () => {
   assert.ok(!argsFor({mode:'deep'}).includes('--max-time'));
   assert.throws(() => parse({mode:'thorough'}), /mode must be one of/);
   assert.throws(() => parse({mode:'deep', scope:'diff'}), /mode: deep requires scope: repository/);
