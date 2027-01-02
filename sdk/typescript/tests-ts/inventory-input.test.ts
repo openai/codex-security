@@ -360,34 +360,38 @@ test("SDK saves the same stored spelling for overlapping selections and exclusio
   expect(f.paths(...scope.normalized.paths)).toEqual(same ? [] : [stored]);
 });
 
-testPermissions.each(["", "nested/"])(
-  "working-tree exclusions respect %s.gitignore in unreadable directories",
-  async (prefix) => {
+testPermissions(
+  "working-tree exclusions do not require listing unrelated changes",
+  async () => {
     const f = fixture();
-    f.write("tracked", "before");
+    const tracked = "ignored/private/tracked";
+    const parent = dirname(f.write(tracked));
+    f.write("IGNORED/private/skip", "before");
     const base = f.commit();
-    f.write("tracked", "after");
-    if (prefix) git(f.repo, "init", "-q", prefix);
-    f.write(prefix + ".gitignore", "ignored/\n");
-    const skipped = prefix + "ignored/private/skip";
-    const parent = dirname(f.write(skipped));
-    const staged = prefix + "ignored/private/staged";
-    git(join(f.repo, prefix), "add", "--force", f.write(staged));
+    f.write("IGNORED/private/skip", "after");
+    f.write(".gitignore", "ignored/\n");
+    const skipped = "ignored/private/skip";
+    const link = "ignored/private/link";
+    symlinkSync("../../.gitignore", join(f.repo, link));
+    git(f.repo, "init", "-q", "nested");
+    f.write("nested/.gitignore", "ignored/\n");
+    const nested = "nested/" + skipped;
+    const child = dirname(f.write(nested));
     const target = DiffTarget.workingTree({ base });
     try {
-      for (const mode of [0o100, 0]) {
-        chmodSync(parent, mode);
-        const { excludePaths } = await normalizeScanScope(f.repo, target, [
-          skipped,
-        ]);
-        expect(excludePaths).toEqual([skipped]);
-        // A forced addition is eligible even inside an ignored directory.
-        await expect(
-          normalizeScanScope(f.repo, target, [staged]),
-        ).rejects.toMatchObject({ code: "EACCES" });
-      }
+      chmodSync(parent, 0o100);
+      chmodSync(child, 0);
+      const paths = [tracked, link, nested];
+      expect(
+        (await normalizeScanScope(f.repo, target, paths)).excludePaths,
+      ).toEqual(paths);
+      chmodSync(parent, 0);
+      expect(
+        (await normalizeScanScope(f.repo, target, [skipped])).excludePaths,
+      ).toEqual([skipped]);
     } finally {
       chmodSync(parent, 0o700);
+      chmodSync(child, 0o700);
     }
   },
 );

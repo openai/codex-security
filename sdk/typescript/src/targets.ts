@@ -811,35 +811,7 @@ export async function normalizeScanScope(
   if (exclusions.size && !exclusions.has(".") && resolved.kind !== "refs") {
     const variants = Map.groupBy(exclusions, foldExclusion);
     const selections = overlapIndex(resolved.paths);
-    // Only ask Git for names on permission errors. Keep an exclusion literal
-    // if no tracked file or non-ignored addition could match it.
-    const relevant = new Set<string>();
-    const pending = new Set([""]);
-    let overlaps: ReturnType<typeof overlapIndex> | undefined;
-    async function gitOmits(path: string) {
-      if (resolved.kind !== "working_tree") return false;
-      overlaps ??= overlapIndex([...exclusions]);
-      // Git lists an untracked repository as a directory. Consult its own
-      // index and ignore rules only for an exclusion under that repository.
-      for (const prefix of pending) {
-        if (prefix && excludedSuffix(prefix.slice(0, -1), path) === undefined)
-          continue;
-        pending.delete(prefix);
-        const checkout = prefix ? await directGitChild(root, prefix) : root;
-        if (!checkout) continue;
-        const names = await gitOutput(
-          checkout,
-          ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-          signal,
-        );
-        for (const name of names.split("\0")) {
-          if (!name) continue;
-          if (name.endsWith("/")) pending.add(prefix + name);
-          else for (const match of overlaps(prefix + name)) relevant.add(match);
-        }
-      }
-      return !relevant.has(path);
-    }
+    const workingTree = resolved.kind === "working_tree";
     const directories = new Map<string, Map<string, string[]>>();
     async function directoryNames(parent: string) {
       let names = directories.get(parent);
@@ -891,8 +863,9 @@ export async function normalizeScanScope(
         const info = await abortable(
           () =>
             lstat(child).catch(async (error) => {
-              if (nodeErrorCode(error) === "EACCES" && (await gitOmits(path)))
-                return null;
+              // An inaccessible path has no live spelling. The diff and
+              // snapshot still check every selected change independently.
+              if (workingTree && nodeErrorCode(error) === "EACCES") return null;
               // The component may be too long for this volume. A long
               // checkout prefix can also cause this error, so verify absence.
               if (
@@ -904,7 +877,10 @@ export async function normalizeScanScope(
             }),
           signal,
         );
-        if (!info || (info.isSymbolicLink() && index < parts.length - 1))
+        if (
+          !info ||
+          (info.isSymbolicLink() && (workingTree || index < parts.length - 1))
+        )
           continue paths;
         current = child;
       }
@@ -916,7 +892,15 @@ export async function normalizeScanScope(
           await directoryNames(current);
         } catch (error) {
           if (nodeErrorCode(error) !== "EACCES") throw error;
-          if (await gitOmits(path)) continue paths;
+          // On a search-only parent use the same native spelling as the
+          // working-tree diff. The walk above ruled out links at every level.
+          if (workingTree) {
+            const name = basename(realpathSync.native(join(current, part)));
+            if (name !== part && !sameExclusionAlias(current, part, name))
+              throw error;
+            current = join(current, name);
+            continue;
+          }
           // Reuse a verified selection spelling under a search-only parent.
           // Broader scopes and conflicting spellings still need the listing.
           const prefix = parts.slice(0, index + 1).join("/");
