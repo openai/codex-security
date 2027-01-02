@@ -48,34 +48,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 });
 
 test("composer.lock reads Packagist releases, not branches or other repositories", () => {
-  const notify = "https://packagist.org/downloads/";
+  const pkg = (
+    name: string,
+    version: string,
+    notify = "https://packagist.org/downloads/",
+  ) => ({ name, version, "notification-url": notify });
   const lock = {
     packages: [
-      { name: "lib/codec", version: "v1.2.3", "notification-url": notify },
-      { name: "lib/patched", version: "2.4.6-p1", "notification-url": notify },
-      {
-        name: "lib/older",
-        version: "1.0.0",
-        "notification-url": "http://packagist.org/downloads/",
-      },
-      { name: "lib/branch", version: "dev-main", "notification-url": notify },
-      { name: "lib/alias", version: "2.x-dev", "notification-url": notify },
-      {
-        name: "lib/mirror",
-        version: "1.0.0",
-        "notification-url": "https://repo.example.org/team/downloads/",
-      },
+      pkg("lib/codec", "v1.2.3"),
+      pkg("lib/patched", "2.4.6-p1"),
+      pkg("lib/older", "1.0.0", "http://packagist.org/downloads/"),
+      pkg("lib/branch", "dev-main"),
+      pkg("lib/alias", "2.x-dev"),
+      pkg("lib/mirror", "1.0.0", "https://repo.example.org/team/downloads/"),
       { name: "lib/unmarked", version: "1.0.0" },
-      {
-        name: "lib/local",
-        version: "1.0.0",
-        "notification-url": notify,
-        dist: { type: "path", url: "../lib" },
-      },
+      { ...pkg("lib/local", "1.0.0"), dist: { type: "path", url: "../lib" } },
     ],
-    "packages-dev": [
-      { name: "lib/runner", version: "10.0.0-RC1", "notification-url": notify },
-    ],
+    "packages-dev": [pkg("lib/runner", "10.0.0-RC1")],
   };
   const parse = lockfileParser("api/composer.lock")!;
   expect(parse("\uFEFF" + JSON.stringify(lock))).toEqual([

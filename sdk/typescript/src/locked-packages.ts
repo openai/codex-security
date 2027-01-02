@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import type { PackagePin } from "./validation/package.js";
+import { composerRelease } from "./validation/composer-version.js";
 import { goModule, packageRelease } from "./installed-metadata.js";
 import { npmPackages, pnpmPackages } from "./locked-node.js";
 import { asRecord } from "./record.js";
@@ -92,32 +93,30 @@ function tomlPackages(
   return pins;
 }
 
-// Packages from Packagist report installs to its download counter. Path, Git
-// and private repositories can reuse a public name. Branches such as dev-main
-// and 2.x-dev name a commit, not a release.
+// The download counter identifies Packagist releases, including legacy HTTP
+// entries. A local path override can retain that URL when it replaces dist.
 function composerPackages(text: string) {
   const lock = asRecord(JSON.parse(text.replace(/^\uFEFF/u, "")));
-  const rows = [lock?.["packages"], lock?.["packages-dev"] ?? []];
-  if (!rows.every(Array.isArray))
+  const lists = [lock?.["packages"], lock?.["packages-dev"] ?? []];
+  if (!lists.every(Array.isArray))
     throw new Error("Expected Composer package lists.");
   const pins: PackagePin[] = [];
-  for (const row of rows.flat()) {
-    const pkg = asRecord(row);
-    if (
-      !pkg ||
-      typeof pkg["name"] !== "string" ||
-      typeof pkg["version"] !== "string"
-    )
-      throw new Error("Expected a Composer package with a name and version.");
-    // Composer's path repository replaces dist but can retain a notification URL.
-    if (asRecord(pkg["dist"])?.["type"] === "path") continue;
-    const notify = pkg["notification-url"];
-    // Older lockfiles record the plain HTTP address.
-    if (
-      notify === "https://packagist.org/downloads/" ||
-      notify === "http://packagist.org/downloads/"
-    )
-      pins.push(...packageRelease("Packagist", pkg));
+  for (const list of lists) {
+    for (const row of list) {
+      const pkg = asRecord(row) ?? {};
+      const { name, version, dist, "notification-url": notify } = pkg;
+      if (typeof name !== "string" || typeof version !== "string")
+        throw new Error("Expected a Composer package with a name and version.");
+      if (asRecord(dist)?.["type"] === "path") continue;
+      const release = version.trim();
+      if (
+        (notify === "https://packagist.org/downloads/" ||
+          notify === "http://packagist.org/downloads/") &&
+        /^[a-z0-9][\w.-]*\/[a-z0-9][\w.-]*$/iu.test(name) &&
+        composerRelease.test(release)
+      )
+        pins.push({ ecosystem: "Packagist", name, version: release });
+    }
   }
   return pins;
 }
