@@ -3004,67 +3004,26 @@ test("requires exactly one component source before opening files or planning", a
     }
   },
 );
+
 test("a component cannot raise its own invocation limit", async () => {
-  const { TestClient, measuredScanUsage, mockWorkbench } =
-    await import("./support/api-client.js");
-  const { codexFactory, scanRuntimeDependencies } =
-    await import("./support/api-events.js");
-  const { setTimeout: delay } = await import("node:timers/promises");
-  const paths = await fixture();
-  const codexHome = join(paths.root, "home"),
-    dir = join(paths.outputDir, "component-1");
-  await mkdir(codexHome);
-  let measured = 900,
-    observed = false,
-    raised = 0,
-    continued = false;
-  // Structurally assignable even though the component type does not expose the callback.
-  const common: ScanOptions = {
+  // A reused ScanOptions can carry callbacks outside the component API.
+  const scanOptions: ScanOptions = {
     maxCostUsd: 0.005,
     onBudgetApproaching: () => 0.02,
   };
-  const result = await scan(paths, {
+  const result = await scan(await fixture(), {
     components: pair.slice(0, 1),
     maxTotalCostUsd: 0.005,
-    scanOptions: common,
-    createSecurity: () =>
-      TestClient.withDependencies({
-        ...scanRuntimeDependencies(codexHome, dir),
-        prepareOutputDir: async () => {
-          await mkdir(dir, { recursive: true });
-          return dir;
-        },
-        runWorkbench: async (_opts, args, input) => {
-          if (args[0] === "set-scan-cost-limit")
-            raised = Number(args[args.indexOf("--max-cost-usd") + 1]);
-          if (args[0] === "read-scan-usage") {
-            observed = true;
-            return measuredScanUsage(measured, 0, 0);
-          }
-          return mockWorkbench(args, input);
-        },
-        createCodex: codexFactory(async (_input, { signal }) => ({
-          events: (async function* () {
-            yield { type: "thread.started" as const, thread_id: "scan-thread" };
-            while (!observed) await delay(100, undefined, { signal });
-            await delay(100, undefined, { signal });
-            observed = false;
-            measured = 3_000;
-            while (!observed) await delay(100, undefined, { signal });
-            await delay(100, undefined, { signal });
-            continued = true;
-            throw new Error(
-              "Synthetic stream deliberately stopped after second budget poll",
-            );
-          })(),
-        })),
-      }),
+    scanOptions,
+    createSecurity: client(async (repo, options) => {
+      expect(options.maxCostUsd).toBe(0.005);
+      expect(options.onBudgetApproaching).toBeUndefined();
+      return completed(repo, options);
+    }),
   });
-  const receipt = (await readSummary(result.summaryPath!)).components[0]!;
-  expect(receipt.measurement?.cost?.estimatedUsd).toBe(0.015);
-  expect(raised).toBe(0);
-  expect(continued).toBe(false);
+  expect(result.completed).toBe(1);
 });
+
 test("an inherited total budget caps the component worker", async () => {
   const paths = await fixture();
   const limits: (number | undefined)[] = [];

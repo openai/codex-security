@@ -2331,7 +2331,6 @@ export class CodexSecurity {
     ]);
     let cyberAccessProgram = options.cyberAccessProgram;
     let maxCostUsd = options.maxCostUsd;
-    let registration: JsonObject = {};
     let latestCost: Readonly<ScanCost> | null = null;
     let latestCostComplete = false;
     let latestMeasurement: Readonly<ScanUsageMeasurement> | null = null;
@@ -2367,7 +2366,7 @@ export class CodexSecurity {
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
     let observedPhase: ObservedScanPhase | undefined;
-    let activeScan: RegisteredScan | null = null;
+    let activeScan: (RegisteredScan & { resume?: JsonObject }) | null = null;
     let stopHeadDriftMonitor: (() => void) | undefined;
     const prepareArtifactRestorer =
       this.#dependencies.prepareScanArtifactRestorer ??
@@ -3097,7 +3096,7 @@ export class CodexSecurity {
           ),
         });
       const requestedScanId = randomUUID();
-      registration =
+      const registration =
         resumeRegistration !== undefined
           ? resumeRegistration
           : await workbench(
@@ -3444,7 +3443,11 @@ export class CodexSecurity {
       );
       if (targetKind === "git_revision")
         targetInstructions.push("Omit scan.target.snapshotDigest.");
-      activeScan = { id: scanId, options: workbenchOptions };
+      activeScan = {
+        id: scanId,
+        options: workbenchOptions,
+        resume: resumeRegistration,
+      };
       if (options.validationPrompt !== undefined) {
         // Bind after registration, which can archive the previous scan directory.
         validationInput = {
@@ -4627,7 +4630,7 @@ export class CodexSecurity {
             { ...activeScan.options, signal: undefined },
             [
               ...budgetStopCommand(
-                registration,
+                activeScan.resume,
                 failure,
                 verifiedCost.estimatedUsd,
               ),
@@ -7466,28 +7469,28 @@ interface ObservedScanPhase {
 }
 
 function budgetStopCommand(
-  registration: JsonObject,
+  resume: JsonObject | undefined,
   failure: ScanCostLimitExceededError,
   estimatedUsd: number,
 ) {
   // Resume verified the existing seal. Recheck and index it without replacing
   // the manifest with a failed draft or starting another turn.
-  if (typeof registration["sealedProducerVersion"] === "string")
+  if (typeof resume?.["sealedProducerVersion"] === "string")
     return ["complete-scan"];
 
   const message = `--message=${failure.message}`;
   const command = "complete-budget-exhausted-scan";
-  if (registration["supportsBudgetStopLimit"] === true)
+  // New scans already registered their limit with the workbench.
+  if (!resume) return [command, message];
+  if (resume["supportsBudgetStopLimit"] === true)
     return [command, "--max-cost-usd", String(failure.maxCostUsd), message];
 
   // Older helpers can only publish a budget draft above the saved approval.
   // Otherwise use their normal failure path to retain the saved findings.
-  const recipe = asRecord(registration["recipe"]);
-  const approved = recipe?.["maxCostUsd"];
+  const approved = asRecord(resume["recipe"])?.["maxCostUsd"];
   if (
-    recipe &&
-    (approved === undefined ||
-      (typeof approved === "number" && estimatedUsd <= approved))
+    approved === undefined ||
+    (typeof approved === "number" && estimatedUsd <= approved)
   )
     return ["fail-scan", message];
   return [command, message];

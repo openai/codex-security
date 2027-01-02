@@ -672,10 +672,7 @@ async function runCampaign(
       const knowledge = knowledgeByMode[task.mode];
       const scanSettings = options.scanOptionsByMode?.[task.mode];
       const scoped = isScoped(task, options);
-      const budget = batchScanBudget(pool?.share, {
-        ...options,
-        maxCostUsd: options.maxCostUsd ?? scanSettings?.maxCostUsd,
-      });
+      const perScanLimit = options.maxCostUsd ?? scanSettings?.maxCostUsd;
       const history = receipts.get(task.id);
       let operationId = history?.scan?.operationId;
       let maxAttempt = history?.maxAttempt ?? 0;
@@ -771,19 +768,15 @@ async function runCampaign(
         try {
           // Looking up a sealed attempt needs no model budget.
           const startAttempt = (saved?: ScanSettings) => {
-            const limits = saved ? batchScanBudget(pool?.share, saved) : budget;
-            // A saved increase does not override this invocation's per-scan limit.
-            const ceiling =
-              budget.maxCostUsd === undefined
-                ? limits.maxCostUsd
-                : Math.min(
-                    budget.maxCostUsd,
-                    limits.maxCostUsd ?? budget.maxCostUsd,
-                  );
-            reservation = pool?.tryReserve(ceiling);
+            const limits = batchScanBudget(
+              pool?.share,
+              saved ?? options,
+              perScanLimit,
+            );
+            reservation = pool?.tryReserve(limits.maxCostUsd);
             if (pool && !reservation) throw new AttemptDeferred();
             if (!saved) attempt = nextAttempt();
-            const maxCostUsd = reservation?.maxCostUsd ?? ceiling;
+            const maxCostUsd = reservation?.maxCostUsd ?? limits.maxCostUsd;
             progress(task.id, attempt, "started", { maxCostUsd });
             return { ...limits, maxCostUsd };
           };

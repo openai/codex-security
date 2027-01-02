@@ -276,9 +276,7 @@ export async function resumeCliScan(
   return {
     ...(publication?.pendingBudgetStop && {
       pendingBudgetStop: true,
-      ...(publication.budgetStopLimitUsd !== undefined && {
-        budgetStopLimitUsd: publication.budgetStopLimitUsd,
-      }),
+      budgetStopLimitUsd: publication.budgetStopLimitUsd,
     }),
     ...(publication?.sealedProducerVersion && {
       sealedProducerVersion: publication.sealedProducerVersion,
