@@ -1,0 +1,409 @@
+import { appendFile } from "node:fs/promises";
+import { setTimeout } from "node:timers/promises";
+import {
+  createGitHubClient,
+  createGitRepository,
+  readVersionHistory,
+} from "../../sdk/typescript/scripts/release-pr.mjs";
+import { isMain } from "../../sdk/typescript/scripts/is-main.mjs";
+
+const marker = "<!-- codex-security-release-progress -->";
+const workflows = ["node-ci", "node-release", "node-github-release"];
+const npmDeploymentJobs = {
+  "Publish npm and container images": {
+    stage: "Release approval and npm publication",
+    prompt:
+      "Approve the **npm** deployment to publish the npm package and its matching container images.",
+  },
+  "Verify existing npm release": {
+    stage: "Existing npm release verification",
+    prompt:
+      "Approve the **npm** deployment to verify the existing npm package and its signed provenance.",
+  },
+  publish: {
+    stage: "Protected npm publication",
+    prompt:
+      "Approve the protected **npm** deployment in the linked release run.",
+  },
+};
+
+function status(value) {
+  if (!value) return "Not started";
+  const current = value.conclusion ?? value.status;
+  return (
+    {
+      success: "Passed",
+      failure: "Failed",
+      cancelled: "Cancelled",
+      timed_out: "Timed out",
+      action_required: "Needs attention",
+      skipped: "Skipped",
+      neutral: "Neutral",
+      stale: "Stale",
+      waiting: "Waiting for approval",
+      queued: "Queued",
+      pending: "Queued",
+      requested: "Queued",
+      in_progress: "Running",
+      completed: "Not recorded",
+    }[current] ?? current
+  );
+}
+
+function blockingJob(jobs) {
+  return (
+    jobs.find((job) =>
+      ["failure", "cancelled", "timed_out", "action_required"].includes(
+        job.conclusion,
+      ),
+    ) ??
+    jobs.find((job) => job.status !== "completed") ??
+    jobs.find((job) => !["skipped", "success"].includes(job.conclusion))
+  );
+}
+
+function jobStatus(jobs, run) {
+  if (!jobs.length)
+    return run?.status === "completed" ? "Not reached" : "Not started";
+  const blocker = blockingJob(jobs);
+  if (blocker) return status(blocker);
+  return jobs.some((job) => job.conclusion === "success")
+    ? "Passed"
+    : "Skipped";
+}
+
+function actionStatus(jobs, run) {
+  const prerequisites = jobs.filter(
+    (job) =>
+      job.name === "verify matching Action" ||
+      job.name === "independently rebuild matching Action",
+  );
+  const blocker = blockingJob(prerequisites);
+  if (blocker) return status(blocker);
+  const publisher = jobs.find((job) => job.name === "publish matching Action");
+  if (publisher) return status(publisher);
+  const verifier = jobs.find((job) => job.name === "verify matching Action");
+  if (verifier?.conclusion === "success")
+    return run.status === "completed" ? "Not reached" : "Waiting to publish";
+  return status(verifier);
+}
+
+function containerStatus(jobs, run, awaitingApproval) {
+  if (awaitingApproval) return "Waiting for container approval";
+  const prefix = "publish matching container";
+  const state = jobStatus(
+    jobs.filter(
+      (job) => job.name === prefix || job.name.startsWith(`${prefix} /`),
+    ),
+    run,
+  );
+  if (state !== "Passed" || run?.conclusion === "success") return state;
+  const containerJob = (name) =>
+    jobs.find((job) => job.name === `${prefix} / ${name}`);
+  const verification = containerJob("verify required container publications");
+  if (verification?.conclusion === "success") return state;
+  if (run?.status !== "completed") return "Running";
+  // Historical runs skipped promotion after verifying an existing image.
+  if (
+    !verification &&
+    containerJob("source")?.conclusion === "success" &&
+    containerJob("promote-verified-and-attested-release")?.status ===
+      "completed"
+  )
+    return state;
+  return "Not reached";
+}
+
+export function renderProgress(
+  runs,
+  jobs,
+  awaitingApproval,
+  awaitingContainerApproval = false,
+) {
+  const ci = runs["node-ci"];
+  const npm = runs["node-release"];
+  const github = runs["node-github-release"];
+  const row = (name, state, run, unrecorded = false) =>
+    `| ${name} | ${unrecorded ? "Not recorded" : state} | ${run ? `[View run](${run.html_url})` : "—"} |`;
+  const npmRow = (name, state) =>
+    row(name, state, npm, !npm && Boolean(github));
+  const npmJobs = jobs["node-release"] ?? [];
+  const githubJobs = jobs["node-github-release"] ?? [];
+  const verification = npmJobs.filter(
+    (job) =>
+      job.name === "verify" ||
+      job.name.startsWith("native /") ||
+      job.name.startsWith("release tests /"),
+  );
+  const deployments = npmJobs.filter((job) =>
+    Object.hasOwn(npmDeploymentJobs, job.name),
+  );
+  const selected = deployments.find((job) => job.conclusion !== "skipped");
+  const npmDeploymentJob = selected ?? deployments[0];
+  const npmDeployment = npmDeploymentJobs[selected?.name] ?? {
+    stage: "npm deployment",
+    prompt:
+      "Open the linked release run to see what the waiting job will do before approving the **npm** deployment.",
+  };
+  const verified = jobStatus(verification, npm);
+  const githubRow = (name, state) => row(name, state, github);
+  const githubStatus = (matches) =>
+    jobStatus(githubJobs.filter(matches), github);
+  const complete = github?.conclusion === "success";
+  const ids = Object.fromEntries(
+    workflows.map((name) => [name, runs[name]?.id]),
+  );
+  return [
+    marker,
+    `<!-- release-progress-runs: ${JSON.stringify(ids)} -->`,
+    complete ? "## Automated release complete" : "## Release progress",
+    "",
+    "| Stage | Status | Details |",
+    "| --- | --- | --- |",
+    row("Post-merge CI", status(ci), ci, !ci && Boolean(npm || github)),
+    npmRow("npm release status", status(npm)),
+    npmRow(
+      "Release verification",
+      verified === "Passed" && !npmDeploymentJob && !awaitingApproval
+        ? status(npm)
+        : verified,
+    ),
+    npmRow(
+      npmDeployment.stage,
+      awaitingApproval ? "Waiting for npm approval" : status(npmDeploymentJob),
+    ),
+    npmRow(
+      "Start GitHub publication",
+      status(npmJobs.find((job) => job.name === "dispatch GitHub release")),
+    ),
+    githubRow(
+      "Public npm package and provenance",
+      githubStatus((job) => job.name === "publish verified GitHub release"),
+    ),
+    githubRow(
+      "Published installation checks",
+      githubStatus((job) =>
+        job.name.startsWith("verify published installation /"),
+      ),
+    ),
+    githubRow("GitHub Action", actionStatus(githubJobs, github)),
+    githubRow(
+      "Container image",
+      containerStatus(githubJobs, github, awaitingContainerApproval),
+    ),
+    githubRow(
+      "Final release status",
+      status(
+        github?.status === "completed"
+          ? github
+          : (githubJobs.find((job) => job.name === "release status") ?? github),
+      ),
+    ),
+    "",
+    awaitingApproval
+      ? npmDeployment.prompt
+      : awaitingContainerApproval
+        ? "Approve the protected **container** deployment in the linked release run."
+        : "Progress updates do not change publication approvals or verification requirements.",
+    "GitHub Marketplace publication is a separate manual step.",
+  ].join("\n");
+}
+
+async function resolveRelease(github, run) {
+  const path = run.path?.split("@", 1)[0];
+  const name = workflows.find(
+    (name) => path === `.github/workflows/${name}.yml`,
+  );
+  if (!name) return null;
+  const { event, head_branch: branch, display_title: title } = run;
+  if (name === "node-ci") {
+    if (event !== "push" || branch !== "main") return null;
+    const version = title?.match(/npm-v(\d+\.\d+\.\d+)$/u)?.[1];
+    return { name, sha: run.head_sha, version };
+  }
+  if (name === "node-release") {
+    if (!["push", "workflow_dispatch"].includes(event)) return null;
+    const version = /^npm-v(\d+\.\d+\.\d+)$/u.exec(branch)?.[1];
+    return version ? { name, sha: run.head_sha, version } : null;
+  }
+  if (event !== "workflow_dispatch" || branch !== "main") return null;
+  const version = /^Publish npm-v(\d+\.\d+\.\d+)$/u.exec(title)?.[1];
+  if (!version) return null;
+  let { object } = await github.request("GET", `git/ref/tags/npm-v${version}`);
+  if (object.type === "tag")
+    object = (await github.request("GET", `git/tags/${object.sha}`)).object;
+  return { name, sha: object.sha, version };
+}
+
+async function runJobs(github, id) {
+  const jobs = [];
+  for (let page = 1; ; page += 1) {
+    const result = await github.request(
+      "GET",
+      `actions/runs/${id}/jobs?filter=latest&per_page=100&page=${page}`,
+    );
+    jobs.push(...result.jobs);
+    if (jobs.length >= result.total_count) return jobs;
+    if (result.jobs.length === 0)
+      throw new Error(
+        `Incomplete GitHub job listing for run ${id} at page ${page}.`,
+      );
+  }
+}
+
+async function awaitingEnvironment(github, run, environment) {
+  if (!run || run.status === "completed") return false;
+  const deployments = await github.request(
+    "GET",
+    `actions/runs/${run.id}/pending_deployments`,
+  );
+  return deployments.some(
+    (deployment) => deployment.environment.name === environment,
+  );
+}
+
+async function progressBody(github, runs) {
+  const jobRequests = Object.entries(runs)
+    .filter(([name]) => name !== "node-ci")
+    .map(async ([name, run]) => [name, await runJobs(github, run.id)]);
+  const [jobs, awaitingNpm, awaitingContainer] = await Promise.all([
+    Promise.all(jobRequests).then(Object.fromEntries),
+    awaitingEnvironment(github, runs["node-release"], "npm"),
+    awaitingEnvironment(github, runs["node-github-release"], "container"),
+  ]);
+  return renderProgress(runs, jobs, awaitingNpm, awaitingContainer);
+}
+
+function preferIncoming(name, incoming, saved) {
+  if (!saved) return true;
+  // Serialized releases keep an active approval ahead of queued duplicates.
+  if (name !== "node-ci") {
+    const active = (run) => ["in_progress", "waiting"].includes(run.status);
+    if (active(incoming) !== active(saved)) return active(incoming);
+  }
+  const incomingTime = incoming.run_started_at ?? incoming.created_at;
+  const savedTime = saved.run_started_at ?? saved.created_at;
+  return incomingTime === savedTime
+    ? incoming.id >= saved.id
+    : incomingTime > savedTime;
+}
+
+export async function updateReleaseProgress(
+  github,
+  runId,
+  repo = createGitRepository(process.cwd()),
+) {
+  const incoming = await github.request("GET", `actions/runs/${runId}`);
+  const release = await resolveRelease(github, incoming);
+  if (!release?.sha) return { action: "ignored" };
+  const { name, sha, version } = release;
+  const findPull = async (commit) => {
+    const pulls = await github.list(`commits/${commit}/pulls?per_page=100`);
+    // The commit endpoint supplies the association; API 2026-03-10 omits merge_commit_sha.
+    return pulls.find((candidate) => {
+      const candidateVersion =
+        /^(?:chore\(release\)|release(?:\([^)]+\))?)!?: (\d+\.\d+\.\d+)$/u.exec(
+          candidate.title,
+        )?.[1];
+      return (
+        candidate.merged_at &&
+        candidate.base.ref === "main" &&
+        candidateVersion &&
+        (!version || candidateVersion === version)
+      );
+    });
+  };
+  let pull = await findPull(sha);
+  if (!pull && name !== "node-ci") {
+    // A successful follow-up fix can be tagged after the version bump fails CI.
+    const { baseVersion, baseCommit } = readVersionHistory(repo, sha);
+    if (baseVersion === version && baseCommit !== sha)
+      pull = await findPull(baseCommit);
+  }
+  if (!pull) return { action: "ignored" };
+  const comments = await github.list(
+    `issues/${pull.number}/comments?per_page=100`,
+  );
+  const previous = comments.find(
+    (comment) =>
+      comment.user?.login === "github-actions[bot]" &&
+      comment.body?.startsWith(marker),
+  );
+  const saved = previous?.body.match(
+    /<!-- release-progress-runs: (.+) -->/u,
+  )?.[1];
+  const ids = saved ? JSON.parse(saved) : {};
+  const runs = {};
+  for (const name of workflows) {
+    if (!ids[name] || ids[name] === incoming.id) continue;
+    try {
+      runs[name] = await github.request("GET", `actions/runs/${ids[name]}`);
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
+  }
+  if (name === "node-ci") {
+    const releasedSha =
+      runs["node-release"]?.head_sha ??
+      (runs["node-github-release"] &&
+        (await resolveRelease(github, runs["node-github-release"]))?.sha);
+    if (releasedSha && releasedSha !== sha) return { action: "ignored" };
+  }
+  // A recovered release uses the tagged fix, not the original failed bump CI.
+  if (name !== "node-ci" && runs["node-ci"]?.head_sha !== sha)
+    delete runs["node-ci"];
+  if (preferIncoming(name, incoming, runs[name])) runs[name] = incoming;
+  const body = await progressBody(github, runs);
+  if (previous?.body === body)
+    return { action: "unchanged", pull: pull.number };
+  await github.request(
+    previous ? "PATCH" : "POST",
+    previous
+      ? `issues/comments/${previous.id}`
+      : `issues/${pull.number}/comments`,
+    { body },
+  );
+  return { action: previous ? "updated" : "created", pull: pull.number };
+}
+
+export async function watchReleaseProgress(github, runId, wait = setTimeout) {
+  const poll = () => github.request("GET", `actions/runs/${runId}`);
+  let run = await poll();
+  // The run identifies one workflow. Each dispatched update rechecks the tag.
+  const release = await resolveRelease(github, run);
+  if (!release?.sha || release.name === "node-ci") return;
+  let previous;
+  for (;;) {
+    const current = await progressBody(github, { [release.name]: run });
+    if (current !== previous) {
+      await github.request(
+        "POST",
+        "actions/workflows/release-progress.yml/dispatches",
+        { ref: "main", inputs: { "run-id": String(run.id) } },
+      );
+    }
+    if (run.status === "completed") return;
+    previous = current;
+    await wait(30_000);
+    run = await poll();
+  }
+}
+
+if (isMain(import.meta.url)) {
+  const github = createGitHubClient(
+    process.env.GITHUB_REPOSITORY,
+    process.env.GH_TOKEN,
+  );
+  if (process.env.RELEASE_PROGRESS_WATCH === "true") {
+    await watchReleaseProgress(github, process.env.RELEASE_RUN_ID);
+  } else {
+    const result = await updateReleaseProgress(
+      github,
+      process.env.RELEASE_RUN_ID,
+    );
+    console.log(JSON.stringify(result));
+    if (result.pull && process.env.GITHUB_OUTPUT) {
+      await appendFile(process.env.GITHUB_OUTPUT, `pull=${result.pull}\n`);
+    }
+  }
+}

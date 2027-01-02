@@ -1,10 +1,19 @@
-import { createHash, X509Certificate } from "node:crypto";
+import { X509Certificate, hash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { basename } from "node:path";
-import { pathToFileURL } from "node:url";
+import { isMain } from "./is-main.mjs";
 import { assertExpectedGitHead } from "./package-provenance.mjs";
 
+/**
+ * @typedef {Record<string, unknown>} ReleaseMetadata
+ * @typedef {typeof packageName | typeof daybreakPackageName} ReleasePackage
+ * @typedef {{ version: string, gitHead: string, packageName?: ReleasePackage }} PublishedRelease
+ * @typedef {PublishedRelease & { repository: string }} RepositoryRelease
+ * @typedef {RepositoryRelease & { runId: string }} WorkflowRelease
+ * @typedef {WorkflowRelease & { runAttempt: string, sha512: string }} ReleaseProvenance
+ */
+
 const packageName = "@openai/codex-security";
+const daybreakPackageName = "@openai/daybreak";
 const stableVersion = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u;
 const provenancePredicate = "https://slsa.dev/provenance/v1";
 const publicNpmRegistry = "https://registry.npmjs.org/";
@@ -13,18 +22,23 @@ const fulcioExtensionPrefix = Buffer.from("2b0601040183bf3001", "hex");
 const releaseSummaryStart = "<!-- codex-security-release-summary:start -->";
 const releaseSummaryEnd = "<!-- codex-security-release-summary:end -->";
 
-function stableReleaseTagVersion(tag) {
-  if (typeof tag !== "string" || !tag.startsWith("npm-v")) {
-    throw new Error("Release tags must identify a stable npm-vX.Y.Z version.");
-  }
+/** @param {unknown} tag */
+function npmTagSuffix(tag) {
+  return typeof tag === "string" && tag.startsWith("npm-v")
+    ? tag.slice("npm-v".length)
+    : null;
+}
 
-  const version = tag.slice("npm-v".length);
-  if (!stableVersion.test(version)) {
+/** @param {unknown} tag */
+function stableReleaseTagVersion(tag) {
+  const version = npmTagSuffix(tag);
+  if (version === null || !stableVersion.test(version)) {
     throw new Error("Release tags must identify a stable npm-vX.Y.Z version.");
   }
   return version;
 }
 
+/** @param {unknown} version */
 export function assertStableVersion(version) {
   if (typeof version !== "string" || !stableVersion.test(version)) {
     throw new Error("Release package must have a stable X.Y.Z version.");
@@ -32,9 +46,13 @@ export function assertStableVersion(version) {
   return version;
 }
 
-export function releaseVersion(packageJson) {
-  if (packageJson?.name !== packageName) {
-    throw new Error("Release package must be @openai/codex-security.");
+/**
+ * @param {ReleaseMetadata} packageJson
+ * @param {ReleasePackage} [expectedName]
+ */
+export function releaseVersion(packageJson, expectedName = packageName) {
+  if (packageJson?.name !== expectedName) {
+    throw new Error(`Release package must be ${expectedName}.`);
   }
   return assertStableVersion(packageJson.version);
 }
@@ -43,6 +61,10 @@ function hasReviewedText(value) {
   return !value.includes("\0") && /\S/u.test(value);
 }
 
+/**
+ * @param {string} version
+ * @param {string} notes
+ */
 export function parseReviewedReleaseNotes(version, notes) {
   const expectedHeader = `<!-- release-version: ${version} -->`;
   const normalized =
@@ -61,6 +83,7 @@ export function parseReviewedReleaseNotes(version, notes) {
   return summary;
 }
 
+/** @param {string} notes */
 export function extractHistoricalReleaseSummary(notes) {
   if (typeof notes !== "string") {
     throw new Error("Existing release notes must be a string.");
@@ -95,6 +118,11 @@ export function extractHistoricalReleaseSummary(notes) {
   return summary;
 }
 
+/**
+ * @param {string} version
+ * @param {string | undefined} taggedNotes
+ * @param {string | undefined} existingNotes
+ */
 export function resolveReleaseSummary(version, taggedNotes, existingNotes) {
   if (taggedNotes !== undefined) {
     return parseReviewedReleaseNotes(version, taggedNotes);
@@ -105,6 +133,10 @@ export function resolveReleaseSummary(version, taggedNotes, existingNotes) {
   return extractHistoricalReleaseSummary(existingNotes);
 }
 
+/**
+ * @param {string} generatedNotes
+ * @param {string | null} releaseSummary
+ */
 export function composeReleaseNotes(generatedNotes, releaseSummary) {
   if (releaseSummary === null || releaseSummary === "") {
     return generatedNotes;
@@ -114,28 +146,21 @@ export function composeReleaseNotes(generatedNotes, releaseSummary) {
     releaseSummary,
     releaseSummaryEnd,
     "",
+    "<details>",
+    "<summary>All changes</summary>",
+    "",
     generatedNotes,
+    "",
+    "</details>",
   ].join("\n");
 }
 
-function releaseNoteFileArguments(args) {
-  const files = {};
-  for (let index = 0; index < args.length; index += 2) {
-    const option = args[index];
-    const file = args[index + 1];
-    if (
-      file === undefined ||
-      (option !== "--tagged-notes-file" &&
-        option !== "--existing-notes-file") ||
-      files[option] !== undefined
-    ) {
-      throw new Error("Invalid release note file arguments.");
-    }
-    files[option] = file;
-  }
-  return files;
-}
-
+/**
+ * @param {string} refType
+ * @param {string} ref
+ * @param {string} refName
+ * @param {ReleaseMetadata} packageJson
+ */
 export function releaseTagVersion(refType, ref, refName, packageJson) {
   if (refType !== "tag" || ref !== `refs/tags/${refName}`) {
     throw new Error("npm releases must be dispatched from a real Git tag.");
@@ -150,6 +175,10 @@ export function releaseTagVersion(refType, ref, refName, packageJson) {
   return packageVersion;
 }
 
+/**
+ * @param {string} left
+ * @param {string} right
+ */
 export function compareReleaseVersions(left, right) {
   if (!stableVersion.test(left) || !stableVersion.test(right)) {
     throw new Error("Release versions must use stable X.Y.Z versions.");
@@ -164,6 +193,10 @@ export function compareReleaseVersions(left, right) {
   return 0;
 }
 
+/**
+ * @param {string} version
+ * @param {string} previousVersion
+ */
 export function requireReleaseIncrease(version, previousVersion) {
   if (compareReleaseVersions(version, previousVersion) <= 0) {
     throw new Error(
@@ -173,16 +206,13 @@ export function requireReleaseIncrease(version, previousVersion) {
   return version;
 }
 
-export function initialPublishedVersions(version, registryError) {
-  releaseVersion({ name: packageName, version });
-  if (version !== "0.1.0" || registryError?.error?.code !== "E404") {
-    throw new Error("Unable to verify published npm release history.");
-  }
-  return [];
-}
-
+/**
+ * @param {string} version
+ * @param {unknown} publishedVersions
+ * @returns {"publish" | "recover"}
+ */
 export function publishedReleaseMode(version, publishedVersions) {
-  releaseVersion({ name: packageName, version });
+  assertStableVersion(version);
   if (!Array.isArray(publishedVersions)) {
     throw new Error("Published npm release versions must be an array.");
   }
@@ -206,6 +236,10 @@ export function publishedReleaseMode(version, publishedVersions) {
   return mode;
 }
 
+/**
+ * @param {string} version
+ * @param {unknown} publishedVersions
+ */
 export function requirePublishedReleaseIncrease(version, publishedVersions) {
   if (publishedReleaseMode(version, publishedVersions) !== "publish") {
     throw new Error(
@@ -408,13 +442,7 @@ function verifySigningCertificate(bundle, expected) {
     );
   }
 
-  const runPrefix = `${expected.repository}/actions/runs/${expected.runId}/attempts/`;
-  const certificateRun = extensions.get(21);
-  if (
-    typeof certificateRun !== "string" ||
-    !certificateRun.startsWith(runPrefix) ||
-    !/^[1-9][0-9]*$/u.test(certificateRun.slice(runPrefix.length))
-  ) {
+  if (extensions.get(21) !== expected.invocation) {
     throw new Error(
       "The Fulcio certificate must identify the exact release run.",
     );
@@ -431,6 +459,10 @@ function verifySigningCertificate(bundle, expected) {
   }
 }
 
+/**
+ * @param {string} tag
+ * @param {{ registryVersions: string[], githubReleaseTags: string[], reachableTags: string[] }} history
+ */
 export function releaseHistory(tag, history) {
   const version = stableReleaseTagVersion(tag);
   if (
@@ -443,65 +475,49 @@ export function releaseHistory(tag, history) {
     );
   }
 
-  const publishedVersions = new Set(
-    history.registryVersions.filter(
-      (candidate) =>
-        typeof candidate === "string" && stableVersion.test(candidate),
-    ),
-  );
-  const publishedGitHubTags = new Set(
-    history.githubReleaseTags.filter(
-      (candidate) =>
-        typeof candidate === "string" &&
-        candidate.startsWith("npm-v") &&
-        stableVersion.test(candidate.slice("npm-v".length)),
-    ),
-  );
-
-  let previousTag = null;
-  for (const candidate of history.reachableTags) {
-    if (
-      typeof candidate !== "string" ||
-      !candidate.startsWith("npm-v") ||
-      !stableVersion.test(candidate.slice("npm-v".length))
-    ) {
+  const publishedVersions = new Set([
+    ...history.registryVersions,
+    ...history.githubReleaseTags.map(npmTagSuffix),
+  ]);
+  const reachableTags = new Set(history.reachableTags);
+  // Action releases compete for Latest but never define CLI changelog ranges.
+  let makeLatest = !history.githubReleaseTags.some((tag) => {
+    if (typeof tag !== "string" || !tag.startsWith("action-v")) return false;
+    const candidate = tag.slice("action-v".length);
+    return (
+      stableVersion.test(candidate) &&
+      compareReleaseVersions(candidate, version) > 0
+    );
+  });
+  let previousVersion = null;
+  for (const candidate of publishedVersions) {
+    if (typeof candidate !== "string" || !stableVersion.test(candidate))
       continue;
-    }
-
-    const candidateVersion = candidate.slice("npm-v".length);
+    const order = compareReleaseVersions(candidate, version);
+    if (order > 0) makeLatest = false;
     if (
-      compareReleaseVersions(candidateVersion, version) >= 0 ||
-      (!publishedVersions.has(candidateVersion) &&
-        !publishedGitHubTags.has(candidate))
+      order < 0 &&
+      reachableTags.has(`npm-v${candidate}`) &&
+      (previousVersion === null ||
+        compareReleaseVersions(candidate, previousVersion) > 0)
     ) {
-      continue;
-    }
-
-    if (
-      previousTag === null ||
-      compareReleaseVersions(
-        candidateVersion,
-        previousTag.slice("npm-v".length),
-      ) > 0
-    ) {
-      previousTag = candidate;
+      previousVersion = candidate;
     }
   }
 
-  const makeLatest =
-    Array.from(publishedVersions).every(
-      (candidate) => compareReleaseVersions(version, candidate) >= 0,
-    ) &&
-    Array.from(publishedGitHubTags).every(
-      (candidate) =>
-        compareReleaseVersions(version, candidate.slice("npm-v".length)) >= 0,
-    );
-
-  return { previousTag, makeLatest };
+  return {
+    previousTag: previousVersion === null ? null : "npm-v" + previousVersion,
+    makeLatest,
+  };
 }
 
+/**
+ * @param {ReleaseMetadata} metadata
+ * @param {Uint8Array} archive
+ * @param {PublishedRelease} expected
+ */
 export function verifyPublishedRelease(metadata, archive, expected) {
-  const version = releaseVersion(metadata);
+  const version = releaseVersion(metadata, expected.packageName);
   if (version !== expected.version) {
     throw new Error("Published npm package must match the release version.");
   }
@@ -509,8 +525,7 @@ export function verifyPublishedRelease(metadata, archive, expected) {
   assertExpectedGitHead(metadata, expected.gitHead);
 
   const integrity = metadata["dist.integrity"] ?? metadata.dist?.integrity;
-  const expectedIntegrity =
-    "sha512-" + createHash("sha512").update(archive).digest("base64");
+  const expectedIntegrity = "sha512-" + hash("sha512", archive, "base64");
   if (integrity !== expectedIntegrity) {
     throw new Error(
       "Published npm integrity must match the verified release artifact.",
@@ -527,10 +542,16 @@ export function verifyPublishedRelease(metadata, archive, expected) {
     version,
     gitHead: expected.gitHead,
     integrity: expectedIntegrity,
-    sha256: createHash("sha256").update(archive).digest("hex"),
+    sha256: hash("sha256", archive),
   };
 }
 
+/**
+ * @param {ReleaseMetadata} metadata
+ * @param {Uint8Array} archive
+ * @param {WorkflowRelease} expected
+ * @param {ReleaseProvenance} provenance
+ */
 export function verifyGitHubPublishedRelease(
   metadata,
   archive,
@@ -538,7 +559,7 @@ export function verifyGitHubPublishedRelease(
   provenance,
 ) {
   const version = releaseVersion(metadata);
-  const sha512 = createHash("sha512").update(archive).digest("hex");
+  const sha512 = hash("sha512", archive);
   if (
     provenance?.version !== version ||
     provenance.gitHead !== expected.gitHead ||
@@ -561,7 +582,53 @@ export function verifyGitHubPublishedRelease(
   return verifyPublishedRelease(metadata, archive, expected);
 }
 
+function readProvenance(verified) {
+  const provenance = Array.isArray(verified.attestationBundles)
+    ? verified.attestationBundles.find(
+        (candidate) => candidate?.predicateType === provenancePredicate,
+      )
+    : undefined;
+  const encodedStatement = provenance?.bundle?.dsseEnvelope?.payload;
+  if (typeof encodedStatement !== "string") {
+    throw new Error("The verified SLSA provenance bundle is missing.");
+  }
+
+  let statement;
+  try {
+    statement = JSON.parse(
+      Buffer.from(encodedStatement, "base64").toString("utf8"),
+    );
+  } catch {
+    throw new Error("The verified SLSA provenance statement is invalid.");
+  }
+  return { provenance, statement };
+}
+
+/**
+ * @param {ReleaseMetadata} report
+ * @param {Uint8Array} archive
+ * @param {WorkflowRelease} expected
+ */
 export function verifySignatureAudit(report, archive, expected) {
+  return verifyAuditForRun(report, archive, expected, String(expected.runId));
+}
+
+/**
+ * @param {ReleaseMetadata} report
+ * @param {Uint8Array} archive
+ * @param {RepositoryRelease} expected
+ */
+export function verifyRecoveredSignatureAudit(report, archive, expected) {
+  return verifyAuditForRun(report, archive, expected, null);
+}
+
+/**
+ * @param {ReleaseMetadata} report
+ * @param {Uint8Array} archive
+ * @param {RepositoryRelease} expected
+ * @param {string | null} expectedRunId Null recovers the original signed run.
+ */
+function verifyAuditForRun(report, archive, expected, expectedRunId) {
   if (
     !Array.isArray(report?.invalid) ||
     !Array.isArray(report.missing) ||
@@ -572,13 +639,10 @@ export function verifySignatureAudit(report, archive, expected) {
     throw new Error("npm registry signatures and attestations must verify.");
   }
 
-  const version = releaseVersion({
-    name: packageName,
-    version: expected.version,
-  });
+  const name = expected.packageName ?? packageName;
+  const version = assertStableVersion(expected.version);
   const verified = report.verified.find(
-    (candidate) =>
-      candidate?.name === packageName && candidate.version === version,
+    (candidate) => candidate?.name === name && candidate.version === version,
   );
   if (verified === undefined) {
     throw new Error(
@@ -606,24 +670,7 @@ export function verifySignatureAudit(report, archive, expected) {
     throw new Error("The verified npm package must have SLSA v1 provenance.");
   }
 
-  const provenance = Array.isArray(verified.attestationBundles)
-    ? verified.attestationBundles.find(
-        (candidate) => candidate?.predicateType === provenancePredicate,
-      )
-    : undefined;
-  const encodedStatement = provenance?.bundle?.dsseEnvelope?.payload;
-  if (typeof encodedStatement !== "string") {
-    throw new Error("The verified SLSA provenance bundle is missing.");
-  }
-
-  let statement;
-  try {
-    statement = JSON.parse(
-      Buffer.from(encodedStatement, "base64").toString("utf8"),
-    );
-  } catch {
-    throw new Error("The verified SLSA provenance statement is invalid.");
-  }
+  const { provenance, statement } = readProvenance(verified);
   if (
     statement?._type !== "https://in-toto.io/Statement/v1" ||
     statement.predicateType !== provenancePredicate
@@ -631,8 +678,8 @@ export function verifySignatureAudit(report, archive, expected) {
     throw new Error("The verified SLSA provenance statement is invalid.");
   }
 
-  const sha512 = createHash("sha512").update(archive).digest("hex");
-  const expectedSubject = `pkg:npm/%40openai/codex-security@${version}`;
+  const sha512 = hash("sha512", archive);
+  const expectedSubject = `pkg:npm/${name.replaceAll("@", "%40")}@${version}`;
   if (
     !Array.isArray(statement.subject) ||
     !statement.subject.some(
@@ -679,21 +726,24 @@ export function verifySignatureAudit(report, archive, expected) {
     expected.gitHead,
   );
 
-  const runId = String(expected.runId);
-  if (!/^[1-9][0-9]*$/u.test(runId)) {
+  if (expectedRunId !== null && !/^[1-9][0-9]*$/u.test(expectedRunId)) {
     throw new Error(
       "Verified provenance requires a valid release workflow run.",
     );
   }
   const invocation = statement.predicate?.runDetails?.metadata?.invocationId;
-  const invocationPrefix = `${repository}/actions/runs/${runId}/attempts/`;
-  if (
-    typeof invocation !== "string" ||
-    !invocation.startsWith(invocationPrefix) ||
-    !/^[1-9][0-9]*$/u.test(invocation.slice(invocationPrefix.length))
-  ) {
+  const prefix = `${repository}/actions/runs/`;
+  const match =
+    typeof invocation === "string" && invocation.startsWith(prefix)
+      ? /^([1-9][0-9]*)\/attempts\/([1-9][0-9]*)$/u.exec(
+          invocation.slice(prefix.length),
+        )
+      : null;
+  if (!match || (expectedRunId !== null && match[1] !== expectedRunId)) {
     throw new Error(
-      "Verified SLSA provenance must identify the successful release run.",
+      expectedRunId === null
+        ? "Verified SLSA provenance must identify the protected release run."
+        : "Verified SLSA provenance must identify the successful release run.",
     );
   }
 
@@ -710,84 +760,26 @@ export function verifySignatureAudit(report, archive, expected) {
     repository,
     releaseRef,
     gitHead: expected.gitHead,
-    runId,
+    invocation,
   });
 
   return {
     version,
     gitHead: expected.gitHead,
     repository: expected.repository,
-    runId,
+    runId: match[1],
+    runAttempt: match[2],
     sha512,
   };
 }
 
-export function verifyRecoveredSignatureAudit(report, archive, expected) {
-  const version = releaseVersion({
-    name: packageName,
-    version: expected.version,
-  });
-  if (
-    typeof expected.repository !== "string" ||
-    !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u.test(expected.repository)
-  ) {
-    throw new Error("Verified provenance requires an exact GitHub repository.");
-  }
-
-  const verified = Array.isArray(report?.verified)
-    ? report.verified.find(
-        (candidate) =>
-          candidate?.name === packageName && candidate.version === version,
-      )
-    : undefined;
-  if (verified === undefined) {
-    throw new Error(
-      "The published package must have a cryptographically verified attestation.",
-    );
-  }
-
-  const provenance = Array.isArray(verified.attestationBundles)
-    ? verified.attestationBundles.find(
-        (candidate) => candidate?.predicateType === provenancePredicate,
-      )
-    : undefined;
-  const encodedStatement = provenance?.bundle?.dsseEnvelope?.payload;
-  if (typeof encodedStatement !== "string") {
-    throw new Error("The verified SLSA provenance bundle is missing.");
-  }
-
-  let statement;
-  try {
-    statement = JSON.parse(
-      Buffer.from(encodedStatement, "base64").toString("utf8"),
-    );
-  } catch {
-    throw new Error("The verified SLSA provenance statement is invalid.");
-  }
-
-  const prefix = `https://github.com/${expected.repository}/actions/runs/`;
-  const invocation = statement?.predicate?.runDetails?.metadata?.invocationId;
-  if (typeof invocation !== "string" || !invocation.startsWith(prefix)) {
-    throw new Error(
-      "Verified SLSA provenance must identify the protected release run.",
-    );
-  }
-  const match = /^([1-9][0-9]*)\/attempts\/([1-9][0-9]*)$/u.exec(
-    invocation.slice(prefix.length),
-  );
-  if (match === null) {
-    throw new Error(
-      "Verified SLSA provenance must identify the protected release run.",
-    );
-  }
-
-  return verifySignatureAudit(report, archive, {
-    ...expected,
-    version,
-    runId: match[1],
-  });
-}
-
+/**
+ * @param {ReleaseMetadata} release
+ * @param {Uint8Array} archive
+ * @param {string} expectedTag
+ * @param {string} assetName
+ * @param {Uint8Array} [downloadedArchive]
+ */
 export function verifyGitHubRelease(
   release,
   archive,
@@ -802,8 +794,7 @@ export function verifyGitHubRelease(
     throw new Error("Existing GitHub Release must be published and stable.");
   }
 
-  const expectedDigest =
-    "sha256:" + createHash("sha256").update(archive).digest("hex");
+  const expectedDigest = "sha256:" + hash("sha256", archive);
   const asset = Array.isArray(release.assets)
     ? release.assets.find((candidate) => candidate?.name === assetName)
     : undefined;
@@ -811,8 +802,7 @@ export function verifyGitHubRelease(
   const downloadedDigest =
     downloadedArchive === undefined
       ? undefined
-      : "sha256:" +
-        createHash("sha256").update(downloadedArchive).digest("hex");
+      : "sha256:" + hash("sha256", downloadedArchive);
   if (
     asset === undefined ||
     (publishedDigest != null && publishedDigest !== expectedDigest) ||
@@ -858,25 +848,14 @@ function main() {
     return;
   }
 
-  if (command === "initial-published-versions" && process.argv.length === 4) {
-    const registryError = JSON.parse(readFileSync(0, "utf8"));
-    console.log(
-      JSON.stringify(initialPublishedVersions(process.argv[3], registryError)),
-    );
-    return;
-  }
-
-  if (command === "require-published-increase" && process.argv.length === 4) {
-    const publishedVersions = JSON.parse(readFileSync(0, "utf8"));
-    console.log(
-      requirePublishedReleaseIncrease(process.argv[3], publishedVersions),
-    );
-    return;
-  }
-
-  if (command === "release-mode" && process.argv.length === 4) {
-    const publishedVersions = JSON.parse(readFileSync(0, "utf8"));
-    console.log(publishedReleaseMode(process.argv[3], publishedVersions));
+  const historyCommands = {
+    "require-published-increase": requirePublishedReleaseIncrease,
+    "release-mode": publishedReleaseMode,
+  };
+  if (process.argv.length === 4 && Object.hasOwn(historyCommands, command)) {
+    const input = JSON.parse(readFileSync(0, "utf8"));
+    const result = historyCommands[command](process.argv[3], input);
+    console.log(result);
     return;
   }
 
@@ -886,76 +865,32 @@ function main() {
     return;
   }
 
-  if (command === "compose-release-notes" && process.argv.length >= 5) {
-    const version = process.argv[3];
-    const generatedNotes = readFileSync(process.argv[4], "utf8");
-    const normalizedGeneratedNotes = generatedNotes.replace(/(?:\r?\n)+$/u, "");
-    if (normalizedGeneratedNotes.length === 0) {
-      throw new Error("Generated GitHub release notes must not be empty.");
-    }
-    const files = releaseNoteFileArguments(process.argv.slice(5));
-    const taggedNotes =
-      files["--tagged-notes-file"] === undefined
-        ? undefined
-        : readFileSync(files["--tagged-notes-file"], "utf8");
-    const existingNotes =
-      files["--existing-notes-file"] === undefined
-        ? undefined
-        : readFileSync(files["--existing-notes-file"], "utf8");
-    const summary = resolveReleaseSummary(version, taggedNotes, existingNotes);
-    process.stdout.write(
-      composeReleaseNotes(normalizedGeneratedNotes, summary),
-    );
-    return;
-  }
-
-  if (command === "release-history" && process.argv.length === 4) {
-    const registryVersions = JSON.parse(
-      process.env.CODEX_SECURITY_PUBLISHED_NPM_VERSIONS ?? "[]",
-    );
-    const githubReleaseTags = (
-      process.env.CODEX_SECURITY_PUBLISHED_GITHUB_TAGS ?? ""
-    )
-      .split("\n")
-      .filter(Boolean);
-    const reachableTags = (
-      process.env.CODEX_SECURITY_REACHABLE_RELEASE_TAGS ?? ""
-    )
-      .split("\n")
-      .filter(Boolean);
-    console.log(
-      JSON.stringify(
-        releaseHistory(process.argv[3], {
-          registryVersions,
-          githubReleaseTags,
-          reachableTags,
-        }),
-      ),
-    );
-    return;
-  }
-
-  if (command === "verify-publication" && process.argv.length === 6) {
+  const daybreak = command?.startsWith("daybreak-");
+  const verification = daybreak ? command.slice("daybreak-".length) : command;
+  if (
+    (verification === "verify-publication" && process.argv.length === 6) ||
+    (command === "verify-github-publication" && process.argv.length === 8) ||
+    (verification === "verify-provenance" && process.argv.length === 8) ||
+    (verification === "verify-recovered-provenance" &&
+      process.argv.length === 7)
+  ) {
     const metadata = JSON.parse(readFileSync(0, "utf8"));
     const archive = readFileSync(process.argv[3]);
-    const verified = verifyPublishedRelease(metadata, archive, {
-      version: process.argv[4],
-      gitHead: process.argv[5],
-    });
-    console.log(JSON.stringify(verified));
-    return;
-  }
-
-  if (command === "verify-github-publication" && process.argv.length === 8) {
-    const metadata = JSON.parse(readFileSync(0, "utf8"));
-    const archive = readFileSync(process.argv[3]);
-    const provenance = JSON.parse(
-      process.env.CODEX_SECURITY_VERIFIED_PROVENANCE ?? "null",
-    );
-    const verified = verifyGitHubPublishedRelease(
+    const provenance =
+      command === "verify-github-publication"
+        ? JSON.parse(process.env.CODEX_SECURITY_VERIFIED_PROVENANCE ?? "null")
+        : undefined;
+    const verify = {
+      "verify-publication": verifyPublishedRelease,
+      "verify-github-publication": verifyGitHubPublishedRelease,
+      "verify-provenance": verifySignatureAudit,
+      "verify-recovered-provenance": verifyRecoveredSignatureAudit,
+    }[verification];
+    const verified = verify(
       metadata,
       archive,
       {
+        packageName: daybreak ? daybreakPackageName : packageName,
         version: process.argv[4],
         gitHead: process.argv[5],
         repository: process.argv[6],
@@ -967,80 +902,26 @@ function main() {
     return;
   }
 
-  if (command === "verify-provenance" && process.argv.length === 8) {
-    const report = JSON.parse(readFileSync(0, "utf8"));
-    const archive = readFileSync(process.argv[3]);
-    const verified = verifySignatureAudit(report, archive, {
-      version: process.argv[4],
-      gitHead: process.argv[5],
-      repository: process.argv[6],
-      runId: process.argv[7],
-    });
-    console.log(JSON.stringify(verified));
-    return;
-  }
-
-  if (command === "verify-recovered-provenance" && process.argv.length === 7) {
-    const report = JSON.parse(readFileSync(0, "utf8"));
-    const archive = readFileSync(process.argv[3]);
-    const verified = verifyRecoveredSignatureAudit(report, archive, {
-      version: process.argv[4],
-      gitHead: process.argv[5],
-      repository: process.argv[6],
-    });
-    console.log(JSON.stringify(verified));
-    return;
-  }
-
-  if (
-    command === "verify-github-release" &&
-    (process.argv.length === 5 || process.argv.length === 6)
-  ) {
-    const release = JSON.parse(readFileSync(0, "utf8"));
-    const archivePath = process.argv[3];
-    const archive = readFileSync(archivePath);
-    const verified = verifyGitHubRelease(
-      release,
-      archive,
-      process.argv[4],
-      basename(archivePath),
-      process.argv[5] === undefined ? undefined : readFileSync(process.argv[5]),
-    );
-    console.log(JSON.stringify(verified));
-    return;
-  }
-
   throw new Error(
     "Usage: release-automation.mjs version <package.json>, " +
       "release-tag <ref-type> <ref> <ref-name> <package.json>, " +
       "require-increase <version> <previous-version>, " +
-      "initial-published-versions <version> " +
-      "(npm registry error JSON from stdin), " +
       "require-published-increase <version> " +
       "(published npm versions JSON from stdin), " +
       "release-mode <version> (published npm versions JSON from stdin), " +
       "validate-release-notes <version> <release-notes-file>, " +
-      "compose-release-notes <version> <generated-notes-file> " +
-      "[--tagged-notes-file <file>] " +
-      "[--existing-notes-file <file>], " +
-      "release-history <tag>, " +
-      "verify-publication <archive> <version> <git-head> " +
+      "[daybreak-]verify-publication <archive> <version> <git-head> " +
       "(package metadata JSON from stdin), " +
       "verify-github-publication <archive> <version> <git-head> " +
       "<repository> <run-id> (package metadata JSON from stdin and " +
       "verified provenance from CODEX_SECURITY_VERIFIED_PROVENANCE), " +
-      "verify-provenance <archive> <version> <git-head> <repository> <run-id> " +
-      "(signature audit JSON from stdin), " +
-      "verify-recovered-provenance <archive> <version> <git-head> " +
-      "<repository> (signature audit JSON from stdin), or " +
-      "verify-github-release <archive> <tag> [downloaded-asset] " +
-      "(GitHub release JSON from stdin).",
+      "[daybreak-]verify-provenance <archive> <version> <git-head> <repository> <run-id> " +
+      "(signature audit JSON from stdin), or " +
+      "[daybreak-]verify-recovered-provenance <archive> <version> <git-head> " +
+      "<repository> (signature audit JSON from stdin).",
   );
 }
 
-if (
-  process.argv[1] !== undefined &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (isMain(import.meta.url)) {
   main();
 }

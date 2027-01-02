@@ -1,102 +1,113 @@
+import { fileURLToPath } from "node:url";
+import { isAbsolute } from "node:path";
+import { snapshotWorkerEnvironment } from "./deep-scan/executor.js";
+import { trustedSandboxState } from "./deep-scan/parent-sandbox.js";
+import { withPreflightClient } from "./deep-scan/permission-profile-preflight.js";
+import { asRecord } from "./record.js";
 import {
-  findCatalogModel,
-  isCyberModel,
-  latestAvailableUpgrade,
-  recommendedNonCyberModel,
+  readScanModels,
+  scanModelAdvice,
   type CatalogModel,
-} from "./model-catalog.js";
+} from "./scan-model-advice.js";
 
-export function isNonAstraCyberModel(model: string): boolean {
-  return isCyberModel(model) && !/(?:^|[-_/])astra(?:$|[-_/])/i.test(model);
-}
-
-export function isBelowXhigh(reasoningEffort: string): boolean {
-  return ["none", "minimal", "low", "medium", "high"].includes(reasoningEffort);
+export async function scanModelCatalog(extra: { signal: AbortSignal }) {
+  const { signal } = extra;
+  signal.throwIfAborted();
+  try {
+    const { sandboxCwd } = trustedSandboxState(extra);
+    if (typeof sandboxCwd !== "string") return;
+    const cwd = sandboxCwd.startsWith("file:")
+      ? fileURLToPath(sandboxCwd)
+      : sandboxCwd;
+    if (!isAbsolute(cwd)) return;
+    const env = await snapshotWorkerEnvironment();
+    // An optional advisory must never fall back to an executable in the target.
+    const codexPath = env.CODEX_CLI_PATH;
+    if (!codexPath || !isAbsolute(codexPath)) return;
+    return await withPreflightClient(
+      {
+        codexPath,
+        cwd,
+        env,
+        configOverrides: ["features.plugins=false"],
+        context: "scan-catalog",
+        // An unavailable picker must not stall a scan.
+        signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+      },
+      async (client) => {
+        const account = await client.request("account/read", {
+          refreshToken: false,
+        });
+        if (asRecord(account.account)?.type !== "chatgpt") return;
+        const { config } = await client.request("config/read", {
+          cwd,
+          includeLayers: false,
+        });
+        const settings = asRecord(config);
+        if (!settings) return;
+        const profile =
+          typeof settings.profile === "string"
+            ? asRecord(asRecord(settings.profiles)?.[settings.profile])
+            : undefined;
+        if (
+          (profile?.model_provider ?? settings.model_provider ?? "openai") !==
+            "openai" ||
+          (profile?.model_catalog_json ?? settings.model_catalog_json) != null
+        )
+          return;
+        return readScanModels((method, params) =>
+          client.request(method, params),
+        );
+      },
+    );
+  } catch {
+    // Catalog failures are advisory. A canceled invocation must still stop.
+    signal.throwIfAborted();
+  }
 }
 
 export function scanModelGuidance(
-  settings: {
-    model?: string;
-    reasoningEffort?: string;
-  },
+  settings: { model?: string; reasoningEffort?: string },
   catalog?: readonly CatalogModel[],
-): string {
-  const { model, reasoningEffort } = settings;
-  const current =
-    model && catalog ? findCatalogModel(model, catalog) : undefined;
-  const upgrade =
-    model && catalog ? latestAvailableUpgrade(model, catalog) : undefined;
-  const nonCyberModel =
-    upgrade && !isCyberModel(upgrade.model)
-      ? upgrade
-      : catalog
-        ? recommendedNonCyberModel(catalog)
-        : undefined;
-  const messages = [
-    model
-      ? `Current scan model: ${model}.`
-      : "The host did not provide the current scan model.",
-    reasoningEffort
-      ? `Current reasoning effort: ${reasoningEffort}.`
-      : "The host did not provide the current reasoning effort.",
+) {
+  const { warning, upgrade, xhigh } = scanModelAdvice(settings, catalog);
+  const lines = [
+    `Current scan model: ${settings.model ?? "unknown"}. Current reasoning effort: ${settings.reasoningEffort ?? "unknown"}.`,
   ];
-  if (!catalog) {
-    messages.push(
-      "The available-model catalog could not be established. Do not claim a newer model is available without current host catalog evidence.",
+  if (!catalog)
+    lines.push("Catalog unavailable. Do not infer model availability.");
+  const advice = [
+    warning,
+    upgrade &&
+      `A newer recommended model, ${upgrade}, is available in your Codex model catalog.`,
+  ].filter(Boolean);
+  const suggestion = [
+    upgrade,
+    xhigh &&
+      (xhigh === "unknown"
+        ? "xhigh reasoning if your model supports it"
+        : "xhigh reasoning"),
+  ]
+    .filter(Boolean)
+    .join(" with ");
+  if (suggestion) {
+    lines.push(
+      "For a new desktop scan in chat, ask once in a blocking input form and wait for an explicit choice before starting:",
+      [
+        ...advice,
+        `For the best scanning results, would you like to use ${suggestion}? You can change the model or reasoning selector, or keep going with your current settings.`,
+      ].join(" "),
+      "For a headless or already launched scan, send this advisory once and continue:",
+      [
+        ...advice,
+        `For the best scanning results, consider using ${suggestion}.`,
+      ].join(" "),
+    );
+  } else if (warning) {
+    lines.push(
+      "Show this warning once and continue without requesting input:",
+      warning,
     );
   }
-  const nudge: string[] = [];
-  if (model && isNonAstraCyberModel(current?.model ?? model)) {
-    nudge.push(
-      `${model} is designed for dynamic exploitation. You may get better vulnerability scanning results with ${nonCyberModel?.model ?? "the latest non-cyber model available to you"}.`,
-    );
-  }
-  if (upgrade) {
-    nudge.push(
-      `A newer recommended model, ${upgrade.model}, is available in your Codex model catalog.`,
-    );
-  }
-  const efforts = (upgrade ?? current)?.supportedReasoningEfforts.map(
-    ({ reasoningEffort: effort }) => effort,
-  );
-  const supportsXhigh = efforts?.includes("xhigh");
-  const belowXhigh = reasoningEffort && isBelowXhigh(reasoningEffort);
-  const suggestions: string[] = [];
-  if (upgrade) suggestions.push(upgrade.model);
-  if (belowXhigh && supportsXhigh !== false) {
-    suggestions.push(
-      `xhigh reasoning${supportsXhigh ? "" : " if your model supports it"}`,
-    );
-  }
-  if (suggestions.length > 0) {
-    nudge.push(
-      `For the best scanning results, would you like to use ${suggestions.join(" with ")}?`,
-    );
-  }
-  if (nudge.length > 0) {
-    if (suggestions.length > 0) {
-      const question = [
-        ...nudge,
-        "You can change the model or reasoning selector, or keep going with your current settings.",
-      ].join(" ");
-      const advisory = [
-        ...nudge.slice(0, -1),
-        `For the best scanning results, consider using ${suggestions.join(" with ")}.`,
-      ].join(" ");
-      messages.push(
-        "Actionable model or reasoning guidance follows. For a new interactive desktop scan started in chat, present this complete text as the ONE blocking native or MCP input form question before starting the scan; the form is user-visible, so do not send a separate commentary question:",
-        question,
-        "If both input tools are unavailable, ask the same question in plain chat and stop for the user's reply. For an existing native Security tab scan whose launch instructions did not already handle guidance, send the following declarative advisory as commentary and explain that selector changes would apply to a future scan, then continue that already-started scan. In a headless host, send the declarative advisory once and continue:",
-        advisory,
-        "This tool result does not itself deliver guidance to the user. Never infer that the user chose to continue a new interactive desktop scan.",
-      );
-    } else {
-      messages.push(
-        "Warning-only guidance follows. Send it as one user-visible commentary paragraph, then continue without requesting input:",
-        nudge.join(" "),
-        "This tool result does not itself deliver guidance to the user.",
-      );
-    }
-  }
-  return messages.join("\n");
+  return lines.join("\n");
 }
