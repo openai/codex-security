@@ -528,13 +528,16 @@ test("discovery distinguishes text leads from files with structural analyzers", 
 test("Python manifests match every PyPI spelling of the package name", async (t) => {
   if (!rg) return t.skip("rg required");
   const root = await testDirectories(t).create("trace-pypi-");
-  await writeSources(root, {
+  const python = {
     "requirements-dev.txt": "Flask_Cors==3.0.9\n",
     "api/pyproject.toml": 'dependencies = ["Flask-CORS"]\n',
     "api/uv.lock": 'name = "flask-cors"\n',
     "api/pdm.lock": 'name = "Flask-._Cors"\n',
     "api/pylock.toml": 'name = "flask_cors"\n',
     "api/setup.py": "install_requires=['flask.cors']\n",
+  };
+  await writeSources(root, {
+    ...python,
     // Other ecosystems can publish these spellings as separate packages.
     "web/package.json": '{"dependencies":{"flask_cors":"1"}}\n',
     "web/Cargo.toml": 'Flask-Cors = "1"\n',
@@ -550,14 +553,7 @@ test("Python manifests match every PyPI spelling of the package name", async (t)
       for (const hit of result.textMatches ?? []) assert.equal(hit.text, name);
       return result.textMatches?.map(({ source }) => source).sort();
     };
-    assert.deepEqual(await lookup("flask-cors"), [
-      "api/pdm.lock",
-      "api/pylock.toml",
-      "api/pyproject.toml",
-      "api/setup.py",
-      "api/uv.lock",
-      "requirements-dev.txt",
-    ]);
+    assert.deepEqual(await lookup("flask-cors"), Object.keys(python).sort());
     // A scoped npm name or Maven coordinate is never a PyPI spelling.
     assert.deepEqual(await lookup("@flask/cors"), []);
   }

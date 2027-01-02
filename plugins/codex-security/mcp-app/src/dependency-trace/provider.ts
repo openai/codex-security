@@ -31,11 +31,7 @@ import { catalogEvidence, catalogNames, maxCatalogBytes } from "./catalog.ts";
 import { asRecord } from "../record.ts";
 import { configIdentity } from "./rule-config.ts";
 import type { DiscoveryScope } from "./discovery-scope.ts";
-import {
-  dependencyEvidence,
-  dependencyManifestGlob,
-  isDependencyManifest,
-} from "./dependencies.ts";
+import { dependencyEvidence, isDependencyManifest } from "./dependencies.ts";
 import type {
   TextMatch,
   TraceEvidence,
@@ -663,14 +659,14 @@ export function localProvider(
   // Only probe siblings of files that matched this query. Most queries do not
   // have a catalog nearby and need no extra child process.
   async function adjacentCatalogs(
-    files: Set<string>,
+    files: string[],
     git: TrustedExecutable | undefined,
     signal: AbortSignal,
   ) {
     const dirs = new Set(
-      [...files]
+      files
         .filter((file) => !catalogNames.includes(basename(file)))
-        .map((file) => dirname(file)),
+        .map((file) => dirname(resolve(root, file))),
     );
     const paths: string[] = [];
     for (const dir of dirs) {
@@ -1246,35 +1242,12 @@ export function localProvider(
                 sourceSearchPattern(needle, terms),
               ]
             : ["-e", needle];
-          const structuralGlob = symbolSearch
-            ? sourceGlob
-            : dependencyManifestGlob;
-          const isStructural = symbolSearch
-            ? isTraceSourceFile
-            : isDependencyManifest;
-          const leadGlobs = manifests
-            ? [MANIFEST_GLOB]
-            : [MANIFEST_GLOB, sourceGlob];
+          const globs = [
+            ...(symbolSearch ? [] : [MANIFEST_GLOB]),
+            ...(manifests ? [] : [sourceGlob]),
+          ];
           let ignoredFiles: ReturnType<typeof listGitFiles> | undefined;
-          async function matchingFiles(
-            structural: boolean,
-            globs = structural ? [structuralGlob] : leadGlobs,
-            args = searchArgs,
-          ) {
-            if (!structural && symbolSearch)
-              return { files: new Set<string>() };
-            const types = globs.flatMap((glob) => [
-              "--type-add",
-              `included:${glob}`,
-            ]);
-            types.push("--type", "included");
-            if (!structural)
-              types.push(
-                "--type-add",
-                `parsed:${structuralGlob}`,
-                "--type-not",
-                "parsed",
-              );
+          async function matchingFiles(globs: string[], args: string[]) {
             verify();
             const { stdout, truncated } = ignoredRoot
               ? { stdout: Buffer.alloc(0), truncated: false }
@@ -1284,7 +1257,9 @@ export function localProvider(
                     "--null",
                     "--hidden",
                     ...(git ? ["--no-ignore-dot"] : []),
-                    ...types,
+                    ...globs.map((glob) => `--type-add=included:${glob}`),
+                    "--type",
+                    "included",
                     "--glob",
                     "!.git",
                     ...(terms ? ["--sort", "path"] : []),
@@ -1309,10 +1284,11 @@ export function localProvider(
                 ignoredFiles,
                 path,
                 (name) =>
-                  isStructural(name) === structural &&
-                  (structural ||
-                    globs.some((glob) => matchesGlob(name, glob)) ||
-                    (globs.includes(sourceGlob) && isTraceSourceFile(name))),
+                  globs.some((glob) =>
+                    glob === sourceGlob
+                      ? isTraceSourceFile(name)
+                      : matchesGlob(name, glob),
+                  ),
                 args,
                 matched,
                 signal,
@@ -1327,58 +1303,48 @@ export function localProvider(
             verify();
             return { files: matched, reason: reason ?? invalidPath };
           }
-          const pythonArgs = pythonSearchArgs(needle);
-          const [scan, leads, python] = await Promise.all([
-            matchingFiles(true),
-            matchingFiles(false),
-            pythonArgs &&
-              matchingFiles(false, [PYTHON_MANIFEST_GLOB], pythonArgs),
+          const pythonArgs = !symbolSearch && pythonSearchArgs(needle);
+          const [exact, python] = await Promise.all([
+            matchingFiles(globs, searchArgs),
+            pythonArgs
+              ? matchingFiles([PYTHON_MANIFEST_GLOB], pythonArgs)
+              : undefined,
           ]);
-          const files = scan.files;
-          for (const file of python?.files ?? []) leads.files.add(file);
+          const matches = new Set(Array.from(exact.files, toRelative));
+          for (const file of python?.files ?? []) matches.add(toRelative(file));
           const reason = [
             !supported &&
               "OpenGrep call matching requires a supported identifier.",
-            scan.reason,
-            leads.reason,
+            exact.reason,
             python?.reason,
           ]
             .filter(Boolean)
             .join(" ");
           const omissions =
             supported && discoveryScope
-              ? discoveryScope.omit(
-                  [...new Set([...files, ...leads.files])].map(toRelative),
-                  symbolSearch,
-                )
+              ? discoveryScope.omit([...matches], symbolSearch)
               : [];
-          if (omissions.length) {
-            const skipped = new Set(omissions.map((entry) => entry.path));
-            for (const matches of [files, leads.files]) {
-              for (const file of matches) {
-                if (skipped.has(toRelative(file))) matches.delete(file);
-              }
-            }
-          }
+          for (const entry of omissions) matches.delete(entry.path);
+          const files = symbolSearch
+            ? [...matches]
+            : [...matches].filter(isDependencyManifest);
           const coverage = {
             complete: !reason,
             ...(omissions.length && { omissions }),
             ...(reason && { reason }),
           };
           if (terms) {
-            const next = sourceBatches(scope, [...files].map(toRelative));
+            const next = sourceBatches(scope, files);
             return { evidence: [], next, ...coverage };
           }
-          const next = (supported ? [...files] : []).map(
-            (file): TraceScope => ({
-              ...scope,
-              kind: "file",
-              ...(scope.kind === "manifests"
-                ? { symbol: undefined, source_symbol: undefined }
-                : {}),
-              path: toRelative(file),
-            }),
-          );
+          const next = (supported ? files : []).map((file): TraceScope => ({
+            ...scope,
+            kind: "file",
+            ...(scope.kind === "manifests"
+              ? { symbol: undefined, source_symbol: undefined }
+              : {}),
+            path: file,
+          }));
           if (next.length && !gitGap) {
             const catalogs = await adjacentCatalogs(files, git, signal).catch(
               () => {
@@ -1399,8 +1365,8 @@ export function localProvider(
           }
           return {
             evidence: [],
-            textMatches: [...leads.files, ...files].map((file) => ({
-              source: toRelative(file),
+            textMatches: Array.from(matches, (source) => ({
+              source,
               text: needle,
             })),
             next,
