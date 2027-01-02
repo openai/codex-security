@@ -549,8 +549,12 @@ test("scan hints accept the author email Git shows through the committed mailmap
   const results = await suggest(shown, alex.email, dirty, blair.email);
   expect(results).toMatchObject([accepted, accepted, rejected, rejected]);
 
-  // Keep the same bytes, but commit them as the target of a symlink.
   const blob = repo.git("rev-parse", "HEAD:.mailmap");
+  repo.git("replace", blob, repo.git("hash-object", "-w", ".mailmap"));
+  expect(await suggest(shown, dirty)).toMatchObject([accepted, rejected]);
+  repo.git("replace", "-d", blob);
+
+  // Keep the same bytes, but commit them as the target of a symlink.
   repo.git("update-index", "--cacheinfo", `120000,${blob},.mailmap`);
   repo.git("commit", "-qm", "Link mailmap");
   const linked = await suggest(shown, alex.email);

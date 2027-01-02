@@ -106,6 +106,7 @@ export async function ownerRepository(
       [
         `--git-dir=${gitDirectory}`,
         "--literal-pathspecs",
+        "--no-replace-objects",
         "-c",
         "core.bare=true",
         "-c",
